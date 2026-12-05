@@ -104,7 +104,7 @@ def check_checker_boundary(checker_dir: Path) -> list[str]:
     py_files = sorted(target_dir.rglob("*.py"))
     for py_file in py_files:
         rel_path = py_file.relative_to(target_dir).as_posix()
-        allowed = CHECKER_ALLOWED_BY_RELPATH.get(rel_path)
+        allowed = CHECKER_ALLOWED_BY_RELPATH.get(rel_path, STDLIB_ALLOWED)
         try:
             source = py_file.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=str(py_file))
