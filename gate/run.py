@@ -332,8 +332,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lane",
+        action="append",
         choices=LANES,
-        help="Run a single gate lane",
+        help="Run one or more gate lanes in order (repeatable)",
     )
     parser.add_argument(
         "--list",
@@ -374,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    target_lanes = (args.lane,) if args.lane else PROFILES[args.profile]
+    target_lanes = tuple(dict.fromkeys(args.lane)) if args.lane else PROFILES[args.profile]
     results = [_run_lane(lane, exhaustive_seconds=exhaustive_seconds) for lane in target_lanes]
     _print_summary(results)
     return 0 if all(r.passed for r in results) else 1

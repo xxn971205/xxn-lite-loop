@@ -544,6 +544,45 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         for lane in ("boundary", "unit", "checker", "core-scenarios", "scenarios", "exhaustive"):
             self.assertIn(f"  {lane}", res.stdout)
 
+    def test_gate_run_repeatable_lane_order_dedup_and_mutual_exclusion(self) -> None:
+        from gate import run as gate_run
+
+        called: list[tuple[str, int]] = []
+
+        def _fake_run_lane(lane: str, *, exhaustive_seconds: int = gate_run.EXHAUSTIVE_DEFAULT_SECONDS):
+            called.append((lane, exhaustive_seconds))
+            return gate_run.LaneResult(lane=lane, passed=True, elapsed_s=0.01, detail="ok")
+
+        with mock.patch.object(gate_run, "_run_lane", side_effect=_fake_run_lane):
+            rc = gate_run.main(["--lane", "boundary", "--lane", "checker", "--lane", "boundary"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([lane for lane, _ in called], ["boundary", "checker"])
+
+        import io
+        from contextlib import redirect_stderr
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            gate_run.main(["fast", "--lane", "boundary"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_ci_workflow_splits_full_gate_without_changing_pr_fast_gate(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("fast-gate:", ci_text)
+        self.assertIn("full-gate-scenarios:", ci_text)
+        self.assertIn("Full Gate - Scenarios (${{ matrix.os }})", ci_text)
+        self.assertIn("timeout-minutes: 45", ci_text)
+        self.assertIn(
+            "uv run --locked python gate/run.py --lane boundary --lane unit --lane checker --lane scenarios",
+            ci_text,
+        )
+        self.assertIn("full-gate-exhaustive:", ci_text)
+        self.assertIn("Full Gate - Exhaustive (${{ matrix.os }})", ci_text)
+        self.assertIn("timeout-minutes: 90", ci_text)
+        self.assertIn('LOOP_EXHAUSTIVE_SECONDS: "4200"', ci_text)
+        self.assertIn("uv run --locked python gate/run.py --lane exhaustive", ci_text)
+        # Keep PR fast-gate unconditional (no push-only guard) while full-gate jobs stay push/dispatch only
+        self.assertEqual(ci_text.count("if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

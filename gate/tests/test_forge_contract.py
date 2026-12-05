@@ -651,12 +651,6 @@ class TestForgeContract(unittest.TestCase):
         updated = self.forge.update_issue(self.issue_ref, labels=["loop", "loop:进行中"])
         self.assertIn("loop:进行中", updated["labels"])
 
-    def test_ci_full_gate_timeout_relaxed_to_75_minutes(self) -> None:
-        ci_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
-        text = ci_path.read_text(encoding="utf-8")
-        self.assertIn("if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'", text)
-        self.assertIn("timeout-minutes: 75", text)
-
     def test_r1_regressions_alias_consistency_legacy_archive_merged_order_and_host_unavailable_stop(self) -> None:
         from xxn_lite_loop.engine import UnitAttempt, default_baseline_branch
         base = default_baseline_branch(self.forge.get_issue(self.issue_ref))
