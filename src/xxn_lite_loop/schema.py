@@ -1745,7 +1745,7 @@ def render_record_comment(issue_title: str, record: dict[str, Any], body: str) -
         head += " · " + " · ".join(suffix_parts)
     head += "**"
 
-    payload_json = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    payload_json = json.dumps(record, ensure_ascii=False, separators=(",", ":")).replace("-->", r"--\u003e")
     parts = [head]
     if body.strip():
         parts.append(body.strip())

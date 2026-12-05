@@ -1,0 +1,296 @@
+"""Platform-agnostic Git forge and local host session store contracts."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, Sequence, runtime_checkable
+
+AMBIGUOUS_PR_ERROR = "找到多个匹配 PR，无法唯一确定"
+
+_GITHUB_PR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+$")
+_GITLAB_MR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+!\d+$")
+
+
+def is_repo_qualified_pr_id(pr_id: str) -> bool:
+    """Return True if `pr_id` uses canonical `<owner>/<repo>#<num>` or `<group>/<project>!<iid>` form."""
+    if not isinstance(pr_id, str):
+        return False
+    return bool(_GITHUB_PR_ID_RE.match(pr_id) or _GITLAB_MR_ID_RE.match(pr_id))
+
+
+def extract_pr_repo(pr_id: str) -> str:
+    """Extract repository prefix from a repo-qualified PR/MR identifier, or return ''."""
+    if _GITHUB_PR_ID_RE.match(pr_id):
+        return pr_id.rsplit("#", 1)[0]
+    if _GITLAB_MR_ID_RE.match(pr_id):
+        return pr_id.rsplit("!", 1)[0]
+    return ""
+
+
+def pr_identity(repo: str, pr_id: str) -> tuple[str, str]:
+    """Return canonical `(repo, pr_id)` tuple for deduplication and single-PR alias matching."""
+    resolved_repo = repo or extract_pr_repo(pr_id)
+    return (resolved_repo, pr_id)
+
+
+class ForgeError(RuntimeError):
+    """Base error for all Git hosting platform operations."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "forge_error",
+        retryable: bool = False,
+        cause: Exception | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.cause = cause
+
+
+class ForgeNotFoundError(ForgeError, KeyError):
+    """Resource (issue / comment / PR) not found. Inherits KeyError for existing unit test compatibility."""
+
+    def __init__(self, message: str, *, cause: Exception | None = None) -> None:
+        ForgeError.__init__(self, message, code="not_found", retryable=False, cause=cause)
+
+    def __str__(self) -> str:
+        return BaseException.__str__(self)
+
+
+class ForgeAuthError(ForgeError):
+    """True 401/403 authentication or permission denial (NOT 403 secondary rate limit)."""
+
+    def __init__(self, message: str, *, cause: Exception | None = None) -> None:
+        super().__init__(message, code="auth_error", retryable=False, cause=cause)
+
+
+class ForgeRateLimitError(ForgeError):
+    """429 or 403 secondary rate limit (retryable; real adapters separate from auth 403)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: Exception | None = None,
+        sent: bool | None = None,
+    ) -> None:
+        super().__init__(message, code="rate_limit", retryable=True, cause=cause)
+        self.sent = sent
+
+
+class ForgeNetworkError(ForgeError):
+    """Transient transport / connection / timeout failure (retryable).
+
+    - `sent=False`: confirmed connection-stage failure before request left client.
+    - `sent=True` or `sent=None`: failure after sending request or response timeout.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sent: bool | None = None,
+        cause: Exception | None = None,
+    ) -> None:
+        super().__init__(message, code="network_error", retryable=True, cause=cause)
+        self.sent = sent
+
+
+class ForgeConflictError(ForgeError):
+    """Non-retryable state conflict (head/base drift, merge conflict, branch protection)."""
+
+    def __init__(self, message: str, *, cause: Exception | None = None) -> None:
+        super().__init__(message, code="conflict", retryable=False, cause=cause)
+
+
+MergeStatus = Literal[
+    "merged",
+    "head_mismatch",
+    "pr_mismatch",
+    "base_mismatch",
+    "rejected_auto_merge_or_queue",
+    "queued_or_deferred",
+    "unknown_outcome",
+    "not_found",
+    "not_open",
+    "conflict",
+    "failed",
+]
+
+
+@dataclass(frozen=True)
+class MergeResult:
+    merged: bool
+    status: MergeStatus
+    pr_id: str
+    repo: str = ""
+    head: str = ""
+    base_branch: str = ""
+    detail: str = ""
+
+
+ClosePrStatus = Literal["closed", "already_closed", "already_merged", "not_found"]
+
+
+@dataclass(frozen=True)
+class ClosePrResult:
+    closed: bool
+    status: ClosePrStatus
+    pr_id: str = ""
+    repo: str = ""
+    detail: str = ""
+
+
+@runtime_checkable
+class Forge(Protocol):
+    """Platform-agnostic Git issue / comment / PR contract shared by FakeForge, gh, and glab."""
+
+    self_hydrated_prs: bool
+
+    def refresh(self) -> None: ...
+
+    def create_issue(
+        self,
+        repo: str,
+        title: str,
+        body: str,
+        assignee: str,
+        labels: Sequence[str] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        """Fetch issue metadata AND all paginated comments in ascending chronological order."""
+        ...
+
+    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+        """Scan open and closed issues across repos with assignee=owner, label 'loop', without 'loop:已结束'."""
+        ...
+
+    def add_comment(
+        self,
+        issue_ref: str,
+        body: str,
+        *,
+        author: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Append comment preserving `<!-- loop:v1 ... -->` verbatim."""
+        ...
+
+    def update_comment(self, issue_ref: str, comment_id: int, body: str) -> dict[str, Any]:
+        """In-place refresh ONLY for the single derived `ledger` comment."""
+        ...
+
+    def update_issue(
+        self,
+        issue_ref: str,
+        *,
+        body: str | None = None,
+        labels: Sequence[str] | None = None,
+        state: str | None = None,
+        closed_at: str | None = None,
+        assignees: Sequence[str] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def find_prs(
+        self,
+        repo: str,
+        *,
+        head_branch: str | None = None,
+        base_branch: str | None = None,
+        pr_id: str | None = None,
+        state: Literal["open", "closed", "merged", "all"] = "all",
+    ) -> list[dict[str, Any]]: ...
+
+    def get_pr(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        base_branch: str | None = None,
+        pr_id: str | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def check_pr_required_ci(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        pr_id: str | None = None,
+    ) -> tuple[bool, str | None, str]: ...
+
+    def merge_pr(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        allow_auto_merge: bool = False,
+        allow_merge_queue: bool = False,
+    ) -> MergeResult: ...
+
+    def is_pr_merged(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        pr_id: str | None = None,
+    ) -> bool: ...
+
+    def close_pr(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        pr_id: str | None = None,
+        branch: str | None = None,
+        reason: str = "",
+    ) -> ClosePrResult: ...
+
+    def carry_over_pr(
+        self,
+        issue_ref: str,
+        from_ua_key: str,
+        to_ua_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any] | None: ...
+
+
+@dataclass(frozen=True)
+class HostSessionSnapshot:
+    trusted: bool
+    sessions: dict[str, dict[str, Any]]
+    error: str = ""
+
+
+@runtime_checkable
+class HostSessionStore(Protocol):
+    """Local host AI session registry (5.4 H6 query & H9 terminate), decoupled from Git Forge."""
+
+    def refresh(self) -> None: ...
+
+    def query_sessions(self) -> HostSessionSnapshot:
+        """H6: Distinguish trusted empty snapshot from unavailable/error."""
+        ...
+
+    def get_session(self, fq_brief_key: str) -> dict[str, Any] | None: ...
+
+    def is_session_running_on_host(self, fq_brief_key: str) -> bool: ...
+
+    def terminate_session(self, fq_brief_key: str) -> bool: ...
