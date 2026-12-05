@@ -179,6 +179,10 @@ class FakeForge:
     def refresh(self) -> None:
         self.reload()
 
+    def local_fallback_dir(self) -> Path:
+        """Return this test-double's backing directory for POSIX Windows-path simulation fallback."""
+        return self.path.parent
+
     def reload(self) -> None:
         if self.path.exists():
             self.data: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))

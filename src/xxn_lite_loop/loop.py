@@ -79,6 +79,18 @@ from .schema import (
     validate_record,
 )
 from .store import FakeForge, issue_visible_to_owner, now_iso, parse_fq_key
+from .write_log import (
+    JsonlWriteLogStore,
+    WriteLogCorruptedError,
+    WriteLogStore,
+    comment_semantic_hash,
+    content_digest as _content_digest,
+    issue_lock,
+    issue_lock_path,
+    reconcile_issue_write_log,
+    resolve_loop_storage_dir,
+    write_log_path,
+)
 
 
 def load_config(config_path: str | Path) -> dict[str, Any]:
@@ -99,21 +111,29 @@ def _require_workdir_ctx(cwd: str) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Local Write Log & Pre-Action Reconciliation (5.1/5.2/5.10 R4-I3)
+# Local Write Log & Pre-Action Reconciliation (re-exported from write_log.py)
 # ---------------------------------------------------------------------------
 
-def _write_log_path(forge: FakeForge | None = None) -> Path:
-    home = active_loop_home()
-    if os.name != "nt" and is_windows_style_path(home):
-        if forge is not None:
-            return forge.path.parent / "write-log.jsonl"
-        tag = hashlib.sha256(home.lower().encode("utf-8")).hexdigest()[:12]
-        return Path(tempfile.gettempdir()) / f"xxn-loop-win-sim-{tag}" / "write-log.jsonl"
-    return Path(home) / "write-log.jsonl"
+def _resolve_write_log(
+    write_log: WriteLogStore | None = None,
+    *,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+) -> WriteLogStore:
+    if write_log is not None:
+        return write_log
+    resolved_fallback = fallback_dir
+    if resolved_fallback is None and forge is not None:
+        getter = getattr(forge, "local_fallback_dir", None)
+        if callable(getter):
+            candidate = getter()
+            if candidate is not None:
+                resolved_fallback = Path(candidate)
+    return JsonlWriteLogStore(fallback_dir=resolved_fallback)
 
 
-def _content_digest(body: str) -> str:
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+def _write_log_path(*, fallback_dir: Path | None = None) -> Path:
+    return write_log_path(fallback_dir=fallback_dir)
 
 
 def _append_write_log(
@@ -121,97 +141,24 @@ def _append_write_log(
     comment: dict[str, Any],
     rec: dict[str, Any],
     *,
-    forge: FakeForge | None = None,
-) -> None:
-    log_path = _write_log_path(forge)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "issue": issue_ref,
-        "comment_id": int(comment["id"]),
-        "key": rec["key"],
-        "kind": rec["kind"],
-        "digest": _content_digest(comment.get("body", "")),
-        "at": now_iso(),
-    }
-    with log_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    write_log: WriteLogStore | None = None,
+    fallback_dir: Path | None = None,
+    forge: Any | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
+    return store.append(issue_ref, comment, rec, extra=extra)
 
 
-def _load_write_log(issue_ref: str, *, forge: FakeForge | None = None) -> dict[int, dict[str, Any]]:
-    log_path = _write_log_path(forge)
-    if not log_path.exists():
-        return {}
-    entries: dict[int, dict[str, Any]] = {}
-    for line in log_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if obj.get("issue") == issue_ref and isinstance(obj.get("comment_id"), int):
-            entries[obj["comment_id"]] = obj
-    return entries
-
-
-def reconcile_issue_write_log(
-    issue: dict[str, Any],
-    owner: str,
+def _load_write_log(
+    issue_ref: str,
     *,
-    forge: FakeForge | None = None,
-) -> list[dict[str, Any]]:
-    """R4-I3 & R5-R7: Bidirectional write-log reconciliation:
-    1) Platform -> Local write-log: every active (non-voided, non-ledger) owner loop comment must exist in local
-       write-log with matching SHA-256 content digest.
-    2) Local write-log -> Platform: every logged non-voided, non-ledger comment_id for this issue must still exist
-       on the platform issue comments."""
-    issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
-    voided_ids: set[int] = set()
-    platform_cids: set[int] = set()
-    for c in issue.get("comments", []):
-        cid_raw = c.get("id")
-        if isinstance(cid_raw, int) and not isinstance(cid_raw, bool):
-            platform_cids.add(cid_raw)
-        if c.get("author") != owner:
-            continue
-        parsed = parse_comment_record(c)
-        if isinstance(parsed, dict) and parsed.get("kind") == "void" and parsed.get("by") == "搭档":
-            cid = parsed.get("comment")
-            if isinstance(cid, int) and not isinstance(cid, bool):
-                voided_ids.add(cid)
-
-    logged = _load_write_log(issue_ref, forge=forge)
-    mismatches: list[dict[str, Any]] = []
-    # Direction 1: Platform -> Local write-log
-    for c in issue.get("comments", []):
-        if c.get("author") != owner:
-            continue
-        cid = c.get("id")
-        if cid in voided_ids:
-            continue
-        parsed = parse_comment_record(c)
-        if parsed is None:
-            continue
-        if isinstance(parsed, dict) and parsed.get("kind") == "ledger":
-            continue
-        actual_digest = _content_digest(c.get("body", ""))
-        log_entry = logged.get(cid)
-        if log_entry is None:
-            mismatches.append({"comment_id": cid, "reason": "评论 ID 不在本机写入日志中"})
-        elif log_entry.get("digest") != actual_digest:
-            mismatches.append({"comment_id": cid, "reason": "评论内容与本机写入日志摘要不符"})
-
-    # Direction 2 (R5-R7): Local write-log -> Platform
-    for cid, entry in sorted(logged.items()):
-        if cid in voided_ids:
-            continue
-        if entry.get("kind") == "ledger":
-            continue
-        if cid not in platform_cids:
-            mismatches.append({"comment_id": cid, "reason": "平台上缺失本机已记录的评论"})
-
-    return mismatches
+    write_log: WriteLogStore | None = None,
+    fallback_dir: Path | None = None,
+    forge: Any | None = None,
+) -> dict[int, dict[str, Any]]:
+    store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
+    return store.load_issue_entries(issue_ref)
 
 
 def _sync_labels_and_ledger(forge: FakeForge, issue_ref: str, owner: str) -> None:
@@ -488,6 +435,7 @@ def record_entry(
     verified_brief_rec: dict[str, Any] | None = None,
     skip_sync: bool = False,
     dry_run: bool = False,
+    write_log: WriteLogStore | None = None,
 ) -> dict[str, Any]:
     """Validate (I3, I5, R5-S1/H1, schema + contextual), dedup by key, append comment, log digest, sync labels & ledger."""
     if kind == "ledger":
@@ -739,23 +687,28 @@ def record_entry(
                         f"路线档位自动只升不降（当前 {old_tier!r} -> {new_tier!r}），降档必须先由用户同意 ask:降档:{new_tier}:*（R5-P3）"
                     )
 
+    wl_store = _resolve_write_log(write_log, forge=forge)
+
     if dry_run:
+        wl_store.verify_writable()
         return {"url": "", "key": rec["key"], "status": "校验通过", "dedup": False, "record": rec}
 
-    # Dedup by key among existing non-voided owner records
-    if rec["key"] in owner_folded.by_key:
-        existing_url = owner_folded.comment_url_by_key[rec["key"]]
-        return {
-            "url": existing_url,
-            "key": rec["key"],
-            "status": "已存在",
-            "dedup": True,
-            "record": owner_folded.by_key[rec["key"]],
-        }
+    with wl_store.write_session():
+        # Dedup by key among existing non-voided owner records
+        if rec["key"] in owner_folded.by_key:
+            existing_url = owner_folded.comment_url_by_key[rec["key"]]
+            return {
+                "url": existing_url,
+                "key": rec["key"],
+                "status": "已存在",
+                "dedup": True,
+                "record": owner_folded.by_key[rec["key"]],
+            }
 
-    rendered = render_record_comment(issue["title"], rec, body)
-    comment = forge.add_comment(issue_ref, owner, rendered)
-    _append_write_log(issue_ref, comment, rec, forge=forge)
+        rendered = render_record_comment(issue["title"], rec, body)
+        comment = forge.add_comment(issue_ref, owner, rendered)
+        _append_write_log(issue_ref, comment, rec, write_log=wl_store)
+
     # R5-H5: DO NOT auto-mark host session as exited on receipt/ruling! Host stays "running" until `loop stop`.
     if not skip_sync:
         _sync_labels_and_ledger(forge, issue_ref, owner)
@@ -773,7 +726,13 @@ def record_entry(
 # Subcommand Handlers (5.1 & R5)
 # ---------------------------------------------------------------------------
 
-def cmd_new(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_new(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     owner = config["owner"]
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
@@ -801,37 +760,48 @@ def cmd_new(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) 
             {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
         ),
     }
-    # Pre-validate atomically before creating issue
+    # Pre-validate atomically before creating issue (acquire write-log lock & check integrity first)
+    wl_store = _resolve_write_log(write_log, forge=forge)
     validate_record(dict(intake_fields), f"新建需求 {args.repo}")
 
-    issue = forge.create_issue(
-        repo=args.repo,
-        title=args.title,
-        body=body,
-        assignee=owner,
-        labels=["loop"],
-    )
-    intake_payload = {
-        "key": intake_fields["key"],
-        "owner": intake_fields["owner"],
-        "source": intake_fields["source"],
-        "repos": intake_fields["repos"],
-        "brought": intake_fields["brought"],
-    }
-    res = record_entry(
-        forge,
-        config,
-        issue["ref"],
-        "intake",
-        intake_payload,
-        f"新建需求 {issue['ref']}",
-        cwd=cwd,
-    )
+    with wl_store.write_session():
+        issue = forge.create_issue(
+            repo=args.repo,
+            title=args.title,
+            body=body,
+            assignee=owner,
+            labels=["loop"],
+        )
+        intake_payload = {
+            "key": intake_fields["key"],
+            "owner": intake_fields["owner"],
+            "source": intake_fields["source"],
+            "repos": intake_fields["repos"],
+            "brought": intake_fields["brought"],
+        }
+        res = record_entry(
+            forge,
+            config,
+            issue["ref"],
+            "intake",
+            intake_payload,
+            f"新建需求 {issue['ref']}",
+            cwd=cwd,
+            skip_sync=True,
+            write_log=wl_store,
+        )
+    _sync_labels_and_ledger(forge, issue["ref"], owner)
     print(json.dumps({"issue": issue["ref"], "intake_url": res["url"]}, ensure_ascii=False))
     return 0
 
 
-def cmd_record(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_record(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
 
@@ -987,7 +957,7 @@ def cmd_record(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
                     p_fields["repro"] = str(repro_v)
                 p_body = str(repro_v or f"用户验收发现问题 {pid}")
                 # Dry-run validate every problem before writing anything
-                record_entry(forge, config, issue_ref, "problem", p_fields, p_body, cwd=cwd, dry_run=True)
+                record_entry(forge, config, issue_ref, "problem", p_fields, p_body, cwd=cwd, dry_run=True, write_log=write_log)
                 bundled_problems.append((p_fields, p_body))
 
             # Dry-run validate confirm itself before writing any problem!
@@ -1001,26 +971,60 @@ def cmd_record(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
                 cwd=cwd,
                 allow_auto_pref=allow_auto_pref,
                 dry_run=True,
+                write_log=write_log,
             )
 
-    for p_fields, p_body in bundled_problems:
-        record_entry(forge, config, issue_ref, "problem", p_fields, p_body, cwd=cwd, skip_sync=True)
-
-    res = record_entry(
-        forge,
-        config,
-        issue_ref,
-        args.kind,
-        meta,
-        body,
-        cwd=cwd,
-        allow_auto_pref=allow_auto_pref,
-    )
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    if bundled_problems:
+        with wl_store.write_session():
+            for p_fields, p_body in bundled_problems:
+                record_entry(
+                    forge,
+                    config,
+                    issue_ref,
+                    "problem",
+                    p_fields,
+                    p_body,
+                    cwd=cwd,
+                    skip_sync=True,
+                    write_log=wl_store,
+                )
+            res = record_entry(
+                forge,
+                config,
+                issue_ref,
+                args.kind,
+                meta,
+                body,
+                cwd=cwd,
+                allow_auto_pref=allow_auto_pref,
+                skip_sync=True,
+                write_log=wl_store,
+            )
+        _sync_labels_and_ledger(forge, issue_ref, config["owner"])
+    else:
+        res = record_entry(
+            forge,
+            config,
+            issue_ref,
+            args.kind,
+            meta,
+            body,
+            cwd=cwd,
+            allow_auto_pref=allow_auto_pref,
+            write_log=wl_store,
+        )
     print(f"{res['url']}\t{res['status']}")
     return 0
 
 
-def cmd_brief(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_brief(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     owner = config["owner"]
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
@@ -1122,7 +1126,7 @@ def cmd_brief(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
         fields["branch"] = branch
     if batch_problems is not None:
         fields["problems"] = batch_problems
-    res = record_entry(forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd)
+    res = record_entry(forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd, write_log=write_log)
     if not res["dedup"]:
         forge.register_session(f"{issue_ref}:{res['key']}")
         if carried_over_pr is not None and prev_att_num is not None:
@@ -1172,7 +1176,13 @@ def _is_late_before_delivery(
     )
 
 
-def cmd_receipt(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_receipt(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """R5-S1, R5-H1, R5-H4, R5-R3, R5-R4: Single atomic `loop receipt` submission for 阶段/修复/复盘 sessions.
     Validates ALL bundled design/reviews/problems + receipt BEFORE mutating issue body or writing any comment."""
     cwd = os.getcwd()
@@ -1281,7 +1291,7 @@ def cmd_receipt(args: argparse.Namespace, forge: FakeForge, config: dict[str, An
         design_body_msg = f"随阶段 {unit_id} 回执更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
         record_entry(
             forge, config, issue_ref, "design", design_fields, design_body_msg,
-            cwd=cwd, verified_brief_rec=brief_rec, dry_run=True,
+            cwd=cwd, verified_brief_rec=brief_rec, dry_run=True, write_log=write_log,
         )
 
     # 2. Pre-validate bundled reviews (3.x / 3.修-B<k>); P-6 allows full 1..k history with status="卡住"
@@ -1324,7 +1334,7 @@ def cmd_receipt(args: argparse.Namespace, forge: FakeForge, config: dict[str, An
                 forge, config, issue_ref, "review",
                 {k: v for k, v in r_fields.items() if k not in {"v", "kind", "by", "at"}},
                 r_summary,
-                cwd=cwd, verified_brief_rec=brief_rec, dry_run=True,
+                cwd=cwd, verified_brief_rec=brief_rec, dry_run=True, write_log=write_log,
             )
             review_items.append((r_fields, r_summary))
 
@@ -1363,7 +1373,7 @@ def cmd_receipt(args: argparse.Namespace, forge: FakeForge, config: dict[str, An
                 forge, config, issue_ref, "problem",
                 {k: v for k, v in p_fields.items() if k not in {"v", "kind", "by", "at"}},
                 p_body,
-                cwd=cwd, verified_brief_rec=brief_rec, dry_run=True,
+                cwd=cwd, verified_brief_rec=brief_rec, dry_run=True, write_log=write_log,
             )
             problem_items.append((p_fields, p_body))
 
@@ -1423,29 +1433,37 @@ def cmd_receipt(args: argparse.Namespace, forge: FakeForge, config: dict[str, An
             review_limit_hit=rev_lim_hit,
         )
 
-    # 5. Atomic commit: all validations passed! Write bundled records + receipt directly (no intermediate orphan fold)
-    issue = forge.get_issue(issue_ref)
-    if not is_late:
-        if design_fields is not None and design_content is not None:
-            forge.update_issue(issue_ref, body=design_content)
-            d_rec = {"v": 1, "kind": "design", "by": ctx.role, "at": now_iso(), **design_fields}
-            c_d = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], d_rec, design_body_msg))
-            _append_write_log(issue_ref, c_d, d_rec, forge=forge)
-        for rf, r_summary in review_items:
-            c_r = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], rf, r_summary))
-            _append_write_log(issue_ref, c_r, rf, forge=forge)
-        for pf, p_body in problem_items:
-            c_p = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], pf, p_body))
-            _append_write_log(issue_ref, c_p, pf, forge=forge)
+    # 5. Atomic commit: acquire write-log lock & verify integrity BEFORE any platform mutation
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    with wl_store.write_session():
+        issue = forge.get_issue(issue_ref)
+        if not is_late:
+            if design_fields is not None and design_content is not None:
+                forge.update_issue(issue_ref, body=design_content)
+                d_rec = {"v": 1, "kind": "design", "by": ctx.role, "at": now_iso(), **design_fields}
+                c_d = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], d_rec, design_body_msg))
+                _append_write_log(issue_ref, c_d, d_rec, write_log=wl_store)
+            for rf, r_summary in review_items:
+                c_r = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], rf, r_summary))
+                _append_write_log(issue_ref, c_r, rf, write_log=wl_store)
+            for pf, p_body in problem_items:
+                c_p = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], pf, p_body))
+                _append_write_log(issue_ref, c_p, pf, write_log=wl_store)
 
-    comment = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], receipt_check_rec, body))
-    _append_write_log(issue_ref, comment, receipt_check_rec, forge=forge)
+        comment = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], receipt_check_rec, body))
+        _append_write_log(issue_ref, comment, receipt_check_rec, write_log=wl_store)
     _sync_labels_and_ledger(forge, issue_ref, owner)
     print(f"{comment['url']}\t新记")
     return 0
 
 
-def cmd_ruling(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_ruling(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """R5-S1 & R5-H1: Single `loop ruling` submission for 裁决 sessions."""
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
@@ -1496,7 +1514,17 @@ def cmd_ruling(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
     if _is_late_before_delivery(forge, config, pre_folded, unit_id, attempt, pre_att):
         meta["late"] = True
 
-    res = record_entry(forge, config, issue_ref, "ruling", meta, body, cwd=cwd, verified_brief_rec=brief_rec)
+    res = record_entry(
+        forge,
+        config,
+        issue_ref,
+        "ruling",
+        meta,
+        body,
+        cwd=cwd,
+        verified_brief_rec=brief_rec,
+        write_log=write_log,
+    )
     print(f"{res['url']}\t{res['status']}")
     return 0
 
@@ -1508,7 +1536,13 @@ def cmd_forbidden_session_cmd(cmd_name: str) -> int:
     raise ValidationError("工作会话与裁决会话禁止直接调用 loop ask；待您裁决统一由调度按裁决记录代记（R5-S1/I5）")
 
 
-def cmd_reask(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_reask(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """5.1 I5/I6 & 5.2 Table C: loop reask --ask <全限定 ask key> (仅搭档)."""
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
@@ -1547,6 +1581,7 @@ def cmd_reask(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
         f"第 {old_round + 1} 轮入口确认：{old_ask['topic']}",
         cwd=cwd,
         allow_reask_cmd=True,
+        write_log=write_log,
     )
     print(
         json.dumps(
@@ -1557,7 +1592,13 @@ def cmd_reask(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
     return 0
 
 
-def cmd_ask_downgrade(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_ask_downgrade(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """R5-P3: loop ask-downgrade --issue <仓#号> --to <直行|定型|实证> (仅搭档)."""
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
@@ -1592,6 +1633,7 @@ def cmd_ask_downgrade(args: argparse.Namespace, forge: FakeForge, config: dict[s
         f"请确认是否将路线档位从「{cur_tier}」降档至「{to_tier}」",
         cwd=cwd,
         allow_downgrade_ask_cmd=True,
+        write_log=write_log,
     )
     print(
         json.dumps(
@@ -1602,7 +1644,13 @@ def cmd_ask_downgrade(args: argparse.Namespace, forge: FakeForge, config: dict[s
     return 0
 
 
-def cmd_void(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_void(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """5.1 I5: loop void --issue <ref> --comment <ID> --reason <reason> (仅搭档)."""
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
@@ -1628,12 +1676,19 @@ def cmd_void(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any])
         meta,
         f"经用户确认作废评论 #{cid}：{args.reason}",
         cwd=cwd,
+        write_log=write_log,
     )
     print(f"{res['url']}\t{res['status']}")
     return 0
 
 
-def cmd_design(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_design(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """R5-S1 & R5-R11: `loop design` is ONLY for 搭档; validates atomically BEFORE mutating issue body."""
     owner = config["owner"]
     cwd = os.getcwd()
@@ -1662,19 +1717,24 @@ def cmd_design(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
     }
     body_msg = f"更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
 
-    # Atomicity: dry-run validate BEFORE mutating issue["body"]!
-    record_entry(forge, config, args.issue, "design", fields, body_msg, cwd=cwd, dry_run=True)
+    # Atomicity: dry-run validate + acquire write-log lock BEFORE mutating issue["body"]!
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    record_entry(forge, config, args.issue, "design", fields, body_msg, cwd=cwd, dry_run=True, write_log=wl_store)
 
-    forge.update_issue(args.issue, body=content)
-    res = record_entry(
-        forge,
-        config,
-        args.issue,
-        "design",
-        fields,
-        body_msg,
-        cwd=cwd,
-    )
+    with wl_store.write_session():
+        forge.update_issue(args.issue, body=content)
+        res = record_entry(
+            forge,
+            config,
+            args.issue,
+            "design",
+            fields,
+            body_msg,
+            cwd=cwd,
+            skip_sync=True,
+            write_log=wl_store,
+        )
+    _sync_labels_and_ledger(forge, args.issue, owner)
     print(
         json.dumps(
             {
@@ -1698,6 +1758,8 @@ def _record_reconcile_mismatch_bell(
     scope: str,
     mismatches: list[dict[str, Any]],
     cwd: str,
+    *,
+    write_log: WriteLogStore | None = None,
 ) -> dict[str, Any]:
     cids_tag = ",".join(str(m["comment_id"]) for m in mismatches)
     action_tag = f"reconcile-mismatch:{issue_ref}:{scope}:{cids_tag}"
@@ -1717,6 +1779,7 @@ def _record_reconcile_mismatch_bell(
         fields,
         f"对账不符（{scope}）：{detail}，已中止执行并敲搭档处理",
         cwd=cwd,
+        write_log=write_log,
     )
 
 
@@ -1787,7 +1850,13 @@ def _check_stale_merge_confirm_invalidated(
     return None
 
 
-def cmd_merge(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_merge(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """5.1, 5.2 B10, 5.10 (R4-N1/N5/I2/I3): loop merge --action <动作 key> (只有调度能跑)."""
     owner = config["owner"]
     cwd = os.getcwd()
@@ -1818,9 +1887,18 @@ def cmd_merge(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
         raise ValidationError(f"未找到单元 {ua_key} 的 attempt 记录")
 
     # 5.10 ① 本机写入日志与本需求记录对账（ID + 内容摘要）
-    mismatches = reconcile_issue_write_log(issue, owner, forge=forge)
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store)
     if mismatches:
-        bell_res = _record_reconcile_mismatch_bell(forge, config, issue_ref, f"merge:{ua_key}", mismatches, cwd)
+        bell_res = _record_reconcile_mismatch_bell(
+            forge,
+            config,
+            issue_ref,
+            f"merge:{ua_key}",
+            mismatches,
+            cwd,
+            write_log=write_log,
+        )
         print(
             json.dumps(
                 {
@@ -1915,6 +1993,7 @@ def cmd_merge(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
             detail,
             cwd=cwd,
             allow_merge_cmd=True,
+            write_log=write_log,
         )
         print(
             json.dumps(
@@ -1961,7 +2040,13 @@ def cmd_merge(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
     return 0
 
 
-def cmd_close(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_close(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """5.1: loop close 只记收尾一条记录；带 --action 时也可执行表 A4 的单个收尾步骤（关 issue / 打标签）。"""
     owner = config["owner"]
     cwd = os.getcwd()
@@ -2010,11 +2095,20 @@ def cmd_close(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
         refs = []
 
     issue = forge.get_issue(issue_ref)
-    # 5.1/5.2 D1 (R4-I3): 记收尾前先拿本机写入日志核对本需求全部记录
-    mismatches = reconcile_issue_write_log(issue, owner, forge=forge)
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    # 5.1/5.2 D1 (R4-I3): Read-only pre-check first so rc=1 rejections never mutate write-log.jsonl
+    mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store, record_duplicates=False)
     if mismatches:
         if ctx.role == "调度":
-            bell_res = _record_reconcile_mismatch_bell(forge, config, issue_ref, "close", mismatches, cwd)
+            bell_res = _record_reconcile_mismatch_bell(
+                forge,
+                config,
+                issue_ref,
+                "close",
+                mismatches,
+                cwd,
+                write_log=wl_store,
+            )
             print(
                 json.dumps(
                     {
@@ -2039,24 +2133,31 @@ def cmd_close(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]
                 + "；".join(d1_errs)
             )
 
-    cur = current_stage_obj(folded)
-    at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
-    fields = {
-        "stage": "",
-        "refs": refs,
-        "result": result_val,
-        "reason": reason_val,
-        "at_stage": at_stage,
-    }
-    res = record_entry(
-        forge,
-        config,
-        issue_ref,
-        "close",
-        fields,
-        f"收尾（{result_val}）：{reason_val}",
-        cwd=cwd,
-    )
+    # All pre-checks passed; hold write-log lock across duplicate_delivery mark + close record write
+    with wl_store.write_session():
+        reconcile_issue_write_log(issue, owner, write_log=wl_store, record_duplicates=True)
+
+        cur = current_stage_obj(folded)
+        at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
+        fields = {
+            "stage": "",
+            "refs": refs,
+            "result": result_val,
+            "reason": reason_val,
+            "at_stage": at_stage,
+        }
+        res = record_entry(
+            forge,
+            config,
+            issue_ref,
+            "close",
+            fields,
+            f"收尾（{result_val}）：{reason_val}",
+            cwd=cwd,
+            skip_sync=True,
+            write_log=wl_store,
+        )
+    _sync_labels_and_ledger(forge, issue_ref, owner)
     print(json.dumps({"status": res["status"], "url": res["url"], "key": res["key"]}, ensure_ascii=False))
     return 0
 
@@ -2110,7 +2211,13 @@ def cmd_status(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
     return 0
 
 
-def cmd_stop(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_stop(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """5.1, 5.2 I4 & 5.4 H6/H9 (R4 Task 1): loop stop --action <动作 key> (只有调度能跑)."""
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
@@ -2171,6 +2278,7 @@ def cmd_stop(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any])
             bell_fields,
             fail_msg,
             cwd=cwd,
+            write_log=write_log,
         )
         print(
             json.dumps(
@@ -2203,6 +2311,7 @@ def cmd_stop(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any])
         f"调度已结束会话 {fq_brief} 并查宿主状态确认已不在运行：{reason}",
         cwd=cwd,
         allow_stop_cmd=True,
+        write_log=write_log,
     )
     print(
         json.dumps(
@@ -2230,7 +2339,13 @@ def _elapsed_seconds_since(iso_ts: str | None) -> float:
         return float("inf")
 
 
-def cmd_patrol(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any]) -> int:
+def cmd_patrol(
+    args: argparse.Namespace,
+    forge: FakeForge,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """5.4 H6 & 5.5 (R4 Task 1, R5-H3, R5-R7): loop patrol [--issue <仓#号>] [--ignore-grace] (只有巡检能跑)."""
     owner = config["owner"]
     cwd = os.getcwd()
@@ -2252,7 +2367,8 @@ def cmd_patrol(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
         folded = fold_issue(iss, owner)
 
         # R5-R7: Patrol reuses bidirectional write-log reconciliation + body hash + host contradiction checks
-        reconcile_issues: list[dict[str, Any]] = list(reconcile_issue_write_log(iss, owner, forge=forge))
+        wl_store = _resolve_write_log(write_log, forge=forge)
+        reconcile_issues: list[dict[str, Any]] = list(reconcile_issue_write_log(iss, owner, write_log=wl_store))
         if folded.design is not None:
             actual_body_hash = hashlib.sha256((iss.get("body") or "").encode("utf-8")).hexdigest()[:12]
             if actual_body_hash != folded.design.get("hash"):
@@ -2297,6 +2413,7 @@ def cmd_patrol(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
                     fields,
                     f"巡检对账发现异常：{reconcile_issues}",
                     cwd=cwd,
+                    write_log=write_log,
                 )
                 findings.append(
                     {
@@ -2346,6 +2463,7 @@ def cmd_patrol(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
                         fields,
                         f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（已超宽限期 {grace_sec}s），判定失联",
                         cwd=cwd,
+                        write_log=write_log,
                     )
                     findings.append(
                         {
@@ -2380,6 +2498,7 @@ def cmd_patrol(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
                         fields,
                         f"查宿主状态发现会话 {fq_brief} 已不在运行（state={sess.get('state')}, exit_reason={evidence['exit_reason']}）",
                         cwd=cwd,
+                        write_log=write_log,
                     )
                     findings.append(
                         {
@@ -2413,6 +2532,7 @@ def cmd_patrol(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any
                         fields,
                         f"查宿主状态发现会话 {fq_brief} 上下文占用 {ctx_pct}%（阈值 70%），已跑 {turns} 轮",
                         cwd=cwd,
+                        write_log=write_log,
                     )
                     findings.append(
                         {
@@ -3082,33 +3202,34 @@ def main(argv: list[str] | None = None) -> int:
 
         config = load_config(args.config)
         forge = FakeForge(args.store)
+        write_log = JsonlWriteLogStore(fallback_dir=Path(args.store).parent)
 
         if args.cmd == "new":
-            return cmd_new(args, forge, config)
+            return cmd_new(args, forge, config, write_log=write_log)
         if args.cmd == "record":
-            return cmd_record(args, forge, config)
+            return cmd_record(args, forge, config, write_log=write_log)
         if args.cmd == "receipt":
-            return cmd_receipt(args, forge, config)
+            return cmd_receipt(args, forge, config, write_log=write_log)
         if args.cmd == "ruling":
-            return cmd_ruling(args, forge, config)
+            return cmd_ruling(args, forge, config, write_log=write_log)
         if args.cmd == "stop":
-            return cmd_stop(args, forge, config)
+            return cmd_stop(args, forge, config, write_log=write_log)
         if args.cmd == "patrol":
-            return cmd_patrol(args, forge, config)
+            return cmd_patrol(args, forge, config, write_log=write_log)
         if args.cmd == "reask":
-            return cmd_reask(args, forge, config)
+            return cmd_reask(args, forge, config, write_log=write_log)
         if args.cmd == "ask-downgrade":
-            return cmd_ask_downgrade(args, forge, config)
+            return cmd_ask_downgrade(args, forge, config, write_log=write_log)
         if args.cmd == "void":
-            return cmd_void(args, forge, config)
+            return cmd_void(args, forge, config, write_log=write_log)
         if args.cmd == "brief":
-            return cmd_brief(args, forge, config)
+            return cmd_brief(args, forge, config, write_log=write_log)
         if args.cmd == "design":
-            return cmd_design(args, forge, config)
+            return cmd_design(args, forge, config, write_log=write_log)
         if args.cmd == "merge":
-            return cmd_merge(args, forge, config)
+            return cmd_merge(args, forge, config, write_log=write_log)
         if args.cmd == "close":
-            return cmd_close(args, forge, config)
+            return cmd_close(args, forge, config, write_log=write_log)
         if args.cmd == "sync":
             return cmd_sync(args, forge, config)
         if args.cmd == "status":
@@ -3117,7 +3238,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_next(args, forge, config)
         if args.cmd == "where":
             return cmd_where(args, forge, config)
-    except (ValidationError, KeyError, ValueError, FileNotFoundError) as exc:
+    except (ValidationError, WriteLogCorruptedError, TimeoutError, KeyError, ValueError, FileNotFoundError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0
