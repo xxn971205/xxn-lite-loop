@@ -163,6 +163,7 @@ def raise_stage_b_partial_remote_error(
     *,
     mutated_body: bool = False,
     created_issue: bool = False,
+    recovery_override: str | None = None,
 ) -> NoReturn:
     """Stage B error occurring after at least one remote mutation already landed -> rc=3 (retryable) or rc=4."""
     cids = [int(c) for c in comment_ids]
@@ -179,8 +180,8 @@ def raise_stage_b_partial_remote_error(
     # Created-issue failure (`loop new` after create_issue): NEVER suggest verbatim `loop new` retry (would duplicate issue)!
     if created_issue and not cids:
         recovery = (
-            f"需求 {issue_ref} 已创建但 intake 评论未落盘，请勿原样重跑 `loop new`（避免重复建单）；"
-            f"请核对已创建的 {issue_ref}，补记 intake（`loop record intake --issue {issue_ref} --file <文件>`）或关闭该空需求"
+            f"需求 {issue_ref} 已创建，但 intake 评论提交失败或响应未确认，请勿原样重跑 `loop new`（避免重复建单）；"
+            f"请先核对 {issue_ref} 是否已有 intake 评论，若尚无则执行 `loop record intake --issue {issue_ref} --file <原建单文件>` 补记，若无需保留请手动关闭 {issue_ref}"
         )
         msg = f"阶段 B 建单后中断（{landed_desc}）：{exc}。补救路径：{recovery}"
         raise CommitStageError(
@@ -195,7 +196,9 @@ def raise_stage_b_partial_remote_error(
         ) from exc
 
     if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
-        if mutated_body and not cids:
+        if recovery_override and not cids:
+            recovery = recovery_override
+        elif mutated_body and not cids:
             recovery = f"需求 {issue_ref} 正文已更新但设计记录评论未落盘，请核对正文后重新执行 `loop design --issue {issue_ref} --file <文件>`"
         else:
             recovery = "保留现场后原样重试；若持续失败请核对远端状态"
@@ -213,6 +216,8 @@ def raise_stage_b_partial_remote_error(
 
     if cids:
         recovery = format_void_recovery(issue_ref, cids)
+    elif recovery_override:
+        recovery = recovery_override
     elif mutated_body:
         recovery = (
             f"需求 {issue_ref} 正文已更新但设计记录评论未落盘，请核对并按需恢复正文后重新执行 "
@@ -377,14 +382,17 @@ def _sync_labels_and_ledger(forge: Any, issue_ref: str, owner: str) -> None:
             forge.add_comment(issue_ref, owner, rendered)
     except ForgeError as exc:
         code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
-        recovery = f"需求 {issue_ref} 标签已更新但台账评论刷新失败，请核对权限或状态后重试 `loop sync --issue {issue_ref}`"
+        recovery = f"需求 {issue_ref} 标签已更新但台账评论刷新状态未确认或失败，请核对权限或状态后重试 `loop sync --issue {issue_ref}`"
+        details: dict[str, Any] = {"labels_updated": True, "ledger_status": "unknown" if code == 3 else "failed"}
+        if code == 4:
+            details["ledger_updated"] = False
         raise CommitStageError(
-            f"阶段 B sync 部分写入（{issue_ref} 标签已更新，台账评论更新失败）：{exc}。补救路径：{recovery}",
+            f"阶段 B sync 部分写入（{issue_ref} 标签已更新，台账评论更新异常）：{exc}。补救路径：{recovery}",
             exit_code=code,
             stage="B",
             issue_ref=issue_ref,
             recovery=recovery,
-            details={"labels_updated": True, "ledger_updated": False},
+            details=details,
             cause=exc,
         ) from exc
 

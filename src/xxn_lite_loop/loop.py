@@ -329,7 +329,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "where":
             return cmd_where(args, forge, config)
     except CommitStageError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
         payload: dict[str, Any] = {
             "status": "待重试" if exc.exit_code == 3 else "部分提交失败",
             "exit_code": exc.exit_code,
@@ -344,7 +343,10 @@ def main(argv: list[str] | None = None) -> int:
                 payload["comment_id"] = exc.landed_comment_ids[0]
         if exc.details:
             payload.update(exc.details)
-        print(json.dumps(payload, ensure_ascii=False))
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(payload_json, file=sys.stderr)
+        print(payload_json)
         return exc.exit_code
     except (ForgeNetworkError, ForgeRateLimitError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

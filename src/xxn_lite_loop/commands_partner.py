@@ -247,6 +247,20 @@ def cmd_record(
             meta.setdefault("state", "待修")
             meta.setdefault("stage", "")
 
+        # Align `loop record intake` defaults with `loop new` so recovery with the original intake file succeeds
+        if ctx.role == "搭档" and args.kind == "intake":
+            meta.setdefault("key", "intake")
+            meta.setdefault("owner", config["owner"])
+            meta.setdefault("source", "用户")
+            repo_from_ref = issue_ref.rsplit("#", 1)[0] if "#" in issue_ref else (config.get("repos") or [""])[0]
+            meta.setdefault("repos", [repo_from_ref])
+            meta.setdefault(
+                "brought",
+                {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            )
+            if not body:
+                body = f"新建需求 {issue_ref}"
+
         # R5-R9 & P-5: Partner attaching `problems: [...]` on reject confirm -> check parent confirm
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!
         bundled_problems: list[tuple[dict[str, Any], str]] = []

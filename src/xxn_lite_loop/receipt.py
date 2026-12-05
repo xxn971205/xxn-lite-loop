@@ -325,7 +325,20 @@ def cmd_receipt(
                 c = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], rec_obj, rec_body))
             except ForgeError as exc:
                 if mutated_body or landed_cids:
-                    raise_stage_b_partial_remote_error(issue_ref, landed_cids, exc, mutated_body=mutated_body)
+                    receipt_body_recovery: str | None = None
+                    if mutated_body and not landed_cids:
+                        df_flag = f" --design-file {design_file_cli}" if design_file_cli else ""
+                        receipt_body_recovery = (
+                            f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 "
+                            f"`loop receipt --brief {args.brief} --file {args.file}{df_flag}`"
+                        )
+                    raise_stage_b_partial_remote_error(
+                        issue_ref,
+                        landed_cids,
+                        exc,
+                        mutated_body=mutated_body,
+                        recovery_override=receipt_body_recovery,
+                    )
                 raise
             landed_cids.append(c["id"])
             try:

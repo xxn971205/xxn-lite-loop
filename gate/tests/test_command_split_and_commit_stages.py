@@ -692,11 +692,69 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         new_payload = json.loads(out_new)
         self.assertEqual(new_payload["exit_code"], 4)
         self.assertTrue(new_payload["created_issue"])
-        self.assertTrue(new_payload["issue"].startswith("o/r#"))
+        created_ref = new_payload["issue"]
+        self.assertTrue(created_ref.startswith("o/r#"))
         self.assertIn("请勿原样重跑", new_payload["recovery"])
-        self.assertIn(new_payload["issue"], new_payload["recovery"])
+        self.assertIn(created_ref, new_payload["recovery"])
+        self.assertIn("是否已有 intake 评论", new_payload["recovery"])
+        # Structured JSON also present on stderr
+        self.assertIn('"created_issue": true', err_new)
+        # Executing the recovery command with the EXACT original intake file MUST succeed rc=0!
+        rc_rec_intake, out_rec_intake, err_rec_intake = self._run_cli(
+            ["record", "intake", "--issue", created_ref, "--file", str(intake_md)],
+            cwd=partner_dir,
+        )
+        self.assertEqual(rc_rec_intake, 0, f"Recovery `loop record intake` with original file failed: {err_rec_intake}")
+        self.assertIn("\t新记", out_rec_intake)
+        self.assertIsNotNone(fold_issue(FakeForge(self.store_path).get_issue(created_ref), "alice").intake)
 
-        # 4. Sec-B3 / Qual-B2: Patrol commits on iss1, then hits 403 reading iss2 -> rc=4, NEVER tells user to void on iss2
+        # 3b. R2-B2: `loop receipt --design-file` body updated, first comment 409 -> rc=4 points to `loop receipt` (NOT `loop design`)
+        plan_md = self.root / "plan-r2.md"
+        plan_md.write_text(
+            "---\nversion: 1\ntier: 定型\ngates: {}\nreview_limit: 3\nretro: false\nconfirm:\n  需求设计: 开\n  测试期望: 开\n  合并进基线: 开\n  合并主分支: 开\nstages:\n  - id: \"1\"\n    name: 需求分析\n    task: 需求澄清与拆解\n    done_when:\n      - 完成设计\n---\n路线 v1\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self._run_cli(["record", "plan", "--issue", created_ref, "--file", str(plan_md)], cwd=partner_dir)[0], 0)
+        rc_br, out_br, err_br = self._run_cli(
+            ["brief", "--issue", created_ref, "--stage", "1", "--attempt", "1", "--session", "阶段"],
+            cwd=self.home / "roles" / "调度",
+        )
+        self.assertEqual(rc_br, 0, err_br)
+        binfo_r2 = json.loads(out_br)
+        wd_r2 = Path(binfo_r2["workdir"].replace("~", str(self.home.parent)).replace("/.xxn-loop/", f"/{self.home.name}/"))
+        wd_r2.mkdir(parents=True, exist_ok=True)
+        dfile_r2 = wd_r2 / "design.md"
+        dfile_r2.write_text("# 需求说明\n内容\n# 设计\n内容\n# 测试期望\n内容\n", encoding="utf-8")
+        checks_r2 = "\n".join(
+            f"  - id: {dw['id'] if isinstance(dw, dict) else f'C{i + 1}'}\n    ok: true\n    evidence: 已验证"
+            for i, dw in enumerate(binfo_r2["done_when"])
+        )
+        rfile_r2 = wd_r2 / "receipt.md"
+        rfile_r2.write_text(f"---\nstatus: 完成\nchecks:\n{checks_r2}\n---\n阶段1完成\n", encoding="utf-8")
+
+        def _receipt_first_comment_409(path: str) -> FakeForge:
+            live = FakeForge(path)
+            live.add_comment = mock.MagicMock(side_effect=ForgeConflictError("409 on design comment after body update"))  # type: ignore[method-assign]
+            return live
+
+        rc_r4, out_r4, err_r4 = self._run_cli(
+            ["receipt", "--brief", binfo_r2["fq_key"], "--file", str(rfile_r2), "--design-file", str(dfile_r2)],
+            cwd=wd_r2,
+            forge_factory=_receipt_first_comment_409,
+        )
+        self.assertEqual(rc_r4, 4, err_r4)
+        r4_payload = json.loads(out_r4)
+        self.assertIn("loop receipt --brief", r4_payload["recovery"])
+        self.assertNotIn("loop design", r4_payload["recovery"])
+        # Re-running the suggested `loop receipt` succeeds rc=0!
+        rc_r0, _, err_r0 = self._run_cli(
+            ["receipt", "--brief", binfo_r2["fq_key"], "--file", str(rfile_r2), "--design-file", str(dfile_r2)],
+            cwd=wd_r2,
+        )
+        self.assertEqual(rc_r0, 0, err_r0)
+
+        # 4. Sec-B3 / Qual-B2 / R2-B3: Patrol commits iss1 (with Stage C sync 403), then hits 403 reading iss2
+        # -> rc=4, preserves BOTH `committed_entries` (for iss1) AND `sync_warning` in stdout + stderr JSON!
         f = FakeForge(self.store_path)
         for ref in (iss1, iss2):
             f.add_comment(
@@ -705,7 +763,7 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
                 '手动未入账\n\n<!-- loop:v1\n{"v":1,"kind":"run","key":"run:88","by":"搭档","stage":"","refs":[],"state":"on","at":"2026-04-20T00:00:00Z"}\n-->',
             )
 
-        def _patrol_403_on_second(path: str) -> FakeForge:
+        def _patrol_sync403_then_second403(path: str) -> FakeForge:
             live = FakeForge(path)
             orig_get = live.get_issue
 
@@ -715,12 +773,13 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
                 return orig_get(ref)
 
             live.get_issue = _get  # type: ignore[method-assign]
+            live.update_issue = mock.MagicMock(side_effect=ForgeAuthError("403 label sync forbidden on iss1"))  # type: ignore[method-assign]
             return live
 
         rc_p4, out_p4, err_p4 = self._run_cli(
             ["patrol"],
             cwd=patrol_dir,
-            forge_factory=_patrol_403_on_second,
+            forge_factory=_patrol_sync403_then_second403,
         )
         self.assertEqual(rc_p4, 4, err_p4)
         p4_payload = json.loads(out_p4)
@@ -728,8 +787,11 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         self.assertEqual(p4_payload["issue"], iss2)
         self.assertEqual(len(p4_payload["committed_entries"]), 1)
         self.assertEqual(p4_payload["committed_entries"][0]["issue"], iss1)
+        self.assertIn("sync_warning", p4_payload)
+        self.assertIn(f"loop sync --issue {iss1}", p4_payload["sync_warning"])
         self.assertNotIn(f"loop void --issue {iss2}", p4_payload["recovery"])
         self.assertIn("无需作废", p4_payload["recovery"])
+        self.assertIn('"sync_warning"', err_p4)
 
         # 5. Sec-B4 / Qual-B3: Patrol Stage C sync 403 -> rc=0, WARNING on stderr AND `sync_warning` in JSON stdout
         def _patrol_stage_c_403(path: str) -> FakeForge:
@@ -748,6 +810,23 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         self.assertIn("sync_warning", pc_payload)
         self.assertIn(f"loop sync --issue {iss2}", pc_payload["sync_warning"])
         self.assertIn("WARNING:", err_pc)
+
+        # 6. R2 Note: `sync` ledger network timeout returns rc=3 with ledger_status="unknown" (not ledger_updated=False)
+        def _sync_ledger_net_timeout(path: str) -> FakeForge:
+            live = FakeForge(path)
+            live.update_comment = mock.MagicMock(side_effect=ForgeNetworkError("lost ledger response", sent=True))  # type: ignore[method-assign]
+            live.add_comment = mock.MagicMock(side_effect=ForgeNetworkError("lost ledger response", sent=True))  # type: ignore[method-assign]
+            return live
+
+        rc_s3, out_s3, err_s3 = self._run_cli(
+            ["sync", "--issue", iss1],
+            cwd=partner_dir,
+            forge_factory=_sync_ledger_net_timeout,
+        )
+        self.assertEqual(rc_s3, 3, err_s3)
+        s3_payload = json.loads(out_s3)
+        self.assertEqual(s3_payload["ledger_status"], "unknown")
+        self.assertNotIn("ledger_updated", s3_payload)
 
 
 if __name__ == "__main__":

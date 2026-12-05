@@ -613,13 +613,17 @@ def cmd_patrol(
             f"已落盘并入账的巡检发现（{summary}）保持有效无需作废；"
             f"请排查 {target_ref} 后执行 `loop patrol --issue {target_ref}` 继续巡检"
         )
+        details: dict[str, Any] = {"committed_entries": list(committed_entries), "findings": list(findings)}
+        if sync_warnings:
+            details["sync_warning"] = "；".join(sync_warnings)
+            details["sync_warnings"] = list(sync_warnings)
         raise CommitStageError(
             f"巡检已提交 {len(findings)} 条发现（{summary}）后在需求 {target_ref} 失败：{exc}。补救路径：{recovery}",
             exit_code=exit_code,
             stage="B",
             issue_ref=target_ref,
             recovery=recovery,
-            details={"committed_entries": list(committed_entries), "findings": list(findings)},
+            details=details,
             cause=exc,
         ) from exc
 
