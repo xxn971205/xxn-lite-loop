@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Protocol, runtime_checkable
+from typing import Any, ContextManager, Iterator, Protocol, runtime_checkable
 
 from .schema import LOOP_BLOCK_RE, active_loop_home, is_windows_style_path, parse_comment_record
 from .store import now_iso
@@ -105,9 +105,17 @@ def _get_path_rlock(resolved: Path) -> threading.RLock:
         return rlock
 
 
-def _lock_fd(fd: int, *, deadline: float) -> None:
+def _lock_fd(fd: int, *, deadline: float, allow_zero_try: bool = False) -> None:
+    tried = False
     if os.name != "nt":
         while True:
+            now = time.monotonic()
+            if tried:
+                if now >= deadline:
+                    raise TimeoutError("timed out acquiring POSIX file lock")
+            elif now > deadline and not allow_zero_try:
+                raise TimeoutError("timed out acquiring POSIX file lock")
+            tried = True
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return
@@ -119,6 +127,13 @@ def _lock_fd(fd: int, *, deadline: float) -> None:
                     raise TimeoutError("timed out acquiring POSIX file lock") from exc
                 time.sleep(min(0.01, remaining))
     while True:
+        now = time.monotonic()
+        if tried:
+            if now >= deadline:
+                raise TimeoutError("timed out acquiring Windows file lock")
+        elif now > deadline and not allow_zero_try:
+            raise TimeoutError("timed out acquiring Windows file lock")
+        tried = True
         os.lseek(fd, 0, os.SEEK_SET)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
@@ -147,11 +162,18 @@ def file_lock(lock_path: Path, *, timeout_seconds: float = 60.0) -> Iterator[Pat
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = lock_path.resolve()
     rlock = _get_path_rlock(resolved)
-    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    budget = max(0.0, float(timeout_seconds))
+    start_t = time.monotonic()
+    deadline = start_t + budget
 
-    remaining = max(0.0, deadline - time.monotonic())
-    if not rlock.acquire(timeout=remaining):
+    if budget == 0.0:
+        acquired = rlock.acquire(blocking=False)
+    else:
+        acquired = rlock.acquire(timeout=budget)
+    if not acquired:
         raise TimeoutError(f"timed out acquiring in-process file lock for {resolved}")
+    waited_in_process = (time.monotonic() - start_t) > 0.001
+
     depth = _LOCK_DEPTH.get(resolved, 0)
     if depth > 0:
         _LOCK_DEPTH[resolved] = depth + 1
@@ -167,7 +189,7 @@ def file_lock(lock_path: Path, *, timeout_seconds: float = 60.0) -> Iterator[Pat
     locked_os = False
     try:
         fd = os.open(str(lock_path), open_flags, 0o666)
-        _lock_fd(fd, deadline=deadline)
+        _lock_fd(fd, deadline=deadline, allow_zero_try=(budget == 0.0 and not waited_in_process))
         locked_os = True
         _LOCK_DEPTH[resolved] = 1
         yield resolved
@@ -301,6 +323,8 @@ class WriteLogStore(Protocol):
 
     def verify_writable(self) -> None: ...
 
+    def write_session(self, *, timeout_seconds: float | None = None) -> ContextManager[None]: ...
+
     def append(
         self,
         issue_ref: str,
@@ -320,9 +344,16 @@ class WriteLogStore(Protocol):
 class JsonlWriteLogStore:
     """Append-only JSONL write-log with cross-platform locking and B6 trailing half-line recovery."""
 
-    def __init__(self, path: Path | None = None, *, fallback_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        fallback_dir: Path | None = None,
+        lock_timeout_seconds: float = 60.0,
+    ) -> None:
         self._fixed_path = Path(path) if path is not None else None
         self.fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
+        self.lock_timeout_seconds = lock_timeout_seconds
         self.last_warnings: list[str] = []
 
     @property
@@ -342,13 +373,22 @@ class JsonlWriteLogStore:
         raw = target.read_bytes()
         _inspect_jsonl_bytes(raw, collect_entries=False)
 
+    @contextmanager
+    def write_session(self, *, timeout_seconds: float | None = None) -> Iterator[None]:
+        """Acquire the write-log lock and verify integrity before any remote platform mutation."""
+        target = self.path
+        budget = self.lock_timeout_seconds if timeout_seconds is None else timeout_seconds
+        with file_lock(self._lock_file_path(target), timeout_seconds=budget):
+            self.verify_writable()
+            yield
+
     def append_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Under lock, truncate any trailing incomplete half-line, then single-write + fsync the new entry."""
         target = self.path
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
 
-        with file_lock(self._lock_file_path(target)):
+        with file_lock(self._lock_file_path(target), timeout_seconds=self.lock_timeout_seconds):
             open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
             fd = os.open(str(target), open_flags, 0o666)
             try:

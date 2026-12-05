@@ -419,6 +419,64 @@ with issue_lock("o/r#88"):
         finally:
             os.close(fd2)
 
+    def test_lock_never_retries_after_deadline_even_if_released_late(self) -> None:
+        clock = {"now": 100.0}
+        released = {"done": False}
+        attempts = {"count": 0}
+
+        def _fake_monotonic() -> float:
+            return clock["now"]
+
+        def _fake_sleep(secs: float) -> None:
+            # Simulate scheduler wake-up slightly past deadline while holder releases lock late
+            clock["now"] += secs + 0.05
+            released["done"] = True
+
+        def _fake_flock(fd: int, flags: int) -> None:
+            attempts["count"] += 1
+            if not released["done"]:
+                raise OSError(errno.EAGAIN, "busy")
+
+        fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=_fake_flock)
+        fd = os.open(str(self.home / "late-release.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            with (
+                mock.patch.object(wl.os, "name", "posix"),
+                mock.patch.object(wl.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(wl.time, "sleep", side_effect=_fake_sleep),
+                mock.patch.object(wl, "fcntl", fake_fcntl, create=True),
+            ):
+                with self.assertRaises(TimeoutError):
+                    wl._lock_fd(fd, deadline=100.05)
+        finally:
+            os.close(fd)
+        self.assertEqual(attempts["count"], 1, "must not retry flock after deadline has passed")
+
+        # Same check for Windows LK_NBLCK path
+        clock["now"] = 200.0
+        released["done"] = False
+        attempts["count"] = 0
+
+        def _fake_locking(fd_arg: int, mode: int, nbytes: int) -> None:
+            attempts["count"] += 1
+            if not released["done"]:
+                raise OSError(errno.EACCES, "busy")
+
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_fake_locking)
+        fd2 = os.open(str(self.home / "late-release-win.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            with (
+                mock.patch.object(wl.os, "name", "nt"),
+                mock.patch.object(wl.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(wl.time, "sleep", side_effect=_fake_sleep),
+                mock.patch.object(wl, "msvcrt", fake_msvcrt, create=True),
+            ):
+                with self.assertRaises(TimeoutError):
+                    wl._lock_fd(fd2, deadline=200.05)
+        finally:
+            os.close(fd2)
+        self.assertEqual(attempts["count"], 1, "must not retry msvcrt.locking after deadline has passed")
+
 
 class TestWriteLogCliRegressions(unittest.TestCase):
     def setUp(self) -> None:
@@ -529,6 +587,150 @@ class TestWriteLogCliRegressions(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("D1", err)
         self.assertEqual((self.home / "write-log.jsonl").read_bytes(), before_log)
+
+    def test_cmd_receipt_dry_run_uses_explicit_write_log_not_corrupted_default(self) -> None:
+        forge = FakeForge(self.store_path)
+        iss = forge.create_issue("o/r", "ExplicitLogReceipt", "old body", "alice", labels=["loop"])
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        dedicated_log = JsonlWriteLogStore(self.root / "dedicated-write-log.jsonl")
+
+        # Corrupt the default LOOP_HOME write-log.jsonl with an interior broken line
+        default_log = self.home / "write-log.jsonl"
+        default_log.write_bytes(b'{"issue":"o/r#1","comment_id":1}\n{"broken":\n{"issue":"o/r#1","comment_id":2}\n')
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            brief_dir = Path(loop_mod.default_workdir(iss, "3.1", 1))
+        brief_dir.mkdir(parents=True, exist_ok=True)
+        intake_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": {"需求说明": "正文"},
+            "at": "2026-01-01T00:00:00Z",
+        }
+        c_in = forge.add_comment(iss["ref"], "alice", render_record_comment("ExplicitLogReceipt", intake_rec, "登记"))
+        dedicated_log.append(iss["ref"], c_in, intake_rec)
+
+        plan_rec = {
+            "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+            "version": 1, "tier": "直行",
+            "stages": [{"id": "3.1", "name": "交付1", "kind": "交付"}],
+            "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "review_limit": 3, "retro": False,
+            "at": "2026-01-01T00:00:10Z",
+        }
+        c_pl = forge.add_comment(iss["ref"], "alice", render_record_comment("ExplicitLogReceipt", plan_rec, "路线"))
+        dedicated_log.append(iss["ref"], c_pl, plan_rec)
+
+        run_rec = {
+            "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+            "state": "on", "at": "2026-01-01T00:00:20Z",
+        }
+        c_ru = forge.add_comment(iss["ref"], "alice", render_record_comment("ExplicitLogReceipt", run_rec, "开工"))
+        dedicated_log.append(iss["ref"], c_ru, run_rec)
+
+        brief_rec = {
+            "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+            "refs": [], "title": "t", "session": "阶段", "workdir": str(brief_dir), "done_when": ["C1"],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        c_br = forge.add_comment(iss["ref"], "alice", render_record_comment("ExplicitLogReceipt", brief_rec, "简报"))
+        dedicated_log.append(iss["ref"], c_br, brief_rec)
+        forge.register_session(f"{iss['ref']}:brief:3.1#1")
+
+        receipt_md = self.root / "receipt.md"
+        receipt_md.write_text(
+            "---\n"
+            "status: 完成\n"
+            "checks:\n"
+            "  - id: C1\n"
+            "    ok: true\n"
+            "    evidence: ok\n"
+            "reviews:\n"
+            "  - round: 1\n"
+            "    pass: true\n"
+            "    blocking: 0\n"
+            "    summary: lgtm\n"
+            "---\n"
+            "交付完成\n",
+            encoding="utf-8",
+        )
+        args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.config_path), "receipt", "--brief", f"{iss['ref']}:brief:3.1#1", "--file", str(receipt_md)]
+        )
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(brief_dir)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with mock.patch("sys.stdout", io.StringIO()):
+                    rc = loop_mod.cmd_receipt(args, forge, cfg, write_log=dedicated_log)
+        finally:
+            os.chdir(prev_cwd)
+
+        self.assertEqual(rc, 0)
+        entries = dedicated_log.load_issue_entries(iss["ref"])
+        keys = {e["key"] for e in entries.values()}
+        self.assertIn("review:3.1#1-r1", keys)
+        self.assertIn("receipt:3.1#1", keys)
+
+    def test_held_write_log_lock_timeout_leaves_zero_platform_writes(self) -> None:
+        forge = FakeForge(self.store_path)
+        iss = forge.create_issue("o/r", "LockTimeout", "body", "alice", labels=["loop"])
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        log_path = self.home / "write-log.jsonl"
+        lock_path = log_path.parent / f"{log_path.name}.lock"
+        acquired_flag = self.root / "wl_lock_held.txt"
+        child_code = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(SRC_DIR)!r})
+from xxn_lite_loop.write_log import file_lock
+with file_lock(Path({str(lock_path)!r})):
+    Path({str(acquired_flag)!r}).write_text("held", encoding="utf-8")
+    time.sleep(0.45)
+"""
+        proc = subprocess.Popen([sys.executable, "-c", child_code])
+        try:
+            deadline = time.monotonic() + 10.0
+            while not acquired_flag.exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+
+            before_comments = len(forge.get_issue(iss["ref"])["comments"])
+            short_store = JsonlWriteLogStore(log_path, lock_timeout_seconds=0.05)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with self.assertRaises(TimeoutError):
+                    loop_mod.record_entry(
+                        forge,
+                        cfg,
+                        iss["ref"],
+                        "run",
+                        {"key": "run:1", "state": "on"},
+                        "开工",
+                        cwd=str(self.partner_dir),
+                        write_log=short_store,
+                    )
+            forge.reload()
+            self.assertEqual(
+                len(forge.get_issue(iss["ref"])["comments"]),
+                before_comments,
+                "platform must have zero writes when write-log lock acquisition times out",
+            )
+        finally:
+            proc.wait(timeout=10.0)
+            self.assertEqual(proc.returncode, 0)
+
+        # Once the lock is released, retrying with the same key succeeds and writes both platform + local log
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            res = loop_mod.record_entry(
+                forge,
+                cfg,
+                iss["ref"],
+                "run",
+                {"key": "run:1", "state": "on"},
+                "开工",
+                cwd=str(self.partner_dir),
+                write_log=JsonlWriteLogStore(log_path),
+            )
+        self.assertEqual(res["status"], "新记")
+        self.assertEqual(reconcile_issue_write_log(forge.get_issue(iss["ref"]), "alice", write_log=JsonlWriteLogStore(log_path)), [])
 
 
 if __name__ == "__main__":
