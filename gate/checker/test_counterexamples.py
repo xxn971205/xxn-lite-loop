@@ -1095,9 +1095,16 @@ class Counterexamples(unittest.TestCase):
 
     def test_R6_posix_paths_remain_case_sensitive(self):
         f=self.fixture(); rec=f.add("run","run:1",state="on")
-        cwd=str(f.home).upper()+"/roles/搭档"
-        with mock.patch.object(checker.sys,"platform","linux"):
-            self.violation("I5",lambda:f.write(rec,["loop","record","run","--issue",REF],cwd))
+        if os.name!="nt":
+            cwd=str(f.home).upper()+"/roles/搭档"
+            with mock.patch.object(checker.sys,"platform","linux"):
+                self.violation("I5",lambda:f.write(rec,["loop","record","run","--issue",REF],cwd))
+        home="/srv/xxn-loop"
+        good_cwd="/srv/xxn-loop/roles/搭档"
+        bad_cwd="/SRV/XXN-LOOP/roles/搭档"
+        with mock.patch.object(checker,"_normalized_path",side_effect=lambda path,logical=False:("posix",os.fspath(path))):
+            check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],good_cwd,{"rc":0,"record":dict(rec,issue=REF)},"test")
+            self.violation("I5",lambda:check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],bad_cwd,{"rc":0,"record":dict(rec,issue=REF)},"test"))
 
 
 class LegalTrajectories(unittest.TestCase):

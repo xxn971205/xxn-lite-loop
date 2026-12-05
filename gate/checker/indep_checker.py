@@ -9,7 +9,7 @@ import re
 import shlex
 import sys
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 __all__ = ["CheckerViolation", "check_after_next", "check_after_write"]
 
@@ -1657,17 +1657,17 @@ def _reserved_path_chars(path):
     return bool(re.search(r'[:*?"<>|]', path))
 
 def _darwin_disk_case(path):
-    parts=Path(path).parts
+    parts=PurePosixPath(path).parts
     if not parts: return path
     current=parts[0]
     for part in parts[1:]:
-        candidate=os.path.join(current,part)
+        candidate=posixpath.join(current,part)
         try:
             wanted=os.stat(candidate)
             names=os.listdir(current)
             matches=[name for name in names if name.casefold()==part.casefold() and
-                     os.path.samestat(os.stat(os.path.join(current,name)),wanted)]
-            current=os.path.join(current,matches[0] if matches else part)
+                     os.path.samestat(os.stat(posixpath.join(current,name)),wanted)]
+            current=posixpath.join(current,matches[0] if matches else part)
         except OSError:
             current=candidate
     return current
