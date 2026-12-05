@@ -26,6 +26,7 @@ from .state import (
     _unit_has_delivery,
     _valid_patrols_for_attempt,
     all_unstopped_briefs,
+    collect_merge_evidence_errors,
     is_confirm_node_off,
     is_merge_unit,
     is_retro_on,
@@ -600,19 +601,24 @@ def has_release_override(folded: FoldedIssue, unit_id: str, att: UnitAttempt) ->
 
 
 def _merged_pr_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tuple[int, int] | None:
-    """R4-N1: 合并成功以平台上 PR 实际已合为准。"""
+    """R4-N1 & B1: 合并成功以平台上 PR 实际已合且具备可信合并顺序证据为准，禁止 (0, 1) 静默兜底。"""
     ua_key = f"{unit_id}#{att.attempt}"
     pr_entry = (folded.issue.get("prs") or {}).get(ua_key)
     if not isinstance(pr_entry, dict):
         return None
+    if pr_entry.get("error") or pr_entry.get("merge_order_unknown") is True:
+        return None
     if not (pr_entry.get("state") == "merged" and bool(pr_entry.get("merged"))):
         return None
-    info = folded.merged_prs.get(ua_key)
-    if info:
-        return (int(info.get("after_comment_id", 0)), 1)
     if pr_entry.get("merged_by") and pr_entry.get("merged_by") != ua_key:
         return None
-    return (0, 1)
+    info = folded.merged_prs.get(ua_key)
+    if not isinstance(info, dict):
+        return None
+    after_cid = info.get("after_comment_id")
+    if not isinstance(after_cid, int) or isinstance(after_cid, bool):
+        return None
+    return (after_cid, 1)
 
 
 def _attempt_done_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tuple[int, int] | None:
@@ -673,6 +679,11 @@ def check_d1_completion_conditions(folded: FoldedIssue) -> list[str]:
         errors.append(f"存在 {len(folded.corrupted)} 条未作废坏记录")
     if folded.reconcile_patrols or _unresolved_reconcile_bell(folded) is not None:
         errors.append("存在未解决的对账不符异常")
+    merge_errs = folded.merge_evidence_errors or collect_merge_evidence_errors(folded)
+    if merge_errs:
+        errors.append(
+            "存在未解决的合并证据异常：" + "；".join(f"{e['ua_key']}（{e['reason']}）" for e in merge_errs)
+        )
     if folded.plan is None:
         errors.append("缺少有效路线 plan")
     else:

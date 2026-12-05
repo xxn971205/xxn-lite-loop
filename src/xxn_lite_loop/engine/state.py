@@ -408,6 +408,7 @@ class FoldedIssue:
     reconcile_bells: list[dict[str, Any]] = field(default_factory=list)
     follows: list[dict[str, Any]] = field(default_factory=list)
     merged_prs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    merge_evidence_errors: list[dict[str, Any]] = field(default_factory=list)
 
     confirmed_design_hash: str | None = None
     confirmed_te_hash: str | None = None
@@ -847,3 +848,39 @@ def _pending_ruling_unit_for_parent(folded: FoldedIssue, unit_id: str, att_num: 
         if ru_att is None or ru_att.ruling is None or ru_att.late_delivery:
             return ru_id
     return None
+
+
+def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
+    """B1: Collect ambiguous PR lookups, same-second unknown merge ordering, or merged PRs missing order evidence."""
+    prs = folded.issue.get("prs") or {}
+    errors: list[dict[str, Any]] = []
+    for unit_id in sorted(folded.unit_attempts.keys()):
+        if not is_merge_unit(unit_id):
+            continue
+        for att in folded.effective_attempts(unit_id):
+            ua_key = f"{unit_id}#{att.attempt}"
+            pr_entry = prs.get(ua_key)
+            if not isinstance(pr_entry, dict):
+                continue
+            if pr_entry.get("error"):
+                errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": str(pr_entry["error"])})
+                continue
+            if pr_entry.get("merge_order_unknown") is True:
+                reason = str(pr_entry.get("detail") or f"{ua_key} 合并时间与关键评论同秒或缺少可信顺序证据，拿不准就停")
+                errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": reason})
+                continue
+            if pr_entry.get("state") == "merged" and bool(pr_entry.get("merged")):
+                if pr_entry.get("merged_by") and pr_entry.get("merged_by") != ua_key:
+                    continue
+                info = folded.merged_prs.get(ua_key)
+                after_cid = info.get("after_comment_id") if isinstance(info, dict) else None
+                if not isinstance(after_cid, int) or isinstance(after_cid, bool):
+                    errors.append(
+                        {
+                            "unit": unit_id,
+                            "attempt": att.attempt,
+                            "ua_key": ua_key,
+                            "reason": f"{ua_key} 平台 PR 已合并但缺少可信合并顺序证据（after_comment_id），禁止兜底猜测",
+                        }
+                    )
+    return errors

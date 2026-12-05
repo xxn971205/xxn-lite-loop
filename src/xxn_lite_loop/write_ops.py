@@ -1,0 +1,366 @@
+"""Command-boundary PR/merge snapshot hydration (B1) and pending atomic merge store (B2)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .engine import (
+    FoldedIssue,
+    UnitAttempt,
+    default_baseline_branch,
+    default_work_branch,
+    fold_issue,
+    is_merge_unit,
+)
+from .forge import AMBIGUOUS_PR_ERROR, extract_pr_repo
+from .schema import ValidationError, parse_comment_record
+from .store import now_iso
+from .write_log import canonical_issue_lock_key, resolve_loop_storage_dir
+
+
+def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
+    """Resolve the required `loop/*` demand baseline branch for an issue."""
+    explicit = issue.get("baseline_branch")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return default_baseline_branch(issue)
+
+
+def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:
+    """Determine target repository for a merge unit attempt from brief/plan metadata, falling back to main issue repo."""
+    if att is not None and isinstance(att.brief, dict):
+        brief_repo = att.brief.get("repo")
+        if isinstance(brief_repo, str) and brief_repo.strip():
+            return brief_repo.strip()
+        workdir = att.brief.get("workdir")
+        if isinstance(workdir, dict) and len(workdir) == 1:
+            only_repo = next(iter(workdir.keys()))
+            if isinstance(only_repo, str) and only_repo.strip():
+                return only_repo.strip()
+    if folded.plan and isinstance(folded.plan.get("stages"), list):
+        for st in folded.plan["stages"]:
+            if isinstance(st, dict) and st.get("id") == unit_id:
+                st_repo = st.get("repo")
+                if isinstance(st_repo, str) and st_repo.strip():
+                    return st_repo.strip()
+    return str(folded.issue["repo"])
+
+
+def _parse_iso_with_precision(raw: Any) -> tuple[datetime, bool] | None:
+    """Parse an ISO-8601 timestamp into UTC datetime and whether subsecond precision was explicitly provided."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    has_subsecond = "." in text.split("T", 1)[-1]
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt, has_subsecond
+
+
+def _timestamps_same_second_ambiguous(
+    ts_a: tuple[datetime, bool],
+    ts_b: tuple[datetime, bool],
+) -> bool:
+    """Return True if two timestamps fall in the same whole second without provable strict subsecond ordering."""
+    dt_a, sub_a = ts_a
+    dt_b, sub_b = ts_b
+    if int(dt_a.timestamp()) != int(dt_b.timestamp()):
+        return False
+    if sub_a and sub_b and dt_a != dt_b:
+        return False
+    return True
+
+
+def _latest_bound_merge_confirm(
+    folded: FoldedIssue,
+    att: UnitAttempt,
+) -> tuple[str | None, str | None]:
+    """Return `(pr_id, head)` from the latest approved merge confirmation for `att`, if any."""
+    candidates: list[tuple[int, str, str]] = []
+    for ac in att.merge_auto_confirms.values():
+        if ac.get("decision") == "同意" and ac.get("pr") and ac.get("head"):
+            cid = folded.comment_id_by_key.get(ac["key"], -1)
+            candidates.append((cid, str(ac["pr"]), str(ac["head"])))
+    for ask_rec in att.merge_asks.values():
+        conf = folded.confirms_by_ask.get(ask_rec["key"])
+        if conf is not None and conf.get("decision") == "同意" and conf.get("pr") and conf.get("head"):
+            cid = folded.comment_id_by_key.get(conf["key"], -1)
+            candidates.append((cid, str(conf["pr"]), str(conf["head"])))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda item: item[0])
+    _, pr_id, head = candidates[-1]
+    return pr_id, head
+
+
+def _is_order_critical_comment_for_attempt(
+    parsed: dict[str, Any],
+    unit_id: str,
+    attempt: int,
+    ua_key: str,
+) -> bool:
+    kind = parsed.get("kind")
+    if kind == "design":
+        return True
+    key = str(parsed.get("key") or "")
+    if kind in {"brief", "receipt"} and parsed.get("stage") == unit_id and parsed.get("attempt") == attempt:
+        return True
+    if kind == "confirm" and (
+        key.startswith(f"confirm:ask:合并进基线:{ua_key}:")
+        or key.startswith(f"confirm:自动:合并进基线:{ua_key}:")
+    ):
+        return True
+    return False
+
+
+def _derive_merge_order(
+    issue: dict[str, Any],
+    owner: str,
+    unit_id: str,
+    attempt: int,
+    ua_key: str,
+    pr_entry: dict[str, Any],
+    expected_base: str,
+    *,
+    voided_ids: set[int] | None = None,
+) -> tuple[int | None, str | None]:
+    """Derive `after_comment_id` for a merged PR without guessing on missing/same-second timestamps.
+
+    Returns `(after_comment_id, unknown_reason)`.
+    """
+    pr_base = str(pr_entry.get("base_branch") or "")
+    if pr_base and (pr_base != expected_base or not pr_base.startswith("loop/")):
+        return None, f"{ua_key} 已合并 PR 的目标基线为 {pr_base!r}，与期望基线 {expected_base!r} 不符"
+
+    explicit_after = pr_entry.get("after_comment_id")
+    if isinstance(explicit_after, int) and not isinstance(explicit_after, bool):
+        return explicit_after, None
+
+    merged_ts = _parse_iso_with_precision(pr_entry.get("merged_at"))
+    if merged_ts is None:
+        return None, f"{ua_key} 已合并 PR 缺少可解析的 merged_at，无法确定相对评论顺序"
+
+    skip_voided = voided_ids or set()
+    after_cid = 0
+    for c in issue.get("comments", []):
+        cid = c.get("id")
+        if not isinstance(cid, int) or isinstance(cid, bool):
+            continue
+        if cid in skip_voided:
+            continue
+        parsed = parse_comment_record(c) if c.get("author") == owner else None
+        raw_ts = c.get("created_at") or (parsed.get("at") if isinstance(parsed, dict) else None)
+        c_ts = _parse_iso_with_precision(raw_ts)
+        if c_ts is None:
+            if isinstance(parsed, dict) and _is_order_critical_comment_for_attempt(parsed, unit_id, attempt, ua_key):
+                return None, f"{ua_key} 关键评论 #{cid} 缺少可解析时间戳，无法确定与合并的先后顺序"
+            continue
+        if _timestamps_same_second_ambiguous(c_ts, merged_ts):
+            if isinstance(parsed, dict) and _is_order_critical_comment_for_attempt(parsed, unit_id, attempt, ua_key):
+                return (
+                    None,
+                    f"{ua_key} 合并时间 {pr_entry.get('merged_at')!r} 与关键评论 #{cid} 处于同一秒且无更细顺序证据，拿不准就停",
+                )
+            continue
+        if c_ts[0] < merged_ts[0] and cid > after_cid:
+            after_cid = cid
+
+    return after_cid, None
+
+
+def hydrate_issue_prs(
+    forge: Any,
+    issue: dict[str, Any],
+    owner: str,
+) -> dict[str, Any]:
+    """B1: Assemble `prs` and `merged_prs` snapshot at command boundary for non-self-hydrated Forge adapters.
+
+    - Self-hydrated test doubles (`forge.self_hydrated_prs is True`, e.g. FakeForge) are returned untouched.
+    - Non-self-hydrated adapters resolve bound `(repo, pr_id)` first, refuse to guess on unbound multi-candidates
+      or same-second merge/design/confirm timestamps, and never fabricate `(0, 1)` fallback ordering.
+    """
+    if getattr(forge, "self_hydrated_prs", False) is True:
+        return issue
+
+    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+    expected_base = resolve_expected_base_branch(issue)
+    base_folded = fold_issue(issue, owner)
+
+    hydrated = dict(issue)
+    prs: dict[str, dict[str, Any]] = {}
+    merged_prs: dict[str, dict[str, Any]] = {}
+
+    for unit_id in sorted(base_folded.unit_attempts.keys()):
+        if not is_merge_unit(unit_id):
+            continue
+        for attempt, att in sorted(base_folded.unit_attempts[unit_id].items()):
+            ua_key = f"{unit_id}#{attempt}"
+            target_repo = resolve_target_repo(base_folded, unit_id, att)
+            work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, 1)
+            bound_pr_id, bound_head = _latest_bound_merge_confirm(base_folded, att)
+
+            pr_entry: dict[str, Any] | None = None
+            if bound_pr_id:
+                lookup_repo = extract_pr_repo(bound_pr_id) or target_repo
+                pr_entry = forge.get_pr(issue_ref, ua_key, repo=lookup_repo, pr_id=bound_pr_id)
+                if pr_entry is None and work_branch:
+                    # Bound PR disappeared/replaced: fall back to branch lookup so cmd_merge detects replacement
+                    pr_entry = forge.get_pr(
+                        issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
+                    )
+            else:
+                pr_entry = forge.get_pr(
+                    issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
+                )
+                if isinstance(pr_entry, dict) and not pr_entry.get("error") and work_branch and hasattr(forge, "find_prs"):
+                    all_cands = forge.find_prs(
+                        target_repo, head_branch=work_branch, base_branch=expected_base, state="all"
+                    )
+                    if len(all_cands) > 1:
+                        pr_entry = {"error": AMBIGUOUS_PR_ERROR, "candidates": list(all_cands)}
+
+            if not isinstance(pr_entry, dict):
+                continue
+
+            entry_copy = dict(pr_entry)
+            if not entry_copy.get("error") and entry_copy.get("state") == "merged" and bool(entry_copy.get("merged")):
+                if bound_pr_id and bound_head and str(entry_copy.get("pr") or "") == bound_pr_id:
+                    if str(entry_copy.get("head") or "") != bound_head:
+                        entry_copy["merge_order_unknown"] = True
+                        entry_copy["detail"] = (
+                            f"{ua_key} 已合并 PR {bound_pr_id} 的 head {entry_copy.get('head')!r} "
+                            f"与绑定确认 {bound_head!r} 不符，拿不准就停"
+                        )
+                if not entry_copy.get("merge_order_unknown"):
+                    after_cid, unknown_reason = _derive_merge_order(
+                        issue,
+                        owner,
+                        unit_id,
+                        attempt,
+                        ua_key,
+                        entry_copy,
+                        expected_base,
+                        voided_ids=base_folded.voided_comment_ids,
+                    )
+                    if unknown_reason is not None or after_cid is None:
+                        entry_copy["merge_order_unknown"] = True
+                        entry_copy["detail"] = unknown_reason or f"{ua_key} 缺少可信合并顺序证据"
+                    else:
+                        merged_prs[ua_key] = {
+                            "pr": str(entry_copy.get("pr") or ""),
+                            "repo": str(entry_copy.get("repo") or target_repo),
+                            "head": str(entry_copy.get("head") or ""),
+                            "base_branch": str(entry_copy.get("base_branch") or expected_base),
+                            "merged_at": entry_copy.get("merged_at"),
+                            "after_comment_id": after_cid,
+                        }
+            prs[ua_key] = entry_copy
+
+    hydrated["prs"] = prs
+    hydrated["merged_prs"] = merged_prs
+    return hydrated
+
+
+# ---------------------------------------------------------------------------
+# B2 Pending Atomic Merge Store (<loop_home>/merge-pending/<hash>.json)
+# ---------------------------------------------------------------------------
+
+class MergePendingStore:
+    """Atomic persistence for locked `(repo, pr_id, expected_head, expected_base_branch)` pending merges (B2)."""
+
+    def __init__(self, *, fallback_dir: Path | None = None) -> None:
+        self.fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
+
+    def path_for(self, issue_ref: str, ua_key: str) -> Path:
+        canonical = f"{canonical_issue_lock_key(issue_ref)}:{ua_key.strip()}"
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        return resolve_loop_storage_dir(fallback_dir=self.fallback_dir) / "merge-pending" / f"{digest}.json"
+
+    def load(self, issue_ref: str, ua_key: str) -> dict[str, Any] | None:
+        target = self.path_for(issue_ref, ua_key)
+        if not target.is_file():
+            return None
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValidationError(f"待决合并记录 {target} 已损坏，无法读取：{exc}") from exc
+        if not isinstance(raw, dict):
+            raise ValidationError(f"待决合并记录 {target} 格式非法")
+        for req in ("repo", "pr_id", "expected_head", "expected_base_branch"):
+            if not isinstance(raw.get(req), str) or not raw[req]:
+                raise ValidationError(f"待决合并记录 {target} 缺少必填字段 {req}")
+        return raw
+
+    def save(
+        self,
+        issue_ref: str,
+        ua_key: str,
+        *,
+        unit: str,
+        attempt: int,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        status: str,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        target = self.path_for(issue_ref, ua_key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "issue": issue_ref,
+            "unit_attempt": ua_key,
+            "unit": unit,
+            "attempt": attempt,
+            "repo": repo,
+            "pr_id": pr_id,
+            "expected_head": expected_head,
+            "expected_base_branch": expected_base_branch,
+            "status": status,
+            "detail": detail,
+            "recorded_at": now_iso(),
+        }
+        data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".merge-pending-", suffix=".tmp", dir=str(target.parent))
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write while persisting merge-pending record")
+                written += n
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_name, str(target))
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return payload
+
+    def clear(self, issue_ref: str, ua_key: str) -> bool:
+        target = self.path_for(issue_ref, ua_key)
+        try:
+            target.unlink()
+            return True
+        except FileNotFoundError:
+            return False

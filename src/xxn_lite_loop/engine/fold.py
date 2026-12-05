@@ -38,6 +38,7 @@ from .state import (
     effective_plan_tier,
     first_delivery_stage_id,
     is_retro_on,
+    collect_merge_evidence_errors,
 )
 from .policies import (
     _attempt_done_order,
@@ -967,4 +968,5 @@ def _fold_clean_records(
                         fp.unfixed_streak += 1
                         fp.unfixed_trigger_receipt = receipt_key
 
+    folded.merge_evidence_errors = collect_merge_evidence_errors(folded)
     return folded
