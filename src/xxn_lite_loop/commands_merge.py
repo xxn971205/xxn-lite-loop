@@ -30,6 +30,7 @@ from .schema import ValidationError
 from .store import issue_visible_to_owner
 from .write_log import WriteLogStore, reconcile_issue_write_log
 from .write_ops import (
+    CommitStageError,
     _issue_lock_for,
     _recheck_action,
     _record_reconcile_mismatch_bell,
@@ -255,18 +256,30 @@ def cmd_merge(
                     f"{pr_id} 已合并但锁定四元组不符（head={r_head!r} vs {expected_head!r}, "
                     f"base={r_base!r} vs {expected_base!r}），阻断推进待人工核查"
                 )
-                pending_store.save(
-                    target_issue_ref,
-                    target_ua_key,
-                    unit=target_unit_id,
-                    attempt=target_attempt,
-                    repo=repo,
-                    pr_id=pr_id,
-                    expected_head=expected_head,
-                    expected_base_branch=expected_base,
-                    status="merged_drift",
-                    detail=drift_detail,
-                )
+                try:
+                    pending_store.save(
+                        target_issue_ref,
+                        target_ua_key,
+                        unit=target_unit_id,
+                        attempt=target_attempt,
+                        repo=repo,
+                        pr_id=pr_id,
+                        expected_head=expected_head,
+                        expected_base_branch=expected_base,
+                        status="merged_drift",
+                        detail=drift_detail,
+                    )
+                except OSError as exc:
+                    recovery = f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复合并，再重跑 `loop merge --action {args.action}`"
+                    raise CommitStageError(
+                        f"阶段 B 待决合并漂移记录持久化失败（{pr_id}）：{exc}。补救路径：{recovery}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=target_issue_ref,
+                        recovery=recovery,
+                        details={"pr": pr_id, "merge_status": "merged_drift"},
+                        cause=exc,
+                    ) from exc
                 print(
                     json.dumps(
                         {
@@ -354,18 +367,30 @@ def cmd_merge(
                 or f"{pr_id} 回读未获取到确定终态（trigger={trigger_status}）"
             )
 
-        pending_store.save(
-            target_issue_ref,
-            target_ua_key,
-            unit=target_unit_id,
-            attempt=target_attempt,
-            repo=repo,
-            pr_id=pr_id,
-            expected_head=expected_head,
-            expected_base_branch=expected_base,
-            status=trigger_status,
-            detail=pending_detail,
-        )
+        try:
+            pending_store.save(
+                target_issue_ref,
+                target_ua_key,
+                unit=target_unit_id,
+                attempt=target_attempt,
+                repo=repo,
+                pr_id=pr_id,
+                expected_head=expected_head,
+                expected_base_branch=expected_base,
+                status=trigger_status,
+                detail=pending_detail,
+            )
+        except OSError as exc:
+            recovery = f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复发起合并，再重跑 `loop merge --action {args.action}`"
+            raise CommitStageError(
+                f"阶段 B 待决合并四元组持久化失败（{pr_id}, trigger={trigger_status}）：{exc}。补救路径：{recovery}",
+                exit_code=4,
+                stage="B",
+                issue_ref=target_issue_ref,
+                recovery=recovery,
+                details={"pr": pr_id, "merge_status": trigger_status},
+                cause=exc,
+            ) from exc
         print(
             json.dumps(
                 {

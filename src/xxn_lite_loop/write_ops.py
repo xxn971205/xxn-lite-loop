@@ -108,6 +108,7 @@ class CommitStageError(RuntimeError):
         issue_ref: str = "",
         landed_comment_ids: Sequence[int] | None = None,
         recovery: str = "",
+        details: dict[str, Any] | None = None,
         cause: BaseException | None = None,
     ) -> None:
         super().__init__(message)
@@ -116,6 +117,7 @@ class CommitStageError(RuntimeError):
         self.issue_ref = issue_ref
         self.landed_comment_ids = [int(c) for c in (landed_comment_ids or [])]
         self.recovery = recovery
+        self.details = dict(details or {})
         self.cause = cause
 
 
@@ -126,7 +128,7 @@ def format_void_recovery(issue_ref: str, comment_ids: Sequence[int]) -> str:
         for cid in comment_ids
     ]
     if not cmds:
-        return f"请核对需求 {issue_ref} 上已落盘的远端变更后按需通过 loop void --issue {issue_ref} --comment <ID> --reason <作废原因> 清理"
+        return f"请核对需求 {issue_ref} 上已落盘的远端变更状态后再按需处理"
     return "由搭档经用户确认执行 " + " ; ".join(cmds) + " 作废缺账评论后重记"
 
 
@@ -164,7 +166,7 @@ def raise_stage_b_partial_remote_error(
 ) -> NoReturn:
     """Stage B error occurring after at least one remote mutation already landed -> rc=3 (retryable) or rc=4."""
     cids = [int(c) for c in comment_ids]
-    cids_label = ", ".join(f"#{c}" for c in cids) if cids else "无评论"
+    cids_label = ", ".join(f"#{c}" for c in cids) if cids else ""
     parts = []
     if created_issue:
         parts.append(f"已创建需求 {issue_ref}")
@@ -174,19 +176,51 @@ def raise_stage_b_partial_remote_error(
         parts.append(f"已落盘评论 {cids_label}")
     landed_desc = "、".join(parts) if parts else f"已发生远端写入（{issue_ref}）"
 
+    # Created-issue failure (`loop new` after create_issue): NEVER suggest verbatim `loop new` retry (would duplicate issue)!
+    if created_issue and not cids:
+        recovery = (
+            f"需求 {issue_ref} 已创建但 intake 评论未落盘，请勿原样重跑 `loop new`（避免重复建单）；"
+            f"请核对已创建的 {issue_ref}，补记 intake（`loop record intake --issue {issue_ref} --file <文件>`）或关闭该空需求"
+        )
+        msg = f"阶段 B 建单后中断（{landed_desc}）：{exc}。补救路径：{recovery}"
+        raise CommitStageError(
+            msg,
+            exit_code=4,
+            stage="B",
+            issue_ref=issue_ref,
+            landed_comment_ids=[],
+            recovery=recovery,
+            details={"created_issue": True},
+            cause=exc,
+        ) from exc
+
     if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
-        msg = f"阶段 B 可重试传输/限流中断（{landed_desc}）：{exc}"
+        if mutated_body and not cids:
+            recovery = f"需求 {issue_ref} 正文已更新但设计记录评论未落盘，请核对正文后重新执行 `loop design --issue {issue_ref} --file <文件>`"
+        else:
+            recovery = "保留现场后原样重试；若持续失败请核对远端状态"
+        msg = f"阶段 B 可重试传输/限流中断（{landed_desc}）：{exc}。补救路径：{recovery}"
         raise CommitStageError(
             msg,
             exit_code=3,
             stage="B",
             issue_ref=issue_ref,
             landed_comment_ids=cids,
-            recovery="保留现场后原样重试；若持续失败请核对远端状态",
+            recovery=recovery,
+            details={"mutated_body": mutated_body} if mutated_body else None,
             cause=exc,
         ) from exc
 
-    recovery = format_void_recovery(issue_ref, cids)
+    if cids:
+        recovery = format_void_recovery(issue_ref, cids)
+    elif mutated_body:
+        recovery = (
+            f"需求 {issue_ref} 正文已更新但设计记录评论未落盘，请核对并按需恢复正文后重新执行 "
+            f"`loop design --issue {issue_ref} --file <文件>` 补齐设计记录"
+        )
+    else:
+        recovery = format_void_recovery(issue_ref, cids)
+
     msg = f"阶段 B 中途不可重试失败（{landed_desc}）：{exc}。补救路径：{recovery}"
     raise CommitStageError(
         msg,
@@ -195,6 +229,7 @@ def raise_stage_b_partial_remote_error(
         issue_ref=issue_ref,
         landed_comment_ids=cids,
         recovery=recovery,
+        details={"mutated_body": mutated_body} if mutated_body else None,
         cause=exc,
     ) from exc
 
@@ -335,10 +370,23 @@ def _sync_labels_and_ledger(forge: Any, issue_ref: str, owner: str) -> None:
     }
     ledger_body = render_ledger_body(folded)
     rendered = render_record_comment(issue["title"], ledger_record, ledger_body)
-    if folded.ledger_comment_id is not None:
-        forge.update_comment(issue_ref, folded.ledger_comment_id, rendered)
-    else:
-        forge.add_comment(issue_ref, owner, rendered)
+    try:
+        if folded.ledger_comment_id is not None:
+            forge.update_comment(issue_ref, folded.ledger_comment_id, rendered)
+        else:
+            forge.add_comment(issue_ref, owner, rendered)
+    except ForgeError as exc:
+        code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
+        recovery = f"需求 {issue_ref} 标签已更新但台账评论刷新失败，请核对权限或状态后重试 `loop sync --issue {issue_ref}`"
+        raise CommitStageError(
+            f"阶段 B sync 部分写入（{issue_ref} 标签已更新，台账评论更新失败）：{exc}。补救路径：{recovery}",
+            exit_code=code,
+            stage="B",
+            issue_ref=issue_ref,
+            recovery=recovery,
+            details={"labels_updated": True, "ledger_updated": False},
+            cause=exc,
+        ) from exc
 
 
 def _try_nonfatal_sync(forge: Any, issue_ref: str, owner: str) -> str | None:
@@ -346,7 +394,7 @@ def _try_nonfatal_sync(forge: Any, issue_ref: str, owner: str) -> str | None:
     try:
         _sync_labels_and_ledger(forge, issue_ref, owner)
         return None
-    except ForgeError as exc:
+    except (ForgeError, CommitStageError) as exc:
         msg = f"派生视图刷新失败（不影响已提交结果），请运行 `loop sync --issue {issue_ref}` 修复：{exc}"
         print(f"WARNING: {msg}", file=sys.stderr)
         return msg

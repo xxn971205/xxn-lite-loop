@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from .commands_merge import (
     _base_branch_matches,
@@ -328,6 +330,21 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_where(args, forge, config)
     except CommitStageError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        payload: dict[str, Any] = {
+            "status": "待重试" if exc.exit_code == 3 else "部分提交失败",
+            "exit_code": exc.exit_code,
+            "stage": exc.stage,
+            "issue": exc.issue_ref,
+            "error": str(exc),
+            "recovery": exc.recovery,
+        }
+        if exc.landed_comment_ids:
+            payload["landed_comment_ids"] = exc.landed_comment_ids
+            if len(exc.landed_comment_ids) == 1:
+                payload["comment_id"] = exc.landed_comment_ids[0]
+        if exc.details:
+            payload.update(exc.details)
+        print(json.dumps(payload, ensure_ascii=False))
         return exc.exit_code
     except (ForgeNetworkError, ForgeRateLimitError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

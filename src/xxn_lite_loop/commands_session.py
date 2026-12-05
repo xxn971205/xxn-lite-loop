@@ -48,10 +48,8 @@ from .write_ops import (
     _resolve_fq_record,
     _resolve_write_log,
     _try_nonfatal_sync,
-    format_void_recovery,
     hydrate_issue_prs,
     query_host_sessions_for_eval,
-    raise_stage_b_partial_remote_error,
     record_entry,
 )
 
@@ -603,7 +601,27 @@ def cmd_patrol(
     grace_sec = 0 if getattr(args, "ignore_grace", False) else int(config.get("patrol_grace_seconds", 0) or 0)
 
     findings: list[dict[str, Any]] = []
-    committed_cids: list[int] = []
+    committed_entries: list[dict[str, Any]] = []
+    sync_warnings: list[str] = []
+
+    def _format_committed_summary() -> str:
+        return "、".join(f"{e['issue']}#{e['comment_id']}({e['key']})" for e in committed_entries)
+
+    def _raise_patrol_partial(target_ref: str, exc: BaseException, *, exit_code: int) -> None:
+        summary = _format_committed_summary() or f"{len(findings)} 条发现"
+        recovery = (
+            f"已落盘并入账的巡检发现（{summary}）保持有效无需作废；"
+            f"请排查 {target_ref} 后执行 `loop patrol --issue {target_ref}` 继续巡检"
+        )
+        raise CommitStageError(
+            f"巡检已提交 {len(findings)} 条发现（{summary}）后在需求 {target_ref} 失败：{exc}。补救路径：{recovery}",
+            exit_code=exit_code,
+            stage="B",
+            issue_ref=target_ref,
+            recovery=recovery,
+            details={"committed_entries": list(committed_entries), "findings": list(findings)},
+            cause=exc,
+        ) from exc
 
     def _record_patrol(target_ref: str, fields: dict[str, Any], body_msg: str) -> dict[str, Any]:
         try:
@@ -617,24 +635,23 @@ def cmd_patrol(
                 cwd=cwd,
                 write_log=wl_store,
             )
+        except CommitStageError:
+            raise
         except TimeoutError as exc:
-            if committed_cids or findings:
-                raise CommitStageError(
-                    f"巡检已提交 {len(findings)} 条发现后在需求 {target_ref} 等锁超时：{exc}",
-                    exit_code=3,
-                    stage="B",
-                    issue_ref=target_ref,
-                    landed_comment_ids=committed_cids,
-                    recovery="已提交发现保留，请原样重试 `loop patrol` 继续巡检剩余需求",
-                    cause=exc,
-                ) from exc
+            if committed_entries or findings:
+                _raise_patrol_partial(target_ref, exc, exit_code=3)
             raise
         except ForgeError as exc:
-            if committed_cids or findings:
-                raise_stage_b_partial_remote_error(target_ref, committed_cids, exc)
+            if committed_entries or findings:
+                code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
+                _raise_patrol_partial(target_ref, exc, exit_code=code)
             raise
+        if res.get("sync_warning"):
+            sync_warnings.append(str(res["sync_warning"]))
         if res.get("comment_id") is not None and not res.get("dedup"):
-            committed_cids.append(int(res["comment_id"]))
+            committed_entries.append(
+                {"issue": target_ref, "comment_id": int(res["comment_id"]), "key": res["key"], "logged": True}
+            )
         return res
 
     for issue_ref in target_refs:
@@ -642,16 +659,8 @@ def cmd_patrol(
             lock_cm = _issue_lock_for(issue_ref, write_log=wl_store, forge=forge)
             lock_cm.__enter__()
         except TimeoutError as exc:
-            if committed_cids or findings:
-                raise CommitStageError(
-                    f"巡检已提交 {len(findings)} 条发现后等待需求 {issue_ref} 锁超时：{exc}",
-                    exit_code=3,
-                    stage="B",
-                    issue_ref=issue_ref,
-                    landed_comment_ids=committed_cids,
-                    recovery="已提交发现保留，请原样重试 `loop patrol` 继续巡检剩余需求",
-                    cause=exc,
-                ) from exc
+            if committed_entries or findings:
+                _raise_patrol_partial(issue_ref, exc, exit_code=3)
             raise
 
         try:
@@ -826,32 +835,19 @@ def cmd_patrol(
         except CommitStageError:
             raise
         except (TimeoutError, ForgeNetworkError, ForgeRateLimitError) as exc:
-            if committed_cids or findings:
-                raise CommitStageError(
-                    f"巡检已提交 {len(findings)} 条发现后在需求 {issue_ref} 遇到可重试错误/超时：{exc}",
-                    exit_code=3,
-                    stage="B",
-                    issue_ref=issue_ref,
-                    landed_comment_ids=committed_cids,
-                    recovery="已提交发现保留，请原样重试 `loop patrol` 继续巡检剩余需求",
-                    cause=exc,
-                ) from exc
+            if committed_entries or findings:
+                _raise_patrol_partial(issue_ref, exc, exit_code=3)
             raise
         except (ForgeError, WriteLogCorruptedError, OSError) as exc:
-            if committed_cids or findings:
-                raise CommitStageError(
-                    f"巡检已提交 {len(findings)} 条发现后在需求 {issue_ref} 遇到不可重试故障：{exc}。"
-                    f"{format_void_recovery(issue_ref, committed_cids)}",
-                    exit_code=4,
-                    stage="B",
-                    issue_ref=issue_ref,
-                    landed_comment_ids=committed_cids,
-                    recovery=format_void_recovery(issue_ref, committed_cids),
-                    cause=exc,
-                ) from exc
+            if committed_entries or findings:
+                _raise_patrol_partial(issue_ref, exc, exit_code=4)
             raise
         finally:
             lock_cm.__exit__(None, None, None)
 
-    print(json.dumps({"findings": findings}, ensure_ascii=False))
+    out_patrol: dict[str, Any] = {"findings": findings}
+    if sync_warnings:
+        out_patrol["sync_warning"] = "；".join(sync_warnings)
+        out_patrol["sync_warnings"] = sync_warnings
+    print(json.dumps(out_patrol, ensure_ascii=False))
     return 0
