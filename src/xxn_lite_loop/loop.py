@@ -406,7 +406,13 @@ def _recheck_action(
 
     if action_key.startswith(f"merge:{issue_ref}:"):
         ua_key = action_key.split(":", 2)[2]
-        if forge.is_pr_merged(issue_ref, ua_key):
+        pr_entry = (issue.get("prs") or {}).get(ua_key)
+        merged_by_other = (
+            isinstance(pr_entry, dict)
+            and bool(pr_entry.get("merged_by"))
+            and pr_entry.get("merged_by") != ua_key
+        )
+        if not merged_by_other and forge.is_pr_merged(issue_ref, ua_key):
             return "已存在", issue_ref, {"merged": True, "unit_attempt": ua_key}
         fail_key = f"merge:{ua_key}:失败"
         if fail_key in folded.by_key:

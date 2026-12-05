@@ -351,7 +351,7 @@ class TestForgeContract(unittest.TestCase):
         )
         self.assertEqual(res_head.status, "head_mismatch")
 
-        # Rejects merge-time base drift to main
+        # Rejects merge-time base drift to main (get_pr still sees current base_branch before merge_pr catches drift)
         self.forge.set_pr(
             self.issue_ref,
             "3.1#1",
@@ -361,6 +361,22 @@ class TestForgeContract(unittest.TestCase):
             branch="loopwork/team+api-1-3.1",
             base_branch=base,
             merge_base_override="main",
+        )
+        for lookup_kwargs in (
+            {"repo": "team/api", "pr_id": "team/api#21", "base_branch": base},
+            {"repo": "team/api", "branch": "loopwork/team+api-1-3.1", "base_branch": base},
+        ):
+            found_drift = self.forge.get_pr(self.issue_ref, "3.1#1", **lookup_kwargs)
+            self.assertIsNotNone(found_drift)
+            assert found_drift is not None
+            self.assertEqual(found_drift["base_branch"], base)
+        self.assertIsNone(
+            self.forge.get_pr(self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21", base_branch="main")
+        )
+        self.assertIsNone(
+            self.forge.get_pr(
+                self.issue_ref, "3.1#1", repo="team/api", branch="loopwork/team+api-1-3.1", base_branch="main"
+            )
         )
         res_drift = self.forge.merge_pr(
             self.issue_ref,
@@ -659,8 +675,15 @@ class TestForgeContract(unittest.TestCase):
         )
         folded = fold_issue(self.forge.get_issue(self.issue_ref), "alice")
         from xxn_lite_loop.engine import UnitAttempt
+        from xxn_lite_loop.loop import _recheck_action
         self.assertIsNone(_merged_pr_order(folded, "3.1", UnitAttempt(attempt=1, first_idx=0)))
         self.assertEqual(_merged_pr_order(folded, "3.1", UnitAttempt(attempt=2, first_idx=1)), (1, 1))
+        # R2 B03: replaying stale merge action for 3.1#1 returns 已失效, while 3.1#2 returns 已存在
+        st_old, _, _ = _recheck_action(self.forge, {"owner": "alice", "repos": ["team/api"]}, f"merge:{self.issue_ref}:3.1#1")
+        st_new, _, info_new = _recheck_action(self.forge, {"owner": "alice", "repos": ["team/api"]}, f"merge:{self.issue_ref}:3.1#2")
+        self.assertEqual(st_old, "已失效")
+        self.assertEqual(st_new, "已存在")
+        self.assertEqual(info_new, {"merged": True, "unit_attempt": "3.1#2"})
 
         # R1 B2/B01: set_pr updating base/head on current alias syncs & blocks merge through old alias
         self.forge.set_pr(

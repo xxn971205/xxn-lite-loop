@@ -577,7 +577,7 @@ class FakeForge:
             if found.get("lookup_fail"):
                 raise ForgeNetworkError(f"PR lookup failed for {target_repo} {pr_id}", sent=None)
             if base_branch is not None:
-                entry_base = str(found.get("merge_base_override") or found.get("base_branch") or "")
+                entry_base = str(found.get("base_branch") or "")
                 if entry_base and entry_base != base_branch:
                     return None
             if branch is not None:
@@ -593,7 +593,7 @@ class FakeForge:
             if entry_repo != target_repo:
                 return
             if base_branch is not None:
-                entry_base = str(entry.get("merge_base_override") or entry.get("base_branch") or "")
+                entry_base = str(entry.get("base_branch") or "")
                 if entry_base and entry_base != base_branch:
                     return
             if branch is not None:
