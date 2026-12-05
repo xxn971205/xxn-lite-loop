@@ -1,0 +1,305 @@
+"""Derived label computation, ledger rendering, methodology loading, and brief rendering."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from ..schema import (
+    active_loop_home,
+    extract_test_expectations,
+    is_delivery_substage,
+    is_fix_batch_unit,
+    is_windows_style_path,
+)
+from ..store import format_fq_key
+
+from .state import (
+    FoldedIssue,
+    _latest_ruling_for_parent,
+    default_workdir,
+    is_merge_unit,
+    session_title,
+    stage_to_label,
+)
+from .policies import (
+    current_stage_obj,
+    is_unit_done,
+    issue_lifecycle,
+    ruling_policy_for_unit,
+)
+from .actions import _batch_problems_for_unit, _format_bell_text, _unit_task_and_done_when
+
+def compute_labels(folded: FoldedIssue) -> list[str]:
+    """Compute synchronized labels per 5.1 Labels table."""
+    existing = set(folded.issue.get("labels", []))
+    labels: set[str] = {"loop"}
+
+    if "loop:已结束" in existing:
+        labels.add("loop:已结束")
+        return sorted(labels)
+    if "loop:待复盘" in existing:
+        labels.add("loop:待复盘")
+        labels.add("loop:采集分析复盘")
+        att6 = folded.effective_latest_attempt("6")
+        if att6 and att6.receipt and not att6.late_delivery and att6.receipt["status"] == "卡住" and _latest_ruling_for_parent(folded, "6", att6.attempt) is None:
+            labels.add("loop:卡住")
+        if any(a.get("stage") == "6" for a in folded.active_unanswered_asks):
+            labels.add("loop:等您")
+        return sorted(labels)
+
+    if folded.run is not None and folded.run["state"] == "off":
+        labels.add("loop:已停")
+
+    if folded.active_unanswered_asks:
+        labels.add("loop:等您")
+
+    st_obj = current_stage_obj(folded)
+    if st_obj is not None:
+        labels.add(f"loop:{stage_to_label(st_obj['id'])}")
+        att = folded.effective_latest_attempt(st_obj["id"])
+        if att and att.receipt and not att.late_delivery and att.receipt["status"] == "卡住" and _latest_ruling_for_parent(folded, st_obj["id"], att.attempt) is None:
+            labels.add("loop:卡住")
+
+    return sorted(labels)
+
+
+def render_ledger_body(folded: FoldedIssue) -> str:
+    lc = issue_lifecycle(folded)
+    st_obj = current_stage_obj(folded)
+    run_str = "已停" if (folded.run is None or folded.run["state"] == "off") else "开工"
+    plan_v = f"v{folded.plan['version']}" if folded.plan else "无"
+    if lc == "复盘中":
+        cur_stage_str = "6 采集分析复盘"
+    elif st_obj is not None:
+        cur_stage_str = f"{st_obj['id']} {st_obj['name']}"
+    else:
+        cur_stage_str = "全部完成"
+
+    open_probs = len(folded.pending_problems())
+    lines = [
+        f"- 生命周期：{lc} | 开关：{run_str} | 计划：{plan_v} | 当前阶段：{cur_stage_str}",
+        f"- 未答待您确认：{len(folded.active_unanswered_asks)} | 未结问题：{open_probs}",
+    ]
+    for pl, waiting_asks in folded.ineffective_plans:
+        lines.append(f"- 路线 v{pl['version']} 未生效，等 {', '.join(waiting_asks)} 的答复")
+    if folded.plan:
+        lines.append("- 阶段进度：")
+        for st in folded.plan["stages"]:
+            mark = "已完成" if is_unit_done(folded, st["id"]) else "未完成"
+            lines.append(f"  - `{st['id']}` {st['name']}：{mark}")
+    return "\n".join(lines)
+
+
+METHODS_REPO_DIR = Path(__file__).resolve().parent.parent / "methods"
+
+
+def _stage_method_filename(session: str, unit_id: str) -> str:
+    if unit_id == "1":
+        return "需求承接.md"
+    if unit_id == "2":
+        return "需求规划.md"
+    if unit_id == "3" or is_delivery_substage(unit_id):
+        return "阶段交付.md"
+    if is_fix_batch_unit(unit_id):
+        return "修复.md"
+    if unit_id == "4":
+        return "环境验证.md"
+    if unit_id == "5":
+        return "上线准备.md"
+    if unit_id == "6":
+        return "采集分析复盘.md"
+    if session == "裁决":
+        return "裁决.md"
+    if session == "跟进":
+        return "跟进.md"
+    return "阶段交付.md"
+
+
+def load_methods_for_unit(
+    session: str,
+    unit_id: str,
+    loop_home: str | None = None,
+) -> dict[str, Any]:
+    """R5-P1: Load 通用.md and <阶段或会话>.md.
+    If <loop_home>/methods/<name> exists, it replaces the repo default whole-file."""
+    user_methods_dir: Path | None = None
+    try:
+        home_str = loop_home if loop_home is not None else active_loop_home()
+        if home_str and not (os.name != "nt" and is_windows_style_path(home_str)):
+            user_methods_dir = Path(home_str) / "methods"
+    except ValueError:
+        user_methods_dir = None
+
+    def _load_one(filename: str) -> tuple[str, str, str]:
+        if user_methods_dir is not None:
+            user_file = user_methods_dir / filename
+            if user_file.is_file():
+                return str(user_file), "个人", user_file.read_text(encoding="utf-8").strip()
+        repo_file = METHODS_REPO_DIR / filename
+        if repo_file.is_file():
+            return str(repo_file), "默认", repo_file.read_text(encoding="utf-8").strip()
+        return str(repo_file), "缺失", ""
+
+    stage_fname = _stage_method_filename(session, unit_id)
+    common_path, common_source, common_text = _load_one("通用.md")
+    stage_path, stage_source, stage_text = _load_one(stage_fname)
+    return {
+        "common_file": "通用.md",
+        "common_path": common_path,
+        "common_source": common_source,
+        "common_text": common_text,
+        "stage_file": stage_fname,
+        "stage_path": stage_path,
+        "stage_source": stage_source,
+        "stage_text": stage_text,
+    }
+
+
+def _render_methods_block(session: str, unit_id: str, tier: str, loop_home: str | None = None) -> str:
+    m = load_methods_for_unit(session, unit_id, loop_home=loop_home)
+    lines = [
+        f"档位：{tier}（三档：直行 / 定型 / 实证）",
+        "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
+        "方法论覆盖规则：本机 `<loop_home>/methods/` 同名文件整份替换仓库默认版；"
+        "个人 `通用.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
+        "个人 `<阶段>.md` 优先于默认 `通用.md`。",
+        "冲突声明：全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。",
+        f"--- 方法论：{m['common_file']}（来源：{m['common_source']}，路径：{m['common_path']}） ---",
+        m["common_text"] or "（空）",
+        f"--- 方法论：{m['stage_file']}（来源：{m['stage_source']}，路径：{m['stage_path']}） ---",
+        m["stage_text"] or "（空）",
+    ]
+    return "\n".join(lines)
+
+
+def render_brief_body(
+    folded: FoldedIssue,
+    session: str,
+    unit_id: str,
+    attempt: int,
+    refs: list[str],
+    workdir: str | dict[str, str] = "",
+    reason_label: str = "",
+    problems: list[str] | None = None,
+    branch: str | None = None,
+    carried_over_pr: dict[str, Any] | None = None,
+    loop_home: str | None = None,
+) -> tuple[str, str, list[str]]:
+    """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
+    issue_title = folded.issue["title"]
+    issue_ref = folded.ref
+    repos = (folded.intake or {}).get("repos")
+    wd = workdir or default_workdir(folded.issue, unit_id, attempt, repos=repos)
+    batch_problems = _batch_problems_for_unit(folded, unit_id, problems) if is_fix_batch_unit(unit_id) else None
+    task, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems)
+    brief_key = f"brief:{unit_id}#{attempt}"
+    fq_brief_key = format_fq_key(issue_ref, brief_key)
+    title = session_title(issue_title, unit_id, attempt, stage_name=st_name, reason_label=reason_label)
+    tier = folded.effective_plan_tier
+    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home)
+
+    if session == "裁决":
+        policy = ruling_policy_for_unit(folded, unit_id)
+        allowed_str = "、".join(sorted(policy["allowed_outcomes"]))
+        opts_str = " / ".join(policy["ask_options"])
+        body = "\n".join(
+            [
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
+                f"2. 要裁的事：refs={refs}",
+                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 loop ask。",
+                f"4. 方法论与规则：\n{methods_block}",
+                (
+                    f"5. 交回：整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --file 裁决.md`；"
+                    f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '裁决已记')}`。"
+                    f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
+                ),
+            ]
+        )
+        return title, body, done_when
+
+    if session == "跟进":
+        body = "\n".join(
+            [
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}",
+                f"2. 任务：{task}",
+                f"3. 依据：refs={refs}",
+                f"4. 方法论与规则：\n{methods_block}",
+                (
+                    f"5. 交回：在未记 stopped 前，有摘要或新承诺时记 `loop record follow --issue {issue_ref}`，新承诺敲搭档。"
+                    f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。"
+                ),
+            ]
+        )
+        return title, body, done_when
+
+    design_info = f"v{folded.design['version']} ({folded.design['hash']})" if folded.design else "见 issue 正文"
+    dw_lines = "\n".join(f"  - C{i + 1}: {c}" for i, c in enumerate(done_when))
+    if unit_id == "4":
+        te_block = extract_test_expectations(folded.issue.get("body") or "")
+        if te_block:
+            dw_lines += f"\n  测试期望（TE）：\n{te_block}"
+
+    ref_notes: list[str] = []
+    for rk in refs:
+        rec = folded.by_key.get(rk)
+        if not rec:
+            continue
+        if rec["kind"] == "confirm":
+            ref_notes.append(
+                f"用户答复（{rk}）：decision={rec.get('decision', '')} choice={rec.get('choice', '')} answer={rec.get('answer', '')}"
+            )
+        elif rec["kind"] == "ruling":
+            ref_notes.append(f"裁决（{rk}）：outcome={rec.get('outcome')} instructions={rec.get('instructions')}")
+        elif rec["kind"] == "patrol":
+            ref_notes.append(f"巡检（{rk}）：finding={rec.get('finding')} evidence={rec.get('evidence')}")
+        elif rec["kind"] == "problem":
+            ref_notes.append(f"问题（{rk}）：pid={rec.get('pid')} repro={rec.get('repro', '')}")
+        elif rec["kind"] == "merge":
+            detail = folded.comment_body_by_key.get(rk, "")
+            ref_notes.append(
+                f"合进基线失败（{rk}）：pr={rec.get('pr', '')} reason={rec.get('reason', '')}"
+                + (f" 详情={detail}" if detail else "")
+            )
+    commitments = [f for f in folded.follows if f.get("action") == "新承诺"]
+    if commitments:
+        ref_notes.append(f"群新承诺：{len(commitments)} 条")
+    if branch:
+        ref_notes.append(f"干活分支：{branch}")
+    if carried_over_pr is not None:
+        ref_notes.append(
+            f"沿用原分支与原 PR 接着改，保留既有审查意见（PR={carried_over_pr.get('pr')} @ {str(carried_over_pr.get('head', ''))[:8]}）"
+        )
+    ref_detail = ("；" + "；".join(ref_notes)) if ref_notes else ""
+
+    boundary_extra = (
+        "交付小阶段和修复会话不自己合基线：完成判定只到 PR 可合（CI 过、评审无阻塞），合进基线由调度在确认后执行，算同一次 attempt。"
+        if is_merge_unit(unit_id)
+        else ""
+    )
+    bundle_hint = ""
+    if unit_id in {"1", "2"}:
+        bundle_hint = "（设计正文通过回执 `design` 字段或 `--design-file` 一并交上，禁止直接调用 `loop design`）"
+    elif is_merge_unit(unit_id):
+        bundle_hint = "（逐轮评审结论通过回执 `reviews` 列表一并交上，禁止单独调用 `loop record review`）"
+    elif unit_id == "4":
+        bundle_hint = "（发现的问题与复测更新通过回执 `problems` 列表一并交上，禁止直接调用 `loop problem`）"
+
+    head_branch_str = f" | 分支：{branch}" if branch else ""
+    body = "\n".join(
+        [
+            f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd}{head_branch_str} | 身份：{session}会话 | 第 {attempt} 次 | 档位：{tier}",
+            f"2. 任务：{task}",
+            f"3. 完成判定：\n{dw_lines}",
+            f"4. 依据：设计版本 {design_info}；关联记录 refs={refs}{ref_detail}",
+            f"5. 做法与方法论：\n{methods_block}",
+            f"6. 边界：Git 操作只走 loop 脚本；工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。{boundary_extra}",
+            (
+                f"7. 交回：写回执文件并只运行一次 `loop receipt --brief {fq_brief_key} --file 回执.md`{bundle_hint}；"
+                f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"
+                f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
+            ),
+        ]
+    )
+    return title, body, done_when
