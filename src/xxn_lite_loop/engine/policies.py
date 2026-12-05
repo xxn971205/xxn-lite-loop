@@ -121,6 +121,12 @@ def _is_attempt_design_blocked(
     return bool(design_reconfirm_needed(folded))
 
 
+FoldedIssue.bind_design_policies(
+    is_attempt_design_blocked=_is_attempt_design_blocked,
+    is_attempt_invalidated_by_design=is_attempt_invalidated_by_design,
+)
+
+
 def review_limit_exceeded(plan: dict[str, Any] | None, att: UnitAttempt | None) -> bool:
     """R5-R3 & P-6: Permanent lock per attempt evaluated strictly against the plan effective at
     delivery/review-write time. Delivered attempts are NEVER re-evaluated against a later plan."""

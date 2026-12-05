@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, ClassVar
 
 from ..schema import (
     CorruptedRecord,
@@ -382,6 +382,19 @@ class FoldedIssue:
     close_index: int = -1
 
     redo_cutoff: dict[str, int] = field(default_factory=dict)
+    _design_blocked_policy: ClassVar[Callable[[FoldedIssue, str, UnitAttempt | None], bool] | None] = None
+    _design_invalidated_policy: ClassVar[Callable[[FoldedIssue, str, UnitAttempt | None], bool] | None] = None
+
+    @classmethod
+    def bind_design_policies(
+        cls,
+        *,
+        is_attempt_design_blocked: Callable[[FoldedIssue, str, UnitAttempt | None], bool],
+        is_attempt_invalidated_by_design: Callable[[FoldedIssue, str, UnitAttempt | None], bool],
+    ) -> None:
+        """Register design-invalidation policies from `engine.policies` without cyclic imports."""
+        cls._design_blocked_policy = staticmethod(is_attempt_design_blocked)
+        cls._design_invalidated_policy = staticmethod(is_attempt_invalidated_by_design)
     redo_plan_version: dict[str, int] = field(default_factory=dict)
 
     problems: dict[str, FoldedProblem] = field(default_factory=dict)
@@ -495,9 +508,9 @@ class FoldedIssue:
             u_part, a_part = ua_key.rsplit("#", 1)
             if a_part.isdigit():
                 att_obj = (self.unit_attempts.get(u_part) or {}).get(int(a_part))
-                from .policies import _is_attempt_design_blocked
-
-                if _is_attempt_design_blocked(self, u_part, att_obj):
+                if self._design_blocked_policy is None:
+                    raise RuntimeError("FoldedIssue design policies are not bound")
+                if self._design_blocked_policy(self, u_part, att_obj):
                     return True
         ask_rec = self.asks.get(ask_key)
         pr_info = (self.issue.get("prs") or {}).get(ua_key)
@@ -516,8 +529,8 @@ class FoldedIssue:
 
     @property
     def active_unanswered_asks(self) -> list[dict[str, Any]]:
-        from .policies import is_attempt_invalidated_by_design
-
+        if self._design_invalidated_policy is None:
+            raise RuntimeError("FoldedIssue design policies are not bound")
         out = []
         for k, a in self.asks.items():
             if k in self.confirms_by_ask:
@@ -531,14 +544,14 @@ class FoldedIssue:
             if st and att_n is not None:
                 if is_merge_unit(st):
                     att_obj = (self.unit_attempts.get(st) or {}).get(int(att_n))
-                    if is_attempt_invalidated_by_design(self, st, att_obj):
+                    if self._design_invalidated_policy(self, st, att_obj):
                         continue
                 elif st.startswith("裁决:"):
                     parent = _ruling_unit_parent(self, st)
                     if parent is not None:
                         p_u, p_a = parent
                         p_att = (self.unit_attempts.get(p_u) or {}).get(p_a)
-                        if is_attempt_invalidated_by_design(self, p_u, p_att):
+                        if self._design_invalidated_policy(self, p_u, p_att):
                             continue
             out.append(a)
         return out
