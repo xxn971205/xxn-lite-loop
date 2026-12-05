@@ -240,8 +240,9 @@ def _apply_pending_merge_guards(
                 mutated_merged = dict(issue.get("merged_prs") or {})
             entry_copy = dict(mutated_prs.get(ua_key) or {"pr": p_pr_id, "repo": str(pending["repo"])})
             entry_copy["merge_order_unknown"] = True
-            entry_copy["detail"] = str(
-                pending.get("detail")
+            pending_detail = str(pending.get("detail") or "") if str(pending.get("status") or "") == "merged_drift" else ""
+            entry_copy["detail"] = (
+                pending_detail
                 or f"{p_pr_id} 待决合并四元组发生漂移（head/base 与锁定确认不符），阻断推进与收尾"
             )
             mutated_prs[ua_key] = entry_copy

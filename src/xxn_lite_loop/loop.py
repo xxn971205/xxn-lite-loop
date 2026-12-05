@@ -2134,23 +2134,6 @@ def cmd_merge(
                 f"queued={reread.get('queued', False)}, auto_merge={reread.get('auto_merge', False)}）"
             )
         else:
-            if (
-                open_is_no_effect_failure
-                and r_state == "open"
-                and not reread.get("queued")
-                and not reread.get("auto_merge")
-            ):
-                return _write_merge_failure_for(
-                    target_issue_ref,
-                    target_unit_id,
-                    target_attempt,
-                    target_ua_key,
-                    pr_id,
-                    "其他",
-                    f"{pr_id} 执行合并后重读平台未显示已合并",
-                    clear_pending=True,
-                )
-
             pending_detail = (
                 reread_err
                 or (str(reread.get("error")) if isinstance(reread, dict) and reread.get("error") else "")

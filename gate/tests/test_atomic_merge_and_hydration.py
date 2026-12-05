@@ -710,6 +710,107 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         self.forge.reload()
         self.assertIn("merge:3.1#1:失败", fold_issue(self.forge.get_issue(issue_ref), "alice").by_key)
 
+    def test_merged_response_reread_timeout_saves_pending_returns_3_and_settles_on_retry(self) -> None:
+        from xxn_lite_loop.forge import ForgeNetworkError
+
+        issue_ref, _, _, act = _seed_merge_ready_issue(self.forge, self.home)
+        live = FakeForge(self.store_path)
+        orig_merge_pr = live.merge_pr
+        orig_get_pr = live.get_pr
+        state = {"merged": False}
+
+        def wrapped_merge_pr(*args: Any, **kwargs: Any) -> Any:
+            res = orig_merge_pr(*args, **kwargs)
+            state["merged"] = True
+            return res
+
+        def flaky_get_pr(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+            if state["merged"]:
+                raise ForgeNetworkError("post-merge readback timeout", sent=True)
+            return orig_get_pr(*args, **kwargs)
+
+        with mock.patch.object(live, "merge_pr", side_effect=wrapped_merge_pr), mock.patch.object(
+            live, "get_pr", side_effect=flaky_get_pr
+        ):
+            rc1, out1, _ = self._run_merge(act, forge=live)
+
+        self.assertEqual(rc1, 3)
+        self.assertEqual(out1["status"], "待确认")
+        pending_files = list((self.home / "merge-pending").glob("*.json"))
+        self.assertEqual(len(pending_files), 1)
+        self.forge.reload()
+        self.assertTrue(self.forge.is_pr_merged(issue_ref, "3.1#1", repo="o/r", pr_id="o/r#31"))
+
+        # Retry without fault settles cleanly to merged=True and clears pending
+        rc2, out2, _ = self._run_merge(act)
+        self.assertEqual(rc2, 0)
+        self.assertTrue(out2["merged"])
+        self.assertEqual(list((self.home / "merge-pending").glob("*.json")), [])
+
+    def test_same_prefix_wrong_baseline_branch_without_pending_blocks_next_and_close(self) -> None:
+        from xxn_lite_loop.schema import ValidationError
+
+        for self_hydrated in (True, False):
+            with self.subTest(self_hydrated=self_hydrated):
+                issue_ref, expected_base, head_sha, _ = _seed_merge_ready_issue(self.forge, self.home)
+                wrong_base = f"{expected_base}-separate"
+                self.forge.reload()
+                self.forge.set_pr(
+                    issue_ref,
+                    "3.1#1",
+                    repo="o/r",
+                    pr_id="o/r#31",
+                    head=head_sha,
+                    branch=default_work_branch(self.forge.get_issue(issue_ref), "3.1", 1),
+                    base_branch=wrong_base,
+                    state="merged",
+                    merged_at="2026-04-20T10:15:00Z",
+                )
+                iss_raw = self.forge.get_issue(issue_ref)
+                last_cid = iss_raw["comments"][-1]["id"]
+                iss_raw.setdefault("merged_prs", {})["3.1#1"] = {
+                    "pr": "o/r#31",
+                    "repo": "o/r",
+                    "head": head_sha,
+                    "base_branch": wrong_base,
+                    "after_comment_id": last_cid,
+                }
+                self.forge.save()
+
+                live = FakeForge(self.store_path)
+                forge_arg = live if self_hydrated else _ExternalForgeProxy(live)
+                self.assertEqual(list((self.home / "merge-pending").glob("*.json")), [])
+
+                cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+                next_args = loop_mod.build_parser().parse_args(
+                    ["--store", str(self.store_path), "--config", str(self.config_path), "next", "--issue", issue_ref]
+                )
+                buf_next = io.StringIO()
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), mock.patch("sys.stdout", buf_next):
+                    rc_next = loop_mod.cmd_next(next_args, forge_arg, cfg)
+                self.assertEqual(rc_next, 0)
+                next_out = json.loads(buf_next.getvalue())
+                actions = next_out.get("actions", [])
+                self.assertEqual(len(actions), 1)
+                self.assertEqual(actions[0]["type"], "记门铃并敲门铃")
+                self.assertIn("merge-evidence", actions[0]["for"])
+
+                partner_dir = self.home / "roles" / "搭档"
+                partner_dir.mkdir(parents=True, exist_ok=True)
+                close_args = loop_mod.build_parser().parse_args(
+                    ["--store", str(self.store_path), "--config", str(self.config_path), "close", "--issue", issue_ref, "--result", "完成", "--reason", "try close"]
+                )
+                prev_cwd = os.getcwd()
+                try:
+                    os.chdir(partner_dir)
+                    with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                        with self.assertRaises(ValidationError):
+                            loop_mod.cmd_close(close_args, forge_arg, cfg, write_log=JsonlWriteLogStore(self.home / "write-log.jsonl"))
+                finally:
+                    os.chdir(prev_cwd)
+                self.forge.reload()
+                self.assertIsNone(fold_issue(self.forge.get_issue(issue_ref), "alice").close)
+
 
 if __name__ == "__main__":
     unittest.main()

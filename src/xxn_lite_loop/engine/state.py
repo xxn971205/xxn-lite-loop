@@ -858,14 +858,9 @@ def _expected_issue_base_branch(issue: dict[str, Any]) -> str:
 
 
 def is_valid_issue_baseline_branch(issue: dict[str, Any], actual_base: str) -> bool:
-    """Validate that a non-empty `actual_base` is a legal `loop/*` demand baseline for `issue`."""
-    if not actual_base or not actual_base.startswith("loop/"):
-        return False
-    explicit = issue.get("baseline_branch")
-    if isinstance(explicit, str) and explicit.strip():
-        return actual_base == explicit.strip()
-    prefix = f"loop/{encode_repo_path(issue['repo'])}-{issue['number']}"
-    return actual_base == prefix or actual_base.startswith(f"{prefix}-")
+    """Validate that a non-empty `actual_base` exactly matches the issue's `loop/*` demand baseline."""
+    expected_base = _expected_issue_base_branch(issue)
+    return bool(actual_base) and actual_base.startswith("loop/") and actual_base == expected_base
 
 
 def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
