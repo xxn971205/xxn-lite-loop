@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xxn-lite-loop"
+version = "3.0.0a0"
+description = "Git-issue-backed multi-session workflow loop engine and CLI"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+loop = "xxn_lite_loop.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xxn_lite_loop"]
+
+[tool.uv]
+package = true
