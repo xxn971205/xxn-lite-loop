@@ -13,7 +13,12 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
-from gate.run import check_checker_boundary
+from gate.run import (
+    EXHAUSTIVE_SCRIPT,
+    REPO_ROOT,
+    check_checker_boundary,
+    check_exhaustive_boundary,
+)
 from xxn_lite_loop.engine import METHODS_REPO_DIR
 from xxn_lite_loop.schema import (
     canonicalize_posix_path,
@@ -464,6 +469,80 @@ class TestCheckerBoundary(unittest.TestCase):
                     errs = check_checker_boundary(checker_dir)
                     self.assertTrue(errs, f"expected boundary error for {label}")
                     self.assertIn(expected_token, "\n".join(errs))
+
+
+class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
+    def test_real_explore_script_passes_boundary_check(self) -> None:
+        self.assertEqual(check_exhaustive_boundary(EXHAUSTIVE_SCRIPT), [])
+
+    def test_valid_exhaustive_imports_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "explore.py"
+            script.write_text(
+                (
+                    "from __future__ import annotations\n"
+                    "import json\n"
+                    "from pathlib import Path\n"
+                    "from gate.checker.indep_checker import check_after_next\n"
+                    "from xxn_lite_loop.store import FakeForge\n"
+                    "from xxn_lite_loop import store\n"
+                    "import xxn_lite_loop.store\n"
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_exhaustive_boundary(script), [])
+
+    def test_missing_exhaustive_script_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            errs = check_exhaustive_boundary(Path(tmp) / "missing_explore.py")
+            self.assertTrue(errs)
+
+    def test_forbidden_exhaustive_imports_rejected(self) -> None:
+        cases = [
+            ("import xxn_lite_loop.engine", "import xxn_lite_loop.engine\n", "xxn_lite_loop.engine"),
+            ("from xxn_lite_loop.engine import fold_issue", "from xxn_lite_loop.engine import fold_issue\n", "xxn_lite_loop.engine"),
+            ("from xxn_lite_loop.loop import main", "from xxn_lite_loop.loop import main\n", "xxn_lite_loop.loop"),
+            ("from xxn_lite_loop.schema import ValidationError", "from xxn_lite_loop.schema import ValidationError\n", "xxn_lite_loop.schema"),
+            ("import xxn_lite_loop", "import xxn_lite_loop\n", "xxn_lite_loop"),
+            ("from xxn_lite_loop import engine", "from xxn_lite_loop import engine\n", "engine"),
+            ("bare import engine", "import engine\n", "engine"),
+            ("import gate", "import gate\n", "gate"),
+            ("import gate.scenarios.run_scenarios", "import gate.scenarios.run_scenarios\n", "gate.scenarios.run_scenarios"),
+            ("from gate.scenarios import run_scenarios", "from gate.scenarios import run_scenarios\n", "gate.scenarios"),
+            ("from gate import scenarios", "from gate import scenarios\n", "scenarios"),
+            ("from gate import run", "from gate import run\n", "run"),
+            ("third-party package", "import requests\n", "requests"),
+            ("relative import", "from . import helper\n", "相对导入"),
+        ]
+        for label, src, expected_token in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    script = Path(tmp) / "explore.py"
+                    script.write_text(src, encoding="utf-8")
+                    errs = check_exhaustive_boundary(script)
+                    self.assertTrue(errs, f"expected boundary error for {label}")
+                    self.assertIn(expected_token, "\n".join(errs))
+
+    def test_gate_run_list_shows_profiles_and_lanes(self) -> None:
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "gate" / "run.py"), "--list"],
+            cwd=str(REPO_ROOT),
+            env={
+                **os.environ,
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("fast     -> boundary, unit, checker, core-scenarios", res.stdout)
+        self.assertIn("full     -> boundary, unit, checker, scenarios, exhaustive", res.stdout)
+        for lane in ("boundary", "unit", "checker", "core-scenarios", "scenarios", "exhaustive"):
+            self.assertIn(f"  {lane}", res.stdout)
 
 
 if __name__ == "__main__":
