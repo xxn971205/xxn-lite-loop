@@ -114,6 +114,24 @@ def _require_workdir_ctx(cwd: str) -> Any:
 # Local Write Log & Pre-Action Reconciliation (re-exported from write_log.py)
 # ---------------------------------------------------------------------------
 
+def _resolve_write_log(
+    write_log: WriteLogStore | None = None,
+    *,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+) -> WriteLogStore:
+    if write_log is not None:
+        return write_log
+    resolved_fallback = fallback_dir
+    if resolved_fallback is None and forge is not None:
+        getter = getattr(forge, "local_fallback_dir", None)
+        if callable(getter):
+            candidate = getter()
+            if candidate is not None:
+                resolved_fallback = Path(candidate)
+    return JsonlWriteLogStore(fallback_dir=resolved_fallback)
+
+
 def _write_log_path(*, fallback_dir: Path | None = None) -> Path:
     return write_log_path(fallback_dir=fallback_dir)
 
@@ -125,9 +143,10 @@ def _append_write_log(
     *,
     write_log: WriteLogStore | None = None,
     fallback_dir: Path | None = None,
+    forge: Any | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    store = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=fallback_dir)
+    store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
     return store.append(issue_ref, comment, rec, extra=extra)
 
 
@@ -136,8 +155,9 @@ def _load_write_log(
     *,
     write_log: WriteLogStore | None = None,
     fallback_dir: Path | None = None,
+    forge: Any | None = None,
 ) -> dict[int, dict[str, Any]]:
-    store = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=fallback_dir)
+    store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
     return store.load_issue_entries(issue_ref)
 
 
@@ -667,6 +687,9 @@ def record_entry(
                         f"路线档位自动只升不降（当前 {old_tier!r} -> {new_tier!r}），降档必须先由用户同意 ask:降档:{new_tier}:*（R5-P3）"
                     )
 
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    wl_store.verify_writable()
+
     if dry_run:
         return {"url": "", "key": rec["key"], "status": "校验通过", "dedup": False, "record": rec}
 
@@ -683,7 +706,7 @@ def record_entry(
 
     rendered = render_record_comment(issue["title"], rec, body)
     comment = forge.add_comment(issue_ref, owner, rendered)
-    _append_write_log(issue_ref, comment, rec, write_log=write_log)
+    _append_write_log(issue_ref, comment, rec, write_log=wl_store)
     # R5-H5: DO NOT auto-mark host session as exited on receipt/ruling! Host stays "running" until `loop stop`.
     if not skip_sync:
         _sync_labels_and_ledger(forge, issue_ref, owner)
@@ -735,7 +758,9 @@ def cmd_new(
             {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
         ),
     }
-    # Pre-validate atomically before creating issue
+    # Pre-validate atomically before creating issue (including local write-log integrity)
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    wl_store.verify_writable()
     validate_record(dict(intake_fields), f"新建需求 {args.repo}")
 
     issue = forge.create_issue(
@@ -928,7 +953,7 @@ def cmd_record(
                     p_fields["repro"] = str(repro_v)
                 p_body = str(repro_v or f"用户验收发现问题 {pid}")
                 # Dry-run validate every problem before writing anything
-                record_entry(forge, config, issue_ref, "problem", p_fields, p_body, cwd=cwd, dry_run=True)
+                record_entry(forge, config, issue_ref, "problem", p_fields, p_body, cwd=cwd, dry_run=True, write_log=write_log)
                 bundled_problems.append((p_fields, p_body))
 
             # Dry-run validate confirm itself before writing any problem!
@@ -942,6 +967,7 @@ def cmd_record(
                 cwd=cwd,
                 allow_auto_pref=allow_auto_pref,
                 dry_run=True,
+                write_log=write_log,
             )
 
     for p_fields, p_body in bundled_problems:
@@ -1387,23 +1413,25 @@ def cmd_receipt(
             review_limit_hit=rev_lim_hit,
         )
 
-    # 5. Atomic commit: all validations passed! Write bundled records + receipt directly (no intermediate orphan fold)
+    # 5. Atomic commit: all validations passed! Verify write-log integrity BEFORE any platform mutation
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    wl_store.verify_writable()
     issue = forge.get_issue(issue_ref)
     if not is_late:
         if design_fields is not None and design_content is not None:
             forge.update_issue(issue_ref, body=design_content)
             d_rec = {"v": 1, "kind": "design", "by": ctx.role, "at": now_iso(), **design_fields}
             c_d = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], d_rec, design_body_msg))
-            _append_write_log(issue_ref, c_d, d_rec, write_log=write_log)
+            _append_write_log(issue_ref, c_d, d_rec, write_log=wl_store)
         for rf, r_summary in review_items:
             c_r = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], rf, r_summary))
-            _append_write_log(issue_ref, c_r, rf, write_log=write_log)
+            _append_write_log(issue_ref, c_r, rf, write_log=wl_store)
         for pf, p_body in problem_items:
             c_p = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], pf, p_body))
-            _append_write_log(issue_ref, c_p, pf, write_log=write_log)
+            _append_write_log(issue_ref, c_p, pf, write_log=wl_store)
 
     comment = forge.add_comment(issue_ref, owner, render_record_comment(issue["title"], receipt_check_rec, body))
-    _append_write_log(issue_ref, comment, receipt_check_rec, write_log=write_log)
+    _append_write_log(issue_ref, comment, receipt_check_rec, write_log=wl_store)
     _sync_labels_and_ledger(forge, issue_ref, owner)
     print(f"{comment['url']}\t新记")
     return 0
@@ -1670,7 +1698,7 @@ def cmd_design(
     body_msg = f"更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
 
     # Atomicity: dry-run validate BEFORE mutating issue["body"]!
-    record_entry(forge, config, args.issue, "design", fields, body_msg, cwd=cwd, dry_run=True)
+    record_entry(forge, config, args.issue, "design", fields, body_msg, cwd=cwd, dry_run=True, write_log=write_log)
 
     forge.update_issue(args.issue, body=content)
     res = record_entry(
@@ -1835,7 +1863,8 @@ def cmd_merge(
         raise ValidationError(f"未找到单元 {ua_key} 的 attempt 记录")
 
     # 5.10 ① 本机写入日志与本需求记录对账（ID + 内容摘要）
-    mismatches = reconcile_issue_write_log(issue, owner, write_log=write_log)
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store)
     if mismatches:
         bell_res = _record_reconcile_mismatch_bell(
             forge,
@@ -2042,8 +2071,9 @@ def cmd_close(
         refs = []
 
     issue = forge.get_issue(issue_ref)
-    # 5.1/5.2 D1 (R4-I3): 记收尾前先拿本机写入日志核对本需求全部记录
-    mismatches = reconcile_issue_write_log(issue, owner, write_log=write_log)
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    # 5.1/5.2 D1 (R4-I3): Read-only pre-check first so rc=1 rejections never mutate write-log.jsonl
+    mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store, record_duplicates=False)
     if mismatches:
         if ctx.role == "调度":
             bell_res = _record_reconcile_mismatch_bell(
@@ -2053,7 +2083,7 @@ def cmd_close(
                 "close",
                 mismatches,
                 cwd,
-                write_log=write_log,
+                write_log=wl_store,
             )
             print(
                 json.dumps(
@@ -2078,6 +2108,9 @@ def cmd_close(
                 "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
                 + "；".join(d1_errs)
             )
+
+    # All pre-checks passed; persist any provable duplicate_delivery marks before writing close record
+    reconcile_issue_write_log(issue, owner, write_log=wl_store, record_duplicates=True)
 
     cur = current_stage_obj(folded)
     at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
@@ -2307,7 +2340,8 @@ def cmd_patrol(
         folded = fold_issue(iss, owner)
 
         # R5-R7: Patrol reuses bidirectional write-log reconciliation + body hash + host contradiction checks
-        reconcile_issues: list[dict[str, Any]] = list(reconcile_issue_write_log(iss, owner, write_log=write_log))
+        wl_store = _resolve_write_log(write_log, forge=forge)
+        reconcile_issues: list[dict[str, Any]] = list(reconcile_issue_write_log(iss, owner, write_log=wl_store))
         if folded.design is not None:
             actual_body_hash = hashlib.sha256((iss.get("body") or "").encode("utf-8")).hexdigest()[:12]
             if actual_body_hash != folded.design.get("hash"):
@@ -3177,7 +3211,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_next(args, forge, config)
         if args.cmd == "where":
             return cmd_where(args, forge, config)
-    except (ValidationError, KeyError, ValueError, FileNotFoundError) as exc:
+    except (ValidationError, WriteLogCorruptedError, KeyError, ValueError, FileNotFoundError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0

@@ -25,6 +25,7 @@ if str(SRC_DIR) not in sys.path:
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import write_log as wl  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import (  # noqa: E402
     JsonlWriteLogStore,
     WriteLogCorruptedError,
@@ -155,6 +156,51 @@ class TestWriteLogDurabilityAndReconciliation(unittest.TestCase):
         with self.assertRaises(WriteLogCorruptedError):
             self.store.append_entry({"issue": "o/r#1", "comment_id": 4, "key": "run:2", "kind": "run", "digest": "d", "at": "t"})
 
+    def test_b6_single_os_write_no_second_write_and_rollback_on_short_write(self) -> None:
+        entry1 = {"issue": "o/r#1", "comment_id": 1, "key": "intake", "kind": "intake", "digest": "a", "at": "t"}
+        self.store.append_entry(entry1)
+        before_bytes = self.log_file.read_bytes()
+
+        real_os_write = os.write
+        write_calls = 0
+
+        def _short_write(fd: int, data: bytes) -> int:
+            nonlocal write_calls
+            write_calls += 1
+            partial = data[: max(1, len(data) // 2)]
+            return real_os_write(fd, partial)
+
+        with mock.patch.object(wl.os, "write", side_effect=_short_write):
+            with self.assertRaises(OSError):
+                self.store.append_entry(
+                    {"issue": "o/r#1", "comment_id": 2, "key": "run:1", "kind": "run", "digest": "b", "at": "t"}
+                )
+
+        self.assertEqual(write_calls, 1, "B6 requires single os.write without second-write stitching")
+        self.assertEqual(self.log_file.read_bytes(), before_bytes, "short write must roll back cleanly")
+
+    def test_compat_forge_arg_uses_forge_fallback_dir_on_windows_sim(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX Windows-path simulation check")
+        store_dir = self.root / "isolated-forge"
+        store_dir.mkdir()
+        forge = FakeForge(store_dir / ".fake-forge.json")
+        iss = forge.create_issue("o/r", "WinSim", "body", "alice", labels=["loop"])
+        rec = {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on", "at": "2026-01-01T00:00:00Z"}
+        comment = forge.add_comment(iss["ref"], "alice", render_record_comment("WinSim", rec, "开工"))
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": r"C:\Users\alice\.xxn-loop"}):
+            loop_mod._append_write_log(iss["ref"], comment, rec, forge=forge)
+            self.assertTrue((store_dir / "write-log.jsonl").is_file())
+            self.assertEqual(reconcile_issue_write_log(forge.get_issue(iss["ref"]), "alice", forge=forge), [])
+
+            # Delete platform comment -> compat forge= call MUST detect missing platform comment
+            forge.data["repos"]["o/r"]["issues"]["1"]["comments"].clear()
+            forge.save()
+            mismatches = reconcile_issue_write_log(forge.get_issue(iss["ref"]), "alice", forge=forge)
+            self.assertEqual(len(mismatches), 1)
+            self.assertIn("平台上缺失本机已记录的评论", mismatches[0]["reason"])
+
     def test_duplicate_delivery_classification_positive_and_negative(self) -> None:
         owner = "alice"
         base_rec = {
@@ -240,12 +286,15 @@ class TestCrossPlatformIssueLock(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
             p1 = issue_lock_path("Org/Repo#42")
             p2 = issue_lock_path(" org/repo#42 ")
+            p3 = issue_lock_path("org/repo#0042")
             self.assertEqual(p1, p2)
+            self.assertEqual(p1, p3)
+            self.assertEqual(issue_lock_path("grp/proj!1"), issue_lock_path("GRP/PROJ!01"))
             self.assertEqual(p1.parent, self.home.resolve() / "locks")
             self.assertTrue(p1.name.endswith(".lock"))
 
             with issue_lock("Org/Repo#42") as outer:
-                with issue_lock("org/repo#42") as inner:
+                with issue_lock("org/repo#042") as inner:
                     self.assertEqual(outer, inner)
 
     def test_in_process_multithread_mutual_exclusion(self) -> None:
@@ -303,28 +352,183 @@ with issue_lock("o/r#77"):
             proc.wait(timeout=10.0)
             self.assertEqual(proc.returncode, 0)
 
+    def test_cross_process_lock_respects_timeout_seconds(self) -> None:
+        acquired_flag = self.home / "timeout_child_acquired.txt"
+        child_code = f"""
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(SRC_DIR)!r})
+os.environ["XXN_LOOP_HOME"] = {str(self.home)!r}
+from xxn_lite_loop.write_log import issue_lock
+with issue_lock("o/r#88"):
+    Path({str(acquired_flag)!r}).write_text("locked", encoding="utf-8")
+    time.sleep(0.45)
+"""
+        proc = subprocess.Popen([sys.executable, "-c", child_code])
+        try:
+            deadline = time.monotonic() + 10.0
+            while not acquired_flag.exists():
+                self.assertLess(time.monotonic(), deadline, "child process did not acquire lock in time")
+                time.sleep(0.01)
+
+            t0 = time.monotonic()
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with self.assertRaises(TimeoutError):
+                    with issue_lock("o/r#88", timeout_seconds=0.05):
+                        pass
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.35, f"expected prompt timeout, waited {elapsed:.3f}s")
+        finally:
+            proc.wait(timeout=10.0)
+            self.assertEqual(proc.returncode, 0)
+
     def test_windows_msvcrt_lock_retry_and_unlock_contract(self) -> None:
         calls: list[tuple[int, int, int]] = []
         state = {"attempts": 0}
 
         def _fake_locking(fd: int, mode: int, nbytes: int) -> None:
             calls.append((fd, mode, nbytes))
-            if mode == 1:
+            if mode == 2:
                 state["attempts"] += 1
                 if state["attempts"] == 1:
                     raise OSError(errno.EDEADLK, "resource deadlock")
 
-        fake_msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=_fake_locking)
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_fake_locking)
         fd = os.open(str(self.home / "win.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             with mock.patch.object(wl.os, "name", "nt"), mock.patch.object(wl, "msvcrt", fake_msvcrt, create=True):
-                wl._lock_fd(fd, timeout_seconds=2.0)
+                wl._lock_fd(fd, deadline=time.monotonic() + 2.0)
                 wl._unlock_fd(fd)
         finally:
             os.close(fd)
 
         self.assertEqual(state["attempts"], 2)
-        self.assertEqual([mode for _, mode, _ in calls], [1, 1, 0])
+        self.assertEqual([mode for _, mode, _ in calls], [2, 2, 0])
+
+        # Also verify Windows non-blocking timeout raises TimeoutError promptly
+        def _always_busy(fd: int, mode: int, nbytes: int) -> None:
+            if mode == 2:
+                raise OSError(errno.EACCES, "locked")
+
+        busy_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_always_busy)
+        fd2 = os.open(str(self.home / "win-busy.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            with mock.patch.object(wl.os, "name", "nt"), mock.patch.object(wl, "msvcrt", busy_msvcrt, create=True):
+                with self.assertRaises(TimeoutError):
+                    wl._lock_fd(fd2, deadline=time.monotonic() + 0.03)
+        finally:
+            os.close(fd2)
+
+
+class TestWriteLogCliRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "loop-home"
+        self.partner_dir = self.home / "roles" / "搭档"
+        self.partner_dir.mkdir(parents=True)
+        self.store_path = self.root / ".fake-forge.json"
+        self.config_path = self.root / ".loop-config.json"
+        self.config_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_cli(self, *cli_args: str, cwd: Path | None = None) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        prev_cwd = os.getcwd()
+        argv = ["--store", str(self.store_path), "--config", str(self.config_path), *cli_args]
+        try:
+            os.chdir(cwd or self.partner_dir)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
+                    rc = loop_mod.main(argv)
+        finally:
+            os.chdir(prev_cwd)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_corrupted_interior_log_rejects_cli_writes_with_zero_platform_mutation(self) -> None:
+        forge = FakeForge(self.store_path)
+        iss = forge.create_issue("o/r", "Existing", "body", "alice", labels=["loop"])
+        intake_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": {"需求说明": "正文"},
+            "at": "2026-01-01T00:00:00Z",
+        }
+        c1 = forge.add_comment(iss["ref"], "alice", render_record_comment("Existing", intake_rec, "登记"))
+        log_path = self.home / "write-log.jsonl"
+        line1 = json.dumps(
+            {"issue": iss["ref"], "comment_id": c1["id"], "key": "intake", "kind": "intake", "digest": content_digest(c1["body"]), "at": "t"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        line3 = json.dumps(
+            {"issue": iss["ref"], "comment_id": 999, "key": "run:9", "kind": "run", "digest": "x", "at": "t"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        log_path.write_bytes(line1 + b"\n" + b'{"corrupted_mid":\n' + line3 + b"\n")
+
+        # 1) `loop new` must fail rc=1 with ZERO new issues created
+        intake_md = self.root / "intake.md"
+        intake_md.write_text("---\nsource: 用户\nrepos:\n  - o/r\n---\n新需求正文\n", encoding="utf-8")
+        rc1, _, err1 = self._run_cli("new", "--repo", "o/r", "--title", "ShouldNotCreate", "--file", str(intake_md))
+        self.assertEqual(rc1, 1)
+        self.assertIn("损坏", err1)
+        forge.reload()
+        self.assertEqual(list(forge.data["repos"]["o/r"]["issues"].keys()), ["1"])
+
+        # 2) `loop record run` and its retry must both fail rc=1 with ZERO new comments (never return `已存在`)
+        run_md = self.root / "run.md"
+        run_md.write_text("---\nstate: on\n---\n开工\n", encoding="utf-8")
+        before_comments = len(forge.get_issue(iss["ref"])["comments"])
+        for _ in range(2):
+            rc2, out2, err2 = self._run_cli("record", "run", "--issue", iss["ref"], "--file", str(run_md))
+            self.assertEqual(rc2, 1)
+            self.assertNotIn("已存在", out2)
+            self.assertIn("损坏", err2)
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(iss["ref"])["comments"]), before_comments)
+
+    def test_close_rejected_by_d1_precheck_does_not_append_duplicate_delivery(self) -> None:
+        forge = FakeForge(self.store_path)
+        iss = forge.create_issue("o/r", "ClosePrecheck", "body", "alice", labels=["loop"])
+        intake_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": {"需求说明": "正文"},
+            "at": "2026-01-01T00:00:00Z",
+        }
+        c1 = forge.add_comment(iss["ref"], "alice", render_record_comment("ClosePrecheck", intake_rec, "登记"))
+        rev_base = {
+            "v": 1, "kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1",
+            "attempt": 1, "round": 1, "result": "通过", "refs": ["brief:3.1#1"],
+        }
+        c_primary = forge.add_comment(
+            iss["ref"], "alice", render_record_comment("ClosePrecheck", {**rev_base, "at": "2026-01-01T00:02:00Z"}, "评审通过")
+        )
+        # Add a provable duplicate_delivery comment on platform
+        forge.add_comment(
+            iss["ref"], "alice", render_record_comment("ClosePrecheck", {**rev_base, "at": "2026-01-01T00:00:10Z"}, "评审通过")
+        )
+
+        store = JsonlWriteLogStore(self.home / "write-log.jsonl")
+        store.append(iss["ref"], c1, intake_rec)
+        store.append(
+            iss["ref"],
+            c_primary,
+            {**rev_base, "at": "2026-01-01T00:02:00Z"},
+            extra={
+                "semantic_hash": comment_semantic_hash(c_primary),
+                "pre_write_max_comment_id": c1["id"],
+                "brief_key": f"{iss['ref']}:brief:3.1#1",
+            },
+        )
+        before_log = (self.home / "write-log.jsonl").read_bytes()
+
+        # D1 is NOT satisfied (no plan/stages done), so `loop close --result 完成` MUST return rc=1 with ZERO log growth
+        rc, _, err = self._run_cli("close", "--issue", iss["ref"], "--result", "完成", "--reason", "尝试过早收尾")
+        self.assertEqual(rc, 1)
+        self.assertIn("D1", err)
+        self.assertEqual((self.home / "write-log.jsonl").read_bytes(), before_log)
 
 
 if __name__ == "__main__":

@@ -71,8 +71,14 @@ def write_log_path(*, fallback_dir: Path | None = None) -> Path:
 
 
 def canonical_issue_lock_key(issue_ref: str) -> str:
-    """Normalize an issue reference into a stable lock key."""
-    return re.sub(r"\s+", "", issue_ref.strip()).lower()
+    """Normalize an issue reference into a stable lock key (including integer issue numbers)."""
+    compact = re.sub(r"\s+", "", issue_ref.strip()).lower()
+    for sep in ("#", "!"):
+        if sep in compact:
+            repo_part, num_part = compact.rsplit(sep, 1)
+            if repo_part and num_part.isascii() and num_part.isdigit():
+                return f"{repo_part}{sep}{int(num_part)}"
+    return compact
 
 
 def issue_lock_path(issue_ref: str, *, fallback_dir: Path | None = None) -> Path:
@@ -99,22 +105,31 @@ def _get_path_rlock(resolved: Path) -> threading.RLock:
         return rlock
 
 
-def _lock_fd(fd: int, *, timeout_seconds: float = 60.0) -> None:
+def _lock_fd(fd: int, *, deadline: float) -> None:
     if os.name != "nt":
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return
-    deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out acquiring POSIX file lock") from exc
+                time.sleep(min(0.01, remaining))
     while True:
         os.lseek(fd, 0, os.SEEK_SET)
         try:
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
             return
         except OSError as exc:
             if exc.errno not in (errno.EDEADLK, errno.EACCES, errno.EAGAIN):
                 raise
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"timed out acquiring Windows file lock after {timeout_seconds}s") from exc
-            time.sleep(0.05)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out acquiring Windows file lock") from exc
+            time.sleep(min(0.01, remaining))
 
 
 def _unlock_fd(fd: int) -> None:
@@ -132,8 +147,10 @@ def file_lock(lock_path: Path, *, timeout_seconds: float = 60.0) -> Iterator[Pat
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = lock_path.resolve()
     rlock = _get_path_rlock(resolved)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
 
-    if not rlock.acquire(timeout=timeout_seconds):
+    remaining = max(0.0, deadline - time.monotonic())
+    if not rlock.acquire(timeout=remaining):
         raise TimeoutError(f"timed out acquiring in-process file lock for {resolved}")
     depth = _LOCK_DEPTH.get(resolved, 0)
     if depth > 0:
@@ -150,7 +167,7 @@ def file_lock(lock_path: Path, *, timeout_seconds: float = 60.0) -> Iterator[Pat
     locked_os = False
     try:
         fd = os.open(str(lock_path), open_flags, 0o666)
-        _lock_fd(fd, timeout_seconds=timeout_seconds)
+        _lock_fd(fd, deadline=deadline)
         locked_os = True
         _LOCK_DEPTH[resolved] = 1
         yield resolved
@@ -188,7 +205,11 @@ def _parse_jsonl_line(raw_line: bytes) -> dict[str, Any]:
     return obj
 
 
-def _inspect_jsonl_bytes(raw: bytes) -> tuple[list[dict[str, Any]], int | None, str | None]:
+def _inspect_jsonl_bytes(
+    raw: bytes,
+    *,
+    collect_entries: bool = True,
+) -> tuple[list[dict[str, Any]], int | None, str | None]:
     """Parse raw JSONL bytes under B6 durability rules.
 
     Returns `(entries, truncate_offset, trailing_warning)`:
@@ -203,57 +224,72 @@ def _inspect_jsonl_bytes(raw: bytes) -> tuple[list[dict[str, Any]], int | None, 
     entries: list[dict[str, Any]] = []
     pos = 0
     raw_len = len(raw)
-    line_records: list[tuple[int, int, int, bytes, bool]] = []  # (line_no, start, end, content_bytes, has_nl)
     line_no = 0
+    last_good_end = 0
+    truncate_offset: int | None = None
+    warning: str | None = None
+    pending_bad: tuple[int, int, str] | None = None  # (line_no, truncate_offset, reason)
+
     while pos < raw_len:
         line_no += 1
         nl = raw.find(b"\n", pos)
         if nl == -1:
-            line_records.append((line_no, pos, raw_len, raw[pos:], False))
-            pos = raw_len
+            end = raw_len
+            content = raw[pos:]
+            has_nl = False
         else:
-            line_records.append((line_no, pos, nl + 1, raw[pos:nl], True))
-            pos = nl + 1
+            end = nl + 1
+            content = raw[pos:nl]
+            has_nl = True
+        pos = end
 
-    last_non_empty_idx = -1
-    for idx, (_, _, _, content, _) in enumerate(line_records):
-        if content.strip():
-            last_non_empty_idx = idx
-
-    truncate_offset: int | None = None
-    warning: str | None = None
-    last_good_end = 0
-
-    for idx, (lno, start, end, content, has_nl) in enumerate(line_records):
         if not content.strip():
-            if has_nl and truncate_offset is None:
-                last_good_end = end
-            elif not has_nl and truncate_offset is None:
-                truncate_offset = last_good_end
+            if pending_bad is None:
+                if has_nl:
+                    last_good_end = end
+                else:
+                    truncate_offset = last_good_end
             continue
-        is_trailing = idx == last_non_empty_idx
+
+        if pending_bad is not None:
+            bad_lno, _, bad_reason = pending_bad
+            raise WriteLogCorruptedError(
+                f"write-log.jsonl 中间第 {bad_lno} 行已损坏，无法解析：{bad_reason}"
+            )
+
         try:
             obj = _parse_jsonl_line(content)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            if is_trailing:
-                truncate_offset = last_good_end
-                warning = f"write-log.jsonl 末尾第 {lno} 行不完整，已视为未写入并将在下次追加前截断：{exc}"
-                break
-            raise WriteLogCorruptedError(
-                f"write-log.jsonl 中间第 {lno} 行已损坏，无法解析：{exc}"
-            ) from exc
+            pending_bad = (line_no, last_good_end, str(exc))
+            continue
 
         if not has_nl:
-            # Syntactically valid JSON without trailing newline is still an unterminated trailing write;
-            # treat as incomplete trailing fragment under B6 so we never append onto the same line.
             truncate_offset = last_good_end
-            warning = f"write-log.jsonl 末尾第 {lno} 行缺少换行符，已视为未写入并将在下次追加前截断"
+            warning = f"write-log.jsonl 末尾第 {line_no} 行缺少换行符，已视为未写入并将在下次追加前截断"
             break
 
-        entries.append(obj)
+        if collect_entries:
+            entries.append(obj)
         last_good_end = end
 
+    if pending_bad is not None:
+        bad_lno, bad_offset, bad_reason = pending_bad
+        truncate_offset = bad_offset
+        warning = f"write-log.jsonl 末尾第 {bad_lno} 行不完整，已视为未写入并将在下次追加前截断：{bad_reason}"
+
     return entries, truncate_offset, warning
+
+
+def _resolve_compat_fallback_dir(fallback_dir: Path | None, forge: Any | None) -> Path | None:
+    if fallback_dir is not None:
+        return Path(fallback_dir)
+    if forge is not None:
+        getter = getattr(forge, "local_fallback_dir", None)
+        if callable(getter):
+            resolved = getter()
+            if resolved is not None:
+                return Path(resolved)
+    return None
 
 
 @runtime_checkable
@@ -262,6 +298,8 @@ class WriteLogStore(Protocol):
 
     @property
     def path(self) -> Path: ...
+
+    def verify_writable(self) -> None: ...
 
     def append(
         self,
@@ -296,6 +334,14 @@ class JsonlWriteLogStore:
     def _lock_file_path(self, target: Path) -> Path:
         return target.parent / f"{target.name}.lock"
 
+    def verify_writable(self) -> None:
+        """Fail fast before any remote platform write if the existing log has corrupted interior lines."""
+        target = self.path
+        if not target.exists():
+            return
+        raw = target.read_bytes()
+        _inspect_jsonl_bytes(raw, collect_entries=False)
+
     def append_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Under lock, truncate any trailing incomplete half-line, then single-write + fsync the new entry."""
         target = self.path
@@ -314,24 +360,36 @@ class JsonlWriteLogStore:
                         break
                     chunks.append(chunk)
                 raw = b"".join(chunks)
-                _, truncate_offset, warning = _inspect_jsonl_bytes(raw)
+                _, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=False)
                 if warning:
                     self.last_warnings.append(warning)
                     print(f"WARNING: {warning}", file=sys.stderr)
                 if truncate_offset is not None:
                     os.ftruncate(fd, truncate_offset)
                     os.fsync(fd)
-                    os.lseek(fd, truncate_offset, os.SEEK_SET)
+                    pre_append_offset = truncate_offset
                 else:
-                    os.lseek(fd, 0, os.SEEK_END)
+                    pre_append_offset = len(raw)
 
-                view = memoryview(payload)
-                written = 0
-                while written < len(payload):
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise OSError("short write while appending to write-log.jsonl")
-                    written += n
+                os.lseek(fd, pre_append_offset, os.SEEK_SET)
+                try:
+                    written = os.write(fd, payload)
+                except OSError:
+                    try:
+                        os.ftruncate(fd, pre_append_offset)
+                        os.fsync(fd)
+                    except OSError:
+                        pass
+                    raise
+                if written != len(payload):
+                    try:
+                        os.ftruncate(fd, pre_append_offset)
+                        os.fsync(fd)
+                    except OSError:
+                        pass
+                    raise OSError(
+                        f"incomplete single write to write-log.jsonl: wrote {written} of {len(payload)} bytes"
+                    )
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -466,8 +524,8 @@ def reconcile_issue_write_log(
     2) Local write-log -> Platform: every logged non-voided, non-ledger comment_id for this issue must still exist
        on the platform issue comments.
     """
-    del forge  # Accepted for signature compatibility only; storage is resolved via write_log/fallback_dir.
-    store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=fallback_dir)
+    resolved_fallback = _resolve_compat_fallback_dir(fallback_dir, forge)
+    store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=resolved_fallback)
     issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
 
     voided_ids: set[int] = set()
