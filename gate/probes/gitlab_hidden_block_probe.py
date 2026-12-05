@@ -404,7 +404,7 @@ def build_default_probe_payload(nonce: str | None = None) -> dict[str, Any]:
             "title": "GitLab 隐藏数据块往返实测",
             "items": [
                 {"name": "中文条目", "ok": True},
-                {"name": "special_chars", "value": 'quote="双" \'single\' backslash=\\ amp=& lt=< gt=>'},
+                {"name": "special_chars", "value": 'quote="双" \'single\' backslash=\\ amp=& lt=< gt=> comment_end=-->'},
             ],
             "multiline_note": "第一行：状态同步\n第二行：换行与缩进\t保留测试",
         },

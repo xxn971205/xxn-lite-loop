@@ -156,14 +156,16 @@ def check_checker_boundary(checker_dir: Path) -> list[str]:
 def _is_allowed_exhaustive_module(module_name: str) -> bool:
     if module_name == "xxn_lite_loop.store" or module_name.startswith("xxn_lite_loop.store."):
         return True
+    if module_name == "gate.checker" or module_name.startswith("gate.checker."):
+        return True
     root = module_name.split(".", 1)[0]
-    if root == "xxn_lite_loop":
+    if root in {"xxn_lite_loop", "gate"}:
         return False
-    return root in STDLIB_ALLOWED or root == "gate"
+    return root in STDLIB_ALLOWED
 
 
 def check_exhaustive_boundary(exhaustive_script: Path) -> list[str]:
-    """Validate that gate/exhaustive/explore.py imports only stdlib, gate, and xxn_lite_loop.store."""
+    """Validate that gate/exhaustive/explore.py imports only stdlib, gate.checker, and xxn_lite_loop.store."""
     script_path = Path(exhaustive_script)
     errors: list[str] = []
 
@@ -182,7 +184,7 @@ def check_exhaustive_boundary(exhaustive_script: Path) -> list[str]:
             for alias in node.names:
                 if not _is_allowed_exhaustive_module(alias.name):
                     errors.append(
-                        f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{alias.name}'（仅允许标准库、gate 与 xxn_lite_loop.store）"
+                        f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{alias.name}'（仅允许标准库、gate.checker 与 xxn_lite_loop.store）"
                     )
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
@@ -195,16 +197,22 @@ def check_exhaustive_boundary(exhaustive_script: Path) -> list[str]:
                         errors.append(
                             f"{label}:{node.lineno}: 穷举器禁止从 xxn_lite_loop 导入 '{alias.name}'（仅允许 store）"
                         )
+            elif mod == "gate":
+                for alias in node.names:
+                    if alias.name != "checker":
+                        errors.append(
+                            f"{label}:{node.lineno}: 穷举器禁止从 gate 导入 '{alias.name}'（仅允许 checker）"
+                        )
             elif mod:
                 if not _is_allowed_exhaustive_module(mod):
                     errors.append(
-                        f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{mod}'（仅允许标准库、gate 与 xxn_lite_loop.store）"
+                        f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{mod}'（仅允许标准库、gate.checker 与 xxn_lite_loop.store）"
                     )
             else:
                 for alias in node.names:
                     if not _is_allowed_exhaustive_module(alias.name):
                         errors.append(
-                            f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{alias.name}'（仅允许标准库、gate 与 xxn_lite_loop.store）"
+                            f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{alias.name}'（仅允许标准库、gate.checker 与 xxn_lite_loop.store）"
                         )
 
     return errors

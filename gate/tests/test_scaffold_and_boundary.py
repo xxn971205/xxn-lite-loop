@@ -506,6 +506,11 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             ("import xxn_lite_loop", "import xxn_lite_loop\n", "xxn_lite_loop"),
             ("from xxn_lite_loop import engine", "from xxn_lite_loop import engine\n", "engine"),
             ("bare import engine", "import engine\n", "engine"),
+            ("import gate", "import gate\n", "gate"),
+            ("import gate.scenarios.run_scenarios", "import gate.scenarios.run_scenarios\n", "gate.scenarios.run_scenarios"),
+            ("from gate.scenarios import run_scenarios", "from gate.scenarios import run_scenarios\n", "gate.scenarios"),
+            ("from gate import scenarios", "from gate import scenarios\n", "scenarios"),
+            ("from gate import run", "from gate import run\n", "run"),
             ("third-party package", "import requests\n", "requests"),
             ("relative import", "from . import helper\n", "相对导入"),
         ]

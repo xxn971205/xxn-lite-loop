@@ -25,8 +25,8 @@
 ## 重跑
 
 ```sh
-python3 exhaustive/explore.py --quick
-python3 exhaustive/explore.py
+uv run --locked python gate/exhaustive/explore.py --quick
+uv run --locked python gate/exhaustive/explore.py
 ```
 
 `--campaign` 可重复指定检查点，`--jobs` 和 `--seconds` 可调整预算。设置 `LOOP_EXPLORE_PROGRESS=1` 在标准错误查看各检查点进度。标准输出第一行是统计 JSON，后续行保留各类失败的最短路径。
