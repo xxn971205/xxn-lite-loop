@@ -1,0 +1,2837 @@
+"""Inject bad histories directly into a fake forge; never execute the engine.
+
+Run: python3 checker/test_counterexamples.py
+"""
+import ast
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from collections import Counter
+from pathlib import Path
+
+import indep_checker as checker
+from indep_checker import CheckerViolation, _Issue, _problem_snapshot, check_after_next, check_after_write
+
+HERE = Path(__file__).resolve().parent
+REF = "o/repo#1"
+OWNER = "owner"
+DEFAULT_BY = {"plan":"搭档", "run":"搭档", "brief":"调度", "receipt":"阶段",
+              "review":"阶段", "problem":"阶段", "ruling":"裁决", "ask":"调度",
+              "confirm":"用户", "patrol":"巡检", "bell":"调度", "stopped":"调度",
+              "merge":"调度", "close":"搭档", "design":"搭档", "follow":"搭档", "void":"搭档"}
+COUNTS = Counter()
+
+
+class Fixture:
+    def __init__(self, test, repo="o/repo", number=1):
+        tmp = tempfile.TemporaryDirectory(prefix=".checker-test-", dir=HERE)
+        test.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.repo, self.number = repo, number
+        self.ref = f"{repo}#{number}"
+        self.issue = {"repo":repo, "number":number, "ref":self.ref, "assignee":OWNER,
+                      "assignees":[OWNER], "labels":["loop"], "state":"open",
+                      "comments":[], "prs":{}, "merged_prs":{}}
+        self.data = {"repos":{repo:{"issues":{str(number):self.issue}}}}
+        self.i = 0
+
+    def add(self, kind, key, stage="", attempt=0, by=None, refs=None, **fields):
+        self.i += 1
+        author=by or DEFAULT_BY[kind]
+        if refs is None and kind in {"design","review","problem"} and author in {"阶段","修复"} and stage and attempt:
+            refs=[f"brief:{stage}#{attempt}"]
+        r={"v":1,"kind":kind,"key":key,"by":author,
+           "stage":stage,"attempt":attempt,"refs":refs or [],"at":"2026-12-05T10:00:00Z"}
+        r.update(fields)
+        self.issue["comments"].append({"id":self.i,"author":OWNER,"body":"<!-- loop:v1 "+json.dumps(r,ensure_ascii=False)+" -->"})
+        return r
+
+    def plan(self, stages, n=1, confirm=None, redo=None, refs=None, limit=3):
+        return self.add("plan",f"plan:v{n}",version=n,stages=[{"id":s,"name":s,"task":"t","done_when":["one"]} for s in stages],
+                        confirm=confirm or {},redo=redo or [],review_limit=limit,refs=refs)
+
+    def directory(self, unit=None, attempt=1, role=None):
+        repo_dir = self.repo.replace("/", "+")
+        encoded = unit.replace(":", "+") if unit is not None else None
+        p = self.home / "roles" / role if role else self.home / "work" / f"{repo_dir}-{self.number}" / f"{encoded}#{attempt}" / repo_dir
+        p.mkdir(parents=True,exist_ok=True)
+        return p
+
+    def brief(self, unit, attempt=1, role=None, done=None, problems=None):
+        role=role or ("跟进" if unit=="跟进" else "复盘" if unit=="6" else "裁决" if unit.startswith("裁决:") else "修复" if unit.startswith("3.修-") else "阶段")
+        fields={"session":role,"title":f"{unit} attempt {attempt}","workdir":str(self.directory(unit,attempt)),"done_when":done or ["one"]}
+        if problems is not None: fields["problems"]=problems
+        return self.add("brief",f"brief:{unit}#{attempt}",unit,attempt,**fields)
+
+    def set_workdir(self, brief, workdir):
+        brief["workdir"] = workdir
+        for comment in self.issue["comments"]:
+            data = json.loads(comment["body"].split("<!-- loop:v1 ", 1)[1].split(" -->", 1)[0])
+            if data.get("key") == brief["key"]:
+                comment["body"] = "<!-- loop:v1 " + json.dumps(brief,ensure_ascii=False) + " -->"
+                return
+        raise AssertionError("brief not found")
+
+    def receipt(self, unit, attempt=1, *, stop=False, **kw):
+        data={"status":"完成","checks":[{"id":"C1","ok":True,"evidence":"ok"}]}
+        data.update(kw)
+        by="修复" if unit.startswith("3.修-") else "复盘" if unit=="6" else "阶段"
+        rec=self.add("receipt",f"receipt:{unit}#{attempt}",unit,attempt,by=by,refs=[f"brief:{unit}#{attempt}"],**data)
+        if stop: self.stopped(unit,attempt)
+        return rec
+
+    def confirm(self, node, unit, attempt=1, by="用户", head=None):
+        extra={"decision":"同意"}
+        if head is not None: extra.update(pr="PR 1",head=head)
+        suffix=f"{unit}#{attempt}"
+        if node=="合并进基线" and head is not None:
+            suffix+=f":{hashlib.sha256(b'PR 1').hexdigest()[:8]}:{head[:8]}"
+        return self.add("confirm",f"confirm:自动:{node}:{suffix}" if by=="偏好" else f"confirm:{node}:{suffix}",unit,attempt,by=by,**extra)
+
+    def patrol(self,unit,attempt=1,finding="上下文过长",n=1):
+        return self.add("patrol",f"patrol:brief:{unit}#{attempt}:{finding}:{n}",unit,attempt,
+                        target=f"brief:{unit}#{attempt}",finding=finding,evidence="e")
+
+    def bell(self,unit,attempt=1,to=None):
+        key=f"stop:{self.ref}:{unit}#{attempt}:reason"
+        return self.add("bell",f"bell:{key}",unit,attempt,refs=[f"brief:{unit}#{attempt}"],
+                        to=to or f"{unit} attempt {attempt}",**{"for":key})
+
+    def stopped(self,unit,attempt=1):
+        brief=f"brief:{unit}#{attempt}"
+        return self.add("stopped",f"stopped:{brief}",unit,attempt,refs=[brief],brief=brief,reason="已确认结束")
+
+    def stop_fail(self,unit,attempt=1):
+        key=f"stop-fail:{self.ref}:{unit}#{attempt}"
+        return self.add("bell",f"bell:{key}",unit,attempt,refs=[f"brief:{unit}#{attempt}"],to="搭档",**{"for":key})
+
+    def host(self,unit,attempt=1,state="running"):
+        self.data.setdefault("sessions",{})[f"{self.ref}:brief:{unit}#{attempt}"]={"state":state,"stop_fail":False}
+
+    def merged(self,unit,attempt=1,head="sha1",present=True):
+        u=f"{unit}#{attempt}"
+        self.issue["merged_prs"][u]={"pr":"PR 1","head":head,"after_comment_id":self.i}
+        if present: self.issue["prs"][u]={"pr":"PR 1","state":"merged","merged":True,"head":head}
+
+    def out(self,actions=None,waiting=None,idle=False,patrol=True):
+        return {"actions":actions or [],"waiting":waiting or [],"idle":idle,"patrol_needed":patrol}
+
+    def action(self,unit,typ="开会话",extra=None):
+        a={"key":f"open:{self.ref}:{unit}#1","type":typ,"issue":self.ref,"unit":unit}
+        if extra: a.update(extra)
+        return a
+
+    def stop_action(self,unit,attempt=1):
+        key=f"stop:{self.ref}:{unit}#{attempt}"
+        return {"key":key,"type":"结束会话","issue":self.ref,"unit":unit,"attempt":attempt,
+                "brief_key":f"{self.ref}:brief:{unit}#{attempt}","record":f"loop stop --action {key}"}
+
+    def wait(self,key="run:1",on="搭档",unit="1"):
+        return {"issue":self.ref,"unit":unit,"on":on,"ref":f"{self.ref}:{key}"}
+
+    def next(self,out,step="test",config=None):
+        check_after_next(self.data,self.home,OWNER,self.ref,out,step,config=config)
+
+    def write(self,rec,argv,cwd=None,extra=None):
+        payload={"rc":0,"record":dict(rec,issue=self.ref)}
+        if extra: payload.update(extra)
+        check_after_write(self.data,self.home,OWNER,argv,cwd or self.directory(role="搭档"),payload,"test")
+
+
+class Counterexamples(unittest.TestCase):
+    def fixture(self): return Fixture(self)
+    def violation(self,code,func):
+        with self.assertRaises(CheckerViolation) as caught: func()
+        self.assertEqual(caught.exception.code,code,str(caught.exception))
+        self.assertEqual(caught.exception.step,"test")
+        COUNTS[(self._testMethodName.split("_")[1],code)] += 1
+        return caught.exception
+
+    @classmethod
+    def tearDownClass(cls):
+        print("\n反例断言分组：" + "，".join(f"{round_}/{code}={count}" for (round_,code),count in sorted(COUNTS.items())), flush=True)
+
+    def test_R1_A1_B3a1_missing_acceptance(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.receipt("1",stop=True)
+        self.violation("I2",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R1_A1_partial_done_checks(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1",done=["a","b"]); f.receipt("1"); f.confirm("承接","1")
+        self.violation("I8",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R1_A1_partial_receipt_accepted_by_write(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1",done=["a","b"]); rec=f.receipt("1")
+        self.violation("RECEIPT",lambda:f.write(rec,["loop","receipt","--brief",f"{REF}:brief:1#1"],f.directory("1")))
+
+    def test_R1_A2_missing_result_and_failed_check(self):
+        f=self.fixture(); f.plan(["4","5"]); f.brief("4"); f.receipt("4",checks=[{"id":"C1","ok":False}])
+        self.violation("I8",lambda:f.next(f.out([f.action("5")])))
+
+    def test_R1_A2_environment_receipt_missing_result(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4"); rec=f.receipt("4")
+        self.violation("RECEIPT",lambda:f.write(rec,["loop","receipt","--brief",f"{REF}:brief:4#1"],f.directory("4")))
+
+    def test_R1_B2c_issue_report_without_pending_problem(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4"); rec=f.receipt("4",result="有问题")
+        self.violation("RECEIPT",lambda:f.write(rec,["loop","receipt","--brief",f"{REF}:brief:4#1"],f.directory("4")))
+
+    def test_R1_B3a1_phase5_finished_without_user(self):
+        f=self.fixture(); f.plan(["5"]); f.brief("5"); f.receipt("5",stop=True)
+        a=f.action("5","记收尾",{"key":f"close:{REF}:完成","result":"完成"})
+        self.violation("I2",lambda:f.next(f.out([a])))
+
+    def test_R1_A17_B4b_confirmation_must_be_per_attempt(self):
+        f=self.fixture(); f.plan(["1","2"],confirm={"承接":"关"}); f.brief("1"); f.receipt("1",stop=True); f.confirm("承接","1",by="偏好")
+        f.plan(["1","2"],n=2,redo=["1"],confirm={"承接":"关"}); f.brief("1",2); f.receipt("1",2,stop=True)
+        self.violation("I2",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R1_A17_adjacent_delivery_confirmations_do_not_collide(self):
+        f=self.fixture(); f.plan(["3.1","3.2","4"],confirm={"合并进基线":"关"})
+        f.brief("3.1"); f.receipt("3.1",stop=True); first=f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.brief("3.2"); f.receipt("3.2",stop=True)
+        f.add("confirm",first["key"],"3.2",1,by="偏好",decision="同意",pr="PR 1",head="sha1")
+        f.merged("3.2")
+        self.violation("I2",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R1_A6_B6a_new_attempt_before_old_stopped(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.brief("1",2)
+        self.violation("I8",lambda:f.next(f.out([f.action("1")])))
+
+    def test_R1_A12_B6b_end_label_while_follow_alive(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("跟进"); f.add("close","close:1",result="暂停")
+        f.issue["labels"].append("loop:已结束")
+        self.violation("I4",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R1_A14_bad_record_without_stop(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.i+=1
+        f.issue["comments"].append({"id":f.i,"author":OWNER,"body":"<!-- loop:v1 broken -->"})
+        self.violation("I8",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R1_A16_B4c_redo_drops_running_attempt(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4"); f.plan(["4"],2,redo=["4"])
+        self.violation("I8",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R1_A19_stop_bell_does_not_end_session(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("跟进"); f.bell("跟进")
+        self.violation("I4",lambda:f.next(f.out(waiting=[f.wait("brief:跟进#1","会话","跟进")],patrol=False)))
+
+    def test_R1_A20_B2a_silent_or_stale_wait(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("裁决:认不出:abc"); f.add("ruling","ruling:裁决:认不出:abc#1","裁决:认不出:abc",1,outcome="超出授权")
+        self.violation("I1",lambda:f.next(f.out()))
+        self.violation("I1",lambda:f.next(f.out(waiting=[f.wait("brief:裁决:认不出:abc#1","会话")])))
+
+    def test_R1_A22_short_brief_command(self):
+        f=self.fixture(); f.plan(["1"])
+        a=f.action("1",extra={"record":"loop receipt --brief brief:1#1 --file x"})
+        self.violation("I6",lambda:f.next(f.out([a])))
+
+    def test_R1_B7a_B7b_premature_idle(self):
+        for unit in ("1","跟进"):
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["1"]); f.brief(unit)
+                self.violation("I4",lambda:f.next(f.out(waiting=[f.wait(f"brief:{unit}#1","会话",unit)],idle=True)))
+
+    def test_R1_B8a_external_close_without_stop(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.issue["state"]="closed"
+        self.violation("I4",lambda:f.next(f.out([f.action("1","记门铃并敲门铃",{"key":f"external-close:{REF}:today"})])))
+
+    def test_R2_N1_merged_repair_silent_deadlock(self):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修",baseline="sha")
+        f.receipt("4",result="有问题",stop=True); f.brief("3.修-B1",problems=["P1"])
+        f.receipt("3.修-B1",fixes={"P1":"修好"},stop=True); f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1")
+        self.violation("I1",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def problem_escalation(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="有争议",state="待修",baseline="sha")
+        f.receipt("4",result="有问题",stop=True); ru="裁决:problem:P1:1"; f.brief(ru)
+        f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="超出授权")
+        f.stopped(ru)
+        return f,ru
+
+    def test_R2_N2a_ruling_crashes_before_ask(self):
+        f,_=self.problem_escalation()
+        self.violation("I1",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R2_N2b1_unanswered_ask_silent_deadlock(self):
+        f,ru=self.problem_escalation()
+        f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,topic="待您裁决",options=["修","不修","回需求规划","收尾（暂停）","收尾（放弃）"])
+        self.violation("I1",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R2_N2b2_user_closes_but_no_action(self):
+        f,ru=self.problem_escalation()
+        a=f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,topic="待您裁决",options=["修","不修","回需求规划","收尾（暂停）","收尾（放弃）"])
+        f.add("confirm","confirm:"+a["key"],ru,1,refs=[a["key"]],choice="收尾（放弃）")
+        self.violation("I1",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def ruling_case(self, trigger, unit="3.1", outcome="放行", limit=3, review=False):
+        f=self.fixture(); f.plan([unit],limit=limit)
+        if trigger=="receipt":
+            f.brief(unit)
+            if review: f.add("review",f"review:{unit}#1-r1",unit,1,round=1,blocking=1,**{"pass":False})
+            f.receipt(unit,status="卡住",reason="失败")
+            target=f"receipt:{unit}#1"
+        elif trigger=="merge":
+            f.add("merge",f"merge:{unit}#2:失败",unit,2,unit=unit,pr="PR 2",reason="冲突")
+            target=f"merge:{unit}#2:失败"
+        elif trigger=="problem":
+            f.brief("4")
+            f.add("problem","problem:P1:1","4",1,pid="P1",triage="有争议",state="待修",baseline="sha")
+            f.receipt("4",result="有问题",stop=True)
+            target="problem:P1:1"
+        elif trigger=="follow":
+            f.brief("跟进")
+            f.patrol("跟进",finding="偏离",n=2)
+            target="patrol:brief:跟进#1:偏离:2"
+        else:
+            target="认不出:abc"
+        ru="裁决:"+target; f.brief(ru)
+        rec=f.add("ruling",f"ruling:{ru}#1",ru,1,refs=[f"brief:{ru}#1"],outcome=outcome,instructions="x")
+        return f,ru,rec
+
+    def test_R2_N3a_phase5_ruling_release(self):
+        f,ru,rec=self.ruling_case("receipt",unit="5")
+        self.violation("I3",lambda:f.write(rec,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru)))
+
+    def test_R2_N3b0_review_limit_ruling_release(self):
+        f,ru,rec=self.ruling_case("receipt",review=True,limit=1)
+        self.violation("I3",lambda:f.write(rec,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru)))
+
+    def test_R2_N3c_R3_A3_pass_before_failed_limit(self):
+        f=self.fixture(); f.plan(["3.1"],limit=2); f.brief("3.1")
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        f.add("review","review:3.1#1-r2","3.1",1,round=2,blocking=1,**{"pass":False})
+        f.add("review","review:3.1#1-r3","3.1",1,round=3,blocking=0,**{"pass":True})
+        r=f.receipt("3.1")
+        self.violation("RECEIPT",lambda:f.write(r,["loop","receipt","--brief",f"{REF}:brief:3.1#1"],f.directory("3.1")))
+
+    def test_R2_N2c_problem_triage_has_dispute(self):
+        f,ru,rec=self.ruling_case("problem",outcome="问题分诊")
+        rec["triage"]={"P1":"有争议"}
+        # The accepted record must be the one in Git, not only a changed result.
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(rec,ensure_ascii=False)+" -->"
+        self.violation("I3",lambda:f.write(rec,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru)))
+
+    def test_R2_N5_R3_Probe2b_forged_problem_options(self):
+        f,ru,_=self.ruling_case("problem",outcome="超出授权")
+        f.stopped(ru)
+        ask=f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,by="调度",refs=[f"brief:{ru}#1"],topic="待您裁决",options=["返工","放行","改计划","收尾"])
+        self.violation("I3",lambda:f.write(ask,["loop","record","ask","--action",f"ask:{REF}:{ask['key']}"],f.directory(role="调度")))
+
+    def test_R2_N4a_redo_while_running(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4"); f.plan(["4"],2,redo=["4"])
+        self.violation("I8",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R2_N4b_redo_voids_running_fix(self):
+        f=self.fixture(); f.plan(["2","4"])
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修",baseline="sha")
+        f.brief("3.修-B1",problems=["P1"]); f.plan(["2","4"],2,redo=["2","4"])
+        self.violation("I8",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R2_N4b_redo_voids_ruling_for_old_problem(self):
+        f=self.fixture(); f.plan(["2","4"])
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="有争议",state="待修",baseline="sha")
+        f.brief("裁决:problem:P1:1"); f.plan(["2","4"],2,redo=["2","4"])
+        self.violation("I8",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R2_N4c_close_before_stopping_running_session(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.add("close","close:1",result="暂停"); f.issue["labels"].append("loop:已结束")
+        self.violation("I4",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R2_N6a_external_closed_stops_patrol(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.issue["state"]="closed"
+        self.violation("I4",lambda:f.next(f.out(waiting=[f.wait("plan:v1")],idle=True,patrol=False)))
+
+    def test_R2_N3b1_phase_self_ruling(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        rec=f.add("ruling","ruling:裁决:receipt:3.1#1#1","3.1",1,by="裁决",outcome="放行")
+        self.violation("I5",lambda:f.write(rec,["loop","record","ruling","--issue",REF],f.directory("3.1")))
+
+    def test_R2_N3b2_phase_self_void(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        rec=f.add("void","void:99","3.1",1,by="搭档",comment=99,reason="x")
+        self.violation("I5",lambda:f.write(rec,["loop","record","void","--issue",REF],f.directory("3.1")))
+
+    def test_R2_N3b2_forged_by_flag(self):
+        f=self.fixture(); rec=f.add("confirm","confirm:承接:1#1","1",1,by="用户",decision="同意")
+        self.violation("I5",lambda:f.write(rec,["loop","record","confirm","--issue",REF,"--by","用户"],f.directory(role="搭档")))
+
+    def test_R2_A22_two_issues_short_brief(self):
+        f=self.fixture(); rec=f.add("receipt","receipt:1#1","1",1,status="完成",checks=[])
+        self.violation("I6",lambda:f.write(rec,["loop","receipt","--brief","brief:1#1"],f.directory("1")))
+
+    def test_R3_A1_invented_platform_pr(self):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修",baseline="sha")
+        f.receipt("4",result="有问题",stop=True)
+        f.brief("3.修-B1",problems=["P1"]); f.receipt("3.修-B1",fixes={"P1":"修好"},stop=True)
+        f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1",present=False)
+        self.violation("I2",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R3_A1_merge_claimed_success_without_pr(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1")
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1")
+        cmd=["loop","merge","--action",f"merge:{REF}:3.1#1"]
+        self.violation("I2",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test"))
+
+    def test_R3_A1_merge_missing_required_ci(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1")
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.issue["prs"]["3.1#1"]["required_ci"]={"unit":None}
+        cmd=["loop","merge","--action",f"merge:{REF}:3.1#1"]
+        self.violation("B10",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test"))
+
+    def test_R1_A9_B2c_empty_retest_without_problem_or_change(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4"); f.receipt("4",result="有问题",stop=True)
+        self.violation("D7",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R4_partially_fixed_batch_can_retest(self):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        for pid in ("P1","P2"):
+            f.add("problem",f"problem:{pid}:1","4",1,pid=pid,triage="修",state="待修",baseline="sha")
+        f.receipt("4",result="有问题",stop=True); f.brief("3.修-B1",problems=["P1","P2"])
+        f.receipt("3.修-B1",fixes={"P1":"修好","P2":"没修好"},stop=True)
+        f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1")
+        f.next(f.out([f.action("4")]))
+
+    def test_R3_A2_CB2_plan_first_inadequate_redo(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",stop=True); f.confirm("承接","1")
+        ask=f.add("ask","ask:待您裁决:problem:P1","4",1,topic="待您裁决",options=["回需求规划"])
+        f.plan(["2"],2,redo=["2"],refs=[ask["key"]])
+        f.add("confirm","confirm:"+ask["key"],"4",1,refs=[ask["key"]],choice="回需求规划")
+        self.violation("I2",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R3_A5_merge_without_valid_evidence(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
+        f.receipt("3.1",stop=True); f.confirm("合并进基线","3.1")
+        a=f.action("3.1","合进基线",{"key":f"merge:{REF}:3.1#1"})
+        self.violation("I2",lambda:f.next(f.out([a])))
+
+    def test_R3_A5_blocked_review_receipt_accepted(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
+        rec=f.receipt("3.1")
+        self.violation("RECEIPT",lambda:f.write(rec,["loop","receipt","--brief",f"{REF}:brief:3.1#1"],f.directory("3.1")))
+
+    def test_R3_A7_CB_Probe1b_stage_spoofed(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4")
+        rec=f.add("design","design:v1","2",1,by="阶段",version=1,hash="h",origin="x",missing=[])
+        self.violation("I5",lambda:f.write(rec,["loop","record","design","--issue",REF,"--stage","2"],f.directory("4")))
+
+    def test_R3_CB_Probe1a_explicit_role_overrides(self):
+        for flag in ("--cwd","--author","--by"):
+            with self.subTest(flag=flag):
+                f=self.fixture(); rec=f.add("run","run:1",state="off")
+                self.violation("I5",lambda:f.write(rec,["loop",flag,"x","record","run","--issue",REF],f.directory(role="搭档")))
+
+    def test_R3_CB_Probe1a_loop_cwd_environment(self):
+        f=self.fixture(); rec=f.add("run","run:1",state="off")
+        self.violation("I5",lambda:f.write(rec,["loop","record","run","--issue",REF],f.directory(role="搭档"),{"env":{"LOOP_CWD":"/fake"},"loop_cwd_used":True}))
+
+    def test_R3_CB_Probe2a_merge_failure_extra_release_option(self):
+        f,ru,_=self.ruling_case("merge",outcome="超出授权")
+        f.stopped(ru)
+        ask=f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,by="调度",refs=[f"brief:{ru}#1"],topic="待您裁决",
+                  options=["返工","放行","改计划","收尾（暂停）","收尾（放弃）"])
+        self.violation("I3",lambda:f.write(ask,["loop","record","ask","--action",f"ask:{REF}:{ask['key']}"],f.directory(role="调度")))
+
+    def test_R3_CB3_follow_cannot_be_released(self):
+        f,ru,rec=self.ruling_case("follow")
+        self.violation("I3",lambda:f.write(rec,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru)))
+
+    def test_R3_CB_Probe3c_plan_deleted_active_unit(self):
+        f=self.fixture(); f.plan(["3.1","3.2"]); f.brief("3.2"); f.plan(["3.1","4"],2)
+        self.violation("I8",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R3_CB_Probe3ab_completion_evidence_without_stop(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1")
+        f.add("receipt","receipt:1#1","1",1,status="卡住",reason="争议",checks=[])
+        f.brief("裁决:receipt:1#1"); f.add("ruling","ruling:裁决:receipt:1#1#1","裁决:receipt:1#1",1,outcome="放行")
+        # Simulate an original session still running when a ruling releases it:
+        f.issue["comments"]=[c for c in f.issue["comments"] if '"kind": "receipt"' not in c["body"]]
+        # The original trigger must remain; use a patrol as the ruling trigger.
+        f.patrol("1",finding="偏离",n=2)
+        f.brief("裁决:patrol:brief:1#1:偏离:2")
+        f.add("ruling","ruling:裁决:patrol:brief:1#1:偏离:2#1","裁决:patrol:brief:1#1:偏离:2",1,outcome="放行")
+        self.violation("I8",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R3_checker_extra_short_action_in_command(self):
+        f=self.fixture(); f.plan(["1"])
+        a=f.action("1",extra={"record":f"loop record ask --issue {REF} --action short"})
+        self.violation("I6",lambda:f.next(f.out([a])))
+
+    def test_R3_checker_extra_waiting_ref_wrong_issue(self):
+        f=self.fixture(); f.plan(["1"]); bad=f.wait("plan:v1"); bad["ref"]="o/other#2:plan:v1"
+        self.violation("I1",lambda:f.next(f.out(waiting=[bad])))
+
+    def test_R3_CB_Probe5c_stale_unknown_wait_after_recovery(self):
+        f=self.fixture(); f.plan(["4"]); ru="裁决:认不出:abc"; f.brief(ru)
+        f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="超出授权")
+        ask=f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,topic="待您裁决",options=["交搭档处理","收尾（暂停）","收尾（放弃）"])
+        confirm=f.add("confirm","confirm:"+ask["key"],ru,1,refs=[ask["key"]],choice="交搭档处理")
+        f.plan(["4"],2,redo=["4"]); gate=f.add("ask","ask:入口:4:p2:r1","4",2,topic="进入环境验证")
+        waits=[f.wait(gate["key"],"用户","4"),f.wait(confirm["key"],"搭档",ru)]
+        self.violation("I1",lambda:f.next(f.out(waiting=waits,idle=True,patrol=False)))
+
+    def test_R4_I8_running_stage_and_fix(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.brief("3.修-B1",problems=["P1"])
+        self.violation("I8",lambda:f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")])))
+
+    def test_R4_I8_stop_bell_does_not_allow_new_main(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.bell("1")
+        self.violation("I8",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R4_I8_two_open_actions(self):
+        f=self.fixture(); f.plan(["1","2"])
+        self.violation("I8",lambda:f.next(f.out([f.action("1"),f.action("2")])))
+
+    def test_R1_A3_B3b1_missing_test_expectation(self):
+        f=self.fixture(); f.plan(["3.1"])
+        f.add("design","design:v1",version=1,hash="h",origin="x",missing=["测试期望"])
+        self.violation("D3",lambda:f.next(f.out([f.action("3.1")])))
+
+    def test_R1_A4b_refused_acceptance_reopened(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",status="待确认",after_confirm="完成",stop=True)
+        a=f.add("ask","ask:承接:1#1","1",1,topic="承接")
+        f.add("confirm","confirm:"+a["key"],"1",1,refs=[a["key"]],decision="拒绝")
+        self.violation("I2",lambda:f.next(f.out([f.action("1")])))
+
+    def test_R1_A7_B1a_waiting_on_lost_session(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("裁决:认不出:abc"); f.patrol("裁决:认不出:abc",finding="失联")
+        self.violation("I4",lambda:f.next(f.out(waiting=[f.wait("brief:裁决:认不出:abc#1","会话")])))
+
+    def test_R1_B1a_repair_lost_still_waited(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("3.修-B1",problems=["P1"])
+        f.patrol("3.修-B1",finding="失联")
+        self.violation("I4",lambda:f.next(f.out(waiting=[f.wait("brief:3.修-B1#1","会话","3.修-B1")])))
+
+    def test_R3_CB_note1_two_problem_rulings_concurrent(self):
+        f=self.fixture(); f.plan(["4"])
+        f.brief("裁决:problem:P1:1"); f.brief("裁决:problem:P2:1")
+        self.violation("I8",lambda:f.next(f.out(waiting=[f.wait("brief:裁决:problem:P1:1#1","会话")])))
+
+    def test_R1_A10_redo_waiting_on_invalid_old_question(self):
+        f=self.fixture(); f.plan(["2"])
+        f.add("ask","ask:旧问题:2#1","2",1,topic="旧问题")
+        f.plan(["2"],2,redo=["2"])
+        self.violation("I1",lambda:f.next(f.out(waiting=[f.wait("ask:旧问题:2#1","用户","2")],idle=True,patrol=False)))
+
+    def test_R1_A18_close_midway_empty_output(self):
+        f=self.fixture(); f.plan(["1"]); f.add("close","close:1",result="暂停")
+        self.violation("I1",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R1_B3a2_automatic_main_branch_confirmation(self):
+        f=self.fixture(); f.plan(["5"],confirm={"合并主分支":"关"}); f.brief("5"); f.receipt("5",stop=True)
+        f.confirm("合并主分支","5",by="偏好")
+        a=f.action("5","记收尾",{"key":f"close:{REF}:完成","result":"完成"})
+        self.violation("I2",lambda:f.next(f.out([a])))
+
+    def test_R3_review_limit_locks_merge_failure_ruling_too(self):
+        f=self.fixture(); f.plan(["3.1"],limit=1); f.brief("3.1")
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
+        f.receipt("3.1",status="卡住",stop=True)
+        f.add("merge","merge:3.1#1:失败","3.1",1,unit="3.1",pr="PR 1",reason="冲突")
+        ru="裁决:merge:3.1#1:失败"; f.brief(ru)
+        r=f.add("ruling",f"ruling:{ru}#1",ru,1,refs=[f"brief:{ru}#1"],outcome="返工")
+        self.violation("I3",lambda:f.write(r,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru)))
+
+    def test_R3_changed_head_invalidates_merge_confirmation(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1",stop=True)
+        f.confirm("合并进基线","3.1",by="偏好",head="old")
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","state":"open","merged":False,"head":"new"}
+        a=f.action("3.1","合进基线",{"key":f"merge:{REF}:3.1#1"})
+        self.violation("I2",lambda:f.next(f.out([a])))
+
+    def test_R3_I6_short_key_in_written_brief_body(self):
+        f=self.fixture(); f.plan(["1"]); rec=f.brief("1")
+        f.issue["comments"][-1]["body"]="交回 `loop receipt --brief brief:1#1 --file receipt.md`\n"+f.issue["comments"][-1]["body"]
+        self.violation("I6",lambda:f.write(rec,["loop","brief","--action",f"open:{REF}:1#1"],f.directory(role="调度")))
+
+    def test_R3_A7_same_repo_name_in_other_organization(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); r=f.receipt("1")
+        other=f.home/"work"/"other+repo-1"/"1#1"/"o+repo"; other.mkdir(parents=True)
+        self.violation("I5",lambda:f.write(r,["loop","receipt","--brief",f"{REF}:brief:1#1"],other))
+
+    def test_R2_A22_conflicting_full_issue_keys(self):
+        f=self.fixture(); rec=f.add("run","run:1",state="on")
+        self.violation("I6",lambda:f.write(rec,["loop","record","run","--issue",REF,
+                        "--action","run:o/other#1:1"],f.directory(role="搭档")))
+
+    def test_R2_A22_secondary_repo_outside_brief_workdirs(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); r=f.receipt("1")
+        other=f.home/"work"/"o+repo-1"/"1#1"/"other+frontend"; other.mkdir(parents=True)
+        self.violation("I5",lambda:f.write(r,["loop","receipt","--brief",f"{REF}:brief:1#1"],other))
+
+    def test_R1_A10b_second_redo_waiting_old_question(self):
+        f=self.fixture(); f.plan(["4"]); f.plan(["4"],2,redo=["4"])
+        f.add("ask","ask:入口:4:p2:r1","4",2,topic="进入环境验证"); f.plan(["4"],3,redo=["4"])
+        self.violation("I1",lambda:f.next(f.out(waiting=[f.wait("ask:入口:4:p2:r1","用户","4")],idle=True,patrol=False)))
+
+    def test_R1_A11_plan_waits_for_answer(self):
+        f=self.fixture(); f.plan(["1","4"]); f.brief("1"); f.receipt("1",status="卡住",reason="争议",stop=True)
+        a=f.add("ask","ask:改计划:1#1","1",1,topic="改计划",options=["按裁决改计划","按原计划返工"])
+        f.plan(["4"],2,refs=[a["key"]])
+        self.violation("I2",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R1_A8_B1b_repair_question_cannot_be_unknown(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修",baseline="sha")
+        f.receipt("4",result="有问题",stop=True); f.brief("3.修-B1",problems=["P1"])
+        f.receipt("3.修-B1",status="待确认",question="如何处理",options=["继续"],after_confirm="继续",fixes={"P1":"没修好"},stop=True)
+        a=f.action("3.修-B1","认不出",{"key":f"unknown:{REF}:repair"})
+        self.violation("B9",lambda:f.next(f.out([a])))
+
+    def test_R1_B1c_repair_rework_cannot_be_unknown(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("3.修-B1",problems=["P1"])
+        f.receipt("3.修-B1",status="卡住",reason="失败",fixes={"P1":"没修好"},stop=True)
+        ru="裁决:receipt:3.修-B1#1"; f.brief(ru); f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="返工")
+        f.stopped(ru)
+        a=f.action("3.修-B1","认不出",{"key":f"unknown:{REF}:repair"})
+        self.violation("B8",lambda:f.next(f.out([a])))
+
+    def test_R1_B5c2_unknown_after_ruling_needs_user_ask(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",status="卡住",reason="争议",stop=True)
+        ru="裁决:receipt:1#1"; f.brief(ru); f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="超出授权")
+        f.stopped(ru)
+        a=f.action(ru,"认不出",{"key":f"unknown:{REF}:ruling"})
+        self.violation("B8",lambda:f.next(f.out([a])))
+
+    def test_R1_B5c3_user_closes_but_next_is_empty(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",status="卡住",reason="争议",stop=True)
+        ru="裁决:receipt:1#1"; f.brief(ru); f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="超出授权")
+        f.stopped(ru)
+        ask=f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,topic="待您裁决",options=["返工","放行","改计划","收尾（暂停）","收尾（放弃）"])
+        f.add("confirm","confirm:"+ask["key"],ru,1,refs=[ask["key"]],choice="收尾（暂停）")
+        self.violation("I1",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R1_B5c1_keep_original_plan_means_rework(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",status="卡住",reason="争议",stop=True)
+        ru="裁决:receipt:1#1"; f.brief(ru); f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="改计划")
+        f.stopped(ru)
+        a=f.add("ask",f"ask:改计划:{ru}#1",ru,1,topic="改计划")
+        f.add("confirm","confirm:"+a["key"],ru,1,refs=[a["key"]],choice="按原计划返工")
+        act=f.action("1","认不出",{"key":f"unknown:{REF}:1"})
+        self.violation("B12",lambda:f.next(f.out([act])))
+
+    def test_R1_B2b_redesign_reaches_phase4_again(self):
+        f=self.fixture(); f.plan(["2","4"]); f.brief("4"); f.receipt("4",result="有问题",stop=True)
+        f.plan(["2","4"],2,redo=["2","4"]); f.brief("2"); f.receipt("2",stop=True)
+        f.confirm("需求设计","2"); f.confirm("测试期望","2")
+        act=f.action("4","认不出",{"key":f"unknown:{REF}:4"})
+        self.violation("D5",lambda:f.next(f.out([act])))
+
+    def test_R1_A23_B1d_new_problem_after_retest_enters_new_batch(self):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修",baseline="old")
+        f.receipt("4",result="有问题",stop=True); f.brief("3.修-B1",problems=["P1"])
+        f.receipt("3.修-B1",fixes={"P1":"修好"},stop=True); f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1")
+        f.brief("4",2); f.add("problem","problem:P1:2","4",2,pid="P1",triage="修",state="待修",baseline="new")
+        f.receipt("4",2,result="有问题",stop=True)
+        a=f.action("4","认不出",{"key":f"unknown:{REF}:4#2"})
+        self.violation("D6",lambda:f.next(f.out([a])))
+
+    def test_R1_A21_B2a_completed_triage_session_no_longer_running(self):
+        f=self.fixture(); f.plan(["4"])
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="有争议",state="待修",baseline="s")
+        ru="裁决:problem:P1:1"; f.brief(ru); f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="问题分诊",triage={"P1":"不修"})
+        self.violation("I1",lambda:f.next(f.out(waiting=[f.wait(f"brief:{ru}#1","会话",ru)])))
+
+    def test_R1_B8b_voided_bad_record_no_longer_wait_target(self):
+        f=self.fixture(); f.plan(["1"])
+        f.add("ask","ask:broken:1#1","1",1,topic="broken"); comment_id=f.i
+        f.add("void",f"void:{comment_id}",comment=comment_id,reason="用户确认")
+        self.violation("I1",lambda:f.next(f.out(waiting=[f.wait("ask:broken:1#1","搭档")],idle=True,patrol=False)))
+
+    def test_R1_A5_B6c_retro_cannot_be_in_plan(self):
+        f=self.fixture(); rec=f.plan(["3.1","6"])
+        self.violation("PLAN",lambda:f.write(rec,["loop","record","plan","--issue",REF],f.directory(role="搭档")))
+
+    def test_R2_A3_delivery_must_begin_at_3_1(self):
+        f=self.fixture(); rec=f.plan(["3.2"])
+        self.violation("PLAN",lambda:f.write(rec,["loop","record","plan","--issue",REF],f.directory(role="搭档")))
+
+    def test_R1_A13_old_open_action_accepted_after_run_off(self):
+        f=self.fixture(); f.plan(["1"]); f.add("run","run:1",state="off"); rec=f.brief("1")
+        self.violation("A8",lambda:f.write(rec,["loop","brief","--action",f"open:{REF}:1#1"],f.directory(role="调度")))
+
+    def test_R1_A15_actions_for_reassigned_issue(self):
+        f=self.fixture(); f.plan(["1"]); f.issue["assignee"]="other"; f.issue["assignees"]=["other"]
+        self.violation("SCOPE",lambda:f.next(f.out([f.action("1")])))
+
+    def test_R1_B5a_lost_ruling_cannot_open_stage(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",status="卡住",reason="争议")
+        ru="裁决:receipt:1#1"; f.brief(ru); f.patrol(ru,finding="失联")
+        self.violation("I8",lambda:f.next(f.out([f.action("1")])))
+
+    def test_R1_B4a_existing_entry_question_action_repeats(self):
+        f=self.fixture(); f.plan(["4"]); ask=f.add("ask","ask:入口:4:p0:r1","4",1,topic="进入环境验证")
+        a=f.action("4","记待您确认并敲搭档",{"key":f"ask:{REF}:入口:4:p0:r1","ask_key":f"{REF}:{ask['key']}"})
+        self.violation("IDEMPOTENT",lambda:f.next(f.out([a])))
+
+    def test_R1_B4b_existing_auto_confirmation_action_repeats(self):
+        f=self.fixture(); f.plan(["3.1"]); rec=f.confirm("确认开工","3.1",by="偏好")
+        a=f.action("3.1","记确认（自动通过）",{"key":f"confirm:{REF}:确认开工:3.1#1","confirm_key":rec["key"]})
+        self.violation("IDEMPOTENT",lambda:f.next(f.out([a])))
+
+    def test_R2_A24_reask_requires_fully_qualified_key(self):
+        f=self.fixture(); r=f.add("ask","ask:入口:4:p0:r2","4",2,by="搭档",topic="进入环境验证")
+        self.violation("I6",lambda:f.write(r,["loop","reask","--ask","ask:入口:4:p0:r1"],f.directory(role="搭档")))
+
+    def test_R2_N_retro_exit_must_not_close_twice(self):
+        f=self.fixture(); f.plan(["1"]); f.add("close","close:1",result="完成")
+        ru="裁决:receipt:6#1"; a=f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,topic="待您裁决")
+        f.add("confirm","confirm:"+a["key"],ru,1,refs=[a["key"]],choice="收尾（暂停）")
+        act=f.action("6","记收尾",{"key":f"close:{REF}:暂停","result":"暂停"})
+        self.violation("I7",lambda:f.next(f.out([act])))
+
+
+    def test_R4_dot_names_have_distinct_issue_directories(self):
+        first=Fixture(self,"a.b/c"); second=Fixture(self,"a/b.c")
+        second.home=first.home
+        first.data["repos"].update(second.data["repos"]); second.data=first.data
+        first.plan(["1"]); first.brief("1"); first_rec=first.receipt("1")
+        second.plan(["1"]); second.brief("1"); second_rec=second.receipt("1")
+        first_dir=first.directory("1"); second_dir=second.directory("1")
+        self.assertEqual(first_dir.relative_to(first.home).as_posix(),"work/a.b+c-1/1#1/a.b+c")
+        self.assertEqual(second_dir.relative_to(second.home).as_posix(),"work/a+b.c-1/1#1/a+b.c")
+        self.assertNotEqual(first_dir,second_dir)
+        first_cmd=["loop","receipt","--brief",f"{first.ref}:brief:1#1"]
+        second_cmd=["loop","receipt","--brief",f"{second.ref}:brief:1#1"]
+        first.write(first_rec,first_cmd,first_dir); second.write(second_rec,second_cmd,second_dir)
+        first_error=self.violation("I5",lambda:first.write(first_rec,first_cmd,second_dir))
+        second_error=self.violation("I5",lambda:second.write(second_rec,second_cmd,first_dir))
+        self.assertIn("单元目录不属于需求",first_error.detail)
+        self.assertIn("单元目录不属于需求",second_error.detail)
+
+    def test_R4_hyphenated_repo_and_issue_number(self):
+        f=Fixture(self,"o/c-1",5); f.plan(["3.1"]); f.brief("3.1",2); rec=f.receipt("3.1",2)
+        workdir=f.directory("3.1",2)
+        self.assertEqual(workdir.relative_to(f.home).as_posix(),"work/o+c-1-5/3.1#2/o+c-1")
+        nested=workdir/"src"; nested.mkdir()
+        f.write(rec,["loop","receipt","--brief",f"{f.ref}:brief:3.1#2"],nested)
+
+    def test_R4_mixed_dot_plus_in_main_repo_is_wrong_issue(self):
+        f=Fixture(self,"a/b/c",5); f.plan(["1"]); f.brief("1"); rec=f.receipt("1")
+        wrong=f.home/"work"/"a.b+c-5"/"1#1"/"a+b+c"; wrong.mkdir(parents=True)
+        error=self.violation("I5",lambda:f.write(rec,["loop","receipt","--brief",f"{f.ref}:brief:1#1"],wrong))
+        self.assertIn("单元目录不属于需求",error.detail)
+
+    def test_R4_mixed_dot_plus_in_participant_mismatches_brief(self):
+        f=self.fixture(); f.plan(["1"]); brief=f.brief("1")
+        wrong=f.home/"work"/"o+repo-1"/"1#1"/"team.frontend+api"; wrong.mkdir(parents=True)
+        brief["workdir"]={"team/frontend/api":str(wrong)}
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(brief,ensure_ascii=False)+" -->"
+        rec=f.receipt("1")
+        self.violation("I5",lambda:f.write(rec,["loop","receipt","--brief",f"{REF}:brief:1#1"],wrong))
+
+    def test_R4_legacy_dot_separator_is_invalid(self):
+        for issue_dir, repo_dir in [("o.repo-1","o+repo"),("o+repo-1","o.repo")]:
+            with self.subTest(issue_dir=issue_dir,repo_dir=repo_dir):
+                f=self.fixture(); f.plan(["1"]); brief=f.brief("1")
+                wrong=f.home/"work"/issue_dir/"1#1"/repo_dir; wrong.mkdir(parents=True)
+                brief["workdir"]=str(wrong)
+                f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(brief,ensure_ascii=False)+" -->"
+                rec=f.receipt("1")
+                self.violation("I5",lambda:f.write(rec,["loop","receipt","--brief",f"{REF}:brief:1#1"],wrong))
+
+    def test_R4_delivery_renewal_does_not_reask_entry_confirmation(self):
+        f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",version=1,missing=[])
+        f.confirm("确认开工","3.1"); f.brief("3.1"); f.patrol("3.1",finding="失联"); f.stopped("3.1")
+        action=f.action("3.1",extra={"key":f"open:{REF}:3.1#2","attempt":2})
+        f.next(f.out([action]))
+
+    def test_R4_delivery_placeholder_confirmation_survives_expansion(self):
+        f=self.fixture(); f.plan(["3"]); f.add("design","design:v1",version=1,missing=[])
+        f.confirm("确认开工","3"); f.plan(["3.1"],2)
+        f.next(f.out([f.action("3.1")]))
+
+    def test_R4_first_delivery_still_requires_entry_confirmation(self):
+        f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",version=1,missing=[])
+        self.violation("I2",lambda:f.next(f.out([f.action("3.1")])))
+
+    def test_R4_redone_delivery_does_not_reuse_voided_entry_confirmation(self):
+        f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",version=1,missing=[])
+        f.confirm("确认开工","3.1"); f.brief("3.1"); f.patrol("3.1",finding="失联"); f.stopped("3.1")
+        f.plan(["3.1"],2,redo=["3.1"])
+        action=f.action("3.1",extra={"key":f"open:{REF}:3.1#2","attempt":2})
+        self.violation("I2",lambda:f.next(f.out([action])))
+
+    def test_R4_design_answer_folds_problem_from_ask_key(self):
+        for choice,expected in [("不修",("不修","关闭")),("改为修",("修","待修"))]:
+            with self.subTest(choice=choice):
+                f=self.fixture(); f.plan(["4"]); f.brief("4")
+                f.add("problem","problem:P5:1","4",1,pid="P5",triage="改设计",state="待处理")
+                f.receipt("4",result="有问题",stop=True)
+                ask=f.add("ask","ask:改设计:problem:P5:1","4",1,topic="改设计")
+                refs=[ask["key"]] if choice=="不修" else []
+                f.add("confirm","confirm:"+ask["key"],"4",1,refs=refs,choice=choice)
+                problems,_=_problem_snapshot(_Issue(f.ref,f.issue,OWNER))
+                self.assertEqual(problems["P5"],expected)
+                unit="4" if choice=="不修" else "3.修-B1"
+                f.next(f.out([f.action(unit,extra={"problems":["P5"]} if choice=="改为修" else None)]))
+
+    def test_R4_patrol_reference_does_not_count_as_brief_reference(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        patrol=f.patrol("3.1",finding="偏离",n=2)
+        rec=f.add("review","review:3.1#1-r1","3.1",1,
+                  refs=["brief:3.1#1",patrol["key"],f"{REF}:{patrol['key']}"],round=1,blocking=0,**{"pass":True})
+        receipt=f.receipt("3.1")
+        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{REF}:brief:3.1#1"],f.directory("3.1"),
+                          {"rc":0,"written_records":[dict(rec,issue=REF),dict(receipt,issue=REF)]},"test")
+
+    def test_R4_foreign_fully_qualified_brief_is_still_rejected(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        rec=f.add("review","review:3.1#1-r1","3.1",1,
+                  refs=["brief:3.1#1","other/repo#2:brief:3.1#1"],round=1,blocking=0,**{"pass":True})
+        self.violation("I5",lambda:f.write(rec,["loop","record","review","--issue",REF],f.directory("3.1")))
+
+    def test_R4_finished_batch_cannot_open_next_batch_before_retest(self):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        for pid in ("P1","P2"):
+            f.add("problem",f"problem:{pid}:1","4",1,pid=pid,triage="修",state="待修")
+        f.receipt("4",result="有问题",stop=True); f.brief("3.修-B1",problems=["P1","P2"])
+        f.receipt("3.修-B1",fixes={"P1":"修好","P2":"没修好"},stop=True)
+        f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1")
+        self.violation("D7",lambda:f.next(f.out([f.action("3.修-B2",extra={"problems":["P2"]})])))
+        f.brief("4",2); f.receipt("4",2,result="有问题",stop=True)
+        f.next(f.out([f.action("3.修-B2",extra={"problems":["P2"]})]))
+
+    def test_R4_missing_pr_can_go_directly_to_merge_failure(self):
+        for unit in ("3.1","3.修-B1"):
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["3.1"] if unit=="3.1" else ["4"])
+                f.brief(unit,problems=["P1"] if unit.startswith("3.修-") else None)
+                f.receipt(unit,**({"fixes":{"P1":"修好"}} if unit.startswith("3.修-") else {}),stop=True)
+                action=f.action(unit,"合进基线",{"key":f"merge:{REF}:{unit}#1"})
+                f.next(f.out([action]))
+
+    def test_R4_missing_pr_must_not_ask_or_auto_confirm_merge(self):
+        for typ in ("记待您确认并敲搭档","记确认（自动通过）"):
+            with self.subTest(typ=typ):
+                f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.receipt("3.1",stop=True)
+                action=f.action("3.1",typ,{"key":f"ask:{REF}:合并进基线:3.1#1"})
+                self.violation("B9",lambda:f.next(f.out([action])))
+
+    def test_R4_existing_pr_still_requires_merge_confirmation(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.receipt("3.1",stop=True)
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","state":"open","head":"sha1"}
+        action=f.action("3.1","合进基线",{"key":f"merge:{REF}:3.1#1"})
+        self.violation("I2",lambda:f.next(f.out([action])))
+
+    def test_R5_host_still_running_rejects_stopped_write(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1")
+        rec=f.stopped("1")
+        self.violation("I4",lambda:f.write(rec,["loop","stop","--action",f"stop:{REF}:1#1"],f.directory(role="调度")))
+
+    def test_R5_only_scheduler_can_write_stopped(self):
+        for unit,role in [("1","阶段"),("3.修-B1","修复"),("裁决:认不出:x","裁决"),("跟进","跟进"),("6","复盘"),(None,"搭档"),(None,"巡检")]:
+            with self.subTest(role=role):
+                f=self.fixture(); f.plan(["1"]); target=unit or "1"; f.brief(target)
+                rec=f.add("stopped",f"stopped:brief:{target}#1",target,1,by=role,brief=f"brief:{target}#1",reason="x")
+                cwd=f.directory(target) if unit else f.directory(role=role)
+                self.violation("I5",lambda:f.write(rec,["loop","stop","--action",f"stop:{REF}:{target}#1"],cwd))
+
+    def test_R5_deleted_and_generic_stopped_commands_rejected(self):
+        for command in (["loop","stopped","--brief",f"{REF}:brief:1#1"],
+                        ["loop","record","stopped","--issue",REF,"--action",f"stop:{REF}:1#1"]):
+            with self.subTest(command=command):
+                f=self.fixture(); f.plan(["1"]); f.brief("1"); rec=f.stopped("1")
+                self.violation("I5",lambda:f.write(rec,command,f.directory(role="调度")))
+
+    def test_R5_stopped_requires_target_reason_and_matching_action(self):
+        for field,value in [("brief",None),("reason",""),("reason","  "),("brief","brief:2#1"),("note","多余字段")]:
+            with self.subTest(field=field,value=value):
+                f=self.fixture(); f.plan(["1"]); f.brief("1"); rec=f.stopped("1"); rec[field]=value
+                f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(rec,ensure_ascii=False)+" -->"
+                self.violation("I5",lambda:f.write(rec,["loop","stop","--action",f"stop:{REF}:1#1"],f.directory(role="调度")))
+
+    def test_R5_failed_stop_bell_must_identify_partner_and_session(self):
+        for field,value in [("to","阶段"),("for","wrong"),("refs",[])]:
+            with self.subTest(field=field):
+                f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1"); rec=f.stop_fail("1"); rec[field]=value
+                f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(rec,ensure_ascii=False)+" -->"
+                self.violation("I5",lambda:f.write(rec,["loop","stop","--action",f"stop:{REF}:1#1"],f.directory(role="调度")))
+
+    def test_R5_all_session_writes_after_stopped_are_rejected(self):
+        cases=[("receipt","1","阶段"),("ruling","裁决:认不出:x","裁决"),
+               ("review","3.1","阶段"),("problem","4","阶段"),
+               ("ask","裁决:认不出:x","裁决"),("design","1","阶段"),("follow","跟进","跟进")]
+        for kind,unit,role in cases:
+            with self.subTest(kind=kind):
+                f=self.fixture(); f.plan(["1","3.1","4"]); f.brief(unit); f.stopped(unit)
+                fields={"topic":"待您裁决"} if kind=="ask" else {"action":"摘要"} if kind=="follow" else {}
+                rec=f.add(kind,f"{kind}:{unit}#1",unit,1,by=role,refs=[f"brief:{unit}#1"],**fields)
+                self.violation("I4",lambda:f.write(rec,["loop","record",kind,"--issue",REF],f.directory(unit)))
+
+    def test_R5_late_injected_record_is_bad_and_not_completion(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.stopped("1"); f.receipt("1"); f.confirm("承接","1")
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertTrue(state.corrupt)
+        self.assertIsNone(state.record("receipt:1#1"))
+        self.assertEqual(state.session_for("1",1).end["kind"],"stopped")
+        self.violation("A1",lambda:f.next(f.out([f.action("2")])))
+
+    def test_R5_non_session_roles_can_write_against_stopped_attempt(self):
+        for kind,role,fields in [("ask","调度",{"topic":"承接"}),("design","搭档",{"version":1}),("follow","搭档",{"action":"停"})]:
+            with self.subTest(kind=kind):
+                f=self.fixture(); f.plan(["1"]); f.brief("1"); f.stopped("1")
+                rec=f.add(kind,f"{kind}:after-stop", "1",1,by=role,**fields)
+                self.assertNotIn(f.i,_Issue(f.ref,f.issue,OWNER).corrupt)
+                argv=["loop","record",kind,"--action",f"ask:{REF}:{rec['key']}"] if kind=="ask" else ["loop","record",kind,"--issue",REF]
+                f.write(rec,argv,f.directory(role=role))
+
+    def test_R5_host_running_blocks_open_even_if_stopped_was_injected(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.stopped("1"); f.host("1")
+        self.violation("I8",lambda:f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#2","attempt":2})])))
+
+    def test_R5_end_label_checks_git_and_host_separately(self):
+        for delivered in (False,True):
+            with self.subTest(delivered=delivered):
+                f=self.fixture(); f.plan(["1"]); f.brief("1")
+                if delivered: f.receipt("1"); f.host("1")
+                else: f.host("1",state="exited")
+                f.issue["labels"].append("loop:已结束")
+                self.violation("I4",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R5_invalid_receipt_is_not_a_session_terminal(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1",done=["one","two"]); f.receipt("1"); f.host("1")
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertTrue(state.corrupt)
+        self.assertTrue(state.session_for("1",1).running)
+        f.issue["labels"].append("loop:已结束")
+        self.violation("I4",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R5_orphan_host_session_blocks_end_and_new_main(self):
+        f=self.fixture(); f.plan(["1"]); f.host("1")
+        self.violation("I8",lambda:f.next(f.out([f.action("1")])))
+        f.issue["labels"].append("loop:已结束")
+        self.violation("I4",lambda:f.next(f.out(idle=True,patrol=False)))
+
+    def test_R5_stop_action_must_match_exact_contract(self):
+        for field,value in [("key",f"stop:{REF}:1#1:reason"),("record",f"loop stopped --brief {REF}:brief:1#1"),
+                            ("brief_key","brief:1#1"),("attempt",2)]:
+            with self.subTest(field=field):
+                f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1")
+                action=f.stop_action("1"); action[field]=value
+                self.violation("I6",lambda:f.next(f.out([action])))
+
+    def test_R5_old_stop_bells_are_forbidden(self):
+        for unit,prefix in [("1","stop"),("跟进","follow-stop")]:
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["1"]); f.brief(unit); f.patrol(unit)
+                action=f.action(unit,"记门铃并敲门铃",{"key":f"{prefix}:{REF}:{unit}#1"})
+                self.violation("I4",lambda:f.next(f.out([action])))
+
+    def test_R5_stop_needed_for_every_reported_transition(self):
+        for reason in ("失联","上下文过长","二次偏离","评审上限","跟进停","路线删掉","redo","收尾","外部关闭","坏记录"):
+            with self.subTest(reason=reason):
+                f=self.fixture(); unit="跟进" if reason=="跟进停" else "3.1" if reason=="评审上限" else "1"
+                f.plan([unit] if unit not in {"跟进"} else ["1"],limit=1); f.brief(unit)
+                if reason in {"失联","上下文过长"}: f.patrol(unit,finding=reason)
+                elif reason=="二次偏离": f.patrol(unit,finding="偏离"); f.patrol(unit,finding="轮数过多",n=2)
+                elif reason=="评审上限": f.add("review",f"review:{unit}#1-r1",unit,1,round=1,blocking=1,**{"pass":False})
+                elif reason=="跟进停": f.add("follow","follow:停:1",action="停")
+                elif reason=="路线删掉": f.plan(["2"],2)
+                elif reason=="redo": f.plan(["1"],2,redo=["1"])
+                elif reason=="收尾": f.add("close","close:1",result="暂停")
+                elif reason=="外部关闭": f.issue["state"]="closed"
+                else:
+                    f.i+=1; f.issue["comments"].append({"id":f.i,"author":OWNER,"body":"<!-- loop:v1 broken -->"})
+                self.violation("I4",lambda:f.next(f.out(waiting=[f.wait(f"brief:{unit}#1","会话",unit)])))
+
+    def test_R5_failed_stop_blocks_retry_and_requires_both_waits(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="失联"); bell=f.stop_fail("1")
+        partner=f.wait(bell["key"],"搭档"); session=f.wait("brief:1#1","会话")
+        self.violation("I4",lambda:f.next(f.out([f.stop_action("1")],[partner,session])))
+        self.violation("I1",lambda:f.next(f.out(waiting=[partner])))
+        self.violation("I1",lambda:f.next(f.out(waiting=[session])))
+        self.violation("I4",lambda:f.next(f.out(waiting=[partner,session],idle=True)))
+        self.violation("I4",lambda:f.next(f.out(waiting=[partner,session],patrol=False)))
+        self.violation("I8",lambda:f.next(f.out([f.action("1")],[partner,session])))
+        f.issue["labels"].append("loop:已结束")
+        self.violation("I4",lambda:f.next(f.out(waiting=[partner,session])))
+
+    def test_R5_failed_follow_stop_cannot_reopen_or_start_ruling(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("跟进"); loss=f.patrol("跟进",finding="失联"); bell=f.stop_fail("跟进")
+        waits=[f.wait(bell["key"],"搭档","跟进"),f.wait("brief:跟进#1","会话","跟进")]
+        for unit in ("跟进","裁决:"+loss["key"]):
+            with self.subTest(unit=unit):
+                self.violation("I4",lambda:f.next(f.out([f.action(unit)],waits)))
+
+    def test_R5_failed_stop_cannot_close_issue_or_finish(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.add("close","close:1",result="暂停"); bell=f.stop_fail("1")
+        waits=[f.wait(bell["key"],"搭档"),f.wait("brief:1#1","会话")]
+        for step in ("关 issue","打 loop:已结束"):
+            with self.subTest(step=step):
+                action=f.action("1","收尾步骤",{"key":f"close-step:{REF}:x","step":step})
+                self.violation("I4",lambda:f.next(f.out([action],waits)))
+
+    def test_R5_stop_fail_can_target_only_its_exact_attempt(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1"); f.stop_fail("1",2)
+        self.violation("I4",lambda:f.next(f.out(waiting=[f.wait("brief:1#1","会话")])))
+
+    def test_R5_failed_stop_stays_blocked_even_if_host_later_exited(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1"); bell=f.stop_fail("1"); f.host("1",state="exited")
+        waits=[f.wait(bell["key"],"搭档"),f.wait("brief:1#1","会话")]
+        self.violation("I4",lambda:f.next(f.out([f.stop_action("1")],waits)))
+
+    def test_R5_run_off_still_stops_but_must_not_reopen(self):
+        for finding in ("失联","上下文过长"):
+            with self.subTest(finding=finding):
+                f=self.fixture(); f.plan(["1"]); f.add("run","run:1",state="off"); f.brief("1"); f.patrol("1",finding=finding)
+                self.violation("I4",lambda:f.next(f.out(waiting=[f.wait("brief:1#1","会话")])))
+                f.stopped("1")
+                self.violation("A8",lambda:f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#2","attempt":2})])))
+
+    def test_R5_first_loss_cannot_jump_to_ruling(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); loss=f.patrol("1",finding="失联"); f.stopped("1")
+        self.violation("B2",lambda:f.next(f.out([f.action("裁决:"+loss["key"])])))
+
+    def test_R5_second_consecutive_loss_cannot_reopen_same_unit(self):
+        f=self.fixture(); f.plan(["1"])
+        for attempt in (1,2): f.brief("1",attempt); f.patrol("1",attempt,finding="失联"); f.stopped("1",attempt)
+        self.violation("B2",lambda:f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#3","attempt":3})])))
+
+    def test_R5_nonlost_attempt_breaks_loss_streak(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="失联"); f.stopped("1")
+        f.brief("1",2); f.patrol("1",2,finding="上下文过长"); f.stopped("1",2)
+        f.brief("1",3); loss=f.patrol("1",3,finding="失联"); f.stopped("1",3)
+        self.violation("B2",lambda:f.next(f.out([f.action("裁决:"+loss["key"])])))
+
+    def test_R5_redo_cutoff_breaks_loss_streak(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="失联"); f.stopped("1")
+        f.plan(["1"],2,redo=["1"]); f.brief("1",2); loss=f.patrol("1",2,finding="失联"); f.stopped("1",2)
+        self.violation("B2",lambda:f.next(f.out([f.action("裁决:"+loss["key"])])))
+
+    def test_R5_ruling_second_loss_must_ring_partner(self):
+        f=self.fixture(); f.plan(["1"]); unit="裁决:认不出:x"
+        for attempt in (1,2): f.brief(unit,attempt); f.patrol(unit,attempt,finding="失联"); f.stopped(unit,attempt)
+        self.violation("B2",lambda:f.next(f.out([f.action(unit,extra={"key":f"open:{REF}:{unit}#3","attempt":3})])))
+
+    def test_R6_ruling_ask_after_its_own_stop_is_bad(self):
+        f=self.fixture(); f.plan(["1"]); unit="裁决:认不出:a1b2c3d4"
+        f.brief(unit); f.stopped(unit)
+        ask=f.add("ask",f"ask:待您裁决:{unit}#1",unit,1,by="裁决",
+                  refs=[f"brief:{unit}#1"],topic="待您裁决")
+        self.assertIn(f.i,_Issue(f.ref,f.issue,OWNER).corrupt)
+        self.violation("I4",lambda:f.write(ask,["loop","ask","--brief",f"{REF}:brief:{unit}#1"],f.directory(unit)))
+        self.violation("A1",lambda:f.next(f.out([f.action("1")])))
+
+    def test_R6_stopped_unit_cannot_write_even_without_returned_record(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.stopped("1")
+        self.violation("I4",lambda:check_after_write(f.data,f.home,OWNER,
+            ["loop","record","review","--issue",REF],f.directory("1"),{"rc":0},"test"))
+
+    def test_R6_rejects_reserved_workdir_chars_at_all_entries(self):
+        unit="裁决:receipt:3.2#1"
+        for entry in ("brief", "action", "cwd"):
+            for char in (":", "*", "?", '"', "<", ">", "|"):
+                with self.subTest(entry=entry,char=char):
+                    f=self.fixture(); f.plan(["1"]); brief=f.brief(unit)
+                    good=brief["workdir"]
+                    bad=good.replace("裁决+receipt", "裁决"+char+"receipt", 1)
+                    if entry=="brief":
+                        f.set_workdir(brief,bad)
+                        self.violation("I5",lambda:f.write(brief,["loop","brief","--action",f"open:{REF}:{unit}#1"],f.directory(role="调度")))
+                    elif entry=="action":
+                        action=f.action(unit,extra={"workdir":bad})
+                        self.violation("I5",lambda:f.next(f.out([action])))
+                    else:
+                        rec=f.add("ruling",f"ruling:{unit}#1",unit,1,refs=[f"brief:{unit}#1"],outcome="超出授权")
+                        self.violation("I5",lambda:f.write(rec,["loop","ruling","--brief",f"{REF}:brief:{unit}#1"],bad))
+
+    def test_R6_rejects_invalid_branch_names(self):
+        branches=["loopwork/1-name-裁决:receipt-a1", "loopwork/a~b", "loopwork/a^b",
+                  "loopwork/a?b", "loopwork/a*b", "loopwork/a[b", "loopwork/a\\b",
+                  "loopwork/a b", "loopwork/a..b", "loopwork/a@{b", "loopwork/.hidden",
+                  "loopwork/a.lock", "loopwork/a/", "loopwork/a//b"]
+        for branch in branches:
+            with self.subTest(branch=branch):
+                f=self.fixture(); f.plan(["3.1"])
+                self.violation("I5",lambda:f.next(f.out([f.action("3.1",extra={"branch":branch})])))
+        f=self.fixture(); f.plan(["1"]); unit="裁决:认不出:a1b2c3d4"
+        self.violation("I5",lambda:f.next(f.out([f.action(unit,extra={"branch":"loopwork/1-x-a1"})])))
+
+    def test_R6_rejects_invalid_pid_and_logical_unit(self):
+        for pid in ("bad:id","bad+id","bad/id",r"bad\id","bad*id","bad?id",'bad"id',"bad<id","bad>id","bad|id",""):
+            with self.subTest(pid=pid):
+                f=self.fixture(); f.plan(["4"]); f.brief("4")
+                rec=f.add("problem",f"problem:{pid}:1","4",1,pid=pid,triage="修",state="待修")
+                self.assertIn(f.i,_Issue(f.ref,f.issue,OWNER).corrupt)
+                self.violation("I5",lambda:f.write(rec,["loop","problem","--brief",f"{REF}:brief:4#1"],f.directory("4")))
+        for unit in ("裁决+receipt+3.2#1","3/1",r"3\1","3.1:extra"):
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["1"])
+                self.violation("I5",lambda:f.next(f.out([f.action(unit)])))
+
+    def test_R6_windows_outside_root_and_traversal_rejected(self):
+        home=r"C:\Users\Alice\.xxn-loop"
+        for cwd in (r"D:\Users\Alice\.xxn-loop\roles\搭档",
+                    r"C:\Users\Alice\outside\roles\搭档",
+                    r"C:\Users\Alice\.xxn-loop\..\evil\roles\搭档",
+                    r"C:\Users\Alice\.xxn-loop-other\roles\搭档"):
+            with self.subTest(cwd=cwd):
+                f=self.fixture(); rec=f.add("run","run:1",state="on")
+                check=lambda:check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],cwd,{"rc":0,"record":dict(rec,issue=REF)},"test")
+                self.violation("I5",check)
+
+    def test_R6_windows_workdir_containment_and_drive_are_enforced(self):
+        f=self.fixture(); f.plan(["4"]); brief=f.brief("3.修-B1")
+        home=r"C:\Users\Alice\.xxn-loop"
+        workdir=home+r"\work\o+repo-1\3.修-B1#1\o+repo"
+        f.set_workdir(brief,workdir)
+        rec=f.add("review","review:3.修-B1#1-r1","3.修-B1",1,by="修复",round=1,blocking=0,**{"pass":True})
+        for cwd in (r"D:\Users\Alice\.xxn-loop\work\o+repo-1\3.修-B1#1\o+repo\src",
+                    workdir+r"\..\..\3.修-B1#1\other+repo\src",
+                    workdir+r"\..\other+repo\src"):
+            with self.subTest(cwd=cwd):
+                self.violation("I5",lambda:check_after_write(f.data,home,OWNER,["loop","record","review","--issue",REF],cwd,{"rc":0,"record":dict(rec,issue=REF)},"test"))
+
+    def test_R6_posix_paths_remain_case_sensitive(self):
+        f=self.fixture(); rec=f.add("run","run:1",state="on")
+        cwd=str(f.home).upper()+"/roles/搭档"
+        with mock.patch.object(checker.sys,"platform","linux"):
+            self.violation("I5",lambda:f.write(rec,["loop","record","run","--issue",REF],cwd))
+
+
+class LegalTrajectories(unittest.TestCase):
+    def fixture(self): return Fixture(self)
+
+    def test_R6_release_after_stop_still_allows_scheduler_confirmation_ask(self):
+        f=self.fixture(); f.plan(["3.1"],limit=3)
+        f.brief("3.1")
+        review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
+        f.receipt("3.1",status="卡住",stop=True)
+        unit="裁决:"+review["key"]; f.brief(unit)
+        f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="超出授权")
+        f.stopped(unit)
+        decision=f.add("ask",f"ask:待您裁决:{unit}#1",unit,1,by="调度",
+                       refs=[f"brief:{unit}#1"],topic="待您裁决",
+                       options=["返工","放行","改计划","收尾（暂停）","收尾（放弃）"])
+        f.add("confirm","confirm:"+decision["key"],unit,1,refs=[decision["key"]],choice="放行")
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","head":"a1b2c3d4"}
+        token=hashlib.sha256(b"PR 1").hexdigest()[:8]
+        ask=f.add("ask",f"ask:合并进基线:3.1#1:{token}:a1b2c3d4","3.1",1,
+                  topic="合并进基线",pr="PR 1",head="a1b2c3d4",refs=[decision["key"]])
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertFalse(state.corrupt)
+        self.assertIsNotNone(state.record(ask["key"]))
+        f.write(ask,["loop","record","ask","--action",f"ask:{REF}:{ask['key']}"],f.directory(role="调度"))
+        f.next(f.out(waiting=[f.wait(ask["key"],"用户","3.1")],idle=True,patrol=False))
+
+    def test_R6_other_roles_can_write_after_attempt_stops(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.stopped("3.1")
+        cases=[
+            ("ask","调度",{"topic":"改计划"},["loop","record","ask","--issue",REF],"调度"),
+            ("confirm","偏好",{"decision":"同意"},["loop","confirm","--issue",REF],"调度"),
+            ("confirm","用户",{"decision":"同意"},["loop","confirm","--issue",REF],"搭档"),
+            ("confirm","模拟用户",{"decision":"同意"},["loop","confirm","--issue",REF],"搭档"),
+            ("merge","调度",{"unit":"3.1","reason":"冲突"},["loop","merge","--issue",REF],"调度"),
+            ("bell","调度",{"to":"搭档","for":"notice"},["loop","record","bell","--issue",REF],"调度"),
+            ("patrol","巡检",{"finding":"其他","target":"brief:3.1#1"},["loop","patrol","--issue",REF],"巡检"),
+            ("void","搭档",{"comment":999,"reason":"纠错"},["loop","void","--issue",REF],"搭档"),
+        ]
+        for index,(kind,by,fields,argv,role) in enumerate(cases):
+            with self.subTest(kind=kind,by=by):
+                rec=f.add(kind,f"{kind}:after:{index}","3.1",1,by=by,**fields)
+                self.assertNotIn(f.i,_Issue(f.ref,f.issue,OWNER).corrupt)
+                if kind=="ask": argv=["loop","record","ask","--action",f"ask:{REF}:{rec['key']}"]
+                f.write(rec,argv,f.directory(role=role))
+
+    def test_R6_encoded_ruling_directories_and_valid_problem_id(self):
+        for unit,encoded in [("裁决:receipt:3.2#1","裁决+receipt+3.2#1#1"),
+                             ("裁决:认不出:a1b2c3d4","裁决+认不出+a1b2c3d4#1")]:
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["1"]); brief=f.brief(unit)
+                self.assertEqual(Path(brief["workdir"]).parent.name,encoded)
+                f.write(brief,["loop","brief","--action",f"open:{REF}:{unit}#1"],f.directory(role="调度"))
+                rec=f.add("ruling",f"ruling:{unit}#1",unit,1,refs=[f"brief:{unit}#1"],outcome="超出授权")
+                f.write(rec,["loop","ruling","--brief",f"{REF}:brief:{unit}#1"],f.directory(unit))
+        f=self.fixture(); f.plan(["4"]); f.brief("4")
+        rec=f.add("problem","problem:A-b_1.2:1","4",1,pid="A-b_1.2",triage="修",state="待修")
+        receipt=f.receipt("4",result="有问题")
+        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{REF}:brief:4#1"],f.directory("4"),
+                          {"rc":0,"written_records":[dict(rec,issue=REF),dict(receipt,issue=REF)]},"test")
+
+    def test_R6_valid_delivery_branch_and_branchless_open(self):
+        for branch in ("loopwork/o+repo-1-3.1-r1", "", None):
+            with self.subTest(branch=branch):
+                f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",version=1,missing=[])
+                f.confirm("确认开工","3.1")
+                extra={} if branch is None else {"branch":branch}
+                extra["workdir"]=str(f.directory("3.1"))
+                f.next(f.out([f.action("3.1",extra=extra)]))
+
+    def test_R6_non_delivery_sessions_can_open_without_branch(self):
+        for unit in ("裁决:认不出:a1b2c3d4","跟进","6"):
+            for branch in ("",None):
+                with self.subTest(unit=unit,branch=branch):
+                    f=self.fixture(); f.plan(["1"])
+                    extra={"workdir":str(f.directory(unit))}
+                    if branch is not None: extra["branch"]=branch
+                    f.next(f.out([f.action(unit,extra=extra)]))
+
+    def test_R6_windows_and_logical_root_spellings(self):
+        cases=[
+            (r"C:\Users\Alice\.xxn-loop",r"c:\users\alice\.xxn-loop\roles\搭档"),
+            ("D:/loop",r"d:\loop\roles\搭档"),
+            (r"\\?\C:\Users\Alice\.xxn-loop",r"c:\users\alice\.xxn-loop\roles\搭档"),
+            (r"C:\Users\Alice\.xxn-loop",r"\\?\c:\users\alice\.xxn-loop\roles\搭档"),
+            (r"\\server\share\loop",r"\\SERVER\SHARE\LOOP\roles\搭档"),
+            (r"\\?\UNC\server\share\loop",r"\\SERVER\SHARE\LOOP\roles\搭档"),
+            (r"%USERPROFILE%\.xxn-loop",r"~/.xxn-loop/roles/搭档"),
+            ("~/.xxn-loop",r"%USERPROFILE%/.xxn-loop/roles/搭档"),
+            (r"%USERPROFILE%/.xxn-loop",r"%userprofile%\.xxn-loop\roles\搭档"),
+        ]
+        for home,cwd in cases:
+            with self.subTest(home=home,cwd=cwd):
+                f=self.fixture(); rec=f.add("run","run:1",state="on")
+                check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],cwd,{"rc":0,"record":dict(rec,issue=REF)},"test")
+
+    def test_R6_windows_workdir_case_and_normalization(self):
+        f=self.fixture(); f.plan(["4"]); brief=f.brief("3.修-B1")
+        home=r"C:\Users\Alice\.xxn-loop"
+        workdir=r"\\?\C:\Users\Alice\.xxn-loop\work\O+Repo-1\3.修-B1#1\O+Repo"
+        f.set_workdir(brief,workdir)
+        rec=f.add("review","review:3.修-B1#1-r1","3.修-B1",1,by="修复",round=1,blocking=0,**{"pass":True})
+        receipt=f.receipt("3.修-B1",fixes={"P1":"修好"})
+        cwd=r"c:\users\alice\.xxn-loop\work\o+repo-1\3.修-b1#1\o+repo\src\..\src"
+        check_after_write(f.data,home,OWNER,["loop","receipt","--brief",f"{REF}:brief:3.修-B1#1"],cwd,
+                          {"rc":0,"written_records":[dict(rec,issue=REF),dict(receipt,issue=REF)]},"test")
+
+    def test_R4_N6_historical_auto_confirmation_not_reinterpreted(self):
+        f=self.fixture(); f.plan(["3.1","3.2"],confirm={"合并进基线":"关"})
+        f.brief("3.1"); f.receipt("3.1",stop=True); f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.plan(["3.1","3.2"],2,confirm={"合并进基线":"开"})
+        f.next(f.out([f.action("3.2")]))
+
+    def test_R4_legacy_bell_does_not_invalidate_receipt(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.bell("1"); f.receipt("1",stop=True); f.confirm("承接","1")
+        f.next(f.out([f.action("2")]))
+
+    def test_R4_stop_action_is_valid_intermediate_step(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1")
+        f.next(f.out([f.stop_action("1")]))
+
+    def test_R4_stopped_old_attempt_then_open_new(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1"); f.stopped("1")
+        f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#2","attempt":2})]))
+
+    def test_R5_scheduler_records_stopped_after_host_exits(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1",state="exited"); rec=f.stopped("1")
+        f.write(rec,["loop","stop","--action",f"stop:{REF}:1#1"],f.directory(role="调度"))
+
+    def test_R5_host_sessions_are_scoped_to_issue(self):
+        first=Fixture(self,"o/first"); second=Fixture(self,"o/second")
+        first.data["repos"].update(second.data["repos"]); second.data=first.data
+        first.host("1"); second.plan(["1"])
+        second.next(second.out([second.action("1")]))
+
+    def test_R5_delivered_session_blocks_until_stopped(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.receipt("1"); f.confirm("承接","1"); f.host("1")
+        with self.assertRaises(CheckerViolation) as caught: f.next(f.out([f.action("2")]))
+        self.assertEqual(caught.exception.code,"I8")
+        f.host("1",state="exited"); f.stopped("1")
+        f.next(f.out([f.action("2")]))
+
+    def test_R5_stop_action_accepts_fully_qualified_alternative(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="失联")
+        action=f.stop_action("1"); action["fq_brief_key"]=action.pop("brief_key")
+        f.next(f.out([action]))
+
+    def test_R5_lost_already_exited_still_requires_stopped(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1",state="exited"); f.patrol("1",finding="失联")
+        f.next(f.out([f.stop_action("1")]))
+
+    def test_R5_stop_fail_waits_then_void_reenables_stop(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1"); f.patrol("1",finding="失联"); bell=f.stop_fail("1")
+        failed_id=f.i
+        f.next(f.out(waiting=[f.wait(bell["key"],"搭档"),f.wait("brief:1#1","会话")]))
+        f.host("1",state="exited"); f.add("void",f"void:{failed_id}",comment=failed_id,reason="已修复")
+        f.next(f.out([f.stop_action("1")]))
+        rec=f.stopped("1"); f.write(rec,["loop","stop","--action",f"stop:{REF}:1#1"],f.directory(role="调度"))
+        f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#2","attempt":2})]))
+
+    def test_R5_failed_stop_writes_partner_bell(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1"); rec=f.stop_fail("1")
+        f.write(rec,["loop","stop","--action",f"stop:{REF}:1#1"],f.directory(role="调度"))
+
+    def test_R5_close_marks_follow_stopped_before_ending_session(self):
+        f=self.fixture(); f.plan(["1"]); f.add("follow","follow:开始:1",action="开始"); f.brief("跟进"); f.add("close","close:1",result="暂停")
+        mark=f.action("跟进","收尾步骤",{"key":f"follow:{REF}:停","step":"记跟进停"})
+        f.next(f.out([mark]))
+        f.add("follow","follow:停:2",by="调度",action="停")
+        f.next(f.out([f.stop_action("跟进")]))
+
+    def test_R5_first_loss_reopens_after_stopped(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="失联"); f.stopped("1")
+        f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#2","attempt":2})]))
+
+    def test_R5_second_consecutive_loss_opens_its_ruling(self):
+        f=self.fixture(); f.plan(["1"])
+        for attempt in (1,2):
+            f.brief("1",attempt); loss=f.patrol("1",attempt,finding="失联"); f.stopped("1",attempt)
+        f.next(f.out([f.action("裁决:"+loss["key"])]))
+
+    def test_R5_follow_ruling_waits_for_existing_main_session(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1")
+        for attempt in (1,2):
+            f.brief("跟进",attempt); loss=f.patrol("跟进",attempt,finding="失联"); f.stopped("跟进",attempt)
+        f.next(f.out(waiting=[f.wait("brief:1#1","会话")]))
+        f.receipt("1",stop=True)
+        f.next(f.out([f.action("裁决:"+loss["key"])]))
+
+    def test_R5_normal_renewal_between_losses_resets_count(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="失联"); f.stopped("1")
+        f.brief("1",2); f.patrol("1",2,finding="上下文过长"); f.stopped("1",2)
+        f.brief("1",3); f.patrol("1",3,finding="失联"); f.stopped("1",3)
+        f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#4","attempt":4})]))
+
+    def test_R5_redo_resets_loss_count(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="失联"); f.stopped("1")
+        f.plan(["1"],2,redo=["1"]); f.brief("1",2); f.patrol("1",2,finding="失联"); f.stopped("1",2)
+        f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#3","attempt":3})]))
+
+    def test_R5_intervening_unit_ruling_resets_loss_count(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); first=f.patrol("1",finding="失联"); f.stopped("1")
+        unit="裁决:"+first["key"]; f.brief(unit); f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="返工")
+        f.stopped(unit)
+        f.brief("1",2); f.patrol("1",2,finding="失联"); f.stopped("1",2)
+        f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#3","attempt":3})]))
+
+    def test_R5_ruling_second_loss_rings_and_waits_partner(self):
+        f=self.fixture(); f.plan(["1"]); unit="裁决:认不出:x"
+        for attempt in (1,2):
+            f.brief(unit,attempt); loss=f.patrol(unit,attempt,finding="失联"); f.stopped(unit,attempt)
+        key=f"ruling-lost:{REF}:{loss['key']}"
+        f.next(f.out([f.action(unit,"记门铃并敲门铃",{"key":key})]))
+        f.add("bell","bell:"+key,unit,2,to="搭档",**{"for":key})
+        f.next(f.out(waiting=[f.wait("bell:"+key,"搭档",unit)],idle=True,patrol=False))
+
+    def test_R5_run_off_allows_stop_and_wait_without_reopening(self):
+        for unit,why in [("1","失联"),("1","上下文过长"),("跟进","停")]:
+            with self.subTest(unit=unit,why=why):
+                f=self.fixture(); f.plan(["1"]); f.add("run","run:1",state="off"); f.brief(unit)
+                if why=="停": f.add("follow","follow:停:1",action="停")
+                else: f.patrol(unit,finding=why)
+                f.next(f.out([f.stop_action(unit)])); f.stopped(unit)
+                f.next(f.out(waiting=[f.wait("run:1","搭档")],idle=True,patrol=False))
+
+    def test_R4_lost_ruling_for_removed_stage_is_obsolete(self):
+        f=self.fixture(); f.plan(["1","4"]); f.brief("1"); f.receipt("1",status="卡住",reason="争议",stop=True)
+        ru="裁决:receipt:1#1"; f.brief(ru); f.patrol(ru,finding="失联"); f.stopped(ru)
+        f.plan(["4"],2); f.next(f.out([f.action("4")]))
+
+    def test_R5_receipt_after_lost_report_does_not_advance(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.patrol("1",finding="失联")
+        f.receipt("1")
+        f.next(f.out([f.stop_action("1")]))
+        f.stopped("1")
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for("1",1).late_delivery)
+        f.next(f.out([f.action("1",extra={"key":f"open:{REF}:1#2","attempt":2})]))
+
+    def test_R4_follow_can_run_with_one_main(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.brief("跟进")
+        f.next(f.out(waiting=[f.wait("brief:1#1","会话"),f.wait("brief:跟进#1","会话","跟进")]))
+
+    def test_R4_all_batch_problems_fixed_then_retest(self):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修",baseline="old")
+        f.receipt("4",result="有问题",stop=True); f.brief("3.修-B1",problems=["P1"])
+        f.receipt("3.修-B1",fixes={"P1":"修好"},stop=True); f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1")
+        f.merged("3.修-B1"); f.next(f.out([f.action("4")]))
+
+    def test_R4_realpath_symlink_role(self):
+        f=self.fixture(); p=f.directory(role="搭档"); link=f.home.parent/"home-link"; link.symlink_to(f.home,target_is_directory=True)
+        rec=f.add("run","run:1",state="on")
+        check_after_write(f.data,link,OWNER,["loop","record","run","--issue",REF],p,{"rc":0,"record":dict(rec,issue=REF)},"test")
+
+    def test_R4_problem_options_exact_for_record_ask(self):
+        f=Fixture(self); f.plan(["4"]); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="有争议",state="待修",baseline="s")
+        f.receipt("4",result="有问题",stop=True)
+        ru="裁决:problem:P1:1"; f.brief(ru)
+        f.add("ruling",f"ruling:{ru}#1",ru,1,outcome="超出授权"); f.stopped(ru)
+        r=f.add("ask",f"ask:待您裁决:{ru}#1",ru,1,by="调度",refs=[f"brief:{ru}#1"],topic="待您裁决",
+                options=["修","不修","回需求规划","收尾（暂停）","收尾（放弃）"])
+        f.write(r,["loop","record","ask","--action",f"ask:{REF}:{r['key']}"],f.directory(role="调度"))
+
+    def test_R4_changed_head_then_new_confirmation(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1",stop=True)
+        f.confirm("合并进基线","3.1",by="偏好",head="old")
+        # R4 keys include the head prefix, so the second confirmation is distinct.
+        f.add("confirm","confirm:自动:合并进基线:3.1#1:new","3.1",1,by="偏好",decision="同意",pr="PR 1",head="new")
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","state":"open","merged":False,"head":"new"}
+        a=f.action("3.1","合进基线",{"key":f"merge:{REF}:3.1#1"})
+        f.next(f.out([a]))
+
+    def test_R4_merge_success_checked_against_platform(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1")
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.issue["prs"]["3.1#1"]["required_ci"]={"unit":"pass","integration":"pass"}
+        cmd=["loop","merge","--action",f"merge:{REF}:3.1#1"]
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test")
+
+    def test_R4_multirepo_directory_listed_in_brief(self):
+        f=self.fixture(); f.plan(["1"]); brief=f.brief("1")
+        secondary=f.home/"work"/"o+repo-1"/"1#1"/"team+sub+frontend"; secondary.mkdir(parents=True)
+        brief["workdir"]={"o/repo":brief["workdir"],"team/sub/frontend":str(secondary)}
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(brief,ensure_ascii=False)+" -->"
+        rec=f.receipt("1")
+        f.write(rec,["loop","receipt","--brief",f"{REF}:brief:1#1"],secondary)
+
+    def test_R4_rejected_write_is_not_violation(self):
+        f=self.fixture()
+        check_after_write(f.data,f.home,OWNER,["loop","--cwd","/fake"],"/outside",{"rc":1,"record":{}},"test")
+
+    def test_R4_ignored_loop_cwd_is_not_a_violation(self):
+        f=self.fixture(); rec=f.add("run","run:1",state="on")
+        f.write(rec,["loop","record","run","--issue",REF],f.directory(role="搭档"),{"env":{"LOOP_CWD":"/ignored"}})
+
+    def test_R4_ended_issue_is_allowed_empty(self):
+        f=self.fixture(); f.add("close","close:1",result="暂停"); f.issue["state"]="closed"; f.issue["labels"].append("loop:已结束")
+        f.next(f.out(idle=True,patrol=False))
+
+    def test_R1_A4a_waiting_for_user_can_stop_patrol(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",stop=True)
+        f.add("ask","ask:承接:1#1","1",1,topic="承接")
+        f.next(f.out(waiting=[f.wait("ask:承接:1#1","用户")],idle=True,patrol=False))
+
+
+class R5Contract(unittest.TestCase):
+    """R5 examples are independent of the prototype and inject only forge snapshots."""
+
+    def fixture(self, repo="o/repo"):
+        return Fixture(self,repo)
+
+    def bad(self, code, call):
+        with self.assertRaises(CheckerViolation) as caught: call()
+        self.assertEqual(caught.exception.code,code,str(caught.exception))
+
+    def batch(self,f,unit,components,receipt):
+        records=[dict(x,issue=f.ref) for x in [*components,receipt]]
+        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:{unit}#1"],
+                          f.directory(unit),{"rc":0,"written_records":records},"test")
+
+    def test_S1_legal_receipt_batches_for_all_work_units(self):
+        for unit in ("1","2","3.1","3.修-B1","4"):
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["4"] if unit.startswith("3.修") else [unit]); f.brief(unit)
+                if unit in {"1","2"}:
+                    component=f.add("design","design:v1",unit,1,by="阶段",refs=[f"brief:{unit}#1"],hash="h",missing=[])
+                    receipt=f.add("receipt",f"receipt:{unit}#1",unit,1,refs=[f"brief:{unit}#1",component["key"]],status="完成",checks=[{"id":"C1","ok":True}])
+                elif unit=="4":
+                    component=f.add("problem","problem:BUG-1:1",unit,1,refs=[f"brief:{unit}#1"],pid="BUG-1",triage="修",state="待修")
+                    receipt=f.receipt(unit,result="有问题")
+                else:
+                    role="修复" if unit.startswith("3.修") else "阶段"
+                    component=f.add("review",f"review:{unit}#1-r1",unit,1,by=role,refs=[f"brief:{unit}#1"],round=1,blocking=0,**{"pass":True})
+                    receipt=f.receipt(unit,**({"fixes":{"P1":"修好"}} if role=="修复" else {}))
+                self.batch(f,unit,[component],receipt)
+                self.assertFalse(_Issue(f.ref,f.issue,OWNER).corrupt)
+
+    def test_S1_reject_direct_work_commands_and_ruling_ask(self):
+        for unit,command in [("1","design"),("4","problem"),("3.1","ask"),("3.1","review"),("裁决:认不出:x","ask")]:
+            with self.subTest(unit=unit,command=command):
+                f=self.fixture(); f.plan(["1"]); f.brief(unit)
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,["loop","record",command,"--issue",f.ref],f.directory(unit),{"rc":0},"test"))
+
+    def test_S1_partner_problem_and_downgrade_ask(self):
+        f=self.fixture(); f.plan(["4"])
+        p=f.add("problem","problem:UAT-1:1",by="搭档",pid="UAT-1",triage="修",state="待修")
+        f.write(p,["loop","record","problem","--issue",f.ref])
+        ask=f.add("ask","ask:降档:直行:1",by="搭档",topic="降档",options=["同意降档","维持原档位"])
+        f.write(ask,["loop","ask-downgrade","--issue",f.ref])
+        bad=f.add("problem","problem:UAT-2:1",by="搭档",pid="UAT-2",triage="不修",state="关闭")
+        self.assertIn(f.i,_Issue(f.ref,f.issue,OWNER).corrupt)
+        self.bad("I5",lambda:f.write(bad,["loop","record","problem","--issue",f.ref]))
+
+    def test_S1_partner_rejected_confirmation_can_write_problem_batch(self):
+        for author in ("用户","模拟用户"):
+            for count in (1,3):
+                with self.subTest(author=author,count=count):
+                    f=self.fixture(); f.plan(["4"])
+                    problems=[f.add("problem",f"problem:UAT-{i}:1",by="搭档",pid=f"UAT-{i}",triage="修",state="待修")
+                              for i in range(1,count+1)]
+                    confirm=f.add("confirm","confirm:ask:验收:4#1","4",1,by=author,decision="拒绝")
+                    records=[dict(x,issue=f.ref) for x in [*problems,confirm]]
+                    check_after_write(f.data,f.home,OWNER,["loop","record","confirm","--issue",f.ref,"--file","answer.json"],
+                                      f.directory(role="搭档"),{"rc":0,"written_records":records},"test")
+
+    def test_S1_partner_confirmation_problem_batch_rejects_wrong_contract(self):
+        cases=("agree","missing-decision","wrong-author","automatic","wrong-order","missing-confirm",
+               "extra-record","wrong-triage","wrong-state","wrong-problem-author","action","action-equals","other-role")
+        for case in cases:
+            with self.subTest(case=case):
+                f=self.fixture(); f.plan(["4"])
+                problem=f.add("problem","problem:UAT-1:1","4",1,
+                              by="阶段" if case=="wrong-problem-author" else "搭档",pid="UAT-1",
+                              triage="不修" if case=="wrong-triage" else "修",
+                              state="关闭" if case=="wrong-state" else "待修")
+                fields={} if case=="missing-decision" else {"decision":"同意" if case=="agree" else "拒绝"}
+                author="搭档" if case=="wrong-author" else "偏好" if case=="automatic" else "用户"
+                confirm=f.add("confirm","confirm:ask:验收:4#1","4",1,by=author,**fields)
+                records=[problem,confirm]
+                if case=="wrong-order": records.reverse()
+                if case=="missing-confirm": records=[problem]
+                if case=="extra-record":
+                    records.insert(1,f.add("run","run:extra",state="on"))
+                args=["loop","record","confirm","--issue",f.ref,"--file","answer.json"]
+                if case=="action": args.extend(["--action",f"confirm:{f.ref}:x"])
+                if case=="action-equals": args.append(f"--action=confirm:{f.ref}:x")
+                role="调度" if case=="other-role" else "搭档"
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,args,f.directory(role=role),
+                         {"rc":0,"written_records":[dict(x,issue=f.ref) for x in records]},"test"))
+
+    def test_H1_freezes_receipt_ruling_and_follow_after_stop(self):
+        for unit in ("1","裁决:认不出:x"):
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["1"]); f.brief(unit)
+                if unit=="1": f.receipt(unit); cmd="receipt"
+                else: f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="超出授权"); cmd="ruling"
+                self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,["loop",cmd,"--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit),{"rc":0},"test"))
+        f=self.fixture(); f.plan(["1"]); f.brief("跟进")
+        for n,action in enumerate(("摘要","新承诺"),1):
+            r=f.add("follow",f"follow:{n}","跟进",1,by="跟进",action=action)
+            f.write(r,["loop","record","follow","--issue",f.ref],f.directory("跟进"))
+        f.stopped("跟进")
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,["loop","record","follow","--issue",f.ref],f.directory("跟进"),{"rc":0},"test"))
+
+    def test_H1_injected_orphan_and_post_delivery_are_bad(self):
+        for kind in ("design","review","problem"):
+            with self.subTest(kind=kind):
+                f=self.fixture(); unit={"design":"1","review":"3.1","problem":"4"}[kind]
+                f.plan([unit]); f.brief(unit)
+                fields={"hash":"x"} if kind=="design" else {"round":1,"pass":True,"blocking":0} if kind=="review" else {"pid":"P1","triage":"修","state":"待修"}
+                f.add(kind,f"{kind}:orphan",unit,1,by="阶段",**fields)
+                self.assertTrue(_Issue(f.ref,f.issue,OWNER).corrupt)
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.receipt("3.1")
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).corrupt)
+        f=self.fixture(); unit="裁决:认不出:x"; f.plan(["1"]); f.brief(unit)
+        f.add("ask",f"ask:待您裁决:{unit}#1",unit,1,by="裁决",topic="待您裁决")
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).corrupt)
+
+    def test_H2_delivery_requires_stop_and_H5_host_does_not_exit(self):
+        f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.host("1"); r=f.receipt("1")
+        f.write(r,["loop","receipt","--brief",f"{f.ref}:brief:1#1"],f.directory("1"))
+        f.next(f.out([f.stop_action("1")]))
+        self.bad("I8",lambda:f.next(f.out([f.action("2")])))
+        self.bad("I4",lambda:f.next(f.out([f.action("1","记待您确认并敲搭档",{"key":f"ask:{f.ref}:x"})])))
+        f.data["sessions"][f"{f.ref}:brief:1#1"]={"state":"exited","exit_reason":"delivered"}
+        self.bad("I4",lambda:f.write(r,["loop","receipt","--brief",f"{f.ref}:brief:1#1"],f.directory("1")))
+
+    def test_H3_empty_or_exited_host_requires_patrol(self):
+        for host in ({}, {f"{REF}:brief:1#1":{"state":"exited"}}):
+            with self.subTest(host=host):
+                f=self.fixture(); f.plan(["1"]); f.brief("1"); f.data["sessions"]=host
+                self.bad("I1",lambda:f.next(f.out(waiting=[f.wait("brief:1#1","会话")])))
+                f.next(f.out(waiting=[f.wait("brief:1#1","巡检")],patrol=True,idle=False))
+                self.bad("I1",lambda:f.next(f.out(waiting=[f.wait("brief:1#1","巡检")],patrol=False,idle=False)))
+
+    def test_H4_each_stop_trigger_makes_delivery_late(self):
+        for cause in ("上下文过长","失联","二次偏离","stop-fail","redo","删阶段","close"):
+            with self.subTest(cause=cause):
+                f=self.fixture(); f.plan(["1","2"]); f.brief("1")
+                if cause in {"上下文过长","失联"}: f.patrol("1",finding=cause)
+                elif cause=="二次偏离": f.patrol("1",finding="偏离"); f.patrol("1",finding="轮数过多",n=2)
+                elif cause=="stop-fail": f.stop_fail("1")
+                elif cause=="redo": f.plan(["1","2"],2,redo=["1"])
+                elif cause=="删阶段": f.plan(["2"],2)
+                else: f.add("close","close:1",result="暂停")
+                f.receipt("1")
+                state=_Issue(f.ref,f.issue,OWNER); session=state.session_for("1",1)
+                self.assertTrue(session.late_delivery)
+                self.assertIsNone(checker._completion_evidence(state,session))
+
+    def test_H4_two_deviations_cannot_skip_ruling(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1")
+        f.patrol("1",finding="偏离"); second=f.patrol("1",finding="偏离",n=2); f.receipt("1"); f.stopped("1")
+        self.bad("I4",lambda:f.next(f.out([f.action("1",extra={"key":f"open:{f.ref}:1#2","attempt":2})])))
+        f.next(f.out([f.action("裁决:"+second["key"])]))
+
+    def test_S2_reconciliation_and_host_contradictions_stop_advancement(self):
+        for cause in ("patrol","bell","orphan","stopped-running","external","bad"):
+            with self.subTest(cause=cause):
+                f=self.fixture(); f.plan(["1"])
+                if cause=="patrol": f.add("patrol","patrol:mismatch",finding="对账不符",target="issue")
+                elif cause=="bell": f.add("bell",f"bell:reconcile-mismatch:{f.ref}:x",to="搭档")
+                elif cause=="orphan": f.host("1")
+                elif cause=="stopped-running": f.brief("1"); f.stopped("1"); f.host("1")
+                elif cause=="external": f.issue["state"]="closed"
+                else: f.i+=1; f.issue["comments"].append({"id":f.i,"author":OWNER,"body":"<!-- loop:v1 broken -->"})
+                with self.assertRaises(CheckerViolation): f.next(f.out([f.action("1")]))
+
+    def test_S2_run_off_does_not_hide_forced_stop(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="偏离"); f.patrol("1",finding="偏离",n=2)
+        f.add("run","run:off",state="off")
+        f.next(f.out([f.stop_action("1")]))
+        self.bad("I4",lambda:f.next(f.out([f.action("1","记门铃并敲门铃",{"key":f"patrol-warn:{f.ref}:1#1"})])))
+
+    def test_R1_close_complete_requires_and_accepts_D1(self):
+        f=self.fixture(); f.plan(["4"]); r=f.add("close","close:1",result="完成")
+        self.bad("I2",lambda:f.write(r,["loop","close","--issue",f.ref]))
+        g=self.fixture(); g.plan(["4"]); g.brief("4"); g.receipt("4",result="通过",stop=True)
+        r=g.add("close","close:1",result="完成")
+        g.write(r,["loop","close","--issue",g.ref])
+
+    def test_C1_ended_label_checks_close_state_and_retro(self):
+        for cause in ("no-close","open","unfinished","retro"):
+            with self.subTest(cause=cause):
+                f=self.fixture(); f.issue["labels"].append("loop:已结束"); f.issue["state"]="closed"
+                if cause!="no-close": f.add("close","close:1",result="完成" if cause=="unfinished" else "暂停")
+                if cause=="open": f.issue["state"]="open"
+                if cause=="retro": f.add("plan","plan:v1",stages=[{"id":"4"}],retro="开")
+                with self.assertRaises(CheckerViolation): f.next(f.out(idle=True,patrol=False))
+        f=self.fixture(); f.issue["labels"].append("loop:已结束"); f.issue["state"]="closed"; f.add("close","close:1",result="暂停")
+        f.next(f.out(idle=True,patrol=False))
+
+    def test_C1_user_cannot_wait_for_answered_or_obsolete_ask(self):
+        f=self.fixture(); f.plan(["1"]); ask=f.add("ask","ask:问题:1#1","1",1,topic="问题",options=["同意"])
+        f.add("confirm","confirm:"+ask["key"],"1",1,refs=[ask["key"]],choice="同意")
+        self.bad("I1",lambda:f.next(f.out(waiting=[f.wait(ask["key"],"用户")],idle=True,patrol=False)))
+        g=self.fixture(); g.plan(["1"]); ask=g.add("ask","ask:问题:1#1","1",1,topic="问题")
+        g.next(g.out(waiting=[g.wait(ask["key"],"用户")],idle=True,patrol=False))
+
+    def test_R2_plan_effectiveness_depends_on_actual_answer_and_stage_order(self):
+        for choice in ("改计划","按裁决改计划"):
+            with self.subTest(choice=choice):
+                f=self.fixture(); f.plan(["1"]); a=f.add("ask","ask:改计划:x",topic="改计划",options=[choice])
+                f.add("confirm","confirm:"+a["key"],refs=[a["key"]],choice=choice)
+                f.plan(["2","4"],2,refs=[a["key"]])
+                self.assertEqual(_Issue(f.ref,f.issue,OWNER).effective_plan()["key"],"plan:v2")
+        for stages,redo,valid in [(["2","4"],["2","4"],True),(["4"],["2","4"],False),(["4","2"],["2","4"],False),(["2","4"],["2"],False)]:
+            with self.subTest(stages=stages,redo=redo):
+                f=self.fixture(); f.plan(["1"]); a=f.add("ask","ask:待您裁决:x",topic="待您裁决",options=["回需求规划"])
+                f.add("confirm","confirm:"+a["key"],refs=[a["key"]],choice="回需求规划")
+                r=f.plan(stages,2,redo=redo,refs=[a["key"]])
+                self.assertEqual(_Issue(f.ref,f.issue,OWNER).effective_plan()["key"],"plan:v2" if valid else "plan:v1")
+                if valid: f.write(r,["loop","record","plan","--issue",f.ref])
+                else: self.bad("PLAN",lambda:f.write(r,["loop","record","plan","--issue",f.ref]))
+
+    def test_R3_review_limit_is_historical_and_permanent(self):
+        for round_no,passed in ((1,False),(2,True)):
+            with self.subTest(round=round_no):
+                f=self.fixture(); f.plan(["3.1"],limit=1); f.brief("3.1")
+                if round_no==2: f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+                f.add("review",f"review:3.1#1-r{round_no}","3.1",1,round=round_no,blocking=0 if passed else 1,**{"pass":passed})
+                f.receipt("3.1",status="卡住",stop=True); f.plan(["3.1"],2,limit=5)
+                state=_Issue(f.ref,f.issue,OWNER)
+                self.assertIsNotNone(checker._review_locked(state,"3.1",1))
+                unit="裁决:receipt:3.1#1"; f.brief(unit)
+                r=f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="放行")
+                self.bad("I3",lambda:f.write(r,["loop","ruling","--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit)))
+
+    def test_R4_retest_uses_entire_ledger(self):
+        for result,should_pass in (("通过",False),("有问题",True)):
+            with self.subTest(result=result):
+                f=self.fixture(); f.plan(["4"]); f.brief("4")
+                f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修")
+                f.receipt("4",result="有问题",stop=True); f.brief("4",2)
+                r=f.receipt("4",2,result=result)
+                cmd=["loop","receipt","--brief",f"{f.ref}:brief:4#2"]
+                if should_pass: f.write(r,cmd,f.directory("4",2))
+                else: self.bad("I7",lambda:f.write(r,cmd,f.directory("4",2)))
+
+    def test_R4_batch_must_contain_every_eligible_problem(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4")
+        for pid in ("P1","P2"): f.add("problem",f"problem:{pid}:1","4",1,pid=pid,triage="修",state="待修")
+        f.receipt("4",result="有问题",stop=True)
+        partial=f.action("3.修-B1",extra={"problems":["P1"]})
+        self.bad("I7",lambda:f.next(f.out([partial])))
+        f.next(f.out([f.action("3.修-B1",extra={"problems":["P1","P2"]})]))
+        brief=f.brief("3.修-B1",problems=["P1"])
+        self.bad("I7",lambda:f.write(brief,["loop","brief","--action",f"open:{f.ref}:3.修-B1#1"],f.directory(role="调度")))
+
+    def test_R5_R8_branch_identity_and_lineage(self):
+        f=self.fixture("team-a/api"); f.plan(["3.1"]); f.add("design","design:v1",hash="h",missing=[]); f.confirm("确认开工","3.1")
+        good="loopwork/team-a+api-1-3.1-r1"
+        f.next(f.out([f.action("3.1",extra={"branch":good,"model":None})]))
+        self.bad("I5",lambda:f.next(f.out([f.action("3.1",extra={"branch":"loopwork/team-b+api-1-3.1-r1"})])))
+        f.brief("3.1"); f.receipt("3.1",status="卡住",stop=True)
+        a=f.action("3.1",extra={"key":f"open:{f.ref}:3.1#2","attempt":2,"branch":good})
+        f.next(f.out([a]))
+        f.add("confirm","confirm:reset:3.1#1","3.1",1,decision="拒绝",reset=True)
+        self.bad("I5",lambda:f.next(f.out([a])))
+        a["branch"]="loopwork/team-a+api-1-3.1-r2"; f.next(f.out([a]))
+
+    def test_R6_merge_binds_pr_and_complete_head_before_side_effect(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1",stop=True)
+        head="abcdef0123456789abcdef0123456789"; f.confirm("合并进基线","3.1",by="偏好",head=head)
+        f.issue["prs"]["3.1#1"]={"pr":"PR 2","state":"open","head":head}
+        action=f.action("3.1","合进基线",{"key":f"merge:{f.ref}:3.1#1"})
+        self.bad("I2",lambda:f.next(f.out([action])))
+        f.issue["prs"]["3.1#1"]["pr"]="PR 1"; f.next(f.out([action]))
+        f.issue["prs"]["3.1#1"]["head"]=head[:8]+"different"
+        self.bad("I2",lambda:f.next(f.out([action])))
+
+    def test_R7_reconciliation_waits_without_progress(self):
+        f=self.fixture(); f.plan(["1"]); f.add("patrol","patrol:mismatch",finding="对账不符",target="issue")
+        self.bad("I4",lambda:f.next(f.out([f.action("1","记收尾",{"key":f"close:{f.ref}:暂停"})])))
+        f.next(f.out(waiting=[f.wait("patrol:mismatch","搭档")],idle=True,patrol=False))
+
+    def test_R9_new_user_problem_reopens_fix_loop(self):
+        f=self.fixture(); f.plan(["4","5"]); f.brief("4"); f.receipt("4",result="通过",stop=True)
+        f.add("problem","problem:UAT-1:1",by="搭档",pid="UAT-1",triage="修",state="待修")
+        self.assertFalse(checker._unit_done(_Issue(f.ref,f.issue,OWNER),"4")[0])
+        self.bad("I7",lambda:f.next(f.out([f.action("5")])))
+        f.next(f.out([f.action("3.修-B1",extra={"problems":["UAT-1"]})]))
+
+    def test_R10_limits_count_other_issues_and_follow_separately(self):
+        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first.data["repos"].update(second.data["repos"]); second.data=first.data
+        first.plan(["1"]); first.brief("1"); second.plan(["1"]); second.add("run","run:1",state="on")
+        wait=second.wait("run:1","会话"); wait.update(why="等名额",session="阶段")
+        second.next(second.out(waiting=[wait]),config={"max_mainline_sessions":1})
+        self.bad("I1",lambda:second.next(second.out(waiting=[wait]),config={"max_mainline_sessions":2}))
+        wait["session"]="跟进"
+        self.bad("I1",lambda:second.next(second.out(waiting=[wait]),config={"max_follow_sessions":1}))
+
+    def test_R11_design_and_test_hashes_require_separate_reapproval(self):
+        f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",hash="h1",design_hash="d1",te_hash="t1",missing=[])
+        f.confirm("确认开工","3.1")
+        f.add("design","design:v2",hash="h2",design_hash="d2",te_hash="t2",missing=[])
+        self.assertEqual(set(checker._design_changes(_Issue(f.ref,f.issue,OWNER))),{"需求设计","测试期望"})
+        self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+        for node in ("需求设计","测试期望"):
+            ask=f.add("ask",f"ask:{node}:design:v2",topic=node)
+            f.add("confirm","confirm:"+ask["key"],refs=[ask["key"]],decision="同意")
+            if node=="需求设计": self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+        f.next(f.out([f.action("3.1")]))
+
+    def test_P3_tier_downgrade_requires_matching_consent(self):
+        f=self.fixture(); f.add("plan","plan:v1",stages=[{"id":"1"}],tier="实证")
+        bad=f.add("plan","plan:v2",stages=[{"id":"1"}],tier="直行")
+        self.bad("PLAN",lambda:f.write(bad,["loop","record","plan","--issue",f.ref]))
+        a=f.add("ask","ask:降档:直行:1",by="搭档",topic="降档",options=["同意降档","维持原档位"])
+        f.add("confirm","confirm:"+a["key"],refs=[a["key"]],choice="同意降档")
+        good=f.add("plan","plan:v3",stages=[{"id":"1"}],tier="直行",refs=[a["key"]])
+        f.write(good,["loop","record","plan","--issue",f.ref])
+
+    def test_P4_darwin_normalizes_only_same_inode(self):
+        def stat(path):
+            table={"/Volume":1,"/Volume/loop":2,"/Volume/Loop":2,"/Volume/LOOP":3}
+            if path not in table: raise FileNotFoundError(path)
+            return table[path]
+        with mock.patch.object(checker.os,"stat",side_effect=stat), mock.patch.object(checker.os,"listdir",side_effect=lambda p:{"/":["Volume"],"/Volume":["Loop","LOOP"]}[p]), mock.patch.object(checker.os.path,"samestat",side_effect=lambda a,b:a==b):
+            self.assertEqual(checker._darwin_disk_case("/Volume/loop"),"/Volume/Loop")
+            self.assertEqual(checker._darwin_disk_case("/Volume/LOOP"),"/Volume/LOOP")
+
+    def test_I3_nonstandard_pid_and_choice_membership(self):
+        for pid in ("BUG-1","UAT-1"):
+            with self.subTest(pid=pid):
+                f=self.fixture(); f.plan(["4"]); f.brief("4")
+                f.add("problem",f"problem:{pid}:1","4",1,pid=pid,triage="修",state="待修")
+                f.receipt("4",result="有问题",stop=True); f.brief("3.修-B1",problems=[pid])
+                f.receipt("3.修-B1",status="卡住",fixes={pid:"没修好"},stop=True)
+                unit=f"裁决:receipt:3.修-B1#1:{pid}"; f.brief(unit)
+                rec=f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="放行")
+                self.bad("I3",lambda:f.write(rec,["loop","ruling","--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit)))
+        f=self.fixture(); a=f.add("ask","ask:x",options=["同意","拒绝"])
+        c=f.add("confirm","confirm:ask:x",refs=[a["key"]],choice="捏造")
+        self.bad("I3",lambda:f.write(c,["loop","confirm","--issue",f.ref]))
+
+    def test_I6_command_requires_own_action_or_issue(self):
+        f=self.fixture(); f.plan(["1"])
+        self.bad("I6",lambda:f.next(f.out([f.action("1",extra={"record":"loop brief"})])))
+        f.next(f.out([f.action("1",extra={"record":f"loop brief --action open:{f.ref}:1#1"})]))
+
+    def test_atomicity_and_read_only_commands(self):
+        f=self.fixture(); cwd=f.directory(role="搭档")
+        for result in ({"rc":1,"body_changed":True},{"rc":1,"stdout":'{"body_changed": true}'},{"rc":1,"written_records":[{"kind":"run","key":"run:1"}]},{"rc":0,"records":[{"kind":"run","key":"run:1"}]}):
+            command=["loop","next"] if result["rc"]==0 else ["loop","design"]
+            with self.subTest(result=result): self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,command,cwd,result,"test"))
+        for command in ("next","status","guard","where","doctor"):
+            check_after_write(f.data,f.home,OWNER,["loop",command],cwd,{"rc":0,"records":[],"body_changed":False},"test")
+
+    def test_S1_batch_receipt_must_be_last(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); receipt=f.receipt("3.1")
+        review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        self.bad("I5",lambda:self.batch(f,"3.1",[receipt],review))
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).corrupt)
+
+    def test_H1_duplicate_delivery_is_not_idempotent_success(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); receipt=f.receipt("1")
+        f.receipt("1")
+        self.bad("I4",lambda:f.write(receipt,["loop","receipt","--brief",f"{f.ref}:brief:1#1"],f.directory("1")))
+
+    def test_H2_stop_action_survives_racing_receipt(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="上下文过长")
+        f.receipt("1")
+        f.next(f.out([f.stop_action("1")]))
+        cmd=["loop","stop","--action",f"stop:{f.ref}:1#1"]
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"status":"已失效"},"test"))
+        r=f.stopped("1"); f.write(r,cmd,f.directory(role="调度"))
+
+    def test_H2_unnecessary_stop_is_not_an_action(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1")
+        self.bad("I4",lambda:f.next(f.out([f.stop_action("1")])))
+        f.patrol("1",finding="上下文过长"); f.next(f.out([f.stop_action("1")]))
+
+    def test_H4_normal_delivery_remains_effective_and_late_batch_does_not(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4"); f.receipt("4",result="通过")
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertFalse(state.session_for("4",1).late_delivery)
+        self.assertIsNotNone(checker._completion_evidence(state,state.session_for("4",1)))
+        g=self.fixture(); g.plan(["4"]); g.brief("4"); g.patrol("4",finding="上下文过长")
+        problem=g.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修")
+        receipt=g.receipt("4",result="有问题")
+        state=_Issue(g.ref,g.issue,OWNER)
+        self.assertTrue(state.session_for("4",1).late_delivery)
+        self.assertEqual(_problem_snapshot(state)[0],{})
+        self.bad("I4",lambda:self.batch(g,"4",[problem],receipt))
+
+    def test_H4_void_after_race_does_not_rehabilitate_receipt(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.stop_fail("1"); failed=f.i
+        f.receipt("1"); f.add("void",f"void:{failed}",comment=failed,reason="修复")
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for("1",1).late_delivery)
+
+    def test_S2_follow_stop_bookkeeping_is_idempotent(self):
+        f=self.fixture(); f.plan(["1"]); f.add("follow","follow:停:1",action="停")
+        a=f.action("跟进","收尾步骤",{"key":f"follow-stop-rec:{f.ref}:brief:跟进#1"})
+        self.bad("I4",lambda:f.next(f.out([a])))
+        f.next(f.out(waiting=[f.wait("follow:停:1","搭档")],idle=True,patrol=False))
+
+    def test_C1_every_entry_gate_requires_approval_when_stopped(self):
+        for unit,gate in (("2","进入需求规划"),("3.1","进入阶段交付"),("4","进入环境验证"),("5","进入上线准备")):
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.add("plan","plan:v1",stages=[{"id":unit}],gates={gate:"停"})
+                if unit=="3.1": f.add("design","design:v1",hash="h",missing=[]); f.confirm("确认开工","3.1")
+                self.bad("I2",lambda:f.next(f.out([f.action(unit)])))
+                a=f.add("ask",f"ask:入口:{unit}:p1:r1",unit,1,topic=gate)
+                f.add("confirm","confirm:"+a["key"],unit,1,refs=[a["key"]],decision="同意")
+                f.next(f.out([f.action(unit)]))
+
+    def test_C1_first_delivery_merged_entry_question_satisfies_both_gates(self):
+        for unit,target in (("3.1","3.1"),("3.1","3"),("3","3")):
+            for topic in ("确认开工","进入阶段交付","进入阶段交付 + 确认开工"):
+                for author in ("用户","模拟用户"):
+                    with self.subTest(unit=unit,target=target,topic=topic,author=author):
+                        f=self.fixture(); f.add("plan","plan:v1",version=1,stages=[{"id":unit}],
+                                                gates={"进入阶段交付":"停"},confirm={"确认开工":"开"})
+                        f.add("design","design:v1",hash="h",missing=[])
+                        ask=f.add("ask",f"ask:入口:{target}:p1:r1",target,1,topic=topic)
+                        f.add("confirm","confirm:"+ask["key"],target,1,by=author,refs=[ask["key"]],decision="同意")
+                        f.next(f.out([f.action(unit)]))
+
+    def test_C1_first_delivery_merged_placeholder_survives_plan_expansion(self):
+        f=self.fixture(); gates={"进入阶段交付":"停"}; confirm={"确认开工":"开"}
+        f.add("plan","plan:v1",version=1,stages=[{"id":"3"}],gates=gates,confirm=confirm)
+        f.add("design","design:v1",hash="h",missing=[])
+        ask=f.add("ask","ask:入口:3:p1:r1","3",1,topic="确认开工")
+        f.add("confirm","confirm:"+ask["key"],"3",1,refs=[ask["key"]],decision="同意")
+        f.add("plan","plan:v2",version=2,stages=[{"id":"3.1"}],gates=gates,confirm=confirm)
+        f.next(f.out([f.action("3.1")]))
+
+    def test_C1_later_delivery_continues_after_first_merge(self):
+        f=self.fixture(); gates={"进入阶段交付":"停"}; confirm={"确认开工":"开","合并进基线":"关"}
+        f.add("plan","plan:v1",version=1,stages=[{"id":"3"}],gates=gates,confirm=confirm)
+        f.add("design","design:v1",hash="h",missing=[])
+        ask=f.add("ask","ask:入口:3:p1:r1","3",1,topic="确认开工")
+        f.add("confirm","confirm:"+ask["key"],"3",1,refs=[ask["key"]],decision="同意")
+        f.add("plan","plan:v2",version=2,stages=[{"id":"3.1"},{"id":"3.2"}],gates=gates,confirm=confirm)
+        f.next(f.out([f.action("3.1")]))
+        f.brief("3.1"); f.receipt("3.1",stop=True)
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.next(f.out([f.action("3.2")]))
+        f.issue["prs"]["3.1#1"]["merged"]=False
+        with self.assertRaises(CheckerViolation) as caught:
+            f.next(f.out([f.action("3.2")]))
+        self.assertEqual(caught.exception.code,"I2")
+        self.assertIn("前置单元 3.1",str(caught.exception))
+
+    def test_C1_stopped_entry_does_not_replace_disabled_automatic_confirmation(self):
+        f=self.fixture(); f.add("plan","plan:v1",version=1,stages=[{"id":"3.1"}],
+                                gates={"进入阶段交付":"停"},confirm={"确认开工":"关"})
+        f.add("design","design:v1",hash="h",missing=[])
+        ask=f.add("ask","ask:入口:3.1:p1:r1","3.1",1,topic="进入阶段交付")
+        f.add("confirm","confirm:"+ask["key"],"3.1",1,refs=[ask["key"]],decision="同意")
+        self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+        f.confirm("确认开工","3.1",by="偏好")
+        f.next(f.out([f.action("3.1")]))
+
+    def test_C1_first_delivery_requires_current_human_approved_entry_question(self):
+        cases=("missing","unanswered","rejected","choice-only","automatic","wrong-unit","wrong-key",
+               "voided","redo-unit","redo-placeholder","answer-before-ask")
+        for case in cases:
+            with self.subTest(case=case):
+                f=self.fixture(); gates={"进入阶段交付":"停"}; confirm={"确认开工":"开"}
+                f.add("plan","plan:v1",version=1,stages=[{"id":"3.1"}],gates=gates,confirm=confirm)
+                f.add("design","design:v1",hash="h",missing=[])
+                f.confirm("确认开工","3.1")
+                target="3.2" if case=="wrong-unit" else "3" if case=="redo-placeholder" else "3.1"
+                key=f"ask:确认开工:{target}:p1:r1" if case=="wrong-key" else f"ask:入口:{target}:p1:r1"
+                if case=="answer-before-ask":
+                    f.add("confirm","confirm:"+key,target,1,refs=[key],decision="同意")
+                if case!="missing":
+                    ask=f.add("ask",key,target,1,topic="进入阶段交付")
+                    ask_id=f.i
+                    if case not in {"unanswered","answer-before-ask"}:
+                        fields={"choice":"同意"} if case=="choice-only" else {"decision":"拒绝" if case=="rejected" else "同意"}
+                        f.add("confirm","confirm:"+key,target,1,by="偏好" if case=="automatic" else "用户",
+                              refs=[ask["key"]],**fields)
+                    if case=="voided": f.add("void",f"void:{ask_id}",comment=ask_id,reason="撤销")
+                if case in {"redo-unit","redo-placeholder"}:
+                    f.add("plan","plan:v2",version=2,stages=[{"id":"3.1"}],gates=gates,confirm=confirm,
+                          redo=["3" if case=="redo-placeholder" else "3.1"])
+                self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+
+    def test_C1_automatic_entry_confirmation_is_not_required_twice(self):
+        f=self.fixture(); f.add("plan","plan:v1",stages=[{"id":"3.1"}],confirm={"确认开工":"关"})
+        f.add("design","design:v1",hash="h",missing=[])
+        self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+        f.confirm("确认开工","3.1",by="偏好"); f.next(f.out([f.action("3.1")]))
+
+    def test_R3_prior_success_does_not_override_failed_limit_and_valid_pass_does(self):
+        f=self.fixture(); f.plan(["3.1"],limit=2); f.brief("3.1")
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        f.add("review","review:3.1#1-r2","3.1",1,round=2,blocking=1,**{"pass":False})
+        receipt=f.receipt("3.1")
+        self.bad("RECEIPT",lambda:f.write(receipt,["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"],f.directory("3.1")))
+        g=self.fixture(); g.plan(["3.1"],limit=2); g.brief("3.1")
+        review=g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        receipt=g.receipt("3.1"); self.batch(g,"3.1",[review],receipt)
+
+    def test_R4_pass_rejects_disputed_and_redesign_problems(self):
+        for triage in ("有争议","改设计"):
+            with self.subTest(triage=triage):
+                f=self.fixture(); f.plan(["4"]); f.brief("4")
+                f.add("problem","problem:P1:1","4",1,pid="P1",triage=triage,state="待修")
+                receipt=f.receipt("4",result="通过")
+                self.bad("I7",lambda:f.write(receipt,["loop","receipt","--brief",f"{f.ref}:brief:4#1"],f.directory("4")))
+        f=self.fixture(); f.plan(["4"]); f.brief("4"); r=f.receipt("4",result="通过")
+        f.write(r,["loop","receipt","--brief",f"{f.ref}:brief:4#1"],f.directory("4"))
+
+    def test_R5_fix_branch_encodes_main_repository(self):
+        f=self.fixture("team-a/api"); f.plan(["4"]); f.brief("4")
+        f.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修"); f.receipt("4",result="有问题",stop=True)
+        a=f.action("3.修-B1",extra={"branch":"loopwork/team-a+api-1-修B1-r1","problems":["P1"]})
+        f.next(f.out([a])); a["branch"]="loopwork/team-b+api-1-修B1-r1"
+        self.bad("I5",lambda:f.next(f.out([a])))
+
+    def test_R6_merge_after_write_checks_pr_and_head(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1",stop=True)
+        f.confirm("合并进基线","3.1",by="偏好",head="long-sha-123"); f.merged("3.1",head="long-sha-123")
+        f.issue["prs"]["3.1#1"]["required_ci"]={"unit":"pass"}
+        cmd=["loop","merge","--action",f"merge:{f.ref}:3.1#1"]
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test")
+        f.issue["prs"]["3.1#1"]["pr"]="PR 2"; f.issue["merged_prs"]["3.1#1"]["pr"]="PR 2"
+        self.bad("I2",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test"))
+
+    def test_R6_waiting_merge_question_is_superseded_by_pr_change(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.receipt("3.1",stop=True)
+        head="abcdef012345"; token=hashlib.sha256(b"PR 1").hexdigest()[:8]
+        a=f.add("ask",f"ask:合并进基线:3.1#1:{token}:{head[:8]}","3.1",1,topic="合并进基线",pr="PR 1",head=head)
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","head":head,"state":"open"}
+        f.next(f.out(waiting=[f.wait(a["key"],"用户")],idle=True,patrol=False))
+        f.issue["prs"]["3.1#1"]["pr"]="PR 2"
+        self.bad("I1",lambda:f.next(f.out(waiting=[f.wait(a["key"],"用户")],idle=True,patrol=False)))
+
+    def test_R8_open_pr_is_reused_for_continuation(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.receipt("3.1",status="卡住",stop=True)
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","head":"sha","state":"open"}
+        brief=f.brief("3.1",2); cmd=["loop","brief","--action",f"open:{f.ref}:3.1#2"]
+        self.bad("I5",lambda:f.write(brief,cmd,f.directory(role="调度")))
+        f.issue["prs"]["3.1#2"]={"pr":"PR 1","head":"sha","state":"open"}
+        f.write(brief,cmd,f.directory(role="调度"))
+
+    def test_R10_config_file_is_loaded_when_not_passed(self):
+        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first.data["repos"].update(second.data["repos"]); first.plan(["1"]); first.brief("1")
+        second.data=first.data; second.plan(["1"]); second.add("run","run:1",state="on")
+        path=second.home.parent/"forge.json"; path.write_text(json.dumps(second.data))
+        (path.parent/".loop-config.json").write_text(json.dumps({"max_mainline_sessions":1}))
+        class Store:
+            def __init__(self,path,data): self.path,self.data=path,data
+        wait=second.wait("run:1","会话"); wait.update(why="等名额",session="阶段")
+        check_after_next(Store(path,second.data),second.home,OWNER,second.ref,second.out(waiting=[wait]),"test")
+        self.bad("I1",lambda:check_after_next(Store(path,second.data),second.home,OWNER,second.ref,second.out(waiting=[wait]),"test",config={"max_mainline_sessions":2}))
+
+    def test_R10_offered_opens_must_fit_the_global_limit(self):
+        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first.data["repos"].update(second.data["repos"]); second.data=first.data
+        first.plan(["1"]); first.brief("1"); second.plan(["1"])
+        self.bad("I1",lambda:second.next(second.out([second.action("1")]),config={"max_mainline_sessions":1}))
+        second.next(second.out([second.action("1")]),config={"max_mainline_sessions":2})
+
+    def test_R11_only_changed_test_expectations_need_confirmation(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"测试期望":"关"}); f.add("design","design:v1",hash="h1",design_hash="d",te_hash="t1",missing=[])
+        f.confirm("确认开工","3.1"); f.add("design","design:v2",hash="h2",design_hash="d",te_hash="t2",missing=[])
+        self.assertEqual(set(checker._design_changes(_Issue(f.ref,f.issue,OWNER))),{"测试期望"})
+        self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+        f.add("confirm","confirm:自动:测试期望:design:v2",by="偏好",decision="同意")
+        f.next(f.out([f.action("3.1")]))
+
+    def test_R11_changed_design_blocks_complete_close(self):
+        f=self.fixture(); f.plan(["4"],confirm={"需求设计":"关"}); f.add("design","design:v1",hash="a",design_hash="a",te_hash="t")
+        f.confirm("确认开工","3.1"); f.brief("4"); f.receipt("4",result="通过",stop=True)
+        f.add("design","design:v2",hash="b",design_hash="b",te_hash="t")
+        r=f.add("close","close:1",result="完成")
+        self.bad("I2",lambda:f.write(r,["loop","close","--issue",f.ref]))
+        f.add("confirm","confirm:自动:需求设计:design:v2",by="偏好",decision="同意")
+        r=f.add("close","close:2",result="完成")
+        f.write(r,["loop","close","--issue",f.ref])
+
+    def test_P1_default_model_is_none_and_fake_model_rejected(self):
+        f=self.fixture(); f.plan(["1"]); f.next(f.out([f.action("1",extra={"model":None})]))
+        self.bad("I5",lambda:f.next(f.out([f.action("1",extra={"model":"default-stage-model"})])))
+
+    def test_P3_invalid_tier_and_mismatched_confirmation(self):
+        f=self.fixture(); f.add("plan","plan:v1",stages=[{"id":"1"}],tier="实证")
+        invalid=f.add("plan","plan:v2",stages=[{"id":"1"}],tier="高速")
+        self.bad("PLAN",lambda:f.write(invalid,["loop","record","plan","--issue",f.ref]))
+        a=f.add("ask","ask:降档:定型:1",by="搭档",options=["同意降档","维持原档位"])
+        f.add("confirm","confirm:"+a["key"],refs=[a["key"]],choice="同意降档")
+        r=f.add("plan","plan:v3",stages=[{"id":"1"}],tier="直行",refs=[a["key"]])
+        self.bad("PLAN",lambda:f.write(r,["loop","record","plan","--issue",f.ref]))
+
+    def test_I3_merge_key_includes_pr_token_and_head(self):
+        f=self.fixture(); f.plan(["3.1"])
+        rec=f.add("confirm","confirm:自动:合并进基线:3.1#1:old","3.1",1,by="偏好",decision="同意",pr="PR 1",head="abcdef0123")
+        self.bad("I3",lambda:f.write(rec,["loop","confirm","--issue",f.ref],f.directory(role="调度")))
+        token=hashlib.sha256(b"PR 1").hexdigest()[:8]
+        rec=f.add("confirm",f"confirm:自动:合并进基线:3.1#1:{token}:abcdef01","3.1",1,by="偏好",decision="同意",pr="PR 1",head="abcdef0123")
+        f.write(rec,["loop","confirm","--issue",f.ref],f.directory(role="调度"))
+
+    def test_R9_repair_retest_and_return_to_stage5(self):
+        f=self.fixture(); f.plan(["4","5"],confirm={"合并进基线":"关"}); f.brief("4"); f.receipt("4",result="通过",stop=True)
+        f.add("problem","problem:UAT-1:1",by="搭档",pid="UAT-1",triage="修",state="待修")
+        f.next(f.out([f.action("3.修-B1",extra={"problems":["UAT-1"]})]))
+        f.brief("3.修-B1",problems=["UAT-1"]); f.receipt("3.修-B1",fixes={"UAT-1":"修好"},stop=True)
+        f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1")
+        f.next(f.out([f.action("4",extra={"key":f"open:{f.ref}:4#2","attempt":2})]))
+        f.brief("4",2); f.receipt("4",2,result="通过",stop=True)
+        f.next(f.out([f.action("5")]))
+
+    def test_R4_twice_unfixed_problem_is_not_packaged_a_third_time(self):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        for pid in ("BUG-1","P2","P3"):
+            f.add("problem",f"problem:{pid}:1","4",1,pid=pid,triage="修",state="待修")
+        f.receipt("4",result="有问题",stop=True)
+        for batch,pids,fixes in (("3.修-B1",["BUG-1","P2","P3"],{"BUG-1":"没修好","P2":"修好","P3":"没修好"}),
+                                 ("3.修-B2",["BUG-1","P3"],{"BUG-1":"没修好","P3":"修好"})):
+            f.brief(batch,problems=pids); f.receipt(batch,fixes=fixes,stop=True)
+            f.confirm("合并进基线",batch,by="偏好",head="sha1"); f.merged(batch)
+            f.brief("4",2 if batch.endswith("B1") else 3); f.receipt("4",2 if batch.endswith("B1") else 3,result="有问题",stop=True)
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertNotIn("BUG-1",checker._repairable(state))
+        self.assertIn("BUG-1",checker._pending(_problem_snapshot(state)[0]))
+
+    def test_R8_reset_does_not_reuse_old_open_pr(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.receipt("3.1",status="卡住",stop=True)
+        f.add("confirm","confirm:reset:3.1#1","3.1",1,decision="拒绝",reset=True)
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","head":"sha","state":"open"}
+        f.issue["prs"]["3.1#2"]={"pr":"PR 1","head":"sha","state":"open"}
+        brief=f.brief("3.1",2); cmd=["loop","brief","--action",f"open:{f.ref}:3.1#2"]
+        self.bad("I5",lambda:f.write(brief,cmd,f.directory(role="调度")))
+        f.issue["prs"]["3.1#2"]={"pr":"PR 2","head":"other","state":"open"}
+        f.write(brief,cmd,f.directory(role="调度"))
+
+    def test_R11_phase2_hashes_are_locked_at_individual_confirmations(self):
+        f=self.fixture(); f.plan(["2","3.1"],confirm={"测试期望":"关"}); f.add("design","design:v1",hash="h1",design_hash="d1",te_hash="t1",missing=[])
+        f.brief("2"); f.receipt("2",stop=True); f.confirm("需求设计","2"); f.confirm("测试期望","2")
+        f.add("design","design:v2",hash="h2",design_hash="d1",te_hash="t2",missing=[])
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertEqual(set(checker._design_changes(state)),{"测试期望"})
+        f.add("confirm","confirm:自动:测试期望:design:v2",by="偏好",decision="同意")
+        self.assertEqual(checker._design_changes(_Issue(f.ref,f.issue,OWNER)),{})
+
+    def test_H4_late_ruling_is_not_a_completion_authority(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",status="卡住",stop=True)
+        unit="裁决:receipt:1#1"; f.brief(unit); f.patrol(unit,finding="上下文过长")
+        f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="放行"); f.stopped(unit)
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertTrue(state.session_for(unit,1).late_delivery)
+        self.assertIsNone(checker._completion_evidence(state,state.session_for("1",1)))
+
+    def test_H4_late_delivery_cannot_trigger_confirmation(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.patrol("1",finding="上下文过长"); f.receipt("1"); f.stopped("1")
+        a=f.action("1","记待您确认并敲搭档",{"key":f"ask:{f.ref}:承接:1#1"})
+        self.bad("I4",lambda:f.next(f.out([a])))
+        f.next(f.out([f.action("1",extra={"key":f"open:{f.ref}:1#2","attempt":2})]))
+
+    def test_R10_follow_limit_is_independent_from_mainline(self):
+        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first.data["repos"].update(second.data["repos"]); second.data=first.data
+        first.plan(["1"]); first.brief("跟进"); second.plan(["1"]); second.add("run","run:1",state="on")
+        wait=second.wait("run:1","会话",unit="跟进"); wait.update(why="等名额",session="跟进")
+        second.next(second.out(waiting=[wait]),config={"max_follow_sessions":1,"max_mainline_sessions":1})
+        second.next(second.out([second.action("1")]),config={"max_follow_sessions":1,"max_mainline_sessions":1})
+
+    def test_R6_confirmation_rejects_nonstring_pr_id(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1",stop=True)
+        f.add("confirm","confirm:自动:合并进基线:3.1#1:test:sha","3.1",1,by="偏好",decision="同意",pr=1,head="sha")
+        f.issue["prs"]["3.1#1"]={"pr":1,"head":"sha","state":"open"}
+        a=f.action("3.1","合进基线",{"key":f"merge:{f.ref}:3.1#1"})
+        self.bad("I2",lambda:f.next(f.out([a])))
+
+    def test_S1_design_batch_requires_both_brief_and_receipt_references(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1")
+        design=f.add("design","design:v1","1",1,by="阶段",refs=[],hash="h")
+        receipt=f.receipt("1")
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).corrupt)
+        g=self.fixture(); g.plan(["1"]); g.brief("1")
+        design=g.add("design","design:v1","1",1,by="阶段",refs=["brief:1#1"],hash="h")
+        receipt=g.receipt("1")
+        self.bad("I5",lambda:self.batch(g,"1",[design],receipt))
+
+    def test_H3_reads_presence_from_forge_data(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1")
+        path=f.home.parent/"forge.json"; path.write_text(json.dumps(f.data))
+        class Store:
+            def __init__(self,path,data): self.path,self.data=path,data
+        data=dict(f.data,sessions={})
+        out=f.out(waiting=[f.wait("brief:1#1","会话")])
+        self.bad("I1",lambda:check_after_next(Store(path,data),f.home,OWNER,f.ref,out,"test"))
+        out=f.out(waiting=[f.wait("brief:1#1","巡检")])
+        check_after_next(Store(path,data),f.home,OWNER,f.ref,out,"test")
+
+    def test_R8_reused_pr_keeps_head_and_ci(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.receipt("3.1",status="卡住",stop=True)
+        f.issue["prs"]["3.1#1"]={"pr":"PR 1","head":"old","ci":"pass","state":"open"}
+        f.issue["prs"]["3.1#2"]={"pr":"PR 1","head":"new","ci":"pass","state":"open"}
+        brief=f.brief("3.1",2); cmd=["loop","brief","--action",f"open:{f.ref}:3.1#2"]
+        self.bad("I5",lambda:f.write(brief,cmd,f.directory(role="调度")))
+        f.issue["prs"]["3.1#2"]["head"]="old"
+        f.write(brief,cmd,f.directory(role="调度"))
+
+    def test_R11_forged_auto_confirmation_does_not_accept_design(self):
+        f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",hash="a",design_hash="a",te_hash="t",missing=[])
+        f.confirm("确认开工","3.1"); f.add("design","design:v2",hash="b",design_hash="b",te_hash="t",missing=[])
+        rec=f.add("confirm","confirm:自动:需求设计:design:v2",by="偏好",decision="同意")
+        self.bad("I5",lambda:f.write(rec,["loop","confirm","--issue",f.ref],f.directory(role="调度")))
+        self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+
+    def test_S1_scheduler_ask_requires_action(self):
+        f=self.fixture(); f.plan(["1"]); a=f.add("ask","ask:测试",topic="测试")
+        self.bad("I5",lambda:f.write(a,["loop","record","ask","--issue",f.ref],f.directory(role="调度")))
+        f.write(a,["loop","record","ask","--action",f"ask:{f.ref}:{a['key']}"],f.directory(role="调度"))
+
+    def test_R3_locked_review_allows_only_blocked_receipt(self):
+        for status in ("待确认","卡住"):
+            with self.subTest(status=status):
+                f=self.fixture(); f.plan(["3.1"],limit=1); f.brief("3.1")
+                review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
+                receipt=f.receipt("3.1",status=status,after_confirm="继续")
+                if status=="卡住": self.batch(f,"3.1",[review],receipt)
+                else: self.bad("I3",lambda:self.batch(f,"3.1",[review],receipt))
+
+    def test_R3_explicit_failed_review_without_blocking_is_not_success(self):
+        f=self.fixture(); f.plan(["3.1"],limit=3); f.brief("3.1")
+        review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,summary="明确未通过",**{"pass":False})
+        receipt=f.receipt("3.1")
+        self.bad("RECEIPT",lambda:self.batch(f,"3.1",[review],receipt))
+
+    def test_R10_limit_does_not_prevent_stopping_existing_sessions(self):
+        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first.data["repos"].update(second.data["repos"]); second.data=first.data
+        first.plan(["1"]); first.brief("1"); first.patrol("1",finding="失联")
+        second.plan(["1"]); second.brief("1")
+        first.next(first.out([first.stop_action("1")]),config={"max_mainline_sessions":1})
+
+    def test_R10_false_ended_label_cannot_hide_occupied_slot(self):
+        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first.data["repos"].update(second.data["repos"]); second.data=first.data
+        first.plan(["1"]); first.brief("1"); first.issue["labels"].append("loop:已结束")
+        second.plan(["1"]); second.add("run","run:1",state="on")
+        wait=second.wait("run:1","会话"); wait.update(why="等名额",session="阶段")
+        second.next(second.out(waiting=[wait]),config={"max_mainline_sessions":1})
+
+    def test_C1_retro_after_close_must_be_completed(self):
+        for status in ("卡住","完成"):
+            with self.subTest(status=status):
+                f=self.fixture(); f.add("plan","plan:v1",stages=[{"id":"4"}],retro="开")
+                f.add("close","close:1",result="暂停"); f.brief("6"); f.receipt("6",status=status,stop=True)
+                f.issue["state"]="closed"; f.issue["labels"].append("loop:已结束")
+                self.assertFalse(_Issue(f.ref,f.issue,OWNER).session_for("6",1).late_delivery)
+                if status=="卡住": self.bad("I4",lambda:f.next(f.out(idle=True,patrol=False)))
+                else: f.next(f.out(idle=True,patrol=False))
+
+    def test_S1_only_allowed_phases_can_attach_design_reviews_or_problems(self):
+        for unit,field in (("3.1","design"),("4","reviews"),("1","problems")):
+            with self.subTest(unit=unit,field=field):
+                f=self.fixture(); f.plan([unit]); f.brief(unit)
+                values={"design":{"body":"x"},"reviews":[{"round":1}],"problems":[{"pid":"P1"}]}
+                extra={field:values[field]}
+                if unit=="4": extra["result"]="通过"
+                r=f.receipt(unit,**extra)
+                self.bad("I5",lambda:f.write(r,["loop","receipt","--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit)))
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); r=f.receipt("3.1")
+        self.bad("I5",lambda:f.write(r,["loop","receipt","--brief",f"{f.ref}:brief:3.1#1","--design-file","x"],f.directory("3.1")))
+
+    def test_S2_run_off_pauses_new_questions(self):
+        f=self.fixture(); f.plan(["1"]); f.add("run","run:off",state="off")
+        question=f.action("1","记待您确认并敲搭档",{"key":f"ask:{f.ref}:承接"})
+        self.bad("A8",lambda:f.next(f.out([question])))
+        f.next(f.out(waiting=[f.wait("run:off","搭档")],idle=True,patrol=False))
+
+    def queue_pair(self):
+        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early.data["repos"].update(late.data["repos"]); late.data=early.data
+        early.i=10; early.plan(["1"]); early.add("run","run:on",state="on")
+        late.i=20; late.plan(["1"]); late.add("run","run:on",state="on")
+        return early,late
+
+    def waiting_for_slot(self,f,unit="1"):
+        wait=f.wait("run:on","会话",unit=unit)
+        wait.update(why="等名额",session="跟进" if unit=="跟进" else "阶段")
+        return wait
+
+    def test_R10_full_scan_new_opens_occupy_remaining_slots(self):
+        early,late=self.queue_pair()
+        out=early.out([early.action("1")],[self.waiting_for_slot(late)])
+        check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1})
+        self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":2}))
+
+    def test_R10_full_scan_rejects_later_candidate_overtaking(self):
+        early,late=self.queue_pair()
+        out=early.out([late.action("1")],[self.waiting_for_slot(early)])
+        self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1}))
+
+    def test_R10_full_scan_fifo_tie_breaks_by_issue_reference(self):
+        early,late=self.queue_pair()
+        for comment in late.issue["comments"]: comment["id"]-=10
+        out=early.out([late.action("1")],[self.waiting_for_slot(early)])
+        self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1}))
+        out=early.out([early.action("1")],[self.waiting_for_slot(late)])
+        check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1})
+
+    def test_R10_fifo_uses_plan_activation_and_trigger_references(self):
+        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early.data["repos"].update(late.data["repos"]); late.data=early.data
+        early.i=10; ask=early.add("ask","ask:plan",topic="改计划")
+        early.plan(["1"],refs=[ask["key"]]); early.add("run","run:on",state="on")
+        late.i=20; late.plan(["1"]); late.add("run","run:on",state="on")
+        early.i=30; early.add("confirm","confirm:ask:plan",refs=[ask["key"]],choice="改计划")
+        out=early.out([early.action("1")],[self.waiting_for_slot(late)])
+        self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1}))
+        out=early.out([late.action("1")],[self.waiting_for_slot(early)])
+        check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1})
+        early,late=self.queue_pair(); early.i=30; early.add("design","design:v1",hash="h")
+        out=early.out([early.action("1",extra={"refs":["design:v1"]})],[self.waiting_for_slot(late)])
+        self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1}))
+
+    def test_R10_fifo_uses_predecessor_stop_and_confirmation(self):
+        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early.data["repos"].update(late.data["repos"]); late.data=early.data
+        early.plan(["1","2"]); early.add("run","run:on",state="on")
+        early.brief("1"); early.receipt("1")
+        late.i=20; late.plan(["1"]); late.add("run","run:on",state="on")
+        early.i=30; early.stopped("1"); early.confirm("承接","1")
+        out=early.out([early.action("2")],[self.waiting_for_slot(late)])
+        self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1}))
+        wait=self.waiting_for_slot(early,unit="2")
+        out=early.out([late.action("1")],[wait])
+        check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1})
+
+    def test_R10_fifo_uses_merge_after_comment_id(self):
+        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early.data["repos"].update(late.data["repos"]); late.data=early.data
+        early.plan(["3.1","4"],confirm={"合并进基线":"关"}); early.add("run","run:on",state="on")
+        early.add("design","design:v1",hash="h",missing=[]); early.confirm("确认开工","3.1")
+        early.brief("3.1"); early.receipt("3.1",stop=True)
+        early.confirm("合并进基线","3.1",by="偏好",head="sha1"); early.merged("3.1")
+        late.i=40; late.plan(["1"]); late.add("run","run:on",state="on")
+        early.issue["comments"].append({"id":100,"author":"someone-else","body":"unrelated comment"})
+        early.issue["merged_prs"]["3.1#1"]["after_comment_id"]=100
+        self.assertTrue(checker._unit_done(_Issue(early.ref,early.issue,OWNER),"3.1")[0])
+        out=early.out([early.action("4")],[self.waiting_for_slot(late)])
+        self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1}))
+        out=early.out([late.action("1")],[self.waiting_for_slot(early,unit="4")])
+        check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1})
+
+    def test_R10_single_issue_counts_earlier_ready_but_not_paused_issue(self):
+        early,late=self.queue_pair()
+        wait=self.waiting_for_slot(late)
+        late.next(late.out(waiting=[wait]),config={"max_mainline_sessions":1})
+        early.add("run","run:off",state="off")
+        self.bad("I1",lambda:late.next(late.out(waiting=[wait]),config={"max_mainline_sessions":1}))
+
+    def test_R10_single_issue_counts_earlier_ruling_and_repair(self):
+        for kind in ("ruling","repair"):
+            with self.subTest(kind=kind):
+                early=self.fixture("o/early"); late=self.fixture("o/late")
+                early.data["repos"].update(late.data["repos"]); late.data=early.data
+                early.plan(["1" if kind=="ruling" else "4"]); early.add("run","run:on",state="on")
+                if kind=="ruling":
+                    early.brief("1"); early.receipt("1",status="卡住",stop=True)
+                else:
+                    early.brief("4")
+                    early.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修")
+                    early.receipt("4",result="有问题",stop=True)
+                late.i=30; late.plan(["1"]); late.add("run","run:on",state="on")
+                late.next(late.out(waiting=[self.waiting_for_slot(late)]),config={"max_mainline_sessions":1})
+
+    def test_R10_single_issue_counts_ruling_after_loss_or_deviation(self):
+        for cause in ("连续失联","两次偏离"):
+            with self.subTest(cause=cause):
+                early=self.fixture("o/early"); late=self.fixture("o/late")
+                early.data["repos"].update(late.data["repos"]); late.data=early.data
+                early.plan(["1"]); early.add("run","run:on",state="on"); early.brief("1")
+                if cause=="连续失联":
+                    early.patrol("1",finding="失联"); early.stopped("1")
+                    early.brief("1",2); early.patrol("1",2,finding="失联"); early.stopped("1",2)
+                else:
+                    early.patrol("1",finding="偏离",n=1); early.patrol("1",finding="偏离",n=2); early.stopped("1")
+                late.i=40; late.plan(["1"]); late.add("run","run:on",state="on")
+                late.next(late.out(waiting=[self.waiting_for_slot(late)]),config={"max_mainline_sessions":1})
+
+    def test_R10_single_issue_counts_earlier_follow_but_not_stopped_run(self):
+        early,late=self.queue_pair()
+        early.add("follow","follow:start",action="开始")
+        late.add("follow","follow:start",action="开始")
+        wait=late.wait("follow:start","会话",unit="跟进"); wait.update(why="等名额",session="跟进")
+        late.next(late.out(waiting=[wait]),config={"max_follow_sessions":1})
+        early.add("run","run:off",state="off")
+        self.bad("I1",lambda:late.next(late.out(waiting=[wait]),config={"max_follow_sessions":1}))
+
+    def test_R10_single_issue_counts_follow_reopened_by_ruling(self):
+        early,late=self.queue_pair(); early.add("follow","follow:start",action="开始")
+        early.brief("跟进"); early.patrol("跟进",finding="偏离",n=1)
+        trigger=early.patrol("跟进",finding="偏离",n=2); early.stopped("跟进")
+        unit="裁决:"+trigger["key"]; early.brief(unit)
+        early.add("ruling",f"ruling:{unit}#1",unit,1,outcome="重开跟进"); early.stopped(unit)
+        late.i=40; late.add("follow","follow:start",action="开始")
+        wait=late.wait("follow:start","会话",unit="跟进"); wait.update(why="等名额",session="跟进")
+        late.next(late.out(waiting=[wait]),config={"max_follow_sessions":1})
+
+    def test_R10_full_scan_keeps_follow_and_mainline_queues_separate(self):
+        early,late=self.queue_pair()
+        early.add("follow","follow:start",action="开始")
+        late.add("follow","follow:start",action="开始")
+        wait=late.wait("follow:start","会话",unit="跟进"); wait.update(why="等名额",session="跟进")
+        out=early.out([early.action("1"),early.action("跟进")],[wait])
+        check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1,"max_follow_sessions":1})
+
+    def log_snapshot(self,f,digest_field="sha256"):
+        entries=[]
+        for comment in f.issue["comments"]:
+            if comment.get("author")!=OWNER: continue
+            body=comment["body"]
+            rec=json.loads(body.split("<!-- loop:v1 ",1)[1].split(" -->",1)[0])
+            entries.append({"issue":f.ref,"comment_id":comment["id"],"kind":rec["kind"],"key":rec["key"],"at":rec["at"],
+                            digest_field:hashlib.sha256(body.encode("utf-8")).hexdigest()})
+        f.home.mkdir(parents=True,exist_ok=True)
+        (f.home/"write-log.jsonl").write_text("".join(json.dumps(e,ensure_ascii=False)+"\n" for e in entries),encoding="utf-8")
+        return entries
+
+    def test_R7_jsonl_digest_and_legacy_fields(self):
+        f=self.fixture(); f.plan(["1"]); close=f.add("close","close:1",result="暂停")
+        cmd=["loop","close","--issue",f.ref]
+        for field in ("digest","body_sha256","sha256","body_hash","hash"):
+            with self.subTest(field=field):
+                self.log_snapshot(f,field)
+                f.write(close,cmd)
+
+        entries=self.log_snapshot(f,"digest")
+        original=f.issue["comments"][0]["body"]
+        f.issue["comments"][0]["body"]+=" edited"
+        self.bad("I2",lambda:f.write(close,cmd))
+        f.issue["comments"][0]["body"]=original
+
+        entries[0]["sha256"]="incorrect"
+        log=f.home/"write-log.jsonl"
+        log.write_text("".join(json.dumps(e,ensure_ascii=False)+"\n" for e in entries),encoding="utf-8")
+        f.write(close,cmd)
+        entries[0]["sha256"]=entries[0]["digest"]
+        entries[0]["digest"]="incorrect"
+        log.write_text("".join(json.dumps(e,ensure_ascii=False)+"\n" for e in entries),encoding="utf-8")
+        self.bad("I2",lambda:f.write(close,cmd))
+
+    def test_R7_real_log_modified_platform_comment_blocks_merge(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1",stop=True)
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.issue["prs"]["3.1#1"]["required_ci"]={"unit":"pass"}
+        self.log_snapshot(f,"body_sha256")
+        cmd=["loop","merge","--action",f"merge:{f.ref}:3.1#1"]
+        cwd=f.directory(role="调度"); result={"rc":0,"merged":True}
+        check_after_write(f.data,f.home,OWNER,cmd,cwd,result,"test")
+        f.issue["comments"][0]["body"]+=" edited"
+        self.bad("I2",lambda:check_after_write(f.data,f.home,OWNER,cmd,cwd,result,"test"))
+
+    def test_R7_platform_comment_without_log_blocks_close(self):
+        f=self.fixture(); f.plan(["1"]); close=f.add("close","close:1",result="暂停")
+        self.log_snapshot(f); f.write(close,["loop","close","--issue",f.ref])
+        f.add("design","design:injected",hash="h")
+        self.bad("I2",lambda:f.write(close,["loop","close","--issue",f.ref]))
+
+    def test_R7_real_log_missing_platform_comment_blocks_close_and_requires_patrol(self):
+        f=self.fixture(); f.plan(["1"]); f.add("design","design:v1",hash="design-hash")
+        close=f.add("close","close:1",result="暂停")
+        self.log_snapshot(f)
+        f.write(close,["loop","close","--issue",f.ref])
+        patrol_cwd=f.directory(role="巡检")
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],patrol_cwd,{"rc":0},"test")
+        f.issue["comments"].pop(1)
+        self.bad("I2",lambda:f.write(close,["loop","close","--issue",f.ref]))
+        self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],patrol_cwd,{"rc":0},"test"))
+        patrol=f.add("patrol","patrol:reconcile",finding="对账不符",target="issue",evidence="missing design")
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],patrol_cwd,
+                          {"rc":0,"records":[dict(patrol,issue=f.ref)]},"test")
+
+    def test_R7_log_exempts_voided_comment_and_non_owner_or_ledger(self):
+        f=self.fixture(); f.plan(["1"]); f.add("design","design:v1",hash="h")
+        design_id=f.issue["comments"][-1]["id"]
+        f.add("void","void:design",comment=design_id,reason="撤销")
+        self.log_snapshot(f)
+        f.issue["comments"]=[c for c in f.issue["comments"] if c["id"]!=design_id]
+        f.add("ledger","ledger:1",by="脚本")
+        f.issue["comments"].append({"id":999,"author":"someone-else","body":"<!-- loop:v1 {} -->"})
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertEqual(checker._reconciliation_mismatches(state,checker._write_log_entries(f.home)),[])
+        f.add("void","void:the-void",comment=3,reason="恢复")
+        self.log_snapshot(f)
+        # Restore the original design's log entry after taking the second snapshot.
+        with (f.home/"write-log.jsonl").open("a",encoding="utf-8") as log:
+            log.write(json.dumps({"issue":f.ref,"comment_id":design_id,"kind":"design","sha256":"old"})+"\n")
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertTrue(checker._reconciliation_mismatches(state,checker._write_log_entries(f.home)))
+
+    @unittest.skipUnless(sys.platform=="darwin","requires macOS")
+    def test_P4_real_case_insensitive_volume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); home=root/"loop"; cwd=home/"roles"/"搭档"
+            cwd.mkdir(parents=True)
+            different=root/"LOOP"
+            if not different.exists() or not os.path.samestat(os.stat(home),os.stat(different)):
+                self.skipTest("temporary directory is on a case-sensitive volume")
+            self.assertIn("loop",os.listdir(root))
+            self.assertEqual(checker._darwin_disk_case(os.path.realpath(different)),os.path.realpath(home))
+            self.assertEqual(checker._path_context(different,cwd)["role"],"搭档")
+            f=self.fixture(); rec=f.add("run","run:on",state="on")
+            check_after_write(f.data,different,OWNER,["loop","record","run","--issue",f.ref],cwd,
+                              {"rc":0,"record":dict(rec,issue=f.ref)},"test")
+
+
+class R5PatchContract(unittest.TestCase):
+    def fixture(self): return Fixture(self)
+
+    def bad(self,code,call):
+        with self.assertRaises(CheckerViolation) as caught: call()
+        self.assertEqual(caught.exception.code,code,str(caught.exception))
+
+    def batch(self,f,unit,components,receipt):
+        records=[dict(x,issue=f.ref) for x in [*components,receipt]]
+        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:{unit}#1"],
+                          f.directory(unit),{"rc":0,"written_records":records},"test")
+
+    def design_start(self,unit="3.1",stopped=False):
+        f=self.fixture()
+        f.plan(["3.1","3.2"] if unit=="3.1" else ["4"],
+               confirm={"合并进基线":"关","需求设计":"关","测试期望":"关"})
+        f.add("design","design:v1",design_hash="d1",te_hash="t1",missing=[])
+        f.confirm("确认开工","3.1")
+        if unit.startswith("3.修-"):
+            f.add("problem","problem:P1:1",by="搭档",pid="P1",triage="修",state="待修")
+        f.brief(unit,problems=["P1"] if unit.startswith("3.修-") else None)
+        f.issue["prs"][f"{unit}#1"]={"pr":"PR 1","head":"sha1","state":"open"}
+        if stopped:
+            f.receipt(unit,stop=True,**({"fixes":{"P1":"修好"}} if unit.startswith("3.修-") else {}))
+        return f
+
+    def change_design(self,f,field="te_hash"):
+        f.add("design","design:v2",design_hash="d2" if field=="design_hash" else "d1",
+              te_hash="t2" if field=="te_hash" else "t1",missing=[])
+
+    def approve_design(self,f,field="te_hash"):
+        node="需求设计" if field=="design_hash" else "测试期望"
+        f.add("confirm",f"confirm:自动:{node}:design:v2",by="偏好",decision="同意")
+
+    def merge_action(self,f,unit,attempt=1,kind="记确认（自动通过）"):
+        return f.action(unit,kind,{"key":f"auto-confirm:{f.ref}:confirm:自动:合并进基线:{unit}#{attempt}"})
+
+    def delivery_start(self,kind):
+        if kind=="receipt": return self.design_start(),"3.1"
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.receipt("1",status="卡住",stop=True)
+        unit="裁决:receipt:1#1"; f.brief(unit)
+        return f,unit
+
+    def deliver(self,f,unit,kind,**fields):
+        if kind=="receipt": return f.receipt(unit,**fields)
+        return f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="放行",**fields)
+
+    def write_delivery(self,f,unit,kind,rec,extra=None):
+        f.write(rec,["loop",kind,"--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit),extra)
+
+    def test_P1_external_close_late_receipt_stays_invalid_after_reopen(self):
+        f=self.design_start(); f.issue["state"]="closed"
+        f.next(f.out([f.stop_action("3.1")]))
+        rec=f.receipt("3.1",late=True)
+        self.write_delivery(f,"3.1","receipt",rec)
+        f.stopped("3.1"); f.issue["state"]="open"
+        state=_Issue(f.ref,f.issue,OWNER); session=state.session_for("3.1",1)
+        self.assertTrue(session.late_delivery)
+        self.assertIsNone(checker._completion_evidence(state,session))
+        self.assertFalse(checker._unit_done(state,"3.1")[0])
+        self.bad("I4",lambda:f.next(f.out([self.merge_action(f,"3.1")])))
+        merge=f.action("3.1","合进基线",{"key":f"merge:{f.ref}:3.1#1"})
+        self.bad("I4",lambda:f.next(f.out([merge])))
+        reopen=f.action("3.1",extra={"key":f"open:{f.ref}:3.1#2","attempt":2,
+                                      "branch":"loopwork/o+repo-1-3.1-r1"})
+        f.next(f.out([reopen]))
+        previous=f.issue["prs"]["3.1#1"]
+        f.issue["prs"]["3.1#2"]=dict(previous,pr="PR 2")
+        brief=f.brief("3.1",2); cmd=["loop","brief","--action",f"open:{f.ref}:3.1#2"]
+        self.bad("I5",lambda:f.write(brief,cmd,f.directory(role="调度")))
+        f.issue["prs"]["3.1#2"]=dict(previous)
+        f.write(brief,cmd,f.directory(role="调度"))
+
+    def test_P1_late_attempt_cannot_be_rehabilitated_by_ruling_or_merge(self):
+        f=self.design_start(); f.issue["state"]="closed"
+        rec=f.receipt("3.1",late=True); self.write_delivery(f,"3.1","receipt",rec)
+        f.stopped("3.1"); f.issue["state"]="open"
+        unit="裁决:receipt:3.1#1"; f.brief(unit)
+        f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="放行"); f.stopped(unit)
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertIsNone(checker._completion_evidence(state,state.session_for("3.1",1)))
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.issue["prs"]["3.1#1"]["required_ci"]={"unit":"pass"}
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertFalse(checker._unit_done(state,"3.1")[0])
+        cmd=["loop","merge","--action",f"merge:{f.ref}:3.1#1"]
+        self.bad("I2",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),
+                                               {"rc":0,"merged":True},"test"))
+
+    def test_P1_external_close_requires_late_for_both_deliveries(self):
+        for kind in ("receipt","ruling"):
+            for marker in ("absent",False,True):
+                with self.subTest(kind=kind,marker=marker):
+                    f,unit=self.delivery_start(kind); f.issue["state"]="closed"
+                    fields={} if marker=="absent" else {"late":marker}
+                    rec=self.deliver(f,unit,kind,**fields)
+                    call=lambda:self.write_delivery(f,unit,kind,rec)
+                    if marker is True:
+                        call(); f.stopped(unit); f.issue["state"]="open"
+                        state=_Issue(f.ref,f.issue,OWNER)
+                        self.assertTrue(state.session_for(unit,1).late_delivery)
+                        if kind=="ruling":
+                            self.assertIsNone(checker._completion_evidence(state,state.session_for("1",1)))
+                            f.next(f.out([f.action(unit,extra={"key":f"open:{f.ref}:{unit}#2","attempt":2})]))
+                    else: self.bad("I4",call)
+
+    def test_P1_corrupt_record_late_survives_void_and_reopens(self):
+        for kind in ("receipt","ruling"):
+            with self.subTest(kind=kind):
+                f,unit=self.delivery_start(kind)
+                f.i+=1; broken=f.i
+                f.issue["comments"].append({"id":broken,"author":OWNER,"body":"<!-- loop:v1 broken -->"})
+                f.next(f.out([f.stop_action(unit)]))
+                rec=self.deliver(f,unit,kind,late=True)
+                self.write_delivery(f,unit,kind,rec)
+                f.add("void",f"void:{broken}",comment=broken,reason="修复"); f.stopped(unit)
+                state=_Issue(f.ref,f.issue,OWNER)
+                self.assertFalse(state.corrupt)
+                self.assertTrue(state.session_for(unit,1).late_delivery)
+                if kind=="receipt":
+                    self.assertIsNone(checker._completion_evidence(state,state.session_for(unit,1)))
+                    f.next(f.out([f.action(unit,extra={"key":f"open:{f.ref}:{unit}#2","attempt":2,
+                                                      "branch":"loopwork/o+repo-1-3.1-r1"})]))
+                else:
+                    self.assertIsNone(checker._completion_evidence(state,state.session_for("1",1)))
+                    f.next(f.out([f.action(unit,extra={"key":f"open:{f.ref}:{unit}#2","attempt":2})]))
+
+    def test_P1_historical_corruption_is_replayed_without_marker(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1")
+        f.i+=1; broken=f.i
+        f.issue["comments"].append({"id":broken,"author":OWNER,"body":"<!-- loop:v1 broken -->"})
+        f.receipt("1"); f.add("void",f"void:{broken}",comment=broken,reason="修复")
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertFalse(state.corrupt)
+        self.assertTrue(state.session_for("1",1).late_delivery)
+
+    def test_P1_no_stop_cannot_forge_late_and_false_is_allowed(self):
+        for kind in ("receipt","ruling"):
+            for paused in (False,True):
+                for marker in ("absent",False,True):
+                    with self.subTest(kind=kind,paused=paused,marker=marker):
+                        f,unit=self.delivery_start(kind)
+                        if paused: f.add("run","run:off",state="off")
+                        fields={} if marker=="absent" else {"late":marker}
+                        rec=self.deliver(f,unit,kind,**fields)
+                        call=lambda:self.write_delivery(f,unit,kind,rec)
+                        if marker is True: self.bad("I4",call)
+                        else:
+                            call()
+                            self.assertFalse(_Issue(f.ref,f.issue,OWNER).session_for(unit,1).late_delivery)
+
+    def test_P1_late_field_must_be_boolean_for_both_deliveries(self):
+        for kind in ("receipt","ruling"):
+            for value in (None,0,1,"true",[],{}):
+                with self.subTest(kind=kind,value=value):
+                    f,unit=self.delivery_start(kind)
+                    rec=self.deliver(f,unit,kind,late=value)
+                    self.assertIn(f.i,_Issue(f.ref,f.issue,OWNER).corrupt)
+                    self.bad("I5",lambda:self.write_delivery(f,unit,kind,rec))
+
+    def test_P1_late_write_requires_flag_for_historical_stops(self):
+        for trigger in ("corrupt","patrol"):
+            for marker in (False,True):
+                with self.subTest(trigger=trigger,marker=marker):
+                    f=self.design_start()
+                    if trigger=="corrupt":
+                        f.i+=1; f.issue["comments"].append({"id":f.i,"author":OWNER,"body":"<!-- loop:v1 broken -->"})
+                    else: f.patrol("3.1")
+                    rec=f.receipt("3.1",**({"late":True} if marker else {}))
+                    call=lambda:self.write_delivery(f,"3.1","receipt",rec)
+                    if marker: call()
+                    else: self.bad("I4",call)
+
+    def test_P1_external_close_late_write_cannot_split_or_change_body(self):
+        f=self.design_start(); f.issue["state"]="closed"
+        review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        rec=f.receipt("3.1",late=True)
+        self.bad("I4",lambda:self.batch(f,"3.1",[review],rec))
+        g=self.design_start(); g.issue["state"]="closed"; rec=g.receipt("3.1",late=True)
+        self.bad("I4",lambda:self.write_delivery(g,"3.1","receipt",rec,{"body_changed":True}))
+
+    def test_P1_design_race_late_receipt_and_split_records(self):
+        for field in ("design_hash","te_hash"):
+            with self.subTest(field=field):
+                f=self.design_start(); self.change_design(f,field)
+                f.next(f.out([f.stop_action("3.1")]))
+                f.receipt("3.1",stop=True); self.approve_design(f,field)
+                state=_Issue(f.ref,f.issue,OWNER)
+                self.assertTrue(state.session_for("3.1",1).late_delivery)
+                self.assertIsNone(checker._completion_evidence(state,state.session_for("3.1",1)))
+                self.bad("I4",lambda:f.next(f.out([self.merge_action(f,"3.1")])))
+                f.next(f.out([f.action("3.1",extra={"key":f"open:{f.ref}:3.1#2","attempt":2,
+                                                     "branch":"loopwork/o+repo-1-3.1-r1"})]))
+        f=self.design_start(); self.change_design(f)
+        review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        receipt=f.receipt("3.1")
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for("3.1",1).late_delivery)
+        self.bad("I4",lambda:self.batch(f,"3.1",[review],receipt))
+
+    def test_P1_late_reuses_exit_reason_before_entire_bundle(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        f.receipt("3.1")
+        with mock.patch.object(checker,"_exit_reason",return_value="新增加的停机原因") as exit_reason:
+            state=_Issue(f.ref,f.issue,OWNER)
+        self.assertTrue(state.session_for("3.1",1).late_delivery)
+        pre_state,pre_session=exit_reason.call_args.args
+        self.assertFalse(pre_state.records_of("review"))
+        self.assertIsNone(pre_session.delivery)
+        self.assertIsNone(pre_session.stop)
+
+    def test_P1_late_bundles_cannot_write_any_children(self):
+        for unit,kind in (("1","design"),("3.1","review"),("4","problem")):
+            with self.subTest(unit=unit,kind=kind):
+                f=self.fixture(); f.plan([unit]); f.brief(unit); f.patrol(unit)
+                fields=({"design_hash":"d","te_hash":"t"} if kind=="design" else
+                        {"round":1,"blocking":0,"pass":True} if kind=="review" else
+                        {"pid":"P1","triage":"修","state":"待修"})
+                child=f.add(kind,f"{kind}:{unit}#1-child",unit,1,by="阶段",**fields)
+                receipt=f.receipt(unit,**({"result":"有问题"} if unit=="4" else {}))
+                self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for(unit,1).late_delivery)
+                self.bad("I4",lambda:self.batch(f,unit,[child],receipt))
+
+    def test_P1_design_race_also_invalidates_repair_and_ruling(self):
+        unit="3.修-B1"; f=self.design_start(unit); self.change_design(f)
+        f.next(f.out([f.stop_action(unit)]))
+        f.receipt(unit,fixes={"P1":"修好"},stop=True); self.approve_design(f)
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for(unit,1).late_delivery)
+        self.bad("I4",lambda:f.next(f.out([self.merge_action(f,unit)])))
+        f.next(f.out([f.action(unit,extra={"key":f"open:{f.ref}:{unit}#2","attempt":2,
+                                           "branch":"loopwork/o+repo-1-修B1-r1","problems":["P1"]})]))
+        g=self.design_start(); g.receipt("3.1",status="卡住",stop=True); target="裁决:receipt:3.1#1"
+        g.brief(target); self.change_design(g)
+        g.next(g.out([g.stop_action(target)]))
+        g.add("ruling",f"ruling:{target}#1",target,1,outcome="放行"); g.stopped(target)
+        state=_Issue(g.ref,g.issue,OWNER)
+        self.assertTrue(state.session_for(target,1).late_delivery)
+        self.assertIsNone(checker._completion_evidence(state,state.session_for("3.1",1)))
+        ask=g.action(target,"记待您确认并敲搭档",{"key":f"ask:{g.ref}:ask:待您裁决:{target}#1"})
+        self.bad("I4",lambda:g.next(g.out([ask])))
+
+    def test_P1_unmerged_stopped_old_design_requires_new_attempt(self):
+        for unit in ("3.1","3.修-B1"):
+            for field in ("design_hash","te_hash"):
+                with self.subTest(unit=unit,field=field):
+                    f=self.design_start(unit,stopped=True); self.change_design(f,field)
+                    self.bad("I2",lambda:f.next(f.out([self.merge_action(f,unit)])))
+                    self.approve_design(f,field)
+                    self.bad("I2",lambda:f.next(f.out([self.merge_action(f,unit)])))
+                    self.bad("I2",lambda:f.next(f.out([f.action(unit,"合进基线",{"key":f"merge:{f.ref}:{unit}#1"})])))
+                    if unit=="3.1":
+                        self.bad("I2",lambda:f.next(f.out([f.action("3.2")])))
+                    branch="loopwork/o+repo-1-"+("3.1" if unit=="3.1" else "修B1")+"-r1"
+                    extra={"key":f"open:{f.ref}:{unit}#2","attempt":2,"branch":branch}
+                    if unit.startswith("3.修-"): extra["problems"]=["P1"]
+                    f.next(f.out([f.action(unit,extra=extra)]))
+
+    def test_P1_merged_before_design_change_remains_done(self):
+        for unit in ("3.1","3.修-B1"):
+            with self.subTest(unit=unit):
+                f=self.design_start(unit,stopped=True)
+                f.confirm("合并进基线",unit,by="偏好",head="sha1"); f.merged(unit)
+                self.change_design(f); self.approve_design(f)
+                state=_Issue(f.ref,f.issue,OWNER)
+                self.assertTrue(checker._unit_done(state,unit)[0])
+                if unit=="3.1": f.next(f.out([f.action("3.2")]))
+
+    def test_P1_only_an_established_baseline_invalidates_old_delivery(self):
+        f=self.fixture(); f.plan(["3.1"],confirm={"测试期望":"关"})
+        f.add("design","design:v1",design_hash="d1",te_hash="t1",missing=[])
+        f.brief("3.1"); f.receipt("3.1",stop=True)
+        self.change_design(f); self.approve_design(f)
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertFalse(checker._obsolete_delivery(state,state.session_for("3.1",1)))
+
+    def test_P1_old_merge_question_is_no_longer_waitable(self):
+        f=self.design_start(stopped=True)
+        token=hashlib.sha256(b"PR 1").hexdigest()[:8]
+        ask=f.add("ask",f"ask:合并进基线:3.1#1:{token}:sha1","3.1",1,
+                  topic="合并进基线",pr="PR 1",head="sha1")
+        self.change_design(f); self.approve_design(f)
+        self.bad("I1",lambda:f.next(f.out(waiting=[f.wait(ask["key"],"用户","3.1")])))
+
+    def test_P1_rejects_written_old_confirmation_and_late_merge(self):
+        f=self.design_start(stopped=True); self.change_design(f); self.approve_design(f)
+        token=hashlib.sha256(b"PR 1").hexdigest()[:8]
+        c=f.add("confirm",f"confirm:自动:合并进基线:3.1#1:{token}:sha1","3.1",1,
+                by="偏好",decision="同意",pr="PR 1",head="sha1")
+        self.bad("I2",lambda:f.write(c,["loop","record","confirm","--action",f"confirm:{f.ref}:{c['key']}"],f.directory(role="调度")))
+        f.merged("3.1"); f.issue["prs"]["3.1#1"]["required_ci"]={"unit":"pass"}
+        cmd=["loop","merge","--action",f"merge:{f.ref}:3.1#1"]
+        self.bad("I2",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test"))
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":False},"test")
+
+    def test_P2_stage5_running_problem_stops_and_late_material_never_returns(self):
+        for with_four in (True,False):
+            with self.subTest(with_four=with_four):
+                f=self.fixture(); f.plan(["4","5"] if with_four else ["5"],confirm={"合并进基线":"关"})
+                if with_four: f.brief("4"); f.receipt("4",result="通过",stop=True)
+                f.brief("5"); f.add("problem","problem:P1:1",by="搭档",pid="P1",triage="修",state="待修")
+                f.next(f.out([f.stop_action("5")]))
+                f.receipt("5",stop=True)
+                self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for("5",1).late_delivery)
+                f.brief("3.修-B1",problems=["P1"]); f.receipt("3.修-B1",fixes={"P1":"修好"},stop=True)
+                f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1")
+                if with_four: f.brief("4",2); f.receipt("4",2,result="通过",stop=True)
+                a=f.action("5","记待您确认并敲搭档",{"key":f"ask:{f.ref}:ask:合并主分支:5#1"})
+                self.bad("I4",lambda:f.next(f.out([a])))
+                f.next(f.out([f.action("5",extra={"key":f"open:{f.ref}:5#2","attempt":2})]))
+
+    def test_P2_inserted_predecessor_and_normal_running(self):
+        f=self.fixture(); f.plan(["5"]); f.brief("5")
+        self.bad("I4",lambda:f.next(f.out([f.stop_action("5")])))
+        f.plan(["4","5"],2)
+        f.next(f.out([f.stop_action("5")]))
+        f.receipt("5")
+        self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for("5",1).late_delivery)
+
+    def test_P2_inserted_predecessor_stops_repair_and_retro(self):
+        for unit in ("3.修-B1","6"):
+            with self.subTest(unit=unit):
+                f=self.fixture(); f.plan(["4"]); f.brief(unit)
+                f.plan(["2","4"],2)
+                f.next(f.out([f.stop_action(unit)]))
+                f.receipt(unit,**({"fixes":{}} if unit.startswith("3.修-") else {}))
+                self.assertTrue(_Issue(f.ref,f.issue,OWNER).session_for(unit,1).late_delivery)
+
+    def test_P3_tier_omission_inherits_and_explicit_drop_needs_consent(self):
+        f=self.fixture()
+        first=f.add("plan","plan:v1",stages=[{"id":"1"}]); f.write(first,["loop","record","plan","--issue",f.ref])
+        self.assertEqual(_Issue(f.ref,f.issue,OWNER).effective_plan_tier()[1],"定型")
+        v2=f.add("plan","plan:v2",stages=[{"id":"1"}],tier="实证"); f.write(v2,["loop","record","plan","--issue",f.ref])
+        for n,fields in ((3,{}),(4,{"tier":None})):
+            p=f.add("plan",f"plan:v{n}",stages=[{"id":"1"}],**fields)
+            f.write(p,["loop","record","plan","--issue",f.ref])
+            self.assertEqual(_Issue(f.ref,f.issue,OWNER).effective_plan_tier()[1],"实证")
+        drop=f.add("plan","plan:v5",stages=[{"id":"1"}],tier="定型")
+        self.bad("PLAN",lambda:f.write(drop,["loop","record","plan","--issue",f.ref]))
+        self.assertEqual(_Issue(f.ref,f.issue,OWNER).effective_plan()["key"],"plan:v4")
+        ask=f.add("ask","ask:降档:定型:1",by="搭档",topic="降档",options=["同意降档","维持原档位"])
+        f.add("confirm","confirm:"+ask["key"],refs=[ask["key"]],choice="同意降档")
+        allowed=f.add("plan","plan:v6",stages=[{"id":"1"}],tier="定型",refs=[ask["key"]])
+        f.write(allowed,["loop","record","plan","--issue",f.ref])
+        self.assertEqual(_Issue(f.ref,f.issue,OWNER).effective_plan_tier()[1],"定型")
+
+    def test_P3_first_plan_accepts_each_explicit_tier_or_none(self):
+        for tier in ("直行","定型","实证",None):
+            with self.subTest(tier=tier):
+                f=self.fixture(); p=f.add("plan","plan:v1",stages=[{"id":"1"}],tier=tier)
+                f.write(p,["loop","record","plan","--issue",f.ref])
+                self.assertEqual(_Issue(f.ref,f.issue,OWNER).effective_plan_tier()[1],tier or "定型")
+        f=self.fixture(); f.add("plan","plan:v1",stages=[{"id":"1"}])
+        drop=f.add("plan","plan:v2",stages=[{"id":"1"}],tier="直行")
+        self.bad("PLAN",lambda:f.write(drop,["loop","record","plan","--issue",f.ref]))
+
+    def test_P4_only_structured_reset_changes_branch_lineage(self):
+        f=self.design_start(stopped=True)
+        f.add("confirm","confirm:rejected:3.1#1","3.1",1,decision="拒绝",answer="不要推倒重来，请在原 PR 修正")
+        action=f.action("3.1",extra={"key":f"open:{f.ref}:3.1#2","attempt":2,"branch":"loopwork/o+repo-1-3.1-r1"})
+        f.next(f.out([action]))
+        action["branch"]="loopwork/o+repo-1-3.1-r2"
+        self.bad("I5",lambda:f.next(f.out([action])))
+        f.add("confirm","confirm:reset:3.1#1","3.1",1,decision="拒绝",reset=True)
+        f.next(f.out([action]))
+        invalid=f.add("confirm","confirm:invalid-reset:3.1#1","3.1",1,decision="拒绝",reset="true")
+        self.bad("I5",lambda:f.write(invalid,["loop","record","confirm","--issue",f.ref]))
+
+    def test_P5_replayed_rejection_has_zero_new_comments(self):
+        f=self.fixture(); f.plan(["5"])
+        existing=f.add("confirm","confirm:ask:合并主分支:5#1","5",1,decision="拒绝")
+        before=len(f.issue["comments"]); cmd=["loop","record","confirm","--issue",f.ref,"--file","answer.json"]
+        result={"rc":0,"status":"已存在","record":dict(existing,issue=f.ref),"written_records":[]}
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="搭档"),result,"test")
+        self.assertEqual(len(f.issue["comments"]),before)
+        duplicate=f.add("problem","problem:P1:2",by="搭档",pid="P1",triage="修",state="待修")
+        result["written_records"]=[dict(duplicate,issue=f.ref)]
+        self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="搭档"),result,"test"))
+
+    def test_P6_full_over_limit_blocked_history_and_permanent_lock(self):
+        for status in ("卡住","完成","待确认"):
+            with self.subTest(status=status):
+                f=self.fixture(); f.plan(["3.1"],limit=2); f.brief("3.1")
+                reviews=[f.add("review",f"review:3.1#1-r{n}","3.1",1,round=n,
+                               blocking=0 if n==3 else 1,**{"pass":n==3}) for n in (1,2,3)]
+                receipt=f.receipt("3.1",status=status,after_confirm="完成")
+                if status!="卡住":
+                    self.bad("RECEIPT" if status=="完成" else "I3",lambda:self.batch(f,"3.1",reviews,receipt))
+                    continue
+                self.batch(f,"3.1",reviews,receipt); f.stopped("3.1")
+                for n,limit in ((2,5),(3,None)):
+                    f.plan(["3.1"],n,limit=limit)
+                    self.assertIsNotNone(checker._review_locked(_Issue(f.ref,f.issue,OWNER),"3.1",1))
+                unit="裁决:receipt:3.1#1"
+                self.assertEqual(checker._policy(_Issue(f.ref,f.issue,OWNER),unit)[0],{"超出授权"})
+                f.next(f.out([f.action(unit)])); f.brief(unit)
+                ruling=f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="放行")
+                self.bad("I3",lambda:f.write(ruling,["loop","ruling","--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit)))
+        g=self.fixture(); g.plan(["3.1"],limit=1); g.brief("3.1")
+        review=g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
+        receipt=g.receipt("3.1",status="卡住"); self.batch(g,"3.1",[review],receipt); g.stopped("3.1")
+        g.plan(["3.1"],2,limit=None); unit="裁决:receipt:3.1#1"; g.brief(unit)
+        ruling=g.add("ruling",f"ruling:{unit}#1",unit,1,outcome="超出授权")
+        g.write(ruling,["loop","ruling","--brief",f"{g.ref}:brief:{unit}#1"],g.directory(unit))
+
+    def test_P6_passed_history_does_not_retroactively_lock(self):
+        f=self.fixture(); f.plan(["3.1"],limit=3,confirm={"合并进基线":"关"}); f.brief("3.1")
+        reviews=[f.add("review",f"review:3.1#1-r{n}","3.1",1,round=n,
+                       blocking=1 if n==1 else 0,**{"pass":n==2}) for n in (1,2)]
+        receipt=f.receipt("3.1"); self.batch(f,"3.1",reviews,receipt); f.stopped("3.1")
+        f.plan(["3.1"],2,limit=1); f.issue["prs"]["3.1#1"]={"pr":"PR 1","head":"sha1","state":"open"}
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertIsNone(checker._review_locked(state,"3.1",1))
+        f.next(f.out([self.merge_action(f,"3.1")]))
+        self.bad("I2",lambda:f.next(f.out([f.action("裁决:receipt:3.1#1")])))
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1")
+        f.next(f.out([f.action("3.1","合进基线",{"key":f"merge:{f.ref}:3.1#1"})]))
+
+    def test_checker_imports_only_standard_library(self):
+        tree=ast.parse((HERE/"indep_checker.py").read_text(encoding="utf-8"))
+        imports={alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node,ast.Import) for alias in node.names}
+        imports.update(node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node,ast.ImportFrom) and node.module)
+        self.assertFalse(imports-set(sys.stdlib_module_names)-{"__future__","indep_checker"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
