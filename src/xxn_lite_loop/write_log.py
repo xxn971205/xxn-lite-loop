@@ -71,12 +71,12 @@ def write_log_path(*, fallback_dir: Path | None = None) -> Path:
 
 
 def canonical_issue_lock_key(issue_ref: str) -> str:
-    """Normalize an issue reference into a stable lock key (including integer issue numbers)."""
+    """Normalize an issue reference into a stable lock key (aligned with store.parse_issue_ref decimal int parsing)."""
     compact = re.sub(r"\s+", "", issue_ref.strip()).lower()
     for sep in ("#", "!"):
         if sep in compact:
             repo_part, num_part = compact.rsplit(sep, 1)
-            if repo_part and num_part.isascii() and num_part.isdigit():
+            if repo_part and num_part.isdecimal():
                 return f"{repo_part}{sep}{int(num_part)}"
     return compact
 

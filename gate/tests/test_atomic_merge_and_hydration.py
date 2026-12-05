@@ -752,7 +752,8 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
 
         for self_hydrated in (True, False):
             with self.subTest(self_hydrated=self_hydrated):
-                issue_ref, expected_base, head_sha, _ = _seed_merge_ready_issue(self.forge, self.home)
+                issue_ref, expected_base, work_branch, _ = _seed_merge_ready_issue(self.forge, self.home)
+                head_sha = "a" * 40
                 wrong_base = f"{expected_base}-separate"
                 self.forge.reload()
                 self.forge.set_pr(
@@ -761,7 +762,7 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
                     repo="o/r",
                     pr_id="o/r#31",
                     head=head_sha,
-                    branch=default_work_branch(self.forge.get_issue(issue_ref), "3.1", 1),
+                    branch=work_branch,
                     base_branch=wrong_base,
                     state="merged",
                     merged_at="2026-04-20T10:15:00Z",

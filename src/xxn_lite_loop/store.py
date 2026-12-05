@@ -42,7 +42,7 @@ def parse_issue_ref(issue_ref: str) -> tuple[str, int]:
     if "#" not in issue_ref:
         raise ValueError(f"invalid issue ref (expected <repo>#<number>): {issue_ref}")
     repo, num_str = issue_ref.rsplit("#", 1)
-    if not repo or not num_str.isdigit():
+    if not repo or not num_str.isdecimal():
         raise ValueError(f"invalid issue ref (expected <repo>#<number>): {issue_ref}")
     return repo, int(num_str)
 

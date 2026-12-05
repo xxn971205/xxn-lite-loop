@@ -1,0 +1,681 @@
+"""Atomic merge command (`loop merge`) with locked 4-tuple pending settlement (B2) and per-issue lock (B4)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from typing import Any
+
+from .engine import (
+    _completion_basis_info,
+    _latest_review_has_blocking,
+    _valid_merge_confirm_for_attempt,
+    default_work_branch,
+    design_reconfirm_needed,
+    fold_issue,
+    has_release_override,
+    is_attempt_invalidated_by_design,
+    review_limit_exceeded,
+)
+from .forge import (
+    ForgeConflictError,
+    ForgeError,
+    ForgeNetworkError,
+    ForgeNotFoundError,
+    ForgeRateLimitError,
+    extract_pr_repo,
+)
+from .schema import ValidationError
+from .store import issue_visible_to_owner
+from .write_log import WriteLogStore, reconcile_issue_write_log
+from .write_ops import (
+    CommitStageError,
+    _issue_lock_for,
+    _recheck_action,
+    _record_reconcile_mismatch_bell,
+    _require_workdir_ctx,
+    _resolve_action_or_issue_ref,
+    _resolve_pending_store,
+    _resolve_write_log,
+    _try_nonfatal_sync,
+    hydrate_issue_prs,
+    record_entry,
+    resolve_expected_base_branch,
+    resolve_target_repo,
+)
+
+__all__ = [
+    "_base_branch_matches",
+    "_check_stale_merge_confirm_invalidated",
+    "cmd_merge",
+]
+
+
+def _check_stale_merge_confirm_invalidated(
+    forge: Any,
+    owner: str,
+    issue_ref: str,
+    action_key: str,
+) -> dict[str, Any] | None:
+    """R5-R6: If a merge action failed recheck because PR id or head changed after a prior approved merge
+    confirmation, return the '确认作废' payload instead of generic '已失效'."""
+    prefix = f"merge:{issue_ref}:"
+    if not action_key.startswith(prefix):
+        return None
+    ua_key = action_key[len(prefix) :]
+    if "#" not in ua_key:
+        return None
+    unit_id, att_s = ua_key.rsplit("#", 1)
+    if not unit_id or not att_s.isdigit():
+        return None
+    attempt = int(att_s)
+
+    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
+    if not issue_visible_to_owner(issue, owner):
+        return None
+    pr_info = (issue.get("prs") or {}).get(ua_key)
+    if isinstance(pr_info, dict) and pr_info.get("state") == "merged" and bool(pr_info.get("merged")):
+        if not pr_info.get("merged_by") or pr_info.get("merged_by") == ua_key:
+            return None
+
+    folded = fold_issue(issue, owner)
+    if f"merge:{ua_key}:失败" in folded.by_key:
+        return None
+    att = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
+    if att is None or att.merge_failure is not None:
+        return None
+    if design_reconfirm_needed(folded) or is_attempt_invalidated_by_design(folded, unit_id, att):
+        return None
+
+    if not isinstance(pr_info, dict) and getattr(forge, "self_hydrated_prs", False):
+        pr_info = forge.get_pr(issue_ref, ua_key)
+    if not (isinstance(pr_info, dict) and not pr_info.get("error") and pr_info.get("pr") and pr_info.get("head")):
+        return None
+    cur_pr = str(pr_info["pr"])
+    cur_head = str(pr_info["head"])
+
+    basis = _completion_basis_info(folded, unit_id, att)
+    basis_idx = folded.record_index.get(basis[1], -1) if basis else -1
+    eff_plan = folded.plan_effective_at(basis_idx) if basis_idx >= 0 else folded.plan
+    if _valid_merge_confirm_for_attempt(folded, unit_id, att, eff_plan) is not None:
+        return None
+
+    prior_approved: list[dict[str, Any]] = []
+    for ac in att.merge_auto_confirms.values():
+        if ac.get("decision") == "同意" and ac.get("pr") and ac.get("head"):
+            prior_approved.append(ac)
+    for ask_rec in att.merge_asks.values():
+        conf = folded.confirms_by_ask.get(ask_rec["key"])
+        if conf is not None and conf.get("decision") == "同意" and conf.get("pr") and conf.get("head"):
+            prior_approved.append(conf)
+
+    if any((str(c["pr"]), str(c["head"])) != (cur_pr, cur_head) for c in prior_approved):
+        return {
+            "status": "确认作废",
+            "merged": False,
+            "unit": unit_id,
+            "attempt": attempt,
+            "pr": cur_pr,
+            "reason": "PR 标识或 head 已变更，确认作废，需重新确认",
+        }
+    return None
+
+
+def _base_branch_matches(forge: Any, actual_base: str, expected_base: str) -> bool:
+    if not expected_base.startswith("loop/"):
+        return False
+    if actual_base:
+        return actual_base == expected_base and actual_base.startswith("loop/")
+    return getattr(forge, "self_hydrated_prs", False) is True
+
+
+def cmd_merge(
+    args: argparse.Namespace,
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+    host_store: Any | None = None,
+) -> int:
+    """5.1, 5.2 B10, 5.10, B2 & B4: Atomic loop merge with locked 4-tuple pending settlement (只有调度能跑)."""
+    owner = config["owner"]
+    cwd = os.getcwd()
+    ctx = _require_workdir_ctx(cwd)
+    if ctx.role != "调度":
+        raise ValidationError(f"loop merge 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
+
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    pending_store = _resolve_pending_store(write_log, forge=forge)
+
+    # Parse issue_ref & ua_key up front before acquiring per-issue lock (B4) and running Step 0 (B2)
+    hinted_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
+    hinted_ua_key: str | None = None
+    if args.action.startswith(f"merge:{hinted_issue_ref}:"):
+        hinted_ua_key = args.action.split(":", 2)[2]
+
+    def _write_merge_failure_for(
+        target_issue_ref: str,
+        target_unit_id: str,
+        target_attempt: int,
+        target_ua_key: str,
+        target_pr_id: str,
+        reason: str,
+        detail: str,
+        *,
+        clear_pending: bool = False,
+    ) -> int:
+        fields = {
+            "key": f"merge:{target_ua_key}:失败",
+            "stage": target_unit_id,
+            "attempt": target_attempt,
+            "unit": target_unit_id,
+            "pr": target_pr_id,
+            "reason": reason,
+            "refs": [f"brief:{target_ua_key}"],
+        }
+        res = record_entry(
+            forge,
+            config,
+            target_issue_ref,
+            "merge",
+            fields,
+            detail,
+            cwd=cwd,
+            allow_merge_cmd=True,
+            skip_sync=True,
+            write_log=wl_store,
+        )
+        if clear_pending:
+            pending_store.clear(target_issue_ref, target_ua_key)
+        sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner)
+        out_fail: dict[str, Any] = {
+            "status": res["status"],
+            "merged": False,
+            "unit": target_unit_id,
+            "attempt": target_attempt,
+            "pr": target_pr_id,
+            "reason": reason,
+            "key": res["key"],
+            "url": res["url"],
+        }
+        if sync_warn:
+            out_fail["sync_warning"] = sync_warn
+        print(json.dumps(out_fail, ensure_ascii=False))
+        return 0
+
+    def _settle_locked_merge_outcome(
+        target_issue_ref: str,
+        target_unit_id: str,
+        target_attempt: int,
+        target_ua_key: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base: str,
+        trigger_status: str,
+        trigger_detail: str,
+        from_pending: bool,
+        open_is_no_effect_failure: bool = False,
+    ) -> int:
+        """B2 locked read-back loop: unified verification for immediate merge, pending re-entry, and uncertain outcomes."""
+        reread: dict[str, Any] | None = None
+        reread_err: str | None = None
+        try:
+            forge.refresh()
+            reread = forge.get_pr(target_issue_ref, target_ua_key, repo=repo, pr_id=pr_id)
+        except ForgeError as exc:
+            reread_err = str(exc)
+
+        if isinstance(reread, dict) and not reread.get("error"):
+            r_state = str(reread.get("state") or "")
+            r_merged = bool(reread.get("merged"))
+            r_head = str(reread.get("head") or "")
+            r_base = str(reread.get("base_branch") or "")
+            if r_state == "merged" and r_merged:
+                if r_head == expected_head and _base_branch_matches(forge, r_base, expected_base):
+                    pending_store.clear(target_issue_ref, target_ua_key)
+                    sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner)
+                    out_ok: dict[str, Any] = {
+                        "status": "新记",
+                        "merged": True,
+                        "unit": target_unit_id,
+                        "attempt": target_attempt,
+                        "pr": pr_id,
+                        "head": expected_head,
+                        "base_branch": expected_base,
+                    }
+                    if from_pending:
+                        out_ok["settled_from_pending"] = True
+                    if sync_warn:
+                        out_ok["sync_warning"] = sync_warn
+                    print(json.dumps(out_ok, ensure_ascii=False))
+                    return 0
+                drift_detail = (
+                    f"{pr_id} 已合并但锁定四元组不符（head={r_head!r} vs {expected_head!r}, "
+                    f"base={r_base!r} vs {expected_base!r}），阻断推进待人工核查"
+                )
+                try:
+                    pending_store.save(
+                        target_issue_ref,
+                        target_ua_key,
+                        unit=target_unit_id,
+                        attempt=target_attempt,
+                        repo=repo,
+                        pr_id=pr_id,
+                        expected_head=expected_head,
+                        expected_base_branch=expected_base,
+                        status="merged_drift",
+                        detail=drift_detail,
+                    )
+                except OSError as exc:
+                    recovery = f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复合并，再重跑 `loop merge --action {args.action}`"
+                    raise CommitStageError(
+                        f"阶段 B 待决合并漂移记录持久化失败（{pr_id}）：{exc}。补救路径：{recovery}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=target_issue_ref,
+                        recovery=recovery,
+                        details={"pr": pr_id, "merge_status": "merged_drift"},
+                        cause=exc,
+                    ) from exc
+                print(
+                    json.dumps(
+                        {
+                            "status": "待确认",
+                            "merged": False,
+                            "pending": True,
+                            "unit": target_unit_id,
+                            "attempt": target_attempt,
+                            "pr": pr_id,
+                            "merge_status": "merged_drift",
+                            "detail": drift_detail,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 3
+
+            if r_state == "closed" and not r_merged:
+                if from_pending:
+                    issue_now = hydrate_issue_prs(forge, forge.get_issue(target_issue_ref), owner)
+                    mismatches_now = reconcile_issue_write_log(
+                        issue_now, owner, write_log=wl_store, record_duplicates=False
+                    )
+                    if mismatches_now:
+                        bell_res = _record_reconcile_mismatch_bell(
+                            forge,
+                            config,
+                            target_issue_ref,
+                            f"merge:{target_ua_key}",
+                            mismatches_now,
+                            cwd,
+                            write_log=wl_store,
+                        )
+                        print(
+                            json.dumps(
+                                {
+                                    "status": "对账不符",
+                                    "merged": False,
+                                    "unit": target_unit_id,
+                                    "attempt": target_attempt,
+                                    "bell_key": bell_res["key"],
+                                    "mismatches": mismatches_now,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 0
+                return _write_merge_failure_for(
+                    target_issue_ref,
+                    target_unit_id,
+                    target_attempt,
+                    target_ua_key,
+                    pr_id,
+                    "PR 状态被改",
+                    f"{pr_id} 回读确认已关闭且未合入",
+                    clear_pending=True,
+                )
+
+            if (
+                open_is_no_effect_failure
+                and r_state == "open"
+                and not reread.get("queued")
+                and not reread.get("auto_merge")
+            ):
+                return _write_merge_failure_for(
+                    target_issue_ref,
+                    target_unit_id,
+                    target_attempt,
+                    target_ua_key,
+                    pr_id,
+                    "其他",
+                    f"{pr_id} 执行合并后重读平台未显示已合并",
+                    clear_pending=True,
+                )
+
+            pending_detail = (
+                f"{pr_id} 合并结果待确认（trigger={trigger_status}, state={r_state}, "
+                f"queued={reread.get('queued', False)}, auto_merge={reread.get('auto_merge', False)}）"
+            )
+        else:
+            pending_detail = (
+                reread_err
+                or (str(reread.get("error")) if isinstance(reread, dict) and reread.get("error") else "")
+                or trigger_detail
+                or f"{pr_id} 回读未获取到确定终态（trigger={trigger_status}）"
+            )
+
+        try:
+            pending_store.save(
+                target_issue_ref,
+                target_ua_key,
+                unit=target_unit_id,
+                attempt=target_attempt,
+                repo=repo,
+                pr_id=pr_id,
+                expected_head=expected_head,
+                expected_base_branch=expected_base,
+                status=trigger_status,
+                detail=pending_detail,
+            )
+        except OSError as exc:
+            recovery = f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复发起合并，再重跑 `loop merge --action {args.action}`"
+            raise CommitStageError(
+                f"阶段 B 待决合并四元组持久化失败（{pr_id}, trigger={trigger_status}）：{exc}。补救路径：{recovery}",
+                exit_code=4,
+                stage="B",
+                issue_ref=target_issue_ref,
+                recovery=recovery,
+                details={"pr": pr_id, "merge_status": trigger_status},
+                cause=exc,
+            ) from exc
+        print(
+            json.dumps(
+                {
+                    "status": "待确认",
+                    "merged": False,
+                    "pending": True,
+                    "unit": target_unit_id,
+                    "attempt": target_attempt,
+                    "pr": pr_id,
+                    "merge_status": trigger_status,
+                    "detail": pending_detail,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 3
+
+    with _issue_lock_for(hinted_issue_ref, write_log=wl_store, forge=forge):
+        # Step 0 (B2): Settle persisted pending 4-tuple read-only BEFORE regular open prechecks or new merge_pr
+        if hinted_ua_key and "#" in hinted_ua_key:
+            pending_rec = pending_store.load(hinted_issue_ref, hinted_ua_key)
+            if pending_rec is not None:
+                raw_u, raw_a = hinted_ua_key.rsplit("#", 1)
+                p_unit = str(pending_rec.get("unit") or raw_u)
+                p_att = int(pending_rec.get("attempt") or (int(raw_a) if raw_a.isdigit() else 1))
+                return _settle_locked_merge_outcome(
+                    hinted_issue_ref,
+                    p_unit,
+                    p_att,
+                    hinted_ua_key,
+                    repo=str(pending_rec["repo"]),
+                    pr_id=str(pending_rec["pr_id"]),
+                    expected_head=str(pending_rec["expected_head"]),
+                    expected_base=str(pending_rec["expected_base_branch"]),
+                    trigger_status=str(pending_rec.get("status") or "pending"),
+                    trigger_detail=str(pending_rec.get("detail") or ""),
+                    from_pending=True,
+                )
+
+        st, issue_ref, act = _recheck_action(forge, config, args.action, args.issue, host_store=host_store)
+        if st == "已失效":
+            stale_confirm = _check_stale_merge_confirm_invalidated(forge, owner, issue_ref, args.action)
+            if stale_confirm is not None:
+                print(json.dumps(stale_confirm, ensure_ascii=False))
+                return 0
+            print(json.dumps({"status": "已失效", "merged": False, "action": args.action}, ensure_ascii=False))
+            return 0
+        if st == "已存在":
+            print(json.dumps({"status": "已存在", "action": args.action, **(act or {})}, ensure_ascii=False))
+            return 0
+        assert act is not None and act["type"] == "合进基线"
+
+        unit_id = act["unit"]
+        attempt = int(act["attempt"])
+        ua_key = f"{unit_id}#{attempt}"
+        issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
+        folded = fold_issue(issue, owner)
+        att = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
+        if att is None:
+            raise ValidationError(f"未找到单元 {ua_key} 的 attempt 记录")
+
+        # Step 1 (B2): Compute target repo & assert expected_base starts with `loop/` (NEVER main/master)
+        target_repo = resolve_target_repo(folded, unit_id, att)
+        expected_base = resolve_expected_base_branch(issue)
+        if not expected_base.startswith("loop/"):
+            raise ValidationError(f"期望合并基线分支必须以 loop/ 开头，收到 {expected_base!r}（严禁合并到默认分支）")
+
+        # 5.10 ① 本机写入日志与本需求记录对账（ID + 内容摘要）
+        mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store)
+        if mismatches:
+            bell_res = _record_reconcile_mismatch_bell(
+                forge,
+                config,
+                issue_ref,
+                f"merge:{ua_key}",
+                mismatches,
+                cwd,
+                write_log=wl_store,
+            )
+            print(
+                json.dumps(
+                    {
+                        "status": "对账不符",
+                        "merged": False,
+                        "unit": unit_id,
+                        "attempt": attempt,
+                        "bell_key": bell_res["key"],
+                        "mismatches": mismatches,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if getattr(forge, "self_hydrated_prs", False):
+            pr_info = forge.get_pr(issue_ref, ua_key)
+        else:
+            pr_info = (issue.get("prs") or {}).get(ua_key)
+            if pr_info is None:
+                work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, 1)
+                pr_info = forge.get_pr(issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base)
+
+        fail_reason: str | None = None
+        fail_detail = ""
+        pr_id = str(pr_info.get("pr") if isinstance(pr_info, dict) and pr_info.get("pr") else f"PR #{ua_key}")
+        confirmed_head = ""
+
+        if isinstance(pr_info, dict) and pr_info.get("error"):
+            fail_reason = "其他"
+            fail_detail = str(pr_info["error"])
+        elif not (isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head")):
+            fail_reason = "找不到 PR"
+            fail_detail = f"平台上找不到 {ua_key} 对应的目标 PR"
+        else:
+            basis = _completion_basis_info(folded, unit_id, att)
+            basis_idx = folded.record_index.get(basis[1], -1) if basis else -1
+            eff_plan = folded.plan_effective_at(basis_idx) if basis_idx >= 0 else folded.plan
+            valid_conf = _valid_merge_confirm_for_attempt(folded, unit_id, att, eff_plan)
+            if (
+                valid_conf is None
+                or str(valid_conf.get("pr")) != str(pr_info.get("pr"))
+                or str(valid_conf.get("head")) != str(pr_info.get("head"))
+            ):
+                print(
+                    json.dumps(
+                        {
+                            "status": "确认作废",
+                            "merged": False,
+                            "unit": unit_id,
+                            "attempt": attempt,
+                            "pr": pr_id,
+                            "reason": "PR 标识或 head 已变更，确认作废，需回到 B9 重新确认",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            confirmed_head = str(valid_conf["head"])
+
+            pr_repo = str(pr_info.get("repo") or extract_pr_repo(pr_id) or target_repo)
+            pr_base = str(pr_info.get("base_branch") or "")
+            if pr_repo != target_repo:
+                fail_reason = "PR 状态被改"
+                fail_detail = f"{pr_id} 所属仓库为 {pr_repo!r}，与期望目标仓库 {target_repo!r} 不符"
+            elif not _base_branch_matches(forge, pr_base, expected_base):
+                fail_reason = "PR 状态被改"
+                fail_detail = f"{pr_id} 目标基线为 {pr_base!r}，与期望 {expected_base!r}（须为 loop/*）不符"
+            elif (
+                pr_info.get("state") != "open"
+                or pr_info.get("draft") is True
+                or pr_info.get("altered") is True
+                or pr_info.get("auto_merge") is True
+                or pr_info.get("queued") is True
+            ):
+                fail_reason = "PR 状态被改"
+                fail_detail = str(
+                    pr_info.get("detail")
+                    or f"{pr_id} 状态异常（state={pr_info.get('state')}, draft={pr_info.get('draft', False)}, "
+                    f"auto_merge={pr_info.get('auto_merge', False)}, queued={pr_info.get('queued', False)}）"
+                )
+            else:
+                ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
+                    issue_ref, ua_key, repo=target_repo, pr_id=pr_id
+                )
+                if not ci_ok:
+                    fail_reason = ci_reason
+                    fail_detail = str(pr_info.get("detail") or ci_detail)
+                elif pr_info.get("conflict") is True:
+                    fail_reason = "冲突"
+                    fail_detail = str(pr_info.get("detail") or f"{pr_id} 与基线分支存在冲突")
+
+            if fail_reason is None and not has_release_override(folded, unit_id, att):
+                if review_limit_exceeded(folded.plan, att):
+                    fail_reason = "评审仍有阻塞"
+                    fail_detail = f"单元 {ua_key} 评审已到上限仍未通过"
+                elif _latest_review_has_blocking(att):
+                    fail_reason = "评审仍有阻塞"
+                    fail_detail = f"单元 {ua_key} 评审记录存在未结阻塞项或未通过"
+
+        if fail_reason is not None:
+            return _write_merge_failure_for(
+                issue_ref, unit_id, attempt, ua_key, pr_id, fail_reason, fail_detail
+            )
+
+        # Step 3 (B2): Atomic merge_pr with locked repo, pr_id, full head SHA, loop/* base_branch, no auto/queue
+        try:
+            merge_res = forge.merge_pr(
+                issue_ref,
+                ua_key,
+                repo=target_repo,
+                pr_id=pr_id,
+                expected_head=confirmed_head,
+                expected_base_branch=expected_base,
+                allow_auto_merge=False,
+                allow_merge_queue=False,
+            )
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            if getattr(exc, "sent", None) is False:
+                print(
+                    json.dumps(
+                        {
+                            "status": "待重试",
+                            "merged": False,
+                            "unit": unit_id,
+                            "attempt": attempt,
+                            "pr": pr_id,
+                            "detail": f"连接阶段失败（未发送合并请求）：{exc}",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 3
+            return _settle_locked_merge_outcome(
+                issue_ref,
+                unit_id,
+                attempt,
+                ua_key,
+                repo=target_repo,
+                pr_id=pr_id,
+                expected_head=confirmed_head,
+                expected_base=expected_base,
+                trigger_status="unknown_outcome",
+                trigger_detail=str(exc),
+                from_pending=False,
+            )
+        except ForgeConflictError as exc:
+            return _write_merge_failure_for(issue_ref, unit_id, attempt, ua_key, pr_id, "冲突", str(exc))
+        except ForgeNotFoundError as exc:
+            return _write_merge_failure_for(issue_ref, unit_id, attempt, ua_key, pr_id, "找不到 PR", str(exc))
+
+        m_status = merge_res.status
+        if m_status in {"head_mismatch", "pr_mismatch"}:
+            print(
+                json.dumps(
+                    {
+                        "status": "确认作废",
+                        "merged": False,
+                        "unit": unit_id,
+                        "attempt": attempt,
+                        "pr": pr_id,
+                        "reason": merge_res.detail or "PR 标识或 head 已变更，确认作废，需回到 B9 重新确认",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        if m_status in {"base_mismatch", "rejected_auto_merge_or_queue", "failed"}:
+            return _write_merge_failure_for(
+                issue_ref, unit_id, attempt, ua_key, pr_id, "PR 状态被改", merge_res.detail or f"{pr_id} 合并被拒绝（{m_status}）"
+            )
+        if m_status == "conflict":
+            return _write_merge_failure_for(
+                issue_ref, unit_id, attempt, ua_key, pr_id, "冲突", merge_res.detail or f"{pr_id} 与基线分支存在冲突"
+            )
+        if m_status == "not_found":
+            return _write_merge_failure_for(
+                issue_ref, unit_id, attempt, ua_key, pr_id, "找不到 PR", merge_res.detail or f"平台上找不到 {pr_id}"
+            )
+        if m_status in {"queued_or_deferred", "unknown_outcome", "not_open"}:
+            return _settle_locked_merge_outcome(
+                issue_ref,
+                unit_id,
+                attempt,
+                ua_key,
+                repo=target_repo,
+                pr_id=pr_id,
+                expected_head=confirmed_head,
+                expected_base=expected_base,
+                trigger_status=m_status,
+                trigger_detail=merge_res.detail,
+                from_pending=False,
+            )
+
+        # m_status == "merged": unified locked read-back verification (R4-N1 & B2)
+        return _settle_locked_merge_outcome(
+            issue_ref,
+            unit_id,
+            attempt,
+            ua_key,
+            repo=target_repo,
+            pr_id=pr_id,
+            expected_head=confirmed_head,
+            expected_base=expected_base,
+            trigger_status="merged",
+            trigger_detail=merge_res.detail,
+            from_pending=False,
+            open_is_no_effect_failure=True,
+        )
