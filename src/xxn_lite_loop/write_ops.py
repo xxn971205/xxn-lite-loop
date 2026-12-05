@@ -1,454 +1,712 @@
-"""Command-boundary PR/merge snapshot hydration (B1) and pending atomic merge store (B2)."""
+"""Write-boundary operations: 3-stage commit error contract, write-log/lock helpers, action recheck, and record_entry."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
-from datetime import datetime, timezone
+import sys
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn, Sequence
 
-from .engine import (
-    FoldedIssue,
-    UnitAttempt,
-    default_baseline_branch,
-    default_work_branch,
-    fold_issue,
-    is_merge_unit,
-    is_valid_issue_baseline_branch,
+from .action_recheck import (
+    _deterministic_key,
+    _expected_record_key_for_action,
+    _extract_issue_from_action_key,
+    _is_late_before_delivery,
+    _recheck_action,
+    _resolve_action_or_issue_ref,
+    _resolve_fq_record,
+    query_host_sessions_for_eval,
 )
-from .forge import AMBIGUOUS_PR_ERROR, extract_pr_repo
-from .schema import ValidationError, parse_comment_record
+from .engine import (
+    compute_labels,
+    fold_issue,
+    plan_supports_back_to_planning,
+    render_ledger_body,
+    review_limit_exceeded,
+    ruling_policy_for_unit,
+)
+from .forge import (
+    ForgeError,
+    ForgeNetworkError,
+    ForgeRateLimitError,
+)
+from .pr_hydration import (
+    MergePendingStore,
+    hydrate_issue_prs,
+    resolve_expected_base_branch,
+    resolve_target_repo,
+)
+from .schema import (
+    DOWNGRADE_ASK_KEY_RE,
+    MERGE_ASK_KEY_RE,
+    TIER_ORDER,
+    ValidationError,
+    is_cwd_within_brief_workdir,
+    parse_loop_workdir,
+    render_record_comment,
+    resolve_ctx_unit_against_briefs,
+    validate_confirm_against_ask,
+    validate_receipt_against_context,
+    validate_record,
+)
 from .store import now_iso
-from .write_log import canonical_issue_lock_key, resolve_loop_storage_dir
+from .write_log import (
+    JsonlWriteLogStore,
+    WriteLogStore,
+    issue_lock,
+    write_log_path,
+)
+
+__all__ = [
+    "CommitStageError",
+    "MergePendingStore",
+    "format_void_recovery",
+    "hydrate_issue_prs",
+    "load_config",
+    "query_host_sessions_for_eval",
+    "raise_stage_b_partial_remote_error",
+    "raise_stage_b_write_log_error",
+    "record_entry",
+    "resolve_expected_base_branch",
+    "resolve_target_repo",
+    "_append_write_log",
+    "_deterministic_key",
+    "_expected_record_key_for_action",
+    "_extract_issue_from_action_key",
+    "_is_late_before_delivery",
+    "_issue_lock_for",
+    "_load_write_log",
+    "_recheck_action",
+    "_record_reconcile_mismatch_bell",
+    "_require_workdir_ctx",
+    "_resolve_action_or_issue_ref",
+    "_resolve_fallback_dir",
+    "_resolve_fq_record",
+    "_resolve_pending_store",
+    "_resolve_write_log",
+    "_sync_labels_and_ledger",
+    "_try_nonfatal_sync",
+    "_write_log_path",
+]
 
 
-def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
-    """Resolve the required `loop/*` demand baseline branch for an issue."""
-    explicit = issue.get("baseline_branch")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    return default_baseline_branch(issue)
+# ---------------------------------------------------------------------------
+# Three-Stage Commit Boundary & Exit Code Contract (Blueprint §2.2 / B6)
+# ---------------------------------------------------------------------------
+
+class CommitStageError(RuntimeError):
+    """Structured stage-aware write error mapping strictly to exit codes 1 / 3 / 4."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int,
+        stage: str,
+        issue_ref: str = "",
+        landed_comment_ids: Sequence[int] | None = None,
+        recovery: str = "",
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+        self.stage = stage
+        self.issue_ref = issue_ref
+        self.landed_comment_ids = [int(c) for c in (landed_comment_ids or [])]
+        self.recovery = recovery
+        self.cause = cause
 
 
-def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:
-    """Determine target repository for a merge unit attempt from brief/plan metadata, falling back to main issue repo."""
-    if att is not None and isinstance(att.brief, dict):
-        brief_repo = att.brief.get("repo")
-        if isinstance(brief_repo, str) and brief_repo.strip():
-            return brief_repo.strip()
-        workdir = att.brief.get("workdir")
-        if isinstance(workdir, dict) and len(workdir) == 1:
-            only_repo = next(iter(workdir.keys()))
-            if isinstance(only_repo, str) and only_repo.strip():
-                return only_repo.strip()
-    if folded.plan and isinstance(folded.plan.get("stages"), list):
-        for st in folded.plan["stages"]:
-            if isinstance(st, dict) and st.get("id") == unit_id:
-                st_repo = st.get("repo")
-                if isinstance(st_repo, str) and st_repo.strip():
-                    return st_repo.strip()
-    return str(folded.issue["repo"])
+def format_void_recovery(issue_ref: str, comment_ids: Sequence[int]) -> str:
+    """Format exact executable `loop void` recovery commands with mandatory `--reason` (B6)."""
+    cmds = [
+        f"loop void --issue {issue_ref} --comment {int(cid)} --reason <作废原因>"
+        for cid in comment_ids
+    ]
+    if not cmds:
+        return f"请核对需求 {issue_ref} 上已落盘的远端变更后按需通过 loop void --issue {issue_ref} --comment <ID> --reason <作废原因> 清理"
+    return "由搭档经用户确认执行 " + " ; ".join(cmds) + " 作废缺账评论后重记"
 
 
-def _parse_iso_with_precision(raw: Any) -> tuple[datetime, bool] | None:
-    """Parse an ISO-8601 timestamp into UTC datetime and whether subsecond precision was explicitly provided."""
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    has_subsecond = "." in text.split("T", 1)[-1]
-    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        dt = datetime.fromisoformat(iso)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt, has_subsecond
+def raise_stage_b_write_log_error(
+    issue_ref: str,
+    comment_ids: Sequence[int],
+    exc: BaseException,
+) -> NoReturn:
+    """Stage B local write-log persistence failure after remote comment(s) already landed -> rc=4."""
+    cids = [int(c) for c in comment_ids]
+    cids_label = ", ".join(f"#{c}" for c in cids) if cids else "<unknown>"
+    recovery = format_void_recovery(issue_ref, cids)
+    msg = (
+        f"阶段 B 本机 write-log.jsonl 持久化失败（远端评论 {cids_label} 已落盘于 {issue_ref}）：{exc}。"
+        f"补救路径：{recovery}"
+    )
+    raise CommitStageError(
+        msg,
+        exit_code=4,
+        stage="B",
+        issue_ref=issue_ref,
+        landed_comment_ids=cids,
+        recovery=recovery,
+        cause=exc,
+    ) from exc
 
 
-def _timestamps_same_second_ambiguous(
-    ts_a: tuple[datetime, bool],
-    ts_b: tuple[datetime, bool],
-) -> bool:
-    """Return True if two timestamps fall in the same whole second without provable strict subsecond ordering."""
-    dt_a, sub_a = ts_a
-    dt_b, sub_b = ts_b
-    if int(dt_a.timestamp()) != int(dt_b.timestamp()):
-        return False
-    if sub_a and sub_b and dt_a != dt_b:
-        return False
-    return True
-
-
-def _latest_bound_merge_confirm(
-    folded: FoldedIssue,
-    att: UnitAttempt,
-) -> tuple[str | None, str | None]:
-    """Return `(pr_id, head)` from the latest approved merge confirmation for `att`, if any."""
-    candidates: list[tuple[int, str, str]] = []
-    for ac in att.merge_auto_confirms.values():
-        if ac.get("decision") == "同意" and ac.get("pr") and ac.get("head"):
-            cid = folded.comment_id_by_key.get(ac["key"], -1)
-            candidates.append((cid, str(ac["pr"]), str(ac["head"])))
-    for ask_rec in att.merge_asks.values():
-        conf = folded.confirms_by_ask.get(ask_rec["key"])
-        if conf is not None and conf.get("decision") == "同意" and conf.get("pr") and conf.get("head"):
-            cid = folded.comment_id_by_key.get(conf["key"], -1)
-            candidates.append((cid, str(conf["pr"]), str(conf["head"])))
-    if not candidates:
-        return None, None
-    candidates.sort(key=lambda item: item[0])
-    _, pr_id, head = candidates[-1]
-    return pr_id, head
-
-
-def _is_order_critical_comment_for_attempt(
-    parsed: dict[str, Any],
-    unit_id: str,
-    attempt: int,
-    ua_key: str,
-) -> bool:
-    kind = parsed.get("kind")
-    if kind == "design":
-        return True
-    key = str(parsed.get("key") or "")
-    if kind in {"brief", "receipt"} and parsed.get("stage") == unit_id and parsed.get("attempt") == attempt:
-        return True
-    if kind == "confirm" and (
-        key.startswith(f"confirm:ask:合并进基线:{ua_key}:")
-        or key.startswith(f"confirm:自动:合并进基线:{ua_key}:")
-    ):
-        return True
-    return False
-
-
-def _derive_merge_order(
-    issue: dict[str, Any],
-    owner: str,
-    unit_id: str,
-    attempt: int,
-    ua_key: str,
-    pr_entry: dict[str, Any],
-    expected_base: str,
+def raise_stage_b_partial_remote_error(
+    issue_ref: str,
+    comment_ids: Sequence[int],
+    exc: BaseException,
     *,
-    voided_ids: set[int] | None = None,
-) -> tuple[int | None, str | None]:
-    """Derive `after_comment_id` for a merged PR without guessing on missing/same-second timestamps.
+    mutated_body: bool = False,
+    created_issue: bool = False,
+) -> NoReturn:
+    """Stage B error occurring after at least one remote mutation already landed -> rc=3 (retryable) or rc=4."""
+    cids = [int(c) for c in comment_ids]
+    cids_label = ", ".join(f"#{c}" for c in cids) if cids else "无评论"
+    parts = []
+    if created_issue:
+        parts.append(f"已创建需求 {issue_ref}")
+    if mutated_body:
+        parts.append("已更新需求正文")
+    if cids:
+        parts.append(f"已落盘评论 {cids_label}")
+    landed_desc = "、".join(parts) if parts else f"已发生远端写入（{issue_ref}）"
 
-    Returns `(after_comment_id, unknown_reason)`.
-    """
-    pr_base = str(pr_entry.get("base_branch") or "")
-    if pr_base and not is_valid_issue_baseline_branch(issue, pr_base):
-        return None, f"{ua_key} 已合并 PR 的目标基线为 {pr_base!r}，与期望基线 {expected_base!r} 不符"
+    if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
+        msg = f"阶段 B 可重试传输/限流中断（{landed_desc}）：{exc}"
+        raise CommitStageError(
+            msg,
+            exit_code=3,
+            stage="B",
+            issue_ref=issue_ref,
+            landed_comment_ids=cids,
+            recovery="保留现场后原样重试；若持续失败请核对远端状态",
+            cause=exc,
+        ) from exc
 
-    explicit_after = pr_entry.get("after_comment_id")
-    if isinstance(explicit_after, int) and not isinstance(explicit_after, bool):
-        return explicit_after, None
-
-    merged_ts = _parse_iso_with_precision(pr_entry.get("merged_at"))
-    if merged_ts is None:
-        return None, f"{ua_key} 已合并 PR 缺少可解析的 merged_at，无法确定相对评论顺序"
-
-    skip_voided = voided_ids or set()
-    after_cid = 0
-    for c in issue.get("comments", []):
-        cid = c.get("id")
-        if not isinstance(cid, int) or isinstance(cid, bool):
-            continue
-        if cid in skip_voided:
-            continue
-        parsed = parse_comment_record(c) if c.get("author") == owner else None
-        raw_ts = c.get("created_at") or (parsed.get("at") if isinstance(parsed, dict) else None)
-        c_ts = _parse_iso_with_precision(raw_ts)
-        if c_ts is None:
-            if isinstance(parsed, dict) and _is_order_critical_comment_for_attempt(parsed, unit_id, attempt, ua_key):
-                return None, f"{ua_key} 关键评论 #{cid} 缺少可解析时间戳，无法确定与合并的先后顺序"
-            continue
-        if _timestamps_same_second_ambiguous(c_ts, merged_ts):
-            if isinstance(parsed, dict) and _is_order_critical_comment_for_attempt(parsed, unit_id, attempt, ua_key):
-                return (
-                    None,
-                    f"{ua_key} 合并时间 {pr_entry.get('merged_at')!r} 与关键评论 #{cid} 处于同一秒且无更细顺序证据，拿不准就停",
-                )
-            continue
-        if c_ts[0] < merged_ts[0] and cid > after_cid:
-            after_cid = cid
-
-    return after_cid, None
+    recovery = format_void_recovery(issue_ref, cids)
+    msg = f"阶段 B 中途不可重试失败（{landed_desc}）：{exc}。补救路径：{recovery}"
+    raise CommitStageError(
+        msg,
+        exit_code=4,
+        stage="B",
+        issue_ref=issue_ref,
+        landed_comment_ids=cids,
+        recovery=recovery,
+        cause=exc,
+    ) from exc
 
 
-def _apply_pending_merge_guards(
-    forge: Any,
-    issue: dict[str, Any],
-    owner: str,
+# ---------------------------------------------------------------------------
+# Config, Workdir, HostSessionStore, Storage & Lock Resolution
+# ---------------------------------------------------------------------------
+
+def load_config(config_path: str | Path) -> dict[str, Any]:
+    p = Path(config_path)
+    if not p.exists():
+        raise FileNotFoundError(f"config file not found: {p}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _require_workdir_ctx(cwd: str) -> Any:
+    """5.1 I5 & 5.10 (R4-N9/N11): 工作目录只取真实 os.getcwd()（先 realpath），必须在 Loop 根目录内。"""
+    ctx = parse_loop_workdir(cwd)
+    if ctx is None:
+        raise ValidationError(
+            f"工作目录 {cwd!r} 不在 ~/.xxn-loop/ 合法角色（roles/搭档、roles/调度、roles/巡检）或单元（work/...）目录下，拒绝写入（I5）"
+        )
+    return ctx
+
+
+def _resolve_fallback_dir(
+    write_log: WriteLogStore | None = None,
     *,
-    pending_store: MergePendingStore | None = None,
-) -> dict[str, Any]:
-    """Ensure unresolved local pending merge drift blocks next/close identically to cmd_merge (B2)."""
-    store = pending_store
-    if store is None:
-        fallback_dir: Path | None = None
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+) -> Path | None:
+    if fallback_dir is not None:
+        return Path(fallback_dir)
+    if isinstance(write_log, JsonlWriteLogStore) and write_log.fallback_dir is not None:
+        return write_log.fallback_dir
+    if forge is not None:
         getter = getattr(forge, "local_fallback_dir", None)
         if callable(getter):
-            cand = getter()
-            if cand is not None:
-                fallback_dir = Path(cand)
-        store = MergePendingStore(fallback_dir=fallback_dir)
-
-    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
-    base_folded = fold_issue(issue, owner)
-    mutated_prs: dict[str, dict[str, Any]] | None = None
-    mutated_merged: dict[str, dict[str, Any]] | None = None
-
-    for unit_id in sorted(base_folded.unit_attempts.keys()):
-        if not is_merge_unit(unit_id):
-            continue
-        att = base_folded.effective_latest_attempt(unit_id)
-        if att is None or att.merge_failure is not None:
-            continue
-        ua_key = f"{unit_id}#{att.attempt}"
-        pending = store.load(issue_ref, ua_key)
-        if pending is None:
-            continue
-
-        prs_src = mutated_prs if mutated_prs is not None else (issue.get("prs") or {})
-        pr_entry = prs_src.get(ua_key)
-        p_head = str(pending["expected_head"])
-        p_base = str(pending["expected_base_branch"])
-        p_pr_id = str(pending["pr_id"])
-        is_drift = str(pending.get("status") or "") == "merged_drift"
-
-        if not is_drift and isinstance(pr_entry, dict) and pr_entry.get("state") == "merged" and bool(pr_entry.get("merged")):
-            r_head = str(pr_entry.get("head") or "")
-            r_base = str(pr_entry.get("base_branch") or "")
-            r_pr_id = str(pr_entry.get("pr") or "")
-            base_ok = (r_base == p_base and r_base.startswith("loop/")) if r_base else (
-                getattr(forge, "self_hydrated_prs", False) is True and p_base.startswith("loop/")
-            )
-            if r_head != p_head or r_pr_id != p_pr_id or not base_ok:
-                is_drift = True
-
-        if is_drift:
-            if mutated_prs is None:
-                mutated_prs = {k: dict(v) if isinstance(v, dict) else v for k, v in (issue.get("prs") or {}).items()}
-            if mutated_merged is None:
-                mutated_merged = dict(issue.get("merged_prs") or {})
-            entry_copy = dict(mutated_prs.get(ua_key) or {"pr": p_pr_id, "repo": str(pending["repo"])})
-            entry_copy["merge_order_unknown"] = True
-            pending_detail = str(pending.get("detail") or "") if str(pending.get("status") or "") == "merged_drift" else ""
-            entry_copy["detail"] = (
-                pending_detail
-                or f"{p_pr_id} 待决合并四元组发生漂移（head/base 与锁定确认不符），阻断推进与收尾"
-            )
-            mutated_prs[ua_key] = entry_copy
-            mutated_merged.pop(ua_key, None)
-
-    if mutated_prs is None:
-        return issue
-    guarded = dict(issue)
-    guarded["prs"] = mutated_prs
-    guarded["merged_prs"] = mutated_merged if mutated_merged is not None else dict(issue.get("merged_prs") or {})
-    return guarded
+            candidate = getter()
+            if candidate is not None:
+                return Path(candidate)
+    return None
 
 
-def hydrate_issue_prs(
-    forge: Any,
-    issue: dict[str, Any],
-    owner: str,
+def _resolve_write_log(
+    write_log: WriteLogStore | None = None,
     *,
-    pending_store: MergePendingStore | None = None,
-) -> dict[str, Any]:
-    """B1/B2: Assemble `prs` and `merged_prs` snapshot at command boundary and apply pending-merge drift guards.
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+) -> WriteLogStore:
+    if write_log is not None:
+        return write_log
+    return JsonlWriteLogStore(
+        fallback_dir=_resolve_fallback_dir(None, forge=forge, fallback_dir=fallback_dir)
+    )
 
-    - Self-hydrated test doubles (`forge.self_hydrated_prs is True`, e.g. FakeForge) keep their snapshots and
-      only apply unresolved local pending-merge drift guards so next/close match cmd_merge.
-    - Non-self-hydrated adapters resolve bound `(repo, pr_id)` first, skip stale superseded/failed attempts when
-      checking merge attribution, refuse to guess on unbound multi-candidates or same-second timestamps, and
-      never fabricate `(0, 1)` fallback ordering.
+
+def _resolve_pending_store(
+    write_log: WriteLogStore | None = None,
+    *,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+) -> MergePendingStore:
+    return MergePendingStore(
+        fallback_dir=_resolve_fallback_dir(write_log, forge=forge, fallback_dir=fallback_dir)
+    )
+
+
+def _issue_lock_for(
+    issue_ref: str,
+    *,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+    timeout_seconds: float | None = None,
+) -> AbstractContextManager[Path]:
+    """Acquire cross-platform per-issue lock (B4) with consistent fallback_dir resolution.
+
+    Lock ordering invariant: ALWAYS acquire `issue_lock` outside `write_log.write_session()`.
     """
-    if getattr(forge, "self_hydrated_prs", False) is True:
-        return _apply_pending_merge_guards(forge, issue, owner, pending_store=pending_store)
+    fb = _resolve_fallback_dir(write_log, forge=forge, fallback_dir=fallback_dir)
+    if timeout_seconds is None:
+        return issue_lock(issue_ref, fallback_dir=fb)
+    return issue_lock(issue_ref, fallback_dir=fb, timeout_seconds=timeout_seconds)
 
-    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
-    expected_base = resolve_expected_base_branch(issue)
-    base_folded = fold_issue(issue, owner)
 
-    hydrated = dict(issue)
-    prs: dict[str, dict[str, Any]] = {}
-    merged_prs: dict[str, dict[str, Any]] = {}
+def _write_log_path(*, fallback_dir: Path | None = None) -> Path:
+    return write_log_path(fallback_dir=fallback_dir)
 
-    for unit_id in sorted(base_folded.unit_attempts.keys()):
-        if not is_merge_unit(unit_id):
-            continue
-        latest_att = base_folded.effective_latest_attempt(unit_id)
-        for attempt, att in sorted(base_folded.unit_attempts[unit_id].items()):
-            ua_key = f"{unit_id}#{attempt}"
-            is_active_latest = latest_att is not None and att.attempt == latest_att.attempt and att.merge_failure is None
-            target_repo = resolve_target_repo(base_folded, unit_id, att)
-            work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, 1)
-            bound_pr_id, bound_head = _latest_bound_merge_confirm(base_folded, att)
 
-            pr_entry: dict[str, Any] | None = None
-            if bound_pr_id:
-                lookup_repo = extract_pr_repo(bound_pr_id) or target_repo
-                pr_entry = forge.get_pr(issue_ref, ua_key, repo=lookup_repo, pr_id=bound_pr_id)
-                if pr_entry is None and work_branch:
-                    # Bound PR disappeared/replaced: fall back to branch lookup so cmd_merge detects replacement
-                    pr_entry = forge.get_pr(
-                        issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
-                    )
-            else:
-                pr_entry = forge.get_pr(
-                    issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
+def _append_write_log(
+    issue_ref: str,
+    comment: dict[str, Any],
+    rec: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+    fallback_dir: Path | None = None,
+    forge: Any | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
+    return store.append(issue_ref, comment, rec, extra=extra)
+
+
+def _load_write_log(
+    issue_ref: str,
+    *,
+    write_log: WriteLogStore | None = None,
+    fallback_dir: Path | None = None,
+    forge: Any | None = None,
+) -> dict[int, dict[str, Any]]:
+    store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
+    return store.load_issue_entries(issue_ref)
+
+
+# ---------------------------------------------------------------------------
+# Derived View Sync (Stage C)
+# ---------------------------------------------------------------------------
+
+def _sync_labels_and_ledger(forge: Any, issue_ref: str, owner: str) -> None:
+    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
+    folded = fold_issue(issue, owner)
+
+    new_labels = compute_labels(folded)
+    forge.update_issue(issue_ref, labels=new_labels)
+
+    body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
+    ledger_record = {
+        "v": 1,
+        "kind": "ledger",
+        "key": "ledger",
+        "by": "调度",
+        "stage": "",
+        "refs": [],
+        "labels": new_labels,
+        "body_hash": body_hash,
+        "at": now_iso(),
+    }
+    ledger_body = render_ledger_body(folded)
+    rendered = render_record_comment(issue["title"], ledger_record, ledger_body)
+    if folded.ledger_comment_id is not None:
+        forge.update_comment(issue_ref, folded.ledger_comment_id, rendered)
+    else:
+        forge.add_comment(issue_ref, owner, rendered)
+
+
+def _try_nonfatal_sync(forge: Any, issue_ref: str, owner: str) -> str | None:
+    """Stage C: Best-effort derived view refresh after committed write (never masks committed success)."""
+    try:
+        _sync_labels_and_ledger(forge, issue_ref, owner)
+        return None
+    except ForgeError as exc:
+        msg = f"派生视图刷新失败（不影响已提交结果），请运行 `loop sync --issue {issue_ref}` 修复：{exc}"
+        print(f"WARNING: {msg}", file=sys.stderr)
+        return msg
+
+
+# ---------------------------------------------------------------------------
+# Core Record Entrypoint (with PR 2A Sec R3-B1 Dedup-Before-Lock & 3-Stage Commit)
+# ---------------------------------------------------------------------------
+
+def record_entry(
+    forge: Any,
+    config: dict[str, Any],
+    issue_ref: str,
+    kind: str,
+    fields: dict[str, Any],
+    body: str,
+    *,
+    cwd: str,
+    allow_auto_pref: bool = False,
+    allow_merge_cmd: bool = False,
+    allow_reask_cmd: bool = False,
+    allow_downgrade_ask_cmd: bool = False,
+    allow_stop_cmd: bool = False,
+    verified_brief_rec: dict[str, Any] | None = None,
+    skip_sync: bool = False,
+    dry_run: bool = False,
+    write_log: WriteLogStore | None = None,
+) -> dict[str, Any]:
+    """Validate (I3, I5, R5-S1/H1, schema + contextual), dedup by key, append comment, log digest, nonfatal sync."""
+    if kind == "ledger":
+        raise ValidationError("ledger 由脚本自动重建，不对任何角色开放命令（5.1）")
+    if kind == "merge" and not allow_merge_cmd:
+        raise ValidationError("merge 失败记录只能由调度经 loop merge 写入（5.1 I5）")
+    if kind == "stopped" and not allow_stop_cmd:
+        raise ValidationError("stopped 记录只能由调度经 loop stop --action 写入（5.1 I5）")
+
+    ctx = _require_workdir_ctx(cwd)
+    if "by" in fields and fields["by"] is not None:
+        raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
+
+    owner = config["owner"]
+    issue = forge.get_issue(issue_ref)
+    owner_folded = fold_issue(issue, owner)
+
+    rec: dict[str, Any] = dict(fields)
+    rec["v"] = 1
+    rec["kind"] = kind
+
+    # Resolve `by` strictly from workdir role (5.1 I5)
+    if kind == "confirm":
+        if ctx.role == "搭档":
+            rec["by"] = "模拟用户" if config.get("drill") else "用户"
+        elif ctx.role == "调度" and allow_auto_pref:
+            rec["by"] = "偏好"
+        else:
+            raise ValidationError(
+                f"confirm 只能由搭档（by=用户/模拟用户）或调度自动通过（by=偏好）写入，当前目录角色为 {ctx.role!r}（I5）"
+            )
+    else:
+        rec["by"] = ctx.role
+
+    if kind == "ask" and ctx.role == "搭档" and not (allow_reask_cmd or allow_downgrade_ask_cmd):
+        raise ValidationError("搭档只能用 loop reask 重问入口卡点或用 loop ask-downgrade 发起降档确认（5.1 I5 / R5-P3）")
+    if kind == "ask" and ctx.role == "裁决":
+        raise ValidationError("裁决会话禁止自写 ask，待您裁决统一由调度按裁决内容代记（R5-S1 / I5）")
+
+    rec.setdefault("stage", "")
+    rec.setdefault("refs", [])
+    rec.setdefault("at", now_iso())
+
+    # Enforce unit-session issue_ref, stage == workdir unit (R4-N10/N12) & brief ownership (I5) & R5-H1 freeze
+    if ctx.unit_id is not None:
+        if ctx.issue_ref:
+            issue_mismatch = (
+                ctx.issue_ref.lower() != issue_ref.lower()
+                if ctx.is_windows
+                else ctx.issue_ref != issue_ref
+            )
+            if issue_mismatch:
+                raise ValidationError(
+                    f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
                 )
-                if isinstance(pr_entry, dict) and not pr_entry.get("error") and work_branch and hasattr(forge, "find_prs"):
-                    all_cands = forge.find_prs(
-                        target_repo, head_branch=work_branch, base_branch=expected_base, state="all"
-                    )
-                    if len(all_cands) > 1:
-                        pr_entry = {"error": AMBIGUOUS_PR_ERROR, "candidates": list(all_cands)}
+        canonical_unit, matched_brief = resolve_ctx_unit_against_briefs(ctx, owner_folded.by_key)
+        assert canonical_unit is not None
+        if verified_brief_rec is not None:
+            vb_stage = verified_brief_rec.get("stage") or ""
+            vb_mismatch = (
+                vb_stage.lower() != ctx.unit_id.lower()
+                if ctx.is_windows
+                else vb_stage != ctx.unit_id
+            )
+            if vb_stage and vb_mismatch:
+                raise ValidationError(
+                    f"单元会话工作目录所属单元为 {ctx.unit_id!r}，与简报 stage={vb_stage!r} 不匹配（I5 R4-N10）"
+                )
+            if vb_stage:
+                canonical_unit = vb_stage
+        if rec.get("stage"):
+            stage_mismatch = (
+                rec["stage"].lower() != canonical_unit.lower()
+                if ctx.is_windows
+                else rec["stage"] != canonical_unit
+            )
+            if stage_mismatch:
+                raise ValidationError(
+                    f"单元会话工作目录所属单元为 {canonical_unit!r}，记录 stage={rec['stage']!r} 必须等于工作目录所属单元（I5 R4-N10）"
+                )
+        if rec.get("attempt") is not None and int(rec["attempt"]) != ctx.attempt:
+            raise ValidationError(
+                f"单元会话工作目录所属 attempt 为 {ctx.attempt}，记录 attempt={rec['attempt']} 不匹配（I5）"
+            )
+        rec["stage"] = canonical_unit
+        rec["attempt"] = ctx.attempt
 
-            if not isinstance(pr_entry, dict):
-                continue
-
-            entry_copy = dict(pr_entry)
-            merged_by_other = bool(entry_copy.get("merged_by")) and entry_copy.get("merged_by") != ua_key
+        # 5.1 & 5.2 I4 & R5-H1: 简报已记 stopped 或（非跟进会话）已交 receipt/ruling 后，立即冻结全部写权限
+        own_stopped_key = f"stopped:brief:{canonical_unit}#{ctx.attempt}"
+        if own_stopped_key in owner_folded.by_key:
+            raise ValidationError("该简报已记 stopped，不再收任何回执或记录（I4/I5/R5-H1）")
+        if ctx.role != "跟进":
             if (
-                not entry_copy.get("error")
-                and entry_copy.get("state") == "merged"
-                and bool(entry_copy.get("merged"))
-                and not merged_by_other
-                and is_active_latest
+                f"receipt:{canonical_unit}#{ctx.attempt}" in owner_folded.by_key
+                or f"ruling:{canonical_unit}#{ctx.attempt}" in owner_folded.by_key
             ):
-                if bound_pr_id and bound_head and str(entry_copy.get("pr") or "") == bound_pr_id:
-                    if str(entry_copy.get("head") or "") != bound_head:
-                        entry_copy["merge_order_unknown"] = True
-                        entry_copy["detail"] = (
-                            f"{ua_key} 已合并 PR {bound_pr_id} 的 head {entry_copy.get('head')!r} "
-                            f"与绑定确认 {bound_head!r} 不符，拿不准就停"
-                        )
-                if not entry_copy.get("merge_order_unknown"):
-                    after_cid, unknown_reason = _derive_merge_order(
-                        issue,
-                        owner,
-                        unit_id,
-                        attempt,
-                        ua_key,
-                        entry_copy,
-                        expected_base,
-                        voided_ids=base_folded.voided_comment_ids,
+                raise ValidationError(
+                    f"简报 brief:{canonical_unit}#{ctx.attempt} 已交回执/裁决，写权限已冻结，拒收任何后续写入（R5-H1/R5-S1）"
+                )
+
+        if kind in {"receipt", "review", "problem", "ruling"}:
+            if verified_brief_rec is None:
+                verified_brief_rec = matched_brief
+                if verified_brief_rec is None or verified_brief_rec.get("kind") != "brief":
+                    bkey = f"brief:{canonical_unit}#{ctx.attempt}"
+                    raise ValidationError(f"在 {issue_ref} 中未找到对应简报 {bkey}，拒绝写入（I5）")
+            if not is_cwd_within_brief_workdir(cwd, verified_brief_rec.get("workdir")):
+                raise ValidationError(
+                    f"当前工作目录 {cwd!r} 不在简报 {verified_brief_rec['key']} 的 workdir {verified_brief_rec.get('workdir')!r} 内（I5）"
+                )
+        elif kind == "design" and ctx.role == "阶段":
+            bkey = f"brief:{canonical_unit}#{ctx.attempt}"
+            b_rec = verified_brief_rec or matched_brief or owner_folded.by_key.get(bkey)
+            if b_rec is None or not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir")):
+                raise ValidationError(f"阶段会话写 design 时工作目录必须在自己简报 {bkey} 的 workdir 内（I5）")
+        elif kind == "follow" and ctx.role == "跟进":
+            bkey = f"brief:跟进#{ctx.attempt}"
+            b_rec = matched_brief or owner_folded.by_key.get(bkey)
+            if b_rec is None or not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir")):
+                raise ValidationError(f"跟进会话写 follow 时工作目录必须在自己简报 {bkey} 的 workdir 内（I5）")
+
+    if not rec.get("key"):
+        rec["key"] = _deterministic_key(kind, rec, owner_folded)
+
+    # Inherit stage & attempt from referenced ask on user confirm (so unit/attempt linkage is preserved)
+    if kind == "confirm":
+        for rkey in rec.get("refs") or []:
+            if rkey in owner_folded.asks:
+                ref_ask = owner_folded.asks[rkey]
+                if not rec.get("stage") and ref_ask.get("stage"):
+                    rec["stage"] = ref_ask["stage"]
+                if rec.get("attempt") is None and ref_ask.get("attempt") is not None:
+                    rec["attempt"] = ref_ask["attempt"]
+                break
+
+    # R5-R6: Bind pr & head on user confirm for ask:合并进基线:<unit>#<att>:<pr_tok>:<head8> strictly from target_ask!
+    if kind == "confirm" and rec.get("by") in {"用户", "模拟用户"}:
+        for rkey in rec.get("refs") or []:
+            m_ma = MERGE_ASK_KEY_RE.match(rkey)
+            if m_ma:
+                target_ask = owner_folded.asks.get(rkey)
+                if target_ask is not None:
+                    ask_pr = target_ask.get("pr")
+                    ask_head = target_ask.get("head")
+                    if ask_pr:
+                        if not rec.get("pr"):
+                            rec["pr"] = str(ask_pr)
+                        elif str(rec["pr"]) != str(ask_pr):
+                            raise ValidationError(
+                                f"confirm.pr={rec['pr']!r} 与所答提问 {rkey} 绑定的 pr={ask_pr!r} 不一致（R5-R6）"
+                            )
+                    if ask_head:
+                        if not rec.get("head"):
+                            rec["head"] = str(ask_head)
+                        elif str(rec["head"]) != str(ask_head):
+                            raise ValidationError(
+                                f"confirm.head={rec['head']!r} 与所答提问 {rkey} 绑定的 head={ask_head!r} 不一致（R5-R6）"
+                            )
+                break
+
+    # R5-P3 & P-3: Inherit previous effective plan tier when optional `tier` is omitted on subsequent plans
+    if kind == "plan" and owner_folded.plan is not None and rec.get("tier") is None:
+        rec["tier"] = owner_folded.effective_plan_tier
+
+    # Schema + I5 role validation
+    validate_record(rec, body)
+
+    # Contextual validation (I3 & 5.1/5.3)
+    if kind == "confirm":
+        target_ask = None
+        for rkey in rec.get("refs") or []:
+            if rkey in owner_folded.asks:
+                target_ask = owner_folded.asks[rkey]
+                break
+        validate_confirm_against_ask(rec, target_ask)
+
+    elif kind == "receipt":
+        brief_rec = verified_brief_rec
+        if brief_rec is None:
+            for rkey in rec.get("refs") or []:
+                if rkey in owner_folded.by_key and owner_folded.by_key[rkey]["kind"] == "brief":
+                    brief_rec = owner_folded.by_key[rkey]
+                    break
+        if brief_rec is None and rec.get("stage") and rec.get("attempt") is not None:
+            brief_rec = owner_folded.by_key.get(f"brief:{rec['stage']}#{rec['attempt']}")
+        st = rec.get("stage") or ""
+        att_n = rec.get("attempt")
+        att_obj = (owner_folded.unit_attempts.get(st) or {}).get(att_n) if att_n is not None else None
+        latest_rev = att_obj.reviews[-1] if (att_obj and att_obj.reviews) else None
+        rev_lim_hit = review_limit_exceeded(owner_folded.plan, att_obj)
+        validate_receipt_against_context(
+            rec,
+            brief_rec,
+            owner_folded.pending_problems(),
+            latest_review=latest_rev,
+            review_limit_hit=rev_lim_hit,
+        )
+
+    elif kind == "ruling":
+        ru_id = rec.get("stage") or ""
+        policy = ruling_policy_for_unit(owner_folded, ru_id)
+        if rec["outcome"] not in policy["allowed_outcomes"]:
+            raise ValidationError(
+                f"裁决越权（I3）：{ru_id} 只允许提交 {sorted(policy['allowed_outcomes'])}，收到 outcome={rec['outcome']!r}"
+            )
+        if rec["outcome"] == "问题分诊":
+            tpid = policy["target_pid"]
+            triage = rec.get("triage") or {}
+            if tpid and tpid not in triage:
+                raise ValidationError(f"问题分诊必须覆盖触发问题 {tpid}（收到 {sorted(triage.keys())}）（I3）")
+        if rec.get("recommendation") is not None and rec["outcome"] == "超出授权":
+            if rec["recommendation"] not in policy["ask_options"]:
+                raise ValidationError(
+                    f"ruling.recommendation={rec['recommendation']!r} 不在脚本固定选项 {policy['ask_options']} 中（R5-S1/I3）"
+                )
+
+    elif kind == "plan":
+        approved_downgrade_tiers: set[str] = set()
+        for rkey in rec.get("refs") or []:
+            m_dg = DOWNGRADE_ASK_KEY_RE.match(rkey)
+            if m_dg:
+                conf = owner_folded.confirms_by_ask.get(rkey)
+                if conf and (conf.get("choice") == "同意降档" or conf.get("decision") == "同意"):
+                    approved_downgrade_tiers.add(m_dg.group(1))
+                continue
+            needs_2_4 = False
+            if rkey.startswith("ask:改设计:"):
+                conf = owner_folded.confirms_by_ask.get(rkey)
+                if conf is None or conf.get("choice") == "回需求规划":
+                    needs_2_4 = True
+            elif rkey.startswith("ask:待您裁决:"):
+                conf = owner_folded.confirms_by_ask.get(rkey)
+                if conf and conf.get("choice") == "回需求规划":
+                    needs_2_4 = True
+            if needs_2_4:
+                ok_bp, bp_err = plan_supports_back_to_planning(rec)
+                if not ok_bp:
+                    raise ValidationError(bp_err)
+
+        if owner_folded.plan is not None:
+            old_tier = owner_folded.effective_plan_tier
+            new_tier = rec.get("tier")
+            if old_tier in TIER_ORDER and new_tier in TIER_ORDER and TIER_ORDER[new_tier] < TIER_ORDER[old_tier]:
+                if new_tier not in approved_downgrade_tiers:
+                    raise ValidationError(
+                        f"路线档位自动只升不降（当前 {old_tier!r} -> {new_tier!r}），降档必须先由用户同意 ask:降档:{new_tier}:*（R5-P3）"
                     )
-                    if unknown_reason is not None or after_cid is None:
-                        entry_copy["merge_order_unknown"] = True
-                        entry_copy["detail"] = unknown_reason or f"{ua_key} 缺少可信合并顺序证据"
-                    else:
-                        merged_prs[ua_key] = {
-                            "pr": str(entry_copy.get("pr") or ""),
-                            "repo": str(entry_copy.get("repo") or target_repo),
-                            "head": str(entry_copy.get("head") or ""),
-                            "base_branch": str(entry_copy.get("base_branch") or expected_base),
-                            "merged_at": entry_copy.get("merged_at"),
-                            "after_comment_id": after_cid,
-                        }
-            prs[ua_key] = entry_copy
 
-    hydrated["prs"] = prs
-    hydrated["merged_prs"] = merged_prs
-    return _apply_pending_merge_guards(forge, hydrated, owner, pending_store=pending_store)
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    # Read-only log integrity check first (corrupted interior log rejects rc=1 even on replay/dry_run)
+    wl_store.verify_writable()
 
+    if dry_run:
+        return {"url": "", "key": rec["key"], "status": "校验通过", "dedup": False, "record": rec}
 
-# ---------------------------------------------------------------------------
-# B2 Pending Atomic Merge Store (<loop_home>/merge-pending/<hash>.json)
-# ---------------------------------------------------------------------------
-
-class MergePendingStore:
-    """Atomic persistence for locked `(repo, pr_id, expected_head, expected_base_branch)` pending merges (B2)."""
-
-    def __init__(self, *, fallback_dir: Path | None = None) -> None:
-        self.fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
-
-    def path_for(self, issue_ref: str, ua_key: str) -> Path:
-        canonical = f"{canonical_issue_lock_key(issue_ref)}:{ua_key.strip()}"
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-        return resolve_loop_storage_dir(fallback_dir=self.fallback_dir) / "merge-pending" / f"{digest}.json"
-
-    def load(self, issue_ref: str, ua_key: str) -> dict[str, Any] | None:
-        target = self.path_for(issue_ref, ua_key)
-        if not target.is_file():
-            return None
-        try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValidationError(f"待决合并记录 {target} 已损坏，无法读取：{exc}") from exc
-        if not isinstance(raw, dict):
-            raise ValidationError(f"待决合并记录 {target} 格式非法")
-        for req in ("repo", "pr_id", "expected_head", "expected_base_branch"):
-            if not isinstance(raw.get(req), str) or not raw[req]:
-                raise ValidationError(f"待决合并记录 {target} 缺少必填字段 {req}")
-        return raw
-
-    def save(
-        self,
-        issue_ref: str,
-        ua_key: str,
-        *,
-        unit: str,
-        attempt: int,
-        repo: str,
-        pr_id: str,
-        expected_head: str,
-        expected_base_branch: str,
-        status: str,
-        detail: str = "",
-    ) -> dict[str, Any]:
-        target = self.path_for(issue_ref, ua_key)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "issue": issue_ref,
-            "unit_attempt": ua_key,
-            "unit": unit,
-            "attempt": attempt,
-            "repo": repo,
-            "pr_id": pr_id,
-            "expected_head": expected_head,
-            "expected_base_branch": expected_base_branch,
-            "status": status,
-            "detail": detail,
-            "recorded_at": now_iso(),
+    # PR 2A Sec R3-B1 closure: idempotent replay returns 已存在 BEFORE acquiring write-log lock!
+    if rec["key"] in owner_folded.by_key:
+        existing_url = owner_folded.comment_url_by_key[rec["key"]]
+        return {
+            "url": existing_url,
+            "key": rec["key"],
+            "status": "已存在",
+            "dedup": True,
+            "record": owner_folded.by_key[rec["key"]],
+            "comment_id": owner_folded.comment_id_by_key.get(rec["key"]),
         }
-        data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(prefix=".merge-pending-", suffix=".tmp", dir=str(target.parent))
-        try:
-            view = memoryview(data)
-            written = 0
-            while written < len(data):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write while persisting merge-pending record")
-                written += n
-            os.fsync(fd)
-            os.close(fd)
-            fd = -1
-            os.replace(tmp_name, str(target))
-        except Exception:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-        return payload
 
-    def clear(self, issue_ref: str, ua_key: str) -> bool:
-        target = self.path_for(issue_ref, ua_key)
+    with wl_store.write_session():
+        forge.refresh()
+        fresh_issue = forge.get_issue(issue_ref)
+        fresh_folded = fold_issue(fresh_issue, owner)
+        if rec["key"] in fresh_folded.by_key:
+            existing_url = fresh_folded.comment_url_by_key[rec["key"]]
+            return {
+                "url": existing_url,
+                "key": rec["key"],
+                "status": "已存在",
+                "dedup": True,
+                "record": fresh_folded.by_key[rec["key"]],
+                "comment_id": fresh_folded.comment_id_by_key.get(rec["key"]),
+            }
+        rendered = render_record_comment(fresh_issue["title"], rec, body)
+        comment = forge.add_comment(issue_ref, owner, rendered)
         try:
-            target.unlink()
-            return True
-        except FileNotFoundError:
-            return False
+            _append_write_log(issue_ref, comment, rec, write_log=wl_store)
+        except OSError as exc:
+            raise_stage_b_write_log_error(issue_ref, [comment["id"]], exc)
+
+    # Stage C: Non-fatal derived view refresh after primary comment + write-log committed
+    sync_warn: str | None = None
+    if not skip_sync:
+        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner)
+
+    result: dict[str, Any] = {
+        "url": comment["url"],
+        "key": rec["key"],
+        "status": "新记",
+        "dedup": False,
+        "record": rec,
+        "comment_id": comment["id"],
+    }
+    if sync_warn:
+        result["sync_warning"] = sync_warn
+    return result
+
+
+def _record_reconcile_mismatch_bell(
+    forge: Any,
+    config: dict[str, Any],
+    issue_ref: str,
+    scope: str,
+    mismatches: list[dict[str, Any]],
+    cwd: str,
+    *,
+    write_log: WriteLogStore | None = None,
+) -> dict[str, Any]:
+    cids_tag = ",".join(str(m["comment_id"]) for m in mismatches)
+    action_tag = f"reconcile-mismatch:{issue_ref}:{scope}:{cids_tag}"
+    detail = "；".join(f"评论 #{m['comment_id']}：{m['reason']}" for m in mismatches)
+    fields = {
+        "key": f"bell:{action_tag}",
+        "stage": "",
+        "refs": [],
+        "to": "搭档",
+        "for": action_tag,
+    }
+    return record_entry(
+        forge,
+        config,
+        issue_ref,
+        "bell",
+        fields,
+        f"对账不符（{scope}）：{detail}，已中止执行并敲搭档处理",
+        cwd=cwd,
+        write_log=write_log,
+    )

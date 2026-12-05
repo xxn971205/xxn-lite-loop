@@ -1,0 +1,315 @@
+"""Deterministic record keys, FQ lookup, action re-check, late-delivery predicate, and HostSessionStore helper."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .engine import (
+    evaluate_issue,
+    fold_issue,
+    has_stop_trigger_before_delivery,
+    loop_next,
+)
+from .pr_hydration import hydrate_issue_prs
+from .schema import ValidationError
+from .store import issue_visible_to_owner, parse_fq_key
+
+__all__ = [
+    "_deterministic_key",
+    "_expected_record_key_for_action",
+    "_extract_issue_from_action_key",
+    "_is_late_before_delivery",
+    "_recheck_action",
+    "_resolve_action_or_issue_ref",
+    "_resolve_fq_record",
+    "query_host_sessions_for_eval",
+]
+
+
+def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
+    """Query H6 host session snapshot via HostSessionStore Protocol."""
+    if host_store is None or not hasattr(host_store, "query_sessions"):
+        return None
+    snap = host_store.query_sessions()
+    return snap.sessions if getattr(snap, "trusted", False) else None
+
+
+def _deterministic_key(kind: str, rec: dict[str, Any], folded: Any) -> str:
+    """5.1 deterministic key generation."""
+    stage = rec.get("stage") or ""
+    attempt = rec.get("attempt")
+    if kind == "intake":
+        return "intake"
+    if kind == "design":
+        return f"design:v{rec.get('version')}"
+    if kind == "plan":
+        return f"plan:v{rec.get('version')}"
+    if kind == "run":
+        existing = sum(1 for r in folded.records if r["kind"] == "run")
+        return f"run:{existing + 1}"
+    if kind == "brief":
+        if not stage or attempt is None:
+            raise ValidationError("brief 缺少 stage 或 attempt，无法生成 key")
+        return f"brief:{stage}#{attempt}"
+    if kind == "receipt":
+        if not stage or attempt is None:
+            raise ValidationError("receipt 缺少 stage 或 attempt，无法生成 key")
+        return f"receipt:{stage}#{attempt}"
+    if kind == "review":
+        if not stage or attempt is None:
+            raise ValidationError("review 缺少 stage 或 attempt，无法生成 key")
+        return f"review:{stage}#{attempt}-r{rec.get('round')}"
+    if kind == "problem":
+        pid = rec.get("pid")
+        if not pid:
+            raise ValidationError("problem 缺少 pid，无法生成 key")
+        existing = sum(1 for r in folded.records if r["kind"] == "problem" and r.get("pid") == pid)
+        return f"problem:{pid}:{existing + 1}"
+    if kind == "ruling":
+        if not stage or attempt is None:
+            raise ValidationError("ruling 缺少裁决单元 stage 或 attempt，无法生成 key")
+        return f"ruling:{stage}#{attempt}"
+    if kind == "ask":
+        topic = rec.get("topic") or ""
+        if stage and attempt is not None:
+            return f"ask:{topic}:{stage}#{attempt}"
+        raise ValidationError("ask 必须提供合法 key 或 (stage, attempt, topic)")
+    if kind == "confirm":
+        refs = rec.get("refs") or []
+        for rk in refs:
+            if rk in folded.asks:
+                return f"confirm:{rk}"
+        raise ValidationError("confirm 必须通过 refs 指向对应的 ask key 或显式提供 key")
+    if kind == "follow":
+        action = rec.get("action") or ""
+        cursor = rec.get("cursor")
+        if cursor:
+            return f"follow:{action}:{cursor}"
+        existing = sum(1 for r in folded.records if r["kind"] == "follow")
+        return f"follow:{action}:{existing + 1}"
+    if kind == "patrol":
+        target = rec.get("target") or ""
+        finding = rec.get("finding") or ""
+        existing = sum(
+            1
+            for r in folded.records
+            if r["kind"] == "patrol" and r.get("target") == target and r.get("finding") == finding
+        )
+        return f"patrol:{target}:{finding}:{existing + 1}"
+    if kind == "bell":
+        return f"bell:{rec.get('for')}"
+    if kind == "merge":
+        return f"merge:{rec.get('unit')}#{attempt}:失败"
+    if kind == "stopped":
+        return f"stopped:{rec.get('brief')}"
+    if kind == "void":
+        return f"void:{rec.get('comment')}"
+    if kind == "close":
+        existing = sum(1 for r in folded.records if r["kind"] == "close")
+        return f"close:{existing + 1}"
+    raise ValidationError(f"无法为 kind={kind!r} 生成确定性 key")
+
+
+def _resolve_fq_record(
+    forge: Any,
+    config: dict[str, Any],
+    fq_key: str,
+) -> tuple[str, dict[str, Any]]:
+    """5.1 & 5.2 I6: Strictly parse `<repo>#<num>:<local_key>` and look up ONLY on that issue.
+    Never guesses issue from cwd or scans repositories."""
+    try:
+        issue_ref, local_key = parse_fq_key(fq_key)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    iss = forge.get_issue(issue_ref)
+    folded = fold_issue(iss, config["owner"])
+    if local_key not in folded.by_key:
+        raise KeyError(f"在 {issue_ref} 中未找到记录 {local_key}")
+    return issue_ref, folded.by_key[local_key]
+
+
+def _extract_issue_from_action_key(action_key: str) -> str | None:
+    """Action keys embed `<issue>` as the 2nd colon-delimited segment, e.g. `open:o/r#1:3.2#1`."""
+    parts = action_key.split(":", 2)
+    if len(parts) >= 2 and ("#" in parts[1] or "!" in parts[1]):
+        return parts[1]
+    return None
+
+
+def _resolve_action_or_issue_ref(action_key: str | None, issue_hint: str | None) -> str:
+    """Resolve canonical issue ref from `--action` and/or `--issue` before acquiring `issue_lock` (I6)."""
+    parsed_issue = _extract_issue_from_action_key(action_key) if action_key else None
+    if issue_hint and parsed_issue and issue_hint != parsed_issue:
+        raise ValidationError(
+            f"--issue {issue_hint!r} 与 --action {action_key!r} 中的需求 {parsed_issue!r} 不一致（I6）"
+        )
+    issue_ref = parsed_issue or issue_hint
+    if not issue_ref:
+        raise ValidationError("必须提供 --issue 或可解析 issue 的 --action")
+    return issue_ref
+
+
+def _expected_record_key_for_action(action_key: str) -> str | None:
+    parts = action_key.split(":", 2)
+    if len(parts) < 3:
+        return None
+    prefix, _, rest = parts
+    if prefix == "open":
+        return f"brief:{rest}"
+    if prefix == "stop":
+        return f"stopped:brief:{rest}"
+    if prefix == "ask":
+        return rest
+    if prefix == "auto-confirm":
+        return rest
+    if prefix in {
+        "stop-fail",
+        "corrupt",
+        "external-close",
+        "multi-assignee",
+        "no-plan",
+        "design-missing",
+        "placeholder-3",
+        "plan-incomplete",
+        "ruling-lost",
+        "patrol-warn",
+        "unrecognized",
+        "host-contradict",
+        "reconcile-mismatch",
+        "merge-evidence",
+    }:
+        return f"bell:{action_key}"
+    return None
+
+
+def _recheck_action(
+    forge: Any,
+    config: dict[str, Any],
+    action_key: str,
+    issue_hint: str | None = None,
+    *,
+    host_store: Any | None = None,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """5.1 #8 & 5.2 #5 pre-execution re-check:
+    Reload Git, check if already recorded ('已存在'), else recompute loop next ('新记' / '已失效')."""
+    forge.refresh()
+    hstore = host_store if host_store is not None else forge
+    if hstore is not forge and hasattr(hstore, "refresh"):
+        hstore.refresh()
+
+    owner = config["owner"]
+    issue_ref = _resolve_action_or_issue_ref(action_key, issue_hint)
+
+    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
+    folded = fold_issue(issue, owner)
+
+    # 1. Check if this action's record / platform effect ALREADY exists -> "已存在"
+    rec_key = _expected_record_key_for_action(action_key)
+    if rec_key is not None and rec_key in folded.by_key:
+        return (
+            "已存在",
+            issue_ref,
+            {"url": folded.comment_url_by_key[rec_key], "key": rec_key, "record": folded.by_key[rec_key]},
+        )
+
+    if action_key.startswith(f"merge:{issue_ref}:"):
+        ua_key = action_key.split(":", 2)[2]
+        pr_entry = (issue.get("prs") or {}).get(ua_key)
+        merged_by_other = (
+            isinstance(pr_entry, dict)
+            and bool(pr_entry.get("merged_by"))
+            and pr_entry.get("merged_by") != ua_key
+        )
+        has_evidence_error = isinstance(pr_entry, dict) and (
+            bool(pr_entry.get("error")) or pr_entry.get("merge_order_unknown") is True
+        )
+        merged_info = (issue.get("merged_prs") or {}).get(ua_key)
+        has_trusted_order = (
+            isinstance(merged_info, dict)
+            and isinstance(merged_info.get("after_comment_id"), int)
+            and not isinstance(merged_info.get("after_comment_id"), bool)
+        )
+        if not merged_by_other and not has_evidence_error and has_trusted_order:
+            if isinstance(pr_entry, dict) and pr_entry.get("state") == "merged" and bool(pr_entry.get("merged")):
+                return "已存在", issue_ref, {"merged": True, "unit_attempt": ua_key}
+        fail_key = f"merge:{ua_key}:失败"
+        if fail_key in folded.by_key:
+            return (
+                "已存在",
+                issue_ref,
+                {"merged": False, "url": folded.comment_url_by_key[fail_key], "key": fail_key, "record": folded.by_key[fail_key]},
+            )
+
+    if action_key.startswith(f"close:{issue_ref}:") and folded.close is not None:
+        ck = folded.close["key"]
+        return (
+            "已存在",
+            issue_ref,
+            {"url": folded.comment_url_by_key.get(ck, ""), "key": ck, "record": folded.close},
+        )
+
+    if action_key.startswith(f"follow-stop-rec:{issue_ref}:"):
+        toggle = folded.latest_follow_toggle()
+        if toggle and toggle["action"] == "停":
+            tk = toggle["key"]
+            return (
+                "已存在",
+                issue_ref,
+                {"url": folded.comment_url_by_key.get(tk, ""), "key": tk, "record": toggle},
+            )
+
+    if action_key.startswith(f"close-step:{issue_ref}:"):
+        step = action_key.split(":", 2)[2]
+        labels = set(issue.get("labels", []))
+        if step == "close_issue" and issue.get("state") == "closed":
+            return "已存在", issue_ref, {"step": step}
+        if step == "label_retro" and ("loop:待复盘" in labels or "loop:已结束" in labels):
+            return "已存在", issue_ref, {"step": step}
+        if step == "label_done" and "loop:已结束" in labels and "loop:待复盘" not in labels:
+            return "已存在", issue_ref, {"step": step}
+
+    # 2. Recompute loop next -> if action still present: "新记", else: "已失效"
+    if not issue_visible_to_owner(issue, owner):
+        return "已失效", issue_ref, None
+
+    all_issues = [hydrate_issue_prs(forge, i, owner) for i in forge.list_loop_issues(config.get("repos", []), owner)]
+    if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == issue_ref for i in all_issues):
+        all_issues = list(all_issues) + [issue]
+    host_sessions = query_host_sessions_for_eval(hstore)
+    next_out = loop_next(
+        all_issues,
+        config,
+        issue_filter=issue_ref,
+        host_sessions=host_sessions,
+    )
+    for act in next_out["actions"]:
+        if act["key"] == action_key:
+            return "新记", issue_ref, act
+
+    return "已失效", issue_ref, None
+
+
+def _is_late_before_delivery(
+    forge: Any,
+    config: dict[str, Any],
+    owner_folded: Any,
+    unit_id: str,
+    attempt: int | None,
+    att_obj: Any,
+    *,
+    host_store: Any | None = None,
+) -> bool:
+    """P-1: Single-source pre-write late-delivery check aligned with `evaluate_issue` & `running_session_stop_reason`.
+    Covers all stop triggers including transient A2 external close and A1 unvoided corrupted records,
+    without misclassifying plain `run=off` pause (which does not emit 结束会话 for undelivered sessions)."""
+    if has_stop_trigger_before_delivery(owner_folded, unit_id, att_obj):
+        return True
+    if attempt is None:
+        return False
+    host_sessions = query_host_sessions_for_eval(host_store if host_store is not None else forge)
+    actions, _ = evaluate_issue(owner_folded, config, host_sessions=host_sessions)
+    target_stop_key = f"stop:{owner_folded.ref}:{unit_id}#{attempt}"
+    return any(
+        act.get("type") == "结束会话" and act.get("key") == target_stop_key
+        for act in actions
+    )

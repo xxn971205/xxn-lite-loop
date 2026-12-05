@@ -1,0 +1,625 @@
+"""PR 2C contract tests: module split, zero forge.data/path, 3-stage exit codes (0/1/2/3/4), B4 issue_lock, and PR 2A stop-loss closures."""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop import write_ops as write_ops_mod  # noqa: E402
+from xxn_lite_loop.engine import fold_issue  # noqa: E402
+from xxn_lite_loop.forge import (  # noqa: E402
+    ForgeAuthError,
+    ForgeConflictError,
+    ForgeNetworkError,
+    ForgeRateLimitError,
+    HostSessionSnapshot,
+)
+from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.write_log import (  # noqa: E402
+    JsonlWriteLogStore,
+    file_lock as _orig_file_lock,
+    issue_lock_path,
+)
+
+
+class _NoAttrForgeWrapper:
+    """Protocol-only wrapper exposing Forge + HostSessionStore WITHOUT `.data` or `.path` attributes."""
+
+    self_hydrated_prs = True
+
+    def __init__(self, inner: FakeForge, fallback_dir: Path) -> None:
+        self._inner = inner
+        self._fallback_dir = fallback_dir
+
+    def local_fallback_dir(self) -> Path:
+        return self._fallback_dir
+
+    def refresh(self) -> None:
+        self._inner.refresh()
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        return self._inner.get_issue(issue_ref)
+
+    def list_loop_issues(self, repos: Any, owner: str) -> list[dict[str, Any]]:
+        return self._inner.list_loop_issues(repos, owner)
+
+    def add_comment(self, issue_ref: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._inner.add_comment(issue_ref, *args, **kwargs)
+
+    def update_comment(self, issue_ref: str, comment_id: int, body: str) -> dict[str, Any]:
+        return self._inner.update_comment(issue_ref, comment_id, body)
+
+    def update_issue(self, issue_ref: str, **kwargs: Any) -> dict[str, Any]:
+        return self._inner.update_issue(issue_ref, **kwargs)
+
+    def query_sessions(self) -> HostSessionSnapshot:
+        return self._inner.query_sessions()
+
+    def get_session(self, fq_brief_key: str) -> dict[str, Any] | None:
+        return self._inner.get_session(fq_brief_key)
+
+    def is_session_running_on_host(self, fq_brief_key: str) -> bool:
+        return self._inner.is_session_running_on_host(fq_brief_key)
+
+    def terminate_session(self, fq_brief_key: str) -> bool:
+        return self._inner.terminate_session(fq_brief_key)
+
+
+def _hold_lock_subprocess(lock_file: Path, hold_seconds: float, ready_file: Path) -> subprocess.Popen[str]:
+    """Spawn an independent child process that holds a real cross-platform file lock on `lock_file`."""
+    script = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(SRC_DIR)!r})
+from xxn_lite_loop.write_log import file_lock
+
+target = Path({str(lock_file)!r})
+with file_lock(target, timeout_seconds=5.0):
+    Path({str(ready_file)!r}).write_text("LOCKED", encoding="utf-8")
+    time.sleep({hold_seconds!r})
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 5.0
+    while not ready_file.exists():
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"Lock-holder child exited prematurely: {out} {err}")
+        if time.monotonic() > deadline:
+            proc.kill()
+            raise TimeoutError("Timed out waiting for lock-holder child to acquire lock")
+        time.sleep(0.01)
+    return proc
+
+
+class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
+    def test_module_line_counts_ast_zero_cycles_no_reverse_loop_imports_and_zero_forge_internals(self) -> None:
+        pkg_root = SRC_DIR / "xxn_lite_loop"
+        mods: dict[str, list[str]] = {}
+        reverse_to_loop: list[str] = []
+
+        for py in sorted(pkg_root.rglob("*.py")):
+            lines = len(py.read_text(encoding="utf-8").splitlines())
+            if py.name != "schema.py":
+                self.assertLess(lines, 1000, f"{py.relative_to(REPO_ROOT)} has {lines} lines (must be < 1000)")
+
+            text = py.read_text(encoding="utf-8")
+            self.assertIsNone(
+                re.search(r"forge\.(?:data|path)\b", text),
+                f"Forbidden forge.data / forge.path reference found in {py.relative_to(REPO_ROOT)}",
+            )
+
+            rel = py.relative_to(SRC_DIR).with_suffix("")
+            mod_name = ".".join(rel.parts)
+            if mod_name.endswith(".__init__"):
+                mod_name = mod_name[:-9]
+
+            tree = ast.parse(text)
+            deps: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith("xxn_lite_loop"):
+                            deps.add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        parts = mod_name.split(".")
+                        if py.name != "__init__.py":
+                            parts = parts[:-1]
+                        if node.level > 1:
+                            parts = parts[: -(node.level - 1)]
+                        target_mod = ".".join(parts + ([node.module] if node.module else []))
+                    else:
+                        target_mod = node.module or ""
+                    if target_mod.startswith("xxn_lite_loop"):
+                        deps.add(target_mod)
+            mods[mod_name] = sorted(deps)
+            if mod_name not in {"xxn_lite_loop.cli", "xxn_lite_loop.__main__", "xxn_lite_loop.loop"}:
+                if "xxn_lite_loop.loop" in deps:
+                    reverse_to_loop.append(mod_name)
+
+        self.assertEqual(reverse_to_loop, [], f"Reverse imports to loop.py detected: {reverse_to_loop}")
+
+        visited: set[str] = set()
+        stack: list[str] = []
+        cycles: list[list[str]] = []
+
+        def dfs(node_name: str) -> None:
+            visited.add(node_name)
+            stack.append(node_name)
+            for dep in mods.get(node_name, []):
+                if dep not in mods:
+                    continue
+                if dep in stack:
+                    cycles.append(stack[stack.index(dep) :] + [dep])
+                elif dep not in visited:
+                    dfs(dep)
+            stack.pop()
+
+        for m in mods:
+            if m not in visited:
+                dfs(m)
+        self.assertEqual(cycles, [], f"Circular imports detected: {cycles}")
+
+        # Verify backwards-compatible re-exports on loop.py & write_ops.py
+        for sym in (
+            "load_config",
+            "reconcile_issue_write_log",
+            "record_entry",
+            "_recheck_action",
+            "hydrate_issue_prs",
+            "evaluate_guard_command",
+            "default_workdir",
+            "cmd_new",
+            "cmd_record",
+            "cmd_receipt",
+            "cmd_ruling",
+            "cmd_reask",
+            "cmd_ask_downgrade",
+            "cmd_void",
+            "cmd_design",
+            "cmd_brief",
+            "cmd_merge",
+            "cmd_close",
+            "cmd_stop",
+            "cmd_patrol",
+            "cmd_sync",
+            "cmd_status",
+            "cmd_next",
+            "cmd_guard",
+            "cmd_where",
+            "cmd_doctor",
+            "build_parser",
+            "main",
+        ):
+            self.assertTrue(hasattr(loop_mod, sym), f"loop.py missing re-export {sym}")
+
+        for sym in ("hydrate_issue_prs", "MergePendingStore", "record_entry", "CommitStageError"):
+            self.assertTrue(hasattr(write_ops_mod, sym), f"write_ops.py missing export {sym}")
+
+
+class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / ".xxn-loop"
+        for role in ("搭档", "调度", "巡检"):
+            (self.home / "roles" / role).mkdir(parents=True, exist_ok=True)
+        self.store_path = self.root / "store.json"
+        self.config_path = self.root / "config.json"
+        self.config = {"owner": "alice", "repos": ["o/r"]}
+        self.config_path.write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
+        self.forge = FakeForge(self.store_path)
+        self.wl_path = self.home / "write-log.jsonl"
+        self.wl = JsonlWriteLogStore(self.wl_path)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        forge_factory: Any | None = None,
+    ) -> tuple[int, str, str]:
+        full_argv = ["--store", str(self.store_path), "--config", str(self.config_path), *argv]
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(cwd)
+            env_patch = mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)})
+            with env_patch, redirect_stdout(out_buf), redirect_stderr(err_buf):
+                if forge_factory is not None:
+                    with mock.patch.object(loop_mod, "FakeForge", side_effect=forge_factory):
+                        rc = loop_mod.main(full_argv)
+                else:
+                    rc = loop_mod.main(full_argv)
+        finally:
+            os.chdir(prev_cwd)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def _create_issue(self, title: str = "Demo") -> str:
+        intake_md = self.root / f"intake-{title}.md"
+        intake_md.write_text(
+            "---\nsource: 用户\nrepos:\n  - o/r\n---\n需求正文\n",
+            encoding="utf-8",
+        )
+        rc, out, err = self._run_cli(
+            ["new", "--repo", "o/r", "--title", title, "--file", str(intake_md)],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc, 0, f"cmd_new failed: {err}")
+        return json.loads(out)["issue"]
+
+    def test_three_stage_exit_codes_stage_a_guard_stage_b_retryable_stage_b_rc4_and_stage_c_nonfatal(self) -> None:
+        issue_ref = self._create_issue("StageTest")
+        partner_dir = self.home / "roles" / "搭档"
+        run_md = self.root / "run.md"
+        run_md.write_text("---\nstate: on\n---\n开始\n", encoding="utf-8")
+
+        # 1. Stage A (rc=1): pre-write 403 auth error guarantees ZERO writes
+        def _prewrite_403_forge(path: str) -> FakeForge:
+            f = FakeForge(path)
+            f.add_comment = mock.MagicMock(side_effect=ForgeAuthError("403 forbidden before write"))  # type: ignore[method-assign]
+            return f
+
+        before_cnt = len(FakeForge(self.store_path).get_issue(issue_ref)["comments"])
+        before_log_lines = self.wl_path.read_text(encoding="utf-8").splitlines()
+        rc_a, _, err_a = self._run_cli(
+            ["record", "run", "--issue", issue_ref, "--key", "run:1", "--file", str(run_md)],
+            cwd=partner_dir,
+            forge_factory=_prewrite_403_forge,
+        )
+        self.assertEqual(rc_a, 1)
+        self.assertIn("403 forbidden", err_a)
+        self.assertEqual(len(FakeForge(self.store_path).get_issue(issue_ref)["comments"]), before_cnt)
+        self.assertEqual(self.wl_path.read_text(encoding="utf-8").splitlines(), before_log_lines)
+
+        # 2. Guard block (rc=2)
+        rc_g, _, err_g = self._run_cli(["guard", "--", "gh", "issue", "comment", "1"], cwd=partner_dir)
+        self.assertEqual(rc_g, 2)
+        self.assertIn("GUARD BLOCKED", err_g)
+
+        # 3. Stage B retryable network/rate-limit error (rc=3, clean ERROR without traceback)
+        def _net_err_forge(path: str) -> FakeForge:
+            f = FakeForge(path)
+            f.add_comment = mock.MagicMock(side_effect=ForgeNetworkError("timeout sending comment", sent=True))  # type: ignore[method-assign]
+            return f
+
+        rc_b3, _, err_b3 = self._run_cli(
+            ["record", "run", "--issue", issue_ref, "--key", "run:1", "--file", str(run_md)],
+            cwd=partner_dir,
+            forge_factory=_net_err_forge,
+        )
+        self.assertEqual(rc_b3, 3)
+        self.assertIn("ERROR:", err_b3)
+        self.assertNotIn("Traceback", err_b3)
+
+        # 4. Stage B local write-log OSError after remote comment landed -> rc=4 with exact `loop void ... --reason`
+        with mock.patch.object(JsonlWriteLogStore, "append", side_effect=OSError("No space left on device")):
+            rc_b4, _, err_b4 = self._run_cli(
+                ["record", "run", "--issue", issue_ref, "--key", "run:1", "--file", str(run_md)],
+                cwd=partner_dir,
+            )
+        self.assertEqual(rc_b4, 4)
+        self.assertIn("No space left on device", err_b4)
+        fresh_issue = FakeForge(self.store_path).get_issue(issue_ref)
+        landed_cid = fresh_issue["comments"][-1]["id"]
+        self.assertIn(f"loop void --issue {issue_ref} --comment {landed_cid} --reason <作废原因>", err_b4)
+        self.assertNotIn("loop sync", err_b4)
+
+        # 5. Stage B mid-flight non-retryable 403 in multi-write `cmd_design` after body update -> rc=4
+        design_md = self.root / "design.md"
+        design_md.write_text("# 需求说明\n内容\n# 设计\n内容\n# 测试期望\n内容\n", encoding="utf-8")
+
+        def _midflight_403_design(path: str) -> FakeForge:
+            f = FakeForge(path)
+            f.add_comment = mock.MagicMock(side_effect=ForgeConflictError("409 conflict after body update"))  # type: ignore[method-assign]
+            return f
+
+        rc_des4, _, err_des4 = self._run_cli(
+            ["design", "--issue", issue_ref, "--file", str(design_md)],
+            cwd=partner_dir,
+            forge_factory=_midflight_403_design,
+        )
+        self.assertEqual(rc_des4, 4)
+        self.assertIn("已更新需求正文", err_des4)
+        self.assertIn("loop void", err_des4)
+
+        # 6. Stage C derived sync failure (403 on update_issue labels) -> rc=0 + WARNING: + loop sync
+        run2_md = self.root / "run2.md"
+        run2_md.write_text("---\nstate: off\n---\n暂停\n", encoding="utf-8")
+
+        def _stage_c_403_forge(path: str) -> FakeForge:
+            f = FakeForge(path)
+            f.update_issue = mock.MagicMock(side_effect=ForgeAuthError("403 label sync forbidden"))  # type: ignore[method-assign]
+            return f
+
+        rc_c, out_c, err_c = self._run_cli(
+            ["record", "run", "--issue", issue_ref, "--key", "run:2", "--file", str(run2_md)],
+            cwd=partner_dir,
+            forge_factory=_stage_c_403_forge,
+        )
+        self.assertEqual(rc_c, 0)
+        self.assertIn("\t新记", out_c)
+        self.assertIn("WARNING:", err_c)
+        self.assertIn(f"loop sync --issue {issue_ref}", err_c)
+
+    def test_pr2a_stoploss_sec_r3_b1_replay_succeeds_under_held_write_log_lock_while_corrupt_log_rejects(self) -> None:
+        issue_ref = self._create_issue("ReplayLock")
+        partner_dir = self.home / "roles" / "搭档"
+        run_md = self.root / "run1.md"
+        run_md.write_text("---\nstate: on\n---\n启动\n", encoding="utf-8")
+
+        rc1, out1, err1 = self._run_cli(
+            ["record", "run", "--issue", issue_ref, "--key", "run:1", "--file", str(run_md)],
+            cwd=partner_dir,
+        )
+        self.assertEqual(rc1, 0, err1)
+        self.assertIn("\t新记", out1)
+        comments_before = len(FakeForge(self.store_path).get_issue(issue_ref)["comments"])
+        log_before = self.wl_path.read_text(encoding="utf-8")
+
+        # Hold the real write-log.jsonl.lock in another OS process and shorten lock timeout to 40ms
+        lock_file = self.wl_path.parent / f"{self.wl_path.name}.lock"
+        ready_file = self.root / "wl.ready"
+        proc = _hold_lock_subprocess(lock_file, 0.8, ready_file)
+        try:
+            def _short_file_lock(lp: Path, *, timeout_seconds: float = 60.0) -> Any:
+                return _orig_file_lock(lp, timeout_seconds=0.04)
+
+            with mock.patch("xxn_lite_loop.write_log.file_lock", side_effect=_short_file_lock):
+                rc2, out2, err2 = self._run_cli(
+                    ["record", "run", "--issue", issue_ref, "--key", "run:1", "--file", str(run_md)],
+                    cwd=partner_dir,
+                )
+        finally:
+            proc.communicate(timeout=5)
+
+        self.assertEqual(rc2, 0, f"Replay under held write-log lock must return rc=0, got err={err2}")
+        self.assertIn("\t已存在", out2)
+        self.assertEqual(len(FakeForge(self.store_path).get_issue(issue_ref)["comments"]), comments_before)
+        self.assertEqual(self.wl_path.read_text(encoding="utf-8"), log_before)
+
+        # Corrupt an interior line of write-log.jsonl -> replay MUST still fail rc=1 (WriteLogCorruptedError)
+        lines = self.wl_path.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(lines), 2)
+        corrupted = [lines[0], "{broken-interior-json", *lines[1:]]
+        self.wl_path.write_text("\n".join(corrupted) + "\n", encoding="utf-8")
+
+        rc3, _, err3 = self._run_cli(
+            ["record", "run", "--issue", issue_ref, "--key", "run:1", "--file", str(run_md)],
+            cwd=partner_dir,
+        )
+        self.assertEqual(rc3, 1)
+        self.assertIn("损坏", err3)
+
+    def test_pr2a_stoploss_qual_r3_b2_multi_issue_patrol_lock_timeout_exit_codes(self) -> None:
+        iss1 = self._create_issue("PatrolOne")
+        iss2 = self._create_issue("PatrolTwo")
+        patrol_dir = self.home / "roles" / "巡检"
+
+        # Seed a mismatch on both issues so patrol tries to write on iss1 and iss2
+        f = FakeForge(self.store_path)
+        for ref in (iss1, iss2):
+            f.add_comment(
+                ref,
+                "alice",
+                '手动插入未入账评论\n\n<!-- loop:v1\n{"v":1,"kind":"run","key":"run:99","by":"搭档","stage":"","refs":[],"state":"on","at":"2026-04-20T00:00:00Z"}\n-->',
+            )
+
+        def _short_file_lock(lp: Path, *, timeout_seconds: float = 60.0) -> Any:
+            return _orig_file_lock(lp, timeout_seconds=0.04)
+
+        # Case 1: Lock on iss1 held (0 writes committed) -> Stage A rc=1, zero patrol comments written
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            lock1 = issue_lock_path(iss1, fallback_dir=self.root)
+            lock2 = issue_lock_path(iss2, fallback_dir=self.root)
+        ready1 = self.root / "l1.ready"
+        proc1 = _hold_lock_subprocess(lock1, 0.8, ready1)
+        try:
+            with mock.patch("xxn_lite_loop.write_log.file_lock", side_effect=_short_file_lock):
+                rc_zero, _, err_zero = self._run_cli(["patrol"], cwd=patrol_dir)
+        finally:
+            proc1.communicate(timeout=5)
+        self.assertEqual(rc_zero, 1, f"Zero-write patrol lock timeout must return rc=1, got {err_zero}")
+        self.assertFalse(fold_issue(FakeForge(self.store_path).get_issue(iss1), "alice").reconcile_patrols)
+        self.assertFalse(fold_issue(FakeForge(self.store_path).get_issue(iss2), "alice").reconcile_patrols)
+
+        # Case 2: Lock on iss2 held while iss1 commits -> Stage B rc=3 (NEVER misleading rc=1!), iss1 finding kept
+        ready2 = self.root / "l2.ready"
+        proc2 = _hold_lock_subprocess(lock2, 0.8, ready2)
+        try:
+            with mock.patch("xxn_lite_loop.write_log.file_lock", side_effect=_short_file_lock):
+                rc_partial, _, err_partial = self._run_cli(["patrol"], cwd=patrol_dir)
+        finally:
+            proc2.communicate(timeout=5)
+        self.assertEqual(rc_partial, 3, f"Partial-commit patrol lock timeout must return rc=3, got {err_partial}")
+        self.assertIn("已提交", err_partial)
+        self.assertTrue(fold_issue(FakeForge(self.store_path).get_issue(iss1), "alice").reconcile_patrols)
+        self.assertFalse(fold_issue(FakeForge(self.store_path).get_issue(iss2), "alice").reconcile_patrols)
+
+    def test_b4_issue_lock_serializes_write_entrypoints_and_refreshes_inside_lock(self) -> None:
+        issue_ref = self._create_issue("B4Lock")
+        partner_dir = self.home / "roles" / "搭档"
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            lock_file = issue_lock_path(issue_ref, fallback_dir=self.root)
+
+        def _short_file_lock(lp: Path, *, timeout_seconds: float = 60.0) -> Any:
+            return _orig_file_lock(lp, timeout_seconds=0.04)
+
+        # Hold per-issue lock and verify `cmd_ask_downgrade` & `cmd_void` respect B4 lock
+        ready = self.root / "b4.ready"
+        proc = _hold_lock_subprocess(lock_file, 0.8, ready)
+        try:
+            with mock.patch("xxn_lite_loop.write_log.file_lock", side_effect=_short_file_lock):
+                rc_dg, _, err_dg = self._run_cli(
+                    ["ask-downgrade", "--issue", issue_ref, "--to", "直行"],
+                    cwd=partner_dir,
+                )
+                rc_vd, _, err_vd = self._run_cli(
+                    ["void", "--issue", issue_ref, "--comment", "1", "--reason", "测试锁"],
+                    cwd=partner_dir,
+                )
+        finally:
+            proc.communicate(timeout=5)
+        self.assertEqual(rc_dg, 1, err_dg)
+        self.assertEqual(rc_vd, 1, err_vd)
+        self.assertNotIn("ask:降档:直行:1", fold_issue(FakeForge(self.store_path).get_issue(issue_ref), "alice").by_key)
+        self.assertNotIn("void:1", fold_issue(FakeForge(self.store_path).get_issue(issue_ref), "alice").by_key)
+
+        # After lock released, ask-downgrade succeeds cleanly
+        rc_ok, out_ok, err_ok = self._run_cli(
+            ["ask-downgrade", "--issue", issue_ref, "--to", "直行"],
+            cwd=partner_dir,
+        )
+        self.assertEqual(rc_ok, 0, err_ok)
+        self.assertEqual(json.loads(out_ok)["key"], "ask:降档:直行:1")
+
+    def test_protocol_only_host_store_without_data_or_path_attrs_works_for_next_and_patrol(self) -> None:
+        issue_ref = self._create_issue("ProtocolOnly")
+        wrapped = _NoAttrForgeWrapper(FakeForge(self.store_path), self.root)
+        self.assertFalse(hasattr(wrapped, "data"))
+        self.assertFalse(hasattr(wrapped, "path"))
+
+        out_next = io.StringIO()
+        next_args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.config_path), "next", "--issue", issue_ref]
+        )
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_next):
+            rc_n = loop_mod.cmd_next(next_args, wrapped, self.config, host_store=wrapped)
+        self.assertEqual(rc_n, 0)
+        parsed = json.loads(out_next.getvalue())
+        self.assertIn("actions", parsed)
+
+        out_patrol = io.StringIO()
+        patrol_args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.config_path), "patrol", "--issue", issue_ref]
+        )
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.home / "roles" / "巡检")
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_patrol):
+                rc_p = loop_mod.cmd_patrol(patrol_args, wrapped, self.config, write_log=self.wl, host_store=wrapped)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(json.loads(out_patrol.getvalue())["findings"], [])
+
+    def test_cmd_receipt_stage_b_partial_rc4_and_stage_c_nonfatal_warning(self) -> None:
+        issue_ref = self._create_issue("ReceiptStages")
+        partner_dir = self.home / "roles" / "搭档"
+        sched_dir = self.home / "roles" / "调度"
+
+        # Seed plan v1 + run=on + brief:1#1
+        plan_md = self.root / "plan.md"
+        plan_md.write_text(
+            "---\nversion: 1\ntier: 定型\ngates: {}\nreview_limit: 3\nretro: false\nconfirm:\n  需求设计: 开\n  测试期望: 开\n  合并进基线: 开\n  合并主分支: 开\nstages:\n  - id: \"1\"\n    name: 需求分析\n    task: 需求澄清与拆解\n    done_when:\n      - 完成设计\n---\n路线 v1\n",
+            encoding="utf-8",
+        )
+        rc_p, _, err_p = self._run_cli(["record", "plan", "--issue", issue_ref, "--file", str(plan_md)], cwd=partner_dir)
+        self.assertEqual(rc_p, 0, err_p)
+        rc_b, out_b, err_b = self._run_cli(
+            ["brief", "--issue", issue_ref, "--stage", "1", "--attempt", "1", "--session", "阶段"],
+            cwd=sched_dir,
+        )
+        self.assertEqual(rc_b, 0, err_b)
+        binfo = json.loads(out_b)
+        fq_brief = binfo["fq_key"]
+        work_dir = Path(binfo["workdir"].replace("~", str(self.home.parent)).replace("/.xxn-loop/", f"/{self.home.name}/"))
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        design_doc = work_dir / "design.md"
+        design_doc.write_text("# 需求说明\n内容\n# 设计\n内容\n# 测试期望\n内容\n", encoding="utf-8")
+        checks_yaml = "\n".join(
+            f"  - id: {dw['id'] if isinstance(dw, dict) else f'C{i + 1}'}\n    ok: true\n    evidence: 已验证"
+            for i, dw in enumerate(binfo["done_when"])
+        )
+        rcpt_md = work_dir / "receipt.md"
+        rcpt_md.write_text(
+            f"---\nstatus: 完成\nchecks:\n{checks_yaml}\n---\n阶段 1 完成说明\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: Stage B mid-flight 403 after body + design comment landed -> rc=4 with landed design comment_id
+        def _receipt_partial_403(path: str) -> FakeForge:
+            f = FakeForge(path)
+            orig_add = f.add_comment
+            calls = {"n": 0}
+
+            def _flaky_add(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    raise ForgeAuthError("403 forbidden on receipt comment after design landed")
+                return orig_add(*args, **kwargs)
+
+            f.add_comment = _flaky_add  # type: ignore[method-assign]
+            return f
+
+        rc4, _, err4 = self._run_cli(
+            ["receipt", "--brief", fq_brief, "--file", str(rcpt_md), "--design-file", str(design_doc)],
+            cwd=work_dir,
+            forge_factory=_receipt_partial_403,
+        )
+        self.assertEqual(rc4, 4, err4)
+        self.assertIn("已更新需求正文", err4)
+        landed_design_cid = FakeForge(self.store_path).get_issue(issue_ref)["comments"][-1]["id"]
+        self.assertIn(f"loop void --issue {issue_ref} --comment {landed_design_cid} --reason <作废原因>", err4)
+
+        # Case 2: Fresh issue where Stage C derived sync returns 403 -> rc=0 + WARNING:
+        issue2 = self._create_issue("ReceiptStageC")
+        self.assertEqual(
+            self._run_cli(["record", "plan", "--issue", issue2, "--file", str(plan_md)], cwd=partner_dir)[0], 0
+        )
+        rc_b2, out_b2, err_b2 = self._run_cli(
+            ["brief", "--issue", issue2, "--stage", "1", "--attempt", "1", "--session", "阶段"],
+            cwd=sched_dir,
+        )
+        self.assertEqual(rc_b2, 0, err_b2)
+        binfo2 = json.loads(out_b2)
+        work_dir2 = Path(binfo2["workdir"].replace("~", str(self.home.parent)).replace("/.xxn-loop/", f"/{self.home.name}/"))
+        work_dir2.mkdir(parents=True, exist_ok=True)
+        (work_dir2 / "receipt.md").write_text(rcpt_md.read_text(encoding="utf-8"), encoding="utf-8")
+
+        def _stage_c_403(path: str) -> FakeForge:
+            f = FakeForge(path)
+            f.update_issue = mock.MagicMock(side_effect=ForgeAuthError("403 label sync forbidden"))  # type: ignore[method-assign]
+            return f
+
+        rc0, out0, err0 = self._run_cli(
+            ["receipt", "--brief", binfo2["fq_key"], "--file", str(work_dir2 / "receipt.md")],
+            cwd=work_dir2,
+            forge_factory=_stage_c_403,
+        )
+        self.assertEqual(rc0, 0, err0)
+        self.assertIn("\t新记", out0)
+        self.assertIn("WARNING:", err0)
+        self.assertIn(f"loop sync --issue {issue2}", err0)
+
+
+if __name__ == "__main__":
+    unittest.main()
