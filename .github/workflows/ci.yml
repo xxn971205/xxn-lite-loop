@@ -8,6 +8,55 @@ on:
   workflow_dispatch:
 
 jobs:
+  detect-changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_full: ${{ steps.filter.outputs.run_full }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate full-gate trigger
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" || "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Event '${EVENT_NAME}' triggers full-gate unconditionally."
+            echo "run_full=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          changed_files="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null || git diff --name-only "${BASE_SHA}" "${HEAD_SHA}")"
+          run_full="false"
+          matched=()
+          while IFS= read -r file; do
+            [[ -z "${file}" ]] && continue
+            case "${file}" in
+              src/xxn_lite_loop/*|gate/checker/*|gate/exhaustive/*|gate/run.py|pyproject.toml|uv.lock|install*|.github/workflows/ci.yml)
+                run_full="true"
+                matched+=("${file}")
+                ;;
+            esac
+          done <<< "${changed_files}"
+
+          if [[ "${run_full}" == "true" ]]; then
+            echo "Core path changes detected -> run_full=true:"
+            printf '  - %s\n' "${matched[@]}"
+          else
+            echo "No core path changes detected -> run_full=false."
+          fi
+          echo "run_full=${run_full}" >> "${GITHUB_OUTPUT}"
+
   fast-gate:
     name: Fast Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -37,3 +86,33 @@ jobs:
 
       - name: Run fast gate
         run: uv run --locked python gate/run.py fast
+
+  full-gate:
+    name: Full Gate (${{ matrix.os }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_full == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      LOOP_EXHAUSTIVE_SECONDS: "1800"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Run full gate
+        run: uv run --locked python gate/run.py full

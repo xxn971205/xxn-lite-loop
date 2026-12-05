@@ -40,9 +40,11 @@ LANES: tuple[str, ...] = (
 )
 
 PROFILES: dict[str, tuple[str, ...]] = {
-    "fast": ("boundary", "unit", "checker"),
+    "fast": ("boundary", "unit", "checker", "core-scenarios"),
     "full": ("boundary", "unit", "checker", "scenarios", "exhaustive"),
 }
+
+EXHAUSTIVE_DEFAULT_SECONDS = 1500
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,80 @@ def check_checker_boundary(checker_dir: Path) -> list[str]:
     return errors
 
 
+def _is_allowed_exhaustive_module(module_name: str) -> bool:
+    if module_name == "xxn_lite_loop.store" or module_name.startswith("xxn_lite_loop.store."):
+        return True
+    root = module_name.split(".", 1)[0]
+    if root == "xxn_lite_loop":
+        return False
+    return root in STDLIB_ALLOWED or root == "gate"
+
+
+def check_exhaustive_boundary(exhaustive_script: Path) -> list[str]:
+    """Validate that gate/exhaustive/explore.py imports only stdlib, gate, and xxn_lite_loop.store."""
+    script_path = Path(exhaustive_script)
+    errors: list[str] = []
+
+    if not script_path.is_file():
+        return [f"缺少有界穷举脚本: {script_path}"]
+
+    label = script_path.name
+    try:
+        source = script_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(script_path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        return [f"{label}: 无法解析 Python 源码: {exc}"]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if not _is_allowed_exhaustive_module(alias.name):
+                    errors.append(
+                        f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{alias.name}'（仅允许标准库、gate 与 xxn_lite_loop.store）"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                errors.append(f"{label}:{node.lineno}: 穷举器禁止相对导入")
+                continue
+            mod = node.module or ""
+            if mod == "xxn_lite_loop":
+                for alias in node.names:
+                    if alias.name != "store":
+                        errors.append(
+                            f"{label}:{node.lineno}: 穷举器禁止从 xxn_lite_loop 导入 '{alias.name}'（仅允许 store）"
+                        )
+            elif mod:
+                if not _is_allowed_exhaustive_module(mod):
+                    errors.append(
+                        f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{mod}'（仅允许标准库、gate 与 xxn_lite_loop.store）"
+                    )
+            else:
+                for alias in node.names:
+                    if not _is_allowed_exhaustive_module(alias.name):
+                        errors.append(
+                            f"{label}:{node.lineno}: 穷举器禁止导入非白名单模块 '{alias.name}'（仅允许标准库、gate 与 xxn_lite_loop.store）"
+                        )
+
+    return errors
+
+
+def _resolve_exhaustive_seconds(cli_seconds: int | None) -> int:
+    if cli_seconds is not None:
+        if cli_seconds < 1:
+            raise ValueError(f"--exhaustive-seconds 必须为正整数，收到: {cli_seconds}")
+        return cli_seconds
+    raw_env = os.environ.get("LOOP_EXHAUSTIVE_SECONDS")
+    if raw_env is not None and raw_env.strip() != "":
+        try:
+            parsed = int(raw_env.strip())
+        except ValueError as exc:
+            raise ValueError(f"LOOP_EXHAUSTIVE_SECONDS 必须为正整数，收到: {raw_env!r}") from exc
+        if parsed < 1:
+            raise ValueError(f"LOOP_EXHAUSTIVE_SECONDS 必须为正整数，收到: {raw_env!r}")
+        return parsed
+    return EXHAUSTIVE_DEFAULT_SECONDS
+
+
 def _run_subprocess(cmd: list[str]) -> tuple[bool, str]:
     proc = subprocess.run(cmd, cwd=REPO_ROOT, env=_subprocess_env(), check=False)
     if proc.returncode != 0:
@@ -158,18 +234,18 @@ def _run_subprocess(cmd: list[str]) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _run_lane(lane: str) -> LaneResult:
+def _run_lane(lane: str, *, exhaustive_seconds: int = EXHAUSTIVE_DEFAULT_SECONDS) -> LaneResult:
     print(f"=== [gate] lane: {lane} ===", flush=True)
     start = time.perf_counter()
 
     if lane == "boundary":
-        errors = check_checker_boundary(CHECKER_DIR)
+        errors = check_checker_boundary(CHECKER_DIR) + check_exhaustive_boundary(EXHAUSTIVE_SCRIPT)
         elapsed = time.perf_counter() - start
         if errors:
             for err in errors:
                 print(f"  ERROR: {err}", file=sys.stderr)
             return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail=f"{len(errors)} violation(s)")
-        print("  boundary check passed (gate/checker/ isolated).", flush=True)
+        print("  boundary check passed (gate/checker/ & gate/exhaustive/ isolated).", flush=True)
         return LaneResult(lane=lane, passed=True, elapsed_s=elapsed, detail="isolated")
 
     if lane == "unit":
@@ -217,7 +293,7 @@ def _run_lane(lane: str) -> LaneResult:
                 file=sys.stderr,
             )
             return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="not wired (PR 2)")
-        ok, detail = _run_subprocess([sys.executable, str(EXHAUSTIVE_SCRIPT)])
+        ok, detail = _run_subprocess([sys.executable, str(EXHAUSTIVE_SCRIPT), "--seconds", str(exhaustive_seconds)])
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     return LaneResult(lane=lane, passed=False, elapsed_s=time.perf_counter() - start, detail=f"unknown lane: {lane}")
@@ -257,6 +333,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="list_lanes",
         help="List available profiles and lanes",
     )
+    parser.add_argument(
+        "--exhaustive-seconds",
+        type=int,
+        default=None,
+        help=f"Wall-clock budget in seconds for the exhaustive lane (default: LOOP_EXHAUSTIVE_SECONDS or {EXHAUSTIVE_DEFAULT_SECONDS})",
+    )
     return parser
 
 
@@ -279,8 +361,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.profile and not args.lane:
         parser.error("specify a profile (fast|full), --lane <name>, or --list")
 
+    try:
+        exhaustive_seconds = _resolve_exhaustive_seconds(args.exhaustive_seconds)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     target_lanes = (args.lane,) if args.lane else PROFILES[args.profile]
-    results = [_run_lane(lane) for lane in target_lanes]
+    results = [_run_lane(lane, exhaustive_seconds=exhaustive_seconds) for lane in target_lanes]
     _print_summary(results)
     return 0 if all(r.passed for r in results) else 1
 
