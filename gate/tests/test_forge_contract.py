@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from xxn_lite_loop.engine import _merged_pr_order, fold_issue
 from xxn_lite_loop.forge import (
     AMBIGUOUS_PR_ERROR,
     ClosePrResult,
@@ -46,7 +51,7 @@ class TestForgeContract(unittest.TestCase):
         self.assertIsInstance(self.forge, Forge)
         self.assertIsInstance(self.forge, HostSessionStore)
         self.assertTrue(self.forge.self_hydrated_prs)
-        self.assertNotIn("register_session", HostSessionStore.__protocol_attrs__)
+        self.assertFalse(hasattr(HostSessionStore, "register_session"))
 
         # Trusted empty snapshot
         snap_empty = self.forge.query_sessions()
@@ -257,6 +262,26 @@ class TestForgeContract(unittest.TestCase):
         self.assertEqual(bound["state"], "merged")
         self.assertTrue(bound["merged"])
 
+        # Bound pr_id still enforces explicit base_branch and branch constraints (R1 B3)
+        self.assertIsNone(
+            self.forge.get_pr(
+                self.issue_ref,
+                "3.1#2",
+                repo="team/web",
+                base_branch="loop/other-99",
+                pr_id="team/web#11",
+            )
+        )
+        self.assertIsNone(
+            self.forge.get_pr(
+                self.issue_ref,
+                "3.1#2",
+                repo="team/web",
+                branch="loopwork/other-branch",
+                pr_id="team/web#11",
+            )
+        )
+
     def test_merge_pr_locks_repo_pr_head_base_and_separates_queue_vs_unknown(self) -> None:
         base = "loop/team+api-1"
         sha = "1" * 40
@@ -395,21 +420,24 @@ class TestForgeContract(unittest.TestCase):
         self.assertTrue(pr_after_q["queued"])
         self.assertFalse(pr_after_q["merged"])
 
-        # unknown_outcome: re-read distinguishes merged / closed / queued
-        for outcome, expected_state, expected_merged, expected_queued in (
-            ("merged", "merged", True, False),
-            ("closed", "closed", False, False),
-            ("queued", "open", False, True),
+        # unknown_outcome: re-read distinguishes merged / closed / queued (canonical numeric PR IDs)
+        for idx, (outcome, expected_state, expected_merged, expected_queued) in enumerate(
+            (
+                ("merged", "merged", True, False),
+                ("closed", "closed", False, False),
+                ("queued", "open", False, True),
+            ),
+            start=1,
         ):
-            ua_key = f"3.2#{outcome}"
-            pr_id = f"team/api#3{outcome}"
+            ua_key = f"3.2#{idx}"
+            pr_id = f"team/api#{30 + idx}"
             self.forge.set_pr(
                 self.issue_ref,
                 ua_key,
                 repo="team/api",
                 pr_id=pr_id,
                 head=sha,
-                base_branch=base,
+                base_branch="" if outcome == "merged" else base,
                 merge_unknown_outcome=outcome,
             )
             res_u = self.forge.merge_pr(
@@ -428,6 +456,10 @@ class TestForgeContract(unittest.TestCase):
             self.assertEqual(reread["state"], expected_state)
             self.assertEqual(reread["merged"], expected_merged)
             self.assertEqual(reread["queued"], expected_queued)
+            if outcome == "merged":
+                # R1 B04: legacy fixture with empty base_branch persists locked loop/* base on merge
+                self.assertEqual(reread["base_branch"], base)
+                self.assertEqual(reread["head"], sha)
 
         # Clean merge succeeds and persists merged_prs
         self.forge.set_pr(
@@ -608,6 +640,124 @@ class TestForgeContract(unittest.TestCase):
         text = ci_path.read_text(encoding="utf-8")
         self.assertIn("if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'", text)
         self.assertIn("timeout-minutes: 75", text)
+
+    def test_r1_regressions_alias_consistency_legacy_archive_merged_order_and_host_unavailable_stop(self) -> None:
+        base = "loop/team+api-1"
+        sha_old = "a" * 40
+        sha_new = "b" * 40
+
+        # R1 B1/B03: carried-over merge does NOT fabricate (0, 1) merge order for old attempt 3.1#1
+        self.forge.add_comment(self.issue_ref, "comment before merge", author="alice")
+        self.forge.set_pr(
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#61",
+            head=sha_old, branch="loopwork/team+api-1-3.1", base_branch=base,
+        )
+        self.forge.carry_over_pr(self.issue_ref, "3.1#1", "3.1#2")
+        self.forge.merge_pr(
+            self.issue_ref, "3.1#2", repo="team/api", pr_id="team/api#61",
+            expected_head=sha_old, expected_base_branch=base,
+        )
+        folded = fold_issue(self.forge.get_issue(self.issue_ref), "alice")
+        from xxn_lite_loop.engine import UnitAttempt
+        self.assertIsNone(_merged_pr_order(folded, "3.1", UnitAttempt(attempt=1, first_idx=0)))
+        self.assertEqual(_merged_pr_order(folded, "3.1", UnitAttempt(attempt=2, first_idx=1)), (1, 1))
+
+        # R1 B2/B01: set_pr updating base/head on current alias syncs & blocks merge through old alias
+        self.forge.set_pr(
+            self.issue_ref, "3.2#1", repo="team/api", pr_id="team/api#62",
+            head=sha_old, branch="loopwork/team+api-1-3.2", base_branch=base,
+        )
+        self.forge.carry_over_pr(self.issue_ref, "3.2#1", "3.2#2")
+        self.forge.set_pr(
+            self.issue_ref, "3.2#2", repo="team/api", pr_id="team/api#62",
+            head=sha_new, branch="loopwork/team+api-1-3.2", base_branch="main",
+        )
+        res_bad_base = self.forge.merge_pr(
+            self.issue_ref, "3.2#1", repo="team/api", pr_id="team/api#62",
+            expected_head=sha_old, expected_base_branch=base,
+        )
+        self.assertEqual(res_bad_base.status, "base_mismatch")
+        self.assertFalse(res_bad_base.merged)
+
+        # R1 B02: legacy diverged archive (3.3#1 open, 3.3#2 merged) refuses close_pr on 3.3#1
+        raw_issue = self.forge.get_issue(self.issue_ref)
+        raw_issue["prs"]["3.3#1"] = {"repo": "team/api", "pr": "team/api#63", "head": sha_old, "state": "open", "merged": False}
+        raw_issue["prs"]["3.3#2"] = {"repo": "team/api", "pr": "team/api#63", "head": sha_old, "state": "merged", "merged": True}
+        raw_issue["merged_prs"]["3.3#2"] = {"pr": "team/api#63", "repo": "team/api", "after_comment_id": 1}
+        self.forge.save()
+        res_legacy_close = self.forge.close_pr(self.issue_ref, "3.3#1", reason="redo")
+        self.assertFalse(res_legacy_close.closed)
+        self.assertEqual(res_legacy_close.status, "already_merged")
+        self.assertEqual(self.forge.get_issue(self.issue_ref)["prs"]["3.3#2"]["state"], "merged")
+
+        # R1 B05: host unavailable (sessions=None and host_unavailable=True) never writes stopped via CLI loop stop
+        for mode in ("sessions_none", "host_unavailable"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as sub_tmp:
+                    sub_path = Path(sub_tmp)
+                    loop_home = sub_path / "loop-home"
+                    sched_dir = loop_home / "roles" / "调度"
+                    work_dir = loop_home / "work" / "team+api-1" / "1#1" / "team+api"
+                    sched_dir.mkdir(parents=True)
+                    work_dir.mkdir(parents=True)
+                    cfg_path = sub_path / "config.json"
+                    cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
+                    st_path = sub_path / "forge.json"
+                    f = FakeForge(st_path, default_author="alice")
+                    iss = f.create_issue("team/api", "stop-unavail", "body", "alice", ["loop"])
+                    iss_ref = iss["ref"]
+                    env = {
+                        **os.environ,
+                        "XXN_LOOP_HOME": str(loop_home),
+                        "PYTHONUTF8": "1",
+                        "PYTHONIOENCODING": "utf-8",
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                    }
+                    # Seed a minimal brief + receipt so `loop next` emits a `stop` action
+                    brief_rec = {
+                        "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1",
+                        "attempt": 1, "refs": [], "title": "t", "session": "阶段",
+                        "workdir": str(work_dir), "done_when": "done", "at": "2026-12-06T00:00:00+08:00",
+                    }
+                    receipt_rec = {
+                        "v": 1, "kind": "receipt", "key": "receipt:1#1", "by": "阶段", "stage": "1",
+                        "attempt": 1, "refs": ["brief:1#1"], "status": "卡住", "reason": "缺信息",
+                        "at": "2026-12-06T00:00:01+08:00",
+                    }
+                    f.add_comment(iss_ref, render_record_comment("stop-unavail", brief_rec, "brief"), author="alice")
+                    f.add_comment(iss_ref, render_record_comment("stop-unavail", receipt_rec, "receipt"), author="alice")
+                    f.register_session(f"{iss_ref}:brief:1#1")
+                    if mode == "sessions_none":
+                        f.data["sessions"] = None
+                    else:
+                        f.data["host_unavailable"] = True
+                    f.save()
+
+                    proc = subprocess.run(
+                        [
+                            sys.executable, "-m", "xxn_lite_loop",
+                            "--store", str(st_path), "--config", str(cfg_path),
+                            "stop", "--action", f"stop:{iss_ref}:1#1",
+                        ],
+                        cwd=str(sched_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    payload = json.loads(proc.stdout)
+                    self.assertFalse(payload["stopped"])
+                    self.assertTrue(payload["stop_fail"])
+                    f.refresh()
+                    if mode == "sessions_none":
+                        self.assertIsNone(f.data["sessions"])
+                    else:
+                        self.assertTrue(f.data["host_unavailable"])
+                    self.assertFalse(f.query_sessions().trusted)
+                    comment_bodies = [c["body"] for c in f.get_issue(iss_ref)["comments"]]
+                    self.assertFalse(any('"kind":"stopped"' in b for b in comment_bodies))
 
 
 if __name__ == "__main__":

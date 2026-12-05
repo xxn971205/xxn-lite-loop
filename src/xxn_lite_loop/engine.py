@@ -2317,6 +2317,8 @@ def _merged_pr_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tup
     info = folded.merged_prs.get(ua_key)
     if info:
         return (int(info.get("after_comment_id", 0)), 1)
+    if pr_entry.get("merged_by") and pr_entry.get("merged_by") != ua_key:
+        return None
     return (0, 1)
 
 

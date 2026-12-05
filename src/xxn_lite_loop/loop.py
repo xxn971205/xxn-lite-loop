@@ -2139,9 +2139,10 @@ def cmd_stop(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any])
         refs = [local_brief_key] + refs
 
     # H9 结束会话 -> 重读并按 H6 查宿主会话状态确认已不在运行
-    forge.terminate_session(fq_brief)
+    terminated = forge.terminate_session(fq_brief)
     forge.reload()
-    if forge.is_session_running_on_host(fq_brief):
+    host_snap = forge.query_sessions()
+    if not terminated or not host_snap.trusted or forge.is_session_running_on_host(fq_brief):
         for_tag = f"stop-fail:{issue_ref}:{unit_id}#{attempt}"
         bell_fields = {
             "key": f"bell:{for_tag}",
@@ -2151,13 +2152,18 @@ def cmd_stop(args: argparse.Namespace, forge: FakeForge, config: dict[str, Any])
             "to": "搭档",
             "for": for_tag,
         }
+        fail_msg = (
+            f"宿主不可用，无法确认结束会话 {fq_brief}（{host_snap.error or 'H6 不可用'}），请搭档排查处理后作废本门铃"
+            if not host_snap.trusted
+            else f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃"
+        )
         res = record_entry(
             forge,
             config,
             issue_ref,
             "bell",
             bell_fields,
-            f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃",
+            fail_msg,
             cwd=cwd,
         )
         print(
