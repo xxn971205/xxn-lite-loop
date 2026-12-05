@@ -42,7 +42,7 @@ jobs:
           while IFS= read -r file; do
             [[ -z "${file}" ]] && continue
             case "${file}" in
-              src/xxn_lite_loop/*|gate/checker/*|gate/exhaustive/*|gate/run.py|pyproject.toml|uv.lock|install*|.github/workflows/ci.yml)
+              src/xxn_lite_loop/*|gate/checker/*|gate/scenarios/*|gate/exhaustive/*|gate/run.py|hooks/*|pyproject.toml|uv.lock|install*|.github/workflows/ci.yml)
                 run_full="true"
                 matched+=("${file}")
                 ;;
@@ -92,7 +92,7 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.run_full == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -100,7 +100,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
-      LOOP_EXHAUSTIVE_SECONDS: "1800"
+      LOOP_EXHAUSTIVE_SECONDS: "2100"
     steps:
       - uses: actions/checkout@v4
 
