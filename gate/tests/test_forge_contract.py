@@ -658,7 +658,8 @@ class TestForgeContract(unittest.TestCase):
         self.assertIn("timeout-minutes: 75", text)
 
     def test_r1_regressions_alias_consistency_legacy_archive_merged_order_and_host_unavailable_stop(self) -> None:
-        base = "loop/team+api-1"
+        from xxn_lite_loop.engine import UnitAttempt, default_baseline_branch
+        base = default_baseline_branch(self.forge.get_issue(self.issue_ref))
         sha_old = "a" * 40
         sha_new = "b" * 40
 

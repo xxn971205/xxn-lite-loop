@@ -408,6 +408,7 @@ class FoldedIssue:
     reconcile_bells: list[dict[str, Any]] = field(default_factory=list)
     follows: list[dict[str, Any]] = field(default_factory=list)
     merged_prs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    merge_evidence_errors: list[dict[str, Any]] = field(default_factory=list)
 
     confirmed_design_hash: str | None = None
     confirmed_te_hash: str | None = None
@@ -847,3 +848,70 @@ def _pending_ruling_unit_for_parent(folded: FoldedIssue, unit_id: str, att_num: 
         if ru_att is None or ru_att.ruling is None or ru_att.late_delivery:
             return ru_id
     return None
+
+
+def _expected_issue_base_branch(issue: dict[str, Any]) -> str:
+    explicit = issue.get("baseline_branch")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return default_baseline_branch(issue)
+
+
+def is_valid_issue_baseline_branch(issue: dict[str, Any], actual_base: str) -> bool:
+    """Validate that a non-empty `actual_base` exactly matches the issue's `loop/*` demand baseline."""
+    expected_base = _expected_issue_base_branch(issue)
+    return bool(actual_base) and actual_base.startswith("loop/") and actual_base == expected_base
+
+
+def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
+    """B1/B2: Collect merge evidence anomalies on each merge unit's active latest attempt only."""
+    prs = folded.issue.get("prs") or {}
+    expected_base = _expected_issue_base_branch(folded.issue)
+    errors: list[dict[str, Any]] = []
+    for unit_id in sorted(folded.unit_attempts.keys()):
+        if not is_merge_unit(unit_id):
+            continue
+        att = folded.effective_latest_attempt(unit_id)
+        if att is None or att.merge_failure is not None:
+            continue
+        ua_key = f"{unit_id}#{att.attempt}"
+        pr_entry = prs.get(ua_key)
+        if not isinstance(pr_entry, dict):
+            continue
+        if pr_entry.get("merged_by") and pr_entry.get("merged_by") != ua_key:
+            continue
+        if pr_entry.get("error"):
+            errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": str(pr_entry["error"])})
+            continue
+        if pr_entry.get("merge_order_unknown") is True:
+            reason = str(pr_entry.get("detail") or f"{ua_key} 合并时间与关键评论同秒或缺少可信顺序证据，拿不准就停")
+            errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": reason})
+            continue
+        if pr_entry.get("state") == "merged" and bool(pr_entry.get("merged")):
+            info = folded.merged_prs.get(ua_key)
+            actual_base = str(
+                pr_entry.get("base_branch")
+                or (info.get("base_branch") if isinstance(info, dict) else "")
+                or ""
+            )
+            if actual_base and not is_valid_issue_baseline_branch(folded.issue, actual_base):
+                errors.append(
+                    {
+                        "unit": unit_id,
+                        "attempt": att.attempt,
+                        "ua_key": ua_key,
+                        "reason": f"{ua_key} 已合并 PR 的目标基线为 {actual_base!r}，与期望基线 {expected_base!r} 不符",
+                    }
+                )
+                continue
+            after_cid = info.get("after_comment_id") if isinstance(info, dict) else None
+            if not isinstance(after_cid, int) or isinstance(after_cid, bool):
+                errors.append(
+                    {
+                        "unit": unit_id,
+                        "attempt": att.attempt,
+                        "ua_key": ua_key,
+                        "reason": f"{ua_key} 平台 PR 已合并但缺少可信合并顺序证据（after_comment_id），禁止兜底猜测",
+                    }
+                )
+    return errors

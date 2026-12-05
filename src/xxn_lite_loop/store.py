@@ -764,30 +764,31 @@ class FakeForge:
         if self._is_pr_id_in_merged_prs(issue, repo, pr_id) or any(e.get("state") != "open" for e in all_entries):
             bad_state = next((e.get("state") for e in all_entries if e.get("state") != "open"), "merged")
             return _res("not_open", f"PR state is {bad_state!r}", head=actual_head, base=effective_base)
-        for e in all_entries:
-            e_base = str(e.get("merge_base_override") or e.get("base_branch") or "")
-            if e_base and (e_base != expected_base_branch or not e_base.startswith("loop/")):
-                return _res("base_mismatch", f"PR base_branch {e_base!r} != {expected_base_branch!r}", head=actual_head, base=e_base)
-        for e in all_entries:
-            e_head = str(e.get("head") or "")
-            if e_head != expected_head:
-                return _res("head_mismatch", f"PR head {e_head!r} != {expected_head!r}", head=e_head, base=reported_base)
-        if any(e.get("conflict") for e in all_entries):
+        if effective_base and (effective_base != expected_base_branch or not effective_base.startswith("loop/")):
+            return _res(
+                "base_mismatch",
+                f"PR base_branch {effective_base!r} != {expected_base_branch!r}",
+                head=actual_head,
+                base=effective_base,
+            )
+        if actual_head != expected_head:
+            return _res("head_mismatch", f"PR head {actual_head!r} != {expected_head!r}", head=actual_head, base=reported_base)
+        if pr_entry.get("conflict"):
             return _res("conflict", "PR has merge conflicts", head=actual_head, base=reported_base)
-        if any(e.get("draft") or e.get("altered") for e in all_entries):
+        if pr_entry.get("draft") or pr_entry.get("altered"):
             return _res("failed", "PR is draft or altered", head=actual_head, base=reported_base)
-        if any(e.get("merge_rejected_queue") for e in all_entries):
+        if pr_entry.get("merge_rejected_queue"):
             return _res("rejected_auto_merge_or_queue", "platform refused immediate non-queued merge", head=actual_head, base=reported_base)
 
         def _mark_queued(entry: dict[str, Any]) -> None:
             entry["queued"] = True
 
-        if any(e.get("merge_queued") or e.get("queued") or e.get("auto_merge") for e in all_entries):
+        if pr_entry.get("merge_queued") or pr_entry.get("queued") or pr_entry.get("auto_merge"):
             self._sync_pr_aliases(issue, repo, pr_id, _mark_queued)
             self.save()
             return _res("queued_or_deferred", "platform queued or deferred merge", head=actual_head, base=reported_base)
 
-        unknown = next((e.get("merge_unknown_outcome") for e in all_entries if e.get("merge_unknown_outcome")), None)
+        unknown = pr_entry.get("merge_unknown_outcome")
         if unknown:
             if unknown == "merged":
                 self.mark_pr_merged(
@@ -806,7 +807,7 @@ class FakeForge:
                 self.save()
             return _res("unknown_outcome", f"unknown outcome (simulated={unknown!r})", head=actual_head, base=reported_base)
 
-        if any(e.get("merge_no_effect") for e in all_entries):
+        if pr_entry.get("merge_no_effect"):
             return _res("merged", "merge_no_effect simulated", merged=True, head=actual_head, base=reported_base)
 
         self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base)

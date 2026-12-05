@@ -18,6 +18,7 @@ from .state import (
     is_delivered_unstopped,
     is_mainline_unit,
     is_retro_on,
+    collect_merge_evidence_errors,
 )
 from .policies import (
     _follow_needs_stop_record,
@@ -225,6 +226,39 @@ def evaluate_issue(
                 "why": "本机写入日志对账不符，已敲搭档",
             }
         )
+        _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
+        return actions, waiting
+
+    # B1: Unambiguous merge evidence required ("拿不准就停")
+    merge_errs = folded.merge_evidence_errors or collect_merge_evidence_errors(folded)
+    if merge_errs:
+        first_err = merge_errs[0]
+        err_ua = first_err["ua_key"]
+        act_key = f"merge-evidence:{ref}:{err_ua}"
+        if folded.has_bell_for(act_key):
+            waiting.append(
+                {
+                    "issue": ref,
+                    "unit": first_err.get("unit", ""),
+                    "attempt": first_err.get("attempt"),
+                    "on": "搭档",
+                    "ref": format_fq_key(ref, f"bell:{act_key}"),
+                    "why": f"合并证据异常（{first_err['reason']}），已敲搭档",
+                }
+            )
+        else:
+            bkey = f"brief:{err_ua}"
+            actions.append(
+                _bell_action(
+                    folded,
+                    action_key=act_key,
+                    to="搭档",
+                    unit_id=first_err.get("unit", ""),
+                    attempt=first_err.get("attempt"),
+                    refs=[bkey] if bkey in folded.by_key else [],
+                    message=f"拿不准就停（{err_ua}）：{first_err['reason']}，已暂停推进，请搭档核查 PR 与合并证据后处理",
+                )
+            )
         _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
         return actions, waiting
 
