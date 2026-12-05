@@ -1969,25 +1969,25 @@ def cmd_merge(
             detail,
             cwd=cwd,
             allow_merge_cmd=True,
+            skip_sync=True,
             write_log=wl_store,
         )
         if clear_pending:
             pending_store.clear(target_issue_ref, target_ua_key)
-        print(
-            json.dumps(
-                {
-                    "status": res["status"],
-                    "merged": False,
-                    "unit": target_unit_id,
-                    "attempt": target_attempt,
-                    "pr": target_pr_id,
-                    "reason": reason,
-                    "key": res["key"],
-                    "url": res["url"],
-                },
-                ensure_ascii=False,
-            )
-        )
+        sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner)
+        out_fail: dict[str, Any] = {
+            "status": res["status"],
+            "merged": False,
+            "unit": target_unit_id,
+            "attempt": target_attempt,
+            "pr": target_pr_id,
+            "reason": reason,
+            "key": res["key"],
+            "url": res["url"],
+        }
+        if sync_warn:
+            out_fail["sync_warning"] = sync_warn
+        print(json.dumps(out_fail, ensure_ascii=False))
         return 0
 
     def _settle_locked_merge_outcome(
@@ -2003,8 +2003,9 @@ def cmd_merge(
         trigger_status: str,
         trigger_detail: str,
         from_pending: bool,
+        open_is_no_effect_failure: bool = False,
     ) -> int:
-        """B2 locked read-back loop: NEVER blindly write merge:失败 for queued/unknown/not_open outcomes."""
+        """B2 locked read-back loop: unified verification for immediate merge, pending re-entry, and uncertain outcomes."""
         reread: dict[str, Any] | None = None
         reread_err: str | None = None
         try:
@@ -2111,11 +2112,45 @@ def cmd_merge(
                     clear_pending=True,
                 )
 
+            if (
+                open_is_no_effect_failure
+                and r_state == "open"
+                and not reread.get("queued")
+                and not reread.get("auto_merge")
+            ):
+                return _write_merge_failure_for(
+                    target_issue_ref,
+                    target_unit_id,
+                    target_attempt,
+                    target_ua_key,
+                    pr_id,
+                    "其他",
+                    f"{pr_id} 执行合并后重读平台未显示已合并",
+                    clear_pending=True,
+                )
+
             pending_detail = (
                 f"{pr_id} 合并结果待确认（trigger={trigger_status}, state={r_state}, "
                 f"queued={reread.get('queued', False)}, auto_merge={reread.get('auto_merge', False)}）"
             )
         else:
+            if (
+                open_is_no_effect_failure
+                and r_state == "open"
+                and not reread.get("queued")
+                and not reread.get("auto_merge")
+            ):
+                return _write_merge_failure_for(
+                    target_issue_ref,
+                    target_unit_id,
+                    target_attempt,
+                    target_ua_key,
+                    pr_id,
+                    "其他",
+                    f"{pr_id} 执行合并后重读平台未显示已合并",
+                    clear_pending=True,
+                )
+
             pending_detail = (
                 reread_err
                 or (str(reread.get("error")) if isinstance(reread, dict) and reread.get("error") else "")
@@ -2411,57 +2446,7 @@ def cmd_merge(
             from_pending=False,
         )
 
-    # m_status == "merged": RE-READ platform to verify PR is actually merged (R4-N1 & B2)
-    reread_after: dict[str, Any] | None = None
-    try:
-        forge.refresh()
-        reread_after = forge.get_pr(issue_ref, ua_key, repo=target_repo, pr_id=pr_id)
-        is_merged_now = forge.is_pr_merged(issue_ref, ua_key, repo=target_repo, pr_id=pr_id)
-    except ForgeError as exc:
-        return _settle_locked_merge_outcome(
-            issue_ref,
-            unit_id,
-            attempt,
-            ua_key,
-            repo=target_repo,
-            pr_id=pr_id,
-            expected_head=confirmed_head,
-            expected_base=expected_base,
-            trigger_status="unknown_outcome",
-            trigger_detail=f"合并后回读失败：{exc}",
-            from_pending=False,
-        )
-
-    if is_merged_now and isinstance(reread_after, dict):
-        r_head = str(reread_after.get("head") or "")
-        r_base = str(reread_after.get("base_branch") or "")
-        if r_head == confirmed_head and _base_branch_matches(forge, r_base, expected_base):
-            pending_store.clear(issue_ref, ua_key)
-            sync_warn = _try_nonfatal_sync(forge, issue_ref, owner)
-            out_merged: dict[str, Any] = {
-                "status": "新记",
-                "merged": True,
-                "unit": unit_id,
-                "attempt": attempt,
-                "pr": pr_id,
-                "head": confirmed_head,
-                "base_branch": expected_base,
-            }
-            if sync_warn:
-                out_merged["sync_warning"] = sync_warn
-            print(json.dumps(out_merged, ensure_ascii=False))
-            return 0
-
-    if (
-        isinstance(reread_after, dict)
-        and reread_after.get("state") == "open"
-        and not reread_after.get("queued")
-        and not reread_after.get("auto_merge")
-    ):
-        return _write_merge_failure_for(
-            issue_ref, unit_id, attempt, ua_key, pr_id, "其他", f"{pr_id} 执行合并后重读平台未显示已合并"
-        )
-
+    # m_status == "merged": unified locked read-back verification (R4-N1 & B2)
     return _settle_locked_merge_outcome(
         issue_ref,
         unit_id,
@@ -2471,9 +2456,10 @@ def cmd_merge(
         pr_id=pr_id,
         expected_head=confirmed_head,
         expected_base=expected_base,
-        trigger_status="unknown_outcome",
-        trigger_detail=f"{pr_id} 合并后回读处于非确定状态",
+        trigger_status="merged",
+        trigger_detail=merge_res.detail,
         from_pending=False,
+        open_is_no_effect_failure=True,
     )
 
 

@@ -19,6 +19,7 @@ from .state import (
     RULING_UNRECOGNIZED_OPTIONS,
     UnitAttempt,
     _design_hash_of,
+    is_valid_issue_baseline_branch,
     _latest_ruling_for_parent,
     _problem_pid_from_ruling_trigger,
     _ruling_unit_parent,
@@ -601,7 +602,7 @@ def has_release_override(folded: FoldedIssue, unit_id: str, att: UnitAttempt) ->
 
 
 def _merged_pr_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tuple[int, int] | None:
-    """R4-N1 & B1: 合并成功以平台上 PR 实际已合且具备可信合并顺序证据为准，禁止 (0, 1) 静默兜底。"""
+    """R4-N1 & B1/B2: 合并成功以平台上 PR 实际已合、目标基线匹配且具备可信合并顺序证据为准，禁止 (0, 1) 静默兜底。"""
     ua_key = f"{unit_id}#{att.attempt}"
     pr_entry = (folded.issue.get("prs") or {}).get(ua_key)
     if not isinstance(pr_entry, dict):
@@ -614,6 +615,9 @@ def _merged_pr_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tup
         return None
     info = folded.merged_prs.get(ua_key)
     if not isinstance(info, dict):
+        return None
+    actual_base = str(pr_entry.get("base_branch") or info.get("base_branch") or "")
+    if actual_base and not is_valid_issue_baseline_branch(folded.issue, actual_base):
         return None
     after_cid = info.get("after_comment_id")
     if not isinstance(after_cid, int) or isinstance(after_cid, bool):

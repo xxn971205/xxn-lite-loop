@@ -17,6 +17,7 @@ from .engine import (
     default_work_branch,
     fold_issue,
     is_merge_unit,
+    is_valid_issue_baseline_branch,
 )
 from .forge import AMBIGUOUS_PR_ERROR, extract_pr_repo
 from .schema import ValidationError, parse_comment_record
@@ -142,7 +143,7 @@ def _derive_merge_order(
     Returns `(after_comment_id, unknown_reason)`.
     """
     pr_base = str(pr_entry.get("base_branch") or "")
-    if pr_base and (pr_base != expected_base or not pr_base.startswith("loop/")):
+    if pr_base and not is_valid_issue_baseline_branch(issue, pr_base):
         return None, f"{ua_key} 已合并 PR 的目标基线为 {pr_base!r}，与期望基线 {expected_base!r} 不符"
 
     explicit_after = pr_entry.get("after_comment_id")
@@ -181,19 +182,96 @@ def _derive_merge_order(
     return after_cid, None
 
 
+def _apply_pending_merge_guards(
+    forge: Any,
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    pending_store: MergePendingStore | None = None,
+) -> dict[str, Any]:
+    """Ensure unresolved local pending merge drift blocks next/close identically to cmd_merge (B2)."""
+    store = pending_store
+    if store is None:
+        fallback_dir: Path | None = None
+        getter = getattr(forge, "local_fallback_dir", None)
+        if callable(getter):
+            cand = getter()
+            if cand is not None:
+                fallback_dir = Path(cand)
+        store = MergePendingStore(fallback_dir=fallback_dir)
+
+    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+    base_folded = fold_issue(issue, owner)
+    mutated_prs: dict[str, dict[str, Any]] | None = None
+    mutated_merged: dict[str, dict[str, Any]] | None = None
+
+    for unit_id in sorted(base_folded.unit_attempts.keys()):
+        if not is_merge_unit(unit_id):
+            continue
+        att = base_folded.effective_latest_attempt(unit_id)
+        if att is None or att.merge_failure is not None:
+            continue
+        ua_key = f"{unit_id}#{att.attempt}"
+        pending = store.load(issue_ref, ua_key)
+        if pending is None:
+            continue
+
+        prs_src = mutated_prs if mutated_prs is not None else (issue.get("prs") or {})
+        pr_entry = prs_src.get(ua_key)
+        p_head = str(pending["expected_head"])
+        p_base = str(pending["expected_base_branch"])
+        p_pr_id = str(pending["pr_id"])
+        is_drift = str(pending.get("status") or "") == "merged_drift"
+
+        if not is_drift and isinstance(pr_entry, dict) and pr_entry.get("state") == "merged" and bool(pr_entry.get("merged")):
+            r_head = str(pr_entry.get("head") or "")
+            r_base = str(pr_entry.get("base_branch") or "")
+            r_pr_id = str(pr_entry.get("pr") or "")
+            base_ok = (r_base == p_base and r_base.startswith("loop/")) if r_base else (
+                getattr(forge, "self_hydrated_prs", False) is True and p_base.startswith("loop/")
+            )
+            if r_head != p_head or r_pr_id != p_pr_id or not base_ok:
+                is_drift = True
+
+        if is_drift:
+            if mutated_prs is None:
+                mutated_prs = {k: dict(v) if isinstance(v, dict) else v for k, v in (issue.get("prs") or {}).items()}
+            if mutated_merged is None:
+                mutated_merged = dict(issue.get("merged_prs") or {})
+            entry_copy = dict(mutated_prs.get(ua_key) or {"pr": p_pr_id, "repo": str(pending["repo"])})
+            entry_copy["merge_order_unknown"] = True
+            entry_copy["detail"] = str(
+                pending.get("detail")
+                or f"{p_pr_id} 待决合并四元组发生漂移（head/base 与锁定确认不符），阻断推进与收尾"
+            )
+            mutated_prs[ua_key] = entry_copy
+            mutated_merged.pop(ua_key, None)
+
+    if mutated_prs is None:
+        return issue
+    guarded = dict(issue)
+    guarded["prs"] = mutated_prs
+    guarded["merged_prs"] = mutated_merged if mutated_merged is not None else dict(issue.get("merged_prs") or {})
+    return guarded
+
+
 def hydrate_issue_prs(
     forge: Any,
     issue: dict[str, Any],
     owner: str,
+    *,
+    pending_store: MergePendingStore | None = None,
 ) -> dict[str, Any]:
-    """B1: Assemble `prs` and `merged_prs` snapshot at command boundary for non-self-hydrated Forge adapters.
+    """B1/B2: Assemble `prs` and `merged_prs` snapshot at command boundary and apply pending-merge drift guards.
 
-    - Self-hydrated test doubles (`forge.self_hydrated_prs is True`, e.g. FakeForge) are returned untouched.
-    - Non-self-hydrated adapters resolve bound `(repo, pr_id)` first, refuse to guess on unbound multi-candidates
-      or same-second merge/design/confirm timestamps, and never fabricate `(0, 1)` fallback ordering.
+    - Self-hydrated test doubles (`forge.self_hydrated_prs is True`, e.g. FakeForge) keep their snapshots and
+      only apply unresolved local pending-merge drift guards so next/close match cmd_merge.
+    - Non-self-hydrated adapters resolve bound `(repo, pr_id)` first, skip stale superseded/failed attempts when
+      checking merge attribution, refuse to guess on unbound multi-candidates or same-second timestamps, and
+      never fabricate `(0, 1)` fallback ordering.
     """
     if getattr(forge, "self_hydrated_prs", False) is True:
-        return issue
+        return _apply_pending_merge_guards(forge, issue, owner, pending_store=pending_store)
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     expected_base = resolve_expected_base_branch(issue)
@@ -206,8 +284,10 @@ def hydrate_issue_prs(
     for unit_id in sorted(base_folded.unit_attempts.keys()):
         if not is_merge_unit(unit_id):
             continue
+        latest_att = base_folded.effective_latest_attempt(unit_id)
         for attempt, att in sorted(base_folded.unit_attempts[unit_id].items()):
             ua_key = f"{unit_id}#{attempt}"
+            is_active_latest = latest_att is not None and att.attempt == latest_att.attempt and att.merge_failure is None
             target_repo = resolve_target_repo(base_folded, unit_id, att)
             work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, 1)
             bound_pr_id, bound_head = _latest_bound_merge_confirm(base_folded, att)
@@ -236,7 +316,14 @@ def hydrate_issue_prs(
                 continue
 
             entry_copy = dict(pr_entry)
-            if not entry_copy.get("error") and entry_copy.get("state") == "merged" and bool(entry_copy.get("merged")):
+            merged_by_other = bool(entry_copy.get("merged_by")) and entry_copy.get("merged_by") != ua_key
+            if (
+                not entry_copy.get("error")
+                and entry_copy.get("state") == "merged"
+                and bool(entry_copy.get("merged"))
+                and not merged_by_other
+                and is_active_latest
+            ):
                 if bound_pr_id and bound_head and str(entry_copy.get("pr") or "") == bound_pr_id:
                     if str(entry_copy.get("head") or "") != bound_head:
                         entry_copy["merge_order_unknown"] = True
@@ -271,7 +358,7 @@ def hydrate_issue_prs(
 
     hydrated["prs"] = prs
     hydrated["merged_prs"] = merged_prs
-    return hydrated
+    return _apply_pending_merge_guards(forge, hydrated, owner, pending_store=pending_store)
 
 
 # ---------------------------------------------------------------------------

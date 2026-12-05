@@ -569,6 +569,147 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         self.assertIn("3.1#1", h_strict["merged_prs"])
         self.assertLess(h_strict["merged_prs"]["3.1#1"]["after_comment_id"], 10)
 
+    def test_rework_carry_over_same_pr_merged_on_attempt2_does_not_halt_on_attempt1(self) -> None:
+        from xxn_lite_loop.write_ops import hydrate_issue_prs
+
+        sha1 = "1" * 40
+        sha2 = "2" * 40
+        issue_ref, expected_base, work_branch, _ = _seed_merge_ready_issue(
+            self.forge, self.home, pr_id="o/r#31", head=sha1, with_confirm_at="2026-01-01T00:05:00Z"
+        )
+        wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
+
+        def _add(rec: dict[str, Any], body: str, ts: str) -> None:
+            rec_full = {"v": 1, "at": ts, **rec}
+            c = self.forge.add_comment(issue_ref, render_record_comment("MergeDemo", rec_full, body), author="alice", created_at=ts)
+            wl.append(issue_ref, c, rec_full)
+
+        # Attempt 1 fails merge due to conflict; Attempt 2 carries over same PR o/r#31 with new head sha2 and merges
+        _add(
+            {"kind": "merge", "key": "merge:3.1#1:失败", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "unit": "3.1", "pr": "o/r#31", "reason": "冲突"},
+            "冲突失败",
+            "2026-01-01T00:05:30Z",
+        )
+        _add(
+            {"kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2, "refs": ["merge:3.1#1:失败"], "title": "MergeDemo·3.1#2", "session": "阶段", "workdir": str(self.home / "work/o+r-1/3.1#2/o+r"), "done_when": ["C1"], "branch": work_branch},
+            "简报2",
+            "2026-01-01T00:06:00Z",
+        )
+        _add(
+            {"kind": "review", "key": "review:3.1#2-r1", "by": "阶段", "stage": "3.1", "attempt": 2, "refs": ["brief:3.1#2"], "round": 1, "pass": True, "blocking": 0},
+            "评审2",
+            "2026-01-01T00:06:30Z",
+        )
+        _add(
+            {"kind": "receipt", "key": "receipt:3.1#2", "by": "阶段", "stage": "3.1", "attempt": 2, "refs": ["brief:3.1#2"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]},
+            "回执2",
+            "2026-01-01T00:07:00Z",
+        )
+        _add(
+            {"kind": "stopped", "key": "stopped:brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2, "refs": ["brief:3.1#2", "receipt:3.1#2"], "brief": "brief:3.1#2", "reason": "已交回"},
+            "停会话2",
+            "2026-01-01T00:07:10Z",
+        )
+        ask2 = f"ask:合并进基线:3.1#2:{pr_token('o/r#31')}:{sha2[:8]}"
+        _add(
+            {"kind": "ask", "key": ask2, "by": "调度", "stage": "3.1", "attempt": 2, "refs": ["receipt:3.1#2"], "topic": "合并进基线", "recommendation": "同意", "pr": "o/r#31", "head": sha2},
+            "确认2",
+            "2026-01-01T00:07:20Z",
+        )
+        _add(
+            {"kind": "confirm", "key": f"confirm:{ask2}", "by": "用户", "stage": "3.1", "attempt": 2, "refs": [ask2], "decision": "同意", "answer": "同意", "pr": "o/r#31", "head": sha2},
+            "同意2",
+            "2026-01-01T00:07:30Z",
+        )
+        self.forge.carry_over_pr(issue_ref, "3.1#1", "3.1#2")
+        self.forge.set_pr(issue_ref, "3.1#2", pr_id="o/r#31", head=sha2, repo="o/r", branch=work_branch, base_branch=expected_base, required_ci={"fast": "pass"})
+        self.forge.mark_pr_merged(issue_ref, "3.1#2", pr_id="o/r#31", head=sha2, repo="o/r", base_branch=expected_base, merged_at="2026-01-01T00:08:00Z")
+
+        # Verify both WITH merged_by (FakeForge) AND WITHOUT merged_by (real GitHub/GitLab API response)
+        for strip_merged_by in (False, True):
+            if strip_merged_by:
+                for e in self.forge.data["repos"]["o/r"]["issues"]["1"]["prs"].values():
+                    e.pop("merged_by", None)
+                self.forge.save()
+            proxy = _ExternalForgeProxy(self.forge)
+            hydrated = hydrate_issue_prs(proxy, proxy.get_issue(issue_ref), "alice")
+            folded = fold_issue(hydrated, "alice")
+            self.assertEqual(folded.merge_evidence_errors, [], f"strip_merged_by={strip_merged_by}")
+            self.assertEqual(check_d1_completion_conditions(folded), [], f"strip_merged_by={strip_merged_by}")
+            acts, _ = evaluate_issue(folded, {"owner": "alice", "repos": ["o/r"]})
+            self.assertEqual(acts[0]["type"], "记收尾", acts)
+
+    def test_pending_merged_drift_to_main_blocks_both_next_and_close_completion(self) -> None:
+        from xxn_lite_loop.schema import ValidationError
+
+        issue_ref, _, _, act = _seed_merge_ready_issue(self.forge, self.home, pr_kwargs={"merge_queued": True})
+        rc1, out1, _ = self._run_merge(act)
+        self.assertEqual(rc1, 3)
+        self.assertTrue(out1.get("pending"))
+
+        # Externally retarget PR to main and merge with same head SHA
+        self.forge.reload()
+        raw_pr = self.forge.data["repos"]["o/r"]["issues"]["1"]["prs"]["3.1#1"]
+        raw_pr["base_branch"] = "main"
+        self.forge.mark_pr_merged(issue_ref, "3.1#1", pr_id="o/r#31", head="a" * 40, repo="o/r", base_branch="main")
+
+        # Re-entry detects merged_drift -> rc=3, keeps pending file
+        rc2, out2, _ = self._run_merge(act)
+        self.assertEqual(rc2, 3)
+        self.assertEqual(out2.get("merge_status"), "merged_drift")
+        self.assertEqual(len(list((self.home / "merge-pending").glob("*.json"))), 1)
+
+        # `loop next` MUST emit merge-evidence bell (NEVER 记收尾)
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        next_args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.config_path), "next", "--issue", issue_ref]
+        )
+        next_out_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), mock.patch("sys.stdout", next_out_buf):
+            self.assertEqual(loop_mod.cmd_next(next_args, FakeForge(self.store_path), cfg), 0)
+        next_data = json.loads(next_out_buf.getvalue())
+        self.assertEqual(len(next_data["actions"]), 1)
+        self.assertEqual(next_data["actions"][0]["type"], "记门铃并敲门铃")
+        self.assertIn("merge-evidence", next_data["actions"][0]["for"])
+
+        # `loop close --result 完成` MUST reject with ValidationError (zero close written)
+        partner_dir = self.home / "roles" / "搭档"
+        partner_dir.mkdir(parents=True, exist_ok=True)
+        close_args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.config_path), "close", "--issue", issue_ref, "--result", "完成", "--reason", "尝试误收尾"]
+        )
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(partner_dir)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with self.assertRaises(ValidationError):
+                    loop_mod.cmd_close(close_args, FakeForge(self.store_path), cfg, write_log=JsonlWriteLogStore(self.home / "write-log.jsonl"))
+        finally:
+            os.chdir(prev_cwd)
+        self.forge.reload()
+        self.assertIsNone(fold_issue(self.forge.get_issue(issue_ref), "alice").close)
+
+    def test_pending_closed_failure_settlement_clears_pending_even_if_derived_sync_returns_403(self) -> None:
+        from xxn_lite_loop.forge import ForgeAuthError
+
+        issue_ref, _, _, act = _seed_merge_ready_issue(self.forge, self.home, pr_kwargs={"merge_queued": True})
+        self.assertEqual(self._run_merge(act)[0], 3)
+        self.forge.reload()
+        self.forge.close_pr(issue_ref, "3.1#1", repo="o/r", pr_id="o/r#31", reason="closed externally")
+
+        live = FakeForge(self.store_path)
+        with mock.patch.object(live, "update_issue", side_effect=ForgeAuthError("403 forbidden on label sync")):
+            rc, out, err = self._run_merge(act, forge=live)
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(out["merged"])
+        self.assertEqual(out["reason"], "PR 状态被改")
+        self.assertIn("sync_warning", out)
+        self.assertIn("WARNING:", err)
+        self.assertEqual(list((self.home / "merge-pending").glob("*.json")), [])
+        self.forge.reload()
+        self.assertIn("merge:3.1#1:失败", fold_issue(self.forge.get_issue(issue_ref), "alice").by_key)
+
 
 if __name__ == "__main__":
     unittest.main()
