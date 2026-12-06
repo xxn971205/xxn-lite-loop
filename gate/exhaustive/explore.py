@@ -2,6 +2,7 @@
 """Bounded, CLI-only exploration of the R5 prototype against its independent checker."""
 
 import argparse
+import atexit
 from collections import Counter, deque
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
@@ -10,11 +11,13 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from time import monotonic
 
 sys.dont_write_bytecode = True
@@ -185,8 +188,323 @@ class LiveFailure(Exception):
     pass
 
 
+CLI_WORKER_SCRIPT = ROOT / "gate" / "cli_worker.py"
+DEFAULT_CLI_WORKER_MAX_CALLS = 200
+_COLD_SPAWN_ENV = "LOOP_GATE_COLD_SPAWN"
+_MAX_CALLS_ENV = "LOOP_CLI_WORKER_MAX_CALLS"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_cold_spawn_enabled(cli_flag=False, *, env=None):
+    if cli_flag:
+        return True
+    source_env = os.environ if env is None else env
+    raw = source_env.get(_COLD_SPAWN_ENV)
+    return bool(raw is not None and raw.strip().lower() in _TRUTHY_ENV_VALUES)
+
+
+def _resolve_cli_worker_max_calls(max_calls=None, *, env=None):
+    if max_calls is not None:
+        if isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 1:
+            raise ValueError(f"max_calls 必须为正整数，收到: {max_calls!r}")
+        return max_calls
+    source_env = os.environ if env is None else env
+    raw = source_env.get(_MAX_CALLS_ENV)
+    if raw is not None and raw.strip() != "":
+        try:
+            parsed = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"{_MAX_CALLS_ENV} 必须为正整数，收到: {raw!r}") from exc
+        if parsed < 1:
+            raise ValueError(f"{_MAX_CALLS_ENV} 必须为正整数，收到: {raw!r}")
+        return parsed
+    return DEFAULT_CLI_WORKER_MAX_CALLS
+
+
+def _worker_stdout_reader(stream, resp_queue):
+    try:
+        while True:
+            line = stream.readline()
+            if not line:
+                break
+            resp_queue.put(line)
+    except (OSError, ValueError):
+        pass
+    finally:
+        resp_queue.put(None)
+
+
+def _worker_stderr_drainer(stream, chunks, lock):
+    try:
+        while True:
+            data = stream.read(4096)
+            if not data:
+                break
+            with lock:
+                chunks.append(data)
+    except (OSError, ValueError):
+        pass
+
+
+class _ExploreCliWorker:
+    """Stdlib-only rotating CLI worker client for explore.py (keeps boundary clean)."""
+
+    def __init__(self, *, max_calls=None, cold_spawn=None, entrypoint=None, env=None):
+        self.max_calls = _resolve_cli_worker_max_calls(max_calls, env=env)
+        self.cold_spawn = _is_cold_spawn_enabled(False, env=env) if cold_spawn is None else bool(cold_spawn)
+        self.entrypoint = entrypoint
+        self._lock = threading.Lock()
+        self._proc = None
+        self._resp_queue = None
+        self._stderr_chunks = []
+        self._stderr_lock = threading.Lock()
+        self._reader = None
+        self._drainer = None
+        self._call_count = 0
+        self._req_seq = 0
+        self._owner_pid = None
+        self.last_pid = None
+
+    def _detach(self):
+        self._proc = None
+        self._resp_queue = None
+        self._stderr_chunks = []
+        self._reader = None
+        self._drainer = None
+        self._call_count = 0
+        self._owner_pid = None
+
+    def _terminate_locked(self, *, graceful):
+        proc = self._proc
+        if proc is None:
+            return None, ""
+        if self._owner_pid != os.getpid():
+            self._detach()
+            return None, ""
+        reader, drainer = self._reader, self._drainer
+        chunks, chunks_lock = self._stderr_chunks, self._stderr_lock
+        self._detach()
+
+        if graceful and proc.poll() is None:
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.write(b'{"cmd":"shutdown"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        else:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            proc.wait()
+
+        if reader is not None:
+            reader.join(timeout=1.0)
+        if drainer is not None:
+            drainer.join(timeout=1.0)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        with chunks_lock:
+            stderr_text = b"".join(chunks).decode("utf-8", errors="replace")
+        return proc.returncode, stderr_text
+
+    def _ensure_started_locked(self):
+        if self._proc is not None:
+            if self._owner_pid != os.getpid():
+                self._detach()
+            elif self._proc.poll() is not None:
+                self._terminate_locked(graceful=False)
+        if self._proc is not None:
+            return
+        cmd = [sys.executable, "-B", str(CLI_WORKER_SCRIPT)]
+        if self.entrypoint:
+            cmd.extend(["--entrypoint", self.entrypoint])
+        worker_env = {
+            **os.environ,
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            env=worker_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        resp_queue = queue.Queue()
+        stderr_chunks = []
+        stderr_lock = threading.Lock()
+        reader = threading.Thread(target=_worker_stdout_reader, args=(proc.stdout, resp_queue), daemon=True)
+        drainer = threading.Thread(
+            target=_worker_stderr_drainer, args=(proc.stderr, stderr_chunks, stderr_lock), daemon=True
+        )
+        reader.start()
+        drainer.start()
+        self._proc = proc
+        self._resp_queue = resp_queue
+        self._stderr_chunks = stderr_chunks
+        self._stderr_lock = stderr_lock
+        self._reader = reader
+        self._drainer = drainer
+        self._call_count = 0
+        self._owner_pid = os.getpid()
+
+    def run(self, argv, *, cwd, env, timeout=None):
+        str_argv = [str(a) for a in argv]
+        if self.cold_spawn:
+            self.last_pid = None
+            if self.entrypoint:
+                cmd = [sys.executable, "-B", str(CLI_WORKER_SCRIPT), "--oneshot", "--entrypoint", self.entrypoint, "--", *str_argv]
+            else:
+                cmd = [sys.executable, "-B", "-m", "xxn_lite_loop", *str_argv]
+            return subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=timeout,
+            )
+
+        display_cmd = [sys.executable, "-B", "-m", "xxn_lite_loop", *str_argv]
+        req_cwd = os.fspath(cwd)
+        req_env = {str(k): str(v) for k, v in env.items()}
+
+        with self._lock:
+            self._ensure_started_locked()
+            self._req_seq += 1
+            req_id = self._req_seq
+            req_bytes = (
+                json.dumps(
+                    {"id": req_id, "argv": str_argv, "cwd": req_cwd, "env": req_env, "stdin": ""},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            worker_pid = self._proc.pid
+            try:
+                self._proc.stdin.write(req_bytes)
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                if self._call_count > 0:
+                    self._terminate_locked(graceful=False)
+                    self._ensure_started_locked()
+                    worker_pid = self._proc.pid
+                    self._proc.stdin.write(req_bytes)
+                    self._proc.stdin.flush()
+                else:
+                    rc, stderr_text = self._terminate_locked(graceful=False)
+                    self.last_pid = worker_pid
+                    if rc is not None and rc != 0:
+                        return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
+                    raise RuntimeError(f"CLI worker (pid={worker_pid}) died before accepting request: {stderr_text!r}")
+
+            try:
+                raw_resp = self._resp_queue.get(timeout=timeout)
+            except queue.Empty as exc:
+                self._terminate_locked(graceful=False)
+                self.last_pid = worker_pid
+                raise subprocess.TimeoutExpired(cmd=display_cmd, timeout=0.0 if timeout is None else timeout) from exc
+
+            if raw_resp is None:
+                rc, stderr_text = self._terminate_locked(graceful=False)
+                self.last_pid = worker_pid
+                if rc is not None and rc != 0:
+                    return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
+                raise RuntimeError(f"CLI worker (pid={worker_pid}) exited with code 0 without response: {stderr_text!r}")
+
+            try:
+                resp = json.loads(raw_resp.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                self._terminate_locked(graceful=False)
+                raise RuntimeError(f"Corrupted protocol frame from CLI worker: {raw_resp!r}") from exc
+            if resp.get("id") != req_id:
+                self._terminate_locked(graceful=False)
+                raise RuntimeError(f"Protocol id mismatch: expected {req_id}, got {resp.get('id')!r}")
+
+            self.last_pid = int(resp.get("pid", worker_pid))
+            self._call_count += 1
+            if self._call_count >= self.max_calls:
+                self._terminate_locked(graceful=True)
+
+            if "os_error" in resp:
+                err_obj = resp["os_error"]
+                raise OSError(err_obj.get("errno"), err_obj.get("strerror", "OS error"), err_obj.get("filename"))
+
+            return subprocess.CompletedProcess(
+                display_cmd,
+                int(resp["rc"]),
+                stdout=str(resp.get("stdout", "")),
+                stderr=str(resp.get("stderr", "")),
+            )
+
+    def close(self):
+        with self._lock:
+            self._terminate_locked(graceful=True)
+
+
+_PROCESS_CLI_WORKER = None
+_PROCESS_CLI_WORKER_PID = None
+_PROCESS_CLI_WORKER_CONFIG = None
+_PROCESS_ATEXIT_PID = None
+
+
+def _close_process_cli_worker():
+    global _PROCESS_CLI_WORKER, _PROCESS_CLI_WORKER_PID, _PROCESS_CLI_WORKER_CONFIG
+    worker = _PROCESS_CLI_WORKER
+    owner_pid = _PROCESS_CLI_WORKER_PID
+    if worker is not None and owner_pid == os.getpid():
+        _PROCESS_CLI_WORKER = None
+        _PROCESS_CLI_WORKER_PID = None
+        _PROCESS_CLI_WORKER_CONFIG = None
+        worker.close()
+
+
+def _get_process_cli_worker(*, cold_spawn=False, max_calls=None):
+    global _PROCESS_CLI_WORKER, _PROCESS_CLI_WORKER_PID, _PROCESS_CLI_WORKER_CONFIG, _PROCESS_ATEXIT_PID
+    cur_pid = os.getpid()
+    eff_max = _resolve_cli_worker_max_calls(max_calls)
+    desired_cfg = (bool(cold_spawn), eff_max)
+    if (
+        _PROCESS_CLI_WORKER is not None
+        and _PROCESS_CLI_WORKER_PID == cur_pid
+        and _PROCESS_CLI_WORKER_CONFIG == desired_cfg
+    ):
+        return _PROCESS_CLI_WORKER
+    if _PROCESS_CLI_WORKER is not None and _PROCESS_CLI_WORKER_PID == cur_pid:
+        _PROCESS_CLI_WORKER.close()
+    _PROCESS_CLI_WORKER = _ExploreCliWorker(max_calls=eff_max, cold_spawn=bool(cold_spawn))
+    _PROCESS_CLI_WORKER_PID = cur_pid
+    _PROCESS_CLI_WORKER_CONFIG = desired_cfg
+    if _PROCESS_ATEXIT_PID != cur_pid:
+        atexit.register(_close_process_cli_worker)
+        _PROCESS_ATEXIT_PID = cur_pid
+    return _PROCESS_CLI_WORKER
+
+
 class World:
-    def __init__(self, path, deadline, capacity=None):
+    def __init__(self, path, deadline, capacity=None, *, cold_spawn=False, cli_worker=None):
         self.path = path
         self.issues = (ISSUE,) if capacity is None else (ISSUE, f"{REPO}#2")
         self.config = {"owner": OWNER, "repos": [REPO]}
@@ -204,6 +522,8 @@ class World:
         self.stats = Counter()
         self.alerts = []
         self.late_deliveries = set()
+        self._cold_spawn = bool(cold_spawn)
+        self._cli_worker = cli_worker
 
     def issue_rows(self):
         return self.forge.data["repos"].get(REPO, {}).get("issues", {}).values()
@@ -222,9 +542,9 @@ class World:
         merged_before = ({row["number"]: set(row["merged_prs"]) for row in self.issue_rows()}
                          if command == "merge" else {})
         try:
-            result = subprocess.run(
-                [sys.executable, "-B", "-m", "xxn_lite_loop", "--store", str(self.forge.path),
-                 "--config", str(self.path / "config.json"), *argv],
+            worker = self._cli_worker or _get_process_cli_worker(cold_spawn=self._cold_spawn)
+            result = worker.run(
+                ["--store", str(self.forge.path), "--config", str(self.path / "config.json"), *argv],
                 cwd=directory,
                 env={
                     **os.environ,
@@ -233,7 +553,7 @@ class World:
                     "PYTHONIOENCODING": "utf-8",
                     "PYTHONDONTWRITEBYTECODE": "1",
                 },
-                capture_output=True, text=True, encoding="utf-8", timeout=min(15, remaining),
+                timeout=min(15, remaining),
             )
         except subprocess.TimeoutExpired as exc:
             if monotonic() >= self.deadline:
@@ -1724,11 +2044,15 @@ def patch_campaigns(quick):
 
 def run_campaign(job):
     _configure_utf8_stdio()
-    root, campaign, deadline = job
+    if len(job) == 3:
+        root, campaign, deadline = job
+        cold_spawn = _is_cold_spawn_enabled(False)
+    else:
+        root, campaign, deadline, cold_spawn = job
     path = Path(root).resolve() / campaign.name
     path.mkdir()
     started = monotonic()
-    result = Search(World(path, deadline, campaign.capacity), campaign).run()
+    result = Search(World(path, deadline, campaign.capacity, cold_spawn=cold_spawn), campaign).run()
     result["seconds"] = monotonic() - started
     if os.environ.get("LOOP_EXPLORE_PROGRESS"):
         first = sorted(result["findings"], key=lambda finding: len(finding[2]))[:3]
@@ -1785,7 +2109,6 @@ def show_result(results, elapsed, limits):
 
 CI_MAX_EXHAUSTIVE_JOBS = 15
 LOCAL_MAX_EXHAUSTIVE_JOBS = 4
-_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def default_exhaustive_jobs(
@@ -1829,6 +2152,11 @@ def main(argv=None):
     )
     parser.add_argument("--seconds", type=int, help="wall clock budget")
     parser.add_argument("--campaign", action="append", help="run only named checkpoints")
+    parser.add_argument(
+        "--cold-spawn",
+        action="store_true",
+        help="disable rotating CLI worker and spawn a fresh subprocess per CLI call",
+    )
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument("--baseline-host", action="store_true", help="only the baseline scenarios with the R5 host")
     suites.add_argument("--host-races", action="store_true", help="only the independent host/Git race suite")
@@ -1840,6 +2168,11 @@ def main(argv=None):
             parser.error(str(exc))
     else:
         resolved_jobs = args.jobs
+    try:
+        _resolve_cli_worker_max_calls()
+    except ValueError as exc:
+        parser.error(str(exc))
+    cold_spawn = _is_cold_spawn_enabled(args.cold_spawn)
     all_specs = [] if args.host_races else campaigns(args.quick)
     if not args.baseline_host and (not args.quick or args.host_races):
         all_specs += host_campaigns()
@@ -1852,9 +2185,12 @@ def main(argv=None):
     start = monotonic()
     with TemporaryDirectory(prefix="loop-r5-bfs-") as root:
         ordered = specs if resolved_jobs == 1 else sorted(specs, key=lambda spec: spec.rollout_cap, reverse=True)
-        jobs = [(root, spec, start + seconds) for spec in ordered]
+        jobs = [(root, spec, start + seconds, cold_spawn) for spec in ordered]
         if resolved_jobs == 1:
-            results = [run_campaign(job) for job in jobs]
+            try:
+                results = [run_campaign(job) for job in jobs]
+            finally:
+                _close_process_cli_worker()
         else:
             with ProcessPoolExecutor(max_workers=min(resolved_jobs, len(specs))) as pool:
                 results = list(pool.map(run_campaign, jobs))

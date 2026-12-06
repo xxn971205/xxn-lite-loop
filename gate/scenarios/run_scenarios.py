@@ -34,6 +34,12 @@ from gate.checker.indep_checker import (
     check_after_next,
     check_after_write,
 )
+from gate.cli_worker import (
+    RotatingCliWorker,
+    get_shared_worker,
+    is_cold_spawn_enabled,
+    resolve_max_calls,
+)
 from xxn_lite_loop.engine import fold_issue
 from xxn_lite_loop.schema import parse_comment_record
 from xxn_lite_loop.store import FakeForge
@@ -268,9 +274,15 @@ class Harness:
     """Isolated temp workspace invoking loop.py as a real CLI using real os.getcwd() & XXN_LOOP_HOME,
     with unconditional framework-level checker hooks."""
 
-    def __init__(self, tmpdir: Path, scenario_id: str = "") -> None:
+    def __init__(
+        self,
+        tmpdir: Path,
+        scenario_id: str = "",
+        cli_worker: RotatingCliWorker | None = None,
+    ) -> None:
         self.dir = tmpdir
         self.scenario_id = scenario_id
+        self.cli_worker = cli_worker
         self.store = tmpdir / "forge.json"
         self.forge = FakeForge(self.store)
         self.config = tmpdir / ".loop-config.json"
@@ -357,8 +369,7 @@ class Harness:
         pre_snap = _snapshot_comments(self.store)
         pre_bodies = _snapshot_bodies(self.store)
         pre_prs = _snapshot_prs(self.store)
-        cmd = [sys.executable, "-m", "xxn_lite_loop", "--store", str(self.store), "--config", str(self.config)]
-        cmd += list(args)
+        cli_args = ["--store", str(self.store), "--config", str(self.config), *args]
         env = {
             **os.environ,
             "XXN_LOOP_HOME": str(self.loop_home),
@@ -372,14 +383,8 @@ class Harness:
         pre_intents = _snapshot_intents(home_raw)
         pre_log = _snapshot_write_log(home_raw)
         target_cwd = self._resolve_target_cwd(cwd_role, real_cwd)
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-            cwd=str(target_cwd),
-        )
+        worker = self.cli_worker or get_shared_worker()
+        proc = worker.run(cli_args, cwd=target_cwd, env=env)
 
         # Unconditional framework-level checker hook on EVERY CLI call (read-only & write) — ZERO exemptions!
         if not _skip_indep_checker():
@@ -3174,11 +3179,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Run the 23 curated core scenarios for fast cross-platform gating.",
     )
     parser.add_argument(
+        "--cold-spawn",
+        action="store_true",
+        help="Disable rotating CLI worker and spawn a fresh subprocess per CLI call.",
+    )
+    parser.add_argument(
         "filters",
         nargs="*",
         help="Optional scenario IDs to run (e.g. S1 R5-P2).",
     )
     args = parser.parse_args(argv)
+    try:
+        max_calls = resolve_max_calls()
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from gate.scenarios.r2_scenarios import R2_SCENARIOS
     from gate.scenarios.r4_scenarios import R4_SCENARIOS
@@ -3205,31 +3219,33 @@ def main(argv: list[str] | None = None) -> int:
     blocked = 0
     failed = 0
     inv_violations: list[tuple[str, str, str, str]] = []
-    for sid, desc, fn in all_scenarios:
-        with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_") as td:
-            h = Harness(Path(td), scenario_id=sid)
-            try:
-                fn(h)
-                print(f"[PASS] {sid}: {desc}")
-                passed += 1
-            except BlockedDocError as exc:
-                print(f"[BLOCKED-DOC] {sid}: {desc}")
-                print(f"              {exc}")
-                blocked += 1
-            except CheckerViolation as exc:
-                print(f"[FAIL] {sid}: {desc}")
-                print(f"       CheckerViolation: {exc}")
-                inv_violations.append((sid, "CHECKER", "", str(exc)))
-                failed += 1
-            except Exception as exc:
-                if type(exc).__name__ == "BlockedDocError":
+    cold_spawn = is_cold_spawn_enabled(args.cold_spawn)
+    with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
+        for sid, desc, fn in all_scenarios:
+            with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_") as td:
+                h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
+                try:
+                    fn(h)
+                    print(f"[PASS] {sid}: {desc}")
+                    passed += 1
+                except BlockedDocError as exc:
                     print(f"[BLOCKED-DOC] {sid}: {desc}")
                     print(f"              {exc}")
                     blocked += 1
-                    continue
-                print(f"[FAIL] {sid}: {desc}")
-                print(f"       {type(exc).__name__}: {exc}")
-                failed += 1
+                except CheckerViolation as exc:
+                    print(f"[FAIL] {sid}: {desc}")
+                    print(f"       CheckerViolation: {exc}")
+                    inv_violations.append((sid, "CHECKER", "", str(exc)))
+                    failed += 1
+                except Exception as exc:
+                    if type(exc).__name__ == "BlockedDocError":
+                        print(f"[BLOCKED-DOC] {sid}: {desc}")
+                        print(f"              {exc}")
+                        blocked += 1
+                        continue
+                    print(f"[FAIL] {sid}: {desc}")
+                    print(f"       {type(exc).__name__}: {exc}")
+                    failed += 1
     orig_n = len(SCENARIOS)
     r2_n = len(R2_SCENARIOS)
     r4_n = len(R4_SCENARIOS)
