@@ -32,14 +32,15 @@ _SUDO_VALUE_OPTS = frozenset({
     "-T", "--command-timeout", "-U", "--other-user", "-R", "--chroot", "-D", "--chdir",
 })
 _LOOP_PY_MODULES = frozenset({"xxn_lite_loop", "xxn_lite_loop.cli", "xxn_lite_loop.loop"})
-_XARGS_SHORT_VAL_OPTS = frozenset({"I", "L", "n", "P", "s", "E", "e", "d", "a", "J", "R", "S"})
+_XARGS_SHORT_VAL_OPTS = frozenset({"I", "L", "n", "P", "s", "E", "d", "a", "J", "R", "S"})
 _XARGS_SHORT_BOOL_OPTS = frozenset({"0", "r", "t", "p", "x", "o"})
 _XARGS_LONG_VAL_OPTS = frozenset({
-    "--replace", "--max-args", "--max-lines", "--max-procs", "--max-chars",
-    "--eof", "--delimiter", "--arg-file", "--process-slot-var",
+    "--max-args", "--max-lines", "--max-procs", "--max-chars",
+    "--delimiter", "--arg-file", "--process-slot-var",
 })
 _XARGS_LONG_BOOL_OPTS = frozenset({
     "--null", "--no-run-if-empty", "--verbose", "--interactive", "--exit", "--open-tty",
+    "--replace", "--eof",
 })
 
 
@@ -105,12 +106,50 @@ def is_balanced_outer_parens(seg: str, shell: str = "auto") -> bool:
     return len(seg) >= 2 and seg[0] == "(" and seg[-1] == ")" and _scan_paren_body(seg, 1, shell) == len(seg) - 1
 
 
+def _parse_heredoc_delim(text: str, pos: int) -> tuple[str, bool, int] | None:
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n or text[pos] in ("\n", ";", "|", "&", "<", ">", "(", ")"):
+        return None
+    buf: list[str] = []
+    quoted = False
+    quote: str | None = None
+    while pos < n:
+        ch = text[pos]
+        if quote:
+            if ch == quote:
+                quote = None
+                pos += 1
+                continue
+            buf.append(ch)
+            pos += 1
+            continue
+        if ch in (" ", "\t", "\n", ";", "|", "&", "<", ">", "(", ")"):
+            break
+        if ch in ('"', "'"):
+            quoted = True
+            quote = ch
+            pos += 1
+            continue
+        if ch == "\\" and pos + 1 < n and text[pos + 1] != "\n":
+            quoted = True
+            buf.append(text[pos + 1])
+            pos += 2
+            continue
+        buf.append(ch)
+        pos += 1
+    delim = "".join(buf)
+    return (delim, quoted, pos) if delim else None
+
+
 def _split_shell_segments(cmd_text: str) -> list[str]:
-    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`)."""
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`, `>|`, comments, and here-docs)."""
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
     segments: list[str] = []
     buf: list[str] = []
     in_quote: str | None = None
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     i, n = 0, len(normalized)
     while i < n:
         ch = normalized[i]
@@ -129,6 +168,10 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
                 i += 1
             i += 1
             continue
+        if ch == "#" and (i == 0 or normalized[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+            while i < n and normalized[i] != "\n":
+                i += 1
+            continue
         if ch == "$" and i + 1 < n and normalized[i + 1] == "(":
             end = _scan_paren_body(normalized, i + 2, "auto")
             if end is not None:
@@ -140,12 +183,45 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
+        if ch == "<" and i + 1 < n and normalized[i + 1] == "<":
+            if i + 2 < n and normalized[i + 2] == "<":
+                buf.append("<<<")
+                i += 3
+                continue
+            strip_tabs = i + 2 < n and normalized[i + 2] == "-"
+            op_len = 3 if strip_tabs else 2
+            parsed_hd = _parse_heredoc_delim(normalized, i + op_len)
+            if parsed_hd is not None:
+                delim, is_quoted, end_pos = parsed_hd
+                pending_heredocs.append((delim, strip_tabs, is_quoted))
+                buf.append(normalized[i:end_pos])
+                i = end_pos
+                continue
+        if ch == ">" and i + 1 < n and normalized[i + 1] == "|":
+            buf.append(">|")
+            i += 2
+            continue
         if ch in (";", "\n"):
             seg = "".join(buf).strip()
             if seg:
                 segments.append(seg)
             buf = []
             i += 1
+            if ch == "\n" and pending_heredocs:
+                for delim, strip_tabs, is_quoted in pending_heredocs:
+                    body_lines: list[str] = []
+                    while i < n:
+                        nl = normalized.find("\n", i)
+                        line = normalized[i:] if nl < 0 else normalized[i:nl]
+                        i = n if nl < 0 else nl + 1
+                        if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            break
+                        body_lines.append(line)
+                    if not is_quoted and body_lines:
+                        for inner in extract_command_substitutions("\n".join(body_lines), "posix"):
+                            if inner.strip():
+                                segments.append(inner.strip())
+                pending_heredocs.clear()
             continue
         if ch == "&" and i + 1 < n and normalized[i + 1] == "&":
             seg = "".join(buf).strip()
@@ -720,197 +796,3 @@ def unwrap_xargs_tokens(tokens: Sequence[str]) -> list[str]:
         break
     return list(tokens[j:])
 
-
-def _read_redir_target(seg: str, pos: int, shell: str) -> tuple[str, int]:
-    n = len(seg)
-    while pos < n and seg[pos] in (" ", "\t"):
-        pos += 1
-    buf: list[str] = []
-    quote: str | None = None
-    while pos < n:
-        ch = seg[pos]
-        if quote:
-            if quote == '"' and shell != "powershell" and ch == "\\" and pos + 1 < n:
-                buf.append(seg[pos + 1])
-                pos += 2
-                continue
-            if ch == quote:
-                quote = None
-                pos += 1
-                continue
-            buf.append(ch)
-            pos += 1
-            continue
-        if ch in (" ", "\t", "\n", ";", "|", "&", "<", ">", "(", ")"):
-            break
-        if ch in ('"', "'"):
-            quote = ch
-            pos += 1
-            continue
-        if shell != "powershell" and ch == "\\" and pos + 1 < n:
-            buf.append(seg[pos + 1])
-            pos += 2
-            continue
-        buf.append(ch)
-        pos += 1
-    return "".join(buf), pos
-
-
-def _is_safe_null_target(target: str, shell: str) -> bool:
-    if not target:
-        return False
-    low = target.lower()
-    if low in {"/dev/null", "nul", "nul:"}:
-        return True
-    if shell == "powershell" and low == "$null":
-        return True
-    return False
-
-
-def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
-    """Detect unquoted shell output redirections (`>`, `>>`, `>|`, `<>`, `&>`, `1>`, `2>`) except null sinks and fd dups."""
-    quote: str | None = None
-    i, n = 0, len(seg)
-    while i < n:
-        ch = seg[i]
-        if quote == "'":
-            if ch == "'":
-                if shell == "powershell" and i + 1 < n and seg[i + 1] == "'":
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-        if quote == '"':
-            if shell != "powershell" and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if shell == "powershell" and ch == "`" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "$" and i + 1 < n and seg[i + 1] == "(":
-                end = _scan_paren_body(seg, i + 2, shell)
-                if end is not None:
-                    i = end + 1
-                    continue
-            if ch == '"':
-                quote = None
-            i += 1
-            continue
-
-        if shell != "powershell" and ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if shell in ("powershell", "auto") and ch == "`" and i + 1 < n and seg[i + 1] in (">", "<"):
-            i += 2
-            continue
-        if shell in ("cmd", "auto") and ch == "^" and i + 1 < n and seg[i + 1] in (">", "<"):
-            i += 2
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and seg[i + 1] == "(":
-            end = _scan_paren_body(seg, i + 2, shell)
-            if end is not None:
-                i = end + 1
-                continue
-
-        op: str | None = None
-        op_end = i
-        if ch == "<":
-            if i + 1 < n and seg[i + 1] == ">":
-                op, op_end = "<>", i + 2
-            elif i + 1 < n and seg[i + 1] == "<":
-                i += 3 if (i + 2 < n and seg[i + 2] == "<") else 2
-                continue
-            else:
-                i += 1
-                continue
-        elif ch == "&" and i + 1 < n and seg[i + 1] == ">":
-            if i + 2 < n and seg[i + 2] == ">":
-                op, op_end = "&>>", i + 3
-            else:
-                op, op_end = "&>", i + 2
-        elif ch == ">":
-            if i + 1 < n and seg[i + 1] == ">":
-                op, op_end = ">>", i + 2
-            elif i + 1 < n and seg[i + 1] == "|":
-                op, op_end = ">|", i + 2
-            elif i + 1 < n and seg[i + 1] == "&":
-                op, op_end = ">&", i + 2
-            else:
-                op, op_end = ">", i + 1
-
-        if op is not None:
-            target, next_i = _read_redir_target(seg, op_end, shell)
-            if op == ">&" and (target == "-" or target.isdigit()):
-                i = next_i
-                continue
-            if _is_safe_null_target(target, shell):
-                i = next_i
-                continue
-            return f"{op} {target}".strip()
-        i += 1
-    return None
-
-
-def is_inplace_sed_or_perl(exe: str, args: Sequence[str]) -> bool:
-    """Return True if `sed` or `perl` is invoked with `-i` / `--in-place`."""
-    if exe == "sed":
-        val_long = {"--expression", "--file"}
-        val_short = {"e", "f"}
-        i, n = 0, len(args)
-        while i < n:
-            tok = args[i]
-            if tok == "--":
-                break
-            if tok == "--in-place" or tok.startswith("--in-place="):
-                return True
-            if tok in val_long:
-                i += 2 if i + 1 < n else 1
-                continue
-            if any(tok.startswith(f"{o}=") for o in val_long):
-                i += 1
-                continue
-            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-                consumed_next = False
-                for ci, ch in enumerate(tok[1:], start=1):
-                    if ch == "i":
-                        return True
-                    if ch in val_short:
-                        if ci == len(tok) - 1 and i + 1 < n:
-                            consumed_next = True
-                        break
-                i += 2 if consumed_next else 1
-                continue
-            i += 1
-        return False
-
-    if exe == "perl":
-        val_short = {"e", "E", "I", "M", "m", "F", "0", "x", "d", "D"}
-        i, n = 0, len(args)
-        while i < n:
-            tok = args[i]
-            if tok == "--":
-                break
-            if tok == "--in-place" or tok.startswith("--in-place="):
-                return True
-            if not tok.startswith("-") or tok == "-":
-                break
-            if tok.startswith("--"):
-                i += 1
-                continue
-            consumed_next = False
-            for ci, ch in enumerate(tok[1:], start=1):
-                if ch == "i":
-                    return True
-                if ch in val_short:
-                    if ci == len(tok) - 1 and i + 1 < n:
-                        consumed_next = True
-                    break
-            i += 2 if consumed_next else 1
-        return False
-
-    return False

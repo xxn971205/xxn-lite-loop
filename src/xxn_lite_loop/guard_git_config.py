@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -46,19 +47,8 @@ def _split_git_config_key(key: str) -> tuple[str, str | None, str] | None:
 
 
 def extract_env_git_configs(env_map: Mapping[str, str]) -> list[tuple[str, str]]:
-    """Extract `(key, value)` config overrides from `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_KEY_*`."""
+    """Extract `(key, value)` config overrides in native Git precedence order (`GIT_CONFIG_KEY_*` then `GIT_CONFIG_PARAMETERS`)."""
     entries: list[tuple[str, str]] = []
-
-    raw_params = env_map.get("GIT_CONFIG_PARAMETERS", "")
-    if raw_params and raw_params.strip():
-        try:
-            parts = shlex.split(raw_params, posix=True)
-        except ValueError:
-            parts = raw_params.split()
-        for item in parts:
-            k, sep, v = item.partition("=")
-            if k.strip():
-                entries.append((k, v if sep else "true"))
 
     raw_count = env_map.get("GIT_CONFIG_COUNT")
     parsed_count: int | None = None
@@ -83,6 +73,17 @@ def extract_env_git_configs(env_map: Mapping[str, str]) -> list[tuple[str, str]]
                 indexed.append((int(m.group(1)), env_v))
         for idx, k in sorted(indexed):
             entries.append((k, env_map.get(f"GIT_CONFIG_VALUE_{idx}", "")))
+
+    raw_params = env_map.get("GIT_CONFIG_PARAMETERS", "")
+    if raw_params and raw_params.strip():
+        try:
+            parts = shlex.split(raw_params, posix=True)
+        except ValueError:
+            parts = raw_params.split()
+        for item in parts:
+            k, sep, v = item.partition("=")
+            if k.strip():
+                entries.append((k, v if sep else "true"))
 
     return entries
 
@@ -196,16 +197,21 @@ def _is_readonly_git_config(args: Sequence[str]) -> bool:
         return False
     if not has_ro and first_pre_dd_pos in ro_subcmds:
         return True
-    return has_ro or (has_info and len(positionals) <= 1)
+    return has_ro or (has_info and len(positionals) <= 1) or len(positionals) == 1
 
 
-def evaluate_working_git_config_write(args: Sequence[str]) -> tuple[bool, str, str]:
-    """Block global/system/external-file and high-risk key writes in working-session `git config`."""
+def evaluate_working_git_config_write(
+    args: Sequence[str],
+    *,
+    effective_env: Mapping[str, str] | None = None,
+) -> tuple[bool, str, str]:
+    """Block global/system/external-file, interactive edit, and high-risk key writes in working-session `git config`."""
     if _is_readonly_git_config(args):
         return True, "放行", ""
 
     val_opts = {"--blob", "--type", "--default", "--value", "--comment"}
     section_op = False
+    has_explicit_local = False
     positionals: list[str] = []
     first_pre_dd_pos: str | None = None
     i, end_opts = 0, False
@@ -216,6 +222,16 @@ def evaluate_working_git_config_write(args: Sequence[str]) -> tuple[bool, str, s
             i += 1
             continue
         if not end_opts:
+            if tok in {"-e", "--edit"}:
+                return (
+                    False,
+                    f"工作会话禁止交互编辑 Git 配置（git config {tok}）",
+                    "禁止通过交互编辑器修改 Git 配置，仅允许读取配置或直接设置常规本地键（如 user.name）",
+                )
+            if tok in {"--local", "--worktree"}:
+                has_explicit_local = True
+                i += 1
+                continue
             if tok in {"--global", "--system"}:
                 return (
                     False,
@@ -240,18 +256,40 @@ def evaluate_working_git_config_write(args: Sequence[str]) -> tuple[bool, str, s
                 continue
             if tok.startswith("-"):
                 if not tok.startswith("--") and len(tok) > 1:
-                    if "f" in tok[1:]:
-                        return (
-                            False,
-                            "工作会话禁止写入外部 Git 配置文件（git config -f/--file）",
-                            "仅允许读取配置或修改当前仓库的常规本地配置",
-                        )
+                    for ch in tok[1:]:
+                        if ch == "f":
+                            return (
+                                False,
+                                "工作会话禁止写入外部 Git 配置文件（git config -f/--file）",
+                                "仅允许读取配置或修改当前仓库的常规本地配置",
+                            )
+                        if ch == "e":
+                            return (
+                                False,
+                                f"工作会话禁止交互编辑 Git 配置（git config {tok}）",
+                                "禁止通过交互编辑器修改 Git 配置，仅允许读取配置或直接设置常规本地键（如 user.name）",
+                            )
                 i += 1
                 continue
             if first_pre_dd_pos is None:
                 first_pre_dd_pos = tok.lower()
         positionals.append(tok)
         i += 1
+
+    if first_pre_dd_pos == "edit":
+        return (
+            False,
+            "工作会话禁止交互编辑 Git 配置（git config edit）",
+            "禁止通过交互编辑器修改 Git 配置，仅允许读取配置或直接设置常规本地键（如 user.name）",
+        )
+
+    env_map = os.environ if effective_env is None else effective_env
+    if not has_explicit_local and env_map.get("GIT_CONFIG", "").strip():
+        return (
+            False,
+            "工作会话禁止通过 GIT_CONFIG 环境变量写入外部 Git 配置文件",
+            "仅允许读取配置或修改当前仓库的常规本地配置（请勿通过 GIT_CONFIG 指定外部文件）",
+        )
 
     write_subcmds = {"set", "unset", "rename-section", "remove-section", "edit"}
     key_positionals = positionals

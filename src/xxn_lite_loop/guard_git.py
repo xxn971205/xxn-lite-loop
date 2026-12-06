@@ -676,7 +676,7 @@ def evaluate_git_command(
             return False, f"跟进会话禁止执行写 Git 命令（git {sub}）", "跟进会话只允许只读 Git 查询（status/log/diff/show 等），严禁修改仓库或推送代码"
 
     if sub == "config" and role in {"阶段", "修复", "复盘", "裁决", None}:
-        ok_cfg, reason_cfg, hint_cfg = evaluate_working_git_config_write(sub_args)
+        ok_cfg, reason_cfg, hint_cfg = evaluate_working_git_config_write(sub_args, effective_env=effective_env)
         if not ok_cfg:
             return False, reason_cfg, hint_cfg
 

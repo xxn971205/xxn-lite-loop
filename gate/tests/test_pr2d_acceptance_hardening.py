@@ -324,11 +324,17 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             ("git status > /dev/null", "auto"),
             ("git status 2>/dev/null", "auto"),
             ("git status 1> /dev/null 2>&1", "auto"),
+            ("printf ok >| /dev/null", "posix"),
+            ("git status >| /dev/null", "posix"),
+            ("git status # a > b", "posix"),
+            ("cat <<'EOF'\na > b\nEOF", "posix"),
+            ("cat <<EOF\na > b\nEOF", "posix"),
             ("git log 2>&1 | head -n 5", "auto"),
             ("echo hi >&2", "auto"),
             ("echo hi 2>&-", "auto"),
-            ("git status > NUL", "auto"),
-            ("git status 2>NUL", "auto"),
+            ("git status > NUL", "cmd"),
+            ("git status 2>NUL", "powershell"),
+            ("git status > $null", "powershell"),
             ("echo 'a > b'", "auto"),
             ('echo "a > b"', "auto"),
             ("grep 'foo > bar' README.md", "auto"),
@@ -339,6 +345,16 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             with self.subTest(allowed=cmd):
                 ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=sh)
                 self.assertTrue(ok, f"Follow must allow {cmd!r}, got reason={reason}")
+
+        # POSIX treats `NUL` as a regular filename (must block); unquoted heredoc with `$(...)` must block
+        for cmd, sh in [
+            ("git status > NUL", "posix"),
+            ("git status 2>NUL", "posix"),
+            ("cat <<EOF\n$(git push origin main)\nEOF", "posix"),
+        ]:
+            with self.subTest(posix_blocked=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=sh)
+                self.assertFalse(ok, f"Follow must block {cmd!r} under {sh}, got reason={reason}")
 
     def test_follow_filesystem_write_commands_blocked_and_readonly_allowed(self) -> None:
         blocked_fs_cmds = [
@@ -376,8 +392,15 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             "perl -pi -e 's/a/b/' file.txt",
             "perl -i.bak -pe 's/a/b/' file.txt",
             "perl --in-place -pe 's/a/b/' file.txt",
+            "perl -0 -i -pe 's/a/b/' file.txt",
+            "perl -0777i -pe 's/a/b/' file.txt",
+            "patch --dry-run -o out.txt -p0 < fix.diff",
+            "patch --dry-run -r rej.txt -p0 < fix.diff",
             "env touch wrapped.txt",
             "printf x | xargs rm",
+            "printf x | xargs --replace git push origin main",
+            "printf x | xargs --eof git push origin main",
+            "printf x | xargs -e git push origin main",
             "echo $(touch sub.txt)",
         ]
         for cmd in blocked_fs_cmds:
@@ -396,9 +419,14 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             "diff a.txt b.txt",
             "echo hello",
             "printf '%s\\n' hello",
+            "patch --dry-run -p0 < fix.diff",
+            "patch --check -p1 < fix.diff",
+            "patch -C -p1 < fix.diff",
+            "patch --dry-run -r /dev/null -p1 < fix.diff",
             "sed -n '1,10p' file.txt",
             "sed -e 's/foo/bar/i' file.txt",
             "perl -e 'print 1'",
+            "perl -0777 -pe 's/a/b/i' file.txt",
             "perl -I/tmp/dir -e 'print 1'",
             "perl -pe 's/a/b/i' file.txt",
             "git log -n 5",
@@ -423,6 +451,63 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             with self.subTest(stage_allowed=cmd):
                 ok, reason, _ = evaluate_guard_command(cmd, role="阶段")
                 self.assertTrue(ok, f"Stage must still allow {cmd!r}, got reason={reason}")
+
+    def test_r1_regressions_git_config_reads_edits_env_alias_precedence_and_xargs_optional_opts(self) -> None:
+        # 1. Implicit single-key git config reads allowed in both 阶段 and 跟进
+        for role in ("阶段", "跟进"):
+            for cmd in (
+                "git config --global user.name",
+                "git config --file /tmp/ext.gitconfig user.name",
+                "git config -f /tmp/ext.gitconfig user.email",
+                "git config --system core.editor",
+            ):
+                with self.subTest(ro_cfg=cmd, role=role):
+                    ok, reason, _ = evaluate_guard_command(cmd, role=role)
+                    self.assertTrue(ok, f"{role} must allow read-only {cmd!r}, got reason={reason}")
+
+        # 2. Interactive git config edit & GIT_CONFIG env external write blocked in 阶段
+        for cmd in (
+            "git config -e",
+            "git config --edit",
+            "git config --local --edit",
+            "git config edit",
+            "env GIT_CONFIG=/tmp/ext.gitconfig git config user.name evil",
+        ):
+            with self.subTest(blocked_cfg=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="阶段")
+                self.assertFalse(ok, f"Stage must block {cmd!r}, got reason={reason}")
+
+        # Explicit --local overrides GIT_CONFIG for benign local key
+        ok_loc, reason_loc, _ = evaluate_guard_command(
+            "env GIT_CONFIG=/tmp/ext.gitconfig git config --local user.name dev",
+            role="阶段",
+        )
+        self.assertTrue(ok_loc, f"Explicit --local benign write should be allowed: {reason_loc}")
+
+        # 3. Git alias precedence: GIT_CONFIG_PARAMETERS overrides GIT_CONFIG_KEY_* (matching native Git)
+        ok_ro_wins, reason_ro, _ = evaluate_guard_command(
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.st GIT_CONFIG_VALUE_0='commit -m bad' "
+            "GIT_CONFIG_PARAMETERS=\"'alias.st=status --short'\" git st",
+            role="跟进",
+        )
+        self.assertTrue(ok_ro_wins, f"GIT_CONFIG_PARAMETERS read-only alias must win: {reason_ro}")
+
+        ok_wr_wins, reason_wr, _ = evaluate_guard_command(
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.st GIT_CONFIG_VALUE_0='status --short' "
+            "GIT_CONFIG_PARAMETERS=\"'alias.st=push origin main'\" git st",
+            role="阶段",
+        )
+        self.assertFalse(ok_wr_wins, f"GIT_CONFIG_PARAMETERS dangerous push alias must win: {reason_wr}")
+
+        # 4. GNU xargs optional-value flags (--replace / --eof / -e) must NOT swallow the executable name
+        for cmd in (
+            "printf x | xargs --replace git push origin main",
+            "printf x | xargs --eof git push origin main",
+            "printf x | xargs -e git push origin main",
+        ):
+            with self.subTest(xargs_opt=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="阶段")
+                self.assertFalse(ok, f"Stage must block {cmd!r}, got reason={reason}")
 
 
 class TestDefect4DoctorToolProbeEnv(unittest.TestCase):

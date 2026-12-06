@@ -25,6 +25,12 @@ from .guard_http import (
     parse_http_client_command,
     parse_http_client_requests,
 )
+from .guard_follow import (
+    FOLLOW_FS_WRITE_EXES as _FOLLOW_FS_WRITE_EXES,
+    find_write_redirection,
+    is_inplace_sed_or_perl,
+    is_readonly_patch as _is_readonly_patch,
+)
 from .guard_shell import (
     _deescape_shell_text,
     _normalize_exe_name,
@@ -32,9 +38,7 @@ from .guard_shell import (
     _tokenize_segment,
     extract_command_substitutions,
     find_python_loop_sub_idx,
-    find_write_redirection,
     is_balanced_outer_parens,
-    is_inplace_sed_or_perl,
     is_python_exe,
     parse_start_process,
     resolve_relative_dir,
@@ -86,12 +90,6 @@ _LOOP_READONLY_CMDS = {
     "--help", "-h", "help",
 }
 _DESIGN_WRITE_FLAGS = ("--out", "--out-body", "--out-companion", "--companion-out")
-_FOLLOW_FS_WRITE_EXES = frozenset({
-    "touch", "rm", "rmdir", "mv", "cp", "mkdir", "chmod", "chown", "chgrp",
-    "ln", "dd", "truncate", "tee", "install", "patch", "mktemp",
-    "set-content", "add-content", "out-file", "new-item", "remove-item",
-    "move-item", "copy-item", "clear-content", "rename-item",
-})
 
 
 @dataclass(frozen=True)
@@ -626,6 +624,12 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
                 False,
                 f"跟进会话禁止执行写文件系统命令（{exe}）",
                 "跟进会话严格只读，只允许只读排查命令与 loop record follow",
+            )
+        if exe == "patch" and not _is_readonly_patch(tokens[1:]):
+            return (
+                False,
+                "跟进会话禁止执行写文件系统命令（patch）",
+                "跟进会话严格只读，patch 仅允许带 --dry-run/--check/-C 的只读预检且不得写输出文件",
             )
         if exe in {"sed", "perl"} and is_inplace_sed_or_perl(exe, tokens[1:]):
             return (
