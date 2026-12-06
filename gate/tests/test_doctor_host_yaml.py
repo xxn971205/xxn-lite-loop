@@ -165,6 +165,25 @@ class TestStandaloneYamlParser(unittest.TestCase):
         yaml_text = dump_host_yaml(profile)
         self.assertEqual(parse_yaml_document(yaml_text), profile)
 
+    def test_parse_yaml_document_reject_duplicate_keys_block_inline_and_list_item(self) -> None:
+        block_dup = "H7: false\nH7: true\n"
+        self.assertEqual(parse_yaml_document(block_dup), {"H7": True})
+        with self.assertRaises(ValidationError):
+            parse_yaml_document(block_dup, reject_duplicate_keys=True)
+
+        inline_dup = "{H7: false, H7: true}\n"
+        self.assertEqual(parse_yaml_document(inline_dup), {"H7": True})
+        with self.assertRaises(ValidationError):
+            parse_yaml_document(inline_dup, reject_duplicate_keys=True)
+
+        nested_inline_dup = "capabilities:\n  H7: { supported: false, supported: true }\n"
+        with self.assertRaises(ValidationError):
+            parse_yaml_document(nested_inline_dup, reject_duplicate_keys=True)
+
+        list_item_dup = "degradations:\n  - level: C\n    level: D\n"
+        with self.assertRaises(ValidationError):
+            parse_yaml_document(list_item_dup, reject_duplicate_keys=True)
+
 
 class TestHostCapabilitiesAndH3Probe(unittest.TestCase):
     def test_probe_cli_tools_uses_injected_probe(self) -> None:
@@ -305,6 +324,11 @@ class TestHostCapabilitiesAndH3Probe(unittest.TestCase):
             p_bad_top.write_text("capabilities:\n  H1: true\nextra: 1\n", encoding="utf-8")
             with self.assertRaises(ValidationError):
                 load_capabilities_file(p_bad_top)
+
+            p_bad_src_type = Path(tmp) / "bad_src_type.yaml"
+            p_bad_src_type.write_text("H1:\n  supported: true\n  source: []\n", encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                load_capabilities_file(p_bad_src_type)
 
 
 class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
@@ -652,6 +676,213 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
             lowered = content.lower()
             for tok in forbidden_tokens:
                 self.assertNotIn(tok, lowered, f"Forbidden host-specific token found in {label}")
+
+    def test_b1_real_executable_h3_probe_rejects_broken_git_shim(self) -> None:
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir(parents=True)
+        if os.name == "nt":
+            (fake_bin / "git.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="utf-8")
+            (fake_bin / "gh.cmd").write_text("@echo off\r\necho gh 2.0\r\nexit /b 0\r\n", encoding="utf-8")
+            sys_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+            fake_path = f"{fake_bin}{os.pathsep}{sys_root}\\System32"
+        else:
+            git_sh = fake_bin / "git"
+            git_sh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            git_sh.chmod(0o755)
+            gh_sh = fake_bin / "gh"
+            gh_sh.write_text("#!/bin/sh\necho gh 2.0\nexit 0\n", encoding="utf-8")
+            gh_sh.chmod(0o755)
+            fake_path = str(fake_bin)
+
+        env = self._clean_env(PATH=fake_path)
+        with mock.patch.dict(os.environ, env, clear=True):
+            rc, report = run_doctor(
+                config_path=self.missing_cfg,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIs(report["cli_tools"]["git"], False)
+        self.assertIs(report["cli_tools"]["gh"], True)
+        self.assertEqual(report["capabilities"]["H3"], {"supported": False, "source": "measured"})
+        self.assertEqual(report["host_status"], "ineligible")
+
+        # Also verify timeout / OSError in subprocess probe returns False cleanly
+        with (
+            mock.patch.object(doctor_mod.shutil, "which", return_value="/fake/git"),
+            mock.patch.object(
+                doctor_mod.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["/fake/git", "--version"], timeout=3),
+            ),
+        ):
+            self.assertIs(probe_cli_tools()["git"], False)
+
+    def test_b2_refresh_host_yaml_preserves_declared_h3_false_across_tool_outage(self) -> None:
+        env = self._clean_env()
+        base_caps = ["H1=true", "H2=true", "H4=true", "H6=true", "H9=true"]
+        with mock.patch.dict(os.environ, env, clear=True):
+            # Step 1: persist H3=false (source=declared)
+            rc1, rep1 = run_doctor(
+                config_path=self.missing_cfg,
+                cap_overrides=[*base_caps, "H3=false"],
+                write_host_yaml=True,
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(rc1, 1)
+            self.assertEqual(rep1["capabilities"]["H3"], {"supported": False, "source": "declared"})
+
+            # Step 2: gh/glab temporarily unavailable, refresh with --write-host-yaml -> MUST preserve declared!
+            rc2, rep2 = run_doctor(
+                config_path=self.missing_cfg,
+                write_host_yaml=True,
+                tool_probe=lambda t: "/bin/git" if t == "git" else None,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(rc2, 1)
+            self.assertEqual(rep2["capabilities"]["H3"], {"supported": False, "source": "declared"})
+            loaded2 = load_host_profile(self.loop_home)
+            assert loaded2 is not None
+            self.assertEqual(loaded2["capabilities"]["H3"], {"supported": False, "source": "declared"})
+
+            # Step 3: restore gh, run --strict-host -> MUST still see H3=false (declared) & ineligible rc=1!
+            rc3, rep3 = run_doctor(
+                config_path=self.missing_cfg,
+                strict_host=True,
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(rc3, 1)
+            self.assertIs(rep3["capabilities"]["H3"]["supported"], False)
+            self.assertEqual(rep3["capabilities"]["H3"]["source"], "declared")
+            self.assertEqual(rep3["host_status"], "ineligible")
+
+            # Step 4: explicit --cap H3=true / H3=unknown clears declared false when probe passes;
+            # --cap H3=true when probe fails still triggers B-8 measured failure.
+            for clear_cap in ("H3=true", "H3=unknown"):
+                rc_clear, rep_clear = run_doctor(
+                    config_path=self.missing_cfg,
+                    cap_overrides=[clear_cap],
+                    strict_host=True,
+                    tool_probe=_all_tools_ok,
+                    cwd=str(self.outside_dir),
+                    env=env,
+                )
+                self.assertEqual(rc_clear, 0)
+                self.assertEqual(rep_clear["capabilities"]["H3"], {"supported": True, "source": "measured"})
+                self.assertEqual(rep_clear["host_status"], "eligible")
+
+            rc_b8, rep_b8 = run_doctor(
+                config_path=self.missing_cfg,
+                cap_overrides=["H3=true"],
+                tool_probe=lambda t: "/bin/git" if t == "git" else None,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(rc_b8, 1)
+            self.assertEqual(rep_b8["capabilities"]["H3"], {"supported": False, "source": "measured"})
+
+    @unittest.skipIf(os.name == "nt", "POSIX-only simulated Windows XXN_LOOP_HOME read-only check")
+    def test_b3_readonly_doctor_on_posix_with_windows_loop_home_zero_gettempdir_and_zero_creat(self) -> None:
+        env = self._clean_env(XXN_LOOP_HOME=r"C:\Users\demo\.xxn-loop")
+        orig_os_open = os.open
+
+        def _forbid_o_creat(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if flags & os.O_CREAT:
+                raise AssertionError(f"readonly doctor must not O_CREAT: {path!r}")
+            return orig_os_open(path, flags, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("tempfile.gettempdir", side_effect=AssertionError("readonly doctor must not call gettempdir")),
+            mock.patch("os.open", side_effect=_forbid_o_creat),
+        ):
+            rc, report = run_doctor(
+                config_path=self.missing_cfg,
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertIsNone(load_host_profile())
+        self.assertEqual(rc, 0)
+        self.assertTrue(report["ok"])
+        self.assertIsNone(report["host_yaml_path"])
+        self.assertFalse(report["host_yaml_written"])
+
+    def test_b4_duplicate_keys_rejected_in_capabilities_yaml_inline_json_and_host_yaml(self) -> None:
+        env = self._clean_env()
+        cases = (
+            ("yaml_block_dup", "dup_block.yaml", "H7: false\nH7: true\n"),
+            ("yaml_inline_dup", "dup_inline.yaml", "{H7: false, H7: true}\n"),
+            ("json_dup", "dup.json", '{"H7": false, "H7": true}\n'),
+        )
+        for label, fname, content in cases:
+            with self.subTest(case=label):
+                cap_path = self.root / fname
+                cap_path.write_text(content, encoding="utf-8")
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(
+                        doctor_mod,
+                        "probe_cli_tools",
+                        return_value={"git": True, "uv": True, "gh": True, "glab": False},
+                    ),
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = loop_mod.main(
+                        ["--config", str(self.missing_cfg), "doctor", "--capabilities", str(cap_path)]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("duplicate", err_buf.getvalue().lower())
+
+        # Duplicate keys inside persisted host.yaml must also fail closed
+        (self.loop_home / "host.yaml").write_text(
+            "v: 1\ncapabilities:\n  H7: { supported: false, source: declared }\n  H7: { supported: true, source: declared }\n"
+            "host_status: unverified\nhost_eligible: null\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValidationError):
+            load_host_profile(self.loop_home)
+
+    def test_n1_load_host_profile_rejects_malformed_types_and_status_inconsistency(self) -> None:
+        all_unknown_caps = "\n".join(
+            f"  {c}: {{ supported: null, source: unknown }}" for c in ALL_CAPABILITIES
+        )
+        all_true_caps = "\n".join(
+            f"  {c}: {{ supported: true, source: declared }}" for c in ALL_CAPABILITIES
+        )
+        h4_h5_false_caps = "\n".join(
+            f"  {c}: {{ supported: {'false' if c in {'H4', 'H5'} else 'true'}, source: declared }}"
+            for c in ALL_CAPABILITIES
+        )
+        h1_false_caps = "\n".join(
+            f"  {c}: {{ supported: {'false' if c == 'H1' else 'null'}, source: {'declared' if c == 'H1' else 'unknown'} }}"
+            for c in ALL_CAPABILITIES
+        )
+        bad_profiles = (
+            ("host_status_list", f"v: 1\ncapabilities:\n{all_unknown_caps}\nhost_status: []\nhost_eligible: null\n"),
+            ("source_list", "v: 1\ncapabilities:\n  H1: { supported: true, source: [] }\nhost_status: unverified\nhost_eligible: null\n"),
+            ("supported_list", "v: 1\ncapabilities:\n  H1: { supported: [], source: declared }\nhost_status: unverified\nhost_eligible: null\n"),
+            ("degradations_non_list", f"v: 1\ncapabilities:\n{all_unknown_caps}\nhost_status: unverified\nhost_eligible: null\ndegradations: bad\n"),
+            ("all_unknown_claimed_eligible", f"v: 1\ncapabilities:\n{all_unknown_caps}\nhost_status: eligible\nhost_eligible: true\n"),
+            ("h4_h5_both_false_claimed_eligible", f"v: 1\ncapabilities:\n{h4_h5_false_caps}\nhost_status: eligible\nhost_eligible: true\n"),
+            ("h1_false_claimed_unverified", f"v: 1\ncapabilities:\n{h1_false_caps}\nhost_status: unverified\nhost_eligible: null\n"),
+            ("all_true_claimed_ineligible", f"v: 1\ncapabilities:\n{all_true_caps}\nhost_status: ineligible\nhost_eligible: false\n"),
+            ("all_true_claimed_unverified", f"v: 1\ncapabilities:\n{all_true_caps}\nhost_status: unverified\nhost_eligible: null\n"),
+        )
+        for label, body in bad_profiles:
+            with self.subTest(malformed=label):
+                case_dir = self.root / f"malformed-{label}"
+                case_dir.mkdir(parents=True, exist_ok=True)
+                (case_dir / "host.yaml").write_text(body, encoding="utf-8")
+                with self.assertRaises(ValidationError):
+                    load_host_profile(case_dir)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -102,9 +103,26 @@ def probe_windows_long_paths_enabled() -> bool | None:
         return None
 
 
-def probe_cli_tools(tool_probe: Callable[[str], str | None] | None = None) -> dict[str, bool]:
+def _default_tool_probe(name: str) -> bool:
+    exe = shutil.which(name)
+    if not exe:
+        return False
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def probe_cli_tools(tool_probe: Callable[[str], str | bool | None] | None = None) -> dict[str, bool]:
     """Probe availability of required/optional CLI tools in the active terminal PATH."""
-    probe = shutil.which if tool_probe is None else tool_probe
+    probe = _default_tool_probe if tool_probe is None else tool_probe
     return {tool: bool(probe(tool)) for tool in _CLI_TOOL_NAMES}
 
 
@@ -134,13 +152,27 @@ def _coerce_declared_cap_value(key: str, raw_val: Any) -> bool | None:
     if isinstance(raw_val, dict):
         if (set(raw_val.keys()) - {"supported", "source"}) or "supported" not in raw_val:
             raise ValidationError(f"能力 {key} 的对象结构非法（仅允许 supported 与可选 source），收到: {raw_val!r}")
-        if "source" in raw_val and raw_val["source"] not in _VALID_CAP_SOURCES:
+        if "source" in raw_val and (
+            not isinstance(raw_val["source"], str) or raw_val["source"] not in _VALID_CAP_SOURCES
+        ):
             raise ValidationError(f"能力 {key} 的 source 非法：{raw_val['source']!r}")
         inner = raw_val["supported"]
         if isinstance(inner, dict):
             raise ValidationError(f"能力 {key} 的 supported 不能为嵌套对象")
         return _coerce_declared_cap_value(key, inner)
     raise ValidationError(f"能力 {key} 的取值非法：{raw_val!r}（仅允许布尔值 true/false 或 null/unknown）")
+
+
+def _json_loads_no_duplicate_keys(raw: str) -> Any:
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValidationError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw, object_pairs_hook=_pairs_hook)
 
 
 def load_capabilities_file(path: str | Path) -> dict[str, bool | None]:
@@ -158,11 +190,11 @@ def load_capabilities_file(path: str | Path) -> dict[str, bool | None]:
     parsed: Any
     if stripped.startswith(("{", "[")):
         try:
-            parsed = json.loads(stripped)
+            parsed = _json_loads_no_duplicate_keys(stripped)
         except json.JSONDecodeError:
-            parsed = parse_yaml_document(raw_text)
+            parsed = parse_yaml_document(raw_text, reject_duplicate_keys=True)
     else:
-        parsed = parse_yaml_document(raw_text)
+        parsed = parse_yaml_document(raw_text, reject_duplicate_keys=True)
 
     if not isinstance(parsed, dict):
         raise ValidationError(f"能力声明文件 {file_path} 顶层必须为映射对象")
@@ -204,10 +236,10 @@ def evaluate_host_capabilities(
     capabilities: dict[str, dict[str, Any]] = {}
     for cap in ALL_CAPABILITIES:
         if cap == "H3":
-            if not h3_measured_ok:
-                capabilities["H3"] = {"supported": False, "source": "measured"}
-            elif declared.get("H3") is False:
+            if declared.get("H3") is False:
                 capabilities["H3"] = {"supported": False, "source": "declared"}
+            elif not h3_measured_ok:
+                capabilities["H3"] = {"supported": False, "source": "measured"}
             else:
                 capabilities["H3"] = {"supported": True, "source": "measured"}
         else:
@@ -228,11 +260,12 @@ def evaluate_host_capabilities(
     rejection_reasons: list[str] = []
     for cap in REQUIRED_CAPABILITIES:
         if capabilities[cap]["supported"] is False:
-            if cap == "H3" and not h3_measured_ok:
-                missing_parts = [p for ok, p in ((has_git, "git"), (has_forge_cli, "gh/glab（至少需安装其一）")) if not ok]
-                rejection_reasons.append(f"必须能力 H3 实测失败：当前终端 PATH 缺少 {' 与 '.join(missing_parts)}")
-            elif cap == "H3":
-                rejection_reasons.append("必须能力 H3 不可用（已声明不支持终端执行命令）")
+            if cap == "H3":
+                if declared.get("H3") is False:
+                    rejection_reasons.append("必须能力 H3 不可用（已声明不支持终端执行命令）")
+                if not h3_measured_ok:
+                    missing_parts = [p for ok, p in ((has_git, "git"), (has_forge_cli, "gh/glab（至少需安装其一）")) if not ok]
+                    rejection_reasons.append(f"必须能力 H3 实测失败：当前终端 PATH 缺少或不可执行 {' 与 '.join(missing_parts)}")
             else:
                 rejection_reasons.append(f"必须能力 {cap} 不可用：{CAPABILITY_LABELS[cap]}")
 
@@ -411,7 +444,7 @@ def _validate_host_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:
         sup, src = entry["supported"], entry["source"]
         if sup is not None and not isinstance(sup, bool):
             raise ValidationError(f"{path} 格式非法：capabilities.{cap}.supported 必须为布尔值或 null")
-        if src not in _VALID_CAP_SOURCES:
+        if not isinstance(src, str) or src not in _VALID_CAP_SOURCES:
             raise ValidationError(f"{path} 格式非法：capabilities.{cap}.source={src!r} 非法")
         if src == "unknown" and sup is not None:
             raise ValidationError(f"{path} 格式非法：capabilities.{cap} source=unknown 时 supported 必须为 null")
@@ -420,11 +453,25 @@ def _validate_host_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:
         norm_caps[cap] = {"supported": sup, "source": src}
 
     host_status = data.get("host_status")
-    if host_status not in _VALID_HOST_STATUSES:
+    if not isinstance(host_status, str) or host_status not in _VALID_HOST_STATUSES:
         raise ValidationError(f"{path} 格式非法：host_status={host_status!r} 非法")
     host_eligible = data.get("host_eligible")
     if host_eligible is not {"eligible": True, "ineligible": False, "unverified": None}[host_status]:
         raise ValidationError(f"{path} 格式非法：host_status={host_status!r} 与 host_eligible={host_eligible!r} 矛盾")
+
+    has_req_false = any(norm_caps[c]["supported"] is False for c in REQUIRED_CAPABILITIES)
+    both_h4_h5_false = norm_caps["H4"]["supported"] is False and norm_caps["H5"]["supported"] is False
+    all_req_true = all(norm_caps[c]["supported"] is True for c in REQUIRED_CAPABILITIES)
+    h4_or_h5_true = norm_caps["H4"]["supported"] is True or norm_caps["H5"]["supported"] is True
+
+    if host_status == "eligible" and not (all_req_true and h4_or_h5_true):
+        raise ValidationError(
+            f"{path} 格式非法：host_status='eligible' 与 capabilities 矛盾（必须能力需全为 true 且 H4/H5 至少一项为 true）"
+        )
+    if host_status == "unverified" and (has_req_false or both_h4_h5_false or (all_req_true and h4_or_h5_true)):
+        raise ValidationError(f"{path} 格式非法：host_status='unverified' 与 capabilities 矛盾")
+    if host_status == "ineligible" and (all_req_true and h4_or_h5_true):
+        raise ValidationError(f"{path} 格式非法：host_status='ineligible' 与 capabilities 矛盾（所有必须能力与 H4/H5 均已满足）")
 
     rejections = data.get("rejection_reasons", [])
     if not isinstance(rejections, list) or not all(isinstance(r, str) for r in rejections):
@@ -454,10 +501,25 @@ def _validate_host_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:
     }
 
 
+def _readonly_host_yaml_path(resolved_home: str) -> Path | None:
+    """Resolve `<loop_home>/host.yaml` purely in memory without touching `tempfile.gettempdir()`.
+
+    On POSIX when simulating a Windows-style `XXN_LOOP_HOME`, returns None so read-only
+    diagnostics never trigger `tempfile.gettempdir()` (`O_CREAT` probing).
+    """
+    if os.name != "nt" and is_windows_style_path(resolved_home):
+        return None
+    return Path(resolved_home) / "host.yaml"
+
+
 def load_host_profile(loop_home: str | Path | None = None) -> dict[str, Any] | None:
     """Read-only loader for `<loop_home>/host.yaml`. Returns None if absent; raises ValidationError if malformed."""
-    base_dir = resolve_loop_storage_dir() if loop_home is None else Path(loop_home)
-    host_yaml = base_dir / "host.yaml"
+    if loop_home is None:
+        host_yaml = _readonly_host_yaml_path(active_loop_home())
+        if host_yaml is None:
+            return None
+    else:
+        host_yaml = Path(loop_home) / "host.yaml"
     if not host_yaml.exists():
         return None
     try:
@@ -465,7 +527,7 @@ def load_host_profile(loop_home: str | Path | None = None) -> dict[str, Any] | N
     except OSError as exc:
         raise ValidationError(f"无法读取 {host_yaml}: {exc}") from exc
     try:
-        parsed = parse_yaml_document(text)
+        parsed = parse_yaml_document(text, reject_duplicate_keys=True)
     except ValidationError as exc:
         raise ValidationError(f"host.yaml 解析失败（{host_yaml}）: {exc}") from exc
     return _validate_host_profile(parsed, host_yaml)
@@ -522,7 +584,7 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
 def run_doctor(
     *, config_path: str | Path = ".loop-config.json", capabilities_file: str | Path | None = None,
     cap_overrides: Sequence[str] = (), strict_host: bool = False, write_host_yaml: bool = False,
-    tool_probe: Callable[[str], str | None] | None = None, cwd: str | None = None,
+    tool_probe: Callable[[str], str | bool | None] | None = None, cwd: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run full 5.4 host & environment diagnostics. Read-only unless `write_host_yaml=True`."""
@@ -536,11 +598,17 @@ def run_doctor(
     raw_env_home = env_map.get("XXN_LOOP_HOME")
     resolved_home: str | None = None
     storage_dir: Path | None = None
+    host_yaml_target: Path | None = None
     case_normalized = False
     case_sensitive: bool | None = None
     try:
         resolved_home = active_loop_home()
-        storage_dir = resolve_loop_storage_dir()
+        if write_host_yaml:
+            storage_dir = resolve_loop_storage_dir()
+            host_yaml_target = storage_dir / "host.yaml"
+        else:
+            host_yaml_target = _readonly_host_yaml_path(resolved_home)
+            storage_dir = host_yaml_target.parent if host_yaml_target is not None else None
         if raw_env_home and os.name != "nt" and not is_windows_style_path(raw_env_home):
             raw_real = os.path.realpath(os.path.expanduser(raw_env_home)).rstrip("/")
             case_normalized = raw_real != resolved_home
@@ -586,7 +654,6 @@ def run_doctor(
     hooks = {"posix_script": raw_hooks["posix"], "powershell_script": raw_hooks["powershell"], "scripts_ready": bool(raw_hooks["posix_exists"] and raw_hooks["powershell_exists"])}
 
     declared: dict[str, bool | None] = {}
-    host_yaml_target = (storage_dir / "host.yaml") if storage_dir is not None else None
     if host_yaml_target is not None and host_yaml_target.exists():
         existing_profile = load_host_profile(storage_dir)
         assert existing_profile is not None
