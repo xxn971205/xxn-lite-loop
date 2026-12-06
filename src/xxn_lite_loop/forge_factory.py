@@ -1,0 +1,879 @@
+"""Forge factory, zero-config cold start, and Ch5 §5.10 multi-repo owner routing (Phase 3 PR 3B)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Sequence
+from urllib.parse import urlparse
+
+from .forge import (
+    ClosePrResult,
+    ForgeAuthError,
+    ForgeError,
+    HostSessionStore,
+    MergeResult,
+    UnavailableHostSessionStore,
+    extract_pr_repo,
+)
+from .forge_github import GitHubForge
+from .forge_gitlab import GitLabForge
+from .forge_http import DEFAULT_HTTP_TIMEOUT_SECONDS, SubprocessRunner, validate_repo_slug
+from .schema import ValidationError
+from .store import FakeForge, parse_issue_ref
+from .write_log import JsonlWriteLogStore, WriteLogStore, resolve_loop_storage_dir
+from .write_ops import load_config
+
+ForgeMode = Literal["fake", "github", "gitlab"]
+RealForgeKind = Literal["github", "gitlab"]
+_VALID_FORGE_FLAGS = frozenset({"auto", "fake", "github", "gitlab"})
+_VALID_REAL_FORGES = frozenset({"github", "gitlab"})
+
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@\s]+@)?(?P<host>[^:/\s]+):(?P<path>.+)$")
+
+
+@dataclass(frozen=True)
+class RemoteRepoInfo:
+    """Repository coordinates inferred from a git remote URL."""
+
+    forge: RealForgeKind | None
+    host: str
+    scheme: str
+    repo: str
+
+
+@dataclass(frozen=True)
+class RepoTargetConfig:
+    """Resolved platform/host/owner settings for a single repository."""
+
+    repo: str
+    forge: RealForgeKind
+    host: str
+    scheme: str
+    owner: str | None
+    repo_config: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class CliRuntime:
+    """Wired CLI runtime dependencies for a single `loop` invocation."""
+
+    mode: ForgeMode
+    forge: Any
+    host_store: HostSessionStore
+    config: dict[str, Any]
+    write_log: WriteLogStore
+
+
+def _infer_forge_from_host(host: str) -> RealForgeKind | None:
+    low = host.strip().lower().split(":", 1)[0]
+    if not low:
+        return None
+    if low == "github.com" or low.endswith(".ghe.com") or "github" in low:
+        return "github"
+    if low == "gitlab.com" or "gitlab" in low:
+        return "gitlab"
+    return None
+
+
+def parse_git_remote_url(raw_url: str) -> RemoteRepoInfo | None:
+    """Parse HTTPS/HTTP/SSH/SCP git remote URL into `(forge, host, scheme, repo_slug)`."""
+    text = raw_url.strip()
+    if not text:
+        return None
+
+    host = ""
+    scheme = "https"
+    raw_path = ""
+    if "://" in text:
+        parsed = urlparse(text)
+        if not parsed.hostname:
+            return None
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https", "ssh"}:
+            return None
+        host = parsed.hostname if parsed.port is None else f"{parsed.hostname}:{parsed.port}"
+        if scheme == "ssh":
+            scheme = "https"
+        raw_path = parsed.path
+    else:
+        match = _SCP_REMOTE_RE.match(text)
+        if not match:
+            return None
+        host = match.group("host").strip()
+        raw_path = match.group("path").strip()
+
+    repo = raw_path.strip("/")
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    repo = repo.strip("/")
+    if not repo or "/" not in repo:
+        return None
+
+    forge = _infer_forge_from_host(host)
+    return RemoteRepoInfo(forge=forge, host=host, scheme=scheme, repo=repo)
+
+
+def detect_origin_remote(
+    cwd: str | Path | None = None,
+    *,
+    runner: SubprocessRunner | None = None,
+) -> RemoteRepoInfo | None:
+    """Inspect `git remote get-url origin` in `cwd` (read-only, returns None if unavailable)."""
+    exec_fn = runner or subprocess.run
+    cmd = ["git", "remote", "get-url", "origin"]
+    if cwd is not None:
+        cmd = ["git", "-C", str(cwd), "remote", "get-url", "origin"]
+    try:
+        proc = exec_fn(cmd, capture_output=True, timeout=5.0, check=False)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.decode("utf-8", errors="replace").strip() if isinstance(proc.stdout, bytes) else str(proc.stdout or "").strip()
+    return parse_git_remote_url(raw)
+
+
+def _extract_repo_hint_from_args(args: argparse.Namespace) -> str | None:
+    """Extract a repo slug hint from CLI flags (`--repo`, `--issue`, `--brief`, `--ask`, `--action`)."""
+    raw_repo = getattr(args, "repo", None)
+    if isinstance(raw_repo, str) and raw_repo.strip():
+        return raw_repo.strip()
+
+    for attr in ("issue", "brief", "ask"):
+        val = getattr(args, attr, None)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        head = val.strip().split(":", 1)[0]
+        if "#" in head:
+            try:
+                repo, _ = parse_issue_ref(head)
+                return repo
+            except ValueError:
+                pass
+
+    raw_action = getattr(args, "action", None)
+    if isinstance(raw_action, str) and ":" in raw_action:
+        parts = raw_action.strip().split(":")
+        if len(parts) >= 2 and "#" in parts[1]:
+            try:
+                repo, _ = parse_issue_ref(parts[1])
+                return repo
+            except ValueError:
+                pass
+    return None
+
+
+def _default_host_for(kind: RealForgeKind) -> str:
+    return "github.com" if kind == "github" else "gitlab.com"
+
+
+def _normalize_real_forge_kind(raw: Any, *, field_desc: str) -> RealForgeKind:
+    val = str(raw or "").strip().lower()
+    if val not in _VALID_REAL_FORGES:
+        raise ValidationError(f"{field_desc} 必须是 'github' 或 'gitlab'，收到 {raw!r}")
+    return val  # type: ignore[return-value]
+
+
+class MultiRepoForge:
+    """Ch5 §5.10 multi-repo Forge router binding main issue repo and per-repo PR/MR adapters.
+
+    - Main issue repo's `(forge, host, owner)` governs `list_loop_issues`, comments, issue metadata,
+      write-log reconciliation, and `fold_issue`.
+    - Each participating sub-repo's `(forge, host, owner)` governs `find_prs`, `get_pr`,
+      `check_pr_required_ci`, `close_pr`, `carry_over_pr`, and `merge_pr`.
+    """
+
+    self_hydrated_prs: bool = False
+
+    def __init__(
+        self,
+        *,
+        main_repo: str,
+        default_adapter: GitHubForge | GitLabForge,
+        repo_adapters: Mapping[str, GitHubForge | GitLabForge],
+        repo_targets: Mapping[str, RepoTargetConfig],
+        unowned_cross_repos: Sequence[str] = (),
+    ) -> None:
+        self.main_repo = main_repo
+        self._default_adapter = default_adapter
+        self._repo_adapters: dict[str, GitHubForge | GitLabForge] = dict(repo_adapters)
+        self._repo_targets: dict[str, RepoTargetConfig] = dict(repo_targets)
+        self._unowned_cross_repos: frozenset[str] = frozenset(unowned_cross_repos)
+        self._unique_adapters: list[GitHubForge | GitLabForge] = []
+        seen_ids: set[int] = set()
+        for adapter in (default_adapter, *repo_adapters.values()):
+            if id(adapter) not in seen_ids:
+                seen_ids.add(id(adapter))
+                self._unique_adapters.append(adapter)
+
+    def _assert_write_owner_configured(self, repo: str, op: str) -> None:
+        clean = repo.strip()
+        if clean in self._unowned_cross_repos:
+            raise ForgeAuthError(
+                f"跨平台/跨主机子仓 {clean!r} 未配置预期 owner，拒绝执行写入操作 {op}（B7）"
+            )
+
+    @property
+    def main_adapter(self) -> GitHubForge | GitLabForge:
+        return self._repo_adapters.get(self.main_repo, self._default_adapter)
+
+    def adapter_for_repo(self, repo: str) -> GitHubForge | GitLabForge:
+        clean = repo.strip()
+        if clean in self._repo_adapters:
+            return self._repo_adapters[clean]
+        return self._default_adapter
+
+    def _adapter_for_issue(self, issue_ref: str) -> GitHubForge | GitLabForge:
+        repo, _ = parse_issue_ref(issue_ref)
+        return self.adapter_for_repo(repo)
+
+    def _adapter_for_pr_call(
+        self,
+        issue_ref: str,
+        *,
+        repo: str | None = None,
+        pr_id: str | None = None,
+    ) -> GitHubForge | GitLabForge:
+        target_repo = (repo or "").strip()
+        if not target_repo and pr_id:
+            target_repo = extract_pr_repo(pr_id)
+        if not target_repo:
+            target_repo, _ = parse_issue_ref(issue_ref)
+        return self.adapter_for_repo(target_repo)
+
+    def authenticated_user(self, repo: str | None = None) -> str:
+        adapter = self.adapter_for_repo(repo) if (repo and repo.strip()) else self.main_adapter
+        return adapter.authenticated_user()
+
+    def refresh(self) -> None:
+        for adapter in self._unique_adapters:
+            adapter.refresh()
+
+    # Issue & comment operations (routed by issue's repo, defaulting to main repo)
+
+    def create_issue(
+        self,
+        repo: str,
+        title: str,
+        body: str,
+        assignee: str,
+        labels: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        self._assert_write_owner_configured(repo, "create_issue")
+        return self.adapter_for_repo(repo).create_issue(repo, title, body, assignee, labels=labels)
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        return self._adapter_for_issue(issue_ref).get_issue(issue_ref)
+
+    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for repo in repos:
+            # B4: Scan strictly under the caller's issue owner so bulk status/next matches fold_issue visibility
+            results.extend(self.adapter_for_repo(repo).list_loop_issues([repo], owner))
+        return results
+
+    def add_comment(
+        self,
+        issue_ref: str,
+        body: str,
+        *,
+        author: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        repo, _ = parse_issue_ref(issue_ref)
+        self._assert_write_owner_configured(repo, "add_comment")
+        return self._adapter_for_issue(issue_ref).add_comment(
+            issue_ref, body, author=author, created_at=created_at
+        )
+
+    def update_comment(self, issue_ref: str, comment_id: int, body: str) -> dict[str, Any]:
+        repo, _ = parse_issue_ref(issue_ref)
+        self._assert_write_owner_configured(repo, "update_comment")
+        return self._adapter_for_issue(issue_ref).update_comment(issue_ref, comment_id, body)
+
+    def update_issue(
+        self,
+        issue_ref: str,
+        *,
+        body: str | None = None,
+        labels: Sequence[str] | None = None,
+        state: str | None = None,
+        closed_at: str | None = None,
+        assignees: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        repo, _ = parse_issue_ref(issue_ref)
+        self._assert_write_owner_configured(repo, "update_issue")
+        return self._adapter_for_issue(issue_ref).update_issue(
+            issue_ref, body=body, labels=labels, state=state, closed_at=closed_at, assignees=assignees
+        )
+
+    # PR / MR operations (routed to participating sub-repo's forge/host/owner per Ch5 §5.10)
+
+    def find_prs(
+        self,
+        repo: str,
+        *,
+        head_branch: str | None = None,
+        base_branch: str | None = None,
+        pr_id: str | None = None,
+        state: Literal["open", "closed", "merged", "all"] = "all",
+    ) -> list[dict[str, Any]]:
+        return self.adapter_for_repo(repo).find_prs(
+            repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state
+        )
+
+    def get_pr(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        base_branch: str | None = None,
+        pr_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).get_pr(
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, base_branch=base_branch, pr_id=pr_id
+        )
+
+    def check_pr_required_ci(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        pr_id: str | None = None,
+    ) -> tuple[bool, str | None, str]:
+        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).check_pr_required_ci(
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id
+        )
+
+    def merge_pr(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        allow_auto_merge: bool = False,
+        allow_merge_queue: bool = False,
+    ) -> MergeResult:
+        self._assert_write_owner_configured(repo, "merge_pr")
+        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).merge_pr(
+            issue_ref,
+            unit_attempt_key,
+            repo=repo,
+            pr_id=pr_id,
+            expected_head=expected_head,
+            expected_base_branch=expected_base_branch,
+            allow_auto_merge=allow_auto_merge,
+            allow_merge_queue=allow_merge_queue,
+        )
+
+    def is_pr_merged(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        pr_id: str | None = None,
+    ) -> bool:
+        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).is_pr_merged(
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id
+        )
+
+    def close_pr(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        pr_id: str | None = None,
+        branch: str | None = None,
+        reason: str = "",
+    ) -> ClosePrResult:
+        target_repo = (repo or "").strip() or (extract_pr_repo(pr_id) if pr_id else "") or parse_issue_ref(issue_ref)[0]
+        self._assert_write_owner_configured(target_repo, "close_pr")
+        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).close_pr(
+            issue_ref, unit_attempt_key, repo=repo, pr_id=pr_id, branch=branch, reason=reason
+        )
+
+    def carry_over_pr(
+        self,
+        issue_ref: str,
+        from_ua_key: str,
+        to_ua_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any] | None:
+        return self._adapter_for_pr_call(issue_ref, repo=repo).carry_over_pr(
+            issue_ref, from_ua_key, to_ua_key, repo=repo, branch=branch
+        )
+
+
+def _normalize_host_key(raw_host: str) -> str:
+    text = raw_host.strip().lower()
+    if "://" in text:
+        parsed = urlparse(text)
+        if parsed.hostname:
+            return parsed.hostname.lower() if parsed.port is None else f"{parsed.hostname.lower()}:{parsed.port}"
+    return text.rstrip("/")
+
+
+def _scope_env_for_host(
+    base_env: Mapping[str, str] | None,
+    *,
+    kind: RealForgeKind,
+    host: str,
+    multi_gitlab_hosts: bool = False,
+) -> dict[str, str]:
+    """Bind host-scoped env tokens so one host's GITLAB_TOKEN / GH_ENTERPRISE_TOKEN never leaks to another host (B1)."""
+    scoped = dict(os.environ if base_env is None else base_env)
+    target = _normalize_host_key(host)
+    if kind == "gitlab":
+        raw_gl_host = (scoped.get("GITLAB_HOST") or "").strip()
+        bound_host = _normalize_host_key(raw_gl_host) if raw_gl_host else ""
+        # Strip ambient GITLAB_TOKEN/GITLAB_ACCESS_TOKEN unless explicitly bound to this host via GITLAB_HOST,
+        # or targeting gitlab.com when single-host GITLAB_HOST is unset.
+        allow_env_token = (bool(bound_host) and bound_host == target) or (
+            not bound_host and not multi_gitlab_hosts and target == "gitlab.com"
+        )
+        if not allow_env_token:
+            scoped.pop("GITLAB_TOKEN", None)
+            scoped.pop("GITLAB_ACCESS_TOKEN", None)
+    else:
+        raw_gh_host = (scoped.get("GH_HOST") or "").strip()
+        bound_gh = _normalize_host_key(raw_gh_host) if raw_gh_host else ""
+        if target != "github.com":
+            scoped.pop("GH_TOKEN", None)
+            scoped.pop("GITHUB_TOKEN", None)
+            # B1: Enterprise GitHub tokens require explicit matching GH_HOST (never forward ambient token to an inferred host)
+            allow_ghe_env = bool(bound_gh) and bound_gh == target
+            if not allow_ghe_env:
+                scoped.pop("GH_ENTERPRISE_TOKEN", None)
+                scoped.pop("GITHUB_ENTERPRISE_TOKEN", None)
+    return scoped
+
+
+def _build_single_adapter(
+    *,
+    kind: RealForgeKind,
+    host: str,
+    scheme: str,
+    owner: str | None,
+    repos_config: Mapping[str, Mapping[str, Any]],
+    runner: SubprocessRunner | None = None,
+    base_env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    retry_sleep: Callable[[float], None] | None = None,
+    issue_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
+    issue_owner: str | None = None,
+    multi_gitlab_hosts: bool = False,
+) -> GitHubForge | GitLabForge:
+    scoped_env = _scope_env_for_host(
+        base_env,
+        kind=kind,
+        host=host,
+        multi_gitlab_hosts=multi_gitlab_hosts,
+    )
+    if kind == "github":
+        return GitHubForge(
+            host=host,
+            owner=owner,
+            repos_config=repos_config,
+            timeout=timeout,
+            runner=runner,
+            base_env=scoped_env,
+            scheme=scheme,
+            retry_sleep=retry_sleep,
+            issue_fetcher=issue_fetcher,
+            issue_owner=issue_owner,
+        )
+    return GitLabForge(
+        host=host,
+        scheme=scheme,
+        owner=owner,
+        repos_config=repos_config,
+        timeout=timeout,
+        runner=runner,
+        base_env=scoped_env,
+        retry_sleep=retry_sleep,
+        issue_fetcher=issue_fetcher,
+        issue_owner=issue_owner,
+    )
+
+
+def _repo_config_map(config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = config.get("repos_config")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        name.strip(): dict(repo_config)
+        for name, repo_config in raw.items()
+        if isinstance(name, str) and name.strip() and isinstance(repo_config, Mapping)
+    }
+
+
+def create_multi_repo_forge(
+    config: Mapping[str, Any],
+    *,
+    default_forge: RealForgeKind,
+    default_host: str | None = None,
+    default_scheme: str | None = None,
+    runner: SubprocessRunner | None = None,
+    base_env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    retry_sleep: Callable[[float], None] | None = None,
+) -> tuple[MultiRepoForge, str]:
+    """Build a `MultiRepoForge` from config and resolve/bind the main repo `owner` (cold-start safe).
+
+    Returns `(multi_repo_forge, resolved_main_owner)`.
+    """
+    raw_repos = config.get("repos")
+    repos_list = [str(r).strip() for r in raw_repos if isinstance(r, str) and r.strip()] if isinstance(raw_repos, list) else []
+    repos_config_map = _repo_config_map(config)
+    main_repo = repos_list[0] if repos_list else (next(iter(repos_config_map.keys()), ""))
+    all_repo_names = list(dict.fromkeys([*repos_list, *repos_config_map.keys()]))
+
+    top_owner = str(config.get("owner") or "").strip() or None
+    top_host = str(config.get("host") or default_host or "").strip()
+    top_scheme = str(config.get("scheme") or "").strip().lower()
+    fallback_scheme = str(default_scheme or "https").strip().lower() or "https"
+
+    # Build target descriptors with ONLY explicit per-repo owners first (B2: never leak top_owner across platform/host)
+    targets: dict[str, RepoTargetConfig] = {}
+    for rname in all_repo_names:
+        rc = repos_config_map.get(rname, {})
+        if "allow_no_ci" in rc and not isinstance(rc["allow_no_ci"], bool):
+            raise ValidationError(
+                f"repos_config.{rname}.allow_no_ci 必须是布尔值 true/false，收到 {rc['allow_no_ci']!r}"
+            )
+        r_forge = _normalize_real_forge_kind(rc.get("forge") or default_forge, field_desc=f"repos_config.{rname}.forge")
+        validate_repo_slug(r_forge, rname)
+        same_forge = r_forge == default_forge
+        repo_host = rc.get("host")
+        r_host = str(repo_host or (top_host if same_forge else "") or _default_host_for(r_forge)).strip()
+        r_scheme = str(
+            rc.get("scheme")
+            or (top_scheme if same_forge else "")
+            or (fallback_scheme if same_forge and not repo_host else "https")
+        ).strip().lower() or "https"
+        explicit_r_owner = str(rc.get("owner") or "").strip() or None
+        targets[rname] = RepoTargetConfig(
+            repo=rname, forge=r_forge, host=r_host, scheme=r_scheme, owner=explicit_r_owner, repo_config=rc
+        )
+
+    main_target = targets.get(main_repo)
+    main_kind: RealForgeKind = main_target.forge if main_target else default_forge
+    main_host = main_target.host if main_target else (top_host or _default_host_for(main_kind))
+    main_scheme = main_target.scheme if main_target else (top_scheme or fallback_scheme)
+    configured_main_owner = ((main_target.owner if main_target else None) or top_owner) or None
+    gitlab_hosts = {_normalize_host_key(t.host) for t in targets.values() if t.forge == "gitlab"}
+    if main_kind == "gitlab":
+        gitlab_hosts.add(_normalize_host_key(main_host))
+    multi_gitlab_hosts = len(gitlab_hosts) > 1
+
+    # Step 1: Build main repo adapter and resolve owner on zero-config cold start (Ch5 §5.7)
+    main_host_key = _normalize_host_key(main_host)
+    main_group_rcfg = {
+        r: dict(t.repo_config)
+        for r, t in targets.items()
+        if (
+            t.forge == main_kind
+            and _normalize_host_key(t.host) == main_host_key
+            and t.scheme == main_scheme
+            and (t.owner or configured_main_owner) == configured_main_owner
+        )
+    }
+    main_adapter = _build_single_adapter(
+        kind=main_kind,
+        host=main_host,
+        scheme=main_scheme,
+        owner=configured_main_owner,
+        repos_config=main_group_rcfg,
+        runner=runner,
+        base_env=base_env,
+        timeout=timeout,
+        retry_sleep=retry_sleep,
+        multi_gitlab_hosts=multi_gitlab_hosts,
+    )
+    resolved_main_owner = configured_main_owner
+    if not resolved_main_owner:
+        resolved_main_owner = main_adapter.authenticated_user().strip()
+        if not resolved_main_owner:
+            raise ForgeAuthError("冷启动无法从平台 CLI 获取当前登录用户名，请先登录 gh/glab 或在配置中指定 owner")
+        main_adapter._owner = resolved_main_owner  # Bind resolved owner so B7 guards cannot drift
+
+    # Step 2: Group repos by `(forge, host, scheme, effective_owner)` and wire adapters.
+    # B2: Only repos on the EXACT same `(forge, normalized_host)` as main inherit `resolved_main_owner` / `top_owner`.
+    # Any cross-platform or cross-host repo without an explicit per-repo `owner` stays `owner=None` and fails closed on writes.
+    main_key = (main_kind, main_host, main_scheme, resolved_main_owner)
+    grouped_rcfg: dict[tuple[RealForgeKind, str, str, str | None], dict[str, dict[str, Any]]] = {
+        main_key: dict(main_group_rcfg)
+    }
+    unowned_cross_repos: list[str] = []
+    for rname, t in targets.items():
+        same_platform_host = (t.forge == main_kind and _normalize_host_key(t.host) == main_host_key)
+        eff_owner = t.owner or (resolved_main_owner if same_platform_host else None)
+        if not same_platform_host and not eff_owner:
+            unowned_cross_repos.append(rname)
+        if eff_owner != t.owner:
+            targets[rname] = RepoTargetConfig(
+                repo=t.repo, forge=t.forge, host=t.host, scheme=t.scheme, owner=eff_owner, repo_config=t.repo_config
+            )
+        gkey = (t.forge, t.host, t.scheme, eff_owner)
+        grouped_rcfg.setdefault(gkey, {})[rname] = dict(t.repo_config)
+
+    # Ensure main_adapter holds full repos_config for its group
+    main_adapter._repos_config = {k: dict(v) for k, v in grouped_rcfg[main_key].items()}
+
+    # Deferred issue_fetcher holder so sub-repo adapters route Stage-1 issue reads back to MultiRepoForge
+    router_holder: list[MultiRepoForge] = []
+
+    def _route_issue_fetch(issue_ref: str) -> Mapping[str, Any]:
+        return router_holder[0].get_issue(issue_ref)
+
+    adapters_by_group: dict[tuple[RealForgeKind, str, str, str | None], GitHubForge | GitLabForge] = {
+        main_key: main_adapter
+    }
+    for gkey, g_rcfg in grouped_rcfg.items():
+        if gkey in adapters_by_group:
+            continue
+        g_kind, g_host, g_scheme, g_owner = gkey
+        sub_adapter = _build_single_adapter(
+            kind=g_kind,
+            host=g_host,
+            scheme=g_scheme,
+            owner=g_owner,
+            repos_config=g_rcfg,
+            runner=runner,
+            base_env=base_env,
+            timeout=timeout,
+            retry_sleep=retry_sleep,
+            issue_fetcher=_route_issue_fetch,
+            issue_owner=resolved_main_owner,
+            multi_gitlab_hosts=multi_gitlab_hosts,
+        )
+        adapters_by_group[gkey] = sub_adapter
+
+    repo_adapters: dict[str, GitHubForge | GitLabForge] = {}
+    for rname, t in targets.items():
+        gkey = (t.forge, t.host, t.scheme, t.owner)
+        repo_adapters[rname] = adapters_by_group[gkey]
+
+    router = MultiRepoForge(
+        main_repo=main_repo,
+        default_adapter=main_adapter,
+        repo_adapters=repo_adapters,
+        repo_targets=targets,
+        unowned_cross_repos=unowned_cross_repos,
+    )
+    router_holder.append(router)
+    return router, resolved_main_owner
+
+
+def resolve_forge_mode(
+    *,
+    cli_forge: str | None,
+    env: Mapping[str, str],
+    config: Mapping[str, Any],
+    store_explicit: bool,
+    store_path: str | Path,
+    origin_remote: RemoteRepoInfo | None,
+) -> ForgeMode:
+    """Resolve effective forge mode (`fake`, `github`, or `gitlab`) preserving `--store` backward compatibility.
+
+    Precedence:
+      1. Explicit CLI `--forge` (non-auto)
+      2. Environment `LOOP_FORGE` (non-auto)
+      3. Explicit CLI `--store` / `LOOP_STORE` -> `fake` (beats `config.forge` for test/CLI compat)
+      4. `config.forge` (non-auto)
+      5. Auto-detection: existing `.fake-forge.json` -> `fake`, else `repos_config` / git `origin` remote
+    """
+    env_forge = (env.get("LOOP_FORGE") or "").strip()
+    if cli_forge is not None:
+        cli_choice = str(cli_forge).strip().lower()
+        if cli_choice not in _VALID_FORGE_FLAGS:
+            raise ValidationError(f"不支持的 --forge 取值 {cli_forge!r}，可选 auto|fake|github|gitlab")
+        if cli_choice != "auto":
+            return cli_choice  # type: ignore[return-value]
+    elif env_forge:
+        env_choice = env_forge.lower()
+        if env_choice not in _VALID_FORGE_FLAGS:
+            raise ValidationError(f"不支持的 LOOP_FORGE 取值 {env_forge!r}，可选 auto|fake|github|gitlab")
+        if env_choice != "auto":
+            return env_choice  # type: ignore[return-value]
+
+    if store_explicit:
+        return "fake"
+
+    cfg_forge = str(config.get("forge") or "").strip().lower()
+    if cfg_forge:
+        if cfg_forge not in _VALID_FORGE_FLAGS:
+            raise ValidationError(f"不支持的 config.forge 取值 {config.get('forge')!r}，可选 auto|fake|github|gitlab")
+        if cfg_forge != "auto":
+            return cfg_forge  # type: ignore[return-value]
+
+    if Path(store_path).is_file():
+        return "fake"
+
+    # Infer from repos_config main repo if declared
+    raw_repos = config.get("repos")
+    raw_rcfg = config.get("repos_config")
+    if isinstance(raw_repos, list) and raw_repos and isinstance(raw_rcfg, Mapping):
+        first_cfg = raw_rcfg.get(str(raw_repos[0]))
+        if isinstance(first_cfg, Mapping) and first_cfg.get("forge"):
+            return _normalize_real_forge_kind(first_cfg["forge"], field_desc=f"repos_config.{raw_repos[0]}.forge")
+
+    if origin_remote is not None and origin_remote.forge is not None:
+        return origin_remote.forge
+
+    raise ValidationError(
+        "无法在 --forge auto 模式下自动识别平台：未检测到 --store / .fake-forge.json，"
+        "也无法从当前目录 git origin remote 推断 GitHub/GitLab；请显式指定 --forge github|gitlab|fake 或提供 .loop-config.json"
+    )
+
+
+def build_cli_runtime(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+    runner: SubprocessRunner | None = None,
+    fake_forge_cls: Callable[[Any], Any] = FakeForge,
+    config_loader: Callable[[str | Path], dict[str, Any]] = load_config,
+) -> CliRuntime:
+    """Resolve config, forge backend, host session store, and write log for CLI commands."""
+    eff_env = env if env is not None else os.environ
+    eff_cwd = Path(cwd) if cwd is not None else Path.cwd()
+
+    cli_forge: str | None = getattr(args, "forge", None)
+    store_explicit = bool(getattr(args, "_store_explicit", False) or (eff_env.get("LOOP_STORE") or "").strip())
+    config_explicit = bool(getattr(args, "_config_explicit", False) or (eff_env.get("LOOP_CONFIG") or "").strip())
+    raw_config_path = Path(getattr(args, "config", ".loop-config.json"))
+    raw_store_path = Path(getattr(args, "store", ".fake-forge.json"))
+    config_path = raw_config_path if (cwd is None or raw_config_path.is_absolute()) else (eff_cwd / raw_config_path)
+    store_path = raw_store_path if (cwd is None or raw_store_path.is_absolute()) else (eff_cwd / raw_store_path)
+
+    env_forge = eff_env.get("LOOP_FORGE") or ""
+    forge_override = (cli_forge if cli_forge is not None else env_forge).strip().lower()
+    fake_selected = forge_override == "fake" or (store_explicit and forge_override in {"", "auto"})
+
+    # Only an explicit path or Loop-home config can influence backend selection.
+    trusted_config_path: Path | None = None
+    if config_explicit:
+        trusted_config_path = config_path
+    elif not fake_selected:
+        raw_home = (eff_env.get("XXN_LOOP_HOME") or "").strip()
+        home_dir = Path(raw_home) if raw_home else resolve_loop_storage_dir()
+        trusted_config_path = home_dir / ".loop-config.json"
+
+    config: dict[str, Any] | None = None
+    if trusted_config_path is not None and trusted_config_path.exists():
+        loaded = config_loader(trusted_config_path)
+        if not isinstance(loaded, dict):
+            raise ValidationError(f"配置文件 {trusted_config_path} 根节点必须是 JSON 对象")
+        config = dict(loaded)
+
+    origin_remote: RemoteRepoInfo | None = None
+    trusted_config = config if config is not None else {}
+    prelim_choice = forge_override or str(trusted_config.get("forge") or "auto").strip().lower()
+    # B3: Always inspect origin remote when auto-detecting OR when real-forge mode lacks repos/host coordinates
+    need_origin = (prelim_choice == "auto" and not (store_explicit or store_path.is_file())) or (
+        prelim_choice in _VALID_REAL_FORGES
+        and not store_explicit
+        and (not trusted_config.get("repos") or not trusted_config.get("host"))
+    )
+    if need_origin:
+        origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
+
+    mode = resolve_forge_mode(
+        cli_forge=cli_forge,
+        env=eff_env,
+        config=trusted_config,
+        store_explicit=store_explicit,
+        store_path=store_path,
+        origin_remote=origin_remote,
+    )
+
+    if mode == "fake":
+        if config is None or (not config_explicit and config_path.exists()):
+            # Read the working-directory config only after FakeForge has been selected.
+            loaded_fake = config_loader(config_path)
+            if not isinstance(loaded_fake, dict):
+                raise ValidationError(f"配置文件 {config_path} 根节点必须是 JSON 对象")
+            config = dict(loaded_fake)
+        forge_store_arg = str(store_path) if cwd is not None else getattr(args, "store", str(store_path))
+        forge = fake_forge_cls(forge_store_arg)
+        write_log: WriteLogStore = JsonlWriteLogStore(fallback_dir=store_path.parent)
+        return CliRuntime(mode="fake", forge=forge, host_store=forge, config=config, write_log=write_log)
+
+    # Real forge mode (`github` or `gitlab`)
+    if config_explicit and config is None:
+        raise FileNotFoundError(f"config file not found: {config_path}")
+    config = trusted_config
+
+    # B3: Ensure origin remote coordinates are probed even if `mode` came from `config.forge`
+    if origin_remote is None and (not config.get("repos") or not config.get("host")):
+        origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
+
+    # Cold-start repo inference when config omits `repos`
+    if not config.get("repos"):
+        hint_repo = _extract_repo_hint_from_args(args)
+        if hint_repo:
+            config["repos"] = [hint_repo]
+        elif origin_remote is not None and origin_remote.repo:
+            config["repos"] = [origin_remote.repo]
+        else:
+            config["repos"] = []
+
+    # Only the main repo's origin can provide defaults for other repos on the same platform.
+    raw_repos = config.get("repos")
+    main_repo_name = next(
+        (repo.strip() for repo in raw_repos if isinstance(repo, str) and repo.strip()), ""
+    ) if isinstance(raw_repos, list) else ""
+    default_host: str | None = None
+    default_scheme: str | None = None
+    if (
+        origin_remote is not None
+        and origin_remote.repo == main_repo_name
+        and (origin_remote.forge is None or origin_remote.forge == mode)
+        and not config.get("host")
+    ):
+        main_config = _repo_config_map(config).get(main_repo_name, {})
+        if not main_config.get("host") and str(main_config.get("forge") or mode).strip().lower() == mode:
+            default_host = origin_remote.host
+            default_scheme = origin_remote.scheme
+
+    try:
+        router, resolved_owner = create_multi_repo_forge(
+            config,
+            default_forge=mode,
+            default_host=default_host,
+            default_scheme=default_scheme,
+            runner=runner,
+            base_env=eff_env,
+        )
+    except ForgeError:
+        raise
+    config["owner"] = resolved_owner
+    host_store: HostSessionStore = UnavailableHostSessionStore(
+        "真实 Forge 模式未配置本机宿主会话注册表（H6 不可验证，按 fail-closed 停机）"
+    )
+    return CliRuntime(
+        mode=mode,
+        forge=router,
+        host_store=host_store,
+        config=config,
+        write_log=JsonlWriteLogStore(),
+    )
