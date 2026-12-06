@@ -725,19 +725,16 @@ class FakeForge:
         if repo or branch:
             prev_repo = self._entry_repo(prev, issue["repo"])
             pr_id = str(prev.get("pr") or "")
-
-            def _backfill_alias(entry: dict[str, Any]) -> None:
-                if entry.get("is_fork") is True:
-                    return
-                if repo and not entry.get("repo"):
-                    entry["repo"] = repo
-                if branch and not entry.get("head_branch"):
-                    entry["head_branch"] = branch
-
-            if pr_id:
-                self._sync_pr_aliases(issue, prev_repo, pr_id, _backfill_alias)
-            else:
-                _backfill_alias(prev)
+            aliases = self._all_pr_entries_for_id(issue, prev_repo, pr_id) if pr_id else [prev]
+            non_fork = [entry for entry in aliases if entry.get("is_fork") is not True]
+            backfill_repo = repo if (repo and not any(entry.get("repo") for entry in non_fork)) else None
+            backfill_branch = branch if (branch and not any(entry.get("head_branch") for entry in non_fork)) else None
+            if backfill_repo or backfill_branch:
+                for entry in non_fork:
+                    if backfill_repo and not entry.get("repo"):
+                        entry["repo"] = backfill_repo
+                    if backfill_branch and not entry.get("head_branch"):
+                        entry["head_branch"] = backfill_branch
         prev["merged"] = False
         copied = dict(prev)
         if isinstance(prev.get("required_ci"), dict):

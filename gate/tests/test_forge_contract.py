@@ -764,6 +764,57 @@ class TestForgeContract(unittest.TestCase):
         self.assertEqual(new_keep["head_branch"], "loopwork/existing")
         self.assertIs(new_keep["merged"], False)
 
+    def test_carry_over_pr_does_not_stamp_other_branch_onto_empty_alias(self) -> None:
+        base = "loop/team+api-1"
+        sha1 = "d" * 40
+        sha2 = "e" * 40
+        current_branch = "loopwork/team+api-1-3.1-r1"
+
+        # #71 is bound to 3.1#1 on another branch and also has an empty-branch repo alias;
+        # #72 is the only PR on current_branch.
+        self.forge.set_pr(
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#71",
+            head=sha1, branch="loopwork/other", base_branch=base,
+        )
+        self.forge.add_repo_pr(
+            "team/api", pr_id="team/api#71", head=sha1,
+            head_branch="", base_branch=base, state="open",
+        )
+        self.forge.add_repo_pr(
+            "team/api", pr_id="team/api#72", head=sha2,
+            head_branch=current_branch, base_branch=base, state="open",
+        )
+
+        carried = self.forge.carry_over_pr(
+            self.issue_ref, "3.1#1", "3.1#2", repo="team/api", branch=current_branch,
+        )
+        self.assertIsNotNone(carried)
+        self.forge.refresh()
+
+        # #72 must remain the unique PR on current_branch (no AMBIGUOUS_PR_ERROR from #71)
+        by_branch = self.forge.get_pr(self.issue_ref, "3.1#2", repo="team/api", branch=current_branch)
+        self.assertIsNotNone(by_branch)
+        assert by_branch is not None
+        self.assertNotIn("error", by_branch)
+        self.assertEqual(by_branch["pr"], "team/api#72")
+        found = self.forge.find_prs("team/api", head_branch=current_branch)
+        self.assertEqual([p["pr"] for p in found], ["team/api#72"])
+        self.assertEqual(self.forge.get_pr(self.issue_ref, "3.1#1"), self.forge.get_pr(self.issue_ref, "3.1#2"))
+
+        # Reverse direction: prev has empty head_branch while another non-fork alias already knows the branch
+        self.forge.set_pr(
+            self.issue_ref, "3.3#1", repo="team/api", pr_id="team/api#73",
+            head=sha1, branch="", base_branch=base,
+        )
+        self.forge.add_repo_pr(
+            "team/api", pr_id="team/api#73", head=sha1,
+            head_branch="loopwork/known", base_branch=base, state="open",
+        )
+        self.forge.carry_over_pr(self.issue_ref, "3.3#1", "3.3#2", repo="team/api", branch=current_branch)
+        self.forge.refresh()
+        self.assertEqual([p["pr"] for p in self.forge.find_prs("team/api", head_branch=current_branch)], ["team/api#72"])
+        self.assertEqual(self.forge.get_pr(self.issue_ref, "3.3#1"), self.forge.get_pr(self.issue_ref, "3.3#2"))
+
 
 if __name__ == "__main__":
     unittest.main()
