@@ -344,10 +344,10 @@ def write_text_file_atomic(
     """Atomically write UTF-8 text to `raw_path` (temp file + fsync + os.replace); map dir/OSError to ValidationError."""
     out_p = resolve_companion_path(str(raw_path), cwd=cwd)
     assert out_p is not None
-    if out_p.exists() and out_p.is_dir():
-        raise ValidationError(f"{label}输出路径指向已有目录，无法写入：{out_p}")
     tmp_path: str | None = None
     try:
+        if out_p.exists() and out_p.is_dir():
+            raise ValidationError(f"{label}输出路径指向已有目录，无法写入：{out_p}")
         out_p.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

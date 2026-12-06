@@ -61,7 +61,7 @@ _MAIN_REPO_SEP_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _TE_ENV_WORD_RE = re.compile(
-    r"(?:单元测试|单测|测试环境|集成测试|端到端|回归测试|联调环境|开发环境|沙箱|灰度环境|灰度|预发环境|预发|线上环境|线上验证|本地测试|本地环境|"
+    r"(?:单元测试|单测|测试环境|集成测试|端到端|回归测试|联调环境|开发环境|沙箱|灰度环境|灰度|预发环境|预发|线上|本地测试|本地环境|"
     r"(?<![A-Za-z0-9_])(?:e2e|ci|cd|staging|prod|production|test|unit|local|integration)(?![A-Za-z0-9_]))",
     re.IGNORECASE,
 )

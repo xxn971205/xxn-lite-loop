@@ -555,6 +555,9 @@ def cmd_receipt(
                 intent=existing_intent, planned=planned, issue=issue, owner=owner, brief_rec=brief_rec,
                 partials=existing_partials, receipts=existing_receipts, logged=logged, voided_ids=voided_ids,
             )
+            # Settlement can write both the log and the intent.
+            if not planned.is_late and planned.oversized_split is not None:
+                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
             pre_body_mutated = _intent_body_mutated(existing_intent, issue)
             pre_landed = [
                 int(it["comment_id"]) for k in planned.planned_keys
@@ -609,8 +612,6 @@ def cmd_receipt(
             if settle_res.all_committed:
                 rc_cid = int(intent["items"][receipt_key]["comment_id"])
                 rc_url = next((str(c.get("url", "")) for c in issue.get("comments", []) if c.get("id") == rc_cid), "")
-                if not planned.is_late and planned.oversized_split is not None:
-                    written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
                 intent_store.delete(fq_brief)
                 _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
                 if not planned.is_late and planned.oversized_split is not None:
@@ -756,8 +757,6 @@ def cmd_receipt(
 
         if was_resumed:
             _recheck_stop_trigger_before_commit(sealing_terminal=False)
-            if not planned.is_late and planned.oversized_split is not None:
-                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
 
         if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
             if _sha256_text(str(issue.get("body") or "")) != planned.target_body_sha256:

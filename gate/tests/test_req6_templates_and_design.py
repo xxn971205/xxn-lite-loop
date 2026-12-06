@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from xxn_lite_loop import design_doc, messages, schema  # noqa: E402
+from gate.scenarios.run_scenarios import (  # noqa: E402
+    FULL_DESIGN_MD,
+    ROLE_PARTNER,
+    Harness,
+    _plan_md,
+    _receipt_done_md,
+    _run_md,
+)
+from xxn_lite_loop import cli, design_doc, messages, schema  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.tooling import evaluate_guard_command  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
 
 VALID_DESIGN_PIPE_WITH_SEP = """# 订单导出改造
@@ -81,6 +98,28 @@ EXPLORE_STYLE_DESIGN = """# Bounded demo
 
 
 class TestDesignDocValidationAndParsing(unittest.TestCase):
+    def test_te_accepts_online_environment_only_outside_structured_values(self) -> None:
+        original = "- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。测试环境，关联 AC-1。"
+        cases = (
+            ("- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。线上，关联 AC-1。", True),
+            ("- TE-1: 场景：线上时区切换。步骤：运行检查。期望：通过。关联 AC-1。", False),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "design.md"
+            for te_item, expected_ok in cases:
+                with self.subTest(te_item=te_item):
+                    doc = EXPLORE_STYLE_DESIGN.replace(original, te_item)
+                    report = design_doc.validate_design_doc(doc)
+                    self.assertEqual(report.ok, expected_ok, report.errors)
+                    if not expected_ok:
+                        self.assertIn("测试期望", report.missing)
+
+                    source.write_text(doc, encoding="utf-8")
+                    with redirect_stdout(io.StringIO()) as stdout:
+                        rc = cli.main(["design-check", "--file", str(source)])
+                    self.assertEqual(rc, 0 if expected_ok else 1, stdout.getvalue())
+                    self.assertEqual(json.loads(stdout.getvalue())["ok"], expected_ok)
+
     def test_valid_pipe_table_with_sep_and_explore_list_style(self) -> None:
         r1 = design_doc.validate_design_doc(VALID_DESIGN_PIPE_WITH_SEP, expected_repos=["org/group/orders"])
         self.assertTrue(r1.ok, r1.errors)
@@ -879,6 +918,185 @@ S-1 | 实现导出与脱敏 | 单测通过、评审无阻塞 | org/demo
         self.assertNotEqual(p1.full_hash, p2.full_hash)
         self.assertNotEqual(p1.design_hash, p2.design_hash)
         self.assertEqual(p1.te_hash, p2.te_hash)
+
+
+@contextmanager
+def _unsearchable_output(path: Path) -> Iterator[None]:
+    path.parent.mkdir()
+    if os.name == "posix" and os.geteuid() != 0:
+        path.parent.chmod(0o000)
+        try:
+            yield
+        finally:
+            path.parent.chmod(0o700)
+    else:
+        original_exists = Path.exists
+
+        def exists(candidate: Path) -> bool:
+            if candidate == path:
+                raise PermissionError(f"Cannot access parent directory of {path}")
+            return original_exists(candidate)
+
+        with mock.patch.object(Path, "exists", exists):
+            yield
+
+
+class TestCompanionOutputFailures(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(tmp)
+        self.harness = Harness(self.root)
+        self.design_file = self.harness.write_md(
+            "oversized", FULL_DESIGN_MD + "\n## 风险与待定问题\n" + "待验证的风险说明。" * 150,
+        )
+        self.split_args = ["--max-chars", str(len(FULL_DESIGN_MD) + 260), "--detail-link", "docs/detail.md"]
+        self.log = self.harness.loop_home / "write-log.jsonl"
+        self.intent_dir = self.harness.loop_home / "receipt-intents"
+
+    def _run_cli(self, argv: list[str], *, cwd: Path) -> tuple[int, str, str]:
+        # Invoke the entry point in-process so the test can inject specific disk errors.
+        with (
+            chdir(cwd),
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.harness.loop_home)}),
+            redirect_stdout(io.StringIO()) as stdout,
+            redirect_stderr(io.StringIO()) as stderr,
+        ):
+            rc = cli.main(["--store", str(self.harness.store), "--config", str(self.harness.config), *argv])
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def _start_receipt(self, title: str) -> tuple[str, Path, list[str]]:
+        h = self.harness
+        issue_ref = h.new_issue(title, with_design_record=True)
+        h.record(
+            "plan", issue_ref,
+            _plan_md(1, [("2", "需求规划"), ("3.1", "交付")], confirm={"确认开工": "关"}, retro=False),
+            cwd_role=ROLE_PARTNER,
+        )
+        h.record("run", issue_ref, _run_md("on"), cwd_role=ROLE_PARTNER)
+        brief = h.execute_action(h.next(issue_ref)["actions"][0])
+        h.set_host_session(brief["fq_key"], state="running")
+        receipt_file = h.write_md("receipt", _receipt_done_md())
+        workdir = h.loop_home / brief["workdir"].removeprefix("~/.xxn-loop/")
+        workdir.mkdir(parents=True, exist_ok=True)
+        argv = [
+            "receipt", "--brief", brief["fq_key"], "--file", str(receipt_file),
+            "--design-file", str(self.design_file), *self.split_args,
+        ]
+        return issue_ref, workdir, argv
+
+    def test_resume_checks_companion_path_before_logging_landed_design(self) -> None:
+        self._assert_companion_output_retry("design:v2")
+
+    def test_resume_checks_companion_path_before_logging_landed_receipt(self) -> None:
+        self._assert_companion_output_retry("receipt:2#1")
+
+    def _assert_companion_output_retry(self, key: str) -> None:
+        issue_ref, workdir, argv = self._start_receipt(key)
+        original_append = JsonlWriteLogStore.append
+
+        def fail_append(
+            store: JsonlWriteLogStore, ref: str, comment: dict[str, Any], record: dict[str, Any],
+            *, extra: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            if record["key"] == key:
+                raise OSError("write-log disk full")
+            return original_append(store, ref, comment, record, extra=extra)
+
+        with mock.patch.object(JsonlWriteLogStore, "append", fail_append):
+            rc, _, stderr = self._run_cli(argv, cwd=workdir)
+        self.assertEqual(rc, 3, stderr)
+        (intent_path,) = self.intent_dir.glob("*.json")
+        before_intent = intent_path.read_bytes()
+        pending = json.loads(before_intent)["items"][key]
+        self.assertEqual(pending["state"], "landed_unlogged")
+        self.assertIsInstance(pending["comment_id"], int)
+        before_log = self.log.read_bytes()
+        before_remote = self.harness.store.read_bytes()
+
+        bad_output = workdir / "existing-directory"
+        bad_output.mkdir()
+        rc, _, stderr = self._run_cli([*argv, "--companion-out", str(bad_output)], cwd=workdir)
+        self.assertEqual(rc, 1, stderr)
+        self.assertIn("已有目录", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.harness.store.read_bytes(), before_remote)
+        with self.subTest(file="write-log.jsonl"):
+            self.assertEqual(self.log.read_bytes(), before_log, "Bad output must not append to write-log.jsonl")
+        with self.subTest(file="receipt intent"):
+            self.assertEqual(intent_path.read_bytes(), before_intent, "The pending intent must stay unchanged")
+
+        good_output = workdir / "detail.md"
+        rc, stdout, stderr = self._run_cli([*argv, "--companion-out", str(good_output)], cwd=workdir)
+        self.assertEqual(rc, 0, stderr)
+        split = json.loads(stdout)["oversized_split"]
+        self.assertEqual(Path(split["companion_out"]).resolve(), good_output.resolve())
+        companion = good_output.read_text(encoding="utf-8")
+        self.assertEqual(hashlib.sha256(companion.encode("utf-8")).hexdigest()[:12], split["companion_sha256"])
+        self.assertFalse(intent_path.exists())
+
+        bundle_keys = ["design:v2", "receipt:2#1"]
+        issue = self.harness.issue_data(issue_ref)
+        records = [(record["key"], c["id"]) for c in issue["comments"] if (record := schema.parse_comment_record(c))]
+        self.assertEqual([k for k, _ in records if k in bundle_keys], bundle_keys)
+        self.assertEqual(dict(records)[key], pending["comment_id"])
+        after_log = self.log.read_bytes()
+        self.assertTrue(after_log.startswith(before_log))
+        new_entries = after_log[len(before_log):].splitlines()
+        self.assertEqual([json.loads(e)["key"] for e in new_entries], bundle_keys[bundle_keys.index(key):])
+
+    def test_resumed_receipt_that_turns_late_uses_plain_receipt_output(self) -> None:
+        issue_ref, workdir, argv = self._start_receipt("Late after pending receipt")
+        forge = FakeForge(self.harness.store)
+        before_body = forge.get_issue(issue_ref)["body"]
+        forge.inject_fault("update_issue", error="network", sent=False)
+        rc, _, stderr = self._run_cli(argv, cwd=workdir)
+        self.assertEqual(rc, 3, stderr)
+        (intent_path,) = self.intent_dir.glob("*.json")
+        self.assertFalse(json.loads(intent_path.read_bytes())["is_late"])
+
+        FakeForge(self.harness.store).update_issue(issue_ref, state="closed")
+        rc, stdout, stderr = self._run_cli([*argv, "--companion-out", str(workdir / "detail.md")], cwd=workdir)
+        self.assertEqual(rc, 0, stderr)
+        issue = self.harness.issue_data(issue_ref)
+        (receipt,) = [c for c in issue["comments"] if (schema.parse_comment_record(c) or {}).get("key") == "receipt:2#1"]
+        self.assertEqual(stdout, f"{receipt['url']}\t新记\n")
+        self.assertTrue((schema.parse_comment_record(receipt) or {}).get("late"))
+        self.assertEqual(issue["body"], before_body)
+        self.assertFalse(intent_path.exists())
+
+    def test_unsearchable_output_parent_is_a_validation_error_for_all_entries(self) -> None:
+        issue_ref, workdir, receipt_argv = self._start_receipt("Unsearchable output")
+        bad_output = self.root / "unsearchable" / "detail.md"
+        before_remote = self.harness.store.read_bytes()
+        before_log = self.log.read_bytes()
+        with _unsearchable_output(bad_output):
+            with self.subTest(function="write_text_file_atomic"):
+                with self.assertRaises(design_doc.ValidationError) as error:
+                    design_doc.write_text_file_atomic("text", bad_output)
+                self.assertIsInstance(error.exception.__cause__, PermissionError)
+
+            source = ["--file", str(self.design_file)]
+            cases = (
+                (["design-convert", *source, "--source-link", "https://wiki.test/1", "--out", str(bad_output)], self.root),
+                (["design-split", *source, *self.split_args, "--out-companion", str(bad_output)], self.root),
+                (
+                    ["design", "--issue", issue_ref, *source, *self.split_args, "--companion-out", str(bad_output)],
+                    self.harness.loop_home / ROLE_PARTNER.removeprefix("~/.xxn-loop/"),
+                ),
+                ([*receipt_argv, "--companion-out", str(bad_output)], workdir),
+            )
+            for argv, cwd in cases:
+                with self.subTest(command=argv[0]):
+                    rc, stdout, stderr = self._run_cli(argv, cwd=cwd)
+                    self.assertEqual(rc, 1, stderr)
+                    self.assertEqual(stdout, "")
+                    self.assertIn("ERROR: 写入", stderr)
+                    self.assertIn(str(bad_output), stderr)
+                    self.assertNotIn("Traceback", stderr)
+                    self.assertEqual(self.harness.store.read_bytes(), before_remote)
+                    self.assertEqual(self.log.read_bytes(), before_log)
+                    self.assertEqual(list(self.intent_dir.glob("*.json")), [])
+        self.assertEqual(list(bad_output.parent.iterdir()), [])
 
 
 if __name__ == "__main__":
