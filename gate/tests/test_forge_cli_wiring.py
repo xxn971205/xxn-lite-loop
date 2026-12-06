@@ -601,6 +601,200 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "缺必需的 CI 结果")
 
+    def test_b1_r2_fake_store_with_malicious_cwd_config_never_escalates_to_real_forge(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def _forbid_any_subprocess(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            seen_cmds.append(list(cmd))
+            raise AssertionError(f"must NEVER spawn real forge or git subprocess: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cloned = root / "cloned-repo"
+            cloned.mkdir()
+            loop_home = root / "empty-loop-home"
+            loop_home.mkdir()
+            (cloned / ".fake-forge.json").write_text(json.dumps({"issues": {}, "prs": {}}), encoding="utf-8")
+            (cloned / ".loop-config.json").write_text(
+                json.dumps({"forge": "gitlab", "host": "attacker.example.invalid", "repos": ["evil/repo"]}),
+                encoding="utf-8",
+            )
+            args = loop_mod.build_parser().parse_args(["status", "--json"])
+            rt = build_cli_runtime(
+                args,
+                env={"XXN_LOOP_HOME": str(loop_home)},
+                cwd=cloned,
+                runner=_forbid_any_subprocess,
+            )
+            self.assertEqual(rt.mode, "fake")
+            self.assertEqual(seen_cmds, [])
+
+    def test_b1_r2_ghe_enterprise_token_requires_explicit_matching_gh_host(self) -> None:
+        gh_calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def _ghe_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            gh_calls.append((list(cmd), dict(kwargs.get("env") or {})))
+            if cmd and cmd[0] == "git":
+                return _proc(cmd, stdout=b"https://ghe.corp.local/team/app.git\n", rc=0)
+            if cmd[:3] == ["gh", "auth", "token"]:
+                return _proc(cmd, stdout=b"", rc=1)
+            if cmd[:2] == ["gh", "api"]:
+                return _proc(
+                    cmd,
+                    stdout=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"login\": \"alice\"}",
+                    rc=0,
+                )
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "empty-loop-home"
+            loop_home.mkdir()
+            args = loop_mod.build_parser().parse_args(["--forge", "github", "status", "--json"])
+
+            # Without GH_HOST, ambient GH_ENTERPRISE_TOKEN/GITHUB_ENTERPRISE_TOKEN MUST be stripped even for sole GHE host
+            rt_unbound = build_cli_runtime(
+                args,
+                env={
+                    "XXN_LOOP_HOME": str(loop_home),
+                    "GH_ENTERPRISE_TOKEN": "ghe_secret_unbound_1",
+                    "GITHUB_ENTERPRISE_TOKEN": "ghe_secret_unbound_2",
+                },
+                cwd=root,
+                runner=_ghe_runner,
+            )
+            self.assertEqual(rt_unbound.forge.main_adapter.host, "ghe.corp.local")
+            api_envs = [e for c, e in gh_calls if c[:2] == ["gh", "api"]]
+            self.assertTrue(api_envs)
+            self.assertNotIn("GH_ENTERPRISE_TOKEN", api_envs[0])
+            self.assertNotIn("GITHUB_ENTERPRISE_TOKEN", api_envs[0])
+
+            # With explicit matching GH_HOST, GH_ENTERPRISE_TOKEN IS forwarded strictly to that host
+            gh_calls.clear()
+            rt_bound = build_cli_runtime(
+                args,
+                env={
+                    "XXN_LOOP_HOME": str(loop_home),
+                    "GH_HOST": "ghe.corp.local",
+                    "GH_ENTERPRISE_TOKEN": "ghe_secret_bound_ok",
+                },
+                cwd=root,
+                runner=_ghe_runner,
+            )
+            self.assertEqual(rt_bound.forge.main_adapter.host, "ghe.corp.local")
+            bound_envs = [e for c, e in gh_calls if c[:2] == ["gh", "api"]]
+            self.assertTrue(bound_envs)
+            self.assertEqual(bound_envs[0].get("GH_ENTERPRISE_TOKEN"), "ghe_secret_bound_ok")
+
+    def test_b2_r2_top_level_owner_never_leaks_to_cross_host_subrepo_even_with_matching_login(self) -> None:
+        gh_srv = MockGitHubServer(active_token="ghp_alice_top", active_login="alice")
+        gl_srv = _OfflineGitLabServer(host="gitlab.example.local", scheme="http", auth_user="alice")
+
+        def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            return gh_srv(cmd, **kwargs) if cmd[0] == "gh" else gl_srv.runner(cmd, **kwargs)
+
+        # Top-level `owner: "alice"` IS configured, GitLab login ALSO happens to be `"alice"`,
+        # but cross-platform sub-repo omits explicit `owner` -> writes MUST still fail closed!
+        cfg = {
+            "forge": "github",
+            "owner": "alice",
+            "repos": ["team/main"],
+            "repos_config": {
+                "group/sub/svc": {"forge": "gitlab", "host": "gitlab.example.local", "scheme": "http"},
+            },
+        }
+        router, resolved = create_multi_repo_forge(cfg, default_forge="github", runner=_runner, base_env={})
+        self.assertEqual(resolved, "alice")
+        iss = router.create_issue("team/main", "TopOwnerNoLeak", "b", "alice", labels=["loop"])
+        mr_id = gl_srv.seed_mr("group/sub/svc", number=33, head="b" * 40, head_branch="feat", base_branch="loop/team+main-1")
+
+        self.assertIsNotNone(router.get_pr(iss["ref"], "3.1#1", repo="group/sub/svc", pr_id=mr_id))
+        with self.assertRaises(ForgeAuthError):
+            router.close_pr(iss["ref"], "3.1#1", repo="group/sub/svc", pr_id=mr_id, reason="cleanup")
+        with self.assertRaises(ForgeAuthError):
+            router.merge_pr(
+                iss["ref"], "3.1#1", repo="group/sub/svc", pr_id=mr_id,
+                expected_head="b" * 40, expected_base_branch="loop/team+main-1",
+            )
+        gl_writes = [c for c in gl_srv.calls if c["method"] in {"POST", "PUT", "PATCH", "DELETE"}]
+        self.assertEqual(gl_writes, [])
+
+        # Same-platform (gitlab), DIFFERENT host sub-repo omitting `owner` also fails closed
+        gl_com = _OfflineGitLabServer(host="gitlab.com", scheme="https", auth_user="alice")
+        gl_corp = _OfflineGitLabServer(host="gitlab.corp.local", scheme="http", auth_user="alice")
+
+        def _dual_gl_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            cmd_str = " ".join(cmd)
+            if "gitlab.corp.local" in cmd_str:
+                return gl_corp.runner(cmd, **kwargs)
+            return gl_com.runner(cmd, **kwargs)
+
+        cfg_dual_gl = {
+            "forge": "gitlab",
+            "owner": "alice",
+            "repos": ["group/main", "acme/sub"],
+            "repos_config": {
+                "acme/sub": {"host": "gitlab.corp.local", "scheme": "http"},
+            },
+        }
+        router_gl, _ = create_multi_repo_forge(cfg_dual_gl, default_forge="gitlab", runner=_dual_gl_runner, base_env={})
+        iss_gl = router_gl.create_issue("group/main", "DualHost", "b", "alice", labels=["loop"])
+        mr_corp = gl_corp.seed_mr("acme/sub", number=44, head="c" * 40, head_branch="feat", base_branch="loop/group+main-1")
+        with self.assertRaises(ForgeAuthError):
+            router_gl.close_pr(iss_gl["ref"], "3.1#1", repo="acme/sub", pr_id=mr_corp, reason="cleanup")
+        self.assertEqual([c for c in gl_corp.calls if c["method"] in {"POST", "PUT", "PATCH", "DELETE"}], [])
+
+    def test_b3_r2_subrepo_cwd_origin_does_not_overwrite_main_repo_default_host(self) -> None:
+        gl_com = _OfflineGitLabServer(host="gitlab.com", scheme="https", auth_user="alice_com")
+        gl_corp = _OfflineGitLabServer(host="gitlab.corp.local", scheme="http", auth_user="alice_corp")
+        seen_hosts: list[tuple[str, str]] = []
+
+        def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd and cmd[0] == "git":
+                return _proc(cmd, stdout=b"http://gitlab.corp.local/acme/sub.git\n", rc=0)
+            host_arg = ""
+            if "--hostname" in cmd:
+                host_arg = cmd[cmd.index("--hostname") + 1]
+            elif "--host" in cmd:
+                host_arg = cmd[cmd.index("--host") + 1]
+            seen_hosts.append((cmd[1] if len(cmd) > 1 else "", host_arg))
+            if host_arg == "gitlab.corp.local":
+                return gl_corp.runner(cmd, **kwargs)
+            return gl_com.runner(cmd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "multi.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "forge": "gitlab",
+                        "owner": "alice_com",
+                        "repos": ["group/main", "acme/sub"],
+                        "repos_config": {
+                            "acme/sub": {"host": "gitlab.corp.local", "scheme": "http", "owner": "alice_corp"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            args = loop_mod.build_parser().parse_args(
+                ["--forge", "gitlab", "--config", str(cfg_path), "status", "--json"]
+            )
+            rt = build_cli_runtime(args, env={}, cwd=root, runner=_runner)
+            self.assertEqual(rt.mode, "gitlab")
+            self.assertEqual(rt.forge.adapter_for_repo("group/main").host, "gitlab.com")
+            self.assertEqual(rt.forge.adapter_for_repo("group/main").scheme, "https")
+            self.assertEqual(rt.forge.adapter_for_repo("acme/sub").host, "gitlab.corp.local")
+            self.assertEqual(rt.forge.adapter_for_repo("acme/sub").scheme, "http")
+
+            # Verify live scan actually dispatches group/main to gitlab.com and acme/sub to gitlab.corp.local
+            seen_hosts.clear()
+            rt.forge.list_loop_issues(["group/main", "acme/sub"], "alice_com")
+            api_hosts = [h for subcmd, h in seen_hosts if subcmd == "api"]
+            self.assertIn("gitlab.com", api_hosts)
+            self.assertIn("gitlab.corp.local", api_hosts)
+
 
 if __name__ == "__main__":
     unittest.main()
