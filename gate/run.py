@@ -239,12 +239,16 @@ def _resolve_exhaustive_seconds(cli_seconds: int | None) -> int:
 
 def _resolve_exhaustive_jobs(
     cli_jobs: int | None,
+    *,
     env: Mapping[str, str] | None = None,
+    check_env: bool = True,
 ) -> int | None:
     if cli_jobs is not None:
         if cli_jobs < 1:
             raise ValueError(f"--exhaustive-jobs 必须为正整数，收到: {cli_jobs}")
         return cli_jobs
+    if not check_env:
+        return None
     source_env = os.environ if env is None else env
     raw_env = source_env.get("LOOP_EXHAUSTIVE_JOBS")
     if raw_env is not None and raw_env.strip() != "":
@@ -407,13 +411,16 @@ def main(argv: list[str] | None = None) -> int:
     if not args.profile and not args.lane:
         parser.error("specify a profile (fast|local|full), --lane <name>, or --list")
 
+    target_lanes = tuple(dict.fromkeys(args.lane)) if args.lane else PROFILES[args.profile]
     try:
         exhaustive_seconds = _resolve_exhaustive_seconds(args.exhaustive_seconds)
-        exhaustive_jobs = _resolve_exhaustive_jobs(args.exhaustive_jobs)
+        exhaustive_jobs = _resolve_exhaustive_jobs(
+            args.exhaustive_jobs,
+            check_env="exhaustive" in target_lanes,
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
-    target_lanes = tuple(dict.fromkeys(args.lane)) if args.lane else PROFILES[args.profile]
     results = [
         _run_lane(lane, exhaustive_seconds=exhaustive_seconds, exhaustive_jobs=exhaustive_jobs)
         for lane in target_lanes

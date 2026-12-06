@@ -6,6 +6,7 @@ import io
 import os
 import subprocess
 import sys
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -135,13 +136,46 @@ class TestExploreMainCliBoundaries(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
 
     def test_explicit_jobs_overrides_invalid_env(self) -> None:
-        stderr_buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"LOOP_EXHAUSTIVE_JOBS": "bad"}, clear=False):
-            with redirect_stderr(stderr_buf), self.assertRaises(SystemExit) as ctx:
-                explore.main(["--jobs", "2", "--campaign", "__nonexistent__"])
-        self.assertEqual(ctx.exception.code, 2)
-        self.assertIn("no campaigns or invalid budget", stderr_buf.getvalue())
-        self.assertNotIn("LOOP_EXHAUSTIVE_JOBS", stderr_buf.getvalue())
+        dummy_specs = [
+            types.SimpleNamespace(name=f"c{i}", cap=1, depth=1, rollout_cap=1)
+            for i in range(3)
+        ]
+        captured: dict[str, object] = {}
+
+        class _FakePool:
+            def __init__(self, *, max_workers: int) -> None:
+                captured["max_workers"] = max_workers
+
+            def __enter__(self) -> "_FakePool":
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+            def map(self, _fn, jobs):
+                captured["job_count"] = len(jobs)
+                return [{"cut": []} for _ in jobs]
+
+        def _fake_show_result(_results, _elapsed, limits) -> bool:
+            captured["limits"] = limits
+            return False
+
+        with (
+            mock.patch.dict(os.environ, {"LOOP_EXHAUSTIVE_JOBS": "bad"}, clear=False),
+            mock.patch.object(explore, "campaigns", return_value=dummy_specs),
+            mock.patch.object(explore, "host_campaigns", return_value=[]),
+            mock.patch.object(explore, "patch_campaigns", return_value=[]),
+            mock.patch.object(explore, "ProcessPoolExecutor", _FakePool),
+            mock.patch.object(explore, "show_result", side_effect=_fake_show_result),
+        ):
+            rc = explore.main(["--jobs", "2", "--seconds", "10"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["max_workers"], 2)
+        self.assertEqual(captured["job_count"], 3)
+        limits = captured["limits"]
+        assert isinstance(limits, dict)
+        self.assertEqual(limits["jobs"], 2)
 
 
 class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
@@ -228,6 +262,32 @@ class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
         assert isinstance(env_passed, dict)
         self.assertEqual(env_passed.get("LOOP_EXHAUSTIVE_JOBS"), "3")
 
+    def test_invalid_env_exhaustive_jobs_does_not_block_non_exhaustive_runs(self) -> None:
+        called: list[str] = []
+
+        def _fake_run_lane(
+            lane: str,
+            *,
+            exhaustive_seconds: int = gate_run.EXHAUSTIVE_DEFAULT_SECONDS,
+            exhaustive_jobs: int | None = None,
+        ) -> gate_run.LaneResult:
+            called.append(lane)
+            return gate_run.LaneResult(lane=lane, passed=True, elapsed_s=0.01, detail="ok")
+
+        with mock.patch.dict(os.environ, {"LOOP_EXHAUSTIVE_JOBS": "bad"}, clear=False):
+            for argv, expected_lanes in (
+                (["fast"], ["boundary", "unit", "checker", "core-scenarios"]),
+                (["local"], ["boundary", "unit", "checker", "scenarios"]),
+                (["--lane", "boundary"], ["boundary"]),
+            ):
+                with self.subTest(argv=argv):
+                    called.clear()
+                    stdout_buf = io.StringIO()
+                    with mock.patch.object(gate_run, "_run_lane", side_effect=_fake_run_lane), redirect_stdout(stdout_buf):
+                        rc = gate_run.main(argv)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(called, expected_lanes)
+
     def test_invalid_cli_or_env_exhaustive_jobs_and_cli_precedence(self) -> None:
         stderr_buf = io.StringIO()
         with redirect_stderr(stderr_buf), self.assertRaises(SystemExit) as ctx_cli:
@@ -235,12 +295,14 @@ class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
         self.assertEqual(ctx_cli.exception.code, 2)
         self.assertIn("--exhaustive-jobs", stderr_buf.getvalue())
 
-        stderr_buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"LOOP_EXHAUSTIVE_JOBS": "bad"}, clear=False):
-            with redirect_stderr(stderr_buf), self.assertRaises(SystemExit) as ctx_env:
-                gate_run.main(["local"])
-        self.assertEqual(ctx_env.exception.code, 2)
-        self.assertIn("LOOP_EXHAUSTIVE_JOBS", stderr_buf.getvalue())
+        for argv in (["--lane", "exhaustive"], ["full"]):
+            with self.subTest(argv=argv):
+                stderr_buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"LOOP_EXHAUSTIVE_JOBS": "bad"}, clear=False):
+                    with redirect_stderr(stderr_buf), self.assertRaises(SystemExit) as ctx_env:
+                        gate_run.main(argv)
+                self.assertEqual(ctx_env.exception.code, 2)
+                self.assertIn("LOOP_EXHAUSTIVE_JOBS", stderr_buf.getvalue())
 
         captured: dict[str, object] = {}
 
@@ -249,9 +311,13 @@ class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0)
 
         stdout_buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"LOOP_EXHAUSTIVE_JOBS": "bad"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"LOOP_EXHAUSTIVE_JOBS": "bad", "LOOP_EXHAUSTIVE_SECONDS": "120"},
+            clear=False,
+        ):
             with mock.patch.object(gate_run.subprocess, "run", side_effect=_fake_subprocess_run), redirect_stdout(stdout_buf):
-                rc = gate_run.main(["--lane", "exhaustive", "--exhaustive-jobs", "2"])
+                rc = gate_run.main(["--lane", "exhaustive", "--exhaustive-seconds", "120", "--exhaustive-jobs", "2"])
         self.assertEqual(rc, 0)
         self.assertEqual(
             captured["cmd"],
@@ -259,7 +325,7 @@ class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
                 sys.executable,
                 str(gate_run.EXHAUSTIVE_SCRIPT),
                 "--seconds",
-                str(gate_run.EXHAUSTIVE_DEFAULT_SECONDS),
+                "120",
                 "--jobs",
                 "2",
             ],
