@@ -417,7 +417,8 @@ class _ExploreCliWorker:
             )
 
         display_cmd = [sys.executable, "-B", "-m", "xxn_lite_loop", *str_argv]
-        req_cwd = os.path.abspath(os.fspath(cwd))
+        raw_cwd = os.fspath(cwd)
+        req_cwd = raw_cwd if os.path.isabs(raw_cwd) else os.path.join(os.getcwd(), raw_cwd)
         req_env = {str(k): str(v) for k, v in env.items()}
         deadline = (monotonic() + timeout) if timeout is not None else None
 

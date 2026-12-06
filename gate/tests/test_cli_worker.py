@@ -367,6 +367,50 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
                             self.assertEqual(os.path.realpath(json.loads(res.stdout)["cwd"]), expected)
                         finally:
                             exp_worker.close()
+
+                # Dotdot segments must NOT be lexically collapsed before OS chdir on POSIX
+                if os.name != "nt":
+                    plain_file = base / "regular_file.txt"
+                    plain_file.write_text("x", encoding="utf-8")
+                    bad_dotdot = os.path.join(str(plain_file), "..")
+                    with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as w:
+                        with self.assertRaises(OSError):
+                            w.run(["echo", "bad-dotdot"], cwd=bad_dotdot)
+                    exp_w = explore._ExploreCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False)
+                    try:
+                        with self.assertRaises(OSError):
+                            exp_w.run(
+                                ["echo", "bad-dotdot"],
+                                cwd=bad_dotdot,
+                                env={**os.environ, "PYTHONUTF8": "1"},
+                                timeout=5.0,
+                            )
+                    finally:
+                        exp_w.close()
+
+                    target_parent = base / "real_parent"
+                    target_child = target_parent / "real_child"
+                    target_child.mkdir(parents=True)
+                    sym_link = base / "sym_to_child"
+                    sym_link.symlink_to(target_child)
+                    sym_dotdot = os.path.join(str(sym_link), "..")
+                    expected_parent = os.path.realpath(str(target_parent))
+                    with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as w:
+                        res = w.run(["echo", "sym-dotdot"], cwd=sym_dotdot)
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        self.assertEqual(os.path.realpath(json.loads(res.stdout)["cwd"]), expected_parent)
+                    exp_w2 = explore._ExploreCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False)
+                    try:
+                        res = exp_w2.run(
+                            ["echo", "sym-dotdot"],
+                            cwd=sym_dotdot,
+                            env={**os.environ, "PYTHONUTF8": "1"},
+                            timeout=5.0,
+                        )
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        self.assertEqual(os.path.realpath(json.loads(res.stdout)["cwd"]), expected_parent)
+                    finally:
+                        exp_w2.close()
             finally:
                 os.chdir(orig_cwd)
 

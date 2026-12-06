@@ -555,7 +555,11 @@ class RotatingCliWorker:
 
         str_argv = [str(a) for a in argv]
         display_cmd = [self.python_executable, "-m", "xxn_lite_loop", *str_argv]
-        req_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else os.getcwd()
+        if cwd is None:
+            req_cwd = os.getcwd()
+        else:
+            raw_cwd = os.fspath(cwd)
+            req_cwd = raw_cwd if os.path.isabs(raw_cwd) else os.path.join(os.getcwd(), raw_cwd)
         req_env = {str(k): str(v) for k, v in (os.environ if env is None else env).items()}
         deadline = (time.monotonic() + timeout) if timeout is not None else None
 
