@@ -64,6 +64,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ6-S2",
         "REQ6-S3",
         "REQ6-S4",
+        "REQ6-S5",
     }
 )
 
@@ -428,13 +429,14 @@ class Harness:
         with_design_record: bool = False,
         repo: str = REPO,
     ) -> str:
-        f = self.write_md("req", design_body)
+        eff_body = design_body.replace(REPO, repo) if (design_body == FULL_DESIGN_MD and repo != REPO) else design_body
+        f = self.write_md("req", eff_body)
         res = json.loads(
             self.cli("new", "--repo", repo, "--title", title, "--file", str(f), cwd_role=ROLE_PARTNER).stdout
         )
         iss = res["issue"]
         if with_design_record:
-            self.record_design(iss, design_body)
+            self.record_design(iss, eff_body)
         return iss
 
     def record_design(

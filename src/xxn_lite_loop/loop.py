@@ -38,6 +38,7 @@ from .commands_session import (
 from .commands_template import (
     cmd_design_check,
     cmd_design_convert,
+    cmd_design_split,
     cmd_template,
 )
 from .engine import default_workdir
@@ -142,6 +143,7 @@ __all__ = [
     "cmd_design",
     "cmd_design_check",
     "cmd_design_convert",
+    "cmd_design_split",
     "cmd_doctor",
     "cmd_forbidden_session_cmd",
     "cmd_guard",
@@ -205,6 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_rcpt.add_argument("--file", required=True)
     p_rcpt.add_argument("--design-file", dest="design_file")
+    p_rcpt.add_argument("--max-chars", dest="max_chars", type=int)
+    p_rcpt.add_argument("--detail-link", dest="detail_link")
+    p_rcpt.add_argument("--companion-out", dest="companion_out")
     p_rcpt.add_argument("--refs")
 
     p_rul = sub.add_parser("ruling")
@@ -255,6 +260,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_des.add_argument("--file", required=True)
     p_des.add_argument("--origin")
     p_des.add_argument("--stage")
+    p_des.add_argument("--max-chars", dest="max_chars", type=int)
+    p_des.add_argument("--detail-link", dest="detail_link")
+    p_des.add_argument("--companion-out", dest="companion_out")
 
     p_mg = sub.add_parser("merge")
     p_mg.add_argument("--action", required=True)
@@ -302,7 +310,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_dv.add_argument("--repos")
     p_dv.add_argument("--finalized")
     p_dv.add_argument("--out")
+    p_dv.add_argument("--max-chars", dest="max_chars", type=int)
+    p_dv.add_argument("--detail-link", dest="detail_link")
+    p_dv.add_argument("--companion-out", dest="companion_out")
     p_dv.add_argument("--json", action="store_true")
+
+    p_ds = sub.add_parser("design-split")
+    p_ds.add_argument("--file", required=True)
+    p_ds.add_argument("--max-chars", dest="max_chars", type=int, required=True)
+    p_ds.add_argument("--detail-link", dest="detail_link", required=True)
+    p_ds.add_argument("--out-body", dest="out_body")
+    p_ds.add_argument("--out-companion", dest="out_companion")
+    p_ds.add_argument("--json", action="store_true")
 
     p_tpl = sub.add_parser("template")
     p_tpl.add_argument("name", choices=["design", "brief", "receipt", "ruling", "bell"])
@@ -329,6 +348,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_design_check(args)
         if args.cmd == "design-convert":
             return cmd_design_convert(args)
+        if args.cmd == "design-split":
+            return cmd_design_split(args)
         if args.cmd == "template":
             return cmd_template(args)
         if args.cmd in {"problem", "ask"}:

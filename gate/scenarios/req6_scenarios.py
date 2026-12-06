@@ -633,9 +633,164 @@ def scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation(h: Harness) 
     assert out_close["actions"][0]["type"] == "记收尾" and out_close["actions"][0]["result"] == "完成", out_close
 
 
+def scenario_req6_s5_r1_review_regressions_live_cli(h: Harness) -> None:
+    """REQ6-S5: PR #30 R1 审查回归（跨仓写入入口自动校验漏仓、design/receipt --max-chars 超长分拆落盘、升级后原样重记不误触发重审/作废、待确认答复后重开简报保留原问题与正文摘要）"""
+    # 1) Blocker 3: Live `loop design` and `loop receipt --design-file` automatically detect missing cross-repo from intake.repos
+    cfg = json.loads(h.config.read_text(encoding="utf-8"))
+    cfg["repos"] = ["org/backend", "org/frontend"]
+    h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    only_backend_design = FULL_DESIGN_MD.replace("xiet0104/demo", "org/backend")
+    full_cross_design = only_backend_design.replace(
+        "- 主仓：org/backend",
+        "- 主仓：org/backend\n- 参与仓：org/frontend",
+    )
+    f_cross = h.write_md("cross_intake", f'---\nrepos: ["org/backend", "org/frontend"]\n---\n{only_backend_design}')
+    iss_c = json.loads(
+        h.cli("new", "--repo", "org/backend", "--title", "REQ6-S5-跨仓漏列校验", "--file", str(f_cross), cwd_role=ROLE_PARTNER).stdout
+    )["issue"]
+    d_miss = h.record_design(iss_c, only_backend_design)
+    assert "涉及仓库" in d_miss["missing"], d_miss
+    assert d_miss["validation"]["missing_repos"] == ["org/frontend"], d_miss
+
+    # Stage 2 receipt --design-file also detects missing cross-repo, then succeeds cleanly when fixed AND supports --max-chars split!
+    h.record(
+        "plan",
+        iss_c,
+        _plan_md(1, [("2", "需求规划"), ("3.1", "交付")], gates={"进入需求规划": "自动", "进入阶段交付": "自动"}, confirm={"需求设计": "关", "测试期望": "关", "确认开工": "关"}, retro=False),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_c, _run_md("on"), cwd_role=ROLE_PARTNER)
+    b2_c = h.execute_action(h.next(iss_c)["actions"][0])
+    bad_df = h.write_md("stage2_missing_repo", only_backend_design)
+    h.submit_receipt(b2_c["fq_key"], _receipt_done_md(), workdir=b2_c["workdir"]["org/backend"], design_file=bad_df)
+    assert "涉及仓库" in fold_issue(h.issue_data(iss_c), OWNER).design["missing"]
+
+    # 2) Blocker 4: `loop design --max-chars` and `loop receipt --design-file --max-chars` split oversized docs & write companion file
+    huge_cross = full_cross_design + "\n## 风险与待定问题\n" + ("超长伴随文档段落。" * 150) + "\n"
+    f_huge = h.write_md("huge_cross_design", huge_cross)
+    comp_design = h.dir / "design_companion.md"
+    # Missing --detail-link rejected cleanly without mutating issue body
+    h.cli("design", "--issue", iss_c, "--file", str(f_huge), "--max-chars", "800", cwd_role=ROLE_PARTNER, expect_ok=False)
+    p_ds = h.cli(
+        "design", "--issue", iss_c, "--file", str(f_huge),
+        "--max-chars", str(len(full_cross_design) + 200),
+        "--detail-link", "docs/cross-detail.md",
+        "--companion-out", str(comp_design),
+        cwd_role=ROLE_PARTNER,
+    )
+    d_split = json.loads(p_ds.stdout)
+    assert d_split["missing"] == [] and d_split["oversized_split"]["was_split"] is True, d_split
+    assert "docs/cross-detail.md" in h.issue_data(iss_c)["body"]
+    assert comp_design.is_file() and "超长伴随文档段落。" in comp_design.read_text(encoding="utf-8")
+
+    # Also test `loop receipt --design-file --max-chars --detail-link --companion-out`
+    iss_rc = h.new_issue("REQ6-S5-回执超长分拆", repo="org/backend")
+    h.record(
+        "plan",
+        iss_rc,
+        _plan_md(1, [("2", "需求规划"), ("3.1", "交付")], gates={"进入需求规划": "自动", "进入阶段交付": "自动"}, confirm={"需求设计": "关", "测试期望": "关", "确认开工": "关"}, retro=False),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_rc, _run_md("on"), cwd_role=ROLE_PARTNER)
+    b2_rc = h.execute_action(h.next(iss_rc)["actions"][0])
+    huge_single = only_backend_design + "\n## 风险与待定问题\n" + ("回执迁出附录。" * 150) + "\n"
+    f_rc_design = h.write_md("rc_huge_design", huge_single)
+    f_rc_md = h.write_md("rc_done", _receipt_done_md())
+    comp_rc = h.dir / "rc_companion.md"
+    p_rc = h.cli(
+        "receipt", "--brief", b2_rc["fq_key"], "--file", str(f_rc_md),
+        "--design-file", str(f_rc_design),
+        "--max-chars", str(len(only_backend_design) + 200),
+        "--detail-link", "docs/rc-detail.md",
+        "--companion-out", str(comp_rc),
+        cwd_role=b2_rc["workdir"],
+    )
+    rc_out = json.loads(p_rc.stdout)
+    assert rc_out["oversized_split"]["was_split"] is True, rc_out
+    assert "docs/rc-detail.md" in h.issue_data(iss_rc)["body"]
+    assert comp_rc.is_file() and "回执迁出附录。" in comp_rc.read_text(encoding="utf-8")
+    h.stop_delivered(b2_rc["fq_key"])
+
+    # 3) Blocker 5: Upgrade-safe identical re-record preserves legacy split hashes and NEVER triggers spurious re-review or invalidation
+    fenced_doc = (
+        only_backend_design
+        + "\n## 风险与待定问题\n```markdown\n## 测试期望\n代码块里的假标题\n```\n"
+    )
+    iss_up = h.new_issue("REQ6-S5-升级原样重记免误审", design_body=fenced_doc, repo="org/backend")
+    d_up1 = h.record_design(iss_up, fenced_doc)
+    # Simulate a legacy pre-upgrade design:v1 record whose design_hash/te_hash differed from fenced-aware hash while raw hash matches
+    h.forge.reload()
+    raw_iss = h.forge.get_issue(iss_up)
+    for c in raw_iss["comments"]:
+        if '"kind":"design"' in c["body"] and '"version":1' in c["body"]:
+            c["body"] = c["body"].replace(d_up1["design_hash"], "aaaa1111bbbb").replace(d_up1["te_hash"], "cccc2222dddd")
+    h.forge.save()
+
+    h.record(
+        "plan",
+        iss_up,
+        _plan_md(1, [("2", "需求规划"), ("3.1", "交付")], gates={"进入需求规划": "自动", "进入阶段交付": "自动"}, confirm={"需求设计": "开", "测试期望": "开", "确认开工": "关", "合并进基线": "开"}, retro=False),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_up, _run_md("on"), cwd_role=ROLE_PARTNER)
+    b2_up = h.execute_action(h.next(iss_up)["actions"][0])
+    h.submit_receipt(b2_up["fq_key"], _receipt_done_md(), workdir=b2_up["workdir"])
+    for a in h.next(iss_up)["actions"]:
+        ak = h.execute_action(a)["ask_key"]
+        h.record("confirm", iss_up, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+
+    b31_up = h.drain_auto_open(iss_up)
+    h.submit_receipt(b31_up["fq_key"], _receipt_done_md(), workdir=b31_up["workdir"])
+    h.ensure_pr(iss_up, "3.1#1", pr="PR #88", head="8888aaaa9999bbbb")
+
+    # Re-record byte-identical design after upgrade -> MUST preserve legacy hashes, NOT ask re-review, NOT void 3.1#1!
+    d_up2 = h.record_design(iss_up, fenced_doc)
+    assert d_up2["hash"] == d_up1["hash"]
+    assert d_up2["design_hash"] == "aaaa1111bbbb" and d_up2["te_hash"] == "cccc2222dddd", d_up2
+    next_up = h.next(iss_up)
+    assert next_up["actions"][0]["type"] == "记待您确认并敲搭档" and next_up["actions"][0]["topic"] == "合并进基线", next_up
+
+    # 4) Blocker 8: Reopened brief after user confirms a `待确认` receipt preserves original question, options, after_confirm, and body summary
+    iss_q = h.new_issue("REQ6-S5-答复重开保原问题", repo="org/backend")
+    h.record_design(iss_q, only_backend_design)
+    h.record(
+        "plan",
+        iss_q,
+        _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_q, _run_md("on"), cwd_role=ROLE_PARTNER)
+    b31_q1 = h.drain_auto_open(iss_q)
+    ask_rcpt_md = (
+        "---\n"
+        "status: 待确认\n"
+        'question: "导出文件编码选 UTF-8 还是 GBK？"\n'
+        "options:\n"
+        '  - "UTF-8 带 BOM"\n'
+        '  - "GBK 兼容旧 Excel"\n'
+        "after_confirm: 继续\n"
+        "checks:\n"
+        '  - {id: C1, ok: false, evidence: "待确认编码方案"}\n'
+        "---\n"
+        "门店老旧收银机 Excel 2013 打开无 BOM UTF-8 会乱码，需确认最终导出编码。\n"
+    )
+    h.submit_receipt(b31_q1["fq_key"], ask_rcpt_md, workdir=b31_q1["workdir"])
+    ak_q = h.execute_action(h.next(iss_q)["actions"][0])["ask_key"]
+    h.record("confirm", iss_q, _confirm_md(choice="UTF-8 带 BOM", answer="统一用 UTF-8 带 BOM"), refs=[ak_q], cwd_role=ROLE_PARTNER)
+    b31_q2 = h.execute_action(h.next(iss_q)["actions"][0])
+    assert b31_q2["key"] == "brief:3.1#2", b31_q2
+    brief_q2 = b31_q2["brief"]
+    assert "导出文件编码选 UTF-8 还是 GBK？" in brief_q2, brief_q2
+    assert "UTF-8 带 BOM" in brief_q2 and "GBK 兼容旧 Excel" in brief_q2, brief_q2
+    assert "after_confirm=继续" in brief_q2, brief_q2
+    assert "正文摘要=" in brief_q2 and "Excel 2013" in brief_q2, brief_q2
+
+
 REQ6_SCENARIOS = [
     ("REQ6-S1", "5.3 全类型简报渲染与校验（跨仓/阶段4 TE/修复冻结/hints/压缩重读/让位）、回执裁决模板与门铃守卫", scenario_req6_s1_message_templates_and_briefs),
     ("REQ6-S2", "5.8 六项必填、AC↔TE 失配、重复编号/缺列/漏仓、缺项询问（自己补/让 Loop 补）与 D3 阻断放行", scenario_req6_s2_design_validation_mismatch_and_missing_prompt),
     ("REQ6-S3", "5.8 现成文档转换、阶段2回执原子落账、模板优先级覆盖（仓库>个人>默认）与非法覆盖拒收、超长分拆", scenario_req6_s3_convert_template_override_and_oversized_split),
     ("REQ6-S4", "5.8 分摘要精准重审 + 未合入改设计作废全链路（已合入保留、未合入作废沿用-r1与原PR、代码块假标题免疫）", scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation),
+    ("REQ6-S5", "PR #30 R1 审查回归：跨仓漏列写入入口校验、design/receipt 超长分拆、升级原样重记免误审、重开简报保原问题", scenario_req6_s5_r1_review_regressions_live_cli),
 ]

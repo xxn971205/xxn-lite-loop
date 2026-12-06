@@ -1,12 +1,12 @@
 ---
 # 状态只能是：完成 / 卡住 / 待确认
 status: 完成
-# 完成判定逐条给真实命令或产物证据；status=完成 时全部 ok 必须为 true
+# 完成判定逐条给真实命令或产物证据；status=完成 时全部 ok 必须为 true，且 evidence 不得留空或占位符
 checks:
   - id: C1
-    ok: true
-    evidence: "已执行对应命令并验证通过"
-# 交付小阶段（3.x）与修复批次（3.修-B<k>）随回执一次附带逐轮评审结论：
+    ok: false
+    evidence: "<请填入真实命令输出或产物链接>"
+# 交付小阶段（3.x）与修复批次（3.修-B<k>）随回执一次附带逐轮评审结论（status=完成 时必填）：
 # reviews:
 #   - round: 1
 #     pass: true

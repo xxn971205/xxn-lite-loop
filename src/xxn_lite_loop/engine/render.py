@@ -329,9 +329,24 @@ def render_brief_body(
                 f"missing={rec.get('missing', [])}"
             )
         elif rec["kind"] == "receipt":
-            ref_notes.append(
-                f"回执（{rk}）：status={rec.get('status', '')} reason={rec.get('reason', '')} result={rec.get('result', '')}"
-            )
+            parts = [f"status={rec.get('status', '')}"]
+            if rec.get("reason"):
+                parts.append(f"reason={rec.get('reason')}")
+            if rec.get("result"):
+                parts.append(f"result={rec.get('result')}")
+            if rec.get("question"):
+                parts.append(f"question={rec.get('question')}")
+            if rec.get("options"):
+                parts.append(f"options={rec.get('options')}")
+            if rec.get("after_confirm"):
+                parts.append(f"after_confirm={rec.get('after_confirm')}")
+            detail = (folded.comment_body_by_key.get(rk) or "").strip()
+            if detail:
+                summary = " ".join(detail.splitlines()).strip()
+                if len(summary) > 300:
+                    summary = summary[:297] + "..."
+                parts.append(f"正文摘要={summary}")
+            ref_notes.append(f"回执（{rk}）：" + " ".join(parts))
         elif rec["kind"] == "stopped":
             ref_notes.append(f"已结束（{rk}）：brief={rec.get('brief', '')} reason={rec.get('reason', '')}")
         elif rec["kind"] == "plan":

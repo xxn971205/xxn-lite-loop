@@ -12,6 +12,7 @@ from typing import Any
 from .design_doc import (
     TEMPLATES_REPO_DIR,
     ValidationError,
+    _is_placeholder,
     check_no_host_call_table,
     load_design_template,
 )
@@ -33,6 +34,16 @@ PRIORITY_DECLARATION = "规则优先级（四层）：Loop 规范 > 工程规范
 GLOBAL_YIELD_DECLARATION = "全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准"
 
 _BELL_LINE_RE = re.compile(r"^【Loop】(?P<obj>[^：\n]+)：(?P<event>.+?)，见\s+(?P<link>\S+)")
+_BELL_LINK_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"https?://[^/\s（）()]+(?:/[^\s（）()]*)?"
+    r"|<[^<>\s]+>"
+    r"|\{[^{}\s]+\}"
+    r"|#[A-Za-z0-9._-]+"
+    r"|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+#[1-9]\d*(?:#[A-Za-z0-9._-]+)?"
+    r")$",
+    re.IGNORECASE,
+)
 
 
 def _safe_loop_home_path(loop_home: str | Path | None) -> Path | None:
@@ -157,9 +168,13 @@ def validate_bell_message(text: str) -> list[str]:
     else:
         if not m.group("event").strip():
             errors.append("门铃消息事件名不能为空")
-        link_token = m.group("link").split("（", 1)[0].strip()
+        link_token = re.split(r"[（(]", m.group("link"), maxsplit=1)[0].strip()
         if not link_token:
             errors.append("门铃消息必须包含 Git 链接或链接占位符")
+        elif not _BELL_LINK_TOKEN_RE.fullmatch(link_token):
+            errors.append(
+                f"门铃消息链接格式非法：{link_token!r}（须为 URL、模板占位符 <...>/{{...}} 或 Git 引用/锚点 #.../owner/repo#n）"
+            )
     if "请先读 Git" not in stripped and "先读 Git" not in stripped:
         errors.append("门铃消息必须包含「请先读 Git 再行动」提示")
     errors.extend(check_no_host_call_table(stripped))
@@ -404,6 +419,25 @@ def validate_receipt_markdown(
         for pid, (tr, st) in sorted(eff_probs.items())
         if st != "关闭" and ((tr == "修" and st == "待修") or tr in {"有争议", "改设计"})
     ]
+
+    is_completing = core.get("status") == "完成" or (
+        core.get("status") == "待确认" and core.get("after_confirm") == "完成"
+    )
+    if is_completing:
+        checks_val = core.get("checks")
+        if isinstance(checks_val, list):
+            for idx_c, chk in enumerate(checks_val):
+                if isinstance(chk, dict):
+                    cid = chk.get("id") or f"checks[{idx_c}]"
+                    ev = chk.get("evidence")
+                    if not isinstance(ev, str) or not ev.strip() or _is_placeholder(ev):
+                        errors.append(f"回执 {cid} 的 evidence 不能为空或占位符：{ev!r}")
+        if is_delivery_substage(eff_unit) or is_fix_batch_unit(eff_unit):
+            has_reviews = isinstance(reviews_raw, list) and len(reviews_raw) > 0
+            if eff_latest_review is None and not has_reviews:
+                errors.append(
+                    f"交付小阶段/修复批次（{eff_unit}）提交完成回执时必须附带非空 reviews 评审结论或已有评审记录"
+                )
 
     rcpt_rec: dict[str, Any] = {
         "v": 1,

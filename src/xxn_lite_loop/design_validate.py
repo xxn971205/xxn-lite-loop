@@ -1,0 +1,734 @@
+"""5.8 Demand design document validation, fenced-block parsing, and split-hash helpers (pure stdlib)."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+class ValidationError(ValueError):
+    """Raised when a record, template, or design document violates 5.1/5.3/5.8 constraints."""
+
+
+REQUIRED_DESIGN_SECTIONS: tuple[str, ...] = (
+    "需求目标",
+    "范围",
+    "验收标准",
+    "测试期望",
+    "阶段拆分",
+    "涉及仓库",
+)
+
+TEMPLATES_REPO_DIR = Path(__file__).resolve().parent / "templates"
+
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+_H2_RE = re.compile(r"^##\s+(.+?)\s*$")
+_H3_RE = re.compile(r"^###\s+(.+?)\s*$")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
+_PIPE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+_AC_ID_RE = re.compile(r"\bAC-([1-9]\d*)\b")
+_AC_ZERO_RE = re.compile(r"\bAC-0\b")
+_TE_ID_RE = re.compile(r"\bTE-([1-9]\d*)\b")
+_TE_ZERO_RE = re.compile(r"\bTE-0\b")
+_STAGE_ID_RE = re.compile(r"\bS-([1-9]\d*)\b")
+_STAGE_ZERO_RE = re.compile(r"\bS-0\b")
+_REPO_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)(?![A-Za-z0-9_./-])")
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_MAIN_REPO_MARK_RE = re.compile(
+    r"(?:主仓库|主仓|(?<![A-Za-z0-9_])(?:main|primary)(?![A-Za-z0-9_]))",
+    re.IGNORECASE,
+)
+_TE_ENV_WORD_RE = re.compile(
+    r"(?:单元测试|单测|测试环境|集成测试|端到端|回归测试|联调环境|开发环境|沙箱|灰度|预发|线上|本地|"
+    r"(?<![A-Za-z0-9_])(?:e2e|ci|cd|staging|prod|production|test|unit|local|integration)(?![A-Za-z0-9_]))",
+    re.IGNORECASE,
+)
+
+_PLACEHOLDER_RE = re.compile(
+    r"^(?:tbd|todo|待补充|待定|待完善|待填写|暂无|none|n/a|na|\.{2,}|…+|_+|-+|/+|<[^>]+>)$",
+    re.IGNORECASE,
+)
+
+_FORBIDDEN_HOST_TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("t3_thread_launch", re.compile(r"\bt3_thread_launch\b", re.IGNORECASE)),
+    ("t3_thread_send", re.compile(r"\bt3_thread_send\b", re.IGNORECASE)),
+    ("t3_thread_read", re.compile(r"\bt3_thread_read\b", re.IGNORECASE)),
+    ("t3_thread_interrupt", re.compile(r"\bt3_thread_interrupt\b", re.IGNORECASE)),
+    ("t3_thread_organize", re.compile(r"\bt3_thread_organize\b", re.IGNORECASE)),
+    ("delegate_task", re.compile(r"\bdelegate_task\b", re.IGNORECASE)),
+    ("spawn_agent", re.compile(r"\bspawn_agent\b", re.IGNORECASE)),
+    ("invoke_subagent", re.compile(r"\binvoke_subagent\b", re.IGNORECASE)),
+    ("pstack-t3", re.compile(r"\bpstack-t3\b", re.IGNORECASE)),
+    ("acp-mcp-call", re.compile(r"\bacp-mcp-call\b", re.IGNORECASE)),
+    (
+        "宿主调用对照表",
+        re.compile(
+            r"宿主调用对照表|(?:claude\s+code|codex|t3(?:\s+code)?|antigravity)\s*(?:调用对照|工具对照|api\s*对照)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_TE_LABELS: tuple[str, ...] = (
+    "场景",
+    "输入或步骤",
+    "输入",
+    "步骤",
+    "期望结果",
+    "期望",
+    "预期结果",
+    "预期",
+    "在哪测",
+    "测试环境",
+    "环境",
+    "对应 AC",
+    "对应",
+)
+
+_STAGE_LABELS: tuple[str, ...] = ("任务", "完成判定", "判定", "涉及仓库", "仓库")
+
+
+@dataclass(frozen=True)
+class DesignValidationReport:
+    ok: bool
+    missing: list[str]
+    errors: list[str]
+    ac_ids: list[str]
+    te_ids: list[str]
+    uncovered_acs: list[str]
+    unknown_ac_refs: list[str]
+    stage_ids: list[str]
+    repos: list[str]
+    missing_repos: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "missing": list(self.missing),
+            "errors": list(self.errors),
+            "ac_ids": list(self.ac_ids),
+            "te_ids": list(self.te_ids),
+            "uncovered_acs": list(self.uncovered_acs),
+            "unknown_ac_refs": list(self.unknown_ac_refs),
+            "stage_ids": list(self.stage_ids),
+            "repos": list(self.repos),
+            "missing_repos": list(self.missing_repos),
+        }
+
+
+@dataclass(frozen=True)
+class MissingDesignPrompt:
+    missing: list[str]
+    errors: list[str]
+    question: str
+    options: list[str]
+    loop_fill_note: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "missing": list(self.missing),
+            "errors": list(self.errors),
+            "question": self.question,
+            "options": list(self.options),
+            "loop_fill_note": self.loop_fill_note,
+        }
+
+
+def check_no_host_call_table(text: str) -> list[str]:
+    """Decision #18 guard: forbid host-specific call mapping tables or tool identifiers in templates/messages."""
+    violations: list[str] = []
+    if not text:
+        return violations
+    for label, pattern in _FORBIDDEN_HOST_TOKENS:
+        if pattern.search(text):
+            violations.append(f"禁止在模板或消息中硬编码特定宿主调用标识或对照表：{label}（决定清单第 18 条）")
+    return violations
+
+
+def _canonical_heading(raw_title: str) -> str:
+    return re.sub(r"[（(].*?[）)]\s*$", "", raw_title).strip()
+
+
+def _iter_fenced_lines(content: str) -> Iterator[tuple[str, bool]]:
+    """Yield `(line, is_inside_fence)` for each line, honoring CommonMark ``` and ~~~ fences."""
+    fence_char: str | None = None
+    fence_len = 0
+    for line in content.replace("\r\n", "\n").split("\n"):
+        if fence_char is None:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                marker = m.group(1)
+                if marker[0] == "`" and "`" in m.group(2):
+                    yield line, False
+                else:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    yield line, True
+                continue
+            yield line, False
+        else:
+            stripped = line.lstrip(" ")
+            if (
+                len(line) - len(stripped) <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and stripped.rstrip() == fence_char * len(stripped.rstrip())
+            ):
+                fence_char = None
+                fence_len = 0
+            yield line, True
+
+
+def parse_markdown_sections_ordered(content: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split markdown into `(preamble, [(raw_heading, canonical_heading, body), ...])`, ignoring fenced code blocks."""
+    preamble_lines: list[str] = []
+    sections: list[tuple[str, str, str]] = []
+    cur_raw: str | None = None
+    cur_canon: str | None = None
+    buf: list[str] = []
+
+    for line, in_fence in _iter_fenced_lines(content):
+        if not in_fence:
+            m = _H2_RE.match(line)
+            if m:
+                if cur_raw is not None and cur_canon is not None:
+                    sections.append((cur_raw, cur_canon, "\n".join(buf).strip()))
+                cur_raw = m.group(1).strip()
+                cur_canon = _canonical_heading(cur_raw)
+                buf = []
+                continue
+        if cur_raw is None:
+            preamble_lines.append(line)
+        else:
+            buf.append(line)
+
+    if cur_raw is not None and cur_canon is not None:
+        sections.append((cur_raw, cur_canon, "\n".join(buf).strip()))
+
+    return "\n".join(preamble_lines).strip(), sections
+
+
+def parse_markdown_sections(content: str) -> dict[str, str]:
+    """Split markdown by level-2 headings `## <name>` -> section body, ignoring fenced code blocks."""
+    _, ordered = parse_markdown_sections_ordered(content)
+    out: dict[str, str] = {}
+    for _, canon, body in ordered:
+        out[canon] = body
+    return out
+
+
+def extract_test_expectations(content: str) -> str:
+    """Extract the `## 测试期望` section for stage 4 brief (5.3 & 5.8)."""
+    sections = parse_markdown_sections(content)
+    return sections.get("测试期望", "").strip()
+
+
+def _strip_test_expectations_section(content: str) -> str:
+    """Return design markdown with the top-level `## 测试期望` section removed, ignoring fenced code blocks."""
+    kept: list[str] = []
+    in_te = False
+    for line, in_fence in _iter_fenced_lines(content):
+        if not in_fence:
+            m = _H2_RE.match(line)
+            if m:
+                raw_title = _canonical_heading(m.group(1))
+                in_te = raw_title == "测试期望"
+                if not in_te:
+                    kept.append(line)
+                continue
+        if not in_te:
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def compute_design_hashes(content: str) -> tuple[str, str, str]:
+    """R5-R11 / 5.8: Return `(full_hash, design_hash, te_hash)`, each 12-char SHA-256 hex."""
+    full_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
+    non_te = _strip_test_expectations_section(content)
+    design_hash = hashlib.sha256(non_te.encode("utf-8")).hexdigest()[:12]
+    te_sec = extract_test_expectations(content)
+    te_hash = hashlib.sha256(te_sec.encode("utf-8")).hexdigest()[:12]
+    return full_hash, design_hash, te_hash
+
+
+def resolve_design_hashes(
+    content: str,
+    prev_design: dict[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Return `(full_hash, design_hash, te_hash)`, preserving `prev_design`'s split hashes when
+    raw `full_hash` matches so byte-identical re-records after upgrade never trigger spurious re-reviews."""
+    full_hash, d_hash, t_hash = compute_design_hashes(content)
+    if prev_design is not None and full_hash == prev_design.get("hash"):
+        return (
+            full_hash,
+            str(prev_design.get("design_hash") or d_hash),
+            str(prev_design.get("te_hash") or t_hash),
+        )
+    return full_hash, d_hash, t_hash
+
+
+def _is_placeholder(text: str) -> bool:
+    cleaned = re.sub(r"^[>\s*-+•·]+", "", text or "").strip()
+    if not cleaned:
+        return True
+    return bool(_PLACEHOLDER_RE.fullmatch(cleaned))
+
+
+def _is_pipe_table_line(raw_line: str) -> bool:
+    """Detect both bordered (`| a | b |`) and borderless (`a | b`) GFM pipe table lines."""
+    s = raw_line.strip()
+    if not s or "|" not in s:
+        return False
+    if s.startswith("|"):
+        return True
+    if _LIST_ITEM_RE.match(raw_line) or s.startswith("#"):
+        return False
+    return True
+
+
+def _split_pipe_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith(r"\|"):
+        s = s[:-1]
+    return [c.replace(r"\|", "|").strip() for c in re.split(r"(?<!\\)\|", s)]
+
+
+def _is_pipe_separator(cells: list[str]) -> bool:
+    return bool(cells) and all(bool(_PIPE_SEP_CELL_RE.fullmatch(c.strip())) for c in cells)
+
+
+def _extract_structured_labels(text: str, labels: Sequence[str]) -> list[tuple[str, str]]:
+    """Extract ordered `(label, value)` pairs for `标签：值` patterns in a list item."""
+    joined = "|".join(re.escape(lb) for lb in labels)
+    pat = re.compile(rf"({joined})\s*[:：]\s*(.*?)(?=(?:[。；;\n]|(?:{joined})\s*[:：]|\Z))")
+    return [(m.group(1), m.group(2).strip(" ，,。；;")) for m in pat.finditer(text)]
+
+
+def _check_structured_labels(text: str, labels: Sequence[str], item_tag: str, errors: list[str]) -> tuple[bool, dict[str, str]]:
+    """Validate any `标签：值` pairs present are non-empty and non-placeholder; return `(ok, valid_map)`."""
+    ok = True
+    valid_map: dict[str, str] = {}
+    for label, val in _extract_structured_labels(text, labels):
+        if not val or _is_placeholder(val):
+            errors.append(f"{item_tag} 的字段「{label}」不能为空或占位符")
+            ok = False
+        else:
+            valid_map[label] = val
+    return ok, valid_map
+
+
+def _stage_list_item_has_task(rest: str, valid_labels: dict[str, str]) -> bool:
+    """Return True if a `阶段拆分` list item provides a non-empty, non-placeholder task description."""
+    if "任务" in valid_labels:
+        return True
+    if re.search(r"任务\s*[:：]", rest):
+        return False
+    rem = re.sub(
+        r"(?:完成判定|判定|涉及仓库|仓库)\s*[:：]\s*.*?(?=(?:[。；;\n]|(?:任务|完成判定|判定|涉及仓库|仓库)\s*[:：]|\Z))",
+        "",
+        rest,
+    )
+    rem = re.sub(r"^\s*(?:阶段\s*)?\d+(?:\.\d+)?(?:\s*[。，,、；;：:|\-]\s*|\s+|$)", "", rem)
+    rem = _REPO_PATH_RE.sub("", _URL_RE.sub("", rem))
+    rem = rem.strip(" ，,。；;：:|\t-/")
+    return bool(rem) and not _is_placeholder(rem)
+
+
+def validate_design_doc(
+    content: str,
+    *,
+    expected_repos: Sequence[str] | None = None,
+) -> DesignValidationReport:
+    """Deeply validate 5.8's 6 required sections, bidirectional AC<->TE coverage, IDs, tables, and repos."""
+    sections = parse_markdown_sections(content)
+    missing: list[str] = []
+    errors: list[str] = []
+
+    # 1. 需求目标
+    goal = sections.get("需求目标", "").strip()
+    goal_lines = [ln.strip() for ln, inf in _iter_fenced_lines(goal) if not inf and ln.strip()]
+    if not goal_lines or all(_is_placeholder(ln) for ln in goal_lines):
+        missing.append("需求目标")
+        errors.append("缺少有效的「需求目标」（不能为空或纯占位符）")
+
+    # 2. 范围
+    scope = sections.get("范围", "")
+    sub_blocks: dict[str, list[tuple[str, bool]]] = {}
+    cur_sub: str | None = None
+    for ln, inf in _iter_fenced_lines(scope):
+        if not inf:
+            m3 = _H3_RE.match(ln)
+            if m3:
+                cur_sub = _canonical_heading(m3.group(1))
+                sub_blocks.setdefault(cur_sub, [])
+                continue
+        if cur_sub is not None:
+            sub_blocks[cur_sub].append((ln, inf))
+
+    has_do = "做" in sub_blocks
+    has_dont = "不做" in sub_blocks
+    do_items: list[str] = []
+    if has_do:
+        for ln, inf in sub_blocks["做"]:
+            if inf:
+                continue
+            lm = _LIST_ITEM_RE.match(ln)
+            if lm and not _is_placeholder(lm.group(1)):
+                do_items.append(lm.group(1).strip())
+    if not scope or not has_do or not has_dont or len(do_items) < 1:
+        missing.append("范围")
+        if not scope:
+            errors.append("缺少「范围」章节")
+        else:
+            if not has_do:
+                errors.append("「范围」缺少「### 做」子章节")
+            elif len(do_items) < 1:
+                errors.append("「范围 / ### 做」至少需要 1 条非空列表项")
+            if not has_dont:
+                errors.append("「范围」缺少「### 不做」子章节")
+
+    # 3. 验收标准
+    ac_sec = sections.get("验收标准", "")
+    ac_ids_all: list[str] = []
+    ac_ok = True
+    if not ac_sec.strip():
+        ac_ok = False
+        errors.append("缺少「验收标准」章节")
+    else:
+        seen_ac_header = False
+        for ln, inf in _iter_fenced_lines(ac_sec):
+            if inf or not ln.strip():
+                continue
+            s = ln.strip()
+            if _is_pipe_table_line(ln):
+                cells = _split_pipe_row(s)
+                if _is_pipe_separator(cells):
+                    continue
+                if cells and _AC_ZERO_RE.search(cells[0]):
+                    ac_ok = False
+                    errors.append("「验收标准」禁止使用 AC-0，必须从 AC-1 起编号")
+                    continue
+                m_cell = _AC_ID_RE.search(cells[0]) if cells else None
+                if not m_cell:
+                    if not seen_ac_header:
+                        seen_ac_header = True
+                    continue
+                ac_id = f"AC-{m_cell.group(1)}"
+                ac_ids_all.append(ac_id)
+                desc_cells = [c for c in cells[1:] if c and not _is_placeholder(c)]
+                if not desc_cells:
+                    ac_ok = False
+                    errors.append(f"验收标准 {ac_id} 缺少非空描述")
+                continue
+
+            lead = re.sub(r"^(?:[-*+]|\d+[.)]|#{1,6})\s+", "", s).lstrip("*_` ")
+            if re.match(r"^AC-0\b", lead):
+                ac_ok = False
+                errors.append("「验收标准」禁止使用 AC-0，必须从 AC-1 起编号")
+                continue
+            m_lead = re.match(r"^AC-([1-9]\d*)\b", lead)
+            if not m_lead:
+                if _AC_ZERO_RE.search(s):
+                    ac_ok = False
+                    errors.append("「验收标准」禁止使用 AC-0，必须从 AC-1 起编号")
+                continue
+            ac_id = f"AC-{m_lead.group(1)}"
+            ac_ids_all.append(ac_id)
+            tail = lead[m_lead.end() :].strip("*_` ：:|-\t")
+            if not tail or _is_placeholder(tail):
+                ac_ok = False
+                errors.append(f"验收标准 {ac_id} 缺少非空描述")
+        if not ac_ids_all:
+            ac_ok = False
+            errors.append("「验收标准」至少需要 1 条 AC-1 起的编号项")
+        elif len(ac_ids_all) != len(set(ac_ids_all)):
+            dups = sorted({x for x in ac_ids_all if ac_ids_all.count(x) > 1})
+            ac_ok = False
+            errors.append(f"「验收标准」存在重复编号：{dups}")
+    if not ac_ok:
+        missing.append("验收标准")
+
+    unique_ac_ids = list(dict.fromkeys(ac_ids_all))
+    ac_set = set(unique_ac_ids)
+
+    # 4. 测试期望
+    te_sec = sections.get("测试期望", "")
+    te_ids_all: list[str] = []
+    referenced_acs_all: list[str] = []
+    te_ok = True
+    if not te_sec.strip():
+        te_ok = False
+        errors.append("缺少「测试期望」章节")
+    else:
+        seen_pipe_header = False
+        for ln, inf in _iter_fenced_lines(te_sec):
+            if inf or not ln.strip():
+                continue
+            s = ln.strip()
+            if _TE_ZERO_RE.search(s):
+                te_ok = False
+                errors.append("「测试期望」禁止使用 TE-0，必须从 TE-1 起编号")
+            if _is_pipe_table_line(ln):
+                cells = _split_pipe_row(s)
+                if _is_pipe_separator(cells):
+                    continue
+                first_has_te = bool(_TE_ID_RE.search(cells[0])) if cells else False
+                if not first_has_te and not seen_pipe_header:
+                    seen_pipe_header = True
+                    continue
+                if len(cells) != 6:
+                    te_ok = False
+                    errors.append(
+                        f"「测试期望」表格行必须为 6 列（编号/场景/输入或步骤/期望结果/在哪测/对应 AC），收到 {len(cells)} 列：{s}"
+                    )
+                    continue
+                m_te = _TE_ID_RE.search(cells[0])
+                if not m_te:
+                    te_ok = False
+                    errors.append(f"「测试期望」表格行第 1 列缺少 TE-n 编号：{s}")
+                    continue
+                te_id = f"TE-{m_te.group(1)}"
+                te_ids_all.append(te_id)
+                for idx_c, col_name in enumerate(("编号", "场景", "输入或步骤", "期望结果", "在哪测", "对应 AC")):
+                    if not cells[idx_c] or _is_placeholder(cells[idx_c]):
+                        te_ok = False
+                        errors.append(f"测试期望 {te_id} 缺少「{col_name}」列内容")
+                if _AC_ZERO_RE.search(cells[5]):
+                    referenced_acs_all.append("AC-0")
+                row_acs = [f"AC-{m.group(1)}" for m in _AC_ID_RE.finditer(cells[5])]
+                if not row_acs:
+                    te_ok = False
+                    errors.append(f"测试期望 {te_id} 的「对应 AC」列必须引用至少 1 个 AC-k")
+                referenced_acs_all.extend(row_acs)
+            else:
+                lm = _LIST_ITEM_RE.match(ln)
+                if not lm:
+                    continue
+                item_body = lm.group(1)
+                m_te = _TE_ID_RE.search(item_body)
+                if not m_te:
+                    continue
+                te_id = f"TE-{m_te.group(1)}"
+                te_ids_all.append(te_id)
+                rest = item_body[m_te.end() :].strip(" ：:-\t")
+                if not rest or _is_placeholder(rest):
+                    te_ok = False
+                    errors.append(f"测试期望 {te_id} 缺少非空内容")
+                lbl_ok, valid_labels = _check_structured_labels(rest, _TE_LABELS, f"测试期望 {te_id}", errors)
+                if not lbl_ok:
+                    te_ok = False
+                missing_elems: list[str] = []
+                if "场景" not in valid_labels:
+                    missing_elems.append("场景")
+                if not any(k in valid_labels for k in ("输入或步骤", "输入", "步骤")):
+                    missing_elems.append("输入或步骤")
+                if not any(k in valid_labels for k in ("期望结果", "期望", "预期结果", "预期")):
+                    missing_elems.append("期望结果")
+                has_where_label = any(k in valid_labels for k in ("在哪测", "测试环境", "环境"))
+                if not has_where_label and not _TE_ENV_WORD_RE.search(rest):
+                    missing_elems.append("在哪测")
+                if missing_elems:
+                    te_ok = False
+                    errors.append(f"测试期望 {te_id} 列表项缺少语义要素：{missing_elems}")
+                if _AC_ZERO_RE.search(rest):
+                    referenced_acs_all.append("AC-0")
+                item_acs = [f"AC-{m.group(1)}" for m in _AC_ID_RE.finditer(rest)]
+                if not item_acs:
+                    te_ok = False
+                    errors.append(f"测试期望 {te_id} 必须关联至少 1 个 AC-k")
+                referenced_acs_all.extend(item_acs)
+
+        if not te_ids_all:
+            te_ok = False
+            errors.append("「测试期望」至少需要 1 条 TE-1 起的测试期望")
+        elif len(te_ids_all) != len(set(te_ids_all)):
+            dups = sorted({x for x in te_ids_all if te_ids_all.count(x) > 1})
+            te_ok = False
+            errors.append(f"「测试期望」存在重复编号：{dups}")
+
+    covered_acs = set(referenced_acs_all)
+    uncovered_acs = [ac for ac in unique_ac_ids if ac not in covered_acs]
+    unknown_ac_refs = sorted({ref for ref in referenced_acs_all if ref not in ac_set})
+    if uncovered_acs:
+        te_ok = False
+        errors.append(f"存在未被任何测试期望覆盖的验收标准：{uncovered_acs}")
+    if unknown_ac_refs:
+        te_ok = False
+        errors.append(f"测试期望引用了验收标准中不存在的编号：{unknown_ac_refs}")
+    if not te_ok:
+        missing.append("测试期望")
+
+    # 5. 阶段拆分
+    split_sec = sections.get("阶段拆分", "")
+    stage_ids_all: list[str] = []
+    stage_ok = True
+    if not split_sec.strip():
+        stage_ok = False
+        errors.append("缺少「阶段拆分」章节")
+    else:
+        seen_s_header = False
+        for ln, inf in _iter_fenced_lines(split_sec):
+            if inf or not ln.strip():
+                continue
+            s = ln.strip()
+            if _STAGE_ZERO_RE.search(s):
+                stage_ok = False
+                errors.append("「阶段拆分」禁止使用 S-0，必须从 S-1 起编号")
+            if _is_pipe_table_line(ln):
+                cells = _split_pipe_row(s)
+                if _is_pipe_separator(cells):
+                    continue
+                first_has_s = bool(_STAGE_ID_RE.search(cells[0])) if cells else False
+                if not first_has_s and not seen_s_header:
+                    seen_s_header = True
+                    continue
+                if len(cells) != 4:
+                    stage_ok = False
+                    errors.append(
+                        f"「阶段拆分」表格行必须为 4 列（编号/任务/完成判定/仓库），收到 {len(cells)} 列：{s}"
+                    )
+                    continue
+                m_s = _STAGE_ID_RE.search(cells[0])
+                if not m_s:
+                    stage_ok = False
+                    errors.append(f"「阶段拆分」表格行第 1 列缺少 S-n 编号：{s}")
+                    continue
+                sid = f"S-{m_s.group(1)}"
+                stage_ids_all.append(sid)
+                for idx_c, col_name in enumerate(("编号", "任务", "完成判定", "仓库")):
+                    if not cells[idx_c] or _is_placeholder(cells[idx_c]):
+                        stage_ok = False
+                        errors.append(f"阶段拆分 {sid} 缺少「{col_name}」列内容")
+            else:
+                lm = _LIST_ITEM_RE.match(ln)
+                if not lm:
+                    continue
+                item_body = lm.group(1)
+                m_s = _STAGE_ID_RE.search(item_body)
+                if not m_s:
+                    continue
+                sid = f"S-{m_s.group(1)}"
+                stage_ids_all.append(sid)
+                rest = item_body[m_s.end() :].strip(" ：:-\t")
+                if not rest or _is_placeholder(rest):
+                    stage_ok = False
+                    errors.append(f"阶段拆分 {sid} 缺少任务、完成判定与仓库说明")
+                    continue
+                lbl_ok, valid_labels = _check_structured_labels(rest, _STAGE_LABELS, f"阶段拆分 {sid}", errors)
+                if not lbl_ok:
+                    stage_ok = False
+                if not _stage_list_item_has_task(rest, valid_labels):
+                    stage_ok = False
+                    errors.append(f"阶段拆分 {sid} 列表项缺少非空任务描述")
+                has_done_when = "完成判定" in rest or "判定" in rest
+                has_repo = "仓库" in rest or bool(_REPO_PATH_RE.search(_URL_RE.sub("", rest)))
+                if not has_done_when or not has_repo:
+                    stage_ok = False
+                    errors.append(f"阶段拆分 {sid} 列表项必须写明完成判定及涉及仓库")
+
+        if not stage_ids_all:
+            stage_ok = False
+            errors.append("「阶段拆分」至少需要 1 条 S-1 起的拆分项")
+        elif len(stage_ids_all) != len(set(stage_ids_all)):
+            dups = sorted({x for x in stage_ids_all if stage_ids_all.count(x) > 1})
+            stage_ok = False
+            errors.append(f"「阶段拆分」存在重复编号：{dups}")
+    if not stage_ok:
+        missing.append("阶段拆分")
+
+    # 6. 涉及仓库
+    repos_sec = sections.get("涉及仓库", "").strip()
+    extracted_repos: list[str] = []
+    missing_repos: list[str] = []
+    has_main_repo_mark = False
+    repos_ok = True
+    if not repos_sec or _is_placeholder(repos_sec):
+        repos_ok = False
+        errors.append("缺少有效的「涉及仓库」章节")
+    else:
+        for ln, inf in _iter_fenced_lines(repos_sec):
+            if inf or not ln.strip():
+                continue
+            cleaned_ln = _URL_RE.sub("", ln)
+            line_repos: list[str] = []
+            for m in _REPO_PATH_RE.finditer(cleaned_ln):
+                rp = m.group(1).strip(".")
+                if rp:
+                    line_repos.append(rp)
+                    if rp not in extracted_repos:
+                        extracted_repos.append(rp)
+            if line_repos and _MAIN_REPO_MARK_RE.search(_REPO_PATH_RE.sub("", cleaned_ln)):
+                has_main_repo_mark = True
+        if not extracted_repos:
+            repos_ok = False
+            errors.append("「涉及仓库」未识别到合法仓路径（如 owner/repo 或 group/sub/repo）")
+        elif not has_main_repo_mark:
+            repos_ok = False
+            errors.append("「涉及仓库」必须明确标明主仓库（如「主仓：owner/repo」或 main/primary 标记）")
+        if expected_repos:
+            expected_clean = [r.strip() for r in expected_repos if r and r.strip()]
+            missing_repos = [r for r in expected_clean if r not in extracted_repos]
+            if missing_repos:
+                repos_ok = False
+                errors.append(f"「涉及仓库」漏列参与仓库：{missing_repos}（已列出：{extracted_repos}）")
+    if not repos_ok:
+        missing.append("涉及仓库")
+
+    return DesignValidationReport(
+        ok=len(missing) == 0 and len(errors) == 0,
+        missing=missing,
+        errors=errors,
+        ac_ids=unique_ac_ids,
+        te_ids=list(dict.fromkeys(te_ids_all)),
+        uncovered_acs=uncovered_acs,
+        unknown_ac_refs=unknown_ac_refs,
+        stage_ids=list(dict.fromkeys(stage_ids_all)),
+        repos=extracted_repos,
+        missing_repos=missing_repos,
+    )
+
+
+def check_design_sections(content: str) -> list[str]:
+    """Check 5.8's 6 required sections; returns list of missing/invalid section names."""
+    return list(validate_design_doc(content).missing)
+
+
+def build_missing_design_prompt(report: DesignValidationReport) -> MissingDesignPrompt | None:
+    """5.8 / Decision #28: Build structured prompt asking user '自己补还是让 Loop 补' when required items are missing."""
+    if not report.missing:
+        return None
+    missing_str = "、".join(report.missing)
+    return MissingDesignPrompt(
+        missing=list(report.missing),
+        errors=list(report.errors),
+        question=f"需求设计文档缺少或不合规的必填项：{missing_str}。请问您希望自己补还是让 Loop 补？",
+        options=["自己补", "让 Loop 补"],
+        loop_fill_note="若选择「让 Loop 补」，Loop 在补写缺项时会一并列出需求模糊处和明显设计缺陷，请您拍板确认后再推进。",
+    )
+
+
+def build_design_cli_summary(report: DesignValidationReport) -> dict[str, Any]:
+    """Build compact structured validation + optional missing_prompt dict for `loop design` stdout JSON."""
+    summary: dict[str, Any] = {
+        "validation": {
+            "ok": report.ok,
+            "errors": list(report.errors),
+            "ac_ids": list(report.ac_ids),
+            "te_ids": list(report.te_ids),
+            "uncovered_acs": list(report.uncovered_acs),
+            "unknown_ac_refs": list(report.unknown_ac_refs),
+            "stage_ids": list(report.stage_ids),
+            "repos": list(report.repos),
+            "missing_repos": list(report.missing_repos),
+        }
+    }
+    prompt = build_missing_design_prompt(report)
+    if prompt is not None:
+        summary["missing_prompt"] = prompt.to_dict()
+    return summary

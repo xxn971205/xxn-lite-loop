@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
+from .design_doc import expected_repos_for_issue, prepare_design_submission, write_companion_file
 from .engine import evaluate_reviews_against_limit, fold_issue, is_merge_unit, review_limit_exceeded
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .receipt_intent import (
@@ -26,8 +27,6 @@ from .receipt_intent import (
 )
 from .schema import (
     ValidationError,
-    check_design_sections,
-    compute_design_hashes,
     is_cwd_within_brief_workdir,
     is_valid_pid,
     parse_comment_record,
@@ -68,6 +67,8 @@ class _PlannedBundle:
     bundle_digest: str
     is_late: bool
     extra_refs: list[str]
+    companion_doc: str | None = None
+    oversized_split: dict[str, Any] | None = None
 
 
 def _sha256_text(text: str) -> str:
@@ -79,6 +80,12 @@ def _format_receipt_retry_cmd(args: argparse.Namespace) -> str:
     parts = ["loop", "receipt", "--brief", shlex.quote(str(args.brief)), "--file", shlex.quote(str(args.file))]
     if getattr(args, "design_file", None):
         parts.extend(["--design-file", shlex.quote(str(args.design_file))])
+    if getattr(args, "max_chars", None) is not None:
+        parts.extend(["--max-chars", str(args.max_chars)])
+    if getattr(args, "detail_link", None):
+        parts.extend(["--detail-link", shlex.quote(str(args.detail_link))])
+    if getattr(args, "companion_out", None):
+        parts.extend(["--companion-out", shlex.quote(str(args.companion_out))])
     if getattr(args, "refs", None):
         parts.extend(["--refs", shlex.quote(str(args.refs))])
     return " ".join(parts)
@@ -166,10 +173,18 @@ def _build_planned_bundle(
     if problems_raw is not None and unit_id != "4":
         raise ValidationError(f"只有阶段 4 的回执允许携带 problems，当前单元为 {unit_id!r}（R5-S1）")
 
+    max_chars = getattr(args, "max_chars", None)
+    detail_link = getattr(args, "detail_link", None)
+    companion_out = getattr(args, "companion_out", None)
+    if max_chars is not None and not (detail_link or "").strip():
+        raise ValidationError("指定 --max-chars 时必须同时提供非空 --detail-link（5.8）")
+
     design_content: str | None = None
     design_fields: dict[str, Any] | None = None
     design_short_hash: str | None = None
     design_body_msg = ""
+    companion_doc: str | None = None
+    oversized_split: dict[str, Any] | None = None
     if has_design:
         if design_file_cli or design_file_fm:
             raw_df = str(design_file_cli or design_file_fm)
@@ -183,9 +198,21 @@ def _build_planned_bundle(
             raise ValidationError("回执 design 字段格式非法，需为 {body, origin?} 对象或使用 --design-file（R5-S1）")
 
         next_ver = (base_folded.design["version"] + 1) if base_folded.design else 1
-        full_hash, d_hash, t_hash = compute_design_hashes(design_content)
+        prep = prepare_design_submission(
+            design_content,
+            prev_design=base_folded.design,
+            expected_repos=expected_repos_for_issue(base_folded, issue),
+            max_chars=max_chars,
+            detail_link=detail_link,
+            companion_out=companion_out,
+            cwd=cwd,
+        )
+        design_content = prep.content
+        full_hash, d_hash, t_hash = prep.full_hash, prep.design_hash, prep.te_hash
         design_short_hash = full_hash
-        missing = check_design_sections(design_content)
+        missing = list(prep.report.missing)
+        companion_doc = prep.companion_doc
+        oversized_split = prep.oversized_split
         design_fields = {
             "key": f"design:v{next_ver}", "stage": unit_id, "attempt": attempt, "refs": [bkey],
             "version": next_ver, "hash": full_hash, "design_hash": d_hash, "te_hash": t_hash,
@@ -318,6 +345,8 @@ def _build_planned_bundle(
         bundle_digest=bundle_digest,
         is_late=is_late,
         extra_refs=extra_refs,
+        companion_doc=None if is_late else companion_doc,
+        oversized_split=None if is_late else oversized_split,
     )
 
 
@@ -487,7 +516,11 @@ def cmd_receipt(
                 if not ok_clean_body:
                     raise ValidationError(f"清理残留回执意图时核对正文摘要失败（{clean_body_err}），拒绝清理（B3/B5）")
                 intent_store.delete(fq_brief)
-                print(f"{logged_rc['url']}\t已恢复")
+                if not cleanup_bundle.is_late and cleanup_bundle.oversized_split is not None:
+                    w_comp = write_companion_file(cleanup_bundle.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
+                    print(json.dumps({"url": logged_rc["url"], "status": "已恢复", "oversized_split": {**cleanup_bundle.oversized_split, "companion_out": w_comp}}, ensure_ascii=False))
+                else:
+                    print(f"{logged_rc['url']}\t已恢复")
                 return 0
 
         full_folded = fold_issue(issue, owner, exclude_comment_ids=verified_dups)
@@ -573,7 +606,11 @@ def cmd_receipt(
                 rc_url = next((str(c.get("url", "")) for c in issue.get("comments", []) if c.get("id") == rc_cid), "")
                 intent_store.delete(fq_brief)
                 _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
-                print(f"{rc_url}\t已恢复")
+                if not planned.is_late and planned.oversized_split is not None:
+                    w_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
+                    print(json.dumps({"url": rc_url, "status": "已恢复", "oversized_split": {**planned.oversized_split, "companion_out": w_comp}}, ensure_ascii=False))
+                else:
+                    print(f"{rc_url}\t已恢复")
                 return 0
             was_resumed = True
         else:
@@ -931,5 +968,10 @@ def cmd_receipt(
 
         intent_store.delete(fq_brief)
         _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
-        print(f"{str(terminal_comment['url']) if terminal_comment is not None else ''}\t新记")
+        rc_url_final = str(terminal_comment["url"]) if terminal_comment is not None else ""
+        if not planned.is_late and planned.oversized_split is not None:
+            w_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
+            print(json.dumps({"url": rc_url_final, "status": "新记", "oversized_split": {**planned.oversized_split, "companion_out": w_comp}}, ensure_ascii=False))
+        else:
+            print(f"{rc_url_final}\t新记")
         return 0

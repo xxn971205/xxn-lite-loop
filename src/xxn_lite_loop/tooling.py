@@ -65,11 +65,22 @@ _LOOP_READONLY_CMDS = {
     "guard",
     "design-check",
     "design-convert",
+    "design-split",
     "template",
     "--help",
     "-h",
     "help",
 }
+_DESIGN_WRITE_FLAGS = ("--out", "--out-body", "--out-companion", "--companion-out")
+
+
+def _has_design_write_flag(cmd_tokens: list[str]) -> bool:
+    for tok in cmd_tokens:
+        if tok in _DESIGN_WRITE_FLAGS:
+            return True
+        if any(tok.startswith(f"{flag}=") for flag in _DESIGN_WRITE_FLAGS):
+            return True
+    return False
 
 
 def _split_shell_segments(cmd_text: str) -> list[str]:
@@ -344,6 +355,13 @@ def evaluate_guard_command(
                 continue
             subcmd = tokens[j]
             subarg = tokens[j + 1] if j + 1 < len(tokens) else ""
+            if subcmd in {"design-convert", "design-split"} and _has_design_write_flag(tokens[j + 1 :]):
+                if role == "跟进":
+                    return (
+                        False,
+                        f"跟进会话禁止执行带写文件参数的 loop {subcmd}",
+                        f"跟进会话只允许只读预览 `loop {subcmd}` 或调用 `loop record follow --issue <仓#号>`",
+                    )
             if subcmd in _LOOP_READONLY_CMDS:
                 continue
             if role in {"阶段", "修复", "复盘"}:

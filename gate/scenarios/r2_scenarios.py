@@ -313,9 +313,11 @@ def scenario_r2_a14_a22_cross_repo(h: Harness) -> None:
     opened = []
     for idx, repo in enumerate(cfg["repos"]):
         repos = cfg["repos"] if idx == 0 else [repo]
-        f = h.write_md("req", f"---\nrepos: {json.dumps(repos)}\n---\n{FULL_DESIGN_MD}")
+        repo_lines = "\n".join([f"- 主仓：{repos[0]}"] + [f"- 参与仓：{r}" for r in repos[1:]])
+        design_md = FULL_DESIGN_MD.replace("- 主仓：xiet0104/demo", repo_lines).replace("xiet0104/demo", repo)
+        f = h.write_md("req", f"---\nrepos: {json.dumps(repos)}\n---\n{design_md}")
         iss = json.loads(h.cli("new", "--repo", repo, "--title", f"跨仓{idx}", "--file", str(f), cwd_role=ROLE_PARTNER).stdout)["issue"]
-        h.record_design(iss, FULL_DESIGN_MD)
+        h.record_design(iss, design_md)
         h.record("plan", iss, _plan_md(1, [("3.1", "交付 1/1")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
         h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
         b = h.drain_auto_open(iss)

@@ -17,6 +17,7 @@ from .design_doc import (
     compute_design_hashes,
     extract_test_expectations,
     parse_markdown_sections,
+    resolve_design_hashes,
 )
 from .paths import (
     DELIVERY_SUBSTAGE_RE,

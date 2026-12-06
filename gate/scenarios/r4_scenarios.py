@@ -841,16 +841,21 @@ def scenario_r3_a7_cross_repo_workdir_isolation(h: Harness) -> None:
     cfg["repos"] = ["org/backend", "org/frontend"]
     h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    f1 = h.write_md("req1", f'---\nrepos: ["org/backend", "org/frontend"]\n---\n{FULL_DESIGN_MD}')
+    cross_design = FULL_DESIGN_MD.replace(
+        "- 主仓：xiet0104/demo",
+        "- 主仓：org/backend\n- 参与仓：org/frontend",
+    ).replace("xiet0104/demo", "org/backend")
+    f1 = h.write_md("req1", f'---\nrepos: ["org/backend", "org/frontend"]\n---\n{cross_design}')
     iss_cross = json.loads(h.cli("new", "--repo", "org/backend", "--title", "跨仓单", "--file", str(f1), cwd_role=ROLE_PARTNER).stdout)["issue"]
-    h.record_design(iss_cross, FULL_DESIGN_MD)
+    h.record_design(iss_cross, cross_design)
     h.record("plan", iss_cross, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss_cross, _run_md("on"), cwd_role=ROLE_PARTNER)
     b_cross = h.drain_auto_open(iss_cross)
 
-    f2 = h.write_md("req2", f'---\nrepos: ["org/frontend"]\n---\n{FULL_DESIGN_MD}')
+    front_design = FULL_DESIGN_MD.replace("xiet0104/demo", "org/frontend")
+    f2 = h.write_md("req2", f'---\nrepos: ["org/frontend"]\n---\n{front_design}')
     iss_front = json.loads(h.cli("new", "--repo", "org/frontend", "--title", "前端独立单", "--file", str(f2), cwd_role=ROLE_PARTNER).stdout)["issue"]
-    h.record_design(iss_front, FULL_DESIGN_MD)
+    h.record_design(iss_front, front_design)
     h.record("plan", iss_front, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss_front, _run_md("on"), cwd_role=ROLE_PARTNER)
     b_front = h.drain_auto_open(iss_front)
@@ -870,9 +875,10 @@ def scenario_r3_a7_cross_repo_workdir_isolation(h: Harness) -> None:
     from xxn_lite_loop.schema import parse_loop_workdir
     cfg["repos"].extend(["a/b/c", "o/c-1"])
     h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    f_gl = h.write_md("req_gl", f'---\nrepos: ["a/b/c"]\n---\n{FULL_DESIGN_MD}')
+    gl_design = FULL_DESIGN_MD.replace("xiet0104/demo", "a/b/c")
+    f_gl = h.write_md("req_gl", f'---\nrepos: ["a/b/c"]\n---\n{gl_design}')
     iss_gl = json.loads(h.cli("new", "--repo", "a/b/c", "--title", "GitLab子组", "--file", str(f_gl), cwd_role=ROLE_PARTNER).stdout)["issue"]
-    h.record_design(iss_gl, FULL_DESIGN_MD)
+    h.record_design(iss_gl, gl_design)
     h.record("plan", iss_gl, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss_gl, _run_md("on"), cwd_role=ROLE_PARTNER)
     b_gl = h.drain_auto_open(iss_gl)

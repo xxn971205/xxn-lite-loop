@@ -360,10 +360,341 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             for cmd_text in (
                 f"loop design-check --file {dfile}",
                 f"loop design-convert --file {dfile} --source-link https://x",
+                f"loop design-split --file {dfile} --max-chars 500 --detail-link docs/d.md",
                 "loop template design",
             ):
                 ok, reason, _ = evaluate_guard_command(cmd_text, role="阶段", unit_id="2", shell="posix")
                 self.assertTrue(ok, f"Expected guard allow for {cmd_text!r}, got {reason}")
+
+    def test_r1_blocker1_follow_role_cannot_write_files_via_design_convert_or_split(self) -> None:
+        # 1) Guard blocks every write-flag spelling for role="跟进" while still allowing read-only preview
+        for bad_cmd in (
+            "loop design-convert --file a.md --source-link https://x --out out.md",
+            "loop design-convert --file a.md --source-link https://x --out=out.md",
+            "loop design-convert --file a.md --source-link https://x --max-chars 500 --detail-link d.md --companion-out comp.md",
+            "loop design-convert --file a.md --source-link https://x --max-chars 500 --detail-link d.md --companion-out=comp.md",
+            "loop design-split --file a.md --max-chars 500 --detail-link d.md --out-body body.md",
+            "loop design-split --file a.md --max-chars 500 --detail-link d.md --out-body=body.md",
+            "loop design-split --file a.md --max-chars 500 --detail-link d.md --out-companion comp.md",
+            "loop design-split --file a.md --max-chars 500 --detail-link d.md --out-companion=comp.md",
+        ):
+            ok, reason, _ = evaluate_guard_command(bad_cmd, role="跟进", unit_id="跟进", shell="posix")
+            self.assertFalse(ok, f"Expected guard block for follow role: {bad_cmd!r}")
+            self.assertIn("跟进", reason)
+
+        for ok_cmd in (
+            "loop design-convert --file a.md --source-link https://x",
+            "loop design-split --file a.md --max-chars 500 --detail-link d.md",
+        ):
+            ok, reason, _ = evaluate_guard_command(ok_cmd, role="跟进", unit_id="跟进", shell="posix")
+            self.assertTrue(ok, f"Expected guard allow for readonly follow cmd: {ok_cmd!r}, got {reason}")
+
+        # 2) Direct CLI execution from a real 跟进 workdir rejects file writes; outside loop home succeeds
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "loop-home"
+            follow_wd = home / "work" / "xiet0104+demo-1" / "跟进#1" / "xiet0104+demo"
+            follow_wd.mkdir(parents=True)
+            outside_wd = root / "outside"
+            outside_wd.mkdir()
+
+            huge = VALID_DESIGN_PIPE_WITH_SEP + "\n## 风险与待定问题\n" + ("长文段落。" * 120) + "\n"
+            src_f = root / "src.md"
+            src_f.write_text(huge, encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(home),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop("LOOP_STORE", None)
+            env.pop("LOOP_CONFIG", None)
+
+            out_conv = root / "forbidden_conv.md"
+            p1 = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", "design-convert", "--file", str(src_f), "--source-link", "https://x", "--out", str(out_conv)],
+                cwd=str(follow_wd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p1.returncode, 1, p1.stdout + p1.stderr)
+            self.assertFalse(out_conv.exists())
+
+            out_body = root / "forbidden_body.md"
+            out_comp = root / "forbidden_comp.md"
+            p2 = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", "design-split", "--file", str(src_f), "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 180), "--detail-link", "docs/d.md", "--out-body", str(out_body), "--out-companion", str(out_comp)],
+                cwd=str(follow_wd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
+            self.assertFalse(out_body.exists())
+            self.assertFalse(out_comp.exists())
+
+            # Outside Loop home, offline design-split writes cleanly!
+            ok_body = root / "ok_body.md"
+            ok_comp = root / "ok_comp.md"
+            p3 = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", "design-split", "--file", str(src_f), "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 180), "--detail-link", "docs/d.md", "--out-body", str(ok_body), "--out-companion", str(ok_comp), "--json"],
+                cwd=str(outside_wd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+            res3 = json.loads(p3.stdout)
+            self.assertTrue(res3["was_split"] and res3["ok"])
+            self.assertTrue(ok_body.is_file() and ok_comp.is_file())
+            self.assertIn("docs/d.md", ok_body.read_text(encoding="utf-8"))
+            self.assertIn("长文段落。", ok_comp.read_text(encoding="utf-8"))
+
+    def test_r1_blocker2_fenced_do_items_and_te_stage_list_semantics(self) -> None:
+        # 1) Fenced list items inside `### 做` must NOT count as valid items
+        fenced_do = VALID_DESIGN_PIPE_WITH_SEP.replace(
+            "1. 支持按门店与日期范围导出 xlsx\n2. 对客户手机号做脱敏处理",
+            "```markdown\n- 假列表项（在代码块内）\n```",
+        )
+        r_fdo = design_doc.validate_design_doc(fenced_do)
+        self.assertFalse(r_fdo.ok)
+        self.assertIn("范围", r_fdo.missing)
+
+        tilde_do = VALID_DESIGN_PIPE_WITH_SEP.replace(
+            "1. 支持按门店与日期范围导出 xlsx\n2. 对客户手机号做脱敏处理",
+            "~~~text\n- 假列表项（波浪号代码块内）\n~~~",
+        )
+        r_tdo = design_doc.validate_design_doc(tilde_do)
+        self.assertFalse(r_tdo.ok)
+        self.assertIn("范围", r_tdo.missing)
+
+        # 2) TE list items must carry all 4 semantic elements (场景 / 输入或步骤 / 期望结果 / 在哪测或环境词)
+        for bad_te in (
+            "- TE-1: 覆盖 AC-1",
+            "- TE-1: 步骤：运行检查。期望：通过。测试环境，关联 AC-1。",  # missing 场景
+            "- TE-1: 场景：第一阶段。期望：通过。测试环境，关联 AC-1。",  # missing 步骤
+            "- TE-1: 场景：第一阶段。步骤：运行检查。测试环境，关联 AC-1。",  # missing 期望
+            "- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。关联 AC-1。",  # missing 在哪测/环境词
+        ):
+            doc_bad_te = EXPLORE_STYLE_DESIGN.replace(
+                "- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。测试环境，关联 AC-1。",
+                bad_te,
+            )
+            r_te = design_doc.validate_design_doc(doc_bad_te)
+            self.assertIn("测试期望", r_te.missing, f"Should reject TE item: {bad_te!r}")
+
+        # 3) Stage list items must carry a non-empty, non-placeholder task
+        for bad_stage in (
+            "- S-1: 3.1。完成判定：检查通过。仓库：xiet0104/demo。",  # missing task
+            "- S-1: 完成判定：检查通过。仓库：xiet0104/demo。",  # missing task
+            "- S-1: 3.1。任务：TBD。完成判定：检查通过。仓库：xiet0104/demo。",  # placeholder task
+        ):
+            doc_bad_s = EXPLORE_STYLE_DESIGN.replace(
+                "- S-1: 3.1。任务：提交第一阶段。完成判定：检查通过。仓库：xiet0104/demo。",
+                bad_stage,
+            )
+            r_st = design_doc.validate_design_doc(doc_bad_s)
+            self.assertIn("阶段拆分", r_st.missing, f"Should reject stage item: {bad_stage!r}")
+
+        # Implicit non-empty task description without `任务：` label passes
+        implicit_task_doc = EXPLORE_STYLE_DESIGN.replace(
+            "- S-1: 3.1。任务：提交第一阶段。完成判定：检查通过。仓库：xiet0104/demo。",
+            "- S-1: 3.1 提交第一阶段核心代码。完成判定：检查通过。仓库：xiet0104/demo。",
+        )
+        r_imp = design_doc.validate_design_doc(implicit_task_doc)
+        self.assertTrue(r_imp.ok, r_imp.errors)
+
+    def test_r1_blocker3_main_repo_marker_required(self) -> None:
+        for bad_repo_sec in (
+            "- 参与仓：org/group/orders",
+            "- 副仓：org/group/orders",
+            "- org/group/orders",
+            "- org/main",  # `main` is part of repo path, NOT a main-repo label
+        ):
+            doc = VALID_DESIGN_PIPE_WITH_SEP.replace("- 主仓：org/group/orders", bad_repo_sec)
+            rep = design_doc.validate_design_doc(doc)
+            self.assertFalse(rep.ok, f"Should reject repo section without main marker: {bad_repo_sec!r}")
+            self.assertIn("涉及仓库", rep.missing)
+
+        for ok_repo_sec in (
+            "- primary: org/group/orders",
+            "- main: org/group/orders",
+            "- 主仓库：org/group/orders",
+        ):
+            doc = VALID_DESIGN_PIPE_WITH_SEP.replace("- 主仓：org/group/orders", ok_repo_sec)
+            rep = design_doc.validate_design_doc(doc)
+            self.assertTrue(rep.ok, f"Should accept {ok_repo_sec!r}, got {rep.errors}")
+
+    def test_r1_blocker4_design_convert_oversized_split_and_missing_detail_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_home = root / "empty-home"
+            empty_home.mkdir()
+            raw_big = VALID_DESIGN_PIPE_WITH_SEP + "\n## 附录长文\n" + ("超长说明细节。" * 150) + "\n"
+            src_f = root / "big_prd.md"
+            src_f.write_text(raw_big, encoding="utf-8")
+            out_body = root / "body.md"
+            out_comp = root / "companion.md"
+            env = {**os.environ, "XXN_LOOP_HOME": str(empty_home), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            env.pop("LOOP_STORE", None)
+            env.pop("LOOP_CONFIG", None)
+
+            # Missing --detail-link when --max-chars is given -> rc=1
+            p_err = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", "design-convert", "--file", str(src_f), "--source-link", "https://wiki.test/1", "--max-chars", "800"],
+                cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p_err.returncode, 1)
+            self.assertIn("--detail-link", p_err.stderr)
+
+            # Oversized split via design-convert writes compact body + companion doc and returns oversized_split metadata
+            p_ok = subprocess.run(
+                [
+                    sys.executable, "-m", "xxn_lite_loop", "design-convert",
+                    "--file", str(src_f), "--source-link", "https://wiki.test/1",
+                    "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
+                    "--detail-link", "docs/detail.md",
+                    "--out", str(out_body), "--companion-out", str(out_comp), "--json",
+                ],
+                cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            res = json.loads(p_ok.stdout)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["oversized_split"]["was_split"], res)
+            self.assertIn("docs/detail.md", out_body.read_text(encoding="utf-8"))
+            self.assertIn("超长说明细节。", out_comp.read_text(encoding="utf-8"))
+
+    def test_r1_blocker5_resolve_design_hashes_preserves_legacy_split_hashes_on_identical_bytes(self) -> None:
+        full_h, new_d, new_t = design_doc.compute_design_hashes(VALID_DESIGN_PIPE_WITH_SEP)
+        prev = {"version": 1, "hash": full_h, "design_hash": "legacy_d_1234", "te_hash": "legacy_t_5678"}
+        got_full, got_d, got_t = design_doc.resolve_design_hashes(VALID_DESIGN_PIPE_WITH_SEP, prev_design=prev)
+        self.assertEqual((got_full, got_d, got_t), (full_h, "legacy_d_1234", "legacy_t_5678"))
+
+        # Any real byte change computes fresh split hashes
+        changed = VALID_DESIGN_PIPE_WITH_SEP + "\n<!-- changed -->\n"
+        c_full, c_d, c_t = design_doc.resolve_design_hashes(changed, prev_design=prev)
+        self.assertNotEqual(c_full, full_h)
+        self.assertEqual((c_full, c_d, c_t), design_doc.compute_design_hashes(changed))
+
+    def test_r1_blocker6_convert_preserves_fenced_hash_lines_in_preamble(self) -> None:
+        src = (
+            "```bash\n"
+            "# 这是脚本注释，不是标题\n"
+            "echo hello\n"
+            "```\n\n"
+            "# 真正的需求标题\n\n"
+            "## 背景\n目标说明。\n"
+        )
+        res = design_doc.convert_existing_design_doc(src, source_link="https://docs.test/1")
+        self.assertTrue(res.markdown.startswith("# 真正的需求标题\n"), res.markdown)
+        self.assertIn("# 这是脚本注释，不是标题", res.markdown)
+
+        # Even with NO real H1 outside fences, fenced `# ` must not be stripped
+        src_no_h1 = "~~~markdown\n# 代码块里的示例标题\n~~~\n\n## 背景\n目标说明。\n"
+        res2 = design_doc.convert_existing_design_doc(src_no_h1, source_link="https://docs.test/2")
+        self.assertTrue(res2.markdown.startswith("# 需求设计文档\n"), res2.markdown)
+        self.assertIn("# 代码块里的示例标题", res2.markdown)
+
+    def test_r1_blocker7_default_receipt_template_and_offline_validation(self) -> None:
+        tpl_path = REPO_ROOT / "src" / "xxn_lite_loop" / "templates" / "receipt.md"
+        with tempfile.TemporaryDirectory() as td:
+            empty_home = Path(td) / "empty-home"
+            empty_home.mkdir()
+            env = {**os.environ, "XXN_LOOP_HOME": str(empty_home), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            env.pop("LOOP_STORE", None)
+            env.pop("LOOP_CONFIG", None)
+
+            # `loop template receipt --validate` (without --file) checks template existence & no host table -> rc=0
+            p_tpl = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", "template", "receipt", "--validate"],
+                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p_tpl.returncode, 0, p_tpl.stdout + p_tpl.stderr)
+            self.assertTrue(json.loads(p_tpl.stdout)["ok"])
+
+            # Validating the raw unfilled template file as a 3.1 receipt MUST fail (rc=1)
+            p_file = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", "template", "receipt", "--validate", "--file", str(tpl_path), "--unit", "3.1"],
+                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p_file.returncode, 1, p_file.stdout + p_file.stderr)
+            self.assertFalse(json.loads(p_file.stdout)["ok"])
+
+        # Direct unit checks: placeholder evidence & missing reviews rejected on completion
+        placeholder_ev = (
+            "---\nstatus: 完成\nchecks:\n  - {id: C1, ok: true, evidence: '<请填入真实命令输出或产物链接>'}\n"
+            "reviews:\n  - {round: 1, pass: true, blocking: 0, summary: ok}\n---\n正文\n"
+        )
+        self.assertNotEqual(messages.validate_receipt_markdown(placeholder_ev, unit_id="3.1"), [])
+
+        wait_confirm_placeholder = (
+            "---\nstatus: 待确认\nquestion: '是否继续'\noptions: ['是', '否']\nafter_confirm: 完成\n"
+            "checks:\n  - {id: C1, ok: true, evidence: TBD}\n---\n正文\n"
+        )
+        self.assertNotEqual(messages.validate_receipt_markdown(wait_confirm_placeholder, unit_id="2"), [])
+
+        missing_reviews = "---\nstatus: 完成\nchecks:\n  - {id: C1, ok: true, evidence: 'pytest 10 passed'}\n---\n正文\n"
+        self.assertNotEqual(messages.validate_receipt_markdown(missing_reviews, unit_id="3.1"), [])
+        self.assertNotEqual(messages.validate_receipt_markdown(missing_reviews, unit_id="3.修-B1"), [])
+        # Non-delivery unit (stage 2) with real evidence does not require reviews
+        self.assertEqual(messages.validate_receipt_markdown(missing_reviews, unit_id="2"), [])
+
+    def test_r1_note1_borderless_gfm_pipe_tables_supported(self) -> None:
+        borderless = """# 无行首竖线 GFM 表格示例
+
+## 需求目标
+支持无行首竖线的 GFM 管道表格校验。
+
+## 范围
+### 做
+- 解析无行首竖线表格
+### 不做
+- 暂不解析嵌套 HTML 表格
+
+## 验收标准
+编号 | 验收口径
+--- | ---
+AC-1 | 导出结果包含门店编码列
+AC-2 | 手机号中间四位脱敏
+
+## 测试期望
+编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应
+--- | --- | --- | --- | --- | ---
+TE-1 | 正常导出 | 选择门店 A 点击导出 | 文件含门店编码列 | 测试环境 | AC-1
+TE-2 | 脱敏校验 | 导出含手机号数据 | 中间四位显示为 * | 单测 | AC-2
+
+## 阶段拆分
+编号 | 任务 | 完成判定 | 仓库
+--- | --- | --- | ---
+S-1 | 实现导出与脱敏 | 单测通过、评审无阻塞 | org/demo
+
+## 涉及仓库
+- 主仓：org/demo
+"""
+        rep = design_doc.validate_design_doc(borderless, expected_repos=["org/demo"])
+        self.assertTrue(rep.ok, rep.errors)
+        self.assertEqual(rep.ac_ids, ["AC-1", "AC-2"])
+        self.assertEqual(rep.te_ids, ["TE-1", "TE-2"])
+        self.assertEqual(rep.stage_ids, ["S-1"])
+
+        # Malformed borderless table (missing column) is still rejected
+        bad_borderless = borderless.replace(
+            "TE-2 | 脱敏校验 | 导出含手机号数据 | 中间四位显示为 * | 单测 | AC-2",
+            "TE-2 | 脱敏校验 | 导出含手机号数据 | 单测 | AC-2",
+        )
+        self.assertIn("测试期望", design_doc.validate_design_doc(bad_borderless).missing)
+
+    def test_r1_note2_bell_message_link_token_validation(self) -> None:
+        for ok_bell in (
+            "【Loop】订单导出·3.1：回执已记，见 https://example.test/issues/1#comment-2（请先读 Git 再行动）",
+            "【Loop】订单导出·3.1：回执已记，见 <记录链接>（请先读 Git 再行动）",
+            "【Loop】订单导出·3.1：回执已记，见 {Git记录链接}（请先读 Git 再行动）",
+            "【Loop】订单导出·3.1：回执已记，见 #comment-9（请先读 Git 再行动）",
+            "【Loop】订单导出·3.1：回执已记，见 xiet0104/demo#12（请先读 Git 再行动）",
+        ):
+            self.assertEqual(messages.validate_bell_message(ok_bell), [], ok_bell)
+
+        for bad_bell in (
+            "【Loop】订单导出·3.1：回执已记，见 这里（请先读 Git 再行动）",
+            "【Loop】订单导出·3.1：回执已记，见 详情页（请先读 Git 再行动）",
+            "【Loop】订单导出·3.1：回执已记，见 ftp://example.test/1（请先读 Git 再行动）",
+            "【Loop】订单导出·3.1：回执已记，见 <>（请先读 Git 再行动）",
+        ):
+            self.assertNotEqual(messages.validate_bell_message(bad_bell), [], bad_bell)
 
 
 if __name__ == "__main__":
