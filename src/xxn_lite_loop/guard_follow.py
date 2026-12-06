@@ -118,7 +118,7 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
             quote = ch
             i += 1
             continue
-        if ch == "`" and shell != "powershell":
+        if ch == "`" and shell not in {"powershell", "cmd"}:
             parsed = _scan_backtick_body(seg, i + 1, in_double_quotes=False)
             if parsed is not None:
                 i = parsed[1] + 1

@@ -596,6 +596,43 @@ class TestR4GuardRegressions(unittest.TestCase):
                     self.assertEqual(result.returncode, rc, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["allowed"], rc == 0)
 
+    def test_cmd_direct_backticks_do_not_swallow_segments_or_redirections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = setup_workspace_dirs(Path(tmp))
+            env = base_env(dirs["loop_home"])
+            res_push = _run_loop_cli(
+                ["guard", "--shell", "cmd", "--", 'echo "`a" && git push origin main && echo "b`"'],
+                cwd=dirs["stage"],
+                env=env,
+            )
+            self.assertEqual(res_push.returncode, 2, res_push.stderr)
+            self.assertFalse(json.loads(res_push.stdout)["allowed"])
+
+            res_redir = _run_loop_cli(
+                ["guard", "--shell", "cmd", "--", "echo `a > out.txt `"],
+                cwd=dirs["follow"],
+                env=env,
+            )
+            self.assertEqual(res_redir.returncode, 2, res_redir.stderr)
+            self.assertFalse(json.loads(res_redir.stdout)["allowed"])
+
+            self.assertEqual(
+                extract_command_substitutions('echo "`git push origin main`"', "cmd"),
+                [],
+            )
+
+    def test_posix_bash_wrapping_cmd_c_backticks_blocks_push(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = setup_workspace_dirs(Path(tmp))
+            env = base_env(dirs["loop_home"])
+            res = _run_loop_cli(
+                ["guard", "--shell", "posix", "--", "cmd /c 'echo \"`a\" && git push origin main && echo \"b`\"'"],
+                cwd=dirs["stage"],
+                env=env,
+            )
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertFalse(json.loads(res.stdout)["allowed"])
+
     @unittest.skipIf(os.name == "nt", "POSIX hook requires a POSIX shell")
     def test_posix_hook_preserves_multi_arg_commit_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
