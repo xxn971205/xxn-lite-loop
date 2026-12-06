@@ -57,6 +57,12 @@
           "type": "string"
         },
         {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -166,6 +172,10 @@
             "merge_evidence",
             "stop_fail",
             "missing_plan",
+            "design_missing",
+            "placeholder_3",
+            "plan_incomplete",
+            "host_unavailable",
             "design_reconfirm",
             "review_limit_locked",
             "unit_stuck",

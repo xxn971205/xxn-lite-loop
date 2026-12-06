@@ -150,7 +150,9 @@ def _list_issues_for_eval(
     list_all = getattr(forge, "list_all_issues", None)
     if callable(list_all):
         return [iss for iss in list_all(repos) if _is_owned_loop_issue(iss, owner)]
-    return list(forge.list_loop_issues(repos, owner))
+    raise ValidationError(
+        "当前 Forge 适配器不支持 --include-ended 全量列出已结束需求，请改用 --issue <repo>#<number> 精准查询"
+    )
 
 
 def collect_eval_inputs(

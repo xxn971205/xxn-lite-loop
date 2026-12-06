@@ -898,66 +898,74 @@ def cmd_status(
     wl_store = _resolve_write_log(write_log, forge=forge)
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
 
-    if as_json:
-        issues, inflight_by_issue, host_sessions = collect_eval_inputs(
-            forge,
-            config,
-            issue_ref=args.issue,
-            include_ended=include_ended,
-            allow_ended_explicit=True,
-            write_log=wl_store,
-            write_log_entries=wl_entries,
-            host_store=host_store,
-            ignore_corrupt_log=True,
-        )
-        result = loop_status(
-            issues,
-            config,
-            issue_filter=args.issue,
-            host_sessions=host_sessions,
-            inflight_by_issue=inflight_by_issue,
-            include_ended=include_ended,
-        )
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
+    has_ro_flag = hasattr(forge, "read_only")
+    prev_ro = getattr(forge, "read_only", False) if has_ro_flag else False
+    if has_ro_flag:
+        forge.read_only = True
+    try:
+        if as_json:
+            issues, inflight_by_issue, host_sessions = collect_eval_inputs(
+                forge,
+                config,
+                issue_ref=args.issue,
+                include_ended=include_ended,
+                allow_ended_explicit=True,
+                write_log=wl_store,
+                write_log_entries=wl_entries,
+                host_store=host_store,
+                ignore_corrupt_log=True,
+            )
+            result = loop_status(
+                issues,
+                config,
+                issue_filter=args.issue,
+                host_sessions=host_sessions,
+                inflight_by_issue=inflight_by_issue,
+                include_ended=include_ended,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
 
-    if args.issue:
-        iss = forge.get_issue(args.issue)
-        issues = [iss] if issue_visible_to_owner(iss, owner) else []
-    else:
-        issues = forge.list_loop_issues(config.get("repos", []), owner)
-    out = []
-    for iss in issues:
-        _, folded = hydrate_and_fold_issue(
-            forge,
-            iss,
-            owner,
-            write_log=wl_store,
-            write_log_entries=wl_entries,
-            ignore_corrupt_log=True,
-        )
-        st = current_stage_obj(folded)
-        out.append(
-            {
-                "issue": folded.ref,
-                "title": iss["title"],
-                "state": iss["state"],
-                "lifecycle": issue_lifecycle(folded),
-                "labels": iss["labels"],
-                "run": folded.run["state"] if folded.run else None,
-                "plan_version": folded.plan["version"] if folded.plan else None,
-                "ineffective_plans": [pl["version"] for pl, _ in folded.ineffective_plans],
-                "current_stage": st["id"] if st else None,
-                "unanswered_asks": [a["key"] for a in folded.active_unanswered_asks],
-                "problems": {
-                    pid: {"triage": p.triage, "state": p.state}
-                    for pid, p in sorted(folded.problems.items())
-                },
-                "closed": folded.close["result"] if folded.close else None,
-            }
-        )
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+        if args.issue:
+            iss = forge.get_issue(args.issue)
+            issues = [iss] if issue_visible_to_owner(iss, owner) else []
+        else:
+            issues = forge.list_loop_issues(config.get("repos", []), owner)
+        out = []
+        for iss in issues:
+            _, folded = hydrate_and_fold_issue(
+                forge,
+                iss,
+                owner,
+                write_log=wl_store,
+                write_log_entries=wl_entries,
+                ignore_corrupt_log=True,
+            )
+            st = current_stage_obj(folded)
+            out.append(
+                {
+                    "issue": folded.ref,
+                    "title": iss["title"],
+                    "state": iss["state"],
+                    "lifecycle": issue_lifecycle(folded),
+                    "labels": iss["labels"],
+                    "run": folded.run["state"] if folded.run else None,
+                    "plan_version": folded.plan["version"] if folded.plan else None,
+                    "ineffective_plans": [pl["version"] for pl, _ in folded.ineffective_plans],
+                    "current_stage": st["id"] if st else None,
+                    "unanswered_asks": [a["key"] for a in folded.active_unanswered_asks],
+                    "problems": {
+                        pid: {"triage": p.triage, "state": p.state}
+                        for pid, p in sorted(folded.problems.items())
+                    },
+                    "closed": folded.close["result"] if folded.close else None,
+                }
+            )
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        if has_ro_flag:
+            forge.read_only = prev_ro
 
 
 def cmd_next(

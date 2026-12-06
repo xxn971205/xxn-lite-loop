@@ -22,7 +22,7 @@ if str(SRC_DIR) not in sys.path:
 from xxn_lite_loop.commands_partner import cmd_status  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, loop_next  # noqa: E402
 from xxn_lite_loop.forge import HostSessionSnapshot  # noqa: E402
-from xxn_lite_loop.schema import pr_token, render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import ValidationError, pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
@@ -295,6 +295,17 @@ def _stopped_rec(unit: str, attempt: int = 1) -> dict[str, Any]:
         "attempt": attempt,
         "brief": f"brief:{unit}#{attempt}",
         "refs": [f"brief:{unit}#{attempt}"],
+    }
+
+
+def _run_rec(state: str = "on", seq: int = 1) -> dict[str, Any]:
+    return {
+        "kind": "run",
+        "key": f"run:{seq}",
+        "by": "搭档",
+        "stage": "",
+        "refs": [],
+        "state": state,
     }
 
 
@@ -1114,17 +1125,26 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 5) Minimal Forge Protocol compatibility (no include_ended kwarg, no list_all_issues)
         proto_forge = _MinimalProtocolForge(FakeForge(self.store_path), self.root)
-        buf_p1 = io.StringIO()
-        with redirect_stdout(buf_p1):
-            rc_p1 = cmd_status(
+        # Normal list (include_ended=False) succeeds
+        buf_p0 = io.StringIO()
+        with redirect_stdout(buf_p0):
+            rc_p0 = cmd_status(
+                argparse.Namespace(issue=None, json=True, include_ended=False),
+                proto_forge,
+                self.config,
+            )
+        self.assertEqual(rc_p0, 0)
+        st_p0 = json.loads(buf_p0.getvalue())
+        assert_valid_status_v1(st_p0)
+        self.assertEqual([i["issue"] for i in st_p0["issues"]], [iss1["ref"]])
+
+        # --include-ended fails closed instead of silently dropping ended issues (R1-B4)
+        with self.assertRaises(ValidationError):
+            cmd_status(
                 argparse.Namespace(issue=None, json=True, include_ended=True),
                 proto_forge,
                 self.config,
             )
-        self.assertEqual(rc_p1, 0)
-        st_p1 = json.loads(buf_p1.getvalue())
-        assert_valid_status_v1(st_p1)
-        self.assertEqual([i["issue"] for i in st_p1["issues"]], [iss1["ref"]])
 
         # Explicit --issue on ended issue still works via get_issue on minimal Forge Protocol!
         buf_p2 = io.StringIO()
@@ -1139,6 +1159,221 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         assert_valid_status_v1(st_p2)
         self.assertEqual([i["issue"] for i in st_p2["issues"]], [iss2["ref"]])
         self.assertEqual(st_p2["issues"][0]["lifecycle"], "已结束")
+
+    def test_r1_regressions_list_workdir_paused_merge_design_missing_and_readonly_faults(self) -> None:
+        # --- R1-B1: Legacy brief with list-typed workdir validates against Schema v1 ---
+        iss_wd = self.forge.create_issue(REPO, "R1-B1-列表目录", "body", OWNER, ["loop"])
+        ref_wd = iss_wd["ref"]
+        _add_rec(self.forge, ref_wd, _design_rec(1))
+        _add_rec(
+            self.forge,
+            ref_wd,
+            _plan_rec(1, stages=[{"id": "3.1", "name": "交付 1", "task": "交付实现", "done_when": ["C1"]}], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关", "合并进基线": "关"}),
+        )
+        _add_rec(self.forge, ref_wd, _run_rec("on"))
+        list_workdir = ["~/.xxn-loop/work/team+api-1/3.1#1/team+api/", "~/.xxn-loop/work/team+api-1/3.1#1/team+web/"]
+        _add_rec(
+            self.forge,
+            ref_wd,
+            {
+                "v": 1,
+                "kind": "brief",
+                "key": "brief:3.1#1",
+                "by": "调度",
+                "stage": "3.1",
+                "attempt": 1,
+                "refs": [],
+                "at": TS,
+                "title": "R1-B1-列表目录·交付 1",
+                "session": "阶段",
+                "workdir": list_workdir,
+                "branch": "loopwork/team+api-1-3.1-r1",
+                "done_when": ["C1"],
+            },
+        )
+        self.forge.register_session(f"{ref_wd}:brief:3.1#1")
+        st_wd = self._cli_status_json("--issue", ref_wd)
+        self.assertEqual(st_wd["issues"][0]["current_unit"]["workdir"], list_workdir)
+        self.assertEqual(st_wd["issues"][0]["active_sessions"][0]["workdir"], list_workdir)
+
+        # --- R1-B2: Paused (run=off) or external_close after merge confirm must NOT report ready_to_merge ---
+        iss_mg = self.forge.create_issue(REPO, "R1-B2-暂停与外部关单不报可合并", "body", OWNER, ["loop"])
+        ref_mg = iss_mg["ref"]
+        _add_rec(self.forge, ref_mg, _design_rec(1))
+        _add_rec(
+            self.forge,
+            ref_mg,
+            _plan_rec(1, stages=[{"id": "3.1", "name": "交付 1", "task": "交付实现", "done_when": ["C1"]}], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关", "合并进基线": "关"}),
+        )
+        _add_rec(self.forge, ref_mg, _run_rec("on"))
+        _add_rec(
+            self.forge,
+            ref_mg,
+            {
+                "v": 1,
+                "kind": "brief",
+                "key": "brief:3.1#1",
+                "by": "调度",
+                "stage": "3.1",
+                "attempt": 1,
+                "refs": [],
+                "at": TS,
+                "title": "R1-B2·交付 1",
+                "session": "阶段",
+                "workdir": "~/.xxn-loop/work/team+api-2/3.1#1/team+api/",
+                "branch": "loopwork/team+api-2-3.1-r1",
+                "done_when": ["C1"],
+            },
+        )
+        _add_rec(
+            self.forge,
+            ref_mg,
+            {
+                "v": 1,
+                "kind": "receipt",
+                "key": "receipt:3.1#1",
+                "by": "阶段",
+                "stage": "3.1",
+                "attempt": 1,
+                "refs": ["brief:3.1#1"],
+                "at": TS,
+                "status": "完成",
+                "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            },
+        )
+        _add_rec(
+            self.forge,
+            ref_mg,
+            {
+                "v": 1,
+                "kind": "stopped",
+                "key": "stopped:brief:3.1#1",
+                "by": "调度",
+                "stage": "3.1",
+                "attempt": 1,
+                "brief": "brief:3.1#1",
+                "reason": "done",
+                "refs": ["brief:3.1#1"],
+                "at": TS,
+            },
+        )
+        head_sha = "abcdef1234567890"
+        pr_id = "team/api#88"
+        self.forge.set_pr(
+            ref_mg,
+            "3.1#1",
+            pr_id=pr_id,
+            repo=REPO,
+            head=head_sha,
+            base_branch=default_baseline_branch(iss_mg),
+            required_ci={"build": "pass"},
+        )
+        _add_rec(
+            self.forge,
+            ref_mg,
+            {
+                "v": 1,
+                "kind": "confirm",
+                "key": f"confirm:自动:合并进基线:3.1#1:{pr_token(pr_id)}:{head_sha[:8]}",
+                "by": "偏好",
+                "stage": "3.1",
+                "attempt": 1,
+                "refs": ["receipt:3.1#1"],
+                "at": TS,
+                "decision": "同意",
+                "answer": "按个人偏好自动通过",
+                "pr": pr_id,
+                "head": head_sha,
+            },
+        )
+        # Positive control while running -> ready_to_merge
+        st_mg_on = self._cli_status_json("--issue", ref_mg)
+        assert_status_matches_next(st_mg_on, self._cli_next_json("--issue", ref_mg))
+        self.assertEqual(st_mg_on["issues"][0]["current_unit"]["status"], "ready_to_merge")
+
+        # After run=off -> NOT ready_to_merge
+        _add_rec(self.forge, ref_mg, _run_rec("off", seq=2))
+        st_mg_off = self._cli_status_json("--issue", ref_mg)
+        assert_status_matches_next(st_mg_off, self._cli_next_json("--issue", ref_mg))
+        self.assertEqual(st_mg_off["issues"][0]["lifecycle"], "未开工/已停")
+        self.assertNotEqual(st_mg_off["issues"][0]["current_unit"]["status"], "ready_to_merge")
+
+        # After external close -> blocked, NOT ready_to_merge
+        self.forge.update_issue(ref_mg, state="closed", closed_at=TS)
+        st_mg_ext = self._cli_status_json("--issue", ref_mg)
+        assert_status_matches_next(st_mg_ext, self._cli_next_json("--issue", ref_mg))
+        self.assertEqual(st_mg_ext["issues"][0]["lifecycle"], "被外部关闭")
+        self.assertEqual(st_mg_ext["issues"][0]["current_unit"]["status"], "blocked")
+
+        # --- R1-B3: Missing design & placeholder stage 3 count as blocked both BEFORE and AFTER bell ---
+        iss_dm = self.forge.create_issue(REPO, "R1-B3-缺设计阻塞", "body", OWNER, ["loop"])
+        ref_dm = iss_dm["ref"]
+        _add_rec(
+            self.forge,
+            ref_dm,
+            _plan_rec(1, stages=[{"id": "3.1", "name": "交付 1", "task": "交付实现", "done_when": ["C1"]}], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}),
+        )
+        _add_rec(self.forge, ref_dm, _run_rec("on"))
+        # Auto-confirm entry so D3 design-missing triggers
+        _add_rec(
+            self.forge,
+            ref_dm,
+            {
+                "v": 1,
+                "kind": "confirm",
+                "key": "confirm:自动:确认开工:ask:入口:3.1:p0:r1",
+                "by": "偏好",
+                "stage": "3.1",
+                "attempt": 1,
+                "refs": ["plan:v1"],
+                "at": TS,
+                "decision": "同意",
+                "answer": "按个人偏好自动通过",
+            },
+        )
+        # Before bell written
+        st_dm_pre = self._cli_status_json("--issue", ref_dm)
+        assert_status_matches_next(st_dm_pre, self._cli_next_json("--issue", ref_dm))
+        self.assertTrue(st_dm_pre["issues"][0]["blocked"])
+        self.assertEqual(st_dm_pre["summary"]["blocked_issues"], 1)
+        self.assertIn("design_missing", [b["kind"] for b in st_dm_pre["issues"][0]["blockers"]])
+        self.assertEqual(st_dm_pre["issues"][0]["current_unit"]["status"], "blocked")
+
+        # After bell written
+        bell_for = f"design-missing:{ref_dm}:3.1:no-design"
+        _add_rec(
+            self.forge,
+            ref_dm,
+            {
+                "v": 1,
+                "kind": "bell",
+                "key": f"bell:{bell_for}",
+                "by": "调度",
+                "stage": "3.1",
+                "refs": [],
+                "at": TS,
+                "to": "搭档",
+                "for": bell_for,
+            },
+        )
+        st_dm_post = self._cli_status_json("--issue", ref_dm)
+        assert_status_matches_next(st_dm_post, self._cli_next_json("--issue", ref_dm))
+        self.assertTrue(st_dm_post["issues"][0]["blocked"])
+        self.assertEqual(st_dm_post["summary"]["blocked_issues"], 1)
+        self.assertIn("design_missing", [b["kind"] for b in st_dm_post["issues"][0]["blockers"]])
+        self.assertEqual(st_dm_post["issues"][0]["current_unit"]["status"], "blocked")
+
+        # --- R1-B5: Fault injection after_calls on FakeForge must NOT be mutated or saved by status --json ---
+        self.forge.reload()
+        self.forge.inject_fault("list_loop_issues", error="network", after_calls=1, remaining=1)
+        pre_fault_bytes = self.store_path.read_bytes()
+        st_fault = self._cli_status_json()
+        assert_valid_status_v1(st_fault)
+        self.assertEqual(self.store_path.read_bytes(), pre_fault_bytes, "status --json must not rewrite forge.json on fault after_calls!")
+        reloaded = json.loads(self.store_path.read_text(encoding="utf-8"))
+        self.assertEqual(reloaded["faults"][0]["after_calls"], 1)
+        self.assertEqual(reloaded["faults"][0]["remaining"], 1)
+        self.forge.clear_faults()
 
 
 if __name__ == "__main__":

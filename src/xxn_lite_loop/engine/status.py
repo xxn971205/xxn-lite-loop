@@ -239,7 +239,53 @@ def _collect_blockers(
                     }
                 )
 
-    # 11. unrecognized_state
+    # 11. mainline partner-bell blockers & unrecognized_state
+    _MAINLINE_BELL_BLOCKERS: tuple[tuple[str, str, str], ...] = (
+        ("design-missing:", "design_missing", "进入阶段交付前缺少设计或设计缺失必填项"),
+        ("placeholder-3:", "placeholder_3", "阶段 3 仍为占位，需补第二版路线展开子阶段"),
+        ("plan-incomplete:", "plan_incomplete", "路线缺少阶段 3 及之后内容，需补充新版路线"),
+        ("host-unavailable:", "host_unavailable", "宿主会话状态（H6）不可用，暂停推进待排查"),
+    )
+    seen_bell_blockers: set[tuple[str, str]] = set()
+    for act in actions:
+        if act.get("type") != "记门铃并敲门铃":
+            continue
+        k = str(act.get("key") or "")
+        for prefix, bkind, default_summary in _MAINLINE_BELL_BLOCKERS:
+            if k.startswith(prefix):
+                dedup_id = (bkind, k)
+                if dedup_id not in seen_bell_blockers:
+                    seen_bell_blockers.add(dedup_id)
+                    blockers.append(
+                        {
+                            "kind": bkind,
+                            "summary": str(act.get("message") or default_summary),
+                            "ref": format_fq_key(ref, str(act.get("bell_key") or f"bell:{k}")),
+                        }
+                    )
+                break
+    for w in waiting:
+        if w.get("on") != "搭档":
+            continue
+        wref = str(w.get("ref") or "")
+        marker = f"{ref}:bell:"
+        bell_body = wref[len(marker):] if wref.startswith(marker) else ""
+        if not bell_body:
+            continue
+        for prefix, bkind, default_summary in _MAINLINE_BELL_BLOCKERS:
+            if bell_body.startswith(prefix):
+                dedup_id = (bkind, bell_body)
+                if dedup_id not in seen_bell_blockers:
+                    seen_bell_blockers.add(dedup_id)
+                    blockers.append(
+                        {
+                            "kind": bkind,
+                            "summary": str(w.get("why") or default_summary),
+                            "ref": wref,
+                        }
+                    )
+                break
+
     seen_unrec: set[str] = set()
     for act in actions:
         u = str(act.get("unit") or "")
@@ -337,6 +383,7 @@ def _select_current_unit_id(
 
 def _compute_unit_status(
     folded: FoldedIssue,
+    lifecycle: str,
     unit_id: str,
     att: UnitAttempt | None,
     actions: list[dict[str, Any]],
@@ -368,6 +415,8 @@ def _compute_unit_status(
         return "running"
 
     if not is_unit_done(folded, unit_id):
+        if blockers or lifecycle == "被外部关闭":
+            return "blocked"
         if review_limit_exceeded(folded.plan, att):
             return "blocked"
         if (
@@ -381,7 +430,14 @@ def _compute_unit_status(
     if is_attempt_invalidated_by_design(folded, unit_id, att):
         return "blocked" if design_reconfirm_needed(folded) else "pending_open"
 
-    if is_merge_unit(unit_id):
+    if lifecycle == "未开工/已停":
+        if has_unanswered_ask:
+            return "waiting_confirm"
+        if is_unit_done(folded, unit_id):
+            return "done"
+        return "pending_open"
+
+    if lifecycle == "在跑" and not blockers and is_merge_unit(unit_id):
         if any(a.get("type") == "合进基线" and a.get("unit") == unit_id and a.get("attempt") == att.attempt for a in actions):
             return "ready_to_merge"
         if (
@@ -427,7 +483,7 @@ def _build_current_unit(
         "name": name,
         "kind": _unit_kind(uid),
         "attempt": att.attempt if att is not None else None,
-        "status": _compute_unit_status(folded, uid, att, actions, waiting, blockers),
+        "status": _compute_unit_status(folded, lifecycle, uid, att, actions, waiting, blockers),
         "branch": branch,
         "workdir": workdir,
         "brief_key": bkey,

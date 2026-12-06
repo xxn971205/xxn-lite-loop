@@ -1,8 +1,8 @@
 # `loop status --json` 状态接口参考（Schema v1）
 
-`loop status --json` 提供版本化、纯只读的需求状态快照，完全从 Git 事实经状态机折叠模型推算，不依赖任何个人偏好配置，也不对 Git 远端或本机磁盘产生任何写入副作用。
+`loop status --json` 提供版本化、纯只读的需求状态快照，以 Git 事实为主源，并结合只读 H6 宿主会话快照与本机可信在途回执证据经状态机折叠模型推算（与 `loop next` 保持一致），不依赖任何个人偏好配置，也不对 Git 远端或本机磁盘产生任何写入副作用。
 
-机器可校验的 JSON Schema Draft 2020-12 定义位于 [`src/xxn_lite_loop/schemas/status.v1.schema.json`](../src/xxn_lite_loop/schemas/status.v1.schema.json)，所有顶层与子对象均启用 `additionalProperties: false`（多仓 `workdir` 字典除外，其值为字符串路径）。
+机器可校验的 JSON Schema Draft 2020-12 定义位于 [`src/xxn_lite_loop/schemas/status.v1.schema.json`](../src/xxn_lite_loop/schemas/status.v1.schema.json)，所有顶层与子对象均启用 `additionalProperties: false`（`Workdir` 的多仓路径字典分支除外，该字段支持字符串、字符串列表、仓库路径映射或 `null`）。
 
 ## 命令用法
 
@@ -13,7 +13,7 @@ loop status --json
 # 精准查看单个需求（无论是否已打 loop:已结束，只要属于当前负责人且带 loop 标签即返回）
 loop status --json --issue <repo>#<number>
 
-# 包含已结束（loop:已结束）需求的全量列表
+# 包含已结束（loop:已结束）需求的全量列表（若底层 Forge 适配器不支持全量列出已结束需求，命令显式返回错误，不静默漏数）
 loop status --json --include-ended
 ```
 
@@ -73,7 +73,7 @@ loop status --json --include-ended
 | `active_sessions` | `ActiveSession[]` | Git 中未记 `stopped` 的在跑/待停会话列表 |
 | `waiting` | `WaitingItem[]` | 逐条投影自 `evaluate_all_issues` 的等待项 |
 | `pending_actions` | `PendingAction[]` | 逐条投影自 `evaluate_all_issues` 的待执行动作摘要 |
-| `unanswered_asks` | `UnansweredAsk[]` | 当前有效未答确认（含 `key`、`fq_key`、`topic`、`options`、`recommendation`、`pr`、`head`、`summary`） |
+| `unanswered_asks` | `UnansweredAsk[]` | 当前有效未答确认（含 `key`、`fq_key`、`topic`、`stage`、`attempt`、`options`、`recommendation`、`pr`、`head`、`summary`） |
 | `open_problems` | `OpenProblem[]` | 仍待处理的问题列表（`待修` 且 `修`，或 `有争议`、`改设计`） |
 | `problems_summary` | `ProblemsSummary` | 问题总量、未结数及按 `triage` / `state` 分布 |
 | `closed` | `ClosedInfo \| null` | 收尾记录：`{result, reason, at_stage, key}` |
@@ -82,7 +82,7 @@ loop status --json --include-ended
 ### 关键枚举与规则
 
 - **`blockers[].kind`**：
-  `corrupted_record`、`external_close`、`host_contradiction`、`reconcile_mismatch`、`merge_evidence`、`stop_fail`、`missing_plan`、`design_reconfirm`、`review_limit_locked`、`unit_stuck`、`unrecognized_state`。
+  `corrupted_record`、`external_close`、`host_contradiction`、`reconcile_mismatch`、`merge_evidence`、`stop_fail`、`missing_plan`、`design_missing`、`placeholder_3`、`plan_incomplete`、`host_unavailable`、`design_reconfirm`、`review_limit_locked`、`unit_stuck`、`unrecognized_state`。
 - **`current_unit` 选定优先级**：
   1. `lifecycle` 为 `已结束` 或 `收尾中` 时为 `null`。
   2. 存在活跃未结束主线裁决单元（未完成且未失效，或在跑、待停、待用户裁决）时取稳定排序首项（`kind: "ruling"`）。
