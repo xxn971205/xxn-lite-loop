@@ -1125,6 +1125,221 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(self._intent_files(), [])
         self.assertEqual(reconcile_issue_write_log(FakeForge(self.store_path).get_issue(issue2), "alice", write_log=self.wl), [])
 
+    def test_r2_repeated_explicit_403_preserves_retry_cmd_and_recovers(self) -> None:
+        issue_ref, brief, wd = self._setup_stage_session(title="R2Repeat403", stage="1", with_design=False)
+        rcpt_file = wd / "my receipt.md"
+        design_file = wd / "my design.md"
+        design_file.write_text(FULL_DESIGN_MD + "\n补充细节\n", encoding="utf-8")
+        rcpt_file.write_text(
+            "---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n阶段 1 完成\n",
+            encoding="utf-8",
+        )
+        argv = [
+            "receipt", "--brief", brief["fq_key"], "--file", str(rcpt_file),
+            "--design-file", str(design_file), "--refs", "plan:v1",
+        ]
+
+        FakeForge(self.store_path).inject_fault("add_comment", error="auth", match_key="design:v1", remaining=2)
+        rc1, out1, _ = self._run_cli(argv, cwd=wd)
+        self.assertEqual(rc1, 4, out1)
+        p1 = json.loads(out1)
+        self.assertIn("--refs plan:v1", p1["recovery"])
+        self.assertIn(shlex.quote(str(rcpt_file)), p1["recovery"])
+
+        rc2, out2, _ = self._run_cli(argv, cwd=wd)
+        self.assertEqual(rc2, 4, out2)
+        p2 = json.loads(out2)
+        self.assertIn("--refs plan:v1", p2["recovery"])
+        self.assertIn(shlex.quote(str(design_file)), p2["recovery"])
+
+        rc3, out3, err3 = self._run_cli(argv, cwd=wd)
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("\t新记", out3)
+        self.assertEqual(self._intent_files(), [])
+        self.assertEqual(reconcile_issue_write_log(FakeForge(self.store_path).get_issue(issue_ref), "alice", write_log=self.wl), [])
+
+    def test_r2_settle_write_log_oserror_reports_newly_confirmed_comment_id(self) -> None:
+        issue_ref, brief, wd = self._setup_stage_session(title="R2SettleLogErr", stage="3.1")
+        rcpt_file = wd / "rcpt_settle_err.md"
+        rcpt_file.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: r1\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
+
+        def _patch_dual_drop(live: FakeForge, stack: ExitStack) -> None:
+            orig_add = live.add_comment
+            orig_get = live.get_issue
+            state = {"dropped": False}
+
+            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+                if "receipt:3.1#1" in body and not state["dropped"]:
+                    orig_add(ref, author, body)
+                    state["dropped"] = True
+                    raise ForgeNetworkError("dropped after persist", sent=True)
+                return orig_add(ref, author, body)
+
+            def _get(ref: str) -> dict[str, Any]:
+                if state["dropped"]:
+                    raise ForgeNetworkError("readback timeout", sent=None)
+                return orig_get(ref)
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
+
+        rc1, _, err1 = self._run_cli(["receipt", "--brief", brief["fq_key"], "--file", str(rcpt_file)], cwd=wd, patch_forge=_patch_dual_drop)
+        self.assertEqual(rc1, 3, err1)
+        rcpt_cid = int(FakeForge(self.store_path).get_issue(issue_ref)["comments"][-1]["id"])
+
+        with mock.patch.object(JsonlWriteLogStore, "append", side_effect=OSError("disk full during settle")):
+            rc2, out2, _ = self._run_cli(["receipt", "--brief", brief["fq_key"], "--file", str(rcpt_file)], cwd=wd)
+        self.assertEqual(rc2, 3, out2)
+        payload = json.loads(out2)
+        self.assertIn(rcpt_cid, payload.get("landed_comment_ids", []), payload)
+
+        rc3, out3, err3 = self._run_cli(["receipt", "--brief", brief["fq_key"], "--file", str(rcpt_file)], cwd=wd)
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("\t已恢复", out3)
+
+    def test_r2_seal_and_settle_reverify_bound_comments_on_fresh_snapshot(self) -> None:
+        issue_ref, brief, wd = self._setup_stage_session(title="R2FreshBound", stage="3.1")
+        rcpt_file = wd / "rcpt_two_rev.md"
+        rcpt_file.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: false\n    blocking: 1\n    summary: r1\n"
+            "  - round: 2\n    pass: true\n    blocking: 0\n    summary: r2\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
+        FakeForge(self.store_path).inject_fault("add_comment", error="network", sent=False, match_key="review:3.1#1-r2", remaining=1)
+        rc1, _, err1 = self._run_cli(["receipt", "--brief", brief["fq_key"], "--file", str(rcpt_file)], cwd=wd)
+        self.assertEqual(rc1, 3, err1)
+        r1_cid = int(FakeForge(self.store_path).get_issue(issue_ref)["comments"][-1]["id"])
+
+        def _tamper_r1_before_seal(live: FakeForge, stack: ExitStack) -> None:
+            orig_add = live.add_comment
+            state = {"tampered": False}
+
+            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+                res = orig_add(ref, author, body)
+                if "review:3.1#1-r2" in body and not state["tampered"]:
+                    state["tampered"] = True
+                    live.update_comment(ref, r1_cid, "plain edited comment without loop block")
+                return res
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+
+        rc2, out2, _ = self._run_cli(["receipt", "--brief", brief["fq_key"], "--file", str(rcpt_file)], cwd=wd, patch_forge=_tamper_r1_before_seal)
+        self.assertEqual(rc2, 4, out2)
+        comments_after = FakeForge(self.store_path).get_issue(issue_ref)["comments"]
+        self.assertFalse(any("receipt:3.1#1" in str(c.get("body", "")) for c in comments_after))
+
+        issue2, brief2, wd2 = self._setup_stage_session(title="R2FreshSettle", stage="3.1")
+        rcpt2 = wd2 / "rcpt_settle_tamper.md"
+        rcpt2.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: r1\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
+
+        def _drop_terminal(live: FakeForge, stack: ExitStack) -> None:
+            orig_add = live.add_comment
+            orig_get = live.get_issue
+            state = {"dropped": False}
+
+            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+                if "receipt:3.1#1" in body and not state["dropped"]:
+                    orig_add(ref, author, body)
+                    state["dropped"] = True
+                    raise ForgeNetworkError("dropped", sent=True)
+                return orig_add(ref, author, body)
+
+            def _get(ref: str) -> dict[str, Any]:
+                if state["dropped"]:
+                    raise ForgeNetworkError("readback fail", sent=None)
+                return orig_get(ref)
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
+
+        rc_d, _, err_d = self._run_cli(["receipt", "--brief", brief2["fq_key"], "--file", str(rcpt2)], cwd=wd2, patch_forge=_drop_terminal)
+        self.assertEqual(rc_d, 3, err_d)
+        r1_cid2 = next(int(c["id"]) for c in FakeForge(self.store_path).get_issue(issue2)["comments"] if "review:3.1#1-r1" in str(c.get("body", "")))
+
+        def _tamper_on_settle_refresh(live: FakeForge, stack: ExitStack) -> None:
+            orig_get = live.get_issue
+            state = {"calls": 0}
+
+            def _get(ref: str) -> dict[str, Any]:
+                state["calls"] += 1
+                if state["calls"] >= 3:
+                    live.update_comment(ref, r1_cid2, "tampered during settle refresh")
+                return orig_get(ref)
+
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
+
+        rc_s, _, err_s = self._run_cli(["receipt", "--brief", brief2["fq_key"], "--file", str(rcpt2)], cwd=wd2, patch_forge=_tamper_on_settle_refresh)
+        self.assertEqual(rc_s, 1, err_s)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            self.assertIsNotNone(ri_mod.ReceiptIntentStore().load(brief2["fq_key"]))
+
+        rc_sy, out_sy, err_sy = self._run_cli(["sync", "--issue", issue2], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_sy, 0, err_sy)
+        self.assertIn("拒绝为在途回执", err_sy)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            self.assertIsNotNone(ri_mod.ReceiptIntentStore().load(brief2["fq_key"]))
+        self.assertNotIn("recovered_intents", json.loads(out_sy))
+
+    def test_r2_entry_and_immediate_readback_403_after_remote_write_return_stage_b_rc4(self) -> None:
+        issue_ref, brief, wd = self._setup_stage_session(title="R2StageB403", stage="1", with_design=False)
+        rcpt_file = wd / "rcpt_403.md"
+        design_file = wd / "design_403.md"
+        design_file.write_text(FULL_DESIGN_MD + "\n正文 403\n", encoding="utf-8")
+        rcpt_file.write_text(
+            "---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
+        argv = [
+            "receipt", "--brief", brief["fq_key"], "--file", str(rcpt_file),
+            "--design-file", str(design_file), "--refs", "plan:v1",
+        ]
+
+        def _patch_drop_then_403_readback(live: FakeForge, stack: ExitStack) -> None:
+            orig_add = live.add_comment
+            orig_get = live.get_issue
+            state = {"dropped": False}
+
+            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+                if "design:v1" in body and not state["dropped"]:
+                    orig_add(ref, author, body)
+                    state["dropped"] = True
+                    raise ForgeNetworkError("response dropped", sent=True)
+                return orig_add(ref, author, body)
+
+            def _get(ref: str) -> dict[str, Any]:
+                if state["dropped"]:
+                    raise ForgeAuthError("403 forbidden during immediate readback")
+                return orig_get(ref)
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
+
+        rc1, out1, _ = self._run_cli(argv, cwd=wd, patch_forge=_patch_drop_then_403_readback)
+        self.assertEqual(rc1, 4, out1)
+        p1 = json.loads(out1)
+        self.assertEqual(p1["stage"], "B")
+        self.assertIn("--refs plan:v1", p1["recovery"])
+
+        FakeForge(self.store_path).inject_fault("get_issue", error="auth", match_issue=issue_ref, remaining=1)
+        rc2, out2, _ = self._run_cli(argv, cwd=wd)
+        self.assertEqual(rc2, 4, out2)
+        p2 = json.loads(out2)
+        self.assertEqual(p2["stage"], "B")
+        self.assertIn("--refs plan:v1", p2["recovery"])
+
+        rc3, out3, err3 = self._run_cli(argv, cwd=wd)
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("\t新记", out3)
+
 
 if __name__ == "__main__":
     unittest.main()

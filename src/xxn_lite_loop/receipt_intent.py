@@ -481,6 +481,7 @@ def settle_pending_intent(
                 result.network_retry_keys.append(key)
                 continue
             voided = owner_voided_ids(curr_issue, owner)
+            verify_intent_bound_items(intent, curr_issue, owner, logged=logged, voided_ids=voided)
             matches = _find_matching_intent_comments(
                 curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided
             )
@@ -507,8 +508,10 @@ def settle_pending_intent(
             except (ForgeNetworkError, ForgeRateLimitError):
                 result.network_retry_keys.append(key)
                 continue
+            voided_after = owner_voided_ids(curr_issue, owner)
+            verify_intent_bound_items(intent, curr_issue, owner, logged=logged, voided_ids=voided_after)
             matches = _find_matching_intent_comments(
-                curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=owner_voided_ids(curr_issue, owner)
+                curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided_after
             )
             if matches:
                 _check_body_for_key(key)

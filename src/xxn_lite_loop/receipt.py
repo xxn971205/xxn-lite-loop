@@ -411,19 +411,49 @@ def cmd_receipt(
     retry_cmd = _format_receipt_retry_cmd(args)
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
-        forge.refresh()
-        if hstore is not forge and hasattr(hstore, "refresh"):
-            hstore.refresh()
+        pre_intent = intent_store.load(args.brief)
+        pre_intent_has_remote = False
+        pre_intent_body_mutated = False
+        pre_intent_landed: list[int] = []
+        if isinstance(pre_intent, dict) and is_cwd_within_brief_workdir(cwd, pre_intent.get("workdir")):
+            pre_intent_body_mutated = bool(pre_intent.get("body_updated") is True)
+            pre_items = pre_intent.get("items") or {}
+            if isinstance(pre_items, dict):
+                for k in pre_intent.get("planned_keys") or []:
+                    it = pre_items.get(k)
+                    if isinstance(it, dict):
+                        cid_v = it.get("comment_id")
+                        if isinstance(cid_v, int) and not isinstance(cid_v, bool):
+                            pre_intent_landed.append(cid_v)
+                        if it.get("state") in {"committed", "landed_unlogged", "delivery_unknown"} or bool(it.get("resend_of")):
+                            pre_intent_has_remote = True
+            if pre_intent_body_mutated or pre_intent_landed:
+                pre_intent_has_remote = True
 
-        issue_ref, brief_rec = _resolve_fq_record(forge, config, args.brief)
-        if brief_rec["kind"] != "brief":
-            raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
-        if ctx.issue_ref and (ctx.issue_ref.lower() != issue_ref.lower() if ctx.is_windows else ctx.issue_ref != issue_ref):
-            raise ValidationError(f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）")
-        if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
-            raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
+        try:
+            forge.refresh()
+            if hstore is not forge and hasattr(hstore, "refresh"):
+                hstore.refresh()
 
-        owner, issue = config["owner"], forge.get_issue(issue_ref)
+            issue_ref, brief_rec = _resolve_fq_record(forge, config, args.brief)
+            if brief_rec["kind"] != "brief":
+                raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
+            if ctx.issue_ref and (ctx.issue_ref.lower() != issue_ref.lower() if ctx.is_windows else ctx.issue_ref != issue_ref):
+                raise ValidationError(f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）")
+            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
+                raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
+
+            owner, issue = config["owner"], forge.get_issue(issue_ref)
+        except ForgeError as exc:
+            if pre_intent_has_remote and not isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
+                entry_recovery = (
+                    f"需求 {lock_issue_ref} 已有在途回执写入，排查权限或平台状态后请在原工作目录重跑 `{retry_cmd}` "
+                    f"或执行 `loop sync --issue {shlex.quote(lock_issue_ref)}`"
+                )
+                raise_stage_b_partial_remote_error(
+                    lock_issue_ref, pre_intent_landed, exc, mutated_body=pre_intent_body_mutated, recovery_override=entry_recovery
+                )
+            raise
         unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
         fq_brief, receipt_key = f"{issue_ref}:{bkey}", f"receipt:{unit_id}#{attempt}"
 
@@ -451,6 +481,11 @@ def cmd_receipt(
                 )
                 if existing_intent.get("workdir") != brief_rec.get("workdir") or cleanup_bundle.bundle_digest != existing_intent.get("bundle_digest"):
                     raise ValidationError("清理残留回执意图时核对原输入或 workdir 不符，拒绝清理（I5/B3）")
+                ok_clean_body, clean_body_err = verify_intent_body_integrity(
+                    existing_intent, issue, require_target=bool(existing_intent.get("target_body_sha256"))
+                )
+                if not ok_clean_body:
+                    raise ValidationError(f"清理残留回执意图时核对正文摘要失败（{clean_body_err}），拒绝清理（B3/B5）")
                 intent_store.delete(fq_brief)
                 print(f"{logged_rc['url']}\t已恢复")
                 return 0
@@ -499,9 +534,13 @@ def cmd_receipt(
             try:
                 settle_res = settle_pending_intent(forge, wl_store, intent_store, existing_intent, issue, owner, config, allow_resend=True)
             except OSError as exc:
+                cur_landed = [
+                    int(it["comment_id"]) for k in planned.planned_keys
+                    if isinstance(it := (existing_intent.get("items") or {}).get(k), dict) and isinstance(it.get("comment_id"), int)
+                ]
                 raise CommitStageError(
                     f"阶段 B 结算在途回执补记 write-log.jsonl 失败：{exc}", exit_code=3, stage="B", issue_ref=issue_ref,
-                    landed_comment_ids=pre_landed,
+                    landed_comment_ids=cur_landed,
                     recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}` 或由调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账",
                     cause=exc,
                 ) from exc
@@ -629,8 +668,19 @@ def cmd_receipt(
                 if _has_any_side_effect_or_inflight():
                     _abort_with_stop_trigger(f"在途回执封口前检测到需求正文被外部篡改（{body_err}），已中止封口")
                 raise ValidationError(f"{body_err}，拒绝提交（B3/B5）")
+            fresh_voided = owner_voided_ids(issue, owner)
+            try:
+                verify_intent_bound_items(
+                    intent, issue, owner,
+                    logged=wl_store.load_issue_entries(issue_ref),
+                    voided_ids=fresh_voided,
+                )
+            except ValidationError as exc:
+                if _has_any_side_effect_or_inflight():
+                    _abort_with_stop_trigger(f"在途回执封口前检测到已绑定评论被外部修改或作废（{exc}），已中止封口")
+                raise
             cur_dups = find_verified_duplicate_cids(issue, owner, wl_store.load_all_entries())
-            p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=owner_voided_ids(issue, owner), verified_dups=cur_dups)
+            p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=fresh_voided, verified_dups=cur_dups)
             own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
             fresh_base = fold_issue(issue, owner, exclude_comment_ids=own_cids | cur_dups)
             fresh_att = (fresh_base.unit_attempts.get(unit_id) or {}).get(attempt)
@@ -733,10 +783,14 @@ def cmd_receipt(
                     )
                 raise ValidationError(f"发送 {key} 前核对渲染语义哈希与在途意图不一致，拒绝发送（B3）")
 
-            orig_state, orig_attempted, orig_resend_of = item.get("state"), item.get("attempted_at"), item.get("resend_of")
-            if orig_state == "delivery_unknown" and orig_attempted:
+            orig_state = item.get("state")
+            orig_attempted = item.get("attempted_at")
+            orig_resend_of = item.get("resend_of")
+            orig_outcome = item.get("attempt_outcome")
+            if orig_state == "delivery_unknown" and orig_attempted and orig_outcome != "rejected":
                 item["resend_of"] = orig_attempted
-                item.pop("nonretryable_error", None)
+            item.pop("nonretryable_error", None)
+            item.pop("attempt_outcome", None)
             item["state"], item["attempted_at"] = "delivery_unknown", now_iso()
             try:
                 intent_store.save(intent)
@@ -746,6 +800,23 @@ def cmd_receipt(
                     landed_comment_ids=landed_cids, recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}`", cause=exc,
                 ) from exc
 
+            def _readback_after_uncertain(trigger_exc: ForgeError) -> dict[str, Any] | None:
+                try:
+                    return immediate_readback_match(
+                        forge, issue_ref, owner, key=key, sem_hash=sem_hash, pre_max=int(intent["pre_write_max_comment_id"])
+                    )
+                except ForgeError as read_exc:
+                    raise CommitStageError(
+                        f"阶段 B 发送 {key} 后响应未确认且即时回读遭遇不可重试平台错误：{read_exc}",
+                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                        recovery=(
+                            f"请排查需求 {issue_ref} 权限或平台状态后在原工作目录重跑 `{retry_cmd}` "
+                            f"或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                        ),
+                        details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
+                        cause=read_exc,
+                    ) from read_exc
+
             posted_comment: dict[str, Any] | None = None
             try:
                 posted_comment = forge.add_comment(issue_ref, owner, rendered)
@@ -753,6 +824,8 @@ def cmd_receipt(
                 if exc.sent is False:
                     if orig_state == "delivery_unknown":
                         item["state"], item["attempted_at"], item["resend_of"] = "delivery_unknown", orig_attempted, orig_resend_of
+                        if orig_outcome:
+                            item["attempt_outcome"] = orig_outcome
                     else:
                         item["state"], item["attempted_at"], item["resend_of"] = "not_delivered", None, None
                     try:
@@ -765,7 +838,7 @@ def cmd_receipt(
                         recovery=f"网络恢复后可在原工作目录立即重跑 `{retry_cmd}`",
                         details={"state": item["state"], "key": key, "mutated_body": mutated_body}, cause=exc,
                     ) from exc
-                posted_comment = immediate_readback_match(forge, issue_ref, owner, key=key, sem_hash=sem_hash, pre_max=int(intent["pre_write_max_comment_id"]))
+                posted_comment = _readback_after_uncertain(exc)
                 if posted_comment is None:
                     raise CommitStageError(
                         f"阶段 B 发送 {key} 后响应未确认（已持久化 delivery_unknown）：{exc}", exit_code=3, stage="B",
@@ -774,7 +847,7 @@ def cmd_receipt(
                         details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body}, cause=exc,
                     ) from exc
             except ForgeRateLimitError as exc:
-                posted_comment = immediate_readback_match(forge, issue_ref, owner, key=key, sem_hash=sem_hash, pre_max=int(intent["pre_write_max_comment_id"]))
+                posted_comment = _readback_after_uncertain(exc)
                 if posted_comment is None:
                     raise CommitStageError(
                         f"阶段 B 发送 {key} 触发限流（已持久化 delivery_unknown）：{exc}", exit_code=3, stage="B",
@@ -787,6 +860,8 @@ def cmd_receipt(
                     intent_store.delete(fq_brief)
                     raise
                 item["nonretryable_error"] = str(exc)
+                if not item.get("resend_of"):
+                    item["attempt_outcome"] = "rejected"
                 try:
                     intent_store.save(intent)
                 except OSError:
@@ -795,7 +870,10 @@ def cmd_receipt(
                     raise CommitStageError(
                         f"在途回执项 {key} 唯一一次重发遭遇不可重试平台错误：{exc}，停止自动重发，请人工核查平台评论",
                         exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
+                        recovery=(
+                            f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需执行 "
+                            f"`loop sync --issue {shlex.quote(issue_ref)}` 或人工介入（原命令：`{retry_cmd}`）"
+                        ),
                         details={"state": "delivery_unknown", "key": key, "resend_of": item["resend_of"], "mutated_body": mutated_body},
                         cause=exc,
                     ) from exc
