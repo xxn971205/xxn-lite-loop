@@ -3531,6 +3531,88 @@ class PR3CHardeningContract(unittest.TestCase):
         g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
                 {"pre_prs":g_pre,"post_prs":g_post_right})
 
+    def test_R3_B2_vanished_confirmed_pr_falls_back_to_open_candidate(self):
+        for previous_pr in (None,{"state":"closed"},{"state":"merged","merged":True}):
+            with self.subTest(previous_pr=previous_pr):
+                self._assert_R3_B2_checks_fallback_pr(previous_pr)
+
+    def test_R3_B2_retargeted_confirmed_pr_falls_back_to_open_candidate(self):
+        for previous_pr in ({"base_branch":"loop/o+repo-2-main"},{"head_branch":"another-work-branch"}):
+            with self.subTest(previous_pr=previous_pr):
+                self._assert_R3_B2_checks_fallback_pr(previous_pr)
+
+    def _assert_R3_B2_checks_fallback_pr(self, previous_pr):
+        for mode in ("redo","reset"):
+            with self.subTest(mode=mode):
+                f=self.fixture(); f.plan(["3.1"])
+                old_branch="loopwork/o+repo-1-3.1-r1"
+                b1=f.brief("3.1"); b1["branch"]=old_branch
+                f.set_workdir(b1,b1["workdir"])
+                f.receipt("3.1",status="卡住",stop=True)
+                f.add("confirm","confirm:合并进基线:3.1#1","3.1",1,
+                      topic="合并进基线",decision="同意",pr="o/repo#801",head="a"*40)
+                if mode=="reset":
+                    f.add("confirm","confirm:reset:3.1#1","3.1",1,decision="拒绝",reset=True)
+                else:
+                    f.plan(["3.1"],2,redo=["3.1"])
+                b2=f.brief("3.1",2); b2["branch"]="loopwork/o+repo-1-3.1-r2"
+                f.set_workdir(b2,b2["workdir"])
+
+                candidate={"pr":"o/repo#802","repo":"o/repo","state":"open","merged":False,
+                           "head":"b"*40,"head_branch":old_branch,"base_branch":"loop/o+repo-1-main"}
+                issue_prs={}
+                if previous_pr is not None:
+                    bound_pr=dict(candidate,pr="o/repo#801",head="a"*40)
+                    bound_pr.update(previous_pr)
+                    issue_prs["3.1#1"]=bound_pr
+                pre_prs={f.ref:issue_prs,"__repo_prs__":{"o/repo":[candidate]}}
+                post_closed={f.ref:issue_prs,"__repo_prs__":{"o/repo":[dict(candidate,state="closed")]}}
+                args=["loop","brief","--action",f"open:{f.ref}:3.1#2"]
+                cwd=f.directory(role="调度")
+                open_result={"pre_prs":pre_prs,"post_prs":pre_prs}
+                err=self.bad("I5",lambda:f.write(b2,args,cwd,open_result))
+                self.assertIn("802",err.detail)
+                wrong_warning={"repo":"o/repo","pr":"o/repo#801","unit_attempt":"3.1#1","stage":"close"}
+                self.bad("I5",lambda:f.write(b2,args,cwd,dict(open_result,obsolete_pr_close_warnings=[wrong_warning])))
+                f.write(b2,args,cwd,{"pre_prs":pre_prs,"post_prs":post_closed})
+                candidate_warning=dict(wrong_warning,pr="o/repo#802")
+                f.write(b2,args,cwd,dict(open_result,obsolete_pr_close_warnings=[candidate_warning]))
+
+    def test_R3_B1_logged_receipt_visible_edit_waits_for_reconciliation(self):
+        f=self.fixture(); f.plan(["4"]); f.brief("4")
+        receipt=f.receipt("4",result="通过")
+        comment=f.issue["comments"][-1]
+        marker=comment["body"]
+        comment["body"]="回执正文\n"+marker
+        f.stopped("4")
+        self._log_issue_comments(f)
+        close_key=f"close:{f.ref}:完成"
+        out=f.out([f.action("4","记收尾",{"key":close_key,"result":"完成"})])
+        f.next(out)
+
+        comment["body"]="修改后的回执正文\n"+marker
+        f.next(out)
+        patrol=["loop","patrol"]
+        patrol_cwd=f.directory(role="巡检")
+        err=self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,patrol,patrol_cwd,{"rc":0},"test"))
+        self.assertIn(f"('{comment['id']}', '平台评论缺少日志或全文摘要不一致')",err.detail)
+
+        for body,author in (
+            ("移除标记",OWNER),
+            ("<!-- loop:v1 {invalid} -->",OWNER),
+            (marker.replace(receipt["key"],"receipt:4#2"),OWNER),
+            (marker.replace('"kind": "receipt"','"kind": "review"'),OWNER),
+            (marker,"another-author"),
+        ):
+            with self.subTest(body=body,author=author):
+                comment.update(body=body,author=author)
+                self.bad("A1",lambda:f.next(out))
+
+        comment.update(body="修改后的回执正文\n"+marker,author=OWNER)
+        close=f.add("close","close:1",result="完成")
+        err=self.bad("I2",lambda:f.write(close,["loop","close","--action",close_key],f.directory(role="调度")))
+        self.assertIn(f"('{comment['id']}', '平台评论缺少日志或全文摘要不一致')",err.detail)
+
     def test_R2_B2_stripping_loop_v1_marker_on_inflight_comment_blocked_in_next_and_patrol(self):
         # 1) landed_unlogged child review stripped of loop:v1 marker -> next waiting fails I4, patrol empty fails I1
         f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.host("3.1"); pre_max=f.i

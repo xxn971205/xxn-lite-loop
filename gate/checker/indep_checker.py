@@ -2290,27 +2290,29 @@ def _invalid_logged_cids(issue_ref,issue_dict,owner,raw_comments_by_cid,voids,en
         raw_c=raw_comments_by_cid.get(cid_int)
         if raw_c is None:
             continue
-        if raw_c.get("author")!=owner:
-            invalid.add(cid_int)
-            continue
-        body=raw_c.get("body")
-        if not isinstance(body,str):
-            invalid.add(cid_int)
-            continue
-        digest=_entry_digest(e)
-        if digest and hashlib.sha256(body.encode("utf-8")).hexdigest()!=digest:
+        if raw_c.get("author")!=owner or (e.get("author") is not None and e["author"]!=owner):
             invalid.add(cid_int)
             continue
         rec=_parse_comment_record_dict(raw_c)
         if not rec or not isinstance(rec.get("key"),str) or not rec["key"]:
             invalid.add(cid_int)
             continue
-        if e.get("key") is not None and rec.get("key")!=e.get("key"):
+        if any(e.get(field) is not None and rec.get(field)!=e[field] for field in ("key","kind")):
             invalid.add(cid_int)
             continue
-        if e.get("duplicate_delivery") is True:
-            if not _is_verified_duplicate_comment(issue_ref,issue_dict,entries,str(cid_int),comments_str,voids,owner=owner):
+        if e.get("brief_key") is not None:
+            unit,attempt=_unit_attempt(rec)
+            if not _same_ref(e["brief_key"],f"brief:{unit}#{attempt}",issue_ref):
                 invalid.add(cid_int)
+                continue
+        # Normal full-body digests are reconciled by close, merge and patrol.
+        if e.get("duplicate_delivery") is not True:
+            continue
+        if _entry_digest(e)!=hashlib.sha256(raw_c["body"].encode("utf-8")).hexdigest():
+            invalid.add(cid_int)
+            continue
+        if not _is_verified_duplicate_comment(issue_ref,issue_dict,entries,str(cid_int),comments_str,voids,owner=owner):
+            invalid.add(cid_int)
     return invalid
 
 def _verified_duplicate_cids(issue_ref,issue_dict,raw_records,voids,entries,*,owner=None):
@@ -2917,21 +2919,34 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                             cand["raw_pids"].add(str(rp_pid))
                         old_branch=s.brief.get("branch")
                         known_key=_canonical_pr_key(target_repo,known_pr_id) if known_pr_id else None
+                        open_keys=set()
+                        merged_keys=set()
                         for gkey,cand in candidates_by_key.items():
+                            if gkey[0]!=target_repo:
+                                continue
                             objs=cand["objs"]
-                            if known_key is not None:
-                                if gkey!=known_key:
-                                    continue
-                            elif not cand["from_issue"]:
-                                if not (old_branch and expected_base):
-                                    continue
-                                if not any((obj.get("head_branch") or obj.get("branch"))==old_branch and obj.get("base_branch")==expected_base for obj in objs):
-                                    continue
+                            # Legacy attempt snapshots may omit branch metadata.
+                            issue_head=old_branch if cand["from_issue"] and not any(p.get("head_branch") or p.get("branch") for p in objs) else None
+                            issue_base=expected_base if cand["from_issue"] and not any(p.get("base_branch") for p in objs) else None
+                            matching=[
+                                p for p in objs if old_branch and expected_base
+                                and (p.get("head_branch") or p.get("branch") or issue_head)==old_branch
+                                and (p.get("base_branch") or issue_base)==expected_base
+                            ]
+                            if any(p.get("state")=="merged" or p.get("merged") is True for p in objs):
+                                if matching or cand["from_issue"] or gkey==known_key:
+                                    merged_keys.add(gkey)
+                            elif any(p.get("state")=="open" for p in matching):
+                                open_keys.add(gkey)
+                        selected_open={known_key} if known_key in open_keys else open_keys
+                        for gkey,cand in candidates_by_key.items():
+                            if gkey not in selected_open and gkey not in merged_keys:
+                                continue
                             grp=grouped.setdefault(gkey,{"uas":set(),"pre_objs":[],"raw_pids":set(),"target_repos":set()})
                             grp["uas"].add(ua)
                             grp["target_repos"].add(target_repo)
                             grp["raw_pids"].update(cand["raw_pids"])
-                            for obj in objs:
+                            for obj in cand["objs"]:
                                 if not any(existing is obj or existing==obj for existing in grp["pre_objs"]):
                                     grp["pre_objs"].append(obj)
                     for gkey,grp in grouped.items():
@@ -2964,23 +2979,11 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                             if not post_matches or any(p.get("state")!="merged" or p.get("merged") is not True for p in post_matches):
                                 _fail("I2",step,f"{state.ref}:{sorted(uas)} 已合 PR ({repo} {pid_num}) 切新血统后必须保持 merged")
                             continue
-                        was_open=any(p.get("state")=="open" and p.get("merged") is not True for p in pre_objs)
-                        if not was_open:
-                            continue
-                        has_base=any("base_branch" in p and p.get("base_branch") is not None for p in pre_objs)
-                        if has_base:
-                            targets_baseline=bool(expected_base) and any(
-                                p.get("base_branch")==expected_base
-                                for p in pre_objs
-                            )
-                            if not targets_baseline:
-                                continue
                         if not post_matches or any(p.get("state")!="closed" for p in post_matches):
                             exempt=any(
-                                (not w.get("repo") or w.get("repo")==repo) and (
-                                    str(w.get("pr") or w.get("pr_id") or "") in pid_labels or
-                                    w.get("unit_attempt") in uas
-                                )
+                                (not w.get("repo") or w.get("repo")==repo)
+                                and (str(w.get("pr") or w.get("pr_id")) in pid_labels
+                                     if w.get("pr") or w.get("pr_id") else w.get("unit_attempt") in uas)
                                 for w in warnings
                             )
                             if not exempt:
