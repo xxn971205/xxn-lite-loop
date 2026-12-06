@@ -4,10 +4,19 @@ import ntpath
 import os
 import posixpath
 import re
+import stat
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+
+if sys.platform == "darwin":
+    import fcntl
+    _DARWIN_F_GETPATH = getattr(fcntl, "F_GETPATH", 50)
+else:
+    fcntl = None  # type: ignore[assignment]
+    _DARWIN_F_GETPATH = 50
 
 DELIVERY_SUBSTAGE_RE = re.compile(r"^3\.([1-9]\d*)$")
 FIX_BATCH_RE = re.compile(r"^3\.修-B([1-9]\d*)$")
@@ -349,42 +358,116 @@ def _normalize_userprofile_subpath(raw: str) -> str | None:
     return None
 
 
+def _darwin_f_getpath(probe: str, probe_parts: list[str]) -> list[str] | None:
+    if fcntl is None or os.path.islink(probe):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(probe, flags)
+    except OSError:
+        return None
+    try:
+        fd_st = os.fstat(fd)
+        raw_buf = fcntl.fcntl(fd, _DARWIN_F_GETPATH, bytes(1024))
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    got = os.fsdecode(raw_buf.split(b"\x00", 1)[0])
+    if not got.startswith("/"):
+        return None
+    got_parts = [p for p in got.split("/") if p]
+    if len(got_parts) != len(probe_parts):
+        return None
+    if not stat.S_ISDIR(fd_st.st_mode) and fd_st.st_nlink > 1:
+        if [p.lower() for p in got_parts] != [p.lower() for p in probe_parts]:
+            return None
+    return got_parts
+
+
 def canonicalize_posix_path(raw: str) -> str:
     """R5-P4: Expand realpath and on macOS align existing path segments to actual on-disk casing
-    using os.listdir + os.path.samestat (safe on both case-insensitive APFS and case-sensitive volumes)."""
+    via Darwin F_GETPATH (falling back to os.scandir inode matching on EACCES)."""
     real = os.path.realpath(raw)
     if os.name == "nt":
         real = real.replace("\\", "/")
     if sys.platform != "darwin" or not real.startswith("/"):
         return real.rstrip("/") if real != "/" else "/"
     parts = [p for p in real.split("/") if p]
-    cur = "/"
+    if not parts:
+        return "/"
+
+    existing_len = len(parts)
+    while existing_len > 0 and not os.path.lexists("/" + "/".join(parts[:existing_len])):
+        existing_len -= 1
+    existing = parts[:existing_len]
+    tail = parts[existing_len:]
+
     resolved: list[str] = []
-    for idx, seg in enumerate(parts):
-        candidate = os.path.join(cur, seg)
-        if not os.path.lexists(candidate):
-            resolved.extend(parts[idx:])
+    cur = "/"
+    resolved_count = 0
+    for probe_len in range(existing_len, 0, -1):
+        probe_parts = existing[:probe_len]
+        got_parts = _darwin_f_getpath("/" + "/".join(probe_parts), probe_parts)
+        if got_parts is not None:
+            resolved = got_parts
+            cur = "/" + "/".join(resolved)
+            resolved_count = probe_len
             break
+
+    for seg in existing[resolved_count:]:
+        candidate = os.path.join(cur, seg)
         try:
             cand_st = os.lstat(candidate)
-            matched = seg
-            for entry in os.listdir(cur):
-                try:
-                    if os.path.samestat(cand_st, os.lstat(os.path.join(cur, entry))):
-                        matched = entry
-                        break
-                except OSError:
-                    continue
+            seg_low = seg.lower()
+            matched: str | None = None
+            deferred: list[os.DirEntry[str]] = []
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.inode() == cand_st.st_ino or entry.name.lower() == seg_low:
+                            if os.path.samestat(cand_st, entry.stat(follow_symlinks=False)):
+                                matched = entry.name
+                                break
+                        else:
+                            deferred.append(entry)
+                    except OSError:
+                        continue
+            if matched is None:
+                for entry in deferred:
+                    try:
+                        if os.path.samestat(cand_st, entry.stat(follow_symlinks=False)):
+                            matched = entry.name
+                            break
+                    except OSError:
+                        continue
+            if matched is None:
+                matched = seg
             resolved.append(matched)
             cur = os.path.join(cur, matched)
         except OSError:
             resolved.append(seg)
             cur = candidate
+
+    resolved.extend(tail)
     return ("/" + "/".join(resolved)) if resolved else "/"
 
 
-def _resolve_loop_home() -> tuple[str, bool] | None:
-    env_home = os.environ.get("XXN_LOOP_HOME")
+def _expand_home_prefix(raw_path: str, env_map: Mapping[str, str], *, custom_env: bool) -> str:
+    if custom_env and (raw_path == "~" or raw_path.startswith("~/") or raw_path.startswith("~\\")):
+        home_override = env_map.get("HOME") or (env_map.get("USERPROFILE") if os.name == "nt" else None)
+        if home_override:
+            return home_override.rstrip("/\\") + raw_path[1:]
+    return os.path.expanduser(raw_path)
+
+
+def _resolve_loop_home(env: Mapping[str, str] | None = None) -> tuple[str, bool] | None:
+    custom_env = env is not None and env is not os.environ
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    env_home = env_map.get("XXN_LOOP_HOME")
     if env_home is not None and env_home != "":
         if env_home != env_home.strip():
             return None
@@ -392,7 +475,7 @@ def _resolve_loop_home() -> tuple[str, bool] | None:
             sub = _normalize_userprofile_subpath(env_home)
             if sub is None:
                 return None
-            up_env = os.environ.get("USERPROFILE")
+            up_env = env_map.get("USERPROFILE")
             if up_env:
                 base_win = normalize_windows_abs_path(up_env)
                 if base_win is None:
@@ -412,7 +495,7 @@ def _resolve_loop_home() -> tuple[str, bool] | None:
         if _WIN_DEVICE_PREFIX_RE.match(env_home):
             return None
         if env_home == "~" or env_home.startswith("~/"):
-            expanded = os.path.expanduser(env_home)
+            expanded = _expand_home_prefix(env_home, env_map, custom_env=custom_env)
             if is_windows_style_path(expanded):
                 norm_win = normalize_windows_abs_path(expanded)
                 if norm_win is None or _is_bare_root_path(norm_win, is_windows=True):
@@ -433,7 +516,7 @@ def _resolve_loop_home() -> tuple[str, bool] | None:
             return norm_posix, False
         return None
 
-    expanded = os.path.expanduser("~/.xxn-loop")
+    expanded = _expand_home_prefix("~/.xxn-loop", env_map, custom_env=custom_env)
     if os.name == "nt" or is_windows_style_path(expanded):
         norm_win = normalize_windows_abs_path(expanded)
         if norm_win is None or _is_bare_root_path(norm_win, is_windows=True):
@@ -445,12 +528,13 @@ def _resolve_loop_home() -> tuple[str, bool] | None:
     return norm_posix, False
 
 
-def active_loop_home() -> str:
+def active_loop_home(env: Mapping[str, str] | None = None) -> str:
     """5.7 & 5.10 (rev 1154): Resolve active Loop root (`$XXN_LOOP_HOME` or default).
     Rejects relative paths, bare roots, bare drives, and device paths."""
-    resolved = _resolve_loop_home()
+    resolved = _resolve_loop_home(env=env)
     if resolved is None:
-        raw = os.environ.get("XXN_LOOP_HOME")
+        env_map: Mapping[str, str] = os.environ if env is None else env
+        raw = env_map.get("XXN_LOOP_HOME")
         raise ValueError(f"XXN_LOOP_HOME 必须为合法绝对路径（非根目录/设备路径），收到: {raw!r}")
     return resolved[0]
 

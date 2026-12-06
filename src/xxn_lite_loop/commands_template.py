@@ -29,7 +29,7 @@ from .messages import (
     validate_receipt_markdown,
     validate_ruling_markdown,
 )
-from .schema import parse_loop_workdir
+from .paths import parse_loop_workdir
 
 __all__ = [
     "cmd_design_check",

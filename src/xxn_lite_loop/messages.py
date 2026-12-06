@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections.abc import Sequence
@@ -16,14 +15,10 @@ from .design_doc import (
     check_no_host_call_table,
     load_design_template,
 )
+from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
 from .schema import (
-    active_loop_home,
-    is_delivery_substage,
-    is_fix_batch_unit,
     is_valid_pid,
-    is_windows_style_path,
     parse_markdown_frontmatter,
-    unit_to_session_role,
     validate_receipt_against_context,
     validate_record,
 )
@@ -234,76 +229,6 @@ def validate_brief_text(text: str, *, session: str, unit_id: str) -> list[str]:
     return errors
 
 
-def _done_when_ids(done_when: Sequence[Any] | None) -> list[tuple[str, str]]:
-    items = list(done_when or ["完成本单元核心交付与自验"])
-    out: list[tuple[str, str]] = []
-    for idx, item in enumerate(items, start=1):
-        if isinstance(item, dict):
-            cid = str(item.get("id") or f"C{idx}")
-            text = str(item.get("text") or item.get("desc") or cid)
-        else:
-            cid = f"C{idx}"
-            text = str(item)
-        out.append((cid, text))
-    return out
-
-
-def render_receipt_template(
-    unit_id: str,
-    *,
-    done_when: Sequence[Any] | None = None,
-    problems: Sequence[str] | None = None,
-    status: str = "完成",
-) -> str:
-    """Render a valid 5.3 receipt markdown template ready to fill and submit."""
-    if status not in {"完成", "卡住", "待确认"}:
-        raise ValidationError(f"回执状态非法：{status!r}，只能是 完成 / 卡住 / 待确认")
-    dw_pairs = _done_when_ids(done_when)
-    lines: list[str] = ["---", f"status: {status}"]
-
-    if status == "卡住":
-        lines.append("reason: 卡住")
-    elif status == "待确认":
-        lines.append('question: "请确认下一步处理方式"')
-        lines.append("options:")
-        lines.append('  - "方案 A"')
-        lines.append('  - "方案 B"')
-        lines.append("after_confirm: 继续")
-
-    if status == "完成" and unit_id == "4":
-        lines.append("result: 通过")
-
-    lines.append("checks:")
-    chk_ok = "true" if status == "完成" else "false"
-    for cid, ctext in dw_pairs:
-        ev = f"已核验：{ctext}" if status == "完成" else f"尚未完成：{ctext}"
-        lines.append(f"  - id: {cid}")
-        lines.append(f"    ok: {chk_ok}")
-        lines.append(f"    evidence: {json.dumps(ev, ensure_ascii=False)}")
-
-    if is_fix_batch_unit(unit_id):
-        pids = [str(p) for p in (problems or ["P1"]) if str(p).strip()]
-        lines.append("fixes:")
-        fix_val = "修好" if status == "完成" else "没修好"
-        for pid in pids:
-            lines.append(f"  {pid}: {fix_val}")
-
-    if is_delivery_substage(unit_id) or is_fix_batch_unit(unit_id):
-        lines.append("reviews:")
-        lines.append("  - round: 1")
-        lines.append(f"    pass: {'true' if status == '完成' else 'false'}")
-        lines.append(f"    blocking: {0 if status == '完成' else 1}")
-        lines.append('    summary: "独立评审结论摘要"')
-
-    lines.append("---")
-    lines.append("")
-    if status == "卡住":
-        lines.append("写明已尝试的方案、复现现象与当前阻塞点。")
-    else:
-        lines.append("补充交付摘要、关键命令输出或产物链接（严禁写自动关单关键词）。")
-    return "\n".join(lines) + "\n"
-
-
 def validate_receipt_markdown(
     md_text: str,
     *,
@@ -463,31 +388,6 @@ def validate_receipt_markdown(
         errors.append(str(exc))
 
     return errors
-
-
-def render_ruling_template(
-    ruling_unit_id: str,
-    *,
-    allowed_outcomes: Sequence[str] | None = None,
-    ask_options: Sequence[str] | None = None,
-) -> str:
-    """Render a valid 5.3 ruling markdown template respecting allowed_outcomes & ask_options."""
-    allowed = list(allowed_outcomes or ["返工", "放行", "改计划", "超出授权"])
-    default_outcome = allowed[0] if allowed else "超出授权"
-    lines: list[str] = [
-        "---",
-        f"outcome: {default_outcome}",
-        f'instructions: "针对 {ruling_unit_id} 的裁决指令与下一步动作说明"',
-    ]
-    if default_outcome == "问题分诊":
-        lines.append("triage:")
-        lines.append("  P1: 修")
-    if default_outcome == "超出授权" and ask_options:
-        lines.append(f"recommendation: {json.dumps(str(ask_options[0]), ensure_ascii=False)}")
-    lines.append("---")
-    lines.append("")
-    lines.append("写明裁决事实依据与参考的 Git 记录。")
-    return "\n".join(lines) + "\n"
 
 
 def validate_ruling_markdown(

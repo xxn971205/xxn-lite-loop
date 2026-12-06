@@ -1393,7 +1393,7 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
                     os.chdir(stage_dir)
                     with (
                         mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}),
-                        mock.patch.object(loop_mod, "FakeForge", return_value=forge),
+                        mock.patch("xxn_lite_loop.store.FakeForge", return_value=forge),
                         redirect_stdout(out_buf),
                         redirect_stderr(err_buf),
                     ):

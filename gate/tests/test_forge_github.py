@@ -1297,6 +1297,15 @@ class TestGitHubForgeB6B7AndWriteEdgeCases(unittest.TestCase):
         patch_pulls = [c for c in server.calls if c.get("method") == "PATCH" and c.get("endpoint") == "repos/o/r/pulls/61"]
         self.assertEqual(patch_pulls, [])
 
+        # 2b. Happy-path unpinned close_pr verifies owner via GET /user exactly once (right before PATCH)
+        server.custom_handler = None
+        server.active_cli_token = tok_alice
+        server.calls.clear()
+        closed_res = unpinned.close_pr(ref, "3.1#1", repo="o/r", pr_id=pr_id, reason="obsolete")
+        self.assertTrue(closed_res.closed)
+        user_gets = [c for c in server.calls if c.get("method") == "GET" and c.get("endpoint") == "user"]
+        self.assertEqual(len(user_gets), 1, f"Expected single GET /user in close_pr, got {user_gets}")
+
     def test_b7_pre_write_mismatch_zero_writes_and_post_write_author_mismatch_with_receipt(self) -> None:
         server = MockGitHubServer(active_token="ghp_alice_tok_777", active_login="alice")
         forge = GitHubForge(owner="alice", runner=server, base_env={})

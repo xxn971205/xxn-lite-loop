@@ -872,7 +872,7 @@ def scenario_r3_a7_cross_repo_workdir_isolation(h: Harness) -> None:
     h.submit_receipt(b_cross["fq_key"], _receipt_done_md(), workdir=wd_cross_fe)
 
     # Also verify rev 1121 GitLab subgroup (a/b/c -> a+b+c) & hyphenated repo name (o/c-1 #5 -> o+c-1-5)
-    from xxn_lite_loop.schema import parse_loop_workdir
+    from xxn_lite_loop.paths import parse_loop_workdir
     cfg["repos"].extend(["a/b/c", "o/c-1"])
     h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     gl_design = FULL_DESIGN_MD.replace("xiet0104/demo", "a/b/c")
@@ -1474,14 +1474,14 @@ def scenario_r4_task1_no_self_stop_or_late_write(h: Harness) -> None:
 def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
     """R4-Task1-windows-paths-and-encoding (rev 1154): 单元目录名编码(:->+)、非交付单元无干活分支、pid 校验及纯字符串模拟 Windows 双平台路径"""
     from gate.checker.indep_checker import check_after_write
-    from xxn_lite_loop.loop import load_config, record_entry
-    from xxn_lite_loop.schema import (
-        ValidationError,
+    from xxn_lite_loop.paths import (
         decode_unit_dir_segment,
         encode_unit_dir_segment,
         is_cwd_within_brief_workdir,
         parse_loop_workdir,
     )
+    from xxn_lite_loop.schema import ValidationError
+    from xxn_lite_loop.write_ops import load_config, record_entry
 
     # ------------------------------------------------------------------
     # Part 1: 端到端触发 裁决:receipt / 裁决:problem / 裁决:认不出
@@ -1689,7 +1689,7 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
         # UNC 路径识别 + 跨 UNC 拒绝
         os.environ["XXN_LOOP_HOME"] = r"\\filesrv\share\loop"
         unc_realpath_ctx = (
-            mock.patch("xxn_lite_loop.schema.os.path.realpath", side_effect=lambda p: p)
+            mock.patch("xxn_lite_loop.paths.os.path.realpath", side_effect=lambda p: p)
             if os.name == "nt"
             else nullcontext()
         )

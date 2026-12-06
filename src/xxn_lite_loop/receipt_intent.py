@@ -14,9 +14,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from .design_doc import compute_design_hashes
 from .engine import fold_issue, running_session_stop_reason
 from .forge import ForgeNetworkError, ForgeRateLimitError
-from .schema import ValidationError, compute_design_hashes, parse_comment_record
+from .schema import ValidationError, parse_comment_record
 from .store import now_iso
 from .write_log import (
     WriteLogStore,

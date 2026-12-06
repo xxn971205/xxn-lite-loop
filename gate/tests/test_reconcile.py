@@ -22,12 +22,13 @@ from xxn_lite_loop import reconcile as reconcile_mod  # noqa: E402
 from xxn_lite_loop import write_log as wl_mod  # noqa: E402
 from xxn_lite_loop import write_ops as write_ops_mod  # noqa: E402
 from xxn_lite_loop.action_recheck import fold_issue_for_command  # noqa: E402
+from xxn_lite_loop.design_doc import compute_design_hashes  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, evaluate_void_chain, fold_issue  # noqa: E402
+from xxn_lite_loop.guard import evaluate_guard_command  # noqa: E402
 from xxn_lite_loop.receipt_intent import ReceiptIntentStore, TrustedInflightInfo, owner_voided_ids  # noqa: E402
 from xxn_lite_loop.reconcile import ReconcileReport, commit_pending_duplicates, reconcile_issue  # noqa: E402
-from xxn_lite_loop.schema import LOOP_BLOCK_RE, compute_design_hashes, parse_comment_record, render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import LOOP_BLOCK_RE, parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.tooling import evaluate_guard_command  # noqa: E402
 from xxn_lite_loop.write_log import (  # noqa: E402
     JsonlWriteLogStore,
     analyze_issue_write_log,

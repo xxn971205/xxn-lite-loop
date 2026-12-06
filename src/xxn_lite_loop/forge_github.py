@@ -10,7 +10,7 @@ from urllib.parse import quote
 from .forge import (
     AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, pr_identity,
+    ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, pr_identity,
 )
 from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
@@ -420,7 +420,9 @@ class GitHubForge:
         raw = self._fetch_issue_raw(repo, number, issue_ref)
         return _normalize_issue(repo, raw, comments=self._fetch_issue_comments(repo, number))
 
-    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+    def list_loop_issues(
+        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+    ) -> list[dict[str, Any]]:
         enc_owner = quote(owner, safe="")
         results: list[dict[str, Any]] = []
         for repo in repos:
@@ -435,7 +437,7 @@ class GitHubForge:
                 if "pull_request" in raw:
                     continue
                 issue = _normalize_issue(repo, raw, comments=[])
-                if issue_visible_to_owner(issue, owner):
+                if is_owned_loop_issue(issue, owner) if include_ended else issue_visible_to_owner(issue, owner):
                     issue["comments"] = self._fetch_issue_comments(repo, issue["number"])
                     results.append(issue)
         return results
@@ -907,7 +909,6 @@ class GitHubForge:
         pr_id: str | None = None, branch: str | None = None, reason: str = "",
     ) -> ClosePrResult:
         issue_repo, _ = _parse_github_issue_ref(issue_ref)
-        self._ensure_write_owner()
         pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
         fallback_repo = repo or (extract_pr_repo(pr_id) if pr_id else "") or issue_repo
         if pr is None:

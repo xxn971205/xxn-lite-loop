@@ -33,7 +33,7 @@ from gate.scenarios.run_scenarios import (  # noqa: E402
 )
 from xxn_lite_loop import cli, design_doc, messages, schema  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.tooling import evaluate_guard_command  # noqa: E402
+from xxn_lite_loop.guard import evaluate_guard_command  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
 
@@ -135,8 +135,8 @@ class TestDesignDocValidationAndParsing(unittest.TestCase):
         self.assertEqual(r2.stage_ids, ["S-1", "S-2"])
 
         self.assertIs(design_doc.ValidationError, schema.ValidationError)
-        self.assertEqual(schema.check_design_sections(VALID_DESIGN_PIPE_WITH_SEP), [])
-        self.assertEqual(schema.check_design_sections(EXPLORE_STYLE_DESIGN), [])
+        self.assertEqual(design_doc.check_design_sections(VALID_DESIGN_PIPE_WITH_SEP), [])
+        self.assertEqual(design_doc.check_design_sections(EXPLORE_STYLE_DESIGN), [])
 
         # AC description referencing another AC must not trigger false duplicate AC error
         cross_ref_ac = VALID_DESIGN_PIPE_WITH_SEP.replace(
@@ -320,7 +320,13 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             self.assertEqual([h["source"] for h in hints], ["仓库", "个人"])
 
     def test_receipt_ruling_and_bell_render_and_validate(self) -> None:
-        rcpt_md = messages.render_receipt_template("3.1", done_when=["单测通过", "评审无阻塞"], status="完成")
+        rcpt_md = (
+            "---\nstatus: 完成\nchecks:\n"
+            '  - id: C1\n    ok: true\n    evidence: "已核验：单测通过"\n'
+            '  - id: C2\n    ok: true\n    evidence: "已核验：评审无阻塞"\n'
+            'reviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: "独立评审结论摘要"\n'
+            "---\n\n补充交付摘要。\n"
+        )
         brief_rec = {"key": "brief:3.1#1", "stage": "3.1", "attempt": 1, "done_when": ["单测通过", "评审无阻塞"]}
         self.assertEqual(messages.validate_receipt_markdown(rcpt_md, brief_rec=brief_rec), [])
 
@@ -345,8 +351,11 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             [],
         )
 
-        # Ruling render & validate
-        rul_md = messages.render_ruling_template("裁决:3.1#1", allowed_outcomes=["返工", "超出授权"], ask_options=["返工", "放行"])
+        # Ruling validate
+        rul_md = (
+            '---\noutcome: 返工\ninstructions: "针对 裁决:3.1#1 的裁决指令与下一步动作说明"\n'
+            "---\n\n写明裁决事实依据与参考的 Git 记录。\n"
+        )
         self.assertEqual(messages.validate_ruling_markdown(rul_md, allowed_outcomes=["返工", "超出授权"]), [])
 
         # Bell render & validate

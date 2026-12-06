@@ -4,61 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os  # Keep `os` on schema module for tests patching `xxn_lite_loop.schema.os.path.realpath`.
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from .design_doc import (
-    REQUIRED_DESIGN_SECTIONS,
     ValidationError,
-    _strip_test_expectations_section,
-    check_design_sections,
-    compute_design_hashes,
     extract_test_expectations,
-    parse_markdown_sections,
-    resolve_design_hashes,
 )
 from .paths import (
     DELIVERY_SUBSTAGE_RE,
-    FIX_BATCH_CI_RE,
     FIX_BATCH_RE,
-    ILLEGAL_FS_SEGMENT_CHARS,
-    WIN_DRIVE_RE,
-    WIN_EXT_DRIVE_RE,
-    WIN_EXT_UNC_RE,
-    WIN_UNC_RE,
-    WIN_USERPROFILE_RE,
-    WINDOWS_RESERVED_NAMES,
-    WorkdirClassification,
-    WorkdirContext,
-    _extract_loop_rel_with_platform,
-    _is_valid_fs_segment,
     _is_windows_reserved_name,
-    _normalize_userprofile_subpath,
-    _resolve_loop_home,
-    _strip_win_ext_prefix,
     active_loop_home,
-    canonicalize_posix_path,
-    classify_loop_workdir,
-    decode_repo_path,
-    decode_unit_dir_segment,
     encode_repo_path,
     encode_unit_dir_segment,
-    extract_loop_rel_path,
-    infer_role_from_workdir,
     is_cwd_within_brief_workdir,
     is_delivery_substage,
     is_fix_batch_unit,
-    is_path_within_session_root,
     is_windows_style_path,
-    normalize_windows_abs_path,
-    parse_issue_workdir_slug,
-    parse_loop_workdir,
-    probe_dir_case_sensitive,
-    resolve_ctx_unit_against_briefs,
-    to_windows_extended_path,
     unit_to_session_role,
 )
 

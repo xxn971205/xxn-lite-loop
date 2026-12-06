@@ -646,11 +646,11 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
         self.assertTrue((self.loop_home / "host.yaml").is_file())
 
     def test_reexports_and_zero_host_brand_names_static_assertion(self) -> None:
-        # Backwards-compatible re-exports on tooling.py and loop.py
+        # Canonical module exports after removing dead re-export shells from tooling.py and loop.py
         for sym in ("cmd_doctor", "load_host_profile", "run_doctor", "dump_host_yaml", "evaluate_host_capabilities"):
-            self.assertTrue(hasattr(tooling_mod, sym), f"tooling.py missing {sym}")
-        for sym in ("cmd_doctor", "load_host_profile", "parse_yaml_document"):
-            self.assertTrue(hasattr(loop_mod, sym), f"loop.py missing {sym}")
+            self.assertTrue(hasattr(doctor_mod, sym), f"doctor.py missing {sym}")
+        self.assertTrue(hasattr(tooling_mod, "cmd_where"), "tooling.py missing cmd_where")
+        self.assertTrue(hasattr(loop_mod, "main"), "loop.py missing main")
 
         doctor_src = (SRC_DIR / "xxn_lite_loop" / "doctor.py").read_text(encoding="utf-8")
         env = self._clean_env()

@@ -7,6 +7,7 @@ import json
 import os
 from typing import Any
 
+from .action_recheck import _recheck_action, _resolve_action_or_issue_ref
 from .engine import (
     _completion_basis_info,
     _latest_review_has_blocking,
@@ -25,7 +26,13 @@ from .forge import (
     ForgeRateLimitError,
     extract_pr_repo,
 )
-from .pr_hydration import _derive_merge_order, _resolve_hydration_fold
+from .pr_hydration import (
+    _derive_merge_order,
+    _resolve_hydration_fold,
+    hydrate_issue_prs,
+    resolve_expected_base_branch,
+    resolve_target_repo,
+)
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
@@ -34,20 +41,15 @@ from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
-    _recheck_action,
     _record_reconcile_mismatch_bell,
     _require_workdir_ctx,
-    _resolve_action_or_issue_ref,
     _resolve_fallback_dir,
     _resolve_pending_store,
     _resolve_write_log,
     _try_nonfatal_sync,
     fold_issue_for_command,
     hydrate_and_fold_issue,
-    hydrate_issue_prs,
     record_entry,
-    resolve_expected_base_branch,
-    resolve_target_repo,
 )
 
 __all__ = [

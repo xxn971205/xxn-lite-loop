@@ -745,7 +745,7 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
             os.chdir(cwd)
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
                 if forge_factory is not None:
-                    with mock.patch.object(loop_mod, "FakeForge", side_effect=forge_factory), redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    with mock.patch("xxn_lite_loop.store.FakeForge", side_effect=forge_factory), redirect_stdout(out_buf), redirect_stderr(err_buf):
                         rc = loop_mod.main(["--store", str(self.store_path), "--config", str(self.config_path), *argv])
                 else:
                     with redirect_stdout(out_buf), redirect_stderr(err_buf):

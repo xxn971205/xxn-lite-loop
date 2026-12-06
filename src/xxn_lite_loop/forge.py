@@ -12,11 +12,15 @@ _GITHUB_PR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+$")
 _GITLAB_MR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+!\d+$")
 
 
-def is_repo_qualified_pr_id(pr_id: str) -> bool:
-    """Return True if `pr_id` uses canonical `<owner>/<repo>#<num>` or `<group>/<project>!<iid>` form."""
-    if not isinstance(pr_id, str):
-        return False
-    return bool(_GITHUB_PR_ID_RE.match(pr_id) or _GITLAB_MR_ID_RE.match(pr_id))
+def is_owned_loop_issue(issue: dict[str, Any], owner: str) -> bool:
+    """Return True if `issue` has label 'loop' and lists `owner` among its assignees."""
+    raw = issue.get("assignees")
+    if isinstance(raw, list):
+        assignees = [str(a) for a in raw if a]
+    else:
+        single = issue.get("assignee")
+        assignees = [single] if isinstance(single, str) and single else []
+    return owner in assignees and "loop" in set(issue.get("labels", []))
 
 
 def extract_pr_repo(pr_id: str) -> str:
@@ -188,8 +192,10 @@ class Forge(Protocol):
         """Fetch issue metadata AND all paginated comments in ascending chronological order."""
         ...
 
-    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
-        """Scan open and closed issues across repos with assignee=owner, label 'loop', without 'loop:已结束'."""
+    def list_loop_issues(
+        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+    ) -> list[dict[str, Any]]:
+        """Scan open and closed issues across repos with assignee=owner and label 'loop' (excluding 'loop:已结束' unless `include_ended=True`)."""
         ...
 
     def add_comment(

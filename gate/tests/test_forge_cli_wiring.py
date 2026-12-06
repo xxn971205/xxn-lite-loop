@@ -175,7 +175,7 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             with (
                 mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=True),
-                mock.patch.object(loop_mod, "FakeForge", wraps=FakeForge) as fake_factory,
+                mock.patch("xxn_lite_loop.store.FakeForge", wraps=FakeForge) as fake_factory,
                 redirect_stdout(out),
                 redirect_stderr(err),
             ):
@@ -216,7 +216,7 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
                 with (
                     self.subTest(flags=flags),
                     mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=True),
-                    mock.patch.object(loop_mod, "load_config", return_value={"owner": "alice", "repos": []}) as load,
+                    mock.patch("xxn_lite_loop.write_ops.load_config", return_value={"owner": "alice", "repos": []}) as load,
                     redirect_stdout(io.StringIO()),
                 ):
                     self.assertEqual(loop_mod.main([*flags, "status", "--json"]), 0)
@@ -256,7 +256,7 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             try:
                 os.chdir(partner_dir)
                 with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home), "GH_TOKEN": "ghp_bob_token_9999"}, clear=False):
-                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=_gh_only_runner, **kw)):
+                    with mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=_gh_only_runner, **kw)):
                         with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
                             rc_bad = loop_mod.main([
                                 "--forge", "github", "--config", str(cfg_path),
@@ -277,7 +277,7 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             try:
                 os.chdir(partner_dir)
                 with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home), "GH_TOKEN": "ghp_alice_token_1111"}, clear=False):
-                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=_gh_only_runner, **kw)):
+                    with mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=_gh_only_runner, **kw)):
                         with mock.patch("sys.stdout", out_buf_rec), redirect_stderr(err_buf_rec):
                             rc_rec = loop_mod.main([
                                 "--forge", "github", "--config", str(cfg_path),
@@ -346,12 +346,12 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             try:
                 os.chdir(patrol_dir)
                 with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
-                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=patrol_dir, runner=_gh_h6_runner, **kw)):
+                    with mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=patrol_dir, runner=_gh_h6_runner, **kw)):
                         with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
                             rc_pat = loop_mod.main(["--forge", "github", "--config", str(cfg_path), "patrol", "--ignore-grace", "--issue", ref])
                 os.chdir(partner_dir)
                 with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
-                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=_gh_h6_runner, **kw)):
+                    with mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=_gh_h6_runner, **kw)):
                         with mock.patch("sys.stdout", out_cl), redirect_stderr(err_cl):
                             rc_cl = loop_mod.main([
                                 "--forge", "github", "--config", str(cfg_path),
@@ -855,10 +855,11 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
                 "repos_config": {"acme/external": {"host": "gitlab.example.local"}},
             }), encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
+            from xxn_lite_loop import commands_partner as cp_mod
             with (
                 mock.patch.dict(os.environ, {"XXN_LOOP_HOME": tmp}, clear=True),
                 mock.patch.object(ff_mod.subprocess, "run", side_effect=_runner),
-                mock.patch.object(loop_mod, "cmd_status", wraps=loop_mod.cmd_status) as status,
+                mock.patch.object(cp_mod, "cmd_status", wraps=cp_mod.cmd_status) as status,
                 redirect_stdout(out),
                 redirect_stderr(err),
             ):
@@ -928,6 +929,70 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
             api_hosts = [h for subcmd, h in seen_hosts if subcmd == "api"]
             self.assertIn("gitlab.com", api_hosts)
             self.assertIn("gitlab.corp.local", api_hosts)
+
+    def test_real_forge_status_json_include_ended_and_tilde_loop_home_resolution(self) -> None:
+        gh_srv = MockGitHubServer(active_token="ghp_alice_inc", active_login="alice")
+        gl_srv = _OfflineGitLabServer(host="gitlab.example.local", scheme="https", auth_user="alice")
+        gh_adapter = ff_mod._build_single_adapter(
+            kind="github", host="github.com", scheme="https", owner="alice",
+            repos_config={}, runner=gh_srv, base_env={"GH_TOKEN": "ghp_alice_inc"},
+        )
+        gl_adapter = ff_mod._build_single_adapter(
+            kind="gitlab", host="gitlab.example.local", scheme="https", owner="alice",
+            repos_config={}, runner=gl_srv.runner, base_env={"GITLAB_TOKEN": "glpat_alice_inc"},
+        )
+        iss_active = gh_adapter.create_issue("team/main", "Active GH", "body", "alice", labels=["loop"])
+        iss_ended_gh = gh_adapter.create_issue("team/main", "Ended GH", "body", "alice", labels=["loop", "loop:已结束"])
+        iss_ended_gl = gl_adapter.create_issue("group/sub", "Ended GL", "body", "alice", labels=["loop", "loop:已结束"])
+
+        def _combined_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd[0] == "gh":
+                return gh_srv(cmd, **kwargs)
+            if cmd[0] == "glab":
+                return gl_srv.runner(cmd, **kwargs)
+            return _proc(cmd, stderr=b"not a git repo", rc=128)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "fake-home"
+            loop_home = fake_home / "my-loop"
+            loop_home.mkdir(parents=True)
+            (loop_home / ".loop-config.json").write_text(
+                json.dumps(
+                    {
+                        "forge": "github",
+                        "owner": "alice",
+                        "repos": ["team/main", "group/sub"],
+                        "repos_config": {
+                            "group/sub": {"forge": "gitlab", "host": "gitlab.example.local", "owner": "alice"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": "~/my-loop",
+                "GH_TOKEN": "ghp_alice_inc",
+                "GITLAB_HOST": "gitlab.example.local",
+                "GITLAB_TOKEN": "glpat_alice_inc",
+            }
+            args = loop_mod.build_parser().parse_args(["status", "--json", "--include-ended"])
+            rt = build_cli_runtime(args, env=env, cwd=Path(tmp), runner=_combined_runner)
+            self.assertEqual(rt.mode, "github")
+            self.assertEqual(rt.config["repos"], ["team/main", "group/sub"])
+
+            from xxn_lite_loop.commands_partner import cmd_status
+
+            out_buf = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(out_buf):
+                rc = cmd_status(args, rt.forge, rt.config, write_log=rt.write_log, host_store=rt.host_store)
+            self.assertEqual(rc, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertEqual(
+                {i["issue"] for i in payload["issues"]},
+                {iss_active["ref"], iss_ended_gh["ref"], iss_ended_gl["ref"]},
+            )
 
 
 if __name__ == "__main__":

@@ -59,7 +59,6 @@ def _remove_windows_junction(link: Path) -> None:
 
 class TestSchemaReexports(unittest.TestCase):
     def test_schema_reexports_all_paths_symbols_and_keeps_os_module(self) -> None:
-        self.assertIs(schema_mod.os, os)
         required = (
             "WINDOWS_RESERVED_NAMES",
             "ILLEGAL_FS_SEGMENT_CHARS",
@@ -103,7 +102,7 @@ class TestSchemaReexports(unittest.TestCase):
         )
         for name in required:
             self.assertTrue(hasattr(paths_mod, name), f"paths.py missing {name}")
-            self.assertTrue(hasattr(schema_mod, name), f"schema.py missing re-export {name}")
+        for name in ("DELIVERY_SUBSTAGE_RE", "is_delivery_substage", "is_fix_batch_unit", "unit_to_session_role"):
             self.assertIs(getattr(schema_mod, name), getattr(paths_mod, name))
 
 
@@ -829,6 +828,83 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
             assert warn_msg is not None
             self.assertIn("搭档或调度", warn_msg)
             self.assertIn(f"`loop sync --issue {self.issue_ref}`", warn_msg)
+
+    @unittest.skipIf(sys.platform != "darwin", "macOS F_GETPATH + scandir canonicalize_posix_path parity")
+    def test_macos_canonicalize_posix_path_f_getpath_and_eacces_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case_sensitive = paths_mod.probe_dir_case_sensitive(str(root))
+            mixed = root / "MiXeD_Dir" / "SubDir"
+            mixed.mkdir(parents=True)
+            real_mixed = paths_mod.canonicalize_posix_path(str(mixed))
+            self.assertTrue(real_mixed.endswith("/MiXeD_Dir/SubDir"), real_mixed)
+
+            # Existing path + nonexistent tail (case-folded lookup only on case-insensitive volume)
+            probe_tail = (
+                str(mixed / "NewTail" / "Leaf")
+                if case_sensitive
+                else str(root / "mixed_dir" / "subdir" / "NewTail" / "Leaf")
+            )
+            canon_tail = paths_mod.canonicalize_posix_path(probe_tail)
+            self.assertEqual(canon_tail, f"{real_mixed}/NewTail/Leaf")
+
+            # Symlink target resolution + casing
+            target_file = mixed / "CaMeL.txt"
+            target_file.write_text("ok", encoding="utf-8")
+            link_path = root / "LinkToCamel"
+            os.symlink(target_file, link_path)
+            link_probe = str(link_path) if case_sensitive else str(root / "linktocamel")
+            self.assertEqual(
+                paths_mod.canonicalize_posix_path(link_probe),
+                f"{real_mixed}/CaMeL.txt",
+            )
+
+            # chmod 000 leaf triggers EACCES on open -> parent F_GETPATH + scandir fallback
+            locked = mixed / "NoPermFile.txt"
+            locked.write_text("secret", encoding="utf-8")
+            os.chmod(locked, 0)
+            try:
+                locked_probe = (
+                    str(locked)
+                    if case_sensitive
+                    else str(root / "mixed_dir" / "subdir" / "nopermfile.txt")
+                )
+                self.assertEqual(
+                    paths_mod.canonicalize_posix_path(locked_probe),
+                    f"{real_mixed}/NoPermFile.txt",
+                )
+            finally:
+                os.chmod(locked, 0o644)
+
+            # FIFO does not block (O_NONBLOCK)
+            fifo_path = mixed / "NamedPipe"
+            os.mkfifo(fifo_path)
+            fifo_probe = str(fifo_path) if case_sensitive else str(root / "mixed_dir" / "subdir" / "namedpipe")
+            self.assertEqual(
+                paths_mod.canonicalize_posix_path(fifo_probe),
+                f"{real_mixed}/NamedPipe",
+            )
+
+            # Mount-point / APFS firmlink fallback when F_GETPATH fails and DirEntry.inode() != lstat().st_ino
+            with mock.patch.object(paths_mod, "_darwin_f_getpath", return_value=None):
+                root_case_sensitive = paths_mod.probe_dir_case_sensitive("/")
+                users_probe = "/Users" if root_case_sensitive else "/users"
+                self.assertEqual(paths_mod.canonicalize_posix_path(users_probe), "/Users")
+                dev_probe = "/dev" if root_case_sensitive else "/DEV"
+                self.assertEqual(paths_mod.canonicalize_posix_path(dev_probe), "/dev")
+
+            # Zero stale cross-call caching: recreate directory with different casing
+            recreate = root / "ReCreate_A"
+            recreate.mkdir()
+            first_probe = str(recreate) if case_sensitive else str(root / "recreate_a")
+            first = paths_mod.canonicalize_posix_path(first_probe)
+            self.assertTrue(first.endswith("/ReCreate_A"), first)
+            recreate.rmdir()
+            recreate_b = root / "recreate_A"
+            recreate_b.mkdir()
+            second_probe = str(recreate_b) if case_sensitive else str(root / "RECREATE_A")
+            second = paths_mod.canonicalize_posix_path(second_probe)
+            self.assertTrue(second.endswith("/recreate_A"), second)
 
 
 if __name__ == "__main__":

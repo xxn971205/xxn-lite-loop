@@ -9,7 +9,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .action_recheck import collect_eval_inputs
+from .action_recheck import (
+    _recheck_action,
+    _resolve_action_or_issue_ref,
+    _resolve_fq_record,
+    collect_eval_inputs,
+)
 from .design_doc import build_design_cli_summary, expected_repos_for_issue, prepare_design_submission, write_companion_file
 from .engine import (
     ENTRY_ASK_RE,
@@ -42,11 +47,8 @@ from .write_log import (
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
-    _recheck_action,
     _require_workdir_ctx,
-    _resolve_action_or_issue_ref,
     _resolve_fallback_dir,
-    _resolve_fq_record,
     _resolve_write_log,
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
@@ -799,72 +801,40 @@ def cmd_sync(
                     else:
                         _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
                 synced.append(ref)
-        except TimeoutError as exc:
-            if synced or recovered_intents or logged_duplicates:
-                cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
-                details: dict[str, Any] = (
-                    {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
-                    if cleanup_obsolete
-                    else {}
-                )
-                if recovered_intents:
-                    details["recovered_intents"] = list(recovered_intents)
-                if logged_duplicates:
-                    details["logged_duplicates"] = list(logged_duplicates)
-                raise CommitStageError(
-                    f"sync 已完成 {len(synced)} 个需求（{synced}）后等待需求 {ref} 锁超时：{exc}",
-                    exit_code=3,
-                    stage="B",
-                    issue_ref=ref,
-                    recovery=f"请由{'调度' if cleanup_obsolete else '搭档或调度'}重试 `{cmd_hint}`",
-                    details=details,
-                    cause=exc,
-                ) from exc
-            raise
-        except (ForgeNetworkError, ForgeRateLimitError) as exc:
-            if synced or recovered_intents or logged_duplicates:
-                cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
-                details = (
-                    {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
-                    if cleanup_obsolete
-                    else {}
-                )
-                if recovered_intents:
-                    details["recovered_intents"] = list(recovered_intents)
-                if logged_duplicates:
-                    details["logged_duplicates"] = list(logged_duplicates)
-                raise CommitStageError(
-                    f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到可重试平台错误：{exc}",
-                    exit_code=3,
-                    stage="B",
-                    issue_ref=ref,
-                    recovery=f"请由{'调度' if cleanup_obsolete else '搭档或调度'}重试 `{cmd_hint}`",
-                    details=details,
-                    cause=exc,
-                ) from exc
-            raise
-        except ForgeError as exc:
-            if synced or recovered_intents or logged_duplicates:
-                cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
-                details = (
-                    {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
-                    if cleanup_obsolete
-                    else {}
-                )
-                if recovered_intents:
-                    details["recovered_intents"] = list(recovered_intents)
-                if logged_duplicates:
-                    details["logged_duplicates"] = list(logged_duplicates)
-                raise CommitStageError(
-                    f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到不可重试平台错误：{exc}",
-                    exit_code=4,
-                    stage="B",
-                    issue_ref=ref,
-                    recovery=f"请排查权限或状态后由{'调度' if cleanup_obsolete else '搭档或调度'}运行 `{cmd_hint}`",
-                    details=details,
-                    cause=exc,
-                ) from exc
-            raise
+        except (TimeoutError, ForgeNetworkError, ForgeRateLimitError, ForgeError) as exc:
+            if not (synced or recovered_intents or logged_duplicates):
+                raise
+            is_timeout = isinstance(exc, TimeoutError)
+            is_retryable = is_timeout or isinstance(exc, (ForgeNetworkError, ForgeRateLimitError))
+            cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
+            details: dict[str, Any] = (
+                {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
+                if cleanup_obsolete
+                else {}
+            )
+            if recovered_intents:
+                details["recovered_intents"] = list(recovered_intents)
+            if logged_duplicates:
+                details["logged_duplicates"] = list(logged_duplicates)
+            role_hint = "调度" if cleanup_obsolete else "搭档或调度"
+            if is_timeout:
+                msg = f"sync 已完成 {len(synced)} 个需求（{synced}）后等待需求 {ref} 锁超时：{exc}"
+                recovery = f"请由{role_hint}重试 `{cmd_hint}`"
+            elif is_retryable:
+                msg = f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到可重试平台错误：{exc}"
+                recovery = f"请由{role_hint}重试 `{cmd_hint}`"
+            else:
+                msg = f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到不可重试平台错误：{exc}"
+                recovery = f"请排查权限或状态后由{role_hint}运行 `{cmd_hint}`"
+            raise CommitStageError(
+                msg,
+                exit_code=3 if is_retryable else 4,
+                stage="B",
+                issue_ref=ref,
+                recovery=recovery,
+                details=details,
+                cause=exc,
+            ) from exc
 
     out_sync: dict[str, Any] = {"synced": synced}
     if recovered_intents:
