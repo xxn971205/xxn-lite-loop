@@ -28,10 +28,11 @@ _GH_WRITE_SUBCMDS = {
     ("issue", "comment"), ("issue", "close"), ("issue", "create"),
     ("issue", "edit"), ("issue", "reopen"), ("issue", "delete"),
     ("issue", "lock"), ("issue", "unlock"), ("issue", "pin"), ("issue", "unpin"),
-    ("issue", "transfer"), ("issue", "develop"),
+    ("issue", "transfer"),
     ("pr", "merge"), ("pr", "close"), ("pr", "create"), ("pr", "edit"),
     ("pr", "comment"), ("pr", "review"), ("pr", "reopen"),
     ("pr", "ready"), ("pr", "lock"), ("pr", "unlock"),
+    ("pr", "update-branch"), ("pr", "revert"),
     ("release", "create"), ("release", "delete"),
     ("release", "edit"), ("release", "upload"), ("release", "delete-asset"),
     ("label", "create"), ("label", "edit"), ("label", "delete"), ("label", "clone"),
@@ -45,12 +46,12 @@ _GLAB_WRITE_SUBCMDS = {
     ("issue", "subscribe"), ("issue", "unsubscribe"),
     ("mr", "merge"), ("mr", "close"), ("mr", "create"), ("mr", "note"),
     ("mr", "update"), ("mr", "approve"), ("mr", "reopen"),
-    ("mr", "revoke"), ("mr", "todo"), ("mr", "subscribe"), ("mr", "unsubscribe"), ("mr", "rebase"),
+    ("mr", "revoke"), ("mr", "todo"), ("mr", "subscribe"), ("mr", "unsubscribe"), ("mr", "rebase"), ("mr", "delete"),
     ("release", "create"), ("release", "delete"), ("release", "upload"),
     ("label", "create"), ("label", "edit"), ("label", "delete"),
 }
 _GH_FOLLOW_BLOCKED_SUBCMDS = {
-    ("pr", "checkout"), ("repo", "clone"), ("issue", "develop"),
+    ("pr", "checkout"), ("repo", "clone"),
 }
 _GLAB_FOLLOW_BLOCKED_SUBCMDS = {
     ("mr", "checkout"), ("repo", "clone"),
@@ -596,6 +597,50 @@ def evaluate_forge_cli(exe: str, tokens: Sequence[str], *, role: str | None = No
                 return False, "拦截自动关单关键词（Closes/Fixes/Resolves #n）", "请改用 Loop: <仓>#<号>"
             return False, f"拦截 {exe} api 写操作", "请改用对应 loop 命令"
         return True, "放行", ""
+
+    if exe == "gh" and (sub1, sub2) == ("issue", "develop"):
+        dev_args = list(tokens[pos[1][0] + 1 :])
+        dev_val_opts = {
+            "-b", "--base", "--branch-repo", "-i", "--issue-repo",
+            "-n", "--name", "-R", "--repo", "-H", "--hostname",
+        }
+        dev_write_opts = {"-c", "--checkout", "-b", "--base", "--branch-repo", "-n", "--name"}
+        is_list, has_write_opt, j = False, False, 0
+        while j < len(dev_args):
+            tok = dev_args[j]
+            if tok == "--":
+                break
+            if tok in dev_val_opts:
+                has_write_opt = has_write_opt or tok in dev_write_opts
+                j += 2 if j + 1 < len(dev_args) else 1
+                continue
+            if any(tok.startswith(f"{o}=") for o in dev_val_opts if o.startswith("--")):
+                has_write_opt = has_write_opt or tok.split("=", 1)[0] in dev_write_opts
+                j += 1
+                continue
+            if not tok.startswith("--") and len(tok) > 2 and tok[:2] in {"-b", "-i", "-n", "-R", "-H"}:
+                has_write_opt = has_write_opt or tok[:2] in dev_write_opts
+                j += 1
+                continue
+            if tok in {"-l", "--list"}:
+                is_list = True
+            elif tok in {"-c", "--checkout"}:
+                has_write_opt = True
+            elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+                if "c" in tok[1:]:
+                    has_write_opt = True
+                if "l" in tok[1:]:
+                    is_list = True
+            j += 1
+        if is_list and not has_write_opt:
+            return True, "放行", ""
+        if AUTO_CLOSE_RE.search(" ".join(tokens[1:])):
+            return False, "拦截自动关单关键词（Closes/Fixes/Resolves #n）", "请改用 Loop: <仓>#<号>"
+        return (
+            False,
+            "拦截 gh 写平台命令（gh issue develop）",
+            "Git 平台写入只允许走 loop 命令（仅只读查询允许 gh issue develop --list/-l）",
+        )
 
     if (sub1, sub2) in write_subcmds:
         if AUTO_CLOSE_RE.search(" ".join(tokens[1:])):

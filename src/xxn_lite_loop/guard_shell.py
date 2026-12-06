@@ -154,6 +154,88 @@ def _tokenize_quote_aware(seg: str, *, allow_posix_quote_escape: bool) -> list[s
     return tokens
 
 
+_WIN_DRIVE_RAW_RE = re.compile(r"""(?:^|[="']|-C)[A-Za-z]:\\""")
+_WIN_UNC_RAW_RE = re.compile(r"""^["']?\\\\[^\\\s"']""")
+_WIN_REL_RAW_RE = re.compile(r"""(?:^|[="'])\.\.?\\""")
+
+
+def _is_windows_path_raw_token(raw: str) -> bool:
+    return bool(
+        _WIN_DRIVE_RAW_RE.search(raw)
+        or _WIN_UNC_RAW_RE.match(raw)
+        or _WIN_REL_RAW_RE.search(raw)
+    )
+
+
+def _split_auto_raw_tokens(seg: str) -> list[str]:
+    raw_tokens: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_quote:
+            if (
+                in_quote == '"'
+                and ch == "\\"
+                and i + 1 < n
+                and seg[i + 1] == '"'
+                and not _is_windows_path_raw_token("".join(buf))
+            ):
+                buf.append(ch)
+                buf.append(seg[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            if buf:
+                raw_tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            prefix = "".join(buf)
+            next_ch = seg[i + 1]
+            looks_win = _is_windows_path_raw_token(prefix + ch + next_ch) or (
+                not prefix and next_ch == "\\" and i + 2 < n and not seg[i + 2].isspace()
+            )
+            if looks_win:
+                buf.append(ch)
+                i += 1
+                continue
+            buf.append(ch)
+            buf.append(next_ch)
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        raw_tokens.append("".join(buf))
+    return raw_tokens
+
+
+def _tokenize_auto(seg: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in _split_auto_raw_tokens(seg):
+        if _is_windows_path_raw_token(raw):
+            tokens.extend(_tokenize_quote_aware(raw, allow_posix_quote_escape=False))
+        else:
+            try:
+                tokens.extend(shlex.split(raw, posix=True))
+            except ValueError:
+                tokens.extend(_tokenize_quote_aware(raw, allow_posix_quote_escape=True))
+    return tokens
+
+
 def _tokenize_segment(seg: str, shell: str = "auto") -> list[str]:
     if shell in ("powershell", "cmd"):
         return _tokenize_quote_aware(seg, allow_posix_quote_escape=False)
@@ -162,7 +244,7 @@ def _tokenize_segment(seg: str, shell: str = "auto") -> list[str]:
             return shlex.split(seg, posix=True)
         except ValueError:
             return seg.split()
-    return _tokenize_quote_aware(seg, allow_posix_quote_escape=True)
+    return _tokenize_auto(seg)
 
 
 def resolve_relative_dir(base_cwd: str | None, target: str) -> str:
@@ -254,55 +336,74 @@ def unwrap_env_tokens(
     cur_cwd: str | None,
     cur_git_dir: str | None,
     *,
-    env_out: dict[str, str] | None = None,
-) -> tuple[list[str], str | None, str | None]:
-    j, injected = 1, []
-    while j < len(tokens):
-        tok = tokens[j]
+    env_set: dict[str, str] | None = None,
+    env_unset: set[str] | None = None,
+    env_clear: bool = False,
+) -> tuple[list[str], str | None, str | None, dict[str, str], frozenset[str], bool]:
+    cur_set = dict(env_set) if env_set else {}
+    cur_unset = set(env_unset) if env_unset else set()
+    cur_clear = env_clear
+    cur_tokens = list(tokens)
+    j, split_expansions = 1, 0
+    while j < len(cur_tokens):
+        tok = cur_tokens[j]
         if tok == "--":
             j += 1
             break
-        if tok in {"-i", "--ignore-environment"}:
-            if env_out is not None:
-                env_out.clear()
+        if tok in {"-i", "--ignore-environment", "-"}:
+            cur_clear = True
+            cur_set.clear()
+            cur_unset.clear()
+            cur_git_dir = None
             j += 1
         elif tok in {"-0", "--null", "-v", "--debug"}:
             j += 1
         elif tok in {"-u", "--unset"}:
-            if j + 1 < len(tokens) and env_out is not None:
-                env_out.pop(tokens[j + 1], None)
-            j += 2 if j + 1 < len(tokens) else 1
+            if j + 1 < len(cur_tokens):
+                k = cur_tokens[j + 1]
+                cur_set.pop(k, None)
+                cur_unset.add(k)
+                if k == "GIT_DIR":
+                    cur_git_dir = None
+            j += 2 if j + 1 < len(cur_tokens) else 1
         elif tok.startswith("--unset=") or (tok.startswith("-u") and len(tok) > 2):
-            if env_out is not None:
-                env_out.pop(tok.split("=", 1)[1] if tok.startswith("--unset=") else tok[2:], None)
+            k = tok.split("=", 1)[1] if tok.startswith("--unset=") else tok[2:]
+            cur_set.pop(k, None)
+            cur_unset.add(k)
+            if k == "GIT_DIR":
+                cur_git_dir = None
             j += 1
         elif tok in {"-C", "--chdir"}:
-            if j + 1 < len(tokens):
-                cur_cwd = resolve_relative_dir(cur_cwd, tokens[j + 1])
-            j += 2 if j + 1 < len(tokens) else 1
+            if j + 1 < len(cur_tokens):
+                cur_cwd = resolve_relative_dir(cur_cwd, cur_tokens[j + 1])
+            j += 2 if j + 1 < len(cur_tokens) else 1
         elif tok.startswith("--chdir="):
             cur_cwd = resolve_relative_dir(cur_cwd, tok.split("=", 1)[1])
             j += 1
         elif tok.startswith("-C") and len(tok) > 2:
             cur_cwd = resolve_relative_dir(cur_cwd, tok[2:])
             j += 1
-        elif tok in {"-S", "--split-string"}:
-            if j + 1 < len(tokens):
-                injected = _tokenize_segment(tokens[j + 1])
-            j += 2 if j + 1 < len(tokens) else 1
-        elif tok.startswith("--split-string="):
-            injected = _tokenize_segment(tok.split("=", 1)[1])
-            j += 1
+        elif tok in {"-S", "--split-string"} or tok.startswith("--split-string="):
+            if tok.startswith("--split-string="):
+                raw_s, next_j = tok.split("=", 1)[1], j + 1
+            else:
+                raw_s = cur_tokens[j + 1] if j + 1 < len(cur_tokens) else ""
+                next_j = j + 2 if j + 1 < len(cur_tokens) else j + 1
+            if split_expansions < 4 and raw_s:
+                split_expansions += 1
+                cur_tokens = cur_tokens[:j] + _tokenize_segment(raw_s) + cur_tokens[next_j:]
+            else:
+                j = next_j
         elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             k, _, v = tok.partition("=")
-            if env_out is not None:
-                env_out[k] = v
-            if k == "GIT_DIR" and v:
-                cur_git_dir = v
+            cur_set[k] = v
+            cur_unset.discard(k)
+            if k == "GIT_DIR":
+                cur_git_dir = v if v else None
             j += 1
         else:
             break
-    return injected + list(tokens[j:]), cur_cwd, cur_git_dir
+    return cur_tokens[j:], cur_cwd, cur_git_dir, cur_set, frozenset(cur_unset), cur_clear
 
 
 def unwrap_sudo_tokens(tokens: Sequence[str], cur_cwd: str | None) -> tuple[list[str], str | None]:

@@ -70,6 +70,10 @@ __all__ = [
 
 _MAX_WRAPPER_DEPTH = 8
 _VALID_SHELLS = frozenset({"auto", "posix", "powershell", "cmd"})
+_ENV_CLEAR_PRESERVE_KEYS = frozenset(
+    {"PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE"}
+)
+_UNSET = object()
 
 _LOOP_READONLY_CMDS = {
     "next", "status", "where", "reconcile", "doctor", "guard",
@@ -277,6 +281,31 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
     return True, "放行", ""
 
 
+def _build_effective_env(
+    env_set: Sequence[tuple[str, str]],
+    env_unset: frozenset[str],
+    env_clear: bool,
+) -> dict[str, str] | None:
+    if not env_set and not env_unset and not env_clear:
+        return None
+    if env_clear:
+        env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_CLEAR_PRESERVE_KEYS}
+    else:
+        env = os.environ.copy()
+    if env_unset:
+        if os.name == "nt":
+            unset_upper = {k.upper() for k in env_unset}
+            for k in list(env):
+                if k.upper() in unset_upper:
+                    env.pop(k, None)
+        else:
+            for k in env_unset:
+                env.pop(k, None)
+    for k, v in env_set:
+        env[k] = v
+    return env
+
+
 def discover_forge_hosts(
     *,
     cwd: str | None = None,
@@ -285,24 +314,33 @@ def discover_forge_hosts(
     git_context_resolver: Callable[..., GitContext] | None = None,
     extra_forge_hosts: Collection[str] | None = None,
     config_path: str | Path | None = None,
+    env_override: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Merge read-only forge hosts from built-ins, env, config, cwd repo, and session_root repo(s)."""
     remote_hosts: set[str] = set()
-    resolver = git_context_resolver or resolve_git_context
     seen_dirs: dict[str, GitContext] = {}
 
-    def _query_dir(target_dir: str | None, git_dir: str | None) -> GitContext:
-        key = f"{target_dir or ''}|{git_dir or ''}"
+    def _query_dir(target_dir: str | None, git_dir: str | None, *, ignore_env_git_dir: bool = False) -> GitContext:
+        key = f"{target_dir or ''}|{git_dir or ''}|{int(ignore_env_git_dir)}"
         if key in seen_dirs:
             return seen_dirs[key]
-        ctx = resolver(target_dir, git_dir, None)
+        if git_context_resolver is None:
+            ctx = resolve_git_context(
+                target_dir,
+                git_dir,
+                None,
+                env_override=env_override,
+                ignore_env_git_dir=ignore_env_git_dir,
+            )
+        else:
+            ctx = git_context_resolver(target_dir, git_dir, None)
         seen_dirs[key] = ctx
         remote_hosts.update(ctx.remote_hosts)
         return ctx
 
-    _query_dir(cwd, env_git_dir)
+    _query_dir(cwd, env_git_dir, ignore_env_git_dir=False)
     if session_root:
-        sr_ctx = _query_dir(session_root, None)
+        sr_ctx = _query_dir(session_root, None, ignore_env_git_dir=True)
         if not sr_ctx.is_git_repo and os.path.isdir(session_root):
             try:
                 children = sorted(Path(session_root).iterdir(), key=lambda p: p.name)
@@ -310,7 +348,7 @@ def discover_forge_hosts(
                 children = []
             for child in children:
                 if child.is_dir() and (child / ".git").exists():
-                    _query_dir(str(child), None)
+                    _query_dir(str(child), None, ignore_env_git_dir=True)
 
     return collect_forge_hosts(
         remote_hosts=remote_hosts,
@@ -332,15 +370,19 @@ class _EvalCtx:
     extra_forge_hosts: Collection[str] | None
     extra_protected_branches: Collection[str] | None
     config_path: str | Path | None
-    env_overrides: tuple[tuple[str, str], ...] = ()
+    env_set: tuple[tuple[str, str], ...] = ()
+    env_unset: frozenset[str] = frozenset()
+    env_clear: bool = False
 
     def next(
         self,
         *,
         shell: str | None = None,
         cwd: str | None = None,
-        env_git_dir: str | None = None,
-        env_overrides: tuple[tuple[str, str], ...] | None = None,
+        env_git_dir: Any = _UNSET,
+        env_set: tuple[tuple[str, str], ...] | None = None,
+        env_unset: frozenset[str] | None = None,
+        env_clear: bool | None = None,
         inc_depth: bool = True,
     ) -> _EvalCtx:
         return _EvalCtx(
@@ -349,13 +391,15 @@ class _EvalCtx:
             shell=self.shell if shell is None else shell,
             cwd=self.cwd if cwd is None else cwd,
             session_root=self.session_root,
-            env_git_dir=self.env_git_dir if env_git_dir is None else env_git_dir,
+            env_git_dir=self.env_git_dir if env_git_dir is _UNSET else env_git_dir,
             depth=self.depth + (1 if inc_depth else 0),
             git_context_resolver=self.git_context_resolver,
             extra_forge_hosts=self.extra_forge_hosts,
             extra_protected_branches=self.extra_protected_branches,
             config_path=self.config_path,
-            env_overrides=self.env_overrides if env_overrides is None else env_overrides,
+            env_set=self.env_set if env_set is None else env_set,
+            env_unset=self.env_unset if env_unset is None else env_unset,
+            env_clear=self.env_clear if env_clear is None else env_clear,
         )
 
 
@@ -366,19 +410,22 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return True, "放行", ""
 
     idx, env_git_dir = 0, ctx.env_git_dir
-    extra_env = dict(ctx.env_overrides)
+    cur_set = dict(ctx.env_set)
+    cur_unset = set(ctx.env_unset)
     while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
         k, _, v = tokens[idx].partition("=")
-        extra_env[k] = v
-        if k == "GIT_DIR" and v:
-            env_git_dir = v
+        cur_set[k] = v
+        cur_unset.discard(k)
+        if k == "GIT_DIR":
+            env_git_dir = v if v else None
         idx += 1
     if idx >= len(tokens):
         return True, "放行", ""
     tokens = tokens[idx:]
-    new_overrides = tuple(extra_env.items())
-    if env_git_dir != ctx.env_git_dir or new_overrides != ctx.env_overrides:
-        ctx = ctx.next(env_git_dir=env_git_dir, env_overrides=new_overrides, inc_depth=False)
+    new_set = tuple(cur_set.items())
+    new_unset = frozenset(cur_unset)
+    if env_git_dir != ctx.env_git_dir or new_set != ctx.env_set or new_unset != ctx.env_unset:
+        ctx = ctx.next(env_git_dir=env_git_dir, env_set=new_set, env_unset=new_unset, inc_depth=False)
     exe = _normalize_exe_name(tokens[0])
 
     if exe == "eval":
@@ -403,11 +450,23 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return _evaluate_tokens(rest, ctx.next())
 
     if exe == "env":
-        env_extra = dict(ctx.env_overrides)
-        rest, cur_cwd, cur_git_dir = unwrap_env_tokens(tokens, ctx.cwd, ctx.env_git_dir, env_out=env_extra)
+        rest, cur_cwd, cur_git_dir, env_set, env_unset, env_clear = unwrap_env_tokens(
+            tokens,
+            ctx.cwd,
+            ctx.env_git_dir,
+            env_set=dict(ctx.env_set),
+            env_unset=set(ctx.env_unset),
+            env_clear=ctx.env_clear,
+        )
         return _evaluate_tokens(
             rest,
-            ctx.next(cwd=cur_cwd, env_git_dir=cur_git_dir, env_overrides=tuple(env_extra.items())),
+            ctx.next(
+                cwd=cur_cwd,
+                env_git_dir=cur_git_dir,
+                env_set=tuple(env_set.items()),
+                env_unset=env_unset,
+                env_clear=env_clear,
+            ),
         )
 
     if exe == "command":
@@ -515,6 +574,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
                         git_context_resolver=ctx.git_context_resolver,
                         extra_forge_hosts=ctx.extra_forge_hosts,
                         config_path=ctx.config_path,
+                        env_override=_build_effective_env(ctx.env_set, ctx.env_unset, ctx.env_clear),
                     )
                 if any(is_platform_http_url(u, all_hosts) for u in non_loopback_urls):
                     return False, f"拦截直连托管平台写 HTTP 请求（{exe} {method}）", "请勿直连托管平台 API，改用对应 loop 命令"
@@ -531,7 +591,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
             env_git_dir=ctx.env_git_dir,
             git_context_resolver=ctx.git_context_resolver,
             extra_protected_branches=ctx.extra_protected_branches,
-            env_overrides=dict(ctx.env_overrides) if ctx.env_overrides else None,
+            effective_env=_build_effective_env(ctx.env_set, ctx.env_unset, ctx.env_clear),
         )
 
     if exe == "loop":

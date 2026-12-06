@@ -1,4 +1,4 @@
-"""R1 regression tests for 5.10 `loop guard` (B-1..B-9, Q-1..Q-5, N-1, QN-1, Windows paths)."""
+"""R1 & R2 regression tests for 5.10 `loop guard` (B-1..B-10, Q-1..Q-5, R2-1..R2-3, N-1, QN-1)."""
 
 from __future__ import annotations
 
@@ -605,6 +605,252 @@ class TestN1StdinNullAndQN1ProtectedBranches(unittest.TestCase):
                 "git push origin HEAD:loopwork/unlocked", role="阶段", git_context_resolver=safe
             )
             self.assertTrue(ok_allow, reason_allow)
+
+
+class TestR2Regressions(unittest.TestCase):
+    """R2 audit regressions: B-1, B-2, B-5, B-7, B-10, R2-1, R2-2, R2-3."""
+
+    def test_r2_b1_colonless_refspec_under_push_default_upstream_and_tracking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, branch="loopwork/a")
+            _git(repo, "config", "push.default", "upstream")
+            _git(repo, "config", "branch.loopwork/a.remote", "origin")
+            _git(repo, "config", "branch.loopwork/a.merge", "refs/heads/loop/demo-1")
+
+            for bad_cmd in ("git push origin loopwork/a", "git push origin HEAD"):
+                with self.subTest(bad_cmd=bad_cmd):
+                    ok, reason, _ = evaluate_guard_command(bad_cmd, role="阶段", cwd=str(repo))
+                    self.assertFalse(ok, f"Expected upstream rewrite block for {bad_cmd!r}")
+                    self.assertIn("loop/demo-1", reason)
+
+            # Tracking alias also blocks
+            _git(repo, "config", "push.default", "tracking")
+            self.assertFalse(evaluate_guard_command("git push origin loopwork/a", role="阶段", cwd=str(repo))[0])
+
+            # Explicit colon refspec bypasses branch.<name>.merge -> ALLOW
+            ok_exp, reason_exp, _ = evaluate_guard_command(
+                "git push origin HEAD:refs/heads/loopwork/a", role="阶段", cwd=str(repo)
+            )
+            self.assertTrue(ok_exp, reason_exp)
+
+            # Positive control: tracking a safe loopwork/* branch -> ALLOW
+            _git(repo, "config", "push.default", "upstream")
+            _git(repo, "config", "branch.loopwork/a.merge", "refs/heads/loopwork/a")
+            ok_safe, reason_safe, _ = evaluate_guard_command("git push origin loopwork/a", role="阶段", cwd=str(repo))
+            self.assertTrue(ok_safe, reason_safe)
+
+            # Non-git dir with push.default=upstream -> fail-closed BLOCK
+            non_git = Path(tmp) / "plain"
+            non_git.mkdir()
+            ok_ng, reason_ng, _ = evaluate_guard_command(
+                "git -c push.default=upstream push origin loopwork/a", role="阶段", cwd=str(non_git)
+            )
+            self.assertFalse(ok_ng)
+            self.assertIn("fail-closed", reason_ng)
+
+        # Injected GitContext fallback (resolved_push_target -> protected branch)
+        inj = lambda *_a: GitContext(
+            is_git_repo=True, current_branch="loopwork/a", remote="origin",
+            push_default="upstream", resolved_push_target="main",
+        )
+        self.assertFalse(evaluate_guard_command("git push origin loopwork/a", role="阶段", git_context_resolver=inj)[0])
+
+    def test_r2_b2_config_env_include_path_native_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_repo(repo, branch="loopwork/a")
+            _git(repo, "config", "branch.loopwork/a.remote", "origin")
+            _git(repo, "config", "branch.loopwork/a.merge", "refs/heads/loopwork/a")
+
+            cfg_tags = root / "follow_tags.gitconfig"
+            cfg_tags.write_text("[push]\n\tfollowTags = true\n", encoding="utf-8")
+            cfg_mirror = root / "mirror.gitconfig"
+            cfg_mirror.write_text('[remote "origin"]\n\tmirror = true\n', encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"TEAM_GIT_CFG": str(cfg_tags)}, clear=False):
+                for cmd in (
+                    "git --config-env=include.path=TEAM_GIT_CFG push",
+                    "git --config-env=include.path=TEAM_GIT_CFG push origin HEAD:refs/heads/loopwork/a",
+                ):
+                    ok, reason, _ = evaluate_guard_command(cmd, role="阶段", cwd=str(repo))
+                    self.assertFalse(ok, f"Expected include.path followTags block for {cmd!r}")
+                    self.assertIn("followTags", reason)
+                ok_no_ft, reason_no_ft, _ = evaluate_guard_command(
+                    "git --config-env=include.path=TEAM_GIT_CFG push --no-follow-tags origin HEAD:refs/heads/loopwork/a",
+                    role="阶段",
+                    cwd=str(repo),
+                )
+                self.assertTrue(ok_no_ft, reason_no_ft)
+
+            with mock.patch.dict(os.environ, {"TEAM_GIT_CFG": str(cfg_mirror)}, clear=False):
+                for cmd in (
+                    "git --config-env=include.path=TEAM_GIT_CFG push",
+                    "git --config-env=include.path=TEAM_GIT_CFG push origin HEAD:refs/heads/loopwork/a",
+                ):
+                    ok, reason, _ = evaluate_guard_command(cmd, role="阶段", cwd=str(repo))
+                    self.assertFalse(ok, f"Expected include.path mirror block for {cmd!r}")
+                    self.assertIn("mirror", reason.lower())
+
+            # Inline `-c include.path=...` also expanded natively
+            self.assertFalse(
+                evaluate_guard_command(
+                    f"git -c include.path={cfg_mirror.as_posix()} push origin HEAD:refs/heads/loopwork/a",
+                    role="阶段",
+                    cwd=str(repo),
+                )[0]
+            )
+
+    def test_r2_1_env_unset_and_ignore_environment_for_git_dir_and_config_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, branch="loopwork/a")
+
+            with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent/broken.git", "MY_FT": "false"}, clear=False):
+                # Without unsetting GIT_DIR -> fail-closed BLOCK
+                self.assertFalse(
+                    evaluate_guard_command(
+                        "git push origin HEAD:refs/heads/loopwork/a", role="阶段", cwd=str(repo)
+                    )[0]
+                )
+                # Unsetting GIT_DIR via env -u / --unset / -i -> resolves cwd repo & ALLOW
+                for cmd in (
+                    "env -u GIT_DIR git push origin HEAD:refs/heads/loopwork/a",
+                    "env --unset=GIT_DIR git push origin HEAD:refs/heads/loopwork/a",
+                    "env -i git push origin HEAD:refs/heads/loopwork/a",
+                    "GIT_DIR=/nonexistent/other.git env -u GIT_DIR git push origin HEAD:refs/heads/loopwork/a",
+                ):
+                    with self.subTest(cmd=cmd):
+                        ok, reason, _ = evaluate_guard_command(cmd, role="阶段", cwd=str(repo))
+                        self.assertTrue(ok, f"Expected ALLOW for {cmd!r}: {reason}")
+
+                # env -u MY_FT removes host env var so --config-env fails closed
+                ok_u, reason_u, _ = evaluate_guard_command(
+                    "env -u GIT_DIR -u MY_FT git --config-env=push.followTags=MY_FT push origin HEAD:refs/heads/loopwork/a",
+                    role="阶段",
+                    cwd=str(repo),
+                )
+                self.assertFalse(ok_u)
+                self.assertIn("fail-closed", reason_u)
+
+    def test_r2_b5_session_root_forge_discovery_ignores_host_git_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            other_repo = root / "other-github"
+            corp_unit = root / "loop-home" / "work" / "team+api-1" / "3.1#1"
+            corp_repo = corp_unit / "team+api"
+            outside = root / "tmp-dir"
+            outside.mkdir(parents=True)
+            _init_repo(other_repo, branch="loopwork/a", remote_url="https://github.com/other/repo.git")
+            _init_repo(corp_repo, branch="loopwork/a", remote_url="https://gitlab.corp.example/team/api.git")
+
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(other_repo / ".git")}, clear=False):
+                hosts = discover_forge_hosts(cwd=str(outside), session_root=str(corp_repo))
+                self.assertIn("gitlab.corp.example", hosts)
+                self.assertFalse(
+                    evaluate_guard_command(
+                        "curl -X POST https://gitlab.corp.example/api/graphql -d '{}'",
+                        role="阶段",
+                        cwd=str(outside),
+                        session_root=str(corp_repo),
+                    )[0]
+                )
+                # Also works when session_root is the non-git unit parent directory
+                self.assertFalse(
+                    evaluate_guard_command(
+                        "curl -X POST https://gitlab.corp.example/api/graphql -d '{}'",
+                        role="阶段",
+                        cwd=str(outside),
+                        session_root=str(corp_unit),
+                    )[0]
+                )
+                # Localhost GraphQL still allowed for 阶段
+                self.assertTrue(
+                    evaluate_guard_command(
+                        "curl -X POST http://localhost:8080/graphql -d '{}'",
+                        role="阶段",
+                        cwd=str(outside),
+                        session_root=str(corp_repo),
+                    )[0]
+                )
+
+    def test_r2_b7_b10_forge_write_subcmds_and_gh_issue_develop_list(self) -> None:
+        for cmd in (
+            "gh pr update-branch 1",
+            "gh pr revert 1",
+            "glab mr delete 1",
+            "gh issue develop 1",
+            "gh issue develop 1 --name list",
+            "gh issue develop -cl 1",
+        ):
+            for role in ("阶段", "跟进"):
+                with self.subTest(block=cmd, role=role):
+                    self.assertFalse(evaluate_guard_command(cmd, role=role)[0], f"Must block {cmd!r} for {role}")
+
+        for cmd in (
+            "gh issue develop --list",
+            "gh issue develop -l",
+            "gh issue develop 1 --list",
+            "gh issue develop -R team/api -l 1",
+        ):
+            for role in ("阶段", "跟进"):
+                with self.subTest(allow=cmd, role=role):
+                    ok, reason, _ = evaluate_guard_command(cmd, role=role)
+                    self.assertTrue(ok, f"Must allow {cmd!r} for {role}: {reason}")
+
+    def test_r2_2_auto_shell_unescapes_posix_paths_while_preserving_windows_paths(self) -> None:
+        self.assertEqual(
+            _tokenize_segment(r"git -C /tmp/work/team+api-1/3.1\#1/repo push", "auto"),
+            ["git", "-C", "/tmp/work/team+api-1/3.1#1/repo", "push"],
+        )
+        self.assertEqual(
+            _tokenize_segment(r"git -C C:\Users\demo\repo push", "auto"),
+            ["git", "-C", r"C:\Users\demo\repo", "push"],
+        )
+        self.assertEqual(
+            _tokenize_segment(r"git -C .\sub\repo push", "auto"),
+            ["git", "-C", r".\sub\repo", "push"],
+        )
+        self.assertEqual(
+            _tokenize_segment(r"git -C ..\other\repo push", "auto"),
+            ["git", "-C", r"..\other\repo", "push"],
+        )
+
+        # Real repo under a `#`-containing unit directory (POSIX escaped `\#` on POSIX; native backslash path on Windows)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "work" / "team+api-1" / "3.1#1" / "repo"
+            _init_repo(repo, branch="loopwork/a")
+            cli_path = str(repo) if os.name == "nt" else str(repo).replace("#", r"\#")
+            ok, reason, _ = evaluate_guard_command(
+                f"git -C {cli_path} push origin HEAD:refs/heads/loopwork/a",
+                role="阶段",
+                shell="auto",
+                cwd=tmp,
+            )
+            self.assertTrue(ok, f"Expected # path ({cli_path!r}) to allow: {reason}")
+
+    def test_r2_3_git_config_attached_file_option_not_misread_as_edit(self) -> None:
+        for cmd in (
+            "git config get -f/tmp/repo/config user.name",
+            "git config list -f.git/config",
+            "git config -f/tmp/repo/config --get user.name",
+            "git config -lf/tmp/repo/config",
+            "git config --file=/tmp/repo/config --get user.name",
+            "git config --blob=HEAD:.gitmodules --list",
+        ):
+            with self.subTest(allow=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进")
+                self.assertTrue(ok, f"Follow must allow {cmd!r}: {reason}")
+
+        for cmd in (
+            "git config -e",
+            "git config --edit",
+            "git config -ef/tmp/repo/config",
+            "git config -f/tmp/list/config user.name hacker",
+        ):
+            with self.subTest(block=cmd):
+                self.assertFalse(evaluate_guard_command(cmd, role="跟进")[0], f"Follow must block {cmd!r}")
 
 
 if __name__ == "__main__":
