@@ -93,7 +93,7 @@ def _unit_task_and_done_when(
 
 
 def _model_for_role(config: dict[str, Any], role: str) -> str | None:
-    """Opus Note 7 / R5-P1: Return configured non-blank model for role, or None (host default)."""
+    """Opus Note 7 / R5-P1: Return configured non-blank string model for role, or None (host default)."""
     models = config.get("models")
     if not isinstance(models, dict) or not models:
         return None
@@ -102,10 +102,10 @@ def _model_for_role(config: dict[str, Any], role: str) -> str | None:
     if key is None:
         return None
     val = models.get(key)
-    if val is None or isinstance(val, bool):
+    if not isinstance(val, str):
         return None
-    text = str(val).strip()
-    return text if text else None
+    text = val.strip()
+    return text or None
 
 
 def _open_unit_action(
@@ -563,7 +563,7 @@ def _evaluate_mainline(
                 return actions, waiting
             trusted_h6, _ = _resolve_host_snapshot(host_sessions)
             if not trusted_h6:
-                h6_key = f"host-unavailable:{ref}"
+                h6_key = f"host-unavailable:{ref}:d1"
                 if folded.has_bell_for(h6_key):
                     waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, f"bell:{h6_key}"), "why": "宿主会话状态（H6）不可用，拿不准是否仍有运行中主线会话，已敲搭档"})
                 else:

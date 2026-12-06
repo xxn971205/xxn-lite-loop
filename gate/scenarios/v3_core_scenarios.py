@@ -320,6 +320,18 @@ def scenario_v3_b2_close_completion_checks_mainline_and_h6(h: Harness) -> None:
         if a.get("type") == "记门铃并敲门铃" and str(a.get("for", "")).startswith("host-unavailable:")
     ]
     assert len(h6_bells) == 1, f"Expected host-unavailable bell when H6 is None, got: {out_h6_none}"
+    # Execute host-unavailable bell once (新记), then replay the exact same --action (must return 已存在, NOT 已失效)
+    bell_act_key = h6_bells[0]["key"]
+    proc_bell1 = h.cli("record", "bell", "--action", bell_act_key, cwd_role=ROLE_SCHED)
+    assert "\t新记" in proc_bell1.stdout, proc_bell1.stdout
+    proc_bell2 = h.cli("record", "bell", "--action", bell_act_key, cwd_role=ROLE_SCHED)
+    assert "\t已存在" in proc_bell2.stdout, proc_bell2.stdout
+    out_h6_wait = h.next(iss1)
+    assert out_h6_wait["actions"] == [], out_h6_wait
+    assert any(
+        w.get("on") == "搭档" and f"bell:{bell_act_key}" in str(w.get("ref", ""))
+        for w in out_h6_wait["waiting"]
+    ), out_h6_wait
 
     # Restore trusted H6 snapshot, then start a follow session and keep it running across completion close
     h.forge.reload()

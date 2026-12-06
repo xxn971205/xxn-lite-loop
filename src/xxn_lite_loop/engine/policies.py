@@ -660,7 +660,9 @@ def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
 
 def _resolve_host_snapshot(host_snapshot: HostSessionSnapshot | dict[str, Any] | None) -> tuple[bool, dict[str, Any]]:
     if isinstance(host_snapshot, HostSessionSnapshot):
-        return bool(host_snapshot.trusted), (host_snapshot.sessions if host_snapshot.trusted and isinstance(host_snapshot.sessions, dict) else {})
+        if bool(host_snapshot.trusted) and isinstance(host_snapshot.sessions, dict):
+            return True, host_snapshot.sessions
+        return False, {}
     if isinstance(host_snapshot, dict):
         return True, host_snapshot
     return False, {}

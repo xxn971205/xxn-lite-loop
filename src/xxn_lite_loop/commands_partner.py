@@ -10,6 +10,7 @@ from typing import Any
 
 from .engine import (
     ENTRY_ASK_RE,
+    check_d1_completion_conditions,
     current_stage_obj,
     fold_issue,
     issue_lifecycle,
@@ -260,6 +261,20 @@ def cmd_record(
             )
             if not body:
                 body = f"新建需求 {issue_ref}"
+
+        if args.kind == "close" and meta.get("result") == "完成":
+            hstore = host_store if host_store is not None else forge
+            if hstore is not forge and hasattr(hstore, "refresh"):
+                hstore.refresh()
+            hydrated_iss = hydrate_issue_prs(forge, forge.get_issue(issue_ref), config["owner"])
+            folded_close = fold_issue(hydrated_iss, config["owner"])
+            host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+            d1_errs = check_d1_completion_conditions(folded_close, host_snapshot, require_host_snapshot=True)
+            if d1_errs:
+                raise ValidationError(
+                    "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
+                    + "；".join(d1_errs)
+                )
 
         # R5-R9 & P-5: Partner attaching `problems: [...]` on reject confirm -> check parent confirm
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!
