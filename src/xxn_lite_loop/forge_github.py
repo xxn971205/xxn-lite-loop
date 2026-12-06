@@ -10,7 +10,7 @@ from urllib.parse import quote
 from .forge import (
     AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    ForgeRateLimitError, MergeResult, extract_pr_repo, pr_identity,
+    ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, pr_identity,
 )
 from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
@@ -22,13 +22,12 @@ from .forge_merge import (
     _QUEUE_OR_AUTO_RE,
     assert_final_get_after_critical_second,
     classify_merge_rejection,
-    compute_critical_comment_window,
     decode_get_json_response,
     extract_error_message,
     make_merge_result,
+    prepare_merge_server_date_window,
     run_stage1_read,
     validate_merge_local_invariants,
-    wait_for_server_second_boundary,
 )
 from .store import format_issue_ref, issue_visible_to_owner, parse_issue_ref
 
@@ -324,6 +323,7 @@ class GitHubForge:
         max_pages: int = DEFAULT_MAX_PAGES, mergeable_retries: int = 2,
         retry_sleep: Callable[[float], None] | None = None,
         issue_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
+        issue_owner: str | None = None,
     ) -> None:
         if max_pages < 1:
             raise ValueError(f"max_pages must be >= 1, got {max_pages}")
@@ -339,6 +339,7 @@ class GitHubForge:
             runner=runner, base_env=self._base_env, scheme=scheme,
         )
         self._owner: str | None = owner.strip() if isinstance(owner, str) and owner.strip() else None
+        self._issue_owner: str | None = issue_owner.strip() if isinstance(issue_owner, str) and issue_owner.strip() else None
         self._repos_config = {str(k): dict(v) for k, v in (repos_config or {}).items() if isinstance(v, Mapping)}
         self._max_pages, self._mergeable_retries = int(max_pages), int(mergeable_retries)
         self._retry_sleep: Callable[[float], None] = retry_sleep or time.sleep
@@ -785,41 +786,31 @@ class GitHubForge:
             return local_err
         assert pr_num is not None
 
-        def _res(status: Any, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
+        def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
 
-        # Stage-1: B7 identity, B1 critical-comment server-Date boundary wait, merge_method, then final pre-merge GET.
+        # Stage-1: B7 identity, merge_method, B1 critical-comment server-Date boundary wait, then final pre-merge GET.
         # Every Stage-1 network/rate-limit error is normalized to sent=False (0 PUTs, 0 pending locks).
         owner = run_stage1_read(self._ensure_write_owner)
-        issue = run_stage1_read(lambda: self._issue_fetcher(issue_ref) if self._issue_fetcher is not None else self.get_issue(issue_ref))
-        window = compute_critical_comment_window(issue, owner, unit_attempt_key)
-        if window.unparseable_cid is not None:
-            raise ForgeNetworkError(
-                f"关键评论 #{window.unparseable_cid} 缺少可解析时间戳，中止合并（未发送 PUT）", sent=False
-            )
-
         merge_method = run_stage1_read(lambda: self._resolve_merge_method(repo))
-
-        if window.max_sec is not None:
-            init_sec, exists = run_stage1_read(lambda: self._probe_server_date_for_pr(repo, pr_num))
-            if not exists:
-                return _res("not_found", f"PR not found: {pr_id}")
-            if init_sec is None or init_sec <= window.max_sec:
-                def _probe_only() -> int | None:
-                    sec, _ = self._probe_server_date_for_pr(repo, pr_num)
-                    return sec
-                run_stage1_read(
-                    lambda: wait_for_server_second_boundary(
-                        window.max_sec, initial_server_date_sec=init_sec,
-                        probe_server_date=_probe_only, sleep_fn=self._retry_sleep,
-                    )
-                )
+        max_critical_sec, exists = prepare_merge_server_date_window(
+            issue_ref=issue_ref,
+            unit_attempt_key=unit_attempt_key,
+            issue_owner=self._issue_owner or owner,
+            forge=self,
+            fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
+            probe_target=lambda: self._probe_server_date_for_pr(repo, pr_num),
+            sleep_fn=self._retry_sleep,
+            recheck_unpinned_owner=(self._ensure_write_owner if not self._client.pinned_token else None),
+        )
+        if not exists:
+            return _res("not_found", f"PR not found: {pr_id}")
 
         # Final pre-merge GET (zero wait between this GET and Stage-2 PUT)
         raw_pr, final_headers = run_stage1_read(lambda: self._fetch_pr_detail_with_headers(repo, pr_num, retry_mergeable=True))
         if raw_pr is None or not _is_same_repo_pr(raw_pr, repo):
             return _res("not_found", f"PR not found: {pr_id}")
-        assert_final_get_after_critical_second(final_headers, window.max_sec)
+        assert_final_get_after_critical_second(final_headers, max_critical_sec)
 
         pr = _normalize_pr(repo, raw_pr)
         actual_head, actual_base = str(pr["head"]), str(pr["base_branch"])

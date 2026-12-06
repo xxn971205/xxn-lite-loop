@@ -12,7 +12,6 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence, TypeVar
 
-from .engine.fold import fold_issue
 from .forge import (
     ForgeError,
     ForgeNetworkError,
@@ -29,7 +28,11 @@ from .forge_http import (
     redact_secrets,
     validate_repo_slug,
 )
-from .pr_hydration import _is_order_critical_comment_for_attempt, _parse_iso_with_precision
+from .pr_hydration import (
+    _is_order_critical_comment_for_attempt,
+    _parse_iso_with_precision,
+    _resolve_hydration_fold,
+)
 from .schema import parse_comment_record
 
 _T = TypeVar("_T")
@@ -47,10 +50,11 @@ _HEAD_MODIFIED_RE = re.compile(
     r"(?:head\s+branch\s+was\s+modified|head\s+commit|sha\s+does\s+not\s+match|\bsha\b)",
     re.IGNORECASE,
 )
-_CONFLICT_RE = re.compile(
-    r"(?:merge\s+conflict|has\s+conflicts?|not\s+mergeable|cannot\s+be\s+merged)",
+_CONFLICT_EXPLICIT_RE = re.compile(
+    r"(?:merge\s+conflict|has\s+conflicts?|\bconflicts?\b)",
     re.IGNORECASE,
 )
+_GITHUB_NOT_MERGEABLE_RE = re.compile(r"not\s+mergeable", re.IGNORECASE)
 
 _GITLAB_TRAIN_STATUSES = frozenset({"merge_train_waiting", "merge_train_must_be_used"})
 _GITLAB_FAILED_DETAILED_STATUSES = frozenset(
@@ -207,20 +211,32 @@ def compute_critical_comment_window(
     issue: Mapping[str, Any],
     owner: str,
     unit_attempt_key: str,
+    *,
+    forge: Any | None = None,
+    write_log: Any | None = None,
+    verified_dup_cids: Sequence[int] | set[int] | None = None,
 ) -> CriticalCommentWindow:
-    """Compute max whole-second UTC timestamp over B1 non-voided order-critical comments."""
+    """Compute max whole-second UTC timestamp over B1 non-voided, non-duplicate order-critical comments."""
     unit_id, attempt = _parse_ua_key(unit_attempt_key)
-    folded = fold_issue(dict(issue), owner)
-    voided_ids = folded.voided_comment_ids
+    issue_dict = dict(issue)
+    folded, dup_cids = _resolve_hydration_fold(
+        issue_dict,
+        owner,
+        forge=forge,
+        write_log=write_log,
+        verified_dup_cids=verified_dup_cids,
+        ignore_corrupt_log=True,
+    )
+    skip_ids = folded.voided_comment_ids | dup_cids
 
     max_sec: int | None = None
-    for comment in issue.get("comments", []) or ():
+    for comment in issue_dict.get("comments", []) or ():
         if not isinstance(comment, Mapping):
             continue
         cid = comment.get("id")
         if not isinstance(cid, int) or isinstance(cid, bool):
             continue
-        if cid in voided_ids:
+        if cid in skip_ids:
             continue
         if comment.get("author") != owner:
             continue
@@ -238,6 +254,53 @@ def compute_critical_comment_window(
             max_sec = sec
 
     return CriticalCommentWindow(max_sec=max_sec)
+
+
+def prepare_merge_server_date_window(
+    *,
+    issue_ref: str,
+    unit_attempt_key: str,
+    issue_owner: str,
+    forge: Any,
+    fetch_issue: Callable[[str], Mapping[str, Any]],
+    probe_target: Callable[[], tuple[int | None, bool]],
+    sleep_fn: Callable[[float], None],
+    recheck_unpinned_owner: Callable[[], str] | None = None,
+) -> tuple[int | None, bool]:
+    """Run Stage-1 B1 critical-comment lookup and server-Date cross-second wait before final pre-merge GET.
+
+    Returns `(max_critical_sec, target_exists)`. All network/rate-limit errors normalize to `sent=False`.
+    When credentials are not memory-pinned (`recheck_unpinned_owner` provided), re-verifies identity
+    immediately after any wait and right before the final pre-merge GET.
+    """
+    issue = run_stage1_read(lambda: fetch_issue(issue_ref))
+    window = compute_critical_comment_window(issue, issue_owner, unit_attempt_key, forge=forge)
+    if window.unparseable_cid is not None:
+        raise ForgeNetworkError(
+            f"关键评论 #{window.unparseable_cid} 缺少可解析时间戳，中止合并（未发送 PUT）", sent=False
+        )
+
+    if window.max_sec is not None:
+        init_sec, exists = run_stage1_read(probe_target)
+        if not exists:
+            return window.max_sec, False
+        if init_sec is None or init_sec <= window.max_sec:
+            def _probe_only() -> int | None:
+                sec, _ = probe_target()
+                return sec
+
+            run_stage1_read(
+                lambda: wait_for_server_second_boundary(
+                    window.max_sec,
+                    initial_server_date_sec=init_sec,
+                    probe_server_date=_probe_only,
+                    sleep_fn=sleep_fn,
+                )
+            )
+
+    if recheck_unpinned_owner is not None:
+        run_stage1_read(recheck_unpinned_owner)
+    return window.max_sec, True
 
 
 def wait_for_server_second_boundary(
@@ -391,7 +454,10 @@ def classify_merge_rejection(
     if reread_pr is not None and reread_pr.get("draft") is True:
         return _out("failed", f"{detail} (reread draft=True)")
 
-    if http_status in (405, 406, 409) and _CONFLICT_RE.search(err_msg):
-        return _out("conflict")
+    if http_status in (405, 406, 409):
+        if _CONFLICT_EXPLICIT_RE.search(err_msg):
+            return _out("conflict")
+        if platform == "github" and reread_pr is None and _GITHUB_NOT_MERGEABLE_RE.search(err_msg):
+            return _out("conflict")
 
     return _out("failed")

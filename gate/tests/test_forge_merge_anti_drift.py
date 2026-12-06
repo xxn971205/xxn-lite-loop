@@ -38,7 +38,7 @@ from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.pr_hydration import MergePendingStore, hydrate_issue_prs  # noqa: E402
 from xxn_lite_loop.schema import pr_token, render_record_comment  # noqa: E402
-from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore, comment_semantic_hash  # noqa: E402
 
 
 def _http_date(epoch_sec: int) -> str:
@@ -392,8 +392,11 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
                         self.assertEqual(out.get("status"), "待重试")
                         self.assertFalse(out.get("merged"))
                         self.assertEqual(put_calls, [], "Stage-1 pre-PUT failure must emit ZERO PUT requests")
+                        self.assertTrue(home.exists())
                         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
-                            self.assertIsNone(MergePendingStore().load(issue_ref, "3.1#1"))
+                            self.assertIsNone(MergePendingStore(fallback_dir=home).load(issue_ref, "3.1#1"))
+                        pending_dir = home / "merge-pending"
+                        self.assertEqual(list(pending_dir.glob("*.json")) if pending_dir.exists() else [], [])
 
     def test_server_date_wait_ignores_ahead_local_clock_zero_wait_between_final_get_and_put_and_aborts_same_second(self) -> None:
         sha = "e" * 40
@@ -420,13 +423,11 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
 
         def _date_stepping_handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
             del b, env
+            events.append(f"{m} {ep}")
             if m == "GET" and ep == "repos/team/api/pulls/30":
                 pr_get_count["n"] += 1
-                events.append(f"GET_PR#{pr_get_count['n']}")
                 sec = crit_sec if pr_get_count["n"] == 1 else (crit_sec + 1)
                 return _proc(["gh"], stdout=_gh_http(200, "OK", server.prs["team/api"][30], headers={"Date": _http_date(sec)}), rc=0)
-            if m == "PUT" and ep == "repos/team/api/pulls/30/merge":
-                events.append("PUT_MERGE")
             return None
 
         server.custom_handler = _date_stepping_handler
@@ -435,8 +436,8 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
         self.assertTrue(res.merged)
         self.assertEqual(res.status, "merged")
         self.assertTrue(any(e.startswith("sleep:") for e in events), f"must wait despite ahead local clock: {events}")
-        put_idx = events.index("PUT_MERGE")
-        self.assertTrue(events[put_idx - 1].startswith("GET_PR#"), f"final GET must immediately precede PUT: {events}")
+        put_idx = events.index("PUT repos/team/api/pulls/30/merge")
+        self.assertEqual(events[put_idx - 1], "GET repos/team/api/pulls/30", f"final GET must immediately precede PUT with zero intermediate calls or sleeps: {events}")
         self.assertFalse(any(e.startswith("sleep:") for e in events[put_idx - 1 : put_idx]), events)
 
         # Case 2: Server Date stays stuck on same second -> aborts with sent=False and ZERO PUTs
@@ -474,6 +475,129 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
         res3 = forge3.merge_pr(iss3["ref"], "3.1#1", repo="team/api", pr_id=pr3, expected_head=sha, expected_base_branch=base)
         self.assertTrue(res3.merged)
         self.assertEqual(sleeps3, [])
+
+    def test_unpinned_credential_rechecks_after_cross_second_wait_blocking_account_switch_both_platforms(self) -> None:
+        sha = "a" * 40
+        base = "loop/team+api-1"
+        crit_sec = 1796558400
+        crit_iso = _iso_utc(crit_sec)
+
+        # GitHub unpinned: CLI switches from alice -> bob during cross-second sleep -> ForgeAuthError, 0 PUTs
+        gh_srv = MockGitHubServer(active_token="ghp_alice_unpinned_1", active_login="alice")
+        gh_srv.tokens["ghp_bob_unpinned_2"] = "bob"
+        pr_gets = {"n": 0}
+
+        def _gh_sleep(_: float) -> None:
+            gh_srv.active_cli_token = "ghp_bob_unpinned_2"
+
+        gh_forge = GitHubForge(
+            owner="alice", resolve_token=False, runner=gh_srv, base_env={}, retry_sleep=_gh_sleep
+        )
+        iss = gh_forge.create_issue("team/api", "SwitchGH", "b", "alice", labels=["loop"])
+        pr_id = gh_srv.seed_pr("team/api", number=81, head=sha, head_branch="feat", base_branch=base)
+        confirm_rec = {
+            "v": 1, "kind": "confirm", "key": f"confirm:ask:合并进基线:3.1#1:{pr_token(pr_id)}:{sha[:8]}",
+            "by": "用户", "stage": "3.1", "attempt": 1, "refs": [], "decision": "同意", "pr": pr_id, "head": sha, "at": crit_iso,
+        }
+        c = gh_forge.add_comment(iss["ref"], render_record_comment("SwitchGH", confirm_rec, "ok"), author="alice")
+        gh_srv.comment_index[c["id"]][2]["created_at"] = crit_iso
+
+        def _gh_step(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            del b, env
+            if m == "GET" and ep == "repos/team/api/pulls/81":
+                pr_gets["n"] += 1
+                sec = crit_sec if pr_gets["n"] == 1 else (crit_sec + 1)
+                return _proc(["gh"], stdout=_gh_http(200, "OK", gh_srv.prs["team/api"][81], headers={"Date": _http_date(sec)}), rc=0)
+            return None
+
+        gh_srv.custom_handler = _gh_step
+        with self.assertRaises(ForgeAuthError):
+            gh_forge.merge_pr(iss["ref"], "3.1#1", repo="team/api", pr_id=pr_id, expected_head=sha, expected_base_branch=base)
+        self.assertEqual([x for x in gh_srv.calls if x["kind"] == "api" and x["method"] == "PUT"], [])
+
+        # GitLab unpinned: CLI switches from alice -> bob during cross-second sleep -> ForgeAuthError, 0 PUTs
+        gl_srv = _OfflineGitLabServer(auth_user="alice")
+        gl_gets = {"n": 0}
+        orig_runner = gl_srv.runner
+
+        def _gl_sleep(_: float) -> None:
+            gl_srv.auth_user = "bob"
+
+        def _gl_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd[:2] == ["glab", "api"]:
+                _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                if m == "GET" and ep == "projects/g%2Fapi/merge_requests/81":
+                    gl_gets["n"] += 1
+                    sec = crit_sec if gl_gets["n"] == 1 else (crit_sec + 1)
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0,
+                        stdout=_gl_http("HTTP/1.1 200 OK", gl_srv.mrs["g/api"][81], headers={"Date": _http_date(sec)}),
+                        stderr=b"",
+                    )
+            return orig_runner(cmd, **kwargs)
+
+        gl_forge = GitLabForge(
+            host="gitlab.example.com", owner="alice", resolve_token=False,
+            runner=_gl_runner, base_env={}, retry_sleep=_gl_sleep,
+        )
+        gl_iss = gl_forge.create_issue("g/api", "SwitchGL", "b", "alice", labels=["loop"])
+        gl_pr = gl_srv.seed_mr("g/api", number=81, head=sha, head_branch="feat", base_branch=base)
+        confirm_gl = {**confirm_rec, "key": f"confirm:ask:合并进基线:3.1#1:{pr_token(gl_pr)}:{sha[:8]}", "pr": gl_pr}
+        gl_forge.add_comment(gl_iss["ref"], render_record_comment("SwitchGL", confirm_gl, "ok"), author="alice")
+        gl_srv.notes[("g/api", 1)][-1]["created_at"] = crit_iso
+
+        with self.assertRaises(ForgeAuthError):
+            gl_forge.merge_pr(gl_iss["ref"], "3.1#1", repo="g/api", pr_id=gl_pr, expected_head=sha, expected_base_branch=base)
+        self.assertEqual([x for x in gl_srv.calls if x["method"] == "PUT" and x["endpoint"].endswith("/merge")], [])
+
+    def test_stage1_excludes_verified_duplicate_delivery_from_cross_second_wait(self) -> None:
+        sha = "b" * 40
+        base = "loop/team+api-1"
+        early_sec = 1796558390  # 11:59:50Z
+        dup_sec = 1796558400    # 12:00:00Z (equals server Date!)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            wl = JsonlWriteLogStore(home / "write-log.jsonl")
+            srv = MockGitHubServer()
+            sleeps: list[float] = []
+            forge = GitHubForge(owner="alice", runner=srv, base_env={}, retry_sleep=sleeps.append)
+            iss = forge.create_issue("team/api", "DupTest", "b", "alice", labels=["loop"])
+            ref = iss["ref"]
+            pr_id = srv.seed_pr("team/api", number=82, head=sha, head_branch="feat", base_branch=base)
+
+            rcpt_rec = {
+                "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                "at": _iso_utc(early_sec),
+            }
+            rendered = render_record_comment("DupTest", rcpt_rec, "回执")
+            c1 = forge.add_comment(ref, rendered, author="alice")
+            srv.comment_index[c1["id"]][2]["created_at"] = _iso_utc(early_sec)
+            wl.append(
+                ref,
+                c1,
+                rcpt_rec,
+                extra={
+                    "semantic_hash": comment_semantic_hash(c1),
+                    "pre_write_max_comment_id": c1["id"] - 1,
+                    "brief_key": "brief:3.1#1",
+                },
+            )
+
+            # Late duplicate delivery lands at dup_sec (same second as server Date) with identical semantic payload
+            c_dup = forge.add_comment(ref, rendered, author="alice")
+            srv.comment_index[c_dup["id"]][2]["created_at"] = _iso_utc(dup_sec)
+
+            srv.custom_handler = lambda m, ep, b, env: (
+                _proc(["gh"], stdout=_gh_http(200, "OK", srv.prs["team/api"][82], headers={"Date": _http_date(dup_sec)}), rc=0)
+                if (m == "GET" and ep == "repos/team/api/pulls/82") else None
+            )
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                res = forge.merge_pr(ref, "3.1#1", repo="team/api", pr_id=pr_id, expected_head=sha, expected_base_branch=base)
+            self.assertTrue(res.merged)
+            self.assertEqual(res.status, "merged")
+            self.assertEqual(sleeps, [], "verified duplicate_delivery must not trigger Stage-1 cross-second wait")
+            self.assertEqual(len([c for c in srv.calls if c["kind"] == "api" and c["method"] == "PUT"]), 1)
 
 
 class TestStage3WrappedRereadAndAntiDriftEndToEnd(unittest.TestCase):
@@ -614,6 +738,12 @@ class TestStage3WrappedRereadAndAntiDriftEndToEnd(unittest.TestCase):
                         rc2, out2, _ = _run_cmd_merge(forge, home, {"owner": "alice", "repos": [repo]}, action_key)
                         self.assertEqual(rc2, 3)
                         self.assertEqual(out2.get("merge_status"), "merged_drift")
+                        total_puts = (
+                            [c for c in srv.calls if c["kind"] == "api" and c["method"] == "PUT"]
+                            if platform == "github"
+                            else [c for c in gl_srv.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")]
+                        )
+                        self.assertEqual(len(total_puts), 1, "re-running cmd_merge on merged_drift must emit ZERO extra PUTs")
 
                         # Hydration also blocks next/close with merge_order_unknown
                         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
@@ -732,12 +862,12 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
     """Offline replay of sanitized GitLab 14.0.12 merge HTTP captures (no detailed_merge_status / auto_merge)."""
 
     def test_gitlab14_wrong_sha_409_valid_sha_200_and_repeat_merge_405(self) -> None:
-        real_sha = "06c5b4848e8835b59aa3573029a4d5388c986390"
+        real_sha = "11223344556677889900aabbccddeeff00112233"
         stale_sha = "0" * 40
         base = "loop/probe-base-14"
 
         mr_open_14: dict[str, Any] = {
-            "id": 188633,
+            "id": 90003,
             "iid": 3,
             "project_id": 301,
             "title": "[loop-probe] GitLab 14 auto_merge false with valid SHA",
@@ -800,8 +930,8 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
                     )
                 merged_obj = dict(mr_state["obj"])
                 merged_obj["state"] = "merged"
-                merged_obj["merged_at"] = "2026-12-06T19:33:34.973+08:00"
-                merged_obj["merge_commit_sha"] = "bb7638fa2bdc4e4c040f282dff9afceea6918cbd"
+                merged_obj["merged_at"] = "2026-12-06T12:00:05.250+08:00"
+                merged_obj["merge_commit_sha"] = "44556677889900aabbccddeeff00112233445566"
                 mr_state["obj"] = merged_obj
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", merged_obj), stderr=b"")
             raise AssertionError(f"unexpected {m} {ep}")
@@ -854,7 +984,7 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
                 get_seq["n"] += 1
                 if get_seq["n"] == 1:
                     return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", mr_open_14), stderr=b"")
-                merged_obj = {**mr_open_14, "state": "merged", "merged_at": "2026-12-06T19:33:34.973+08:00"}
+                merged_obj = {**mr_open_14, "state": "merged", "merged_at": "2026-12-06T12:00:05.250+08:00"}
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", merged_obj), stderr=b"")
             if m == "PUT" and ep == "projects/acme%2Fdemo-repo/merge_requests/3/merge":
                 return subprocess.CompletedProcess(
@@ -875,6 +1005,49 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
         self.assertFalse(r_405.merged)
         self.assertEqual(r_405.status, "not_open")
         self.assertEqual(len(get_args(MergeStatus)), 11)
+
+    def test_gitlab14_generic_406_branch_cannot_be_merged_maps_to_failed_not_conflict(self) -> None:
+        sha = "5" * 40
+        base = "loop/probe-base-14"
+        for mode, has_conflicts, msg, expected in (
+            ("ff_rebase_reread_no_conflict", False, "Branch cannot be merged", "failed"),
+            ("ff_rebase_reread_timeout", None, "Branch cannot be merged", "failed"),
+            ("real_conflict_reread_true", True, "Branch cannot be merged", "conflict"),
+            ("explicit_conflict_msg_timeout", None, "Branch cannot be merged due to merge conflict", "conflict"),
+        ):
+            with self.subTest(mode=mode):
+                gl_srv = _OfflineGitLabServer()
+                orig_runner = gl_srv.runner
+                seen_put = {"done": False}
+
+                def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    if cmd[:2] == ["glab", "api"]:
+                        _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if m == "PUT" and ep.endswith("/merge"):
+                            seen_put["done"] = True
+                            return subprocess.CompletedProcess(
+                                list(cmd), 1, stdout=_gl_http("HTTP/1.1 406 Not Acceptable", {"message": msg}), stderr=b""
+                            )
+                        if seen_put["done"] and m == "GET" and ep == "projects/g%2Fapi/merge_requests/91":
+                            if has_conflicts is None:
+                                raise subprocess.TimeoutExpired(list(cmd), 30.0)
+                            mr_14 = {
+                                "iid": 91, "project_id": gl_srv._project_id("g/api"), "state": "opened",
+                                "sha": sha, "source_branch": "feat", "target_branch": base,
+                                "source_project_id": gl_srv._project_id("g/api"), "target_project_id": gl_srv._project_id("g/api"),
+                                "has_conflicts": has_conflicts, "draft": False, "work_in_progress": False,
+                                "merge_when_pipeline_succeeds": False, "merge_status": "cannot_be_merged",
+                            }
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", mr_14), stderr=b"")
+                    return orig_runner(cmd, **kwargs)
+
+                forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=_runner, base_env={}, retry_sleep=lambda _: None)
+                iss = forge.create_issue("g/api", "GL406", "b", "alice", labels=["loop"])
+                pr_id = gl_srv.seed_mr("g/api", number=91, head=sha, head_branch="feat", base_branch=base)
+                res = forge.merge_pr(iss["ref"], "3.1#1", repo="g/api", pr_id=pr_id, expected_head=sha, expected_base_branch=base)
+                self.assertFalse(res.merged)
+                self.assertEqual(res.status, expected)
+                self.assertIn(msg, res.detail)
 
 
 if __name__ == "__main__":
