@@ -699,7 +699,7 @@ def run_doctor(
         else:
             checks.append({"name": "loop_home_layout", "ok": True, "errors": []})
 
-        pref_check = validate_preferences_for_doctor(loop_home=resolved_home, config_data=loaded_cfg)
+        pref_check = validate_preferences_for_doctor(loop_home=resolved_home, config_data=loaded_cfg, cwd=eff_cwd)
         if not pref_check["ok"]:
             env_ok = False
         checks.append(pref_check)

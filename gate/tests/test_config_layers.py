@@ -1370,6 +1370,345 @@ class TestR1BlockerRegressions(unittest.TestCase):
                 self.assertIn("CON .txt", joined)
                 self.assertIn("COM\u00b9.txt", joined)
 
+    def test_r2_blocker1_utf16_hints_md_allows_brief_action_and_fails_config_check(self) -> None:
+        from xxn_lite_loop import messages as messages_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "utf16-brief-home"
+            sched_dir = home / "roles" / "调度"
+            sched_dir.mkdir(parents=True)
+            biz_repo = root / "biz-repo"
+            (biz_repo / ".xxn-loop").mkdir(parents=True)
+            (home / "hints.md").write_text("个人提示词 UTF-16\n", encoding="utf-16")
+            (biz_repo / ".xxn-loop" / "hints.md").write_text("工程提示词 UTF-16\n", encoding="utf-16")
+
+            self.assertEqual(messages_mod.load_hints(repo_dir=biz_repo, loop_home=home), [])
+
+            store_path = root / ".fake-forge.json"
+            cfg_path = root / ".loop-config.json"
+            cfg_path.write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api"], "repo_dirs": {"team/api": str(biz_repo)}}),
+                encoding="utf-8",
+            )
+            ff = FakeForge(store_path)
+            iss = ff.create_issue("team/api", "简报 UTF-16 提示词回归", "body", "alice", labels=["loop"])
+            self._seed_comment(
+                ff,
+                iss["ref"],
+                {
+                    "kind": "design",
+                    "key": "design:v1",
+                    "by": "搭档",
+                    "version": 1,
+                    "hash": "d1111111t1111111",
+                    "design_hash": "d1111111",
+                    "te_hash": "t1111111",
+                    "origin": "issue",
+                    "missing": [],
+                },
+            )
+            self._seed_comment(
+                ff,
+                iss["ref"],
+                {
+                    "kind": "plan",
+                    "key": "plan:v1",
+                    "by": "搭档",
+                    "version": 1,
+                    "tier": "定型",
+                    "retro": False,
+                    "prod_verify": False,
+                    "follow_group": "",
+                    "redo": [],
+                    "gates": {"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                    "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付 1", "task": "实现", "done_when": ["C1"]}],
+                },
+            )
+            self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+            self._seed_comment(
+                ff,
+                iss["ref"],
+                {
+                    "kind": "confirm",
+                    "key": "confirm:自动:确认开工:ask:入口:3.1:p0:r1",
+                    "by": "偏好",
+                    "stage": "3.1",
+                    "decision": "同意",
+                    "refs": ["plan:v1"],
+                },
+            )
+
+            env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
+            env["XXN_LOOP_HOME"] = str(home)
+
+            # 1) `loop next --json` emits the open action cleanly.
+            out_nx, err_nx = io.StringIO(), io.StringIO()
+            with chdir(sched_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_nx), redirect_stderr(err_nx):
+                rc_nx = loop_mod.main(["--store", str(store_path), "--config", str(cfg_path), "next", "--json"])
+            self.assertEqual(rc_nx, 0, err_nx.getvalue())
+            nx_data = json.loads(out_nx.getvalue())
+            open_actions = [a for a in nx_data["actions"] if a["issue"] == iss["ref"] and a.get("type") == "开会话"]
+            self.assertEqual(len(open_actions), 1, nx_data)
+            action_key = open_actions[0]["key"]
+
+            # 2) `loop brief --action <key>` renders & commits brief with rc=0 despite UTF-16 hints.md.
+            out_br, err_br = io.StringIO(), io.StringIO()
+            with chdir(sched_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_br), redirect_stderr(err_br):
+                rc_br = loop_mod.main(
+                    ["--store", str(store_path), "--config", str(cfg_path), "brief", "--action", action_key]
+                )
+            self.assertEqual(rc_br, 0, err_br.getvalue())
+            br_data = json.loads(out_br.getvalue())
+            self.assertEqual(br_data.get("key"), "brief:3.1#1", br_data)
+
+            # 3) `loop config check --json` still strictly diagnoses both UTF-16 hints.md files.
+            out_chk = io.StringIO()
+            with chdir(sched_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_chk):
+                rc_chk = loop_mod.main(["--config", str(cfg_path), "config", "check", "--json"])
+            self.assertEqual(rc_chk, 1)
+            p_chk = json.loads(out_chk.getvalue())
+            self.assertFalse(p_chk["ok"])
+            self.assertEqual(len(p_chk["hints_errors"]), 2, p_chk["hints_errors"])
+            self.assertTrue(all("UTF-8" in e for e in p_chk["hints_errors"]))
+
+    def test_r2_blocker2_patrol_prevalidates_all_repos_and_preserves_partial_commit_on_validation_error(self) -> None:
+        from xxn_lite_loop import commands_session as cs_mod
+        from xxn_lite_loop.write_ops import CommitStageError, _resolve_write_log
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "patrol-precheck-home"
+            patrol_dir = home / "roles" / "巡检"
+            patrol_dir.mkdir(parents=True)
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            (repo_a / ".xxn-loop").mkdir(parents=True)
+            (repo_b / ".xxn-loop").mkdir(parents=True)
+            (repo_a / ".xxn-loop" / "preferences.yaml").write_text("patrol:\n  grace_seconds: 0\n", encoding="utf-8")
+            (repo_b / ".xxn-loop" / "preferences.yaml").write_text("models:\n  stage: forbidden-in-repo\n", encoding="utf-8")
+
+            store_path = root / ".fake-forge.json"
+            cfg_path = root / ".loop-config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "owner": "alice",
+                        "repos": ["team/A", "team/B"],
+                        "repo_dirs": {"team/A": str(repo_a), "team/B": str(repo_b)},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ff = FakeForge(store_path)
+            iss_a = ff.create_issue("team/A", "RepoA", "body", "alice", labels=["loop"])
+            iss_b = ff.create_issue("team/B", "RepoB", "body", "alice", labels=["loop"])
+            for iss in (iss_a, iss_b):
+                self._seed_comment(
+                    ff,
+                    iss["ref"],
+                    {
+                        "kind": "plan",
+                        "key": "plan:v1",
+                        "by": "搭档",
+                        "version": 1,
+                        "stages": [{"id": "1", "name": "承接", "task": "承接", "done_when": ["C1"]}],
+                        "gates": {"进入需求规划": "自动"},
+                    },
+                )
+                self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                self._seed_comment(
+                    ff,
+                    iss["ref"],
+                    {"kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1, "session": "阶段", "done_when": ["C1"]},
+                )
+
+            env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
+            env["XXN_LOOP_HOME"] = str(home)
+
+            initial_a_comments = len(ff.get_issue(iss_a["ref"])["comments"])
+            wl_store = _resolve_write_log(None, forge=ff)
+            initial_wl_entries = len(wl_store.load_all_entries())
+
+            # 1) Global `loop patrol` fails atomically BEFORE writing anything to repo A when repo B config is invalid.
+            out_fail, err_fail = io.StringIO(), io.StringIO()
+            with chdir(patrol_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_fail), redirect_stderr(err_fail):
+                rc_fail = loop_mod.main(["--store", str(store_path), "--config", str(cfg_path), "patrol"])
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("models", err_fail.getvalue())
+            ff.refresh()
+            self.assertEqual(len(ff.get_issue(iss_a["ref"])["comments"]), initial_a_comments)
+            self.assertEqual(len(wl_store.load_all_entries()), initial_wl_entries)
+
+            # 2) If a ValidationError happens mid-loop AFTER repo A committed a finding, partial-commit contract (rc=4) fires.
+            (repo_b / ".xxn-loop" / "preferences.yaml").write_text("patrol:\n  grace_seconds: 300\n", encoding="utf-8")
+            orig_reconcile = cs_mod.reconcile_issue_with_state
+
+            def _boom_on_b(iss_obj: Any, *args: Any, **kwargs: Any) -> Any:
+                if iss_obj.get("ref") == iss_b["ref"]:
+                    raise ValidationError("模拟巡检中途仓 B 校验失败")
+                return orig_reconcile(iss_obj, *args, **kwargs)
+
+            out_part, err_part = io.StringIO(), io.StringIO()
+            with (
+                chdir(patrol_dir),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(cs_mod, "reconcile_issue_with_state", side_effect=_boom_on_b),
+                redirect_stdout(out_part),
+                redirect_stderr(err_part),
+            ):
+                rc_part = loop_mod.main(["--store", str(store_path), "--config", str(cfg_path), "patrol"])
+            self.assertEqual(rc_part, 4, err_part.getvalue())
+            part_payload = json.loads(out_part.getvalue())
+            self.assertEqual(part_payload["exit_code"], 4)
+            self.assertEqual(part_payload["issue"], iss_b["ref"])
+            self.assertTrue(part_payload["recovery"])
+            committed = part_payload["committed_entries"]
+            self.assertTrue(committed, part_payload)
+            self.assertTrue(all(e["issue"] == iss_a["ref"] for e in committed), committed)
+            self.assertTrue(any("失联" in e["key"] for e in committed), committed)
+
+            # Direct `cmd_patrol` check: raises CommitStageError(exit_code=4) with committed_entries and recovery.
+            ff2 = FakeForge(root / ".fake-forge-2.json")
+            iss_a2 = ff2.create_issue("team/A", "RepoA2", "body", "alice", labels=["loop"])
+            iss_b2 = ff2.create_issue("team/B", "RepoB2", "body", "alice", labels=["loop"])
+            for iss in (iss_a2, iss_b2):
+                self._seed_comment(
+                    ff2,
+                    iss["ref"],
+                    {
+                        "kind": "plan",
+                        "key": "plan:v1",
+                        "by": "搭档",
+                        "version": 1,
+                        "stages": [{"id": "1", "name": "承接", "task": "承接", "done_when": ["C1"]}],
+                        "gates": {"进入需求规划": "自动"},
+                    },
+                )
+                self._seed_comment(ff2, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                self._seed_comment(
+                    ff2,
+                    iss["ref"],
+                    {"kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1, "session": "阶段", "done_when": ["C1"]},
+                )
+            args_p = loop_mod.build_parser().parse_args(["--store", str(root / ".fake-forge-2.json"), "--config", str(cfg_path), "patrol"])
+            rt = build_cli_runtime(args_p, env=env, cwd=patrol_dir)
+
+            def _boom_on_b2(iss_obj: Any, *args: Any, **kwargs: Any) -> Any:
+                if iss_obj.get("ref") == iss_b2["ref"]:
+                    raise ValidationError("直接校验中途异常")
+                return orig_reconcile(iss_obj, *args, **kwargs)
+
+            with (
+                chdir(patrol_dir),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(cs_mod, "reconcile_issue_with_state", side_effect=_boom_on_b2),
+            ):
+                with self.assertRaises(CommitStageError) as cm:
+                    cs_mod.cmd_patrol(args_p, rt.forge, rt.config)
+            self.assertEqual(cm.exception.exit_code, 4)
+            self.assertTrue(cm.exception.recovery)
+            direct_committed = cm.exception.details["committed_entries"]
+            self.assertTrue(direct_committed)
+            self.assertTrue(all(e["issue"] == iss_a2["ref"] for e in direct_committed), direct_committed)
+            self.assertTrue(any("失联" in e["key"] for e in direct_committed), direct_committed)
+
+    def test_r2_blocker3_config_show_check_and_doctor_cover_cwd_repo_and_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "multi-repo-home"
+            partner_dir = home / "roles" / "搭档"
+            partner_dir.mkdir(parents=True)
+
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            (repo_a / ".xxn-loop").mkdir(parents=True)
+            (repo_b / ".xxn-loop").mkdir(parents=True)
+            (repo_a / ".xxn-loop" / "preferences.yaml").write_text("patrol:\n  grace_seconds: 0\n", encoding="utf-8")
+            (repo_b / ".xxn-loop" / "preferences.yaml").write_text(
+                "patrol:\n  grace_seconds: 300\nretro: false\n", encoding="utf-8"
+            )
+
+            cfg_path = home / ".loop-config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "owner": "alice",
+                        "repos": ["team/A", "team/B"],
+                        "repo_dirs": {"team/A": str(repo_a), "team/B": str(repo_b)},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
+            env["XXN_LOOP_HOME"] = str(home)
+
+            # 1) From repo B root: `loop config show --json` & `plan-defaults --json` pick repo B (300s, retro=False).
+            out_show_b = io.StringIO()
+            with chdir(repo_b), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_show_b):
+                rc_show_b = loop_mod.main(["config", "show", "--json"])
+            self.assertEqual(rc_show_b, 0)
+            p_show_b = json.loads(out_show_b.getvalue())
+            self.assertEqual(Path(p_show_b["repo_dir"]).resolve(), repo_b.resolve())
+            self.assertEqual(p_show_b["effective"]["patrol"]["grace_seconds"], 300)
+
+            out_pd_b = io.StringIO()
+            with chdir(repo_b), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_pd_b):
+                rc_pd_b = loop_mod.main(["config", "plan-defaults", "--json"])
+            self.assertEqual(rc_pd_b, 0)
+            p_pd_b = json.loads(out_pd_b.getvalue())
+            self.assertEqual(Path(p_pd_b["repo_dir"]).resolve(), repo_b.resolve())
+            self.assertIs(p_pd_b["plan_defaults"]["retro"], False)
+
+            # Role dir inside `<loop_home>` still shows personal/default layer (repo_dir=None, 120s).
+            out_show_role = io.StringIO()
+            with chdir(partner_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_show_role):
+                rc_show_role = loop_mod.main(["config", "show", "--json"])
+            self.assertEqual(rc_show_role, 0)
+            p_show_role = json.loads(out_show_role.getvalue())
+            self.assertIsNone(p_show_role["repo_dir"])
+            self.assertEqual(p_show_role["effective"]["patrol"]["grace_seconds"], 120)
+
+            # 2) Separate local git worktree of repo B (with `.git` file) containing illegal `models` in `.xxn-loop/preferences.yaml`.
+            wt_b = root / "repo-b-worktree"
+            wt_b_sub = wt_b / "pkg" / "sub"
+            (wt_b / ".xxn-loop").mkdir(parents=True)
+            wt_b_sub.mkdir(parents=True)
+            (wt_b / ".git").write_text(f"gitdir: {repo_b}/.git/worktrees/repo-b-worktree\n", encoding="utf-8")
+            (wt_b / ".xxn-loop" / "preferences.yaml").write_text("models:\n  stage: forbidden-in-wt\n", encoding="utf-8")
+
+            for work_dir in (wt_b, wt_b_sub):
+                with self.subTest(work_dir=str(work_dir)):
+                    out_chk_wt = io.StringIO()
+                    with chdir(work_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_chk_wt):
+                        rc_chk_wt = loop_mod.main(["config", "check", "--json"])
+                    self.assertEqual(rc_chk_wt, 1)
+                    p_chk_wt = json.loads(out_chk_wt.getvalue())
+                    self.assertFalse(p_chk_wt["ok"])
+                    self.assertEqual(Path(p_chk_wt["repo_dir"]).resolve(), wt_b.resolve())
+                    self.assertTrue(
+                        any("models" in e and str(wt_b.resolve()) in e for e in p_chk_wt["config_errors"]),
+                        p_chk_wt,
+                    )
+
+            # 3) `loop doctor --json` from that worktree also catches the illegal `.xxn-loop/preferences.yaml`.
+            out_doc_wt = io.StringIO()
+            with (
+                chdir(wt_b),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(doctor_mod, "probe_cli_tools", return_value={"git": True, "uv": True, "gh": True, "glab": False}),
+                redirect_stdout(out_doc_wt),
+            ):
+                rc_doc_wt = loop_mod.main(["doctor", "--json"])
+            self.assertEqual(rc_doc_wt, 1)
+            rep_doc_wt = json.loads(out_doc_wt.getvalue())
+            self.assertFalse(rep_doc_wt["ok"])
+            pref_chk = next(c for c in rep_doc_wt["checks"] if c["name"] == "preferences")
+            self.assertFalse(pref_chk["ok"])
+            self.assertIn("models", pref_chk["error"])
+            self.assertIn(str(wt_b.resolve()), pref_chk["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

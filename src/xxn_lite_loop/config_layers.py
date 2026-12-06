@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,9 @@ from .config_schema import (
     EffectivePreferences,
     FollowPreferences,
     PatrolPreferences,
+    _discover_repo_dir_from_cwd,
     _lookup_repo_dir_in_config,
+    _merge_repo_targets,
     _unique_config_repos,
     discover_mapped_repo_dirs,
     extract_legacy_json_preferences,
@@ -46,6 +48,7 @@ __all__ = [
     "maybe_apply_plan_preferences",
     "resolve_layered_config",
     "resolve_patrol_grace_seconds_for_issue",
+    "resolve_patrol_grace_seconds_map",
     "resolve_repo_dir_for_issue",
     "validate_preferences_for_doctor",
 ]
@@ -222,32 +225,6 @@ def _load_hints_safely(
         for msg in check_no_host_call_table(text):
             errors.append(f"提示词文件 {path} 未通过校验：{msg}")
     return entries, errors
-
-
-def _discover_repo_dir_from_cwd(cwd: str | Path, loop_home: Path | None) -> Path | None:
-    try:
-        cur = Path(cwd).resolve()
-    except OSError:
-        cur = Path(cwd)
-    resolved_home: Path | None = None
-    if loop_home is not None:
-        try:
-            resolved_home = loop_home.resolve()
-        except OSError:
-            resolved_home = loop_home
-
-    while True:
-        if resolved_home is not None and cur == resolved_home:
-            return None
-        xxn_dir = cur / ".xxn-loop"
-        if (xxn_dir / "preferences.yaml").is_file() or (xxn_dir / "hints.md").is_file():
-            return cur
-        if (cur / ".git").exists():
-            return None
-        parent = cur.parent
-        if parent == cur:
-            return None
-        cur = parent
 
 
 def resolve_repo_dir_for_issue(
@@ -599,6 +576,29 @@ def resolve_patrol_grace_seconds_for_issue(
     return layered.explicit_patrol_grace_seconds if layered.explicit_patrol_grace_seconds is not None else fallback
 
 
+def resolve_patrol_grace_seconds_map(
+    config: Mapping[str, Any],
+    issue_refs: Sequence[str],
+    *,
+    ignore_grace: bool = False,
+    loop_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, int]:
+    """Pre-resolve and validate `patrol.grace_seconds` for all target issues (deduped by repo) before patrol writes."""
+    if ignore_grace:
+        return {ref: 0 for ref in issue_refs}
+    by_repo: dict[str, int] = {}
+    out: dict[str, int] = {}
+    for ref in issue_refs:
+        repo_key = ref.rsplit("#", 1)[0].strip() if "#" in ref else ""
+        if repo_key not in by_repo:
+            by_repo[repo_key] = resolve_patrol_grace_seconds_for_issue(
+                config, ref, ignore_grace=False, loop_home=loop_home, env=env
+            )
+        out[ref] = by_repo[repo_key]
+    return out
+
+
 def apply_plan_defaults(
     meta: Mapping[str, Any],
     *,
@@ -837,17 +837,14 @@ def cmd_config(args: argparse.Namespace) -> int:
                     _append_unique(config_errors, f"config file not found: {active_json_path}")
 
             if isinstance(explicit_repo_arg, str) and explicit_repo_arg.strip():
-                check_targets: list[tuple[str | None, Path | None]] = [(None, Path(explicit_repo_arg.strip()))]
+                resolved_repo = Path(explicit_repo_arg.strip())
+                check_targets: list[tuple[str | None, Path | None]] = [(None, resolved_repo)]
             else:
+                cwd_repo = _discover_repo_dir_from_cwd(cwd, home_path)
                 mapped_repos = discover_mapped_repo_dirs(active_json_data)
-                if mapped_repos:
-                    check_targets = [(rn, rp) for rn, rp in mapped_repos]
-                else:
-                    cwd_repo = resolve_repo_dir_for_issue(
-                        active_json_data, cwd=cwd, loop_home=resolved_home, discover_from_cwd=True
-                    )
-                    check_targets = [(None, cwd_repo)]
-            resolved_repo = check_targets[0][1] if len(check_targets) == 1 else None
+                merged = _merge_repo_targets(cwd_repo, mapped_repos)
+                check_targets = [(rn, rp) for rn, rp in merged] if merged else [(None, None)]
+                resolved_repo = cwd_repo if cwd_repo is not None else (mapped_repos[0][1] if len(mapped_repos) == 1 else None)
 
             eff_explicit_path = explicit_cfg_path if (config_explicit and active_json_data is not None) else None
             eff_discover_home = (not config_explicit) and (active_json_data is not None)
@@ -913,15 +910,9 @@ def cmd_config(args: argparse.Namespace) -> int:
     if isinstance(explicit_repo_arg, str) and explicit_repo_arg.strip():
         resolved_repo = Path(explicit_repo_arg.strip())
     else:
+        cwd_repo = _discover_repo_dir_from_cwd(cwd, home_path)
         mapped_repos = discover_mapped_repo_dirs(active_json_data)
-        if len(mapped_repos) == 1:
-            resolved_repo = mapped_repos[0][1]
-        elif len(mapped_repos) > 1:
-            resolved_repo = None
-        else:
-            resolved_repo = resolve_repo_dir_for_issue(
-                active_json_data, cwd=cwd, loop_home=resolved_home, discover_from_cwd=True
-            )
+        resolved_repo = cwd_repo if cwd_repo is not None else (mapped_repos[0][1] if len(mapped_repos) == 1 else None)
     layered = resolve_layered_config(
         loop_home=resolved_home,
         repo_dir=resolved_repo,

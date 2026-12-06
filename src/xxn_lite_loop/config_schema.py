@@ -737,6 +737,50 @@ def _unique_config_repos(config: Mapping[str, Any] | None) -> list[str]:
     return seen
 
 
+def _norm_path(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _discover_repo_dir_from_cwd(cwd: str | Path, loop_home: Path | None) -> Path | None:
+    cur = _norm_path(Path(cwd))
+    resolved_home = _norm_path(loop_home) if loop_home is not None else None
+    if resolved_home is not None and (cur == resolved_home or resolved_home in cur.parents):
+        return None
+    while True:
+        xxn_dir = cur / ".xxn-loop"
+        if (xxn_dir / "preferences.yaml").is_file() or (xxn_dir / "hints.md").is_file():
+            return cur
+        if (cur / ".git").exists():
+            return None
+        parent = cur.parent
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def _merge_repo_targets(
+    cwd_repo: Path | None,
+    mapped_repos: Sequence[tuple[str, Path]],
+) -> list[tuple[str | None, Path]]:
+    targets: list[tuple[str | None, Path]] = []
+    seen: set[Path] = set()
+    mapped_by_norm = {_norm_path(rp): rn for rn, rp in mapped_repos}
+    if cwd_repo is not None:
+        norm = _norm_path(cwd_repo)
+        seen.add(norm)
+        targets.append((mapped_by_norm.get(norm), cwd_repo))
+    for repo_name, repo_path in mapped_repos:
+        norm = _norm_path(repo_path)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        targets.append((repo_name, repo_path))
+    return targets
+
+
 def discover_mapped_repo_dirs(config_data: Mapping[str, Any] | None) -> list[tuple[str, Path]]:
     """Collect mapped `(repo_name, Path)` entries from `repo_dirs` and `repos_config.*.(local_path|path|dir)` in deterministic order."""
     if not isinstance(config_data, Mapping):
@@ -755,10 +799,7 @@ def discover_mapped_repo_dirs(config_data: Mapping[str, Any] | None) -> list[tup
         mapped = _lookup_repo_dir_in_config(config_data, name)
         if mapped is None:
             continue
-        try:
-            norm_path = mapped.resolve()
-        except OSError:
-            norm_path = mapped
+        norm_path = _norm_path(mapped)
         if norm_path in seen_paths:
             continue
         seen_paths.add(norm_path)
@@ -770,8 +811,9 @@ def validate_preferences_for_doctor(
     *,
     loop_home: str,
     config_data: Mapping[str, Any] | None = None,
+    cwd: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Validate personal `<loop_home>/preferences.yaml` and mapped repo `.xxn-loop/preferences.yaml` for `loop doctor`."""
+    """Validate personal `<loop_home>/preferences.yaml` and repo `.xxn-loop/preferences.yaml` for `loop doctor`."""
     local_home = None if (not loop_home or (os.name != "nt" and is_windows_style_path(loop_home))) else Path(loop_home)
     pref_path = (local_home / "preferences.yaml") if local_home is not None else None
     personal_exists = bool(pref_path is not None and pref_path.is_file())
@@ -782,17 +824,19 @@ def validate_preferences_for_doctor(
         except (ValidationError, ValueError, OSError) as exc:
             errors.append(str(exc))
 
+    cwd_repo = _discover_repo_dir_from_cwd(cwd, local_home) if cwd is not None else None
     checked_repos: list[dict[str, Any]] = []
-    for repo_name, repo_path in discover_mapped_repo_dirs(config_data):
+    for repo_name, repo_path in _merge_repo_targets(cwd_repo, discover_mapped_repo_dirs(config_data)):
         repo_pref = repo_path / ".xxn-loop" / "preferences.yaml"
         if not repo_pref.is_file():
             continue
+        label = repo_name or "cwd"
         try:
             load_preferences_file(repo_pref, scope="repo")
-            checked_repos.append({"repo": repo_name, "path": str(repo_pref), "ok": True})
+            checked_repos.append({"repo": label, "path": str(repo_pref), "ok": True})
         except (ValidationError, ValueError, OSError) as exc:
-            errors.append(f"[{repo_name}] {exc}")
-            checked_repos.append({"repo": repo_name, "path": str(repo_pref), "ok": False, "error": str(exc)})
+            errors.append(f"[{repo_name}] {exc}" if repo_name else str(exc))
+            checked_repos.append({"repo": label, "path": str(repo_pref), "ok": False, "error": str(exc)})
 
     result: dict[str, Any] = {
         "name": "preferences",

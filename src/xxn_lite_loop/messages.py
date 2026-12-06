@@ -107,9 +107,14 @@ def load_hints(
             resolved = path.resolve()
         except OSError:
             resolved = path
-        if resolved in seen or not path.is_file():
+        if resolved in seen:
             return
-        text = path.read_text(encoding="utf-8").strip()
+        try:
+            if not path.is_file():
+                return
+            text = path.read_text(encoding="utf-8").strip()
+        except (UnicodeDecodeError, OSError):
+            return
         if not text:
             return
         seen.add(resolved)
