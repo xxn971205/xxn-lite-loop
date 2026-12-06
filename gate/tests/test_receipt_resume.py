@@ -920,8 +920,8 @@ class TestReceiptResume(unittest.TestCase):
         def _patch_tamper_after_design_comment(live: FakeForge, stack: ExitStack) -> None:
             orig_add = live.add_comment
 
-            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
-                res = orig_add(ref, author, body)
+            def _add(ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
+                res = orig_add(ref, body, author=author, created_at=created_at)
                 if "design:v1" in body:
                     live.update_issue(ref, body=FULL_DESIGN_MD + "\n封口前外部私改正文\n")
                 return res
@@ -1084,12 +1084,12 @@ class TestReceiptResume(unittest.TestCase):
             orig_get = live.get_issue
             state = {"persisted": False}
 
-            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+            def _add(ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
                 if "receipt:6#1" in body and not state["persisted"]:
-                    orig_add(ref, author, body)
+                    orig_add(ref, body, author=author, created_at=created_at)
                     state["persisted"] = True
                     raise ForgeNetworkError("response dropped after persisting receipt:6#1", sent=True)
-                return orig_add(ref, author, body)
+                return orig_add(ref, body, author=author, created_at=created_at)
 
             def _get(ref: str) -> dict[str, Any]:
                 if state["persisted"]:
@@ -1172,12 +1172,12 @@ class TestReceiptResume(unittest.TestCase):
             orig_get = live.get_issue
             state = {"dropped": False}
 
-            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+            def _add(ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
                 if "receipt:3.1#1" in body and not state["dropped"]:
-                    orig_add(ref, author, body)
+                    orig_add(ref, body, author=author, created_at=created_at)
                     state["dropped"] = True
                     raise ForgeNetworkError("dropped after persist", sent=True)
-                return orig_add(ref, author, body)
+                return orig_add(ref, body, author=author, created_at=created_at)
 
             def _get(ref: str) -> dict[str, Any]:
                 if state["dropped"]:
@@ -1219,8 +1219,8 @@ class TestReceiptResume(unittest.TestCase):
             orig_add = live.add_comment
             state = {"tampered": False}
 
-            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
-                res = orig_add(ref, author, body)
+            def _add(ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
+                res = orig_add(ref, body, author=author, created_at=created_at)
                 if "review:3.1#1-r2" in body and not state["tampered"]:
                     state["tampered"] = True
                     live.update_comment(ref, r1_cid, "plain edited comment without loop block")
@@ -1246,12 +1246,12 @@ class TestReceiptResume(unittest.TestCase):
             orig_get = live.get_issue
             state = {"dropped": False}
 
-            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+            def _add(ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
                 if "receipt:3.1#1" in body and not state["dropped"]:
-                    orig_add(ref, author, body)
+                    orig_add(ref, body, author=author, created_at=created_at)
                     state["dropped"] = True
                     raise ForgeNetworkError("dropped", sent=True)
-                return orig_add(ref, author, body)
+                return orig_add(ref, body, author=author, created_at=created_at)
 
             def _get(ref: str) -> dict[str, Any]:
                 if state["dropped"]:
@@ -1308,12 +1308,12 @@ class TestReceiptResume(unittest.TestCase):
             orig_get = live.get_issue
             state = {"dropped": False}
 
-            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+            def _add(ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
                 if "design:v1" in body and not state["dropped"]:
-                    orig_add(ref, author, body)
+                    orig_add(ref, body, author=author, created_at=created_at)
                     state["dropped"] = True
                     raise ForgeNetworkError("response dropped", sent=True)
-                return orig_add(ref, author, body)
+                return orig_add(ref, body, author=author, created_at=created_at)
 
             def _get(ref: str) -> dict[str, Any]:
                 if state["dropped"]:
@@ -1394,11 +1394,11 @@ class TestReceiptResume(unittest.TestCase):
             orig_get = live.get_issue
             state = {"dropped": False}
 
-            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+            def _add(ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
                 if "review:3.1#1-r2" in body and not state["dropped"]:
                     state["dropped"] = True
                     raise ForgeNetworkError("r2 post timeout", sent=True)
-                return orig_add(ref, author, body)
+                return orig_add(ref, body, author=author, created_at=created_at)
 
             def _get(ref: str) -> dict[str, Any]:
                 if state["dropped"]:

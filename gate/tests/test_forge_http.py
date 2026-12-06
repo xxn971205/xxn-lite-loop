@@ -1,0 +1,996 @@
+"""Offline unit & integration tests for forge_http transport, B6/B7 guards, and PR 1A wiring fixes."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop import commands_session as cs_mod  # noqa: E402
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.engine import compute_labels, default_baseline_branch, default_workdir, fold_issue  # noqa: E402
+from xxn_lite_loop.forge import (  # noqa: E402
+    ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeError,
+    ForgeNetworkError, ForgeNotFoundError, ForgeRateLimitError, HostSessionStore, UnavailableHostSessionStore,
+)
+from xxn_lite_loop.forge_http import (  # noqa: E402
+    CliHttpClient, HttpApiResponse, assert_authenticated_owner, classify_http_error,
+    compute_loop_label_delta, extract_next_page_path, is_loop_label, paginate_json_list,
+    parse_include_stdout, parse_json_safe, parse_server_date_second, redact_secrets,
+    validate_repo_slug, validate_write_json_response,
+)
+from xxn_lite_loop.receipt_intent import ReceiptIntentStore  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
+from xxn_lite_loop.write_ops import CommitStageError, _sync_labels_and_ledger, record_entry  # noqa: E402
+
+
+def _http_bytes(status_line: str, headers: dict[str, str] | list[tuple[str, str]], body: Any, *, sep: str = "\r\n") -> bytes:
+    items = headers.items() if isinstance(headers, dict) else headers
+    head_lines = [status_line, *(f"{k}: {v}" for k, v in items)]
+    body_str = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+    return (sep.join(head_lines) + sep + sep + body_str).encode("utf-8")
+
+
+def _completed(cmd: Sequence[str], *, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.CompletedProcess(list(cmd), returncode, stdout=stdout, stderr=stderr)
+
+
+class TestForgeHttpParsingAndErrors(unittest.TestCase):
+    def test_parse_include_stdout_crlf_lf_chained_100_3xx_and_multi_link(self) -> None:
+        raw_100 = (
+            "HTTP/1.1 100 Continue\r\n\r\n"
+            "HTTP/2.0 201 Created\r\n"
+            "Date: Sun, 06 Dec 2026 10:15:30 GMT\r\n"
+            "Link: <https://api.github.com/repos/o/r/issues?page=2>; rel=\"next\"\r\n"
+            "Link: <https://api.github.com/repos/o/r/issues?page=5>; rel=\"last\"\r\n"
+            "\r\n"
+            '{"id": 42}'
+        )
+        code, hdrs, body = parse_include_stdout(raw_100)
+        self.assertEqual(code, 201)
+        self.assertEqual(parse_json_safe(body), {"id": 42})
+        self.assertIn('rel="next"', hdrs["link"])
+        self.assertIn('rel="last"', hdrs["link"])
+        self.assertEqual(parse_server_date_second(hdrs), 1796552130)
+
+        raw_302_lf = (
+            "HTTP/1.1 302 Found\nLocation: https://api.github.com/repositories/9/issues\n\n"
+            "HTTP/2.0 200 OK\nContent-Type: application/json\n\n"
+            '[{"id": 1}]'
+        )
+        code2, hdrs2, body2 = parse_include_stdout(raw_302_lf)
+        self.assertEqual(code2, 200)
+        self.assertEqual(hdrs2["content-type"], "application/json")
+        self.assertEqual(parse_json_safe(body2), [{"id": 1}])
+
+        raw_standalone_302 = "HTTP/1.1 302 Found\r\nLocation: https://example.com\r\n\r\nRedirecting"
+        code3, _, body3 = parse_include_stdout(raw_standalone_302)
+        self.assertEqual(code3, 302)
+        self.assertEqual(body3, "Redirecting")
+
+        self.assertIsNone(parse_server_date_second({}))
+        self.assertIsNone(parse_server_date_second({"date": "not-a-date"}))
+        self.assertIsNone(parse_json_safe(""))
+        self.assertIsNone(parse_json_safe('{"truncated":'))
+
+    def test_all_five_forge_error_classes_cli_not_found_and_author_mismatch(self) -> None:
+        err_missing = classify_http_error(
+            "github", HttpApiResponse(None, {}, "", None, 127, "gh: not found", cli_not_found=True)
+        )
+        self.assertIs(type(err_missing), ForgeError)
+        self.assertEqual(err_missing.code, "cli_not_found")
+        self.assertFalse(err_missing.retryable)
+
+        err_401 = classify_http_error(
+            "github", HttpApiResponse(401, {}, '{"message":"Bad credentials"}', {"message": "Bad credentials"}, 1, "")
+        )
+        self.assertIsInstance(err_401, ForgeAuthError)
+        self.assertFalse(err_401.retryable)
+
+        err_404 = classify_http_error(
+            "gitlab", HttpApiResponse(404, {}, '{"message":"404 Not Found"}', {"message": "404 Not Found"}, 1, "")
+        )
+        self.assertIsInstance(err_404, ForgeNotFoundError)
+        self.assertIsInstance(err_404, KeyError)
+
+        for status in (405, 406, 409, 422):
+            with self.subTest(status=status):
+                err_c = classify_http_error(
+                    "github", HttpApiResponse(status, {}, '{"message":"conflict"}', {"message": "conflict"}, 1, "")
+                )
+                self.assertIsInstance(err_c, ForgeConflictError)
+                self.assertFalse(err_c.retryable)
+
+        err_429 = classify_http_error(
+            "github", HttpApiResponse(429, {"retry-after": "60"}, '{"message":"slow down"}', {"message": "slow down"}, 1, "")
+        )
+        self.assertIsInstance(err_429, ForgeRateLimitError)
+        self.assertTrue(err_429.retryable)
+        self.assertIs(err_429.sent, False)
+
+        err_503 = classify_http_error(
+            "gitlab", HttpApiResponse(503, {}, "Service Unavailable", None, 1, "")
+        )
+        self.assertIsInstance(err_503, ForgeNetworkError)
+        self.assertTrue(err_503.retryable)
+        self.assertIsNone(err_503.sent)
+
+        mm = ForgeAuthorMismatchError(
+            "author mismatch", landed_comment_id=99, expected_author="alice", actual_author="bob"
+        )
+        self.assertIsInstance(mm, ForgeAuthorMismatchError)
+        self.assertIsInstance(mm, ForgeAuthError)
+        self.assertIsInstance(mm, ForgeError)
+        self.assertEqual(mm.code, "author_mismatch")
+        self.assertFalse(mm.retryable)
+        self.assertEqual(mm.landed_comment_id, 99)
+        self.assertEqual(mm.expected_author, "alice")
+        self.assertEqual(mm.actual_author, "bob")
+
+    def test_http_403_auth_vs_secondary_rate_limit_split(self) -> None:
+        auth_403 = classify_http_error(
+            "github",
+            HttpApiResponse(403, {"x-ratelimit-remaining": "4999"}, '{"message":"Resource not accessible"}', {"message": "Resource not accessible"}, 1, ""),
+        )
+        self.assertIsInstance(auth_403, ForgeAuthError)
+        self.assertNotIsInstance(auth_403, ForgeRateLimitError)
+
+        for label, hdrs, body in (
+            ("retry-after", {"retry-after": "30"}, {"message": "Forbidden"}),
+            ("x-ratelimit-remaining-0", {"x-ratelimit-remaining": "0"}, {"message": "Forbidden"}),
+            ("ratelimit-remaining-0", {"ratelimit-remaining": "0"}, {"message": "Forbidden"}),
+            ("secondary-text", {}, {"message": "You have exceeded a secondary rate limit"}),
+        ):
+            with self.subTest(case=label):
+                rl = classify_http_error(
+                    "github",
+                    HttpApiResponse(403, hdrs, json.dumps(body), body, 1, ""),
+                )
+                self.assertIsInstance(rl, ForgeRateLimitError)
+                self.assertIs(rl.sent, False)
+
+    def test_conservative_sent_tristate_and_local_unauth(self) -> None:
+        for stderr in (
+            "Get https://api.github.com/user: dial tcp: lookup api.github.com: no such host",
+            "Post https://api.github.com/x: dial tcp 127.0.0.1:443: connect: connection refused",
+            "Post https://api.github.com/x: proxyconnect tcp: dial tcp 127.0.0.1:7890: i/o timeout",
+            "Post https://api.github.com/x: tls: handshake failure",
+            "Post https://api.github.com/x: x509: certificate signed by unknown authority",
+        ):
+            with self.subTest(pre_send=stderr):
+                err = classify_http_error("github", HttpApiResponse(None, {}, "", None, 1, stderr))
+                self.assertIsInstance(err, ForgeNetworkError)
+                self.assertIs(err.sent, False)
+
+        for stderr in (
+            "Post https://api.github.com/x: read tcp 10.0.0.1:50000->140.82.121.6:443: i/o timeout",
+            "Post https://api.github.com/x: context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+            "Post https://api.github.com/x: net/http: timeout awaiting response headers",
+        ):
+            with self.subTest(post_send=stderr):
+                err = classify_http_error("github", HttpApiResponse(None, {}, "", None, 1, stderr))
+                self.assertIsInstance(err, ForgeNetworkError)
+                self.assertIs(err.sent, True)
+
+        for resp in (
+            HttpApiResponse(None, {}, "", None, 1, 'Post "https://api.github.com/x": EOF'),
+            HttpApiResponse(None, {}, "", None, 1, "read tcp 10.0.0.1:1->1.2.3.4:443: read: connection reset by peer"),
+            HttpApiResponse(None, {}, "", None, 1, "write tcp 10.0.0.1:1->1.2.3.4:443: broken pipe"),
+            HttpApiResponse(None, {}, "", None, -1, "timed out after 30.0s", timed_out=True),
+            HttpApiResponse(502, {}, "Bad Gateway", None, 1, ""),
+        ):
+            with self.subTest(unknown=resp.stderr or resp.status):
+                err = classify_http_error("github", resp)
+                self.assertIsInstance(err, ForgeNetworkError)
+                self.assertIsNone(err.sent)
+
+        unauth_gh = classify_http_error("github", HttpApiResponse(None, {}, "", None, 4, "To get started with GitHub CLI"))
+        self.assertIsInstance(unauth_gh, ForgeAuthError)
+        unauth_gl = classify_http_error("gitlab", HttpApiResponse(None, {}, "", None, 1, "no token found, run glab auth login"))
+        self.assertIsInstance(unauth_gl, ForgeAuthError)
+
+    def test_b6_write_response_guard_and_strict_204_allowlist(self) -> None:
+        ok = validate_write_json_response(
+            "github",
+            HttpApiResponse(201, {}, '{"id": 10, "merged": false}', {"id": 10, "merged": False}, 0, ""),
+            required_keys=("id", "merged"),
+        )
+        self.assertEqual(ok, {"id": 10, "merged": False})
+
+        self.assertIsNone(
+            validate_write_json_response(
+                "github", HttpApiResponse(204, {}, "", None, 0, ""), allow_empty_204=True
+            )
+        )
+
+        bad_cases = [
+            ("empty_200_with_allow_empty_204", HttpApiResponse(200, {}, "", None, 0, ""), (), True),
+            ("truncated_201", HttpApiResponse(201, {}, '{"id": 12', None, 0, ""), ("id",), False),
+            ("empty_object_200_missing_id", HttpApiResponse(200, {}, "{}", {}, 0, ""), ("id",), False),
+            ("empty_object_200_missing_merged", HttpApiResponse(200, {}, "{}", {}, 0, ""), ("merged",), False),
+            ("empty_object_200_missing_state", HttpApiResponse(200, {}, "{}", {}, 0, ""), ("state",), False),
+            ("2xx_nonzero_exit", HttpApiResponse(201, {}, '{"id": 12}', {"id": 12}, 1, "stream broken"), ("id",), False),
+        ]
+        for label, resp, req_keys, allow_204 in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ForgeNetworkError) as cm:
+                    validate_write_json_response("github", resp, required_keys=req_keys, allow_empty_204=allow_204)
+                self.assertIs(cm.exception.sent, True)
+
+
+class TestForgeHttpClientAndPagination(unittest.TestCase):
+    def test_large_utf8_cjk_hidden_block_via_stdin_and_token_pinning_redaction(self) -> None:
+        captured: dict[str, Any] = {}
+        pinned = "ghp_MySuperSecretPinnedToken123456"
+        huge_body = "中文内容测试\n" * 2000 + '<!-- loop:v1 {"kind":"receipt","key":"receipt:3.1#1"} -->'
+        self.assertGreater(len(huge_body.encode("utf-8")), 16 * 1024)
+
+        def fake_runner(cmd: Sequence[str], *, input: bytes | None = None, env: dict[str, str] | None = None, **_: Any) -> subprocess.CompletedProcess[bytes]:
+            captured["cmd"] = list(cmd)
+            captured["input"] = input
+            captured["env"] = dict(env or {})
+            return _completed(cmd, stdout=_http_bytes("HTTP/2.0 201 Created", {}, {"id": 77}))
+
+        client = CliHttpClient("github", "github.com", pinned_token=pinned, runner=fake_runner, base_env={"PATH": "/usr/bin"})
+        res = client.write_json("POST", "repos/o/r/issues/1/comments", json_body={"body": huge_body}, required_keys=("id",))
+        self.assertEqual(res, {"id": 77})
+        self.assertIn("--input", captured["cmd"])
+        self.assertIn("Content-Type: application/json", captured["cmd"])
+        self.assertNotIn(huge_body, " ".join(captured["cmd"]))
+        self.assertNotIn(pinned, " ".join(captured["cmd"]))
+        self.assertEqual(captured["env"]["NO_COLOR"], "1")
+        self.assertEqual(captured["env"]["GH_TOKEN"], pinned)
+        self.assertNotIn("GH_ENTERPRISE_TOKEN", captured["env"])
+        self.assertEqual(json.loads(captured["input"].decode("utf-8"))["body"], huge_body)
+
+        # N3: custom Content-Type (case-insensitive) is not duplicated; GET without json_body omits Content-Type
+        custom_cmd: list[str] = []
+        custom_client = CliHttpClient(
+            "github", "github.com", pinned_token=pinned, base_env={},
+            runner=lambda cmd, **_: (custom_cmd.extend(cmd), _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"ok": True})))[1],
+        )
+        custom_client.request("PATCH", "repos/o/r/issues/1", json_body={"body": "x"}, headers={"content-type": "application/merge-patch+json"})
+        ct_headers = [custom_cmd[i + 1] for i in range(len(custom_cmd) - 1) if custom_cmd[i] == "-H" and custom_cmd[i + 1].lower().startswith("content-type:")]
+        self.assertEqual(ct_headers, ["content-type: application/merge-patch+json"])
+        custom_cmd.clear()
+        custom_client.request("GET", "user")
+        self.assertFalse(any(a.lower().startswith("content-type:") for a in custom_cmd))
+
+        # B1: GHE injects ONLY GH_ENTERPRISE_TOKEN (never touches GH_TOKEN); GitLab injects GITLAB_TOKEN
+        ghe_env: dict[str, str] = {}
+        ghe = CliHttpClient(
+            "github", "ghe.internal", pinned_token="ghp_GheToken98765", base_env={"GH_TOKEN": "ghp_PublicStayIntact"},
+            runner=lambda cmd, env=None, **_: (ghe_env.update(env or {}), _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"login": "alice"})))[1],
+        )
+        self.assertEqual(ghe.get_json("user"), {"login": "alice"})
+        self.assertEqual(ghe_env["GH_ENTERPRISE_TOKEN"], "ghp_GheToken98765")
+        self.assertEqual(ghe_env["GH_TOKEN"], "ghp_PublicStayIntact")
+
+        gl_env: dict[str, str] = {}
+        gl = CliHttpClient(
+            "gitlab", "gitlab.internal", pinned_token="glpat-GitLabSecret999", base_env={},
+            runner=lambda cmd, env=None, **_: (gl_env.update(env or {}), _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"username": "alice"})))[1],
+        )
+        self.assertEqual(gl.get_json("user"), {"username": "alice"})
+        self.assertEqual(gl_env["GITLAB_TOKEN"], "glpat-GitLabSecret999")
+
+        # Secret redaction in stderr and exception messages
+        raw_leak = (
+            f"failed with {pinned} and ghp_OtherToken99999 and github_pat_11ABCDEF1234 "
+            f"and glpat-SecretLabToken12 and Authorization: Bearer eyJsecret.jwt "
+            f"and Private-Token: gl_priv_999 and https://alice:s3cr3t@gitlab.internal/api"
+        )
+        scrubbed = redact_secrets(raw_leak, extra_secrets=[pinned])
+        for secret in (pinned, "ghp_OtherToken99999", "github_pat_11ABCDEF1234", "glpat-SecretLabToken12", "eyJsecret.jwt", "gl_priv_999", "s3cr3t"):
+            self.assertNotIn(secret, scrubbed)
+
+        leak_client = CliHttpClient(
+            "github", "github.com", pinned_token=pinned, base_env={},
+            runner=lambda cmd, **_: _completed(cmd, stdout=_http_bytes("HTTP/2.0 401 Unauthorized", {}, {"message": f"bad {pinned}"}), stderr=f"Bearer {pinned}", returncode=1),
+        )
+        with self.assertRaises(ForgeAuthError) as cm:
+            leak_client.get_json("user")
+        self.assertNotIn(pinned, str(cm.exception))
+
+        # FileNotFoundError & TimeoutExpired handling in CliHttpClient.request
+        missing_cli = CliHttpClient("gitlab", "gitlab.internal", base_env={}, runner=lambda *_, **__: (_ for _ in ()).throw(FileNotFoundError("no glab")))
+        with self.assertRaises(ForgeError) as cm_nf:
+            missing_cli.get_json("user")
+        self.assertEqual(cm_nf.exception.code, "cli_not_found")
+
+        timeout_cli = CliHttpClient(
+            "github", "github.com", pinned_token=pinned, base_env={},
+            runner=lambda cmd, **_: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 1.0, stderr=f"stuck with {pinned}".encode("utf-8"))),
+        )
+        with self.assertRaises(ForgeNetworkError) as cm_to:
+            timeout_cli.get_json("user")
+        self.assertIsNone(cm_to.exception.sent)
+        self.assertNotIn(pinned, str(cm_to.exception))
+
+    def test_resolve_pinned_token_env_and_local_cli_fallback(self) -> None:
+        self.assertEqual(CliHttpClient.resolve_pinned_token("github", "github.com", env={"GH_TOKEN": "ghp_envtok123"}), "ghp_envtok123")
+        self.assertEqual(CliHttpClient.resolve_pinned_token("gitlab", "gitlab.internal", env={"GITLAB_TOKEN": "glpat-envtok123"}), "glpat-envtok123")
+
+        # B1: strict host credential isolation across github.com, *.ghe.com (GHE Cloud), and GHE Server
+        gh_calls: list[tuple[list[str], dict[str, str]]] = []
+        def gh_runner(cmd: Sequence[str], env: Mapping[str, str] | None = None, **_: Any) -> subprocess.CompletedProcess[bytes]:
+            gh_calls.append((list(cmd), dict(env or {})))
+            return _completed(cmd, stdout=b"ghp_corp_yyy\n")
+
+        shared_env = {"GH_TOKEN": "ghp_public_xxx", "GITHUB_TOKEN": "ghp_public_2"}
+        ent_tok = CliHttpClient.resolve_pinned_token("github", "ghe.corp.com", env=shared_env, runner=gh_runner)
+        self.assertEqual(ent_tok, "ghp_corp_yyy")
+        self.assertEqual(gh_calls[0][0], ["gh", "auth", "token", "--hostname", "ghe.corp.com"])
+        self.assertNotIn("GH_TOKEN", gh_calls[0][1])
+        self.assertNotIn("GITHUB_TOKEN", gh_calls[0][1])
+        ent_call_env: dict[str, str] = {}
+        ent_client = CliHttpClient(
+            "github", "ghe.corp.com", pinned_token=ent_tok, base_env=shared_env,
+            runner=lambda cmd, env=None, **_: (ent_call_env.update(env or {}), _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"login": "corp"})))[1],
+        )
+        self.assertEqual(ent_client.get_json("user"), {"login": "corp"})
+        self.assertEqual(ent_call_env["GH_ENTERPRISE_TOKEN"], "ghp_corp_yyy")
+        self.assertEqual(ent_call_env["GH_TOKEN"], "ghp_public_xxx")
+
+        # GHE Cloud (*.ghe.com): fallback lookup strips public GH_TOKEN; request injects pinned token into GH_TOKEN (what gh reads)
+        self.assertEqual(CliHttpClient.resolve_pinned_token("github", "api.acme.ghe.com", env=shared_env, runner=gh_runner), "ghp_corp_yyy")
+        self.assertEqual(gh_calls[1][0], ["gh", "auth", "token", "--hostname", "acme.ghe.com"])
+        self.assertNotIn("GH_TOKEN", gh_calls[1][1])
+        coexist_env = {"GH_TOKEN": "ghp_public_xxx", "GITHUB_TOKEN": "ghp_public_2", "GH_ENTERPRISE_TOKEN": "ghp_ent_zzz"}
+        self.assertEqual(CliHttpClient.resolve_pinned_token("github", "github.com", env=coexist_env), "ghp_public_xxx")
+        self.assertEqual(CliHttpClient.resolve_pinned_token("github", "acme.ghe.com", env=coexist_env), "ghp_ent_zzz")
+        cloud_env: dict[str, str] = {}
+        cloud_client = CliHttpClient("github", "acme.ghe.com", pinned_token="ghp_ent_zzz", base_env=coexist_env, runner=lambda cmd, env=None, **_: (cloud_env.update(env or {}), _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"login": "ent"})))[1])
+        self.assertEqual((cloud_client.get_json("user"), cloud_env["GH_TOKEN"]), ({"login": "ent"}, "ghp_ent_zzz"))
+        self.assertNotIn("GITHUB_TOKEN", cloud_env)
+        unpinned_cloud_env = CliHttpClient("github", "acme.ghe.com", pinned_token=None, base_env=shared_env)._build_env()
+        self.assertFalse("GH_TOKEN" in unpinned_cloud_env or "GITHUB_TOKEN" in unpinned_cloud_env)
+        pub_call_env = CliHttpClient("github", "github.com", pinned_token="ghp_public_xxx", base_env=coexist_env)._build_env()
+        self.assertEqual((pub_call_env["GH_TOKEN"], pub_call_env["GH_ENTERPRISE_TOKEN"]), ("ghp_public_xxx", "ghp_ent_zzz"))
+        self.assertNotIn("GITHUB_TOKEN", pub_call_env)
+
+        seen_cmds: list[list[str]] = []
+        def runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            seen_cmds.append(list(cmd))
+            return _completed(cmd, stdout=b"glpat-from-config\n")
+
+        tok = CliHttpClient.resolve_pinned_token("gitlab", "gitlab.internal", env={}, runner=runner)
+        self.assertEqual(tok, "glpat-from-config")
+        self.assertEqual(seen_cmds, [["glab", "config", "get", "token", "--host", "gitlab.internal"]])
+
+        self.assertIsNone(
+            CliHttpClient.resolve_pinned_token(
+                "github", "github.com", env={}, runner=lambda *_, **__: (_ for _ in ()).throw(FileNotFoundError("no gh"))
+            )
+        )
+
+    def test_ghe_cloud_api_host_and_slash_normalized_pagination_loop_guard(self) -> None:
+        # B4: <tenant>.ghe.com -> api.<tenant>.ghe.com; api.<tenant>.ghe.com normalizes --hostname to <tenant>.ghe.com
+        ghe_cloud = CliHttpClient("github", "acme.ghe.com", base_env={})
+        self.assertEqual(ghe_cloud.expected_api_host, "api.acme.ghe.com")
+        seen_api_cmd: list[str] = []
+        api_prefixed = CliHttpClient(
+            "github", "api.acme.ghe.com", base_env={},
+            runner=lambda cmd, **_: (seen_api_cmd.extend(cmd), _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"ok": True})))[1],
+        )
+        self.assertEqual(api_prefixed.host, "acme.ghe.com")
+        self.assertEqual(api_prefixed.expected_api_host, "api.acme.ghe.com")
+        self.assertEqual(api_prefixed.get_json("user"), {"ok": True})
+        self.assertEqual(seen_api_cmd[seen_api_cmd.index("--hostname") + 1], "acme.ghe.com")
+        self.assertEqual(CliHttpClient("github", "ghe.corp.com", base_env={}).expected_api_host, "ghe.corp.com")
+        pages = {
+            "repos/o/r/issues?page=1": HttpApiResponse(
+                200, {"link": '<https://api.acme.ghe.com/repos/o/r/issues?page=2>; rel="next"'}, "[1]", [1], 0, ""
+            ),
+            "repos/o/r/issues?page=2": HttpApiResponse(200, {}, "[2]", [2], 0, ""),
+        }
+        self.assertEqual(
+            paginate_json_list(lambda ep: pages[ep], platform="github", endpoint="repos/o/r/issues?page=1", expected_api_host=ghe_cloud.expected_api_host),
+            [1, 2],
+        )
+        with self.assertRaises(ForgeError) as cm_tenant:
+            extract_next_page_path(
+                "github", {"link": '<https://api.evil.ghe.com/repos/o/r/issues?page=2>; rel="next"'},
+                ghe_cloud.expected_api_host, "repos/o/r/issues?page=1",
+            )
+        self.assertEqual(cm_tenant.exception.code, "pagination_host_mismatch")
+
+        # B5: leading/trailing slash loop guard (both directions, never fires 2nd page)
+        for start_ep, link_url in (("/repos/o/r/issues/?page=1", "https://api.github.com/repos/o/r/issues?page=1"), ("repos/o/r/issues?page=1", "https://api.github.com/repos/o/r/issues/?page=1")):
+            with self.subTest(start_ep=start_ep, link_url=link_url):
+                calls = {"n": 0}
+                def fetch(_ep: str) -> HttpApiResponse:
+                    calls["n"] += 1
+                    return HttpApiResponse(200, {"link": f'<{link_url}>; rel="next"'}, "[42]", [42], 0, "")
+                with self.assertRaises(ForgeError) as cm_loop:
+                    paginate_json_list(fetch, platform="github", endpoint=start_ep, expected_api_host="api.github.com")
+                self.assertEqual((cm_loop.exception.code, calls["n"]), ("pagination_loop", 1))
+
+    def test_manual_pagination_github_gitlab_and_all_failure_modes(self) -> None:
+        # GitHub multi-page with repositories/<id> rewrite, arbitrary Link param order & unquoted rel=next
+        gh_pages = {
+            "repos/o/r/issues/4/comments?per_page=2": HttpApiResponse(
+                200,
+                {"link": '<https://api.github.com/repositories/98765/issues/4/comments?per_page=2&page=2>; title="p2"; rel="next", <https://api.github.com/repositories/98765/issues/4/comments?per_page=2&page=3>; rel="last"'},
+                '[{"id":1},{"id":2}]', [{"id": 1}, {"id": 2}], 0, "",
+            ),
+            "repositories/98765/issues/4/comments?per_page=2&page=2": HttpApiResponse(
+                200,
+                {"link": "<https://api.github.com/repositories/98765/issues/4/comments?per_page=2&page=3>; rel=next"},
+                '[{"id":3}]', [{"id": 3}], 0, "",
+            ),
+            "repositories/98765/issues/4/comments?per_page=2&page=3": HttpApiResponse(
+                200,
+                {"link": '<https://api.github.com/repositories/98765/issues/4/comments?per_page=2&page=2>; rel="prev"'},
+                '[{"id":4}]', [{"id": 4}], 0, "",
+            ),
+        }
+        all_gh = paginate_json_list(
+            lambda ep: gh_pages[ep],
+            platform="github",
+            endpoint="repos/o/r/issues/4/comments?per_page=2",
+            expected_api_host="api.github.com",
+        )
+        self.assertEqual([x["id"] for x in all_gh], [1, 2, 3, 4])
+
+        # GitLab Link (/api/v4/ stripping) + X-Next-Page fallback
+        gl_pages = {
+            "projects/a%2Fb/issues/1/notes?per_page=2": HttpApiResponse(
+                200,
+                {"link": '<https://gitlab.internal/api/v4/projects/a%2Fb/issues/1/notes?per_page=2&page=2>; rel="next"'},
+                '[{"id":10}]', [{"id": 10}], 0, "",
+            ),
+            "projects/a%2Fb/issues/1/notes?per_page=2&page=2": HttpApiResponse(
+                200,
+                {"x-next-page": "3"},
+                '[{"id":11}]', [{"id": 11}], 0, "",
+            ),
+            "projects/a%2Fb/issues/1/notes?per_page=2&page=3": HttpApiResponse(
+                200,
+                {"x-next-page": ""},
+                '[{"id":12}]', [{"id": 12}], 0, "",
+            ),
+        }
+        all_gl = paginate_json_list(
+            lambda ep: gl_pages[ep],
+            platform="gitlab",
+            endpoint="projects/a%2Fb/issues/1/notes?per_page=2",
+            expected_api_host="gitlab.internal",
+        )
+        self.assertEqual([x["id"] for x in all_gl], [10, 11, 12])
+
+        # Cross-host / cross-scheme / wrong-port / embedded-cred rejection
+        for bad_link in (
+            '<https://evil.example.com/repos/o/r/issues?page=2>; rel="next"',
+            '<http://api.github.com/repos/o/r/issues?page=2>; rel="next"',
+            '<https://api.github.com:8443/repos/o/r/issues?page=2>; rel="next"',
+            '<https://user:pass@api.github.com/repos/o/r/issues?page=2>; rel="next"',
+        ):
+            with self.subTest(bad_origin=bad_link):
+                with self.assertRaises(ForgeError) as cm:
+                    extract_next_page_path("github", {"link": bad_link}, "api.github.com", "repos/o/r/issues")
+                self.assertEqual(cm.exception.code, "pagination_host_mismatch")
+
+        # Malformed rel=next (incl. non-numeric port N1) MUST raise pagination_malformed_link, NEVER return None
+        for malformed in (
+            '<>; rel="next"',
+            'https://api.github.com/repos/o/r/issues?page=2; rel="next"',
+            '<https://api.github.com/repos/o/r/issues?page=2; rel="next"',
+            '<not-a-url>; rel="next"',
+            '<https://api.github.com/repos/o/r/issues?page=2>; rel="next',
+            '<https://api.github.com:abc/repos/o/r/issues?page=2>; rel="next"',
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ForgeError) as cm:
+                    extract_next_page_path("github", {"link": malformed}, "api.github.com", "repos/o/r/issues")
+                self.assertEqual(cm.exception.code, "pagination_malformed_link")
+
+        # Invalid GitLab X-Next-Page
+        with self.assertRaises(ForgeError) as cm_x:
+            extract_next_page_path("gitlab", {"x-next-page": "0"}, "gitlab.internal", "projects/a%2Fb/issues")
+        self.assertEqual(cm_x.exception.code, "pagination_error")
+
+        # Loop detection
+        seen = {"repos/o/r/issues?page=1"}
+        with self.assertRaises(ForgeError) as cm_loop:
+            extract_next_page_path(
+                "github",
+                {"link": '<https://api.github.com/repos/o/r/issues?page=1>; rel="next"'},
+                "api.github.com",
+                "repos/o/r/issues?page=1",
+                seen_endpoints=seen,
+            )
+        self.assertEqual(cm_loop.exception.code, "pagination_loop")
+
+        # max_pages limit
+        with self.assertRaises(ForgeError) as cm_cap:
+            paginate_json_list(
+                lambda ep: HttpApiResponse(
+                    200,
+                    {"link": f'<https://api.github.com/repos/o/r/issues?page={int(ep.split("page=")[-1]) + 1}>; rel="next"'},
+                    "[1]", [1], 0, "",
+                ),
+                platform="github",
+                endpoint="repos/o/r/issues?page=1",
+                expected_api_host="api.github.com",
+                max_pages=2,
+            )
+        self.assertEqual(cm_cap.exception.code, "pagination_limit")
+
+        # Mid-page 500 aborts entire pagination (zero partial return)
+        calls = {"n": 0}
+        def mid_fail(_ep: str) -> HttpApiResponse:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return HttpApiResponse(200, {"link": '<https://api.github.com/repos/o/r/issues?page=2>; rel="next"'}, "[1]", [1], 0, "")
+            return HttpApiResponse(500, {}, "boom", None, 1, "server error")
+
+        with self.assertRaises(ForgeNetworkError):
+            paginate_json_list(mid_fail, platform="github", endpoint="repos/o/r/issues?page=1", expected_api_host="api.github.com")
+
+
+class TestPureHelpersAndUnavailableHostStore(unittest.TestCase):
+    def test_helpers_and_unavailable_host_session_store(self) -> None:
+        self.assertTrue(is_loop_label("loop"))
+        self.assertTrue(is_loop_label("loop:进行中"))
+        self.assertFalse(is_loop_label("looping"))
+        self.assertFalse(is_loop_label("priority:P0"))
+
+        to_add, to_remove = compute_loop_label_delta(
+            ["priority:P0", "loop", "loop:需求承接", "team:core"],
+            ["other:biz", "loop", "loop:阶段交付", "loop:等您"],
+        )
+        self.assertEqual(to_add, ["loop:等您", "loop:阶段交付"])
+        self.assertEqual(to_remove, ["loop:需求承接"])
+
+        self.assertEqual(validate_repo_slug("github", "octo-org/my.repo_1"), "octo-org/my.repo_1")
+        self.assertEqual(validate_repo_slug("gitlab", "group/sub-group/project.x"), "group/sub-group/project.x")
+        for plat, bad in (
+            ("github", "onlyone"),
+            ("github", "a/b/c"),
+            ("github", "a/../b"),
+            ("github", "a/ b"),
+            ("github", "/a/b"),
+            ("gitlab", "single"),
+            ("gitlab", "a//b"),
+            ("gitlab", "a/b\n"),
+            ("gitlab", "a\\b"),
+        ):
+            with self.subTest(plat=plat, bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_repo_slug(plat, bad)  # type: ignore[arg-type]
+
+        self.assertEqual(assert_authenticated_owner("alice", "alice"), "alice")
+        self.assertEqual(assert_authenticated_owner("alice", None), "alice")
+        with self.assertRaises(ForgeAuthError):
+            assert_authenticated_owner("", "alice")
+        with self.assertRaises(ForgeAuthError):
+            assert_authenticated_owner("bob", "alice")
+
+        store = UnavailableHostSessionStore("real backend has no host session store")
+        self.assertIsInstance(store, HostSessionStore)
+        self.assertIsNone(store.refresh())
+        snap = store.query_sessions()
+        self.assertIs(snap.trusted, False)
+        self.assertEqual(snap.sessions, {})
+        self.assertIn("real backend", snap.error)
+        self.assertIsNone(store.get_session("o/r#1:brief:1#1"))
+        self.assertFalse(store.is_session_running_on_host("o/r#1:brief:1#1"))
+        self.assertFalse(store.terminate_session("o/r#1:brief:1#1"))
+
+
+class _StrictProtocolForge:
+    """Delegate wrapping FakeForge that strictly enforces canonical Forge Protocol signatures."""
+
+    def __init__(self, inner: FakeForge) -> None:
+        self._inner = inner
+        self.self_hydrated_prs = inner.self_hydrated_prs
+        self.get_pr_calls: list[dict[str, Any]] = []
+        self.carry_over_calls: list[dict[str, Any]] = []
+        self.add_comment_calls: int = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def add_comment(self, issue_ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
+        self.add_comment_calls += 1
+        return self._inner.add_comment(issue_ref, body, author=author, created_at=created_at)
+
+    def get_pr(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        branch: str | None = None, base_branch: str | None = None, pr_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.get_pr_calls.append({"issue_ref": issue_ref, "ua": unit_attempt_key, "repo": repo, "branch": branch, "base_branch": base_branch, "pr_id": pr_id})
+        return self._inner.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, base_branch=base_branch, pr_id=pr_id)
+
+    def carry_over_pr(
+        self, issue_ref: str, from_ua_key: str, to_ua_key: str, *, repo: str | None = None, branch: str | None = None,
+    ) -> dict[str, Any] | None:
+        self.carry_over_calls.append({"issue_ref": issue_ref, "from": from_ua_key, "to": to_ua_key, "repo": repo, "branch": branch})
+        return self._inner.carry_over_pr(issue_ref, from_ua_key, to_ua_key, repo=repo, branch=branch)
+
+
+class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.home = self.root / ".xxn-loop"
+        for role in ("搭档", "调度", "巡检"):
+            (self.home / "roles" / role).mkdir(parents=True, exist_ok=True)
+        self.store_path = self.root / "store.json"
+        self.config_path = self.root / "config.json"
+        self.config: dict[str, Any] = {"owner": "alice", "repos": ["o/r"]}
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        self.forge = FakeForge(self.store_path)
+        self.wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
+        self.issue = self.forge.create_issue("o/r", "Wiring Test", "body", "alice", ["loop", "priority:P0", "team:core"])
+        self.issue_ref = self.issue["ref"]
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_compute_labels_and_fake_forge_preserve_business_labels_all_branches(self) -> None:
+        # 1) Regular branch
+        folded_reg = fold_issue(self.forge.get_issue(self.issue_ref), "alice")
+        lbls_reg = compute_labels(folded_reg)
+        self.assertIn("priority:P0", lbls_reg)
+        self.assertIn("team:core", lbls_reg)
+        self.assertIn("loop", lbls_reg)
+
+        # FakeForge.update_issue preserves existing business labels even if caller passes only loop:*
+        updated = self.forge.update_issue(self.issue_ref, labels=["loop", "loop:待复盘"])
+        self.assertIn("priority:P0", updated["labels"])
+        self.assertIn("team:core", updated["labels"])
+        self.assertIn("loop:待复盘", updated["labels"])
+
+        # 2) loop:待复盘 branch
+        folded_retro = fold_issue(self.forge.get_issue(self.issue_ref), "alice")
+        lbls_retro = compute_labels(folded_retro)
+        self.assertIn("priority:P0", lbls_retro)
+        self.assertIn("team:core", lbls_retro)
+        self.assertIn("loop:待复盘", lbls_retro)
+        self.assertIn("loop:采集分析复盘", lbls_retro)
+
+        # 3) loop:已结束 branch
+        self.forge.update_issue(self.issue_ref, labels=["loop", "loop:已结束"])
+        folded_ended = fold_issue(self.forge.get_issue(self.issue_ref), "alice")
+        lbls_ended = compute_labels(folded_ended)
+        self.assertEqual(lbls_ended, ["loop", "loop:已结束", "priority:P0", "team:core"])
+
+    def test_strict_protocol_add_comment_for_write_ops_and_receipt(self) -> None:
+        strict = _StrictProtocolForge(self.forge)
+        partner_dir = self.home / "roles" / "搭档"
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            res = record_entry(
+                strict, self.config, self.issue_ref, "run",
+                {"key": "run:1", "stage": "", "refs": [], "state": "on"},
+                "start run", cwd=str(partner_dir), write_log=self.wl,
+            )
+            self.assertEqual(res["status"], "新记")
+            _sync_labels_and_ledger(strict, self.issue_ref, "alice", write_log=self.wl)
+
+        # Verify record_entry catches ForgeAuthorMismatchError with landed_comment_id -> rc=4 + loop void
+        self.forge.inject_fault(
+            "add_comment", error="author_mismatch", persist_before_raise=True,
+            expected_author="alice", actual_author="evil-bob", message="returned author bob != alice",
+        )
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            with self.assertRaises(CommitStageError) as cm:
+                record_entry(
+                    strict, self.config, self.issue_ref, "run",
+                    {"key": "run:2", "stage": "", "refs": [], "state": "off"},
+                    "stop run", cwd=str(partner_dir), write_log=self.wl,
+                )
+        self.assertEqual(cm.exception.exit_code, 4)
+        self.assertEqual(len(cm.exception.landed_comment_ids), 1)
+        self.assertIn("loop void", cm.exception.recovery)
+
+    def _seed_stage_brief(self, issue: dict[str, Any], *, tier: str = "直行", with_run: bool = True) -> tuple[Path, str]:
+        ref = issue["ref"]
+        dispatch_dir, partner_dir = self.home / "roles" / "调度", self.home / "roles" / "搭档"
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            stage_dir = Path(str(default_workdir(issue, "3.1", 1, repos=["o/r"])))
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            record_entry(
+                self.forge, self.config, ref, "intake",
+                {"key": "intake:1", "stage": "", "refs": [], "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": []},
+                "intake", cwd=str(partner_dir), write_log=self.wl, skip_sync=True,
+            )
+            if with_run:
+                record_entry(
+                    self.forge, self.config, ref, "run",
+                    {"key": "run:1", "stage": "", "refs": [], "state": "on"},
+                    "go", cwd=str(partner_dir), write_log=self.wl, skip_sync=True,
+                )
+            record_entry(
+                self.forge, self.config, ref, "plan",
+                {
+                    "key": "plan:v1", "stage": "", "refs": [], "version": 1, "tier": tier,
+                    "gates": {"进入阶段交付": "自动", "进入环境验证": "自动"},
+                    "stages": [{"id": "3.1", "name": "实现", "task": "t", "done_when": ["d"], "repo": "o/r"}],
+                },
+                "plan", cwd=str(partner_dir), write_log=self.wl, skip_sync=True,
+            )
+            record_entry(
+                self.forge, self.config, ref, "brief",
+                {
+                    "key": "brief:3.1#1", "stage": "3.1", "attempt": 1, "refs": [], "title": "s1",
+                    "session": "阶段", "workdir": str(stage_dir), "done_when": ["d"],
+                    **({"branch": "loopwork/o+r-1-3.1-r1"} if tier == "定型" else {}),
+                },
+                "brief", cwd=str(dispatch_dir), write_log=self.wl, skip_sync=True,
+            )
+        return stage_dir, f"{ref}:brief:3.1#1"
+
+    def _run_loop(self, cwd: Path, argv: list[str], *, forge_factory: Any = None) -> tuple[int, str, str]:
+        prev_cwd = os.getcwd()
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        try:
+            os.chdir(cwd)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                if forge_factory is not None:
+                    with mock.patch.object(loop_mod, "FakeForge", side_effect=forge_factory), redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        rc = loop_mod.main(["--store", str(self.store_path), "--config", str(self.config_path), *argv])
+                else:
+                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        rc = loop_mod.main(["--store", str(self.store_path), "--config", str(self.config_path), *argv])
+        finally:
+            os.chdir(prev_cwd)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_cmd_brief_passes_explicit_repo_branch_base_branch_for_pr_carryover(self) -> None:
+        dispatch_dir = self.home / "roles" / "调度"
+        stage_dir, _ = self._seed_stage_brief(self.issue, tier="定型", with_run=False)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            record_entry(
+                self.forge, self.config, self.issue_ref, "receipt",
+                {
+                    "key": "receipt:3.1#1", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"],
+                    "status": "卡住", "reason": "卡住",
+                    "checks": [{"id": "C1", "ok": False, "evidence": "blocked"}],
+                },
+                "stuck", cwd=str(stage_dir), write_log=self.wl, skip_sync=True,
+            )
+            ruling_dir = Path(str(default_workdir(self.issue, "裁决:3.1#1", 1, repos=["o/r"])))
+            ruling_dir.mkdir(parents=True, exist_ok=True)
+            record_entry(
+                self.forge, self.config, self.issue_ref, "brief",
+                {
+                    "key": "brief:裁决:3.1#1#1", "stage": "裁决:3.1#1", "attempt": 1, "refs": ["receipt:3.1#1"],
+                    "title": "r1", "session": "裁决", "workdir": str(ruling_dir), "done_when": ["r"],
+                },
+                "ruling brief", cwd=str(dispatch_dir), write_log=self.wl, skip_sync=True,
+            )
+            record_entry(
+                self.forge, self.config, self.issue_ref, "ruling",
+                {
+                    "key": "ruling:3.1#1", "stage": "裁决:3.1#1", "refs": ["receipt:3.1#1"],
+                    "outcome": "返工", "instructions": "retry on same PR",
+                },
+                "continue", cwd=str(ruling_dir), write_log=self.wl, skip_sync=True,
+            )
+
+        base = default_baseline_branch(self.forge.get_issue(self.issue_ref))
+        self.forge.set_pr(
+            self.issue_ref, "3.1#1", repo="o/r", pr_id="o/r#11",
+            head="a" * 40, branch="loopwork/o+r-1-3.1-r1", base_branch=base, state="open",
+        )
+        strict = _StrictProtocolForge(self.forge)
+        args = argparse.Namespace(
+            action=None, issue=self.issue_ref, stage="3.1", attempt=2, session="阶段",
+            refs="ruling:3.1#1", workdir="", key="", title="",
+        )
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(dispatch_dir)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(io.StringIO()):
+                rc = cs_mod.cmd_brief(args, strict, self.config, write_log=self.wl, host_store=self.forge)
+        finally:
+            os.chdir(prev_cwd)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(strict.get_pr_calls), 1)
+        self.assertEqual(strict.get_pr_calls[0]["repo"], "o/r")
+        self.assertEqual(strict.get_pr_calls[0]["branch"], "loopwork/o+r-1-3.1-r1")
+        self.assertEqual(strict.get_pr_calls[0]["base_branch"], base)
+        self.assertEqual(len(strict.carry_over_calls), 1)
+        self.assertEqual(strict.carry_over_calls[0]["repo"], "o/r")
+        self.assertEqual(strict.carry_over_calls[0]["branch"], "loopwork/o+r-1-3.1-r1")
+
+    def _load_intent(self, fq_brief: str) -> dict[str, Any] | None:
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            return ReceiptIntentStore().load(fq_brief)
+
+    def _make_counting_factory(self) -> tuple[dict[str, int], Any]:
+        post_count = {"n": 0}
+        def _factory(path: str) -> _StrictProtocolForge:
+            wrapper = _StrictProtocolForge(FakeForge(path))
+            orig_add = wrapper.add_comment
+            def _counted(issue_ref: str, body: str, *, author: str | None = None, created_at: str | None = None) -> dict[str, Any]:
+                post_count["n"] += 1
+                return orig_add(issue_ref, body, author=author, created_at=created_at)
+            wrapper.add_comment = _counted  # type: ignore[method-assign]
+            return wrapper
+        return post_count, _factory
+
+    def test_receipt_author_mismatch_preserves_intent_exits_rc4_and_refuses_blind_resend(self) -> None:
+        stage_dir, fq_brief = self._seed_stage_brief(self.issue)
+        receipt_file = stage_dir / "receipt.md"
+        receipt_file.write_text(
+            "---\nstatus: 卡住\nreason: 卡住\nchecks:\n  - id: C1\n    ok: false\n    evidence: blocked\n---\n详细说明\n",
+            encoding="utf-8",
+        )
+        self.forge.inject_fault(
+            "add_comment", error="author_mismatch", persist_before_raise=True,
+            expected_author="alice", actual_author="other-user", message="post-write author mismatch",
+        )
+        post_count, factory = self._make_counting_factory()
+
+        rc1, out1, err1 = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(receipt_file)], forge_factory=factory)
+        self.assertEqual(rc1, 4, err1 or out1)
+        self.assertIn("loop void", out1 + err1)
+        self.assertEqual(post_count["n"], 1)
+
+        saved_intent = self._load_intent(fq_brief)
+        assert saved_intent is not None
+        item = saved_intent["items"]["receipt:3.1#1"]
+        self.assertEqual(item["state"], "landed_unlogged")
+        self.assertIsInstance(item["comment_id"], int)
+        self.assertEqual(item["attempt_outcome"], "author_mismatch")
+        self.assertTrue(item.get("resend_of"))
+
+        rc2, _, _ = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(receipt_file)], forge_factory=factory)
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(post_count["n"], 1)
+
+        # Also test landed_comment_id=None path (state=delivery_unknown, resend_of set, rc=4, 0 resend POSTs)
+        self.forge.refresh()
+        issue2 = self.forge.create_issue("o/r", "Author Mismatch No Cid", "body", "alice", ["loop"])
+        stage_dir2, fq_brief2 = self._seed_stage_brief(issue2)
+        rcpt2 = stage_dir2 / "receipt.md"
+        rcpt2.write_text(receipt_file.read_text(encoding="utf-8"), encoding="utf-8")
+        self.forge.inject_fault(
+            "add_comment", error="author_mismatch", persist_before_raise=False,
+            expected_author="alice", actual_author="other-user", message="author mismatch without cid",
+        )
+        post_count["n"] = 0
+        rc3, out3, err3 = self._run_loop(stage_dir2, ["receipt", "--brief", fq_brief2, "--file", str(rcpt2)], forge_factory=factory)
+        self.assertEqual(rc3, 4, err3 or out3)
+        self.assertEqual(post_count["n"], 1)
+        saved2 = self._load_intent(fq_brief2)
+        assert saved2 is not None
+        item2 = saved2["items"]["receipt:3.1#1"]
+        self.assertEqual(item2["state"], "delivery_unknown")
+        self.assertEqual(item2["attempt_outcome"], "author_mismatch")
+        self.assertTrue(item2.get("resend_of"))
+
+        rc4, out4, err4 = self._run_loop(stage_dir2, ["receipt", "--brief", fq_brief2, "--file", str(rcpt2)], forge_factory=factory)
+        self.assertEqual(rc4, 4, err4 or out4)
+        self.assertEqual(post_count["n"], 1)
+
+    def test_b2_author_mismatch_save_oserror_blocks_resend_after_settle_window(self) -> None:
+        self.forge.refresh()
+        issue = self.forge.create_issue("o/r", "B2 Save Failure", "body", "alice", ["loop"])
+        ref = issue["ref"]
+        stage_dir, fq_brief = self._seed_stage_brief(issue)
+        rcpt = stage_dir / "receipt.md"
+        rcpt.write_text("---\nstatus: 卡住\nreason: 卡住\nchecks:\n  - id: C1\n    ok: false\n    evidence: blocked\n---\nB2 正文\n", encoding="utf-8")
+        self.forge.inject_fault(
+            "add_comment", error="author_mismatch", persist_before_raise=True,
+            expected_author="alice", actual_author="evil-bob", message="wrong author on post",
+        )
+        orig_save = ReceiptIntentStore.save
+        def _fail_mismatch_save(store_self: ReceiptIntentStore, intent: dict[str, Any]) -> Path:
+            if (intent.get("items") or {}).get("receipt:3.1#1", {}).get("attempt_outcome") == "author_mismatch":
+                raise OSError("simulated disk full during author_mismatch save")
+            return orig_save(store_self, intent)
+
+        post_count, factory = self._make_counting_factory()
+        with mock.patch.object(ReceiptIntentStore, "save", _fail_mismatch_save):
+            rc1, out1, err1 = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
+        self.assertEqual(rc1, 4, err1 or out1)
+        self.assertEqual(post_count["n"], 1)
+
+        # Disk still has state="delivery_unknown"; backdate attempted_at past post_settle_seconds
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            istore = ReceiptIntentStore()
+            stale = istore.load(fq_brief)
+            assert stale is not None
+            self.assertEqual(stale["items"]["receipt:3.1#1"]["state"], "delivery_unknown")
+            stale["items"]["receipt:3.1#1"]["attempted_at"] = "2020-01-01T00:00:00Z"
+            istore.save(stale)
+
+        self.forge.refresh()
+        wrong_c = [c for c in self.forge.get_issue(ref)["comments"] if c.get("author") == "evil-bob"]
+        self.assertEqual(len(wrong_c), 1)
+        bad_cid = int(wrong_c[0]["id"])
+
+        rc2, out2, err2 = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
+        self.assertEqual(rc2, 4, err2 or out2)
+        self.assertEqual(post_count["n"], 1)
+        self.assertIn(f"loop void --issue {ref} --comment {bad_cid}", out2 + err2)
+        repaired = self._load_intent(fq_brief)
+        assert repaired is not None
+        self.assertEqual(repaired["items"]["receipt:3.1#1"]["state"], "landed_unlogged")
+        self.assertEqual(repaired["items"]["receipt:3.1#1"]["comment_id"], bad_cid)
+        self.assertEqual(repaired["items"]["receipt:3.1#1"]["attempt_outcome"], "author_mismatch")
+
+    def test_b3_void_author_mismatch_allows_clean_recovery_without_duplicating_committed(self) -> None:
+        self.forge.refresh()
+        issue = self.forge.create_issue("o/r", "B3 Void Recovery", "body", "alice", ["loop"])
+        ref = issue["ref"]
+        stage_dir, fq_brief = self._seed_stage_brief(issue)
+        partner_dir = self.home / "roles" / "搭档"
+        rcpt = stage_dir / "receipt.md"
+        rcpt.write_text(
+            "---\nstatus: 卡住\nreason: 卡住\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: r1 ok\n"
+            "checks:\n  - id: C1\n    ok: false\n    evidence: blocked\n---\nB3 恢复正文\n",
+            encoding="utf-8",
+        )
+        # First comment (review:3.1#1-r1) commits cleanly; second comment (receipt:3.1#1) hits author_mismatch
+        self.forge.inject_fault(
+            "add_comment", error="author_mismatch", persist_before_raise=True, match_key="receipt:3.1#1",
+            expected_author="alice", actual_author="evil-bob", message="second comment wrong author",
+        )
+        post_count, factory = self._make_counting_factory()
+
+        rc1, out1, err1 = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
+        self.assertEqual(rc1, 4, err1 or out1)
+        self.assertEqual(post_count["n"], 2)
+
+        saved = self._load_intent(fq_brief)
+        assert saved is not None
+        self.assertEqual(saved["items"]["review:3.1#1-r1"]["state"], "committed")
+        rev_cid = int(saved["items"]["review:3.1#1-r1"]["comment_id"])
+        self.assertEqual(saved["items"]["receipt:3.1#1"]["state"], "landed_unlogged")
+        bad_cid = int(saved["items"]["receipt:3.1#1"]["comment_id"])
+
+        # Before void: re-run is rejected with 0 new POSTs
+        rc_pre, _, _ = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
+        self.assertNotEqual(rc_pre, 0)
+        self.assertEqual(post_count["n"], 2)
+
+        # Partner follows the EXACT recovery guidance printed by rc=4 (must ONLY void bad_cid, never committed rev_cid)
+        p1 = json.loads(out1.strip())
+        self.assertNotIn(f"--comment {rev_cid}", p1["recovery"])
+        self.assertIn(f"--comment {bad_cid}", p1["recovery"])
+        void_cids = [int(m) for m in re.findall(r"--comment\s+(\d+)", p1["recovery"])]
+        self.assertEqual(void_cids, [bad_cid])
+        for vcid in void_cids:
+            rc_void, out_v, err_v = self._run_loop(partner_dir, ["void", "--issue", ref, "--comment", str(vcid), "--reason", "作者不符"])
+            self.assertEqual(rc_void, 0, err_v or out_v)
+
+        # Re-run `loop receipt` in original stage dir -> rc=0, review NOT duplicated, receipt posted as owner, intent deleted
+        rc_ok, out_ok, err_ok = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
+        self.assertEqual(rc_ok, 0, err_ok or out_ok)
+        self.assertEqual(post_count["n"], 3)
+        self.assertIsNone(self._load_intent(fq_brief))
+
+        self.forge.refresh()
+        comments = self.forge.get_issue(ref)["comments"]
+        rev_comments = [c for c in comments if c.get("author") == "alice" and '"review:3.1#1-r1"' in c.get("body", "")]
+        rcpt_comments = [c for c in comments if c.get("author") == "alice" and '"receipt:3.1#1"' in c.get("body", "")]
+        self.assertEqual([c["id"] for c in rev_comments], [rev_cid])
+        self.assertEqual(len(rcpt_comments), 1)
+        self.assertGreater(int(rcpt_comments[0]["id"]), bad_cid)
+        self.assertIn(int(rcpt_comments[0]["id"]), self.wl.load_issue_entries(ref))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,487 @@
+"""Shared CLI-backed HTTP transport, redaction, error classification, and pagination for GitHub/GitLab."""
+
+from __future__ import annotations
+
+import email.utils
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from datetime import timezone
+from typing import Any, Callable, Literal, Mapping, Sequence
+from urllib.parse import urlparse
+
+from .forge import ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError, ForgeRateLimitError
+
+PlatformKind = Literal["github", "gitlab"]
+SubprocessRunner = Callable[..., subprocess.CompletedProcess[bytes]]
+
+DEFAULT_HTTP_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_MAX_PAGES: int = 200
+
+_STATUS_LINE_RE = re.compile(r"^HTTP/\S+\s+(\d{3})\b")
+_REL_NEXT_HINT_RE = re.compile(r'(?:^|[;\s,])rel\s*=\s*"?[^";,]*\bnext\b[^";,]*"?(?=$|[;\s,])', re.IGNORECASE)
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,})\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:glpat|gloas|glrt|gldt)-[A-Za-z0-9_-]{4,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s'\"`,;]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(Private-Token\s*[:=]\s*)([^\s'\"`,;]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\b(?:Bearer|Basic)\s+)([^\s'\"`,;]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:access_|private_)?token\s*=\s*)([^\s&'\"`,;]+)"), r"\1[REDACTED]"),
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+:[^/\s@]*@)"), r"\1[REDACTED]@"),
+)
+_LOCAL_UNAUTH_RE = re.compile(r"(?:gh auth login|glab auth login|not logged into|you are not logged in|no token found|missing.*token|authentication required)", re.I)
+_PRE_SEND_TRANSPORT_RE = re.compile(
+    r"(?:no such host|dial tcp[^:\n]*:.*(?:connection refused|i/o timeout|network is unreachable|no route to host|no such host)|"
+    r"proxyconnect tcp|tls:\s*(?:handshake failure|failed to verify)|x509:|certificate signed by unknown authority|"
+    r"connect:\s*(?:connection refused|network is unreachable|no route to host))",
+    re.I,
+)
+_POST_SEND_READ_RE = re.compile(r"(?:read tcp[^\n]*(?:i/o timeout|timeout)|awaiting response headers|Client\.Timeout exceeded while awaiting headers)", re.I)
+_RATE_LIMIT_MSG_RE = re.compile(r"(?:rate limit|secondary rate limit|abuse detection|submitted too quickly|too many requests|retry later)", re.I)
+
+
+@dataclass(frozen=True)
+class HttpApiResponse:
+    status: int | None
+    headers: dict[str, str]
+    body_text: str
+    body_json: Any
+    returncode: int
+    stderr: str
+    timed_out: bool = False
+    cli_not_found: bool = False
+
+
+def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Scrub exact pinned secrets, platform tokens, auth headers, and URL credentials."""
+    if not text:
+        return ""
+    out = text
+    for secret in sorted({s for s in extra_secrets if isinstance(s, str) and s}, key=len, reverse=True):
+        out = out.replace(secret, "[REDACTED]")
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def parse_include_stdout(raw_stdout: str) -> tuple[int | None, dict[str, str], str]:
+    """Parse `gh/glab api -i` stdout, stripping chained 100/3xx headers and merging duplicate Link headers."""
+    text = raw_stdout.lstrip() if raw_stdout else ""
+    if not text or not _STATUS_LINE_RE.match(text):
+        return None, {}, raw_stdout
+    while True:
+        idx_crlf, idx_lf = text.find("\r\n\r\n"), text.find("\n\n")
+        if idx_crlf == -1 and idx_lf == -1:
+            return None, {}, raw_stdout
+        head, rest = (text[:idx_crlf], text[idx_crlf + 4 :]) if (idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf)) else (text[:idx_lf], text[idx_lf + 2 :])
+        lines = head.splitlines()
+        match = _STATUS_LINE_RE.match(lines[0].strip()) if lines else None
+        if not match:
+            return None, {}, raw_stdout
+        code = int(match.group(1))
+        rest_l = rest.lstrip()
+        if (code == 100 or 300 <= code < 400) and _STATUS_LINE_RE.match(rest_l):
+            text = rest_l
+            continue
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                k_low, val = k.strip().lower(), v.strip()
+                headers[k_low] = f"{headers[k_low]}, {val}" if (k_low == "link" and k_low in headers and val) else val
+        return code, headers, rest
+
+
+def parse_json_safe(body_text: str) -> Any:
+    stripped = body_text.strip()
+    try:
+        return json.loads(stripped) if stripped else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _hdr(headers: Mapping[str, str], name: str) -> str:
+    target = name.lower()
+    return str(headers[target]) if target in headers else next((str(v) for k, v in headers.items() if k.lower() == target), "")
+
+
+def parse_server_date_second(headers: Mapping[str, str]) -> int | None:
+    """Parse HTTP `Date` header into UTC whole-second epoch int, or None if missing/invalid."""
+    raw = _hdr(headers, "date").strip()
+    try:
+        dt = email.utils.parsedate_to_datetime(raw) if raw else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    return int((dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone(timezone.utc).timestamp())
+
+
+def classify_http_error(platform: PlatformKind, resp: HttpApiResponse, *, secrets: Sequence[str] = ()) -> ForgeError:
+    """Map CLI/HTTP failures onto the 5 ForgeError subclasses with conservative `sent` tri-state."""
+    clean = lambda msg: redact_secrets(msg, secrets)  # noqa: E731
+    if resp.cli_not_found:
+        return ForgeError(clean(f"{platform} CLI executable not found on PATH"), code="cli_not_found", retryable=False)
+    if resp.timed_out:
+        return ForgeNetworkError(clean(f"{platform} CLI timed out: {resp.stderr.strip()}"), sent=None)
+
+    stderr = resp.stderr or ""
+    if isinstance(resp.body_json, dict):
+        body_msg = str(resp.body_json.get("message") or resp.body_json.get("error") or resp.body_json.get("error_description") or "")
+    else:
+        body_msg = resp.body_text.strip()[:200]
+    combined = f"{body_msg} {stderr}".strip()
+
+    if resp.status is None:
+        if (platform == "github" and resp.returncode == 4) or _LOCAL_UNAUTH_RE.search(stderr):
+            return ForgeAuthError(clean(f"{platform} CLI unauthenticated (rc={resp.returncode}): {stderr.strip()}"))
+        if _PRE_SEND_TRANSPORT_RE.search(stderr):
+            return ForgeNetworkError(clean(f"{platform} pre-send connection error: {stderr.strip()}"), sent=False)
+        if _POST_SEND_READ_RE.search(stderr):
+            return ForgeNetworkError(clean(f"{platform} post-send read timeout: {stderr.strip()}"), sent=True)
+        return ForgeNetworkError(clean(f"{platform} transport error (delivery unknown): {stderr.strip()}"), sent=None)
+
+    st = resp.status
+    if st == 401:
+        return ForgeAuthError(clean(f"{platform} HTTP 401 Unauthorized: {combined}"))
+    if st == 429:
+        ra = _hdr(resp.headers, "retry-after").strip()
+        return ForgeRateLimitError(clean(f"{platform} HTTP 429 Rate Limited (retry_after={ra!r}): {combined}"), sent=False)
+    if st == 403:
+        rl_rem = _hdr(resp.headers, "x-ratelimit-remaining").strip() or _hdr(resp.headers, "ratelimit-remaining").strip()
+        ra = _hdr(resp.headers, "retry-after").strip()
+        if ra or rl_rem == "0" or _RATE_LIMIT_MSG_RE.search(combined):
+            return ForgeRateLimitError(clean(f"{platform} HTTP 403 Rate Limit (remaining={rl_rem!r}, retry_after={ra!r}): {combined}"), sent=False)
+        return ForgeAuthError(clean(f"{platform} HTTP 403 Forbidden: {combined}"))
+    if st == 404:
+        return ForgeNotFoundError(clean(f"{platform} HTTP 404 Not Found: {combined}"))
+    if st in (405, 406, 409, 422):
+        return ForgeConflictError(clean(f"{platform} HTTP {st} Conflict/Rejected: {combined}"))
+    if 500 <= st <= 599:
+        return ForgeNetworkError(clean(f"{platform} HTTP {st} Server Error (delivery unknown): {combined}"), sent=None)
+    return ForgeError(clean(f"{platform} HTTP {st}: {combined}"), code=f"http_{st}", retryable=False)
+
+
+def validate_write_json_response(
+    platform: PlatformKind, resp: HttpApiResponse, *,
+    required_keys: Sequence[str] = (), allow_empty_204: bool = False, secrets: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """Validate 2xx write response (R2 B6): truncated/missing-key 2xx or non-zero exit -> ForgeNetworkError(sent=True)."""
+    if resp.status is None or not (200 <= resp.status < 300):
+        raise classify_http_error(platform, resp, secrets=secrets)
+    if resp.returncode != 0:
+        raise ForgeNetworkError(redact_secrets(f"{platform} write got HTTP {resp.status} but CLI exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+    if allow_empty_204 and resp.status == 204:
+        return None
+    if not isinstance(resp.body_json, dict):
+        raise ForgeNetworkError(redact_secrets(f"{platform} write HTTP {resp.status} returned empty or non-object JSON body (delivery uncertain)", secrets), sent=True)
+    missing = [k for k in required_keys if resp.body_json.get(k) is None]
+    if missing:
+        raise ForgeNetworkError(redact_secrets(f"{platform} write HTTP {resp.status} response missing required keys {missing} (delivery uncertain)", secrets), sent=True)
+    return resp.body_json
+
+
+def _split_outside(text: str, delimiter: str) -> list[str]:
+    parts, buf = [], []
+    in_angle = in_quote = escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+        elif in_quote:
+            escaped = ch == "\\"
+            in_quote = ch != '"'
+        elif ch == "<" and not in_angle:
+            in_angle = True
+        elif ch == ">" and in_angle:
+            in_angle = False
+        elif ch == '"' and not in_angle:
+            in_quote = True
+        elif ch == delimiter and not in_angle:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _parse_link_next_url(link_header: str) -> str | None:
+    for raw_entry in _split_outside(link_header, ",") if link_header.strip() else ():
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        segments = _split_outside(entry, ";")
+        target = segments[0].strip()
+        is_next = False
+        for raw_param in segments[1:]:
+            if "=" not in raw_param:
+                continue
+            pname, pval = raw_param.split("=", 1)
+            if pname.strip().lower() == "rel":
+                val = pval.strip()
+                if (val.startswith('"') != val.endswith('"')) or val == '"':
+                    raise ForgeError(f"malformed Link rel parameter: {redact_secrets(entry)!r}", code="pagination_malformed_link", retryable=False)
+                if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                    val = val[1:-1]
+                if "next" in val.lower().split():
+                    is_next = True
+                    break
+        if not is_next and not _REL_NEXT_HINT_RE.search(entry):
+            continue
+        if not (target.startswith("<") and target.endswith(">")):
+            raise ForgeError(f"malformed pagination Link header for rel=next: {redact_secrets(entry)!r}", code="pagination_malformed_link", retryable=False)
+        url = target[1:-1].strip()
+        if not url or "<" in url or ">" in url or any(ch.isspace() for ch in url):
+            raise ForgeError(f"malformed pagination Link URL for rel=next: {redact_secrets(entry)!r}", code="pagination_malformed_link", retryable=False)
+        return url
+    return None
+
+
+def _canonical_endpoint_key(endpoint: str) -> str:
+    path, _, query = endpoint.partition("?")
+    clean_path = path.strip("/")
+    return f"{clean_path}?{query}" if query else clean_path
+
+
+def extract_next_page_path(
+    platform: PlatformKind, headers: Mapping[str, str], expected_api_host: str, current_endpoint: str, *,
+    expected_scheme: str = "https", seen_endpoints: set[str] | None = None,
+) -> str | None:
+    """Extract next relative API path with strict Link validation, origin check, and loop guard."""
+    next_url = _parse_link_next_url(_hdr(headers, "link"))
+    next_ep: str | None = None
+    if next_url is not None:
+        try:
+            parsed = urlparse(next_url)
+            exp = urlparse(f"{expected_scheme}://{expected_api_host}")
+            dports = {"https": 443, "http": 80}
+            exp_port = exp.port if exp.port is not None else dports.get(expected_scheme.lower())
+            act_port = parsed.port if parsed.port is not None else dports.get(parsed.scheme.lower())
+        except ValueError as exc:
+            raise ForgeError(f"malformed pagination Link URL: {redact_secrets(next_url)!r}", code="pagination_malformed_link", retryable=False) from exc
+        if not parsed.scheme or not parsed.hostname:
+            raise ForgeError(f"malformed pagination Link URL: {redact_secrets(next_url)!r}", code="pagination_malformed_link", retryable=False)
+        if (parsed.scheme.lower() != expected_scheme.lower() or parsed.hostname.lower() != (exp.hostname or "").lower()
+                or act_port != exp_port or parsed.username is not None or parsed.password is not None):
+            raise ForgeError(f"pagination Link origin mismatch: expected {expected_scheme}://{expected_api_host}, got {redact_secrets(next_url)!r}", code="pagination_host_mismatch", retryable=False)
+        path = parsed.path.lstrip("/")
+        prefix = "api/v3/" if platform == "github" else "api/v4/"
+        if path.startswith(prefix):
+            path = path[len(prefix) :]
+        next_ep = f"{path}?{parsed.query}" if parsed.query else path
+    elif platform == "gitlab":
+        x_next = _hdr(headers, "x-next-page").strip()
+        if x_next:
+            if not x_next.isascii() or not x_next.isdigit() or int(x_next) <= 0:
+                raise ForgeError(f"malformed GitLab X-Next-Page header: {x_next!r}", code="pagination_error", retryable=False)
+            base, _, query = current_endpoint.partition("?")
+            parts = [p for p in query.split("&") if p and not p.startswith("page=")] + [f"page={x_next}"]
+            next_ep = f"{base}?{'&'.join(parts)}"
+
+    if next_ep is not None and seen_endpoints is not None:
+        canon_next = _canonical_endpoint_key(next_ep)
+        if canon_next in seen_endpoints or any(_canonical_endpoint_key(ep) == canon_next for ep in seen_endpoints):
+            raise ForgeError(f"pagination loop detected on {redact_secrets(next_ep)!r}", code="pagination_loop", retryable=False)
+        seen_endpoints.add(canon_next)
+    return next_ep
+
+
+def paginate_json_list(
+    fetch_page: Callable[[str], HttpApiResponse], *, platform: PlatformKind, endpoint: str,
+    expected_api_host: str, expected_scheme: str = "https", max_pages: int = DEFAULT_MAX_PAGES, secrets: Sequence[str] = (),
+) -> list[Any]:
+    """Fetch all pages of a JSON list endpoint via single-page `-i` calls; fail whole call on any error."""
+    if max_pages < 1:
+        raise ValueError(f"max_pages must be >= 1, got {max_pages}")
+    seen: set[str] = {_canonical_endpoint_key(endpoint)}
+    items: list[Any] = []
+    current = endpoint
+    for page_idx in range(1, max_pages + 1):
+        resp = fetch_page(current)
+        if resp.status is None or not (200 <= resp.status < 300):
+            raise classify_http_error(platform, resp, secrets=secrets)
+        if resp.returncode != 0:
+            raise ForgeNetworkError(redact_secrets(f"{platform} paginated GET HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+        if not isinstance(resp.body_json, list):
+            raise ForgeNetworkError(redact_secrets(f"{platform} paginated GET HTTP {resp.status} returned truncated or non-list JSON on page {page_idx}", secrets), sent=True)
+        items.extend(resp.body_json)
+        next_ep = extract_next_page_path(platform, resp.headers, expected_api_host, current, expected_scheme=expected_scheme, seen_endpoints=seen)
+        if next_ep is None:
+            return items
+        if page_idx >= max_pages:
+            raise ForgeError(f"{platform} pagination exceeded max_pages={max_pages} at {redact_secrets(next_ep)!r}", code="pagination_limit", retryable=False)
+        current = next_ep
+    return items
+
+
+def _decode(data: bytes | str | None) -> str:
+    return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else str(data or "")
+
+
+def _is_ghe_cloud_host(host: str) -> bool:
+    low = host.lower()
+    return low.endswith(".ghe.com") and bool(low[:-8]) and not low[:-8].endswith(".")
+
+def _normalize_github_cli_host(host: str) -> str:
+    clean = host.strip()
+    low = clean.lower()
+    if low == "api.github.com":
+        return "github.com"
+    return clean[4:] if (low.startswith("api.") and _is_ghe_cloud_host(clean[4:])) else clean
+
+class CliHttpClient:
+    """Thin `gh api -i` / `glab api -i` runner with UTF-8 stdin payloads and memory-pinned tokens."""
+
+    def __init__(self, platform: PlatformKind, host: str, *, pinned_token: str | None = None, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS, runner: SubprocessRunner | None = None, base_env: Mapping[str, str] | None = None, scheme: str = "https") -> None:
+        self.platform: PlatformKind = platform
+        self.host = _normalize_github_cli_host(host) if platform == "github" else host.strip()
+        if not self.host:
+            raise ValueError("host must be non-empty")
+        self.pinned_token, self.timeout, self._runner, self._base_env, self.scheme = pinned_token, float(timeout), (runner or subprocess.run), (dict(base_env) if base_env is not None else None), scheme
+
+    @property
+    def expected_api_host(self) -> str:
+        if self.platform != "github":
+            return self.host
+        host_low = self.host.lower()
+        return "api.github.com" if host_low == "github.com" else (f"api.{host_low}" if _is_ghe_cloud_host(host_low) else self.host)
+
+    @staticmethod
+    def resolve_pinned_token(platform: PlatformKind, host: str, *, runner: SubprocessRunner | None = None, env: Mapping[str, str] | None = None, timeout: float = 10.0) -> str | None:
+        """Read local env or local CLI config token (zero network calls) for memory pinning (B7)."""
+        src_env = env if env is not None else os.environ
+        clean_host = _normalize_github_cli_host(host) if platform == "github" else host.strip()
+        lookup_env = {**src_env, "NO_COLOR": "1"}
+        if platform == "github":
+            if clean_host.lower() == "github.com":
+                keys = ("GH_TOKEN", "GITHUB_TOKEN")
+            else:
+                keys = ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+                lookup_env.pop("GH_TOKEN", None)
+                lookup_env.pop("GITHUB_TOKEN", None)
+            cmd = ["gh", "auth", "token", "--hostname", clean_host]
+        else:
+            keys, cmd = ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN"), ["glab", "config", "get", "token", "--host", clean_host]
+        for key in keys:
+            if val := (src_env.get(key) or "").strip():
+                return val
+        try:
+            proc = (runner or subprocess.run)(cmd, capture_output=True, timeout=timeout, env=lookup_env, check=False)
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return None
+        token = _decode(proc.stdout).strip() if proc.returncode == 0 else ""
+        return token if (token and token.lower() not in {"null", "none"}) else None
+
+    def _secrets(self) -> tuple[str, ...]:
+        return (self.pinned_token,) if self.pinned_token else ()
+
+    def _build_env(self) -> dict[str, str]:
+        env = dict(self._base_env) if self._base_env is not None else dict(os.environ)
+        env["NO_COLOR"] = "1"
+        if self.platform == "github":
+            host_low = self.host.lower()
+            if host_low == "github.com":
+                if self.pinned_token:
+                    env["GH_TOKEN"] = self.pinned_token
+                    env.pop("GITHUB_TOKEN", None)
+            elif _is_ghe_cloud_host(host_low):
+                env.pop("GITHUB_TOKEN", None)
+                if self.pinned_token:
+                    env["GH_TOKEN"] = self.pinned_token
+                else:
+                    env.pop("GH_TOKEN", None)
+            elif self.pinned_token:
+                env["GH_ENTERPRISE_TOKEN"] = self.pinned_token
+                env.pop("GITHUB_ENTERPRISE_TOKEN", None)
+        elif self.pinned_token:
+            env["GITLAB_TOKEN"] = self.pinned_token
+        return env
+
+    def request(
+        self, method: str, endpoint: str, *, json_body: Any | None = None,
+        headers: Mapping[str, str] | None = None, timeout: float | None = None,
+    ) -> HttpApiResponse:
+        exe = "gh" if self.platform == "github" else "glab"
+        cmd = [exe, "api", "-i", "--hostname", self.host, "-X", method.upper()]
+        req_headers = dict(headers or {})
+        if json_body is not None and not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+        for k, v in req_headers.items():
+            cmd.extend(["-H", f"{k}: {v}"])
+        input_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8") if json_body is not None else None
+        if input_bytes is not None:
+            cmd.extend(["--input", "-"])
+        cmd.append(endpoint)
+        eff_timeout = self.timeout if timeout is None else float(timeout)
+        try:
+            proc = self._runner(cmd, input=input_bytes, capture_output=True, timeout=eff_timeout, env=self._build_env(), check=False)
+        except FileNotFoundError:
+            return HttpApiResponse(None, {}, "", None, 127, f"{exe}: command not found", cli_not_found=True)
+        except subprocess.TimeoutExpired as exc:
+            msg = _decode(exc.stderr).strip() or f"timed out after {eff_timeout}s"
+            return HttpApiResponse(None, {}, "", None, -1, redact_secrets(msg, self._secrets()), timed_out=True)
+        status, resp_headers, body_text = parse_include_stdout(_decode(proc.stdout))
+        return HttpApiResponse(status, resp_headers, body_text, parse_json_safe(body_text), int(proc.returncode), redact_secrets(_decode(proc.stderr), self._secrets()))
+
+    def get_json(self, endpoint: str, *, headers: Mapping[str, str] | None = None, timeout: float | None = None) -> Any:
+        resp = self.request("GET", endpoint, headers=headers, timeout=timeout)
+        if resp.status is None or not (200 <= resp.status < 300):
+            raise classify_http_error(self.platform, resp, secrets=self._secrets())
+        if resp.returncode != 0:
+            raise ForgeNetworkError(redact_secrets(f"{self.platform} GET HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", self._secrets()), sent=True)
+        if resp.body_json is None:
+            raise ForgeNetworkError(redact_secrets(f"{self.platform} GET HTTP {resp.status} returned empty or malformed JSON", self._secrets()), sent=True)
+        return resp.body_json
+
+    def paginate_list(self, endpoint: str, *, headers: Mapping[str, str] | None = None, max_pages: int = DEFAULT_MAX_PAGES, timeout: float | None = None) -> list[Any]:
+        return paginate_json_list(
+            lambda ep: self.request("GET", ep, headers=headers, timeout=timeout),
+            platform=self.platform, endpoint=endpoint, expected_api_host=self.expected_api_host,
+            expected_scheme=self.scheme, max_pages=max_pages, secrets=self._secrets(),
+        )
+
+    def write_json(
+        self, method: str, endpoint: str, *, json_body: Any | None = None,
+        required_keys: Sequence[str] = (), allow_empty_204: bool = False,
+        headers: Mapping[str, str] | None = None, timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        resp = self.request(method, endpoint, json_body=json_body, headers=headers, timeout=timeout)
+        return validate_write_json_response(self.platform, resp, required_keys=required_keys, allow_empty_204=allow_empty_204, secrets=self._secrets())
+
+
+def is_loop_label(label: str) -> bool:
+    """Return True iff `label` is managed by Loop (`loop` or `loop:*`)."""
+    return label == "loop" or label.startswith("loop:")
+
+
+def compute_loop_label_delta(current_labels: Sequence[str], desired_labels: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Compute deterministic `(to_add, to_remove)` restricted strictly to `loop` / `loop:*` labels."""
+    cur = {lb for lb in current_labels if is_loop_label(lb)}
+    des = {lb for lb in desired_labels if is_loop_label(lb)}
+    return sorted(des - cur), sorted(cur - des)
+
+
+def assert_authenticated_owner(authenticated_login: str, expected_owner: str | None) -> str:
+    """B7: Enforce exact authenticated-user == configured owner before ANY remote write."""
+    actual = authenticated_login.strip()
+    if not actual:
+        raise ForgeAuthError("无法从当前平台 CLI 登录态获取用户名，拒绝写入（B7）")
+    if expected_owner is not None and expected_owner.strip() and actual != expected_owner.strip():
+        raise ForgeAuthError(f"当前 CLI 登录账号 {actual!r} 与 Loop 负责人 {expected_owner.strip()!r} 不一致，拒绝写入（B7）")
+    return actual
+
+
+def validate_repo_slug(platform: PlatformKind, repo: str) -> str:
+    """Validate repository slug (GitHub: exact 2 segments; GitLab: >= 2 segments; no traversal/whitespace)."""
+    if not isinstance(repo, str) or not repo or "\\" in repo or repo.startswith("/") or repo.endswith("/") or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in repo):
+        raise ValueError(f"invalid {platform} repository slug: {repo!r}")
+    segments = repo.split("/")
+    if any(not seg or seg in {".", ".."} or not _REPO_SEGMENT_RE.match(seg) for seg in segments):
+        raise ValueError(f"invalid {platform} repository slug segments: {repo!r}")
+    if (platform == "github" and len(segments) != 2) or (platform == "gitlab" and len(segments) < 2):
+        raise ValueError(f"invalid {platform} repository slug segment count: {repo!r}")
+    return repo

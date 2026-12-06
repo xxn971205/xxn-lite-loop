@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shlex
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -172,6 +173,7 @@ class SettleResult:
     resend_allowed_keys: list[str] = field(default_factory=list)
     exhausted_resend_keys: list[str] = field(default_factory=list)
     network_retry_keys: list[str] = field(default_factory=list)
+    author_mismatch_items: list[dict[str, Any]] = field(default_factory=list)
     all_committed: bool = False
 
 
@@ -289,6 +291,17 @@ def _validate_bound_comment(
     return target_c, rec
 
 
+def _is_voided_author_mismatch_item(item: dict[str, Any], voided_ids: set[int]) -> bool:
+    cid = item.get("comment_id")
+    return (
+        item.get("state") == "landed_unlogged"
+        and item.get("attempt_outcome") == "author_mismatch"
+        and isinstance(cid, int)
+        and not isinstance(cid, bool)
+        and cid in voided_ids
+    )
+
+
 def verify_intent_bound_items(
     intent: dict[str, Any],
     issue: dict[str, Any],
@@ -311,6 +324,8 @@ def verify_intent_bound_items(
             continue
         state = item.get("state")
         if state in {"committed", "landed_unlogged"}:
+            if _is_voided_author_mismatch_item(item, voided_ids):
+                continue
             cid = item.get("comment_id")
             target_c = comments_by_id.get(cid) if isinstance(cid, int) and not isinstance(cid, bool) else None
             _validate_bound_comment(
@@ -330,6 +345,20 @@ def _find_matching_intent_comments(
         rec = parse_comment_record(c)
         if isinstance(rec, dict) and rec.get("key") == key and comment_semantic_hash(c) == expected_sem_hash:
             matches.append((c, rec))
+    return matches
+
+
+def _find_wrong_author_intent_comments(
+    issue: dict[str, Any], owner: str, *, key: str, expected_sem_hash: str, pre_max: int, voided_ids: set[int]
+) -> list[dict[str, Any]]:
+    matches: list[dict[str, Any]] = []
+    for c in sorted(issue.get("comments", []), key=lambda x: int(x.get("id", 0))):
+        cid = c.get("id")
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid <= pre_max or cid in voided_ids or c.get("author") == owner:
+            continue
+        rec = parse_comment_record(c)
+        if isinstance(rec, dict) and rec.get("key") == key and comment_semantic_hash(c) == expected_sem_hash:
+            matches.append(c)
     return matches
 
 
@@ -400,6 +429,48 @@ def find_logged_terminal_receipt(
     return None
 
 
+def _format_receipt_retry_cmd(args: Any) -> str:
+    """Format a POSIX shell-quoted `loop receipt` retry command with shlex.quote and `--refs` passthrough."""
+    parts = ["loop", "receipt", "--brief", shlex.quote(str(args.brief)), "--file", shlex.quote(str(args.file))]
+    if getattr(args, "design_file", None):
+        parts.extend(["--design-file", shlex.quote(str(args.design_file))])
+    if getattr(args, "max_chars", None) is not None:
+        parts.extend(["--max-chars", str(args.max_chars)])
+    if getattr(args, "detail_link", None):
+        parts.extend(["--detail-link", shlex.quote(str(args.detail_link))])
+    if getattr(args, "companion_out", None):
+        parts.extend(["--companion-out", shlex.quote(str(args.companion_out))])
+    if getattr(args, "refs", None):
+        parts.extend(["--refs", shlex.quote(str(args.refs))])
+    return " ".join(parts)
+
+
+def mark_author_mismatch_on_intent(
+    intent_store: ReceiptIntentStore,
+    intent: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    landed_comment_id: int | None,
+    error_text: str,
+) -> int | None:
+    """Persist B7 author-mismatch state on an in-flight intent item and block automatic resend."""
+    cid: int | None = None
+    if landed_comment_id is not None:
+        cid = int(landed_comment_id)
+        item["state"] = "landed_unlogged"
+        item["comment_id"] = cid
+    else:
+        item["state"] = "delivery_unknown"
+    item["nonretryable_error"] = error_text
+    item["attempt_outcome"] = "author_mismatch"
+    item["resend_of"] = item.get("resend_of") or item.get("attempted_at") or now_iso()
+    try:
+        intent_store.save(intent)
+    except OSError:
+        pass
+    return cid
+
+
 def settle_pending_intent(
     forge: Any,
     write_log: WriteLogStore,
@@ -468,6 +539,20 @@ def settle_pending_intent(
             if not ok_body:
                 raise ValidationError(f"{body_err}，拒绝补账或续写（B3/B5）")
 
+    def _record_wrong_author(key: str, item: dict[str, Any], wrong_author: list[dict[str, Any]], *, update_item: bool) -> None:
+        if update_item:
+            first_c = wrong_author[0]
+            first_cid = int(first_c["id"])
+            mark_author_mismatch_on_intent(
+                intent_store, intent, item, landed_comment_id=first_cid,
+                error_text=f"检测到作者不符的已落盘评论 #{first_cid}（actual={first_c.get('author')!r}, expected={owner!r}）",
+            )
+            result.changed = True
+        for bad_c in wrong_author:
+            result.author_mismatch_items.append(
+                {"key": key, "comment_id": int(bad_c["id"]), "author": str(bad_c.get("author") or "")}
+            )
+
     for key in planned_keys:
         item = items.get(key)
         sem_hash = planned_hashes.get(key)
@@ -491,6 +576,22 @@ def settle_pending_intent(
                     continue
                 target_c = next((c for c in curr_issue.get("comments", []) if c.get("id") == cid), None)
             voided = owner_voided_ids(curr_issue, owner, logged)
+            if _is_voided_author_mismatch_item(item, voided):
+                wrong_author = _find_wrong_author_intent_comments(
+                    curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided
+                )
+                if wrong_author:
+                    _record_wrong_author(key, item, wrong_author, update_item=False)
+                    continue
+                item["state"] = "unsent"
+                item["comment_id"] = None
+                item["attempted_at"] = None
+                item["resend_of"] = None
+                item.pop("nonretryable_error", None)
+                item.pop("attempt_outcome", None)
+                intent_store.save(intent)
+                result.changed = True
+                continue
             verified_c, verified_rec = _validate_bound_comment(
                 key=key, state=state, cid=cid, pre_max=pre_max, sem_hash=sem_hash,
                 target_c=target_c, owner=owner, voided_ids=voided, logged=logged,
@@ -519,6 +620,12 @@ def settle_pending_intent(
                 _check_body_for_key(key)
                 _commit_matches(key, item, matches, sem_hash)
                 continue
+            wrong_author = _find_wrong_author_intent_comments(
+                curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided
+            )
+            if wrong_author:
+                _record_wrong_author(key, item, wrong_author, update_item=True)
+                continue
             if not allow_resend:
                 result.settle_wait_keys.append(key)
                 continue
@@ -546,6 +653,12 @@ def settle_pending_intent(
             if matches:
                 _check_body_for_key(key)
                 _commit_matches(key, item, matches, sem_hash)
+                continue
+            wrong_author_after = _find_wrong_author_intent_comments(
+                curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided_after
+            )
+            if wrong_author_after:
+                _record_wrong_author(key, item, wrong_author_after, update_item=True)
             elif item.get("resend_of"):
                 result.exhausted_resend_keys.append(key)
             else:

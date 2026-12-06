@@ -86,6 +86,37 @@ def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | No
     return str(folded.issue["repo"])
 
 
+def resolve_carry_over_pr(
+    forge: Any,
+    issue: dict[str, Any],
+    issue_ref: str,
+    folded: FoldedIssue,
+    unit_id: str,
+    prev_att_num: int,
+    fallback_branch: str,
+) -> tuple[dict[str, Any] | None, str, str]:
+    """Look up an open PR from `prev_att_num` with explicit repo, branch, and expected base_branch."""
+    prev_att = (folded.unit_attempts.get(unit_id) or {}).get(prev_att_num)
+    target_repo = resolve_target_repo(folded, unit_id, prev_att)
+    expected_base = resolve_expected_base_branch(issue)
+    raw_prev_branch = (
+        prev_att.brief.get("branch")
+        if prev_att is not None and isinstance(prev_att.brief, dict)
+        else None
+    )
+    prev_branch = str(raw_prev_branch or fallback_branch or "")
+    prev_pr = forge.get_pr(
+        issue_ref,
+        f"{unit_id}#{prev_att_num}",
+        repo=target_repo or None,
+        branch=prev_branch or None,
+        base_branch=expected_base or None,
+    )
+    if isinstance(prev_pr, dict) and not prev_pr.get("error") and prev_pr.get("state") == "open":
+        return prev_pr, target_repo, prev_branch
+    return None, target_repo, prev_branch
+
+
 def _parse_iso_with_precision(raw: Any) -> tuple[datetime, bool] | None:
     """Parse an ISO-8601 timestamp into UTC datetime and whether subsecond precision was explicitly provided."""
     if not isinstance(raw, str) or not raw.strip():

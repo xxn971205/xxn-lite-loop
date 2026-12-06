@@ -34,9 +34,10 @@ from .policies import (
 from .actions import _batch_problems_for_unit, _format_bell_text, _unit_task_and_done_when
 
 def compute_labels(folded: FoldedIssue) -> list[str]:
-    """Compute synchronized labels per 5.1 Labels table."""
+    """Compute synchronized labels per 5.1 Labels table, preserving non-loop business labels."""
     existing = set(folded.issue.get("labels", []))
-    labels: set[str] = {"loop"}
+    preserved = {lb for lb in existing if lb != "loop" and not lb.startswith("loop:")}
+    labels: set[str] = preserved | {"loop"}
 
     if "loop:已结束" in existing:
         labels.add("loop:已结束")

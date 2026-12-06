@@ -30,6 +30,7 @@ from .engine import (
     ruling_policy_for_unit,
 )
 from .forge import (
+    ForgeAuthorMismatchError,
     ForgeError,
     ForgeNetworkError,
     ForgeRateLimitError,
@@ -77,6 +78,7 @@ __all__ = [
     "hydrate_issue_prs",
     "load_config",
     "query_host_sessions_for_eval",
+    "raise_stage_b_author_mismatch_error",
     "raise_stage_b_partial_remote_error",
     "raise_stage_b_write_log_error",
     "record_entry",
@@ -141,6 +143,36 @@ def format_void_recovery(issue_ref: str, comment_ids: Sequence[int]) -> str:
     if not cmds:
         return f"请核对需求 {issue_ref} 上已落盘的远端变更状态后再按需处理"
     return "由搭档经用户确认执行 " + " ; ".join(cmds) + " 作废缺账评论后重记"
+
+
+def raise_stage_b_author_mismatch_error(
+    issue_ref: str,
+    message: str,
+    *,
+    bad_comment_ids: Sequence[int],
+    landed_comment_ids: Sequence[int] | None = None,
+    details: dict[str, Any] | None = None,
+    cause: BaseException | None = None,
+) -> NoReturn:
+    """Stage B post-write author mismatch (B7) -> rc=4 with void recovery scoped ONLY to mismatched comments."""
+    bad_cids = [int(c) for c in bad_comment_ids]
+    all_landed = [int(c) for c in (landed_comment_ids if landed_comment_ids is not None else bad_cids)]
+    recovery = (
+        format_void_recovery(issue_ref, bad_cids)
+        if bad_cids
+        else f"请核查需求 {issue_ref} 平台评论作者归属后再按需处理（勿盲目重发）"
+    )
+    payload_details = {"author_mismatch": True, **(details or {})}
+    raise CommitStageError(
+        message,
+        exit_code=4,
+        stage="B",
+        issue_ref=issue_ref,
+        landed_comment_ids=all_landed,
+        recovery=recovery,
+        details=payload_details,
+        cause=cause,
+    ) from cause
 
 
 def raise_stage_b_write_log_error(
@@ -447,7 +479,7 @@ def _sync_labels_and_ledger(
         if target_ledger_cid is not None:
             forge.update_comment(canonical_ref, target_ledger_cid, rendered)
         else:
-            forge.add_comment(canonical_ref, owner, rendered)
+            forge.add_comment(canonical_ref, rendered, author=owner)
     except ForgeError as exc:
         code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
         recovery = f"需求 {canonical_ref} 标签已更新但台账评论刷新状态未确认或失败，请核对权限或状态后由搭档或调度重试 `loop sync --issue {canonical_ref}`"
@@ -786,7 +818,16 @@ def record_entry(
                 "comment_id": fresh_folded.comment_id_by_key.get(rec["key"]),
             }
         rendered = render_record_comment(fresh_issue["title"], rec, body)
-        comment = forge.add_comment(issue_ref, owner, rendered)
+        try:
+            comment = forge.add_comment(issue_ref, rendered, author=owner)
+        except ForgeAuthorMismatchError as exc:
+            if exc.landed_comment_id is not None:
+                cid = int(exc.landed_comment_id)
+                raise_stage_b_author_mismatch_error(
+                    issue_ref, f"阶段 B 写入 {rec['key']} 后检测到平台返回作者与 owner 不符：{exc}",
+                    bad_comment_ids=[cid], details={"key": rec["key"]}, cause=exc,
+                )
+            raise
         try:
             _append_write_log(issue_ref, comment, rec, write_log=wl_store)
         except OSError as exc:
