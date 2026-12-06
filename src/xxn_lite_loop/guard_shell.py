@@ -185,7 +185,7 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
                 buf.append(normalized[i : i + 2])
                 i += 2
                 continue
-        if ch == "`" and in_quote != "'" and i + 1 < n:
+        if ch == "`" and shell != "cmd" and in_quote != "'" and i + 1 < n:
             if shell == "powershell":
                 buf.append(normalized[i : i + 2])
                 i += 2
@@ -348,7 +348,7 @@ def extract_command_substitutions(
                 i = outer_end + 1
                 continue
 
-        if shell != "powershell" and ch == "`":
+        if shell not in {"powershell", "cmd"} and ch == "`":
             parsed = _scan_backtick_body(text, i + 1, in_double_quotes=in_quote == '"')
             if parsed is not None:
                 body, end = parsed
