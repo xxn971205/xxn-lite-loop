@@ -5,10 +5,12 @@ Imported and executed by run_scenarios.py under the unconditional independent ch
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from gate.scenarios.run_scenarios import (
     OWNER,
+    REPO,
     ROLE_PARTNER,
     ROLE_SCHED,
     Harness,
@@ -17,7 +19,7 @@ from gate.scenarios.run_scenarios import (
     _receipt_stuck_md,
     _run_md,
 )
-from xxn_lite_loop.engine import fold_issue
+from xxn_lite_loop.engine import default_baseline_branch, fold_issue
 
 
 def _find_open_action(out: dict[str, Any], unit_prefix: str | None = None, session: str | None = None) -> dict[str, Any]:
@@ -413,7 +415,374 @@ def scenario_v3_b2_close_completion_checks_mainline_and_h6(h: Harness) -> None:
         ), out_mid
 
 
+# ===========================================================================
+# V3-P12: Opus Note 12 — Close obsolete open PRs on new branch lineage + sync cleanup
+# ===========================================================================
+
+def scenario_v3_p12_new_lineage_closes_obsolete_open_prs(h: Harness) -> None:
+    """V3-P12: 普通返工保留 PR；reset=True/redo 切新血统关旧开放 PR（含别名）；沿用后合并再 redo 禁误关；lookup_fail/close_fail/多开放 PR 歧义返 rc=0 + 精确告警；sync --cleanup-obsolete-prs 仅调度可跑、不写新评论、幂等补关且拒猜歧义"""
+    # --- Issue 1: Normal rework preserves PR -> reset=True closes obsolete PR (incl. aliases) + replay zero side effect ---
+    iss1 = h.new_issue("V3-P12-普通返工与reset关旧PR", with_design_record=True)
+    h.record(
+        "plan",
+        iss1,
+        _plan_md(
+            1,
+            [("3.1", "阶段交付 1/1")],
+            gates={"进入阶段交付": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss1, _run_md("on"), cwd_role=ROLE_PARTNER)
+    b1 = h.drain_auto_open(iss1)
+    assert b1["key"] == "brief:3.1#1"
+    base1 = default_baseline_branch(h.issue_data(iss1))
+
+    # Open PR #101 on 3.1#1's branch
+    h.forge.reload()
+    h.forge.set_pr(
+        iss1,
+        "3.1#1",
+        pr_id=f"{REPO}#101",
+        head="1" * 40,
+        repo=REPO,
+        branch=b1["branch"],
+        base_branch=base1,
+        required_ci={"fast": "pass"},
+    )
+
+    # Normal rework (stuck -> ruling 返工, no reset) -> MUST keep & carry over PR #101 open
+    h.submit_receipt(b1["fq_key"], _receipt_stuck_md(), workdir=b1["workdir"])
+    b_rul1 = h.execute_action(_find_open_action(h.next(iss1), unit_prefix="裁决:", session="裁决"))
+    h.submit_ruling(
+        b_rul1["fq_key"],
+        "---\noutcome: 返工\ninstructions: 沿用原分支和PR继续修\n---\n普通返工",
+        workdir=b_rul1["workdir"],
+    )
+    b2 = h.execute_action(_find_open_action(h.next(iss1), unit_prefix="3.1", session="阶段"))
+    assert b2["key"] == "brief:3.1#2"
+    assert b2["branch"] == b1["branch"], (b2["branch"], b1["branch"])
+    assert b2.get("carried_over_pr") == f"{REPO}#101", b2
+    assert not b2.get("closed_obsolete_prs"), b2
+    h.forge.reload()
+    assert h.forge.get_pr(iss1, "3.1#1")["state"] == "open"
+    assert h.forge.get_pr(iss1, "3.1#2")["state"] == "open"
+
+    # Now trigger explicit `reset: true` on 3.1#2 -> new lineage 3.1#3 MUST close PR #101 across BOTH aliases (3.1#1 & 3.1#2)
+    h.submit_receipt(
+        b2["fq_key"],
+        "---\nstatus: 待确认\nafter_confirm: 继续\nquestion: 是否换新方案重来？\noptions:\n  - 换方案重来\n  - 继续小改\nchecks:\n  - id: C1\n    ok: false\n    evidence: 等待方案方向确认\n---\n需要确认是否换方案重来",
+        workdir=b2["workdir"],
+    )
+    out_ask = h.next(iss1)
+    ask_acts = [a for a in out_ask["actions"] if a["type"] == "记待您确认并敲搭档"]
+    assert len(ask_acts) == 1, out_ask
+    h.execute_action(ask_acts[0])
+    h.record(
+        "confirm",
+        iss1,
+        "---\nchoice: 换方案重来\nreset: true\n---\n换新方案重开新分支",
+        refs=[ask_acts[0]["local_ask_key"]],
+        cwd_role=ROLE_PARTNER,
+    )
+    open_b3_act = _find_open_action(h.next(iss1), unit_prefix="3.1", session="阶段")
+    b3 = h.execute_action(open_b3_act)
+    assert b3["key"] == "brief:3.1#3"
+    assert b3["branch"] != b2["branch"], (b3["branch"], b2["branch"])
+    closed_list = b3.get("closed_obsolete_prs") or []
+    assert any(item.get("pr") == f"{REPO}#101" for item in closed_list), b3
+    h.forge.reload()
+    assert h.forge.get_pr(iss1, "3.1#1")["state"] == "closed"
+    assert h.forge.get_pr(iss1, "3.1#2")["state"] == "closed"
+
+    # Replay `brief --action` must return 已存在 with ZERO remote PR side effects (even if PR re-opened externally)
+    h.forge.set_pr(
+        iss1,
+        "3.1#2",
+        pr_id=f"{REPO}#101",
+        head="1" * 40,
+        repo=REPO,
+        branch=b2["branch"],
+        base_branch=base1,
+        state="open",
+    )
+    replay_proc = h.cli("brief", "--action", open_b3_act["key"], cwd_role=ROLE_SCHED)
+    replay_out = json.loads(replay_proc.stdout)
+    assert replay_out["status"] == "已存在" and replay_out["dedup"] is True, replay_out
+    h.forge.reload()
+    assert h.forge.get_pr(iss1, "3.1#2")["state"] == "open", "Replayed brief --action must not close PRs"
+
+    # --- Issue 2: Carry-over -> merged -> redo MUST protect merged PR (keep state=merged, never close) ---
+    iss2 = h.new_issue("V3-P12-沿用合并再redo保护已合PR", with_design_record=True)
+    h.record(
+        "plan",
+        iss2,
+        _plan_md(
+            1,
+            [("3.1", "阶段交付 1/1"), ("4", "环境验证")],
+            gates={"进入阶段交付": "自动", "进入环境验证": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss2, _run_md("on"), cwd_role=ROLE_PARTNER)
+    m1 = h.drain_auto_open(iss2)
+    base2 = default_baseline_branch(h.issue_data(iss2))
+    h.forge.reload()
+    h.forge.set_pr(
+        iss2,
+        "3.1#1",
+        pr_id=f"{REPO}#201",
+        head="2" * 40,
+        repo=REPO,
+        branch=m1["branch"],
+        base_branch=base2,
+        required_ci={"fast": "pass"},
+    )
+    # Normal rework -> carry over PR #201 -> merge PR #201 on 3.1#2
+    h.submit_receipt(m1["fq_key"], _receipt_stuck_md(), workdir=m1["workdir"])
+    m_rul = h.execute_action(_find_open_action(h.next(iss2), unit_prefix="裁决:", session="裁决"))
+    h.submit_ruling(m_rul["fq_key"], "---\noutcome: 返工\ninstructions: 沿用PR修复\n---\n返工", workdir=m_rul["workdir"])
+    m2 = h.execute_action(_find_open_action(h.next(iss2), unit_prefix="3.1", session="阶段"))
+    assert m2.get("carried_over_pr") == f"{REPO}#201", m2
+    h.submit_receipt(m2["fq_key"], _receipt_done_md(), workdir=m2["workdir"])
+    h.drain_merge_auto_confirm(iss2, "3.1", 2)
+    h.forge.reload()
+    assert h.forge.get_pr(iss2, "3.1#1")["state"] == "merged"
+    assert h.forge.get_pr(iss2, "3.1#2")["state"] == "merged"
+
+    # Now redo=["3.1"] -> new lineage 3.1#3 MUST NOT close already-merged PR #201!
+    h.record(
+        "plan",
+        iss2,
+        _plan_md(
+            2,
+            [("3.1", "阶段交付 1/1"), ("4", "环境验证")],
+            gates={"进入阶段交付": "自动", "进入环境验证": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            redo=["3.1"],
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    m3 = h.drain_auto_open(iss2)
+    assert m3["key"] == "brief:3.1#3" and m3["branch"] != m2["branch"], m3
+    assert not m3.get("closed_obsolete_prs"), m3
+    assert not m3.get("obsolete_pr_close_warnings"), m3
+    h.forge.reload()
+    assert h.forge.get_pr(iss2, "3.1#1")["state"] == "merged"
+    assert h.forge.get_pr(iss2, "3.1#2")["state"] == "merged"
+
+    # --- Issue 3: lookup_fail / close_fail / ambiguous multi-open PRs -> rc=0 + precise warnings + sync cleanup ---
+    iss3 = h.new_issue("V3-P12-容错告警与sync幂等补偿", with_design_record=True)
+    h.record(
+        "plan",
+        iss3,
+        _plan_md(
+            1,
+            [("3.1", "阶段交付 1/1")],
+            gates={"进入阶段交付": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss3, _run_md("on"), cwd_role=ROLE_PARTNER)
+    f1 = h.drain_auto_open(iss3)
+    base3 = default_baseline_branch(h.issue_data(iss3))
+
+    # 3.1#1: lookup_fail=True -> redo -> 3.1#2 opens cleanly (rc=0) with stage="lookup" warning
+    h.forge.reload()
+    h.forge.set_pr(
+        iss3,
+        "3.1#1",
+        pr_id=f"{REPO}#301",
+        head="3" * 40,
+        repo=REPO,
+        branch=f1["branch"],
+        base_branch=base3,
+        lookup_fail=True,
+    )
+    h.record(
+        "plan",
+        iss3,
+        _plan_md(
+            2,
+            [("3.1", "阶段交付 1/1")],
+            gates={"进入阶段交付": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            redo=["3.1"],
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    # Stop running 3.1#1 first, then open 3.1#2
+    out_stop_f1 = h.next(iss3)
+    for a in out_stop_f1["actions"]:
+        if a["type"] == "结束会话":
+            h.execute_action(a)
+    f2 = h.drain_auto_open(iss3)
+    assert f2["key"] == "brief:3.1#2" and f2["branch"] != f1["branch"], f2
+    w_lookup = f2.get("obsolete_pr_close_warnings") or []
+    assert any(w.get("stage") == "lookup" and w.get("unit_attempt") == "3.1#1" for w in w_lookup), f2
+
+    # 3.1#2: close_fail=True -> redo -> 3.1#3 opens cleanly (rc=0) with stage="close" warning on 3.1#2 AND lookup on 3.1#1
+    h.forge.reload()
+    h.forge.set_pr(
+        iss3,
+        "3.1#2",
+        pr_id=f"{REPO}#302",
+        head="4" * 40,
+        repo=REPO,
+        branch=f2["branch"],
+        base_branch=base3,
+        close_fail=True,
+    )
+    h.record(
+        "plan",
+        iss3,
+        _plan_md(
+            3,
+            [("3.1", "阶段交付 1/1")],
+            gates={"进入阶段交付": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            redo=["3.1"],
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    out_stop_f2 = h.next(iss3)
+    for a in out_stop_f2["actions"]:
+        if a["type"] == "结束会话":
+            h.execute_action(a)
+    f3 = h.drain_auto_open(iss3)
+    assert f3["key"] == "brief:3.1#3" and f3["branch"] != f2["branch"], f3
+    w_close = f3.get("obsolete_pr_close_warnings") or []
+    assert any(w.get("stage") == "close" and w.get("unit_attempt") == "3.1#2" for w in w_close), f3
+    assert any(w.get("stage") == "lookup" and w.get("unit_attempt") == "3.1#1" for w in w_close), f3
+
+    # Clear lookup_fail on 3.1#1 & close_fail on 3.1#2, and seed TWO open PRs on 3.1#3's branch, then redo -> 3.1#4!
+    h.forge.reload()
+    h.forge.set_pr(
+        iss3,
+        "3.1#1",
+        pr_id=f"{REPO}#301",
+        head="3" * 40,
+        repo=REPO,
+        branch=f1["branch"],
+        base_branch=base3,
+    )
+    h.forge.set_pr(
+        iss3,
+        "3.1#2",
+        pr_id=f"{REPO}#302",
+        head="4" * 40,
+        repo=REPO,
+        branch=f2["branch"],
+        base_branch=base3,
+    )
+    # Two open PRs on f3["branch"] targeting base3 -> ambiguous_lookup warning, neither auto-closed!
+    h.forge.set_pr(
+        iss3,
+        "3.1#3",
+        pr_id=f"{REPO}#303",
+        head="5" * 40,
+        repo=REPO,
+        branch=f3["branch"],
+        base_branch=base3,
+    )
+    h.forge.add_repo_pr(
+        REPO,
+        pr_id=f"{REPO}#304",
+        head="6" * 40,
+        head_branch=f3["branch"],
+        base_branch=base3,
+        state="open",
+    )
+    # Re-enable close_fail on 3.1#2 once more so sync --cleanup-obsolete-prs has a real close recovery to perform!
+    h.forge.set_pr(
+        iss3,
+        "3.1#2",
+        pr_id=f"{REPO}#302",
+        head="4" * 40,
+        repo=REPO,
+        branch=f2["branch"],
+        base_branch=base3,
+        close_fail=True,
+    )
+    h.record(
+        "plan",
+        iss3,
+        _plan_md(
+            4,
+            [("3.1", "阶段交付 1/1")],
+            gates={"进入阶段交付": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            redo=["3.1"],
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    out_stop_f3 = h.next(iss3)
+    for a in out_stop_f3["actions"]:
+        if a["type"] == "结束会话":
+            h.execute_action(a)
+    f4 = h.drain_auto_open(iss3)
+    assert f4["key"] == "brief:3.1#4", f4
+    w_f4 = f4.get("obsolete_pr_close_warnings") or []
+    assert any(w.get("stage") == "ambiguous_lookup" and w.get("unit_attempt") == "3.1#3" for w in w_f4), f4
+    assert any(w.get("stage") == "close" and w.get("unit_attempt") == "3.1#2" for w in w_f4), f4
+    assert any(c.get("pr") == f"{REPO}#301" for c in (f4.get("closed_obsolete_prs") or [])), f4
+
+    # Partner calling `loop sync --cleanup-obsolete-prs` MUST be rejected (I5, rc=1)
+    proc_partner_sync = h.cli(
+        "sync", "--issue", iss3, "--cleanup-obsolete-prs", cwd_role=ROLE_PARTNER, expect_ok=False
+    )
+    assert proc_partner_sync.returncode == 1, proc_partner_sync
+
+    # Clear close_fail on 3.1#2, then scheduler runs `loop sync --issue iss3 --cleanup-obsolete-prs`
+    # -> closes #302, refuses to guess on ambiguous 3.1#3 (#303/#304 stay open + warning), writes ZERO new comments!
+    h.forge.reload()
+    h.forge.set_pr(
+        iss3,
+        "3.1#2",
+        pr_id=f"{REPO}#302",
+        head="4" * 40,
+        repo=REPO,
+        branch=f2["branch"],
+        base_branch=base3,
+    )
+    pre_comment_count = len(h.issue_data(iss3)["comments"])
+    proc_sync1 = h.cli("sync", "--issue", iss3, "--cleanup-obsolete-prs", cwd_role=ROLE_SCHED)
+    sync_out1 = json.loads(proc_sync1.stdout)
+    assert len(h.issue_data(iss3)["comments"]) == pre_comment_count, "sync --cleanup-obsolete-prs must not add comments"
+    assert any(c.get("pr") == f"{REPO}#302" for c in sync_out1.get("closed_obsolete_prs") or []), sync_out1
+    assert any(
+        w.get("stage") == "ambiguous_lookup" and w.get("unit_attempt") == "3.1#3"
+        for w in (sync_out1.get("obsolete_pr_close_warnings") or [])
+    ), sync_out1
+    h.forge.reload()
+    assert h.forge.get_pr(iss3, "3.1#1")["state"] == "closed"
+    assert h.forge.get_pr(iss3, "3.1#2")["state"] == "closed"
+    assert h.forge.get_pr(iss3, "3.1#3", repo=REPO, pr_id=f"{REPO}#303")["state"] == "open"
+    assert h.forge.get_pr(iss3, "3.1#3", repo=REPO, pr_id=f"{REPO}#304")["state"] == "open"
+
+    # Idempotent second run -> closed_obsolete_prs == [], ambiguous warning still reported, zero new comments
+    proc_sync2 = h.cli("sync", "--issue", iss3, "--cleanup-obsolete-prs", cwd_role=ROLE_SCHED)
+    sync_out2 = json.loads(proc_sync2.stdout)
+    assert sync_out2.get("closed_obsolete_prs") == [], sync_out2
+    assert any(
+        w.get("stage") == "ambiguous_lookup" and w.get("unit_attempt") == "3.1#3"
+        for w in (sync_out2.get("obsolete_pr_close_warnings") or [])
+    ), sync_out2
+    assert len(h.issue_data(iss3)["comments"]) == pre_comment_count
+
+
 V3_CORE_SCENARIOS = [
     ("V3-M7", "V3-M7: Opus 注记 7 — models 五角色独立正对照、仅配 stage 其余返 None、空串/空白/None 返 None", scenario_v3_m7_models_no_stage_fallback),
     ("V3-B2", "V3-B2: Astra B2 — 完成收尾核对未停主线会话与可信 H6，放行跟进与暂停/放弃，收尾后 void 不破历史 D1", scenario_v3_b2_close_completion_checks_mainline_and_h6),
+    ("V3-P12", "V3-P12: Opus 注记 12 — 切新血统关闭废弃旧开放 PR（含别名/已合保护/歧义告警）与 sync --cleanup-obsolete-prs 幂等补偿", scenario_v3_p12_new_lineage_closes_obsolete_open_prs),
 ]
