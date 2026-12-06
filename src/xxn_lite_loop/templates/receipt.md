@@ -1,0 +1,36 @@
+---
+# 状态只能是：完成 / 卡住 / 待确认
+status: 完成
+# 完成判定逐条给真实命令或产物证据；status=完成 时全部 ok 必须为 true
+checks:
+  - id: C1
+    ok: true
+    evidence: "已执行对应命令并验证通过"
+# 交付小阶段（3.x）与修复批次（3.修-B<k>）随回执一次附带逐轮评审结论：
+# reviews:
+#   - round: 1
+#     pass: true
+#     blocking: 0
+#     summary: "独立评审零阻塞通过"
+# 阶段 1/2 随回执附带设计正文（或改用 CLI 参数 --design-file）：
+# design:
+#   origin: "design.md"
+#   body: |
+#     # 需求设计正文
+# 阶段 4 完成时必填 result（通过 / 有问题），有问题时附带 problems 列表：
+# result: 通过
+# problems:
+#   - pid: P1
+#     triage: 修
+#     state: 待修
+#     baseline: rel-1
+#     repro: "复现步骤与现象"
+# 修复批次（3.修-B<k>）必填 fixes（清单内每个问题逐题标 修好 / 没修好）：
+# fixes:
+#   P1: 修好
+# status=卡住 时填写 reason（卡住 / 争议 / 失败），正文必须写明尝试过什么；
+# status=待确认 时填写 question、options（非空列表）、after_confirm（继续 / 完成）。
+---
+
+写明本次交付的核心变更、验证命令输出、产物链接或阻塞说明。
+关联需求请写 `Loop: <主仓>#<号>`，严禁使用 `Closes/Fixes/Resolves #n`。

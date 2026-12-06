@@ -57,7 +57,19 @@ _GLAB_WRITE_SUBCMDS = {
     ("issue", "note"), ("issue", "close"), ("issue", "create"), ("issue", "update"), ("issue", "reopen"), ("issue", "delete"),
     ("mr", "merge"), ("mr", "close"), ("mr", "create"), ("mr", "note"), ("mr", "update"), ("mr", "approve"), ("mr", "reopen"),
 }
-_LOOP_READONLY_CMDS = {"next", "status", "where", "doctor", "guard", "--help", "-h", "help"}
+_LOOP_READONLY_CMDS = {
+    "next",
+    "status",
+    "where",
+    "doctor",
+    "guard",
+    "design-check",
+    "design-convert",
+    "template",
+    "--help",
+    "-h",
+    "help",
+}
 
 
 def _split_shell_segments(cmd_text: str) -> list[str]:

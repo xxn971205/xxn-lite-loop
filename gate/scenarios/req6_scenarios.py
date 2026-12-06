@@ -26,16 +26,11 @@ from typing import Any
 from gate.scenarios.run_scenarios import (
     FULL_DESIGN_MD,
     OWNER,
-    REPO,
     ROLE_PARTNER,
-    ROLE_SCHED,
     Harness,
     _confirm_md,
     _plan_md,
     _receipt_done_md,
-    _receipt_fix_md,
-    _receipt_stuck_md,
-    _ruling_md,
     _run_md,
 )
 from xxn_lite_loop.design_doc import (
@@ -199,10 +194,11 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     rul_tpl = render_ruling_template(rul_unit, allowed_outcomes=["问题分诊", "超出授权"], ask_options=["修", "不修", "回需求规划", "收尾（暂停）", "收尾（放弃）"])
     assert validate_ruling_markdown(rul_tpl, allowed_outcomes=["问题分诊", "超出授权"], target_pid="P1") == [], rul_tpl
 
+    rul_wd = b_rul["workdir"]["org/backend"] if isinstance(b_rul["workdir"], dict) else b_rul["workdir"]
     h.submit_ruling(
         b_rul["fq_key"],
-        _ruling_md("问题分诊", "P2 暂不修", triage={"P2": "不修"}),
-        workdir=b_rul["workdir"],
+        '---\noutcome: 问题分诊\ninstructions: "P2 暂不修"\ntriage:\n  P2: 不修\n---\n经核实 P2 暂不修。\n',
+        workdir=rul_wd,
     )
 
     # 6) Fix batch brief -> explicitly lists frozen pending problems (pid, baseline, repro)
@@ -236,7 +232,7 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
 
 def scenario_req6_s2_design_validation_mismatch_and_missing_prompt(h: Harness) -> None:
     """REQ6-S2: 5.8 六项必填、AC<->TE 失配、缺列、重复编号、跨仓漏仓、缺项询问（自己补/让 Loop 补）与 D3 阻断/放行"""
-    fresh_home = h.root / "zero_cfg_home_s2"
+    fresh_home = h.dir / "zero_cfg_home_s2"
     fresh_home.mkdir(parents=True, exist_ok=True)
 
     # 1) AC<->TE mismatch (AC-2 uncovered + TE-2 references nonexistent AC-9)
@@ -270,7 +266,7 @@ def scenario_req6_s2_design_validation_mismatch_and_missing_prompt(h: Harness) -
 - 主仓：xiet0104/demo
 """
     f_mm = h.write_md("mismatch_design", mismatch_design)
-    proc_mm = _run_offline_cli(["design-check", "--file", str(f_mm), "--json"], cwd=h.root, loop_home=fresh_home)
+    proc_mm = _run_offline_cli(["design-check", "--file", str(f_mm), "--json"], cwd=h.dir, loop_home=fresh_home)
     assert proc_mm.returncode == 1, proc_mm.stdout + proc_mm.stderr
     mm_res = json.loads(proc_mm.stdout)
     assert mm_res["ok"] is False
@@ -312,7 +308,7 @@ TBD
     f_dup = h.write_md("dup_design", dup_and_repo)
     proc_dup = _run_offline_cli(
         ["design-check", "--file", str(f_dup), "--repos", "org/a,org/b", "--json"],
-        cwd=h.root,
+        cwd=h.dir,
         loop_home=fresh_home,
     )
     assert proc_dup.returncode == 1
@@ -348,7 +344,7 @@ TBD
 
     # Record complete valid design -> offline check rc=0, live design validation ok, reconfirm then open 3.1#1!
     f_ok = h.write_md("full_ok", FULL_DESIGN_MD)
-    proc_ok = _run_offline_cli(["design-check", "--file", str(f_ok), "--json"], cwd=h.root, loop_home=fresh_home)
+    proc_ok = _run_offline_cli(["design-check", "--file", str(f_ok), "--json"], cwd=h.dir, loop_home=fresh_home)
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
     assert json.loads(proc_ok.stdout)["ok"] is True
 
@@ -364,7 +360,7 @@ TBD
 
 def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -> None:
     """REQ6-S3: 5.8 现成文档转换（原文链接/已定稿原样引用/未映射全量归入风险与待定问题）、阶段2回执原子落账、模板优先级覆盖与非法覆盖拒收、超长分拆"""
-    fresh_home = h.root / "zero_cfg_home_s3"
+    fresh_home = h.dir / "zero_cfg_home_s3"
     fresh_home.mkdir(parents=True, exist_ok=True)
 
     raw_doc = """# 门店盘点导入导出改造
@@ -395,7 +391,7 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
 | S-1 | 实现差异页签导出 | 单测与契约测试通过 | xiet0104/demo |
 """
     src_file = h.write_md("existing_prd", raw_doc)
-    converted_out = h.root / "converted_design.md"
+    converted_out = h.dir / "converted_design.md"
     src_link = "https://docs.example.test/prd/inventory-diff-2026"
 
     proc_conv = _run_offline_cli(
@@ -413,7 +409,7 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
             str(converted_out),
             "--json",
         ],
-        cwd=h.root,
+        cwd=h.dir,
         loop_home=fresh_home,
     )
     assert proc_conv.returncode == 0, proc_conv.stdout + proc_conv.stderr
@@ -468,12 +464,12 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
     assert f"原文链接：{src_link}" in h.issue_data(iss)["body"]
 
     # Template override priority: repo (.xxn-loop/templates/design.md) > personal (<loop_home>/templates/design.md) > default
-    repo_dir = h.root / "biz_repo"
+    repo_dir = h.dir / "biz_repo"
     repo_tpl_dir = repo_dir / ".xxn-loop" / "templates"
     personal_tpl_dir = fresh_home / "templates"
 
     # Default (zero config)
-    p_def = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.root, loop_home=fresh_home)
+    p_def = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.dir, loop_home=fresh_home)
     assert p_def.returncode == 0, p_def.stderr
     assert json.loads(p_def.stdout)["source"] == "默认"
 
@@ -481,7 +477,7 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
     personal_tpl_dir.mkdir(parents=True, exist_ok=True)
     personal_design = FULL_DESIGN_MD + "\n<!-- PERSONAL_TPL_MARKER -->\n"
     (personal_tpl_dir / "design.md").write_text(personal_design, encoding="utf-8")
-    p_per = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.root, loop_home=fresh_home)
+    p_per = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.dir, loop_home=fresh_home)
     assert p_per.returncode == 0, p_per.stderr
     per_data = json.loads(p_per.stdout)
     assert per_data["source"] == "个人" and "PERSONAL_TPL_MARKER" in per_data["content"]
@@ -490,14 +486,14 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
     repo_tpl_dir.mkdir(parents=True, exist_ok=True)
     repo_design = FULL_DESIGN_MD + "\n<!-- REPO_TPL_MARKER -->\n"
     (repo_tpl_dir / "design.md").write_text(repo_design, encoding="utf-8")
-    p_rep = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.root, loop_home=fresh_home)
+    p_rep = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.dir, loop_home=fresh_home)
     assert p_rep.returncode == 0, p_rep.stderr
     rep_data = json.loads(p_rep.stdout)
     assert rep_data["source"] == "仓库" and "REPO_TPL_MARKER" in rep_data["content"]
 
     # Invalid override removing required section -> rejected!
     (repo_tpl_dir / "design.md").write_text(FULL_DESIGN_MD.replace("## 测试期望", "## 其他说明"), encoding="utf-8")
-    p_bad_sec = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir)], cwd=h.root, loop_home=fresh_home)
+    p_bad_sec = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir)], cwd=h.dir, loop_home=fresh_home)
     assert p_bad_sec.returncode == 1 and "测试期望" in p_bad_sec.stderr
 
     # Invalid override containing forbidden host call table -> rejected!
@@ -505,7 +501,7 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
         FULL_DESIGN_MD + "\n## 宿主调用对照表\n| H1 | t3_thread_launch | spawn_agent |\n",
         encoding="utf-8",
     )
-    p_bad_host = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir)], cwd=h.root, loop_home=fresh_home)
+    p_bad_host = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir)], cwd=h.dir, loop_home=fresh_home)
     assert p_bad_host.returncode == 1, p_bad_host.stdout + p_bad_host.stderr
 
     # Oversized design split keeps 6 required sections + detail link in issue body
