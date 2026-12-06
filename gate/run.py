@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,6 +42,7 @@ LANES: tuple[str, ...] = (
 
 PROFILES: dict[str, tuple[str, ...]] = {
     "fast": ("boundary", "unit", "checker", "core-scenarios"),
+    "local": ("boundary", "unit", "checker", "scenarios"),
     "full": ("boundary", "unit", "checker", "scenarios", "exhaustive"),
 }
 
@@ -235,6 +237,27 @@ def _resolve_exhaustive_seconds(cli_seconds: int | None) -> int:
     return EXHAUSTIVE_DEFAULT_SECONDS
 
 
+def _resolve_exhaustive_jobs(
+    cli_jobs: int | None,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    if cli_jobs is not None:
+        if cli_jobs < 1:
+            raise ValueError(f"--exhaustive-jobs 必须为正整数，收到: {cli_jobs}")
+        return cli_jobs
+    source_env = os.environ if env is None else env
+    raw_env = source_env.get("LOOP_EXHAUSTIVE_JOBS")
+    if raw_env is not None and raw_env.strip() != "":
+        try:
+            parsed = int(raw_env.strip())
+        except ValueError as exc:
+            raise ValueError(f"LOOP_EXHAUSTIVE_JOBS 必须为正整数，收到: {raw_env!r}") from exc
+        if parsed < 1:
+            raise ValueError(f"LOOP_EXHAUSTIVE_JOBS 必须为正整数，收到: {raw_env!r}")
+        return None
+    return None
+
+
 def _run_subprocess(cmd: list[str]) -> tuple[bool, str]:
     proc = subprocess.run(cmd, cwd=REPO_ROOT, env=_subprocess_env(), check=False)
     if proc.returncode != 0:
@@ -242,7 +265,12 @@ def _run_subprocess(cmd: list[str]) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _run_lane(lane: str, *, exhaustive_seconds: int = EXHAUSTIVE_DEFAULT_SECONDS) -> LaneResult:
+def _run_lane(
+    lane: str,
+    *,
+    exhaustive_seconds: int = EXHAUSTIVE_DEFAULT_SECONDS,
+    exhaustive_jobs: int | None = None,
+) -> LaneResult:
     print(f"=== [gate] lane: {lane} ===", flush=True)
     start = time.perf_counter()
 
@@ -301,7 +329,10 @@ def _run_lane(lane: str, *, exhaustive_seconds: int = EXHAUSTIVE_DEFAULT_SECONDS
                 file=sys.stderr,
             )
             return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="not wired (PR 2)")
-        ok, detail = _run_subprocess([sys.executable, str(EXHAUSTIVE_SCRIPT), "--seconds", str(exhaustive_seconds)])
+        cmd = [sys.executable, str(EXHAUSTIVE_SCRIPT), "--seconds", str(exhaustive_seconds)]
+        if exhaustive_jobs is not None:
+            cmd.extend(["--jobs", str(exhaustive_jobs)])
+        ok, detail = _run_subprocess(cmd)
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     return LaneResult(lane=lane, passed=False, elapsed_s=time.perf_counter() - start, detail=f"unknown lane: {lane}")
@@ -328,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
         "profile",
         nargs="?",
         choices=tuple(PROFILES.keys()),
-        help="Gate profile to run (fast or full)",
+        help="Gate profile to run (fast, local, or full)",
     )
     parser.add_argument(
         "--lane",
@@ -347,6 +378,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=f"Wall-clock budget in seconds for the exhaustive lane (default: LOOP_EXHAUSTIVE_SECONDS or {EXHAUSTIVE_DEFAULT_SECONDS})",
+    )
+    parser.add_argument(
+        "--exhaustive-jobs",
+        type=int,
+        default=None,
+        help="Worker process count for the exhaustive lane (default: LOOP_EXHAUSTIVE_JOBS, CI up to 15, or local <= 4)",
     )
     return parser
 
@@ -368,15 +405,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.profile and args.lane:
         parser.error("cannot specify both a profile and --lane")
     if not args.profile and not args.lane:
-        parser.error("specify a profile (fast|full), --lane <name>, or --list")
+        parser.error("specify a profile (fast|local|full), --lane <name>, or --list")
 
     try:
         exhaustive_seconds = _resolve_exhaustive_seconds(args.exhaustive_seconds)
+        exhaustive_jobs = _resolve_exhaustive_jobs(args.exhaustive_jobs)
     except ValueError as exc:
         parser.error(str(exc))
 
     target_lanes = tuple(dict.fromkeys(args.lane)) if args.lane else PROFILES[args.profile]
-    results = [_run_lane(lane, exhaustive_seconds=exhaustive_seconds) for lane in target_lanes]
+    results = [
+        _run_lane(lane, exhaustive_seconds=exhaustive_seconds, exhaustive_jobs=exhaustive_jobs)
+        for lane in target_lanes
+    ]
     _print_summary(results)
     return 0 if all(r.passed for r in results) else 1
 

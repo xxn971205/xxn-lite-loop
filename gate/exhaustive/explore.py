@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, deque
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -1782,37 +1783,83 @@ def show_result(results, elapsed, limits):
     return bool(findings or any(r["states"] - r["verified"] for r in results))
 
 
-def main():
+CI_MAX_EXHAUSTIVE_JOBS = 15
+LOCAL_MAX_EXHAUSTIVE_JOBS = 4
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def default_exhaustive_jobs(
+    env: Mapping[str, str] | None = None,
+    cpu_count: int | None = None,
+) -> int:
+    source_env = os.environ if env is None else env
+    raw_cpus = os.cpu_count() if cpu_count is None else cpu_count
+    cores = max(1, raw_cpus or 1)
+    ci_cap = min(CI_MAX_EXHAUSTIVE_JOBS, cores)
+
+    raw_jobs = source_env.get("LOOP_EXHAUSTIVE_JOBS")
+    if raw_jobs is not None and raw_jobs.strip() != "":
+        try:
+            parsed = int(raw_jobs.strip())
+        except ValueError as exc:
+            raise ValueError(f"LOOP_EXHAUSTIVE_JOBS 必须为正整数，收到: {raw_jobs!r}") from exc
+        if parsed < 1:
+            raise ValueError(f"LOOP_EXHAUSTIVE_JOBS 必须为正整数，收到: {raw_jobs!r}")
+        return min(parsed, ci_cap)
+
+    is_ci = any(
+        (source_env.get(key) or "").strip().lower() in _TRUTHY_ENV_VALUES
+        for key in ("CI", "GITHUB_ACTIONS")
+    )
+    if is_ci:
+        return ci_cap
+
+    return min(LOCAL_MAX_EXHAUSTIVE_JOBS, max(1, cores // 2))
+
+
+def main(argv=None):
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true", help="shallow R5 smoke checkpoints")
-    parser.add_argument("--jobs", type=int, default=min(15, os.cpu_count() or 1))
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="worker processes (default: LOOP_EXHAUSTIVE_JOBS, CI up to 15, or local <= 4)",
+    )
     parser.add_argument("--seconds", type=int, help="wall clock budget")
     parser.add_argument("--campaign", action="append", help="run only named checkpoints")
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument("--baseline-host", action="store_true", help="only the baseline scenarios with the R5 host")
     suites.add_argument("--host-races", action="store_true", help="only the independent host/Git race suite")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.jobs is None:
+        try:
+            resolved_jobs = default_exhaustive_jobs()
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        resolved_jobs = args.jobs
     all_specs = [] if args.host_races else campaigns(args.quick)
     if not args.baseline_host and (not args.quick or args.host_races):
         all_specs += host_campaigns()
     if not args.baseline_host:
         all_specs += patch_campaigns(args.quick)
     specs = [c for c in all_specs if not args.campaign or c.name in args.campaign]
-    if not specs or args.jobs < 1 or (args.seconds is not None and args.seconds < 1):
+    if not specs or resolved_jobs < 1 or (args.seconds is not None and args.seconds < 1):
         parser.error("no campaigns or invalid budget")
     seconds = args.seconds or (60 if args.quick else 240)
     start = monotonic()
     with TemporaryDirectory(prefix="loop-r5-bfs-") as root:
-        ordered = specs if args.jobs == 1 else sorted(specs, key=lambda spec: spec.rollout_cap, reverse=True)
+        ordered = specs if resolved_jobs == 1 else sorted(specs, key=lambda spec: spec.rollout_cap, reverse=True)
         jobs = [(root, spec, start + seconds) for spec in ordered]
-        if args.jobs == 1:
+        if resolved_jobs == 1:
             results = [run_campaign(job) for job in jobs]
         else:
-            with ProcessPoolExecutor(max_workers=min(args.jobs, len(specs))) as pool:
+            with ProcessPoolExecutor(max_workers=min(resolved_jobs, len(specs))) as pool:
                 results = list(pool.map(run_campaign, jobs))
     limits = {"seconds": seconds, "local_bfs_states_sum": sum(c.cap for c in specs),
-              "jobs": min(args.jobs, len(specs)), "max_local_depth": max(c.depth for c in specs),
+              "jobs": min(resolved_jobs, len(specs)), "max_local_depth": max(c.depth for c in specs),
               "total_state_cap": sum(c.rollout_cap for c in specs), "rollout_steps": 144}
     failed = show_result(results, monotonic() - start, limits)
     return int(failed or any(set(result["cut"]) & {"时间", "总状态数", "推演步数"} for result in results))
