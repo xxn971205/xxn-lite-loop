@@ -56,6 +56,8 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "V3-M7",
         "V3-B2",
         "V3-P12",
+        "V3-B3-1",
+        "V3-B3-2",
     }
 )
 
