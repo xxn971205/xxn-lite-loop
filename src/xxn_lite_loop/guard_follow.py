@@ -68,7 +68,7 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
                 word_start = i + 2
             i += 2
             continue
-        if quote is None and ch == "`" and i + 1 < n and (d.backtick_escape or (d.deescape_backtick and seg[i + 1] in "><")):
+        if quote is None and d.backtick_escape and ch == "`" and i + 1 < n:
             i += 2
             continue
         if quote is None and d.caret_escape and ch == "^" and i + 1 < n and seg[i + 1] in (">", "<"):

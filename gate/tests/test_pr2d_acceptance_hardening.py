@@ -655,10 +655,14 @@ class TestR4GuardRegressions(unittest.TestCase):
                 self.assertFalse(ok, f"Expected fail-closed for {sh}: {cmd!r}")
                 self.assertIn("静态参数", hint)
 
-        # Legitimate commands that MUST remain allowed across dialects (PR #50 R1 regressions)
+        # Legitimate commands that MUST remain allowed across dialects (PR #50 R1 & R2 regressions)
         for sh, role, cmd in (
             ("posix", "阶段", 'printf \'%s\\n\' "$(printf \'%s\' "it\'s ready")"'),
             ("posix", "跟进", 'printf \'%s\\n\' "$(printf \'%s\' \'"\')"'),
+            ("auto", "阶段", "echo `pwd`"),
+            ("auto", "跟进", "echo `pwd`"),
+            ("auto", "阶段", 'echo "`pwd`"'),
+            ("auto", "跟进", 'echo "`pwd`"'),
             ("cmd", "阶段", "echo it's ready"),
             ("cmd", "阶段", "echo Don't panic"),
             ("auto", "阶段", r'dir "C:\Work Files\"'),
@@ -668,6 +672,15 @@ class TestR4GuardRegressions(unittest.TestCase):
             with self.subTest(allowed_shell=sh, role=role, cmd=cmd):
                 ok_legit, reason_legit, _ = evaluate_guard_command(cmd, role, shell=sh)
                 self.assertTrue(ok_legit, f"{sh}/{role} unexpectedly blocked {cmd!r}: {reason_legit}")
+
+        # Default CLI (`--shell auto`) must allow benign backtick command substitutions in stage & follow dirs
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = setup_workspace_dirs(Path(tmp))
+            env = base_env(dirs["loop_home"])
+            for role_key, cmd in (("stage", 'echo "`pwd`"'), ("follow", "echo `pwd`")):
+                res = _run_loop_cli(["guard", "--", cmd], cwd=dirs[role_key], env=env)
+                self.assertEqual(res.returncode, 0, f"default auto CLI blocked {role_key} {cmd!r}: {res.stderr}")
+                self.assertTrue(json.loads(res.stdout)["allowed"])
 
         # Backslash in cmd is NOT an escape char, so `echo \" && git push` does not swallow `"`
         ok_cmd_bs, _, _ = evaluate_guard_command(r'echo "\" && git push origin main', "阶段", shell="cmd")

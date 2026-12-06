@@ -20,7 +20,6 @@ class ShellDialect:
     name: str
     backslash_escape: bool
     backtick_escape: bool
-    deescape_backtick: bool
     backtick_subst: bool
     caret_escape: bool
     doubled_single_quote: bool
@@ -33,10 +32,10 @@ class ShellDialect:
 
 _WIN_NULLS = frozenset({"/dev/null", "nul", "nul:"})
 SHELL_DIALECTS: dict[str, ShellDialect] = {
-    "posix": ShellDialect("posix", True, False, False, True, False, False, True, True, frozenset({"/dev/null"})),
-    "powershell": ShellDialect("powershell", False, True, True, False, False, True, True, False, _WIN_NULLS | {"$null"}),
-    "cmd": ShellDialect("cmd", False, False, False, False, True, False, False, False, _WIN_NULLS, quote_chars='"'),
-    "auto": ShellDialect("auto", True, False, True, True, True, False, True, True, frozenset({"/dev/null"}), windows_path_aware=True),
+    "posix": ShellDialect("posix", True, False, True, False, False, True, True, frozenset({"/dev/null"})),
+    "powershell": ShellDialect("powershell", False, True, False, False, True, True, False, _WIN_NULLS | {"$null"}),
+    "cmd": ShellDialect("cmd", False, False, False, True, False, False, False, _WIN_NULLS, quote_chars='"'),
+    "auto": ShellDialect("auto", True, False, True, True, False, True, True, frozenset({"/dev/null"}), windows_path_aware=True),
 }
 
 
@@ -398,7 +397,7 @@ def _deescape_shell_text(seg: str, shell: str) -> str:
     s = seg.strip()
     if d.caret_escape:
         s = re.sub(r"\^([A-Za-z0-9._:/\\-])", r"\1", s)
-    if d.deescape_backtick:
+    if d.backtick_escape:
         s = re.sub(r"`([A-Za-z0-9._:/\\-])", r"\1", s)
     return s
 
