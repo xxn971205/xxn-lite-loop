@@ -19,13 +19,16 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from gate.checker.indep_checker import check_after_next
+from gate.checker.indep_checker import check_after_next, check_after_write
 from gate.cli_worker import RotatingCliWorker, get_shared_worker
 from gate.scenarios.run_scenarios import (
     OWNER,
@@ -33,9 +36,17 @@ from gate.scenarios.run_scenarios import (
     ROLE_PARTNER,
     Harness,
     _confirm_md,
+    _diff_write_log,
+    _diff_written_records,
     _plan_md,
     _receipt_done_md,
     _run_md,
+    _skip_indep_checker,
+    _snapshot_bodies,
+    _snapshot_comments,
+    _snapshot_intents,
+    _snapshot_prs,
+    _snapshot_write_log,
 )
 from xxn_lite_loop.config_schema import (
     DEFAULT_CONFIRM,
@@ -44,6 +55,108 @@ from xxn_lite_loop.config_schema import (
 )
 from xxn_lite_loop.engine import fold_issue
 from xxn_lite_loop.messages import check_no_host_call_table
+from xxn_lite_loop.store import FakeForge
+
+_FORBIDDEN_HOST_NAMES: tuple[str, ...] = (
+    "claude",
+    "codex",
+    "cursor",
+    "windsurf",
+    "antigravity",
+    "pstack",
+)
+
+_BASELINE_REQUIRED_KEYWORDS: tuple[str, ...] = (
+    "无测试期望",
+    "只走脚本",
+    "先记账",
+    "验真",
+    "重新确认",
+)
+
+_OFFLINE_READONLY_SUBCMDS: frozenset[str] = frozenset({"config", "doctor", "guard", "next", "status", "where"})
+_CHECKER_READONLY_SUBCMDS: frozenset[str] = frozenset({"next", "status", "guard", "where", "doctor"})
+
+
+def _extract_subcmd_argv(args: Sequence[str]) -> tuple[str, list[str], Path | None]:
+    """Strip leading global --store/--config/--forge flags to locate the real subcommand and optional store path."""
+    i = 0
+    n = len(args)
+    store_arg: Path | None = None
+    global_opts = ("--store", "--config", "--forge")
+    while i < n:
+        tok = args[i]
+        if tok in global_opts:
+            if tok == "--store" and i + 1 < n:
+                store_arg = Path(args[i + 1])
+            i += 2
+            continue
+        matched = False
+        for opt in global_opts:
+            prefix = f"{opt}="
+            if tok.startswith(prefix):
+                if opt == "--store":
+                    store_arg = Path(tok[len(prefix) :])
+                i += 1
+                matched = True
+                break
+        if matched:
+            continue
+        break
+    stripped = list(args[i:])
+    subcmd = stripped[0] if stripped else ""
+    return subcmd, stripped, store_arg
+
+
+def _is_safe_snapshot_home(loop_home: str | Path) -> Path | None:
+    """Return a Path suitable for recursive tree snapshotting, or None for invalid/relative/root paths."""
+    raw = str(loop_home).strip()
+    if not raw or raw in {"/", "\\"}:
+        return None
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", raw):
+        return None
+    expanded = os.path.expanduser(raw)
+    if not os.path.isabs(expanded):
+        return None
+    p = Path(expanded)
+    if p.parent == p:
+        return None
+    resolved = p.resolve(strict=False)
+    if resolved.parent == resolved:
+        return None
+    return p
+
+
+def _in_loop_role_dir(home_path: Path | None, cwd: Path) -> bool:
+    """Return True when cwd is inside a valid `<loop_home>/roles/<搭档|调度|巡检>` directory."""
+    if home_path is None:
+        return False
+    norm_home = Path(os.path.normcase(os.path.realpath(str(home_path))))
+    norm_cwd = Path(os.path.normcase(os.path.realpath(str(cwd))))
+    try:
+        rel = norm_cwd.relative_to(norm_home)
+    except ValueError:
+        return False
+    return len(rel.parts) >= 2 and rel.parts[0] == "roles" and rel.parts[1] in {"搭档", "调度", "巡检"}
+
+
+def _snapshot_tree(root: Path) -> list[tuple[str, str, str]]:
+    if not root.exists():
+        return []
+    entries: list[tuple[str, str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        for d in dirnames:
+            rel = d if rel_dir == "." else f"{rel_dir}/{d}"
+            entries.append(("D", rel, ""))
+        for f in filenames:
+            rel = f if rel_dir == "." else f"{rel_dir}/{f}"
+            fp = Path(dirpath) / f
+            digest = hashlib.sha256(fp.read_bytes()).hexdigest() if fp.is_file() else ""
+            entries.append(("F", rel, digest))
+    return entries
 
 
 def _run_offline_cli(
@@ -53,8 +166,19 @@ def _run_offline_cli(
     loop_home: str | Path,
     cli_worker: RotatingCliWorker | None = None,
     env_extra: dict[str, str] | None = None,
+    store_path: Path | None = None,
+    forge: FakeForge | None = None,
+    owner: str = OWNER,
+    watch_dirs: Sequence[Path] = (),
+    step: str = "",
+    config: dict[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run CLI completely offline without Harness-injected `--store` / `--config`."""
+    """Run CLI completely offline without Harness-injected `--store` / `--config`,
+    enforcing mandatory indep_checker & filesystem/store zero-side-effect audits."""
+    subcmd, stripped_args, arg_store = _extract_subcmd_argv(args)
+    eff_store_path = store_path or arg_store or (cwd / ".fake-forge.json")
+    step_label = step or f"offline:{' '.join(stripped_args[:3])}"
+
     env = {
         **os.environ,
         "XXN_LOOP_HOME": str(loop_home),
@@ -66,23 +190,145 @@ def _run_offline_cli(
         env.pop(key, None)
     if env_extra:
         env.update(env_extra)
+
+    home_raw = os.path.expanduser(env["XXN_LOOP_HOME"])
+    pre_snap = _snapshot_comments(eff_store_path)
+    pre_bodies = _snapshot_bodies(eff_store_path)
+    pre_prs = _snapshot_prs(eff_store_path)
+    pre_intents = _snapshot_intents(home_raw)
+    pre_log = _snapshot_write_log(home_raw)
+
+    home_snap_path = _is_safe_snapshot_home(env["XXN_LOOP_HOME"])
+    pre_home_exists = home_snap_path.exists() if home_snap_path is not None else None
+    pre_home_tree = _snapshot_tree(home_snap_path) if (home_snap_path is not None and pre_home_exists) else []
+
+    audit_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+    for d in (cwd, *watch_dirs):
+        key = os.path.normcase(os.path.realpath(str(d)))
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            audit_dirs.append(d)
+    pre_dir_snaps = [(d, d.exists(), _snapshot_tree(d) if d.exists() else []) for d in audit_dirs]
+
     worker = cli_worker or get_shared_worker()
-    return worker.run(args, cwd=cwd, env=env)
+    proc = worker.run(args, cwd=cwd, env=env)
+
+    eff_forge = forge if forge is not None else FakeForge(eff_store_path, read_only=True)
+    eff_forge.reload()
+    written = _diff_written_records(pre_snap, eff_forge)
+    post_bodies = _snapshot_bodies(eff_store_path)
+    body_changed_issues = sorted(
+        k for k in (set(post_bodies) | set(pre_bodies)) if post_bodies.get(k) != pre_bodies.get(k)
+    )
+    body_changed = bool(body_changed_issues)
+    post_prs = _snapshot_prs(eff_store_path)
+    log_delta = _diff_write_log(pre_log, _snapshot_write_log(home_raw))
+
+    if not _skip_indep_checker():
+        should_check_write = (
+            subcmd in _CHECKER_READONLY_SUBCMDS
+            or proc.returncode != 0
+            or _in_loop_role_dir(home_snap_path, cwd)
+        )
+        if should_check_write:
+            check_after_write(
+                eff_forge,
+                home_raw,
+                owner,
+                ["loop", *stripped_args],
+                str(cwd),
+                {
+                    "rc": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                    "written_records": written,
+                    "body_changed": body_changed,
+                    "body_changed_issues": body_changed_issues,
+                    "pre_prs": pre_prs,
+                    "post_prs": post_prs,
+                    "pre_intents": pre_intents,
+                    "log_delta": log_delta,
+                },
+                step_label,
+                config=config,
+            )
+        else:
+            assert subcmd == "config", f"[{step_label}] Unexpected offline command bypassing check_after_write: {stripped_args}"
+            assert written == [], f"[{step_label}] offline config wrote unexpected records: {written}"
+            assert body_changed is False, f"[{step_label}] offline config mutated issue bodies: {body_changed_issues}"
+            assert post_prs == pre_prs, f"[{step_label}] offline config mutated PRs: {post_prs}"
+            assert log_delta == [], f"[{step_label}] offline config wrote write-log entries: {log_delta}"
+
+    if subcmd in _OFFLINE_READONLY_SUBCMDS:
+        if home_snap_path is not None:
+            post_home_exists = home_snap_path.exists()
+            assert post_home_exists == pre_home_exists, (
+                f"[{step_label}] loop_home existence changed ({pre_home_exists} -> {post_home_exists}): {home_snap_path}"
+            )
+            post_home_tree = _snapshot_tree(home_snap_path) if post_home_exists else []
+            assert post_home_tree == pre_home_tree, (
+                f"[{step_label}] loop_home mutated during offline {subcmd}: {pre_home_tree} -> {post_home_tree}"
+            )
+        for d, pre_ex, pre_tree in pre_dir_snaps:
+            post_ex = d.exists()
+            assert post_ex == pre_ex, f"[{step_label}] watched dir existence changed ({pre_ex} -> {post_ex}): {d}"
+            post_tree = _snapshot_tree(d) if post_ex else []
+            assert post_tree == pre_tree, (
+                f"[{step_label}] watched dir mutated during offline {subcmd}: {d}\nBEFORE: {pre_tree}\nAFTER: {post_tree}"
+            )
+
+    return proc
 
 
-def _snapshot_tree(root: Path) -> list[str]:
-    if not root.exists():
-        return []
-    entries: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        rel_dir = Path(dirpath).relative_to(root).as_posix()
-        for d in dirnames:
-            entries.append(f"D:{d}" if rel_dir == "." else f"D:{rel_dir}/{d}")
-        for f in filenames:
-            entries.append(f"F:{f}" if rel_dir == "." else f"F:{rel_dir}/{f}")
-    return entries
+def _assert_no_host_names(text: str, *, label: str) -> None:
+    """Assert neither host call tables nor specific host/tool brand names appear in generic output."""
+    assert check_no_host_call_table(text) == [], f"[{label}] host call table violation: {text!r}"
+    lowered = text.lower()
+    found = [name for name in _FORBIDDEN_HOST_NAMES if name in lowered]
+    assert not found, f"[{label}] unexpected host/tool names {found} in output: {text!r}"
+
+
+def _assert_unclosable_baselines(baselines: Any, *, label: str) -> None:
+    """Assert all 5 unclosable baselines exist with their core rule semantics."""
+    assert isinstance(baselines, list) and len(baselines) == 5, f"[{label}] expected 5 baselines, got: {baselines}"
+    ids = {b.get("id") for b in baselines if isinstance(b, dict)}
+    assert len(ids) == 5, f"[{label}] duplicate/missing baseline ids: {baselines}"
+    texts = [f"{b.get('name', '')} {b.get('rule', '')}" for b in baselines if isinstance(b, dict)]
+    for kw in _BASELINE_REQUIRED_KEYWORDS:
+        assert any(kw in t for t in texts), f"[{label}] missing core baseline keyword {kw!r} in {baselines}"
+
+
+def _plan_from_defaults_md(
+    version: int,
+    stages: list[tuple[str, str]],
+    plan_defaults: dict[str, Any],
+) -> str:
+    """Build a plan markdown verbatim from `loop config plan-defaults --json` output (zero manual overrides)."""
+    stage_lines: list[str] = []
+    for sid, sname in stages:
+        stage_lines.append(f'  - id: "{sid}"')
+        stage_lines.append(f'    name: "{sname}"')
+        stage_lines.append(f'    task: "执行 {sname}"')
+        stage_lines.append(f'    done_when: ["{sname}验收通过"]')
+    gate_lines = [f"  {k}: {v}" for k, v in plan_defaults["gates"].items()]
+    confirm_lines = [f"  {k}: {v}" for k, v in plan_defaults["confirm"].items()]
+    lines = [
+        "---",
+        f"version: {version}",
+        "stages:",
+        *stage_lines,
+        "gates:",
+        *gate_lines,
+        "confirm:",
+        *confirm_lines,
+        f"retro: {'true' if plan_defaults['retro'] else 'false'}",
+        f"prod_verify: {'true' if plan_defaults['prod_verify'] else 'false'}",
+    ]
+    if plan_defaults.get("review_limit") is not None:
+        lines.append(f"review_limit: {int(plan_defaults['review_limit'])}")
+    lines += ["---", f"路线版本 v{version}（5.7 默认卡点原样透传）"]
+    return "\n".join(lines)
 
 
 def _bare_plan_md(
@@ -131,12 +377,12 @@ def _check_doctor_entry(payload: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
-    """REQ5-CFG-1: 零个人配置离线全只读零落盘、通用规则隔离无宿主对照表与完整端到端需求主链路"""
-    empty_home = h.dir / "zero-config-home"
-    empty_home.mkdir(parents=True, exist_ok=True)
-    assert _snapshot_tree(empty_home) == []
+    """REQ5-CFG-1: 零个人配置离线全只读零落盘、通用规则隔离无宿主对照表与 5.7 默认卡点 1–6 全链路"""
+    empty_home = h.dir / "nonexistent-loop-home"
+    assert not empty_home.exists()
+    outside_before = _snapshot_tree(h.outside_dir)
 
-    # 1) Offline read-only CLI under completely empty XXN_LOOP_HOME
+    # 1) Offline read-only CLI under completely nonexistent XXN_LOOP_HOME (must NOT create directory or touch cwd)
     json_cmds: list[tuple[str, list[str]]] = [
         ("show", ["config", "show", "--json"]),
         ("check", ["config", "check", "--json"]),
@@ -145,11 +391,18 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     ]
     json_payloads: dict[str, dict[str, Any]] = {}
     for label, argv in json_cmds:
-        proc = _run_offline_cli(argv, cwd=h.outside_dir, loop_home=empty_home, cli_worker=h.cli_worker)
+        proc = _run_offline_cli(
+            argv,
+            cwd=h.outside_dir,
+            loop_home=empty_home,
+            cli_worker=h.cli_worker,
+            step=f"REQ5-CFG-1:json:{label}",
+        )
         assert proc.returncode == 0, f"{label} failed: rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         payload = json.loads(proc.stdout)
         assert payload["ok"] is True, f"{label} ok!=True: {payload}"
-        assert _snapshot_tree(empty_home) == [], f"{label} wrote unexpected files into empty loop_home!"
+        assert not empty_home.exists(), f"{label} created nonexistent loop_home!"
+        assert _snapshot_tree(h.outside_dir) == outside_before, f"{label} mutated cwd!"
         json_payloads[label] = payload
 
     show_data = json_payloads["show"]
@@ -157,7 +410,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert show_data["has_repo_preferences"] is False, show_data
     assert show_data["effective"]["confirm"] == DEFAULT_CONFIRM, show_data
     assert show_data["effective"]["gates"] == DEFAULT_GATES, show_data
-    assert len(show_data["unclosable_baselines"]) == 5, show_data
+    _assert_unclosable_baselines(show_data["unclosable_baselines"], label="REQ5-CFG-1:show")
 
     check_data = json_payloads["check"]
     assert check_data["layout_errors"] == [] and check_data["config_errors"] == [] and check_data["hints_errors"] == [], check_data
@@ -166,6 +419,8 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert pd_data["auto_apply_active"] is False, pd_data
     assert pd_data["plan_defaults"]["gates"] == DEFAULT_GATES, pd_data
     assert pd_data["plan_defaults"]["confirm"] == DEFAULT_CONFIRM, pd_data
+    assert pd_data["plan_defaults"]["retro"] is True, pd_data
+    assert pd_data["plan_defaults"]["prod_verify"] is False, pd_data
 
     doc_data = json_payloads["doctor"]
     assert doc_data["host_yaml_written"] is False, doc_data
@@ -177,24 +432,31 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
         p = json_payloads[label]
         assert isinstance(p.get("rule_isolation"), str) and p["rule_isolation"].strip(), p
         assert isinstance(p.get("hints_notice"), str) and p["hints_notice"].strip(), p
-        assert check_no_host_call_table(p["rule_isolation"]) == [], p["rule_isolation"]
-        assert check_no_host_call_table(p["hints_notice"]) == [], p["hints_notice"]
+        _assert_no_host_names(p["rule_isolation"], label=f"REQ5-CFG-1:{label}:rule_isolation")
+        _assert_no_host_names(p["hints_notice"], label=f"REQ5-CFG-1:{label}:hints_notice")
     assert isinstance(doc_data.get("rule_isolation"), str) and doc_data["rule_isolation"].strip(), doc_data
-    assert check_no_host_call_table(doc_data["rule_isolation"]) == [], doc_data["rule_isolation"]
+    _assert_no_host_names(doc_data["rule_isolation"], label="REQ5-CFG-1:doctor:rule_isolation")
 
-    for argv in (
-        ["config", "show"],
-        ["config", "check"],
-        ["config", "plan-defaults"],
-        ["doctor", "--format", "text"],
+    for label, argv in (
+        ("show-text", ["config", "show"]),
+        ("check-text", ["config", "check"]),
+        ("plan-defaults-text", ["config", "plan-defaults"]),
+        ("doctor-text", ["doctor", "--format", "text"]),
     ):
-        proc_txt = _run_offline_cli(argv, cwd=h.outside_dir, loop_home=empty_home, cli_worker=h.cli_worker)
+        proc_txt = _run_offline_cli(
+            argv,
+            cwd=h.outside_dir,
+            loop_home=empty_home,
+            cli_worker=h.cli_worker,
+            step=f"REQ5-CFG-1:text:{label}",
+        )
         assert proc_txt.returncode == 0, f"{argv} failed: {proc_txt.stderr}"
         assert proc_txt.stdout.strip(), f"{argv} produced empty text output"
-        assert check_no_host_call_table(proc_txt.stdout) == [], proc_txt.stdout
-        assert _snapshot_tree(empty_home) == [], f"{argv} mutated empty loop_home!"
+        _assert_no_host_names(proc_txt.stdout, label=f"REQ5-CFG-1:{label}")
+        assert not empty_home.exists(), f"{argv} created nonexistent loop_home!"
+        assert _snapshot_tree(h.outside_dir) == outside_before, f"{argv} mutated cwd!"
 
-    # 3) Full end-to-end issue lifecycle under zero personal config (via Harness + indep_checker)
+    # 3) Full end-to-end issue lifecycle (stages 1-6) using verbatim 5.7 `plan_defaults` under zero personal config
     h.update_config(models={})
     assert not (h.loop_home / "preferences.yaml").exists()
     assert not (h.loop_home / "hints.md").exists()
@@ -202,46 +464,145 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert not (h.loop_home / "methods").exists()
     assert not (h.loop_home / "templates").exists()
 
-    iss = h.new_issue("REQ5-CFG-1-零个人配置主链路", with_design_record=True)
-    h.record(
-        "plan",
-        iss,
-        _plan_md(
-            1,
-            [("3.1", "核心交付"), ("5", "上线准备")],
-            gates={"进入阶段交付": "自动", "进入上线准备": "自动"},
-            confirm={"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
-            retro=False,
-        ),
-        cwd_role=ROLE_PARTNER,
+    iss = h.new_issue("REQ5-CFG-1-零个人配置默认卡点全链路", with_design_record=True)
+    plan_v1_md = _plan_from_defaults_md(
+        1,
+        [
+            ("1", "需求承接"),
+            ("2", "需求规划"),
+            ("3.1", "核心交付"),
+            ("4", "环境验证"),
+            ("5", "上线准备"),
+        ],
+        pd_data["plan_defaults"],
     )
+    h.record("plan", iss, plan_v1_md, cwd_role=ROLE_PARTNER)
+    folded_p1 = fold_issue(h.issue_data(iss), OWNER)
+    assert folded_p1.plan is not None
+    assert folded_p1.plan["gates"] == pd_data["plan_defaults"]["gates"], folded_p1.plan
+    assert folded_p1.plan["confirm"] == pd_data["plan_defaults"]["confirm"], folded_p1.plan
+    assert folded_p1.plan["retro"] is True, folded_p1.plan
+    assert folded_p1.plan["prod_verify"] is False, folded_p1.plan
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
 
-    # 3.1: auto entry confirm -> brief -> receipt -> auto-confirm merge
-    b31 = h.drain_auto_open(iss)
+    # Step 1: Stage 1 -> default human confirm `承接` -> approve
+    out_1 = h.next(iss)
+    assert len(out_1["actions"]) == 1 and out_1["actions"][0]["type"] == "开会话" and out_1["actions"][0]["unit"] == "1", out_1
+    b1 = h.execute_action(out_1["actions"][0])
+    assert b1["key"] == "brief:1#1", b1
+    _assert_no_host_names(b1["brief"], label="REQ5-CFG-1:brief:1#1")
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
+
+    out_c1 = h.next(iss)
+    assert len(out_c1["actions"]) == 1 and out_c1["actions"][0]["type"] == "记待您确认并敲搭档", out_c1
+    assert out_c1["actions"][0]["topic"] == "承接" and out_c1["actions"][0]["ask_key"] == f"{iss}:ask:承接:1#1", out_c1
+    ak1 = h.execute_action(out_c1["actions"][0])["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak1], cwd_role=ROLE_PARTNER)
+
+    # Step 2: Entry `进入需求规划: 自动` -> Stage 2 -> default human confirms `需求设计` + `测试期望`
+    out_2 = h.next(iss)
+    assert len(out_2["actions"]) == 1 and out_2["actions"][0]["type"] == "开会话" and out_2["actions"][0]["unit"] == "2", out_2
+    b2 = h.execute_action(out_2["actions"][0])
+    assert b2["key"] == "brief:2#1", b2
+    _assert_no_host_names(b2["brief"], label="REQ5-CFG-1:brief:2#1")
+    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
+
+    out_c2 = h.next(iss)
+    assert len(out_c2["actions"]) == 2 and all(a["type"] == "记待您确认并敲搭档" for a in out_c2["actions"]), out_c2
+    assert {a["topic"] for a in out_c2["actions"]} == {"需求设计", "测试期望"}, out_c2
+    ask_keys_2 = [h.execute_action(a)["ask_key"] for a in out_c2["actions"]]
+    assert set(ask_keys_2) == {"ask:需求设计:2#1", "ask:测试期望:2#1"}, ask_keys_2
+    for ak in ask_keys_2:
+        h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+
+    # Step 3: Entry `进入阶段交付: 停` + `确认开工: 开` (D2 synthesized human confirm) -> approve -> Stage 3.1
+    out_g3 = h.next(iss)
+    assert len(out_g3["actions"]) == 1 and out_g3["actions"][0]["type"] == "记待您确认并敲搭档", out_g3
+    assert out_g3["actions"][0]["topic"] == "确认开工", out_g3
+    assert out_g3["actions"][0]["ask_key"] == f"{iss}:ask:入口:3.1:p0:r1", out_g3
+    ak_g3 = h.execute_action(out_g3["actions"][0])["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_g3], cwd_role=ROLE_PARTNER)
+
+    out_31 = h.next(iss)
+    assert len(out_31["actions"]) == 1 and out_31["actions"][0]["type"] == "开会话" and out_31["actions"][0]["unit"] == "3.1", out_31
+    b31 = h.execute_action(out_31["actions"][0])
     assert b31["key"] == "brief:3.1#1", b31
-    assert check_no_host_call_table(b31["brief"]) == [], b31["brief"]
+    _assert_no_host_names(b31["brief"], label="REQ5-CFG-1:brief:3.1#1")
+
+    # Step 4: 3.1 receipt + stop -> default `confirm.合并进基线: 关` -> auto-confirm + merge
     h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 1)
 
-    # 5: auto entry confirm -> brief -> receipt -> mandatory human confirm 合并主分支 -> close -> 已结束
-    b5 = h.drain_auto_open(iss)
+    # Step 5: Entry `进入环境验证: 停` -> approve -> Stage 4 pass
+    out_g4 = h.next(iss)
+    assert len(out_g4["actions"]) == 1 and out_g4["actions"][0]["type"] == "记待您确认并敲搭档", out_g4
+    assert out_g4["actions"][0]["ask_key"] == f"{iss}:ask:入口:4:p0:r1", out_g4
+    ak_g4 = h.execute_action(out_g4["actions"][0])["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_g4], cwd_role=ROLE_PARTNER)
+
+    out_4 = h.next(iss)
+    assert len(out_4["actions"]) == 1 and out_4["actions"][0]["type"] == "开会话" and out_4["actions"][0]["unit"] == "4", out_4
+    b4 = h.execute_action(out_4["actions"][0])
+    assert b4["key"] == "brief:4#1", b4
+    _assert_no_host_names(b4["brief"], label="REQ5-CFG-1:brief:4#1")
+    h.submit_receipt(b4["fq_key"], _receipt_done_md(result="通过"), workdir=b4["workdir"])
+
+    # Step 6: Entry `进入上线准备: 停` -> approve -> Stage 5 -> mandatory human confirm `合并主分支` -> approve
+    out_g5 = h.next(iss)
+    assert len(out_g5["actions"]) == 1 and out_g5["actions"][0]["type"] == "记待您确认并敲搭档", out_g5
+    assert out_g5["actions"][0]["ask_key"] == f"{iss}:ask:入口:5:p0:r1", out_g5
+    ak_g5 = h.execute_action(out_g5["actions"][0])["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_g5], cwd_role=ROLE_PARTNER)
+
+    out_5 = h.next(iss)
+    assert len(out_5["actions"]) == 1 and out_5["actions"][0]["type"] == "开会话" and out_5["actions"][0]["unit"] == "5", out_5
+    b5 = h.execute_action(out_5["actions"][0])
     assert b5["key"] == "brief:5#1", b5
-    assert check_no_host_call_table(b5["brief"]) == [], b5["brief"]
+    _assert_no_host_names(b5["brief"], label="REQ5-CFG-1:brief:5#1")
     h.submit_receipt(b5["fq_key"], _receipt_done_md(), workdir=b5["workdir"])
 
     out_m5 = h.next(iss)
     assert len(out_m5["actions"]) == 1 and out_m5["actions"][0]["type"] == "记待您确认并敲搭档", out_m5
-    assert out_m5["actions"][0]["topic"] == "合并主分支", out_m5
+    assert out_m5["actions"][0]["topic"] == "合并主分支" and out_m5["actions"][0]["ask_key"] == f"{iss}:ask:合并主分支:5#1", out_m5
     ak5 = h.execute_action(out_m5["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak5], cwd_role=ROLE_PARTNER)
 
-    h.drain_actions(iss)
+    # Step 7: Stepwise close -> default `retro=True` auto-injects Stage 6 -> finish retro -> `loop:已结束`
+    out_cl = h.next(iss)
+    assert len(out_cl["actions"]) == 1 and out_cl["actions"][0]["type"] == "记收尾" and out_cl["actions"][0]["result"] == "完成", out_cl
+    h.execute_action(out_cl["actions"][0])
+    assert h.issue_data(iss)["state"] == "open"
+
+    out_close = h.next(iss)
+    assert len(out_close["actions"]) == 1 and out_close["actions"][0]["type"] == "收尾步骤" and out_close["actions"][0]["step"] == "close_issue", out_close
+    h.execute_action(out_close["actions"][0])
+    assert h.issue_data(iss)["state"] == "closed"
+
+    out_retro_lbl = h.next(iss)
+    assert len(out_retro_lbl["actions"]) == 1 and out_retro_lbl["actions"][0]["type"] == "收尾步骤" and out_retro_lbl["actions"][0]["step"] == "label_retro", out_retro_lbl
+    h.execute_action(out_retro_lbl["actions"][0])
+    assert "loop:待复盘" in h.issue_data(iss).get("labels", [])
+
+    out_6 = h.next(iss)
+    assert len(out_6["actions"]) == 1 and out_6["actions"][0]["type"] == "开会话" and out_6["actions"][0]["unit"] == "6", out_6
+    b6 = h.execute_action(out_6["actions"][0])
+    assert b6["key"] == "brief:6#1", b6
+    _assert_no_host_names(b6["brief"], label="REQ5-CFG-1:brief:6#1")
+    h.submit_receipt(b6["fq_key"], _receipt_done_md(), workdir=b6["workdir"])
+
+    out_fin = h.next(iss)
+    assert len(out_fin["actions"]) == 1 and out_fin["actions"][0]["type"] == "收尾步骤" and out_fin["actions"][0]["step"] == "label_done", out_fin
+    h.execute_action(out_fin["actions"][0])
+
     final_iss = h.issue_data(iss)
+    final_labels = final_iss.get("labels", [])
     assert final_iss["state"] == "closed", final_iss
-    assert "loop:已结束" in final_iss.get("labels", []), final_iss
+    assert "loop:已结束" in final_labels and "loop:待复盘" not in final_labels, final_labels
+    out_end = h.next(iss)
+    assert out_end["actions"] == [] and out_end["idle"] is True, out_end
     assert not (h.loop_home / "preferences.yaml").exists()
     assert not (h.loop_home / "hints.md").exists()
+    assert not (h.loop_home / ".loop-config.json").exists()
 
 
 # ===========================================================================
@@ -258,6 +619,7 @@ def scenario_req5_cfg_2_layout_naming_and_worktree_detection(h: Harness) -> None
             cwd=h.outside_dir,
             loop_home=bad_home,
             cli_worker=h.cli_worker,
+            step=f"REQ5-CFG-2:bad-home:{bad_home}",
         )
         assert p_bad.returncode == 1, f"Expected rc=1 for XXN_LOOP_HOME={bad_home!r}, got {p_bad}"
         d_bad = json.loads(p_bad.stdout)
@@ -393,7 +755,13 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
     repo5.mkdir(parents=True, exist_ok=True)
 
     # Tier 1: Defaults only
-    p_t1 = _run_offline_cli(["config", "show", "--json"], cwd=h.outside_dir, loop_home=home5, cli_worker=h.cli_worker)
+    p_t1 = _run_offline_cli(
+        ["config", "show", "--json"],
+        cwd=h.outside_dir,
+        loop_home=home5,
+        cli_worker=h.cli_worker,
+        step="REQ5-CFG-3:tier1",
+    )
     assert p_t1.returncode == 0, p_t1
     d_t1 = json.loads(p_t1.stdout)
     assert d_t1["sources"]["defaults"]["applied"] is True, d_t1["sources"]
@@ -403,7 +771,7 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
     assert d_t1["effective"]["patrol"]["stale_minutes"] == 60
     assert d_t1["effective"]["concurrency"]["max_mainline_sessions"] is None
     assert d_t1["effective"]["models"]["stage"] is None
-    assert len(d_t1["unclosable_baselines"]) == 5
+    _assert_unclosable_baselines(d_t1["unclosable_baselines"], label="REQ5-CFG-3:tier1")
 
     # Tier 2: Auto-discovered legacy `<loop_home>/.loop-config.json`
     (home5 / ".loop-config.json").write_text(
@@ -423,7 +791,13 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         ),
         encoding="utf-8",
     )
-    p_t2 = _run_offline_cli(["config", "show", "--json"], cwd=h.outside_dir, loop_home=home5, cli_worker=h.cli_worker)
+    p_t2 = _run_offline_cli(
+        ["config", "show", "--json"],
+        cwd=h.outside_dir,
+        loop_home=home5,
+        cli_worker=h.cli_worker,
+        step="REQ5-CFG-3:tier2",
+    )
     assert p_t2.returncode == 0, p_t2
     d_t2 = json.loads(p_t2.stdout)
     assert d_t2["sources"]["legacy_auto_json"]["applied"] is True, d_t2["sources"]
@@ -448,7 +822,13 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         "  stale_minutes: 35\n",
         encoding="utf-8",
     )
-    p_t3 = _run_offline_cli(["config", "show", "--json"], cwd=h.outside_dir, loop_home=home5, cli_worker=h.cli_worker)
+    p_t3 = _run_offline_cli(
+        ["config", "show", "--json"],
+        cwd=h.outside_dir,
+        loop_home=home5,
+        cli_worker=h.cli_worker,
+        step="REQ5-CFG-3:tier3",
+    )
     assert p_t3.returncode == 0, p_t3
     d_t3 = json.loads(p_t3.stdout)
     assert d_t3["sources"]["personal_yaml"]["applied"] is True, d_t3["sources"]
@@ -476,6 +856,8 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         cwd=h.outside_dir,
         loop_home=home5,
         cli_worker=h.cli_worker,
+        watch_dirs=(repo5,),
+        step="REQ5-CFG-3:tier4",
     )
     assert p_t4.returncode == 0, p_t4
     d_t4 = json.loads(p_t4.stdout)
@@ -516,6 +898,8 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         cwd=h.outside_dir,
         loop_home=home5,
         cli_worker=h.cli_worker,
+        watch_dirs=(repo5,),
+        step="REQ5-CFG-3:tier5",
     )
     assert p_t5.returncode == 0, p_t5
     d_t5 = json.loads(p_t5.stdout)
@@ -557,48 +941,62 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         encoding="utf-8",
     )
 
-    # Without personal YAML: legacy cap=1 blocks iss2 with `等名额`
+    # Without personal YAML: legacy cap=1 blocks iss2 with `等名额` (audited by BOTH check_after_write & check_after_next)
+    cap1_cfg = {"owner": OWNER, "repos": [REPO], "max_mainline_sessions": 1}
     p_cap1 = _run_offline_cli(
         ["--store", str(h.store), "next", "--json"],
         cwd=h.loop_home,
         loop_home=h.loop_home,
         cli_worker=h.cli_worker,
+        store_path=h.store,
+        forge=h.forge,
+        owner=OWNER,
+        step="REQ5-CFG-3:legacy-cap-1",
+        config=cap1_cfg,
     )
     assert p_cap1.returncode == 0, f"next under legacy cap=1 failed: {p_cap1.stderr}"
     out_cap1 = json.loads(p_cap1.stdout)
-    h.forge.reload()
-    check_after_next(
-        h.forge,
-        h.real_home,
-        OWNER,
-        None,
-        out_cap1,
-        "REQ5-CFG-3:legacy-cap-1",
-        config={"owner": OWNER, "repos": [REPO], "max_mainline_sessions": 1},
-    )
+    if not _skip_indep_checker():
+        h.forge.reload()
+        check_after_next(
+            h.forge,
+            h.real_home,
+            OWNER,
+            None,
+            out_cap1,
+            "REQ5-CFG-3:legacy-cap-1",
+            config=cap1_cfg,
+        )
     assert not any(a["type"] == "开会话" and a["issue"] == iss2 for a in out_cap1["actions"]), out_cap1
     assert any(w.get("issue") == iss2 and w.get("why") == "等名额" for w in out_cap1["waiting"]), out_cap1
 
     # Personal YAML sets `max_mainline_sessions: null` -> overrides legacy cap=1 -> iss2 immediately gets `开会话`!
     personal_pref_path.write_text("concurrency:\n  max_mainline_sessions: null\n", encoding="utf-8")
+    cap_null_cfg = {"owner": OWNER, "repos": [REPO], "max_mainline_sessions": None}
     p_cap_null = _run_offline_cli(
         ["--store", str(h.store), "next", "--json"],
         cwd=h.loop_home,
         loop_home=h.loop_home,
         cli_worker=h.cli_worker,
+        store_path=h.store,
+        forge=h.forge,
+        owner=OWNER,
+        step="REQ5-CFG-3:personal-null-clears-legacy-cap",
+        config=cap_null_cfg,
     )
     assert p_cap_null.returncode == 0, f"next under personal null cap failed: {p_cap_null.stderr}"
     out_cap_null = json.loads(p_cap_null.stdout)
-    h.forge.reload()
-    check_after_next(
-        h.forge,
-        h.real_home,
-        OWNER,
-        None,
-        out_cap_null,
-        "REQ5-CFG-3:personal-null-clears-legacy-cap",
-        config={"owner": OWNER, "repos": [REPO], "max_mainline_sessions": None},
-    )
+    if not _skip_indep_checker():
+        h.forge.reload()
+        check_after_next(
+            h.forge,
+            h.real_home,
+            OWNER,
+            None,
+            out_cap_null,
+            "REQ5-CFG-3:personal-null-clears-legacy-cap",
+            config=cap_null_cfg,
+        )
     assert any(a["type"] == "开会话" and a["issue"] == iss2 and a["unit"] == "3.1" for a in out_cap_null["actions"]), out_cap_null
     assert not any(w.get("issue") == iss2 and w.get("why") == "等名额" for w in out_cap_null["waiting"]), out_cap_null
 
@@ -624,13 +1022,28 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         if repo_path is not None:
             cfg_args.extend(["--repo-dir", str(repo_path)])
         run_cwd = repo_path if repo_path is not None else h.outside_dir
+        watch = (repo_path,) if repo_path is not None else ()
 
-        p_cfg = _run_offline_cli(cfg_args, cwd=run_cwd, loop_home=loop_home_dir, cli_worker=h.cli_worker)
+        p_cfg = _run_offline_cli(
+            cfg_args,
+            cwd=run_cwd,
+            loop_home=loop_home_dir,
+            cli_worker=h.cli_worker,
+            watch_dirs=watch,
+            step=f"REQ5-CFG-3:{label}:config-check",
+        )
         assert p_cfg.returncode == 1, f"[{label}] config check expected rc=1, got {p_cfg}"
         d_cfg = json.loads(p_cfg.stdout)
         assert d_cfg["ok"] is False and d_cfg["config_errors"], f"[{label}] config check payload: {d_cfg}"
 
-        p_doc = _run_offline_cli(doc_args, cwd=run_cwd, loop_home=loop_home_dir, cli_worker=h.cli_worker)
+        p_doc = _run_offline_cli(
+            doc_args,
+            cwd=run_cwd,
+            loop_home=loop_home_dir,
+            cli_worker=h.cli_worker,
+            watch_dirs=watch,
+            step=f"REQ5-CFG-3:{label}:doctor",
+        )
         assert p_doc.returncode == 1, f"[{label}] doctor expected rc=1, got {p_doc}"
         d_doc = json.loads(p_doc.stdout)
         assert d_doc["ok"] is False, f"[{label}] doctor payload: {d_doc}"
@@ -715,6 +1128,10 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
     ):
         p_gd = h.guard("loop config show --json", cwd_role=role_wd)
         assert p_gd.returncode == 0, f"loop guard must allow read-only `loop config show --json` for {role_label}: {p_gd.stderr}"
+        gd_data = json.loads(p_gd.stdout)
+        assert gd_data.get("allowed") is True, f"loop guard denied {role_label}: {gd_data}"
+        assert not gd_data.get("outside_loop_home"), f"loop guard misclassified {role_label} as outside_loop_home: {gd_data}"
+        assert gd_data.get("role") == role_label, f"loop guard role mismatch for {role_label}: {gd_data}"
 
 
 # ===========================================================================
