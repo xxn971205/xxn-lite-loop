@@ -27,6 +27,7 @@ class ShellDialect:
     hash_comment: bool
     heredoc: bool
     null_sinks: frozenset[str]
+    quote_chars: str = "\"'"
     windows_path_aware: bool = False
 
 
@@ -34,8 +35,8 @@ _WIN_NULLS = frozenset({"/dev/null", "nul", "nul:"})
 SHELL_DIALECTS: dict[str, ShellDialect] = {
     "posix": ShellDialect("posix", True, False, False, True, False, False, True, True, frozenset({"/dev/null"})),
     "powershell": ShellDialect("powershell", False, True, True, False, False, True, True, False, _WIN_NULLS | {"$null"}),
-    "cmd": ShellDialect("cmd", False, False, False, False, True, False, False, False, _WIN_NULLS),
-    "auto": ShellDialect("auto", True, False, True, True, True, False, True, True, frozenset({"/dev/null"}), True),
+    "cmd": ShellDialect("cmd", False, False, False, False, True, False, False, False, _WIN_NULLS, quote_chars='"'),
+    "auto": ShellDialect("auto", True, False, True, True, True, False, True, True, frozenset({"/dev/null"}), windows_path_aware=True),
 }
 
 
@@ -84,6 +85,7 @@ def step_shell_atom(
     dialect: ShellDialect,
     *,
     allow_quote_open: bool = True,
+    word_start: int | None = None,
 ) -> tuple[int, str | None, str] | None:
     """Advance one quote-state transition or dialect escape at `text[i]`, or return None for caller handling."""
     n = len(text)
@@ -96,6 +98,8 @@ def step_shell_atom(
         return i + 1, quote, ch
     if quote == '"':
         if dialect.backslash_escape and ch == "\\" and i + 1 < n:
+            if dialect.windows_path_aware and word_start is not None and _is_windows_path_raw_token(text[word_start : i + 3]):
+                return i + 1, quote, ch
             return i + 2, quote, text[i + 1]
         if dialect.backtick_escape and ch == "`" and i + 1 < n:
             return i + 2, quote, text[i + 1]
@@ -107,10 +111,12 @@ def step_shell_atom(
             return i + 1, None, ""
         return i + 1, quote, ch
     if dialect.backslash_escape and ch == "\\" and i + 1 < n:
+        if dialect.windows_path_aware and word_start is not None and _is_windows_path_raw_token(text[word_start : i + 3]):
+            return i + 1, None, ch
         return i + 2, None, text[i + 1]
     if dialect.backtick_escape and ch == "`" and i + 1 < n:
         return i + 2, None, text[i + 1]
-    if allow_quote_open and ch in ('"', "'"):
+    if allow_quote_open and ch in dialect.quote_chars:
         return i + 1, ch, ""
     return None
 
@@ -242,6 +248,10 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
                 buf.append(ch)
                 i += 1
                 continue
+            if d.windows_path_aware and _is_windows_path_raw_token(normalized[word_start : i + 3]):
+                buf.append(ch)
+                i += 1
+                continue
             if in_quote is None or nxt in '\\$"`':
                 buf.append(normalized[i : i + 2])
                 i += 2
@@ -260,7 +270,7 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             buf.append(normalized[i : parsed[1] + 1])
             i = parsed[1] + 1
             continue
-        stepped = step_shell_atom(normalized, i, in_quote, d)
+        stepped = step_shell_atom(normalized, i, in_quote, d, word_start=word_start)
         if stepped is not None:
             next_i, in_quote, _ = stepped
             buf.append(normalized[i:next_i])
@@ -330,6 +340,8 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             word_start = i
     if in_quote is not None:
         raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
+    if pending_heredocs:
+        raise ShellSyntaxAmbiguousError(f"未闭合的 heredoc（缺少结束标记 {pending_heredocs[0][0]}）")
     _flush()
     return segments
 
@@ -342,6 +354,7 @@ def extract_command_substitutions(
     results: list[str] = []
     in_quote: str | None = None
     i, n = 0, len(text)
+    word_start = 0
     while i < n:
         ch = text[i]
         if in_quote != "'" and ch == "$" and i + 1 < n and text[i + 1] == "(":
@@ -368,10 +381,12 @@ def extract_command_substitutions(
                 results.append(body)
             i = parsed[1] + 1
             continue
-        stepped = step_shell_atom(text, i, in_quote, d, allow_quote_open=not ignore_outer_quotes)
+        stepped = step_shell_atom(text, i, in_quote, d, allow_quote_open=not ignore_outer_quotes, word_start=word_start)
         if stepped is not None:
             i, in_quote, _ = stepped
             continue
+        if ch in _SHELL_WORD_BREAKS:
+            word_start = i + 1
         i += 1
     if in_quote is not None:
         raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
@@ -420,6 +435,22 @@ def _tokenize_segment(seg: str, shell: str = "auto") -> list[str]:
     i, n = 0, len(seg)
     while i < n:
         ch = seg[i]
+        if in_quote != "'" and ch == "$" and i + 1 < n and seg[i + 1] == "(":
+            end = _scan_paren_body(seg, i + 2, d)
+            if end is None:
+                raise ShellSyntaxAmbiguousError("未闭合的 $(...) 命令替换")
+            buf.append(seg[i : end + 1])
+            has_token = True
+            i = end + 1
+            continue
+        if in_quote != "'" and d.backtick_subst and ch == "`":
+            parsed = _scan_backtick_body(seg, i + 1, in_double_quotes=in_quote == '"')
+            if parsed is None:
+                raise ShellSyntaxAmbiguousError("未闭合的反引号命令替换")
+            buf.append(seg[i : parsed[1] + 1])
+            has_token = True
+            i = parsed[1] + 1
+            continue
         if in_quote != "'" and d.backslash_escape and ch == "\\" and i + 1 < n:
             if d.windows_path_aware and _is_windows_path_raw_token("".join(buf) + seg[i : i + 3]):
                 buf.append(ch)

@@ -640,6 +640,7 @@ class TestR4GuardRegressions(unittest.TestCase):
             ("posix", "echo $(git status"),
             ("posix", "echo `git status"),
             ("posix", "cat <<EOF\nhello"),
+            ("posix", "printf ok <<EOF"),
             ("auto", 'echo "unclosed'),
             ("auto", "echo $(git status"),
             ("auto", "echo `git status"),
@@ -654,9 +655,20 @@ class TestR4GuardRegressions(unittest.TestCase):
                 self.assertFalse(ok, f"Expected fail-closed for {sh}: {cmd!r}")
                 self.assertIn("静态参数", hint)
 
-        # Lone backtick in cmd is literal (NOT an unclosed POSIX substitution)
-        ok_cmd, reason_cmd, _ = evaluate_guard_command("echo `literal", "阶段", shell="cmd")
-        self.assertTrue(ok_cmd, reason_cmd)
+        # Legitimate commands that MUST remain allowed across dialects (PR #50 R1 regressions)
+        for sh, role, cmd in (
+            ("posix", "阶段", 'printf \'%s\\n\' "$(printf \'%s\' "it\'s ready")"'),
+            ("posix", "跟进", 'printf \'%s\\n\' "$(printf \'%s\' \'"\')"'),
+            ("cmd", "阶段", "echo it's ready"),
+            ("cmd", "阶段", "echo Don't panic"),
+            ("auto", "阶段", r'dir "C:\Work Files\"'),
+            ("auto", "跟进", r'dir "C:\Work Files\"'),
+            ("cmd", "阶段", "echo `literal"),
+        ):
+            with self.subTest(allowed_shell=sh, role=role, cmd=cmd):
+                ok_legit, reason_legit, _ = evaluate_guard_command(cmd, role, shell=sh)
+                self.assertTrue(ok_legit, f"{sh}/{role} unexpectedly blocked {cmd!r}: {reason_legit}")
+
         # Backslash in cmd is NOT an escape char, so `echo \" && git push` does not swallow `"`
         ok_cmd_bs, _, _ = evaluate_guard_command(r'echo "\" && git push origin main', "阶段", shell="cmd")
         self.assertFalse(ok_cmd_bs)

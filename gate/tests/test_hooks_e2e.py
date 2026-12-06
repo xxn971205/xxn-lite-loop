@@ -657,6 +657,51 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     r_real_in = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_only_env)
                     self.assertEqual(r_real_in.returncode, 1, f"{name}/real_uv_in: {decode_utf8(r_real_in.stderr)}")
 
+        # SIGTERM (both single-PID and process-group) during in-place uv capture must clean up temp files in TMPDIR
+        import signal as _signal
+        import time as _time
+
+        for sig_mode in ("pid", "pgroup"):
+            iso_tmp = self.root / f"sigterm-tmp-{sig_mode}"
+            iso_tmp.mkdir()
+            ready_flag = self.root / f"sigterm-uv-ready-{sig_mode}"
+            env_slow = _make_uv_stub(
+                f"slow-{sig_mode}",
+                f'echo "diag-out"\necho "diag-err" >&2\ntouch "{ready_flag}"\nsleep 10\nexit 1',
+            )
+            env_slow["TMPDIR"] = str(iso_tmp)
+            with subprocess.Popen(
+                [self.shells[0][1], str(unsynced_hook), "--", "git status"],
+                cwd=str(self.dirs["outside"]),
+                env=env_slow,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    deadline = _time.monotonic() + 5.0
+                    while not ready_flag.exists() and _time.monotonic() < deadline:
+                        _time.sleep(0.02)
+                    self.assertTrue(ready_flag.exists(), f"{sig_mode}: slow uv stub did not start in time")
+                    if sig_mode == "pgroup":
+                        os.killpg(proc.pid, _signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                    proc.wait(timeout=5.0)
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, _signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                        proc.wait(timeout=5.0)
+                    else:
+                        try:
+                            os.killpg(proc.pid, _signal.SIGKILL)
+                        except OSError:
+                            pass
+            self.assertEqual(list(iso_tmp.iterdir()), [], f"{sig_mode}: leaked temp files after SIGTERM: {list(iso_tmp.iterdir())}")
+
 
 if __name__ == "__main__":
     unittest.main()

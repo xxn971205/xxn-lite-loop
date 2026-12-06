@@ -86,7 +86,7 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
                 raise ShellSyntaxAmbiguousError("未闭合的反引号命令替换")
             i = parsed[1] + 1
             continue
-        stepped = step_shell_atom(seg, i, quote, d)
+        stepped = step_shell_atom(seg, i, quote, d, word_start=word_start)
         if stepped is not None:
             i, quote, _ = stepped
             continue

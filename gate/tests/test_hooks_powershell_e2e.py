@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from hooks_e2e_helpers import (  # noqa: E402
     MULTILINE_FALSE_POSITIVE_PYPROJECT,
     PS_HOOK,
     PS_OBFUSCATION_COMMANDS,
+    REPO_ROOT,
     SAME_LINE_MULTILINE_TRUE_PYPROJECT,
     available_powershell_shells,
     base_env,
