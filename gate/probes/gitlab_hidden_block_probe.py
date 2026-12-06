@@ -561,7 +561,18 @@ def run_write_probe(
 
     post_endpoint = f"projects/{encoded_project}/issues/{issue}/notes"
     post_res = _run_glab(
-        ["api", "--hostname", clean_host, "-X", "POST", post_endpoint, "--input", "-"],
+        [
+            "api",
+            "--hostname",
+            clean_host,
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            post_endpoint,
+            "--input",
+            "-",
+        ],
         timeout=timeout,
         stdin_text=request_json,
     )
