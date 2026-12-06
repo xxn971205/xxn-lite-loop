@@ -27,7 +27,7 @@ from .forge_http import is_loop_label
 
 _OPTIONAL_PR_FLAGS = (
     "merge_no_effect", "close_fail", "lookup_fail",
-    "merge_queued", "merge_rejected_queue", "merge_unknown_outcome",
+    "merge_queued", "merge_rejected_queue", "merge_unknown_outcome", "is_fork",
 )
 _PR_DEFAULTS: tuple[tuple[str, Any], ...] = (
     ("head_branch", ""), ("base_branch", ""), ("merged_at", None),
@@ -300,9 +300,8 @@ class FakeForge:
             raise _build_fault_error(fault)
         return issue
 
-    def get_issue(self, issue_ref: str) -> dict[str, Any]:
-        self._raise_if_fault("get_issue", issue_ref=issue_ref, target=issue_ref)
-        issue = self._get_issue_raw(issue_ref)
+    @staticmethod
+    def _ensure_comments_sorted(issue: dict[str, Any]) -> dict[str, Any]:
         comments = issue.get("comments")
         if isinstance(comments, list) and len(comments) > 1:
             ids = [int(c.get("id", 0)) for c in comments]
@@ -310,20 +309,25 @@ class FakeForge:
                 comments.sort(key=lambda c: int(c.get("id", 0)))
         return issue
 
+    @classmethod
+    def _sanitize_issue_snapshot(cls, issue: dict[str, Any]) -> dict[str, Any]:
+        cls._ensure_comments_sorted(issue)
+        prs = issue.get("prs")
+        if isinstance(prs, dict) and any(isinstance(v, dict) and v.get("is_fork") is True for v in prs.values()):
+            filtered_prs = {k: v for k, v in prs.items() if not (isinstance(v, dict) and v.get("is_fork") is True)}
+            return {**issue, "prs": filtered_prs}
+        return issue
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        self._raise_if_fault("get_issue", issue_ref=issue_ref, target=issue_ref)
+        return self._sanitize_issue_snapshot(self._get_issue_raw(issue_ref))
+
     def list_loop_issues(
-        self,
-        repos: Sequence[str],
-        owner: str,
-        *,
-        include_ended: bool = False,
+        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
     ) -> list[dict[str, Any]]:
         self._raise_if_fault("list_loop_issues", target=",".join(repos))
         if include_ended:
-            return [
-                iss
-                for iss in self.list_all_issues(repos)
-                if owner in issue_assignees(iss) and "loop" in set(iss.get("labels", []))
-            ]
+            return [iss for iss in self.list_all_issues(repos) if owner in issue_assignees(iss) and "loop" in set(iss.get("labels", []))]
         return [iss for iss in self.list_all_issues(repos) if issue_visible_to_owner(iss, owner)]
 
     def list_all_issues(self, repos: Sequence[str]) -> list[dict[str, Any]]:
@@ -332,7 +336,7 @@ class FakeForge:
             repo_obj = self.data["repos"].get(repo)
             if repo_obj:
                 for num_str in sorted(repo_obj["issues"].keys(), key=int):
-                    result.append(repo_obj["issues"][num_str])
+                    result.append(self._sanitize_issue_snapshot(repo_obj["issues"][num_str]))
         return result
 
     def add_comment(
@@ -509,6 +513,8 @@ class FakeForge:
         seen: dict[tuple[str, str], dict[str, Any]] = {}
 
         def _consider(entry: dict[str, Any], default_repo: str) -> None:
+            if entry.get("is_fork") is True:
+                return
             entry_repo = self._entry_repo(entry, default_repo)
             entry_pr = str(entry.get("pr") or "")
             if entry_repo != repo:
@@ -547,15 +553,8 @@ class FakeForge:
         ts = merged_at or now_iso()
 
         current_entry = issue.setdefault("prs", {}).get(unit_attempt_key)
-        resolved_repo = (
-            repo
-            or (self._entry_repo(current_entry, issue["repo"]) if isinstance(current_entry, dict) else "")
-            or extract_pr_repo(pr_id)
-            or issue["repo"]
-        )
-        resolved_head = head or (
-            str(current_entry["head"]) if isinstance(current_entry, dict) and current_entry.get("head") else None
-        )
+        resolved_repo = repo or (self._entry_repo(current_entry, issue["repo"]) if isinstance(current_entry, dict) else "") or extract_pr_repo(pr_id) or issue["repo"]
+        resolved_head = head or (str(current_entry["head"]) if isinstance(current_entry, dict) and current_entry.get("head") else None)
         info: dict[str, Any] = {"pr": pr_id, "repo": resolved_repo, "merged_at": ts, "after_comment_id": max_cid}
         if resolved_head:
             info["head"] = resolved_head
@@ -591,7 +590,7 @@ class FakeForge:
 
         if repo is None and branch is None and base_branch is None and pr_id is None:
             pr = prs.get(unit_attempt_key)
-            if not isinstance(pr, dict):
+            if not isinstance(pr, dict) or pr.get("is_fork") is True:
                 return None
             if pr.get("lookup_fail"):
                 raise ForgeNetworkError(f"PR lookup failed for {issue_ref} {unit_attempt_key}", sent=None)
@@ -600,7 +599,7 @@ class FakeForge:
         target_repo = repo or (extract_pr_repo(pr_id) if pr_id else "") or issue["repo"]
         if pr_id is not None:
             found = self._find_pr_entry_by_id(issue, target_repo, pr_id, prefer_ua_key=unit_attempt_key)
-            if found is None:
+            if found is None or found.get("is_fork") is True:
                 return None
             if found.get("lookup_fail"):
                 raise ForgeNetworkError(f"PR lookup failed for {target_repo} {pr_id}", sent=None)
@@ -617,6 +616,8 @@ class FakeForge:
         candidates: dict[tuple[str, str], dict[str, Any]] = {}
 
         def _consider(entry: dict[str, Any], default_repo: str, *, is_direct_ua: bool) -> None:
+            if entry.get("is_fork") is True:
+                return
             entry_repo = self._entry_repo(entry, default_repo)
             if entry_repo != target_repo:
                 return
@@ -647,10 +648,7 @@ class FakeForge:
         if not candidates:
             return None
         if len(candidates) > 1:
-            return {
-                "error": AMBIGUOUS_PR_ERROR,
-                "candidates": [_copy_pr(c, default_repo=target_repo) for c in candidates.values()],
-            }
+            return {"error": AMBIGUOUS_PR_ERROR, "candidates": [_copy_pr(c, default_repo=target_repo) for c in candidates.values()]}
         only = next(iter(candidates.values()))
         if only.get("lookup_fail"):
             raise ForgeNetworkError(f"PR lookup failed for {target_repo} {only.get('pr')}", sent=None)
@@ -720,9 +718,9 @@ class FakeForge:
         issue = self._get_issue_raw(issue_ref)
         prs = issue.setdefault("prs", {})
         if to_ua_key in prs and isinstance(prs[to_ua_key], dict):
-            return dict(prs[to_ua_key])
+            return None if prs[to_ua_key].get("is_fork") is True else dict(prs[to_ua_key])
         prev = prs.get(from_ua_key)
-        if not isinstance(prev, dict) or prev.get("state") != "open":
+        if not isinstance(prev, dict) or prev.get("is_fork") is True or prev.get("state") != "open":
             return None
         copied = dict(prev)
         if isinstance(prev.get("required_ci"), dict):
@@ -767,17 +765,14 @@ class FakeForge:
             ua_repo = self._entry_repo(ua_entry, issue["repo"])
             ua_pr_id = str(ua_entry.get("pr") or "")
             if pr_identity(ua_repo, ua_pr_id) != pr_identity(repo, pr_id):
-                return _res(
-                    "pr_mismatch",
-                    f"expected ({repo}, {pr_id}), found ({ua_repo}, {ua_pr_id})",
-                    head=str(ua_entry.get("head") or ""),
-                    base=str(ua_entry.get("base_branch") or ""),
-                )
+                return _res("pr_mismatch", f"expected ({repo}, {pr_id}), found ({ua_repo}, {ua_pr_id})", head=str(ua_entry.get("head") or ""), base=str(ua_entry.get("base_branch") or ""))
+            if ua_entry.get("is_fork") is True:
+                return _res("not_found", f"PR not found: {repo} {pr_id}")
             pr_entry: dict[str, Any] | None = ua_entry
         else:
             pr_entry = self._find_pr_entry_by_id(issue, repo, pr_id)
 
-        if pr_entry is None:
+        if pr_entry is None or pr_entry.get("is_fork") is True:
             return _res("not_found", f"PR not found: {repo} {pr_id}")
 
         all_entries = self._all_pr_entries_for_id(issue, repo, pr_id) or [pr_entry]
@@ -789,12 +784,7 @@ class FakeForge:
             bad_state = next((e.get("state") for e in all_entries if e.get("state") != "open"), "merged")
             return _res("not_open", f"PR state is {bad_state!r}", head=actual_head, base=effective_base)
         if effective_base and (effective_base != expected_base_branch or not effective_base.startswith("loop/")):
-            return _res(
-                "base_mismatch",
-                f"PR base_branch {effective_base!r} != {expected_base_branch!r}",
-                head=actual_head,
-                base=effective_base,
-            )
+            return _res("base_mismatch", f"PR base_branch {effective_base!r} != {expected_base_branch!r}", head=actual_head, base=effective_base)
         if actual_head != expected_head:
             return _res("head_mismatch", f"PR head {actual_head!r} != {expected_head!r}", head=actual_head, base=reported_base)
         if pr_entry.get("conflict"):
@@ -815,16 +805,9 @@ class FakeForge:
         unknown = pr_entry.get("merge_unknown_outcome")
         if unknown:
             if unknown == "merged":
-                self.mark_pr_merged(
-                    issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base
-                )
+                self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base)
             elif unknown == "closed":
-                self._sync_pr_aliases(
-                    issue,
-                    repo,
-                    pr_id,
-                    lambda e: e.update({"state": "closed", "merged": False, "queued": False, "auto_merge": False}),
-                )
+                self._sync_pr_aliases(issue, repo, pr_id, lambda e: e.update({"state": "closed", "merged": False, "queued": False, "auto_merge": False}))
                 self.save()
             elif unknown == "queued":
                 self._sync_pr_aliases(issue, repo, pr_id, _mark_queued)
