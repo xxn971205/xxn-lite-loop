@@ -103,7 +103,17 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
         if shell in ("cmd", "auto") and ch == "^" and i + 1 < n and seg[i + 1] in (">", "<"):
             i += 2
             continue
-        if shell != "cmd" and ch == "#" and (i == 0 or seg[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+        if (
+            shell != "cmd"
+            and ch == "#"
+            and (
+                i == 0
+                or (
+                    seg[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")
+                    and not (shell != "powershell" and i >= 2 and seg[i - 2] == "\\")
+                )
+            )
+        ):
             nl = seg.find("\n", i)
             if nl < 0:
                 break

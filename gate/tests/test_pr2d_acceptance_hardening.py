@@ -329,6 +329,9 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             ("git status # a > b", "posix"),
             ("cat <<'EOF'\na > b\nEOF", "posix"),
             ("cat <<EOF\na > b\nEOF", "posix"),
+            ('cat <<""\ntext > note\n\n', "posix"),
+            ("cat <<''\ntext > note\n\n", "posix"),
+            ("cat <<'EOF' \\\n| tr a-z A-Z\nhello > world\nEOF", "posix"),
             ("git log 2>&1 | head -n 5", "auto"),
             ("echo hi >&2", "auto"),
             ("echo hi 2>&-", "auto"),
@@ -351,6 +354,9 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             ("git status > NUL", "posix"),
             ("git status 2>NUL", "posix"),
             ("cat <<EOF\n$(git push origin main)\nEOF", "posix"),
+            ("cat <<EOF\n'$(git push origin main)'\nEOF", "posix"),
+            ("cat <<'EOF' \\\n| tee out.txt\nhello\nEOF", "posix"),
+            ("echo \\ # ; git push origin main", "posix"),
         ]:
             with self.subTest(posix_blocked=cmd):
                 ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=sh)
@@ -465,24 +471,37 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
                     ok, reason, _ = evaluate_guard_command(cmd, role=role)
                     self.assertTrue(ok, f"{role} must allow read-only {cmd!r}, got reason={reason}")
 
-        # 2. Interactive git config edit & GIT_CONFIG env external write blocked in 阶段
+        # 2. Interactive git config edit, abbreviated write flags, & GIT_CONFIG env external write blocked
         for cmd in (
             "git config -e",
             "git config --edit",
             "git config --local --edit",
             "git config edit",
+            "git config --global --unset-al user.name",
+            "git config --unset-al core.hooksPath",
+            "git config --remove-sec alias",
             "env GIT_CONFIG=/tmp/ext.gitconfig git config user.name evil",
+            "env 'GIT_CONFIG= ' git config user.name evil",
         ):
             with self.subTest(blocked_cfg=cmd):
                 ok, reason, _ = evaluate_guard_command(cmd, role="阶段")
                 self.assertFalse(ok, f"Stage must block {cmd!r}, got reason={reason}")
 
-        # Explicit --local overrides GIT_CONFIG for benign local key
+        for cmd in ("git config --unset-al user.name", "git config --remove-sec user"):
+            with self.subTest(follow_blocked_abbrev=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进")
+                self.assertFalse(ok, f"Follow must block abbreviated write {cmd!r}, got reason={reason}")
+
+        # Guard allows `--local` benign key when GIT_CONFIG is absent or guarded separately
         ok_loc, reason_loc, _ = evaluate_guard_command(
-            "env GIT_CONFIG=/tmp/ext.gitconfig git config --local user.name dev",
+            "git config --local user.name dev",
             role="阶段",
         )
         self.assertTrue(ok_loc, f"Explicit --local benign write should be allowed: {reason_loc}")
+
+        # Multi-arg unquoted `Fixes #9` (as joined by hooks) must NOT be truncated as a `#` comment
+        ok_auto_close, _, _ = evaluate_guard_command("git commit -m Fixes #9", role="阶段")
+        self.assertFalse(ok_auto_close, "Joined multi-arg `git commit -m Fixes #9` must still be blocked")
 
         # 3. Git alias precedence: GIT_CONFIG_PARAMETERS overrides GIT_CONFIG_KEY_* (matching native Git)
         ok_ro_wins, reason_ro, _ = evaluate_guard_command(

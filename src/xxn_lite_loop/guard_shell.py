@@ -140,11 +140,11 @@ def _parse_heredoc_delim(text: str, pos: int) -> tuple[str, bool, int] | None:
         buf.append(ch)
         pos += 1
     delim = "".join(buf)
-    return (delim, quoted, pos) if delim else None
+    return (delim, quoted, pos) if (delim or quoted) else None
 
 
 def _split_shell_segments(cmd_text: str) -> list[str]:
-    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`, `>|`, comments, and here-docs)."""
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`, `>|`, line continuations, and here-docs)."""
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
     segments: list[str] = []
     buf: list[str] = []
@@ -154,6 +154,9 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
     while i < n:
         ch = normalized[i]
         if in_quote:
+            if in_quote == '"' and ch == "\\" and i + 1 < n and normalized[i + 1] == "\n":
+                i += 2
+                continue
             if in_quote == '"' and ch == "$" and i + 1 < n and normalized[i + 1] == "(":
                 end = _scan_paren_body(normalized, i + 2, "auto")
                 if end is not None:
@@ -168,9 +171,8 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
                 i += 1
             i += 1
             continue
-        if ch == "#" and (i == 0 or normalized[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
-            while i < n and normalized[i] != "\n":
-                i += 1
+        if ch == "\\" and i + 1 < n and normalized[i + 1] == "\n":
+            i += 2
             continue
         if ch == "$" and i + 1 < n and normalized[i + 1] == "(":
             end = _scan_paren_body(normalized, i + 2, "auto")
@@ -218,7 +220,9 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
                             break
                         body_lines.append(line)
                     if not is_quoted and body_lines:
-                        for inner in extract_command_substitutions("\n".join(body_lines), "posix"):
+                        for inner in extract_command_substitutions(
+                            "\n".join(body_lines), "posix", ignore_outer_quotes=True
+                        ):
                             if inner.strip():
                                 segments.append(inner.strip())
                 pending_heredocs.clear()
@@ -245,7 +249,9 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
     return segments
 
 
-def extract_command_substitutions(text: str, shell: str = "auto") -> list[str]:
+def extract_command_substitutions(
+    text: str, shell: str = "auto", *, ignore_outer_quotes: bool = False
+) -> list[str]:
     """Extract executable `$(...)` and POSIX backtick substitutions, ignoring single-quoted literals."""
     results: list[str] = []
     in_quote: str | None = None
@@ -278,7 +284,7 @@ def extract_command_substitutions(text: str, shell: str = "auto") -> list[str]:
             if shell == "powershell" and ch == "`" and i + 1 < n:
                 i += 2
                 continue
-            if ch in ('"', "'"):
+            if not ignore_outer_quotes and ch in ('"', "'"):
                 in_quote = ch
                 i += 1
                 continue
@@ -795,4 +801,3 @@ def unwrap_xargs_tokens(tokens: Sequence[str]) -> list[str]:
             continue
         break
     return list(tokens[j:])
-

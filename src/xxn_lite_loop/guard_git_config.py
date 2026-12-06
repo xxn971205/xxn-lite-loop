@@ -146,9 +146,15 @@ def _is_readonly_git_config(args: Sequence[str]) -> bool:
     ro_flags = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
     info_flags = {"--show-origin", "--show-scope"}
     val_opts = {"-f", "--file", "--blob", "--type", "--default", "--value"}
+    safe_ro_long_flags = {
+        "--global", "--system", "--local", "--worktree",
+        "--includes", "--no-includes", "--null", "--name-only",
+        "--show-origin", "--show-scope", "--fixed-value",
+        "--bool", "--int", "--bool-or-int", "--path", "--expiry-date", "--no-type",
+    }
     write_subcmds = {"set", "unset", "rename-section", "remove-section", "edit"}
     ro_subcmds = {"get", "list"}
-    has_ro, has_info, positionals, i, end_opts = False, False, [], 0, False
+    has_ro, has_info, has_unknown_flag, positionals, i, end_opts = False, False, False, [], 0, False
     first_pre_dd_pos: str | None = None
     while i < len(args):
         tok = args[i]
@@ -185,8 +191,12 @@ def _is_readonly_git_config(args: Sequence[str]) -> bool:
                             return False
                         if ch == "l":
                             has_ro = True
+                        elif ch not in {"z"}:
+                            has_unknown_flag = True
                     i += 2 if consumed_next else 1
                     continue
+                if tok not in safe_ro_long_flags:
+                    has_unknown_flag = True
                 i += 1
                 continue
             if first_pre_dd_pos is None:
@@ -197,7 +207,7 @@ def _is_readonly_git_config(args: Sequence[str]) -> bool:
         return False
     if not has_ro and first_pre_dd_pos in ro_subcmds:
         return True
-    return has_ro or (has_info and len(positionals) <= 1) or len(positionals) == 1
+    return has_ro or (not has_unknown_flag and ((has_info and len(positionals) <= 1) or len(positionals) == 1))
 
 
 def evaluate_working_git_config_write(
@@ -222,7 +232,8 @@ def evaluate_working_git_config_write(
             i += 1
             continue
         if not end_opts:
-            if tok in {"-e", "--edit"}:
+            tok_name = tok.partition("=")[0]
+            if tok == "-e" or (tok.startswith("--ed") and "--edit".startswith(tok)):
                 return (
                     False,
                     f"工作会话禁止交互编辑 Git 配置（git config {tok}）",
@@ -232,19 +243,23 @@ def evaluate_working_git_config_write(
                 has_explicit_local = True
                 i += 1
                 continue
-            if tok in {"--global", "--system"}:
+            if (tok.startswith("--glo") and "--global".startswith(tok)) or (
+                tok.startswith("--sys") and "--system".startswith(tok)
+            ):
                 return (
                     False,
                     f"工作会话禁止写入全局/系统 Git 配置（git config {tok}）",
                     "仅允许读取配置或修改当前仓库的常规本地配置（如 user.name）",
                 )
-            if tok in {"-f", "--file"} or tok.startswith("--file="):
+            if tok == "-f" or (tok_name.startswith("--fi") and "--file".startswith(tok_name)):
                 return (
                     False,
                     "工作会话禁止写入外部 Git 配置文件（git config -f/--file）",
                     "仅允许读取配置或修改当前仓库的常规本地配置",
                 )
-            if tok in {"--rename-section", "--remove-section"}:
+            if (tok.startswith("--ren") and "--rename-section".startswith(tok)) or (
+                tok.startswith("--rem") and "--remove-section".startswith(tok)
+            ):
                 section_op = True
                 i += 1
                 continue
@@ -284,7 +299,7 @@ def evaluate_working_git_config_write(
         )
 
     env_map = os.environ if effective_env is None else effective_env
-    if not has_explicit_local and env_map.get("GIT_CONFIG", "").strip():
+    if not has_explicit_local and env_map.get("GIT_CONFIG"):
         return (
             False,
             "工作会话禁止通过 GIT_CONFIG 环境变量写入外部 Git 配置文件",
