@@ -54,7 +54,7 @@ from .reconcile import (
     commit_pending_duplicates,
     reconcile_issue,
 )
-from .schema import ValidationError
+from .schema import ValidationError, parse_yaml_document
 from .store import FakeForge
 from .tooling import (
     GitContext,
@@ -69,6 +69,7 @@ from .tooling import (
     cmd_where,
     evaluate_guard_command,
     hook_script_paths,
+    load_host_profile,
     resolve_git_context,
     resolve_guard_scope,
 )
@@ -194,7 +195,9 @@ __all__ = [
     "issue_lock",
     "issue_lock_path",
     "load_config",
+    "load_host_profile",
     "main",
+    "parse_yaml_document",
     "query_host_sessions_for_eval",
     "reconcile_issue",
     "reconcile_issue_write_log",
@@ -330,7 +333,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc = sub.add_parser("reconcile")
     p_rc.add_argument("--issue")
 
-    sub.add_parser("doctor")
+    p_doc = sub.add_parser("doctor", allow_abbrev=False)
+    p_doc.add_argument("--capabilities", dest="capabilities", default=None)
+    p_doc.add_argument("--cap", dest="cap", action="append", default=[])
+    p_doc.add_argument("--strict-host", dest="strict_host", action="store_true")
+    p_doc.add_argument("--write-host-yaml", dest="write_host_yaml", action="store_true")
+    p_doc.add_argument("--format", dest="format", choices=["json", "text"], default="json")
 
     p_dc = sub.add_parser("design-check")
     p_dc.add_argument("--file", required=True)
