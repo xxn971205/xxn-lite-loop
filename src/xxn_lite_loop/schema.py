@@ -515,7 +515,10 @@ def _parse_scalar_or_flow(val: str) -> Any:
         return ""
     if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
         if s.startswith('"'):
-            return json.loads(s)
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError as exc:
+                raise ValidationError(f"invalid double-quoted YAML scalar: {s!r}") from exc
         return s[1:-1].replace("''", "'")
     if s.startswith("[") and s.endswith("]"):
         inner = s[1:-1].strip()
@@ -614,9 +617,51 @@ def _parse_yaml_block(lines: list[tuple[int, str]], idx: int, base_indent: int) 
     return mapping, idx
 
 
+def parse_yaml_document(text: str) -> dict[str, Any]:
+    """Parse a standalone YAML mapping document without requiring Markdown --- fences.
+
+    Handles UTF-8 BOM, CRLF/CR newlines, optional leading `---` and trailing `...`,
+    and comments/blank lines. Returns `{}` for empty or comment-only documents.
+    Raises ValidationError for non-mapping top-level values or malformed YAML.
+    """
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    stripped_lines: list[tuple[int, str]] = []
+    for raw in normalized.split("\n"):
+        cleaned = _strip_comment(raw)
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        stripped_lines.append((indent, cleaned.lstrip(" ")))
+
+    if stripped_lines and stripped_lines[0] == (0, "---"):
+        stripped_lines.pop(0)
+    if stripped_lines and stripped_lines[-1] == (0, "..."):
+        stripped_lines.pop()
+
+    if not stripped_lines:
+        return {}
+
+    if (
+        len(stripped_lines) == 1
+        and stripped_lines[0][1].startswith("{")
+        and stripped_lines[0][1].endswith("}")
+    ):
+        parsed = _parse_scalar_or_flow(stripped_lines[0][1])
+        if not isinstance(parsed, dict):
+            raise ValidationError("YAML document must be a mapping")
+        return parsed
+
+    parsed, next_idx = _parse_yaml_block(stripped_lines, 0, stripped_lines[0][0])
+    if next_idx < len(stripped_lines):
+        raise ValidationError(f"unexpected trailing YAML content: {stripped_lines[next_idx][1]!r}")
+    if not isinstance(parsed, dict):
+        raise ValidationError("YAML document must be a mapping")
+    return parsed
+
+
 def parse_markdown_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """Parse Markdown with optional leading --- YAML --- frontmatter."""
-    normalized = text.replace("\r\n", "\n")
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n")
     if not normalized.startswith("---\n"):
         return {}, normalized.strip()
     end_idx = normalized.find("\n---", 4)
@@ -627,21 +672,7 @@ def parse_markdown_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     if body_start < len(normalized) and normalized[body_start] == "\n":
         body_start += 1
     body = normalized[body_start:].strip()
-
-    stripped_lines: list[tuple[int, str]] = []
-    for raw in yaml_text.split("\n"):
-        cleaned = _strip_comment(raw)
-        if not cleaned.strip():
-            continue
-        indent = len(cleaned) - len(cleaned.lstrip(" "))
-        stripped_lines.append((indent, cleaned.lstrip(" ")))
-
-    if not stripped_lines:
-        return {}, body
-    parsed, _ = _parse_yaml_block(stripped_lines, 0, stripped_lines[0][0])
-    if not isinstance(parsed, dict):
-        raise ValidationError("YAML frontmatter must be a mapping")
-    return parsed, body
+    return parse_yaml_document(yaml_text), body
 
 
 # ---------------------------------------------------------------------------

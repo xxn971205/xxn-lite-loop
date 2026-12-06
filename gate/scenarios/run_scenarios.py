@@ -60,6 +60,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "V3-B3-2",
         "V3-STATUS-1",
         "V3-STATUS-2",
+        "V3-DOCTOR-1",
         "REQ6-S1",
         "REQ6-S2",
         "REQ6-S3",
@@ -3180,6 +3181,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from gate.scenarios.doctor_scenarios import DOCTOR_SCENARIOS
     from gate.scenarios.r2_scenarios import R2_SCENARIOS
     from gate.scenarios.r4_scenarios import R4_SCENARIOS
     from gate.scenarios.r5_scenarios import R5_SCENARIOS
@@ -3194,6 +3196,7 @@ def main(argv: list[str] | None = None) -> int:
         + list(R5_SCENARIOS)
         + list(V3_CORE_SCENARIOS)
         + list(STATUS_SCENARIOS)
+        + list(DOCTOR_SCENARIOS)
         + list(REQ6_SCENARIOS)
     )
     if args.core:
@@ -3234,7 +3237,7 @@ def main(argv: list[str] | None = None) -> int:
     r2_n = len(R2_SCENARIOS)
     r4_n = len(R4_SCENARIOS)
     r5_n = len(R5_SCENARIOS)
-    v3_n = len(V3_CORE_SCENARIOS) + len(STATUS_SCENARIOS)
+    v3_n = len(V3_CORE_SCENARIOS) + len(STATUS_SCENARIOS) + len(DOCTOR_SCENARIOS)
     req6_n = len(REQ6_SCENARIOS)
     print(f"\nSummary: {passed}/{len(all_scenarios)} PASS (原有 {orig_n} + R2 {r2_n} + R4 {r4_n} + R5 {r5_n} + V3 {v3_n} + REQ6 {req6_n}), {blocked} BLOCKED-DOC, {failed} FAIL")
     if inv_violations:
