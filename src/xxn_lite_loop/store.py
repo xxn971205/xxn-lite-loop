@@ -722,14 +722,23 @@ class FakeForge:
         prev = prs.get(from_ua_key)
         if not isinstance(prev, dict) or prev.get("is_fork") is True or prev.get("state") != "open":
             return None
+        if repo or branch:
+            prev_repo = self._entry_repo(prev, issue["repo"])
+            pr_id = str(prev.get("pr") or "")
+            aliases = self._all_pr_entries_for_id(issue, prev_repo, pr_id) if pr_id else [prev]
+            non_fork = [entry for entry in aliases if entry.get("is_fork") is not True]
+            backfill_repo = repo if (repo and not any(entry.get("repo") for entry in non_fork)) else None
+            backfill_branch = branch if (branch and not any(entry.get("head_branch") for entry in non_fork)) else None
+            if backfill_repo or backfill_branch:
+                for entry in non_fork:
+                    if backfill_repo and not entry.get("repo"):
+                        entry["repo"] = backfill_repo
+                    if backfill_branch and not entry.get("head_branch"):
+                        entry["head_branch"] = backfill_branch
+        prev["merged"] = False
         copied = dict(prev)
         if isinstance(prev.get("required_ci"), dict):
             copied["required_ci"] = dict(prev["required_ci"])
-        if repo and not copied.get("repo"):
-            copied["repo"] = repo
-        if branch and not copied.get("head_branch"):
-            copied["head_branch"] = branch
-        copied["merged"] = False
         prs[to_ua_key] = copied
         self.save()
         return dict(copied)
