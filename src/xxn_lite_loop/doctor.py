@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from .config_layers import GENERIC_RULE_ISOLATION_GUIDANCE
-from .config_schema import load_preferences_file, validate_loop_home_layout
+from .config_schema import (
+    extract_legacy_json_preferences,
+    validate_loop_home_layout,
+    validate_preferences_for_doctor,
+)
 from .engine import load_methods_for_unit, parse_session_limit
 from .guard import hook_script_paths
 from .paths import (
@@ -614,7 +618,8 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
 
 
 def run_doctor(
-    *, config_path: str | Path = ".loop-config.json", capabilities_file: str | Path | None = None,
+    *, config_path: str | Path = ".loop-config.json", config_explicit: bool = False,
+    capabilities_file: str | Path | None = None,
     cap_overrides: Sequence[str] = (), strict_host: bool = False, write_host_yaml: bool = False,
     tool_probe: Callable[[str], str | bool | None] | None = None, cwd: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -658,15 +663,31 @@ def run_doctor(
     checks.append({"name": "cwd", "ok": True, "cwd": eff_cwd, "role": ctx.role if ctx else None, "unit_id": ctx.unit_id if ctx else None, "attempt": ctx.attempt if ctx else None})
 
     cfg_path = Path(config_path)
-    if cfg_path.exists():
+    local_home = None if (resolved_home is None or (os.name != "nt" and is_windows_style_path(resolved_home))) else Path(resolved_home)
+    active_cfg_path: Path | None = cfg_path if cfg_path.exists() else None
+    if active_cfg_path is None and not config_explicit and local_home is not None:
+        home_cfg = local_home / ".loop-config.json"
+        if home_cfg.is_file():
+            active_cfg_path = home_cfg
+
+    loaded_cfg: dict[str, Any] | None = None
+    if active_cfg_path is not None:
         try:
-            cfg = load_config(cfg_path)
+            cfg = load_config(active_cfg_path)
+            if not isinstance(cfg, dict):
+                raise ValidationError(f"配置文件 {active_cfg_path} 根节点必须是 JSON 对象")
+            loaded_cfg = cfg
             parse_session_limit(cfg, "max_mainline_sessions")
             parse_session_limit(cfg, "max_follow_sessions")
-            checks.append({"name": "config", "ok": True, "path": str(cfg_path), "owner": cfg.get("owner"), "repos": cfg.get("repos", []), "models_configured": bool(cfg.get("models")), "max_mainline_sessions": cfg.get("max_mainline_sessions"), "max_follow_sessions": cfg.get("max_follow_sessions")})
+            extract_legacy_json_preferences(
+                cfg,
+                explicit=(config_explicit if active_cfg_path == cfg_path else False),
+                source_label=str(active_cfg_path),
+            )
+            checks.append({"name": "config", "ok": True, "path": str(active_cfg_path), "owner": cfg.get("owner"), "repos": cfg.get("repos", []), "models_configured": bool(cfg.get("models")), "max_mainline_sessions": cfg.get("max_mainline_sessions"), "max_follow_sessions": cfg.get("max_follow_sessions")})
         except Exception as exc:
             env_ok = False
-            checks.append({"name": "config", "ok": False, "path": str(cfg_path), "error": str(exc)})
+            checks.append({"name": "config", "ok": False, "path": str(active_cfg_path), "error": str(exc)})
     else:
         checks.append({"name": "config", "ok": True, "path": str(cfg_path), "exists": False})
 
@@ -678,17 +699,10 @@ def run_doctor(
         else:
             checks.append({"name": "loop_home_layout", "ok": True, "errors": []})
 
-        local_home = None if (os.name != "nt" and is_windows_style_path(resolved_home)) else Path(resolved_home)
-        pref_path = (local_home / "preferences.yaml") if local_home is not None else None
-        if pref_path is not None and pref_path.is_file():
-            try:
-                load_preferences_file(pref_path, scope="personal")
-                checks.append({"name": "preferences", "ok": True, "path": str(pref_path), "exists": True})
-            except ValidationError as exc:
-                env_ok = False
-                checks.append({"name": "preferences", "ok": False, "path": str(pref_path), "exists": True, "error": str(exc)})
-        else:
-            checks.append({"name": "preferences", "ok": True, "path": str(pref_path) if pref_path is not None else None, "exists": False})
+        pref_check = validate_preferences_for_doctor(loop_home=resolved_home, config_data=loaded_cfg)
+        if not pref_check["ok"]:
+            env_ok = False
+        checks.append(pref_check)
 
     methods = load_methods_for_unit("阶段", "1", loop_home=resolved_home)
     methods_ok = bool(methods["common_text"])
@@ -753,8 +767,13 @@ def run_doctor(
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """5.4 `loop doctor` CLI handler (read-only by default; atomic `<loop_home>/host.yaml` with `--write-host-yaml`)."""
+    env_cfg = (os.environ.get("LOOP_CONFIG") or "").strip()
+    explicit_flag = bool(getattr(args, "_config_explicit", False))
+    config_explicit = explicit_flag or bool(env_cfg)
+    cfg_arg = getattr(args, "config", ".loop-config.json") if (explicit_flag or not env_cfg) else env_cfg
     rc, report = run_doctor(
-        config_path=getattr(args, "config", ".loop-config.json"),
+        config_path=cfg_arg,
+        config_explicit=config_explicit,
         capabilities_file=getattr(args, "capabilities", None),
         cap_overrides=list(getattr(args, "cap", None) or []),
         strict_host=bool(getattr(args, "strict_host", False)),

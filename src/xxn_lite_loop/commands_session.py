@@ -728,7 +728,8 @@ def cmd_patrol(
             for iss in forge.list_loop_issues(config.get("repos", []), owner)
         ]
 
-    grace_sec = 0 if getattr(args, "ignore_grace", False) else int(config.get("patrol_grace_seconds", 0) or 0)
+    from .config_layers import resolve_patrol_grace_seconds_for_issue
+    ignore_grace = bool(getattr(args, "ignore_grace", False))
 
     findings: list[dict[str, Any]] = []
     committed_entries: list[dict[str, Any]] = []
@@ -860,6 +861,7 @@ def cmd_patrol(
                     iss = forge.get_issue(folded.ref)
                     folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
 
+            grace_sec = resolve_patrol_grace_seconds_for_issue(config, folded.ref, ignore_grace=ignore_grace)
             for unit_id, att in all_running_briefs(folded):
                 assert att.brief is not None
                 bkey = att.brief["key"]

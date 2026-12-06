@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from .paths import (
     ILLEGAL_FS_SEGMENT_CHARS,
+    WINDOWS_RESERVED_NAMES,
     _is_valid_fs_segment,
     _is_windows_reserved_name,
     is_windows_style_path,
@@ -40,11 +41,13 @@ __all__ = [
     "UNCLOSABLE_BASELINES",
     "VALID_MODEL_ROLES",
     "ConcurrencyPreferences",
+    "discover_mapped_repo_dirs",
     "extract_legacy_json_preferences",
     "load_preferences_file",
     "parse_preferences_yaml",
     "validate_asset_rel_paths",
     "validate_loop_home_layout",
+    "validate_preferences_for_doctor",
     "validate_preferences_mapping",
     "validate_work_hours",
 ]
@@ -239,6 +242,20 @@ def _is_empty_explicit_value(val: Any) -> bool:
     return False
 
 
+def _is_empty_scalar_value(val: Any) -> bool:
+    """Return True if an explicit scalar preference field is unset (`None` or blank string)."""
+    return val is None or (isinstance(val, str) and not val.strip())
+
+
+def _require_str_mapping(raw: Any, *, field_desc: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValidationError(f"{field_desc} 必须为映射对象")
+    non_str = [k for k in raw.keys() if not isinstance(k, str)]
+    if non_str:
+        raise ValidationError(f"{field_desc} 包含非字符串键：{non_str!r}")
+    return raw
+
+
 def _require_int(
     val: Any,
     field_path: str,
@@ -283,18 +300,17 @@ def validate_work_hours(val: Any, *, field_path: str = "follow.work_hours") -> s
 
 
 def _validate_confirm_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        raise ValidationError(f"{source_label} 中的 confirm 必须为映射对象")
-    unknown = set(raw.keys()) - VALID_CONFIRM_NODES
+    mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 confirm")
+    unknown = set(mapping.keys()) - VALID_CONFIRM_NODES
     if unknown:
         raise ValidationError(
             f"{source_label} 中的 confirm 包含未知节点：{sorted(unknown)}（不允许伪造键绕过不可关闭底线）"
         )
     out: dict[str, str] = {}
-    for k, v in raw.items():
-        if skip_empty and _is_empty_explicit_value(v):
+    for k, v in mapping.items():
+        if skip_empty and _is_empty_scalar_value(v):
             continue
-        if v not in VALID_CONFIRM_SWITCH_VALUES:
+        if not isinstance(v, str) or v not in VALID_CONFIRM_SWITCH_VALUES:
             raise ValidationError(f"{source_label} 中的 confirm.{k}={v!r} 非法，仅允许 '开' 或 '关'")
         if k == "合并主分支" and v == "关":
             raise ValidationError(
@@ -305,45 +321,42 @@ def _validate_confirm_map(raw: Any, *, source_label: str, skip_empty: bool = Fal
 
 
 def _validate_gates_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        raise ValidationError(f"{source_label} 中的 gates 必须为映射对象")
-    unknown = set(raw.keys()) - VALID_GATES
+    mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 gates")
+    unknown = set(mapping.keys()) - VALID_GATES
     if unknown:
         raise ValidationError(f"{source_label} 中的 gates 包含未知卡点：{sorted(unknown)}")
     out: dict[str, str] = {}
-    for k, v in raw.items():
-        if skip_empty and _is_empty_explicit_value(v):
+    for k, v in mapping.items():
+        if skip_empty and _is_empty_scalar_value(v):
             continue
-        if v not in VALID_GATE_VALUES:
+        if not isinstance(v, str) or v not in VALID_GATE_VALUES:
             raise ValidationError(f"{source_label} 中的 gates.{k}={v!r} 非法，仅允许 '停' 或 '自动'")
         out[k] = v
     return out
 
 
 def _validate_concurrency_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, int | None]:
-    if not isinstance(raw, dict):
-        raise ValidationError(f"{source_label} 中的 concurrency 必须为映射对象")
-    unknown = set(raw.keys()) - CONCURRENCY_FIELDS
+    mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 concurrency")
+    unknown = set(mapping.keys()) - CONCURRENCY_FIELDS
     if unknown:
         raise ValidationError(f"{source_label} 中的 concurrency 包含未知字段：{sorted(unknown)}")
     out: dict[str, int | None] = {}
-    for k, v in raw.items():
-        if skip_empty and _is_empty_explicit_value(v):
+    for k, v in mapping.items():
+        if skip_empty and _is_empty_scalar_value(v):
             continue
         out[k] = _require_optional_pos_int(v, f"{source_label}:concurrency.{k}")
     return out
 
 
 def _validate_models_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, str | None]:
-    if not isinstance(raw, dict):
-        raise ValidationError(f"{source_label} 中的 models 必须为映射对象")
-    unknown = set(raw.keys()) - VALID_MODEL_ROLES
+    mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 models")
+    unknown = set(mapping.keys()) - VALID_MODEL_ROLES
     if unknown:
         raise ValidationError(
             f"{source_label} 中的 models 包含未知角色键：{sorted(unknown)}（允许值：{list(MODEL_ROLE_KEYS)}）"
         )
     out: dict[str, str | None] = {}
-    for k, v in raw.items():
+    for k, v in mapping.items():
         if v is None:
             if not skip_empty:
                 out[k] = None
@@ -360,14 +373,13 @@ def _validate_models_map(raw: Any, *, source_label: str, skip_empty: bool = Fals
 
 
 def _validate_patrol_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, int]:
-    if not isinstance(raw, dict):
-        raise ValidationError(f"{source_label} 中的 patrol 必须为映射对象")
-    unknown = set(raw.keys()) - PATROL_FIELDS
+    mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 patrol")
+    unknown = set(mapping.keys()) - PATROL_FIELDS
     if unknown:
         raise ValidationError(f"{source_label} 中的 patrol 包含未知字段：{sorted(unknown)}")
     out: dict[str, int] = {}
-    for k, v in raw.items():
-        if skip_empty and _is_empty_explicit_value(v):
+    for k, v in mapping.items():
+        if skip_empty and _is_empty_scalar_value(v):
             continue
         fpath = f"{source_label}:patrol.{k}"
         if k == "grace_seconds":
@@ -380,14 +392,15 @@ def _validate_patrol_map(raw: Any, *, source_label: str, skip_empty: bool = Fals
 
 
 def _validate_follow_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise ValidationError(f"{source_label} 中的 follow 必须为映射对象")
-    unknown = set(raw.keys()) - FOLLOW_FIELDS
+    mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 follow")
+    unknown = set(mapping.keys()) - FOLLOW_FIELDS
     if unknown:
         raise ValidationError(f"{source_label} 中的 follow 包含未知字段：{sorted(unknown)}")
     out: dict[str, Any] = {}
-    for k, v in raw.items():
-        if skip_empty and _is_empty_explicit_value(v):
+    for k, v in mapping.items():
+        if skip_empty and (
+            _is_empty_explicit_value(v) if k == "readonly_probe_hints" else _is_empty_scalar_value(v)
+        ):
             continue
         fpath = f"{source_label}:follow.{k}"
         if k == "poll_interval_minutes":
@@ -415,17 +428,16 @@ def validate_preferences_mapping(
     source_label: str = "preferences.yaml",
 ) -> dict[str, Any]:
     """Validate a personal or repo `preferences.yaml` mapping with strict fail-closed whitelists."""
-    if not isinstance(data, dict):
-        raise ValidationError(f"{source_label} 顶层必须为映射对象")
-    if scope not in {"personal", "repo"}:
+    mapping = _require_str_mapping(data, field_desc=f"{source_label} 顶层")
+    if not isinstance(scope, str) or scope not in {"personal", "repo"}:
         raise ValidationError(f"未知配置作用域：{scope!r}")
 
     if scope == "repo":
-        if "concurrency" in data:
+        if "concurrency" in mapping:
             raise ValidationError(
                 f"{source_label} 不允许配置 concurrency（并发上限仅允许在本机个人层配置，跨全部需求共享全局并发池）"
             )
-        if "models" in data:
+        if "models" in mapping:
             raise ValidationError(
                 f"{source_label} 不允许配置 models（模型选择仅允许在本机个人层配置）"
             )
@@ -433,31 +445,31 @@ def validate_preferences_mapping(
     else:
         allowed_top = PERSONAL_TOP_LEVEL_KEYS
 
-    unknown_top = set(data.keys()) - allowed_top
+    unknown_top = set(mapping.keys()) - allowed_top
     if unknown_top:
         raise ValidationError(
             f"{source_label} 包含未知配置项：{sorted(unknown_top)}（严格白名单校验，禁止未知键或企图关闭五条不可关闭底线）"
         )
 
     out: dict[str, Any] = {}
-    if "confirm" in data:
-        out["confirm"] = _validate_confirm_map(data["confirm"], source_label=source_label)
-    if "gates" in data:
-        out["gates"] = _validate_gates_map(data["gates"], source_label=source_label)
-    if "retro" in data:
-        out["retro"] = _require_bool(data["retro"], f"{source_label}:retro")
-    if "prod_verify" in data:
-        out["prod_verify"] = _require_bool(data["prod_verify"], f"{source_label}:prod_verify")
-    if "review_limit" in data:
-        out["review_limit"] = _require_optional_pos_int(data["review_limit"], f"{source_label}:review_limit")
-    if "concurrency" in data:
-        out["concurrency"] = _validate_concurrency_map(data["concurrency"], source_label=source_label)
-    if "models" in data:
-        out["models"] = _validate_models_map(data["models"], source_label=source_label)
-    if "patrol" in data:
-        out["patrol"] = _validate_patrol_map(data["patrol"], source_label=source_label)
-    if "follow" in data:
-        out["follow"] = _validate_follow_map(data["follow"], source_label=source_label)
+    if "confirm" in mapping:
+        out["confirm"] = _validate_confirm_map(mapping["confirm"], source_label=source_label)
+    if "gates" in mapping:
+        out["gates"] = _validate_gates_map(mapping["gates"], source_label=source_label)
+    if "retro" in mapping:
+        out["retro"] = _require_bool(mapping["retro"], f"{source_label}:retro")
+    if "prod_verify" in mapping:
+        out["prod_verify"] = _require_bool(mapping["prod_verify"], f"{source_label}:prod_verify")
+    if "review_limit" in mapping:
+        out["review_limit"] = _require_optional_pos_int(mapping["review_limit"], f"{source_label}:review_limit")
+    if "concurrency" in mapping:
+        out["concurrency"] = _validate_concurrency_map(mapping["concurrency"], source_label=source_label)
+    if "models" in mapping:
+        out["models"] = _validate_models_map(mapping["models"], source_label=source_label)
+    if "patrol" in mapping:
+        out["patrol"] = _validate_patrol_map(mapping["patrol"], source_label=source_label)
+    if "follow" in mapping:
+        out["follow"] = _validate_follow_map(mapping["follow"], source_label=source_label)
     return out
 
 
@@ -481,7 +493,7 @@ def load_preferences_file(
     file_path = Path(path)
     try:
         raw_text = file_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ValidationError(f"无法读取配置文件 {file_path}: {exc}") from exc
     return parse_preferences_yaml(raw_text, scope=scope, source_label=str(file_path))
 
@@ -527,26 +539,26 @@ def extract_legacy_json_preferences(
 
     if "retro" in raw_config:
         val = raw_config["retro"]
-        if not (explicit and _is_empty_explicit_value(val)):
+        if not (explicit and _is_empty_scalar_value(val)):
             if val is not None:
                 out["retro"] = _require_bool(val, f"{source_label}:retro")
 
     if "prod_verify" in raw_config:
         val = raw_config["prod_verify"]
-        if not (explicit and _is_empty_explicit_value(val)):
+        if not (explicit and _is_empty_scalar_value(val)):
             if val is not None:
                 out["prod_verify"] = _require_bool(val, f"{source_label}:prod_verify")
 
     if "review_limit" in raw_config:
         val = raw_config["review_limit"]
-        if not (explicit and _is_empty_explicit_value(val)):
+        if not (explicit and _is_empty_scalar_value(val)):
             out["review_limit"] = _require_optional_pos_int(val, f"{source_label}:review_limit")
 
     conc_patch: dict[str, int | None] = {}
     for flat_key in ("max_mainline_sessions", "max_follow_sessions"):
         if flat_key in raw_config:
             val = raw_config[flat_key]
-            if explicit and _is_empty_explicit_value(val):
+            if explicit and _is_empty_scalar_value(val):
                 continue
             conc_patch[flat_key] = _require_optional_pos_int(val, f"{source_label}:{flat_key}")
     if "concurrency" in raw_config:
@@ -570,7 +582,7 @@ def extract_legacy_json_preferences(
     patrol_patch: dict[str, int] = {}
     if "patrol_grace_seconds" in raw_config:
         val = raw_config["patrol_grace_seconds"]
-        if val is not None and not (explicit and _is_empty_explicit_value(val)):
+        if val is not None and not (explicit and _is_empty_scalar_value(val)):
             patrol_patch["grace_seconds"] = _require_int(
                 val, f"{source_label}:patrol_grace_seconds", min_value=0
             )
@@ -597,6 +609,22 @@ def extract_legacy_json_preferences(
     return out, has_explicit_grace
 
 
+_WINDOWS_EXTENDED_RESERVED_NAMES: frozenset[str] = WINDOWS_RESERVED_NAMES | frozenset(
+    f"{prefix}{sup}" for prefix in ("COM", "LPT") for sup in ("\u00b9", "\u00b2", "\u00b3")
+)
+
+
+def _is_reserved_device_segment(seg: str) -> bool:
+    if _is_windows_reserved_name(seg):
+        return True
+    base = seg.split(".", 1)[0].rstrip(" ").upper()
+    return base in _WINDOWS_EXTENDED_RESERVED_NAMES
+
+
+def _is_valid_asset_segment(seg: str) -> bool:
+    return _is_valid_fs_segment(seg) and not _is_reserved_device_segment(seg)
+
+
 def _segment_violation_reason(seg: str) -> str:
     if not seg or seg in {".", ".."}:
         return "空路径段或相对路径段 '.'/'..'"
@@ -607,13 +635,13 @@ def _segment_violation_reason(seg: str) -> str:
             return "包含控制字符"
         if ch in ILLEGAL_FS_SEGMENT_CHARS:
             return f"包含双平台保留字符 {ch!r}"
-    if _is_windows_reserved_name(seg):
-        return "命中 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名形式）"
+    if _is_reserved_device_segment(seg):
+        return "命中 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9 及上标/基名尾空格带扩展名形式）"
     return "不符合双平台文件名规范"
 
 
 def validate_asset_rel_paths(rel_paths: Sequence[str]) -> list[str]:
-    """Pure dual-platform asset path validator checking every segment via `paths._is_valid_fs_segment()`."""
+    """Pure dual-platform asset path validator checking every segment via `paths._is_valid_fs_segment()` and reserved device edge cases."""
     errors: list[str] = []
     for raw_rel in rel_paths:
         if not isinstance(raw_rel, str) or not raw_rel:
@@ -622,7 +650,7 @@ def validate_asset_rel_paths(rel_paths: Sequence[str]) -> list[str]:
         norm = raw_rel.replace("\\", "/")
         segments = norm.split("/")
         for seg in segments:
-            if not _is_valid_fs_segment(seg):
+            if not _is_valid_asset_segment(seg):
                 reason = _segment_violation_reason(seg)
                 errors.append(f"资产路径 {raw_rel!r} 中的路径段 {seg!r} 非法：{reason}")
     return errors
@@ -651,7 +679,7 @@ def validate_loop_home_layout(loop_home: str | Path) -> list[str]:
 
     for entry in top_entries:
         name = entry.name
-        if not _is_valid_fs_segment(name):
+        if not _is_valid_asset_segment(name):
             reason = _segment_violation_reason(name)
             errors.append(f"Loop 根目录项 {name!r} 非法：{reason}")
 
@@ -664,14 +692,117 @@ def validate_loop_home_layout(loop_home: str | Path) -> list[str]:
             filenames.sort()
             rel_dir = Path(dirpath).relative_to(root).as_posix()
             for dname in dirnames:
-                if not _is_valid_fs_segment(dname):
+                if not _is_valid_asset_segment(dname):
                     rel_item = f"{rel_dir}/{dname}"
                     reason = _segment_violation_reason(dname)
                     errors.append(f"资产路径 {rel_item!r} 中的路径段 {dname!r} 非法：{reason}")
             for fname in filenames:
-                if not _is_valid_fs_segment(fname):
+                if not _is_valid_asset_segment(fname):
                     rel_item = f"{rel_dir}/{fname}"
                     reason = _segment_violation_reason(fname)
                     errors.append(f"资产路径 {rel_item!r} 中的路径段 {fname!r} 非法：{reason}")
 
     return errors
+
+
+def _lookup_repo_dir_in_config(config: Mapping[str, Any], repo_name: str) -> Path | None:
+    repo_dirs = config.get("repo_dirs")
+    if isinstance(repo_dirs, Mapping):
+        mapped = repo_dirs.get(repo_name)
+        if isinstance(mapped, str) and mapped.strip():
+            return Path(mapped.strip())
+    repos_cfg = config.get("repos_config")
+    if isinstance(repos_cfg, Mapping):
+        rcfg = repos_cfg.get(repo_name)
+        if isinstance(rcfg, Mapping):
+            for key in ("local_path", "path", "dir"):
+                val = rcfg.get(key)
+                if isinstance(val, str) and val.strip():
+                    return Path(val.strip())
+    return None
+
+
+def _unique_config_repos(config: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(config, Mapping):
+        return []
+    raw_repos = config.get("repos")
+    if not isinstance(raw_repos, list):
+        return []
+    seen: list[str] = []
+    for r in raw_repos:
+        if isinstance(r, str) and r.strip():
+            name = r.strip()
+            if name not in seen:
+                seen.append(name)
+    return seen
+
+
+def discover_mapped_repo_dirs(config_data: Mapping[str, Any] | None) -> list[tuple[str, Path]]:
+    """Collect mapped `(repo_name, Path)` entries from `repo_dirs` and `repos_config.*.(local_path|path|dir)` in deterministic order."""
+    if not isinstance(config_data, Mapping):
+        return []
+    ordered_names = list(_unique_config_repos(config_data))
+    for section_key in ("repo_dirs", "repos_config"):
+        section = config_data.get(section_key)
+        if isinstance(section, Mapping):
+            for k in sorted(k for k in section.keys() if isinstance(k, str) and k.strip()):
+                name = k.strip()
+                if name not in ordered_names:
+                    ordered_names.append(name)
+    result: list[tuple[str, Path]] = []
+    seen_paths: set[Path] = set()
+    for name in ordered_names:
+        mapped = _lookup_repo_dir_in_config(config_data, name)
+        if mapped is None:
+            continue
+        try:
+            norm_path = mapped.resolve()
+        except OSError:
+            norm_path = mapped
+        if norm_path in seen_paths:
+            continue
+        seen_paths.add(norm_path)
+        result.append((name, mapped))
+    return result
+
+
+def validate_preferences_for_doctor(
+    *,
+    loop_home: str,
+    config_data: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate personal `<loop_home>/preferences.yaml` and mapped repo `.xxn-loop/preferences.yaml` for `loop doctor`."""
+    local_home = None if (not loop_home or (os.name != "nt" and is_windows_style_path(loop_home))) else Path(loop_home)
+    pref_path = (local_home / "preferences.yaml") if local_home is not None else None
+    personal_exists = bool(pref_path is not None and pref_path.is_file())
+    errors: list[str] = []
+    if personal_exists and pref_path is not None:
+        try:
+            load_preferences_file(pref_path, scope="personal")
+        except (ValidationError, ValueError, OSError) as exc:
+            errors.append(str(exc))
+
+    checked_repos: list[dict[str, Any]] = []
+    for repo_name, repo_path in discover_mapped_repo_dirs(config_data):
+        repo_pref = repo_path / ".xxn-loop" / "preferences.yaml"
+        if not repo_pref.is_file():
+            continue
+        try:
+            load_preferences_file(repo_pref, scope="repo")
+            checked_repos.append({"repo": repo_name, "path": str(repo_pref), "ok": True})
+        except (ValidationError, ValueError, OSError) as exc:
+            errors.append(f"[{repo_name}] {exc}")
+            checked_repos.append({"repo": repo_name, "path": str(repo_pref), "ok": False, "error": str(exc)})
+
+    result: dict[str, Any] = {
+        "name": "preferences",
+        "ok": not errors,
+        "path": str(pref_path) if pref_path is not None else None,
+        "exists": personal_exists,
+    }
+    if checked_repos:
+        result["repo_preferences"] = checked_repos
+    if errors:
+        result["errors"] = errors
+        result["error"] = "；".join(errors)
+    return result

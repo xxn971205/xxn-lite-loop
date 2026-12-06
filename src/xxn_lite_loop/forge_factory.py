@@ -829,6 +829,7 @@ def build_cli_runtime(
             config_explicit=config_explicit,
             config_path=config_path if config_explicit else loaded_config_path,
             repo_dir=getattr(args, "repo_dir", None),
+            target_repo=_extract_repo_hint_from_args(args),
             cwd=eff_cwd,
             env=eff_env,
         )
@@ -890,6 +891,7 @@ def build_cli_runtime(
         config_explicit=config_explicit,
         config_path=config_path if config_explicit else loaded_config_path,
         repo_dir=getattr(args, "repo_dir", None),
+        target_repo=_extract_repo_hint_from_args(args),
         cwd=eff_cwd,
         env=eff_env,
     )
