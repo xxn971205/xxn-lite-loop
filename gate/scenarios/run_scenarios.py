@@ -58,6 +58,8 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "V3-P12",
         "V3-B3-1",
         "V3-B3-2",
+        "V3-STATUS-1",
+        "V3-STATUS-2",
     }
 )
 
@@ -3174,6 +3176,7 @@ def main(argv: list[str] | None = None) -> int:
     from gate.scenarios.r2_scenarios import R2_SCENARIOS
     from gate.scenarios.r4_scenarios import R4_SCENARIOS
     from gate.scenarios.r5_scenarios import R5_SCENARIOS
+    from gate.scenarios.status_scenarios import STATUS_SCENARIOS
     from gate.scenarios.v3_core_scenarios import V3_CORE_SCENARIOS
 
     all_scenarios = (
@@ -3182,6 +3185,7 @@ def main(argv: list[str] | None = None) -> int:
         + list(R4_SCENARIOS)
         + list(R5_SCENARIOS)
         + list(V3_CORE_SCENARIOS)
+        + list(STATUS_SCENARIOS)
     )
     if args.core:
         all_scenarios = [s for s in all_scenarios if s[0] in CORE_SCENARIO_IDS]
@@ -3221,7 +3225,7 @@ def main(argv: list[str] | None = None) -> int:
     r2_n = len(R2_SCENARIOS)
     r4_n = len(R4_SCENARIOS)
     r5_n = len(R5_SCENARIOS)
-    v3_n = len(V3_CORE_SCENARIOS)
+    v3_n = len(V3_CORE_SCENARIOS) + len(STATUS_SCENARIOS)
     print(f"\nSummary: {passed}/{len(all_scenarios)} PASS (原有 {orig_n} + R2 {r2_n} + R4 {r4_n} + R5 {r5_n} + V3 {v3_n}), {blocked} BLOCKED-DOC, {failed} FAIL")
     if inv_violations:
         print(f"Invariant violations: {len(inv_violations)}")
