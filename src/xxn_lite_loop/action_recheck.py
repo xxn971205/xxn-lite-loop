@@ -21,7 +21,9 @@ from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
     find_verified_duplicate_cids,
+    iter_issue_entries,
     load_write_log_entries,
+    resolve_trusted_voided_ids,
     resolve_write_log_store,
 )
 
@@ -40,6 +42,19 @@ __all__ = [
 ]
 
 
+def _untrusted_void_cids_if_logged(
+    issue: dict[str, Any],
+    owner: str,
+    entries: Iterable[dict[str, Any]],
+) -> set[int]:
+    issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
+    issue_entries = list(iter_issue_entries(issue_ref, entries))
+    if not issue_entries:
+        return set()
+    _, untrusted = resolve_trusted_voided_ids(issue, owner, issue_entries, require_logged=True)
+    return untrusted
+
+
 def fold_issue_for_command(
     issue: dict[str, Any],
     owner: str,
@@ -48,21 +63,32 @@ def fold_issue_for_command(
     forge: Any | None = None,
     fallback_dir: Path | None = None,
     extra_exclude_ids: Iterable[int] | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
     verified_dup_cids: Iterable[int] | None = None,
+    untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> FoldedIssue:
-    """Fold an issue while excluding local write-log verified `duplicate_delivery` comment IDs."""
-    if verified_dup_cids is None:
-        entries = load_write_log_entries(
-            write_log=write_log,
-            forge=forge,
-            fallback_dir=fallback_dir,
-            ignore_corrupt_log=ignore_corrupt_log,
-        )
-        dup_cids = find_verified_duplicate_cids(issue, owner, entries)
-    else:
-        dup_cids = set(verified_dup_cids)
-    exclude_ids = set(dup_cids)
+    """Fold an issue while excluding verified `duplicate_delivery` and untrusted `void` comment IDs."""
+    entries: list[dict[str, Any]] | None = write_log_entries
+    if verified_dup_cids is None or untrusted_void_cids is None:
+        if entries is None:
+            entries = load_write_log_entries(
+                write_log=write_log,
+                forge=forge,
+                fallback_dir=fallback_dir,
+                ignore_corrupt_log=ignore_corrupt_log,
+            )
+    dup_cids = (
+        set(verified_dup_cids)
+        if verified_dup_cids is not None
+        else find_verified_duplicate_cids(issue, owner, entries or [])
+    )
+    untrusted_voids = (
+        set(untrusted_void_cids)
+        if untrusted_void_cids is not None
+        else _untrusted_void_cids_if_logged(issue, owner, entries or [])
+    )
+    exclude_ids = dup_cids | untrusted_voids
     if extra_exclude_ids:
         exclude_ids.update(extra_exclude_ids)
     return fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
@@ -79,23 +105,32 @@ def hydrate_and_fold_issue(
     extra_exclude_ids: Iterable[int] | None = None,
     write_log_entries: list[dict[str, Any]] | None = None,
     verified_dup_cids: Iterable[int] | None = None,
+    untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> tuple[dict[str, Any], FoldedIssue]:
-    """Compute verified duplicate IDs once per issue snapshot and share them across PR hydration and fold."""
-    if verified_dup_cids is None:
-        entries = (
-            write_log_entries
-            if write_log_entries is not None
-            else load_write_log_entries(
-                write_log=write_log,
-                forge=forge,
-                fallback_dir=fallback_dir,
-                ignore_corrupt_log=ignore_corrupt_log,
-            )
-        )
-        dup_cids = find_verified_duplicate_cids(issue, owner, entries)
-    else:
-        dup_cids = set(verified_dup_cids)
+    entries: list[dict[str, Any]] | None = write_log_entries
+    if verified_dup_cids is None or untrusted_void_cids is None:
+        if entries is None:
+            try:
+                entries = load_write_log_entries(
+                    write_log=write_log,
+                    forge=forge,
+                    fallback_dir=fallback_dir,
+                    ignore_corrupt_log=ignore_corrupt_log,
+                )
+            except OSError:
+                # Preserve one shared, conservative snapshot for PR ordering and folding.
+                entries = []
+    dup_cids = (
+        set(verified_dup_cids)
+        if verified_dup_cids is not None
+        else find_verified_duplicate_cids(issue, owner, entries or [])
+    )
+    untrusted_voids = (
+        set(untrusted_void_cids)
+        if untrusted_void_cids is not None
+        else _untrusted_void_cids_if_logged(issue, owner, entries or [])
+    )
     hydrated = hydrate_issue_prs(
         forge,
         issue,
@@ -112,7 +147,9 @@ def hydrate_and_fold_issue(
         forge=forge,
         fallback_dir=fallback_dir,
         extra_exclude_ids=extra_exclude_ids,
+        write_log_entries=entries,
         verified_dup_cids=dup_cids,
+        untrusted_void_cids=untrusted_voids,
         ignore_corrupt_log=ignore_corrupt_log,
     )
     return hydrated, folded
@@ -228,6 +265,7 @@ def collect_eval_inputs(
     inflight_by_issue: dict[str, dict[str, Any]] = {}
     for iss_item, dup_item in issue_pairs:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
+        untrusted_voids = _untrusted_void_cids_if_logged(iss_item, owner, wl_entries)
         if ignore_corrupt_log:
             try:
                 inf_info = evaluate_trusted_inflight(
@@ -242,7 +280,7 @@ def collect_eval_inputs(
                 )
             except (OSError, ValidationError):
                 inflight_by_issue[ref_item] = {
-                    "exclude_cids": set(dup_item),
+                    "exclude_cids": set(dup_item) | untrusted_voids,
                     "inflight_briefs": set(),
                     "tampered_cids": set(),
                 }
@@ -259,7 +297,7 @@ def collect_eval_inputs(
                 verified_dup_cids=dup_item,
             )
         inflight_by_issue[ref_item] = {
-            "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,
+            "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids | untrusted_voids,
             "inflight_briefs": inf_info.inflight_briefs,
             "tampered_cids": inf_info.tampered_cids,
         }
@@ -453,6 +491,7 @@ def _recheck_action(
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
     raw_issue = forge.get_issue(issue_ref)
     dup_cids = find_verified_duplicate_cids(raw_issue, owner, wl_entries)
+    untrusted_voids = _untrusted_void_cids_if_logged(raw_issue, owner, wl_entries)
     issue = hydrate_issue_prs(forge, raw_issue, owner, write_log=wl_store, verified_dup_cids=dup_cids)
     try:
         iss_inf = evaluate_trusted_inflight(
@@ -465,9 +504,9 @@ def _recheck_action(
             write_log_entries=wl_entries,
             verified_dup_cids=dup_cids,
         )
-        exclude_ids = iss_inf.partial_cids | iss_inf.verified_dup_cids
+        exclude_ids = iss_inf.partial_cids | iss_inf.verified_dup_cids | untrusted_voids
     except (OSError, ValidationError):
-        exclude_ids = set(dup_cids)
+        exclude_ids = set(dup_cids) | untrusted_voids
     folded = fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
 
     # 1. Check if this action's record / platform effect ALREADY exists -> "已存在"
@@ -549,6 +588,7 @@ def _recheck_action(
     inflight_by_issue: dict[str, dict[str, Any]] = {}
     for iss_item, dup_item in all_pairs:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
+        item_untrusted_voids = _untrusted_void_cids_if_logged(iss_item, owner, wl_entries)
         try:
             inf_item = evaluate_trusted_inflight(
                 ref_item,
@@ -561,14 +601,14 @@ def _recheck_action(
                 verified_dup_cids=dup_item,
             )
             inflight_by_issue[ref_item] = {
-                "exclude_cids": inf_item.partial_cids | inf_item.verified_dup_cids,
+                "exclude_cids": inf_item.partial_cids | inf_item.verified_dup_cids | item_untrusted_voids,
                 "inflight_briefs": inf_item.inflight_briefs,
                 "tampered_cids": inf_item.tampered_cids,
             }
         except (OSError, ValidationError):
-            if dup_item:
+            if dup_item or item_untrusted_voids:
                 inflight_by_issue[ref_item] = {
-                    "exclude_cids": set(dup_item),
+                    "exclude_cids": set(dup_item) | item_untrusted_voids,
                     "inflight_briefs": set(),
                     "tampered_cids": set(),
                 }

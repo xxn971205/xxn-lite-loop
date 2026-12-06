@@ -25,9 +25,11 @@ from .forge import (
     ForgeRateLimitError,
     extract_pr_repo,
 )
+from .receipt_intent import ReceiptIntentStore
+from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
 from .store import issue_visible_to_owner
-from .write_log import WriteLogStore, reconcile_issue_write_log
+from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
@@ -35,6 +37,7 @@ from .write_ops import (
     _record_reconcile_mismatch_bell,
     _require_workdir_ctx,
     _resolve_action_or_issue_ref,
+    _resolve_fallback_dir,
     _resolve_pending_store,
     _resolve_write_log,
     _try_nonfatal_sync,
@@ -149,6 +152,7 @@ def cmd_merge(
 
     wl_store = _resolve_write_log(write_log, forge=forge)
     pending_store = _resolve_pending_store(write_log, forge=forge)
+    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
 
     # Parse issue_ref & ua_key up front before acquiring per-issue lock (B4) and running Step 0 (B2)
     hinted_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
@@ -302,16 +306,23 @@ def cmd_merge(
             if r_state == "closed" and not r_merged:
                 if from_pending:
                     issue_now = hydrate_issue_prs(forge, forge.get_issue(target_issue_ref), owner, write_log=wl_store)
-                    mismatches_now = reconcile_issue_write_log(
-                        issue_now, owner, write_log=wl_store, record_duplicates=False
+                    report_now = reconcile_issue(
+                        issue_now,
+                        owner,
+                        write_log=wl_store,
+                        forge=forge,
+                        config=config,
+                        intent_store=intent_store,
+                        check_body=True,
+                        check_host=False,
                     )
-                    if mismatches_now:
+                    if not report_now.ok:
                         bell_res = _record_reconcile_mismatch_bell(
                             forge,
                             config,
                             target_issue_ref,
                             f"merge:{target_ua_key}",
-                            mismatches_now,
+                            report_now.mismatches,
                             cwd,
                             write_log=wl_store,
                         )
@@ -323,12 +334,14 @@ def cmd_merge(
                                     "unit": target_unit_id,
                                     "attempt": target_attempt,
                                     "bell_key": bell_res["key"],
-                                    "mismatches": mismatches_now,
+                                    "mismatches": report_now.mismatches,
                                 },
                                 ensure_ascii=False,
                             )
                         )
                         return 0
+                    if report_now.pending_duplicates:
+                        commit_pending_duplicates(wl_store, report_now.pending_duplicates, issue_ref=target_issue_ref)
                 return _write_merge_failure_for(
                     target_issue_ref,
                     target_unit_id,
@@ -465,15 +478,23 @@ def cmd_merge(
         if not expected_base.startswith("loop/"):
             raise ValidationError(f"期望合并基线分支必须以 loop/ 开头，收到 {expected_base!r}（严禁合并到默认分支）")
 
-        # 5.10 ① 本机写入日志与本需求记录对账（ID + 内容摘要）
-        mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store)
-        if mismatches:
+        report = reconcile_issue(
+            issue,
+            owner,
+            write_log=wl_store,
+            forge=forge,
+            config=config,
+            intent_store=intent_store,
+            check_body=True,
+            check_host=False,
+        )
+        if not report.ok:
             bell_res = _record_reconcile_mismatch_bell(
                 forge,
                 config,
                 issue_ref,
                 f"merge:{ua_key}",
-                mismatches,
+                report.mismatches,
                 cwd,
                 write_log=wl_store,
             )
@@ -485,12 +506,14 @@ def cmd_merge(
                         "unit": unit_id,
                         "attempt": attempt,
                         "bell_key": bell_res["key"],
-                        "mismatches": mismatches,
+                        "mismatches": report.mismatches,
                     },
                     ensure_ascii=False,
                 )
             )
             return 0
+        if report.pending_duplicates:
+            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
         if getattr(forge, "self_hydrated_prs", False):
             pr_info = forge.get_pr(issue_ref, ua_key)

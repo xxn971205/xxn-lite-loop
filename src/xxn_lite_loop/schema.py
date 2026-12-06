@@ -6,6 +6,7 @@ import hashlib
 import json
 import os  # Keep `os` on schema module for tests patching `xxn_lite_loop.schema.os.path.realpath`.
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -1159,3 +1160,28 @@ def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedR
             error="loop:v1 payload missing required v/kind/key",
         )
     return data
+
+
+def evaluate_void_chain(
+    void_pairs: Sequence[tuple[int, int]],
+) -> tuple[set[int], dict[int, int]]:
+    """Evaluate a collection of `(void_comment_id, target_comment_id)` edges in reverse chronological order.
+
+    Single-pass scan from newest `v_cid` to oldest:
+    - If `v_cid` is already in `active_voided`, this void was itself voided by a newer active void -> skip.
+    - Self-referential edges (`target_cid == v_cid`) are ignored.
+    - Otherwise mark `target_cid` voided and keep its earliest active `v_cid` in `voided_at_cid`
+      for `voided_corrupted` historical replay.
+    """
+    active_voided: set[int] = set()
+    voided_at_cid: dict[int, int] = {}
+    for v_cid, target_cid in sorted(void_pairs, key=lambda pair: pair[0], reverse=True):
+        if v_cid in active_voided:
+            continue
+        if target_cid == v_cid:
+            continue
+        active_voided.add(target_cid)
+        prev = voided_at_cid.get(target_cid)
+        if prev is None or v_cid < prev:
+            voided_at_cid[target_cid] = v_cid
+    return active_voided, voided_at_cid

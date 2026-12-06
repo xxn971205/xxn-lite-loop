@@ -19,7 +19,7 @@ from .receipt_intent import (
     ReceiptIntentStore,
     find_logged_terminal_receipt,
     immediate_readback_match,
-    owner_voided_ids,
+    intent_body_mutated,
     resolve_post_settle_seconds,
     settle_pending_intent,
     verify_intent_body_integrity,
@@ -36,7 +36,14 @@ from .schema import (
     validate_record,
 )
 from .store import now_iso, parse_fq_key
-from .write_log import WriteLogStore, comment_semantic_hash, content_digest, find_verified_duplicate_cids
+from .write_log import (
+    WriteLogStore,
+    comment_semantic_hash,
+    content_digest,
+    find_verified_duplicate_cids,
+    index_issue_entries,
+    resolve_trusted_voided_ids,
+)
 from .write_ops import (
     CommitStageError,
     _append_write_log,
@@ -89,21 +96,6 @@ def _format_receipt_retry_cmd(args: argparse.Namespace) -> str:
     if getattr(args, "refs", None):
         parts.extend(["--refs", shlex.quote(str(args.refs))])
     return " ".join(parts)
-
-
-def _intent_body_mutated(intent: dict[str, Any] | None, issue: dict[str, Any]) -> bool:
-    if not intent:
-        return False
-    if intent.get("body_updated") is True:
-        return True
-    target_sha = intent.get("target_body_sha256")
-    old_sha = intent.get("expected_old_body_sha256")
-    return bool(
-        target_sha
-        and old_sha
-        and target_sha != old_sha
-        and _sha256_text(str(issue.get("body") or "")) == target_sha
-    )
 
 
 def _compute_bundle_digest(
@@ -488,11 +480,8 @@ def cmd_receipt(
 
         wl_store.verify_writable()
         all_entries = wl_store.load_all_entries()
-        logged = {
-            int(e["comment_id"]): e for e in all_entries
-            if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
-        }
-        voided_ids = owner_voided_ids(issue, owner)
+        logged = index_issue_entries(issue_ref, all_entries)
+        voided_ids, untrusted_voids = resolve_trusted_voided_ids(issue, owner, logged, require_logged=True)
         verified_dups = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided_ids)
         existing_intent = intent_store.load(fq_brief)
 
@@ -501,7 +490,7 @@ def cmd_receipt(
             if logged_rc is not None:
                 pre_max = int(existing_intent.get("pre_write_max_comment_id", 0))
                 pre_issue = {**issue, "comments": [c for c in issue.get("comments", []) if isinstance(c.get("id"), int) and c["id"] <= pre_max]}
-                pre_folded = fold_issue(pre_issue, owner, exclude_comment_ids=verified_dups)
+                pre_folded = fold_issue(pre_issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
                 was_late = bool(existing_intent.get("is_late")) or bool((parse_comment_record(logged_rc) or {}).get("late") is True)
                 cleanup_bundle = _build_planned_bundle(
                     args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=pre_folded,
@@ -527,7 +516,7 @@ def cmd_receipt(
                     print(f"{logged_rc['url']}\t已恢复")
                 return 0
 
-        full_folded = fold_issue(issue, owner, exclude_comment_ids=verified_dups)
+        full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
         if f"stopped:{bkey}" in full_folded.by_key:
             raise ValidationError("该简报已记 stopped，不再收任何回执或记录（I4/I5/R5-H1）")
 
@@ -544,7 +533,7 @@ def cmd_receipt(
         written_comp: str | None = None
         if existing_intent is not None:
             own_cids = {int(c["id"]) for c, _ in [*existing_partials, *existing_receipts]}
-            base_folded = fold_issue(issue, owner, exclude_comment_ids=own_cids | verified_dups)
+            base_folded = fold_issue(issue, owner, exclude_comment_ids=(own_cids | verified_dups | untrusted_voids) or None)
             frozen_title = str(existing_intent.get("issue_title") or issue.get("title") or "")
             planned = _build_planned_bundle(
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
@@ -558,7 +547,7 @@ def cmd_receipt(
             # Settlement can write both the log and the intent.
             if not planned.is_late and planned.oversized_split is not None:
                 written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
-            pre_body_mutated = _intent_body_mutated(existing_intent, issue)
+            pre_body_mutated = intent_body_mutated(existing_intent, issue)
             pre_landed = [
                 int(it["comment_id"]) for k in planned.planned_keys
                 if isinstance(it := (existing_intent.get("items") or {}).get(k), dict) and isinstance(it.get("comment_id"), int)
@@ -643,7 +632,7 @@ def cmd_receipt(
                 ) from exc
             was_resumed = False
 
-        mutated_body = _intent_body_mutated(existing_intent, issue) if was_resumed else False
+        mutated_body = intent_body_mutated(existing_intent, issue) if was_resumed else False
         landed_cids: list[int] = [
             int(it["comment_id"]) for k in planned.planned_keys
             if isinstance(it := intent["items"].get(k), dict) and isinstance(it.get("comment_id"), int)
@@ -652,7 +641,7 @@ def cmd_receipt(
         def _has_any_side_effect_or_inflight() -> bool:
             return bool(
                 mutated_body
-                or _intent_body_mutated(intent, issue)
+                or intent_body_mutated(intent, issue)
                 or landed_cids
                 or any(
                     isinstance(it := intent["items"].get(k), dict)
@@ -708,27 +697,29 @@ def cmd_receipt(
                 if _has_any_side_effect_or_inflight():
                     _raise_stage_b_forge_error(exc, context_msg="封口前复核")
                 raise
-            require_target = bool(sealing_terminal or mutated_body or _intent_body_mutated(intent, issue))
+            require_target = bool(sealing_terminal or mutated_body or intent_body_mutated(intent, issue))
             ok_body, body_err = verify_intent_body_integrity(intent, issue, require_target=require_target)
             if not ok_body:
                 if _has_any_side_effect_or_inflight():
                     _abort_with_stop_trigger(f"在途回执封口前检测到需求正文被外部篡改（{body_err}），已中止封口")
                 raise ValidationError(f"{body_err}，拒绝提交（B3/B5）")
-            fresh_voided = owner_voided_ids(issue, owner)
+            cur_all_entries = wl_store.load_all_entries()
+            cur_logged = index_issue_entries(issue_ref, cur_all_entries)
+            fresh_voided, fresh_untrusted_voids = resolve_trusted_voided_ids(issue, owner, cur_logged, require_logged=True)
             try:
                 verify_intent_bound_items(
                     intent, issue, owner,
-                    logged=wl_store.load_issue_entries(issue_ref),
+                    logged=cur_logged,
                     voided_ids=fresh_voided,
                 )
             except ValidationError as exc:
                 if _has_any_side_effect_or_inflight():
                     _abort_with_stop_trigger(f"在途回执封口前检测到已绑定评论被外部修改或作废（{exc}），已中止封口")
                 raise
-            cur_dups = find_verified_duplicate_cids(issue, owner, wl_store.load_all_entries())
+            cur_dups = find_verified_duplicate_cids(issue, owner, cur_all_entries, voided_ids=fresh_voided)
             p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=fresh_voided, verified_dups=cur_dups)
             own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
-            fresh_base = fold_issue(issue, owner, exclude_comment_ids=own_cids | cur_dups)
+            fresh_base = fold_issue(issue, owner, exclude_comment_ids=(own_cids | cur_dups | fresh_untrusted_voids) or None)
             fresh_att = (fresh_base.unit_attempts.get(unit_id) or {}).get(attempt)
             try:
                 stop_triggered = fresh_att is None or fresh_att.stopped is not None or _is_late_before_delivery(forge, config, fresh_base, unit_id, attempt, fresh_att, host_store=hstore)
@@ -848,8 +839,22 @@ def cmd_receipt(
 
             def _readback_after_uncertain(trigger_exc: ForgeError) -> dict[str, Any] | None:
                 try:
+                    cur_entries = wl_store.load_all_entries()
+                except OSError as log_exc:
+                    raise CommitStageError(
+                        f"阶段 B 发送 {key} 后响应未确认且读取本机 write-log.jsonl 失败：{log_exc}",
+                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                        recovery=(
+                            f"修复磁盘或权限后请在原工作目录重跑 `{retry_cmd}` "
+                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                        ),
+                        details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
+                        cause=log_exc,
+                    ) from log_exc
+                try:
                     return immediate_readback_match(
-                        forge, issue_ref, owner, key=key, sem_hash=sem_hash, pre_max=int(intent["pre_write_max_comment_id"])
+                        forge, issue_ref, owner, key=key, sem_hash=sem_hash,
+                        pre_max=int(intent["pre_write_max_comment_id"]), logged_entries=cur_entries,
                     )
                 except ForgeError as read_exc:
                     raise CommitStageError(
