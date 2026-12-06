@@ -17,11 +17,11 @@ from .action_recheck import (
     _recheck_action,
     _resolve_action_or_issue_ref,
     _resolve_fq_record,
+    fold_issue_for_command,
     query_host_sessions_for_eval,
 )
 from .engine import (
     compute_labels,
-    fold_issue,
     plan_supports_back_to_planning,
     render_ledger_body,
     review_limit_exceeded,
@@ -55,7 +55,6 @@ from .store import now_iso
 from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
-    find_verified_duplicate_cids,
     issue_lock,
     write_log_path,
 )
@@ -63,6 +62,7 @@ from .write_log import (
 __all__ = [
     "CommitStageError",
     "MergePendingStore",
+    "fold_issue_for_command",
     "format_void_recovery",
     "hydrate_issue_prs",
     "load_config",
@@ -362,13 +362,9 @@ def _sync_labels_and_ledger(
     *,
     write_log: WriteLogStore | None = None,
 ) -> None:
-    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
     wl_store = _resolve_write_log(write_log, forge=forge)
-    try:
-        dup_cids = find_verified_duplicate_cids(issue, owner, wl_store.load_all_entries())
-    except OSError:
-        dup_cids = set()
-    folded = fold_issue(issue, owner, exclude_comment_ids=dup_cids or None)
+    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+    folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
 
     new_labels = compute_labels(folded)
     forge.update_issue(issue_ref, labels=new_labels)
@@ -462,8 +458,9 @@ def record_entry(
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
 
     owner = config["owner"]
+    wl_store = _resolve_write_log(write_log, forge=forge)
     issue = forge.get_issue(issue_ref)
-    owner_folded = fold_issue(issue, owner)
+    owner_folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
 
     rec: dict[str, Any] = dict(fields)
     rec["v"] = 1
@@ -696,7 +693,6 @@ def record_entry(
                         f"路线档位自动只升不降（当前 {old_tier!r} -> {new_tier!r}），降档必须先由用户同意 ask:降档:{new_tier}:*（R5-P3）"
                     )
 
-    wl_store = _resolve_write_log(write_log, forge=forge)
     # Read-only log integrity check first (corrupted interior log rejects rc=1 even on replay/dry_run)
     wl_store.verify_writable()
 
@@ -718,7 +714,7 @@ def record_entry(
     with wl_store.write_session():
         forge.refresh()
         fresh_issue = forge.get_issue(issue_ref)
-        fresh_folded = fold_issue(fresh_issue, owner)
+        fresh_folded = fold_issue_for_command(fresh_issue, owner, write_log=wl_store, forge=forge)
         if rec["key"] in fresh_folded.by_key:
             existing_url = fresh_folded.comment_url_by_key[rec["key"]]
             return {

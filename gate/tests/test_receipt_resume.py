@@ -1340,6 +1340,325 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(rc3, 0, err3)
         self.assertIn("\t新记", out3)
 
+    def _inject_stage31_r2_verified_duplicate(
+        self,
+        *,
+        title: str,
+        with_stage4: bool = False,
+        retro: bool = False,
+    ) -> tuple[str, dict[str, Any], Path, int, int]:
+        """Helper: stage 3.1#1 review r2 dual-drop -> resend -> late identical-semantic duplicate arrives."""
+        partner_dir = self.home / "roles" / "搭档"
+        sched_dir = self.home / "roles" / "调度"
+        intake_md = self.root / f"intake-{title}.md"
+        intake_md.write_text("---\nsource: 用户\nrepos:\n  - o/r\n---\n需求正文\n", encoding="utf-8")
+        rc, out, err = self._run_cli(["new", "--repo", "o/r", "--title", title, "--file", str(intake_md)], cwd=partner_dir)
+        self.assertEqual(rc, 0, err)
+        issue_ref = json.loads(out)["issue"]
+
+        d_md = self.root / f"init-design-{title}.md"
+        d_md.write_text(FULL_DESIGN_MD, encoding="utf-8")
+        rc_d, _, err_d = self._run_cli(["design", "--issue", issue_ref, "--file", str(d_md)], cwd=partner_dir)
+        self.assertEqual(rc_d, 0, err_d)
+
+        stages_yaml = '  - id: "3.1"\n    name: 核心交付\n    task: 实现核心功能\n    done_when:\n      - 单测通过\n'
+        if with_stage4:
+            stages_yaml += '  - id: "4"\n    name: 环境验证\n    task: 验证验收标准\n    done_when:\n      - 验证完成\n'
+        plan_md = self.root / f"plan-{title}.md"
+        plan_md.write_text(
+            "---\nversion: 1\ntier: 定型\ngates:\n  进入阶段交付: 自动\n  进入环境验证: 自动\n"
+            f"review_limit: 3\nretro: {'true' if retro else 'false'}\nconfirm:\n  承接: 关\n  确认开工: 关\n  合并进基线: 关\n  合并主分支: 开\n"
+            f"stages:\n{stages_yaml}---\n路线 v1\n",
+            encoding="utf-8",
+        )
+        rc_p, _, err_p = self._run_cli(["record", "plan", "--issue", issue_ref, "--file", str(plan_md)], cwd=partner_dir)
+        self.assertEqual(rc_p, 0, err_p)
+        run_md = self.root / f"run-{title}.md"
+        run_md.write_text("---\nstate: on\n---\n开工\n", encoding="utf-8")
+        rc_r, _, err_r = self._run_cli(["record", "run", "--issue", issue_ref, "--file", str(run_md)], cwd=partner_dir)
+        self.assertEqual(rc_r, 0, err_r)
+
+        rc_b, out_b, err_b = self._run_cli(
+            ["brief", "--issue", issue_ref, "--stage", "3.1", "--attempt", "1", "--session", "阶段"],
+            cwd=sched_dir,
+        )
+        self.assertEqual(rc_b, 0, err_b)
+        binfo = json.loads(out_b)
+        work_dir = self._work_dir_for(binfo["workdir"])
+        FakeForge(self.store_path).set_session(binfo["fq_key"], state="running")
+
+        rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
+
+        def _dual_drop_r2(live: FakeForge, stack: ExitStack) -> None:
+            orig_add = live.add_comment
+            orig_get = live.get_issue
+            state = {"dropped": False}
+
+            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+                if "review:3.1#1-r2" in body and not state["dropped"]:
+                    state["dropped"] = True
+                    raise ForgeNetworkError("r2 post timeout", sent=True)
+                return orig_add(ref, author, body)
+
+            def _get(ref: str) -> dict[str, Any]:
+                if state["dropped"]:
+                    raise ForgeNetworkError("r2 readback timeout", sent=None)
+                return orig_get(ref)
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
+
+        rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir, patch_forge=_dual_drop_r2)
+        self.assertEqual(rc1, 3, err1)
+
+        intent_path = self._intent_path(binfo["fq_key"])
+        intent = json.loads(intent_path.read_text(encoding="utf-8"))
+        intent["items"]["review:3.1#1-r2"]["attempted_at"] = (
+            datetime.now(timezone.utc) - timedelta(seconds=150)
+        ).isoformat(timespec="seconds")
+        intent_path.write_text(json.dumps(intent, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        rc2, _, err2 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+        self.assertEqual(rc2, 0, err2)
+
+        iss_data = FakeForge(self.store_path).get_issue(issue_ref)
+        r2_primary = next(
+            c
+            for c in iss_data["comments"]
+            if isinstance(parse_comment_record(c), dict) and parse_comment_record(c)["key"] == "review:3.1#1-r2"  # type: ignore[index]
+        )
+        r2_rec = parse_comment_record(r2_primary)
+        assert isinstance(r2_rec, dict)
+        dup_body = r2_primary["body"].replace(r2_rec["at"], "2026-04-20T00:00:05+00:00")
+        dup_c = FakeForge(self.store_path).add_comment(issue_ref, "alice", dup_body)
+        return issue_ref, binfo, work_dir, int(r2_primary["id"]), int(dup_c["id"])
+
+    def test_pr4b_verified_duplicate_delivery_unblocks_stop_merge_close_and_other_commands(self) -> None:
+        sched_dir = self.home / "roles" / "调度"
+        patrol_dir = self.home / "roles" / "巡检"
+        partner_dir = self.home / "roles" / "搭档"
+
+        issue_ref, binfo, _, primary_cid, dup_cid = self._inject_stage31_r2_verified_duplicate(
+            title="PR4B-B2Close", with_stage4=False
+        )
+
+        # next must not report A1 corrupt; patrol must classify duplicate_delivery: true
+        rc_nx0, out_nx0, err_nx0 = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+        self.assertEqual(rc_nx0, 0, err_nx0)
+        nx0 = json.loads(out_nx0)
+        self.assertFalse(any("corrupt" in str(a.get("key", "")) for a in nx0["actions"]), nx0)
+        self.assertTrue(any(a.get("type") == "结束会话" for a in nx0["actions"]), nx0)
+
+        rc_pat, out_pat, err_pat = self._run_cli(["patrol", "--issue", issue_ref], cwd=patrol_dir)
+        self.assertEqual(rc_pat, 0, err_pat)
+        self.assertEqual(json.loads(out_pat)["findings"], [])
+        entries = self.wl.load_issue_entries(issue_ref)
+        self.assertTrue(entries[dup_cid].get("duplicate_delivery"))
+        self.assertEqual(entries[dup_cid].get("primary_comment_id"), primary_cid)
+
+        # status & where must succeed cleanly with verified late duplicate present
+        rc_st, out_st, err_st = self._run_cli(["status", "--issue", issue_ref], cwd=sched_dir)
+        self.assertEqual(rc_st, 0, err_st)
+        self.assertEqual(json.loads(out_st)[0]["lifecycle"], "在跑")
+        rc_wh, out_wh, err_wh = self._run_cli(["where", "--issue", issue_ref], cwd=sched_dir)
+        self.assertEqual(rc_wh, 0, err_wh)
+        self.assertEqual(json.loads(out_wh)["lifecycle"], "在跑")
+
+        # stop -> auto-confirm merge -> merge -> close(完成) -> close_issue -> label_done
+        rc_stop, _, err_stop = self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)
+        self.assertEqual(rc_stop, 0, err_stop)
+
+        FakeForge(self.store_path).set_pr(
+            issue_ref,
+            "3.1#1",
+            pr_id="o/r!101",
+            repo="o/r",
+            head="deadbeef0001",
+            required_ci={"build": "pass", "test": "pass"},
+        )
+        rc_nx1, out_nx1, err_nx1 = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+        self.assertEqual(rc_nx1, 0, err_nx1)
+        auto_conf = next(a for a in json.loads(out_nx1)["actions"] if a["type"] == "记确认（自动通过）")
+        rc_cf, _, err_cf = self._run_cli(["record", "confirm", "--action", auto_conf["key"]], cwd=sched_dir)
+        self.assertEqual(rc_cf, 0, err_cf)
+
+        rc_mg, out_mg, err_mg = self._run_cli(["merge", "--action", f"merge:{issue_ref}:3.1#1"], cwd=sched_dir)
+        self.assertEqual(rc_mg, 0, err_mg)
+        self.assertTrue(json.loads(out_mg)["merged"], out_mg)
+
+        rc_nx2, out_nx2, err_nx2 = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+        self.assertEqual(rc_nx2, 0, err_nx2)
+        nx2 = json.loads(out_nx2)
+        self.assertTrue(any(a["key"] == f"close:{issue_ref}:完成" for a in nx2["actions"]), nx2)
+
+        rc_cl, out_cl, err_cl = self._run_cli(["close", "--action", f"close:{issue_ref}:完成"], cwd=sched_dir)
+        self.assertEqual(rc_cl, 0, f"loop close must succeed despite verified duplicate_delivery: {err_cl}")
+        self.assertEqual(json.loads(out_cl)["status"], "新记")
+        self.assertEqual(json.loads(out_cl)["key"], "close:1")
+
+        rc_cs1, _, err_cs1 = self._run_cli(["close", "--action", f"close-step:{issue_ref}:close_issue"], cwd=sched_dir)
+        self.assertEqual(rc_cs1, 0, err_cs1)
+        rc_cs2, _, err_cs2 = self._run_cli(["close", "--action", f"close-step:{issue_ref}:label_done"], cwd=sched_dir)
+        self.assertEqual(rc_cs2, 0, err_cs2)
+
+        final_iss = FakeForge(self.store_path).get_issue(issue_ref)
+        self.assertEqual(final_iss["state"], "closed")
+        self.assertIn("loop:已结束", final_iss["labels"])
+
+        # Also verify `loop brief` & `loop record` on a multi-stage issue with verified late duplicate are unblocked
+        issue2, binfo2, _, _, dup_cid2 = self._inject_stage31_r2_verified_duplicate(
+            title="PR4B-B2BriefRecord", with_stage4=True
+        )
+        self.assertEqual(self._run_cli(["patrol", "--issue", issue2], cwd=patrol_dir)[0], 0)
+        self.assertTrue(self.wl.load_issue_entries(issue2)[dup_cid2].get("duplicate_delivery"))
+        self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue2}:3.1#1"], cwd=sched_dir)[0], 0)
+        FakeForge(self.store_path).set_pr(
+            issue2,
+            "3.1#1",
+            pr_id="o/r!102",
+            repo="o/r",
+            head="deadbeef0002",
+            required_ci={"build": "pass", "test": "pass"},
+        )
+        nx_i2 = json.loads(self._run_cli(["next", "--issue", issue2, "--json"], cwd=sched_dir)[1])
+        ac_i2 = next(a for a in nx_i2["actions"] if a["type"] == "记确认（自动通过）")
+        self.assertEqual(self._run_cli(["record", "confirm", "--action", ac_i2["key"]], cwd=sched_dir)[0], 0)
+        self.assertEqual(self._run_cli(["merge", "--action", f"merge:{issue2}:3.1#1"], cwd=sched_dir)[0], 0)
+        rc_b4, out_b4, err_b4 = self._run_cli(["brief", "--action", f"open:{issue2}:4#1"], cwd=sched_dir)
+        self.assertEqual(rc_b4, 0, err_b4)
+        self.assertEqual(json.loads(out_b4)["key"], "brief:4#1")
+        # Partner `loop record run` also succeeds without A1 false-positive
+        run_off = self.root / "run-off-pr4b.md"
+        run_off.write_text("---\nstate: off\n---\n暂停\n", encoding="utf-8")
+        rc_ro, _, err_ro = self._run_cli(["record", "run", "--issue", issue2, "--file", str(run_off)], cwd=partner_dir)
+        self.assertEqual(rc_ro, 0, err_ro)
+
+    def test_pr4b_unlogged_or_tampered_duplicate_still_rejected_as_corrupt_rc1(self) -> None:
+        sched_dir = self.home / "roles" / "调度"
+        partner_dir = self.home / "roles" / "搭档"
+
+        for mode in ("unlogged_no_primary_evidence", "tampered_semantic_body"):
+            with self.subTest(mode=mode):
+                issue_ref, binfo, work_dir = self._setup_stage_session(title=f"PR4B-Neg-{mode}", stage="3.1")
+                # Use single-stage plan? No, remove stage 4 or finish 3.1 + 4; simpler: test close/merge/record directly!
+                rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
+                rc_r, _, err_r = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+                self.assertEqual(rc_r, 0, err_r)
+                self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)[0], 0)
+
+                iss_data = FakeForge(self.store_path).get_issue(issue_ref)
+                r2_primary = next(
+                    c
+                    for c in iss_data["comments"]
+                    if isinstance(parse_comment_record(c), dict) and parse_comment_record(c)["key"] == "review:3.1#1-r2"  # type: ignore[index]
+                )
+                r2_rec = parse_comment_record(r2_primary)
+                assert isinstance(r2_rec, dict)
+
+                if mode == "unlogged_no_primary_evidence":
+                    # Strip semantic_hash / pre_write_max_comment_id from primary write-log entry so it has NO primary evidence
+                    lines = [json.loads(ln) for ln in self.wl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    for ln in lines:
+                        if ln.get("issue") == issue_ref and ln.get("comment_id") == r2_primary["id"]:
+                            ln.pop("semantic_hash", None)
+                            ln.pop("pre_write_max_comment_id", None)
+                            ln.pop("brief_key", None)
+                    self.wl_path.write_text("\n".join(json.dumps(ln, ensure_ascii=False) for ln in lines) + "\n", encoding="utf-8")
+                    bad_dup_body = r2_primary["body"].replace(r2_rec["at"], "2026-04-20T00:00:05+00:00")
+                else:
+                    bad_dup_body = r2_primary["body"].replace("第 2 轮评审通过", "被篡改的第 2 轮评审")
+
+                FakeForge(self.store_path).add_comment(issue_ref, "alice", bad_dup_body)
+
+                # Close(完成) via partner/sched MUST reject rc=1 due to unvoided corrupted record
+                rc_cl, _, err_cl = self._run_cli(
+                    ["close", "--issue", issue_ref, "--result", "完成", "--reason", "强行完成"],
+                    cwd=partner_dir,
+                )
+                self.assertEqual(rc_cl, 1, err_cl)
+                self.assertIn("坏记录", err_cl)
+
+                # loop record close(result=完成) MUST also reject rc=1 due to unvoided corrupted record
+                cl_md = self.root / f"close-{mode}.md"
+                cl_md.write_text("---\nresult: 完成\nreason: 强行完成\n---\n收尾\n", encoding="utf-8")
+                rc_rc, _, err_rc = self._run_cli(
+                    ["record", "close", "--issue", issue_ref, "--file", str(cl_md)],
+                    cwd=partner_dir,
+                )
+                self.assertEqual(rc_rc, 1, err_rc)
+                self.assertIn("坏记录", err_rc)
+
+                # loop merge MUST NOT merge when an unverified/tampered duplicate causes A1 corruption
+                FakeForge(self.store_path).set_pr(
+                    issue_ref,
+                    "3.1#1",
+                    pr_id="o/r!199",
+                    repo="o/r",
+                    head="deadbeef0199",
+                    required_ci={"build": "pass", "test": "pass"},
+                )
+                rc_mg, out_mg, err_mg = self._run_cli(["merge", "--action", f"merge:{issue_ref}:3.1#1"], cwd=sched_dir)
+                self.assertEqual(rc_mg, 0, err_mg)
+                self.assertFalse(json.loads(out_mg)["merged"], out_mg)
+                self.assertEqual(json.loads(out_mg)["status"], "已失效", out_mg)
+
+    def test_pr4b_landed_unlogged_waiting_has_single_deduped_session_entry(self) -> None:
+        sched_dir = self.home / "roles" / "调度"
+        partner_dir = self.home / "roles" / "搭档"
+        issue_ref, binfo, work_dir = self._setup_stage_session(title="PR4B-DedupWait", stage="3.1")
+        rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=0)
+
+        os.chmod(self.wl_path, 0o444)
+        try:
+            rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+        finally:
+            os.chmod(self.wl_path, 0o644)
+        self.assertEqual(rc1, 3, err1)
+
+        # In running lifecycle (在跑): waiting must contain EXACTLY 1 session entry for the inflight brief
+        rc_nx, out_nx, err_nx = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+        self.assertEqual(rc_nx, 0, err_nx)
+        nx = json.loads(out_nx)
+        self.assertEqual(nx["actions"], [], nx)
+        matching = [w for w in nx["waiting"] if w.get("on") == "会话" and w.get("ref") == binfo["fq_key"]]
+        self.assertEqual(len(matching), 1, f"Expected exactly 1 waiting entry for inflight brief, got: {nx['waiting']}")
+
+        # Also check paused lifecycle (未开工/已停)
+        run_off = self.root / "run-off-wait.md"
+        run_off.write_text("---\nstate: off\n---\n暂停\n", encoding="utf-8")
+        self.assertEqual(self._run_cli(["record", "run", "--issue", issue_ref, "--file", str(run_off)], cwd=partner_dir)[0], 0)
+        rc_nx_p, out_nx_p, err_nx_p = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+        self.assertEqual(rc_nx_p, 0, err_nx_p)
+        nx_p = json.loads(out_nx_p)
+        matching_p = [w for w in nx_p["waiting"] if w.get("on") == "会话" and w.get("ref") == binfo["fq_key"]]
+        self.assertEqual(len(matching_p), 1, f"Expected exactly 1 paused waiting entry, got: {nx_p['waiting']}")
+
+    def test_pr4b_corrupt_interior_write_log_blocks_writes_but_allows_readonly_status_where(self) -> None:
+        sched_dir = self.home / "roles" / "调度"
+        partner_dir = self.home / "roles" / "搭档"
+        issue_ref, _, _ = self._setup_stage_session(title="PR4B-CorruptLog", stage="3.1")
+        # Inject an interior corrupted JSONL line followed by a valid line
+        orig = self.wl_path.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(orig), 2)
+        corrupted = [orig[0], "{corrupt-interior-line", *orig[1:]]
+        self.wl_path.write_text("\n".join(corrupted) + "\n", encoding="utf-8")
+
+        # Read-only status & where must NOT crash (ignore_corrupt_log=True)
+        rc_st, out_st, err_st = self._run_cli(["status", "--issue", issue_ref], cwd=sched_dir)
+        self.assertEqual(rc_st, 0, err_st)
+        self.assertEqual(json.loads(out_st)[0]["issue"], issue_ref)
+        rc_wh, out_wh, err_wh = self._run_cli(["where", "--issue", issue_ref], cwd=sched_dir)
+        self.assertEqual(rc_wh, 0, err_wh)
+        self.assertEqual(json.loads(out_wh)["issue"], issue_ref)
+
+        # Write command (close / record) MUST strictly fail rc=1 on corrupted interior log (ignore_corrupt_log=False)
+        rc_cl, _, err_cl = self._run_cli(
+            ["close", "--issue", issue_ref, "--result", "暂停", "--reason", "测试损坏日志拒写"],
+            cwd=partner_dir,
+        )
+        self.assertEqual(rc_cl, 1, err_cl)
+        self.assertIn("已损坏", err_cl)
+
 
 if __name__ == "__main__":
     unittest.main()

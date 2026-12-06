@@ -24,7 +24,40 @@ from .engine import (
 from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, pr_identity
 from .schema import ValidationError, parse_comment_record
 from .store import now_iso
-from .write_log import canonical_issue_lock_key, resolve_loop_storage_dir
+from .write_log import (
+    JsonlWriteLogStore,
+    WriteLogCorruptedError,
+    WriteLogStore,
+    canonical_issue_lock_key,
+    find_verified_duplicate_cids,
+    resolve_loop_storage_dir,
+)
+
+
+def _fold_issue_for_hydration(
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    forge: Any | None = None,
+    write_log: WriteLogStore | None = None,
+) -> tuple[FoldedIssue, set[int]]:
+    """Read-only fold for PR hydration excluding write-log verified `duplicate_delivery` IDs."""
+    resolved_fb: Path | None = None
+    if isinstance(write_log, JsonlWriteLogStore) and write_log.fallback_dir is not None:
+        resolved_fb = write_log.fallback_dir
+    elif forge is not None:
+        getter = getattr(forge, "local_fallback_dir", None)
+        if callable(getter):
+            cand = getter()
+            if cand is not None:
+                resolved_fb = Path(cand)
+    wl_store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=resolved_fb)
+    try:
+        entries = wl_store.load_all_entries()
+    except (WriteLogCorruptedError, OSError):
+        entries = []
+    dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    return fold_issue(issue, owner, exclude_comment_ids=dup_cids or None), dup_cids
 
 
 def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
@@ -198,6 +231,7 @@ def _apply_pending_merge_guards(
     owner: str,
     *,
     pending_store: MergePendingStore | None = None,
+    write_log: WriteLogStore | None = None,
 ) -> dict[str, Any]:
     """Ensure unresolved local pending merge drift blocks next/close identically to cmd_merge (B2)."""
     store = pending_store
@@ -211,7 +245,7 @@ def _apply_pending_merge_guards(
         store = MergePendingStore(fallback_dir=fallback_dir)
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
-    base_folded = fold_issue(issue, owner)
+    base_folded, _ = _fold_issue_for_hydration(issue, owner, forge=forge, write_log=write_log)
     mutated_prs: dict[str, dict[str, Any]] | None = None
     mutated_merged: dict[str, dict[str, Any]] | None = None
 
@@ -272,6 +306,7 @@ def hydrate_issue_prs(
     owner: str,
     *,
     pending_store: MergePendingStore | None = None,
+    write_log: WriteLogStore | None = None,
 ) -> dict[str, Any]:
     """B1/B2: Assemble `prs` and `merged_prs` snapshot at command boundary and apply pending-merge drift guards.
 
@@ -282,11 +317,11 @@ def hydrate_issue_prs(
       never fabricate `(0, 1)` fallback ordering.
     """
     if getattr(forge, "self_hydrated_prs", False) is True:
-        return _apply_pending_merge_guards(forge, issue, owner, pending_store=pending_store)
+        return _apply_pending_merge_guards(forge, issue, owner, pending_store=pending_store, write_log=write_log)
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     expected_base = resolve_expected_base_branch(issue)
-    base_folded = fold_issue(issue, owner)
+    base_folded, dup_cids = _fold_issue_for_hydration(issue, owner, forge=forge, write_log=write_log)
 
     hydrated = dict(issue)
     prs: dict[str, dict[str, Any]] = {}
@@ -351,7 +386,7 @@ def hydrate_issue_prs(
                         ua_key,
                         entry_copy,
                         expected_base,
-                        voided_ids=base_folded.voided_comment_ids,
+                        voided_ids=base_folded.voided_comment_ids | dup_cids,
                     )
                     if unknown_reason is not None or after_cid is None:
                         entry_copy["merge_order_unknown"] = True
@@ -369,7 +404,7 @@ def hydrate_issue_prs(
 
     hydrated["prs"] = prs
     hydrated["merged_prs"] = merged_prs
-    return _apply_pending_merge_guards(forge, hydrated, owner, pending_store=pending_store)
+    return _apply_pending_merge_guards(forge, hydrated, owner, pending_store=pending_store, write_log=write_log)
 
 
 # ---------------------------------------------------------------------------

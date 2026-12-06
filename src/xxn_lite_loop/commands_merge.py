@@ -13,7 +13,6 @@ from .engine import (
     _valid_merge_confirm_for_attempt,
     default_work_branch,
     design_reconfirm_needed,
-    fold_issue,
     has_release_override,
     is_attempt_invalidated_by_design,
     review_limit_exceeded,
@@ -39,6 +38,7 @@ from .write_ops import (
     _resolve_pending_store,
     _resolve_write_log,
     _try_nonfatal_sync,
+    fold_issue_for_command,
     hydrate_issue_prs,
     record_entry,
     resolve_expected_base_branch,
@@ -57,6 +57,8 @@ def _check_stale_merge_confirm_invalidated(
     owner: str,
     issue_ref: str,
     action_key: str,
+    *,
+    write_log: WriteLogStore | None = None,
 ) -> dict[str, Any] | None:
     """R5-R6: If a merge action failed recheck because PR id or head changed after a prior approved merge
     confirmation, return the '确认作废' payload instead of generic '已失效'."""
@@ -71,7 +73,7 @@ def _check_stale_merge_confirm_invalidated(
         return None
     attempt = int(att_s)
 
-    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
+    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=write_log)
     if not issue_visible_to_owner(issue, owner):
         return None
     pr_info = (issue.get("prs") or {}).get(ua_key)
@@ -79,7 +81,7 @@ def _check_stale_merge_confirm_invalidated(
         if not pr_info.get("merged_by") or pr_info.get("merged_by") == ua_key:
             return None
 
-    folded = fold_issue(issue, owner)
+    folded = fold_issue_for_command(issue, owner, write_log=write_log, forge=forge)
     if f"merge:{ua_key}:失败" in folded.by_key:
         return None
     att = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
@@ -299,7 +301,7 @@ def cmd_merge(
 
             if r_state == "closed" and not r_merged:
                 if from_pending:
-                    issue_now = hydrate_issue_prs(forge, forge.get_issue(target_issue_ref), owner)
+                    issue_now = hydrate_issue_prs(forge, forge.get_issue(target_issue_ref), owner, write_log=wl_store)
                     mismatches_now = reconcile_issue_write_log(
                         issue_now, owner, write_log=wl_store, record_duplicates=False
                     )
@@ -430,9 +432,13 @@ def cmd_merge(
                     from_pending=True,
                 )
 
-        st, issue_ref, act = _recheck_action(forge, config, args.action, args.issue, host_store=host_store)
+        st, issue_ref, act = _recheck_action(
+            forge, config, args.action, args.issue, host_store=host_store, write_log=wl_store
+        )
         if st == "已失效":
-            stale_confirm = _check_stale_merge_confirm_invalidated(forge, owner, issue_ref, args.action)
+            stale_confirm = _check_stale_merge_confirm_invalidated(
+                forge, owner, issue_ref, args.action, write_log=wl_store
+            )
             if stale_confirm is not None:
                 print(json.dumps(stale_confirm, ensure_ascii=False))
                 return 0
@@ -446,8 +452,8 @@ def cmd_merge(
         unit_id = act["unit"]
         attempt = int(act["attempt"])
         ua_key = f"{unit_id}#{attempt}"
-        issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
-        folded = fold_issue(issue, owner)
+        issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+        folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         att = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
         if att is None:
             raise ValidationError(f"未找到单元 {ua_key} 的 attempt 记录")

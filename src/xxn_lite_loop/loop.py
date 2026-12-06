@@ -87,6 +87,7 @@ from .write_ops import (
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
     _write_log_path,
+    fold_issue_for_command,
     hydrate_issue_prs,
     load_config,
     query_host_sessions_for_eval,
@@ -152,6 +153,7 @@ __all__ = [
     "comment_semantic_hash",
     "default_workdir",
     "evaluate_guard_command",
+    "fold_issue_for_command",
     "hydrate_issue_prs",
     "issue_lock",
     "issue_lock_path",
@@ -324,11 +326,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "sync":
             return cmd_sync(args, forge, config, write_log=write_log)
         if args.cmd == "status":
-            return cmd_status(args, forge, config)
+            return cmd_status(args, forge, config, write_log=write_log)
         if args.cmd == "next":
             return cmd_next(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "where":
-            return cmd_where(args, forge, config)
+            return cmd_where(args, forge, config, write_log=write_log)
     except CommitStageError as exc:
         payload: dict[str, Any] = {
             "status": "待重试" if exc.exit_code == 3 else "部分提交失败",

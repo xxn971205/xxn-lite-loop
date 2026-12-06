@@ -844,7 +844,18 @@ def _ensure_running_sessions_in_waiting(
     waiting: list[dict[str, Any]],
     host_sessions: dict[str, Any] | None = None,
 ) -> None:
-    """I4 & R5-H3: Ensure EVERY active working session (and any active stop-fail bell) is reflected in `waiting`."""
+    """I4 & R5-H3: Ensure EVERY active working session (and any active stop-fail bell) is reflected once in `waiting`."""
+    seen_session_briefs: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for w in waiting:
+        bkey = w.get("brief")
+        if w.get("on") == "会话" and isinstance(bkey, str):
+            if bkey in seen_session_briefs:
+                continue
+            seen_session_briefs.add(bkey)
+        deduped.append(w)
+    if len(deduped) != len(waiting):
+        waiting[:] = deduped
     present_briefs = {w.get("brief") for w in waiting if w.get("on") in {"会话", "巡检"}}
     for unit_id, att in all_unstopped_briefs(folded):
         if att.stop_fail_bell is not None:

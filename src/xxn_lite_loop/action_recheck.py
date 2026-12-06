@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterable
 
 from .engine import (
+    FoldedIssue,
     evaluate_issue,
     fold_issue,
     has_stop_trigger_before_delivery,
@@ -14,7 +16,12 @@ from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
 from .schema import ValidationError
 from .store import issue_visible_to_owner, parse_fq_key
-from .write_log import JsonlWriteLogStore, WriteLogCorruptedError, WriteLogStore
+from .write_log import (
+    JsonlWriteLogStore,
+    WriteLogCorruptedError,
+    WriteLogStore,
+    find_verified_duplicate_cids,
+)
 
 __all__ = [
     "_deterministic_key",
@@ -24,8 +31,46 @@ __all__ = [
     "_recheck_action",
     "_resolve_action_or_issue_ref",
     "_resolve_fq_record",
+    "fold_issue_for_command",
     "query_host_sessions_for_eval",
 ]
+
+
+def fold_issue_for_command(
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+    extra_exclude_ids: Iterable[int] | None = None,
+    ignore_corrupt_log: bool = False,
+) -> FoldedIssue:
+    """Fold an issue while excluding local write-log verified `duplicate_delivery` comment IDs."""
+    resolved_fb = Path(fallback_dir) if fallback_dir is not None else None
+    if resolved_fb is None:
+        if isinstance(write_log, JsonlWriteLogStore) and write_log.fallback_dir is not None:
+            resolved_fb = write_log.fallback_dir
+        elif forge is not None:
+            getter = getattr(forge, "local_fallback_dir", None)
+            if callable(getter):
+                cand = getter()
+                if cand is not None:
+                    resolved_fb = Path(cand)
+    wl_store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=resolved_fb)
+    try:
+        entries = wl_store.load_all_entries()
+    except WriteLogCorruptedError:
+        if not ignore_corrupt_log:
+            raise
+        entries = []
+    except OSError:
+        entries = []
+    dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    exclude_ids = set(dup_cids)
+    if extra_exclude_ids:
+        exclude_ids.update(extra_exclude_ids)
+    return fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
 
 
 def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
@@ -116,6 +161,8 @@ def _resolve_fq_record(
     forge: Any,
     config: dict[str, Any],
     fq_key: str,
+    *,
+    write_log: WriteLogStore | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """5.1 & 5.2 I6: Strictly parse `<repo>#<num>:<local_key>` and look up ONLY on that issue.
     Never guesses issue from cwd or scans repositories."""
@@ -124,7 +171,7 @@ def _resolve_fq_record(
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     iss = forge.get_issue(issue_ref)
-    folded = fold_issue(iss, config["owner"])
+    folded = fold_issue_for_command(iss, config["owner"], write_log=write_log, forge=forge)
     if local_key not in folded.by_key:
         raise KeyError(f"在 {issue_ref} 中未找到记录 {local_key}")
     return issue_ref, folded.by_key[local_key]
@@ -216,7 +263,7 @@ def _recheck_action(
     wl_store = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=fb)
     intent_store = ReceiptIntentStore(fallback_dir=fb)
 
-    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
+    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
     try:
         iss_inf = evaluate_trusted_inflight(issue_ref, issue, owner, intent_store, wl_store, config)
         exclude_ids = iss_inf.partial_cids | iss_inf.verified_dup_cids
@@ -293,7 +340,10 @@ def _recheck_action(
     if not issue_visible_to_owner(issue, owner):
         return "已失效", issue_ref, None
 
-    all_issues = [hydrate_issue_prs(forge, i, owner) for i in forge.list_loop_issues(config.get("repos", []), owner)]
+    all_issues = [
+        hydrate_issue_prs(forge, i, owner, write_log=wl_store)
+        for i in forge.list_loop_issues(config.get("repos", []), owner)
+    ]
     if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == issue_ref for i in all_issues):
         all_issues = list(all_issues) + [issue]
     inflight_by_issue: dict[str, dict[str, Any]] = {}

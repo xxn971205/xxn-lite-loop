@@ -57,14 +57,17 @@ def _append_inflight_delivered_wait(
     waiting: list[dict[str, Any]], ref: str, unit_id: str, att: UnitAttempt
 ) -> None:
     assert att.brief is not None
+    bkey = att.brief["key"]
+    if any(w.get("on") == "会话" and w.get("brief") == bkey for w in waiting):
+        return
     waiting.append(
         {
             "issue": ref,
             "unit": unit_id,
             "attempt": att.attempt,
             "on": "会话",
-            "ref": format_fq_key(ref, att.brief["key"]),
-            "brief": att.brief["key"],
+            "ref": format_fq_key(ref, bkey),
+            "brief": bkey,
             "why": "回执在途待确认或补账",
         }
     )
