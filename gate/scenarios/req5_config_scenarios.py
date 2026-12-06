@@ -33,6 +33,7 @@ from gate.cli_worker import RotatingCliWorker, get_shared_worker
 from gate.scenarios.run_scenarios import (
     OWNER,
     REPO,
+    REPO_ROOT,
     ROLE_PARTNER,
     Harness,
     _confirm_md,
@@ -64,14 +65,22 @@ _FORBIDDEN_HOST_NAMES: tuple[str, ...] = (
     "windsurf",
     "antigravity",
     "pstack",
+    "t3 code",
+)
+_FORBIDDEN_HOST_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        name,
+        re.compile(r"t3[\s_-]+code" if name == "t3 code" else re.escape(name), re.IGNORECASE),
+    )
+    for name in _FORBIDDEN_HOST_NAMES
 )
 
-_BASELINE_REQUIRED_KEYWORDS: tuple[str, ...] = (
-    "无测试期望",
-    "只走脚本",
-    "先记账",
-    "验真",
-    "重新确认",
+_BASELINE_RULE_KEYWORDS: tuple[tuple[str, ...], ...] = (
+    ("测试期望", "禁止进入阶段交付"),
+    ("loop 脚本", "禁止绕过"),
+    ("先写入 Git 记录",),
+    ("真实通过证据", "独立评审"),
+    ("重新确认",),
 )
 
 _OFFLINE_READONLY_SUBCMDS: frozenset[str] = frozenset({"config", "doctor", "guard", "next", "status", "where"})
@@ -159,6 +168,20 @@ def _snapshot_tree(root: Path) -> list[tuple[str, str, str]]:
     return entries
 
 
+def _snapshot_store_file(sp: Path) -> tuple[bool, str | None, list[tuple[str, str]]]:
+    """Capture byte-level existence, SHA256, and same-stem sibling files (e.g. `.tmp`) for a store file."""
+    exists = sp.exists()
+    sha = hashlib.sha256(sp.read_bytes()).hexdigest() if sp.is_file() else None
+    siblings: list[tuple[str, str]] = []
+    if sp.parent.is_dir():
+        stem = sp.name
+        for child in sorted(sp.parent.iterdir(), key=lambda p: p.name):
+            if child.name == stem or child.name.startswith(stem + "."):
+                c_sha = hashlib.sha256(child.read_bytes()).hexdigest() if child.is_file() else ""
+                siblings.append((child.name, c_sha))
+    return exists, sha, siblings
+
+
 def _run_offline_cli(
     args: list[str],
     *,
@@ -176,7 +199,8 @@ def _run_offline_cli(
     """Run CLI completely offline without Harness-injected `--store` / `--config`,
     enforcing mandatory indep_checker & filesystem/store zero-side-effect audits."""
     subcmd, stripped_args, arg_store = _extract_subcmd_argv(args)
-    eff_store_path = store_path or arg_store or (cwd / ".fake-forge.json")
+    resolved_arg_store = (cwd / arg_store) if (arg_store is not None and not arg_store.is_absolute()) else arg_store
+    eff_store_path = store_path or resolved_arg_store or (cwd / ".fake-forge.json")
     step_label = step or f"offline:{' '.join(stripped_args[:3])}"
 
     env = {
@@ -198,6 +222,17 @@ def _run_offline_cli(
     pre_intents = _snapshot_intents(home_raw)
     pre_log = _snapshot_write_log(home_raw)
 
+    store_audit_paths: list[Path] = []
+    seen_stores: set[str] = set()
+    for candidate in (store_path, resolved_arg_store, eff_store_path):
+        if candidate is None:
+            continue
+        key = os.path.normcase(os.path.realpath(str(candidate)))
+        if key not in seen_stores:
+            seen_stores.add(key)
+            store_audit_paths.append(candidate)
+    pre_store_snaps = [(sp, *_snapshot_store_file(sp)) for sp in store_audit_paths]
+
     home_snap_path = _is_safe_snapshot_home(env["XXN_LOOP_HOME"])
     pre_home_exists = home_snap_path.exists() if home_snap_path is not None else None
     pre_home_tree = _snapshot_tree(home_snap_path) if (home_snap_path is not None and pre_home_exists) else []
@@ -213,6 +248,21 @@ def _run_offline_cli(
 
     worker = cli_worker or get_shared_worker()
     proc = worker.run(args, cwd=cwd, env=env)
+
+    if subcmd in _OFFLINE_READONLY_SUBCMDS or proc.returncode != 0:
+        for sp, pre_ex, pre_sha, pre_sibs in pre_store_snaps:
+            post_ex, post_sha, post_sibs = _snapshot_store_file(sp)
+            assert post_ex == pre_ex, (
+                f"[{step_label}] store_path existence changed ({pre_ex} -> {post_ex}): {sp}"
+            )
+            assert post_sha == pre_sha, (
+                f"[{step_label}] store_path bytes mutated during offline {subcmd} (rc={proc.returncode}): "
+                f"{sp} ({pre_sha} -> {post_sha})"
+            )
+            assert post_sibs == pre_sibs, (
+                f"[{step_label}] store_path sibling files mutated during offline {subcmd} (rc={proc.returncode}): "
+                f"{sp.parent} ({pre_sibs} -> {post_sibs})"
+            )
 
     eff_forge = forge if forge is not None else FakeForge(eff_store_path, read_only=True)
     eff_forge.reload()
@@ -281,22 +331,73 @@ def _run_offline_cli(
     return proc
 
 
-def _assert_no_host_names(text: str, *, label: str) -> None:
+def _redact_test_paths(text: str, redact_paths: Sequence[str | Path]) -> str:
+    """Replace known test workspace/repo path variants with `<TEST_PATH>` before host-name scanning."""
+    variants: set[str] = set()
+    for raw_p in redact_paths:
+        s = str(raw_p).strip()
+        if not s:
+            continue
+        candidates = [s]
+        try:
+            p = Path(s)
+            candidates.append(str(p))
+            candidates.append(os.path.abspath(s))
+            candidates.append(os.path.realpath(s))
+            candidates.append(str(p.resolve(strict=False)))
+        except OSError:
+            pass
+        for cand in candidates:
+            norm = cand.rstrip("/\\")
+            if not norm or (len(norm) == 2 and norm[1] == ":"):
+                continue
+            fwd = norm.replace("\\", "/")
+            bwd = norm.replace("/", "\\")
+            json_bwd = bwd.replace("\\", "\\\\")
+            for v in (norm, fwd, bwd, json_bwd):
+                if v:
+                    variants.add(v)
+    redacted = text
+    for token in sorted(variants, key=len, reverse=True):
+        if os.name == "nt":
+            redacted = re.sub(re.escape(token), lambda _m: "<TEST_PATH>", redacted, flags=re.IGNORECASE)
+        else:
+            redacted = redacted.replace(token, "<TEST_PATH>")
+    return redacted
+
+
+def _assert_no_host_names(
+    text: str,
+    *,
+    label: str,
+    redact_paths: Sequence[str | Path] = (),
+) -> None:
     """Assert neither host call tables nor specific host/tool brand names appear in generic output."""
-    assert check_no_host_call_table(text) == [], f"[{label}] host call table violation: {text!r}"
-    lowered = text.lower()
-    found = [name for name in _FORBIDDEN_HOST_NAMES if name in lowered]
-    assert not found, f"[{label}] unexpected host/tool names {found} in output: {text!r}"
+    cleaned = _redact_test_paths(text, redact_paths) if redact_paths else text
+    assert check_no_host_call_table(cleaned) == [], f"[{label}] host call table violation: {cleaned!r}"
+    found = [name for name, pat in _FORBIDDEN_HOST_NAME_PATTERNS if pat.search(cleaned)]
+    assert not found, f"[{label}] unexpected host/tool names {found} in output: {cleaned!r}"
 
 
 def _assert_unclosable_baselines(baselines: Any, *, label: str) -> None:
-    """Assert all 5 unclosable baselines exist with their core rule semantics."""
+    """Assert all 5 unclosable baselines exist with non-empty `rule` text covering all 5 core semantics."""
     assert isinstance(baselines, list) and len(baselines) == 5, f"[{label}] expected 5 baselines, got: {baselines}"
-    ids = {b.get("id") for b in baselines if isinstance(b, dict)}
+    assert all(isinstance(b, dict) for b in baselines), f"[{label}] non-dict baseline entry: {baselines}"
+    ids = {b.get("id") for b in baselines if isinstance(b.get("id"), str) and b["id"].strip()}
     assert len(ids) == 5, f"[{label}] duplicate/missing baseline ids: {baselines}"
-    texts = [f"{b.get('name', '')} {b.get('rule', '')}" for b in baselines if isinstance(b, dict)]
-    for kw in _BASELINE_REQUIRED_KEYWORDS:
-        assert any(kw in t for t in texts), f"[{label}] missing core baseline keyword {kw!r} in {baselines}"
+    rules: list[str] = []
+    for b in baselines:
+        rule = b.get("rule")
+        assert isinstance(rule, str) and rule.strip(), f"[{label}] baseline missing non-empty rule: {b}"
+        rules.append(rule)
+    matched_indices: set[int] = set()
+    for kw_group in _BASELINE_RULE_KEYWORDS:
+        hits = [idx for idx, rule in enumerate(rules) if all(kw in rule for kw in kw_group)]
+        assert hits, f"[{label}] missing core baseline rule keywords {kw_group!r} in rules: {rules}"
+        matched_indices.update(hits)
+    assert len(matched_indices) == 5, (
+        f"[{label}] expected 5 distinct baseline rules matched, got indices {sorted(matched_indices)} for {baselines}"
+    )
 
 
 def _plan_from_defaults_md(
@@ -380,6 +481,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     """REQ5-CFG-1: 零个人配置离线全只读零落盘、通用规则隔离无宿主对照表与 5.7 默认卡点 1–6 全链路"""
     empty_home = h.dir / "nonexistent-loop-home"
     assert not empty_home.exists()
+    redact_paths: tuple[Path, ...] = (h.dir, empty_home, h.outside_dir, h.loop_home, REPO_ROOT)
     outside_before = _snapshot_tree(h.outside_dir)
 
     # 1) Offline read-only CLI under completely nonexistent XXN_LOOP_HOME (must NOT create directory or touch cwd)
@@ -432,10 +534,10 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
         p = json_payloads[label]
         assert isinstance(p.get("rule_isolation"), str) and p["rule_isolation"].strip(), p
         assert isinstance(p.get("hints_notice"), str) and p["hints_notice"].strip(), p
-        _assert_no_host_names(p["rule_isolation"], label=f"REQ5-CFG-1:{label}:rule_isolation")
-        _assert_no_host_names(p["hints_notice"], label=f"REQ5-CFG-1:{label}:hints_notice")
+        _assert_no_host_names(p["rule_isolation"], label=f"REQ5-CFG-1:{label}:rule_isolation", redact_paths=redact_paths)
+        _assert_no_host_names(p["hints_notice"], label=f"REQ5-CFG-1:{label}:hints_notice", redact_paths=redact_paths)
     assert isinstance(doc_data.get("rule_isolation"), str) and doc_data["rule_isolation"].strip(), doc_data
-    _assert_no_host_names(doc_data["rule_isolation"], label="REQ5-CFG-1:doctor:rule_isolation")
+    _assert_no_host_names(doc_data["rule_isolation"], label="REQ5-CFG-1:doctor:rule_isolation", redact_paths=redact_paths)
 
     for label, argv in (
         ("show-text", ["config", "show"]),
@@ -452,7 +554,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
         )
         assert proc_txt.returncode == 0, f"{argv} failed: {proc_txt.stderr}"
         assert proc_txt.stdout.strip(), f"{argv} produced empty text output"
-        _assert_no_host_names(proc_txt.stdout, label=f"REQ5-CFG-1:{label}")
+        _assert_no_host_names(proc_txt.stdout, label=f"REQ5-CFG-1:{label}", redact_paths=redact_paths)
         assert not empty_home.exists(), f"{argv} created nonexistent loop_home!"
         assert _snapshot_tree(h.outside_dir) == outside_before, f"{argv} mutated cwd!"
 
@@ -490,7 +592,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert len(out_1["actions"]) == 1 and out_1["actions"][0]["type"] == "开会话" and out_1["actions"][0]["unit"] == "1", out_1
     b1 = h.execute_action(out_1["actions"][0])
     assert b1["key"] == "brief:1#1", b1
-    _assert_no_host_names(b1["brief"], label="REQ5-CFG-1:brief:1#1")
+    _assert_no_host_names(b1["brief"], label="REQ5-CFG-1:brief:1#1", redact_paths=redact_paths)
     h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
 
     out_c1 = h.next(iss)
@@ -504,7 +606,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert len(out_2["actions"]) == 1 and out_2["actions"][0]["type"] == "开会话" and out_2["actions"][0]["unit"] == "2", out_2
     b2 = h.execute_action(out_2["actions"][0])
     assert b2["key"] == "brief:2#1", b2
-    _assert_no_host_names(b2["brief"], label="REQ5-CFG-1:brief:2#1")
+    _assert_no_host_names(b2["brief"], label="REQ5-CFG-1:brief:2#1", redact_paths=redact_paths)
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
 
     out_c2 = h.next(iss)
@@ -527,7 +629,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert len(out_31["actions"]) == 1 and out_31["actions"][0]["type"] == "开会话" and out_31["actions"][0]["unit"] == "3.1", out_31
     b31 = h.execute_action(out_31["actions"][0])
     assert b31["key"] == "brief:3.1#1", b31
-    _assert_no_host_names(b31["brief"], label="REQ5-CFG-1:brief:3.1#1")
+    _assert_no_host_names(b31["brief"], label="REQ5-CFG-1:brief:3.1#1", redact_paths=redact_paths)
 
     # Step 4: 3.1 receipt + stop -> default `confirm.合并进基线: 关` -> auto-confirm + merge
     h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
@@ -544,7 +646,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert len(out_4["actions"]) == 1 and out_4["actions"][0]["type"] == "开会话" and out_4["actions"][0]["unit"] == "4", out_4
     b4 = h.execute_action(out_4["actions"][0])
     assert b4["key"] == "brief:4#1", b4
-    _assert_no_host_names(b4["brief"], label="REQ5-CFG-1:brief:4#1")
+    _assert_no_host_names(b4["brief"], label="REQ5-CFG-1:brief:4#1", redact_paths=redact_paths)
     h.submit_receipt(b4["fq_key"], _receipt_done_md(result="通过"), workdir=b4["workdir"])
 
     # Step 6: Entry `进入上线准备: 停` -> approve -> Stage 5 -> mandatory human confirm `合并主分支` -> approve
@@ -558,7 +660,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert len(out_5["actions"]) == 1 and out_5["actions"][0]["type"] == "开会话" and out_5["actions"][0]["unit"] == "5", out_5
     b5 = h.execute_action(out_5["actions"][0])
     assert b5["key"] == "brief:5#1", b5
-    _assert_no_host_names(b5["brief"], label="REQ5-CFG-1:brief:5#1")
+    _assert_no_host_names(b5["brief"], label="REQ5-CFG-1:brief:5#1", redact_paths=redact_paths)
     h.submit_receipt(b5["fq_key"], _receipt_done_md(), workdir=b5["workdir"])
 
     out_m5 = h.next(iss)
@@ -587,7 +689,7 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert len(out_6["actions"]) == 1 and out_6["actions"][0]["type"] == "开会话" and out_6["actions"][0]["unit"] == "6", out_6
     b6 = h.execute_action(out_6["actions"][0])
     assert b6["key"] == "brief:6#1", b6
-    _assert_no_host_names(b6["brief"], label="REQ5-CFG-1:brief:6#1")
+    _assert_no_host_names(b6["brief"], label="REQ5-CFG-1:brief:6#1", redact_paths=redact_paths)
     h.submit_receipt(b6["fq_key"], _receipt_done_md(), workdir=b6["workdir"])
 
     out_fin = h.next(iss)
