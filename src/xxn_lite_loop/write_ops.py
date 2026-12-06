@@ -52,6 +52,7 @@ from .schema import (
     MERGE_ASK_KEY_RE,
     TIER_ORDER,
     ValidationError,
+    parse_comment_record,
     render_record_comment,
     validate_confirm_against_ask,
     validate_receipt_against_context,
@@ -62,6 +63,7 @@ from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
     issue_lock,
+    load_write_log_entries,
     write_log_path,
 )
 
@@ -368,6 +370,29 @@ def _load_write_log(
 # Derived View Sync (Stage C)
 # ---------------------------------------------------------------------------
 
+def _resolve_safe_ledger_comment_id(
+    issue: dict[str, Any],
+    owner: str,
+    folded: Any,
+    logged_issue: dict[int, dict[str, Any]],
+) -> int | None:
+    logged_process_cids = {cid for cid, entry in logged_issue.items() if entry.get("kind") != "ledger"}
+    if folded.ledger_comment_id is not None and folded.ledger_comment_id not in logged_process_cids:
+        return int(folded.ledger_comment_id)
+    for c in reversed(issue.get("comments", [])):
+        if c.get("author") != owner:
+            continue
+        cid = c.get("id")
+        if not isinstance(cid, int) or isinstance(cid, bool):
+            continue
+        if cid in folded.voided_comment_ids or cid in logged_process_cids:
+            continue
+        parsed = parse_comment_record(c)
+        if isinstance(parsed, dict) and parsed.get("kind") == "ledger":
+            return cid
+    return None
+
+
 def _sync_labels_and_ledger(
     forge: Any,
     issue_ref: str,
@@ -376,7 +401,22 @@ def _sync_labels_and_ledger(
     write_log: WriteLogStore | None = None,
 ) -> None:
     wl_store = _resolve_write_log(write_log, forge=forge)
-    issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+    all_entries = load_write_log_entries(write_log=wl_store, forge=forge)
+    logged_issue = {
+        int(e["comment_id"]): e
+        for e in all_entries
+        if isinstance(e, dict)
+        and e.get("issue") == issue_ref
+        and isinstance(e.get("comment_id"), int)
+        and not isinstance(e.get("comment_id"), bool)
+    }
+    issue, folded = hydrate_and_fold_issue(
+        forge,
+        forge.get_issue(issue_ref),
+        owner,
+        write_log=wl_store,
+        write_log_entries=all_entries,
+    )
 
     new_labels = compute_labels(folded)
     forge.update_issue(issue_ref, labels=new_labels)
@@ -395,9 +435,10 @@ def _sync_labels_and_ledger(
     }
     ledger_body = render_ledger_body(folded)
     rendered = render_record_comment(issue["title"], ledger_record, ledger_body)
+    target_ledger_cid = _resolve_safe_ledger_comment_id(issue, owner, folded, logged_issue)
     try:
-        if folded.ledger_comment_id is not None:
-            forge.update_comment(issue_ref, folded.ledger_comment_id, rendered)
+        if target_ledger_cid is not None:
+            forge.update_comment(issue_ref, target_ledger_cid, rendered)
         else:
             forge.add_comment(issue_ref, owner, rendered)
     except ForgeError as exc:

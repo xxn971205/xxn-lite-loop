@@ -318,7 +318,14 @@ def _find_matching_intent_comments(
 
 
 def immediate_readback_match(
-    forge: Any, issue_ref: str, owner: str, *, key: str, sem_hash: str, pre_max: int
+    forge: Any,
+    issue_ref: str,
+    owner: str,
+    *,
+    key: str,
+    sem_hash: str,
+    pre_max: int,
+    logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Single read-only refresh + scan after uncertain POST timeout or rate-limit."""
     try:
@@ -327,7 +334,12 @@ def immediate_readback_match(
     except (ForgeNetworkError, ForgeRateLimitError):
         return None
     matches = _find_matching_intent_comments(
-        fresh, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=owner_voided_ids(fresh, owner)
+        fresh,
+        owner,
+        key=key,
+        expected_sem_hash=sem_hash,
+        pre_max=pre_max,
+        voided_ids=owner_voided_ids(fresh, owner, logged_entries),
     )
     return matches[0][0] if matches else None
 

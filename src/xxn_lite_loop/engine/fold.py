@@ -157,7 +157,6 @@ def fold_issue(
     folded.merged_prs = dict(issue.get("merged_prs") or {})
     exclude_ids: set[int] = {int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
 
-    # Pass 1: find all valid void records from owner WITH by == 搭档 (I5), evaluated newest -> oldest
     void_pairs: list[tuple[int, int]] = []
     unindexed_voided: set[int] = set()
     for comment in issue.get("comments", []):

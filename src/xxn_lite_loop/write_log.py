@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ContextManager, Iterable, Iterator, Mapping, Protocol, runtime_checkable
 
@@ -728,6 +729,15 @@ def find_verified_duplicate_cids(
     return verified
 
 
+@dataclass(frozen=True)
+class WriteLogAnalysis:
+    mismatches: list[dict[str, Any]]
+    pending_duplicates: list[dict[str, Any]]
+    trusted_voided_ids: set[int]
+    untrusted_void_cids: set[int]
+    unlogged_cids: set[int]
+
+
 def analyze_issue_write_log(
     issue: dict[str, Any],
     owner: str,
@@ -735,37 +745,30 @@ def analyze_issue_write_log(
     write_log: WriteLogStore | None = None,
     fallback_dir: Path | None = None,
     forge: Any | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
-    """Pure read-only bidirectional write-log analysis (NEVER writes to disk).
-
-    Returns `(mismatches, pending_duplicates, trusted_voided_ids, untrusted_void_cids)`:
-    1) Platform -> Local write-log: every active (non-trusted-voided, non-ledger) owner loop comment
-       must exist in local write-log with matching SHA-256 digest, or match a provable
-       `duplicate_delivery` primary entry (collected in `pending_duplicates` in memory only).
-    2) Local write-log -> Platform: every logged non-trusted-voided, non-ledger entry must still
-       exist on the platform, authored by `owner`, with matching SHA-256 digest and intact
-       non-ledger `loop:v1` structured record (closing Attack 1/2/3).
-    """
-    resolved_fallback = _resolve_compat_fallback_dir(fallback_dir, forge)
-    store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=resolved_fallback)
+    logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]] | None = None,
+) -> WriteLogAnalysis:
+    """Pure read-only bidirectional write-log analysis (NEVER writes to disk)."""
     issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
-
     comments_by_id: dict[int, dict[str, Any]] = {}
     for c in issue.get("comments", []):
         cid_raw = c.get("id")
         if isinstance(cid_raw, int) and not isinstance(cid_raw, bool):
             comments_by_id[cid_raw] = c
 
-    logged = store.load_issue_entries(issue_ref)
-    trusted_voided_ids, untrusted_void_cids = resolve_trusted_voided_ids(
-        issue, owner, logged, require_logged=True
-    )
+    if logged_entries is not None:
+        logged, _ = _index_issue_logged_entries(issue_ref, logged_entries)
+    else:
+        resolved_fallback = _resolve_compat_fallback_dir(fallback_dir, forge)
+        store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=resolved_fallback)
+        logged = store.load_issue_entries(issue_ref)
+
+    trusted_voided_ids, untrusted_void_cids = resolve_trusted_voided_ids(issue, owner, logged, require_logged=True)
     effective_logged = dict(logged)
     mismatches: list[dict[str, Any]] = []
     pending_duplicates: list[dict[str, Any]] = []
     reported_cids: set[int] = set()
+    unlogged_cids: set[int] = set()
 
-    # Direction 1: Platform -> Local write-log
     for c in issue.get("comments", []):
         if c.get("author") != owner:
             continue
@@ -773,38 +776,30 @@ def analyze_issue_write_log(
         if cid in trusted_voided_ids:
             continue
         parsed = parse_comment_record(c)
-        if parsed is None:
-            continue
-        if isinstance(parsed, dict) and parsed.get("kind") == "ledger":
+        if parsed is None or (isinstance(parsed, dict) and parsed.get("kind") == "ledger"):
             continue
         actual_digest = content_digest(str(c.get("body", "")))
         log_entry = effective_logged.get(cid)
+        is_int_cid = isinstance(cid, int) and not isinstance(cid, bool)
         if log_entry is None:
             if isinstance(parsed, dict):
-                primary_cid = _find_duplicate_delivery_primary(
-                    c, parsed, effective_logged, comments_by_id, trusted_voided_ids
-                )
+                primary_cid = _find_duplicate_delivery_primary(c, parsed, effective_logged, comments_by_id, trusted_voided_ids)
                 if primary_cid is not None:
                     dup_entry = {
-                        "issue": issue_ref,
-                        "comment_id": int(cid),
-                        "key": parsed["key"],
-                        "kind": parsed["kind"],
-                        "digest": actual_digest,
-                        "duplicate_delivery": True,
-                        "primary_comment_id": primary_cid,
-                        "semantic_hash": comment_semantic_hash(c),
-                        "at": now_iso(),
+                        "issue": issue_ref, "comment_id": int(cid), "key": parsed["key"], "kind": parsed["kind"],
+                        "digest": actual_digest, "duplicate_delivery": True, "primary_comment_id": primary_cid,
+                        "semantic_hash": comment_semantic_hash(c), "at": now_iso(),
                     }
                     pending_duplicates.append(dup_entry)
                     effective_logged[int(cid)] = dup_entry
                     continue
             mismatches.append({"comment_id": cid, "reason": "评论 ID 不在本机写入日志中"})
-            if isinstance(cid, int) and not isinstance(cid, bool):
+            if is_int_cid:
                 reported_cids.add(cid)
+                unlogged_cids.add(cid)
         elif log_entry.get("digest") != actual_digest:
             mismatches.append({"comment_id": cid, "reason": "评论内容与本机写入日志摘要不符"})
-            if isinstance(cid, int) and not isinstance(cid, bool):
+            if is_int_cid:
                 reported_cids.add(cid)
         elif log_entry.get("duplicate_delivery") is True:
             primary_cid = (
@@ -819,10 +814,9 @@ def analyze_issue_write_log(
                 or (log_entry.get("semantic_hash") is not None and log_entry.get("semantic_hash") != actual_sem)
             ):
                 mismatches.append({"comment_id": cid, "reason": "duplicate_delivery 副本与主日志语义或水位不匹配"})
-                if isinstance(cid, int) and not isinstance(cid, bool):
+                if is_int_cid:
                     reported_cids.add(cid)
 
-    # Direction 2 (R5-R7 & Issue #7): Local write-log -> Platform (strong verification)
     for cid, entry in sorted(logged.items()):
         if cid in trusted_voided_ids or entry.get("kind") == "ledger" or cid in reported_cids:
             continue
@@ -837,16 +831,22 @@ def analyze_issue_write_log(
         parsed = parse_comment_record(c)
         stripped_or_ledger = parsed is None or (isinstance(parsed, dict) and parsed.get("kind") == "ledger")
         if actual_digest != entry.get("digest"):
-            if stripped_or_ledger:
-                mismatches.append(
-                    {"comment_id": cid, "reason": "评论内容与本机写入日志摘要不符（结构化记录被移除或改写为 ledger）"}
-                )
-            else:
-                mismatches.append({"comment_id": cid, "reason": "评论内容与本机写入日志摘要不符"})
+            reason = (
+                "评论内容与本机写入日志摘要不符（结构化记录被移除或改写为 ledger）"
+                if stripped_or_ledger
+                else "评论内容与本机写入日志摘要不符"
+            )
+            mismatches.append({"comment_id": cid, "reason": reason})
         elif stripped_or_ledger:
             mismatches.append({"comment_id": cid, "reason": "结构化记录被移除或改写为 ledger"})
 
-    return mismatches, pending_duplicates, trusted_voided_ids, untrusted_void_cids
+    return WriteLogAnalysis(
+        mismatches=mismatches,
+        pending_duplicates=pending_duplicates,
+        trusted_voided_ids=trusted_voided_ids,
+        untrusted_void_cids=untrusted_void_cids,
+        unlogged_cids=unlogged_cids,
+    )
 
 
 def reconcile_issue_write_log(
@@ -858,17 +858,10 @@ def reconcile_issue_write_log(
     forge: Any | None = None,
     record_duplicates: bool = True,
 ) -> list[dict[str, Any]]:
-    """Backwards-compatible bidirectional write-log reconciliation entrypoint."""
-    mismatches, pending_duplicates, _, _ = analyze_issue_write_log(
-        issue,
-        owner,
-        write_log=write_log,
-        fallback_dir=fallback_dir,
-        forge=forge,
-    )
-    if record_duplicates and pending_duplicates and not mismatches:
+    analysis = analyze_issue_write_log(issue, owner, write_log=write_log, fallback_dir=fallback_dir, forge=forge)
+    if record_duplicates and analysis.pending_duplicates and not analysis.mismatches:
         resolved_fallback = _resolve_compat_fallback_dir(fallback_dir, forge)
         store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=resolved_fallback)
-        for dup_entry in pending_duplicates:
+        for dup_entry in analysis.pending_duplicates:
             store.append_entry(dup_entry)
-    return mismatches
+    return analysis.mismatches

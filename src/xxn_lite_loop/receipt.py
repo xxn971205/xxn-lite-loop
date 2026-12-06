@@ -19,7 +19,6 @@ from .receipt_intent import (
     ReceiptIntentStore,
     find_logged_terminal_receipt,
     immediate_readback_match,
-    owner_voided_ids,
     resolve_post_settle_seconds,
     settle_pending_intent,
     verify_intent_body_integrity,
@@ -36,7 +35,13 @@ from .schema import (
     validate_record,
 )
 from .store import now_iso, parse_fq_key
-from .write_log import WriteLogStore, comment_semantic_hash, content_digest, find_verified_duplicate_cids
+from .write_log import (
+    WriteLogStore,
+    comment_semantic_hash,
+    content_digest,
+    find_verified_duplicate_cids,
+    resolve_trusted_voided_ids,
+)
 from .write_ops import (
     CommitStageError,
     _append_write_log,
@@ -492,7 +497,7 @@ def cmd_receipt(
             int(e["comment_id"]): e for e in all_entries
             if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
         }
-        voided_ids = owner_voided_ids(issue, owner, logged)
+        voided_ids, untrusted_voids = resolve_trusted_voided_ids(issue, owner, logged, require_logged=True)
         verified_dups = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided_ids)
         existing_intent = intent_store.load(fq_brief)
 
@@ -501,7 +506,7 @@ def cmd_receipt(
             if logged_rc is not None:
                 pre_max = int(existing_intent.get("pre_write_max_comment_id", 0))
                 pre_issue = {**issue, "comments": [c for c in issue.get("comments", []) if isinstance(c.get("id"), int) and c["id"] <= pre_max]}
-                pre_folded = fold_issue(pre_issue, owner, exclude_comment_ids=verified_dups)
+                pre_folded = fold_issue(pre_issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
                 was_late = bool(existing_intent.get("is_late")) or bool((parse_comment_record(logged_rc) or {}).get("late") is True)
                 cleanup_bundle = _build_planned_bundle(
                     args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=pre_folded,
@@ -527,7 +532,7 @@ def cmd_receipt(
                     print(f"{logged_rc['url']}\t已恢复")
                 return 0
 
-        full_folded = fold_issue(issue, owner, exclude_comment_ids=verified_dups)
+        full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
         if f"stopped:{bkey}" in full_folded.by_key:
             raise ValidationError("该简报已记 stopped，不再收任何回执或记录（I4/I5/R5-H1）")
 
@@ -544,7 +549,7 @@ def cmd_receipt(
         written_comp: str | None = None
         if existing_intent is not None:
             own_cids = {int(c["id"]) for c, _ in [*existing_partials, *existing_receipts]}
-            base_folded = fold_issue(issue, owner, exclude_comment_ids=own_cids | verified_dups)
+            base_folded = fold_issue(issue, owner, exclude_comment_ids=(own_cids | verified_dups | untrusted_voids) or None)
             frozen_title = str(existing_intent.get("issue_title") or issue.get("title") or "")
             planned = _build_planned_bundle(
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
@@ -720,7 +725,7 @@ def cmd_receipt(
                 for e in cur_all_entries
                 if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
             }
-            fresh_voided = owner_voided_ids(issue, owner, cur_logged)
+            fresh_voided, fresh_untrusted_voids = resolve_trusted_voided_ids(issue, owner, cur_logged, require_logged=True)
             try:
                 verify_intent_bound_items(
                     intent, issue, owner,
@@ -734,7 +739,7 @@ def cmd_receipt(
             cur_dups = find_verified_duplicate_cids(issue, owner, cur_all_entries, voided_ids=fresh_voided)
             p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=fresh_voided, verified_dups=cur_dups)
             own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
-            fresh_base = fold_issue(issue, owner, exclude_comment_ids=own_cids | cur_dups)
+            fresh_base = fold_issue(issue, owner, exclude_comment_ids=(own_cids | cur_dups | fresh_untrusted_voids) or None)
             fresh_att = (fresh_base.unit_attempts.get(unit_id) or {}).get(attempt)
             try:
                 stop_triggered = fresh_att is None or fresh_att.stopped is not None or _is_late_before_delivery(forge, config, fresh_base, unit_id, attempt, fresh_att, host_store=hstore)
@@ -855,7 +860,8 @@ def cmd_receipt(
             def _readback_after_uncertain(trigger_exc: ForgeError) -> dict[str, Any] | None:
                 try:
                     return immediate_readback_match(
-                        forge, issue_ref, owner, key=key, sem_hash=sem_hash, pre_max=int(intent["pre_write_max_comment_id"])
+                        forge, issue_ref, owner, key=key, sem_hash=sem_hash,
+                        pre_max=int(intent["pre_write_max_comment_id"]), logged_entries=wl_store.load_all_entries(),
                     )
                 except ForgeError as read_exc:
                     raise CommitStageError(

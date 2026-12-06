@@ -25,8 +25,8 @@ from .engine import (
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .pr_hydration import cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings
 from .receipt import cmd_receipt
-from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
-from .reconcile import commit_pending_duplicates, reconcile_issue
+from .receipt_intent import ReceiptIntentStore
+from .reconcile import commit_pending_duplicates, reconcile_issue, reconcile_issue_with_state
 from .schema import (
     ValidationError,
     is_cwd_within_brief_workdir,
@@ -40,7 +40,6 @@ from .write_log import (
     WriteLogStore,
     find_verified_duplicate_cids,
     load_write_log_entries,
-    resolve_trusted_voided_ids,
 )
 from .write_ops import (
     CommitStageError,
@@ -470,7 +469,6 @@ def cmd_close(
                     + "；".join(d1_errs)
                 )
 
-        # 5.1/5.2 D1 (R4-I3): Pure read-only reconciliation first so rc=1 rejections never mutate write-log.jsonl
         report = reconcile_issue(
             issue,
             owner,
@@ -506,7 +504,6 @@ def cmd_close(
                 return 0
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
-        # All pre-checks passed; hold write-log lock across duplicate_delivery commit + close record write
         with wl_store.write_session():
             if report.pending_duplicates:
                 commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
@@ -660,6 +657,16 @@ def cmd_stop(
         return 0
 
 
+def _canonical_reconcile_evidence_sig(evidence: Any) -> str:
+    if isinstance(evidence, list):
+        normalized = [
+            {k: v for k, v in item.items() if k != "category"} if isinstance(item, dict) else item
+            for item in evidence
+        ]
+        return json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+    return json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+
+
 def _elapsed_seconds_since(iso_ts: str | None) -> float:
     if not iso_ts:
         return float("inf")
@@ -781,7 +788,7 @@ def cmd_patrol(
             iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
             intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
             host_sessions = query_host_sessions_for_eval(hstore)
-            report = reconcile_issue(
+            report, folded, exclude_cids = reconcile_issue_with_state(
                 iss,
                 owner,
                 write_log=wl_store,
@@ -791,29 +798,18 @@ def cmd_patrol(
                 host_sessions=host_sessions,
                 check_body=True,
                 check_host=True,
+                write_log_entries=wl_entries,
+                verified_dup_cids=dup_cids,
             )
             if report.ok and report.pending_duplicates:
                 commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
-            inf_info = evaluate_trusted_inflight(
-                issue_ref,
-                iss,
-                owner,
-                intent_store,
-                wl_store,
-                config,
-                write_log_entries=wl_entries,
-                verified_dup_cids=dup_cids,
-            )
-            _, untrusted_void_cids = resolve_trusted_voided_ids(iss, owner, wl_entries, require_logged=True)
-            exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids | untrusted_void_cids
-            folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
             reconcile_issues = report.mismatches
 
             if reconcile_issues:
-                ev_sig = json.dumps(reconcile_issues, ensure_ascii=False, sort_keys=True)
+                ev_sig = _canonical_reconcile_evidence_sig(reconcile_issues)
                 already_reported = any(
-                    json.dumps(p.get("evidence"), ensure_ascii=False, sort_keys=True) == ev_sig
+                    _canonical_reconcile_evidence_sig(p.get("evidence")) == ev_sig
                     for p in folded.reconcile_patrols
                 )
                 if not already_reported:

@@ -1,5 +1,3 @@
-"""Unified read-only reconciliation (`reconcile_issue`), write-entry duplicate commit, and `loop reconcile` CLI."""
-
 from __future__ import annotations
 
 import argparse
@@ -11,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .engine import (
+    FoldedIssue,
     _host_contradictions_for_issue,
     _host_running_briefs_for_issue,
     fold_issue,
@@ -32,8 +31,6 @@ __all__ = [
     "commit_pending_duplicates",
     "reconcile_issue",
 ]
-
-_UNLOGGED_COMMENT_REASON = "评论 ID 不在本机写入日志中"
 
 
 @dataclass(frozen=True)
@@ -58,7 +55,7 @@ class ReconcileReport:
         }
 
 
-def reconcile_issue(
+def reconcile_issue_with_state(
     issue: dict[str, Any],
     owner: str,
     *,
@@ -70,29 +67,27 @@ def reconcile_issue(
     check_body: bool = True,
     check_host: bool = False,
     fallback_dir: Path | None = None,
-) -> ReconcileReport:
-    """Pure read-only reconciliation for a single issue (NEVER writes to disk or Git).
-
-    Verifies:
-    1) Bidirectional local write-log <-> platform comments (including Attack 1/2/3 & trusted void).
-    2) Strictly narrowed in-flight exemption (only unlogged verified in-flight comments; never digests/tampers).
-    3) Optional issue body 12-char SHA-256 design hash check (exempted only on exact 64-char in-flight match).
-    4) Optional H6 host session contradictions (multi-mainline running & stopped/ghost contradictions).
-    """
+    write_log_entries: list[dict[str, Any]] | None = None,
+    verified_dup_cids: set[int] | None = None,
+) -> tuple[ReconcileReport, FoldedIssue, set[int]]:
+    """Pure read-only reconciliation returning `(report, folded, exclude_cids)` from a single log read."""
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     wl_store = resolve_write_log_store(write_log, forge=forge, fallback_dir=fallback_dir)
+    all_entries = list(write_log_entries) if write_log_entries is not None else wl_store.load_all_entries()
 
-    # Interior corruption raises WriteLogCorruptedError immediately (fail-closed).
-    all_entries = wl_store.load_all_entries()
-
-    raw_mismatches, pending_duplicates, trusted_voided_ids, untrusted_void_cids = analyze_issue_write_log(
+    analysis = analyze_issue_write_log(
         issue,
         owner,
         write_log=wl_store,
         fallback_dir=fallback_dir,
         forge=forge,
+        logged_entries=all_entries,
     )
-    verified_dup_cids = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=trusted_voided_ids)
+    resolved_dups = (
+        set(verified_dup_cids)
+        if verified_dup_cids is not None
+        else find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=analysis.trusted_voided_ids)
+    )
 
     if intent_store is not None:
         inf_info = evaluate_trusted_inflight(
@@ -103,22 +98,21 @@ def reconcile_issue(
             wl_store,
             config,
             write_log_entries=all_entries,
-            verified_dup_cids=verified_dup_cids,
+            verified_dup_cids=resolved_dups,
         )
     else:
-        inf_info = TrustedInflightInfo(verified_dup_cids=verified_dup_cids)
+        inf_info = TrustedInflightInfo(verified_dup_cids=resolved_dups)
 
     mismatches: list[dict[str, Any]] = []
     write_log_failed = False
     seen_bad_cids: set[int] = set()
 
-    for m in raw_mismatches:
+    for m in analysis.mismatches:
         cid = m.get("comment_id")
-        reason = str(m.get("reason") or "")
         is_int_cid = isinstance(cid, int) and not isinstance(cid, bool)
         if (
-            reason == _UNLOGGED_COMMENT_REASON
-            and is_int_cid
+            is_int_cid
+            and cid in analysis.unlogged_cids
             and cid in inf_info.reconcile_cids
             and cid not in inf_info.tampered_cids
         ):
@@ -142,7 +136,7 @@ def reconcile_issue(
             write_log_failed = True
             seen_bad_cids.add(bad_cid)
 
-    exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids | untrusted_void_cids
+    exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids | analysis.untrusted_void_cids
     folded = fold_issue(issue, owner, exclude_comment_ids=exclude_cids or None)
 
     body_check = "skipped"
@@ -200,14 +194,46 @@ def reconcile_issue(
         "baseline_commits": "skipped",
         "worktrees": "skipped",
     }
-    return ReconcileReport(
+    report = ReconcileReport(
         issue=issue_ref,
         ok=not mismatches,
         snapshot_max_comment_id=snapshot_max_comment_id,
         mismatches=mismatches,
-        pending_duplicates=pending_duplicates,
+        pending_duplicates=analysis.pending_duplicates,
         checks=checks,
     )
+    return report, folded, exclude_cids
+
+
+def reconcile_issue(
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+    config: dict[str, Any] | None = None,
+    intent_store: ReceiptIntentStore | None = None,
+    host_sessions: dict[str, Any] | None = None,
+    check_body: bool = True,
+    check_host: bool = False,
+    fallback_dir: Path | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
+) -> ReconcileReport:
+    """Pure read-only reconciliation for a single issue (NEVER writes to disk or Git)."""
+    report, _, _ = reconcile_issue_with_state(
+        issue,
+        owner,
+        write_log=write_log,
+        forge=forge,
+        config=config,
+        intent_store=intent_store,
+        host_sessions=host_sessions,
+        check_body=check_body,
+        check_host=check_host,
+        fallback_dir=fallback_dir,
+        write_log_entries=write_log_entries,
+    )
+    return report
 
 
 def commit_pending_duplicates(
@@ -224,47 +250,58 @@ def commit_pending_duplicates(
     if not pending_duplicates:
         return []
     committed: list[int] = []
-    with wl_store.write_session():
-        existing_by_issue: dict[str, dict[int, dict[str, Any]]] = {}
-        for entry in pending_duplicates:
-            if not isinstance(entry, dict):
-                continue
-            target_issue = str(entry.get("issue") or issue_ref)
-            cid = entry.get("comment_id")
-            if not target_issue or not isinstance(cid, int) or isinstance(cid, bool):
-                continue
-            issue_entries = existing_by_issue.get(target_issue)
-            if issue_entries is None:
-                issue_entries = wl_store.load_issue_entries(target_issue)
-                existing_by_issue[target_issue] = issue_entries
-            existing = issue_entries.get(cid)
-            if (
-                existing is not None
-                and existing.get("duplicate_delivery") is True
-                and existing.get("digest") == entry.get("digest")
-                and existing.get("primary_comment_id") == entry.get("primary_comment_id")
-            ):
-                continue
-            try:
+    pending_cids = [
+        int(e["comment_id"])
+        for e in pending_duplicates
+        if isinstance(e, dict) and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
+    ]
+    current_issue = issue_ref
+    current_cid: int | None = pending_cids[0] if pending_cids else None
+    try:
+        with wl_store.write_session():
+            existing_by_issue: dict[str, dict[int, dict[str, Any]]] = {}
+            for entry in pending_duplicates:
+                if not isinstance(entry, dict):
+                    continue
+                target_issue = str(entry.get("issue") or issue_ref)
+                cid = entry.get("comment_id")
+                if not target_issue or not isinstance(cid, int) or isinstance(cid, bool):
+                    continue
+                current_issue = target_issue
+                current_cid = cid
+                issue_entries = existing_by_issue.get(target_issue)
+                if issue_entries is None:
+                    issue_entries = wl_store.load_issue_entries(target_issue)
+                    existing_by_issue[target_issue] = issue_entries
+                existing = issue_entries.get(cid)
+                if (
+                    existing is not None
+                    and existing.get("duplicate_delivery") is True
+                    and existing.get("digest") == entry.get("digest")
+                    and existing.get("primary_comment_id") == entry.get("primary_comment_id")
+                ):
+                    continue
                 saved = wl_store.append_entry(dict(entry))
-            except OSError as exc:
-                ref_label = target_issue or issue_ref or "unknown"
-                recovery = f"修复磁盘或权限后由搭档或调度执行 `loop sync --issue {ref_label}` 补记重复投递写入日志"
-                raise CommitStageError(
-                    f"阶段 B 补记重复投递写入日志失败（{ref_label} 评论 #{cid}）：{exc}。补救路径：{recovery}",
-                    exit_code=4,
-                    stage="B",
-                    issue_ref=ref_label,
-                    landed_comment_ids=[cid],
-                    recovery=recovery,
-                    details={
-                        "pending_duplicate_comment_id": cid,
-                        "committed_duplicate_ids": list(committed),
-                    },
-                    cause=exc,
-                ) from exc
-            issue_entries[cid] = saved
-            committed.append(cid)
+                issue_entries[cid] = saved
+                committed.append(cid)
+    except OSError as exc:
+        ref_label = current_issue or issue_ref or "unknown"
+        cid_label = f" 评论 #{current_cid}" if current_cid is not None else ""
+        landed_ids = [current_cid] if current_cid is not None else list(pending_cids)
+        recovery = f"修复磁盘或权限后由搭档或调度执行 `loop sync --issue {ref_label}` 补记重复投递写入日志"
+        raise CommitStageError(
+            f"阶段 B 补记重复投递写入日志失败（{ref_label}{cid_label}）：{exc}。补救路径：{recovery}",
+            exit_code=4,
+            stage="B",
+            issue_ref=ref_label,
+            landed_comment_ids=landed_ids,
+            recovery=recovery,
+            details={
+                "pending_duplicate_comment_id": current_cid,
+                "committed_duplicate_ids": list(committed),
+            },
+            cause=exc,
+        ) from exc
     return committed
 
 
@@ -293,7 +330,17 @@ def cmd_reconcile(
         explicit_issue = getattr(args, "issue", None)
         if explicit_issue:
             iss = forge.get_issue(explicit_issue)
-            targets = [iss] if _is_owned_loop_issue(iss, owner) else []
+            if not _is_owned_loop_issue(iss, owner):
+                reason = f"需求 {explicit_issue} 缺少 loop 标签或负责人非 {owner!r}，无法执行对账"
+                print(
+                    json.dumps(
+                        {"ok": False, "issues": [], "error": reason, "skipped_issue": explicit_issue},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 1
+            targets = [iss]
         else:
             targets = list(forge.list_loop_issues(config.get("repos", []), owner))
 

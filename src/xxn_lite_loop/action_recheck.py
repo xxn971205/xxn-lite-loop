@@ -46,7 +46,6 @@ def _untrusted_void_cids_if_logged(
     owner: str,
     entries: Iterable[dict[str, Any]],
 ) -> set[int]:
-    """Return untrusted `void` comment IDs when local write-log already tracks this issue."""
     issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
     issue_entries = [e for e in entries if isinstance(e, dict) and e.get("issue") == issue_ref]
     if not issue_entries:
@@ -108,7 +107,6 @@ def hydrate_and_fold_issue(
     untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> tuple[dict[str, Any], FoldedIssue]:
-    """Compute verified duplicate & untrusted void IDs once per snapshot and share across hydration and fold."""
     entries: list[dict[str, Any]] | None = write_log_entries
     if verified_dup_cids is None or untrusted_void_cids is None:
         if entries is None:

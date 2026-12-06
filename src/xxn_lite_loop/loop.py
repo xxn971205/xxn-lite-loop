@@ -68,6 +68,7 @@ from .tooling import (
 )
 from .write_log import (
     JsonlWriteLogStore,
+    WriteLogAnalysis,
     WriteLogCorruptedError,
     WriteLogStore,
     analyze_issue_write_log,
@@ -117,6 +118,7 @@ __all__ = [
     "JsonlWriteLogStore",
     "MergePendingStore",
     "ReconcileReport",
+    "WriteLogAnalysis",
     "WriteLogCorruptedError",
     "WriteLogStore",
     "_append_write_log",

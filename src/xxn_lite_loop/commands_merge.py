@@ -478,7 +478,6 @@ def cmd_merge(
         if not expected_base.startswith("loop/"):
             raise ValidationError(f"期望合并基线分支必须以 loop/ 开头，收到 {expected_base!r}（严禁合并到默认分支）")
 
-        # 5.10 ① 统一只读对账（双向写入日志 + 在途验真 + 正文 12 位摘要）
         report = reconcile_issue(
             issue,
             owner,
