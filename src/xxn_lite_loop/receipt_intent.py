@@ -606,10 +606,15 @@ def evaluate_trusted_inflight(
     config: dict[str, Any] | None,
     *,
     now: datetime | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
 ) -> TrustedInflightInfo:
     """Read-only evaluation of valid in-flight receipt intents, tampered bindings, and verified duplicates."""
     info = TrustedInflightInfo()
-    all_entries = write_log.load_all_entries() if write_log is not None else []
+    all_entries = (
+        list(write_log_entries)
+        if write_log_entries is not None
+        else (write_log.load_all_entries() if write_log is not None else [])
+    )
     voided = owner_voided_ids(issue, owner)
     info.verified_dup_cids = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided)
     intents = intent_store.list_for_issue(issue_ref)

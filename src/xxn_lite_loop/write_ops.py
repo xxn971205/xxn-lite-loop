@@ -18,6 +18,7 @@ from .action_recheck import (
     _resolve_action_or_issue_ref,
     _resolve_fq_record,
     fold_issue_for_command,
+    hydrate_and_fold_issue,
     query_host_sessions_for_eval,
 )
 from .engine import (
@@ -64,6 +65,7 @@ __all__ = [
     "MergePendingStore",
     "fold_issue_for_command",
     "format_void_recovery",
+    "hydrate_and_fold_issue",
     "hydrate_issue_prs",
     "load_config",
     "query_host_sessions_for_eval",
@@ -363,8 +365,7 @@ def _sync_labels_and_ledger(
     write_log: WriteLogStore | None = None,
 ) -> None:
     wl_store = _resolve_write_log(write_log, forge=forge)
-    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
-    folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
+    issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
 
     new_labels = compute_labels(folded)
     forge.update_issue(issue_ref, labels=new_labels)

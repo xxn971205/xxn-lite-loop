@@ -38,7 +38,13 @@ from .schema import (
     unit_to_session_role,
 )
 from .store import issue_visible_to_owner, parse_fq_key
-from .write_log import WriteLogCorruptedError, WriteLogStore, reconcile_issue_write_log
+from .write_log import (
+    WriteLogCorruptedError,
+    WriteLogStore,
+    find_verified_duplicate_cids,
+    load_write_log_entries,
+    reconcile_issue_write_log,
+)
 from .write_ops import (
     CommitStageError,
     _is_late_before_delivery,
@@ -52,6 +58,7 @@ from .write_ops import (
     _resolve_write_log,
     _try_nonfatal_sync,
     fold_issue_for_command,
+    hydrate_and_fold_issue,
     hydrate_issue_prs,
     query_host_sessions_for_eval,
     record_entry,
@@ -89,6 +96,7 @@ def cmd_brief(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
@@ -274,6 +282,7 @@ def cmd_ruling(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
@@ -371,6 +380,7 @@ def cmd_close(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
@@ -415,8 +425,7 @@ def cmd_close(
             reason_val = args.reason
             refs = []
 
-        issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
-        folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
+        issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & trusted H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
         if result_val == "完成":
@@ -506,6 +515,7 @@ def cmd_stop(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         st, issue_ref, info = _recheck_action(
             forge, config, args.action, args.issue, host_store=hstore, write_log=wl_store
         )
@@ -723,9 +733,13 @@ def cmd_patrol(
             iss = forge.get_issue(issue_ref)
             if not issue_visible_to_owner(iss, owner):
                 continue
-            iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store)
+            wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+            dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
+            iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
             intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
-            inf_info = evaluate_trusted_inflight(issue_ref, iss, owner, intent_store, wl_store, config)
+            inf_info = evaluate_trusted_inflight(
+                issue_ref, iss, owner, intent_store, wl_store, config, write_log_entries=wl_entries
+            )
             exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids
             folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
             host_sessions = query_host_sessions_for_eval(hstore)

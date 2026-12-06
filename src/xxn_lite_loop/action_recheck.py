@@ -18,9 +18,10 @@ from .schema import ValidationError
 from .store import issue_visible_to_owner, parse_fq_key
 from .write_log import (
     JsonlWriteLogStore,
-    WriteLogCorruptedError,
     WriteLogStore,
     find_verified_duplicate_cids,
+    load_write_log_entries,
+    resolve_write_log_store,
 )
 
 __all__ = [
@@ -32,6 +33,7 @@ __all__ = [
     "_resolve_action_or_issue_ref",
     "_resolve_fq_record",
     "fold_issue_for_command",
+    "hydrate_and_fold_issue",
     "query_host_sessions_for_eval",
 ]
 
@@ -44,33 +46,65 @@ def fold_issue_for_command(
     forge: Any | None = None,
     fallback_dir: Path | None = None,
     extra_exclude_ids: Iterable[int] | None = None,
+    verified_dup_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> FoldedIssue:
     """Fold an issue while excluding local write-log verified `duplicate_delivery` comment IDs."""
-    resolved_fb = Path(fallback_dir) if fallback_dir is not None else None
-    if resolved_fb is None:
-        if isinstance(write_log, JsonlWriteLogStore) and write_log.fallback_dir is not None:
-            resolved_fb = write_log.fallback_dir
-        elif forge is not None:
-            getter = getattr(forge, "local_fallback_dir", None)
-            if callable(getter):
-                cand = getter()
-                if cand is not None:
-                    resolved_fb = Path(cand)
-    wl_store: WriteLogStore = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=resolved_fb)
-    try:
-        entries = wl_store.load_all_entries()
-    except WriteLogCorruptedError:
-        if not ignore_corrupt_log:
-            raise
-        entries = []
-    except OSError:
-        entries = []
-    dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    if verified_dup_cids is None:
+        entries = load_write_log_entries(
+            write_log=write_log,
+            forge=forge,
+            fallback_dir=fallback_dir,
+            ignore_corrupt_log=ignore_corrupt_log,
+        )
+        dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    else:
+        dup_cids = set(verified_dup_cids)
     exclude_ids = set(dup_cids)
     if extra_exclude_ids:
         exclude_ids.update(extra_exclude_ids)
     return fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
+
+
+def hydrate_and_fold_issue(
+    forge: Any,
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    write_log: WriteLogStore | None = None,
+    pending_store: Any | None = None,
+    fallback_dir: Path | None = None,
+    extra_exclude_ids: Iterable[int] | None = None,
+    ignore_corrupt_log: bool = False,
+) -> tuple[dict[str, Any], FoldedIssue]:
+    """Compute verified duplicate IDs once per issue snapshot and share them across PR hydration and fold."""
+    entries = load_write_log_entries(
+        write_log=write_log,
+        forge=forge,
+        fallback_dir=fallback_dir,
+        ignore_corrupt_log=ignore_corrupt_log,
+    )
+    dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    hydrated = hydrate_issue_prs(
+        forge,
+        issue,
+        owner,
+        pending_store=pending_store,
+        write_log=write_log,
+        verified_dup_cids=dup_cids,
+        ignore_corrupt_log=ignore_corrupt_log,
+    )
+    folded = fold_issue_for_command(
+        hydrated,
+        owner,
+        write_log=write_log,
+        forge=forge,
+        fallback_dir=fallback_dir,
+        extra_exclude_ids=extra_exclude_ids,
+        verified_dup_cids=dup_cids,
+        ignore_corrupt_log=ignore_corrupt_log,
+    )
+    return hydrated, folded
 
 
 def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
@@ -255,20 +289,25 @@ def _recheck_action(
     owner = config["owner"]
     issue_ref = _resolve_action_or_issue_ref(action_key, issue_hint)
 
-    fb = None
-    if isinstance(write_log, JsonlWriteLogStore) and write_log.fallback_dir is not None:
-        fb = write_log.fallback_dir
-    elif hasattr(forge, "local_fallback_dir") and callable(forge.local_fallback_dir):
+    wl_store = resolve_write_log_store(write_log, forge=forge)
+    fb = wl_store.fallback_dir if isinstance(wl_store, JsonlWriteLogStore) else None
+    if fb is None and hasattr(forge, "local_fallback_dir") and callable(forge.local_fallback_dir):
         fb = forge.local_fallback_dir()
-    wl_store = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=fb)
     intent_store = ReceiptIntentStore(fallback_dir=fb)
 
-    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+    # Read write-log once at recheck boundary (fail-closed on interior corruption) so PR hydration,
+    # inflight evaluation, and command fold share one consistent duplicate-exclusion snapshot.
+    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+    raw_issue = forge.get_issue(issue_ref)
+    dup_cids = find_verified_duplicate_cids(raw_issue, owner, wl_entries)
+    issue = hydrate_issue_prs(forge, raw_issue, owner, write_log=wl_store, verified_dup_cids=dup_cids)
     try:
-        iss_inf = evaluate_trusted_inflight(issue_ref, issue, owner, intent_store, wl_store, config)
+        iss_inf = evaluate_trusted_inflight(
+            issue_ref, issue, owner, intent_store, wl_store, config, write_log_entries=wl_entries
+        )
         exclude_ids = iss_inf.partial_cids | iss_inf.verified_dup_cids
-    except (OSError, WriteLogCorruptedError, ValidationError):
-        exclude_ids = set()
+    except (OSError, ValidationError):
+        exclude_ids = set(dup_cids)
     folded = fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
 
     # 1. Check if this action's record / platform effect ALREADY exists -> "已存在"
@@ -340,24 +379,35 @@ def _recheck_action(
     if not issue_visible_to_owner(issue, owner):
         return "已失效", issue_ref, None
 
-    all_issues = [
-        hydrate_issue_prs(forge, i, owner, write_log=wl_store)
-        for i in forge.list_loop_issues(config.get("repos", []), owner)
-    ]
+    all_issues: list[dict[str, Any]] = []
+    dup_cids_by_ref: dict[str, set[int]] = {issue_ref: dup_cids}
+    for raw_i in forge.list_loop_issues(config.get("repos", []), owner):
+        ref_i = raw_i.get("ref") or f"{raw_i['repo']}#{raw_i['number']}"
+        dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
+        dup_cids_by_ref[ref_i] = dup_i
+        all_issues.append(hydrate_issue_prs(forge, raw_i, owner, write_log=wl_store, verified_dup_cids=dup_i))
     if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == issue_ref for i in all_issues):
         all_issues = list(all_issues) + [issue]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
     for iss_item in all_issues:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
         try:
-            inf_item = evaluate_trusted_inflight(ref_item, iss_item, owner, intent_store, wl_store, config)
+            inf_item = evaluate_trusted_inflight(
+                ref_item, iss_item, owner, intent_store, wl_store, config, write_log_entries=wl_entries
+            )
             inflight_by_issue[ref_item] = {
                 "exclude_cids": inf_item.partial_cids | inf_item.verified_dup_cids,
                 "inflight_briefs": inf_item.inflight_briefs,
                 "tampered_cids": inf_item.tampered_cids,
             }
-        except (OSError, WriteLogCorruptedError, ValidationError):
-            pass
+        except (OSError, ValidationError):
+            fallback_dups = dup_cids_by_ref.get(ref_item, set())
+            if fallback_dups:
+                inflight_by_issue[ref_item] = {
+                    "exclude_cids": set(fallback_dups),
+                    "inflight_briefs": set(),
+                    "tampered_cids": set(),
+                }
     host_sessions = query_host_sessions_for_eval(hstore)
     next_out = loop_next(
         all_issues,

@@ -302,6 +302,40 @@ def _inspect_jsonl_bytes(
     return entries, truncate_offset, warning
 
 
+def resolve_write_log_store(
+    write_log: WriteLogStore | None = None,
+    *,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+) -> WriteLogStore:
+    """Resolve the active WriteLogStore without duplicating fallback_dir discovery across modules."""
+    if write_log is not None:
+        return write_log
+    return JsonlWriteLogStore(fallback_dir=_resolve_compat_fallback_dir(fallback_dir, forge))
+
+
+def load_write_log_entries(
+    *,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+    ignore_corrupt_log: bool = False,
+) -> list[dict[str, Any]]:
+    """Read write-log entries once at a command boundary.
+
+    Interior corruption raises `WriteLogCorruptedError` unless `ignore_corrupt_log=True`.
+    """
+    wl_store = resolve_write_log_store(write_log, forge=forge, fallback_dir=fallback_dir)
+    try:
+        return wl_store.load_all_entries()
+    except WriteLogCorruptedError:
+        if not ignore_corrupt_log:
+            raise
+        return []
+    except OSError:
+        return []
+
+
 def _resolve_compat_fallback_dir(fallback_dir: Path | None, forge: Any | None) -> Path | None:
     if fallback_dir is not None:
         return Path(fallback_dir)

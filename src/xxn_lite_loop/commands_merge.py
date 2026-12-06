@@ -39,6 +39,7 @@ from .write_ops import (
     _resolve_write_log,
     _try_nonfatal_sync,
     fold_issue_for_command,
+    hydrate_and_fold_issue,
     hydrate_issue_prs,
     record_entry,
     resolve_expected_base_branch,
@@ -73,7 +74,7 @@ def _check_stale_merge_confirm_invalidated(
         return None
     attempt = int(att_s)
 
-    issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=write_log)
+    issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=write_log)
     if not issue_visible_to_owner(issue, owner):
         return None
     pr_info = (issue.get("prs") or {}).get(ua_key)
@@ -81,7 +82,6 @@ def _check_stale_merge_confirm_invalidated(
         if not pr_info.get("merged_by") or pr_info.get("merged_by") == ua_key:
             return None
 
-    folded = fold_issue_for_command(issue, owner, write_log=write_log, forge=forge)
     if f"merge:{ua_key}:失败" in folded.by_key:
         return None
     att = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
@@ -411,6 +411,8 @@ def cmd_merge(
         return 3
 
     with _issue_lock_for(hinted_issue_ref, write_log=wl_store, forge=forge):
+        # Fail closed on interior write-log corruption BEFORE pending-merge settlement or any state mutation.
+        wl_store.verify_writable()
         # Step 0 (B2): Settle persisted pending 4-tuple read-only BEFORE regular open prechecks or new merge_pr
         if hinted_ua_key and "#" in hinted_ua_key:
             pending_rec = pending_store.load(hinted_issue_ref, hinted_ua_key)
@@ -452,8 +454,7 @@ def cmd_merge(
         unit_id = act["unit"]
         attempt = int(act["attempt"])
         ua_key = f"{unit_id}#{attempt}"
-        issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
-        folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
+        issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         att = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
         if att is None:
             raise ValidationError(f"未找到单元 {ua_key} 的 attempt 记录")

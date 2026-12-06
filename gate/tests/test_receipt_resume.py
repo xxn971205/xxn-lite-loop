@@ -1546,6 +1546,26 @@ class TestReceiptResume(unittest.TestCase):
                 self.assertEqual(rc_r, 0, err_r)
                 self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)[0], 0)
 
+                # Set up a genuinely valid PR + merge-confirm BEFORE injecting the bad duplicate,
+                # proving `next` emits `merge:<issue>:3.1#1` on clean state and A1 blocks it afterwards.
+                FakeForge(self.store_path).set_pr(
+                    issue_ref,
+                    "3.1#1",
+                    pr_id="o/r!199",
+                    repo="o/r",
+                    head="deadbeef0199",
+                    required_ci={"build": "pass", "test": "pass"},
+                )
+                rc_nx_pre, out_nx_pre, err_nx_pre = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+                self.assertEqual(rc_nx_pre, 0, err_nx_pre)
+                auto_conf = next(a for a in json.loads(out_nx_pre)["actions"] if a["type"] == "记确认（自动通过）")
+                rc_cf, _, err_cf = self._run_cli(["record", "confirm", "--action", auto_conf["key"]], cwd=sched_dir)
+                self.assertEqual(rc_cf, 0, err_cf)
+                rc_nx_clean, out_nx_clean, err_nx_clean = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+                self.assertEqual(rc_nx_clean, 0, err_nx_clean)
+                clean_keys = [a["key"] for a in json.loads(out_nx_clean)["actions"]]
+                self.assertIn(f"merge:{issue_ref}:3.1#1", clean_keys, out_nx_clean)
+
                 iss_data = FakeForge(self.store_path).get_issue(issue_ref)
                 r2_primary = next(
                     c
@@ -1570,6 +1590,13 @@ class TestReceiptResume(unittest.TestCase):
 
                 FakeForge(self.store_path).add_comment(issue_ref, "alice", bad_dup_body)
 
+                # A1 corruption must now preempt the previously valid merge action
+                rc_nx_bad, out_nx_bad, err_nx_bad = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+                self.assertEqual(rc_nx_bad, 0, err_nx_bad)
+                bad_keys = [a["key"] for a in json.loads(out_nx_bad)["actions"]]
+                self.assertTrue(any("corrupt:" in k for k in bad_keys), out_nx_bad)
+                self.assertNotIn(f"merge:{issue_ref}:3.1#1", bad_keys, out_nx_bad)
+
                 # Close(完成) via partner/sched MUST reject rc=1 due to unvoided corrupted record
                 rc_cl, _, err_cl = self._run_cli(
                     ["close", "--issue", issue_ref, "--result", "完成", "--reason", "强行完成"],
@@ -1589,18 +1616,12 @@ class TestReceiptResume(unittest.TestCase):
                 self.assertIn("坏记录", err_rc)
 
                 # loop merge MUST NOT merge when an unverified/tampered duplicate causes A1 corruption
-                FakeForge(self.store_path).set_pr(
-                    issue_ref,
-                    "3.1#1",
-                    pr_id="o/r!199",
-                    repo="o/r",
-                    head="deadbeef0199",
-                    required_ci={"build": "pass", "test": "pass"},
-                )
                 rc_mg, out_mg, err_mg = self._run_cli(["merge", "--action", f"merge:{issue_ref}:3.1#1"], cwd=sched_dir)
                 self.assertEqual(rc_mg, 0, err_mg)
                 self.assertFalse(json.loads(out_mg)["merged"], out_mg)
                 self.assertEqual(json.loads(out_mg)["status"], "已失效", out_mg)
+                pr_after = FakeForge(self.store_path).get_pr(issue_ref, "3.1#1")
+                self.assertEqual(pr_after["state"], "open", pr_after)
 
     def test_pr4b_landed_unlogged_waiting_has_single_deduped_session_entry(self) -> None:
         sched_dir = self.home / "roles" / "调度"
@@ -1658,6 +1679,214 @@ class TestReceiptResume(unittest.TestCase):
         )
         self.assertEqual(rc_cl, 1, err_cl)
         self.assertIn("已损坏", err_cl)
+
+    def test_pr4b_corrupt_write_log_fails_closed_before_mutations_on_close_step_stop_and_pending_merge(self) -> None:
+        from xxn_lite_loop.pr_hydration import MergePendingStore, resolve_expected_base_branch
+
+        sched_dir = self.home / "roles" / "调度"
+        partner_dir = self.home / "roles" / "搭档"
+
+        def _inject_interior_corruption() -> str:
+            raw_text = self.wl_path.read_text(encoding="utf-8")
+            lines = raw_text.splitlines()
+            self.assertGreaterEqual(len(lines), 2)
+            corrupted = [lines[0], "{corrupt-interior-json", *lines[1:]]
+            self.wl_path.write_text("\n".join(corrupted) + "\n", encoding="utf-8")
+            return raw_text
+
+        # Path 1: `loop stop --action stop:<issue>:3.1#1` MUST fail rc=1 BEFORE terminating host session
+        issue1, binfo1, work1 = self._setup_stage_session(title="PR4B-CorruptStop", stage="3.1")
+        rcpt1 = self._write_stage31_receipt(work1, binfo1, reviews=0)
+        self.assertEqual(self._run_cli(["receipt", "--brief", binfo1["fq_key"], "--file", str(rcpt1)], cwd=work1)[0], 0)
+        self.assertTrue(FakeForge(self.store_path).is_session_running_on_host(binfo1["fq_key"]))
+        comments_before_stop = len(FakeForge(self.store_path).get_issue(issue1)["comments"])
+        backup1 = _inject_interior_corruption()
+        try:
+            rc_st, _, err_st = self._run_cli(["stop", "--action", f"stop:{issue1}:3.1#1"], cwd=sched_dir)
+            self.assertEqual(rc_st, 1, err_st)
+            self.assertIn("已损坏", err_st)
+            self.assertTrue(
+                FakeForge(self.store_path).is_session_running_on_host(binfo1["fq_key"]),
+                "Corrupt write-log must fail closed BEFORE terminating the host session",
+            )
+            self.assertEqual(len(FakeForge(self.store_path).get_issue(issue1)["comments"]), comments_before_stop)
+        finally:
+            self.wl_path.write_text(backup1, encoding="utf-8")
+
+        # Path 2: `loop close --action close-step:<issue>:close_issue` MUST fail rc=1 BEFORE closing issue remotely
+        self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue1}:3.1#1"], cwd=sched_dir)[0], 0)
+        self.assertEqual(
+            self._run_cli(["close", "--issue", issue1, "--result", "暂停", "--reason", "准备收尾步骤"], cwd=partner_dir)[0],
+            0,
+        )
+        self.assertEqual(FakeForge(self.store_path).get_issue(issue1)["state"], "open")
+        backup2 = _inject_interior_corruption()
+        try:
+            rc_cs, _, err_cs = self._run_cli(
+                ["close", "--action", f"close-step:{issue1}:close_issue"],
+                cwd=sched_dir,
+            )
+            self.assertEqual(rc_cs, 1, err_cs)
+            self.assertIn("已损坏", err_cs)
+            self.assertEqual(
+                FakeForge(self.store_path).get_issue(issue1)["state"],
+                "open",
+                "Corrupt write-log must fail closed BEFORE close_issue mutates remote issue state",
+            )
+        finally:
+            self.wl_path.write_text(backup2, encoding="utf-8")
+
+        # Path 3: `loop merge --action merge:<issue>:3.1#1` with pending settlement MUST fail rc=1 BEFORE clearing pending
+        issue3, binfo3, work3 = self._setup_stage_session(title="PR4B-CorruptPendingMerge", stage="3.1")
+        rcpt3 = self._write_stage31_receipt(work3, binfo3, reviews=0)
+        self.assertEqual(self._run_cli(["receipt", "--brief", binfo3["fq_key"], "--file", str(rcpt3)], cwd=work3)[0], 0)
+        self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue3}:3.1#1"], cwd=sched_dir)[0], 0)
+        forge3 = FakeForge(self.store_path)
+        expected_base = resolve_expected_base_branch(forge3.get_issue(issue3))
+        forge3.set_pr(
+            issue3,
+            "3.1#1",
+            pr_id="o/r!301",
+            repo="o/r",
+            head="deadbeef0301",
+            base_branch=expected_base,
+            state="merged",
+            required_ci={"build": "pass", "test": "pass"},
+        )
+        pending_store = MergePendingStore()
+        pending_store.save(
+            issue3,
+            "3.1#1",
+            unit="3.1",
+            attempt=1,
+            repo="o/r",
+            pr_id="o/r!301",
+            expected_head="deadbeef0301",
+            expected_base_branch=expected_base,
+            status="pending",
+            detail="等待平台确认合并",
+        )
+        self.assertIsNotNone(pending_store.load(issue3, "3.1#1"))
+        backup3 = _inject_interior_corruption()
+        try:
+            rc_mg, _, err_mg = self._run_cli(["merge", "--action", f"merge:{issue3}:3.1#1"], cwd=sched_dir)
+            self.assertEqual(rc_mg, 1, err_mg)
+            self.assertIn("已损坏", err_mg)
+            self.assertIsNotNone(
+                pending_store.load(issue3, "3.1#1"),
+                "Corrupt write-log must fail closed BEFORE pending-merge settlement deletes the pending record",
+            )
+        finally:
+            self.wl_path.write_text(backup3, encoding="utf-8")
+
+    def test_pr4b_external_forge_same_second_duplicate_and_single_read_consistency(self) -> None:
+        from xxn_lite_loop.action_recheck import hydrate_and_fold_issue
+        from xxn_lite_loop.pr_hydration import resolve_expected_base_branch
+        from xxn_lite_loop.write_log import JsonlWriteLogStore
+
+        sched_dir = self.home / "roles" / "调度"
+        patrol_dir = self.home / "roles" / "巡检"
+        issue_ref, binfo, work_dir = self._setup_stage_session(title="PR4B-ExtHydrate", stage="3.1")
+        rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
+        self.assertEqual(self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)[0], 0)
+        self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)[0], 0)
+
+        forge = FakeForge(self.store_path)
+        iss = forge.get_issue(issue_ref)
+        rcpt_primary = next(
+            c
+            for c in iss["comments"]
+            if isinstance(parse_comment_record(c), dict) and parse_comment_record(c)["key"] == "receipt:3.1#1"  # type: ignore[index]
+        )
+        rcpt_rec = parse_comment_record(rcpt_primary)
+        assert isinstance(rcpt_rec, dict)
+        same_second_ts = "2030-04-20T12:00:00Z"
+        dup_body = rcpt_primary["body"].replace(rcpt_rec["at"], same_second_ts)
+        dup_comment = forge.add_comment(issue_ref, "alice", dup_body)
+        # Align comment created_at to the EXACT same second as the merged PR's merged_at
+        raw_iss_ref = forge._get_issue_raw(issue_ref)
+        for c in raw_iss_ref["comments"]:
+            if c["id"] == dup_comment["id"]:
+                c["created_at"] = same_second_ts
+        forge.save()
+        # Classify duplicate_delivery via patrol
+        rc_pat, _, err_pat = self._run_cli(["patrol", "--issue", issue_ref], cwd=patrol_dir)
+        self.assertEqual(rc_pat, 0, err_pat)
+
+        expected_base = resolve_expected_base_branch(iss)
+
+        class _ExternalMergedForge:
+            self_hydrated_prs = False
+
+            def __init__(self, inner: FakeForge) -> None:
+                self._inner = inner
+
+            def local_fallback_dir(self) -> Path | None:
+                return self._inner.local_fallback_dir()
+
+            def get_issue(self, ref: str) -> dict[str, Any]:
+                out = dict(self._inner.get_issue(ref))
+                out.pop("prs", None)
+                out.pop("merged_prs", None)
+                return out
+
+            def get_pr(self, ref: str, ua_key: str, **kwargs: Any) -> dict[str, Any] | None:
+                if ua_key == "3.1#1":
+                    return {
+                        "pr": "o/r!401",
+                        "repo": "o/r",
+                        "head": "deadbeef0401",
+                        "base_branch": expected_base,
+                        "state": "merged",
+                        "merged": True,
+                        "merged_at": same_second_ts,
+                    }
+                return None
+
+            def find_prs(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "pr": "o/r!401",
+                        "repo": repo,
+                        "head": "deadbeef0401",
+                        "base_branch": expected_base,
+                        "state": "merged",
+                        "merged": True,
+                        "merged_at": same_second_ts,
+                    }
+                ]
+
+        class _CountingWriteLog(JsonlWriteLogStore):
+            def __init__(self, path: Path, *, fail_first: bool = False) -> None:
+                super().__init__(path=path)
+                self.read_calls = 0
+                self._fail_first = fail_first
+
+            def load_all_entries(self) -> list[dict[str, Any]]:
+                self.read_calls += 1
+                if self._fail_first and self.read_calls == 1:
+                    raise OSError("simulated transient first read failure")
+                return super().load_all_entries()
+
+        ext_forge = _ExternalMergedForge(FakeForge(self.store_path))
+        raw_issue = ext_forge.get_issue(issue_ref)
+
+        # Case A: Clean read — verified duplicate at exact merged_at second MUST be excluded in both hydration and fold
+        # with EXACTLY ONE write-log read.
+        wl_clean = _CountingWriteLog(self.wl_path, fail_first=False)
+        hydrated_ok, folded_ok = hydrate_and_fold_issue(ext_forge, raw_issue, "alice", write_log=wl_clean)
+        self.assertEqual(wl_clean.read_calls, 1)
+        self.assertFalse(hydrated_ok["prs"]["3.1#1"].get("merge_order_unknown"), hydrated_ok["prs"]["3.1#1"])
+        self.assertIn("3.1#1", hydrated_ok["merged_prs"])
+        self.assertEqual(folded_ok.corrupted, [])
+
+        # Case B: Transient OSError on 1st read — single boundary read guarantees PR hydration & command fold
+        # observe the EXACT same exclusion set (never disagreeing between hydration and fold).
+        wl_flaky = _CountingWriteLog(self.wl_path, fail_first=True)
+        hydrated_flaky, folded_flaky = hydrate_and_fold_issue(ext_forge, raw_issue, "alice", write_log=wl_flaky)
+        self.assertEqual(wl_flaky.read_calls, 1)
+        self.assertTrue(hydrated_flaky["prs"]["3.1#1"].get("merge_order_unknown"), hydrated_flaky["prs"]["3.1#1"])
+        self.assertTrue(len(folded_flaky.corrupted) >= 1, "Fold must agree with hydration on the same boundary read")
 
 
 if __name__ == "__main__":

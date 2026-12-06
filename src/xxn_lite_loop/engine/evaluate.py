@@ -58,8 +58,6 @@ def _append_inflight_delivered_wait(
 ) -> None:
     assert att.brief is not None
     bkey = att.brief["key"]
-    if any(w.get("on") == "会话" and w.get("brief") == bkey for w in waiting):
-        return
     waiting.append(
         {
             "issue": ref,

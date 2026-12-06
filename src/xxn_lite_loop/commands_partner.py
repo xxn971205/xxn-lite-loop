@@ -34,7 +34,12 @@ from .schema import (
     validate_record,
 )
 from .store import issue_assignees, issue_visible_to_owner, now_iso, parse_fq_key
-from .write_log import WriteLogStore, reconcile_issue_write_log
+from .write_log import (
+    WriteLogStore,
+    find_verified_duplicate_cids,
+    load_write_log_entries,
+    reconcile_issue_write_log,
+)
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
@@ -47,6 +52,7 @@ from .write_ops import (
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
     fold_issue_for_command,
+    hydrate_and_fold_issue,
     hydrate_issue_prs,
     query_host_sessions_for_eval,
     raise_stage_b_partial_remote_error,
@@ -275,8 +281,9 @@ def cmd_record(
             hstore = host_store if host_store is not None else forge
             if hstore is not forge and hasattr(hstore, "refresh"):
                 hstore.refresh()
-            hydrated_iss = hydrate_issue_prs(forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store)
-            folded_close = fold_issue_for_command(hydrated_iss, config["owner"], write_log=wl_store, forge=forge)
+            hydrated_iss, folded_close = hydrate_and_fold_issue(
+                forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
+            )
             replay_key = meta.get("key")
             if not (isinstance(replay_key, str) and replay_key in folded_close.by_key):
                 host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
@@ -894,8 +901,7 @@ def cmd_status(
         issues = forge.list_loop_issues(config.get("repos", []), owner)
     out = []
     for iss in issues:
-        hydrated = hydrate_issue_prs(forge, iss, owner, write_log=write_log)
-        folded = fold_issue_for_command(hydrated, owner, write_log=write_log, forge=forge, ignore_corrupt_log=True)
+        hydrated, folded = hydrate_and_fold_issue(forge, iss, owner, write_log=write_log, ignore_corrupt_log=True)
         st = current_stage_obj(folded)
         out.append(
             {
@@ -932,13 +938,27 @@ def cmd_next(
     hstore = host_store if host_store is not None else forge
     wl_store = _resolve_write_log(write_log, forge=forge)
     intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
     # R5-R10: Always pass ALL visible issues so global session limits & FIFO queue order apply even with --issue!
     issues = [
-        hydrate_issue_prs(forge, i, owner, write_log=wl_store)
+        hydrate_issue_prs(
+            forge,
+            i,
+            owner,
+            write_log=wl_store,
+            verified_dup_cids=find_verified_duplicate_cids(i, owner, wl_entries),
+        )
         for i in forge.list_loop_issues(config.get("repos", []), owner)
     ]
     if args.issue:
-        iss = hydrate_issue_prs(forge, forge.get_issue(args.issue), owner, write_log=wl_store)
+        raw_iss = forge.get_issue(args.issue)
+        iss = hydrate_issue_prs(
+            forge,
+            raw_iss,
+            owner,
+            write_log=wl_store,
+            verified_dup_cids=find_verified_duplicate_cids(raw_iss, owner, wl_entries),
+        )
         if issue_visible_to_owner(iss, owner):
             if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == args.issue for i in issues):
                 issues = list(issues) + [iss]
@@ -947,7 +967,9 @@ def cmd_next(
     inflight_by_issue: dict[str, dict[str, Any]] = {}
     for iss_item in issues:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
-        inf_info = evaluate_trusted_inflight(ref_item, iss_item, owner, intent_store, wl_store, config)
+        inf_info = evaluate_trusted_inflight(
+            ref_item, iss_item, owner, intent_store, wl_store, config, write_log_entries=wl_entries
+        )
         inflight_by_issue[ref_item] = {
             "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,
             "inflight_briefs": inf_info.inflight_briefs,
