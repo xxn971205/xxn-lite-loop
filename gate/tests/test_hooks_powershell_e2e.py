@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from hooks_e2e_helpers import (  # noqa: E402
     MULTILINE_FALSE_POSITIVE_PYPROJECT,
     PS_HOOK,
     PS_OBFUSCATION_COMMANDS,
+    REPO_ROOT,
     SAME_LINE_MULTILINE_TRUE_PYPROJECT,
     available_powershell_shells,
     base_env,
@@ -789,6 +791,62 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                     )
         finally:
             subprocess.run([subst_exe, mapped_drive, "/D"], capture_output=True, check=False)
+
+    def test_in_place_uv_launch_failure_falls_back_to_step5(self) -> None:
+        """In-place loop-guard.ps1 falls back to Step 5 when uv fails without loop guard signature (rc=0 outside, rc=1 inside/strict/stdin)."""
+        unsynced = self.root / "unsynced-ps-repo"
+        (unsynced / "src" / "xxn_lite_loop" / "hooks").mkdir(parents=True)
+        shutil.copy2(REPO_ROOT / "pyproject.toml", unsynced / "pyproject.toml")
+        (unsynced / "src" / "xxn_lite_loop" / "cli.py").write_text("", encoding="utf-8")
+        unsynced_hook = unsynced / "src" / "xxn_lite_loop" / "hooks" / "loop-guard.ps1"
+        shutil.copy2(PS_HOOK, unsynced_hook)
+
+        def _uv_stub_env(tag: str, win_lines: str, posix_lines: str) -> dict[str, str]:
+            d = self.root / f"ps-uv-{tag}"
+            d.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                (d / "uv.cmd").write_text("@echo off\r\n" + win_lines + "\r\n", encoding="utf-8")
+            else:
+                p = d / "uv"
+                p.write_text("#!/bin/sh\n" + posix_lines + "\n", encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return base_env(self.dirs["loop_home"], clear_path=True, extra={"PATH": f"{d}{os.pathsep}{os.environ.get('PATH', '')}"})
+
+        # Ensure `loop` itself is absent from stub PATH so hook enters uv_project mode
+        def _path_without_loop(stub_dir: Path) -> str:
+            parts = [str(stub_dir)]
+            for seg in os.environ.get("PATH", "").split(os.pathsep):
+                if seg and not (Path(seg) / ("loop.exe" if os.name == "nt" else "loop")).exists():
+                    parts.append(seg)
+            return os.pathsep.join(parts)
+
+        def _clean_uv_env(tag: str, win_lines: str, posix_lines: str) -> dict[str, str]:
+            _uv_stub_env(tag, win_lines, posix_lines)
+            return base_env(self.dirs["loop_home"], clear_path=True, extra={"PATH": _path_without_loop(self.root / f"ps-uv-{tag}")})
+
+        env_rc2 = _clean_uv_env("rc2", "echo error: Failed to spawn: loop 1>&2\r\nexit /b 2", 'echo "error: Failed to spawn: loop" >&2\nexit 2')
+        env_rc1 = _clean_uv_env("rc1", "echo uv crashed 1>&2\r\nexit /b 1", 'echo "uv crashed" >&2\nexit 1')
+        env_blk = _clean_uv_env(
+            "blk",
+            'echo {"allowed": false}\r\necho GUARD BLOCKED: denied 1>&2\r\nexit /b 2',
+            'echo \'{"allowed": false}\'\necho "GUARD BLOCKED: denied" >&2\nexit 2',
+        )
+        stdin_b = json.dumps({"command": "git status", "cwd": str(self.dirs["outside"])}).encode("utf-8")
+        exe = self.primary_exe
+        for lbl, e_env in (("rc2", env_rc2), ("rc1", env_rc1)):
+            r_out = run_ps_hook(exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env=e_env)
+            self.assertEqual(r_out.returncode, 0, f"{lbl}/outside: {decode_utf8(r_out.stderr)}")
+            r_in = run_ps_hook(exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["stage"], env=e_env)
+            self.assertEqual(r_in.returncode, 1, f"{lbl}/inside: {decode_utf8(r_in.stderr)}")
+            r_sr = run_ps_hook(exe, unsynced_hook, ["--session-root", str(self.dirs["outside"]), "--", "git status"], cwd=self.dirs["outside"], env=e_env)
+            self.assertEqual(r_sr.returncode, 1, f"{lbl}/sr")
+            r_st = run_ps_hook(exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env={**e_env, "XXN_LOOP_HOOK_STRICT": "1"})
+            self.assertEqual(r_st.returncode, 1, f"{lbl}/strict")
+            r_in_json = run_ps_hook(exe, unsynced_hook, [], cwd=self.dirs["outside"], env=e_env, stdin_bytes=stdin_b)
+            self.assertIn(r_in_json.returncode, (1, 2), f"{lbl}/stdin")
+        r_blk = run_ps_hook(exe, unsynced_hook, ["--", "git push origin main"], cwd=self.dirs["outside"], env=env_blk)
+        self.assertEqual(r_blk.returncode, 2, decode_utf8(r_blk.stderr))
+        self.assertIn("GUARD BLOCKED:", decode_utf8(r_blk.stderr))
 
 
 if __name__ == "__main__":

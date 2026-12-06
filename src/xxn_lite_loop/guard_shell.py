@@ -5,10 +5,42 @@ from __future__ import annotations
 import ntpath
 import os
 import re
-import shlex
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from .paths import is_windows_style_path
+
+
+class ShellSyntaxAmbiguousError(ValueError):
+    """Raised on unclosed quotes, unclosed command substitutions, or dialect-ambiguous constructs."""
+
+
+@dataclass(frozen=True)
+class ShellDialect:
+    name: str
+    backslash_escape: bool
+    backtick_escape: bool
+    backtick_subst: bool
+    caret_escape: bool
+    doubled_single_quote: bool
+    hash_comment: bool
+    heredoc: bool
+    null_sinks: frozenset[str]
+    quote_chars: str = "\"'"
+    windows_path_aware: bool = False
+
+
+_WIN_NULLS = frozenset({"/dev/null", "nul", "nul:"})
+SHELL_DIALECTS: dict[str, ShellDialect] = {
+    "posix": ShellDialect("posix", True, False, True, False, False, True, True, frozenset({"/dev/null"})),
+    "powershell": ShellDialect("powershell", False, True, False, False, True, True, False, _WIN_NULLS | {"$null"}),
+    "cmd": ShellDialect("cmd", False, False, False, True, False, False, False, _WIN_NULLS, quote_chars='"'),
+    "auto": ShellDialect("auto", True, False, True, True, False, True, True, frozenset({"/dev/null"}), windows_path_aware=True),
+}
+
+
+def get_shell_dialect(shell: str | ShellDialect = "auto") -> ShellDialect:
+    return shell if isinstance(shell, ShellDialect) else SHELL_DIALECTS.get(shell, SHELL_DIALECTS["auto"])
 
 _PS_ENCODED_FLAGS = frozenset({"ec"} | {"encodedcommand"[:k] for k in range(1, len("encodedcommand") + 1)})
 _PS_COMMAND_FLAGS = frozenset({"command"[:k] for k in range(1, len("command") + 1)})
@@ -45,59 +77,81 @@ _XARGS_LONG_BOOL_OPTS = frozenset({
 _SHELL_WORD_BREAKS = frozenset(" \t\n;|&()<>")
 
 
-def _scan_paren_body(text: str, start: int, shell: str = "auto", *, _depth: int = 0) -> int | None:
+def step_shell_atom(
+    text: str,
+    i: int,
+    quote: str | None,
+    dialect: ShellDialect,
+    *,
+    allow_quote_open: bool = True,
+    word_start: int | None = None,
+) -> tuple[int, str | None, str] | None:
+    """Advance one quote-state transition or dialect escape at `text[i]`, or return None for caller handling."""
+    n = len(text)
+    ch = text[i]
+    if quote == "'":
+        if ch == "'":
+            if dialect.doubled_single_quote and i + 1 < n and text[i + 1] == "'":
+                return i + 2, quote, "'"
+            return i + 1, None, ""
+        return i + 1, quote, ch
+    if quote == '"':
+        if dialect.backslash_escape and ch == "\\" and i + 1 < n:
+            if dialect.windows_path_aware and word_start is not None and _is_windows_path_raw_token(text[word_start : i + 3]):
+                return i + 1, quote, ch
+            return i + 2, quote, text[i + 1]
+        if dialect.backtick_escape and ch == "`" and i + 1 < n:
+            return i + 2, quote, text[i + 1]
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            return None
+        if dialect.backtick_subst and ch == "`":
+            return None
+        if ch == '"':
+            return i + 1, None, ""
+        return i + 1, quote, ch
+    if dialect.backslash_escape and ch == "\\" and i + 1 < n:
+        if dialect.windows_path_aware and word_start is not None and _is_windows_path_raw_token(text[word_start : i + 3]):
+            return i + 1, None, ch
+        return i + 2, None, text[i + 1]
+    if dialect.backtick_escape and ch == "`" and i + 1 < n:
+        return i + 2, None, text[i + 1]
+    if allow_quote_open and ch in dialect.quote_chars:
+        return i + 1, ch, ""
+    return None
+
+
+def _scan_paren_body(text: str, start: int, shell: str | ShellDialect = "auto", *, _depth: int = 0) -> int | None:
     """Return index of the matching `)` for an opening `(` right before `start`, or None if unclosed."""
     if _depth >= 32:
         return None
+    d = get_shell_dialect(shell)
     depth = 1
     quote: str | None = None
     i, n = start, len(text)
     while i < n:
+        if quote == '"' and text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+            nested_end = _scan_paren_body(text, i + 2, d, _depth=_depth + 1)
+            if nested_end is None:
+                return None
+            i = nested_end + 1
+            continue
+        if quote == '"' and d.backtick_subst and text[i] == "`":
+            parsed = _scan_backtick_body(text, i + 1, in_double_quotes=True)
+            if parsed is None:
+                return None
+            i = parsed[1] + 1
+            continue
+        stepped = step_shell_atom(text, i, quote, d)
+        if stepped is not None:
+            i, quote, _ = stepped
+            continue
         ch = text[i]
-        if quote == "'":
-            if ch == "'":
-                if shell == "powershell" and i + 1 < n and text[i + 1] == "'":
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-        if quote == '"':
-            if shell != "powershell" and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if shell == "powershell" and ch == "`" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "$" and i + 1 < n and text[i + 1] == "(":
-                nested_end = _scan_paren_body(text, i + 2, shell, _depth=_depth + 1)
-                if nested_end is not None:
-                    i = nested_end + 1
-                    continue
-            if ch == '"':
-                quote = None
-            i += 1
-            continue
-        if shell != "powershell" and ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if shell == "powershell" and ch == "`" and i + 1 < n:
-            i += 2
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            i += 1
-            continue
         if ch == "(":
             depth += 1
-            i += 1
-            continue
-        if ch == ")":
+        elif ch == ")":
             depth -= 1
             if depth == 0:
                 return i
-            i += 1
-            continue
         i += 1
     return None
 
@@ -140,6 +194,8 @@ def _parse_heredoc_delim(text: str, pos: int) -> tuple[str, bool, int] | None:
             continue
         buf.append(ch)
         pos += 1
+    if quote is not None:
+        raise ShellSyntaxAmbiguousError("heredoc 分隔符包含未闭合引号")
     delim = "".join(buf)
     return (delim, quoted, pos) if (delim or quoted) else None
 
@@ -163,74 +219,73 @@ def _scan_backtick_body(text: str, start: int, *, in_double_quotes: bool) -> tup
 
 def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
     """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`, `>|`, line continuations, and here-docs)."""
+    d = get_shell_dialect(shell)
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
     segments: list[str] = []
     buf: list[str] = []
+
+    def _flush() -> None:
+        seg = "".join(buf).strip()
+        if seg:
+            segments.append(seg)
+        buf.clear()
+
     in_quote: str | None = None
     pending_heredocs: list[tuple[str, bool, bool]] = []
     i, n = 0, len(normalized)
     word_start = 0
-    posix_escapes = shell not in {"powershell", "cmd"}
     while i < n:
         ch = normalized[i]
-        if ch == "\\" and posix_escapes and in_quote != "'" and i + 1 < n:
+        if ch == "\\" and d.backslash_escape and in_quote != "'" and i + 1 < n:
             nxt = normalized[i + 1]
             if nxt == "\n":
-                if shell != "auto" or not _WIN_DRIVE_RAW_RE.search(normalized[word_start : i + 1]):
+                if not d.windows_path_aware or not _WIN_DRIVE_RAW_RE.search(normalized[word_start : i + 1]):
                     if i == word_start:
                         word_start = i + 2
                     i += 2
                     continue
-            elif in_quote is None or nxt in '\\$"`':
+                buf.append(ch)
+                i += 1
+                continue
+            if d.windows_path_aware and _is_windows_path_raw_token(normalized[word_start : i + 3]):
+                buf.append(ch)
+                i += 1
+                continue
+            if in_quote is None or nxt in '\\$"`':
                 buf.append(normalized[i : i + 2])
                 i += 2
                 continue
-        if ch == "`" and shell != "cmd" and in_quote != "'" and i + 1 < n:
-            if shell == "powershell":
-                buf.append(normalized[i : i + 2])
-                i += 2
-                continue
-            parsed = _scan_backtick_body(normalized, i + 1, in_double_quotes=in_quote == '"')
-            if parsed is not None:
-                _, end = parsed
-                buf.append(normalized[i : end + 1])
-                i = end + 1
-                continue
-        if in_quote:
-            if in_quote == '"' and ch == "$" and i + 1 < n and normalized[i + 1] == "(":
-                end = _scan_paren_body(normalized, i + 2, shell)
-                if end is not None:
-                    buf.append(normalized[i : end + 1])
-                    i = end + 1
-                    continue
-            buf.append(ch)
-            if ch == in_quote:
-                in_quote = None
-            i += 1
+        if in_quote != "'" and ch == "$" and i + 1 < n and normalized[i + 1] == "(":
+            end = _scan_paren_body(normalized, i + 2, d)
+            if end is None:
+                raise ShellSyntaxAmbiguousError("未闭合的 $(...) 命令替换")
+            buf.append(normalized[i : end + 1])
+            i = end + 1
             continue
-        if ch == "#" and shell != "cmd" and i == word_start:
+        if in_quote != "'" and ch == "`" and d.backtick_subst:
+            parsed = _scan_backtick_body(normalized, i + 1, in_double_quotes=in_quote == '"')
+            if parsed is None:
+                raise ShellSyntaxAmbiguousError("未闭合的反引号命令替换")
+            buf.append(normalized[i : parsed[1] + 1])
+            i = parsed[1] + 1
+            continue
+        stepped = step_shell_atom(normalized, i, in_quote, d, word_start=word_start)
+        if stepped is not None:
+            next_i, in_quote, _ = stepped
+            buf.append(normalized[i:next_i])
+            i = next_i
+            continue
+        if ch == "#" and d.hash_comment and i == word_start:
             nl = normalized.find("\n", i)
             i = n if nl < 0 else nl
             continue
-        if ch == "$" and i + 1 < n and normalized[i + 1] == "(":
-            end = _scan_paren_body(normalized, i + 2, shell)
-            if end is not None:
-                buf.append(normalized[i : end + 1])
-                i = end + 1
-                continue
-        if ch in ('"', "'"):
-            in_quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "<" and i + 1 < n and normalized[i + 1] == "<":
+        if d.heredoc and ch == "<" and i + 1 < n and normalized[i + 1] == "<":
             if i + 2 < n and normalized[i + 2] == "<":
                 buf.append("<<<")
                 i += 3
                 continue
             strip_tabs = i + 2 < n and normalized[i + 2] == "-"
-            op_len = 3 if strip_tabs else 2
-            parsed_hd = _parse_heredoc_delim(normalized, i + op_len)
+            parsed_hd = _parse_heredoc_delim(normalized, i + (3 if strip_tabs else 2))
             if parsed_hd is not None:
                 delim, is_quoted, end_pos = parsed_hd
                 pending_heredocs.append((delim, strip_tabs, is_quoted))
@@ -243,21 +298,22 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             word_start = i
             continue
         if ch in (";", "\n"):
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
+            _flush()
             i += 1
             if ch == "\n" and pending_heredocs:
                 for delim, strip_tabs, is_quoted in pending_heredocs:
                     body_lines: list[str] = []
+                    closed_hd = False
                     while i < n:
                         nl = normalized.find("\n", i)
                         line = normalized[i:] if nl < 0 else normalized[i:nl]
                         i = n if nl < 0 else nl + 1
                         if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            closed_hd = True
                             break
                         body_lines.append(line)
+                    if not closed_hd:
+                        raise ShellSyntaxAmbiguousError(f"未闭合的 heredoc（缺少结束标记 {delim}）")
                     if not is_quoted and body_lines:
                         for inner in extract_command_substitutions(
                             "\n".join(body_lines), "posix", ignore_outer_quotes=True
@@ -268,18 +324,12 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             word_start = i
             continue
         if ch == "&" and i + 1 < n and normalized[i + 1] == "&":
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
+            _flush()
             i += 2
             word_start = i
             continue
         if ch == "|":
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
+            _flush()
             i += 2 if (i + 1 < n and normalized[i + 1] == "|") else 1
             word_start = i
             continue
@@ -287,9 +337,11 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
         i += 1
         if ch in _SHELL_WORD_BREAKS:
             word_start = i
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
+    if in_quote is not None:
+        raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
+    if pending_heredocs:
+        raise ShellSyntaxAmbiguousError(f"未闭合的 heredoc（缺少结束标记 {pending_heredocs[0][0]}）")
+    _flush()
     return segments
 
 
@@ -297,75 +349,55 @@ def extract_command_substitutions(
     text: str, shell: str = "auto", *, ignore_outer_quotes: bool = False
 ) -> list[str]:
     """Extract executable `$(...)` and POSIX backtick substitutions, ignoring single-quoted literals."""
+    d = get_shell_dialect(shell)
     results: list[str] = []
     in_quote: str | None = None
     i, n = 0, len(text)
+    word_start = 0
     while i < n:
         ch = text[i]
-        if in_quote == "'":
-            if ch == "'":
-                if shell == "powershell" and i + 1 < n and text[i + 1] == "'":
-                    i += 2
+        if in_quote != "'" and ch == "$" and i + 1 < n and text[i + 1] == "(":
+            outer_end = _scan_paren_body(text, i + 2, d)
+            if outer_end is None:
+                raise ShellSyntaxAmbiguousError("未闭合的 $(...) 命令替换")
+            if i + 2 < outer_end and text[i + 2] == "(":
+                inner_end = _scan_paren_body(text, i + 3, d)
+                if inner_end == outer_end - 1:
+                    results.extend(extract_command_substitutions(text[i + 3 : inner_end], shell))
+                    i = outer_end + 1
                     continue
-                in_quote = None
-            i += 1
+            body = text[i + 2 : outer_end].strip()
+            if body:
+                results.append(body)
+            i = outer_end + 1
             continue
-        if in_quote == '"':
-            if shell != "powershell" and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if shell == "powershell" and ch == "`" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                in_quote = None
-                i += 1
-                continue
-        else:
-            if shell != "powershell" and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if shell == "powershell" and ch == "`" and i + 1 < n:
-                i += 2
-                continue
-            if not ignore_outer_quotes and ch in ('"', "'"):
-                in_quote = ch
-                i += 1
-                continue
-
-        if ch == "$" and i + 1 < n and text[i + 1] == "(":
-            outer_end = _scan_paren_body(text, i + 2, shell)
-            if outer_end is not None:
-                if i + 2 < outer_end and text[i + 2] == "(":
-                    inner_end = _scan_paren_body(text, i + 3, shell)
-                    if inner_end == outer_end - 1:
-                        results.extend(extract_command_substitutions(text[i + 3 : inner_end], shell))
-                        i = outer_end + 1
-                        continue
-                body = text[i + 2 : outer_end].strip()
-                if body:
-                    results.append(body)
-                i = outer_end + 1
-                continue
-
-        if shell not in {"powershell", "cmd"} and ch == "`":
+        if in_quote != "'" and d.backtick_subst and ch == "`":
             parsed = _scan_backtick_body(text, i + 1, in_double_quotes=in_quote == '"')
-            if parsed is not None:
-                body, end = parsed
-                body = body.strip()
-                if body:
-                    results.append(body)
-                i = end + 1
-                continue
+            if parsed is None:
+                raise ShellSyntaxAmbiguousError("未闭合的反引号命令替换")
+            body = parsed[0].strip()
+            if body:
+                results.append(body)
+            i = parsed[1] + 1
+            continue
+        stepped = step_shell_atom(text, i, in_quote, d, allow_quote_open=not ignore_outer_quotes, word_start=word_start)
+        if stepped is not None:
+            i, in_quote, _ = stepped
+            continue
+        if ch in _SHELL_WORD_BREAKS:
+            word_start = i + 1
         i += 1
+    if in_quote is not None:
+        raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
     return results
 
 
 def _deescape_shell_text(seg: str, shell: str) -> str:
+    d = get_shell_dialect(shell)
     s = seg.strip()
-    if shell in ("cmd", "auto"):
+    if d.caret_escape:
         s = re.sub(r"\^([A-Za-z0-9._:/\\-])", r"\1", s)
-    if shell in ("powershell", "auto"):
+    if d.backtick_escape:
         s = re.sub(r"`([A-Za-z0-9._:/\\-])", r"\1", s)
     return s
 
@@ -377,56 +409,6 @@ def _normalize_exe_name(token: str) -> str:
         if base.endswith(ext):
             return base[: -len(ext)]
     return base
-
-
-def _tokenize_quote_aware(seg: str, *, allow_posix_quote_escape: bool) -> list[str]:
-    """Quote-aware tokenizer that preserves Windows backslashes in paths."""
-    tokens: list[str] = []
-    buf: list[str] = []
-    in_quote: str | None = None
-    has_token = False
-    i, n = 0, len(seg)
-    while i < n:
-        ch = seg[i]
-        if in_quote:
-            if allow_posix_quote_escape and in_quote == '"' and ch == "\\" and i + 1 < n and seg[i + 1] == '"':
-                buf.append('"')
-                i += 2
-                continue
-            if ch == in_quote:
-                if not allow_posix_quote_escape and in_quote == "'" and i + 1 < n and seg[i + 1] == "'":
-                    buf.append("'")
-                    i += 2
-                    continue
-                in_quote = None
-                i += 1
-                continue
-            buf.append(ch)
-            i += 1
-            continue
-        if allow_posix_quote_escape and ch == "\\" and i + 1 < n and seg[i + 1] in ('"', "'", " ", "\t"):
-            buf.append(seg[i + 1])
-            has_token = True
-            i += 2
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-            has_token = True
-            i += 1
-            continue
-        if ch.isspace():
-            if has_token:
-                tokens.append("".join(buf))
-                buf = []
-                has_token = False
-            i += 1
-            continue
-        buf.append(ch)
-        has_token = True
-        i += 1
-    if has_token:
-        tokens.append("".join(buf))
-    return tokens
 
 
 _WIN_DRIVE_RAW_RE = re.compile(r"""(?:^|[="']|-C)[A-Za-z]:\\""")
@@ -442,81 +424,64 @@ def _is_windows_path_raw_token(raw: str) -> bool:
     )
 
 
-def _split_auto_raw_tokens(seg: str) -> list[str]:
-    raw_tokens: list[str] = []
+def _tokenize_segment(seg: str, shell: str = "auto") -> list[str]:
+    """Dialect-driven quote/escape tokenizer (fail-closed on unclosed quotes)."""
+    d = get_shell_dialect(shell)
+    tokens: list[str] = []
     buf: list[str] = []
     in_quote: str | None = None
+    has_token = False
     i, n = 0, len(seg)
     while i < n:
         ch = seg[i]
-        if in_quote:
-            if (
-                in_quote == '"'
-                and ch == "\\"
-                and i + 1 < n
-                and seg[i + 1] == '"'
-                and not _is_windows_path_raw_token("".join(buf))
-            ):
+        if in_quote != "'" and ch == "$" and i + 1 < n and seg[i + 1] == "(":
+            end = _scan_paren_body(seg, i + 2, d)
+            if end is None:
+                raise ShellSyntaxAmbiguousError("未闭合的 $(...) 命令替换")
+            buf.append(seg[i : end + 1])
+            has_token = True
+            i = end + 1
+            continue
+        if in_quote != "'" and d.backtick_subst and ch == "`":
+            parsed = _scan_backtick_body(seg, i + 1, in_double_quotes=in_quote == '"')
+            if parsed is None:
+                raise ShellSyntaxAmbiguousError("未闭合的反引号命令替换")
+            buf.append(seg[i : parsed[1] + 1])
+            has_token = True
+            i = parsed[1] + 1
+            continue
+        if in_quote != "'" and d.backslash_escape and ch == "\\" and i + 1 < n:
+            if d.windows_path_aware and _is_windows_path_raw_token("".join(buf) + seg[i : i + 3]):
                 buf.append(ch)
-                buf.append(seg[i + 1])
-                i += 2
+                has_token = True
+                i += 1
                 continue
-            buf.append(ch)
-            if ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch.isspace():
-            if buf:
-                raw_tokens.append("".join(buf))
-                buf = []
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            prefix = "".join(buf)
-            next_ch = seg[i + 1]
-            if _is_windows_path_raw_token(prefix + seg[i : i + 3]):
+            if in_quote == '"' and seg[i + 1] not in ('"', "\\", "$", "`"):
                 buf.append(ch)
                 i += 1
                 continue
-            buf.append(ch)
-            buf.append(next_ch)
-            i += 2
+        if in_quote is None and ch.isspace():
+            if has_token:
+                tokens.append("".join(buf))
+                buf.clear()
+                has_token = False
+            i += 1
+            continue
+        stepped = step_shell_atom(seg, i, in_quote, d)
+        if stepped is not None:
+            i, in_quote, piece = stepped
+            has_token = True
+            if piece:
+                buf.append(piece)
             continue
         buf.append(ch)
+        has_token = True
         i += 1
-    if buf:
-        raw_tokens.append("".join(buf))
-    return raw_tokens
-
-
-def _tokenize_auto(seg: str) -> list[str]:
-    tokens: list[str] = []
-    for raw in _split_auto_raw_tokens(seg):
-        if _is_windows_path_raw_token(raw):
-            tokens.extend(_tokenize_quote_aware(raw, allow_posix_quote_escape=False))
-        else:
-            try:
-                tokens.extend(shlex.split(raw, posix=True))
-            except ValueError:
-                tokens.extend(_tokenize_quote_aware(raw, allow_posix_quote_escape=True))
+    if in_quote is not None:
+        raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
+    if has_token:
+        tokens.append("".join(buf))
     return tokens
-
-
-def _tokenize_segment(seg: str, shell: str = "auto") -> list[str]:
-    if shell in ("powershell", "cmd"):
-        return _tokenize_quote_aware(seg, allow_posix_quote_escape=False)
-    if shell == "posix":
-        try:
-            return shlex.split(seg, posix=True)
-        except ValueError:
-            return seg.split()
-    return _tokenize_auto(seg)
 
 
 def resolve_relative_dir(base_cwd: str | None, target: str) -> str:
@@ -661,7 +626,9 @@ def unwrap_env_tokens(
             else:
                 raw_s = cur_tokens[j + 1] if j + 1 < len(cur_tokens) else ""
                 next_j = j + 2 if j + 1 < len(cur_tokens) else j + 1
-            if split_expansions < 4 and raw_s:
+            if raw_s:
+                if split_expansions >= 4:
+                    raise ShellSyntaxAmbiguousError("env -S 嵌套展开超过上限")
                 split_expansions += 1
                 cur_tokens = cur_tokens[:j] + _tokenize_segment(raw_s) + cur_tokens[next_j:]
             else:

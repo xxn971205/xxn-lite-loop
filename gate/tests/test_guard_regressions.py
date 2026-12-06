@@ -314,7 +314,8 @@ class TestB4WindowsBackslashTokenization(unittest.TestCase):
             with self.subTest(shell=sh):
                 self.assertEqual(_tokenize_segment(f"git -C {win_path} push", sh), ["git", "-C", win_path, "push"])
                 self.assertEqual(_tokenize_segment(f'git -C "{win_path}" push', sh), ["git", "-C", win_path, "push"])
-                self.assertEqual(_tokenize_segment(f"git -C '{win_path}' push", sh), ["git", "-C", win_path, "push"])
+                if sh != "cmd":
+                    self.assertEqual(_tokenize_segment(f"git -C '{win_path}' push", sh), ["git", "-C", win_path, "push"])
                 self.assertEqual(_tokenize_segment(f"git -C {unc_path} push", sh), ["git", "-C", unc_path, "push"])
 
         # Auto still handles POSIX quote escapes inside double quotes

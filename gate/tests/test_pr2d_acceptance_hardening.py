@@ -621,6 +621,71 @@ class TestR4GuardRegressions(unittest.TestCase):
                 [],
             )
 
+    def test_shell_dialect_table_and_unclosed_syntax_fail_closed(self) -> None:
+        from xxn_lite_loop.guard_shell import SHELL_DIALECTS, get_shell_dialect
+
+        self.assertEqual(set(SHELL_DIALECTS), {"posix", "powershell", "cmd", "auto"})
+        self.assertFalse(get_shell_dialect("cmd").backslash_escape)
+        self.assertFalse(get_shell_dialect("cmd").backtick_subst)
+        self.assertTrue(get_shell_dialect("cmd").caret_escape)
+        self.assertTrue(get_shell_dialect("powershell").backtick_escape)
+        self.assertTrue(get_shell_dialect("powershell").doubled_single_quote)
+        self.assertTrue(get_shell_dialect("posix").backslash_escape)
+        self.assertTrue(get_shell_dialect("posix").backtick_subst)
+
+        # Unclosed quotes, substitutions, heredocs, and env -S overflow MUST fail closed (rc=2)
+        ambiguous_cases = [
+            ("posix", 'echo "unclosed'),
+            ("posix", "echo 'unclosed"),
+            ("posix", "echo $(git status"),
+            ("posix", "echo `git status"),
+            ("posix", "cat <<EOF\nhello"),
+            ("posix", "printf ok <<EOF"),
+            ("auto", 'echo "unclosed'),
+            ("auto", "echo $(git status"),
+            ("auto", "echo `git status"),
+            ("powershell", 'Write-Output "unclosed'),
+            ("powershell", "Write-Output 'unclosed"),
+            ("cmd", 'echo "unclosed'),
+            ("posix", "env -S \"-S '-S \\\"-S \\\\\\\"-S git status\\\\\\\"\\\"'\" "),
+        ]
+        for sh, cmd in ambiguous_cases:
+            with self.subTest(shell=sh, cmd=cmd):
+                ok, reason, hint = evaluate_guard_command(cmd, "阶段", shell=sh)
+                self.assertFalse(ok, f"Expected fail-closed for {sh}: {cmd!r}")
+                self.assertIn("静态参数", hint)
+
+        # Legitimate commands that MUST remain allowed across dialects (PR #50 R1 & R2 regressions)
+        for sh, role, cmd in (
+            ("posix", "阶段", 'printf \'%s\\n\' "$(printf \'%s\' "it\'s ready")"'),
+            ("posix", "跟进", 'printf \'%s\\n\' "$(printf \'%s\' \'"\')"'),
+            ("auto", "阶段", "echo `pwd`"),
+            ("auto", "跟进", "echo `pwd`"),
+            ("auto", "阶段", 'echo "`pwd`"'),
+            ("auto", "跟进", 'echo "`pwd`"'),
+            ("cmd", "阶段", "echo it's ready"),
+            ("cmd", "阶段", "echo Don't panic"),
+            ("auto", "阶段", r'dir "C:\Work Files\"'),
+            ("auto", "跟进", r'dir "C:\Work Files\"'),
+            ("cmd", "阶段", "echo `literal"),
+        ):
+            with self.subTest(allowed_shell=sh, role=role, cmd=cmd):
+                ok_legit, reason_legit, _ = evaluate_guard_command(cmd, role, shell=sh)
+                self.assertTrue(ok_legit, f"{sh}/{role} unexpectedly blocked {cmd!r}: {reason_legit}")
+
+        # Default CLI (`--shell auto`) must allow benign backtick command substitutions in stage & follow dirs
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = setup_workspace_dirs(Path(tmp))
+            env = base_env(dirs["loop_home"])
+            for role_key, cmd in (("stage", 'echo "`pwd`"'), ("follow", "echo `pwd`")):
+                res = _run_loop_cli(["guard", "--", cmd], cwd=dirs[role_key], env=env)
+                self.assertEqual(res.returncode, 0, f"default auto CLI blocked {role_key} {cmd!r}: {res.stderr}")
+                self.assertTrue(json.loads(res.stdout)["allowed"])
+
+        # Backslash in cmd is NOT an escape char, so `echo \" && git push` does not swallow `"`
+        ok_cmd_bs, _, _ = evaluate_guard_command(r'echo "\" && git push origin main', "阶段", shell="cmd")
+        self.assertFalse(ok_cmd_bs)
+
     def test_posix_bash_wrapping_cmd_c_backticks_blocks_push(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dirs = setup_workspace_dirs(Path(tmp))

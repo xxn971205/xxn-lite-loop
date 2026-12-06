@@ -5,7 +5,15 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
-from .guard_shell import _SHELL_WORD_BREAKS, _scan_backtick_body, _scan_paren_body
+from .guard_shell import (
+    _SHELL_WORD_BREAKS,
+    ShellDialect,
+    ShellSyntaxAmbiguousError,
+    _scan_backtick_body,
+    _scan_paren_body,
+    get_shell_dialect,
+    step_shell_atom,
+)
 
 FOLLOW_FS_WRITE_EXES = frozenset({
     "touch", "rm", "rmdir", "mv", "cp", "mkdir", "chmod", "chown", "chgrp",
@@ -15,7 +23,7 @@ FOLLOW_FS_WRITE_EXES = frozenset({
 })
 
 
-def _read_redir_target(seg: str, pos: int, shell: str) -> tuple[str, int]:
+def _read_redir_target(seg: str, pos: int, dialect: ShellDialect) -> tuple[str, int]:
     n = len(seg)
     while pos < n and seg[pos] in (" ", "\t"):
         pos += 1
@@ -23,90 +31,66 @@ def _read_redir_target(seg: str, pos: int, shell: str) -> tuple[str, int]:
     quote: str | None = None
     while pos < n:
         ch = seg[pos]
-        if quote:
-            if quote == '"' and shell != "powershell" and ch == "\\" and pos + 1 < n:
-                buf.append(seg[pos + 1])
-                pos += 2
-                continue
-            if ch == quote:
-                quote = None
-                pos += 1
-                continue
-            buf.append(ch)
-            pos += 1
-            continue
-        if ch in (" ", "\t", "\n", ";", "|", "&", "<", ">", "(", ")"):
+        if quote is None and ch in _SHELL_WORD_BREAKS:
             break
-        if ch in ('"', "'"):
-            quote = ch
-            pos += 1
-            continue
-        if shell != "powershell" and ch == "\\" and pos + 1 < n:
-            buf.append(seg[pos + 1])
-            pos += 2
+        stepped = step_shell_atom(seg, pos, quote, dialect)
+        if stepped is not None:
+            pos, quote, piece = stepped
+            if piece:
+                buf.append(piece)
             continue
         buf.append(ch)
         pos += 1
+    if quote is not None:
+        raise ShellSyntaxAmbiguousError("重定向目标包含未闭合引号")
     return "".join(buf), pos
 
 
-def _is_safe_null_target(target: str, shell: str) -> bool:
+def _is_safe_null_target(target: str, dialect: ShellDialect) -> bool:
     if not target:
         return False
     low = target.lower()
-    if low == "/dev/null":
+    if low in dialect.null_sinks:
         return True
-    if (shell in {"cmd", "powershell"} or (shell == "auto" and os.name == "nt")) and low in {"nul", "nul:"}:
-        return True
-    if shell == "powershell" and low == "$null":
-        return True
-    return False
+    return dialect.windows_path_aware and os.name == "nt" and low in {"nul", "nul:"}
 
 
 def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
     """Detect unquoted shell output redirections (`>`, `>>`, `>|`, `<>`, `&>`, `1>`, `2>`) except null sinks and fd dups."""
+    d = get_shell_dialect(shell)
     quote: str | None = None
     i, n = 0, len(seg)
     word_start = 0
     while i < n:
         ch = seg[i]
-        if quote == "'":
-            if ch == "'":
-                if shell == "powershell" and i + 1 < n and seg[i + 1] == "'":
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-        if quote == '"':
-            if shell != "powershell" and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if shell == "powershell" and ch == "`" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "$" and i + 1 < n and seg[i + 1] == "(":
-                end = _scan_paren_body(seg, i + 2, shell)
-                if end is not None:
-                    i = end + 1
-                    continue
-            if ch == '"':
-                quote = None
-            i += 1
-            continue
-
-        if shell != "powershell" and ch == "\\" and i + 1 < n:
+        if quote is None and d.backslash_escape and ch == "\\" and i + 1 < n:
             if i == word_start and seg[i + 1] == "\n":
                 word_start = i + 2
             i += 2
             continue
-        if ch == "`" and i + 1 < n and (shell == "powershell" or (shell == "auto" and seg[i + 1] in "><")):
+        if quote is None and d.backtick_escape and ch == "`" and i + 1 < n:
             i += 2
             continue
-        if shell in ("cmd", "auto") and ch == "^" and i + 1 < n and seg[i + 1] in (">", "<"):
+        if quote is None and d.caret_escape and ch == "^" and i + 1 < n and seg[i + 1] in (">", "<"):
             i += 2
             continue
-        if ch == "#" and shell != "cmd" and i == word_start:
+        if quote != "'" and ch == "$" and i + 1 < n and seg[i + 1] == "(":
+            end = _scan_paren_body(seg, i + 2, d)
+            if end is None:
+                raise ShellSyntaxAmbiguousError("未闭合的 $(...) 命令替换")
+            i = end + 1
+            continue
+        if quote != "'" and d.backtick_subst and ch == "`":
+            parsed = _scan_backtick_body(seg, i + 1, in_double_quotes=quote == '"')
+            if parsed is None:
+                raise ShellSyntaxAmbiguousError("未闭合的反引号命令替换")
+            i = parsed[1] + 1
+            continue
+        stepped = step_shell_atom(seg, i, quote, d, word_start=word_start)
+        if stepped is not None:
+            i, quote, _ = stepped
+            continue
+        if ch == "#" and d.hash_comment and i == word_start:
             nl = seg.find("\n", i)
             if nl < 0:
                 break
@@ -114,20 +98,6 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
             continue
         if ch in _SHELL_WORD_BREAKS:
             word_start = i + 1
-        if ch in ('"', "'"):
-            quote = ch
-            i += 1
-            continue
-        if ch == "`" and shell not in {"powershell", "cmd"}:
-            parsed = _scan_backtick_body(seg, i + 1, in_double_quotes=False)
-            if parsed is not None:
-                i = parsed[1] + 1
-                continue
-        if ch == "$" and i + 1 < n and seg[i + 1] == "(":
-            end = _scan_paren_body(seg, i + 2, shell)
-            if end is not None:
-                i = end + 1
-                continue
 
         op: str | None = None
         op_end = i
@@ -156,15 +126,17 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
                 op, op_end = ">", i + 1
 
         if op is not None:
-            target, next_i = _read_redir_target(seg, op_end, shell)
+            target, next_i = _read_redir_target(seg, op_end, d)
             if op == ">&" and (target == "-" or target.isdigit()):
                 i = next_i
                 continue
-            if _is_safe_null_target(target, shell):
+            if _is_safe_null_target(target, d):
                 i = next_i
                 continue
             return f"{op} {target}".strip()
         i += 1
+    if quote is not None:
+        raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
     return None
 
 
