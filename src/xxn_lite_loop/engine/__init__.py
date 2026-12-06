@@ -139,8 +139,15 @@ from .fold import (
     running_session_stop_reason,
 )
 from .evaluate import (
+    evaluate_all_issues,
     evaluate_issue,
     loop_next,
+)
+from .status import (
+    LIFECYCLE_VALUES,
+    STATUS_SCHEMA_VERSION,
+    build_issue_status,
+    loop_status,
 )
 from .render import (
     compute_labels,
@@ -279,8 +286,13 @@ __all__ = [
     "has_stop_trigger_before_delivery",
     "fold_issue",
     "_fold_clean_records",
+    "evaluate_all_issues",
     "evaluate_issue",
     "loop_next",
+    "LIFECYCLE_VALUES",
+    "STATUS_SCHEMA_VERSION",
+    "build_issue_status",
+    "loop_status",
     "compute_labels",
     "render_ledger_body",
     "METHODS_REPO_DIR",

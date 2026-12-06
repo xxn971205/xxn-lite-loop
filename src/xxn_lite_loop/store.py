@@ -299,8 +299,20 @@ class FakeForge:
                 comments.sort(key=lambda c: int(c.get("id", 0)))
         return issue
 
-    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+    def list_loop_issues(
+        self,
+        repos: Sequence[str],
+        owner: str,
+        *,
+        include_ended: bool = False,
+    ) -> list[dict[str, Any]]:
         self._raise_if_fault("list_loop_issues", target=",".join(repos))
+        if include_ended:
+            return [
+                iss
+                for iss in self.list_all_issues(repos)
+                if owner in issue_assignees(iss) and "loop" in set(iss.get("labels", []))
+            ]
         return [iss for iss in self.list_all_issues(repos) if issue_visible_to_owner(iss, owner)]
 
     def list_all_issues(self, repos: Sequence[str]) -> list[dict[str, Any]]:

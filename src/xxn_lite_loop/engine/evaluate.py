@@ -794,14 +794,20 @@ def evaluate_issue(
     return actions, waiting
 
 
-def loop_next(
+def evaluate_all_issues(
     issues: list[dict[str, Any]],
     config: dict[str, Any],
-    issue_filter: str | None = None,
+    *,
     host_sessions: dict[str, Any] | None = None,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Pure function: (issues, config, host_sessions) -> 5.2 JSON output (with R5-R10 concurrency limits)."""
+) -> tuple[
+    list[str],
+    dict[str, FoldedIssue],
+    dict[str, str],
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+]:
+    """Fold and evaluate all provided issues with global R5-R10 concurrency quota queuing."""
     owner = config["owner"]
     max_mainline = parse_session_limit(config, "max_mainline_sessions")
     max_follow = parse_session_limit(config, "max_follow_sessions")
@@ -910,6 +916,24 @@ def loop_next(
                     else:
                         kept_actions.append(act)
                 eval_actions[ref] = kept_actions
+
+    return ordered_refs, folded_map, lc_map, eval_actions, eval_waiting
+
+
+def loop_next(
+    issues: list[dict[str, Any]],
+    config: dict[str, Any],
+    issue_filter: str | None = None,
+    host_sessions: dict[str, Any] | None = None,
+    inflight_by_issue: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Pure function: (issues, config, host_sessions) -> 5.2 JSON output (with R5-R10 concurrency limits)."""
+    ordered_refs, folded_map, lc_map, eval_actions, eval_waiting = evaluate_all_issues(
+        issues,
+        config,
+        host_sessions=host_sessions,
+        inflight_by_issue=inflight_by_issue,
+    )
 
     target_refs = [ref for ref in ordered_refs if issue_filter is None or ref == issue_filter]
 

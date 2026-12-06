@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from .engine import (
     FoldedIssue,
@@ -15,7 +16,7 @@ from .engine import (
 from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
 from .schema import ValidationError
-from .store import issue_visible_to_owner, parse_fq_key
+from .store import issue_assignees, issue_visible_to_owner, parse_fq_key
 from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
@@ -32,6 +33,7 @@ __all__ = [
     "_recheck_action",
     "_resolve_action_or_issue_ref",
     "_resolve_fq_record",
+    "collect_eval_inputs",
     "fold_issue_for_command",
     "hydrate_and_fold_issue",
     "query_host_sessions_for_eval",
@@ -122,6 +124,146 @@ def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
         return None
     snap = host_store.query_sessions()
     return snap.sessions if getattr(snap, "trusted", False) else None
+
+
+def _is_owned_loop_issue(issue: dict[str, Any], owner: str) -> bool:
+    return owner in issue_assignees(issue) and "loop" in set(issue.get("labels", []))
+
+
+def _list_issues_for_eval(
+    forge: Any,
+    repos: Sequence[str],
+    owner: str,
+    *,
+    include_ended: bool = False,
+) -> list[dict[str, Any]]:
+    if not include_ended:
+        return list(forge.list_loop_issues(repos, owner))
+    try:
+        sig = inspect.signature(forge.list_loop_issues)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        params = sig.parameters.values()
+        if "include_ended" in sig.parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+            return list(forge.list_loop_issues(repos, owner, include_ended=True))
+    list_all = getattr(forge, "list_all_issues", None)
+    if callable(list_all):
+        return [iss for iss in list_all(repos) if _is_owned_loop_issue(iss, owner)]
+    return list(forge.list_loop_issues(repos, owner))
+
+
+def collect_eval_inputs(
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    issue_ref: str | None = None,
+    include_ended: bool = False,
+    allow_ended_explicit: bool = False,
+    write_log: WriteLogStore | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
+    host_store: Any | None = None,
+    ignore_corrupt_log: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Read-only collection of hydrated issues, trusted in-flight info, and H6 host sessions."""
+    owner = config["owner"]
+    hstore = host_store if host_store is not None else forge
+    wl_store = resolve_write_log_store(write_log, forge=forge)
+    fb = wl_store.fallback_dir if isinstance(wl_store, JsonlWriteLogStore) else None
+    if fb is None:
+        getter = getattr(forge, "local_fallback_dir", None)
+        if callable(getter):
+            cand = getter()
+            if cand is not None:
+                fb = Path(cand)
+    intent_store = ReceiptIntentStore(fallback_dir=fb)
+    wl_entries = (
+        write_log_entries
+        if write_log_entries is not None
+        else load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
+    )
+
+    raw_issues = _list_issues_for_eval(
+        forge,
+        config.get("repos", []),
+        owner,
+        include_ended=(include_ended and not issue_ref),
+    )
+    issue_pairs: list[tuple[dict[str, Any], set[int]]] = []
+    for raw_i in raw_issues:
+        dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
+        hydrated_i = hydrate_issue_prs(
+            forge,
+            raw_i,
+            owner,
+            write_log=wl_store,
+            verified_dup_cids=dup_i,
+            ignore_corrupt_log=ignore_corrupt_log,
+        )
+        issue_pairs.append((hydrated_i, dup_i))
+
+    if issue_ref:
+        raw_iss = forge.get_issue(issue_ref)
+        eligible = _is_owned_loop_issue(raw_iss, owner) if allow_ended_explicit else issue_visible_to_owner(raw_iss, owner)
+        if eligible:
+            if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == issue_ref for i, _ in issue_pairs):
+                dup_arg = find_verified_duplicate_cids(raw_iss, owner, wl_entries)
+                iss = hydrate_issue_prs(
+                    forge,
+                    raw_iss,
+                    owner,
+                    write_log=wl_store,
+                    verified_dup_cids=dup_arg,
+                    ignore_corrupt_log=ignore_corrupt_log,
+                )
+                issue_pairs.append((iss, dup_arg))
+        else:
+            issue_pairs = [
+                (i, d) for i, d in issue_pairs if (i.get("ref") or f"{i['repo']}#{i['number']}") != issue_ref
+            ]
+
+    issues = [i for i, _ in issue_pairs]
+    inflight_by_issue: dict[str, dict[str, Any]] = {}
+    for iss_item, dup_item in issue_pairs:
+        ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
+        if ignore_corrupt_log:
+            try:
+                inf_info = evaluate_trusted_inflight(
+                    ref_item,
+                    iss_item,
+                    owner,
+                    intent_store,
+                    wl_store,
+                    config,
+                    write_log_entries=wl_entries,
+                    verified_dup_cids=dup_item,
+                )
+            except (OSError, ValidationError):
+                inflight_by_issue[ref_item] = {
+                    "exclude_cids": set(dup_item),
+                    "inflight_briefs": set(),
+                    "tampered_cids": set(),
+                }
+                continue
+        else:
+            inf_info = evaluate_trusted_inflight(
+                ref_item,
+                iss_item,
+                owner,
+                intent_store,
+                wl_store,
+                config,
+                write_log_entries=wl_entries,
+                verified_dup_cids=dup_item,
+            )
+        inflight_by_issue[ref_item] = {
+            "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,
+            "inflight_briefs": inf_info.inflight_briefs,
+            "tampered_cids": inf_info.tampered_cids,
+        }
+
+    host_sessions = query_host_sessions_for_eval(hstore)
+    return issues, inflight_by_issue, host_sessions
 
 
 def _deterministic_key(kind: str, rec: dict[str, Any], folded: Any) -> str:

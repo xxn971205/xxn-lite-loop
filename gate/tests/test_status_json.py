@@ -906,8 +906,24 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             "checks": [{"id": "C1", "ok": True, "evidence": "found P1"}],
         })
         _add_rec(self.forge, ref, _stopped_rec("4", 1))
-        _add_rec(self.forge, ref, _brief_rec("3.修-B1", 1, session="修复", branch="loopwork/team+api-1-修B1-r1", problems=["P1"]))
+        _add_rec(
+            self.forge,
+            ref,
+            _brief_rec(
+                "3.修-B1",
+                1,
+                session="修复",
+                branch="loopwork/team+api-1-修B1-r1",
+                problems=["P1"],
+                workdir={REPO: "~/.xxn-loop/work/team+api-1/3.修-B1#1/team+api/"},
+            ),
+        )
         self.forge.set_session(f"{ref}:brief:3.修-B1#1", state="running")
+        _add_rec(self.forge, ref, {"kind": "follow", "key": "follow:开始:1", "by": "搭档", "action": "开始", "group": "grp-1"})
+        _add_rec(self.forge, ref, _brief_rec("跟进", 1, session="跟进", refs=["follow:开始:1"]))
+        self.forge.set_session(f"{ref}:brief:跟进#1", state="running")
+        _add_rec(self.forge, ref, {"kind": "follow", "key": "follow:摘要:c1", "by": "跟进", "stage": "跟进", "attempt": 1, "action": "摘要", "group": "grp-1", "cursor": "c1", "refs": ["brief:跟进#1"]})
+        _add_rec(self.forge, ref, {"kind": "follow", "key": "follow:新承诺:c2", "by": "跟进", "stage": "跟进", "attempt": 1, "action": "新承诺", "group": "grp-1", "cursor": "c2", "refs": ["brief:跟进#1"]})
 
         st_fix = self._cli_status_json()
         nx_fix = self._cli_next_json()
@@ -916,6 +932,13 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         self.assertEqual(it_f["current_unit"]["id"], "3.修-B1")
         self.assertEqual(it_f["current_unit"]["kind"], "fix_batch")
         self.assertEqual(it_f["current_unit"]["status"], "running")
+        self.assertIsInstance(it_f["current_unit"]["workdir"], dict)
+        self.assertEqual(it_f["history"]["follow"], {
+            "active": True,
+            "group": "grp-1",
+            "summaries_count": 1,
+            "commitments_count": 1,
+        })
         self.assertEqual([p["pid"] for p in it_f["open_problems"]], ["P1"])
         self.assertEqual(it_f["problems_summary"], {
             "total": 2,
@@ -943,6 +966,9 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         # Finish A4 step 1+2+3 -> 复盘中
         _add_rec(self.forge, ref, _stopped_rec("3.修-B1", 1))
         self.forge.set_session(f"{ref}:brief:3.修-B1#1", state="exited")
+        _add_rec(self.forge, ref, {"kind": "follow", "key": "follow:停:2", "by": "调度", "action": "停", "group": "grp-1", "refs": ["brief:跟进#1"]})
+        _add_rec(self.forge, ref, _stopped_rec("跟进", 1))
+        self.forge.set_session(f"{ref}:brief:跟进#1", state="exited")
         self.forge.update_issue(ref, state="closed", closed_at=TS, labels=["loop", "loop:待复盘"])
         st_retro = self._cli_status_json()
         nx_retro = self._cli_next_json()
@@ -994,6 +1020,10 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             _add_rec(self.forge, iss["ref"], _design_rec(1))
             _add_rec(self.forge, iss["ref"], _plan_rec(1))
             _add_rec(self.forge, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+        _add_rec(self.forge, iss2["ref"], {
+            "kind": "confirm", "key": "confirm:自动:确认开工:ask:入口:3.1:p0:r1", "by": "偏好", "stage": "3.1",
+            "decision": "同意", "refs": ["plan:v1"],
+        })
         _add_rec(self.forge, iss1["ref"], _brief_rec("3.1", 1))
         self.forge.set_session(f"{iss1['ref']}:brief:3.1#1", state="running")
 
@@ -1030,7 +1060,12 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 1) Corrupt interior line in write-log.jsonl -> status --json tolerates it
         wl_path = self.home_dir / "write-log.jsonl"
-        wl_path.write_text('{"issue": "team/api#1", "comment_id": 1}\n{CORRUPT LINE\n', encoding="utf-8")
+        wl_path.write_text(
+            '{"issue": "team/api#1", "comment_id": 1}\n'
+            "{CORRUPT INTERIOR LINE\n"
+            '{"issue": "team/api#1", "comment_id": 2}\n',
+            encoding="utf-8",
+        )
         st_corrupt = self._cli_status_json("--include-ended")
         self.assertEqual(st_corrupt["summary"]["total_issues"], 2)
 

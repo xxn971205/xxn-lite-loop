@@ -180,7 +180,7 @@ def scenario_v3_status_1_full_lifecycle(h: Harness) -> None:
 
     # 8. Open 3.1#2 -> stuck -> ruling -> rework -> 3.1#3 done & merged
     b31_2 = h.drain_auto_open(iss)
-    h.submit_receipt(b31_2["fq_key"], _receipt_stuck_md("缺外部环境参数"), workdir=b31_2["workdir"])
+    h.submit_receipt(b31_2["fq_key"], _receipt_stuck_md(), workdir=b31_2["workdir"])
     st_stuck = _status_json_verified(h, issue=iss)
     assert "unit_stuck" in [b["kind"] for b in st_stuck["issues"][0]["blockers"]]
     assert st_stuck["issues"][0]["current_unit"]["kind"] == "ruling"

@@ -265,6 +265,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--issue")
+    p_st.add_argument("--json", action="store_true")
+    p_st.add_argument("--include-ended", action="store_true")
 
     p_nx = sub.add_parser("next")
     p_nx.add_argument("--issue")
@@ -328,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "sync":
             return cmd_sync(args, forge, config, write_log=write_log)
         if args.cmd == "status":
-            return cmd_status(args, forge, config, write_log=write_log)
+            return cmd_status(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "next":
             return cmd_next(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "where":
