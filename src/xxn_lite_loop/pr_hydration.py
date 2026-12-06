@@ -46,17 +46,20 @@ def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | No
             only_repo = next(iter(workdir.keys()))
             if isinstance(only_repo, str) and only_repo.strip():
                 return only_repo.strip()
-    plans_to_check: list[dict[str, Any] | None] = []
-    if att is not None:
-        plans_to_check.append(folded.plan_effective_at(att.first_idx))
-    plans_to_check.append(folded.plan)
-    for pl in plans_to_check:
-        if pl and isinstance(pl.get("stages"), list):
-            for st in pl["stages"]:
-                if isinstance(st, dict) and st.get("id") == unit_id:
-                    st_repo = st.get("repo")
-                    if isinstance(st_repo, str) and st_repo.strip():
-                        return st_repo.strip()
+    eff_plan = folded.plan_effective_at(att.first_idx) if att is not None else folded.plan
+    if eff_plan and isinstance(eff_plan.get("stages"), list):
+        for st in eff_plan["stages"]:
+            if isinstance(st, dict) and st.get("id") == unit_id:
+                st_repo = st.get("repo")
+                if isinstance(st_repo, str) and st_repo.strip():
+                    return st_repo.strip()
+                return str(folded.issue["repo"])
+    if eff_plan is not folded.plan and folded.plan and isinstance(folded.plan.get("stages"), list):
+        for st in folded.plan["stages"]:
+            if isinstance(st, dict) and st.get("id") == unit_id:
+                st_repo = st.get("repo")
+                if isinstance(st_repo, str) and st_repo.strip():
+                    return st_repo.strip()
     return str(folded.issue["repo"])
 
 

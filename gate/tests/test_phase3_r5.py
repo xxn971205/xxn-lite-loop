@@ -651,6 +651,51 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             forge.reload()
             self.assertEqual(forge.get_pr(ref, "3.1#1", repo="team/backend", pr_id="team/backend#77")["state"], "closed")
 
+            # Case B (R2 B2): plan v1 omits stage repo (defaults to main repo team/api), plan v2 switches to team/web + redo
+            iss2 = forge.create_issue("team/api", "p12-b2-omitted-repo", "body", "alice", ["loop"])
+            ref2 = iss2["ref"]
+            base2 = default_baseline_branch(iss2)
+            for rec in (
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": [], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"]}],
+                    "at": "2026-12-06T00:00:00Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "refs": [], "title": "t1", "session": "阶段",
+                    "workdir": {"team/api": "~/.xxn-loop/work/team+api-2/3.1#1/team+api", "team/web": "~/.xxn-loop/work/team+api-2/3.1#1/team+web"},
+                    "done_when": ["C1"], "branch": "loopwork/team+api-2-3.1", "at": "2026-12-06T00:00:01Z",
+                },
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "stage": "", "refs": [],
+                    "version": 2, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": ["3.1"], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"], "repo": "team/web"}],
+                    "at": "2026-12-06T00:00:02Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2,
+                    "refs": ["plan:v2"], "title": "t2", "session": "阶段",
+                    "workdir": {"team/api": "~/.xxn-loop/work/team+api-2/3.1#2/team+api", "team/web": "~/.xxn-loop/work/team+api-2/3.1#2/team+web"},
+                    "done_when": ["C1"], "branch": "loopwork/team+api-2-3.1-r2", "at": "2026-12-06T00:00:03Z",
+                },
+            ):
+                forge.add_comment(ref2, render_record_comment("p12-b2-omitted-repo", rec, rec["kind"]), author="alice")
+            forge.add_repo_pr(
+                "team/api", pr_id="team/api#78", head="8" * 40,
+                head_branch="loopwork/team+api-2-3.1", base_branch=base2, state="open",
+            )
+            fresh2 = forge.get_issue(ref2)
+            folded2 = fold_issue(fresh2, "alice")
+            closed2, warns2 = cleanup_obsolete_prs_for_issue(forge, fresh2, folded2)
+            self.assertEqual(warns2, [], warns2)
+            self.assertEqual([(c["issue"], c["repo"], c["pr"]) for c in closed2], [(ref2, "team/api", "team/api#78")])
+            forge.reload()
+            self.assertEqual(forge.get_pr(ref2, "3.1#1", repo="team/api", pr_id="team/api#78")["state"], "closed")
+
     def test_r1_b3_guard_and_r1_b4_finished_issue_explicit_cleanup(self) -> None:
         from xxn_lite_loop.tooling import evaluate_guard_command
 
