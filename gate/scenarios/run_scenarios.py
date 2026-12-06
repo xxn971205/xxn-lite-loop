@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -136,6 +137,95 @@ def _snapshot_bodies(store_path: Path) -> dict[str, str]:
     return snap
 
 
+def _snapshot_prs(store_path: Path) -> dict[str, Any]:
+    if not store_path.exists():
+        return {}
+    data = json.loads(store_path.read_text(encoding="utf-8"))
+    snap: dict[str, Any] = {}
+    repo_prs: dict[str, list[dict[str, Any]]] = {}
+    for repo, r_obj in (data.get("repos") or {}).items():
+        if not isinstance(r_obj, dict):
+            continue
+        for num_str, iss in (r_obj.get("issues") or {}).items():
+            ref = iss.get("ref") or f"{repo}#{num_str}"
+            prs = iss.get("prs")
+            snap[ref] = copy.deepcopy(prs) if isinstance(prs, dict) else {}
+        extra = r_obj.get("extra_prs")
+        if isinstance(extra, list) and extra:
+            repo_prs[repo] = copy.deepcopy([p for p in extra if isinstance(p, dict)])
+        raw_repo_prs = r_obj.get("prs")
+        if isinstance(raw_repo_prs, list) and raw_repo_prs:
+            repo_prs.setdefault(repo, []).extend(copy.deepcopy([p for p in raw_repo_prs if isinstance(p, dict)]))
+        elif isinstance(raw_repo_prs, dict) and raw_repo_prs:
+            repo_prs.setdefault(repo, []).extend(copy.deepcopy([p for p in raw_repo_prs.values() if isinstance(p, dict)]))
+    if repo_prs:
+        snap["__repo_prs__"] = repo_prs
+    return snap
+
+
+def _snapshot_intents(home_raw: str) -> dict[str, dict[str, Any]]:
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", home_raw):
+        return {}
+    intents_dir = Path(home_raw) / "receipt-intents"
+    if not intents_dir.is_dir():
+        return {}
+    snap: dict[str, dict[str, Any]] = {}
+    for p in sorted(intents_dir.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict):
+            snap[p.name] = copy.deepcopy(data)
+    return snap
+
+
+def _snapshot_write_log(home_raw: str) -> list[dict[str, Any]]:
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", home_raw):
+        return []
+    log_path = Path(home_raw) / "write-log.jsonl"
+    if not log_path.is_file():
+        return []
+    try:
+        raw_bytes = log_path.read_bytes()
+    except OSError:
+        return []
+    raw_lines = raw_bytes.split(b"\n")
+    has_trailing_newline = raw_bytes.endswith(b"\n")
+    last_idx = len(raw_lines) - 1
+    entries: list[dict[str, Any]] = []
+    for idx, raw_line in enumerate(raw_lines):
+        if not raw_line.strip():
+            continue
+        if idx == last_idx and not has_trailing_newline:
+            continue
+        try:
+            line = raw_line.decode("utf-8")
+            entry = json.loads(line)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def _diff_write_log(pre_entries: list[dict[str, Any]], post_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(post_entries) >= len(pre_entries) and post_entries[: len(pre_entries)] == pre_entries:
+        return post_entries[len(pre_entries) :]
+    pre_remaining = list(pre_entries)
+    delta: list[dict[str, Any]] = []
+    for entry in post_entries:
+        if entry in pre_remaining:
+            pre_remaining.remove(entry)
+        else:
+            delta.append({"op": "added", "entry": entry})
+    for missing in pre_remaining:
+        delta.append({"op": "removed", "entry": missing})
+    if not delta and pre_entries != post_entries:
+        delta.append({"op": "reordered", "pre": pre_entries, "post": post_entries})
+    return delta
+
+
 def _skip_indep_checker() -> bool:
     return os.environ.get("LOOP_SKIP_INDEP_CHECKER") == "1"
 
@@ -256,6 +346,7 @@ class Harness:
         step = self._next_step(" ".join(args[:3]))
         pre_snap = _snapshot_comments(self.store)
         pre_bodies = _snapshot_bodies(self.store)
+        pre_prs = _snapshot_prs(self.store)
         cmd = [sys.executable, "-m", "xxn_lite_loop", "--store", str(self.store), "--config", str(self.config)]
         cmd += list(args)
         env = {
@@ -267,6 +358,9 @@ class Harness:
         }
         if env_extra:
             env.update(env_extra)
+        home_raw = os.path.expanduser(env["XXN_LOOP_HOME"])
+        pre_intents = _snapshot_intents(home_raw)
+        pre_log = _snapshot_write_log(home_raw)
         target_cwd = self._resolve_target_cwd(cwd_role, real_cwd)
         proc = subprocess.run(
             cmd,
@@ -282,10 +376,12 @@ class Harness:
             self.forge.reload()
             written = _diff_written_records(pre_snap, self.forge)
             post_bodies = _snapshot_bodies(self.store)
-            body_changed = any(
-                post_bodies.get(k) != pre_bodies.get(k) for k in set(post_bodies) | set(pre_bodies)
+            body_changed_issues = sorted(
+                k for k in (set(post_bodies) | set(pre_bodies)) if post_bodies.get(k) != pre_bodies.get(k)
             )
-            home_raw = os.path.expanduser(env["XXN_LOOP_HOME"])
+            body_changed = bool(body_changed_issues)
+            post_prs = _snapshot_prs(self.store)
+            log_delta = _diff_write_log(pre_log, _snapshot_write_log(home_raw))
             check_after_write(
                 self.forge,
                 home_raw,
@@ -298,6 +394,11 @@ class Harness:
                     "stderr": proc.stderr,
                     "written_records": written,
                     "body_changed": body_changed,
+                    "body_changed_issues": body_changed_issues,
+                    "pre_prs": pre_prs,
+                    "post_prs": post_prs,
+                    "pre_intents": pre_intents,
+                    "log_delta": log_delta,
                 },
                 step,
                 config=self._load_config(),

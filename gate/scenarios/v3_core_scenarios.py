@@ -363,19 +363,34 @@ def scenario_v3_b2_close_completion_checks_mainline_and_h6(h: Harness) -> None:
     b6 = h.execute_action(_find_open_action(h.next(iss1), unit_prefix="6", session="复盘"))
     assert b6["key"] == "brief:6#1"
 
-    # Record a post-close bell and void it via confirmed `loop void` -> historical D1 stays intact
-    bell_proc = h.record(
-        "bell",
-        iss1,
-        "---\nto: 搭档\nfor: post-close-note\n---\n收尾后提醒",
-        cwd_role=ROLE_SCHED,
-    )
-    assert bell_proc.returncode == 0
+    # Void a pre-close completion prerequisite (`confirm:自动:合并进基线:3.1#1:...`, no orphan review)
+    # via confirmed `loop void` -> historical D1 (`state.before(close_cid + 1)`) stays intact through loop:已结束!
     folded_post = fold_issue(h.issue_data(iss1), OWNER)
-    bell_cid = folded_post.comment_id_by_key["bell:post-close-note"]
-    h.cli("void", "--issue", iss1, "--comment", str(bell_cid), "--reason", "确认作废收尾后无关提醒", cwd_role=ROLE_PARTNER)
+    pre_close_confirm_cids = [
+        cid
+        for k, cid in folded_post.comment_id_by_key.items()
+        if k.startswith("confirm:自动:合并进基线:3.1#1:")
+    ]
+    assert len(pre_close_confirm_cids) == 1, folded_post.comment_id_by_key
+    h.cli(
+        "void",
+        "--issue",
+        iss1,
+        "--comment",
+        str(pre_close_confirm_cids[0]),
+        "--reason",
+        "收尾后经确认作废收尾前自动合并确认，验证历史D1切片",
+        cwd_role=ROLE_PARTNER,
+    )
     out_after_void = h.next(iss1)
     assert any(w.get("brief") == "brief:6#1" for w in out_after_void["waiting"]), out_after_void
+
+    # Finish retro 6#1 and mark loop:已结束 -> exercises _check_closed_label -> _d1(state, close_cid)
+    h.submit_receipt(b6["fq_key"], _receipt_done_md(), workdir=b6["workdir"])
+    h.drain_actions(iss1)
+    out_ended = h.next(iss1)
+    assert out_ended["actions"] == [] and out_ended["waiting"] == [], out_ended
+    assert "loop:已结束" in h.issue_data(iss1)["labels"], h.issue_data(iss1)["labels"]
 
     # --- Issue 2 & Issue 3: 中途收尾 (暂停 / 放弃) MUST be allowed while mainline session is running ---
     for close_result in ("暂停", "放弃"):
