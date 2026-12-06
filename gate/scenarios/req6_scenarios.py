@@ -27,6 +27,7 @@ from gate.scenarios.run_scenarios import (
     FULL_DESIGN_MD,
     OWNER,
     ROLE_PARTNER,
+    ROLE_PATROL,
     Harness,
     _confirm_md,
     _plan_md,
@@ -787,10 +788,155 @@ def scenario_req6_s5_r1_review_regressions_live_cli(h: Harness) -> None:
     assert "正文摘要=" in brief_q2 and "Excel 2013" in brief_q2, brief_q2
 
 
+def scenario_req6_s6_r2_review_regressions_live_cli(h: Harness) -> None:
+    """REQ6-S6: PR #30 R2 审查回归（companion-out 目录写入前原子拦截零远端污染/零 intent 残留、仅改伴随文档触发 design 重审+未合入交付失效且 patrol 零误报、design-convert/design-split 拒绝缩写参数）"""
+    # 1) Blocker 3: `loop design` and `loop receipt` with --companion-out pointing to an existing dir fail cleanly BEFORE any remote write or intent save
+    iss_b3 = h.new_issue("REQ6-S6-伴随文档目录失败零污染")
+    h.record_design(iss_b3, FULL_DESIGN_MD)
+    bad_comp_dir = h.dir / "existing_companion_dir"
+    bad_comp_dir.mkdir()
+    huge_v1 = FULL_DESIGN_MD + "\n## 风险与待定问题\n" + ("超长伴随文档首版内容。" * 150) + "\n"
+    f_huge_v1 = h.write_md("s6_huge_v1", huge_v1)
+    max_limit = str(len(FULL_DESIGN_MD) + 260)
+
+    before_design_iss = h.issue_data(iss_b3)
+    before_body = before_design_iss["body"]
+    before_comment_count = len(before_design_iss["comments"])
+    p_bad_des = h.cli(
+        "design", "--issue", iss_b3, "--file", str(f_huge_v1),
+        "--max-chars", max_limit,
+        "--detail-link", "docs/s6-detail.md",
+        "--companion-out", str(bad_comp_dir),
+        cwd_role=ROLE_PARTNER,
+        expect_ok=False,
+    )
+    assert p_bad_des.returncode == 1, p_bad_des.stderr
+    assert "Traceback" not in p_bad_des.stderr and "已有目录" in p_bad_des.stderr, p_bad_des.stderr
+    after_bad_des_iss = h.issue_data(iss_b3)
+    assert after_bad_des_iss["body"] == before_body, "Failed --companion-out must NOT mutate issue body"
+    assert len(after_bad_des_iss["comments"]) == before_comment_count, "Failed --companion-out must NOT post design comment"
+
+    # Also test `loop receipt --design-file --max-chars --detail-link --companion-out <existing_dir>` -> rc=1, zero remote change, zero intent residue
+    h.record(
+        "plan",
+        iss_b3,
+        _plan_md(
+            1,
+            [("2", "需求规划"), ("3.1", "交付")],
+            gates={"进入需求规划": "自动", "进入阶段交付": "自动"},
+            confirm={"需求设计": "开", "测试期望": "开", "确认开工": "关", "合并进基线": "开"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_b3, _run_md("on"), cwd_role=ROLE_PARTNER)
+    b2 = h.execute_action(h.next(iss_b3)["actions"][0])
+    f_rc_done = h.write_md("s6_rc_done", _receipt_done_md())
+
+    before_rc_iss = h.issue_data(iss_b3)
+    before_rc_body = before_rc_iss["body"]
+    before_rc_comments = len(before_rc_iss["comments"])
+    intents_dir = h.loop_home / "receipt-intents"
+    p_bad_rc = h.cli(
+        "receipt", "--brief", b2["fq_key"], "--file", str(f_rc_done),
+        "--design-file", str(f_huge_v1),
+        "--max-chars", max_limit,
+        "--detail-link", "docs/s6-detail.md",
+        "--companion-out", str(bad_comp_dir),
+        cwd_role=b2["workdir"],
+        expect_ok=False,
+    )
+    assert p_bad_rc.returncode == 1, p_bad_rc.stderr
+    assert "Traceback" not in p_bad_rc.stderr and "已有目录" in p_bad_rc.stderr, p_bad_rc.stderr
+    after_bad_rc_iss = h.issue_data(iss_b3)
+    assert after_bad_rc_iss["body"] == before_rc_body, "Failed receipt --companion-out must NOT mutate issue body"
+    assert len(after_bad_rc_iss["comments"]) == before_rc_comments, "Failed receipt --companion-out must NOT post comments"
+    leftover_intents = list(intents_dir.glob("*.json")) if intents_dir.is_dir() else []
+    assert leftover_intents == [], f"Failed receipt --companion-out must leave zero intents, got {leftover_intents}"
+
+    # Fixing --companion-out to a valid file path succeeds cleanly!
+    good_comp = h.dir / "s6_companion_v1.md"
+    p_ok_rc = h.cli(
+        "receipt", "--brief", b2["fq_key"], "--file", str(f_rc_done),
+        "--design-file", str(f_huge_v1),
+        "--max-chars", max_limit,
+        "--detail-link", "docs/s6-detail.md",
+        "--companion-out", str(good_comp),
+        cwd_role=b2["workdir"],
+    )
+    rc_ok_data = json.loads(p_ok_rc.stdout)
+    assert rc_ok_data["oversized_split"]["was_split"] is True
+    comp_sha_v1 = rc_ok_data["oversized_split"]["companion_sha256"]
+    assert comp_sha_v1 and f"companion_sha256={comp_sha_v1}" in h.issue_data(iss_b3)["body"]
+    assert good_comp.is_file() and "超长伴随文档首版内容。" in good_comp.read_text(encoding="utf-8")
+    h.stop_delivered(b2["fq_key"])
+
+    # Approve 需求设计 and 测试期望, then deliver 3.1#1 (unmerged PR)
+    for act in h.next(iss_b3)["actions"]:
+        ak = h.execute_action(act)["ask_key"]
+        h.record("confirm", iss_b3, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+    b31 = h.drain_auto_open(iss_b3)
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
+    h.ensure_pr(iss_b3, "3.1#1", pr="PR #66", head="6666aaaa7777bbbb")
+
+    folded_v1 = fold_issue(h.issue_data(iss_b3), OWNER)
+    assert folded_v1.design is not None
+    d_hash_v1 = folded_v1.design["design_hash"]
+    te_hash_v1 = folded_v1.design["te_hash"]
+
+    # 2) Blocker 4: Modify ONLY moved companion section (same detail_link & identical 6 required sections) ->
+    #    design_hash changes, te_hash unchanged, loop patrol passes cleanly, triggers 需求设计 re-review & invalidates unmerged 3.1#1!
+    huge_v2 = FULL_DESIGN_MD + "\n## 风险与待定问题\n" + ("超长伴随文档修订二版内容！" * 150) + "\n"
+    f_huge_v2 = h.write_md("s6_huge_v2", huge_v2)
+    good_comp_v2 = h.dir / "s6_companion_v2.md"
+    p_des_v2 = h.cli(
+        "design", "--issue", iss_b3, "--file", str(f_huge_v2),
+        "--max-chars", max_limit,
+        "--detail-link", "docs/s6-detail.md",
+        "--companion-out", str(good_comp_v2),
+        cwd_role=ROLE_PARTNER,
+    )
+    des_v2 = json.loads(p_des_v2.stdout)
+    assert des_v2["design_hash"] != d_hash_v1, des_v2
+    assert des_v2["te_hash"] == te_hash_v1, des_v2
+    assert des_v2["oversized_split"]["companion_sha256"] != comp_sha_v1, des_v2
+    assert good_comp_v2.is_file() and "超长伴随文档修订二版内容！" in good_comp_v2.read_text(encoding="utf-8")
+
+    # `loop patrol` must pass cleanly without any body-tampering alarm (full_hash matches actual issue["body"])
+    p_patrol = h.cli("patrol", "--issue", iss_b3, cwd_role=ROLE_PATROL)
+    assert "正文被" not in p_patrol.stdout and "异常" not in p_patrol.stdout, p_patrol.stdout
+
+    # `loop next` must ask for 需求设计 re-review ONLY (not 测试期望!)
+    next_after_comp = h.next(iss_b3)
+    ask_topics = [a.get("topic") for a in next_after_comp["actions"] if a.get("type") == "记待您确认并敲搭档"]
+    assert ask_topics == ["需求设计"], f"Expected only 需求设计 re-review, got {next_after_comp}"
+    ak_re = h.execute_action(next_after_comp["actions"][0])["ask_key"]
+    assert ak_re.startswith("ask:需求设计:design:v"), ak_re
+    h.record("confirm", iss_b3, _confirm_md(decision="同意"), refs=[ak_re], cwd_role=ROLE_PARTNER)
+
+    # After approving the companion-doc design revision, unmerged 3.1#1 MUST be invalidated and reopened as 3.1#2!
+    next_reopen = h.next(iss_b3)
+    assert next_reopen["actions"][0]["type"] == "开会话" and next_reopen["actions"][0]["unit"] == "3.1" and next_reopen["actions"][0]["attempt"] == 2, next_reopen
+
+    # 3) Note 1: `design-convert` and `design-split` reject abbreviated flags (allow_abbrev=False)
+    abbr_out = h.dir / "abbr_blocked.md"
+    p_ab1 = h.cli(
+        "design-convert", "--file", str(f_huge_v2), "--source-link", "https://wiki.test/s6", "--ou", str(abbr_out),
+        cwd_role=ROLE_PARTNER, expect_ok=False,
+    )
+    assert p_ab1.returncode != 0 and not abbr_out.exists(), p_ab1.stderr
+    p_ab2 = h.cli(
+        "design-split", "--file", str(f_huge_v2), "--max-chars", max_limit, "--detail-link", "docs/s6-detail.md", "--out-b", str(abbr_out),
+        cwd_role=ROLE_PARTNER, expect_ok=False,
+    )
+    assert p_ab2.returncode != 0 and not abbr_out.exists(), p_ab2.stderr
+
+
 REQ6_SCENARIOS = [
     ("REQ6-S1", "5.3 全类型简报渲染与校验（跨仓/阶段4 TE/修复冻结/hints/压缩重读/让位）、回执裁决模板与门铃守卫", scenario_req6_s1_message_templates_and_briefs),
     ("REQ6-S2", "5.8 六项必填、AC↔TE 失配、重复编号/缺列/漏仓、缺项询问（自己补/让 Loop 补）与 D3 阻断放行", scenario_req6_s2_design_validation_mismatch_and_missing_prompt),
     ("REQ6-S3", "5.8 现成文档转换、阶段2回执原子落账、模板优先级覆盖（仓库>个人>默认）与非法覆盖拒收、超长分拆", scenario_req6_s3_convert_template_override_and_oversized_split),
     ("REQ6-S4", "5.8 分摘要精准重审 + 未合入改设计作废全链路（已合入保留、未合入作废沿用-r1与原PR、代码块假标题免疫）", scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation),
     ("REQ6-S5", "PR #30 R1 审查回归：跨仓漏列写入入口校验、design/receipt 超长分拆、升级原样重记免误审、重开简报保原问题", scenario_req6_s5_r1_review_regressions_live_cli),
+    ("REQ6-S6", "PR #30 R2 审查回归：companion-out 目录写入零远端污染/零 intent、仅改伴随文档触发重审与作废且 patrol 通过、禁缩写参数", scenario_req6_s6_r2_review_regressions_live_cli),
 ]

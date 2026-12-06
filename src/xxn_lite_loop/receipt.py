@@ -515,9 +515,13 @@ def cmd_receipt(
                 )
                 if not ok_clean_body:
                     raise ValidationError(f"清理残留回执意图时核对正文摘要失败（{clean_body_err}），拒绝清理（B3/B5）")
+                w_comp = (
+                    write_companion_file(cleanup_bundle.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
+                    if (not cleanup_bundle.is_late and cleanup_bundle.oversized_split is not None)
+                    else None
+                )
                 intent_store.delete(fq_brief)
                 if not cleanup_bundle.is_late and cleanup_bundle.oversized_split is not None:
-                    w_comp = write_companion_file(cleanup_bundle.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
                     print(json.dumps({"url": logged_rc["url"], "status": "已恢复", "oversized_split": {**cleanup_bundle.oversized_split, "companion_out": w_comp}}, ensure_ascii=False))
                 else:
                     print(f"{logged_rc['url']}\t已恢复")
@@ -537,6 +541,7 @@ def cmd_receipt(
                 raise ValidationError(f"检测到无在途意图的孤儿工作会话子评论 {[int(c['id']) for c, _ in existing_partials]}，拒绝洗白写入（B3/R5-S1）")
 
         resend_ready_keys: set[str] = set()
+        written_comp: str | None = None
         if existing_intent is not None:
             own_cids = {int(c["id"]) for c, _ in [*existing_partials, *existing_receipts]}
             base_folded = fold_issue(issue, owner, exclude_comment_ids=own_cids | verified_dups)
@@ -604,11 +609,12 @@ def cmd_receipt(
             if settle_res.all_committed:
                 rc_cid = int(intent["items"][receipt_key]["comment_id"])
                 rc_url = next((str(c.get("url", "")) for c in issue.get("comments", []) if c.get("id") == rc_cid), "")
+                if not planned.is_late and planned.oversized_split is not None:
+                    written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
                 intent_store.delete(fq_brief)
                 _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
                 if not planned.is_late and planned.oversized_split is not None:
-                    w_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
-                    print(json.dumps({"url": rc_url, "status": "已恢复", "oversized_split": {**planned.oversized_split, "companion_out": w_comp}}, ensure_ascii=False))
+                    print(json.dumps({"url": rc_url, "status": "已恢复", "oversized_split": {**planned.oversized_split, "companion_out": written_comp}}, ensure_ascii=False))
                 else:
                     print(f"{rc_url}\t已恢复")
                 return 0
@@ -620,6 +626,8 @@ def cmd_receipt(
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=full_folded,
                 brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=is_late,
             )
+            if not planned.is_late and planned.oversized_split is not None:
+                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
             pre_max = max((int(c["id"]) for c in issue.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)), default=0)
             intent = _build_new_intent(
                 fq_brief=fq_brief, issue_ref=issue_ref, issue_title=str(issue.get("title") or ""), unit_id=unit_id,
@@ -748,6 +756,8 @@ def cmd_receipt(
 
         if was_resumed:
             _recheck_stop_trigger_before_commit(sealing_terminal=False)
+            if not planned.is_late and planned.oversized_split is not None:
+                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
 
         if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
             if _sha256_text(str(issue.get("body") or "")) != planned.target_body_sha256:
@@ -970,8 +980,7 @@ def cmd_receipt(
         _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
         rc_url_final = str(terminal_comment["url"]) if terminal_comment is not None else ""
         if not planned.is_late and planned.oversized_split is not None:
-            w_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
-            print(json.dumps({"url": rc_url_final, "status": "新记", "oversized_split": {**planned.oversized_split, "companion_out": w_comp}}, ensure_ascii=False))
+            print(json.dumps({"url": rc_url_final, "status": "新记", "oversized_split": {**planned.oversized_split, "companion_out": written_comp}}, ensure_ascii=False))
         else:
             print(f"{rc_url_final}\t新记")
         return 0

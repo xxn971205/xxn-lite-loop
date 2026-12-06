@@ -20,6 +20,7 @@ from .design_doc import (
     validate_converted_design,
     validate_design_doc,
     write_companion_file,
+    write_text_file_atomic,
 )
 from .messages import (
     load_template,
@@ -142,10 +143,7 @@ def cmd_design_convert(args: argparse.Namespace) -> int:
 
     out_path_str: str | None = None
     if out_arg:
-        out_path = Path(out_arg)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(final_md, encoding="utf-8")
-        out_path_str = str(out_path)
+        out_path_str = write_text_file_atomic(final_md, out_arg, label="转换后的设计文档")
 
     payload: dict[str, Any] = {
         "ok": final_validation.ok and not conv_errors,
@@ -183,10 +181,7 @@ def cmd_design_split(args: argparse.Namespace) -> int:
 
     out_body_str: str | None = None
     if out_body_arg:
-        p_body = Path(out_body_arg)
-        p_body.parent.mkdir(parents=True, exist_ok=True)
-        p_body.write_text(split.issue_body, encoding="utf-8")
-        out_body_str = str(p_body)
+        out_body_str = write_text_file_atomic(split.issue_body, out_body_arg, label="分拆正文文档")
 
     out_companion_str: str | None = None
     if out_companion_arg and split.was_split and split.companion_doc:
@@ -198,6 +193,7 @@ def cmd_design_split(args: argparse.Namespace) -> int:
         "file": str(file_path),
         "was_split": split.was_split,
         "detail_link": split.detail_link,
+        "companion_sha256": split.companion_sha256,
         "moved_sections": list(split.moved_sections),
         "out_body": out_body_str,
         "out_companion": out_companion_str,

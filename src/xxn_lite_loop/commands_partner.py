@@ -637,8 +637,9 @@ def cmd_design(
         }
         body_msg = f"更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
 
-        # Atomicity: dry-run validate + acquire write-log lock BEFORE mutating issue["body"]!
+        # Atomicity: dry-run validate + write companion file BEFORE mutating issue["body"]!
         record_entry(forge, config, args.issue, "design", fields, body_msg, cwd=cwd, dry_run=True, write_log=wl_store)
+        written_comp = write_companion_file(prep.companion_doc, companion_out, cwd=cwd)
 
         with wl_store.write_session():
             forge.update_issue(args.issue, body=prep.content)
@@ -649,7 +650,6 @@ def cmd_design(
             except ForgeError as exc:
                 raise_stage_b_partial_remote_error(args.issue, [], exc, mutated_body=True)
 
-        written_comp = write_companion_file(prep.companion_doc, companion_out, cwd=cwd)
         sync_warn = _try_nonfatal_sync(forge, args.issue, owner)
         out: dict[str, Any] = {
             "url": res["url"], "key": res["key"], "hash": full_hash,

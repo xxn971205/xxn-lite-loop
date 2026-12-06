@@ -37,14 +37,31 @@ _TE_ID_RE = re.compile(r"\bTE-([1-9]\d*)\b")
 _TE_ZERO_RE = re.compile(r"\bTE-0\b")
 _STAGE_ID_RE = re.compile(r"\bS-([1-9]\d*)\b")
 _STAGE_ZERO_RE = re.compile(r"\bS-0\b")
-_REPO_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)(?![A-Za-z0-9_./-])")
+_REPO_PATH_CORE = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+"
+_REPO_PATH_RE = re.compile(rf"(?<![A-Za-z0-9_./:-])({_REPO_PATH_CORE})(?![A-Za-z0-9_./-])")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_MAIN_REPO_MARK_RE = re.compile(
-    r"(?:主仓库|主仓|(?<![A-Za-z0-9_])(?:main|primary)(?![A-Za-z0-9_]))",
+_MAIN_REPO_TERM = r"(?:主仓库|主仓|main(?:\s*repo(?:sitory)?)?|primary(?:\s*repo(?:sitory)?)?)"
+_MAIN_REPO_ROLE_CELL_RE = re.compile(rf"^{_MAIN_REPO_TERM}$", re.IGNORECASE)
+_NON_MAIN_REPO_ROLE_RE = re.compile(
+    r"^(?:参与仓库|参与仓|辅仓库|辅仓|从仓库|从仓|副仓库|副仓|关联仓库|关联仓)(?:\b|[\s:：，,（(]|$)"
+)
+_MAIN_REPO_KV_RE = re.compile(
+    rf"(?<![A-Za-z0-9_非]){_MAIN_REPO_TERM}[\s*_`~]*[:：][\s*_`~]*({_REPO_PATH_CORE})(?![A-Za-z0-9_./-])",
+    re.IGNORECASE,
+)
+_MAIN_REPO_PAREN_SUFFIX_RE = re.compile(
+    rf"^[\s*_`~]*[（(]\s*[*_`~]*{_MAIN_REPO_TERM}(?![A-Za-z0-9_])[*_`~]*"
+    r"(?!\s*(?:待定|未定|待确认|调用|触发|tbd|todo))"
+    r"(?:\s*[）)]|\s*[，,、;；/](?!\s*(?:待定|未定|待确认|tbd|todo)))",
+    re.IGNORECASE,
+)
+_MAIN_REPO_SEP_SUFFIX_RE = re.compile(
+    rf"^[\s*_`~]*(?:\s*[:：]\s*|\s+[-—–]+\s+|\s*[-—–]\s+)[*_`~]*{_MAIN_REPO_TERM}(?![A-Za-z0-9_])[*_`~]*"
+    r"(?!\s*[:：]?\s*(?:待定|未定|待确认|调用|触发|tbd|todo))(?:\s*$|\s*[，,。；;、|（(])",
     re.IGNORECASE,
 )
 _TE_ENV_WORD_RE = re.compile(
-    r"(?:单元测试|单测|测试环境|集成测试|端到端|回归测试|联调环境|开发环境|沙箱|灰度|预发|线上|本地|"
+    r"(?:单元测试|单测|测试环境|集成测试|端到端|回归测试|联调环境|开发环境|沙箱|灰度环境|灰度|预发环境|预发|线上环境|线上验证|本地测试|本地环境|"
     r"(?<![A-Za-z0-9_])(?:e2e|ci|cd|staging|prod|production|test|unit|local|integration)(?![A-Za-z0-9_]))",
     re.IGNORECASE,
 )
@@ -303,11 +320,21 @@ def _is_pipe_separator(cells: list[str]) -> bool:
     return bool(cells) and all(bool(_PIPE_SEP_CELL_RE.fullmatch(c.strip())) for c in cells)
 
 
+def _structured_label_pattern(labels: Sequence[str]) -> re.Pattern[str]:
+    ordered = sorted(labels, key=len, reverse=True)
+    joined = "|".join(re.escape(lb) for lb in ordered)
+    return re.compile(rf"({joined})\s*[:：]\s*(.*?)(?=(?:[。；;\n]|(?:{joined})\s*[:：]|\Z))")
+
+
 def _extract_structured_labels(text: str, labels: Sequence[str]) -> list[tuple[str, str]]:
     """Extract ordered `(label, value)` pairs for `标签：值` patterns in a list item."""
-    joined = "|".join(re.escape(lb) for lb in labels)
-    pat = re.compile(rf"({joined})\s*[:：]\s*(.*?)(?=(?:[。；;\n]|(?:{joined})\s*[:：]|\Z))")
+    pat = _structured_label_pattern(labels)
     return [(m.group(1), m.group(2).strip(" ，,。；;")) for m in pat.finditer(text)]
+
+
+def _strip_structured_labels(text: str, labels: Sequence[str]) -> str:
+    """Remove all matched `标签：值` spans (including empty/placeholder ones) so fallback checks only inspect unlabeled clauses."""
+    return _structured_label_pattern(labels).sub(" ", text)
 
 
 def _check_structured_labels(text: str, labels: Sequence[str], item_tag: str, errors: list[str]) -> tuple[bool, dict[str, str]]:
@@ -329,15 +356,50 @@ def _stage_list_item_has_task(rest: str, valid_labels: dict[str, str]) -> bool:
         return True
     if re.search(r"任务\s*[:：]", rest):
         return False
-    rem = re.sub(
-        r"(?:完成判定|判定|涉及仓库|仓库)\s*[:：]\s*.*?(?=(?:[。；;\n]|(?:任务|完成判定|判定|涉及仓库|仓库)\s*[:：]|\Z))",
-        "",
-        rest,
-    )
+    rem = _strip_structured_labels(rest, ("完成判定", "判定", "涉及仓库", "仓库"))
     rem = re.sub(r"^\s*(?:阶段\s*)?\d+(?:\.\d+)?(?:\s*[。，,、；;：:|\-]\s*|\s+|$)", "", rem)
     rem = _REPO_PATH_RE.sub("", _URL_RE.sub("", rem))
     rem = rem.strip(" ，,。；;：:|\t-/")
     return bool(rem) and not _is_placeholder(rem)
+
+
+def _line_declares_main_repo(cleaned_ln: str, line_repos: list[str]) -> bool:
+    """Return True only when a line explicitly binds a valid repo path to the main/primary repo role."""
+    if not line_repos:
+        return False
+    repo_set = set(line_repos)
+
+    if _is_pipe_table_line(cleaned_ln):
+        cells = _split_pipe_row(cleaned_ln)
+        if _is_pipe_separator(cells):
+            return False
+        plain_cells = [re.sub(r"[*_`~]", "", c).strip() for c in cells]
+        if any(_NON_MAIN_REPO_ROLE_RE.match(pc) for pc in plain_cells):
+            return False
+        repo_col_idxs = [i for i, c in enumerate(cells) if _REPO_PATH_RE.search(c)]
+        role_col_idxs = [i for i, pc in enumerate(plain_cells) if _MAIN_REPO_ROLE_CELL_RE.fullmatch(pc)]
+        if any(ri != ci for ri in repo_col_idxs for ci in role_col_idxs):
+            return True
+        targets = cells
+    else:
+        targets = [cleaned_ln]
+
+    for seg in targets:
+        for m_kv in _MAIN_REPO_KV_RE.finditer(seg):
+            if m_kv.group(1).strip(".") in repo_set:
+                return True
+
+        lead = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s*", "", seg)
+        lead_plain = re.sub(r"[*_`~]", "", lead).strip()
+        if _NON_MAIN_REPO_ROLE_RE.match(lead_plain):
+            continue
+        for m_rp in _REPO_PATH_RE.finditer(seg):
+            if m_rp.group(1).strip(".") not in repo_set:
+                continue
+            tail = seg[m_rp.end() :]
+            if _MAIN_REPO_PAREN_SUFFIX_RE.match(tail) or _MAIN_REPO_SEP_SUFFIX_RE.match(tail):
+                return True
+    return False
 
 
 def validate_design_doc(
@@ -531,8 +593,16 @@ def validate_design_doc(
                 if not any(k in valid_labels for k in ("期望结果", "期望", "预期结果", "预期")):
                     missing_elems.append("期望结果")
                 has_where_label = any(k in valid_labels for k in ("在哪测", "测试环境", "环境"))
-                if not has_where_label and not _TE_ENV_WORD_RE.search(rest):
-                    missing_elems.append("在哪测")
+                explicit_where_label = bool(re.search(r"(?:在哪测|测试环境|环境)\s*[:：]", rest))
+                if not has_where_label:
+                    if explicit_where_label:
+                        missing_elems.append("在哪测")
+                    else:
+                        unlabeled_te = _strip_structured_labels(rest, _TE_LABELS)
+                        unlabeled_te = re.sub(r"关联\s*(?:AC-\d+(?:\s*[,，、/]\s*AC-\d+)*)", " ", unlabeled_te)
+                        unlabeled_te = _AC_ID_RE.sub(" ", _AC_ZERO_RE.sub(" ", unlabeled_te))
+                        if not _TE_ENV_WORD_RE.search(unlabeled_te):
+                            missing_elems.append("在哪测")
                 if missing_elems:
                     te_ok = False
                     errors.append(f"测试期望 {te_id} 列表项缺少语义要素：{missing_elems}")
@@ -626,8 +696,15 @@ def validate_design_doc(
                 if not _stage_list_item_has_task(rest, valid_labels):
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 列表项缺少非空任务描述")
-                has_done_when = "完成判定" in rest or "判定" in rest
-                has_repo = "仓库" in rest or bool(_REPO_PATH_RE.search(_URL_RE.sub("", rest)))
+                has_done_when = any(k in valid_labels for k in ("完成判定", "判定"))
+                explicit_repo_label = bool(re.search(r"(?:涉及仓库|仓库)\s*[:：]", rest))
+                if any(k in valid_labels for k in ("涉及仓库", "仓库")):
+                    has_repo = True
+                elif explicit_repo_label:
+                    has_repo = False
+                else:
+                    unlabeled_stage = _URL_RE.sub(" ", _strip_structured_labels(rest, _STAGE_LABELS))
+                    has_repo = bool(_REPO_PATH_RE.search(unlabeled_stage))
                 if not has_done_when or not has_repo:
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 列表项必须写明完成判定及涉及仓库")
@@ -663,7 +740,7 @@ def validate_design_doc(
                     line_repos.append(rp)
                     if rp not in extracted_repos:
                         extracted_repos.append(rp)
-            if line_repos and _MAIN_REPO_MARK_RE.search(_REPO_PATH_RE.sub("", cleaned_ln)):
+            if _line_declares_main_repo(cleaned_ln, line_repos):
                 has_main_repo_mark = True
         if not extracted_repos:
             repos_ok = False

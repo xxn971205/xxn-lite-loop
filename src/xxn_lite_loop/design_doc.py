@@ -17,6 +17,7 @@ from .design_convert import (
     validate_converted_design,
     validate_design_template_text,
     write_companion_file,
+    write_text_file_atomic,
 )
 from .design_validate import (
     REQUIRED_DESIGN_SECTIONS,
@@ -82,4 +83,5 @@ __all__ = [
     "validate_design_doc",
     "validate_design_template_text",
     "write_companion_file",
+    "write_text_file_atomic",
 ]

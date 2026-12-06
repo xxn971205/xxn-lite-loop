@@ -302,7 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--repos")
     p_dc.add_argument("--json", action="store_true")
 
-    p_dv = sub.add_parser("design-convert")
+    p_dv = sub.add_parser("design-convert", allow_abbrev=False)
     p_dv.add_argument("--file", required=True)
     p_dv.add_argument("--source-link", dest="source_link", required=True)
     p_dv.add_argument("--title")
@@ -315,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dv.add_argument("--companion-out", dest="companion_out")
     p_dv.add_argument("--json", action="store_true")
 
-    p_ds = sub.add_parser("design-split")
+    p_ds = sub.add_parser("design-split", allow_abbrev=False)
     p_ds.add_argument("--file", required=True)
     p_ds.add_argument("--max-chars", dest="max_chars", type=int, required=True)
     p_ds.add_argument("--detail-link", dest="detail_link", required=True)

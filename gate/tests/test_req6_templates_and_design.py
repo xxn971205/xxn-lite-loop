@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -695,6 +696,189 @@ S-1 | 实现导出与脱敏 | 单测通过、评审无阻塞 | org/demo
             "【Loop】订单导出·3.1：回执已记，见 <>（请先读 Git 再行动）",
         ):
             self.assertNotEqual(messages.validate_bell_message(bad_bell), [], bad_bell)
+
+    def test_r2_blocker1_te_and_stage_list_items_do_not_misread_labeled_values(self) -> None:
+        # 1) TE list item: keyword "本地" inside `场景：` or unlabeled "本地时区" must NOT satisfy `在哪测`
+        for bad_te in (
+            "- TE-1: 场景：本地时区切换。步骤：运行检查。期望：通过。关联 AC-1。",
+            "- TE-1: 场景：切换。步骤：运行检查。期望：通过。本地时区生效，关联 AC-1。",
+            "- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。测试环境：待定。关联 AC-1。",
+            "- TE-1: 场景：第一阶段。步骤：在测试环境运行检查。期望：通过。关联 AC-1。",
+        ):
+            doc = EXPLORE_STYLE_DESIGN.replace(
+                "- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。测试环境，关联 AC-1。",
+                bad_te,
+            )
+            rep = design_doc.validate_design_doc(doc)
+            self.assertIn("测试期望", rep.missing, f"Should reject TE item: {bad_te!r}")
+
+        for ok_te in (
+            "- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。测试环境，关联 AC-1。",
+            "- TE-1: 场景：本地时区切换。步骤：运行检查。期望：通过。本地测试，关联 AC-1。",
+            "- TE-1: 场景：本地时区切换。步骤：运行检查。期望：通过。在哪测：本地环境。关联 AC-1。",
+        ):
+            doc = EXPLORE_STYLE_DESIGN.replace(
+                "- TE-1: 场景：第一阶段。步骤：运行检查。期望：通过。测试环境，关联 AC-1。",
+                ok_te,
+            )
+            rep = design_doc.validate_design_doc(doc)
+            self.assertTrue(rep.ok, f"Should accept TE item {ok_te!r}, got {rep.errors}")
+
+        # 2) Stage list item: words "仓库"/"判定" or repo path inside `任务：` must NOT satisfy `完成判定`/`仓库`
+        for bad_stage in (
+            "- S-1: 任务：核对仓库权限和判定规则",
+            "- S-1: 任务：更新 xiet0104/demo 的配置。完成判定：检查通过。",
+            "- S-1: 任务：更新配置。完成判定：检查通过。仓库：待定。xiet0104/demo",
+            "- S-1: 任务：核对判定规则。仓库：xiet0104/demo。",
+        ):
+            doc = EXPLORE_STYLE_DESIGN.replace(
+                "- S-1: 3.1。任务：提交第一阶段。完成判定：检查通过。仓库：xiet0104/demo。",
+                bad_stage,
+            )
+            rep = design_doc.validate_design_doc(doc)
+            self.assertIn("阶段拆分", rep.missing, f"Should reject stage item: {bad_stage!r}")
+
+        for ok_stage in (
+            "- S-1: 3.1。任务：提交第一阶段。完成判定：检查通过。仓库：xiet0104/demo。",
+            "- S-1: 任务：更新配置。完成判定：检查通过。xiet0104/demo。",
+        ):
+            doc = EXPLORE_STYLE_DESIGN.replace(
+                "- S-1: 3.1。任务：提交第一阶段。完成判定：检查通过。仓库：xiet0104/demo。",
+                ok_stage,
+            )
+            rep = design_doc.validate_design_doc(doc)
+            self.assertTrue(rep.ok, f"Should accept stage item {ok_stage!r}, got {rep.errors}")
+
+    def test_r2_blocker2_main_repo_requires_explicit_binding(self) -> None:
+        for bad_repo in (
+            "- 参与仓：xiet0104/demo（由主仓调用，主仓待定）",
+            "- xiet0104/demo（主仓待定）",
+            "- xiet0104/demo（主仓 待定）",
+            "- xiet0104/demo（主仓调用）",
+            "- 主仓：待定\n- 参与仓：xiet0104/demo",
+            "- domain: xiet0104/demo",
+            "| 仓库 | 角色 |\n| --- | --- |\n| xiet0104/demo | 参与仓（由主仓调用） |",
+            "| 仓库 | 角色 |\n| --- | --- |\n| xiet0104/demo | 主仓待定 |",
+        ):
+            doc = EXPLORE_STYLE_DESIGN.replace("- 主仓库：xiet0104/demo", bad_repo)
+            rep = design_doc.validate_design_doc(doc)
+            self.assertFalse(rep.ok, f"Should reject main repo binding: {bad_repo!r}")
+            self.assertIn("涉及仓库", rep.missing, f"Missing 涉及仓库 expected for: {bad_repo!r}")
+
+        for ok_repo in (
+            "- 主仓：xiet0104/demo",
+            "- 主仓库：xiet0104/demo",
+            "- **主仓**：`xiet0104/demo`",
+            "- xiet0104/demo（主仓）",
+            "- xiet0104/demo (primary)",
+            "- xiet0104/demo：主仓库",
+            "- xiet0104/demo - main",
+            "| 仓库 | 角色 |\n| --- | --- |\n| xiet0104/demo | 主仓 |",
+            "| 角色 | 仓库 |\n| --- | --- |\n| 主仓 | xiet0104/demo |",
+        ):
+            doc = EXPLORE_STYLE_DESIGN.replace("- 主仓库：xiet0104/demo", ok_repo)
+            rep = design_doc.validate_design_doc(doc)
+            self.assertTrue(rep.ok, f"Should accept main repo binding {ok_repo!r}, got {rep.errors}")
+
+    def test_r2_blocker3_and_note1_offline_cli_dir_output_and_no_abbrev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_home = root / "empty-home"
+            empty_home.mkdir()
+            existing_dir = root / "already-a-dir"
+            existing_dir.mkdir()
+            raw_big = VALID_DESIGN_PIPE_WITH_SEP + "\n## 附录长文\n" + ("超长说明细节。" * 150) + "\n"
+            src_f = root / "big_prd.md"
+            src_f.write_text(raw_big, encoding="utf-8")
+            env = {**os.environ, "XXN_LOOP_HOME": str(empty_home), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            env.pop("LOOP_STORE", None)
+            env.pop("LOOP_CONFIG", None)
+
+            # Existing dir passed to --out / --companion-out / --out-body / --out-companion -> clean rc=1, no traceback
+            for argv in (
+                ["design-convert", "--file", str(src_f), "--source-link", "https://wiki.test/1", "--out", str(existing_dir)],
+                [
+                    "design-convert", "--file", str(src_f), "--source-link", "https://wiki.test/1",
+                    "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
+                    "--detail-link", "docs/detail.md", "--companion-out", str(existing_dir),
+                ],
+                [
+                    "design-split", "--file", str(src_f),
+                    "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
+                    "--detail-link", "docs/detail.md", "--out-body", str(existing_dir),
+                ],
+                [
+                    "design-split", "--file", str(src_f),
+                    "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
+                    "--detail-link", "docs/detail.md", "--out-companion", str(existing_dir),
+                ],
+            ):
+                p = subprocess.run(
+                    [sys.executable, "-m", "xxn_lite_loop", *argv],
+                    cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(p.returncode, 1, f"{argv}: {p.stdout}\n{p.stderr}")
+                self.assertNotIn("Traceback", p.stderr, p.stderr)
+                self.assertIn("已有目录", p.stderr, p.stderr)
+
+            # Note 1: abbreviated flags rejected by argparse (non-zero, zero file writes)
+            abbr_target = root / "should_not_exist.md"
+            for abbr_argv in (
+                ["design-convert", "--file", str(src_f), "--source-link", "https://wiki.test/1", "--ou", str(abbr_target)],
+                [
+                    "design-convert", "--file", str(src_f), "--source-link", "https://wiki.test/1",
+                    "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
+                    "--detail-link", "docs/detail.md", "--comp", str(abbr_target),
+                ],
+                [
+                    "design-split", "--file", str(src_f),
+                    "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
+                    "--detail-link", "docs/detail.md", "--out-b", str(abbr_target),
+                ],
+                [
+                    "design-split", "--file", str(src_f),
+                    "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
+                    "--detail-link", "docs/detail.md", "--out-c", str(abbr_target),
+                ],
+            ):
+                p_ab = subprocess.run(
+                    [sys.executable, "-m", "xxn_lite_loop", *abbr_argv],
+                    cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertNotEqual(p_ab.returncode, 0, f"Abbreviated flag should fail: {abbr_argv}")
+                self.assertFalse(abbr_target.exists(), f"Abbreviated flag must not write file: {abbr_argv}")
+
+    def test_r2_blocker4_companion_change_updates_design_hash_keeps_te_hash(self) -> None:
+        doc_v1 = VALID_DESIGN_PIPE_WITH_SEP + "\n## 风险与待定问题\n" + ("伴随文档初版风险说明。" * 80) + "\n"
+        doc_v2 = VALID_DESIGN_PIPE_WITH_SEP + "\n## 风险与待定问题\n" + ("伴随文档修订风险说明！" * 80) + "\n"
+        limit = len(VALID_DESIGN_PIPE_WITH_SEP) + 260
+
+        p1 = design_doc.prepare_design_submission(doc_v1, max_chars=limit, detail_link="docs/detail.md")
+        p1_repeat = design_doc.prepare_design_submission(
+            doc_v1,
+            prev_design={"hash": p1.full_hash, "design_hash": p1.design_hash, "te_hash": p1.te_hash},
+            max_chars=limit,
+            detail_link="docs/detail.md",
+        )
+        p2 = design_doc.prepare_design_submission(
+            doc_v2,
+            prev_design={"hash": p1.full_hash, "design_hash": p1.design_hash, "te_hash": p1.te_hash},
+            max_chars=limit,
+            detail_link="docs/detail.md",
+        )
+
+        self.assertIsNotNone(p1.oversized_split)
+        self.assertIsNotNone(p2.oversized_split)
+        assert p1.oversized_split is not None and p2.oversized_split is not None
+        self.assertEqual(p1.full_hash, hashlib.sha256(p1.content.encode("utf-8")).hexdigest()[:12])
+        self.assertEqual(p2.full_hash, hashlib.sha256(p2.content.encode("utf-8")).hexdigest()[:12])
+        # Identical resubmit keeps hashes completely stable
+        self.assertEqual((p1_repeat.full_hash, p1_repeat.design_hash, p1_repeat.te_hash), (p1.full_hash, p1.design_hash, p1.te_hash))
+        # Modifying only moved companion section changes companion_sha256, full_hash, and design_hash, while preserving te_hash
+        self.assertNotEqual(p1.oversized_split["companion_sha256"], p2.oversized_split["companion_sha256"])
+        self.assertNotEqual(p1.full_hash, p2.full_hash)
+        self.assertNotEqual(p1.design_hash, p2.design_hash)
+        self.assertEqual(p1.te_hash, p2.te_hash)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ6-S3",
         "REQ6-S4",
         "REQ6-S5",
+        "REQ6-S6",
     }
 )
 

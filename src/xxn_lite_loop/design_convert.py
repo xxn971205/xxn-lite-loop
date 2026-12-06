@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +75,7 @@ class OversizedDesignSplit:
     moved_sections: list[str]
     detail_link: str
     validation: DesignValidationReport
+    companion_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +84,7 @@ class OversizedDesignSplit:
             "companion_doc": self.companion_doc,
             "moved_sections": list(self.moved_sections),
             "detail_link": self.detail_link,
+            "companion_sha256": self.companion_sha256,
             "validation": self.validation.to_dict(),
         }
 
@@ -268,23 +272,30 @@ def split_oversized_design_doc(
 
     preamble, ordered_sections = parse_markdown_sections_ordered(content)
     required_set = set(REQUIRED_DESIGN_SECTIONS)
-    kept_parts: list[str] = []
-    if preamble:
-        kept_parts.append(preamble)
-    kept_parts.append(f"> 详细设计长文（基线分支伴随文档）：{link_clean}")
-
     companion_parts: list[str] = [f"# 详细设计补充文档（原文分拆）\n\n> 对应精简正文链接：{link_clean}"]
     moved_sections: list[str] = []
+    required_blocks: list[str] = []
     for raw_h, canon_h, body in ordered_sections:
         block = f"## {raw_h}\n{body}".strip()
         if canon_h in required_set:
-            kept_parts.append(block)
+            required_blocks.append(block)
         else:
             moved_sections.append(canon_h)
             companion_parts.append(block)
 
-    issue_body = "\n\n".join(kept_parts).rstrip() + "\n"
     companion_doc = "\n\n".join(companion_parts).rstrip() + "\n" if moved_sections else ""
+    companion_hash = hashlib.sha256(companion_doc.encode("utf-8")).hexdigest()[:12] if companion_doc else ""
+
+    kept_parts: list[str] = []
+    if preamble:
+        kept_parts.append(preamble)
+    if companion_hash:
+        kept_parts.append(f"> 详细设计长文（基线分支伴随文档）：{link_clean}（companion_sha256={companion_hash}）")
+    else:
+        kept_parts.append(f"> 详细设计长文（基线分支伴随文档）：{link_clean}")
+    kept_parts.extend(required_blocks)
+
+    issue_body = "\n\n".join(kept_parts).rstrip() + "\n"
     validation = validate_design_doc(issue_body, expected_repos=expected_repos)
     if len(issue_body) > max_chars:
         raise ValidationError(
@@ -298,6 +309,7 @@ def split_oversized_design_doc(
         moved_sections=moved_sections,
         detail_link=link_clean,
         validation=validation,
+        companion_sha256=companion_hash,
     )
 
 
@@ -322,14 +334,43 @@ def resolve_companion_path(raw_path: str | None, cwd: str | Path | None = None) 
     return Path(cwd) / p
 
 
+def write_text_file_atomic(
+    content: str,
+    raw_path: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    label: str = "输出文件",
+) -> str:
+    """Atomically write UTF-8 text to `raw_path` (temp file + fsync + os.replace); map dir/OSError to ValidationError."""
+    out_p = resolve_companion_path(str(raw_path), cwd=cwd)
+    assert out_p is not None
+    if out_p.exists() and out_p.is_dir():
+        raise ValidationError(f"{label}输出路径指向已有目录，无法写入：{out_p}")
+    tmp_path: str | None = None
+    try:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_p)
+        tmp_path = None
+    except OSError as exc:
+        raise ValidationError(f"写入{label}失败（{out_p}）：{exc}") from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return str(out_p)
+
+
 def write_companion_file(companion_doc: str | None, companion_out: str | None, *, cwd: str | Path | None = None) -> str | None:
     if not companion_doc or not companion_out:
         return None
-    out_p = resolve_companion_path(companion_out, cwd=cwd)
-    assert out_p is not None
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(companion_doc, encoding="utf-8")
-    return str(out_p)
+    return write_text_file_atomic(companion_doc, companion_out, cwd=cwd, label="伴随文档")
 
 
 def prepare_design_submission(
@@ -366,6 +407,7 @@ def prepare_design_submission(
                 "detail_link": sp.detail_link,
                 "moved_sections": list(sp.moved_sections),
                 "companion_out": str(resolved_out) if resolved_out is not None else None,
+                "companion_sha256": sp.companion_sha256,
                 "original_chars": len(content),
                 "issue_body_chars": len(sp.issue_body),
             }
