@@ -3476,6 +3476,227 @@ class PR3CHardeningContract(unittest.TestCase):
         check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
                           {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"key":"receipt:1#1"})},"test")
 
+    def test_R2_B1_known_pr_repo_snapshot_lookup_and_explicit_baseline_branch(self):
+        # 1) known_pr_id exists ONLY in __repo_prs__ (missing from issue-level pre_prs)
+        #    Both reset: true and redo MUST reject unclosed PR without warning (I5),
+        #    and narrow scope so unrelated open PR on same branch is untouched.
+        for mode in ("reset","redo"):
+            with self.subTest(mode=mode):
+                f=self.fixture(); f.plan(["3.1"])
+                b1=f.brief("3.1",1); b1["branch"]="loopwork/o+repo-1-3.1-r1"
+                f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b1,ensure_ascii=False)+" -->"
+                f.receipt("3.1",1,status="卡住",stop=True)
+                f.add("confirm",f"confirm:自动:合并进基线:3.1#1:{hashlib.sha256(b'o/repo#801').hexdigest()[:8]}:{'a'*8}",
+                      "3.1",1,by="偏好",topic="合并进基线",decision="同意",pr="o/repo#801",head="a"*40)
+                known_repo_pr={"pr":"o/repo#801","repo":"o/repo","state":"open","merged":False,"head":"a"*40,
+                               "head_branch":b1["branch"],"base_branch":"loop/o+repo-1-main"}
+                unrelated_repo_pr={"pr":"o/repo#802","repo":"o/repo","state":"open","merged":False,"head":"b"*40,
+                                   "head_branch":b1["branch"],"base_branch":"loop/o+repo-1-main"}
+                if mode=="reset":
+                    f.add("confirm","confirm:reset:3.1#1","3.1",1,decision="拒绝",reset=True)
+                else:
+                    f.plan(["3.1"],2,redo=["3.1"])
+                b2=f.brief("3.1",2); b2["branch"]="loopwork/o+repo-1-3.1-r2"
+                f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b2,ensure_ascii=False)+" -->"
+                pre_prs={f.ref:{},"__repo_prs__":{"o/repo":[dict(known_repo_pr),dict(unrelated_repo_pr)]}}
+                post_open={f.ref:{},"__repo_prs__":{"o/repo":[dict(known_repo_pr),dict(unrelated_repo_pr)]}}
+                self.bad("I5",lambda:f.write(b2,["loop","brief","--action",f"open:{f.ref}:3.1#2"],f.directory(role="调度"),
+                                             {"pre_prs":pre_prs,"post_prs":post_open}))
+                post_closed={f.ref:{},"__repo_prs__":{"o/repo":[dict(known_repo_pr,state="closed"),dict(unrelated_repo_pr)]}}
+                f.write(b2,["loop","brief","--action",f"open:{f.ref}:3.1#2"],f.directory(role="调度"),
+                        {"pre_prs":pre_prs,"post_prs":post_closed})
+                f.write(b2,["loop","brief","--action",f"open:{f.ref}:3.1#2"],f.directory(role="调度"),
+                        {"pre_prs":pre_prs,"post_prs":post_open,"obsolete_pr_close_warnings":[{"repo":"o/repo","pr":"o/repo#801","stage":"close"}]})
+
+        # 2) Explicit baseline_branch on issue: closes PR #901 targeting -release while keeping -main PR #902 open
+        g=self.fixture(); g.issue["baseline_branch"]="loop/o+repo-1-release"
+        g.plan(["3.1"])
+        gb1=g.brief("3.1",1); gb1["branch"]="loopwork/o+repo-1-3.1-r1"
+        g.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(gb1,ensure_ascii=False)+" -->"
+        g.receipt("3.1",1,status="卡住",stop=True)
+        pr_release={"pr":"o/repo#901","repo":"o/repo","state":"open","merged":False,"head":"1"*40,
+                    "head_branch":gb1["branch"],"base_branch":"loop/o+repo-1-release"}
+        pr_main={"pr":"o/repo#902","repo":"o/repo","state":"open","merged":False,"head":"2"*40,
+                 "head_branch":gb1["branch"],"base_branch":"loop/o+repo-1-main"}
+        g.plan(["3.1"],2,redo=["3.1"])
+        gb2=g.brief("3.1",2); gb2["branch"]="loopwork/o+repo-1-3.1-r2"
+        g.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(gb2,ensure_ascii=False)+" -->"
+        g_pre={g.ref:{},"__repo_prs__":{"o/repo":[dict(pr_release),dict(pr_main)]}}
+        # Leaving #901 open without warning -> MUST fail I5 (even if #902 is closed!)
+        g_post_wrong={g.ref:{},"__repo_prs__":{"o/repo":[dict(pr_release),dict(pr_main,state="closed")]}}
+        self.bad("I5",lambda:g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                                     {"pre_prs":g_pre,"post_prs":g_post_wrong}))
+        # Closing #901 while keeping #902 open -> MUST pass!
+        g_post_right={g.ref:{},"__repo_prs__":{"o/repo":[dict(pr_release,state="closed"),dict(pr_main)]}}
+        g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                {"pre_prs":g_pre,"post_prs":g_post_right})
+
+    def test_R2_B2_stripping_loop_v1_marker_on_inflight_comment_blocked_in_next_and_patrol(self):
+        # 1) landed_unlogged child review stripped of loop:v1 marker -> next waiting fails I4, patrol empty fails I1
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.host("3.1"); pre_max=f.i
+        self._log_issue_comments(f)
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); rev_cid=f.i
+        self._write_intent(
+            f,"3.1",1,pre_max=pre_max,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+            items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":rev_cid},"receipt:3.1#1":{"state":"unsent"}},
+        )
+        f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")]))
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test")
+        # Platform edit removes <!-- loop:v1 ... --> marker completely
+        f.issue["comments"][rev_cid-1]["body"]="普通人类评审文本（无标记）"
+        self.bad("I4",lambda:f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")])))
+        self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
+        # Patrol explicitly reporting 对账不符 succeeds
+        pat_rec=f.add("patrol","patrol:reconcile:1",target="issue",finding="对账不符",evidence="stripped")
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),
+                          {"rc":0,"written_records":[dict(pat_rec,issue=f.ref)]},"test")
+
+        # 2) Logged review (committed + delivery_unknown receipt) stripped of loop:v1 marker -> both next & patrol reject
+        g=self.fixture(); g.plan(["3.1"]); g.brief("3.1"); g.host("3.1"); g_pre=g.i
+        g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); g_rev_cid=g.i
+        self._log_issue_comments(g,extra_by_cid={g_rev_cid:{"brief_key":f"{g.ref}:brief:3.1#1"}})
+        self._write_intent(
+            g,"3.1",1,pre_max=g_pre,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+            items={"review:3.1#1-r1":{"state":"committed","comment_id":g_rev_cid},"receipt:3.1#1":{"state":"delivery_unknown"}},
+        )
+        g.next(g.out(waiting=[g.wait("brief:3.1#1","会话","3.1")]))
+        check_after_write(g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test")
+        g.issue["comments"][g_rev_cid-1]["body"]="被剥离标记的已记账评审"
+        self.bad("I4",lambda:g.next(g.out(waiting=[g.wait("brief:3.1#1","会话","3.1")])))
+        self.bad("I1",lambda:check_after_write(g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test"))
+
+    def test_R2_B2_stripping_loop_v1_marker_on_late_duplicate_blocks_check_after_next(self):
+        for late_kind in ("review","receipt"):
+            with self.subTest(late_kind=late_kind):
+                f=self.fixture(); f.plan(["3.1","4"],confirm={"合并进基线":"关"})
+                f.brief("3.1"); pre_max=f.i
+                f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); rev_pri_cid=f.i
+                f.receipt("3.1"); rec_pri_cid=f.i
+                f.stopped("3.1")
+                f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+                if late_kind=="review":
+                    f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); dup_cid=f.i
+                    pri_cid=rev_pri_cid
+                else:
+                    f.receipt("3.1"); dup_cid=f.i
+                    pri_cid=rec_pri_cid
+                pri_comment=next(c for c in f.issue["comments"] if c["id"]==pri_cid)
+                sem_hash=checker._comment_semantic_hash(pri_comment)
+                extra={
+                    pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"},
+                    dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+                }
+                self._log_issue_comments(f,extra_by_cid=extra)
+                f.next(f.out([f.action("4")]))
+                # Edit duplicate comment on platform to strip <!-- loop:v1 ... --> marker
+                dup_idx=next(i for i,c in enumerate(f.issue["comments"]) if c["id"]==dup_cid)
+                f.issue["comments"][dup_idx]["body"]="被移除标记的迟到副本"
+                self.bad("A1",lambda:f.next(f.out([f.action("4")])))
+                self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
+                # Even if digest in write-log.jsonl matched the stripped body, missing loop:v1 MUST still block A1!
+                self._log_issue_comments_raw_safe(f,extra_by_cid=extra)
+                self.bad("A1",lambda:f.next(f.out([f.action("4")])))
+
+    def _log_issue_comments_raw_safe(self,f,*,extra_by_cid=None):
+        f.home.mkdir(parents=True,exist_ok=True)
+        extra_by_cid=extra_by_cid or {}
+        lines=[]
+        for comment in f.issue["comments"]:
+            if comment.get("author")!=OWNER:
+                continue
+            body=comment["body"]
+            parsed=checker._parse_comment_record_dict(comment)
+            entry={
+                "issue":f.ref,
+                "comment_id":comment["id"],
+                "kind":parsed["kind"] if parsed else "stripped",
+                "key":parsed["key"] if parsed else f"stripped:{comment['id']}",
+                "at":parsed["at"] if parsed else "2026-12-05T10:00:00Z",
+                "digest":hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            }
+            entry.update(extra_by_cid.get(comment["id"],{}))
+            lines.append(json.dumps(entry,ensure_ascii=False))
+        (f.home/"write-log.jsonl").write_text("\n".join(lines)+("\n" if lines else ""),encoding="utf-8")
+
+    def test_R2_B3_missing_trailing_newline_in_write_log_discarded_for_recovery_and_late_dup(self):
+        # 1) Terminal receipt log line missing trailing '\n' -> rc=0 zero-write intent-cleanup recovery MUST fail I4!
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); pre_max=f.i
+        rec=f.receipt("1"); rec_cid=f.i
+        f.stopped("1")
+        self._log_issue_comments(f)
+        log_path=f.home/"write-log.jsonl"
+        lines=log_path.read_text(encoding="utf-8").splitlines()
+        without_rec=[line for line in lines if json.loads(line)["comment_id"]!=rec_cid]
+        rec_line=next(line for line in lines if json.loads(line)["comment_id"]==rec_cid)
+        # Put terminal receipt entry on the last line WITHOUT trailing '\n'
+        log_path.write_bytes(("\n".join(without_rec+[rec_line])).encode("utf-8"))
+        _,intent=self._write_intent(f,"1",1,pre_max=pre_max,planned_keys=["receipt:1#1"],
+                                    items={"receipt:1#1":{"state":"landed_unlogged","comment_id":rec_cid}})
+        pre_intents={"1-1.json":intent}
+        self._clear_intents(f)
+        cmd=["loop","receipt","--brief",f"{f.ref}:brief:1#1"]
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                                               {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"key":"receipt:1#1"})},"test"))
+        # Adding trailing '\n' makes the terminal receipt entry committed -> recovery passes!
+        log_path.write_bytes(("\n".join(without_rec+[rec_line])+"\n").encode("utf-8"))
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                          {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"key":"receipt:1#1"})},"test")
+
+        # 2) Late duplicate log line missing trailing '\n' -> check_after_next opening stage 4 MUST fail A1!
+        for late_kind in ("review","receipt"):
+            with self.subTest(late_kind=late_kind):
+                g=self.fixture(); g.plan(["3.1","4"],confirm={"合并进基线":"关"})
+                g.brief("3.1"); g_pre=g.i
+                g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); rev_pri_cid=g.i
+                g.receipt("3.1"); rec_pri_cid=g.i
+                g.stopped("3.1")
+                g.confirm("合并进基线","3.1",by="偏好",head="sha1"); g.merged("3.1")
+                if late_kind=="review":
+                    g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); dup_cid=g.i
+                    pri_cid=rev_pri_cid
+                else:
+                    g.receipt("3.1"); dup_cid=g.i
+                    pri_cid=rec_pri_cid
+                pri_comment=next(c for c in g.issue["comments"] if c["id"]==pri_cid)
+                sem_hash=checker._comment_semantic_hash(pri_comment)
+                self._log_issue_comments(g,extra_by_cid={
+                    pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":g_pre,"brief_key":f"{g.ref}:brief:3.1#1"},
+                    dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+                })
+                g_log=g.home/"write-log.jsonl"
+                raw_no_nl=g_log.read_bytes().rstrip(b"\n")
+                g_log.write_bytes(raw_no_nl)
+                self.bad("A1",lambda:g.next(g.out([g.action("4")])))
+                g_log.write_bytes(raw_no_nl+b"\n")
+                g.next(g.out([g.action("4")]))
+
+    def test_R2_note_duplicate_recovery_rejects_stale_and_skipped_statuses(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); pre_max=f.i
+        dup_rec=f.receipt("1"); dup_cid=f.i
+        pri_rec=f.receipt("1"); pri_cid=f.i
+        sem_hash=checker._comment_semantic_hash(next(c for c in f.issue["comments"] if c["id"]==pri_cid))
+        self._log_issue_comments(f,extra_by_cid={
+            pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:1#1"},
+            dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+        })
+        _,intent=self._write_intent(f,"1",1,pre_max=pre_max,planned_keys=["receipt:1#1"],
+                                    items={"receipt:1#1":{"state":"landed_unlogged","comment_id":pri_cid}})
+        pre_intents={"1-1.json":intent}
+        self._clear_intents(f)
+        cmd=["loop","receipt","--brief",f"{f.ref}:brief:1#1"]
+        for bad_res in (
+            {"rc":0,"status":"已失效","written_records":[],"pre_intents":pre_intents},
+            {"rc":0,"status":"跳过","written_records":[],"pre_intents":pre_intents},
+            {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"status":"已失效","key":"receipt:1#1"})},
+            {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"status":"跳过","key":"receipt:1#1"})},
+            {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":"receipt:1#1\t已失效\thttps://fake.git/1"},
+            {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":"receipt:1#1\t跳过\thttps://fake.git/1"},
+        ):
+            with self.subTest(bad_res=bad_res):
+                self.bad("I4",lambda br=bad_res:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),br,"test"))
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                          {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"key":"receipt:1#1"})},"test")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
