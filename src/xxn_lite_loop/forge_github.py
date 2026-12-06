@@ -707,7 +707,7 @@ class GitHubForge:
         required_specs.extend(_parse_required_specs_from_config(repo_cfg))
         dedup_specs = list(dict.fromkeys(required_specs))
         effective_allow_no_ci = bool(
-            repo_cfg.get("allow_no_ci", False) and branch_protected is False and rules_empty and not dedup_specs and not protection_unverifiable
+            repo_cfg.get("allow_no_ci") is True and branch_protected is False and rules_empty and not dedup_specs and not protection_unverifiable
         )
         return dedup_specs, effective_allow_no_ci, protection_unverifiable
 

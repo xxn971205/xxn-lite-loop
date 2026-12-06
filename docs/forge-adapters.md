@@ -26,6 +26,7 @@ uv run --locked python -m xxn_lite_loop next --json
 ```
 
 When `.loop-config.json` is absent or omits `owner` / `repos`:
+- In real-forge mode, repo-local `.loop-config.json` files inside a cloned repository working tree are **never** loaded implicitly; only user Loop-home config (`$XXN_LOOP_HOME/.loop-config.json`) or an explicit `--config` / `LOOP_CONFIG` path is trusted.
 - `repos` is inferred from CLI flags (`--repo`, `--issue`, `--brief`, `--action`, `--ask`) or `git remote get-url origin`.
 - `owner` is resolved from the main repository adapter's `authenticated_user()` and bound in memory for subsequent write checks.
 - No local `.fake-forge.json` is created.
@@ -62,8 +63,9 @@ For multi-repository demands (including mixed GitHub + self-hosted GitLab setups
 ```
 
 Routing rules:
-- **Main issue repository** `(forge, host, owner)` governs `list_loop_issues`, issue/comment CRUD, write-log reconciliation, and `fold_issue`.
-- **Each participating sub-repository** `(forge, host, owner)` governs `find_prs`, `get_pr`, `check_pr_required_ci`, `close_pr`, `carry_over_pr`, and `merge_pr` for PRs/MRs in that repository.
+- **Main issue repository** `(forge, host, owner)` governs `list_loop_issues`, issue/comment CRUD, write-log reconciliation, and `fold_issue`. Bulk issue scanning always filters by the caller's issue `owner` so batch `status`/`next` matches single-issue `fold_issue` visibility.
+- **Each participating sub-repository** `(forge, host, owner)` governs `find_prs`, `get_pr`, `check_pr_required_ci`, `close_pr`, `carry_over_pr`, and `merge_pr` for PRs/MRs in that repository. Cross-platform or cross-host sub-repositories must declare an explicit `owner` before any remote write (closing/merging fails closed with `ForgeAuthError` otherwise).
+- **Host-bound credentials & transport scheme**: Ambient `GITLAB_TOKEN` / `GITLAB_ACCESS_TOKEN` are only passed to a self-hosted GitLab host when explicitly bound via matching `GITLAB_HOST` (otherwise credentials are resolved per-host via `glab config get token --host <host>`). The `scheme` field governs pagination origin checks and generated web links; the actual CLI request transport protocol is configured in `gh` / `glab` (for HTTP-only self-hosted GitLab, configure `api_protocol: http` for that host in `glab`).
 
 ## 4. Safety Invariants
 

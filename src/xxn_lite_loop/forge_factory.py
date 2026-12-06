@@ -25,7 +25,7 @@ from .forge_gitlab import GitLabForge
 from .forge_http import DEFAULT_HTTP_TIMEOUT_SECONDS, SubprocessRunner, validate_repo_slug
 from .schema import ValidationError
 from .store import FakeForge, parse_issue_ref
-from .write_log import JsonlWriteLogStore, WriteLogStore
+from .write_log import JsonlWriteLogStore, WriteLogStore, resolve_loop_storage_dir
 from .write_ops import load_config
 
 ForgeMode = Literal["fake", "github", "gitlab"]
@@ -197,17 +197,26 @@ class MultiRepoForge:
         default_adapter: GitHubForge | GitLabForge,
         repo_adapters: Mapping[str, GitHubForge | GitLabForge],
         repo_targets: Mapping[str, RepoTargetConfig],
+        unowned_cross_repos: Sequence[str] = (),
     ) -> None:
         self.main_repo = main_repo
         self._default_adapter = default_adapter
         self._repo_adapters: dict[str, GitHubForge | GitLabForge] = dict(repo_adapters)
         self._repo_targets: dict[str, RepoTargetConfig] = dict(repo_targets)
+        self._unowned_cross_repos: frozenset[str] = frozenset(unowned_cross_repos)
         self._unique_adapters: list[GitHubForge | GitLabForge] = []
         seen_ids: set[int] = set()
         for adapter in (default_adapter, *repo_adapters.values()):
             if id(adapter) not in seen_ids:
                 seen_ids.add(id(adapter))
                 self._unique_adapters.append(adapter)
+
+    def _assert_write_owner_configured(self, repo: str, op: str) -> None:
+        clean = repo.strip()
+        if clean in self._unowned_cross_repos:
+            raise ForgeAuthError(
+                f"跨平台/跨主机子仓 {clean!r} 未配置预期 owner，拒绝执行写入操作 {op}（B7）"
+            )
 
     @property
     def main_adapter(self) -> GitHubForge | GitLabForge:
@@ -255,6 +264,7 @@ class MultiRepoForge:
         assignee: str,
         labels: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        self._assert_write_owner_configured(repo, "create_issue")
         return self.adapter_for_repo(repo).create_issue(repo, title, body, assignee, labels=labels)
 
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
@@ -263,9 +273,8 @@ class MultiRepoForge:
     def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for repo in repos:
-            target = self._repo_targets.get(repo)
-            eff_owner = (target.owner if (target and target.owner) else None) or owner
-            results.extend(self.adapter_for_repo(repo).list_loop_issues([repo], eff_owner))
+            # B4: Scan strictly under the caller's issue owner so bulk status/next matches fold_issue visibility
+            results.extend(self.adapter_for_repo(repo).list_loop_issues([repo], owner))
         return results
 
     def add_comment(
@@ -276,11 +285,15 @@ class MultiRepoForge:
         author: str | None = None,
         created_at: str | None = None,
     ) -> dict[str, Any]:
+        repo, _ = parse_issue_ref(issue_ref)
+        self._assert_write_owner_configured(repo, "add_comment")
         return self._adapter_for_issue(issue_ref).add_comment(
             issue_ref, body, author=author, created_at=created_at
         )
 
     def update_comment(self, issue_ref: str, comment_id: int, body: str) -> dict[str, Any]:
+        repo, _ = parse_issue_ref(issue_ref)
+        self._assert_write_owner_configured(repo, "update_comment")
         return self._adapter_for_issue(issue_ref).update_comment(issue_ref, comment_id, body)
 
     def update_issue(
@@ -293,6 +306,8 @@ class MultiRepoForge:
         closed_at: str | None = None,
         assignees: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        repo, _ = parse_issue_ref(issue_ref)
+        self._assert_write_owner_configured(repo, "update_issue")
         return self._adapter_for_issue(issue_ref).update_issue(
             issue_ref, body=body, labels=labels, state=state, closed_at=closed_at, assignees=assignees
         )
@@ -351,6 +366,7 @@ class MultiRepoForge:
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
     ) -> MergeResult:
+        self._assert_write_owner_configured(repo, "merge_pr")
         return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).merge_pr(
             issue_ref,
             unit_attempt_key,
@@ -385,6 +401,8 @@ class MultiRepoForge:
         branch: str | None = None,
         reason: str = "",
     ) -> ClosePrResult:
+        target_repo = (repo or "").strip() or (extract_pr_repo(pr_id) if pr_id else "") or parse_issue_ref(issue_ref)[0]
+        self._assert_write_owner_configured(target_repo, "close_pr")
         return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).close_pr(
             issue_ref, unit_attempt_key, repo=repo, pr_id=pr_id, branch=branch, reason=reason
         )
@@ -403,6 +421,52 @@ class MultiRepoForge:
         )
 
 
+def _normalize_host_key(raw_host: str) -> str:
+    text = raw_host.strip().lower()
+    if "://" in text:
+        parsed = urlparse(text)
+        if parsed.hostname:
+            return parsed.hostname.lower() if parsed.port is None else f"{parsed.hostname.lower()}:{parsed.port}"
+    return text.rstrip("/")
+
+
+def _scope_env_for_host(
+    base_env: Mapping[str, str] | None,
+    *,
+    kind: RealForgeKind,
+    host: str,
+    multi_gitlab_hosts: bool = False,
+    multi_ghe_hosts: bool = False,
+) -> dict[str, str] | None:
+    """Bind host-scoped env tokens so one host's GITLAB_TOKEN / GH_ENTERPRISE_TOKEN never leaks to another host (B1)."""
+    if base_env is None:
+        return None
+    scoped = dict(base_env)
+    target = _normalize_host_key(host)
+    if kind == "gitlab":
+        raw_gl_host = (scoped.get("GITLAB_HOST") or "").strip()
+        bound_host = _normalize_host_key(raw_gl_host) if raw_gl_host else ""
+        # Strip ambient GITLAB_TOKEN/GITLAB_ACCESS_TOKEN unless explicitly bound to this host via GITLAB_HOST,
+        # or targeting gitlab.com when single-host GITLAB_HOST is unset.
+        allow_env_token = (bool(bound_host) and bound_host == target) or (
+            not bound_host and not multi_gitlab_hosts and target == "gitlab.com"
+        )
+        if not allow_env_token:
+            scoped.pop("GITLAB_TOKEN", None)
+            scoped.pop("GITLAB_ACCESS_TOKEN", None)
+    else:
+        raw_gh_host = (scoped.get("GH_HOST") or "").strip()
+        bound_gh = _normalize_host_key(raw_gh_host) if raw_gh_host else ""
+        if target != "github.com":
+            scoped.pop("GH_TOKEN", None)
+            scoped.pop("GITHUB_TOKEN", None)
+            allow_ghe_env = (bool(bound_gh) and bound_gh == target) or (not bound_gh and not multi_ghe_hosts)
+            if not allow_ghe_env:
+                scoped.pop("GH_ENTERPRISE_TOKEN", None)
+                scoped.pop("GITHUB_ENTERPRISE_TOKEN", None)
+    return scoped
+
+
 def _build_single_adapter(
     *,
     kind: RealForgeKind,
@@ -416,7 +480,16 @@ def _build_single_adapter(
     retry_sleep: Callable[[float], None] | None = None,
     issue_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
     issue_owner: str | None = None,
+    multi_gitlab_hosts: bool = False,
+    multi_ghe_hosts: bool = False,
 ) -> GitHubForge | GitLabForge:
+    scoped_env = _scope_env_for_host(
+        base_env,
+        kind=kind,
+        host=host,
+        multi_gitlab_hosts=multi_gitlab_hosts,
+        multi_ghe_hosts=multi_ghe_hosts,
+    )
     if kind == "github":
         return GitHubForge(
             host=host,
@@ -424,7 +497,7 @@ def _build_single_adapter(
             repos_config=repos_config,
             timeout=timeout,
             runner=runner,
-            base_env=base_env,
+            base_env=scoped_env,
             scheme=scheme,
             retry_sleep=retry_sleep,
             issue_fetcher=issue_fetcher,
@@ -437,7 +510,7 @@ def _build_single_adapter(
         repos_config=repos_config,
         timeout=timeout,
         runner=runner,
-        base_env=base_env,
+        base_env=scoped_env,
         retry_sleep=retry_sleep,
         issue_fetcher=issue_fetcher,
         issue_owner=issue_owner,
@@ -474,10 +547,14 @@ def create_multi_repo_forge(
     top_host = str(config.get("host") or default_host or "").strip()
     top_scheme = str(config.get("scheme") or default_scheme or "https").strip().lower() or "https"
 
-    # Build target descriptors for each known repo
+    # Build target descriptors for each known repo (validating allow_no_ci strictly as bool per B5)
     targets: dict[str, RepoTargetConfig] = {}
     for rname in all_repo_names:
         rc = repos_config_map.get(rname, {})
+        if "allow_no_ci" in rc and not isinstance(rc["allow_no_ci"], bool):
+            raise ValidationError(
+                f"repos_config.{rname}.allow_no_ci 必须是布尔值 true/false，收到 {rc['allow_no_ci']!r}"
+            )
         r_forge = _normalize_real_forge_kind(rc.get("forge") or default_forge, field_desc=f"repos_config.{rname}.forge")
         validate_repo_slug(r_forge, rname)
         r_host = str(rc.get("host") or (top_host if r_forge == default_forge else "") or _default_host_for(r_forge)).strip()
@@ -492,6 +569,14 @@ def create_multi_repo_forge(
     main_host = main_target.host if main_target else (top_host or _default_host_for(main_kind))
     main_scheme = main_target.scheme if main_target else top_scheme
     configured_main_owner = (main_target.owner if main_target else top_owner) or None
+    gitlab_hosts = {_normalize_host_key(t.host) for t in targets.values() if t.forge == "gitlab"}
+    if main_kind == "gitlab":
+        gitlab_hosts.add(_normalize_host_key(main_host))
+    multi_gitlab_hosts = len(gitlab_hosts) > 1
+    ghe_hosts = {_normalize_host_key(t.host) for t in targets.values() if t.forge == "github" and _normalize_host_key(t.host) != "github.com"}
+    if main_kind == "github" and _normalize_host_key(main_host) != "github.com":
+        ghe_hosts.add(_normalize_host_key(main_host))
+    multi_ghe_hosts = len(ghe_hosts) > 1
 
     # Step 1: Build main repo adapter and resolve owner on zero-config cold start (Ch5 §5.7)
     main_group_rcfg = {
@@ -509,6 +594,8 @@ def create_multi_repo_forge(
         base_env=base_env,
         timeout=timeout,
         retry_sleep=retry_sleep,
+        multi_gitlab_hosts=multi_gitlab_hosts,
+        multi_ghe_hosts=multi_ghe_hosts,
     )
     resolved_main_owner = configured_main_owner
     if not resolved_main_owner:
@@ -530,8 +617,12 @@ def create_multi_repo_forge(
     grouped_rcfg: dict[tuple[RealForgeKind, str, str, str | None], dict[str, dict[str, Any]]] = {
         main_key: dict(main_group_rcfg)
     }
+    unowned_cross_repos: list[str] = []
     for rname, t in targets.items():
-        eff_owner = t.owner or (resolved_main_owner if t.forge == main_kind and t.host == main_host else None)
+        same_platform_host = (t.forge == main_kind and _normalize_host_key(t.host) == _normalize_host_key(main_host))
+        eff_owner = t.owner or (resolved_main_owner if same_platform_host else None)
+        if not same_platform_host and not eff_owner:
+            unowned_cross_repos.append(rname)
         if eff_owner != t.owner:
             targets[rname] = RepoTargetConfig(
                 repo=t.repo, forge=t.forge, host=t.host, scheme=t.scheme, owner=eff_owner, repo_config=t.repo_config
@@ -567,6 +658,8 @@ def create_multi_repo_forge(
             retry_sleep=retry_sleep,
             issue_fetcher=_route_issue_fetch,
             issue_owner=resolved_main_owner,
+            multi_gitlab_hosts=multi_gitlab_hosts,
+            multi_ghe_hosts=multi_ghe_hosts,
         )
         adapters_by_group[gkey] = sub_adapter
 
@@ -580,6 +673,7 @@ def create_multi_repo_forge(
         default_adapter=main_adapter,
         repo_adapters=repo_adapters,
         repo_targets=targets,
+        unowned_cross_repos=unowned_cross_repos,
     )
     router_holder.append(router)
     return router, resolved_main_owner
@@ -666,20 +760,40 @@ def build_cli_runtime(
     config_path = Path(getattr(args, "config", ".loop-config.json"))
     store_path = Path(getattr(args, "store", ".fake-forge.json"))
 
-    # Load config if present; allow missing default `.loop-config.json` for zero-config real-forge cold start
+    # B1: Never implicitly trust a repo-local `.loop-config.json` in real-forge mode!
+    # When `--config` / `LOOP_CONFIG` is NOT explicitly provided:
+    #   - Fake mode (explicit `--store`, `LOOP_STORE`, `--forge fake`, or existing `.fake-forge.json`) keeps cwd `.loop-config.json` compat.
+    #   - Real-forge mode loads ONLY user Loop-home config (`$XXN_LOOP_HOME/.loop-config.json`) if present, else zero-config cold start.
+    prelim_fake_hint = (
+        str(cli_forge or eff_env.get("LOOP_FORGE") or "").strip().lower() == "fake"
+        or (
+            str(cli_forge or eff_env.get("LOOP_FORGE") or "auto").strip().lower() == "auto"
+            and (store_explicit or store_path.is_file())
+        )
+    )
+    if config_explicit:
+        effective_config_path = config_path
+    elif prelim_fake_hint:
+        effective_config_path = config_path
+    else:
+        raw_home = (eff_env.get("XXN_LOOP_HOME") or "").strip()
+        home_dir = Path(raw_home) if raw_home else resolve_loop_storage_dir()
+        effective_config_path = home_dir / ".loop-config.json"
+
     config: dict[str, Any]
-    if config_path.exists():
-        loaded = config_loader(config_path)
+    if effective_config_path.exists():
+        loaded = config_loader(effective_config_path)
         if not isinstance(loaded, dict):
-            raise ValidationError(f"配置文件 {config_path} 根节点必须是 JSON 对象")
+            raise ValidationError(f"配置文件 {effective_config_path} 根节点必须是 JSON 对象")
         config = dict(loaded)
     else:
         config = {}
 
     origin_remote: RemoteRepoInfo | None = None
     prelim_choice = str(cli_forge if cli_forge is not None else (eff_env.get("LOOP_FORGE") or config.get("forge") or "auto")).strip().lower()
+    # B3: Always inspect origin remote when auto-detecting OR when real-forge mode lacks repos/host coordinates
     need_origin = (prelim_choice == "auto" and not (store_explicit or store_path.is_file())) or (
-        prelim_choice in _VALID_REAL_FORGES and not store_explicit and not config.get("repos")
+        prelim_choice in _VALID_REAL_FORGES and not store_explicit and (not config.get("repos") or not config.get("host"))
     )
     if need_origin:
         origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
@@ -694,7 +808,7 @@ def build_cli_runtime(
     )
 
     if mode == "fake":
-        if not config_path.exists():
+        if not effective_config_path.exists():
             # Preserve exact existing FileNotFoundError behavior for FakeForge mode
             config = config_loader(config_path)
         forge = fake_forge_cls(getattr(args, "store", str(store_path)))
@@ -704,6 +818,10 @@ def build_cli_runtime(
     # Real forge mode (`github` or `gitlab`)
     if config_explicit and not config_path.exists():
         raise FileNotFoundError(f"config file not found: {config_path}")
+
+    # B3: Ensure origin remote coordinates are probed even if `mode` came from `config.forge`
+    if origin_remote is None and (not config.get("repos") or not config.get("host")):
+        origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
 
     # Cold-start repo inference when config omits `repos`
     had_explicit_repos = bool(config.get("repos"))
