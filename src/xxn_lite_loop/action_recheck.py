@@ -151,9 +151,14 @@ def _resolve_action_or_issue_ref(action_key: str | None, issue_hint: str | None)
 
 def _expected_record_key_for_action(action_key: str) -> str | None:
     parts = action_key.split(":", 2)
+    if len(parts) < 2:
+        return None
+    prefix = parts[0]
+    if prefix == "host-unavailable":
+        return f"bell:{action_key}"
     if len(parts) < 3:
         return None
-    prefix, _, rest = parts
+    _, _, rest = parts
     if prefix == "open":
         return f"brief:{rest}"
     if prefix == "stop":

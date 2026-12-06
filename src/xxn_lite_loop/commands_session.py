@@ -82,9 +82,12 @@ def cmd_brief(
 
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
+    hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         forge.refresh()
+        if hstore is not forge and hasattr(hstore, "refresh"):
+            hstore.refresh()
         issue_ref = lock_issue_ref
         problems_override: list[str] | None = None
         branch_override: str | None = None
@@ -325,9 +328,12 @@ def cmd_close(
 
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
+    hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         forge.refresh()
+        if hstore is not forge and hasattr(hstore, "refresh"):
+            hstore.refresh()
         issue_ref = lock_issue_ref
         if args.action:
             st, resolved_issue, act = _recheck_action(
@@ -370,6 +376,18 @@ def cmd_close(
             refs = []
 
         issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
+        folded = fold_issue(issue, owner)
+        # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & trusted H6) BEFORE any reconciliation bell
+        # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
+        if result_val == "完成":
+            host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+            d1_errs = check_d1_completion_conditions(folded, host_snapshot, require_host_snapshot=True)
+            if d1_errs:
+                raise ValidationError(
+                    "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
+                    + "；".join(d1_errs)
+                )
+
         # 5.1/5.2 D1 (R4-I3): Read-only pre-check first so rc=1 rejections never mutate write-log.jsonl
         mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store, record_duplicates=False)
         if mismatches:
@@ -396,16 +414,6 @@ def cmd_close(
                 )
                 return 0
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{mismatches}")
-
-        folded = fold_issue(issue, owner)
-        # R5-R1: 无论搭档还是调度，写 close(result="完成") 必须满足 D1 全部条件，否则拒收
-        if result_val == "完成":
-            d1_errs = check_d1_completion_conditions(folded)
-            if d1_errs:
-                raise ValidationError(
-                    "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
-                    + "；".join(d1_errs)
-                )
 
         # All pre-checks passed; hold write-log lock across duplicate_delivery mark + close record write
         with wl_store.write_session():

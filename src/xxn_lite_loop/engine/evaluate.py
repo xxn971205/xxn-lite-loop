@@ -644,7 +644,7 @@ def evaluate_issue(
     spawned_ru = []
 
     # 1. Mainline (Table D)
-    ad, wd = _evaluate_mainline(folded, config, spawned_ru)
+    ad, wd = _evaluate_mainline(folded, config, spawned_ru, host_sessions=host_sessions)
     actions.extend(ad)
     waiting.extend(wd)
 

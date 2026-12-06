@@ -4,36 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..forge import HostSessionSnapshot
 from ..schema import is_fix_batch_unit, pr_token
 from ..store import format_fq_key
 
 from .state import (
-    BRIEF_KEY_RE,
-    CLOSE_CHOICES,
-    FoldedIssue,
-    MERGE_FAIL_KEY_RE,
-    RULING_FOLLOW_OPTIONS,
-    RULING_MERGE_FAIL_OPTIONS,
-    RULING_PROBLEM_OPTIONS,
-    RULING_UNIT_OPTIONS,
-    RULING_UNRECOGNIZED_OPTIONS,
-    UnitAttempt,
-    _design_hash_of,
-    is_valid_issue_baseline_branch,
-    _latest_ruling_for_parent,
-    _problem_pid_from_ruling_trigger,
-    _ruling_unit_parent,
-    _te_hash_of,
-    _unit_has_delivery,
-    _valid_patrols_for_attempt,
-    all_unstopped_briefs,
-    collect_merge_evidence_errors,
-    is_confirm_node_off,
-    is_merge_unit,
-    is_retro_on,
-    is_session_running,
-    is_stage_unit,
-    plan_has_stage3_or_later,
+    BRIEF_KEY_RE, CLOSE_CHOICES, FoldedIssue, MERGE_FAIL_KEY_RE,
+    RULING_FOLLOW_OPTIONS, RULING_MERGE_FAIL_OPTIONS, RULING_PROBLEM_OPTIONS,
+    RULING_UNIT_OPTIONS, RULING_UNRECOGNIZED_OPTIONS, UnitAttempt,
+    _design_hash_of, _latest_ruling_for_parent, _problem_pid_from_ruling_trigger,
+    _ruling_unit_parent, _te_hash_of, _unit_has_delivery, _valid_patrols_for_attempt,
+    all_unstopped_briefs, collect_merge_evidence_errors, is_confirm_node_off,
+    is_mainline_unit, is_merge_unit, is_retro_on, is_session_running,
+    is_stage_unit, is_valid_issue_baseline_branch, plan_has_stage3_or_later,
     unit_confirm_nodes,
 )
 
@@ -675,9 +658,23 @@ def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
     return _attempt_done_order(folded, unit_id, att) is not None
 
 
-def check_d1_completion_conditions(folded: FoldedIssue) -> list[str]:
-    """R5-R1: Verify all D1 completion prerequisites for `close(result='完成')`.
-    Returns list of unmet condition descriptions (empty list = all satisfied)."""
+def _resolve_host_snapshot(host_snapshot: HostSessionSnapshot | dict[str, Any] | None) -> tuple[bool, dict[str, Any]]:
+    if isinstance(host_snapshot, HostSessionSnapshot):
+        if bool(host_snapshot.trusted) and isinstance(host_snapshot.sessions, dict):
+            return True, host_snapshot.sessions
+        return False, {}
+    if isinstance(host_snapshot, dict):
+        return True, host_snapshot
+    return False, {}
+
+
+def check_d1_completion_conditions(
+    folded: FoldedIssue,
+    host_snapshot: HostSessionSnapshot | dict[str, Any] | None = None,
+    *,
+    require_host_snapshot: bool = True,
+) -> list[str]:
+    """R5-R1 / Astra B2: Unified D1 completion check shared by `cmd_close(result='完成')` and `_evaluate_mainline`."""
     errors: list[str] = []
     if folded.corrupted:
         errors.append(f"存在 {len(folded.corrupted)} 条未作废坏记录")
@@ -685,9 +682,7 @@ def check_d1_completion_conditions(folded: FoldedIssue) -> list[str]:
         errors.append("存在未解决的对账不符异常")
     merge_errs = folded.merge_evidence_errors or collect_merge_evidence_errors(folded)
     if merge_errs:
-        errors.append(
-            "存在未解决的合并证据异常：" + "；".join(f"{e['ua_key']}（{e['reason']}）" for e in merge_errs)
-        )
+        errors.append("存在未解决的合并证据异常：" + "；".join(f"{e['ua_key']}（{e['reason']}）" for e in merge_errs))
     if folded.plan is None:
         errors.append("缺少有效路线 plan")
     else:
@@ -705,6 +700,16 @@ def check_d1_completion_conditions(folded: FoldedIssue) -> list[str]:
     for uid in sorted(folded.unit_attempts.keys()):
         if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid):
             errors.append(f"修复批次 {uid} 尚未完成并合进基线")
+    unstopped_mainline = [f"{u}#{a.attempt}" for u, a in all_unstopped_briefs(folded) if is_mainline_unit(u)]
+    if unstopped_mainline:
+        errors.append(f"存在尚未停妥（未记 stopped）的主线会话：{unstopped_mainline}")
+    trusted, sessions = _resolve_host_snapshot(host_snapshot)
+    if require_host_snapshot and not trusted:
+        errors.append("宿主会话状态（H6）不可用，拿不准是否仍有运行中主线会话")
+    elif trusted:
+        host_mainline = [fq for fq, h_u, _ in _host_running_briefs_for_issue(folded, sessions) if is_mainline_unit(h_u)]
+        if host_mainline:
+            errors.append(f"宿主上仍有运行中的主线会话：{host_mainline}")
     return errors
 
 
