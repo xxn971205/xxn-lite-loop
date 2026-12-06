@@ -43,16 +43,16 @@ from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 from xxn_lite_loop.write_ops import CommitStageError, record_entry  # noqa: E402
 
 if __package__:
-    from .forge_contract_mixin import ForgeNonMergeContractMixin
+    from .forge_contract_mixin import ForgeContractMixin
 else:
     _TESTS_DIR = str(Path(__file__).resolve().parent)
     if _TESTS_DIR not in sys.path:
         sys.path.insert(0, _TESTS_DIR)
-    from forge_contract_mixin import ForgeNonMergeContractMixin
+    from forge_contract_mixin import ForgeContractMixin
 
 
 def _http_bytes(status: int, reason: str, body: Any, *, headers: Mapping[str, str] | None = None) -> bytes:
-    hdrs = {"Content-Type": "application/json; charset=utf-8", **(headers or {})}
+    hdrs = {"Content-Type": "application/json; charset=utf-8", "Date": "Sun, 06 Dec 2026 12:00:00 GMT", **(headers or {})}
     lines = [f"HTTP/2.0 {status} {reason}", *(f"{k}: {v}" for k, v in hdrs.items())]
     body_str = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
     return ("\r\n".join(lines) + "\r\n\r\n" + body_str).encode("utf-8")
@@ -203,6 +203,8 @@ class MockGitHubServer:
         self.branch_protections: dict[tuple[str, str], dict[str, Any] | int] = {}
         self.branch_rules: dict[tuple[str, str], list[dict[str, Any]] | int] = {}
         self.calls: list[dict[str, Any]] = []
+        self.pr_merge_behaviors: dict[tuple[str, int], dict[str, Any]] = {}
+        self.repo_settings: dict[str, dict[str, Any]] = {}
         self.comments_page_size: int = 100
         self.statuses_page_size: int = 100
         self.custom_handler: Callable[[str, str, Any, dict[str, str]], subprocess.CompletedProcess[bytes] | None] | None = None
@@ -233,6 +235,10 @@ class MockGitHubServer:
         deleted_fork: bool = False,
         required_ci: dict[str, str | None] | None = None,
         mergeable_override: bool | None = True,
+        merge_base_override: str | None = None,
+        merge_rejected_queue: bool = False,
+        merge_queued: bool = False,
+        merge_unknown_outcome: str | None = None,
     ) -> str:
         self._repo_id(repo)
         is_merged = state == "merged"
@@ -259,6 +265,12 @@ class MockGitHubServer:
             "base": {"ref": base_branch, "repo": {"full_name": repo}},
         }
         self.prs.setdefault(repo, {})[number] = raw_pr
+        self.pr_merge_behaviors[(repo, number)] = {
+            "merge_base_override": merge_base_override,
+            "merge_rejected_queue": merge_rejected_queue,
+            "merge_queued": merge_queued,
+            "merge_unknown_outcome": merge_unknown_outcome,
+        }
         self.branches.setdefault((repo, base_branch), {"name": base_branch, "protected": False})
         self.branch_rules.setdefault((repo, base_branch), [])
 
@@ -483,6 +495,53 @@ class MockGitHubServer:
                 items.append(list_item)
             return _proc(cmd_list, stdout=_http_bytes(200, "OK", items), rc=0)
 
+        # GET repos/{o}/{r} (repo merge settings)
+        if m := re.match(r"^repos/([^/]+/[^/]+)$", path):
+            repo = m.group(1)
+            settings = self.repo_settings.get(
+                repo,
+                {"full_name": repo, "allow_merge_commit": True, "allow_squash_merge": True, "allow_rebase_merge": True},
+            )
+            return _proc(cmd_list, stdout=_http_bytes(200, "OK", settings), rc=0)
+
+        # PUT repos/{o}/{r}/pulls/{num}/merge
+        if m := re.match(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/merge$", path):
+            if method == "PUT":
+                repo, num = m.group(1), int(m.group(2))
+                pr = self.prs.get(repo, {}).get(num)
+                if pr is None:
+                    return _proc(cmd_list, stdout=_http_bytes(404, "Not Found", {"message": "Not Found"}), rc=1)
+                beh = self.pr_merge_behaviors.get((repo, num), {})
+                if beh.get("merge_base_override"):
+                    pr["base"]["ref"] = beh["merge_base_override"]
+                    return _proc(cmd_list, stdout=_http_bytes(409, "Conflict", {"message": "Base branch was modified"}), rc=1)
+                if beh.get("merge_rejected_queue"):
+                    return _proc(cmd_list, stdout=_http_bytes(405, "Method Not Allowed", {"message": "Pull request must be merged via merge queue"}), rc=1)
+                if beh.get("merge_queued"):
+                    return _proc(cmd_list, stdout=_http_bytes(202, "Accepted", {"message": "Queued for merge"}), rc=0)
+                if beh.get("merge_unknown_outcome"):
+                    outcome = beh["merge_unknown_outcome"]
+                    if outcome == "merged":
+                        pr["state"] = "closed"
+                        pr["merged"] = True
+                        pr["merged_at"] = "2026-12-06T12:00:05Z"
+                    elif outcome == "closed":
+                        pr["state"] = "closed"
+                        pr["merged"] = False
+                    return _proc(cmd_list, stdout=_http_bytes(200, "OK", {"merged": False, "message": f"unknown ({outcome})"}), rc=0)
+                if pr["state"] != "open" or pr["merged"]:
+                    return _proc(cmd_list, stdout=_http_bytes(405, "Method Not Allowed", {"message": "Pull Request is not mergeable"}), rc=1)
+                if (body or {}).get("sha") != pr["head"]["sha"]:
+                    return _proc(cmd_list, stdout=_http_bytes(409, "Conflict", {"message": "Head branch was modified"}), rc=1)
+                pr["state"] = "closed"
+                pr["merged"] = True
+                pr["merged_at"] = "2026-12-06T12:00:05Z"
+                return _proc(
+                    cmd_list,
+                    stdout=_http_bytes(200, "OK", {"sha": pr["head"]["sha"], "merged": True, "message": "Pull Request successfully merged"}),
+                    rc=0,
+                )
+
         # GET / PATCH repos/{o}/{r}/pulls/{num}
         if m := re.match(r"^repos/([^/]+/[^/]+)/pulls/(\d+)$", path):
             repo, num = m.group(1), int(m.group(2))
@@ -543,11 +602,11 @@ class MockGitHubServer:
 
 
 # ---------------------------------------------------------------------------
-# 1. Shared ForgeNonMergeContractMixin suite on GitHubForge
+# 1. Shared ForgeContractMixin suite (full 14 members + 11 MergeStatus) on GitHubForge
 # ---------------------------------------------------------------------------
 
-class TestGitHubForgeContract(ForgeNonMergeContractMixin, unittest.TestCase):
-    """Run the entire backend-agnostic ForgeNonMergeContractMixin against GitHubForge."""
+class TestGitHubForgeContract(ForgeContractMixin, unittest.TestCase):
+    """Run the entire backend-agnostic ForgeContractMixin against GitHubForge."""
 
     def setUp(self) -> None:
         self.server = MockGitHubServer(active_token="ghp_alice_contract_9999", active_login=self.default_owner())
@@ -587,11 +646,13 @@ class TestGitHubForgeContract(ForgeNonMergeContractMixin, unittest.TestCase):
         merge_queued: bool = False,
         merge_unknown_outcome: str | None = None,
     ) -> str:
-        del issue_ref, ua_key, queued, merge_base_override, merge_rejected_queue, merge_queued, merge_unknown_outcome
+        del issue_ref, ua_key, queued
         return self.server.seed_pr(
             repo, number=number, head=head, head_branch=head_branch, base_branch=base_branch,
             state=state, conflict=conflict, draft=draft, auto_merge=auto_merge,
             is_fork=is_fork, required_ci=required_ci,
+            merge_base_override=merge_base_override, merge_rejected_queue=merge_rejected_queue,
+            merge_queued=merge_queued, merge_unknown_outcome=merge_unknown_outcome,
         )
 
     def seed_extra_pr(
@@ -1339,7 +1400,7 @@ class TestGitHubForgeB6B7AndWriteEdgeCases(unittest.TestCase):
         self.assertIn("patch_issue:body", str(cm.exception))
         self.assertIn("add_labels:loop:阶段交付", str(cm.exception))
 
-    def test_close_pr_race_reclassification_and_merge_pr_not_implemented(self) -> None:
+    def test_close_pr_race_reclassification_and_merge_pr_not_open(self) -> None:
         server = MockGitHubServer()
         forge = GitHubForge(owner="alice", runner=server, base_env={})
         iss = forge.create_issue("o/r", "Race", "body", "alice", labels=["loop"])
@@ -1361,11 +1422,12 @@ class TestGitHubForgeB6B7AndWriteEdgeCases(unittest.TestCase):
         self.assertFalse(res.closed)
         self.assertEqual(res.status, "already_merged")
 
-        with self.assertRaises(NotImplementedError):
-            forge.merge_pr(
-                ref, "3.1#1", repo="o/r", pr_id=pr_id,
-                expected_head="a" * 40, expected_base_branch="loop/o+r-1",
-            )
+        merge_res = forge.merge_pr(
+            ref, "3.1#1", repo="o/r", pr_id=pr_id,
+            expected_head="a" * 40, expected_base_branch="loop/o+r-1",
+        )
+        self.assertFalse(merge_res.merged)
+        self.assertEqual(merge_res.status, "not_open")
 
 
 if __name__ == "__main__":

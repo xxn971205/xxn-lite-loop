@@ -9,11 +9,23 @@ from urllib.parse import quote
 
 from .forge import (
     AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError, ForgeAuthorMismatchError,
-    ForgeConflictError, ForgeNetworkError, ForgeNotFoundError, MergeResult, extract_pr_repo,
+    ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError, MergeResult, extract_pr_repo,
 )
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
-    assert_authenticated_owner, compute_loop_label_delta, validate_repo_slug,
+    assert_authenticated_owner, classify_http_error, compute_loop_label_delta,
+    parse_server_date_second, redact_secrets, validate_repo_slug,
+)
+from .forge_merge import (
+    assert_final_get_after_critical_second,
+    classify_merge_rejection,
+    compute_critical_comment_window,
+    decode_get_json_response,
+    extract_error_message,
+    make_merge_result,
+    run_stage1_read,
+    validate_merge_local_invariants,
+    wait_for_server_second_boundary,
 )
 from .store import format_issue_ref, issue_visible_to_owner, parse_issue_ref
 
@@ -50,6 +62,13 @@ def _parse_mr_id(pr_id: str) -> tuple[str, int]:
     if not iid_str.isascii() or not iid_str.isdigit() or int(iid_str) <= 0:
         raise ValueError(f"invalid GitLab MR iid in {pr_id!r}")
     return repo, int(iid_str)
+
+
+def _try_parse_mr_id(pr_id: str) -> tuple[str, int] | None:
+    try:
+        return _parse_mr_id(pr_id)
+    except ValueError:
+        return None
 
 
 def _extract_username(obj: Any) -> str:
@@ -299,7 +318,7 @@ def evaluate_gitlab_ci(
 
 
 class GitLabForge:
-    """GitLab REST API v4 Forge implementation (non-merge Phase 2 PR 2B)."""
+    """GitLab REST API v4 Forge implementation (full 14-member contract including atomic merge_pr)."""
 
     self_hydrated_prs: bool = False
 
@@ -310,6 +329,7 @@ class GitLabForge:
         runner: SubprocessRunner | None = None, base_env: Mapping[str, str] | None = None,
         max_pages: int = DEFAULT_MAX_PAGES, checking_retries: int = 2,
         retry_sleep: Callable[[float], None] | None = None,
+        issue_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
     ) -> None:
         clean_scheme = scheme.strip().lower()
         if clean_scheme not in _VALID_SCHEMES:
@@ -329,6 +349,7 @@ class GitLabForge:
         }
         self._max_pages, self._checking_retries = int(max_pages), int(checking_retries)
         self._retry_sleep = retry_sleep if retry_sleep is not None else time.sleep
+        self._issue_fetcher = issue_fetcher
         self._auth_user: str | None = None
         self._user_id_cache: dict[str, int] = {}
 
@@ -519,17 +540,22 @@ class GitLabForge:
             current_raw = _require_mapping(self._client.get_json(f"projects/{enc}/issues/{iid}"), f"update_issue({issue_ref})")
         return _normalize_gitlab_issue(repo, current_raw, comments=[])
 
-    def _get_raw_mr(self, repo: str, iid: int, *, wait_checking: bool = False) -> dict[str, Any] | None:
+    def _get_raw_mr_with_headers(
+        self, repo: str, iid: int, *, wait_checking: bool = False
+    ) -> tuple[dict[str, Any] | None, Mapping[str, str]]:
         enc = _encode_project(repo)
+        last_headers: Mapping[str, str] = {}
         for attempt in range(self._checking_retries + 1):
-            try:
-                raw = self._client.get_json(f"projects/{enc}/merge_requests/{iid}")
-            except ForgeNotFoundError:
-                return None
+            resp = self._client.request("GET", f"projects/{enc}/merge_requests/{iid}")
+            if resp.status == 404:
+                return None, resp.headers
+            raw, last_headers = decode_get_json_response(
+                "gitlab", resp, desc=f"get_mr({repo}!{iid})", secrets=self._client._secrets()
+            )
             if not isinstance(raw, Mapping) or not _is_strict_int(raw.get("iid")):
                 raise ForgeNetworkError(f"GitLab MR detail invalid for {repo}!{iid}", sent=True)
             if not _is_same_project_mr(raw):
-                return None
+                return None, last_headers
             raw_state = str(raw.get("state") or "").strip().lower()
             ms = str(raw.get("merge_status") or "").strip().lower()
             dms = str(raw.get("detailed_merge_status") or "").strip().lower()
@@ -539,8 +565,12 @@ class GitLabForge:
             ):
                 self._retry_sleep(0.5)
                 continue
-            return dict(raw)
-        return None  # pragma: no cover
+            return dict(raw), last_headers
+        return None, last_headers  # pragma: no cover
+
+    def _get_raw_mr(self, repo: str, iid: int, *, wait_checking: bool = False) -> dict[str, Any] | None:
+        raw, _ = self._get_raw_mr_with_headers(repo, iid, wait_checking=wait_checking)
+        return raw
 
     def find_prs(
         self, repo: str, *, head_branch: str | None = None, base_branch: str | None = None,
@@ -782,9 +812,135 @@ class GitLabForge:
         pr = self.get_pr(issue_ref, from_ua_key, repo=repo, branch=branch)
         return pr if (isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "open") else None
 
+    def _probe_server_date_for_mr(self, repo: str, iid: int) -> tuple[int | None, bool]:
+        enc = _encode_project(repo)
+        resp = self._client.request("GET", f"projects/{enc}/merge_requests/{iid}")
+        if resp.status == 404:
+            return parse_server_date_second(resp.headers), False
+        raw, headers = decode_get_json_response(
+            "gitlab", resp, desc="merge date probe", secrets=self._client._secrets()
+        )
+        if not isinstance(raw, Mapping) or not _is_same_project_mr(raw):
+            return parse_server_date_second(headers), False
+        return parse_server_date_second(headers), True
+
     def merge_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
         expected_head: str, expected_base_branch: str, allow_auto_merge: bool = False, allow_merge_queue: bool = False,
     ) -> MergeResult:
-        del issue_ref, unit_attempt_key, repo, pr_id, expected_head, expected_base_branch, allow_auto_merge, allow_merge_queue
-        raise NotImplementedError("GitLabForge.merge_pr is scheduled for Phase 3 PR 3A")
+        iid, local_err = validate_merge_local_invariants(
+            "gitlab", repo=repo, pr_id=pr_id, expected_head=expected_head,
+            expected_base_branch=expected_base_branch, allow_auto_merge=allow_auto_merge,
+            allow_merge_queue=allow_merge_queue, parse_pr_id=_try_parse_mr_id,
+        )
+        if local_err is not None:
+            return local_err
+        assert iid is not None
+
+        def _res(status: Any, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
+            return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
+
+        # Stage-1: B7 identity, B1 critical-comment server-Date boundary wait, then final pre-merge GET.
+        owner = run_stage1_read(self._ensure_write_owner)
+        issue = run_stage1_read(lambda: self._issue_fetcher(issue_ref) if self._issue_fetcher is not None else self.get_issue(issue_ref))
+        window = compute_critical_comment_window(issue, owner, unit_attempt_key)
+        if window.unparseable_cid is not None:
+            raise ForgeNetworkError(
+                f"关键评论 #{window.unparseable_cid} 缺少可解析时间戳，中止合并（未发送 PUT）", sent=False
+            )
+
+        if window.max_sec is not None:
+            init_sec, exists = run_stage1_read(lambda: self._probe_server_date_for_mr(repo, iid))
+            if not exists:
+                return _res("not_found", f"MR not found: {pr_id}")
+            if init_sec is None or init_sec <= window.max_sec:
+                def _probe_only() -> int | None:
+                    sec, _ = self._probe_server_date_for_mr(repo, iid)
+                    return sec
+                run_stage1_read(
+                    lambda: wait_for_server_second_boundary(
+                        window.max_sec, initial_server_date_sec=init_sec,
+                        probe_server_date=_probe_only, sleep_fn=self._retry_sleep,
+                    )
+                )
+
+        # Final pre-merge GET (zero wait between this GET and Stage-2 PUT)
+        raw_mr, final_headers = run_stage1_read(lambda: self._get_raw_mr_with_headers(repo, iid, wait_checking=True))
+        if raw_mr is None:
+            return _res("not_found", f"MR not found: {pr_id}")
+        assert_final_get_after_critical_second(final_headers, window.max_sec)
+
+        pr = normalize_gitlab_mr(repo, raw_mr)
+        actual_head, actual_base = str(pr["head"]), str(pr["base_branch"])
+        raw_state = str(pr.get("_gitlab_raw_state") or "")
+        dms = str(pr.get("_gitlab_detailed_merge_status") or "").strip().lower()
+        if pr["pr"] != pr_id:
+            return _res("pr_mismatch", f"fetched MR {pr['pr']!r} != {pr_id!r}", head=actual_head, base=actual_base)
+        if raw_state not in {"opened", "locked"}:
+            return _res("not_open", f"MR state is {raw_state or pr['state']!r}", head=actual_head, base=actual_base)
+        if raw_state == "locked":
+            return _res("queued_or_deferred", "MR is currently locked for merge", head=actual_head, base=actual_base)
+        if actual_base != expected_base_branch or not actual_base.startswith("loop/"):
+            return _res("base_mismatch", f"MR target_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
+        if actual_head != expected_head:
+            return _res("head_mismatch", f"MR sha {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
+        if pr["conflict"]:
+            return _res("conflict", "MR has merge conflicts", head=actual_head, base=actual_base)
+        if pr["draft"]:
+            return _res("failed", "MR is draft/WIP", head=actual_head, base=actual_base)
+        if dms == "merge_train_must_be_used":
+            return _res("rejected_auto_merge_or_queue", "GitLab MR requires merge train", head=actual_head, base=actual_base)
+        if pr["auto_merge"] or pr["queued"]:
+            return _res("queued_or_deferred", "MR has auto-merge/MWPS or merge train active", head=actual_head, base=actual_base)
+
+        # Stage-2: Direct REST PUT projects/{enc}/merge_requests/{iid}/merge (NEVER `glab mr merge`)
+        enc = _encode_project(repo)
+        secrets = self._client._secrets()
+        resp = self._client.request(
+            "PUT", f"projects/{enc}/merge_requests/{iid}/merge",
+            json_body={"sha": expected_head, "auto_merge": False, "merge_when_pipeline_succeeds": False},
+        )
+        if resp.status is None or resp.status in (401, 403, 429) or (500 <= resp.status <= 599):
+            raise classify_http_error("gitlab", resp, secrets=secrets)
+        if resp.status == 404:
+            return _res("not_found", extract_error_message(resp, secrets) or f"MR not found: {pr_id}", head=actual_head, base=actual_base)
+        if resp.status == 202:
+            if resp.returncode != 0:
+                raise ForgeNetworkError(redact_secrets(f"gitlab merge_pr HTTP 202 exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            return _res("queued_or_deferred", extract_error_message(resp, secrets) or "merge queued (HTTP 202)", head=actual_head, base=actual_base)
+        if 200 <= resp.status < 300:
+            if resp.returncode != 0:
+                raise ForgeNetworkError(redact_secrets(f"gitlab merge_pr HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            body = resp.body_json
+            raw_resp_state = body.get("state") if isinstance(body, Mapping) else None
+            if not isinstance(body, Mapping) or not isinstance(raw_resp_state, str) or not raw_resp_state.strip():
+                raise ForgeNetworkError(redact_secrets(f"gitlab merge_pr HTTP {resp.status} missing 'state' key (delivery uncertain)", secrets), sent=True)
+            r_state = raw_resp_state.strip().lower()
+            r_head = str(body.get("sha") or actual_head)
+            r_base = str(body.get("target_branch") or actual_base)
+            if r_state == "merged":
+                return _res("merged", "merged", merged=True, head=r_head, base=r_base)
+            if r_state == "opened" and (body.get("auto_merge_enabled") or body.get("auto_merge") or body.get("merge_when_pipeline_succeeds")):
+                return _res("queued_or_deferred", "GitLab MR deferred with auto_merge/MWPS", head=r_head, base=r_base)
+            if r_state == "locked":
+                return _res("unknown_outcome", "GitLab MR entered transitional locked state", head=r_head, base=r_base)
+            return _res("unknown_outcome", f"GitLab merge_pr returned unexpected state={r_state!r}", head=r_head, base=r_base)
+
+        if resp.status in (405, 406, 409, 422):
+            # Stage-3: Wrapped diagnostic re-read (timeout never erases definitive rejection)
+            err_msg = extract_error_message(resp, secrets)
+            reread_pr: dict[str, Any] | None = None
+            reread_raw: dict[str, Any] | None = None
+            try:
+                reread_raw = self._get_raw_mr(repo, iid, wait_checking=False)
+                if reread_raw is not None:
+                    reread_pr = normalize_gitlab_mr(repo, reread_raw)
+            except ForgeError:
+                reread_pr, reread_raw = None, None
+            return classify_merge_rejection(
+                "gitlab", http_status=resp.status, err_msg=err_msg, repo=repo, pr_id=pr_id,
+                expected_head=expected_head, expected_base_branch=expected_base_branch,
+                reread_pr=reread_pr, reread_raw=reread_raw,
+            )
+
+        raise classify_http_error("gitlab", resp, secrets=secrets)
