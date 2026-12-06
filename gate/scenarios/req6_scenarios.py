@@ -19,9 +19,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
+
+from gate.cli_worker import RotatingCliWorker, get_shared_worker
 
 from gate.scenarios.run_scenarios import (
     FULL_DESIGN_MD,
@@ -58,6 +59,7 @@ def _run_offline_cli(
     *,
     cwd: Path,
     loop_home: Path,
+    cli_worker: RotatingCliWorker | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run read-only CLI commands completely offline with zero personal config & no forge store."""
     env = {
@@ -69,15 +71,8 @@ def _run_offline_cli(
     }
     env.pop("LOOP_STORE", None)
     env.pop("LOOP_CONFIG", None)
-    return subprocess.run(
-        [sys.executable, "-m", "xxn_lite_loop", *args],
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
+    worker = cli_worker or get_shared_worker()
+    return worker.run(args, cwd=cwd, env=env)
 
 
 def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
@@ -267,7 +262,12 @@ def scenario_req6_s2_design_validation_mismatch_and_missing_prompt(h: Harness) -
 - 主仓：xiet0104/demo
 """
     f_mm = h.write_md("mismatch_design", mismatch_design)
-    proc_mm = _run_offline_cli(["design-check", "--file", str(f_mm), "--json"], cwd=h.dir, loop_home=fresh_home)
+    proc_mm = _run_offline_cli(
+        ["design-check", "--file", str(f_mm), "--json"],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert proc_mm.returncode == 1, proc_mm.stdout + proc_mm.stderr
     mm_res = json.loads(proc_mm.stdout)
     assert mm_res["ok"] is False
@@ -311,6 +311,7 @@ TBD
         ["design-check", "--file", str(f_dup), "--repos", "org/a,org/b", "--json"],
         cwd=h.dir,
         loop_home=fresh_home,
+        cli_worker=h.cli_worker,
     )
     assert proc_dup.returncode == 1
     dup_res = json.loads(proc_dup.stdout)
@@ -345,7 +346,12 @@ TBD
 
     # Record complete valid design -> offline check rc=0, live design validation ok, reconfirm then open 3.1#1!
     f_ok = h.write_md("full_ok", FULL_DESIGN_MD)
-    proc_ok = _run_offline_cli(["design-check", "--file", str(f_ok), "--json"], cwd=h.dir, loop_home=fresh_home)
+    proc_ok = _run_offline_cli(
+        ["design-check", "--file", str(f_ok), "--json"],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
     assert json.loads(proc_ok.stdout)["ok"] is True
 
@@ -412,6 +418,7 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
         ],
         cwd=h.dir,
         loop_home=fresh_home,
+        cli_worker=h.cli_worker,
     )
     assert proc_conv.returncode == 0, proc_conv.stdout + proc_conv.stderr
     conv = json.loads(proc_conv.stdout)
@@ -470,7 +477,12 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
     personal_tpl_dir = fresh_home / "templates"
 
     # Default (zero config)
-    p_def = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.dir, loop_home=fresh_home)
+    p_def = _run_offline_cli(
+        ["template", "design", "--repo-dir", str(repo_dir), "--json"],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert p_def.returncode == 0, p_def.stderr
     assert json.loads(p_def.stdout)["source"] == "默认"
 
@@ -478,7 +490,12 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
     personal_tpl_dir.mkdir(parents=True, exist_ok=True)
     personal_design = FULL_DESIGN_MD + "\n<!-- PERSONAL_TPL_MARKER -->\n"
     (personal_tpl_dir / "design.md").write_text(personal_design, encoding="utf-8")
-    p_per = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.dir, loop_home=fresh_home)
+    p_per = _run_offline_cli(
+        ["template", "design", "--repo-dir", str(repo_dir), "--json"],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert p_per.returncode == 0, p_per.stderr
     per_data = json.loads(p_per.stdout)
     assert per_data["source"] == "个人" and "PERSONAL_TPL_MARKER" in per_data["content"]
@@ -487,14 +504,24 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
     repo_tpl_dir.mkdir(parents=True, exist_ok=True)
     repo_design = FULL_DESIGN_MD + "\n<!-- REPO_TPL_MARKER -->\n"
     (repo_tpl_dir / "design.md").write_text(repo_design, encoding="utf-8")
-    p_rep = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir), "--json"], cwd=h.dir, loop_home=fresh_home)
+    p_rep = _run_offline_cli(
+        ["template", "design", "--repo-dir", str(repo_dir), "--json"],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert p_rep.returncode == 0, p_rep.stderr
     rep_data = json.loads(p_rep.stdout)
     assert rep_data["source"] == "仓库" and "REPO_TPL_MARKER" in rep_data["content"]
 
     # Invalid override removing required section -> rejected!
     (repo_tpl_dir / "design.md").write_text(FULL_DESIGN_MD.replace("## 测试期望", "## 其他说明"), encoding="utf-8")
-    p_bad_sec = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir)], cwd=h.dir, loop_home=fresh_home)
+    p_bad_sec = _run_offline_cli(
+        ["template", "design", "--repo-dir", str(repo_dir)],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert p_bad_sec.returncode == 1 and "测试期望" in p_bad_sec.stderr
 
     # Invalid override containing forbidden host call table -> rejected!
@@ -502,7 +529,12 @@ def scenario_req6_s3_convert_template_override_and_oversized_split(h: Harness) -
         FULL_DESIGN_MD + "\n## 宿主调用对照表\n| H1 | t3_thread_launch | spawn_agent |\n",
         encoding="utf-8",
     )
-    p_bad_host = _run_offline_cli(["template", "design", "--repo-dir", str(repo_dir)], cwd=h.dir, loop_home=fresh_home)
+    p_bad_host = _run_offline_cli(
+        ["template", "design", "--repo-dir", str(repo_dir)],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert p_bad_host.returncode == 1, p_bad_host.stdout + p_bad_host.stderr
 
     # Oversized design split keeps 6 required sections + detail link in issue body

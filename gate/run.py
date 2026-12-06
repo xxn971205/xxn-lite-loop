@@ -67,11 +67,13 @@ def _configure_utf8_stdio() -> None:
                 pass
 
 
-def _subprocess_env() -> dict[str, str]:
+def _subprocess_env(*, cold_spawn: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if cold_spawn:
+        env["LOOP_GATE_COLD_SPAWN"] = "1"
     return env
 
 
@@ -262,8 +264,9 @@ def _resolve_exhaustive_jobs(
     return None
 
 
-def _run_subprocess(cmd: list[str]) -> tuple[bool, str]:
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=_subprocess_env(), check=False)
+def _run_subprocess(cmd: list[str], *, cold_spawn: bool = False) -> tuple[bool, str]:
+    env = _subprocess_env(cold_spawn=True) if cold_spawn else _subprocess_env()
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=False)
     if proc.returncode != 0:
         return False, f"exit code {proc.returncode}"
     return True, "ok"
@@ -274,6 +277,7 @@ def _run_lane(
     *,
     exhaustive_seconds: int = EXHAUSTIVE_DEFAULT_SECONDS,
     exhaustive_jobs: int | None = None,
+    cold_spawn: bool = False,
 ) -> LaneResult:
     print(f"=== [gate] lane: {lane} ===", flush=True)
     start = time.perf_counter()
@@ -290,7 +294,8 @@ def _run_lane(
 
     if lane == "unit":
         ok, detail = _run_subprocess(
-            [sys.executable, "-m", "unittest", "discover", "-s", "gate/tests", "-p", "test_*.py", "-v"]
+            [sys.executable, "-m", "unittest", "discover", "-s", "gate/tests", "-p", "test_*.py", "-v"],
+            cold_spawn=cold_spawn,
         )
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
@@ -300,7 +305,7 @@ def _run_lane(
             elapsed = time.perf_counter() - start
             print(f"  ERROR: 缺少独立检查器反例测试文件: {script}", file=sys.stderr)
             return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="missing test_counterexamples.py")
-        ok, detail = _run_subprocess([sys.executable, str(script)])
+        ok, detail = _run_subprocess([sys.executable, str(script)], cold_spawn=cold_spawn)
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     if lane == "core-scenarios":
@@ -311,7 +316,10 @@ def _run_lane(
                 file=sys.stderr,
             )
             return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="not wired (PR 2)")
-        ok, detail = _run_subprocess([sys.executable, str(SCENARIOS_SCRIPT), "--core"])
+        cmd = [sys.executable, str(SCENARIOS_SCRIPT), "--core"]
+        if cold_spawn:
+            cmd.append("--cold-spawn")
+        ok, detail = _run_subprocess(cmd, cold_spawn=cold_spawn)
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     if lane == "scenarios":
@@ -322,7 +330,10 @@ def _run_lane(
                 file=sys.stderr,
             )
             return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="not wired (PR 2)")
-        ok, detail = _run_subprocess([sys.executable, str(SCENARIOS_SCRIPT)])
+        cmd = [sys.executable, str(SCENARIOS_SCRIPT)]
+        if cold_spawn:
+            cmd.append("--cold-spawn")
+        ok, detail = _run_subprocess(cmd, cold_spawn=cold_spawn)
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     if lane == "exhaustive":
@@ -336,7 +347,9 @@ def _run_lane(
         cmd = [sys.executable, str(EXHAUSTIVE_SCRIPT), "--seconds", str(exhaustive_seconds)]
         if exhaustive_jobs is not None:
             cmd.extend(["--jobs", str(exhaustive_jobs)])
-        ok, detail = _run_subprocess(cmd)
+        if cold_spawn:
+            cmd.append("--cold-spawn")
+        ok, detail = _run_subprocess(cmd, cold_spawn=cold_spawn)
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     return LaneResult(lane=lane, passed=False, elapsed_s=time.perf_counter() - start, detail=f"unknown lane: {lane}")
@@ -389,6 +402,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Worker process count for the exhaustive lane (default: LOOP_EXHAUSTIVE_JOBS, CI up to 15, or local <= 4)",
     )
+    parser.add_argument(
+        "--cold-spawn",
+        action="store_true",
+        help="Disable rotating CLI worker and spawn a fresh subprocess per CLI call",
+    )
     return parser
 
 
@@ -421,10 +439,13 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    results = [
-        _run_lane(lane, exhaustive_seconds=exhaustive_seconds, exhaustive_jobs=exhaustive_jobs)
-        for lane in target_lanes
-    ]
+    lane_kwargs: dict[str, object] = {
+        "exhaustive_seconds": exhaustive_seconds,
+        "exhaustive_jobs": exhaustive_jobs,
+    }
+    if args.cold_spawn:
+        lane_kwargs["cold_spawn"] = True
+    results = [_run_lane(lane, **lane_kwargs) for lane in target_lanes]
     _print_summary(results)
     return 0 if all(r.passed for r in results) else 1
 
