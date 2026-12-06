@@ -38,11 +38,11 @@ jobs:
       - name: Run fast gate
         run: uv run --locked python gate/run.py fast
 
-  full-gate:
-    name: Full Gate (${{ matrix.os }})
+  full-gate-scenarios:
+    name: Full Gate - Scenarios (${{ matrix.os }})
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -50,7 +50,6 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
-      LOOP_EXHAUSTIVE_SECONDS: "2400"
     steps:
       - uses: actions/checkout@v4
 
@@ -64,5 +63,34 @@ jobs:
       - name: Sync dependencies
         run: uv sync --locked
 
-      - name: Run full gate
-        run: uv run --locked python gate/run.py full
+      - name: Run full scenarios gate
+        run: uv run --locked python gate/run.py --lane boundary --lane unit --lane checker --lane scenarios
+
+  full-gate-exhaustive:
+    name: Full Gate - Exhaustive (${{ matrix.os }})
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      LOOP_EXHAUSTIVE_SECONDS: "4200"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Run exhaustive gate
+        run: uv run --locked python gate/run.py --lane exhaustive
