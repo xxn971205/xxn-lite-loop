@@ -82,9 +82,12 @@ def cmd_brief(
 
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
+    hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         forge.refresh()
+        if hstore is not forge and hasattr(hstore, "refresh"):
+            hstore.refresh()
         issue_ref = lock_issue_ref
         problems_override: list[str] | None = None
         branch_override: str | None = None
@@ -325,9 +328,12 @@ def cmd_close(
 
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
+    hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         forge.refresh()
+        if hstore is not forge and hasattr(hstore, "refresh"):
+            hstore.refresh()
         issue_ref = lock_issue_ref
         if args.action:
             st, resolved_issue, act = _recheck_action(
@@ -398,9 +404,10 @@ def cmd_close(
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{mismatches}")
 
         folded = fold_issue(issue, owner)
-        # R5-R1: 无论搭档还是调度，写 close(result="完成") 必须满足 D1 全部条件，否则拒收
+        # R5-R1 / Astra B2: 无论搭档还是调度，写 close(result="完成") 必须满足统一 D1（含未停主线会话与可信 H6）
         if result_val == "完成":
-            d1_errs = check_d1_completion_conditions(folded)
+            host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+            d1_errs = check_d1_completion_conditions(folded, host_snapshot, require_host_snapshot=True)
             if d1_errs:
                 raise ValidationError(
                     "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："

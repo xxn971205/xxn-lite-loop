@@ -31,9 +31,11 @@ from .state import (
 from .policies import (
     _has_fix_batch_done_after,
     _host_running_briefs_for_issue,
+    _resolve_host_snapshot,
     _session_waiting_item,
     _stage4_needs_fix_or_retest,
     _unresolved_reconcile_bell,
+    check_d1_completion_conditions,
     current_stage_obj,
     is_unit_done,
 )
@@ -91,20 +93,19 @@ def _unit_task_and_done_when(
 
 
 def _model_for_role(config: dict[str, Any], role: str) -> str | None:
-    """R5-P1: Return configured model for role, or None (host default) when models not configured."""
+    """Opus Note 7 / R5-P1: Return configured non-blank model for role, or None (host default)."""
     models = config.get("models")
     if not isinstance(models, dict) or not models:
         return None
-    mapping = {
-        "阶段": "stage",
-        "修复": "fix",
-        "裁决": "ruling",
-        "跟进": "follow",
-        "复盘": "retro",
-    }
-    key = mapping.get(role, "stage")
-    val = models.get(key) or models.get("stage")
-    return str(val) if val else None
+    mapping = {"阶段": "stage", "修复": "fix", "裁决": "ruling", "跟进": "follow", "复盘": "retro"}
+    key = mapping.get(role)
+    if key is None:
+        return None
+    val = models.get(key)
+    if val is None or isinstance(val, bool):
+        return None
+    text = str(val).strip()
+    return text if text else None
 
 
 def _open_unit_action(
@@ -531,6 +532,7 @@ def _evaluate_mainline(
     folded: FoldedIssue,
     config: dict[str, Any],
     spawned_ruling_units: list[tuple[str, str]],
+    host_sessions: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """5.2 Table D (D1–D7) for an issue in lifecycle '在跑'."""
     ref = folded.ref
@@ -552,21 +554,23 @@ def _evaluate_mainline(
 
     st_obj = current_stage_obj(folded)
 
-    # D1: 路线里的阶段全部做完（路线里有 3 及之后的内容；交付小阶段都已合进基线）
+    # D1: 路线里的阶段全部做完（统一复用 check_d1_completion_conditions，含主线会话与可信 H6 校验）
     if st_obj is None:
         if plan_has_stage3_or_later(folded.plan):
             rec_bell = _unresolved_reconcile_bell(folded)
             if rec_bell is not None:
-                waiting.append(
-                    {
-                        "issue": ref,
-                        "on": "搭档",
-                        "ref": format_fq_key(ref, rec_bell["key"]),
-                        "why": "本机写入日志对账不符，已敲搭档",
-                    }
-                )
+                waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, rec_bell["key"]), "why": "本机写入日志对账不符，已敲搭档"})
                 return actions, waiting
-            actions.append(_close_record_action(folded, "完成", "路线里的阶段全部做完"))
+            trusted_h6, _ = _resolve_host_snapshot(host_sessions)
+            if not trusted_h6:
+                h6_key = f"host-unavailable:{ref}"
+                if folded.has_bell_for(h6_key):
+                    waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, f"bell:{h6_key}"), "why": "宿主会话状态（H6）不可用，拿不准是否仍有运行中主线会话，已敲搭档"})
+                else:
+                    actions.append(_bell_action(folded, action_key=h6_key, to="搭档", unit_id="", refs=[], message="拿不准就停：宿主会话状态（H6）不可用，无法确认是否仍有运行中主线会话，请搭档排查宿主状态后再收尾"))
+                return actions, waiting
+            if not check_d1_completion_conditions(folded, host_sessions, require_host_snapshot=True):
+                actions.append(_close_record_action(folded, "完成", "路线里的阶段全部做完"))
             return actions, waiting
         plan_key = folded.plan["key"] if folded.plan else "plan"
         act_key = f"plan-incomplete:{ref}:{plan_key}"

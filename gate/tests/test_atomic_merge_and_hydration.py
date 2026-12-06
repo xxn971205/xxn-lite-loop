@@ -635,8 +635,8 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
             hydrated = hydrate_issue_prs(proxy, proxy.get_issue(issue_ref), "alice")
             folded = fold_issue(hydrated, "alice")
             self.assertEqual(folded.merge_evidence_errors, [], f"strip_merged_by={strip_merged_by}")
-            self.assertEqual(check_d1_completion_conditions(folded), [], f"strip_merged_by={strip_merged_by}")
-            acts, _ = evaluate_issue(folded, {"owner": "alice", "repos": ["o/r"]})
+            self.assertEqual(check_d1_completion_conditions(folded, {}), [], f"strip_merged_by={strip_merged_by}")
+            acts, _ = evaluate_issue(folded, {"owner": "alice", "repos": ["o/r"]}, host_sessions={})
             self.assertEqual(acts[0]["type"], "记收尾", acts)
 
     def test_pending_merged_drift_to_main_blocks_both_next_and_close_completion(self) -> None:
