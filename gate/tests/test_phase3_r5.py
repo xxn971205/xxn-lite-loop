@@ -697,7 +697,7 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             self.assertEqual(forge.get_pr(ref2, "3.1#1", repo="team/api", pr_id="team/api#78")["state"], "closed")
 
     def test_r1_b3_guard_and_r1_b4_finished_issue_explicit_cleanup(self) -> None:
-        from xxn_lite_loop.tooling import evaluate_guard_command
+        from xxn_lite_loop.guard import evaluate_guard_command
 
         # R1 B3: loop guard blocks partner on --cleanup-obsolete-prs and allows scheduler
         ok_partner, reason_partner, _ = evaluate_guard_command(

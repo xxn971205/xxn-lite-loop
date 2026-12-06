@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI entrypoint & backwards-compatible re-exports for xxn-lite-loop (aligned to ch5-r5 / Blueprint §3.1)."""
+"""Thin CLI entrypoint for xxn-lite-loop (aligned to ch5-r5 / Blueprint §3.1)."""
 
 from __future__ import annotations
 
@@ -7,214 +7,9 @@ import argparse
 import json
 import os
 import sys
-from pathlib import Path
 from typing import Any
 
-from .commands_merge import (
-    _base_branch_matches,
-    _check_stale_merge_confirm_invalidated,
-    cmd_merge,
-)
-from .commands_partner import (
-    cmd_ask_downgrade,
-    cmd_design,
-    cmd_new,
-    cmd_next,
-    cmd_reask,
-    cmd_record,
-    cmd_status,
-    cmd_sync,
-    cmd_void,
-)
-from .commands_session import (
-    _elapsed_seconds_since,
-    cmd_brief,
-    cmd_close,
-    cmd_forbidden_session_cmd,
-    cmd_patrol,
-    cmd_ruling,
-    cmd_stop,
-)
-from .commands_template import (
-    cmd_design_check,
-    cmd_design_convert,
-    cmd_design_split,
-    cmd_template,
-)
-from .engine import default_workdir
-from .forge import (
-    ForgeError,
-    ForgeNetworkError,
-    ForgeRateLimitError,
-)
-from .forge_factory import MultiRepoForge, build_cli_runtime, create_multi_repo_forge, resolve_forge_mode
-from .receipt import cmd_receipt
-from .reconcile import (
-    ReconcileReport,
-    cmd_reconcile,
-    commit_pending_duplicates,
-    reconcile_issue,
-)
-from .schema import ValidationError, parse_yaml_document
-from .store import FakeForge
-from .tooling import (
-    GitContext,
-    GuardDecision,
-    GuardScope,
-    _deescape_shell_text,
-    _normalize_exe_name,
-    _split_shell_segments,
-    _tokenize_segment,
-    cmd_doctor,
-    cmd_guard,
-    cmd_where,
-    evaluate_guard_command,
-    hook_script_paths,
-    load_host_profile,
-    resolve_git_context,
-    resolve_guard_scope,
-)
-from .write_log import (
-    JsonlWriteLogStore,
-    WriteLogAnalysis,
-    WriteLogCorruptedError,
-    WriteLogStore,
-    analyze_issue_write_log,
-    comment_semantic_hash,
-    content_digest as _content_digest,
-    issue_lock,
-    issue_lock_path,
-    reconcile_issue_write_log,
-    resolve_loop_storage_dir,
-    resolve_trusted_voided_ids,
-    write_log_path,
-)
-from .write_ops import (
-    CommitStageError,
-    MergePendingStore,
-    _append_write_log,
-    _deterministic_key,
-    _expected_record_key_for_action,
-    _extract_issue_from_action_key,
-    _is_late_before_delivery,
-    _issue_lock_for,
-    _load_write_log,
-    _recheck_action,
-    _record_reconcile_mismatch_bell,
-    _require_workdir_ctx,
-    _resolve_action_or_issue_ref,
-    _resolve_fallback_dir,
-    _resolve_fq_record,
-    _resolve_pending_store,
-    _resolve_write_log,
-    _sync_labels_and_ledger,
-    _try_nonfatal_sync,
-    _write_log_path,
-    fold_issue_for_command,
-    hydrate_and_fold_issue,
-    hydrate_issue_prs,
-    load_config,
-    query_host_sessions_for_eval,
-    record_entry,
-    resolve_expected_base_branch,
-    resolve_target_repo,
-)
-
-__all__ = [
-    "CommitStageError",
-    "FakeForge",
-    "GitContext",
-    "GuardDecision",
-    "GuardScope",
-    "JsonlWriteLogStore",
-    "MergePendingStore",
-    "MultiRepoForge",
-    "ReconcileReport",
-    "WriteLogAnalysis",
-    "WriteLogCorruptedError",
-    "WriteLogStore",
-    "_append_write_log",
-    "_base_branch_matches",
-    "_check_stale_merge_confirm_invalidated",
-    "_content_digest",
-    "_deescape_shell_text",
-    "_deterministic_key",
-    "_elapsed_seconds_since",
-    "_expected_record_key_for_action",
-    "_extract_issue_from_action_key",
-    "_is_late_before_delivery",
-    "_issue_lock_for",
-    "_load_write_log",
-    "_normalize_exe_name",
-    "_recheck_action",
-    "_record_reconcile_mismatch_bell",
-    "_require_workdir_ctx",
-    "_resolve_action_or_issue_ref",
-    "_resolve_fallback_dir",
-    "_resolve_fq_record",
-    "_resolve_pending_store",
-    "_resolve_write_log",
-    "_split_shell_segments",
-    "_sync_labels_and_ledger",
-    "_tokenize_segment",
-    "_try_nonfatal_sync",
-    "_write_log_path",
-    "analyze_issue_write_log",
-    "build_cli_runtime",
-    "build_parser",
-    "cmd_ask_downgrade",
-    "cmd_brief",
-    "cmd_close",
-    "cmd_design",
-    "cmd_design_check",
-    "cmd_design_convert",
-    "cmd_design_split",
-    "cmd_doctor",
-    "cmd_forbidden_session_cmd",
-    "cmd_guard",
-    "cmd_merge",
-    "cmd_new",
-    "cmd_next",
-    "cmd_patrol",
-    "cmd_reask",
-    "cmd_receipt",
-    "cmd_reconcile",
-    "cmd_record",
-    "cmd_ruling",
-    "cmd_status",
-    "cmd_stop",
-    "cmd_sync",
-    "cmd_template",
-    "cmd_void",
-    "cmd_where",
-    "comment_semantic_hash",
-    "commit_pending_duplicates",
-    "create_multi_repo_forge",
-    "default_workdir",
-    "evaluate_guard_command",
-    "fold_issue_for_command",
-    "hook_script_paths",
-    "hydrate_and_fold_issue",
-    "hydrate_issue_prs",
-    "issue_lock",
-    "issue_lock_path",
-    "load_config",
-    "load_host_profile",
-    "main",
-    "parse_yaml_document",
-    "query_host_sessions_for_eval",
-    "reconcile_issue",
-    "reconcile_issue_write_log",
-    "record_entry",
-    "resolve_expected_base_branch",
-    "resolve_forge_mode",
-    "resolve_git_context",
-    "resolve_guard_scope",
-    "resolve_loop_storage_dir",
-    "resolve_target_repo",
-    "resolve_trusted_voided_ids",
-    "write_log_path",
-]
+__all__ = ["build_parser", "main"]
 
 
 class _TrackExplicitAction(argparse.Action):
@@ -419,67 +214,111 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
+    if args.cmd == "guard":
+        from .guard import cmd_guard
+
+        return cmd_guard(args)
+    if args.cmd == "doctor":
+        from .doctor import cmd_doctor
+
+        return cmd_doctor(args)
+    if args.cmd == "design-check":
+        from .commands_template import cmd_design_check
+
+        return cmd_design_check(args)
+    if args.cmd == "design-convert":
+        from .commands_template import cmd_design_convert
+
+        return cmd_design_convert(args)
+    if args.cmd == "design-split":
+        from .commands_template import cmd_design_split
+
+        return cmd_design_split(args)
+    if args.cmd == "template":
+        from .commands_template import cmd_template
+
+        return cmd_template(args)
+    if args.cmd in {"problem", "ask"}:
+        from .commands_session import cmd_forbidden_session_cmd
+
+        return cmd_forbidden_session_cmd(args.cmd)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
-        if args.cmd == "guard":
-            return cmd_guard(args)
-        if args.cmd == "doctor":
-            return cmd_doctor(args)
-        if args.cmd == "design-check":
-            return cmd_design_check(args)
-        if args.cmd == "design-convert":
-            return cmd_design_convert(args)
-        if args.cmd == "design-split":
-            return cmd_design_split(args)
-        if args.cmd == "template":
-            return cmd_template(args)
-        if args.cmd in {"problem", "ask"}:
-            return cmd_forbidden_session_cmd(args.cmd)
+        offline_rc = _dispatch_offline_cmd(args)
+        if offline_rc is not None:
+            return offline_rc
+    except (TimeoutError, KeyError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
+    from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
+    from .forge_factory import build_cli_runtime
+    from .schema import ValidationError
+    from .store import FakeForge
+    from .write_log import WriteLogCorruptedError
+    from .write_ops import CommitStageError, load_config
+
+    try:
         runtime = build_cli_runtime(args, fake_forge_cls=FakeForge, config_loader=load_config)
         config = runtime.config
         forge = runtime.forge
         host_store = runtime.host_store
         write_log = runtime.write_log
 
-        if args.cmd == "new":
-            return cmd_new(args, forge, config, write_log=write_log)
-        if args.cmd == "record":
-            return cmd_record(args, forge, config, write_log=write_log, host_store=host_store)
+        if args.cmd in {"new", "record", "reask", "ask-downgrade", "void", "design", "sync", "status", "next"}:
+            from . import commands_partner
+
+            if args.cmd == "new":
+                return commands_partner.cmd_new(args, forge, config, write_log=write_log)
+            if args.cmd == "record":
+                return commands_partner.cmd_record(args, forge, config, write_log=write_log, host_store=host_store)
+            if args.cmd == "reask":
+                return commands_partner.cmd_reask(args, forge, config, write_log=write_log)
+            if args.cmd == "ask-downgrade":
+                return commands_partner.cmd_ask_downgrade(args, forge, config, write_log=write_log)
+            if args.cmd == "void":
+                return commands_partner.cmd_void(args, forge, config, write_log=write_log)
+            if args.cmd == "design":
+                return commands_partner.cmd_design(args, forge, config, write_log=write_log)
+            if args.cmd == "sync":
+                return commands_partner.cmd_sync(args, forge, config, write_log=write_log)
+            if args.cmd == "status":
+                return commands_partner.cmd_status(args, forge, config, write_log=write_log, host_store=host_store)
+            return commands_partner.cmd_next(args, forge, config, write_log=write_log, host_store=host_store)
+        if args.cmd in {"ruling", "stop", "patrol", "brief", "close"}:
+            from . import commands_session
+
+            if args.cmd == "ruling":
+                return commands_session.cmd_ruling(args, forge, config, write_log=write_log, host_store=host_store)
+            if args.cmd == "stop":
+                return commands_session.cmd_stop(args, forge, config, write_log=write_log, host_store=host_store)
+            if args.cmd == "patrol":
+                return commands_session.cmd_patrol(args, forge, config, write_log=write_log, host_store=host_store)
+            if args.cmd == "brief":
+                return commands_session.cmd_brief(args, forge, config, write_log=write_log, host_store=host_store)
+            return commands_session.cmd_close(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "receipt":
+            from .receipt import cmd_receipt
+
             return cmd_receipt(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "ruling":
-            return cmd_ruling(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "stop":
-            return cmd_stop(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "patrol":
-            return cmd_patrol(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "reask":
-            return cmd_reask(args, forge, config, write_log=write_log)
-        if args.cmd == "ask-downgrade":
-            return cmd_ask_downgrade(args, forge, config, write_log=write_log)
-        if args.cmd == "void":
-            return cmd_void(args, forge, config, write_log=write_log)
-        if args.cmd == "brief":
-            return cmd_brief(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "design":
-            return cmd_design(args, forge, config, write_log=write_log)
         if args.cmd == "merge":
+            from .commands_merge import cmd_merge
+
             return cmd_merge(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "close":
-            return cmd_close(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "sync":
-            return cmd_sync(args, forge, config, write_log=write_log)
-        if args.cmd == "status":
-            return cmd_status(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd == "next":
-            return cmd_next(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "where":
+            from .tooling import cmd_where
+
             return cmd_where(args, forge, config, write_log=write_log)
         if args.cmd == "reconcile":
+            from .reconcile import cmd_reconcile
+
             return cmd_reconcile(args, forge, config, write_log=write_log)
     except CommitStageError as exc:
         payload: dict[str, Any] = {

@@ -20,7 +20,7 @@ from gate.run import (
     check_exhaustive_boundary,
 )
 from xxn_lite_loop.engine import METHODS_REPO_DIR
-from xxn_lite_loop.schema import (
+from xxn_lite_loop.paths import (
     canonicalize_posix_path,
     parse_loop_workdir,
     to_windows_extended_path,
@@ -278,7 +278,7 @@ class TestCrossPlatformPaths(unittest.TestCase):
 
         unc_home = r"\\fileserver\share\.xxn-loop"
         realpath_ctx = (
-            mock.patch("xxn_lite_loop.schema.os.path.realpath", side_effect=lambda p: p)
+            mock.patch("xxn_lite_loop.paths.os.path.realpath", side_effect=lambda p: p)
             if os.name == "nt"
             else nullcontext()
         )

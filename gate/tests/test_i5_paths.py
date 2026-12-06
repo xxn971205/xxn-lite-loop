@@ -59,7 +59,6 @@ def _remove_windows_junction(link: Path) -> None:
 
 class TestSchemaReexports(unittest.TestCase):
     def test_schema_reexports_all_paths_symbols_and_keeps_os_module(self) -> None:
-        self.assertIs(schema_mod.os, os)
         required = (
             "WINDOWS_RESERVED_NAMES",
             "ILLEGAL_FS_SEGMENT_CHARS",
@@ -103,7 +102,7 @@ class TestSchemaReexports(unittest.TestCase):
         )
         for name in required:
             self.assertTrue(hasattr(paths_mod, name), f"paths.py missing {name}")
-            self.assertTrue(hasattr(schema_mod, name), f"schema.py missing re-export {name}")
+        for name in ("DELIVERY_SUBSTAGE_RE", "is_delivery_substage", "is_fix_batch_unit", "unit_to_session_role"):
             self.assertIs(getattr(schema_mod, name), getattr(paths_mod, name))
 
 
@@ -829,6 +828,61 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
             assert warn_msg is not None
             self.assertIn("搭档或调度", warn_msg)
             self.assertIn(f"`loop sync --issue {self.issue_ref}`", warn_msg)
+
+    @unittest.skipIf(sys.platform != "darwin", "macOS F_GETPATH + scandir canonicalize_posix_path parity")
+    def test_macos_canonicalize_posix_path_f_getpath_and_eacces_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mixed = root / "MiXeD_Dir" / "SubDir"
+            mixed.mkdir(parents=True)
+            real_mixed = paths_mod.canonicalize_posix_path(str(mixed))
+            self.assertTrue(real_mixed.endswith("/MiXeD_Dir/SubDir"), real_mixed)
+
+            # Case-folded existing path + nonexistent tail
+            probe_tail = str(root / "mixed_dir" / "subdir" / "NewTail" / "Leaf")
+            canon_tail = paths_mod.canonicalize_posix_path(probe_tail)
+            self.assertEqual(canon_tail, f"{real_mixed}/NewTail/Leaf")
+
+            # Symlink target resolution + casing
+            target_file = mixed / "CaMeL.txt"
+            target_file.write_text("ok", encoding="utf-8")
+            link_path = root / "LinkToCamel"
+            os.symlink(target_file, link_path)
+            self.assertEqual(
+                paths_mod.canonicalize_posix_path(str(root / "linktocamel")),
+                f"{real_mixed}/CaMeL.txt",
+            )
+
+            # chmod 000 leaf triggers EACCES on open -> parent F_GETPATH + scandir inode fallback
+            locked = mixed / "NoPermFile.txt"
+            locked.write_text("secret", encoding="utf-8")
+            os.chmod(locked, 0)
+            try:
+                self.assertEqual(
+                    paths_mod.canonicalize_posix_path(str(root / "mixed_dir" / "subdir" / "nopermfile.txt")),
+                    f"{real_mixed}/NoPermFile.txt",
+                )
+            finally:
+                os.chmod(locked, 0o644)
+
+            # FIFO does not block (O_NONBLOCK)
+            fifo_path = mixed / "NamedPipe"
+            os.mkfifo(fifo_path)
+            self.assertEqual(
+                paths_mod.canonicalize_posix_path(str(root / "mixed_dir" / "subdir" / "namedpipe")),
+                f"{real_mixed}/NamedPipe",
+            )
+
+            # Zero stale cross-call caching: recreate directory with different casing
+            recreate = root / "ReCreate_A"
+            recreate.mkdir()
+            first = paths_mod.canonicalize_posix_path(str(root / "recreate_a"))
+            self.assertTrue(first.endswith("/ReCreate_A"), first)
+            recreate.rmdir()
+            recreate_b = root / "recreate_A"
+            recreate_b.mkdir()
+            second = paths_mod.canonicalize_posix_path(str(root / "RECREATE_A"))
+            self.assertTrue(second.endswith("/recreate_A"), second)
 
 
 if __name__ == "__main__":

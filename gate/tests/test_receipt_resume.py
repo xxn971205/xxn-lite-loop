@@ -109,7 +109,7 @@ class TestReceiptResume(unittest.TestCase):
                         patch_forge(live, stack)
                         return live
 
-                    stack.enter_context(mock.patch.object(loop_mod, "FakeForge", side_effect=_factory))
+                    stack.enter_context(mock.patch("xxn_lite_loop.store.FakeForge", side_effect=_factory))
                 rc = loop_mod.main(full_argv)
         finally:
             os.chdir(prev_cwd)
@@ -1964,8 +1964,8 @@ class TestReceiptResume(unittest.TestCase):
             def local_fallback_dir(self) -> Path | None:
                 return self._inner.local_fallback_dir()
 
-            def list_loop_issues(self, repos: list[str], owner: str) -> list[dict[str, Any]]:
-                return self._inner.list_loop_issues(repos, owner)
+            def list_loop_issues(self, repos: list[str], owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
+                return self._inner.list_loop_issues(repos, owner, include_ended=include_ended)
 
             def get_issue(self, ref: str) -> dict[str, Any]:
                 iss = dict(self._inner.get_issue(ref))

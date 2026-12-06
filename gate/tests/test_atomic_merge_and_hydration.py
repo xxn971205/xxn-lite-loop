@@ -59,8 +59,8 @@ class _ExternalForgeProxy:
         stripped["merged_prs"] = {}
         return stripped
 
-    def list_loop_issues(self, repos: Any, owner: str) -> list[dict[str, Any]]:
-        return [self.get_issue(i["ref"]) for i in self._inner.list_loop_issues(repos, owner)]
+    def list_loop_issues(self, repos: Any, owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
+        return [self.get_issue(i["ref"]) for i in self._inner.list_loop_issues(repos, owner, include_ended=include_ended)]
 
     def find_prs(self, repo: str, *, head_branch: str | None = None, base_branch: str | None = None, pr_id: str | None = None, state: str = "all") -> list[dict[str, Any]]:
         if head_branch and head_branch in self._extra_find_prs:
@@ -216,7 +216,7 @@ class TestB1HydrationAndMergeEvidence(unittest.TestCase):
         self.assertIn("merge-evidence", actions[0]["for"])
 
     def test_hydrate_issue_prs_prefers_bound_pr_and_rejects_same_second_and_ambiguity(self) -> None:
-        from xxn_lite_loop.write_ops import hydrate_issue_prs
+        from xxn_lite_loop.pr_hydration import hydrate_issue_prs
 
         # Case 1: Bound PR disambiguates reused branch with closed old PR + merged bound PR (strictly after confirm)
         issue_ref, expected_base, work_branch, _ = _seed_merge_ready_issue(
@@ -307,9 +307,10 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
         try:
             os.chdir(self.sched_dir)
+            from xxn_lite_loop.commands_merge import cmd_merge
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
                 with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
-                    rc = loop_mod.cmd_merge(args, target_forge, cfg, write_log=wl)
+                    rc = cmd_merge(args, target_forge, cfg, write_log=wl)
         finally:
             os.chdir(prev_cwd)
         payload = json.loads(out_buf.getvalue()) if out_buf.getvalue().strip() else {}
@@ -527,7 +528,7 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         self.assertIn("WARNING:", err2)
 
     def test_same_second_design_change_halts_while_strict_subsecond_passes(self) -> None:
-        from xxn_lite_loop.write_ops import hydrate_issue_prs
+        from xxn_lite_loop.pr_hydration import hydrate_issue_prs
 
         issue_ref, expected_base, _, _ = _seed_merge_ready_issue(
             self.forge, self.home, pr_id="o/r#31", head="a" * 40, with_confirm_at="2026-01-01T00:05:00Z"
@@ -570,7 +571,7 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         self.assertLess(h_strict["merged_prs"]["3.1#1"]["after_comment_id"], 10)
 
     def test_rework_carry_over_same_pr_merged_on_attempt2_does_not_halt_on_attempt1(self) -> None:
-        from xxn_lite_loop.write_ops import hydrate_issue_prs
+        from xxn_lite_loop.pr_hydration import hydrate_issue_prs
 
         sha1 = "1" * 40
         sha2 = "2" * 40
@@ -665,8 +666,10 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
             ["--store", str(self.store_path), "--config", str(self.config_path), "next", "--issue", issue_ref]
         )
         next_out_buf = io.StringIO()
+        from xxn_lite_loop.commands_partner import cmd_next
+        from xxn_lite_loop.commands_session import cmd_close
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), mock.patch("sys.stdout", next_out_buf):
-            self.assertEqual(loop_mod.cmd_next(next_args, FakeForge(self.store_path), cfg), 0)
+            self.assertEqual(cmd_next(next_args, FakeForge(self.store_path), cfg), 0)
         next_data = json.loads(next_out_buf.getvalue())
         self.assertEqual(len(next_data["actions"]), 1)
         self.assertEqual(next_data["actions"][0]["type"], "记门铃并敲门铃")
@@ -683,7 +686,7 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
             os.chdir(partner_dir)
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
                 with self.assertRaises(ValidationError):
-                    loop_mod.cmd_close(close_args, FakeForge(self.store_path), cfg, write_log=JsonlWriteLogStore(self.home / "write-log.jsonl"))
+                    cmd_close(close_args, FakeForge(self.store_path), cfg, write_log=JsonlWriteLogStore(self.home / "write-log.jsonl"))
         finally:
             os.chdir(prev_cwd)
         self.forge.reload()
@@ -787,8 +790,10 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
                     ["--store", str(self.store_path), "--config", str(self.config_path), "next", "--issue", issue_ref]
                 )
                 buf_next = io.StringIO()
+                from xxn_lite_loop.commands_partner import cmd_next
+                from xxn_lite_loop.commands_session import cmd_close
                 with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), mock.patch("sys.stdout", buf_next):
-                    rc_next = loop_mod.cmd_next(next_args, forge_arg, cfg)
+                    rc_next = cmd_next(next_args, forge_arg, cfg)
                 self.assertEqual(rc_next, 0)
                 next_out = json.loads(buf_next.getvalue())
                 actions = next_out.get("actions", [])
@@ -806,7 +811,7 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
                     os.chdir(partner_dir)
                     with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
                         with self.assertRaises(ValidationError):
-                            loop_mod.cmd_close(close_args, forge_arg, cfg, write_log=JsonlWriteLogStore(self.home / "write-log.jsonl"))
+                            cmd_close(close_args, forge_arg, cfg, write_log=JsonlWriteLogStore(self.home / "write-log.jsonl"))
                 finally:
                     os.chdir(prev_cwd)
                 self.forge.reload()

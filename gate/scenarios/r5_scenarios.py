@@ -28,8 +28,9 @@ from gate.scenarios.run_scenarios import (
     _run_md,
 )
 from xxn_lite_loop.engine import fold_issue, is_unit_done
-from xxn_lite_loop.loop import reconcile_issue_write_log
-from xxn_lite_loop.schema import canonicalize_posix_path, pr_token, to_windows_extended_path
+from xxn_lite_loop.paths import canonicalize_posix_path, to_windows_extended_path
+from xxn_lite_loop.schema import pr_token
+from xxn_lite_loop.write_log import reconcile_issue_write_log
 
 
 def _open_stage31(h: Harness, title: str, **plan_kw: Any) -> tuple[str, dict[str, Any]]:

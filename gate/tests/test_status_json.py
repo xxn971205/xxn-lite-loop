@@ -320,7 +320,7 @@ class _CountingWriteLog(JsonlWriteLogStore):
 
 
 class _MinimalProtocolForge:
-    """Implements ONLY the base Forge Protocol (NO include_ended kwarg, NO list_all_issues)."""
+    """Implements the Forge Protocol read surface (including `include_ended`, without `list_all_issues`)."""
 
     self_hydrated_prs = True
 
@@ -337,8 +337,8 @@ class _MinimalProtocolForge:
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         return self._inner.get_issue(issue_ref)
 
-    def list_loop_issues(self, repos: Any, owner: str) -> list[dict[str, Any]]:
-        return self._inner.list_loop_issues(repos, owner)
+    def list_loop_issues(self, repos: Any, owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
+        return self._inner.list_loop_issues(repos, owner, include_ended=include_ended)
 
     def query_sessions(self) -> HostSessionSnapshot:
         return self._inner.query_sessions()
@@ -1162,13 +1162,18 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         assert_valid_status_v1(st_p0)
         self.assertEqual([i["issue"] for i in st_p0["issues"]], [iss1["ref"]])
 
-        # --include-ended fails closed instead of silently dropping ended issues (R1-B4)
-        with self.assertRaises(ValidationError):
-            cmd_status(
+        # --include-ended uses Forge Protocol list_loop_issues(..., include_ended=True) directly
+        buf_p1 = io.StringIO()
+        with redirect_stdout(buf_p1):
+            rc_p1 = cmd_status(
                 argparse.Namespace(issue=None, json=True, include_ended=True),
                 proto_forge,
                 self.config,
             )
+        self.assertEqual(rc_p1, 0)
+        st_p1 = json.loads(buf_p1.getvalue())
+        assert_valid_status_v1(st_p1)
+        self.assertEqual({i["issue"] for i in st_p1["issues"]}, {iss1["ref"], iss2["ref"]})
 
         # Explicit --issue on ended issue still works via get_issue on minimal Forge Protocol!
         buf_p2 = io.StringIO()
@@ -1499,6 +1504,44 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         self.assertIn("已损坏", err_st)
         self.assertNotIn(str(dup_c["id"]), out_st)
         self.assertEqual(wl_path.read_bytes(), pre_wl_bytes, "Failed-closed status --json must not modify write-log.jsonl")
+
+    def test_collect_eval_inputs_skips_redundant_get_issue_when_issue_already_listed(self) -> None:
+        from unittest.mock import patch
+        from xxn_lite_loop.action_recheck import collect_eval_inputs
+
+        iss = self.forge.create_issue(REPO, "NoDupGetIssue", "body", OWNER, ["loop"])
+        get_calls: list[str] = []
+        orig_get = self.forge.get_issue
+
+        def _counting_get(issue_ref: str) -> dict[str, Any]:
+            get_calls.append(issue_ref)
+            return orig_get(issue_ref)
+
+        with patch.object(self.forge, "get_issue", side_effect=_counting_get):
+            issues, _, _ = collect_eval_inputs(
+                self.forge,
+                self.config,
+                issue_ref=iss["ref"],
+                allow_ended_explicit=True,
+                write_log=JsonlWriteLogStore(path=self.home_dir / "write-log.jsonl"),
+                ignore_corrupt_log=True,
+            )
+        self.assertEqual([i["ref"] for i in issues], [iss["ref"]])
+        self.assertEqual(get_calls, [], f"Expected zero redundant get_issue calls, got {get_calls}")
+
+        # Ended issue absent from default list_loop_issues still falls back to get_issue once
+        ended = self.forge.create_issue(REPO, "EndedFallbackGet", "body", OWNER, ["loop", "loop:已结束"])
+        with patch.object(self.forge, "get_issue", side_effect=_counting_get):
+            issues_end, _, _ = collect_eval_inputs(
+                self.forge,
+                self.config,
+                issue_ref=ended["ref"],
+                allow_ended_explicit=True,
+                write_log=JsonlWriteLogStore(path=self.home_dir / "write-log.jsonl"),
+                ignore_corrupt_log=True,
+            )
+        self.assertIn(ended["ref"], [i["ref"] for i in issues_end])
+        self.assertEqual(get_calls, [ended["ref"]])
 
 
 if __name__ == "__main__":

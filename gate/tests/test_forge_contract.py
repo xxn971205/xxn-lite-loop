@@ -24,9 +24,9 @@ from xxn_lite_loop.forge import (
     HostSessionSnapshot,
     HostSessionStore,
     UnavailableHostSessionStore,
-    is_repo_qualified_pr_id,
+    extract_pr_repo,
 )
-from xxn_lite_loop.loop import _recheck_action
+from xxn_lite_loop.action_recheck import _recheck_action
 from xxn_lite_loop.schema import pr_token, render_record_comment
 from xxn_lite_loop.store import FakeForge
 
@@ -271,9 +271,9 @@ class TestForgeContract(unittest.TestCase):
             self.forge.add_comment(self.issue_ref, "bob", "body", author="alice")
 
     def test_pr_token_reused_branch_history_and_unconditional_fork_lookup(self) -> None:
-        self.assertTrue(is_repo_qualified_pr_id("team/api#10"))
-        self.assertTrue(is_repo_qualified_pr_id("group/sub/proj!42"))
-        self.assertFalse(is_repo_qualified_pr_id("PR #10"))
+        self.assertEqual(extract_pr_repo("team/api#10"), "team/api")
+        self.assertEqual(extract_pr_repo("group/sub/proj!42"), "group/sub/proj")
+        self.assertEqual(extract_pr_repo("PR #10"), "")
         self.assertNotEqual(pr_token("team/api#10"), pr_token("team/web#10"))
 
         # Reused branch with closed + merged PRs stays ambiguous without pr_id, disambiguated with pr_id

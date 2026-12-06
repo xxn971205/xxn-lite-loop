@@ -12,15 +12,10 @@ from typing import Any, NoReturn, Sequence
 
 from .action_recheck import (
     _deterministic_key,
-    _expected_record_key_for_action,
-    _extract_issue_from_action_key,
     _is_late_before_delivery,
-    _recheck_action,
-    _resolve_action_or_issue_ref,
     _resolve_fq_record,
     fold_issue_for_command,
     hydrate_and_fold_issue,
-    query_host_sessions_for_eval,
 )
 from .engine import (
     compute_labels,
@@ -35,12 +30,7 @@ from .forge import (
     ForgeNetworkError,
     ForgeRateLimitError,
 )
-from .pr_hydration import (
-    MergePendingStore,
-    hydrate_issue_prs,
-    resolve_expected_base_branch,
-    resolve_target_repo,
-)
+from .pr_hydration import MergePendingStore
 from .paths import (
     WorkdirContext,
     is_cwd_within_brief_workdir,
@@ -66,6 +56,7 @@ from .write_log import (
     canonicalize_issue_ref,
     index_issue_entries,
     issue_lock,
+    resolve_write_log_store,
     write_log_path,
 )
 
@@ -75,26 +66,18 @@ __all__ = [
     "fold_issue_for_command",
     "format_void_recovery",
     "hydrate_and_fold_issue",
-    "hydrate_issue_prs",
     "load_config",
-    "query_host_sessions_for_eval",
     "raise_stage_b_author_mismatch_error",
     "raise_stage_b_partial_remote_error",
     "raise_stage_b_write_log_error",
     "record_entry",
-    "resolve_expected_base_branch",
-    "resolve_target_repo",
     "_append_write_log",
     "_deterministic_key",
-    "_expected_record_key_for_action",
-    "_extract_issue_from_action_key",
     "_is_late_before_delivery",
     "_issue_lock_for",
     "_load_write_log",
-    "_recheck_action",
     "_record_reconcile_mismatch_bell",
     "_require_workdir_ctx",
-    "_resolve_action_or_issue_ref",
     "_resolve_fallback_dir",
     "_resolve_fq_record",
     "_resolve_pending_store",
@@ -336,11 +319,7 @@ def _resolve_write_log(
     forge: Any | None = None,
     fallback_dir: Path | None = None,
 ) -> WriteLogStore:
-    if write_log is not None:
-        return write_log
-    return JsonlWriteLogStore(
-        fallback_dir=_resolve_fallback_dir(None, forge=forge, fallback_dir=fallback_dir)
-    )
+    return resolve_write_log_store(write_log, forge=forge, fallback_dir=fallback_dir)
 
 
 def _resolve_pending_store(

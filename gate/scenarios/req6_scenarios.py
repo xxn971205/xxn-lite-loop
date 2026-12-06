@@ -45,8 +45,6 @@ from xxn_lite_loop.engine import fold_issue
 from xxn_lite_loop.messages import (
     check_no_host_call_table,
     render_bell_message,
-    render_receipt_template,
-    render_ruling_template,
     validate_bell_message,
     validate_brief_text,
     validate_receipt_markdown,
@@ -185,9 +183,12 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     assert d1["design_hash"] in brief_rul and d1["te_hash"] in brief_rul, brief_rul
     assert "请先读 Git 再行动" in brief_rul, brief_rul
 
-    # Validate ruling template rendering & markdown validation
+    # Validate ruling markdown validation
     rul_unit = b_rul["key"].split("brief:", 1)[1].split("#", 1)[0]
-    rul_tpl = render_ruling_template(rul_unit, allowed_outcomes=["问题分诊", "超出授权"], ask_options=["修", "不修", "回需求规划", "收尾（暂停）", "收尾（放弃）"])
+    rul_tpl = (
+        f'---\noutcome: 问题分诊\ninstructions: "针对 {rul_unit} 的裁决指令与下一步动作说明"\n'
+        "triage:\n  P1: 修\n---\n\n写明裁决事实依据与参考的 Git 记录。\n"
+    )
     assert validate_ruling_markdown(rul_tpl, allowed_outcomes=["问题分诊", "超出授权"], target_pid="P1") == [], rul_tpl
 
     rul_wd = b_rul["workdir"]["org/backend"] if isinstance(b_rul["workdir"], dict) else b_rul["workdir"]
@@ -205,8 +206,18 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     assert "P1" in brief_fix and "rel-1" in brief_fix and "导出缺表头" in brief_fix, brief_fix
     assert "冻结待修问题清单" in brief_fix, brief_fix
 
-    # Validate receipt template rendering & validation for fix batch
-    fix_tpl = render_receipt_template("3.修-B1", done_when=b_fix["done_when"], problems=["P1"], status="完成")
+    # Validate receipt markdown validation for fix batch
+    fix_checks = "\n".join(
+        f'  - id: C{idx}\n    ok: true\n    evidence: "已核验：{item}"'
+        for idx, item in enumerate(b_fix["done_when"], start=1)
+    )
+    fix_tpl = (
+        "---\nstatus: 完成\nchecks:\n"
+        f"{fix_checks}\n"
+        "fixes:\n  P1: 修好\n"
+        'reviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: "独立评审结论摘要"\n'
+        "---\n\n补充交付摘要。\n"
+    )
     brief_rec = fold_issue(h.issue_data(iss), OWNER).by_key["brief:3.修-B1#1"]
     assert validate_receipt_markdown(fix_tpl, brief_rec=brief_rec) == [], fix_tpl
 

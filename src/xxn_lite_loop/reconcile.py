@@ -15,8 +15,8 @@ from .engine import (
     fold_issue,
     is_mainline_unit,
 )
+from .forge import is_owned_loop_issue
 from .receipt_intent import ReceiptIntentStore, TrustedInflightInfo, evaluate_trusted_inflight
-from .store import issue_assignees
 from .write_log import (
     WriteLogStore,
     analyze_issue_write_log,
@@ -307,10 +307,6 @@ def commit_pending_duplicates(
     return committed
 
 
-def _is_owned_loop_issue(issue: dict[str, Any], owner: str) -> bool:
-    return owner in issue_assignees(issue) and "loop" in set(issue.get("labels", []))
-
-
 def cmd_reconcile(
     args: argparse.Namespace,
     forge: Any,
@@ -332,7 +328,7 @@ def cmd_reconcile(
         explicit_issue = getattr(args, "issue", None)
         if explicit_issue:
             iss = forge.get_issue(explicit_issue)
-            if not _is_owned_loop_issue(iss, owner):
+            if not is_owned_loop_issue(iss, owner):
                 reason = f"需求 {explicit_issue} 缺少 loop 标签或负责人非 {owner!r}，无法执行对账"
                 print(
                     json.dumps(

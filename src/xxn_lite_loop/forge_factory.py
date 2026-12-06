@@ -23,6 +23,7 @@ from .forge import (
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import DEFAULT_HTTP_TIMEOUT_SECONDS, SubprocessRunner, validate_repo_slug
+from .paths import active_loop_home
 from .schema import ValidationError
 from .store import FakeForge, parse_issue_ref
 from .write_log import JsonlWriteLogStore, WriteLogStore, resolve_loop_storage_dir
@@ -270,11 +271,13 @@ class MultiRepoForge:
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         return self._adapter_for_issue(issue_ref).get_issue(issue_ref)
 
-    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+    def list_loop_issues(
+        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for repo in repos:
             # B4: Scan strictly under the caller's issue owner so bulk status/next matches fold_issue visibility
-            results.extend(self.adapter_for_repo(repo).list_loop_issues([repo], owner))
+            results.extend(self.adapter_for_repo(repo).list_loop_issues([repo], owner, include_ended=include_ended))
         return results
 
     def add_comment(
@@ -774,8 +777,11 @@ def build_cli_runtime(
     if config_explicit:
         trusted_config_path = config_path
     elif not fake_selected:
-        raw_home = (eff_env.get("XXN_LOOP_HOME") or "").strip()
-        home_dir = Path(raw_home) if raw_home else resolve_loop_storage_dir()
+        home_dir = (
+            resolve_loop_storage_dir()
+            if (env is None or env is os.environ)
+            else Path(active_loop_home(env=eff_env))
+        )
         trusted_config_path = home_dir / ".loop-config.json"
 
     config: dict[str, Any] | None = None
@@ -855,17 +861,14 @@ def build_cli_runtime(
             default_host = origin_remote.host
             default_scheme = origin_remote.scheme
 
-    try:
-        router, resolved_owner = create_multi_repo_forge(
-            config,
-            default_forge=mode,
-            default_host=default_host,
-            default_scheme=default_scheme,
-            runner=runner,
-            base_env=eff_env,
-        )
-    except ForgeError:
-        raise
+    router, resolved_owner = create_multi_repo_forge(
+        config,
+        default_forge=mode,
+        default_host=default_host,
+        default_scheme=default_scheme,
+        runner=runner,
+        base_env=eff_env,
+    )
     config["owner"] = resolved_owner
     host_store: HostSessionStore = UnavailableHostSessionStore(
         "真实 Forge 模式未配置本机宿主会话注册表（H6 不可验证，按 fail-closed 停机）"

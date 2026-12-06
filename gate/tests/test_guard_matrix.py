@@ -869,8 +869,8 @@ class TestGuardStaticContracts(unittest.TestCase):
             "_tokenize_segment",
         ):
             self.assertTrue(hasattr(guard_mod, sym), f"guard.py missing {sym}")
-            self.assertTrue(hasattr(tooling_mod, sym), f"tooling.py missing re-export {sym}")
-            self.assertTrue(hasattr(loop_mod, sym), f"loop.py missing re-export {sym}")
+        self.assertTrue(hasattr(tooling_mod, "cmd_where"), "tooling.py missing cmd_where")
+        self.assertTrue(hasattr(loop_mod, "main"), "loop.py missing main")
 
         # Sanity check hook_script_paths helper directly
         paths_info = hook_script_paths()
@@ -881,6 +881,38 @@ class TestGuardStaticContracts(unittest.TestCase):
                 scope = resolve_guard_scope(cwd=tmp)
                 self.assertTrue(scope.outside_loop_home)
                 self.assertEqual(scope.session_root_source, "cwd_fallback")
+
+    def test_loop_guard_lazy_imports_skip_forge_and_engine_modules(self) -> None:
+        probe = (
+            "import json, sys\n"
+            "from xxn_lite_loop.loop import main\n"
+            "rc = main(['guard', '--shell', 'posix', '--', 'git status'])\n"
+            "heavy = sorted(m for m in sys.modules if m in {\n"
+            "  'xxn_lite_loop.engine', 'xxn_lite_loop.forge_github', 'xxn_lite_loop.forge_gitlab',\n"
+            "  'xxn_lite_loop.forge_factory', 'xxn_lite_loop.receipt', 'xxn_lite_loop.commands_partner',\n"
+            "  'xxn_lite_loop.store', 'xxn_lite_loop.write_ops'\n"
+            "})\n"
+            "print(json.dumps({'rc': rc, 'heavy': heavy}))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(SRC_DIR),
+                "XXN_LOOP_HOME": str(Path(tmp) / "lh"),
+            }
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        last_line = proc.stdout.strip().splitlines()[-1]
+        data = json.loads(last_line)
+        self.assertEqual(data["rc"], 0)
+        self.assertEqual(data["heavy"], [], f"loop guard eagerly imported heavy modules: {data['heavy']}")
 
 
 if __name__ == "__main__":

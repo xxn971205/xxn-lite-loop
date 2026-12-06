@@ -9,7 +9,8 @@ from urllib.parse import quote
 
 from .forge import (
     AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError, ForgeAuthorMismatchError,
-    ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError, MergeResult, MergeStatus, extract_pr_repo,
+    ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError, MergeResult, MergeStatus,
+    extract_pr_repo, is_owned_loop_issue,
 )
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
@@ -459,7 +460,9 @@ class GitLabForge:
         comments = self._fetch_notes(repo, iid, issue_web_url=str(raw.get("web_url") or ""))
         return _normalize_gitlab_issue(repo, raw, comments=comments)
 
-    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+    def list_loop_issues(
+        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+    ) -> list[dict[str, Any]]:
         enc_owner = quote(owner, safe="")
         results: list[dict[str, Any]] = []
         for repo in repos:
@@ -467,7 +470,7 @@ class GitLabForge:
             for item in self._client.paginate_list(endpoint, max_pages=self._max_pages):
                 raw = _require_mapping(item, f"list_loop_issues({repo})")
                 norm = _normalize_gitlab_issue(repo, raw, comments=[])
-                if issue_visible_to_owner(norm, owner):
+                if is_owned_loop_issue(norm, owner) if include_ended else issue_visible_to_owner(norm, owner):
                     norm["comments"] = self._fetch_notes(repo, norm["number"], issue_web_url=str(raw.get("web_url") or ""))
                     results.append(norm)
         return results

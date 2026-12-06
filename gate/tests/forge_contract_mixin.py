@@ -17,7 +17,7 @@ from xxn_lite_loop.forge import (
     ForgeNotFoundError,
     MergeResult,
     MergeStatus,
-    is_repo_qualified_pr_id,
+    extract_pr_repo,
 )
 from xxn_lite_loop.schema import parse_comment_record, render_record_comment
 
@@ -165,7 +165,7 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
 
         closed_match = forge.create_issue(repo1, "Closed active loop", "body 2", owner, labels=["loop", "loop:进行中"])
         forge.update_issue(closed_match["ref"], state="closed")
-        forge.create_issue(repo1, "Ended loop", "body 3", owner, labels=["loop", "loop:已结束"])
+        ended_match = forge.create_issue(repo1, "Ended loop", "body 3", owner, labels=["loop", "loop:已结束"])
         forge.create_issue(repo1, "No loop label", "body 4", owner, labels=["bug"])
         forge.create_issue(repo1, "Other owner", "body 5", "bob", labels=["loop"])
         other_repo_match = forge.create_issue(repo2, "Secondary repo loop", "body 6", owner, labels=["loop"])
@@ -179,10 +179,21 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         listed_open = next(iss for iss in listed_r1 if iss["ref"] == open_match["ref"])
         self.assertEqual([c["id"] for c in listed_open["comments"]], sorted([c1["id"], c2["id"]]))
 
+        listed_r1_inc = forge.list_loop_issues([repo1], owner, include_ended=True)
+        self.assertEqual(
+            {iss["ref"] for iss in listed_r1_inc},
+            {open_match["ref"], closed_match["ref"], ended_match["ref"]},
+        )
+
         listed_both = forge.list_loop_issues([repo1, repo2], owner)
         self.assertEqual(
             {iss["ref"] for iss in listed_both},
             {open_match["ref"], closed_match["ref"], other_repo_match["ref"]},
+        )
+        listed_both_inc = forge.list_loop_issues([repo1, repo2], owner, include_ended=True)
+        self.assertEqual(
+            {iss["ref"] for iss in listed_both_inc},
+            {open_match["ref"], closed_match["ref"], ended_match["ref"], other_repo_match["ref"]},
         )
 
     def test_contract_hidden_block_escape_and_comment_update(self) -> None:
@@ -316,8 +327,8 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         )
         self.assertEqual(pr_web_10, self.format_pr_id(repo2, 10))
         self.assertEqual(pr_api_10, self.format_pr_id(repo1, 10))
-        self.assertTrue(is_repo_qualified_pr_id(pr_web_10))
-        self.assertTrue(is_repo_qualified_pr_id(pr_api_10))
+        self.assertTrue(bool(extract_pr_repo(pr_web_10)))
+        self.assertTrue(bool(extract_pr_repo(pr_api_10)))
 
         # Cross-repo isolation and find_prs filtering
         self.assertIsNone(forge.get_pr(issue_ref, "3.1#1", repo=repo1, branch=branch_web, base_branch=base))

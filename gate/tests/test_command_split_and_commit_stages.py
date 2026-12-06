@@ -58,8 +58,8 @@ class _NoAttrForgeWrapper:
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         return self._inner.get_issue(issue_ref)
 
-    def list_loop_issues(self, repos: Any, owner: str) -> list[dict[str, Any]]:
-        return self._inner.list_loop_issues(repos, owner)
+    def list_loop_issues(self, repos: Any, owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
+        return self._inner.list_loop_issues(repos, owner, include_ended=include_ended)
 
     def add_comment(self, issue_ref: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return self._inner.add_comment(issue_ref, *args, **kwargs)
@@ -183,40 +183,12 @@ class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
                 dfs(m)
         self.assertEqual(cycles, [], f"Circular imports detected: {cycles}")
 
-        # Verify backwards-compatible re-exports on loop.py & write_ops.py
-        for sym in (
-            "load_config",
-            "reconcile_issue_write_log",
-            "record_entry",
-            "_recheck_action",
-            "hydrate_issue_prs",
-            "evaluate_guard_command",
-            "default_workdir",
-            "cmd_new",
-            "cmd_record",
-            "cmd_receipt",
-            "cmd_ruling",
-            "cmd_reask",
-            "cmd_ask_downgrade",
-            "cmd_void",
-            "cmd_design",
-            "cmd_brief",
-            "cmd_merge",
-            "cmd_close",
-            "cmd_stop",
-            "cmd_patrol",
-            "cmd_sync",
-            "cmd_status",
-            "cmd_next",
-            "cmd_guard",
-            "cmd_where",
-            "cmd_doctor",
-            "build_parser",
-            "main",
-        ):
-            self.assertTrue(hasattr(loop_mod, sym), f"loop.py missing re-export {sym}")
+        # Verify thin entrypoint on loop.py & canonical exports on defining modules
+        for sym in ("build_parser", "main"):
+            self.assertTrue(hasattr(loop_mod, sym), f"loop.py missing {sym}")
+        self.assertEqual(set(loop_mod.__all__), {"build_parser", "main"})
 
-        for sym in ("hydrate_issue_prs", "MergePendingStore", "record_entry", "CommitStageError"):
+        for sym in ("MergePendingStore", "record_entry", "CommitStageError", "load_config"):
             self.assertTrue(hasattr(write_ops_mod, sym), f"write_ops.py missing export {sym}")
 
 
@@ -254,7 +226,7 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
             env_patch = mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)})
             with env_patch, redirect_stdout(out_buf), redirect_stderr(err_buf):
                 if forge_factory is not None:
-                    with mock.patch.object(loop_mod, "FakeForge", side_effect=forge_factory):
+                    with mock.patch("xxn_lite_loop.store.FakeForge", side_effect=forge_factory):
                         rc = loop_mod.main(full_argv)
                 else:
                     rc = loop_mod.main(full_argv)
@@ -521,8 +493,10 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         next_args = loop_mod.build_parser().parse_args(
             ["--store", str(self.store_path), "--config", str(self.config_path), "next", "--issue", issue_ref]
         )
+        from xxn_lite_loop.commands_partner import cmd_next
+        from xxn_lite_loop.commands_session import cmd_patrol
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_next):
-            rc_n = loop_mod.cmd_next(next_args, wrapped, self.config, host_store=wrapped)
+            rc_n = cmd_next(next_args, wrapped, self.config, host_store=wrapped)
         self.assertEqual(rc_n, 0)
         parsed = json.loads(out_next.getvalue())
         self.assertIn("actions", parsed)
@@ -535,7 +509,7 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         try:
             os.chdir(self.home / "roles" / "巡检")
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_patrol):
-                rc_p = loop_mod.cmd_patrol(patrol_args, wrapped, self.config, write_log=self.wl, host_store=wrapped)
+                rc_p = cmd_patrol(patrol_args, wrapped, self.config, write_log=self.wl, host_store=wrapped)
         finally:
             os.chdir(prev_cwd)
         self.assertEqual(rc_p, 0)

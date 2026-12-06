@@ -149,8 +149,9 @@ def _run_cmd_merge(
     try:
         os.chdir(sched_dir)
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+            from xxn_lite_loop.commands_merge import cmd_merge
             with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
-                rc = loop_mod.cmd_merge(args, forge, cfg, write_log=wl)
+                rc = cmd_merge(args, forge, cfg, write_log=wl)
     finally:
         os.chdir(prev_cwd)
     payload = json.loads(out_buf.getvalue()) if out_buf.getvalue().strip() else {}
