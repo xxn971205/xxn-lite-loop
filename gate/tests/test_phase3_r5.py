@@ -342,5 +342,176 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             )
 
 
+class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
+    def test_bound_known_pr_narrows_scope_and_main_base_or_other_repo_never_closed(self) -> None:
+        from xxn_lite_loop.pr_hydration import cleanup_obsolete_prs_for_unit
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "forge.json", default_author="alice")
+            iss = forge.create_issue("team/api", "p12-unit", "body", "alice", ["loop"])
+            ref = iss["ref"]
+            base = default_baseline_branch(iss)
+
+            records: list[dict[str, Any]] = [
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": [], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "副仓交付", "task": "做", "done_when": ["C1"], "repo": "team/web"}],
+                    "at": "2026-12-06T00:00:00Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "refs": [], "title": "t1", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#1/team+web",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1", "at": "2026-12-06T00:00:01Z",
+                },
+                {
+                    "v": 1, "kind": "confirm", "key": f"confirm:自动:合并进基线:3.1#1:{pr_token('team/web#10')}:{'a' * 8}",
+                    "by": "偏好", "stage": "3.1", "attempt": 1, "refs": [], "topic": "合并进基线",
+                    "decision": "同意", "pr": "team/web#10", "head": "a" * 40, "at": "2026-12-06T00:00:02Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2,
+                    "refs": [], "title": "t2", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#2/team+web",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1-r2", "at": "2026-12-06T00:00:03Z",
+                },
+            ]
+            for rec in records:
+                forge.add_comment(ref, render_record_comment("p12-unit", rec, rec["kind"]), author="alice")
+
+            # Seed target PR team/web#10 + unrelated extra open PR on same branch (bound known_pr_id narrows!)
+            # + same-number PR on main repo team/api#10 + unrelated PR targeting main branch
+            forge.set_pr(
+                ref, "3.1#1", pr_id="team/web#10", head="a" * 40, repo="team/web",
+                branch="loopwork/team+api-1-3.1", base_branch=base,
+            )
+            forge.add_repo_pr(
+                "team/web", pr_id="team/web#11", head="b" * 40,
+                head_branch="loopwork/team+api-1-3.1", base_branch=base, state="open",
+            )
+            forge.add_repo_pr(
+                "team/api", pr_id="team/api#10", head="c" * 40,
+                head_branch="loopwork/team+api-1-3.1", base_branch=base, state="open",
+            )
+            forge.add_repo_pr(
+                "team/web", pr_id="team/web#12", head="d" * 40,
+                head_branch="loopwork/team+api-1-3.1-r2", base_branch="main", state="open",
+            )
+
+            fresh = forge.get_issue(ref)
+            folded = fold_issue(fresh, "alice")
+            closed, warns = cleanup_obsolete_prs_for_unit(
+                forge, fresh, folded, "3.1",
+                current_attempt=3, current_branch="loopwork/team+api-1-3.1-r3", reason="test",
+            )
+            self.assertEqual(warns, [], warns)
+            self.assertEqual([c["pr"] for c in closed], ["team/web#10"])
+            forge.reload()
+            self.assertEqual(forge.get_pr(ref, "3.1#1", repo="team/web", pr_id="team/web#10")["state"], "closed")
+            self.assertEqual(forge.get_pr(ref, "3.1#1", repo="team/web", pr_id="team/web#11")["state"], "open")
+            self.assertEqual(forge.get_pr(ref, "3.1#1", repo="team/api", pr_id="team/api#10")["state"], "open")
+            self.assertEqual(forge.get_pr(ref, "3.1#2", repo="team/web", pr_id="team/web#12")["state"], "open")
+
+    def test_sync_cleanup_after_redo_then_normal_rework_preserves_active_lineage_pr(self) -> None:
+        from xxn_lite_loop.pr_hydration import cleanup_obsolete_prs_for_issue
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "forge.json", default_author="alice")
+            iss = forge.create_issue("team/api", "p12-sync", "body", "alice", ["loop"])
+            ref = iss["ref"]
+            base = default_baseline_branch(iss)
+
+            records: list[dict[str, Any]] = [
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": [], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"]}],
+                    "at": "2026-12-06T00:00:00Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "refs": [], "title": "t1", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#1/team+api",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1", "at": "2026-12-06T00:00:01Z",
+                },
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "stage": "", "refs": [],
+                    "version": 2, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": ["3.1"], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"]}],
+                    "at": "2026-12-06T00:00:02Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2,
+                    "refs": ["plan:v2"], "title": "t2", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#2/team+api",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1-r2", "at": "2026-12-06T00:00:03Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#3", "by": "调度", "stage": "3.1", "attempt": 3,
+                    "refs": [], "title": "t3", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#3/team+api",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1-r2", "at": "2026-12-06T00:00:04Z",
+                },
+            ]
+            for rec in records:
+                forge.add_comment(ref, render_record_comment("p12-sync", rec, rec["kind"]), author="alice")
+
+            forge.set_pr(ref, "3.1#1", pr_id="team/api#1", head="1" * 40, repo="team/api", branch="loopwork/team+api-1-3.1", base_branch=base)
+            forge.set_pr(ref, "3.1#2", pr_id="team/api#2", head="2" * 40, repo="team/api", branch="loopwork/team+api-1-3.1-r2", base_branch=base)
+            forge.carry_over_pr(ref, "3.1#2", "3.1#3")
+
+            fresh = forge.get_issue(ref)
+            folded = fold_issue(fresh, "alice")
+            closed, warns = cleanup_obsolete_prs_for_issue(forge, fresh, folded)
+            self.assertEqual(warns, [])
+            self.assertEqual([c["pr"] for c in closed], ["team/api#1"])
+            forge.reload()
+            self.assertEqual(forge.get_pr(ref, "3.1#1")["state"], "closed")
+            self.assertEqual(forge.get_pr(ref, "3.1#2")["state"], "open")
+            self.assertEqual(forge.get_pr(ref, "3.1#3")["state"], "open")
+
+    def test_external_adapter_missing_base_branch_is_never_closed_blindly(self) -> None:
+        from xxn_lite_loop.pr_hydration import cleanup_obsolete_prs_for_unit
+
+        class _NoBaseForge:
+            self_hydrated_prs = False
+
+            def __init__(self) -> None:
+                self.close_calls = 0
+
+            def get_pr(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {"pr": "team/api#99", "repo": "team/api", "state": "open", "merged": False, "base_branch": ""}
+
+            def close_pr(self, *args: Any, **kwargs: Any) -> Any:
+                self.close_calls += 1
+                raise AssertionError("must not close PR with unknown base_branch on real adapter")
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "forge.json", default_author="alice")
+            iss = forge.create_issue("team/api", "p12-ext", "body", "alice", ["loop"])
+            ref = iss["ref"]
+            forge.add_comment(
+                ref,
+                render_record_comment(
+                    "p12-ext",
+                    {
+                        "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                        "refs": [], "title": "t1", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#1/team+api",
+                        "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1", "at": "2026-12-06T00:00:01Z",
+                    },
+                    "brief",
+                ),
+                author="alice",
+            )
+            fresh = forge.get_issue(ref)
+            folded = fold_issue(fresh, "alice")
+            ext = _NoBaseForge()
+            closed, warns = cleanup_obsolete_prs_for_unit(
+                ext, fresh, folded, "3.1", current_attempt=2, current_branch="loopwork/team+api-1-3.1-r2", reason="test"
+            )
+            self.assertEqual(closed, [])
+            self.assertEqual(warns, [])
+            self.assertEqual(ext.close_calls, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

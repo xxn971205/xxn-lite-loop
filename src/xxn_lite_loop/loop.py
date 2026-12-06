@@ -257,6 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sy = sub.add_parser("sync")
     p_sy.add_argument("--issue")
+    p_sy.add_argument("--cleanup-obsolete-prs", action="store_true")
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--issue")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from .engine import (
     loop_next,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
+from .pr_hydration import cleanup_obsolete_prs_for_issue
 from .schema import (
     VALID_TIERS,
     ValidationError,
@@ -661,6 +663,14 @@ def cmd_sync(
     write_log: WriteLogStore | None = None,
 ) -> int:
     owner = config["owner"]
+    cleanup_obsolete = bool(getattr(args, "cleanup_obsolete_prs", False))
+    if cleanup_obsolete:
+        ctx = _require_workdir_ctx(os.getcwd())
+        if ctx.role != "调度":
+            raise ValidationError(
+                f"loop sync --cleanup-obsolete-prs 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）"
+            )
+
     if args.issue:
         iss = forge.get_issue(args.issue)
         target_refs = [args.issue] if issue_visible_to_owner(iss, owner) else []
@@ -671,6 +681,8 @@ def cmd_sync(
         ]
 
     synced: list[str] = []
+    closed_obsolete_prs: list[dict[str, Any]] = []
+    obsolete_pr_close_warnings: list[dict[str, Any]] = []
     for ref in target_refs:
         try:
             with _issue_lock_for(ref, write_log=write_log, forge=forge):
@@ -678,43 +690,80 @@ def cmd_sync(
                 fresh = forge.get_issue(ref)
                 if not issue_visible_to_owner(fresh, owner):
                     continue
-                _sync_labels_and_ledger(forge, ref, owner)
+                if cleanup_obsolete:
+                    folded = fold_issue(fresh, owner)
+                    c_prs, c_warns = cleanup_obsolete_prs_for_issue(forge, fresh, folded)
+                    closed_obsolete_prs.extend(c_prs)
+                    obsolete_pr_close_warnings.extend(c_warns)
+                    for warn in c_warns:
+                        print(
+                            f"WARNING: 补偿清理废弃旧 PR 告警（{warn.get('stage')} / {warn.get('unit_attempt')}）："
+                            f"{warn.get('error')}；恢复：{warn.get('recovery')}",
+                            file=sys.stderr,
+                        )
+                else:
+                    _sync_labels_and_ledger(forge, ref, owner)
                 synced.append(ref)
         except TimeoutError as exc:
             if synced:
+                cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
+                details = (
+                    {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
+                    if cleanup_obsolete
+                    else {}
+                )
                 raise CommitStageError(
                     f"sync 已完成 {len(synced)} 个需求（{synced}）后等待需求 {ref} 锁超时：{exc}",
                     exit_code=3,
                     stage="B",
                     issue_ref=ref,
-                    recovery=f"请重试 `loop sync --issue {ref}`",
+                    recovery=f"请重试 `{cmd_hint}`",
+                    details=details,
                     cause=exc,
                 ) from exc
             raise
         except (ForgeNetworkError, ForgeRateLimitError) as exc:
             if synced:
+                cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
+                details = (
+                    {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
+                    if cleanup_obsolete
+                    else {}
+                )
                 raise CommitStageError(
                     f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到可重试平台错误：{exc}",
                     exit_code=3,
                     stage="B",
                     issue_ref=ref,
-                    recovery=f"请重试 `loop sync --issue {ref}`",
+                    recovery=f"请重试 `{cmd_hint}`",
+                    details=details,
                     cause=exc,
                 ) from exc
             raise
         except ForgeError as exc:
             if synced:
+                cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
+                details = (
+                    {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
+                    if cleanup_obsolete
+                    else {}
+                )
                 raise CommitStageError(
                     f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到不可重试平台错误：{exc}",
                     exit_code=4,
                     stage="B",
                     issue_ref=ref,
-                    recovery=f"请排查权限或状态后运行 `loop sync --issue {ref}`",
+                    recovery=f"请排查权限或状态后运行 `{cmd_hint}`",
+                    details=details,
                     cause=exc,
                 ) from exc
             raise
 
-    print(json.dumps({"synced": synced}, ensure_ascii=False))
+    out_sync: dict[str, Any] = {"synced": synced}
+    if cleanup_obsolete:
+        out_sync["closed_obsolete_prs"] = closed_obsolete_prs
+        out_sync["obsolete_pr_close_warnings"] = obsolete_pr_close_warnings
+    print(json.dumps(out_sync, ensure_ascii=False))
     return 0
 
 

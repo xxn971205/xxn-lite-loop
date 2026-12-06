@@ -13,13 +13,14 @@ from typing import Any
 from .engine import (
     FoldedIssue,
     UnitAttempt,
+    compute_branch_lineage,
     default_baseline_branch,
     default_work_branch,
     fold_issue,
     is_merge_unit,
     is_valid_issue_baseline_branch,
 )
-from .forge import AMBIGUOUS_PR_ERROR, extract_pr_repo
+from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, pr_identity
 from .schema import ValidationError, parse_comment_record
 from .store import now_iso
 from .write_log import canonical_issue_lock_key, resolve_loop_storage_dir
@@ -452,3 +453,275 @@ class MergePendingStore:
             return True
         except FileNotFoundError:
             return False
+
+
+# ---------------------------------------------------------------------------
+# Opus Note 12 / B7: Fault-tolerant obsolete open PR cleanup on new lineage
+# ---------------------------------------------------------------------------
+
+def _known_pr_id_for_attempt(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> str | None:
+    """Return known repo-qualified or legacy PR id bound to `att` (confirm > merged_prs > merge ask)."""
+    bound_pr, _ = _latest_bound_merge_confirm(folded, att)
+    if bound_pr:
+        return bound_pr
+    ua_key = f"{unit_id}#{att.attempt}"
+    merged_info = folded.merged_prs.get(ua_key)
+    if isinstance(merged_info, dict) and merged_info.get("pr"):
+        return str(merged_info["pr"])
+    ask_cands: list[tuple[int, str]] = []
+    for ask_rec in att.merge_asks.values():
+        if isinstance(ask_rec, dict) and ask_rec.get("pr"):
+            cid = folded.comment_id_by_key.get(ask_rec["key"], -1)
+            ask_cands.append((cid, str(ask_rec["pr"])))
+    if ask_cands:
+        ask_cands.sort(key=lambda item: item[0])
+        return ask_cands[-1][1]
+    return None
+
+
+def _collect_merged_pr_identities(issue: dict[str, Any], folded: FoldedIssue) -> set[tuple[str, str]]:
+    """Collect normalized `(repo, pr_id)` identities of all merged PRs on `issue` for unconditional protection."""
+    default_repo = str(issue.get("repo") or "")
+    merged_ids: set[tuple[str, str]] = set()
+    for src in (folded.merged_prs, issue.get("merged_prs") or {}):
+        if not isinstance(src, dict):
+            continue
+        for info in src.values():
+            if not isinstance(info, dict) or not info.get("pr"):
+                continue
+            pr_id = str(info["pr"])
+            repo = str(info.get("repo") or extract_pr_repo(pr_id) or default_repo)
+            merged_ids.add(pr_identity(repo, pr_id))
+    for entry in (issue.get("prs") or {}).values():
+        if not isinstance(entry, dict) or not entry.get("pr"):
+            continue
+        if entry.get("state") == "merged" or entry.get("merged") is True:
+            pr_id = str(entry["pr"])
+            repo = str(entry.get("repo") or extract_pr_repo(pr_id) or default_repo)
+            merged_ids.add(pr_identity(repo, pr_id))
+    return merged_ids
+
+
+def cleanup_obsolete_prs_for_unit(
+    forge: Any,
+    issue: dict[str, Any],
+    folded: FoldedIssue,
+    unit_id: str,
+    *,
+    current_attempt: int,
+    current_branch: str,
+    reason: str,
+    protected_pr_ids: set[tuple[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Opus Note 12 / B7: Scan superseded attempts (< `current_attempt`) in reverse order and close obsolete open PRs.
+
+    - Passes `expected_base_branch` and bound `known_pr_id` to narrow lookup.
+    - Never closes PRs on `current_branch`, merged PRs, or PRs in `protected_pr_ids`.
+    - Deduplicates by repo-qualified `(repo, pr_id)` across superseded attempts.
+    - Surfaces lookup errors, ambiguous multi-PR sentinels (`stage="ambiguous_lookup"`), and close errors as
+      per-target warnings without raising so callers stay fault-tolerant (`rc=0`).
+    """
+    issue_ref = folded.ref
+    expected_base = resolve_expected_base_branch(issue)
+    merged_ids = _collect_merged_pr_identities(issue, folded)
+    protected = set(protected_pr_ids or ())
+    seen_pr_ids: set[tuple[str, str]] = set()
+    closed_prs: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    recovery_cmd = f"loop sync --issue {issue_ref} --cleanup-obsolete-prs"
+
+    atts = folded.unit_attempts.get(unit_id) or {}
+    for old_num in sorted((a for a in atts.keys() if a < current_attempt), reverse=True):
+        old_att = atts[old_num]
+        ua_key = f"{unit_id}#{old_num}"
+        old_branch = str((old_att.brief or {}).get("branch") or "")
+        if old_branch and current_branch and old_branch == current_branch:
+            continue
+
+        target_repo = resolve_target_repo(folded, unit_id, old_att)
+        known_pr_id = _known_pr_id_for_attempt(folded, unit_id, old_att)
+        lookup_repo = (extract_pr_repo(known_pr_id) if known_pr_id else "") or target_repo
+
+        try:
+            pr = forge.get_pr(
+                issue_ref,
+                ua_key,
+                repo=lookup_repo,
+                branch=old_branch or None,
+                base_branch=expected_base,
+                pr_id=known_pr_id,
+            )
+            if pr is None and known_pr_id is not None and old_branch:
+                pr = forge.get_pr(
+                    issue_ref,
+                    ua_key,
+                    repo=target_repo,
+                    branch=old_branch,
+                    base_branch=expected_base,
+                )
+        except ForgeError as exc:
+            warnings.append(
+                {
+                    "stage": "lookup",
+                    "unit_attempt": ua_key,
+                    "repo": lookup_repo,
+                    "branch": old_branch,
+                    "pr": known_pr_id or "",
+                    "error": str(exc),
+                    "recovery": recovery_cmd,
+                }
+            )
+            continue
+
+        if not isinstance(pr, dict):
+            continue
+
+        if pr.get("error"):
+            cands = [
+                {
+                    "pr": c.get("pr"),
+                    "repo": c.get("repo"),
+                    "state": c.get("state"),
+                    "head_branch": c.get("head_branch"),
+                    "base_branch": c.get("base_branch"),
+                }
+                for c in (pr.get("candidates") or [])
+                if isinstance(c, dict)
+            ]
+            warnings.append(
+                {
+                    "stage": "ambiguous_lookup",
+                    "unit_attempt": ua_key,
+                    "repo": lookup_repo,
+                    "branch": old_branch,
+                    "error": str(pr["error"]),
+                    "candidates": cands,
+                    "recovery": f"请人工消歧或手动关闭废弃 PR，消歧后可运行 `{recovery_cmd}`",
+                }
+            )
+            continue
+
+        pr_base = str(pr.get("base_branch") or "")
+        if pr_base:
+            if pr_base != expected_base:
+                continue
+        elif getattr(forge, "self_hydrated_prs", False) is not True:
+            continue
+
+        resolved_pr_id = str(pr.get("pr") or known_pr_id or "")
+        pr_repo = str(pr.get("repo") or extract_pr_repo(resolved_pr_id) or target_repo)
+        pid_key = pr_identity(pr_repo, resolved_pr_id) if resolved_pr_id else None
+        if pid_key is not None:
+            if pid_key in seen_pr_ids:
+                continue
+            seen_pr_ids.add(pid_key)
+            if pid_key in protected:
+                continue
+            if pid_key in merged_ids:
+                continue
+
+        if pr.get("state") == "merged" or pr.get("merged") is True:
+            continue
+        if pr.get("state") != "open":
+            continue
+
+        try:
+            close_res = forge.close_pr(
+                issue_ref,
+                ua_key,
+                repo=pr_repo,
+                pr_id=resolved_pr_id or None,
+                branch=old_branch or None,
+                reason=reason,
+            )
+        except ForgeError as exc:
+            warnings.append(
+                {
+                    "stage": "close",
+                    "unit_attempt": ua_key,
+                    "repo": pr_repo,
+                    "branch": old_branch,
+                    "pr": resolved_pr_id,
+                    "error": str(exc),
+                    "recovery": recovery_cmd,
+                }
+            )
+            continue
+
+        if close_res.closed:
+            closed_prs.append(
+                {
+                    "unit_attempt": ua_key,
+                    "repo": close_res.repo or pr_repo,
+                    "pr": close_res.pr_id or resolved_pr_id,
+                    "branch": old_branch,
+                }
+            )
+
+    return closed_prs, warnings
+
+
+def cleanup_obsolete_prs_for_issue(
+    forge: Any,
+    issue: dict[str, Any],
+    folded: FoldedIssue,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Idempotently clean up obsolete open PRs across all merge units that switched to a new lineage."""
+    all_closed: list[dict[str, Any]] = []
+    all_warnings: list[dict[str, Any]] = []
+    expected_base = resolve_expected_base_branch(issue)
+
+    for unit_id in sorted(folded.unit_attempts.keys()):
+        if not is_merge_unit(unit_id):
+            continue
+        atts = folded.unit_attempts[unit_id]
+        latest_new_att: int | None = None
+        for att_num in sorted(atts.keys()):
+            if atts[att_num].brief is None:
+                continue
+            _, should_carry, prev_num = compute_branch_lineage(folded, unit_id, att_num)
+            if not should_carry and prev_num is not None:
+                latest_new_att = att_num
+        if latest_new_att is None:
+            continue
+
+        cur_branch = str((atts[latest_new_att].brief or {}).get("branch") or "")
+        # Protect any PR already associated with the active lineage (>= latest_new_att)
+        protected_ids: set[tuple[str, str]] = set()
+        for active_num in sorted(a for a in atts.keys() if a >= latest_new_att):
+            active_att = atts[active_num]
+            active_repo = resolve_target_repo(folded, unit_id, active_att)
+            active_branch = str((active_att.brief or {}).get("branch") or "")
+            active_known = _known_pr_id_for_attempt(folded, unit_id, active_att)
+            if active_known:
+                protected_ids.add(pr_identity(extract_pr_repo(active_known) or active_repo, active_known))
+            try:
+                active_pr = forge.get_pr(
+                    folded.ref,
+                    f"{unit_id}#{active_num}",
+                    repo=active_repo,
+                    branch=active_branch or None,
+                    base_branch=expected_base,
+                    pr_id=active_known,
+                )
+            except ForgeError:
+                active_pr = None
+            if isinstance(active_pr, dict) and not active_pr.get("error") and active_pr.get("pr"):
+                ap_id = str(active_pr["pr"])
+                ap_repo = str(active_pr.get("repo") or extract_pr_repo(ap_id) or active_repo)
+                protected_ids.add(pr_identity(ap_repo, ap_id))
+
+        closed_u, warns_u = cleanup_obsolete_prs_for_unit(
+            forge,
+            issue,
+            folded,
+            unit_id,
+            current_attempt=latest_new_att,
+            current_branch=cur_branch,
+            reason=f"补偿清理 {unit_id}#{latest_new_att}（分支 {cur_branch}）之前的废弃旧血统开放 PR",
+            protected_pr_ids=protected_ids,
+        )
+        all_closed.extend(closed_u)
+        all_warnings.extend(warns_u)
+
+    return all_closed, all_warnings
