@@ -3,29 +3,47 @@
 Locks cross-module parity across four high-drift surfaces so any future addition
 or signature change fails immediately in Fast Gate (`unit` lane) unless all
 required consumers or explicit whitelists are updated in lockstep:
-  1. CLI subcommands (`loop.build_parser`) <-> `guard.py` & dispatch
-  2. Engine/command action prefixes <-> `action_recheck.py` & `engine/status.py`
-  3. Record kinds (`schema.KIND_SCHEMAS`) <-> labels, role auth, `fold.py`,
+  1. CLI subcommands (`loop.build_parser`) <-> `guard.py` & runtime `loop.main` dispatch
+  2. Engine/command action prefixes <-> `action_recheck.py` & `engine/status.py` blockers
+  3. Record kinds (`schema.KIND_SCHEMAS`) <-> labels, role auth, `fold.py` Pass 1-3,
      `render_record_comment`, and `loop record` dedicated-command partition
-  4. `Forge` & `HostSessionStore` Protocol signatures <-> all implementations
+  4. `Forge` & `HostSessionStore` Protocol signatures <-> all implementations & subclasses
 """
 
 from __future__ import annotations
 
 import ast
+import importlib
 import inspect
+import pkgutil
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "xxn_lite_loop"
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from xxn_lite_loop import action_recheck, forge, forge_factory, forge_github, forge_gitlab, guard, loop, schema, store  # noqa: E402
+import xxn_lite_loop  # noqa: E402
+from xxn_lite_loop import (  # noqa: E402
+    action_recheck,
+    forge,
+    forge_factory,
+    forge_github,
+    forge_gitlab,
+    guard,
+    loop,
+    schema,
+    store,
+)
 from xxn_lite_loop.design_doc import ValidationError  # noqa: E402
+from xxn_lite_loop.engine import fold as engine_fold  # noqa: E402
+from xxn_lite_loop.engine import status as engine_status  # noqa: E402
+from xxn_lite_loop.engine.state import FoldedIssue  # noqa: E402
 from xxn_lite_loop.write_ops import record_entry  # noqa: E402
 
 ALL_GUARD_ROLES: tuple[str, ...] = ("搭档", "调度", "阶段", "修复", "复盘", "裁决", "跟进", "巡检")
@@ -43,14 +61,76 @@ def _find_func(tree: ast.Module, name: str) -> ast.FunctionDef:
     raise AssertionError(f"function {name!r} not found")
 
 
-def _extract_colon_prefix(node: ast.AST) -> str | None:
-    if isinstance(node, ast.JoinedStr) and node.values:
-        first = node.values[0]
-        if isinstance(first, ast.Constant) and isinstance(first.value, str) and ":" in first.value:
-            return first.value.split(":", 1)[0]
-    if isinstance(node, ast.Constant) and isinstance(node.value, str) and ":" in node.value:
-        return node.value.split(":", 1)[0]
-    return None
+def _resolve_str_pieces(
+    expr: ast.AST,
+    env: dict[str, list[ast.AST]],
+    seen: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Resolve leading static string prefixes from constants, f-strings, `+`, and local bindings."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [expr.value]
+    if isinstance(expr, ast.Name):
+        if expr.id in seen or expr.id not in env:
+            return []
+        next_seen = seen | {expr.id}
+        out: list[str] = []
+        for bound in env[expr.id]:
+            out.extend(_resolve_str_pieces(bound, env, next_seen))
+        return out
+    if isinstance(expr, ast.JoinedStr) and expr.values:
+        # Accumulate leading static pieces until the first colon is resolved (or unresolvable)
+        prefixes = [""]
+        for val in expr.values:
+            if isinstance(val, ast.FormattedValue):
+                part_opts = _resolve_str_pieces(val.value, env, seen)
+            else:
+                part_opts = _resolve_str_pieces(val, env, seen)
+            if not part_opts:
+                break
+            prefixes = [p + opt for p in prefixes for opt in part_opts]
+            if all(":" in p for p in prefixes):
+                break
+        return [p for p in prefixes if p]
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left_opts = _resolve_str_pieces(expr.left, env, seen)
+        if not left_opts:
+            return []
+        if all(":" in p for p in left_opts):
+            return left_opts
+        right_opts = _resolve_str_pieces(expr.right, env, seen)
+        if not right_opts:
+            return left_opts
+        return [l + r for l in left_opts for r in right_opts]
+    return []
+
+
+def _extract_colon_prefixes(expr: ast.AST, env: dict[str, list[ast.AST]]) -> set[str]:
+    return {text.split(":", 1)[0] for text in _resolve_str_pieces(expr, env) if ":" in text}
+
+
+def _collect_bindings(stmts: list[ast.stmt]) -> dict[str, list[ast.AST]]:
+    """Collect both plain `Assign` and annotated `AnnAssign` variable bindings in `stmts`."""
+    bindings: dict[str, list[ast.AST]] = {}
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        bindings.setdefault(tgt.id, []).append(node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                bindings.setdefault(node.target.id, []).append(node.value)
+    return bindings
+
+
+def _collect_local_bindings(fn: ast.FunctionDef, module_env: dict[str, list[ast.AST]] | None = None) -> dict[str, list[ast.AST]]:
+    """Collect local variable bindings in `fn`, falling back to `module_env` for module-level constants."""
+    local = _collect_bindings(fn.body)
+    if not module_env:
+        return local
+    merged = {k: list(v) for k, v in module_env.items()}
+    for k, vals in local.items():
+        merged[k] = vals
+    return merged
 
 
 def _extract_compared_str_literals(
@@ -106,65 +186,142 @@ def _extract_parser_subcommands() -> set[str]:
     return subcmds
 
 
-def _extract_emitted_action_prefixes() -> set[str]:
-    """Extract all action key prefixes emitted in `engine/*.py` (excl. consumer `status.py`) + direct bells."""
+def _extract_emitted_action_prefixes() -> tuple[set[str], list[str]]:
+    """Extract all action key prefixes emitted in `engine/*.py` (excl. consumer `status.py`) + direct bells.
+
+    Returns `(prefixes, unresolved_sites)` so any dynamic/unresolvable action key fails loudly
+    instead of slipping through silently.
+    """
     prefixes: set[str] = set()
+    unresolved: list[str] = []
+
     for py_path in sorted((SRC_ROOT / "engine").glob("*.py")):
         if py_path.name == "status.py":
             continue
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
-            var_prefixes: dict[str, set[str]] = {}
-            for node in ast.walk(fn):
-                if isinstance(node, ast.Assign):
-                    pref = _extract_colon_prefix(node.value)
-                    if pref:
-                        for tgt in node.targets:
-                            if isinstance(tgt, ast.Name):
-                                var_prefixes.setdefault(tgt.id, set()).add(pref)
-                                if tgt.id in {"action_key", "act_key", "h6_key", "warn_key"}:
-                                    prefixes.add(pref)
+        mod_env = _collect_bindings([s for s in tree.body if isinstance(s, (ast.Assign, ast.AnnAssign))])
+        for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+            env = _collect_local_bindings(fn, mod_env)
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_bell_action":
-                    for kw in node.keywords:
-                        if kw.arg == "action_key":
-                            pref = _extract_colon_prefix(kw.value)
-                            if pref:
-                                prefixes.add(pref)
-                            elif isinstance(kw.value, ast.Name):
-                                prefixes.update(var_prefixes.get(kw.value.id, ()))
-                elif isinstance(node, ast.Dict):
+                    key_expr = next((kw.value for kw in node.keywords if kw.arg == "action_key"), None)
+                    if key_expr is None and len(node.args) >= 2:
+                        key_expr = node.args[1]
+                    if key_expr is not None:
+                        found = _extract_colon_prefixes(key_expr, env)
+                        if found:
+                            prefixes.update(found)
+                        else:
+                            unresolved.append(f"{py_path.name}:{node.lineno} (_bell_action)")
+                elif isinstance(node, ast.Dict) and fn.name != "_bell_action":
                     kv = {
                         k.value: v
                         for k, v in zip(node.keys, node.values)
                         if isinstance(k, ast.Constant) and isinstance(k.value, str)
                     }
                     if "type" in kv and "key" in kv:
-                        key_node = kv["key"]
-                        pref = _extract_colon_prefix(key_node)
-                        if pref:
-                            prefixes.add(pref)
-                        elif isinstance(key_node, ast.Name):
-                            prefixes.update(var_prefixes.get(key_node.id, ()))
+                        found = _extract_colon_prefixes(kv["key"], env)
+                        if found:
+                            prefixes.update(found)
+                        else:
+                            unresolved.append(f"{py_path.name}:{node.lineno} (action dict)")
 
     for rel in ("commands_session.py", "write_ops.py"):
         tree = _parse_module(rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                names = {t.id for t in node.targets if isinstance(t, ast.Name)}
-                if names & {"for_tag", "action_tag"}:
-                    pref = _extract_colon_prefix(node.value)
-                    if pref:
-                        prefixes.add(pref)
-    return prefixes
+        mod_env = _collect_bindings([s for s in tree.body if isinstance(s, (ast.Assign, ast.AnnAssign))])
+        for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+            env = _collect_local_bindings(fn, mod_env)
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Dict):
+                    kv = {
+                        k.value: v
+                        for k, v in zip(node.keys, node.values)
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    }
+                    if "for" in kv and "to" in kv and "key" in kv:
+                        found = _extract_colon_prefixes(kv["for"], env)
+                        if found:
+                            prefixes.update(found)
+                        else:
+                            unresolved.append(f"{rel}:{node.lineno} (direct bell dict)")
+    return prefixes, unresolved
+
+
+def _discover_production_subclasses_with_methods(
+    marker_methods: set[str],
+    *,
+    exclude: set[str],
+) -> set[type[Any]]:
+    """Import all `xxn_lite_loop.*` modules and return every production class (including subclasses)
+    whose full MRO provides all `marker_methods`."""
+    for mod_info in pkgutil.walk_packages(xxn_lite_loop.__path__, prefix=f"{xxn_lite_loop.__name__}."):
+        importlib.import_module(mod_info.name)
+
+    discovered: set[type[Any]] = set()
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not (mod_name == "xxn_lite_loop" or mod_name.startswith("xxn_lite_loop.")):
+            continue
+        for _, obj in vars(mod).items():
+            if not isinstance(obj, type):
+                continue
+            if not (obj.__module__ == "xxn_lite_loop" or obj.__module__.startswith("xxn_lite_loop.")):
+                continue
+            if obj.__name__ in exclude:
+                continue
+            if all(callable(getattr(obj, m, None)) for m in marker_methods):
+                discovered.add(obj)
+
+    # Also traverse live __subclasses__() defined inside xxn_lite_loop.* (e.g. dynamic/local subclasses)
+    queue = list(discovered)
+    while queue:
+        cls = queue.pop()
+        for sub in cls.__subclasses__():
+            if not (sub.__module__ == "xxn_lite_loop" or sub.__module__.startswith("xxn_lite_loop.")):
+                continue
+            if sub.__name__ in exclude or sub in discovered:
+                continue
+            if all(callable(getattr(sub, m, None)) for m in marker_methods):
+                discovered.add(sub)
+                queue.append(sub)
+    return discovered
 
 
 class TestCliSubcommandInventory(unittest.TestCase):
-    """Inventory 1: `loop.build_parser()` subcommands <-> `guard.py` & `loop.py` dispatch."""
+    """Inventory 1: `loop.build_parser()` subcommands <-> `guard.py` & `loop.main` dispatch."""
 
     # R5-S1: kept in build_parser() only so direct calls produce a clear rc=1 ValidationError.
     FORBIDDEN_SUBCOMMANDS: frozenset[str] = frozenset({"problem", "ask"})
     HELP_TOKENS: frozenset[str] = frozenset({"--help", "-h", "help"})
+
+    # Every parser subcommand mapped to `(minimal valid argv, patch target path)` for real `loop.main` dispatch verification.
+    CLI_DISPATCH_CASES: dict[str, tuple[list[str], str]] = {
+        "new": (["new", "--repo", "o/r", "--title", "t", "--file", "f.md"], "xxn_lite_loop.commands_partner.cmd_new"),
+        "record": (["record", "plan", "--issue", "o/r#1"], "xxn_lite_loop.commands_partner.cmd_record"),
+        "receipt": (["receipt", "--brief", "o/r#1:brief:1#1", "--file", "f.md"], "xxn_lite_loop.receipt.cmd_receipt"),
+        "ruling": (["ruling", "--brief", "o/r#1:brief:裁决:1#1#1", "--file", "f.md"], "xxn_lite_loop.commands_session.cmd_ruling"),
+        "problem": (["problem"], "xxn_lite_loop.commands_session.cmd_forbidden_session_cmd"),
+        "ask": (["ask"], "xxn_lite_loop.commands_session.cmd_forbidden_session_cmd"),
+        "stop": (["stop", "--action", "stop:o/r#1:1#1"], "xxn_lite_loop.commands_session.cmd_stop"),
+        "patrol": (["patrol"], "xxn_lite_loop.commands_session.cmd_patrol"),
+        "reask": (["reask", "--ask", "o/r#1:ask:入口:1:p1:r1"], "xxn_lite_loop.commands_partner.cmd_reask"),
+        "ask-downgrade": (["ask-downgrade", "--issue", "o/r#1", "--to", "直行"], "xxn_lite_loop.commands_partner.cmd_ask_downgrade"),
+        "void": (["void", "--issue", "o/r#1", "--comment", "1", "--reason", "r"], "xxn_lite_loop.commands_partner.cmd_void"),
+        "brief": (["brief", "--issue", "o/r#1"], "xxn_lite_loop.commands_session.cmd_brief"),
+        "design": (["design", "--issue", "o/r#1", "--file", "f.md"], "xxn_lite_loop.commands_partner.cmd_design"),
+        "merge": (["merge", "--action", "merge:o/r#1:3.1#1"], "xxn_lite_loop.commands_merge.cmd_merge"),
+        "close": (["close", "--issue", "o/r#1"], "xxn_lite_loop.commands_session.cmd_close"),
+        "sync": (["sync"], "xxn_lite_loop.commands_partner.cmd_sync"),
+        "status": (["status", "--json"], "xxn_lite_loop.commands_partner.cmd_status"),
+        "next": (["next", "--json"], "xxn_lite_loop.commands_partner.cmd_next"),
+        "guard": (["guard", "--", "git status"], "xxn_lite_loop.guard.cmd_guard"),
+        "where": (["where", "--issue", "o/r#1"], "xxn_lite_loop.tooling.cmd_where"),
+        "reconcile": (["reconcile"], "xxn_lite_loop.reconcile.cmd_reconcile"),
+        "doctor": (["doctor"], "xxn_lite_loop.doctor.cmd_doctor"),
+        "design-check": (["design-check", "--file", "f.md"], "xxn_lite_loop.commands_template.cmd_design_check"),
+        "design-convert": (["design-convert", "--file", "f.md", "--source-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_convert"),
+        "design-split": (["design-split", "--file", "f.md", "--max-chars", "1000", "--detail-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_split"),
+        "template": (["template", "design"], "xxn_lite_loop.commands_template.cmd_template"),
+    }
 
     def test_every_parser_subcommand_is_accounted_for_in_guard_matrix(self) -> None:
         parser_subcmds = _extract_parser_subcommands()
@@ -177,7 +334,6 @@ class TestCliSubcommandInventory(unittest.TestCase):
         write_allowed: set[str] = set()
         for subcmd in sorted(parser_subcmds - readonly_subcmds):
             probe_tokens = ["record", "plan"] if subcmd == "record" else [subcmd]
-            # Unrecognized Loop role must always be denied on non-readonly subcommands
             ok_none, _, _ = guard._evaluate_loop_cli(probe_tokens, 0, None)
             self.assertFalse(ok_none, f"invalid role unexpectedly allowed to run `loop {subcmd}`")
 
@@ -185,7 +341,6 @@ class TestCliSubcommandInventory(unittest.TestCase):
             if allowed_roles:
                 write_allowed.add(subcmd)
 
-        # Partition invariant: readonly ⊔ role-allowed writes ⊔ forbidden whitelist == parser_subcmds
         self.assertEqual(readonly_subcmds & write_allowed, set())
         self.assertEqual(readonly_subcmds & self.FORBIDDEN_SUBCOMMANDS, set())
         self.assertEqual(write_allowed & self.FORBIDDEN_SUBCOMMANDS, set())
@@ -205,59 +360,79 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 ok, _, _ = guard._evaluate_loop_cli([forb], 0, role)
                 self.assertFalse(ok, f"forbidden command `loop {forb}` must be denied for role={role}")
 
-        # `doctor --write-host-yaml` is partner-only inside Loop home
         self.assertTrue(guard._evaluate_loop_cli(["doctor", "--write-host-yaml"], 0, "搭档")[0])
         for role in ALL_GUARD_ROLES:
             if role != "搭档":
                 self.assertFalse(guard._evaluate_loop_cli(["doctor", "--write-host-yaml"], 0, role)[0])
 
-        # `design-convert` / `design-split` write flags are blocked for follow sessions
         for dcmd in ("design-convert", "design-split"):
             self.assertTrue(guard._evaluate_loop_cli([dcmd, "--file", "x.md"], 0, "跟进")[0])
             for flag in guard._DESIGN_WRITE_FLAGS:
                 self.assertFalse(guard._evaluate_loop_cli([dcmd, flag, "out.md"], 0, "跟进")[0])
 
-        # `sync --cleanup-obsolete-prs` is dispatcher-only
         self.assertTrue(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "调度")[0])
         self.assertFalse(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "搭档")[0])
 
-    def test_every_parser_subcommand_is_dispatched_in_loop_main(self) -> None:
+    def test_every_parser_subcommand_dispatches_to_its_own_handler(self) -> None:
         parser_subcmds = _extract_parser_subcommands()
-        loop_tree = _parse_module("loop.py")
-        dispatched: set[str] = set()
-        for fn_name in ("_dispatch_offline_cmd", "main"):
-            fn_node = _find_func(loop_tree, fn_name)
-            for node in ast.walk(fn_node):
-                if (
-                    isinstance(node, ast.Compare)
-                    and isinstance(node.left, ast.Attribute)
-                    and isinstance(node.left.value, ast.Name)
-                    and node.left.value.id == "args"
-                    and node.left.attr == "cmd"
-                ):
-                    for op, comp in zip(node.ops, node.comparators):
-                        if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
-                            dispatched.add(comp.value)
-                        elif isinstance(op, ast.In) and isinstance(comp, (ast.Set, ast.Tuple, ast.List)):
-                            for elt in comp.elts:
-                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                    dispatched.add(elt.value)
         self.assertEqual(
-            parser_subcmds - dispatched,
-            set(),
-            f"parser subcommands missing dispatch branch in loop.py: {sorted(parser_subcmds - dispatched)}",
+            set(self.CLI_DISPATCH_CASES),
+            parser_subcmds,
+            f"CLI_DISPATCH_CASES drifted vs build_parser(): "
+            f"missing={sorted(parser_subcmds - set(self.CLI_DISPATCH_CASES))}, "
+            f"extra={sorted(set(self.CLI_DISPATCH_CASES) - parser_subcmds)}",
         )
+
+        dummy_runtime = SimpleNamespace(config={"owner": "u"}, forge=object(), host_store=object(), write_log=object())
+        # Patch every handler + build_cli_runtime simultaneously so falling through to the wrong handler fails loudly.
+        unique_targets = sorted({target for _, target in self.CLI_DISPATCH_CASES.values()})
+        for idx, subcmd in enumerate(sorted(parser_subcmds), start=100):
+            argv, expected_target = self.CLI_DISPATCH_CASES[subcmd]
+            with self.subTest(subcmd=subcmd):
+                mocks: dict[str, mock.MagicMock] = {}
+                stack_patches = [
+                    mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", return_value=dummy_runtime),
+                ]
+                for target in unique_targets:
+                    m = mock.MagicMock(return_value=idx if target == expected_target else 999)
+                    mocks[target] = m
+                    stack_patches.append(mock.patch(target, m))
+                for p in stack_patches:
+                    p.start()
+                try:
+                    rc = loop.main(argv)
+                finally:
+                    for p in reversed(stack_patches):
+                        p.stop()
+                self.assertEqual(rc, idx, f"`loop {subcmd}` did not dispatch to {expected_target} (got rc={rc})")
+                self.assertEqual(
+                    mocks[expected_target].call_count,
+                    1,
+                    f"`loop {subcmd}` expected {expected_target} called once",
+                )
+                for other_target, other_mock in mocks.items():
+                    if other_target != expected_target:
+                        self.assertEqual(
+                            other_mock.call_count,
+                            0,
+                            f"`loop {subcmd}` unexpectedly invoked {other_target}",
+                        )
 
 
 class TestEngineActionPrefixInventory(unittest.TestCase):
     """Inventory 2: `engine/` + `commands_session.py` action prefixes <-> `action_recheck.py` & `status.py`."""
 
-    # Handled via state-idempotent checks directly inside `action_recheck._recheck_action`.
     RECHECK_STATE_IDEMPOTENT_PREFIXES: frozenset[str] = frozenset(
         {"merge", "close", "close-step", "follow-stop-rec"}
     )
 
-    # Non-`_MAINLINE_BELL_BLOCKERS` prefixes with their dedicated `status.py` blocker kind.
+    MAINLINE_BELL_BLOCKER_MAP: dict[str, str] = {
+        "design-missing": "design_missing",
+        "placeholder-3": "placeholder_3",
+        "plan-incomplete": "plan_incomplete",
+        "host-unavailable": "host_unavailable",
+    }
+
     PREFIX_TO_DEDICATED_BLOCKER_KIND: dict[str, str] = {
         "corrupt": "corrupted_record",
         "external-close": "external_close",
@@ -269,7 +444,6 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
         "unrecognized": "unrecognized_state",
     }
 
-    # Explicit non-blocker workflow actions & non-blocking notification bells (each with rationale).
     NON_BLOCKER_ACTION_EXEMPTIONS: dict[str, str] = {
         "open": "normal workflow action: open session brief",
         "ask": "normal workflow action: user confirmation ask (tracked in waiting/asks, not blockers)",
@@ -285,24 +459,23 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
     }
 
     def test_all_emitted_action_prefixes_covered_by_action_recheck(self) -> None:
-        emitted = _extract_emitted_action_prefixes()
+        emitted, unresolved = _extract_emitted_action_prefixes()
+        self.assertEqual(unresolved, [], f"unresolvable dynamic action key(s) found: {unresolved}")
         self.assertGreaterEqual(len(emitted), 23, "action prefix extraction unexpectedly shrank")
 
-        # 1. Runtime check against `_expected_record_key_for_action`
         key_mapped: set[str] = set()
         for pref in sorted(emitted):
             if action_recheck._expected_record_key_for_action(f"{pref}:org/repo#1:payload") is not None:
                 key_mapped.add(pref)
 
-        # `host-unavailable` must also accept legacy 2-segment form `host-unavailable:<ref>`
         self.assertEqual(
             action_recheck._expected_record_key_for_action("host-unavailable:org/repo#1"),
             "bell:host-unavailable:org/repo#1",
         )
 
-        # 2. Verify state-idempotent special cases exist in `_recheck_action` AST
         recheck_tree = _parse_module("action_recheck.py")
         recheck_fn = _find_func(recheck_tree, "_recheck_action")
+        recheck_env = _collect_local_bindings(recheck_fn)
         special_in_code: set[str] = set()
         for node in ast.walk(recheck_fn):
             if (
@@ -313,9 +486,7 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
                 and node.func.attr == "startswith"
                 and node.args
             ):
-                pref = _extract_colon_prefix(node.args[0])
-                if pref:
-                    special_in_code.add(pref)
+                special_in_code.update(_extract_colon_prefixes(node.args[0], recheck_env))
 
         self.assertEqual(
             special_in_code,
@@ -323,7 +494,6 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
             f"_recheck_action special-case prefixes drifted: code={sorted(special_in_code)}",
         )
 
-        # 3. Every emitted prefix must be covered by exactly one of key_mapped or special_in_code
         self.assertEqual(key_mapped & special_in_code, set())
         missing = emitted - (key_mapped | special_in_code)
         self.assertEqual(
@@ -332,7 +502,6 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
             f"action prefixes emitted in engine/commands_session missing from action_recheck.py: {sorted(missing)}",
         )
 
-        # 4. No stale dead prefixes left inside `_expected_record_key_for_action`
         expected_fn = _find_func(recheck_tree, "_expected_record_key_for_action")
         recheck_literals = _extract_compared_str_literals(expected_fn, var_names={"prefix"})
         stale = (recheck_literals | special_in_code) - emitted
@@ -343,11 +512,12 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
         )
 
     def test_all_emitted_action_prefixes_accounted_for_in_status_blockers(self) -> None:
-        emitted = _extract_emitted_action_prefixes()
+        emitted, unresolved = _extract_emitted_action_prefixes()
+        self.assertEqual(unresolved, [], f"unresolvable dynamic action key(s) found: {unresolved}")
+
         status_tree = _parse_module("engine/status.py")
         collect_fn = _find_func(status_tree, "_collect_blockers")
 
-        # Extract `_MAINLINE_BELL_BLOCKERS` prefixes and all blocker `"kind"` strings from `_collect_blockers`
         mainline_bell_prefixes: set[str] = set()
         status_blocker_kinds: set[str] = set()
         for node in ast.walk(collect_fn):
@@ -370,7 +540,8 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
                     ):
                         status_blocker_kinds.add(v_node.value)
 
-        # Every dedicated blocker mapping must point to a real blocker kind in `_collect_blockers`
+        self.assertEqual(mainline_bell_prefixes, set(self.MAINLINE_BELL_BLOCKER_MAP))
+
         for pref, bkind in self.PREFIX_TO_DEDICATED_BLOCKER_KIND.items():
             self.assertIn(
                 bkind,
@@ -398,18 +569,61 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
             f"stale action prefixes in status.py accounting map: {sorted(stale)}",
         )
 
+        # Behavioral check: `_collect_blockers` must actually emit each mainline bell & unrecognized blocker at runtime.
+        base_folded = FoldedIssue(
+            ref="o/r#1",
+            issue={"repo": "o/r", "number": 1, "ref": "o/r#1", "state": "open", "labels": ["loop"], "comments": []},
+            owner="u",
+        )
+        base_folded.plan = {"kind": "plan", "key": "plan:v1", "version": 1, "stages": [], "gates": {}}
+        for prefix, expected_kind in self.MAINLINE_BELL_BLOCKER_MAP.items():
+            with self.subTest(blocker_prefix=prefix):
+                from_action = engine_status._collect_blockers(
+                    base_folded,
+                    "在跑",
+                    [{"type": "记门铃并敲门铃", "key": f"{prefix}:o/r#1:x", "message": "m"}],
+                    [],
+                    {},
+                )
+                self.assertIn(
+                    expected_kind,
+                    {b["kind"] for b in from_action},
+                    f"_collect_blockers failed to emit {expected_kind!r} from action `{prefix}:...`",
+                )
+                from_waiting = engine_status._collect_blockers(
+                    base_folded,
+                    "在跑",
+                    [],
+                    [{"on": "搭档", "ref": f"o/r#1:bell:{prefix}:o/r#1:x", "why": "w"}],
+                    {},
+                )
+                self.assertIn(
+                    expected_kind,
+                    {b["kind"] for b in from_waiting},
+                    f"_collect_blockers failed to emit {expected_kind!r} from waiting bell `{prefix}:...`",
+                )
+
+        unrec_blockers = engine_status._collect_blockers(
+            base_folded,
+            "在跑",
+            [{"type": "记门铃并敲门铃", "key": "unrecognized:o/r#1:deadbeef", "message": "m"}],
+            [],
+            {},
+        )
+        self.assertIn("unrecognized_state", {b["kind"] for b in unrec_blockers})
+
 
 class TestSchemaRecordKindInventory(unittest.TestCase):
     """Inventory 3: `schema.KIND_SCHEMAS` record kinds <-> labels, role auth, fold, render, record CLI."""
 
-    # Kinds rendered via `render_record_comment` without a custom kind-specific suffix branch.
     RENDER_NO_CUSTOM_SUFFIX_KINDS: frozenset[str] = frozenset(
         {"intake", "design", "plan", "brief", "review", "follow"}
     )
-    # Rendered via `engine/render.py:render_ledger_body`, never via `render_record_comment`.
     SEPARATE_RENDER_KINDS: frozenset[str] = frozenset({"ledger"})
 
-    # Kinds NOT exposed via `loop record <kind>` in `guard._evaluate_loop_cli` (dedicated CLI or system-derived).
+    # Kinds handled in `fold_issue` Pass 1/2 before chronological Pass 3 in `_fold_clean_records`.
+    FOLD_PREPASS_ONLY_KINDS: frozenset[str] = frozenset({"void", "ledger"})
+
     DEDICATED_OR_SYSTEM_RECORD_KINDS: dict[str, str] = {
         "brief": "dedicated `loop brief`",
         "close": "dedicated `loop close`",
@@ -424,22 +638,53 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
         "void": "dedicated `loop void`",
     }
 
+    @staticmethod
+    def _extract_pass3_dispatch_kinds(fold_tree: ast.Module) -> set[str]:
+        """Extract `kind == ...` branches strictly from the Pass 3 `for idx, rec in enumerate(folded.records):` loop."""
+        clean_fn = _find_func(fold_tree, "_fold_clean_records")
+        pass3_loop: ast.For | None = None
+        for stmt in clean_fn.body:
+            if (
+                isinstance(stmt, ast.For)
+                and isinstance(stmt.iter, ast.Call)
+                and isinstance(stmt.iter.func, ast.Name)
+                and stmt.iter.func.id == "enumerate"
+                and stmt.iter.args
+                and isinstance(stmt.iter.args[0], ast.Attribute)
+                and isinstance(stmt.iter.args[0].value, ast.Name)
+                and stmt.iter.args[0].value.id == "folded"
+                and stmt.iter.args[0].attr == "records"
+            ):
+                pass3_loop = stmt
+                break
+        if pass3_loop is None:
+            raise AssertionError("Pass 3 loop `for idx, rec in enumerate(folded.records):` not found in _fold_clean_records")
+
+        dispatched: set[str] = set()
+        for stmt in pass3_loop.body:
+            cur: ast.AST | None = stmt
+            while isinstance(cur, ast.If):
+                test = cur.test
+                if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "kind":
+                    for op, comp in zip(test.ops, test.comparators):
+                        if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                            dispatched.add(comp.value)
+                cur = cur.orelse[0] if (len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If)) else None
+        return dispatched
+
     def test_kind_labels_enum_rules_and_role_authorization_parity(self) -> None:
         all_kinds = set(schema.KIND_SCHEMAS.keys())
         self.assertGreaterEqual(len(all_kinds), 19, "schema.KIND_SCHEMAS unexpectedly shrank")
 
-        # 1. KIND_LABELS exact parity
         self.assertEqual(set(schema.KIND_LABELS.keys()), all_kinds)
         for k, label in schema.KIND_LABELS.items():
             self.assertTrue(isinstance(label, str) and label.strip(), f"KIND_LABELS[{k!r}] must be non-empty")
 
-        # 2. ENUM_RULES only references declared kinds & declared fields
         for kind_name, field_name in schema.ENUM_RULES:
             self.assertIn(kind_name, all_kinds, f"ENUM_RULES references unknown kind {kind_name!r}")
             allowed_fields = schema.KIND_SCHEMAS[kind_name]["required"] | schema.KIND_SCHEMAS[kind_name]["optional"]
             self.assertIn(field_name, allowed_fields, f"ENUM_RULES({kind_name}, {field_name}) not in KIND_SCHEMAS")
 
-        # 3. `check_record_role_authorization` handles every kind in AST and at runtime
         schema_tree = _parse_module("schema.py")
         auth_fn = _find_func(schema_tree, "check_record_role_authorization")
         auth_kinds = _extract_compared_str_literals(auth_fn, var_names={"kind"})
@@ -457,20 +702,55 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
                 assert err is not None
                 self.assertNotIn("未知记录类型", err, f"kind={k!r} fell into unknown-kind fallback")
 
-    def test_engine_fold_handles_every_record_kind(self) -> None:
+    def test_engine_fold_pass12_and_pass3_cover_every_record_kind(self) -> None:
         all_kinds = set(schema.KIND_SCHEMAS.keys())
         fold_tree = _parse_module("engine/fold.py")
-        fold_kinds = _extract_compared_str_literals(fold_tree, var_names={"kind"}, subscript_key="kind")
-        self.assertEqual(
-            all_kinds - fold_kinds,
-            set(),
-            f"schema kinds missing from engine/fold.py: {sorted(all_kinds - fold_kinds)}",
+
+        # 1. Pass 1/2 (`fold_issue`) handles `void` and `ledger`
+        fold_issue_fn = _find_func(fold_tree, "fold_issue")
+        prepass_kinds = _extract_compared_str_literals(fold_issue_fn, var_names={"kind"}, subscript_key="kind")
+        self.assertTrue(
+            self.FOLD_PREPASS_ONLY_KINDS.issubset(prepass_kinds),
+            f"fold_issue Pass 1/2 missing prepass kinds: {sorted(self.FOLD_PREPASS_ONLY_KINDS - prepass_kinds)}",
         )
+
+        # 2. Pass 3 (`_fold_clean_records` chronological loop) must explicitly dispatch every non-prepass kind
+        pass3_kinds = self._extract_pass3_dispatch_kinds(fold_tree)
+        expected_pass3 = all_kinds - self.FOLD_PREPASS_ONLY_KINDS
         self.assertEqual(
-            fold_kinds - all_kinds,
-            set(),
-            f"engine/fold.py references unknown kinds: {sorted(fold_kinds - all_kinds)}",
+            pass3_kinds,
+            expected_pass3,
+            f"_fold_clean_records Pass 3 kind dispatch drift: missing={sorted(expected_pass3 - pass3_kinds)}, "
+            f"extra={sorted(pass3_kinds - expected_pass3)}",
         )
+
+        # 3. Runtime check: folding a valid brief + receipt attaches the receipt to unit_attempts["1"][1]
+        brief_rec = {
+            "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1, "refs": [],
+            "title": "s1", "session": "阶段", "done_when": [{"id": "C1", "check": "ok"}], "at": "2026-01-01T00:00:00Z",
+        }
+        receipt_rec = {
+            "v": 1, "kind": "receipt", "key": "receipt:1#1", "by": "阶段", "stage": "1", "attempt": 1,
+            "refs": ["brief:1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        issue_obj = {
+            "repo": "o/r",
+            "number": 1,
+            "ref": "o/r#1",
+            "state": "open",
+            "labels": ["loop"],
+            "comments": [
+                {"id": 1, "author": "u", "url": "https://ex/1", "body": schema.render_record_comment("t", brief_rec, "b")},
+                {"id": 2, "author": "u", "url": "https://ex/2", "body": schema.render_record_comment("t", receipt_rec, "r")},
+            ],
+        }
+        folded = engine_fold.fold_issue(issue_obj, "u")
+        self.assertEqual(folded.corrupted, [])
+        att = (folded.unit_attempts.get("1") or {}).get(1)
+        self.assertIsNotNone(att)
+        assert att is not None
+        self.assertIsNotNone(att.receipt, "Pass 3 fold failed to bind receipt onto unit_attempts['1'][1]")
 
     def test_render_record_comment_coverage_and_runtime_rendering(self) -> None:
         all_kinds = set(schema.KIND_SCHEMAS.keys())
@@ -488,7 +768,6 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
             f"render_record_comment kind drift: missing={sorted(all_kinds - accounted)}, extra={sorted(accounted - all_kinds)}",
         )
 
-        # Runtime render smoke check for every non-ledger record kind
         sample_fields: dict[str, dict[str, Any]] = {
             "intake": {"owner": "u", "source": "用户", "repos": ["o/r"], "brought": {}},
             "design": {"version": 1, "hash": "abc", "origin": "需求", "missing": []},
@@ -536,22 +815,31 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
             f"extra={sorted((guard_record_allowed | dedicated) - all_kinds)}",
         )
 
-        # `write_ops.record_entry` hard-forbids direct writes to ledger / merge / stopped
-        for blocked_kind in ("ledger", "merge", "stopped"):
-            with self.assertRaises(ValidationError):
+        # Assert each kind-specific guard fires (not the downstream workdir check)
+        for blocked_kind, expected_msg in (
+            ("ledger", "ledger 由脚本自动重建"),
+            ("merge", "loop merge"),
+            ("stopped", "loop stop"),
+        ):
+            with self.assertRaises(ValidationError) as ctx:
                 record_entry(None, {"owner": "u"}, "o/r#1", blocked_kind, {}, "", cwd="/tmp")
+            self.assertIn(
+                expected_msg,
+                str(ctx.exception),
+                f"record_entry({blocked_kind!r}) failed with unexpected message: {ctx.exception}",
+            )
 
 
 class TestForgeProtocolSignatureInventory(unittest.TestCase):
     """Inventory 4: `Forge` (14 methods + attr) & `HostSessionStore` (5 methods) signature parity."""
 
-    FORGE_IMPLEMENTATIONS: tuple[type[Any], ...] = (
+    EXPECTED_FORGE_IMPLEMENTATIONS: tuple[type[Any], ...] = (
         store.FakeForge,
         forge_github.GitHubForge,
         forge_gitlab.GitLabForge,
         forge_factory.MultiRepoForge,
     )
-    HOST_SESSION_STORE_IMPLEMENTATIONS: tuple[type[Any], ...] = (
+    EXPECTED_HOST_SESSION_STORE_IMPLEMENTATIONS: tuple[type[Any], ...] = (
         store.FakeForge,
         forge.UnavailableHostSessionStore,
     )
@@ -571,43 +859,52 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
         return sorted(name for name, val in proto_cls.__dict__.items() if not name.startswith("_") and callable(val))
 
     @staticmethod
-    def _discover_concrete_classes_with_methods(marker_methods: set[str], *, exclude: set[str]) -> set[str]:
-        found: set[str] = set()
-        for py_path in sorted(SRC_ROOT.rglob("*.py")):
-            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-            for node in tree.body:
-                if isinstance(node, ast.ClassDef) and node.name not in exclude:
-                    methods = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
-                    if marker_methods.issubset(methods):
-                        found.add(node.name)
-        return found
-
-    @staticmethod
     def _norm_params(fn: Any) -> list[tuple[str, inspect._ParameterKind, Any]]:
         params = list(inspect.signature(fn).parameters.values())[1:]  # drop `self`
         return [(p.name, p.kind, p.default) for p in params]
 
-    def test_all_concrete_protocol_implementations_are_registered(self) -> None:
-        discovered_forges = self._discover_concrete_classes_with_methods(
+    @classmethod
+    def _all_forge_classes(cls) -> list[type[Any]]:
+        discovered = _discover_production_subclasses_with_methods(
             {"create_issue", "list_loop_issues", "add_comment"},
             exclude={"Forge"},
         )
-        registered_forges = {cls.__name__ for cls in self.FORGE_IMPLEMENTATIONS}
-        self.assertEqual(
-            discovered_forges,
-            registered_forges,
-            f"unregistered or stale Forge implementations: discovered={sorted(discovered_forges)} registered={sorted(registered_forges)}",
-        )
+        return sorted(discovered | set(cls.EXPECTED_FORGE_IMPLEMENTATIONS), key=lambda c: (c.__module__, c.__name__))
 
-        discovered_hosts = self._discover_concrete_classes_with_methods(
+    @classmethod
+    def _all_host_store_classes(cls) -> list[type[Any]]:
+        discovered = _discover_production_subclasses_with_methods(
             {"query_sessions", "terminate_session"},
             exclude={"HostSessionStore"},
         )
-        registered_hosts = {cls.__name__ for cls in self.HOST_SESSION_STORE_IMPLEMENTATIONS}
+        return sorted(
+            discovered | set(cls.EXPECTED_HOST_SESSION_STORE_IMPLEMENTATIONS),
+            key=lambda c: (c.__module__, c.__name__),
+        )
+
+    def test_all_concrete_protocol_implementations_are_registered(self) -> None:
+        discovered_forges = _discover_production_subclasses_with_methods(
+            {"create_issue", "list_loop_issues", "add_comment"},
+            exclude={"Forge"},
+        )
+        self.assertEqual(
+            discovered_forges,
+            set(self.EXPECTED_FORGE_IMPLEMENTATIONS),
+            f"unregistered or stale Forge implementations (including subclasses): "
+            f"discovered={sorted(c.__name__ for c in discovered_forges)} "
+            f"registered={sorted(c.__name__ for c in self.EXPECTED_FORGE_IMPLEMENTATIONS)}",
+        )
+
+        discovered_hosts = _discover_production_subclasses_with_methods(
+            {"query_sessions", "terminate_session"},
+            exclude={"HostSessionStore"},
+        )
         self.assertEqual(
             discovered_hosts,
-            registered_hosts,
-            f"unregistered or stale HostSessionStore implementations: discovered={sorted(discovered_hosts)} registered={sorted(registered_hosts)}",
+            set(self.EXPECTED_HOST_SESSION_STORE_IMPLEMENTATIONS),
+            f"unregistered or stale HostSessionStore implementations (including subclasses): "
+            f"discovered={sorted(c.__name__ for c in discovered_hosts)} "
+            f"registered={sorted(c.__name__ for c in self.EXPECTED_HOST_SESSION_STORE_IMPLEMENTATIONS)}",
         )
 
     def test_forge_protocol_methods_and_attributes_parity(self) -> None:
@@ -617,8 +914,7 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
         self.assertEqual(proto_attrs, ["self_hydrated_prs"])
 
         used_whitelist_keys: set[tuple[str, str]] = set()
-        for impl_cls in self.FORGE_IMPLEMENTATIONS:
-            # Attribute contract: `self_hydrated_prs: bool`
+        for impl_cls in self._all_forge_classes():
             self.assertTrue(
                 hasattr(impl_cls, "self_hydrated_prs"),
                 f"{impl_cls.__name__} missing Forge protocol attribute `self_hydrated_prs`",
@@ -660,7 +956,6 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
                             for name, kind, default in impl_sig
                             if name not in extra_names
                         ]
-                        # Compare positional parameters in order and keyword-only parameters as a set
                         proto_pos = [p for p in proto_sig if p[1] != inspect.Parameter.KEYWORD_ONLY]
                         proto_kw = {p[0]: p for p in proto_sig if p[1] == inspect.Parameter.KEYWORD_ONLY}
                         impl_pos = [p for p in filtered_impl if p[1] != inspect.Parameter.KEYWORD_ONLY]
@@ -684,7 +979,7 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
         proto_methods = self._protocol_methods(forge.HostSessionStore)
         self.assertGreaterEqual(len(proto_methods), 5, "HostSessionStore Protocol method inventory unexpectedly shrank")
 
-        for impl_cls in self.HOST_SESSION_STORE_IMPLEMENTATIONS:
+        for impl_cls in self._all_host_store_classes():
             for method_name in proto_methods:
                 with self.subTest(impl=impl_cls.__name__, method=method_name):
                     self.assertTrue(
