@@ -29,6 +29,7 @@ from .engine import (
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .pr_hydration import cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings
 from .receipt import cmd_receipt
+from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
 from .schema import (
     ValidationError,
     is_cwd_within_brief_workdir,
@@ -46,6 +47,7 @@ from .write_ops import (
     _record_reconcile_mismatch_bell,
     _require_workdir_ctx,
     _resolve_action_or_issue_ref,
+    _resolve_fallback_dir,
     _resolve_fq_record,
     _resolve_write_log,
     _try_nonfatal_sync,
@@ -719,14 +721,25 @@ def cmd_patrol(
             if not issue_visible_to_owner(iss, owner):
                 continue
             iss = hydrate_issue_prs(forge, iss, owner)
-            folded = fold_issue(iss, owner)
+            intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+            inf_info = evaluate_trusted_inflight(issue_ref, iss, owner, intent_store, wl_store, config)
+            exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids
+            folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
             host_sessions = query_host_sessions_for_eval(hstore)
 
-            # R5-R7: Patrol reuses bidirectional write-log reconciliation + body hash + host contradiction checks
-            reconcile_issues: list[dict[str, Any]] = list(reconcile_issue_write_log(iss, owner, write_log=wl_store))
+            # R5-R7 & B3: Bidirectional write-log reconciliation + trusted_inflight + tamper + body hash + host checks
+            raw_mismatches = reconcile_issue_write_log(iss, owner, write_log=wl_store, record_duplicates=True)
+            reconcile_issues: list[dict[str, Any]] = [
+                m for m in raw_mismatches if m.get("comment_id") not in inf_info.reconcile_cids
+            ]
+            seen_bad_cids = {m.get("comment_id") for m in reconcile_issues}
+            for bad_cid in sorted(inf_info.tampered_cids):
+                if bad_cid not in seen_bad_cids:
+                    reconcile_issues.append({"comment_id": bad_cid, "reason": "在途评论标记或语义内容被篡改"})
             if folded.design is not None:
-                actual_body_hash = hashlib.sha256((iss.get("body") or "").encode("utf-8")).hexdigest()[:12]
-                if actual_body_hash != folded.design.get("hash"):
+                actual_body_full = hashlib.sha256((iss.get("body") or "").encode("utf-8")).hexdigest()
+                actual_body_hash = actual_body_full[:12]
+                if actual_body_hash != folded.design.get("hash") and actual_body_full not in inf_info.inflight_body_hashes:
                     reconcile_issues.append(
                         {
                             "target": "body",
@@ -776,7 +789,7 @@ def cmd_patrol(
                         }
                     )
                     iss = forge.get_issue(folded.ref)
-                    folded = fold_issue(iss, owner)
+                    folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
 
             # Session liveness & context checks (R5-H3)
             for unit_id, att in all_running_briefs(folded):

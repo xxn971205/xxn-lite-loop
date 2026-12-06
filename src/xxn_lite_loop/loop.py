@@ -326,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             return cmd_status(args, forge, config)
         if args.cmd == "next":
-            return cmd_next(args, forge, config, host_store=host_store)
+            return cmd_next(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "where":
             return cmd_where(args, forge, config)
     except CommitStageError as exc:

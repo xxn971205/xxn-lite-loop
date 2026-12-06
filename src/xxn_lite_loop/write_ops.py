@@ -38,6 +38,7 @@ from .pr_hydration import (
     resolve_expected_base_branch,
     resolve_target_repo,
 )
+from .receipt_intent import verified_duplicate_cids
 from .schema import (
     DOWNGRADE_ASK_KEY_RE,
     MERGE_ASK_KEY_RE,
@@ -354,9 +355,20 @@ def _load_write_log(
 # Derived View Sync (Stage C)
 # ---------------------------------------------------------------------------
 
-def _sync_labels_and_ledger(forge: Any, issue_ref: str, owner: str) -> None:
+def _sync_labels_and_ledger(
+    forge: Any,
+    issue_ref: str,
+    owner: str,
+    *,
+    write_log: WriteLogStore | None = None,
+) -> None:
     issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
-    folded = fold_issue(issue, owner)
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    try:
+        dup_cids = verified_duplicate_cids(issue_ref, issue, owner, wl_store.load_all_entries())
+    except OSError:
+        dup_cids = set()
+    folded = fold_issue(issue, owner, exclude_comment_ids=dup_cids or None)
 
     new_labels = compute_labels(folded)
     forge.update_issue(issue_ref, labels=new_labels)
@@ -397,10 +409,16 @@ def _sync_labels_and_ledger(forge: Any, issue_ref: str, owner: str) -> None:
         ) from exc
 
 
-def _try_nonfatal_sync(forge: Any, issue_ref: str, owner: str) -> str | None:
+def _try_nonfatal_sync(
+    forge: Any,
+    issue_ref: str,
+    owner: str,
+    *,
+    write_log: WriteLogStore | None = None,
+) -> str | None:
     """Stage C: Best-effort derived view refresh after committed write (never masks committed success)."""
     try:
-        _sync_labels_and_ledger(forge, issue_ref, owner)
+        _sync_labels_and_ledger(forge, issue_ref, owner, write_log=write_log)
         return None
     except (ForgeError, CommitStageError) as exc:
         msg = f"派生视图刷新失败（不影响已提交结果），请运行 `loop sync --issue {issue_ref}` 修复：{exc}"
@@ -721,7 +739,7 @@ def record_entry(
     # Stage C: Non-fatal derived view refresh after primary comment + write-log committed
     sync_warn: str | None = None
     if not skip_sync:
-        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner)
+        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
 
     result: dict[str, Any] = {
         "url": comment["url"],

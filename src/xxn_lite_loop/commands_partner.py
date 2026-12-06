@@ -18,6 +18,7 @@ from .engine import (
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings
+from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight, settle_pending_intent
 from .schema import (
     VALID_TIERS,
     ValidationError,
@@ -28,13 +29,14 @@ from .schema import (
     validate_record,
 )
 from .store import issue_assignees, issue_visible_to_owner, now_iso, parse_fq_key
-from .write_log import WriteLogStore
+from .write_log import WriteLogStore, reconcile_issue_write_log
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
     _recheck_action,
     _require_workdir_ctx,
     _resolve_action_or_issue_ref,
+    _resolve_fallback_dir,
     _resolve_fq_record,
     _resolve_write_log,
     _sync_labels_and_ledger,
@@ -717,7 +719,29 @@ def cmd_sync(
                     obsolete_pr_close_warnings.extend(c_warns)
                     emit_obsolete_pr_warnings(c_warns, label="补偿清理废弃旧 PR 告警")
                 else:
-                    _sync_labels_and_ledger(forge, ref, owner)
+                    wl_store = _resolve_write_log(write_log, forge=forge)
+                    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+                    for intent in intent_store.list_for_issue(ref):
+                        if intent.get("aborted_by_stop_trigger") is True:
+                            continue
+                        try:
+                            sres = settle_pending_intent(
+                                forge, wl_store, intent_store, intent, fresh, owner, config, allow_resend=False
+                            )
+                        except OSError as exc:
+                            raise CommitStageError(
+                                f"sync 结算在途回执补记 write-log.jsonl 失败（{ref}）：{exc}",
+                                exit_code=4,
+                                stage="B",
+                                issue_ref=ref,
+                                recovery=f"请修复磁盘后重试 `loop sync --issue {ref}`",
+                                cause=exc,
+                            ) from exc
+                        fresh = sres.issue
+                        if sres.all_committed:
+                            intent_store.delete(str(intent["fq_brief"]))
+                    reconcile_issue_write_log(fresh, owner, write_log=wl_store, record_duplicates=True)
+                    _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
                 synced.append(ref)
         except TimeoutError as exc:
             if synced:
@@ -821,10 +845,13 @@ def cmd_next(
     forge: Any,
     config: dict[str, Any],
     *,
+    write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
     owner = config["owner"]
     hstore = host_store if host_store is not None else forge
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
     # R5-R10: Always pass ALL visible issues so global session limits & FIFO queue order apply even with --issue!
     issues = [hydrate_issue_prs(forge, i, owner) for i in forge.list_loop_issues(config.get("repos", []), owner)]
     if args.issue:
@@ -834,12 +861,22 @@ def cmd_next(
                 issues = list(issues) + [iss]
         else:
             issues = [i for i in issues if (i.get("ref") or f"{i['repo']}#{i['number']}") != args.issue]
+    inflight_by_issue: dict[str, dict[str, Any]] = {}
+    for iss_item in issues:
+        ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
+        inf_info = evaluate_trusted_inflight(ref_item, iss_item, owner, intent_store, wl_store, config)
+        inflight_by_issue[ref_item] = {
+            "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,
+            "inflight_briefs": inf_info.inflight_briefs,
+            "tampered_cids": inf_info.tampered_cids,
+        }
     host_sessions = query_host_sessions_for_eval(hstore)
     result = loop_next(
         issues,
         config,
         issue_filter=args.issue,
         host_sessions=host_sessions,
+        inflight_by_issue=inflight_by_issue,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

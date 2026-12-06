@@ -133,11 +133,10 @@ from .unit_eval import (
     _collect_ruling_units_for_stage,
 )
 from .fold import (
-    running_session_stop_reason,
-    has_stop_trigger_before_delivery,
-    _delivery_bundle_start_idx,
-    fold_issue,
     _fold_clean_records,
+    fold_issue,
+    has_stop_trigger_before_delivery,
+    running_session_stop_reason,
 )
 from .evaluate import (
     evaluate_issue,
@@ -278,7 +277,6 @@ __all__ = [
     "_collect_ruling_units_for_stage",
     "running_session_stop_reason",
     "has_stop_trigger_before_delivery",
-    "_delivery_bundle_start_idx",
     "fold_issue",
     "_fold_clean_records",
     "evaluate_issue",

@@ -419,6 +419,7 @@ class FoldedIssue:
     ruling_units_by_parent: dict[tuple[str, int], list[str]] = field(default_factory=dict)
     ruling_units_by_problem: dict[str, list[str]] = field(default_factory=dict)
     unrecognized_ruling_units: list[str] = field(default_factory=list)
+    inflight_briefs: set[str] = field(default_factory=set)
 
     def record_order(self, key: str) -> tuple[int, int]:
         return (self.comment_id_by_key.get(key, -1), 0)
@@ -786,6 +787,11 @@ def is_session_unstopped(unit_id: str, att: UnitAttempt) -> bool:
 def is_delivered_unstopped(unit_id: str, att: UnitAttempt) -> bool:
     """R5-H2: 非跟进工作会话已交回执/裁决，但尚未记 stopped。"""
     return unit_id != "跟进" and att.brief is not None and _unit_has_delivery(unit_id, att) and att.stopped is None
+
+
+def is_inflight_delivered(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> bool:
+    """B3: Receipt landed on platform but still in trusted_inflight (e.g. landed_unlogged / delivery_unknown)."""
+    return bool(att.brief and att.brief["key"] in folded.inflight_briefs and att.receipt is not None and att.stopped is None)
 
 
 def is_session_running(unit_id: str, att: UnitAttempt) -> bool:

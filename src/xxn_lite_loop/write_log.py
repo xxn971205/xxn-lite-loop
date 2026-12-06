@@ -613,6 +613,7 @@ def reconcile_issue_write_log(
                         "digest": actual_digest,
                         "duplicate_delivery": True,
                         "primary_comment_id": primary_cid,
+                        "semantic_hash": comment_semantic_hash(c),
                         "at": now_iso(),
                     }
                     if record_duplicates:
@@ -622,6 +623,19 @@ def reconcile_issue_write_log(
             mismatches.append({"comment_id": cid, "reason": "评论 ID 不在本机写入日志中"})
         elif log_entry.get("digest") != actual_digest:
             mismatches.append({"comment_id": cid, "reason": "评论内容与本机写入日志摘要不符"})
+        elif log_entry.get("duplicate_delivery") is True:
+            primary_cid = (
+                _find_duplicate_delivery_primary(c, parsed, logged, comments_by_id, voided_ids)
+                if isinstance(parsed, dict)
+                else None
+            )
+            actual_sem = comment_semantic_hash(c)
+            if (
+                primary_cid is None
+                or log_entry.get("primary_comment_id") != primary_cid
+                or (log_entry.get("semantic_hash") is not None and log_entry.get("semantic_hash") != actual_sem)
+            ):
+                mismatches.append({"comment_id": cid, "reason": "duplicate_delivery 副本与主日志语义或水位不匹配"})
 
     # Direction 2 (R5-R7): Local write-log -> Platform
     for cid, entry in sorted(logged.items()):
