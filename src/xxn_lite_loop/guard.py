@@ -32,6 +32,7 @@ from .guard_follow import (
     is_readonly_patch as _is_readonly_patch,
 )
 from .guard_shell import (
+    ShellSyntaxAmbiguousError,
     _deescape_shell_text,
     _normalize_exe_name,
     _split_shell_segments,
@@ -420,6 +421,14 @@ class _EvalCtx:
         )
 
 
+def _ambiguous_syntax_block(exc: ShellSyntaxAmbiguousError) -> tuple[bool, str, str]:
+    return (
+        False,
+        f"拦截未闭合或歧义命令语法（{exc}）",
+        "命令包含未闭合引号或方言歧义转义，请改写为明确的静态参数",
+    )
+
+
 def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
     if ctx.depth > _MAX_WRAPPER_DEPTH:
         return False, f"拦截过深嵌套命令（超过最大递归层数 {_MAX_WRAPPER_DEPTH}）", "请简化命令，勿多层嵌套包装执行"
@@ -467,14 +476,17 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return _evaluate_tokens(rest, ctx.next())
 
     if exe == "env":
-        rest, cur_cwd, cur_git_dir, env_set, env_unset, env_clear = unwrap_env_tokens(
-            tokens,
-            ctx.cwd,
-            ctx.env_git_dir,
-            env_set=dict(ctx.env_set),
-            env_unset=set(ctx.env_unset),
-            env_clear=ctx.env_clear,
-        )
+        try:
+            rest, cur_cwd, cur_git_dir, env_set, env_unset, env_clear = unwrap_env_tokens(
+                tokens,
+                ctx.cwd,
+                ctx.env_git_dir,
+                env_set=dict(ctx.env_set),
+                env_unset=set(ctx.env_unset),
+                env_clear=ctx.env_clear,
+            )
+        except ShellSyntaxAmbiguousError as exc:
+            return _ambiguous_syntax_block(exc)
         return _evaluate_tokens(
             rest,
             ctx.next(
@@ -648,54 +660,57 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
         return True, "空命令放行", ""
 
     cur_ctx = ctx
-    for raw_seg in _split_shell_segments(cmd_text, shell=cur_ctx.shell):
-        for inner in extract_command_substitutions(raw_seg, cur_ctx.shell):
-            ok, reason, hint = _evaluate_command(inner, cur_ctx.next())
+    try:
+        for raw_seg in _split_shell_segments(cmd_text, shell=cur_ctx.shell):
+            for inner in extract_command_substitutions(raw_seg, cur_ctx.shell):
+                ok, reason, hint = _evaluate_command(inner, cur_ctx.next())
+                if not ok:
+                    return False, reason, hint
+
+            if cur_ctx.role == "跟进":
+                redir = find_write_redirection(raw_seg, cur_ctx.shell)
+                if redir is not None:
+                    return (
+                        False,
+                        f"跟进会话禁止输出重定向写文件（{redir}）",
+                        "跟进会话严格只读，禁止通过重定向写入文件（仅允许 /dev/null、NUL 或文件描述符复制如 2>&1）",
+                    )
+
+            seg = _deescape_shell_text(raw_seg, cur_ctx.shell)
+            if not seg:
+                continue
+            if is_balanced_outer_parens(seg, cur_ctx.shell):
+                ok, reason, hint = _evaluate_command(seg[1:-1].strip(), cur_ctx.next())
+                if not ok:
+                    return False, reason, hint
+                continue
+            if re.match(r"^(?:&|\.)\s*(?:\$|\(\s*\$)", seg):
+                return False, "拦截 PowerShell 变量间接调用（& $var / . $var）", "请直接执行明确的只读或授权 loop 命令"
+            if re.match(r"^(?:invoke-expression|iex)\b", seg, re.IGNORECASE):
+                return False, "拦截 PowerShell 动态执行（Invoke-Expression/iex）", "禁止绕过守门动态拼接执行，请直接调用授权 loop 命令"
+
+            m_call = re.match(r"^&\s*(.+)$", seg)
+            if m_call:
+                ok, reason, hint = _evaluate_command(m_call.group(1).strip(), cur_ctx.next())
+                if not ok:
+                    return False, reason, hint
+                continue
+
+            tokens = _tokenize_segment(seg, cur_ctx.shell)
+            if not tokens:
+                continue
+
+            if _normalize_exe_name(tokens[0]) in {"cd", "set-location", "sl", "pushd"}:
+                target = next((t for t in tokens[1:] if not t.startswith("-")), None)
+                if target:
+                    cur_ctx = cur_ctx.next(cwd=resolve_relative_dir(cur_ctx.cwd, target), inc_depth=False)
+                continue
+
+            ok, reason, hint = _evaluate_tokens(tokens, cur_ctx)
             if not ok:
                 return False, reason, hint
-
-        if cur_ctx.role == "跟进":
-            redir = find_write_redirection(raw_seg, cur_ctx.shell)
-            if redir is not None:
-                return (
-                    False,
-                    f"跟进会话禁止输出重定向写文件（{redir}）",
-                    "跟进会话严格只读，禁止通过重定向写入文件（仅允许 /dev/null、NUL 或文件描述符复制如 2>&1）",
-                )
-
-        seg = _deescape_shell_text(raw_seg, cur_ctx.shell)
-        if not seg:
-            continue
-        if is_balanced_outer_parens(seg, cur_ctx.shell):
-            ok, reason, hint = _evaluate_command(seg[1:-1].strip(), cur_ctx.next())
-            if not ok:
-                return False, reason, hint
-            continue
-        if re.match(r"^(?:&|\.)\s*(?:\$|\(\s*\$)", seg):
-            return False, "拦截 PowerShell 变量间接调用（& $var / . $var）", "请直接执行明确的只读或授权 loop 命令"
-        if re.match(r"^(?:invoke-expression|iex)\b", seg, re.IGNORECASE):
-            return False, "拦截 PowerShell 动态执行（Invoke-Expression/iex）", "禁止绕过守门动态拼接执行，请直接调用授权 loop 命令"
-
-        m_call = re.match(r"^&\s*(.+)$", seg)
-        if m_call:
-            ok, reason, hint = _evaluate_command(m_call.group(1).strip(), cur_ctx.next())
-            if not ok:
-                return False, reason, hint
-            continue
-
-        tokens = _tokenize_segment(seg, cur_ctx.shell)
-        if not tokens:
-            continue
-
-        if _normalize_exe_name(tokens[0]) in {"cd", "set-location", "sl", "pushd"}:
-            target = next((t for t in tokens[1:] if not t.startswith("-")), None)
-            if target:
-                cur_ctx = cur_ctx.next(cwd=resolve_relative_dir(cur_ctx.cwd, target), inc_depth=False)
-            continue
-
-        ok, reason, hint = _evaluate_tokens(tokens, cur_ctx)
-        if not ok:
-            return False, reason, hint
+    except ShellSyntaxAmbiguousError as exc:
+        return _ambiguous_syntax_block(exc)
     return True, "放行", ""
 
 

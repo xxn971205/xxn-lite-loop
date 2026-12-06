@@ -805,12 +805,17 @@ try {
             $childArgs.Add("--stdin-json")
         }
 
+        $captureUvFallback = (($loopMode -ceq "uv_project") -or ($loopMode -ceq "uv_cwd")) -and ($inputMode -cne "stdin")
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exePath
         $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $false
-        $psi.RedirectStandardError = $false
+        $psi.RedirectStandardOutput = $captureUvFallback
+        $psi.RedirectStandardError = $captureUvFallback
         $psi.RedirectStandardInput = ($inputMode -ceq "stdin")
+        if ($captureUvFallback) {
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        }
         $psi.EnvironmentVariables["PYTHONUTF8"] = "1"
         $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"
         try {
@@ -830,33 +835,72 @@ try {
 
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
+        $uvFallback = $false
         try {
-            if (-not $proc.Start()) {
-                Fail-Closed ((Decode-U '\u6267\u884c loop guard \u5931\u8d25: ') + $exePath)
-            }
-            if ($inputMode -ceq "stdin") {
-                $inStream = [Console]::OpenStandardInput()
-                $dstStream = $proc.StandardInput.BaseStream
-                $buf = New-Object byte[] 8192
-                try {
-                    while ($true) {
-                        $n = $inStream.Read($buf, 0, $buf.Length)
-                        if ($n -le 0) { break }
-                        $dstStream.Write($buf, 0, $n)
+            try {
+                if (-not $proc.Start()) {
+                    if ($captureUvFallback) {
+                        $uvFallback = $true
+                    } else {
+                        Fail-Closed ((Decode-U '\u6267\u884c loop guard \u5931\u8d25: ') + $exePath)
                     }
-                    $dstStream.Flush()
-                } catch [System.IO.IOException] {
-                    # Child may exit early on invalid args/env before consuming all stdin.
-                } finally {
-                    try { $proc.StandardInput.Close() } catch {}
+                }
+            } catch [System.ComponentModel.Win32Exception] {
+                if ($captureUvFallback) {
+                    $uvFallback = $true
+                } else {
+                    throw
+                }
+            } catch [System.InvalidOperationException] {
+                if ($captureUvFallback) {
+                    $uvFallback = $true
+                } else {
+                    throw
                 }
             }
-            $proc.WaitForExit()
-            $rc = $proc.ExitCode
-            if ($rc -eq 0 -or $rc -eq 1 -or $rc -eq 2) {
-                exit $rc
+            if (-not $uvFallback) {
+                if ($inputMode -ceq "stdin") {
+                    $inStream = [Console]::OpenStandardInput()
+                    $dstStream = $proc.StandardInput.BaseStream
+                    $buf = New-Object byte[] 8192
+                    try {
+                        while ($true) {
+                            $n = $inStream.Read($buf, 0, $buf.Length)
+                            if ($n -le 0) { break }
+                            $dstStream.Write($buf, 0, $n)
+                        }
+                        $dstStream.Flush()
+                    } catch [System.IO.IOException] {
+                        # Child may exit early on invalid args/env before consuming all stdin.
+                    } finally {
+                        try { $proc.StandardInput.Close() } catch {}
+                    }
+                }
+                if ($captureUvFallback) {
+                    $errTask = $proc.StandardError.ReadToEndAsync()
+                    $outText = $proc.StandardOutput.ReadToEnd()
+                    $errText = $errTask.GetAwaiter().GetResult()
+                    $proc.WaitForExit()
+                    $rc = $proc.ExitCode
+                    $hasGuardSig = ($outText.Contains('"allowed":')) -or ($errText.Contains('GUARD BLOCKED:')) -or ($errText.Contains('ERROR:'))
+                    if ($rc -eq 0 -or $hasGuardSig) {
+                        if ($outText.Length -gt 0) { [Console]::Out.Write($outText) }
+                        if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
+                        if ($rc -eq 0 -or $rc -eq 1 -or $rc -eq 2) {
+                            exit $rc
+                        }
+                        exit 1
+                    }
+                    # Fall through to Step 5 when `uv` itself failed to launch `loop guard`.
+                } else {
+                    $proc.WaitForExit()
+                    $rc = $proc.ExitCode
+                    if ($rc -eq 0 -or $rc -eq 1 -or $rc -eq 2) {
+                        exit $rc
+                    }
+                    exit 1
+                }
             }
-            exit 1
         } finally {
             try { $proc.Dispose() } catch {}
         }

@@ -633,19 +633,60 @@ dispatch_guard_stdin() {
 }
 
 # 4. When `loop` is available, delegate and preserve exact exit code (0/1/2; else fail-closed 1).
+# For in-place `uv_project`/`uv_cwd` in CLI/env mode, fall back to Step 5 if `uv` itself failed before running `loop guard`.
 if [ "$LOOP_MODE" != "missing" ]; then
     rc=0
-    if [ "$INPUT_MODE" = "argv" ]; then
-        dispatch_guard_argv "$@" || rc=$?
-    elif [ "$INPUT_MODE" = "env" ]; then
-        dispatch_guard_argv "$XXN_LOOP_GUARD_COMMAND" || rc=$?
+    if [ "$INPUT_MODE" != "stdin" ] && { [ "$LOOP_MODE" = "uv_project" ] || [ "$LOOP_MODE" = "uv_cwd" ]; }; then
+        _uv_out=$(mktemp "${TMPDIR:-/tmp}/xxn-loop-guard-out.XXXXXX" 2>/dev/null || true)
+        _uv_err=$(mktemp "${TMPDIR:-/tmp}/xxn-loop-guard-err.XXXXXX" 2>/dev/null || true)
+        if [ -n "$_uv_out" ] && [ -n "$_uv_err" ]; then
+            if [ "$INPUT_MODE" = "argv" ]; then
+                dispatch_guard_argv "$@" >"$_uv_out" 2>"$_uv_err" || rc=$?
+            else
+                dispatch_guard_argv "$XXN_LOOP_GUARD_COMMAND" >"$_uv_out" 2>"$_uv_err" || rc=$?
+            fi
+            if [ "$rc" -eq 0 ]; then
+                cat "$_uv_out"
+                cat "$_uv_err" >&2
+                rm -f "$_uv_out" "$_uv_err"
+                exit 0
+            fi
+            if grep -Fq '"allowed":' "$_uv_out" 2>/dev/null || grep -Fq 'GUARD BLOCKED:' "$_uv_err" 2>/dev/null || grep -Fq 'ERROR:' "$_uv_err" 2>/dev/null; then
+                cat "$_uv_out"
+                cat "$_uv_err" >&2
+                rm -f "$_uv_out" "$_uv_err"
+                case "$rc" in
+                    1|2) exit "$rc" ;;
+                    *) exit 1 ;;
+                esac
+            fi
+            rm -f "$_uv_out" "$_uv_err"
+            # Fall through to Step 5 when `uv` itself failed to launch `loop guard`.
+        else
+            rm -f "$_uv_out" "$_uv_err" 2>/dev/null || true
+            if [ "$INPUT_MODE" = "argv" ]; then
+                dispatch_guard_argv "$@" || rc=$?
+            else
+                dispatch_guard_argv "$XXN_LOOP_GUARD_COMMAND" || rc=$?
+            fi
+            case "$rc" in
+                0|1|2) exit "$rc" ;;
+                *) exit 1 ;;
+            esac
+        fi
     else
-        dispatch_guard_stdin || rc=$?
+        if [ "$INPUT_MODE" = "argv" ]; then
+            dispatch_guard_argv "$@" || rc=$?
+        elif [ "$INPUT_MODE" = "env" ]; then
+            dispatch_guard_argv "$XXN_LOOP_GUARD_COMMAND" || rc=$?
+        else
+            dispatch_guard_stdin || rc=$?
+        fi
+        case "$rc" in
+            0|1|2) exit "$rc" ;;
+            *) exit 1 ;;
+        esac
     fi
-    case "$rc" in
-        0|1|2) exit "$rc" ;;
-        *) exit 1 ;;
-    esac
 fi
 
 # 5. Missing `loop`: fail-closed evaluation across all promised entrypoints (Blueprint §4.2 #2).

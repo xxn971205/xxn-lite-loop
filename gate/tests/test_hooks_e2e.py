@@ -570,6 +570,93 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 )
                 self.assertEqual(r_unrel_in_loop.returncode, 1)
 
+    def test_in_place_uv_launch_failure_falls_back_to_step5_and_preserves_guard_decisions(self) -> None:
+        """In-place uv_project/uv_cwd non-zero without loop-guard signature falls back to Step 5 (rc=0 outside, rc=1 inside/strict/stdin)."""
+        # 1. Real unsynced repo fixture (no .venv) with real `uv`
+        uv_exe = shutil.which("uv")
+        unsynced_repo = self.root / "unsynced-repo"
+        (unsynced_repo / "src" / "xxn_lite_loop" / "hooks").mkdir(parents=True)
+        shutil.copy2(REPO_ROOT / "pyproject.toml", unsynced_repo / "pyproject.toml")
+        (unsynced_repo / "src" / "xxn_lite_loop" / "cli.py").write_text("", encoding="utf-8")
+        unsynced_hook = unsynced_repo / "src" / "xxn_lite_loop" / "hooks" / "loop-guard.sh"
+        shutil.copy2(POSIX_HOOK, unsynced_hook)
+        unsynced_hook.chmod(unsynced_hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        def _make_uv_stub(name: str, body: str) -> dict[str, str]:
+            d = self.root / f"uv-stub-{name}"
+            d.mkdir(parents=True, exist_ok=True)
+            p = d / "uv"
+            p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return base_env(self.dirs["loop_home"], extra={"PATH": f"{d}:/usr/bin:/bin"})
+
+        env_rc2_unsynced = _make_uv_stub("rc2", 'echo "error: Failed to spawn: loop (No such file or directory)" >&2\nexit 2')
+        env_rc1_broken = _make_uv_stub("rc1", 'echo "uv crashed unexpectedly" >&2\nexit 1')
+        env_real_block = _make_uv_stub(
+            "block",
+            'printf \'{"allowed": false, "reason": "blocked"}\\n\'\n'
+            'echo "GUARD BLOCKED: blocked" >&2\nexit 2',
+        )
+        env_real_err = _make_uv_stub("err", 'echo "ERROR: invalid session root" >&2\nexit 1')
+        stdin_payload = json.dumps({"command": "git status", "cwd": str(self.dirs["outside"])}).encode("utf-8")
+
+        uv_only_env: dict[str, str] | None = None
+        if uv_exe:
+            uv_dir = self.root / "real-uv-only"
+            uv_dir.mkdir(exist_ok=True)
+            os.symlink(uv_exe, uv_dir / "uv")
+            uv_only_env = base_env(self.dirs["loop_home"], extra={"PATH": f"{uv_dir}:/usr/bin:/bin"})
+
+        for name, shell_exe in self.shells:
+            with self.subTest(shell=name):
+                for label, stub_env in (("uv_rc2_unsynced", env_rc2_unsynced), ("uv_rc1_broken", env_rc1_broken)):
+                    # External project in argv & env modes -> allow rc=0 cleanly
+                    r_ext = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env=stub_env)
+                    self.assertEqual(r_ext.returncode, 0, f"{name}/{label}: {decode_utf8(r_ext.stderr)}")
+                    self.assertEqual(r_ext.stdout, b"")
+                    self.assertEqual(r_ext.stderr, b"")
+                    r_env = run_posix_hook(
+                        shell_exe, unsynced_hook, [], cwd=self.dirs["outside"],
+                        env={**stub_env, "XXN_LOOP_GUARD_COMMAND": "git status"},
+                    )
+                    self.assertEqual(r_env.returncode, 0, f"{name}/{label}/env: {decode_utf8(r_env.stderr)}")
+
+                    # Loop home, explicit session-root, strict mode, and stdin MUST still fail closed rc=1
+                    for fail_label, args, cwd, extra, stdin_b in (
+                        ("inside_loop", ["--", "git status"], self.dirs["stage"], {}, None),
+                        ("arg_sr", ["--session-root", str(self.dirs["outside"]), "--", "git status"], self.dirs["outside"], {}, None),
+                        ("env_sr", ["--", "git status"], self.dirs["outside"], {"XXN_LOOP_SESSION_ROOT": str(self.dirs["outside"])}, None),
+                        ("strict", ["--", "git status"], self.dirs["outside"], {"XXN_LOOP_HOOK_STRICT": "1"}, None),
+                        ("req_sr", ["--require-session-root", "--", "git status"], self.dirs["outside"], {}, None),
+                        ("stdin", [], self.dirs["outside"], {}, stdin_payload),
+                    ):
+                        r_fc = run_posix_hook(
+                            shell_exe, unsynced_hook, args, cwd=cwd, env={**stub_env, **extra}, stdin_bytes=stdin_b
+                        )
+                        expected_rcs = (1, 2) if fail_label == "stdin" else (1,)
+                        self.assertIn(
+                            r_fc.returncode,
+                            expected_rcs,
+                            f"{name}/{label}/{fail_label}: rc={r_fc.returncode} err={decode_utf8(r_fc.stderr)}",
+                        )
+
+                # Genuine loop guard decision signatures MUST be preserved verbatim (never fall back to rc=0)
+                r_blk = run_posix_hook(shell_exe, unsynced_hook, ["--", "git push origin main"], cwd=self.dirs["outside"], env=env_real_block)
+                self.assertEqual(r_blk.returncode, 2)
+                self.assertIn('"allowed": false', decode_utf8(r_blk.stdout))
+                self.assertIn("GUARD BLOCKED:", decode_utf8(r_blk.stderr))
+
+                r_err = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env=env_real_err)
+                self.assertEqual(r_err.returncode, 1)
+                self.assertIn("ERROR:", decode_utf8(r_err.stderr))
+
+                # Real `uv` against unsynced repo (no .venv): external project -> rc=0, inside Loop -> rc=1
+                if uv_only_env is not None:
+                    r_real_ext = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env=uv_only_env)
+                    self.assertEqual(r_real_ext.returncode, 0, f"{name}/real_uv_ext: {decode_utf8(r_real_ext.stderr)}")
+                    r_real_in = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_only_env)
+                    self.assertEqual(r_real_in.returncode, 1, f"{name}/real_uv_in: {decode_utf8(r_real_in.stderr)}")
+
 
 if __name__ == "__main__":
     unittest.main()
