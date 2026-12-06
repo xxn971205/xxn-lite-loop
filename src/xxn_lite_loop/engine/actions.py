@@ -802,7 +802,7 @@ def _evaluate_mainline(
                         to="搭档",
                         unit_id=st_id,
                         refs=[folded.design["key"]] if folded.design else [],
-                        message=f"进入阶段交付前设计缺失必填项：{missing_list}，请补齐并记新版 design",
+                        message=f"进入阶段交付前设计缺失必填项：{missing_list}，请先询问用户「自己补还是让 Loop 补」，补齐后记新版 design",
                     )
                 )
             return actions, waiting

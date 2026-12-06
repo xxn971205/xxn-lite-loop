@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .action_recheck import collect_eval_inputs
+from .design_doc import build_design_cli_summary, compute_design_hashes, validate_design_doc
 from .engine import (
     ENTRY_ASK_RE,
     check_d1_completion_conditions,
@@ -28,8 +29,6 @@ from .receipt_intent import (
 from .schema import (
     VALID_TIERS,
     ValidationError,
-    check_design_sections,
-    compute_design_hashes,
     is_valid_pid,
     parse_markdown_frontmatter,
     validate_record,
@@ -618,7 +617,8 @@ def cmd_design(
         folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         next_ver = (folded.design["version"] + 1) if folded.design else 1
         full_hash, d_hash, t_hash = compute_design_hashes(content)
-        missing = check_design_sections(content)
+        report = validate_design_doc(content)
+        missing = list(report.missing)
 
         fields: dict[str, Any] = {
             "key": f"design:v{next_ver}",
@@ -660,6 +660,7 @@ def cmd_design(
             "design_hash": d_hash,
             "te_hash": t_hash,
             "missing": missing,
+            **build_design_cli_summary(report),
         }
         if sync_warn:
             out["sync_warning"] = sync_warn

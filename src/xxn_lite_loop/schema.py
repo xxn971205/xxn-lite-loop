@@ -9,6 +9,15 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .design_doc import (
+    REQUIRED_DESIGN_SECTIONS,
+    ValidationError,
+    _strip_test_expectations_section,
+    check_design_sections,
+    compute_design_hashes,
+    extract_test_expectations,
+    parse_markdown_sections,
+)
 from .paths import (
     DELIVERY_SUBSTAGE_RE,
     FIX_BATCH_CI_RE,
@@ -244,10 +253,6 @@ AUTO_CLOSE_RE = re.compile(
 LOOP_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
 
 
-class ValidationError(ValueError):
-    """Raised when a record violates 5.1/5.3/5.8 schema or constraints."""
-
-
 @dataclass
 class CorruptedRecord:
     comment_id: int
@@ -406,128 +411,8 @@ def check_record_role_authorization(
 
 
 # ---------------------------------------------------------------------------
-# 5.8 Design Document 6 Required Sections Check
+# 5.8 Design Document helpers are defined in design_doc.py and re-exported above.
 # ---------------------------------------------------------------------------
-
-REQUIRED_DESIGN_SECTIONS = (
-    "需求目标",
-    "范围",
-    "验收标准",
-    "测试期望",
-    "阶段拆分",
-    "涉及仓库",
-)
-
-
-def parse_markdown_sections(content: str) -> dict[str, str]:
-    """Split markdown by level-2 headings `## <name>` -> section body."""
-    sections: dict[str, str] = {}
-    current_name: str | None = None
-    buf: list[str] = []
-    for line in content.replace("\r\n", "\n").split("\n"):
-        m = re.match(r"^##\s+(.+?)\s*$", line)
-        if m:
-            if current_name is not None:
-                sections[current_name] = "\n".join(buf).strip()
-            # Strip trailing parenthetical annotations like （可选）
-            raw_title = re.sub(r"[（(].*?[）)]\s*$", "", m.group(1)).strip()
-            current_name = raw_title
-            buf = []
-        else:
-            if current_name is not None:
-                buf.append(line)
-    if current_name is not None:
-        sections[current_name] = "\n".join(buf).strip()
-    return sections
-
-
-def check_design_sections(content: str) -> list[str]:
-    """Check 5.8's 6 required sections and their minimum structural rules.
-    Returns list of missing/invalid section names."""
-    sections = parse_markdown_sections(content)
-    missing: list[str] = []
-
-    # 1. 需求目标: 非空
-    goal = sections.get("需求目标", "").strip()
-    if not goal:
-        missing.append("需求目标")
-
-    # 2. 范围: 分“做”和“不做”两个列表，“做”至少一条
-    scope = sections.get("范围", "")
-    do_match = re.search(r"^###\s+做\s*$(.*?)(?=^###\s+|\Z)", scope, re.MULTILINE | re.DOTALL)
-    dont_match = re.search(r"^###\s+不做\s*$", scope, re.MULTILINE)
-    do_items = (
-        [ln for ln in do_match.group(1).splitlines() if re.match(r"^\s*[-*+]\s+\S+", ln)]
-        if do_match
-        else []
-    )
-    if not scope or not do_match or not dont_match or len(do_items) < 1:
-        missing.append("范围")
-
-    # 3. 验收标准: 每条编号 AC-n，编号不重复
-    ac_sec = sections.get("验收标准", "")
-    ac_ids = re.findall(r"\bAC-\d+\b", ac_sec)
-    ac_valid = bool(ac_sec and ac_ids and len(ac_ids) == len(set(ac_ids)))
-    if not ac_valid:
-        missing.append("验收标准")
-
-    # 4. 测试期望: 每条编号 TE-n，且每条 AC 至少有一条 TE 对应
-    te_sec = sections.get("测试期望", "")
-    te_ids = re.findall(r"\bTE-\d+\b", te_sec)
-    te_ok = bool(te_sec and te_ids)
-    if te_ok and ac_ids:
-        for ac in set(ac_ids):
-            if not re.search(rf"\b{re.escape(ac)}\b", te_sec):
-                te_ok = False
-                break
-    if not te_ok:
-        missing.append("测试期望")
-
-    # 5. 阶段拆分: 每条编号 S-n，完成判定至少一条
-    split_sec = sections.get("阶段拆分", "")
-    s_ids = re.findall(r"\bS-\d+\b", split_sec)
-    if not split_sec or not s_ids:
-        missing.append("阶段拆分")
-
-    # 6. 涉及仓库: 非空
-    repos_sec = sections.get("涉及仓库", "").strip()
-    if not repos_sec:
-        missing.append("涉及仓库")
-
-    return missing
-
-
-def extract_test_expectations(content: str) -> str:
-    """Extract the `## 测试期望` section for stage 4 brief (5.3 & 5.8)."""
-    sections = parse_markdown_sections(content)
-    return sections.get("测试期望", "").strip()
-
-
-def _strip_test_expectations_section(content: str) -> str:
-    """Return design markdown with the `## 测试期望` section removed (for R5-R11 design_hash)."""
-    kept: list[str] = []
-    in_te = False
-    for line in content.replace("\r\n", "\n").split("\n"):
-        m = re.match(r"^##\s+(.+?)\s*$", line)
-        if m:
-            raw_title = re.sub(r"[（(].*?[）)]\s*$", "", m.group(1)).strip()
-            in_te = raw_title == "测试期望"
-            if not in_te:
-                kept.append(line)
-        else:
-            if not in_te:
-                kept.append(line)
-    return "\n".join(kept).strip()
-
-
-def compute_design_hashes(content: str) -> tuple[str, str, str]:
-    """R5-R11: Return (full_hash, design_hash, te_hash), each 12-char SHA-256 hex."""
-    full_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
-    non_te = _strip_test_expectations_section(content)
-    design_hash = hashlib.sha256(non_te.encode("utf-8")).hexdigest()[:12]
-    te_sec = extract_test_expectations(content)
-    te_hash = hashlib.sha256(te_sec.encode("utf-8")).hexdigest()[:12]
-    return full_hash, design_hash, te_hash
 
 
 # ---------------------------------------------------------------------------
