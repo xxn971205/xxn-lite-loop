@@ -1,5 +1,3 @@
-"""Cross-platform Loop path canonicalization, role inference, and session-root containment (5.1 I5 & 5.10)."""
-
 from __future__ import annotations
 
 import ntpath
@@ -196,16 +194,83 @@ def _strip_win_ext_prefix(raw: str) -> str:
 
 
 def _is_bare_root_path(norm: str, *, is_windows: bool) -> bool:
-    """Return True for bare roots ('/', 'C:/', '//server/share') that cannot serve as XXN_LOOP_HOME."""
-    if not norm:
+    if not norm or norm.rstrip("/") == "":
         return True
-    if is_windows:
-        if re.fullmatch(r"[A-Za-z]:/?", norm):
-            return True
-        if re.fullmatch(r"//[^/]+/[^/]+/?", norm):
-            return True
-        return False
-    return norm.rstrip("/") == ""
+    if re.fullmatch(r"[A-Za-z]:/?", norm):
+        return True
+    if re.fullmatch(r"//[^/]+/[^/]+/?", norm):
+        return True
+    return False
+
+
+def _split_normalized_path(norm: str) -> tuple[str, list[str]]:
+    if norm.startswith("//"):
+        return "//", [seg for seg in norm[2:].split("/") if seg]
+    if norm.startswith("/"):
+        return "/", [seg for seg in norm[1:].split("/") if seg]
+    return "", [seg for seg in norm.split("/") if seg]
+
+
+def _relative_path_segments(target: str, root: str, *, case_insensitive: bool) -> str | None:
+    t_prefix, t_parts = _split_normalized_path(target)
+    r_prefix, r_parts = _split_normalized_path(root)
+    if t_prefix != r_prefix or len(t_parts) < len(r_parts):
+        return None
+    if case_insensitive:
+        if any(tp.lower() != rp.lower() for tp, rp in zip(t_parts, r_parts)):
+            return None
+    elif t_parts[: len(r_parts)] != r_parts:
+        return None
+    return "/".join(t_parts[len(r_parts) :])
+
+
+def _windows_parent_norm(norm_slash: str) -> str | None:
+    if norm_slash.startswith("//"):
+        parts = [p for p in norm_slash[2:].split("/") if p]
+        if len(parts) <= 2:
+            return None
+        return "//" + "/".join(parts[:-1])
+    if re.fullmatch(r"[A-Za-z]:/?", norm_slash):
+        return None
+    parts = [p for p in norm_slash.split("/") if p]
+    if len(parts) <= 1:
+        return None
+    if len(parts) == 2:
+        return parts[0] + "/"
+    return "/".join(parts[:-1])
+
+
+def _windows_fs_path_for_stat(norm_slash: str) -> str:
+    win_path = norm_slash.replace("/", "\\")
+    if len(win_path) >= 248:
+        return to_windows_extended_path(win_path)
+    return win_path
+
+
+def _windows_is_physical_subtree(cwd_norm: str, root_norm: str) -> bool | None:
+    if os.name != "nt":
+        return None
+    try:
+        root_st = os.lstat(_windows_fs_path_for_stat(root_norm))
+    except OSError:
+        return None
+
+    found_existing = False
+    cur: str | None = cwd_norm
+    while cur is not None:
+        try:
+            cur_st = os.lstat(_windows_fs_path_for_stat(cur))
+        except OSError:
+            cur_st = None
+        if cur_st is not None:
+            found_existing = True
+            if os.path.samestat(cur_st, root_st):
+                return True
+        nxt = _windows_parent_norm(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return False if found_existing else None
 
 
 def to_windows_extended_path(raw: str) -> str:
@@ -292,7 +357,9 @@ def _normalize_userprofile_subpath(raw: str) -> str | None:
 def canonicalize_posix_path(raw: str) -> str:
     """R5-P4: Expand realpath and on macOS align existing path segments to actual on-disk casing
     using os.listdir + os.path.samestat (safe on both case-insensitive APFS and case-sensitive volumes)."""
-    real = os.path.realpath(raw).replace("\\", "/")
+    real = os.path.realpath(raw)
+    if os.name == "nt":
+        real = real.replace("\\", "/")
     if sys.platform != "darwin" or not real.startswith("/"):
         return real.rstrip("/") if real != "/" else "/"
     parts = [p for p in real.split("/") if p]
@@ -322,8 +389,6 @@ def canonicalize_posix_path(raw: str) -> str:
 
 
 def _resolve_loop_home() -> tuple[str, bool] | None:
-    """Resolve active Loop root to (normalized_root, is_windows).
-    Returns None if XXN_LOOP_HOME is set to an invalid, relative, bare-root, bare-drive, or device path."""
     env_home = os.environ.get("XXN_LOOP_HOME")
     if env_home is not None and env_home != "":
         if env_home != env_home.strip():
@@ -358,13 +423,15 @@ def _resolve_loop_home() -> tuple[str, bool] | None:
                 if norm_win is None or _is_bare_root_path(norm_win, is_windows=True):
                     return None
                 return norm_win, True
-            if not expanded.startswith("/"):
+            if not expanded.startswith("/") or posixpath.normpath(expanded) in {"/", "//"}:
                 return None
             norm_posix = canonicalize_posix_path(expanded).rstrip("/")
             if _is_bare_root_path(norm_posix, is_windows=False):
                 return None
             return norm_posix, False
         if env_home.startswith("/"):
+            if posixpath.normpath(env_home) in {"/", "//"}:
+                return None
             norm_posix = canonicalize_posix_path(env_home).rstrip("/")
             if _is_bare_root_path(norm_posix, is_windows=False):
                 return None
@@ -398,6 +465,7 @@ def _extract_loop_rel_with_platform(
     *,
     allow_tilde_logical: bool = False,
     validate_segments: bool = True,
+    resolved_root: tuple[str, bool] | None = None,
 ) -> tuple[str, bool] | None:
     """Return (normalized_rel_path, is_windows) relative to active Loop root, or None if outside/invalid."""
     if not workdir:
@@ -410,9 +478,8 @@ def _extract_loop_rel_with_platform(
         sub = _normalize_userprofile_subpath(workdir)
         if sub is None:
             return None
-        sub_low = sub.lower()
-        in_default_loop = sub_low == ".xxn-loop" or sub_low.startswith(".xxn-loop/")
-        rel_from_default = "" if sub_low == ".xxn-loop" else sub[len(".xxn-loop/") :] if in_default_loop else None
+        rel_from_default = _relative_path_segments(sub, ".xxn-loop", case_insensitive=True)
+        in_default_loop = rel_from_default is not None
 
         if allow_tilde_logical and in_default_loop:
             assert rel_from_default is not None
@@ -420,10 +487,10 @@ def _extract_loop_rel_with_platform(
                 return None
             return rel_from_default, True
 
-        resolved_root = _resolve_loop_home()
-        if resolved_root is None:
+        active_root = resolved_root if resolved_root is not None else _resolve_loop_home()
+        if active_root is None:
             return None
-        root, root_is_win = resolved_root
+        root, root_is_win = active_root
         if not root_is_win:
             return None
 
@@ -435,17 +502,12 @@ def _extract_loop_rel_with_platform(
             expanded_win = normalize_windows_abs_path(f"{base_win.rstrip('/')}/{sub}" if sub else base_win)
             if expanded_win is None:
                 return None
-            norm_w = expanded_win
-            root_low = root.lower()
-            w_low = norm_w.lower()
-            if w_low == root_low:
-                return "", True
-            if w_low.startswith(root_low + "/"):
-                rel = norm_w[len(root) + 1 :]
-                if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-                    return None
-                return rel, True
-            return None
+            rel = _relative_path_segments(expanded_win, root, case_insensitive=True)
+            if rel is None:
+                return None
+            if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
+                return None
+            return rel, True
 
         root_low = root.lower()
         if in_default_loop and (root_low.endswith("/.xxn-loop") or root_low == "%userprofile%/.xxn-loop"):
@@ -455,32 +517,29 @@ def _extract_loop_rel_with_platform(
             return rel_from_default, True
         if root_low.startswith("%userprofile%"):
             w_logical = f"%USERPROFILE%/{sub}" if sub else "%USERPROFILE%"
-            if w_logical.lower() == root_low:
-                return "", True
-            if w_logical.lower().startswith(root_low + "/"):
-                rel = w_logical[len(root) + 1 :]
-                if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-                    return None
-                return rel, True
+            rel = _relative_path_segments(w_logical, root, case_insensitive=True)
+            if rel is None:
+                return None
+            if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
+                return None
+            return rel, True
         return None
 
     # 2. Logical ~/.xxn-loop prefix (when allow_tilde_logical=True)
     raw_posix = workdir.replace("\\", "/").rstrip("/")
     if allow_tilde_logical and (raw_posix == "~/.xxn-loop" or raw_posix.startswith("~/.xxn-loop/")):
         norm_tilde = posixpath.normpath(raw_posix)
-        if norm_tilde == "~/.xxn-loop":
-            return "", False
-        if norm_tilde.startswith("~/.xxn-loop/"):
-            rel = norm_tilde[len("~/.xxn-loop/") :]
-            if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-                return None
-            return rel, False
-        return None
+        rel = _relative_path_segments(norm_tilde, "~/.xxn-loop", case_insensitive=False)
+        if rel is None:
+            return None
+        if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
+            return None
+        return rel, False
 
-    resolved_root = _resolve_loop_home()
-    if resolved_root is None:
+    active_root = resolved_root if resolved_root is not None else _resolve_loop_home()
+    if active_root is None:
         return None
-    root, root_is_win = resolved_root
+    root, root_is_win = active_root
 
     # 3. Windows absolute path (drive, \\?\drive, UNC, \\?\UNC)
     if is_windows_style_path(workdir):
@@ -489,16 +548,12 @@ def _extract_loop_rel_with_platform(
         norm_w = normalize_windows_abs_path(workdir)
         if norm_w is None:
             return None
-        root_low = root.lower().rstrip("/")
-        w_low = norm_w.lower()
-        if w_low == root_low:
-            return "", True
-        if w_low.startswith(root_low + "/"):
-            rel = norm_w[len(root_low) + 1 :]
-            if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-                return None
-            return rel, True
-        return None
+        rel = _relative_path_segments(norm_w, root, case_insensitive=True)
+        if rel is None:
+            return None
+        if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
+            return None
+        return rel, True
 
     # 4. POSIX path (must be absolute '/' or '~/' expanding to absolute)
     if root_is_win:
@@ -510,14 +565,12 @@ def _extract_loop_rel_with_platform(
     else:
         return None
     real_w = canonicalize_posix_path(expanded).rstrip("/")
-    if real_w == root:
-        return "", False
-    if real_w.startswith(root + "/"):
-        rel = real_w[len(root) + 1 :]
-        if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-            return None
-        return rel, False
-    return None
+    rel = _relative_path_segments(real_w, root, case_insensitive=False)
+    if rel is None:
+        return None
+    if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
+        return None
+    return rel, False
 
 
 def extract_loop_rel_path(workdir: str | None, *, allow_tilde_logical: bool = False) -> str | None:
@@ -580,9 +633,17 @@ def parse_loop_workdir(workdir: str | None) -> WorkdirContext | None:
 
 def classify_loop_workdir(workdir: str | None) -> WorkdirClassification:
     """Classify `workdir` into `outside_loop_home`, `in_loop_home_invalid_role`, or `valid_role`.
-    Raises ValueError if `XXN_LOOP_HOME` itself is invalid (fail-closed via `active_loop_home()`)."""
-    active_loop_home()
-    extracted = _extract_loop_rel_with_platform(workdir, allow_tilde_logical=False, validate_segments=False)
+    Raises ValueError if `XXN_LOOP_HOME` itself is invalid."""
+    resolved_root = _resolve_loop_home()
+    if resolved_root is None:
+        raw = os.environ.get("XXN_LOOP_HOME")
+        raise ValueError(f"XXN_LOOP_HOME 必须为合法绝对路径（非根目录/设备路径），收到: {raw!r}")
+    extracted = _extract_loop_rel_with_platform(
+        workdir,
+        allow_tilde_logical=False,
+        validate_segments=False,
+        resolved_root=resolved_root,
+    )
     if extracted is None:
         return WorkdirClassification(state="outside_loop_home", context=None, rel_path=None, is_windows=False)
     rel, is_win = extracted
@@ -620,13 +681,8 @@ def is_cwd_within_brief_workdir(
         if w_extracted is None or not w_extracted[0]:
             continue
         w_rel, w_is_win = w_extracted
-        if cwd_is_win or w_is_win:
-            c_cmp, w_cmp = cwd_rel.lower(), w_rel.lower()
-            if c_cmp == w_cmp or c_cmp.startswith(w_cmp + "/"):
-                return True
-        else:
-            if cwd_rel == w_rel or cwd_rel.startswith(w_rel + "/"):
-                return True
+        if _relative_path_segments(cwd_rel, w_rel, case_insensitive=bool(cwd_is_win or w_is_win)) is not None:
+            return True
     return False
 
 
@@ -645,11 +701,13 @@ def _is_valid_abs_session_root_syntax(raw: str) -> bool:
 def is_path_within_session_root(
     cwd: str,
     session_root: str,
+    *,
+    cwd_ctx: WorkdirContext | None = None,
 ) -> tuple[bool, WorkdirContext | None, WorkdirContext | None, str]:
     """Verify `cwd` stays strictly within `session_root`'s subtree and matches its role/unit context.
     Tightens I5 boundaries only; never loosens when `cwd` is outside Loop home."""
-    cwd_ctx = parse_loop_workdir(cwd)
-    if cwd_ctx is None:
+    resolved_cwd_ctx = cwd_ctx if cwd_ctx is not None else parse_loop_workdir(cwd)
+    if resolved_cwd_ctx is None:
         return (
             False,
             None,
@@ -659,7 +717,7 @@ def is_path_within_session_root(
     if not _is_valid_abs_session_root_syntax(session_root):
         return (
             False,
-            cwd_ctx,
+            resolved_cwd_ctx,
             None,
             f"XXN_LOOP_SESSION_ROOT 必须为合法规范绝对路径且不能留空或含首尾空白，收到: {session_root!r}（I5）",
         )
@@ -667,27 +725,37 @@ def is_path_within_session_root(
     if root_ctx is None:
         return (
             False,
-            cwd_ctx,
+            resolved_cwd_ctx,
             None,
             f"XXN_LOOP_SESSION_ROOT={session_root!r} 不在合法 Loop 角色或单元目录下，拒绝写入（I5）",
         )
 
-    ci = bool(cwd_ctx.is_windows or root_ctx.is_windows)
-    c_rel = cwd_ctx.rel_path.lower() if ci else cwd_ctx.rel_path
-    r_rel = root_ctx.rel_path.lower() if ci else root_ctx.rel_path
-    if not (c_rel == r_rel or c_rel.startswith(r_rel + "/")):
+    ci = bool(resolved_cwd_ctx.is_windows or root_ctx.is_windows)
+    if _relative_path_segments(resolved_cwd_ctx.rel_path, root_ctx.rel_path, case_insensitive=ci) is None:
         return (
             False,
-            cwd_ctx,
+            resolved_cwd_ctx,
             root_ctx,
-            f"当前工作目录 {cwd_ctx.rel_path!r} 超出会话启动根目录 {root_ctx.rel_path!r} 子树范围，拒绝写入（I5）",
+            f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 超出会话启动根目录 {root_ctx.rel_path!r} 子树范围，拒绝写入（I5）",
         )
-    if cwd_ctx.role != root_ctx.role or cwd_ctx.attempt != root_ctx.attempt:
+    if os.name == "nt" and resolved_cwd_ctx.is_windows and root_ctx.is_windows:
+        cwd_norm = normalize_windows_abs_path(cwd)
+        root_norm = normalize_windows_abs_path(session_root)
+        if cwd_norm is not None and root_norm is not None:
+            phys_ok = _windows_is_physical_subtree(cwd_norm, root_norm)
+            if phys_ok is False:
+                return (
+                    False,
+                    resolved_cwd_ctx,
+                    root_ctx,
+                    f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 在物理文件系统上不位于会话启动根目录 {root_ctx.rel_path!r} 子树内，拒绝写入（I5）",
+                )
+    if resolved_cwd_ctx.role != root_ctx.role or resolved_cwd_ctx.attempt != root_ctx.attempt:
         return (
             False,
-            cwd_ctx,
+            resolved_cwd_ctx,
             root_ctx,
-            f"当前工作目录角色/轮次（role={cwd_ctx.role!r}, attempt={cwd_ctx.attempt!r}）与会话启动根目录（role={root_ctx.role!r}, attempt={root_ctx.attempt!r}）不一致，拒绝写入（I5）",
+            f"当前工作目录角色/轮次（role={resolved_cwd_ctx.role!r}, attempt={resolved_cwd_ctx.attempt!r}）与会话启动根目录（role={root_ctx.role!r}, attempt={root_ctx.attempt!r}）不一致，拒绝写入（I5）",
         )
 
     def _eq_opt(a: str | None, b: str | None) -> bool:
@@ -698,22 +766,21 @@ def is_path_within_session_root(
         return a.lower() == b.lower() if ci else a == b
 
     if (
-        not _eq_opt(cwd_ctx.unit_id, root_ctx.unit_id)
-        or not _eq_opt(cwd_ctx.issue_ref, root_ctx.issue_ref)
-        or not _eq_opt(cwd_ctx.part_repo, root_ctx.part_repo)
+        not _eq_opt(resolved_cwd_ctx.unit_id, root_ctx.unit_id)
+        or not _eq_opt(resolved_cwd_ctx.issue_ref, root_ctx.issue_ref)
+        or not _eq_opt(resolved_cwd_ctx.part_repo, root_ctx.part_repo)
     ):
         return (
             False,
-            cwd_ctx,
+            resolved_cwd_ctx,
             root_ctx,
-            f"当前工作目录单元上下文（unit={cwd_ctx.unit_id!r}, issue={cwd_ctx.issue_ref!r}, repo={cwd_ctx.part_repo!r}）"
+            f"当前工作目录单元上下文（unit={resolved_cwd_ctx.unit_id!r}, issue={resolved_cwd_ctx.issue_ref!r}, repo={resolved_cwd_ctx.part_repo!r}）"
             f"与会话启动根目录（unit={root_ctx.unit_id!r}, issue={root_ctx.issue_ref!r}, repo={root_ctx.part_repo!r}）不一致，拒绝写入（I5）",
         )
-    return True, cwd_ctx, root_ctx, ""
+    return True, resolved_cwd_ctx, root_ctx, ""
 
 
 def _probe_segment_in_parent(parent: Path, name: str) -> bool | None:
-    """Read-only case-sensitivity probe for a single existing directory entry using swapcase + samestat."""
     if not any("a" <= ch <= "z" or "A" <= ch <= "Z" for ch in name):
         return None
     swapped = name.swapcase()
@@ -746,7 +813,6 @@ def probe_dir_case_sensitive(path: Path) -> bool | None:
     except OSError:
         return None
 
-    # 1. Probe direct entries inside `real` (guaranteed to use `real`'s own directory lookup).
     try:
         with os.scandir(real) as it:
             for entry in it:
@@ -756,7 +822,9 @@ def probe_dir_case_sensitive(path: Path) -> bool | None:
     except OSError:
         pass
 
-    # 2. Probe `real` itself and same-device ancestors without crossing mount points.
+    if sys.platform != "darwin":
+        return None
+
     cur = real
     while True:
         parent = cur.parent

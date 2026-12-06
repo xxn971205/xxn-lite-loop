@@ -255,10 +255,6 @@ class CorruptedRecord:
     error: str
 
 
-# ---------------------------------------------------------------------------
-# Stage ID & problem ID helpers (path & role inference re-exported from paths.py)
-# ---------------------------------------------------------------------------
-
 def is_valid_stage_id(stage_id: str) -> bool:
     return stage_id in {"1", "2", "3", "4", "5"} or is_delivery_substage(stage_id)
 

@@ -1,5 +1,3 @@
-"""Dual-platform I5 path isolation, XXN_LOOP_SESSION_ROOT tightening, and cmd_sync permission tests (PR 1A)."""
-
 from __future__ import annotations
 
 import io
@@ -56,7 +54,7 @@ def _create_windows_junction(link: Path, target: Path) -> None:
 
 def _remove_windows_junction(link: Path) -> None:
     if os.path.lexists(link):
-        subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True, check=False)
+        os.rmdir(link)
 
 
 class TestSchemaReexports(unittest.TestCase):
@@ -136,7 +134,6 @@ class TestPosixAndMacOSPaths(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
 
-                # Symlink escaping loop_home is rejected
                 self.assertIsNone(parse_loop_workdir(str(sym_escape)))
                 cls_escape = classify_loop_workdir(str(sym_escape))
                 self.assertEqual(cls_escape.state, "outside_loop_home")
@@ -144,23 +141,49 @@ class TestPosixAndMacOSPaths(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     _require_workdir_ctx(str(sym_escape))
 
-                # Without XXN_LOOP_SESSION_ROOT, symlink resolves to real target (partner)
                 ctx_raw = parse_loop_workdir(str(sym_cross_role))
                 self.assertIsNotNone(ctx_raw)
                 assert ctx_raw is not None
                 self.assertEqual(ctx_raw.role, "搭档")
 
-                # With XXN_LOOP_SESSION_ROOT pinned to work_dir, cross-role symlink is blocked
                 with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(work_dir)}):
                     with self.assertRaises(ValidationError):
                         _require_workdir_ctx(str(sym_cross_role))
                     ok, _, _, _ = is_path_within_session_root(str(sym_cross_role), str(work_dir))
                     self.assertFalse(ok)
 
-                    # Symlink staying inside work_dir subtree is allowed
                     ctx_in = _require_workdir_ctx(str(sym_inside))
                     self.assertEqual(ctx_in.role, "阶段")
                     self.assertEqual(ctx_in.unit_id, "3.1")
+
+    @unittest.skipIf(os.name == "nt", "POSIX literal backslash directory test")
+    def test_posix_literal_backslash_dir_cannot_spoof_role_or_session_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "LoopHome"
+            partner_dir = home / "roles" / "搭档"
+            spoof_sibling = root / r"LoopHome\roles\搭档"
+            spoof_inside_home = home / r"roles\搭档"
+            spoof_child = partner_dir / r"sub\nested"
+            for d in (partner_dir, spoof_sibling, spoof_inside_home, spoof_child):
+                d.mkdir(parents=True)
+
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                self.assertIsNone(parse_loop_workdir(str(spoof_sibling)))
+                self.assertEqual(classify_loop_workdir(str(spoof_sibling)).state, "outside_loop_home")
+                self.assertIsNone(parse_loop_workdir(str(spoof_inside_home)))
+                self.assertEqual(classify_loop_workdir(str(spoof_inside_home)).state, "in_loop_home_invalid_role")
+                self.assertIsNone(parse_loop_workdir(str(spoof_child)))
+                self.assertEqual(classify_loop_workdir(str(spoof_child)).state, "in_loop_home_invalid_role")
+                for bad in (spoof_sibling, spoof_inside_home, spoof_child):
+                    with self.assertRaises(ValidationError):
+                        _require_workdir_ctx(str(bad))
+                    with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(partner_dir)}):
+                        ok, _, _, _ = is_path_within_session_root(str(bad), str(partner_dir))
+                        self.assertFalse(ok)
+                        with self.assertRaises(ValidationError):
+                            _require_workdir_ctx(str(bad))
 
     @unittest.skipIf(os.name == "nt", "POSIX path tests")
     def test_posix_reject_bare_root_and_relative_home_and_classify_three_states(self) -> None:
@@ -172,12 +195,10 @@ class TestPosixAndMacOSPaths(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     classify_loop_workdir("/roles/搭档")
 
-        # Empty XXN_LOOP_HOME keeps legacy default fallback to ~/.xxn-loop
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": ""}):
             resolved = active_loop_home()
             self.assertTrue(resolved.endswith("/.xxn-loop"))
 
-        # Single-segment absolute short path is allowed
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": "/loop"}):
             self.assertTrue(active_loop_home().endswith("/loop"))
 
@@ -260,6 +281,7 @@ class TestPosixAndMacOSPaths(unittest.TestCase):
 
             probe_dir = root / "ProbeMixedCase"
             probe_dir.mkdir()
+            (probe_dir / "AsciiChild").mkdir()
             sub_zh = probe_dir / "搭档"
             sub_zh.mkdir()
             before_entries = sorted(os.listdir(probe_dir))
@@ -268,31 +290,37 @@ class TestPosixAndMacOSPaths(unittest.TestCase):
             self.assertIsInstance(res, bool)
             self.assertEqual(sorted(os.listdir(probe_dir)), before_entries)
 
-            # Non-ASCII-only directory walks up same-device ancestor without writing
             res_zh = probe_dir_case_sensitive(sub_zh)
-            self.assertEqual(res_zh, res)
             self.assertEqual(os.listdir(sub_zh), [])
+            if sys.platform == "darwin":
+                self.assertEqual(res_zh, res)
+            else:
+                self.assertIsNone(res_zh)
 
-            # Cross-check against actual filesystem behavior using an existing sibling check
-            swapped_exists = os.path.lexists(root / "probemixedcase")
+            swapped_exists = os.path.lexists(probe_dir / "asciichild")
             expected_case_sensitive = not swapped_exists
             self.assertEqual(res, expected_case_sensitive)
+
+            with mock.patch.object(paths_mod.sys, "platform", "win32"):
+                self.assertIsNone(probe_dir_case_sensitive(sub_zh))
+                self.assertEqual(probe_dir_case_sensitive(probe_dir), expected_case_sensitive)
 
 
 class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
     def test_windows_drive_unc_extended_accept_and_reject_matrix(self) -> None:
         realpath_ctx = (
-            mock.patch("xxn_lite_loop.schema.os.path.realpath", side_effect=lambda p: p)
+            mock.patch.object(paths_mod.os.path, "realpath", side_effect=lambda p: p)
             if os.name == "nt"
             else nullcontext()
         )
         with realpath_ctx:
-            # Allowed short absolute Windows drive and UNC homes
             for good_home, sample_cwd, expected_role in (
                 (r"D:\loop", r"\\?\D:\loop\roles\搭档", "搭档"),
                 (r"\\?\C:\Loop", r"C:\Loop\roles\调度", "调度"),
                 (r"//server/share/loop", r"\\?\UNC\SERVER\Share\loop\roles\巡检", "巡检"),
                 (r"\\?\UNC\server\share\loop", r"\\server\share\loop\work\team+api-2\3.1#1\team+api", "阶段"),
+                ("C:\\\u0130\\loop", "C:\\\u0130\\loop\\roles\\搭档", "搭档"),
+                ("\\\\server\\share\\\u0130\\loop", "\\\\SERVER\\SHARE\\\u0130\\loop\\roles\\巡检", "巡检"),
             ):
                 with self.subTest(good_home=good_home, sample_cwd=sample_cwd):
                     with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": good_home}):
@@ -304,7 +332,6 @@ class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
                         self.assertEqual(ctx.role, expected_role)
                         self.assertTrue(ctx.is_windows)
 
-            # Rejected XXN_LOOP_HOME values: bare drive, drive-relative, device path, bare roots
             rejected_homes = (
                 "D:",
                 r"\\?\D:",
@@ -320,13 +347,25 @@ class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
                 "//server/share",
                 r"\\?\UNC\server\share",
                 r"\\server\share\a\..",
+                "/",
+                "///",
+                "/a/..",
             )
             for bad_home in rejected_homes:
                 with self.subTest(bad_home=bad_home), mock.patch.dict(os.environ, {"XXN_LOOP_HOME": bad_home}):
                     with self.assertRaises(ValueError):
                         active_loop_home()
 
-            # Rejected workdirs under a valid Windows home: device paths, drive-relative, reserved names, trailing dot/space
+            with mock.patch.object(paths_mod.os, "name", "nt"), mock.patch.object(
+                paths_mod.os.path, "realpath", return_value="C:\\"
+            ):
+                for win_slash_root in ("/", "/a/..", "/link-to-drive-root"):
+                    with self.subTest(win_slash_root=win_slash_root), mock.patch.dict(
+                        os.environ, {"XXN_LOOP_HOME": win_slash_root}
+                    ):
+                        with self.assertRaises(ValueError):
+                            active_loop_home()
+
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": r"C:\Loop"}):
                 for bad_cwd in (
                     "D:",
@@ -342,13 +381,11 @@ class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
                     with self.subTest(bad_cwd=bad_cwd):
                         self.assertIsNone(parse_loop_workdir(bad_cwd))
 
-            # Device path rejected even under POSIX XXN_LOOP_HOME (must never fall through to startswith('/'))
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": "/tmp/loop"}):
                 self.assertIsNone(parse_loop_workdir("//./C:/loop/roles/搭档"))
                 self.assertIsNone(parse_loop_workdir("//?/C:/loop/roles/搭档"))
                 self.assertEqual(classify_loop_workdir("//./C:/loop/roles/搭档").state, "outside_loop_home")
 
-            # to_windows_extended_path rejects bare drive / drive-relative / device path
             for bad_ext in ("D:", r"C:roles\搭档", r"\\.\C:\loop", "//./C:/loop"):
                 with self.subTest(bad_ext=bad_ext), self.assertRaises(ValueError):
                     to_windows_extended_path(bad_ext)
@@ -367,7 +404,6 @@ class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
         with mock.patch.object(paths_mod.os, "name", "nt"), mock.patch.object(
             paths_mod.os.path, "realpath", side_effect=fake_realpath
         ):
-            # 1. Input already carrying \\?\ or \\?\UNC\ keeps extended prefix when calling realpath
             seen_calls.clear()
             out1 = normalize_windows_abs_path(r"\\?\C:\Loop\roles\..\roles\搭档")
             self.assertEqual(out1, "C:/Loop/roles/搭档")
@@ -378,7 +414,6 @@ class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
             self.assertEqual(out1_unc, "//server/share/loop/roles/巡检")
             self.assertEqual(seen_calls, [r"\\?\UNC\server\share\loop\roles\巡检"])
 
-            # 2. Input without \\?\ but >= 248 chars is upgraded to \\?\ / \\?\UNC\ BEFORE realpath
             seen_calls.clear()
             out2 = normalize_windows_abs_path(long_path)
             self.assertIsNotNone(out2)
@@ -396,7 +431,6 @@ class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
             self.assertEqual(len(seen_calls), 1)
             self.assertTrue(seen_calls[0].startswith("\\\\?\\UNC\\server\\share\\"))
 
-            # 3. Short input failing realpath with OSError retries once with \\?\ prefix
             retry_calls: list[str] = []
 
             def flaky_realpath(p: str) -> str:
@@ -412,83 +446,78 @@ class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Native Windows NTFS junction and >260 char long path tests")
     def test_native_windows_ntfs_junction_and_long_path_resolution(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home = root / "LoopHome"
-            partner_dir = home / "roles" / "搭档"
-            work_dir = home / "work" / "team+api-1" / "3.1#1" / "team+api"
-            outside_dir = root / "Outside"
-            partner_dir.mkdir(parents=True)
-            work_dir.mkdir(parents=True)
-            outside_dir.mkdir(parents=True)
+        tmp_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_obj.cleanup)
+        root = Path(tmp_obj.name)
+        home = root / "LoopHome"
+        partner_dir = home / "roles" / "搭档"
+        work_dir = home / "work" / "team+api-1" / "3.1#1" / "team+api"
+        outside_dir = root / "Outside"
+        partner_dir.mkdir(parents=True)
+        work_dir.mkdir(parents=True)
+        outside_dir.mkdir(parents=True)
 
-            junc_valid = root / "junc_to_partner"
-            junc_escape = partner_dir / "junc_escape"
-            junc_cross = work_dir / "junc_to_partner"
-            _create_windows_junction(junc_valid, partner_dir)
-            _create_windows_junction(junc_escape, outside_dir)
-            _create_windows_junction(junc_cross, partner_dir)
+        junc_valid = root / "junc_to_partner"
+        _create_windows_junction(junc_valid, partner_dir)
+        self.addCleanup(_remove_windows_junction, junc_valid)
 
-            # Build a real >260-char directory inside work_dir using \\?\ extended path
-            deep_rel_parts = [f"d{i:02d}_" + ("x" * 35) for i in range(8)]
-            deep_win_path = os.path.join(str(work_dir), *deep_rel_parts)
-            self.assertGreater(len(deep_win_path), 260)
-            os.makedirs(to_windows_extended_path(deep_win_path), exist_ok=True)
-            junc_work = root / "junc_work"
-            _create_windows_junction(junc_work, work_dir)
-            deep_via_junc = os.path.join(str(junc_work), *deep_rel_parts)
-            self.assertGreater(len(deep_via_junc), 260)
+        junc_escape = partner_dir / "junc_escape"
+        _create_windows_junction(junc_escape, outside_dir)
+        self.addCleanup(_remove_windows_junction, junc_escape)
 
-            try:
-                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
-                    os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+        junc_cross = work_dir / "junc_to_partner"
+        _create_windows_junction(junc_cross, partner_dir)
+        self.addCleanup(_remove_windows_junction, junc_cross)
 
-                    # 1. Junction into valid role directory passes
-                    ctx_valid = parse_loop_workdir(str(junc_valid))
-                    self.assertIsNotNone(ctx_valid)
-                    assert ctx_valid is not None
-                    self.assertEqual(ctx_valid.role, "搭档")
-                    self.assertTrue(ctx_valid.is_windows)
+        deep_rel_parts = [f"d{i:02d}_" + ("x" * 35) for i in range(8)]
+        deep_win_path = os.path.join(str(work_dir), *deep_rel_parts)
+        self.assertGreater(len(deep_win_path), 260)
+        os.makedirs(to_windows_extended_path(deep_win_path), exist_ok=True)
+        for depth in range(1, len(deep_rel_parts) + 1):
+            target_dir = to_windows_extended_path(os.path.join(str(work_dir), *deep_rel_parts[:depth]))
+            self.addCleanup(lambda p=target_dir: os.rmdir(p) if os.path.lexists(p) else None)
 
-                    # 2. Junction escaping outside loop_home is rejected
-                    self.assertIsNone(parse_loop_workdir(str(junc_escape)))
-                    self.assertEqual(classify_loop_workdir(str(junc_escape)).state, "outside_loop_home")
-                    with self.assertRaises(ValidationError):
-                        _require_workdir_ctx(str(junc_escape))
+        junc_work = root / "junc_work"
+        _create_windows_junction(junc_work, work_dir)
+        self.addCleanup(_remove_windows_junction, junc_work)
 
-                    # 3. Cross-role junction inside work unit blocked by XXN_LOOP_SESSION_ROOT
-                    with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(work_dir)}):
-                        with self.assertRaises(ValidationError):
-                            _require_workdir_ctx(str(junc_cross))
+        deep_via_junc = os.path.join(str(junc_work), *deep_rel_parts)
+        self.assertGreater(len(deep_via_junc), 260)
 
-                    # 4. Real >260 char path (extended, plain, and via NTFS junction) resolves without truncation
-                    for candidate in (
-                        to_windows_extended_path(deep_win_path),
-                        deep_win_path,
-                        to_windows_extended_path(deep_via_junc),
-                        deep_via_junc,
-                    ):
-                        with self.subTest(candidate_len=len(candidate)):
-                            ctx_long = parse_loop_workdir(candidate)
-                            self.assertIsNotNone(ctx_long)
-                            assert ctx_long is not None
-                            self.assertEqual(ctx_long.role, "阶段")
-                            self.assertEqual(ctx_long.unit_id, "3.1")
-                            self.assertEqual(ctx_long.attempt, 1)
-                            self.assertEqual(ctx_long.issue_ref, "team/api#1")
-                            self.assertEqual(ctx_long.part_repo, "team/api")
-                            self.assertTrue(ctx_long.rel_path.endswith(deep_rel_parts[-1]))
-            finally:
-                _remove_windows_junction(junc_work)
-                _remove_windows_junction(junc_cross)
-                _remove_windows_junction(junc_escape)
-                _remove_windows_junction(junc_valid)
-                for depth in range(len(deep_rel_parts), 0, -1):
-                    target = os.path.join(str(work_dir), *deep_rel_parts[:depth])
-                    try:
-                        os.rmdir(to_windows_extended_path(target))
-                    except OSError:
-                        pass
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
+            os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+
+            ctx_valid = parse_loop_workdir(str(junc_valid))
+            self.assertIsNotNone(ctx_valid)
+            assert ctx_valid is not None
+            self.assertEqual(ctx_valid.role, "搭档")
+            self.assertTrue(ctx_valid.is_windows)
+
+            self.assertIsNone(parse_loop_workdir(str(junc_escape)))
+            self.assertEqual(classify_loop_workdir(str(junc_escape)).state, "outside_loop_home")
+            with self.assertRaises(ValidationError):
+                _require_workdir_ctx(str(junc_escape))
+
+            with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(work_dir)}):
+                with self.assertRaises(ValidationError):
+                    _require_workdir_ctx(str(junc_cross))
+
+            for candidate in (
+                to_windows_extended_path(deep_win_path),
+                deep_win_path,
+                to_windows_extended_path(deep_via_junc),
+                deep_via_junc,
+            ):
+                with self.subTest(candidate_len=len(candidate)):
+                    ctx_long = parse_loop_workdir(candidate)
+                    self.assertIsNotNone(ctx_long)
+                    assert ctx_long is not None
+                    self.assertEqual(ctx_long.role, "阶段")
+                    self.assertEqual(ctx_long.unit_id, "3.1")
+                    self.assertEqual(ctx_long.attempt, 1)
+                    self.assertEqual(ctx_long.issue_ref, "team/api#1")
+                    self.assertEqual(ctx_long.part_repo, "team/api")
+                    self.assertTrue(ctx_long.rel_path.endswith(deep_rel_parts[-1]))
 
 
 class TestSessionRootTightening(unittest.TestCase):
@@ -506,12 +535,10 @@ class TestSessionRootTightening(unittest.TestCase):
                 d.mkdir(parents=True)
 
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
-                # 1. Key completely unset -> allowed
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
                 ctx = _require_workdir_ctx(str(work_dir))
                 self.assertEqual(ctx.role, "阶段")
 
-                # 2. Explicit empty / whitespace / surrounding space / relative / tilde / %USERPROFILE% / outside -> fail-closed
                 for bad_root in (
                     "",
                     "   ",
@@ -529,34 +556,29 @@ class TestSessionRootTightening(unittest.TestCase):
                         with self.assertRaises(ValidationError):
                             _require_workdir_ctx(str(work_dir))
 
-                # 3. Valid subtree -> allowed
                 with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(work_dir)}):
                     self.assertEqual(_require_workdir_ctx(str(work_dir)).role, "阶段")
                     self.assertEqual(_require_workdir_ctx(str(work_pkg_sub)).role, "阶段")
 
-                # 4. Escape upward to parent directory -> rejected
                 with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(work_pkg)}):
                     with self.assertRaises(ValidationError):
                         _require_workdir_ctx(str(work_dir))
 
-                # 5. Cross-role cd into roles/搭档 -> rejected
                 with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(work_dir)}):
                     with self.assertRaises(ValidationError):
                         _require_workdir_ctx(str(partner_dir))
 
-                # 6. Prefix collision team+api vs team+api2 -> rejected
                 with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(work_dir)}):
                     with self.assertRaises(ValidationError):
                         _require_workdir_ctx(str(sibling_repo))
 
-                # 7. Reverse direction: cwd outside loop_home + valid session_root -> STILL rejected (never loosens)
                 with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": str(partner_dir)}):
                     with self.assertRaises(ValidationError):
                         _require_workdir_ctx(str(outside_dir))
 
     def test_session_root_windows_case_insensitive_simulation(self) -> None:
         realpath_ctx = (
-            mock.patch("xxn_lite_loop.schema.os.path.realpath", side_effect=lambda p: p)
+            mock.patch.object(paths_mod.os.path, "realpath", side_effect=lambda p: p)
             if os.name == "nt"
             else nullcontext()
         )
@@ -573,6 +595,52 @@ class TestSessionRootTightening(unittest.TestCase):
 
             ok_cross, _, _, _ = is_path_within_session_root(partner_w, root_w)
             self.assertFalse(ok_cross)
+
+    def test_session_root_windows_per_dir_case_sensitive_physical_identity(self) -> None:
+        class _FakeStat:
+            def __init__(self, ino: int) -> None:
+                self.st_dev = 7
+                self.st_ino = ino
+
+        inodes: dict[str, _FakeStat] = {
+            r"C:\Loop": _FakeStat(1),
+            r"C:\Loop\roles": _FakeStat(2),
+            r"C:\Loop\roles\搭档": _FakeStat(3),
+            r"C:\Loop\roles\搭档\API": _FakeStat(10),
+            r"C:\Loop\roles\搭档\API\sub": _FakeStat(11),
+            r"C:\Loop\roles\搭档\api": _FakeStat(20),
+            r"C:\Loop\roles\搭档\api\sub": _FakeStat(21),
+            r"C:\Loop\ROLES\搭档\API": _FakeStat(10),
+        }
+
+        def fake_lstat(p: str) -> _FakeStat:
+            if p not in inodes:
+                raise FileNotFoundError(p)
+            return inodes[p]
+
+        with (
+            mock.patch.object(paths_mod.os, "name", "nt"),
+            mock.patch.object(paths_mod.os.path, "realpath", side_effect=lambda p: p),
+            mock.patch.object(paths_mod.os, "lstat", side_effect=fake_lstat),
+            mock.patch.object(
+                paths_mod.os.path,
+                "samestat",
+                side_effect=lambda a, b: a.st_dev == b.st_dev and a.st_ino == b.st_ino,
+            ),
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": r"C:\Loop"}),
+        ):
+            root_api = r"C:\Loop\roles\搭档\API"
+            ok_distinct, _, _, _ = is_path_within_session_root(r"C:\Loop\roles\搭档\api", root_api)
+            self.assertFalse(ok_distinct)
+
+            ok_distinct_sub, _, _, _ = is_path_within_session_root(r"C:\Loop\roles\搭档\api\sub", root_api)
+            self.assertFalse(ok_distinct_sub)
+
+            ok_alias, _, _, err_alias = is_path_within_session_root(r"C:\Loop\ROLES\搭档\API", root_api)
+            self.assertTrue(ok_alias, err_alias)
+
+            ok_real_sub, _, _, err_sub = is_path_within_session_root(r"C:\Loop\roles\搭档\API\sub", root_api)
+            self.assertTrue(ok_real_sub, err_sub)
 
 
 class TestCmdSyncI5PermissionClosure(unittest.TestCase):
@@ -646,13 +714,11 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
     def test_normal_sync_allows_only_partner_and_dispatch_and_rejects_others_with_zero_writes(self) -> None:
-        # Partner and Dispatch succeed
         for role_dir in (self.partner_dir, self.dispatch_dir):
             rc, out, err = self._run_cli(["sync", "--issue", self.issue_ref], cwd=role_dir)
             self.assertEqual(rc, 0, f"expected sync ok in {role_dir}: {err}")
             self.assertEqual(json.loads(out)["synced"], [self.issue_ref])
 
-        # Mutate issue labels externally so a disallowed sync WOULD change labels/ledger if not blocked
         forge = FakeForge(self.store_path)
         forge.update_issue(self.issue_ref, labels=["loop", "drift-sentinel"])
         issue_before = forge.get_issue(self.issue_ref)
@@ -682,7 +748,6 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
                 )
                 self.assertEqual(self.wl_path.read_text(encoding="utf-8"), wl_before)
 
-        # Cross-role cd attack: work session cds into roles/搭档 while XXN_LOOP_SESSION_ROOT is pinned to stage_dir
         rc_cd, _, err_cd = self._run_cli(
             ["sync", "--issue", self.issue_ref],
             cwd=self.partner_dir,
@@ -691,6 +756,14 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
         self.assertEqual(rc_cd, 1)
         self.assertIn("I5", err_cd)
         self.assertEqual(FakeForge(self.store_path).get_issue(self.issue_ref)["labels"], labels_before)
+
+        if os.name != "nt":
+            spoof_dir = self.root / r".xxn-loop\roles\搭档"
+            spoof_dir.mkdir(parents=True, exist_ok=True)
+            rc_bs, _, err_bs = self._run_cli(["sync", "--issue", self.issue_ref], cwd=spoof_dir)
+            self.assertEqual(rc_bs, 1)
+            self.assertIn("I5", err_bs)
+            self.assertEqual(FakeForge(self.store_path).get_issue(self.issue_ref)["labels"], labels_before)
 
     def test_cleanup_obsolete_prs_allows_only_dispatch(self) -> None:
         rc_ok, out_ok, err_ok = self._run_cli(
@@ -712,10 +785,11 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
     def test_derived_sync_warning_copy_specifies_partner_or_dispatch(self) -> None:
         forge = FakeForge(self.store_path)
         wl = JsonlWriteLogStore(self.wl_path)
-        forge.update_comment = mock.MagicMock(side_effect=ForgeAuthError("403 ledger forbidden"))  # type: ignore[method-assign]
-        forge.add_comment = mock.MagicMock(side_effect=ForgeAuthError("403 ledger forbidden"))  # type: ignore[method-assign]
-
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+        with (
+            mock.patch.object(forge, "update_comment", side_effect=ForgeAuthError("403 ledger forbidden")),
+            mock.patch.object(forge, "add_comment", side_effect=ForgeAuthError("403 ledger forbidden")),
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+        ):
             with self.assertRaises(CommitStageError) as cm:
                 _sync_labels_and_ledger(forge, self.issue_ref, "alice", write_log=wl)
             self.assertIn("搭档或调度", cm.exception.recovery)

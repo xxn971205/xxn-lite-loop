@@ -268,7 +268,7 @@ def _require_workdir_ctx(cwd: str) -> WorkdirContext:
         )
     raw_session_root = os.environ.get("XXN_LOOP_SESSION_ROOT")
     if raw_session_root is not None:
-        ok, _, _, reason = is_path_within_session_root(cwd, raw_session_root)
+        ok, _, _, reason = is_path_within_session_root(cwd, raw_session_root, cwd_ctx=ctx)
         if not ok:
             raise ValidationError(reason)
     return ctx
