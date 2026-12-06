@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, ContextManager, Iterable, Iterator, Mapping, Protocol, runtime_checkable
 
 from .schema import LOOP_BLOCK_RE, active_loop_home, evaluate_void_chain, is_windows_style_path, parse_comment_record
-from .store import now_iso
+from .store import format_issue_ref, now_iso, parse_issue_ref
 
 if os.name == "nt":  # pragma: no cover - Windows-only import
     import msvcrt  # type: ignore[import-not-found]
@@ -71,15 +71,46 @@ def write_log_path(*, fallback_dir: Path | None = None) -> Path:
     return resolve_loop_storage_dir(fallback_dir=fallback_dir) / "write-log.jsonl"
 
 
+def canonicalize_issue_ref(ref: str) -> str:
+    """Normalize an issue number with the same parser used by the forge."""
+    try:
+        return format_issue_ref(*parse_issue_ref(ref))
+    except ValueError:
+        return ref
+
+
 def canonical_issue_lock_key(issue_ref: str) -> str:
-    """Normalize an issue reference into a stable lock key (aligned with store.parse_issue_ref decimal int parsing)."""
+    """Normalize an issue or merge request reference into a stable lock key."""
     compact = re.sub(r"\s+", "", issue_ref.strip()).lower()
-    for sep in ("#", "!"):
-        if sep in compact:
-            repo_part, num_part = compact.rsplit(sep, 1)
-            if repo_part and num_part.isdecimal():
-                return f"{repo_part}{sep}{int(num_part)}"
+    if "#" in compact:
+        return canonicalize_issue_ref(compact)
+    repo, _, number = compact.rpartition("!")
+    if repo and number.isdecimal():
+        return f"{repo}!{int(number)}"
     return compact
+
+
+def iter_issue_entries(
+    issue_ref: str, entries: Iterable[dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    """Match historical issue aliases without altering the original log entries."""
+    canonical_ref = canonicalize_issue_ref(issue_ref)
+    for entry in entries:
+        ref = entry.get("issue") if isinstance(entry, dict) else None
+        if isinstance(ref, str) and canonicalize_issue_ref(ref) == canonical_ref:
+            yield entry
+
+
+def index_issue_entries(
+    issue_ref: str, entries: Iterable[dict[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """Index an issue's latest log entry for each comment ID."""
+    indexed: dict[int, dict[str, Any]] = {}
+    for entry in iter_issue_entries(issue_ref, entries):
+        cid = entry.get("comment_id")
+        if isinstance(cid, int) and not isinstance(cid, bool):
+            indexed[cid] = entry
+    return indexed
 
 
 def issue_lock_path(issue_ref: str, *, fallback_dir: Path | None = None) -> Path:
@@ -333,8 +364,6 @@ def load_write_log_entries(
         if not ignore_corrupt_log:
             raise
         return []
-    except OSError:
-        return []
 
 
 def _resolve_compat_fallback_dir(fallback_dir: Path | None, forge: Any | None) -> Path | None:
@@ -402,10 +431,10 @@ class JsonlWriteLogStore:
 
     def verify_writable(self) -> None:
         """Fail fast before any remote platform write if the existing log has corrupted interior lines."""
-        target = self.path
-        if not target.exists():
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
             return
-        raw = target.read_bytes()
         _inspect_jsonl_bytes(raw, collect_entries=False)
 
     @contextmanager
@@ -419,6 +448,9 @@ class JsonlWriteLogStore:
 
     def append_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Under lock, truncate any trailing incomplete half-line, then single-write + fsync the new entry."""
+        entry = dict(entry)
+        if isinstance(ref := entry.get("issue"), str):
+            entry["issue"] = canonicalize_issue_ref(ref)
         target = self.path
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
@@ -468,7 +500,7 @@ class JsonlWriteLogStore:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-        return dict(entry)
+        return entry
 
     def append(
         self,
@@ -494,10 +526,10 @@ class JsonlWriteLogStore:
 
     def load_all_entries(self) -> list[dict[str, Any]]:
         self.last_warnings = []
-        target = self.path
-        if not target.exists():
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
             return []
-        raw = target.read_bytes()
         entries, _, warning = _inspect_jsonl_bytes(raw)
         if warning:
             self.last_warnings.append(warning)
@@ -505,12 +537,7 @@ class JsonlWriteLogStore:
         return entries
 
     def load_issue_entries(self, issue_ref: str) -> dict[int, dict[str, Any]]:
-        entries: dict[int, dict[str, Any]] = {}
-        for obj in self.load_all_entries():
-            cid = obj.get("comment_id")
-            if obj.get("issue") == issue_ref and isinstance(cid, int) and not isinstance(cid, bool):
-                entries[cid] = obj
-        return entries
+        return index_issue_entries(issue_ref, self.load_all_entries())
 
 
 # ---------------------------------------------------------------------------
@@ -610,9 +637,7 @@ def _index_issue_logged_entries(
                 if entry.get("duplicate_delivery") is True:
                     dup_entries_by_cid.setdefault(raw_cid, []).append(entry)
     else:
-        for entry in logged_entries:
-            if not isinstance(entry, dict) or entry.get("issue") != issue_ref:
-                continue
+        for entry in iter_issue_entries(issue_ref, logged_entries):
             raw_cid = entry.get("comment_id")
             if isinstance(raw_cid, int) and not isinstance(raw_cid, bool):
                 logged_by_cid[raw_cid] = entry
@@ -748,7 +773,7 @@ def analyze_issue_write_log(
     logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]] | None = None,
 ) -> WriteLogAnalysis:
     """Pure read-only bidirectional write-log analysis (NEVER writes to disk)."""
-    issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
+    issue_ref = canonicalize_issue_ref(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     comments_by_id: dict[int, dict[str, Any]] = {}
     for c in issue.get("comments", []):
         cid_raw = c.get("id")

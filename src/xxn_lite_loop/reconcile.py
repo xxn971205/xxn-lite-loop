@@ -20,6 +20,7 @@ from .store import issue_assignees
 from .write_log import (
     WriteLogStore,
     analyze_issue_write_log,
+    canonicalize_issue_ref,
     find_verified_duplicate_cids,
     resolve_write_log_store,
 )
@@ -71,7 +72,7 @@ def reconcile_issue_with_state(
     verified_dup_cids: set[int] | None = None,
 ) -> tuple[ReconcileReport, FoldedIssue, set[int]]:
     """Pure read-only reconciliation returning `(report, folded, exclude_cids)` from a single log read."""
-    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+    issue_ref = canonicalize_issue_ref(str(issue.get("ref") or f"{issue['repo']}#{issue['number']}"))
     wl_store = resolve_write_log_store(write_log, forge=forge, fallback_dir=fallback_dir)
     all_entries = list(write_log_entries) if write_log_entries is not None else wl_store.load_all_entries()
 
@@ -249,6 +250,7 @@ def commit_pending_duplicates(
     """
     if not pending_duplicates:
         return []
+    issue_ref = canonicalize_issue_ref(issue_ref)
     committed: list[int] = []
     pending_cids = [
         int(e["comment_id"])
@@ -263,7 +265,7 @@ def commit_pending_duplicates(
             for entry in pending_duplicates:
                 if not isinstance(entry, dict):
                     continue
-                target_issue = str(entry.get("issue") or issue_ref)
+                target_issue = canonicalize_issue_ref(str(entry.get("issue") or issue_ref))
                 cid = entry.get("comment_id")
                 if not target_issue or not isinstance(cid, int) or isinstance(cid, bool):
                     continue
@@ -281,7 +283,7 @@ def commit_pending_duplicates(
                     and existing.get("primary_comment_id") == entry.get("primary_comment_id")
                 ):
                     continue
-                saved = wl_store.append_entry(dict(entry))
+                saved = wl_store.append_entry({**entry, "issue": target_issue})
                 issue_entries[cid] = saved
                 committed.append(cid)
     except OSError as exc:

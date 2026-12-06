@@ -38,6 +38,7 @@ from .store import issue_visible_to_owner, parse_fq_key
 from .write_log import (
     WriteLogCorruptedError,
     WriteLogStore,
+    canonicalize_issue_ref,
     find_verified_duplicate_cids,
 )
 from .write_ops import (
@@ -370,7 +371,7 @@ def cmd_close(
     if not args.action and (not args.issue or not args.result or not args.reason):
         raise ValidationError("loop close 需要 --action，或同时提供 --issue / --result / --reason")
 
-    lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
+    lock_issue_ref = canonicalize_issue_ref(_resolve_action_or_issue_ref(args.action, args.issue))
     wl_store = _resolve_write_log(write_log, forge=forge)
     intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
     hstore = host_store if host_store is not None else forge
@@ -503,19 +504,18 @@ def cmd_close(
                 return 0
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
-        if report.pending_duplicates:
-            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
-        with wl_store.write_session():
-            cur = current_stage_obj(folded)
-            at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
-            fields = {
-                "stage": "",
-                "refs": refs,
-                "result": result_val,
-                "reason": reason_val,
-                "at_stage": at_stage,
-            }
+        cur = current_stage_obj(folded)
+        at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
+        fields = {
+            "stage": "",
+            "refs": refs,
+            "result": result_val,
+            "reason": reason_val,
+            "at_stage": at_stage,
+        }
+        try:
             res = record_entry(
                 forge,
                 config,
@@ -527,6 +527,21 @@ def cmd_close(
                 skip_sync=True,
                 write_log=wl_store,
             )
+        except CommitStageError as exc:
+            if committed_duplicates:
+                exc.details["committed_duplicate_ids"] = committed_duplicates
+            raise
+        except OSError as exc:
+            recovery = f"修复磁盘或权限后执行 `loop sync --issue {issue_ref}` 核对写入，再原样重试收尾"
+            raise CommitStageError(
+                f"阶段 B 收尾写入失败（{issue_ref}）：{exc}。补救路径：{recovery}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                details={"committed_duplicate_ids": committed_duplicates},
+                recovery=recovery,
+                cause=exc,
+            ) from exc
         sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
         out_close: dict[str, Any] = {"status": res["status"], "url": res["url"], "key": res["key"]}
         if sync_warn:

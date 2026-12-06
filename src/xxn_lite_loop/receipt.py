@@ -19,6 +19,7 @@ from .receipt_intent import (
     ReceiptIntentStore,
     find_logged_terminal_receipt,
     immediate_readback_match,
+    intent_body_mutated,
     resolve_post_settle_seconds,
     settle_pending_intent,
     verify_intent_body_integrity,
@@ -40,6 +41,7 @@ from .write_log import (
     comment_semantic_hash,
     content_digest,
     find_verified_duplicate_cids,
+    index_issue_entries,
     resolve_trusted_voided_ids,
 )
 from .write_ops import (
@@ -94,21 +96,6 @@ def _format_receipt_retry_cmd(args: argparse.Namespace) -> str:
     if getattr(args, "refs", None):
         parts.extend(["--refs", shlex.quote(str(args.refs))])
     return " ".join(parts)
-
-
-def _intent_body_mutated(intent: dict[str, Any] | None, issue: dict[str, Any]) -> bool:
-    if not intent:
-        return False
-    if intent.get("body_updated") is True:
-        return True
-    target_sha = intent.get("target_body_sha256")
-    old_sha = intent.get("expected_old_body_sha256")
-    return bool(
-        target_sha
-        and old_sha
-        and target_sha != old_sha
-        and _sha256_text(str(issue.get("body") or "")) == target_sha
-    )
 
 
 def _compute_bundle_digest(
@@ -493,10 +480,7 @@ def cmd_receipt(
 
         wl_store.verify_writable()
         all_entries = wl_store.load_all_entries()
-        logged = {
-            int(e["comment_id"]): e for e in all_entries
-            if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
-        }
+        logged = index_issue_entries(issue_ref, all_entries)
         voided_ids, untrusted_voids = resolve_trusted_voided_ids(issue, owner, logged, require_logged=True)
         verified_dups = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided_ids)
         existing_intent = intent_store.load(fq_brief)
@@ -563,7 +547,7 @@ def cmd_receipt(
             # Settlement can write both the log and the intent.
             if not planned.is_late and planned.oversized_split is not None:
                 written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
-            pre_body_mutated = _intent_body_mutated(existing_intent, issue)
+            pre_body_mutated = intent_body_mutated(existing_intent, issue)
             pre_landed = [
                 int(it["comment_id"]) for k in planned.planned_keys
                 if isinstance(it := (existing_intent.get("items") or {}).get(k), dict) and isinstance(it.get("comment_id"), int)
@@ -648,7 +632,7 @@ def cmd_receipt(
                 ) from exc
             was_resumed = False
 
-        mutated_body = _intent_body_mutated(existing_intent, issue) if was_resumed else False
+        mutated_body = intent_body_mutated(existing_intent, issue) if was_resumed else False
         landed_cids: list[int] = [
             int(it["comment_id"]) for k in planned.planned_keys
             if isinstance(it := intent["items"].get(k), dict) and isinstance(it.get("comment_id"), int)
@@ -657,7 +641,7 @@ def cmd_receipt(
         def _has_any_side_effect_or_inflight() -> bool:
             return bool(
                 mutated_body
-                or _intent_body_mutated(intent, issue)
+                or intent_body_mutated(intent, issue)
                 or landed_cids
                 or any(
                     isinstance(it := intent["items"].get(k), dict)
@@ -713,18 +697,14 @@ def cmd_receipt(
                 if _has_any_side_effect_or_inflight():
                     _raise_stage_b_forge_error(exc, context_msg="封口前复核")
                 raise
-            require_target = bool(sealing_terminal or mutated_body or _intent_body_mutated(intent, issue))
+            require_target = bool(sealing_terminal or mutated_body or intent_body_mutated(intent, issue))
             ok_body, body_err = verify_intent_body_integrity(intent, issue, require_target=require_target)
             if not ok_body:
                 if _has_any_side_effect_or_inflight():
                     _abort_with_stop_trigger(f"在途回执封口前检测到需求正文被外部篡改（{body_err}），已中止封口")
                 raise ValidationError(f"{body_err}，拒绝提交（B3/B5）")
             cur_all_entries = wl_store.load_all_entries()
-            cur_logged = {
-                int(e["comment_id"]): e
-                for e in cur_all_entries
-                if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
-            }
+            cur_logged = index_issue_entries(issue_ref, cur_all_entries)
             fresh_voided, fresh_untrusted_voids = resolve_trusted_voided_ids(issue, owner, cur_logged, require_logged=True)
             try:
                 verify_intent_bound_items(

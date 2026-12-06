@@ -22,6 +22,7 @@ from .write_log import (
     comment_semantic_hash,
     content_digest,
     find_verified_duplicate_cids,
+    iter_issue_entries,
     resolve_loop_storage_dir,
     resolve_trusted_voided_ids,
 )
@@ -208,6 +209,21 @@ def _entry_digest(entry: dict[str, Any]) -> str | None:
         if isinstance(val, str) and val:
             return val
     return None
+
+
+def intent_body_mutated(intent: dict[str, Any] | None, issue: dict[str, Any]) -> bool:
+    if not intent:
+        return False
+    if intent.get("body_updated") is True:
+        return True
+    target_sha = intent.get("target_body_sha256")
+    old_sha = intent.get("expected_old_body_sha256")
+    return bool(
+        target_sha
+        and old_sha
+        and target_sha != old_sha
+        and content_digest(str(issue.get("body") or "")) == target_sha
+    )
 
 
 def verify_intent_body_integrity(
@@ -647,7 +663,7 @@ def evaluate_trusted_inflight(
     raw_comments_by_cid = {
         c["id"]: c for c in issue.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
     }
-    issue_log_entries = [e for e in all_entries if e.get("issue") == issue_ref]
+    issue_log_entries = list(iter_issue_entries(issue_ref, all_entries))
 
     for intent in intents:
         if not _has_valid_intent_shape(intent, issue_ref):

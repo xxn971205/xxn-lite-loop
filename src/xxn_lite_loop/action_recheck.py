@@ -21,6 +21,7 @@ from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
     find_verified_duplicate_cids,
+    iter_issue_entries,
     load_write_log_entries,
     resolve_trusted_voided_ids,
     resolve_write_log_store,
@@ -47,7 +48,7 @@ def _untrusted_void_cids_if_logged(
     entries: Iterable[dict[str, Any]],
 ) -> set[int]:
     issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
-    issue_entries = [e for e in entries if isinstance(e, dict) and e.get("issue") == issue_ref]
+    issue_entries = list(iter_issue_entries(issue_ref, entries))
     if not issue_entries:
         return set()
     _, untrusted = resolve_trusted_voided_ids(issue, owner, issue_entries, require_logged=True)
@@ -110,12 +111,16 @@ def hydrate_and_fold_issue(
     entries: list[dict[str, Any]] | None = write_log_entries
     if verified_dup_cids is None or untrusted_void_cids is None:
         if entries is None:
-            entries = load_write_log_entries(
-                write_log=write_log,
-                forge=forge,
-                fallback_dir=fallback_dir,
-                ignore_corrupt_log=ignore_corrupt_log,
-            )
+            try:
+                entries = load_write_log_entries(
+                    write_log=write_log,
+                    forge=forge,
+                    fallback_dir=fallback_dir,
+                    ignore_corrupt_log=ignore_corrupt_log,
+                )
+            except OSError:
+                # Preserve one shared, conservative snapshot for PR ordering and folding.
+                entries = []
     dup_cids = (
         set(verified_dup_cids)
         if verified_dup_cids is not None

@@ -62,6 +62,8 @@ from .store import now_iso
 from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
+    canonicalize_issue_ref,
+    index_issue_entries,
     issue_lock,
     write_log_path,
 )
@@ -351,7 +353,7 @@ def _append_write_log(
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
-    return store.append(issue_ref, comment, rec, extra=extra)
+    return store.append(canonicalize_issue_ref(issue_ref), comment, rec, extra=extra)
 
 
 def _load_write_log(
@@ -362,7 +364,7 @@ def _load_write_log(
     forge: Any | None = None,
 ) -> dict[int, dict[str, Any]]:
     store = _resolve_write_log(write_log, forge=forge, fallback_dir=fallback_dir)
-    return store.load_issue_entries(issue_ref)
+    return store.load_issue_entries(canonicalize_issue_ref(issue_ref))
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +403,7 @@ def _sync_labels_and_ledger(
 ) -> None:
     wl_store = _resolve_write_log(write_log, forge=forge)
     raw_issue = forge.get_issue(issue_ref)
-    canonical_ref = str(raw_issue.get("ref") or f"{raw_issue['repo']}#{raw_issue['number']}")
+    canonical_ref = canonicalize_issue_ref(str(raw_issue.get("ref") or f"{raw_issue['repo']}#{raw_issue['number']}"))
     try:
         all_entries = wl_store.load_all_entries()
     except OSError as exc:
@@ -414,14 +416,7 @@ def _sync_labels_and_ledger(
             recovery=recovery,
             cause=exc,
         ) from exc
-    logged_issue = {
-        int(e["comment_id"]): e
-        for e in all_entries
-        if isinstance(e, dict)
-        and e.get("issue") in {canonical_ref, issue_ref}
-        and isinstance(e.get("comment_id"), int)
-        and not isinstance(e.get("comment_id"), bool)
-    }
+    logged_issue = index_issue_entries(canonical_ref, all_entries)
     issue, folded = hydrate_and_fold_issue(
         forge,
         raw_issue,
