@@ -738,7 +738,14 @@ def cmd_patrol(
             iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
             intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
             inf_info = evaluate_trusted_inflight(
-                issue_ref, iss, owner, intent_store, wl_store, config, write_log_entries=wl_entries
+                issue_ref,
+                iss,
+                owner,
+                intent_store,
+                wl_store,
+                config,
+                write_log_entries=wl_entries,
+                verified_dup_cids=dup_cids,
             )
             exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids
             folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)

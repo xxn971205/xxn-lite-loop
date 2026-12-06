@@ -75,16 +75,25 @@ def hydrate_and_fold_issue(
     pending_store: Any | None = None,
     fallback_dir: Path | None = None,
     extra_exclude_ids: Iterable[int] | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
+    verified_dup_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> tuple[dict[str, Any], FoldedIssue]:
     """Compute verified duplicate IDs once per issue snapshot and share them across PR hydration and fold."""
-    entries = load_write_log_entries(
-        write_log=write_log,
-        forge=forge,
-        fallback_dir=fallback_dir,
-        ignore_corrupt_log=ignore_corrupt_log,
-    )
-    dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    if verified_dup_cids is None:
+        entries = (
+            write_log_entries
+            if write_log_entries is not None
+            else load_write_log_entries(
+                write_log=write_log,
+                forge=forge,
+                fallback_dir=fallback_dir,
+                ignore_corrupt_log=ignore_corrupt_log,
+            )
+        )
+        dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    else:
+        dup_cids = set(verified_dup_cids)
     hydrated = hydrate_issue_prs(
         forge,
         issue,
@@ -303,7 +312,14 @@ def _recheck_action(
     issue = hydrate_issue_prs(forge, raw_issue, owner, write_log=wl_store, verified_dup_cids=dup_cids)
     try:
         iss_inf = evaluate_trusted_inflight(
-            issue_ref, issue, owner, intent_store, wl_store, config, write_log_entries=wl_entries
+            issue_ref,
+            issue,
+            owner,
+            intent_store,
+            wl_store,
+            config,
+            write_log_entries=wl_entries,
+            verified_dup_cids=dup_cids,
         )
         exclude_ids = iss_inf.partial_cids | iss_inf.verified_dup_cids
     except (OSError, ValidationError):
@@ -393,7 +409,14 @@ def _recheck_action(
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
         try:
             inf_item = evaluate_trusted_inflight(
-                ref_item, iss_item, owner, intent_store, wl_store, config, write_log_entries=wl_entries
+                ref_item,
+                iss_item,
+                owner,
+                intent_store,
+                wl_store,
+                config,
+                write_log_entries=wl_entries,
+                verified_dup_cids=dup_cids_by_ref.get(ref_item),
             )
             inflight_by_issue[ref_item] = {
                 "exclude_cids": inf_item.partial_cids | inf_item.verified_dup_cids,

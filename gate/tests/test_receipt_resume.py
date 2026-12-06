@@ -1754,30 +1754,38 @@ class TestReceiptResume(unittest.TestCase):
             required_ci={"build": "pass", "test": "pass"},
         )
         pending_store = MergePendingStore()
-        pending_store.save(
-            issue3,
-            "3.1#1",
-            unit="3.1",
-            attempt=1,
-            repo="o/r",
-            pr_id="o/r!301",
-            expected_head="deadbeef0301",
-            expected_base_branch=expected_base,
-            status="pending",
-            detail="等待平台确认合并",
-        )
-        self.assertIsNotNone(pending_store.load(issue3, "3.1#1"))
-        backup3 = _inject_interior_corruption()
-        try:
-            rc_mg, _, err_mg = self._run_cli(["merge", "--action", f"merge:{issue3}:3.1#1"], cwd=sched_dir)
-            self.assertEqual(rc_mg, 1, err_mg)
-            self.assertIn("已损坏", err_mg)
-            self.assertIsNotNone(
-                pending_store.load(issue3, "3.1#1"),
-                "Corrupt write-log must fail closed BEFORE pending-merge settlement deletes the pending record",
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            pending_store.save(
+                issue3,
+                "3.1#1",
+                unit="3.1",
+                attempt=1,
+                repo="o/r",
+                pr_id="o/r!301",
+                expected_head="deadbeef0301",
+                expected_base_branch=expected_base,
+                status="pending",
+                detail="等待平台确认合并",
             )
-        finally:
-            self.wl_path.write_text(backup3, encoding="utf-8")
+            self.assertIsNotNone(pending_store.load(issue3, "3.1#1"))
+            backup3 = _inject_interior_corruption()
+            try:
+                rc_mg, _, err_mg = self._run_cli(["merge", "--action", f"merge:{issue3}:3.1#1"], cwd=sched_dir)
+                self.assertEqual(rc_mg, 1, err_mg)
+                self.assertIn("已损坏", err_mg)
+                self.assertIsNotNone(
+                    pending_store.load(issue3, "3.1#1"),
+                    "Corrupt write-log must fail closed BEFORE pending-merge settlement deletes the pending record",
+                )
+            finally:
+                self.wl_path.write_text(backup3, encoding="utf-8")
+
+            # After restoring a clean write-log, the SAME pending record must settle and be cleared!
+            rc_mg_ok, out_mg_ok, err_mg_ok = self._run_cli(["merge", "--action", f"merge:{issue3}:3.1#1"], cwd=sched_dir)
+            self.assertEqual(rc_mg_ok, 0, err_mg_ok)
+            mg_ok = json.loads(out_mg_ok)
+            self.assertTrue(mg_ok.get("settled_from_pending"), mg_ok)
+            self.assertIsNone(pending_store.load(issue3, "3.1#1"))
 
     def test_pr4b_external_forge_same_second_duplicate_and_single_read_consistency(self) -> None:
         from xxn_lite_loop.action_recheck import hydrate_and_fold_issue
@@ -1887,6 +1895,47 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(wl_flaky.read_calls, 1)
         self.assertTrue(hydrated_flaky["prs"]["3.1#1"].get("merge_order_unknown"), hydrated_flaky["prs"]["3.1#1"])
         self.assertTrue(len(folded_flaky.corrupted) >= 1, "Fold must agree with hydration on the same boundary read")
+
+        # Case C: Batch `cmd_status` over 2 issues reads write-log EXACTLY ONCE
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        from xxn_lite_loop.commands_partner import cmd_status
+
+        self._setup_stage_session(title="PR4B-BatchStatus2", stage="3.1")
+        wl_batch = _CountingWriteLog(self.wl_path, fail_first=False)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_bs = cmd_status(
+                argparse.Namespace(issue=None),
+                FakeForge(self.store_path),
+                self.config,
+                write_log=wl_batch,
+            )
+        self.assertEqual(rc_bs, 0)
+        self.assertGreaterEqual(len(json.loads(buf.getvalue())), 2)
+        self.assertEqual(wl_batch.read_calls, 1, "Batch cmd_status must read write-log once across all issues")
+
+    def test_pr4b_stop_fail_waiting_has_single_session_and_single_partner_entry(self) -> None:
+        sched_dir = self.home / "roles" / "调度"
+        issue_ref, binfo, work_dir = self._setup_stage_session(title="PR4B-StopFailWait", stage="3.1")
+        rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=0)
+        self.assertEqual(self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)[0], 0)
+
+        # Force host termination failure so `loop stop` records a stop-fail bell
+        forge = FakeForge(self.store_path)
+        forge.set_session(binfo["fq_key"], state="running", stop_fail=True)
+        rc_stop, out_stop, err_stop = self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)
+        self.assertEqual(rc_stop, 0, err_stop)
+        self.assertTrue(json.loads(out_stop).get("stop_fail"), out_stop)
+
+        rc_nx, out_nx, err_nx = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
+        self.assertEqual(rc_nx, 0, err_nx)
+        nx = json.loads(out_nx)
+        sess_waits = [w for w in nx["waiting"] if w.get("on") == "会话" and w.get("ref") == binfo["fq_key"]]
+        partner_waits = [w for w in nx["waiting"] if w.get("on") == "搭档" and "stop-fail:" in str(w.get("ref", ""))]
+        self.assertEqual(len(sess_waits), 1, f"Expected 1 session wait after stop-fail, got: {nx['waiting']}")
+        self.assertEqual(len(partner_waits), 1, f"Expected 1 partner wait after stop-fail, got: {nx['waiting']}")
 
 
 if __name__ == "__main__":

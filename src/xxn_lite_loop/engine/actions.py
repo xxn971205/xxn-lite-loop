@@ -350,9 +350,13 @@ def _emit_or_wait_stop(
     actions: list[dict[str, Any]],
     waiting: list[dict[str, Any]],
 ) -> bool:
-    """Emit `结束会话` action unless this attempt has an active `stop-fail` bell awaiting partner."""
+    """Emit `结束会话` action unless this attempt has an active `stop-fail` bell awaiting partner.
+
+    Stop-fail waiting entries are emitted once by `_ensure_running_sessions_in_waiting` so
+    global and unit-level checks never duplicate entries for the same brief.
+    """
+    del waiting
     if att.stop_fail_bell is not None and att.stopped is None:
-        _add_stop_fail_waiting(folded, unit_id, att, waiting)
         return False
     actions.append(_stop_session_action(folded, unit_id, att, reason=reason, trigger_refs=trigger_refs))
     return True
