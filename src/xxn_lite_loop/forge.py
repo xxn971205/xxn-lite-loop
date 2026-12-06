@@ -68,6 +68,28 @@ class ForgeAuthError(ForgeError):
         super().__init__(message, code="auth_error", retryable=False, cause=cause)
 
 
+class ForgeAuthorMismatchError(ForgeAuthError):
+    """Post-write author mismatch after a comment/note already landed on the platform (B7)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        landed_comment_id: int | None = None,
+        expected_author: str = "",
+        actual_author: str = "",
+        cause: Exception | None = None,
+    ) -> None:
+        ForgeError.__init__(self, message, code="author_mismatch", retryable=False, cause=cause)
+        if isinstance(landed_comment_id, bool):
+            raise TypeError("landed_comment_id must be int or None, not bool")
+        self.landed_comment_id: int | None = (
+            int(landed_comment_id) if landed_comment_id is not None else None
+        )
+        self.expected_author = expected_author
+        self.actual_author = actual_author
+
+
 class ForgeRateLimitError(ForgeError):
     """429 or 403 secondary rate limit (retryable; real adapters separate from auth 403)."""
 
@@ -294,3 +316,25 @@ class HostSessionStore(Protocol):
     def is_session_running_on_host(self, fq_brief_key: str) -> bool: ...
 
     def terminate_session(self, fq_brief_key: str) -> bool: ...
+
+
+class UnavailableHostSessionStore:
+    """Fail-closed HostSessionStore for real forge backends without a local host session registry."""
+
+    def __init__(self, error: str = "host session store unavailable for real forge backend") -> None:
+        self._error = error
+
+    def refresh(self) -> None:
+        return None
+
+    def query_sessions(self) -> HostSessionSnapshot:
+        return HostSessionSnapshot(trusted=False, sessions={}, error=self._error)
+
+    def get_session(self, fq_brief_key: str) -> dict[str, Any] | None:
+        return None
+
+    def is_session_running_on_host(self, fq_brief_key: str) -> bool:
+        return False
+
+    def terminate_session(self, fq_brief_key: str) -> bool:
+        return False

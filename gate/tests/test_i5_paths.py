@@ -746,10 +746,11 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
             self.assertEqual(json.loads(out)["synced"], [self.issue_ref])
 
         forge = FakeForge(self.store_path)
-        forge.update_issue(self.issue_ref, labels=["loop", "drift-sentinel"])
+        forge.update_issue(self.issue_ref, labels=["loop", "loop:drift-sentinel"])
         issue_before = forge.get_issue(self.issue_ref)
         comments_before = json.dumps(issue_before["comments"], ensure_ascii=False, sort_keys=True)
         labels_before = list(issue_before["labels"])
+        self.assertIn("loop:drift-sentinel", labels_before)
         wl_before = self.wl_path.read_text(encoding="utf-8")
 
         disallowed_dirs = (

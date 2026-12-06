@@ -23,7 +23,7 @@ from .engine import (
     render_brief_body,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
-from .pr_hydration import cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings
+from .pr_hydration import cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings, resolve_carry_over_pr
 from .receipt import cmd_receipt
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue, reconcile_issue_with_state
@@ -157,11 +157,11 @@ def cmd_brief(
         # R5-R5 & R5-R8: Branch lineage & open PR carry-over
         lineage_round, should_carry_over, prev_att_num = compute_branch_lineage(folded, unit_id, attempt)
         branch = branch_override or default_work_branch(issue, unit_id, lineage_round)
-        carried_over_pr: dict[str, Any] | None = None
-        if is_merge_unit(unit_id) and should_carry_over and prev_att_num is not None:
-            prev_pr = forge.get_pr(issue_ref, f"{unit_id}#{prev_att_num}")
-            if isinstance(prev_pr, dict) and not prev_pr.get("error") and prev_pr.get("state") == "open":
-                carried_over_pr = prev_pr
+        carried_over_pr, target_repo, prev_branch = (
+            resolve_carry_over_pr(forge, issue, issue_ref, folded, unit_id, prev_att_num, branch)
+            if (is_merge_unit(unit_id) and should_carry_over and prev_att_num is not None)
+            else (None, "", "")
+        )
 
         title, brief_body, done_when = render_brief_body(
             folded,
@@ -199,7 +199,11 @@ def cmd_brief(
             if hasattr(hstore, "register_session"):
                 hstore.register_session(f"{issue_ref}:{res['key']}")
             if carried_over_pr is not None and prev_att_num is not None:
-                forge.carry_over_pr(issue_ref, f"{unit_id}#{prev_att_num}", f"{unit_id}#{attempt}")
+                forge.carry_over_pr(
+                    issue_ref, f"{unit_id}#{prev_att_num}", f"{unit_id}#{attempt}",
+                    repo=str(carried_over_pr.get("repo") or target_repo or "") or None,
+                    branch=str(carried_over_pr.get("head_branch") or prev_branch or branch or "") or None,
+                )
             elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None:
                 try:
                     fresh_issue = forge.get_issue(issue_ref)

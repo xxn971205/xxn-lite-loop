@@ -11,6 +11,7 @@ from .forge import (
     AMBIGUOUS_PR_ERROR,
     ClosePrResult,
     ForgeAuthError,
+    ForgeAuthorMismatchError,
     ForgeConflictError,
     ForgeError,
     ForgeNetworkError,
@@ -22,6 +23,7 @@ from .forge import (
     extract_pr_repo,
     pr_identity,
 )
+from .forge_http import is_loop_label
 
 _OPTIONAL_PR_FLAGS = (
     "merge_no_effect", "close_fail", "lookup_fail",
@@ -148,7 +150,7 @@ def _build_pr_entry(
     return entry
 
 
-def _build_fault_error(rule: dict[str, Any]) -> ForgeError:
+def _build_fault_error(rule: dict[str, Any], *, landed_comment_id: int | None = None) -> ForgeError:
     err_kind = str(rule.get("error") or "forge_error")
     message = str(rule.get("message") or f"injected {err_kind} fault on {rule.get('op', 'unknown')}")
     sent = rule.get("sent")
@@ -156,6 +158,9 @@ def _build_fault_error(rule: dict[str, Any]) -> ForgeError:
         return ForgeNetworkError(message, sent=sent)
     if err_kind == "rate_limit":
         return ForgeRateLimitError(message, sent=sent)
+    if err_kind == "author_mismatch":
+        cid = rule.get("landed_comment_id") if rule.get("landed_comment_id") is not None else landed_comment_id
+        return ForgeAuthorMismatchError(message, landed_comment_id=cid, expected_author=str(rule.get("expected_author") or ""), actual_author=str(rule.get("actual_author") or ""))
     simple: dict[str, type[ForgeError]] = {
         "auth": ForgeAuthError,
         "conflict": ForgeConflictError,
@@ -208,15 +213,16 @@ class FakeForge:
         self, op: str, *, error: str = "network", sent: bool | None = None, message: str = "",
         persist_before_raise: bool = False, match_key: str | None = None,
         match_issue: str | None = None, after_calls: int = 0, remaining: int = 1,
+        expected_author: str | None = None, actual_author: str | None = None,
+        landed_comment_id: int | None = None,
     ) -> dict[str, Any]:
         rule: dict[str, Any] = {
             "op": op, "error": error, "sent": sent, "message": message,
             "persist_before_raise": persist_before_raise, "after_calls": after_calls, "remaining": remaining,
         }
-        if match_key is not None:
-            rule["match_key"] = match_key
-        if match_issue is not None:
-            rule["match_issue"] = match_issue
+        for opt_k, opt_v in (("match_key", match_key), ("match_issue", match_issue), ("expected_author", expected_author), ("actual_author", actual_author), ("landed_comment_id", landed_comment_id)):
+            if opt_v is not None:
+                rule[opt_k] = opt_v
         self.data.setdefault("faults", []).append(rule)
         self.save()
         return dict(rule)
@@ -357,9 +363,10 @@ class FakeForge:
 
         cid = self.data["next_comment_id"]
         self.data["next_comment_id"] = cid + 1
+        persisted_author = str(fault.get("actual_author") or actual_author) if (fault and fault.get("error") == "author_mismatch" and fault.get("persist_before_raise")) else actual_author
         comment = {
             "id": cid,
-            "author": actual_author,
+            "author": persisted_author,
             "body": actual_body,
             "created_at": created_at or now_iso(),
             "url": comment_url(issue["repo"], issue["number"], cid),
@@ -367,7 +374,7 @@ class FakeForge:
         issue["comments"].append(comment)
         self.save()
         if fault and fault.get("persist_before_raise"):
-            raise _build_fault_error(fault)
+            raise _build_fault_error(fault, landed_comment_id=cid)
         return comment
 
     def update_comment(self, issue_ref: str, comment_id: int, body: str) -> dict[str, Any]:
@@ -402,7 +409,7 @@ class FakeForge:
         if body is not None:
             issue["body"] = body
         if labels is not None:
-            issue["labels"] = sorted(set(labels))
+            issue["labels"] = sorted({lb for lb in issue.get("labels", []) if not is_loop_label(lb)} | {lb for lb in labels if is_loop_label(lb)})
         if state is not None:
             if state not in ("open", "closed"):
                 raise ValueError(f"invalid issue state: {state}")

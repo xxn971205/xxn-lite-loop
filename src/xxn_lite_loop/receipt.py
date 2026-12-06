@@ -14,12 +14,14 @@ from typing import Any, NoReturn
 
 from .design_doc import expected_repos_for_issue, prepare_design_submission, write_companion_file
 from .engine import evaluate_reviews_against_limit, fold_issue, is_merge_unit, review_limit_exceeded
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
+from .forge import ForgeAuthorMismatchError, ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .receipt_intent import (
     ReceiptIntentStore,
+    _format_receipt_retry_cmd,
     find_logged_terminal_receipt,
     immediate_readback_match,
     intent_body_mutated,
+    mark_author_mismatch_on_intent,
     resolve_post_settle_seconds,
     settle_pending_intent,
     verify_intent_body_integrity,
@@ -55,6 +57,7 @@ from .write_ops import (
     _resolve_write_log,
     _try_nonfatal_sync,
     format_void_recovery,
+    raise_stage_b_author_mismatch_error,
     raise_stage_b_partial_remote_error,
     record_entry,
 )
@@ -80,22 +83,6 @@ class _PlannedBundle:
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _format_receipt_retry_cmd(args: argparse.Namespace) -> str:
-    """Format a POSIX shell-quoted `loop receipt` retry command with shlex.quote and `--refs` passthrough."""
-    parts = ["loop", "receipt", "--brief", shlex.quote(str(args.brief)), "--file", shlex.quote(str(args.file))]
-    if getattr(args, "design_file", None):
-        parts.extend(["--design-file", shlex.quote(str(args.design_file))])
-    if getattr(args, "max_chars", None) is not None:
-        parts.extend(["--max-chars", str(args.max_chars)])
-    if getattr(args, "detail_link", None):
-        parts.extend(["--detail-link", shlex.quote(str(args.detail_link))])
-    if getattr(args, "companion_out", None):
-        parts.extend(["--companion-out", shlex.quote(str(args.companion_out))])
-    if getattr(args, "refs", None):
-        parts.extend(["--refs", shlex.quote(str(args.refs))])
-    return " ".join(parts)
 
 
 def _compute_bundle_digest(
@@ -585,6 +572,12 @@ def cmd_receipt(
                 raise_stage_b_partial_remote_error(issue_ref, pre_landed, exc, mutated_body=pre_body_mutated, recovery_override=body_rec)
             issue, intent = settle_res.issue, settle_res.intent
             resend_ready_keys = set(settle_res.resend_allowed_keys)
+            if settle_res.author_mismatch_items:
+                bad_cids = sorted({int(x["comment_id"]) for x in settle_res.author_mismatch_items})
+                raise_stage_b_author_mismatch_error(
+                    issue_ref, f"阶段 B 结算在途回执检测到作者不符的已落盘评论 {bad_cids}，拒绝重发，请先作废后重试",
+                    bad_comment_ids=bad_cids, details={"author_mismatch_items": settle_res.author_mismatch_items},
+                )
             if settle_res.exhausted_resend_keys:
                 raise CommitStageError(
                     f"在途回执项 {settle_res.exhausted_resend_keys} 已重发一次仍未在平台确认，停止自动重发，请人工核查平台评论",
@@ -870,7 +863,17 @@ def cmd_receipt(
 
             posted_comment: dict[str, Any] | None = None
             try:
-                posted_comment = forge.add_comment(issue_ref, owner, rendered)
+                posted_comment = forge.add_comment(issue_ref, rendered, author=owner)
+            except ForgeAuthorMismatchError as exc:
+                cid = mark_author_mismatch_on_intent(intent_store, intent, item, landed_comment_id=exc.landed_comment_id, error_text=str(exc))
+                if cid is not None and cid not in landed_cids:
+                    landed_cids.append(cid)
+                bad_cids = [cid] if cid is not None else []
+                raise_stage_b_author_mismatch_error(
+                    issue_ref, f"阶段 B 发送 {key} 后检测到平台返回作者与 owner 不符：{exc}",
+                    bad_comment_ids=bad_cids, landed_comment_ids=landed_cids,
+                    details={"state": item["state"], "key": key, "author_mismatch_comment_ids": bad_cids, "mutated_body": mutated_body}, cause=exc,
+                )
             except ForgeNetworkError as exc:
                 if exc.sent is False:
                     if orig_state == "delivery_unknown":
