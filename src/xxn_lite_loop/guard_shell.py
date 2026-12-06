@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import shlex
 from collections.abc import Sequence
+
+from .paths import is_windows_style_path
 
 _PS_ENCODED_FLAGS = frozenset({"ec"} | {"encodedcommand"[:k] for k in range(1, len("encodedcommand") + 1)})
 _PS_COMMAND_FLAGS = frozenset({"command"[:k] for k in range(1, len("command") + 1)})
@@ -101,16 +104,72 @@ def _normalize_exe_name(token: str) -> str:
     return base
 
 
-def _tokenize_segment(seg: str) -> list[str]:
-    try:
-        return shlex.split(seg, posix=True)
-    except ValueError:
-        return seg.split()
+def _tokenize_quote_aware(seg: str, *, allow_posix_quote_escape: bool) -> list[str]:
+    """Quote-aware tokenizer that preserves Windows backslashes in paths."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    has_token = False
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_quote:
+            if allow_posix_quote_escape and in_quote == '"' and ch == "\\" and i + 1 < n and seg[i + 1] == '"':
+                buf.append('"')
+                i += 2
+                continue
+            if ch == in_quote:
+                if not allow_posix_quote_escape and in_quote == "'" and i + 1 < n and seg[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_quote = None
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if allow_posix_quote_escape and ch == "\\" and i + 1 < n and seg[i + 1] in ('"', "'", " ", "\t"):
+            buf.append(seg[i + 1])
+            has_token = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            has_token = True
+            i += 1
+            continue
+        if ch.isspace():
+            if has_token:
+                tokens.append("".join(buf))
+                buf = []
+                has_token = False
+            i += 1
+            continue
+        buf.append(ch)
+        has_token = True
+        i += 1
+    if has_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _tokenize_segment(seg: str, shell: str = "auto") -> list[str]:
+    if shell in ("powershell", "cmd"):
+        return _tokenize_quote_aware(seg, allow_posix_quote_escape=False)
+    if shell == "posix":
+        try:
+            return shlex.split(seg, posix=True)
+        except ValueError:
+            return seg.split()
+    return _tokenize_quote_aware(seg, allow_posix_quote_escape=True)
 
 
 def resolve_relative_dir(base_cwd: str | None, target: str) -> str:
-    if os.path.isabs(target) or re.match(r"^[A-Za-z]:[\\/]", target):
+    if is_windows_style_path(target) or os.path.isabs(target):
         return target
+    if base_cwd and is_windows_style_path(base_cwd):
+        return ntpath.normpath(ntpath.join(base_cwd, target))
     return os.path.normpath(os.path.join(base_cwd if base_cwd else os.getcwd(), target))
 
 
@@ -194,6 +253,8 @@ def unwrap_env_tokens(
     tokens: Sequence[str],
     cur_cwd: str | None,
     cur_git_dir: str | None,
+    *,
+    env_out: dict[str, str] | None = None,
 ) -> tuple[list[str], str | None, str | None]:
     j, injected = 1, []
     while j < len(tokens):
@@ -201,11 +262,19 @@ def unwrap_env_tokens(
         if tok == "--":
             j += 1
             break
-        if tok in {"-i", "--ignore-environment", "-0", "--null", "-v", "--debug"}:
+        if tok in {"-i", "--ignore-environment"}:
+            if env_out is not None:
+                env_out.clear()
+            j += 1
+        elif tok in {"-0", "--null", "-v", "--debug"}:
             j += 1
         elif tok in {"-u", "--unset"}:
+            if j + 1 < len(tokens) and env_out is not None:
+                env_out.pop(tokens[j + 1], None)
             j += 2 if j + 1 < len(tokens) else 1
         elif tok.startswith("--unset=") or (tok.startswith("-u") and len(tok) > 2):
+            if env_out is not None:
+                env_out.pop(tok.split("=", 1)[1] if tok.startswith("--unset=") else tok[2:], None)
             j += 1
         elif tok in {"-C", "--chdir"}:
             if j + 1 < len(tokens):
@@ -226,6 +295,8 @@ def unwrap_env_tokens(
             j += 1
         elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             k, _, v = tok.partition("=")
+            if env_out is not None:
+                env_out[k] = v
             if k == "GIT_DIR" and v:
                 cur_git_dir = v
             j += 1

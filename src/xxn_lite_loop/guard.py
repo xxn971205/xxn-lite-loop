@@ -19,8 +19,11 @@ from .guard_http import (
     _HTTP_CLIENT_EXES,
     collect_forge_hosts,
     evaluate_forge_cli,
+    extract_host_from_url,
+    is_loopback_host,
     is_platform_http_url,
     parse_http_client_command,
+    parse_http_client_requests,
 )
 from .guard_shell import (
     _deescape_shell_text,
@@ -58,6 +61,7 @@ __all__ = [
     "_split_shell_segments",
     "_tokenize_segment",
     "cmd_guard",
+    "discover_forge_hosts",
     "evaluate_guard_command",
     "hook_script_paths",
     "resolve_git_context",
@@ -162,7 +166,7 @@ def resolve_guard_scope(
     if "XXN_LOOP_SESSION_ROOT" in env_map:
         norm, key = _normalize_explicit_session_root(env_map["XXN_LOOP_SESSION_ROOT"], "XXN_LOOP_SESSION_ROOT")
         explicit.append(("env", norm, key))
-    if stdin_has_session_root and stdin_session_root is not None:
+    if stdin_has_session_root:
         norm, key = _normalize_explicit_session_root(stdin_session_root, "stdin.session_root")
         explicit.append(("stdin", norm, key))
 
@@ -273,18 +277,62 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
     return True, "放行", ""
 
 
+def discover_forge_hosts(
+    *,
+    cwd: str | None = None,
+    session_root: str | None = None,
+    env_git_dir: str | None = None,
+    git_context_resolver: Callable[..., GitContext] | None = None,
+    extra_forge_hosts: Collection[str] | None = None,
+    config_path: str | Path | None = None,
+) -> frozenset[str]:
+    """Merge read-only forge hosts from built-ins, env, config, cwd repo, and session_root repo(s)."""
+    remote_hosts: set[str] = set()
+    resolver = git_context_resolver or resolve_git_context
+    seen_dirs: dict[str, GitContext] = {}
+
+    def _query_dir(target_dir: str | None, git_dir: str | None) -> GitContext:
+        key = f"{target_dir or ''}|{git_dir or ''}"
+        if key in seen_dirs:
+            return seen_dirs[key]
+        ctx = resolver(target_dir, git_dir, None)
+        seen_dirs[key] = ctx
+        remote_hosts.update(ctx.remote_hosts)
+        return ctx
+
+    _query_dir(cwd, env_git_dir)
+    if session_root:
+        sr_ctx = _query_dir(session_root, None)
+        if not sr_ctx.is_git_repo and os.path.isdir(session_root):
+            try:
+                children = sorted(Path(session_root).iterdir(), key=lambda p: p.name)
+            except OSError:
+                children = []
+            for child in children:
+                if child.is_dir() and (child / ".git").exists():
+                    _query_dir(str(child), None)
+
+    return collect_forge_hosts(
+        remote_hosts=remote_hosts,
+        extra_forge_hosts=extra_forge_hosts,
+        config_path=config_path,
+    )
+
+
 @dataclass(frozen=True)
 class _EvalCtx:
     role: str | None
     unit_id: str | None
     shell: str
     cwd: str | None
+    session_root: str | None
     env_git_dir: str | None
     depth: int
     git_context_resolver: Callable[..., GitContext] | None
     extra_forge_hosts: Collection[str] | None
     extra_protected_branches: Collection[str] | None
     config_path: str | Path | None
+    env_overrides: tuple[tuple[str, str], ...] = ()
 
     def next(
         self,
@@ -292,6 +340,7 @@ class _EvalCtx:
         shell: str | None = None,
         cwd: str | None = None,
         env_git_dir: str | None = None,
+        env_overrides: tuple[tuple[str, str], ...] | None = None,
         inc_depth: bool = True,
     ) -> _EvalCtx:
         return _EvalCtx(
@@ -299,12 +348,14 @@ class _EvalCtx:
             unit_id=self.unit_id,
             shell=self.shell if shell is None else shell,
             cwd=self.cwd if cwd is None else cwd,
+            session_root=self.session_root,
             env_git_dir=self.env_git_dir if env_git_dir is None else env_git_dir,
             depth=self.depth + (1 if inc_depth else 0),
             git_context_resolver=self.git_context_resolver,
             extra_forge_hosts=self.extra_forge_hosts,
             extra_protected_branches=self.extra_protected_branches,
             config_path=self.config_path,
+            env_overrides=self.env_overrides if env_overrides is None else env_overrides,
         )
 
 
@@ -315,16 +366,19 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return True, "放行", ""
 
     idx, env_git_dir = 0, ctx.env_git_dir
+    extra_env = dict(ctx.env_overrides)
     while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
         k, _, v = tokens[idx].partition("=")
+        extra_env[k] = v
         if k == "GIT_DIR" and v:
             env_git_dir = v
         idx += 1
     if idx >= len(tokens):
         return True, "放行", ""
     tokens = tokens[idx:]
-    if env_git_dir != ctx.env_git_dir:
-        ctx = ctx.next(env_git_dir=env_git_dir, inc_depth=False)
+    new_overrides = tuple(extra_env.items())
+    if env_git_dir != ctx.env_git_dir or new_overrides != ctx.env_overrides:
+        ctx = ctx.next(env_git_dir=env_git_dir, env_overrides=new_overrides, inc_depth=False)
     exe = _normalize_exe_name(tokens[0])
 
     if exe == "eval":
@@ -349,8 +403,12 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return _evaluate_tokens(rest, ctx.next())
 
     if exe == "env":
-        rest, cur_cwd, cur_git_dir = unwrap_env_tokens(tokens, ctx.cwd, ctx.env_git_dir)
-        return _evaluate_tokens(rest, ctx.next(cwd=cur_cwd, env_git_dir=cur_git_dir))
+        env_extra = dict(ctx.env_overrides)
+        rest, cur_cwd, cur_git_dir = unwrap_env_tokens(tokens, ctx.cwd, ctx.env_git_dir, env_out=env_extra)
+        return _evaluate_tokens(
+            rest,
+            ctx.next(cwd=cur_cwd, env_git_dir=cur_git_dir, env_overrides=tuple(env_extra.items())),
+        )
 
     if exe == "command":
         j = 1
@@ -436,29 +494,34 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return _evaluate_loop_cli(tokens, sub_idx, ctx.role) if sub_idx is not None else (True, "放行", "")
 
     if exe in _HTTP_CLIENT_EXES:
-        method, is_write, urls = parse_http_client_command(exe, tokens)
-        if not is_write:
-            return True, "放行", ""
-        if ctx.role == "跟进":
-            return False, f"跟进会话禁止执行写 HTTP 请求（{exe} {method}）", "跟进会话严禁写环境数据或直连写平台接口，只允许只读排查"
-        base_hosts = collect_forge_hosts(extra_forge_hosts=ctx.extra_forge_hosts, config_path=ctx.config_path)
-        if any(is_platform_http_url(u, base_hosts) for u in urls):
-            return False, f"拦截直连托管平台写 HTTP 请求（{exe} {method}）", "请勿直连托管平台 API，改用对应 loop 命令"
-        if urls:
-            resolver = ctx.git_context_resolver or resolve_git_context
-            git_ctx = resolver(ctx.cwd, ctx.env_git_dir, None)
-            if git_ctx.remote_hosts:
-                all_hosts = collect_forge_hosts(
-                    remote_hosts=git_ctx.remote_hosts,
-                    extra_forge_hosts=ctx.extra_forge_hosts,
-                    config_path=ctx.config_path,
-                )
-                if any(is_platform_http_url(u, all_hosts) for u in urls):
+        base_hosts: frozenset[str] | None = None
+        all_hosts: frozenset[str] | None = None
+        for method, is_write, urls in parse_http_client_requests(exe, tokens):
+            if not is_write:
+                continue
+            if ctx.role == "跟进":
+                return False, f"跟进会话禁止执行写 HTTP 请求（{exe} {method}）", "跟进会话严禁写环境数据或直连写平台接口，只允许只读排查"
+            if base_hosts is None:
+                base_hosts = collect_forge_hosts(extra_forge_hosts=ctx.extra_forge_hosts, config_path=ctx.config_path)
+            if any(is_platform_http_url(u, base_hosts) for u in urls):
+                return False, f"拦截直连托管平台写 HTTP 请求（{exe} {method}）", "请勿直连托管平台 API，改用对应 loop 命令"
+            non_loopback_urls = [u for u in urls if not is_loopback_host(extract_host_from_url(u))]
+            if non_loopback_urls:
+                if all_hosts is None:
+                    all_hosts = discover_forge_hosts(
+                        cwd=ctx.cwd,
+                        session_root=ctx.session_root,
+                        env_git_dir=ctx.env_git_dir,
+                        git_context_resolver=ctx.git_context_resolver,
+                        extra_forge_hosts=ctx.extra_forge_hosts,
+                        config_path=ctx.config_path,
+                    )
+                if any(is_platform_http_url(u, all_hosts) for u in non_loopback_urls):
                     return False, f"拦截直连托管平台写 HTTP 请求（{exe} {method}）", "请勿直连托管平台 API，改用对应 loop 命令"
         return True, "放行", ""
 
     if exe in {"gh", "glab"}:
-        return evaluate_forge_cli(exe, tokens)
+        return evaluate_forge_cli(exe, tokens, role=ctx.role)
 
     if exe == "git":
         return evaluate_git_command(
@@ -468,6 +531,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
             env_git_dir=ctx.env_git_dir,
             git_context_resolver=ctx.git_context_resolver,
             extra_protected_branches=ctx.extra_protected_branches,
+            env_overrides=dict(ctx.env_overrides) if ctx.env_overrides else None,
         )
 
     if exe == "loop":
@@ -499,7 +563,7 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
                 return False, reason, hint
             continue
 
-        tokens = _tokenize_segment(seg)
+        tokens = _tokenize_segment(seg, cur_ctx.shell)
         if not tokens:
             continue
 
@@ -522,6 +586,7 @@ def evaluate_guard_command(
     shell: str = "auto",
     *,
     cwd: str | None = None,
+    session_root: str | None = None,
     git_context_resolver: Callable[..., GitContext] | None = None,
     extra_forge_hosts: Collection[str] | None = None,
     extra_protected_branches: Collection[str] | None = None,
@@ -533,6 +598,7 @@ def evaluate_guard_command(
         unit_id=unit_id,
         shell=shell,
         cwd=cwd,
+        session_root=session_root if session_root is not None else cwd,
         env_git_dir=None,
         depth=0,
         git_context_resolver=git_context_resolver,
@@ -630,6 +696,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
         scope.unit_id,
         shell=eff_shell,
         cwd=eval_cwd,
+        session_root=scope.effective_root,
         config_path=getattr(args, "config", None),
     )
     decision = GuardDecision(

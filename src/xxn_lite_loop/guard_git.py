@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import subprocess
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from .guard_http import extract_host_from_url, is_loopback_host
+from .paths import is_windows_style_path
 from .schema import AUTO_CLOSE_RE
 
 _GIT_GLOBAL_VALUE_OPTS = frozenset(
@@ -23,7 +25,7 @@ _GIT_GLOBAL_BOOL_OPTS = frozenset({
 _GIT_FOLLOW_READONLY_SUBCMDS = frozenset({
     "status", "log", "diff", "show", "rev-parse", "rev-list", "describe",
     "ls-files", "ls-tree", "cat-file", "blame", "shortlog", "merge-base",
-    "grep", "reflog", "name-rev", "for-each-ref", "count-objects",
+    "grep", "name-rev", "for-each-ref", "count-objects",
 })
 
 
@@ -39,6 +41,7 @@ class GitContext:
     push_default: str | None = None
     resolved_push_target: str | None = None
     remote_hosts: tuple[str, ...] = ()
+    config_query_failed: bool = False
 
 
 def parse_git_bool(raw: str | None) -> bool | None:
@@ -64,8 +67,10 @@ def _split_git_config_key(key: str) -> tuple[str, str | None, str] | None:
 
 
 def _join_dir(base: str | None, target: str) -> str:
-    if os.path.isabs(target) or re.match(r"^[A-Za-z]:[\\/]", target):
+    if is_windows_style_path(target) or os.path.isabs(target):
         return target
+    if base and is_windows_style_path(base):
+        return ntpath.normpath(ntpath.join(base, target))
     origin = base if base else os.getcwd()
     return os.path.normpath(os.path.join(origin, target))
 
@@ -74,15 +79,29 @@ def _strip_refs_heads(ref: str) -> str:
     return ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
 
 
+def _apply_config_env(raw: str, env_map: Mapping[str, str], inline_configs: list[tuple[str, str]]) -> bool:
+    key, sep, envvar = raw.partition("=")
+    if not sep or not key.strip() or not envvar.strip():
+        return False
+    if envvar not in env_map:
+        return False
+    inline_configs.append((key, env_map[envvar]))
+    return True
+
+
 def parse_git_global_options(
     tokens: Sequence[str],
     *,
     base_cwd: str | None = None,
-) -> tuple[int, str | None, str | None, list[tuple[str, str]]]:
+    env_overrides: Mapping[str, str] | None = None,
+) -> tuple[int, str | None, str | None, list[tuple[str, str]], bool, bool]:
     """Parse `git` global options before the subcommand."""
     repo_dir = base_cwd
     explicit_git_dir: str | None = None
     inline_configs: list[tuple[str, str]] = []
+    inline_config_error = False
+    has_explicit_repo_target = False
+    env_map: Mapping[str, str] = {**os.environ, **env_overrides} if env_overrides else os.environ
     i, n = 1, len(tokens)
     while i < n:
         tok = tokens[i]
@@ -92,13 +111,13 @@ def parse_git_global_options(
         if not tok.startswith("-") or tok == "-":
             break
         if tok == "-C":
+            has_explicit_repo_target = True
             if i + 1 < n:
                 repo_dir = _join_dir(repo_dir, tokens[i + 1])
-                i += 2
-            else:
-                i += 1
+            i += 2 if i + 1 < n else 1
             continue
         if tok.startswith("-C") and len(tok) > 2:
+            has_explicit_repo_target = True
             repo_dir = _join_dir(repo_dir, tok[2:])
             i += 1
             continue
@@ -106,9 +125,7 @@ def parse_git_global_options(
             if i + 1 < n:
                 k, sep, v = tokens[i + 1].partition("=")
                 inline_configs.append((k, v if sep else "true"))
-                i += 2
-            else:
-                i += 1
+            i += 2 if i + 1 < n else 1
             continue
         if tok.startswith("-c") and len(tok) > 2:
             k, sep, v = tok[2:].partition("=")
@@ -116,29 +133,36 @@ def parse_git_global_options(
             i += 1
             continue
         if tok in _GIT_GLOBAL_VALUE_OPTS:
+            if tok == "--git-dir":
+                has_explicit_repo_target = True
             if i + 1 < n:
                 if tok == "--git-dir":
                     explicit_git_dir = tokens[i + 1]
+                elif tok == "--config-env" and not _apply_config_env(tokens[i + 1], env_map, inline_configs):
+                    inline_config_error = True
                 i += 2
             else:
+                inline_config_error = inline_config_error or tok == "--config-env"
                 i += 1
             continue
         matched_eq = False
         for opt in (*_GIT_GLOBAL_VALUE_OPTS, "--exec-path", "--list-cmds"):
             prefix = f"{opt}="
             if tok.startswith(prefix):
+                val = tok[len(prefix) :]
                 if opt == "--git-dir":
-                    explicit_git_dir = tok[len(prefix) :]
+                    has_explicit_repo_target, explicit_git_dir = True, val
+                elif opt == "--config-env" and not _apply_config_env(val, env_map, inline_configs):
+                    inline_config_error = True
                 i += 1
                 matched_eq = True
                 break
-        if matched_eq:
-            continue
-        if tok in _GIT_GLOBAL_BOOL_OPTS or tok == "--exec-path":
-            i += 1
+        if matched_eq or tok in _GIT_GLOBAL_BOOL_OPTS or tok == "--exec-path":
+            if not matched_eq:
+                i += 1
             continue
         i += 1
-    return i, repo_dir, explicit_git_dir, inline_configs
+    return i, repo_dir, explicit_git_dir, inline_configs, inline_config_error, has_explicit_repo_target
 
 
 def _run_git_readonly(
@@ -146,7 +170,7 @@ def _run_git_readonly(
     *,
     repo_dir: str | None,
     explicit_git_dir: str | None,
-) -> tuple[int, str]:
+) -> tuple[int, str, str]:
     cmd = ["git"]
     if explicit_git_dir:
         cmd.extend(["--git-dir", explicit_git_dir])
@@ -156,12 +180,14 @@ def _run_git_readonly(
     if repo_dir:
         if os.path.isdir(repo_dir):
             run_cwd = repo_dir
-        elif not explicit_git_dir:
-            return -1, ""
+        else:
+            return -1, "", f"directory not found: {repo_dir}"
 
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
-    if not explicit_git_dir and repo_dir:
+    env["LC_MESSAGES"] = "C"
+    env["LANGUAGE"] = "C"
+    if explicit_git_dir:
         for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
             env.pop(k, None)
 
@@ -177,9 +203,9 @@ def _run_git_readonly(
             timeout=3,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return -1, ""
-    return proc.returncode, proc.stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return -1, "", str(exc)
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def _resolve_implicit_target(
@@ -219,24 +245,59 @@ def _resolve_implicit_target(
     return None
 
 
+def _extract_inline_remote_overrides(
+    inline_configs: Sequence[tuple[str, str]],
+    current_branch: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    branch_push_remote: str | None = None
+    push_default_remote: str | None = None
+    branch_remote: str | None = None
+    for raw_k, raw_v in inline_configs:
+        parsed = _split_git_config_key(raw_k)
+        if not parsed:
+            continue
+        sec, sub, var = parsed
+        val = raw_v.strip()
+        if not val:
+            continue
+        if sec == "remote" and sub is None and var == "pushdefault":
+            push_default_remote = val
+        elif sec == "branch" and current_branch and sub == current_branch:
+            if var == "pushremote":
+                branch_push_remote = val
+            elif var == "remote":
+                branch_remote = val
+    return branch_push_remote, push_default_remote, branch_remote
+
+
 def resolve_git_context(
     repo_dir: str | None,
     explicit_git_dir: str | None = None,
     remote_hint: str | None = None,
+    *,
+    inline_configs: Sequence[tuple[str, str]] = (),
 ) -> GitContext:
     """Strictly read-only query of local Git repository config and push target metadata."""
-    rc_dir, _ = _run_git_readonly(["rev-parse", "--git-dir"], repo_dir=repo_dir, explicit_git_dir=explicit_git_dir)
+    rc_dir, _, err_dir = _run_git_readonly(["rev-parse", "--git-dir"], repo_dir=repo_dir, explicit_git_dir=explicit_git_dir)
     if rc_dir != 0:
-        return GitContext(is_git_repo=False)
+        if rc_dir == 128 and "not a git repository" in err_dir.lower():
+            return GitContext(is_git_repo=False, config_query_failed=False)
+        return GitContext(is_git_repo=False, config_query_failed=True)
 
-    rc_br, out_br = _run_git_readonly(
+    query_failed = False
+
+    rc_br, out_br, _ = _run_git_readonly(
         ["symbolic-ref", "--quiet", "--short", "HEAD"], repo_dir=repo_dir, explicit_git_dir=explicit_git_dir
     )
+    if rc_br not in (0, 1):
+        query_failed = True
     current_branch = out_br.strip() if rc_br == 0 and out_br.strip() else None
 
     hosts: set[str] = set()
-    rc_rem, out_rem = _run_git_readonly(["remote", "-v"], repo_dir=repo_dir, explicit_git_dir=explicit_git_dir)
-    if rc_rem == 0:
+    rc_rem, out_rem, _ = _run_git_readonly(["remote", "-v"], repo_dir=repo_dir, explicit_git_dir=explicit_git_dir)
+    if rc_rem != 0:
+        query_failed = True
+    else:
         for line in out_rem.splitlines():
             parts = line.split()
             if len(parts) >= 2:
@@ -249,8 +310,12 @@ def resolve_git_context(
             hosts.add(h_hint)
 
     def _cfg_get(key: str, *, bool_mode: bool = False) -> str | None:
+        nonlocal query_failed
         args = ["config", "--bool", "--get", key] if bool_mode else ["config", "--get", key]
-        rc_c, out_c = _run_git_readonly(args, repo_dir=repo_dir, explicit_git_dir=explicit_git_dir)
+        rc_c, out_c, _ = _run_git_readonly(args, repo_dir=repo_dir, explicit_git_dir=explicit_git_dir)
+        if rc_c not in (0, 1):
+            query_failed = True
+            return None
         return out_c.strip() if rc_c == 0 else None
 
     branch_push_remote = _cfg_get(f"branch.{current_branch}.pushRemote") if current_branch else None
@@ -258,16 +323,37 @@ def resolve_git_context(
     branch_remote = _cfg_get(f"branch.{current_branch}.remote") if current_branch else None
     branch_merge = _cfg_get(f"branch.{current_branch}.merge") if current_branch else None
 
-    has_triangular = bool(branch_push_remote or global_push_default_remote)
-    effective_remote = remote_hint or branch_push_remote or global_push_default_remote or branch_remote or "origin"
+    in_bpr, in_pdr, in_br = _extract_inline_remote_overrides(inline_configs, current_branch)
+    eff_bpr = in_bpr if in_bpr is not None else branch_push_remote
+    eff_pdr = in_pdr if in_pdr is not None else global_push_default_remote
+    eff_br = in_br if in_br is not None else branch_remote
+
+    has_triangular = bool(eff_bpr or eff_pdr)
+    effective_remote = remote_hint or eff_bpr or eff_pdr or eff_br
+    if not effective_remote:
+        rc_rl, out_rl, _ = _run_git_readonly(["remote"], repo_dir=repo_dir, explicit_git_dir=explicit_git_dir)
+        if rc_rl != 0:
+            query_failed = True
+            effective_remote = "origin"
+        else:
+            configured_remotes = [line.strip() for line in out_rl.splitlines() if line.strip()]
+            if "origin" in configured_remotes:
+                effective_remote = "origin"
+            elif len(configured_remotes) == 1:
+                effective_remote = configured_remotes[0]
+            else:
+                effective_remote = "origin"
 
     default_branch: str | None = None
     for cand_remote in dict.fromkeys(r for r in (effective_remote, "origin") if r):
-        rc_dh, out_dh = _run_git_readonly(
+        rc_dh, out_dh, _ = _run_git_readonly(
             ["symbolic-ref", "--quiet", "--short", f"refs/remotes/{cand_remote}/HEAD"],
             repo_dir=repo_dir,
             explicit_git_dir=explicit_git_dir,
         )
+        if rc_dh not in (0, 1):
+            query_failed = True
+            continue
         if rc_dh == 0 and out_dh.strip():
             raw_dh = out_dh.strip()
             prefix = f"{cand_remote}/"
@@ -277,11 +363,13 @@ def resolve_git_context(
     mirror_val = parse_git_bool(_cfg_get(f"remote.{effective_remote}.mirror", bool_mode=True))
     follow_tags_val = parse_git_bool(_cfg_get("push.followTags", bool_mode=True))
 
-    rc_rp, out_rp = _run_git_readonly(
+    rc_rp, out_rp, _ = _run_git_readonly(
         ["config", "--get-all", f"remote.{effective_remote}.push"],
         repo_dir=repo_dir,
         explicit_git_dir=explicit_git_dir,
     )
+    if rc_rp not in (0, 1):
+        query_failed = True
     remote_push_refspecs = tuple(line.strip() for line in out_rp.splitlines() if line.strip()) if rc_rp == 0 else ()
 
     push_default_raw = _cfg_get("push.default")
@@ -293,16 +381,18 @@ def resolve_git_context(
         remote_hint=remote_hint,
         push_default=push_default,
         branch_merge=branch_merge,
-        branch_remote=branch_remote,
+        branch_remote=eff_br,
         has_triangular_push_remote=has_triangular,
     )
     if resolved_target is None and current_branch and (push_default or "simple") not in {"matching", "nothing"}:
-        rc_p, out_p = _run_git_readonly(
+        rc_p, out_p, _ = _run_git_readonly(
             ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}"],
             repo_dir=repo_dir,
             explicit_git_dir=explicit_git_dir,
         )
-        if rc_p == 0 and out_p.strip():
+        if rc_p == -1:
+            query_failed = True
+        elif rc_p == 0 and out_p.strip():
             push_ref = out_p.strip()
             prefix = f"{effective_remote}/"
             if push_ref.startswith(prefix):
@@ -321,6 +411,7 @@ def resolve_git_context(
         push_default=push_default,
         resolved_push_target=resolved_target,
         remote_hosts=tuple(sorted(hosts)),
+        config_query_failed=query_failed,
     )
 
 
@@ -329,8 +420,9 @@ def apply_inline_git_configs(
     inline_configs: Sequence[tuple[str, str]],
     *,
     remote_hint: str | None = None,
+    resolve_remote: bool = True,
 ) -> GitContext:
-    """Overlay inline `git -c key=value` overrides onto a resolved GitContext."""
+    """Overlay inline `git -c` / `--config-env` overrides onto a resolved GitContext."""
     if not inline_configs:
         return ctx
 
@@ -341,19 +433,14 @@ def apply_inline_git_configs(
     push_default = ctx.push_default
     resolved_target = ctx.resolved_push_target
     hosts = set(ctx.remote_hosts)
+    config_query_failed = ctx.config_query_failed
     inline_branch_merge: str | None = None
     inline_push_default_changed = False
 
-    if not remote_hint:
-        for raw_k, raw_v in inline_configs:
-            parsed = _split_git_config_key(raw_k)
-            if not parsed:
-                continue
-            sec, sub, var = parsed
-            if sec == "remote" and sub is None and var == "pushdefault" and raw_v.strip():
-                remote = raw_v.strip()
-            elif sec == "branch" and ctx.current_branch and sub == ctx.current_branch and var in {"pushremote", "remote"} and raw_v.strip():
-                remote = raw_v.strip()
+    if resolve_remote and not remote_hint:
+        in_bpr, in_pdr, in_br = _extract_inline_remote_overrides(inline_configs, ctx.current_branch)
+        if in_bpr or in_pdr or in_br:
+            remote = in_bpr or in_pdr or in_br or remote
 
     for raw_k, raw_v in inline_configs:
         parsed = _split_git_config_key(raw_k)
@@ -362,11 +449,15 @@ def apply_inline_git_configs(
         sec, sub, var = parsed
         if sec == "remote" and sub == remote and var == "mirror":
             b = parse_git_bool(raw_v)
-            if b is not None:
+            if b is None:
+                config_query_failed = True
+            else:
                 remote_mirror = b
         elif sec == "push" and sub is None and var == "followtags":
             b = parse_git_bool(raw_v)
-            if b is not None:
+            if b is None:
+                config_query_failed = True
+            else:
                 push_follow_tags = b
         elif sec == "remote" and sub == remote and var == "push":
             remote_push_refspecs.append(raw_v.strip())
@@ -398,6 +489,7 @@ def apply_inline_git_configs(
         push_default=push_default,
         resolved_push_target=resolved_target,
         remote_hosts=tuple(sorted(hosts)),
+        config_query_failed=config_query_failed,
     )
 
 
@@ -483,31 +575,76 @@ def _is_git_follow_conditional_readonly(sub: str, args: Sequence[str]) -> bool:
             return all(t in {"-v", "--verbose"} for t in args)
         return non_flags[0].lower() in {"show", "get-url"}
 
-    if sub == "config":
-        write_flags = {"--add", "--replace-all", "--unset", "--unset-all", "--rename-section", "--remove-section", "-e", "--edit"}
-        ro_flags = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
-        info_flags = {"--show-origin", "--show-scope"}
-        has_ro, has_info, positionals, i = False, False, [], 0
+    if sub == "reflog":
+        reflog_write_subs = {"expire", "delete", "drop"}
+        value_opts = {
+            "-n", "--max-count", "--skip", "--since", "--after",
+            "--until", "--before", "--format", "--pretty", "--grep",
+        }
+        i = 0
         while i < len(args):
             tok = args[i]
-            if tok in write_flags:
-                return False
-            if tok in ro_flags or tok.startswith("--get-"):
-                has_ro = True
-                i += 1
-                continue
-            if tok in info_flags:
-                has_info = True
-                i += 1
-                continue
-            if tok in {"-f", "--file", "--blob"}:
+            if tok == "--":
+                return True
+            if tok in value_opts:
                 i += 2 if i + 1 < len(args) else 1
                 continue
             if tok.startswith("-"):
                 i += 1
                 continue
+            tl = tok.lower()
+            if tl in reflog_write_subs:
+                return False
+            return True
+        return True
+
+    if sub == "config":
+        write_flags = {
+            "--set", "--add", "--replace-all", "--unset", "--unset-all",
+            "--rename-section", "--remove-section", "-e", "--edit",
+        }
+        ro_flags = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
+        info_flags = {"--show-origin", "--show-scope"}
+        val_opts = {"-f", "--file", "--blob", "--type", "--default", "--value"}
+        write_subcmds = {"set", "unset", "rename-section", "remove-section", "edit"}
+        ro_subcmds = {"get", "list"}
+        has_ro, has_info, positionals, i, end_opts = False, False, [], 0, False
+        first_pre_dd_pos: str | None = None
+        while i < len(args):
+            tok = args[i]
+            if not end_opts and tok == "--":
+                end_opts = True
+                i += 1
+                continue
+            if not end_opts:
+                if tok in write_flags or any(tok.startswith(f"{f}=") for f in write_flags if f.startswith("--")):
+                    return False
+                if tok in ro_flags or tok.startswith("--get-"):
+                    has_ro = True
+                    i += 1
+                    continue
+                if tok in info_flags:
+                    has_info = True
+                    i += 1
+                    continue
+                if tok in val_opts:
+                    i += 2 if i + 1 < len(args) else 1
+                    continue
+                if tok.startswith("-"):
+                    if not tok.startswith("--") and "e" in tok[1:]:
+                        return False
+                    if not tok.startswith("--") and "l" in tok[1:]:
+                        has_ro = True
+                    i += 1
+                    continue
+                if first_pre_dd_pos is None:
+                    first_pre_dd_pos = tok.lower()
             positionals.append(tok)
             i += 1
+        if not has_ro and first_pre_dd_pos in write_subcmds:
+            return False
+        if not has_ro and first_pre_dd_pos in ro_subcmds:
+            return True
         return has_ro or (has_info and len(positionals) <= 1)
 
     if sub == "stash":
@@ -575,9 +712,12 @@ def evaluate_git_command(
     env_git_dir: str | None,
     git_context_resolver: Callable[..., GitContext] | None,
     extra_protected_branches: Collection[str] | None,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> tuple[bool, str, str]:
     """Evaluate a `git` command against role read-only rules, AUTO_CLOSE_RE, and `git push` policy."""
-    sub_idx, git_repo_dir, explicit_git_dir, inline_configs = parse_git_global_options(tokens, base_cwd=effective_cwd)
+    sub_idx, git_repo_dir, explicit_git_dir, inline_configs, inline_config_error, has_explicit_repo_target = (
+        parse_git_global_options(tokens, base_cwd=effective_cwd, env_overrides=env_overrides)
+    )
     if explicit_git_dir is None:
         explicit_git_dir = env_git_dir
     if sub_idx >= len(tokens):
@@ -621,7 +761,7 @@ def evaluate_git_command(
                 is_force = True
             elif tl in {"-d", "--delete"}:
                 is_delete = True
-            elif tl in {"--mirror", "--all", "--prune", "--tags"}:
+            elif tl in {"--mirror", "--all", "--branches", "--prune", "--tags"} or tl.startswith("--branches="):
                 bulk_flag = tl
             elif tl == "--follow-tags":
                 cli_follow_tags = True
@@ -665,38 +805,50 @@ def evaluate_git_command(
     else:
         remote_hint, explicit_refspecs = positionals[0], positionals[1:]
 
-    resolver_remote_hint = remote_hint
-    if resolver_remote_hint is None:
-        for k, v in inline_configs:
-            if k.strip().lower() == "remote.pushdefault" and v.strip():
-                resolver_remote_hint = v.strip()
+    if git_context_resolver is None:
+        base_ctx = resolve_git_context(git_repo_dir, explicit_git_dir, remote_hint, inline_configs=inline_configs)
+        git_ctx = apply_inline_git_configs(base_ctx, inline_configs, remote_hint=remote_hint, resolve_remote=False)
+    else:
+        resolver_remote_hint = remote_hint
+        if resolver_remote_hint is None:
+            for k, v in inline_configs:
+                if k.strip().lower() == "remote.pushdefault" and v.strip():
+                    resolver_remote_hint = v.strip()
+        base_ctx = git_context_resolver(git_repo_dir, explicit_git_dir, resolver_remote_hint)
+        git_ctx = apply_inline_git_configs(base_ctx, inline_configs, remote_hint=remote_hint, resolve_remote=True)
 
-    resolver = git_context_resolver or resolve_git_context
-    git_ctx = apply_inline_git_configs(
-        resolver(git_repo_dir, explicit_git_dir, resolver_remote_hint),
-        inline_configs,
-        remote_hint=remote_hint,
-    )
+    if inline_config_error or git_ctx.config_query_failed:
+        return (
+            False,
+            "Git 仓库配置查询失败或 --config-env 非法，按 fail-closed 拦截 git push",
+            "请确认目标仓库可访问、Git 配置正常且 --config-env 环境变量已设置后重试",
+        )
+    if (has_explicit_repo_target or bool(env_git_dir) or bool(os.environ.get("GIT_DIR"))) and not git_ctx.is_git_repo:
+        return (
+            False,
+            "显式指定的 -C/--git-dir/GIT_DIR 目标不是有效 Git 仓库，按 fail-closed 拦截 git push",
+            "请确认目标仓库有效后再非强推推送到干活分支 loopwork/*",
+        )
 
     eff_remote = git_ctx.remote or remote_hint or "origin"
     if git_ctx.remote_mirror:
-        return (
-            False,
-            f"拦截镜像推送配置（remote.{eff_remote}.mirror=true）",
-            "禁止启用 remote.<remote>.mirror=true，请关闭镜像配置后显式推送到干活分支 loopwork/*",
-        )
+        return False, f"拦截镜像推送配置（remote.{eff_remote}.mirror=true）", "禁止启用 remote.<remote>.mirror=true，请关闭镜像配置后显式推送到干活分支 loopwork/*"
 
     effective_follow_tags = cli_follow_tags if cli_follow_tags is not None else git_ctx.push_follow_tags
     if effective_follow_tags:
-        return (
-            False,
-            "拦截跟随推送标签（push.followTags / --follow-tags）",
-            "请关闭 push.followTags 或显式传入 --no-follow-tags 并写清干活分支 loopwork/*",
-        )
+        return False, "拦截跟随推送标签（push.followTags / --follow-tags）", "请关闭 push.followTags 或显式传入 --no-follow-tags 并写清干活分支 loopwork/*"
 
     protected = collect_protected_branches(git_ctx=git_ctx, extra_protected_branches=extra_protected_branches)
 
     if explicit_refspecs:
+        if any(":" not in spec for spec in explicit_refspecs) and git_ctx.remote_push_refspecs:
+            for map_spec in git_ctx.remote_push_refspecs:
+                if not _validate_push_refspec(map_spec, git_ctx=git_ctx, protected=protected, remote_name=eff_remote)[0]:
+                    return (
+                        False,
+                        f"拦截无冒号 refspec 叠加危险 remote.{eff_remote}.push 映射（{map_spec}）",
+                        f"仓库存在 remote.{eff_remote}.push 映射，请显式指定 src:refs/heads/loopwork/... 或清理推送映射",
+                    )
         for spec in explicit_refspecs:
             ok, reason, hint = _validate_push_refspec(spec, git_ctx=git_ctx, protected=protected, remote_name=eff_remote)
             if not ok:

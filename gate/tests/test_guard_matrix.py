@@ -270,8 +270,12 @@ class TestGitPushImplicitAndR3Configs(unittest.TestCase):
             ctx = resolve_git_context(str(repo))
             self.assertEqual(ctx.default_branch, "develop")
             self.assertIn("gitlab.corp", ctx.remote_hosts)
-            self.assertFalse(evaluate_guard_command("git push origin develop", role="阶段", cwd=str(repo))[0])
-            self.assertFalse(evaluate_guard_command("git push origin HEAD:develop", role="阶段", cwd=str(repo))[0])
+            ok_dev1, reason_dev1, _ = evaluate_guard_command("git push origin develop", role="阶段", cwd=str(repo))
+            self.assertFalse(ok_dev1)
+            self.assertIn("保护分支", reason_dev1)
+            ok_dev2, reason_dev2, _ = evaluate_guard_command("git push origin HEAD:develop", role="阶段", cwd=str(repo))
+            self.assertFalse(ok_dev2)
+            self.assertIn("保护分支", reason_dev2)
             # Implicit push when checked out on develop with upstream develop
             _git(repo, "checkout", "-b", "develop")
             _git(repo, "config", "branch.develop.remote", "origin")
@@ -539,9 +543,11 @@ class TestPowerShellWrappersFollowGitAndLoopDoctor(unittest.TestCase):
             _init_repo(repo, branch="loopwork/w-1")
             _git(repo, "config", "branch.loopwork/w-1.remote", "origin")
             _git(repo, "config", "branch.loopwork/w-1.merge", "refs/heads/loopwork/w-1")
+            # Positive control: safe loopwork/* repo allows env -C / sudo -D git push
+            self.assertTrue(evaluate_guard_command(f"env -C {repo} git push", role="阶段", cwd=tmp)[0])
+            self.assertTrue(evaluate_guard_command(f"sudo -D {repo} git push", role="阶段", cwd=tmp)[0])
             _git(repo, "config", "--bool", "remote.origin.mirror", "true")
-
-            # env -C and sudo -D propagate cwd to git context resolution -> catches repo mirror=true!
+            # Negative control: mirror=true repo blocks env -C / sudo -D git push
             self.assertFalse(evaluate_guard_command(f"env -C {repo} git push", role="阶段", cwd=tmp)[0])
             self.assertFalse(evaluate_guard_command(f"sudo -D {repo} git push", role="阶段", cwd=tmp)[0])
 
@@ -708,8 +714,8 @@ class TestCmdGuardCliAndScope(unittest.TestCase):
         data = json.loads(out)
         self.assertTrue(data["posix"].endswith(os.path.join("hooks", "loop-guard.sh")))
         self.assertTrue(data["powershell"].endswith(os.path.join("hooks", "loop-guard.ps1")))
-        self.assertFalse(data["posix_exists"])
-        self.assertFalse(data["powershell_exists"])
+        self.assertEqual(data["posix_exists"], Path(data["posix"]).is_file())
+        self.assertEqual(data["powershell_exists"], Path(data["powershell"]).is_file())
         self.assertEqual(check_no_host_call_table(out), [])
 
     def test_session_root_prevents_cd_escape_and_fail_closed_cases(self) -> None:

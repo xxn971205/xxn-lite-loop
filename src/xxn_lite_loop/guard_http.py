@@ -27,18 +27,33 @@ _HOST_ONLY_RE = re.compile(r"^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::\d+)?$")
 _GH_WRITE_SUBCMDS = {
     ("issue", "comment"), ("issue", "close"), ("issue", "create"),
     ("issue", "edit"), ("issue", "reopen"), ("issue", "delete"),
+    ("issue", "lock"), ("issue", "unlock"), ("issue", "pin"), ("issue", "unpin"),
+    ("issue", "transfer"), ("issue", "develop"),
     ("pr", "merge"), ("pr", "close"), ("pr", "create"), ("pr", "edit"),
     ("pr", "comment"), ("pr", "review"), ("pr", "reopen"),
+    ("pr", "ready"), ("pr", "lock"), ("pr", "unlock"),
     ("release", "create"), ("release", "delete"),
+    ("release", "edit"), ("release", "upload"), ("release", "delete-asset"),
     ("label", "create"), ("label", "edit"), ("label", "delete"), ("label", "clone"),
+    ("repo", "delete"), ("repo", "edit"), ("repo", "archive"), ("repo", "rename"),
+    ("workflow", "run"), ("workflow", "enable"), ("workflow", "disable"),
+    ("run", "cancel"), ("run", "rerun"), ("run", "delete"),
 }
 _GLAB_WRITE_SUBCMDS = {
     ("issue", "note"), ("issue", "close"), ("issue", "create"),
     ("issue", "update"), ("issue", "reopen"), ("issue", "delete"),
+    ("issue", "subscribe"), ("issue", "unsubscribe"),
     ("mr", "merge"), ("mr", "close"), ("mr", "create"), ("mr", "note"),
     ("mr", "update"), ("mr", "approve"), ("mr", "reopen"),
-    ("release", "create"), ("release", "delete"),
-    ("label", "create"), ("label", "delete"),
+    ("mr", "revoke"), ("mr", "todo"), ("mr", "subscribe"), ("mr", "unsubscribe"), ("mr", "rebase"),
+    ("release", "create"), ("release", "delete"), ("release", "upload"),
+    ("label", "create"), ("label", "edit"), ("label", "delete"),
+}
+_GH_FOLLOW_BLOCKED_SUBCMDS = {
+    ("pr", "checkout"), ("repo", "clone"), ("issue", "develop"),
+}
+_GLAB_FOLLOW_BLOCKED_SUBCMDS = {
+    ("mr", "checkout"), ("repo", "clone"),
 }
 
 _CURL_VALUE_OPTS = frozenset({
@@ -209,106 +224,146 @@ def _normalize_httpie_url(raw_url: str, scheme: str) -> str:
     return f"{scheme}://{raw_url}"
 
 
-def parse_http_client_command(exe: str, tokens: Sequence[str]) -> tuple[str, bool, list[str]]:
-    """Parse HTTP method, write-intent, and target URLs for curl/wget/httpie/PowerShell cmdlets."""
-    args = list(tokens[1:])
+def _finalize_curl_group(
+    explicit_method: str | None,
+    has_body: bool,
+    has_upload: bool,
+    has_curl_get: bool,
+    urls: list[str],
+) -> tuple[str, bool, list[str]]:
+    method = explicit_method or ("PUT" if has_upload else ("POST" if (has_body and not has_curl_get) else "GET"))
+    is_write = method in _HTTP_WRITE_METHODS or has_upload or (has_body and not has_curl_get and method != "GET")
+    return method, is_write, urls
+
+
+def _parse_curl_requests(args: Sequence[str]) -> list[tuple[str, bool, list[str]]]:
+    groups: list[tuple[str, bool, list[str]]] = []
     explicit_method: str | None = None
     has_body = False
     has_upload = False
     has_curl_get = False
     urls: list[str] = []
 
-    if exe == "curl":
-        i, end_opts = 0, False
-        while i < len(args):
-            tok = args[i]
-            if not end_opts and tok == "--":
-                end_opts = True
-                i += 1
-                continue
-            if not end_opts and tok.startswith("-") and tok != "-":
-                if tok in {"-X", "--request"}:
-                    if i + 1 < len(args):
-                        explicit_method = args[i + 1].upper()
-                        i += 2
-                    else:
-                        i += 1
-                    continue
-                if tok.startswith("--request="):
-                    explicit_method = tok.split("=", 1)[1].upper()
-                    i += 1
-                    continue
-                if tok.startswith("-X") and len(tok) > 2:
-                    explicit_method = tok[2:].upper()
-                    i += 1
-                    continue
-                if tok in {"-G", "--get"}:
-                    has_curl_get = True
-                    i += 1
-                    continue
-                if tok == "--url":
-                    if i + 1 < len(args):
-                        urls.append(args[i + 1])
-                        i += 2
-                    else:
-                        i += 1
-                    continue
-                if tok.startswith("--url="):
-                    urls.append(tok.split("=", 1)[1])
-                    i += 1
-                    continue
-                if tok in _CURL_BODY_OPTS:
-                    has_upload = has_upload or tok in {"-T", "--upload-file"}
-                    has_body = has_body or tok not in {"-T", "--upload-file"}
-                    i += 2 if i + 1 < len(args) else 1
-                    continue
-                if any(tok.startswith(f"{o}=") for o in _CURL_BODY_OPTS if o.startswith("--")):
-                    has_upload = has_upload or tok.startswith("--upload-file=")
-                    has_body = has_body or not tok.startswith("--upload-file=")
-                    i += 1
-                    continue
-                if not tok.startswith("--") and len(tok) > 2 and tok[:2] in {"-d", "-F", "-T"}:
-                    has_upload = has_upload or tok.startswith("-T")
-                    has_body = has_body or not tok.startswith("-T")
-                    i += 1
-                    continue
-                if tok in _CURL_VALUE_OPTS:
-                    i += 2 if i + 1 < len(args) else 1
-                    continue
-                if not tok.startswith("--") and len(tok) > 2:
-                    consumed_next = False
-                    for ci, ch in enumerate(tok[1:], start=1):
-                        rest_ch = tok[ci + 1 :]
-                        if ch == "G":
-                            has_curl_get = True
-                        elif ch == "X":
-                            if rest_ch:
-                                explicit_method = rest_ch.upper()
-                            elif i + 1 < len(args):
-                                explicit_method = args[i + 1].upper()
-                                consumed_next = True
-                            break
-                        elif ch in {"d", "F", "T"}:
-                            if ch == "T":
-                                has_upload = True
-                            else:
-                                has_body = True
-                            if not rest_ch and i + 1 < len(args):
-                                consumed_next = True
-                            break
-                        elif ch in {"H", "u", "A", "e", "b", "c", "o", "w", "m", "x", "U", "K"}:
-                            if not rest_ch and i + 1 < len(args):
-                                consumed_next = True
-                            break
-                    i += 2 if consumed_next else 1
-                    continue
-                i += 1
-                continue
-            urls.append(tok)
+    def _flush() -> None:
+        nonlocal explicit_method, has_body, has_upload, has_curl_get, urls
+        if explicit_method is not None or has_body or has_upload or has_curl_get or urls:
+            groups.append(_finalize_curl_group(explicit_method, has_body, has_upload, has_curl_get, urls))
+        explicit_method = None
+        has_body = False
+        has_upload = False
+        has_curl_get = False
+        urls = []
+
+    i, end_opts = 0, False
+    while i < len(args):
+        tok = args[i]
+        if not end_opts and tok == "--":
+            end_opts = True
             i += 1
-        method = explicit_method or ("PUT" if has_upload else ("POST" if (has_body and not has_curl_get) else "GET"))
-        is_write = method in _HTTP_WRITE_METHODS or has_upload or (has_body and not has_curl_get and method != "GET")
-        return method, is_write, urls
+            continue
+        if not end_opts and tok in {"--next", "-:"}:
+            _flush()
+            end_opts = False
+            i += 1
+            continue
+        if not end_opts and tok.startswith("-") and tok != "-":
+            if tok in {"-X", "--request"}:
+                if i + 1 < len(args):
+                    explicit_method = args[i + 1].upper()
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if tok.startswith("--request="):
+                explicit_method = tok.split("=", 1)[1].upper()
+                i += 1
+                continue
+            if tok.startswith("-X") and len(tok) > 2:
+                explicit_method = tok[2:].upper()
+                i += 1
+                continue
+            if tok in {"-G", "--get"}:
+                has_curl_get = True
+                i += 1
+                continue
+            if tok == "--url":
+                if i + 1 < len(args):
+                    urls.append(args[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if tok.startswith("--url="):
+                urls.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if tok in _CURL_BODY_OPTS:
+                has_upload = has_upload or tok in {"-T", "--upload-file"}
+                has_body = has_body or tok not in {"-T", "--upload-file"}
+                i += 2 if i + 1 < len(args) else 1
+                continue
+            if any(tok.startswith(f"{o}=") for o in _CURL_BODY_OPTS if o.startswith("--")):
+                has_upload = has_upload or tok.startswith("--upload-file=")
+                has_body = has_body or not tok.startswith("--upload-file=")
+                i += 1
+                continue
+            if not tok.startswith("--") and len(tok) > 2 and tok[:2] in {"-d", "-F", "-T"}:
+                has_upload = has_upload or tok.startswith("-T")
+                has_body = has_body or not tok.startswith("-T")
+                i += 1
+                continue
+            if tok in _CURL_VALUE_OPTS:
+                i += 2 if i + 1 < len(args) else 1
+                continue
+            if not tok.startswith("--") and len(tok) > 2:
+                consumed_next = False
+                for ci, ch in enumerate(tok[1:], start=1):
+                    rest_ch = tok[ci + 1 :]
+                    if ch == ":":
+                        _flush()
+                        continue
+                    if ch == "G":
+                        has_curl_get = True
+                    elif ch == "X":
+                        if rest_ch:
+                            explicit_method = rest_ch.upper()
+                        elif i + 1 < len(args):
+                            explicit_method = args[i + 1].upper()
+                            consumed_next = True
+                        break
+                    elif ch in {"d", "F", "T"}:
+                        if ch == "T":
+                            has_upload = True
+                        else:
+                            has_body = True
+                        if not rest_ch and i + 1 < len(args):
+                            consumed_next = True
+                        break
+                    elif ch in {"H", "u", "A", "e", "b", "c", "o", "w", "m", "x", "U", "K"}:
+                        if not rest_ch and i + 1 < len(args):
+                            consumed_next = True
+                        break
+                i += 2 if consumed_next else 1
+                continue
+            i += 1
+            continue
+        urls.append(tok)
+        i += 1
+
+    if not groups or explicit_method is not None or has_body or has_upload or has_curl_get or urls:
+        groups.append(_finalize_curl_group(explicit_method, has_body, has_upload, has_curl_get, urls))
+    return groups
+
+
+def parse_http_client_requests(exe: str, tokens: Sequence[str]) -> list[tuple[str, bool, list[str]]]:
+    """Parse one or more HTTP request groups (splitting curl `--next` / `-:`)."""
+    args = list(tokens[1:])
+    if exe == "curl":
+        return _parse_curl_requests(args)
+
+    explicit_method: str | None = None
+    has_body = False
+    urls: list[str] = []
 
     if exe == "wget":
         i, end_opts = 0, False
@@ -346,7 +401,7 @@ def parse_http_client_command(exe: str, tokens: Sequence[str]) -> tuple[str, boo
             urls.append(tok)
             i += 1
         method = explicit_method or ("POST" if has_body else "GET")
-        return method, method in _HTTP_WRITE_METHODS or (has_body and method not in {"GET", "HEAD", "OPTIONS"}), urls
+        return [(method, method in _HTTP_WRITE_METHODS or (has_body and method not in {"GET", "HEAD", "OPTIONS"}), urls)]
 
     if exe in {"http", "https"}:
         pos: list[str] = []
@@ -385,7 +440,7 @@ def parse_http_client_command(exe: str, tokens: Sequence[str]) -> tuple[str, boo
         if any(_is_httpie_body_item(item) for item in items):
             has_body = True
         method = explicit_method or ("POST" if has_body else "GET")
-        return method, method in _HTTP_WRITE_METHODS, urls
+        return [(method, method in _HTTP_WRITE_METHODS, urls)]
 
     # PowerShell Invoke-RestMethod / irm / Invoke-WebRequest / iwr
     i = 0
@@ -426,7 +481,23 @@ def parse_http_client_command(exe: str, tokens: Sequence[str]) -> tuple[str, boo
         urls.append(tok)
         i += 1
     method = explicit_method or ("POST" if has_body else "GET")
-    return method, method in _HTTP_WRITE_METHODS or (has_body and method not in {"GET", "HEAD", "OPTIONS"}), urls
+    return [(method, method in _HTTP_WRITE_METHODS or (has_body and method not in {"GET", "HEAD", "OPTIONS"}), urls)]
+
+
+def parse_http_client_command(exe: str, tokens: Sequence[str]) -> tuple[str, bool, list[str]]:
+    """Parse HTTP method, write-intent, and target URLs for curl/wget/httpie/PowerShell cmdlets."""
+    requests = parse_http_client_requests(exe, tokens)
+    if len(requests) == 1:
+        return requests[0]
+    all_urls: list[str] = []
+    write_method: str | None = None
+    for method, is_write, urls in requests:
+        all_urls.extend(urls)
+        if is_write and write_method is None:
+            write_method = method
+    if write_method is not None:
+        return write_method, True, all_urls
+    return requests[0][0], False, all_urls
 
 
 def is_platform_http_url(url: str, forge_hosts: Collection[str]) -> bool:
@@ -449,9 +520,10 @@ def is_platform_http_url(url: str, forge_hosts: Collection[str]) -> bool:
     return bool(re.search(r"/(?:issues|pulls|merge_requests)(?:/|$)", path))
 
 
-def evaluate_forge_cli(exe: str, tokens: Sequence[str]) -> tuple[bool, str, str]:
+def evaluate_forge_cli(exe: str, tokens: Sequence[str], *, role: str | None = None) -> tuple[bool, str, str]:
     """Evaluate `gh` / `glab` commands after skipping global flags (-R/--repo/-H/--hostname)."""
     write_subcmds = _GH_WRITE_SUBCMDS if exe == "gh" else _GLAB_WRITE_SUBCMDS
+    follow_blocked = _GH_FOLLOW_BLOCKED_SUBCMDS if exe == "gh" else _GLAB_FOLLOW_BLOCKED_SUBCMDS
     pos: list[tuple[int, str]] = []
     i = 1
     while i < len(tokens):
@@ -500,9 +572,9 @@ def evaluate_forge_cli(exe: str, tokens: Sequence[str]) -> tuple[bool, str, str]
                 explicit_method = tok[2:].upper()
                 j += 1
                 continue
-            if tok == "--input" or tok.startswith("--input="):
+            if tok in {"--input", "--form"} or tok.startswith(("--input=", "--form=")):
                 has_input = True
-                j += 2 if tok == "--input" and j + 1 < len(api_args) else 1
+                j += 2 if tok in {"--input", "--form"} and j + 1 < len(api_args) else 1
                 continue
             if tok in {"-f", "-F", "--field", "--raw-field"}:
                 has_field = True
@@ -529,4 +601,10 @@ def evaluate_forge_cli(exe: str, tokens: Sequence[str]) -> tuple[bool, str, str]
         if AUTO_CLOSE_RE.search(" ".join(tokens[1:])):
             return False, "拦截自动关单关键词（Closes/Fixes/Resolves #n）", "请改用 Loop: <仓>#<号>"
         return False, f"拦截 {exe} 写平台命令（{exe} {sub1} {sub2}）", "Git 平台写入只允许走 loop 命令"
+    if role == "跟进" and (sub1, sub2) in follow_blocked:
+        return (
+            False,
+            f"跟进会话禁止执行改写本地工作区的 {exe} 命令（{exe} {sub1} {sub2}）",
+            "跟进会话只允许只读排查，禁止检出分支或克隆仓库",
+        )
     return True, "放行", ""
