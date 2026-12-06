@@ -57,6 +57,9 @@ from .reconcile import (
 from .schema import ValidationError
 from .store import FakeForge
 from .tooling import (
+    GitContext,
+    GuardDecision,
+    GuardScope,
     _deescape_shell_text,
     _normalize_exe_name,
     _split_shell_segments,
@@ -65,6 +68,9 @@ from .tooling import (
     cmd_guard,
     cmd_where,
     evaluate_guard_command,
+    hook_script_paths,
+    resolve_git_context,
+    resolve_guard_scope,
 )
 from .write_log import (
     JsonlWriteLogStore,
@@ -115,6 +121,9 @@ from .write_ops import (
 __all__ = [
     "CommitStageError",
     "FakeForge",
+    "GitContext",
+    "GuardDecision",
+    "GuardScope",
     "JsonlWriteLogStore",
     "MergePendingStore",
     "ReconcileReport",
@@ -179,6 +188,7 @@ __all__ = [
     "default_workdir",
     "evaluate_guard_command",
     "fold_issue_for_command",
+    "hook_script_paths",
     "hydrate_and_fold_issue",
     "hydrate_issue_prs",
     "issue_lock",
@@ -190,6 +200,8 @@ __all__ = [
     "reconcile_issue_write_log",
     "record_entry",
     "resolve_expected_base_branch",
+    "resolve_git_context",
+    "resolve_guard_scope",
     "resolve_loop_storage_dir",
     "resolve_target_repo",
     "resolve_trusted_voided_ids",
@@ -304,8 +316,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_nx.add_argument("--issue")
     p_nx.add_argument("--json", action="store_true")
 
-    p_gd = sub.add_parser("guard")
+    p_gd = sub.add_parser("guard", allow_abbrev=False)
     p_gd.add_argument("--shell", default="auto", choices=["auto", "posix", "powershell", "cmd"])
+    p_gd.add_argument("--session-root", dest="session_root", default=None)
+    p_gd.add_argument("--require-session-root", dest="require_session_root", action="store_true")
+    p_gd.add_argument("--stdin-json", dest="stdin_json", action="store_true")
+    p_gd.add_argument("--print-hook-paths", dest="print_hook_paths", action="store_true")
     p_gd.add_argument("command", nargs=argparse.REMAINDER)
 
     p_wh = sub.add_parser("where")
