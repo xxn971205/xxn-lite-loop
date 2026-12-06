@@ -647,16 +647,8 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
     if not cmd_text or not cmd_text.strip():
         return True, "空命令放行", ""
 
-    segments = _split_shell_segments(cmd_text)
-    if ctx.shell != "powershell" and "`" in cmd_text and len(segments) > 1:
-        for inner in extract_command_substitutions(cmd_text, ctx.shell):
-            if any(ch in inner for ch in (";", "|", "&", "\n")):
-                ok, reason, hint = _evaluate_command(inner, ctx.next())
-                if not ok:
-                    return False, reason, hint
-
     cur_ctx = ctx
-    for raw_seg in segments:
+    for raw_seg in _split_shell_segments(cmd_text, shell=cur_ctx.shell):
         for inner in extract_command_substitutions(raw_seg, cur_ctx.shell):
             ok, reason, hint = _evaluate_command(inner, cur_ctx.next())
             if not ok:
@@ -708,7 +700,7 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
 
 
 def evaluate_guard_command(
-    cmd_text: str,
+    cmd_text: str | list[str],
     role: str | None,
     unit_id: str | None = None,
     shell: str = "auto",
@@ -720,7 +712,7 @@ def evaluate_guard_command(
     extra_protected_branches: Collection[str] | None = None,
     config_path: str | Path | None = None,
 ) -> tuple[bool, str, str]:
-    """5.10 Guard evaluator for POSIX, PowerShell, and cmd. Returns (allowed, reason, hint)."""
+    """Evaluate shell text or an argument vector. Returns (allowed, reason, hint)."""
     ctx = _EvalCtx(
         role=role,
         unit_id=unit_id,
@@ -734,7 +726,9 @@ def evaluate_guard_command(
         extra_protected_branches=extra_protected_branches,
         config_path=config_path,
     )
-    return _evaluate_command(cmd_text, ctx)
+    if isinstance(cmd_text, str):
+        return _evaluate_command(cmd_text, ctx)
+    return _evaluate_tokens(cmd_text, ctx)
 
 
 def _parse_stdin_json_payload(raw_text: str) -> tuple[str, Any, bool, str | None, str | None]:
@@ -784,17 +778,18 @@ def cmd_guard(args: argparse.Namespace) -> int:
     stdin_sr: Any = None
     stdin_has_sr = False
     stdin_cwd: str | None = None
+    command: str | list[str]
 
     try:
         if getattr(args, "stdin_json", False):
-            cmd_text, stdin_sr, stdin_has_sr, stdin_cwd, stdin_shell = _parse_stdin_json_payload(sys.stdin.read())
+            command, stdin_sr, stdin_has_sr, stdin_cwd, stdin_shell = _parse_stdin_json_payload(sys.stdin.read())
             if eff_shell == "auto" and stdin_shell is not None:
                 eff_shell = stdin_shell
         else:
             cmd_parts = list(getattr(args, "command", None) or [])
             if cmd_parts and cmd_parts[0] == "--":
                 cmd_parts = cmd_parts[1:]
-            cmd_text = " ".join(cmd_parts) if len(cmd_parts) > 1 else (cmd_parts[0] if cmd_parts else "")
+            command = cmd_parts if len(cmd_parts) > 1 else (cmd_parts[0] if cmd_parts else "")
 
         eval_cwd = stdin_cwd if stdin_cwd is not None else os.getcwd()
         scope = resolve_guard_scope(
@@ -819,7 +814,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
         return 0
 
     allowed, reason, hint = evaluate_guard_command(
-        cmd_text,
+        command,
         scope.role,
         scope.unit_id,
         shell=eff_shell,

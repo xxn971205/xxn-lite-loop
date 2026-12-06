@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
-from .guard_shell import _scan_paren_body
+from .guard_shell import _SHELL_WORD_BREAKS, _scan_backtick_body, _scan_paren_body
 
 FOLLOW_FS_WRITE_EXES = frozenset({
     "touch", "rm", "rmdir", "mv", "cp", "mkdir", "chmod", "chown", "chgrp",
@@ -67,6 +67,7 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
     """Detect unquoted shell output redirections (`>`, `>>`, `>|`, `<>`, `&>`, `1>`, `2>`) except null sinks and fd dups."""
     quote: str | None = None
     i, n = 0, len(seg)
+    word_start = 0
     while i < n:
         ch = seg[i]
         if quote == "'":
@@ -95,34 +96,33 @@ def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
             continue
 
         if shell != "powershell" and ch == "\\" and i + 1 < n:
+            if i == word_start and seg[i + 1] == "\n":
+                word_start = i + 2
             i += 2
             continue
-        if shell in ("powershell", "auto") and ch == "`" and i + 1 < n and seg[i + 1] in (">", "<"):
+        if ch == "`" and i + 1 < n and (shell == "powershell" or (shell == "auto" and seg[i + 1] in "><")):
             i += 2
             continue
         if shell in ("cmd", "auto") and ch == "^" and i + 1 < n and seg[i + 1] in (">", "<"):
             i += 2
             continue
-        if (
-            shell != "cmd"
-            and ch == "#"
-            and (
-                i == 0
-                or (
-                    seg[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")
-                    and not (shell != "powershell" and i >= 2 and seg[i - 2] == "\\")
-                )
-            )
-        ):
+        if ch == "#" and shell != "cmd" and i == word_start:
             nl = seg.find("\n", i)
             if nl < 0:
                 break
-            i = nl + 1
+            i = nl
             continue
+        if ch in _SHELL_WORD_BREAKS:
+            word_start = i + 1
         if ch in ('"', "'"):
             quote = ch
             i += 1
             continue
+        if ch == "`" and shell != "powershell":
+            parsed = _scan_backtick_body(seg, i + 1, in_double_quotes=False)
+            if parsed is not None:
+                i = parsed[1] + 1
+                continue
         if ch == "$" and i + 1 < n and seg[i + 1] == "(":
             end = _scan_paren_body(seg, i + 2, shell)
             if end is not None:

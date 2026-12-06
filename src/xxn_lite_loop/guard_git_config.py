@@ -148,9 +148,10 @@ def _is_readonly_git_config(args: Sequence[str]) -> bool:
     val_opts = {"-f", "--file", "--blob", "--type", "--default", "--value"}
     safe_ro_long_flags = {
         "--global", "--system", "--local", "--worktree",
-        "--includes", "--no-includes", "--null", "--name-only",
-        "--show-origin", "--show-scope", "--fixed-value",
-        "--bool", "--int", "--bool-or-int", "--path", "--expiry-date", "--no-type",
+        "--includes", "--no-includes", "--null", "--no-null", "--name-only", "--no-name-only",
+        "--show-origin", "--no-show-origin", "--show-scope", "--no-show-scope",
+        "--fixed-value", "--no-fixed-value", "--color", "--no-color",
+        "--bool", "--int", "--bool-or-int", "--bool-or-str", "--path", "--expiry-date", "--no-type",
     }
     write_subcmds = {"set", "unset", "rename-section", "remove-section", "edit"}
     ro_subcmds = {"get", "list"}

@@ -16,9 +16,18 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.tests.hooks_e2e_helpers import (  # noqa: E402
+    POSIX_HOOK,
+    available_posix_shells,
+    base_env,
+    resolve_loop_exe,
+    run_posix_hook,
+    setup_workspace_dirs,
+)
 from xxn_lite_loop.doctor import _default_tool_probe, check_write_host_yaml_permission  # noqa: E402
 from xxn_lite_loop.guard import GitContext, evaluate_guard_command, resolve_guard_scope  # noqa: E402
-from xxn_lite_loop.guard_shell import extract_command_substitutions  # noqa: E402
+from xxn_lite_loop.guard_follow import find_write_redirection  # noqa: E402
+from xxn_lite_loop.guard_shell import _split_shell_segments, extract_command_substitutions  # noqa: E402
 from xxn_lite_loop.paths import active_loop_home  # noqa: E402
 from xxn_lite_loop.schema import ValidationError  # noqa: E402
 from xxn_lite_loop.write_ops import _require_workdir_ctx  # noqa: E402
@@ -499,10 +508,6 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
         )
         self.assertTrue(ok_loc, f"Explicit --local benign write should be allowed: {reason_loc}")
 
-        # Multi-arg unquoted `Fixes #9` (as joined by hooks) must NOT be truncated as a `#` comment
-        ok_auto_close, _, _ = evaluate_guard_command("git commit -m Fixes #9", role="阶段")
-        self.assertFalse(ok_auto_close, "Joined multi-arg `git commit -m Fixes #9` must still be blocked")
-
         # 3. Git alias precedence: GIT_CONFIG_PARAMETERS overrides GIT_CONFIG_KEY_* (matching native Git)
         ok_ro_wins, reason_ro, _ = evaluate_guard_command(
             "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.st GIT_CONFIG_VALUE_0='commit -m bad' "
@@ -527,6 +532,96 @@ class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
             with self.subTest(xargs_opt=cmd):
                 ok, reason, _ = evaluate_guard_command(cmd, role="阶段")
                 self.assertFalse(ok, f"Stage must block {cmd!r}, got reason={reason}")
+
+
+class TestR4GuardRegressions(unittest.TestCase):
+    def test_line_continuations_follow_shell_and_backslash_parity(self) -> None:
+        windows = "Write-Output C:\\"
+        for shell in ("powershell", "cmd", "auto"):
+            with self.subTest(shell=shell):
+                self.assertEqual(_split_shell_segments(windows + "\nGet-Location", shell), [windows, "Get-Location"])
+
+        even = "printf 'a'" + "\\" * 2
+        self.assertEqual(_split_shell_segments(even + "\nprintf 'b'", "posix"), [even, "printf 'b'"])
+        self.assertEqual(_split_shell_segments(even + "\\\nb", "posix"), [even + "b"])
+        quoted = 'printf "a'
+        self.assertEqual(_split_shell_segments(quoted + '\\\nb"', "posix"), [quoted + 'b"'])
+        double_backslash = quoted + "\\" * 2 + '\nb"'
+        self.assertEqual(_split_shell_segments(double_backslash, "posix"), [double_backslash])
+
+        pipeline = "cat <<'EOF' \\\n| tr a-z A-Z\nhello > world\nEOF"
+        self.assertEqual(_split_shell_segments(pipeline, "posix"), ["cat <<'EOF'", "tr a-z A-Z"])
+        self.assertTrue(evaluate_guard_command(pipeline, "跟进", shell="posix")[0])
+
+    def test_comment_boundaries_respect_escaped_and_quoted_characters(self) -> None:
+        for command in (
+            "git status # | tee out",
+            "git status # `printf x; tee out`\ngit status",
+            "echo \\\n# | tee out",
+            r"echo \\ # a > b",
+        ):
+            with self.subTest(allowed=command):
+                self.assertTrue(evaluate_guard_command(command, "跟进", shell="posix")[0])
+        for command in (
+            r"echo \ # a > b",
+            "echo ' #' > b",
+            "echo a\\\n# b > c",
+            "echo `printf x; tee out`",
+        ):
+            with self.subTest(blocked=command):
+                self.assertFalse(evaluate_guard_command(command, "跟进", shell="posix")[0])
+        self.assertFalse(evaluate_guard_command("git status # | tee out", "跟进", shell="cmd")[0])
+        self.assertIsNone(find_write_redirection(r"echo \\ # a > b", "posix"))
+        self.assertEqual(find_write_redirection(r"echo \ # a > b", "posix"), "> b")
+
+    def test_cli_shell_text_and_argv_are_evaluated_by_input_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = setup_workspace_dirs(Path(tmp))
+            env = base_env(dirs["loop_home"])
+            for shell, role, parts, rc in (
+                ("powershell", "stage", ["Write-Output C:\\\nGet-Location"], 0),
+                ("powershell", "stage", ["Write-Output C:\\\ngit push origin main"], 2),
+                ("cmd", "stage", ["echo C:\\\ngit push origin main"], 2),
+                ("auto", "stage", ["echo C:\\\ngit push origin main"], 2),
+                ("posix", "stage", ["git status # don't\ngit push origin main"], 2),
+                ("posix", "stage", [r"echo \ # ; git push origin main"], 2),
+                ("posix", "follow", ["cat <<'EOF' \\\n| tee out.txt\nhello\nEOF"], 2),
+                ("posix", "stage", ["git commit -m Fixes #9"], 0),
+                ("auto", "stage", ["git", "commit", "-m", "Fixes #9"], 2),
+                ("powershell", "stage", ["git", "commit", "-m", "Fixes #9"], 2),
+                ("posix", "follow", ["echo", "a > b # don't split"], 0),
+            ):
+                with self.subTest(shell=shell, role=role, command=parts):
+                    result = _run_loop_cli(["guard", "--shell", shell, "--", *parts], cwd=dirs[role], env=env)
+                    self.assertEqual(result.returncode, rc, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["allowed"], rc == 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX hook requires a POSIX shell")
+    def test_posix_hook_preserves_multi_arg_commit_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = setup_workspace_dirs(Path(tmp))
+            env = base_env(dirs["loop_home"], loop_bin=resolve_loop_exe())
+            for name, shell in available_posix_shells():
+                with self.subTest(shell=name):
+                    result = run_posix_hook(
+                        shell, POSIX_HOOK, ["--", "git", "commit", "-m", "Fixes #9"], cwd=dirs["stage"], env=env,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertFalse(json.loads(result.stdout)["allowed"])
+
+    def test_git_config_read_flags_keep_write_abbreviations_closed(self) -> None:
+        for role in ("阶段", "跟进"):
+            for flag in (
+                "--bool-or-str", "--no-show-origin", "--no-show-scope", "--no-name-only", "--no-fixed-value",
+                "--no-null", "--no-includes", "--color", "--no-color",
+            ):
+                with self.subTest(role=role, flag=flag):
+                    ok, reason, _ = evaluate_guard_command(f"git config {flag} user.name", role)
+                    self.assertTrue(ok, reason)
+        for args in ("--unset-al user.name", "--remove-sec user", "--ed", "--glo user.name",
+                     "--sys user.name", "--fi sample.cfg user.name"):
+            with self.subTest(blocked=args):
+                self.assertFalse(evaluate_guard_command(f"git config {args}", "跟进")[0])
 
 
 class TestDefect4DoctorToolProbeEnv(unittest.TestCase):
