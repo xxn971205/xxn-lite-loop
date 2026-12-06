@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import os
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,7 +27,7 @@ from .engine import (
     render_brief_body,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
-from .pr_hydration import cleanup_obsolete_prs_for_unit
+from .pr_hydration import cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings
 from .receipt import cmd_receipt
 from .schema import (
     ValidationError,
@@ -195,23 +194,33 @@ def cmd_brief(
             if carried_over_pr is not None and prev_att_num is not None:
                 forge.carry_over_pr(issue_ref, f"{unit_id}#{prev_att_num}", f"{unit_id}#{attempt}")
             elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None:
-                fresh_issue = forge.get_issue(issue_ref)
-                fresh_folded = fold_issue(fresh_issue, owner)
-                closed_obsolete_prs, obsolete_pr_close_warnings = cleanup_obsolete_prs_for_unit(
-                    forge,
-                    fresh_issue,
-                    fresh_folded,
-                    unit_id,
-                    current_attempt=attempt,
-                    current_branch=branch or "",
-                    reason=f"新血统 {unit_id}#{attempt}（分支 {branch}）已开启，关闭废弃旧 PR",
-                )
-                for warn in obsolete_pr_close_warnings:
-                    print(
-                        f"WARNING: 关闭废弃旧 PR 告警（{warn.get('stage')} / {warn.get('unit_attempt')}）："
-                        f"{warn.get('error')}；恢复：{warn.get('recovery')}",
-                        file=sys.stderr,
+                try:
+                    fresh_issue = forge.get_issue(issue_ref)
+                    fresh_folded = fold_issue(fresh_issue, owner)
+                except ForgeError as exc:
+                    obsolete_pr_close_warnings = [
+                        {
+                            "issue": issue_ref,
+                            "stage": "lookup",
+                            "unit_attempt": f"{unit_id}#{prev_att_num}",
+                            "repo": str(issue.get("repo") or ""),
+                            "branch": "",
+                            "pr": "",
+                            "error": f"清理废弃旧 PR 前刷新需求失败：{exc}",
+                            "recovery": f"loop sync --issue {issue_ref} --cleanup-obsolete-prs",
+                        }
+                    ]
+                else:
+                    closed_obsolete_prs, obsolete_pr_close_warnings = cleanup_obsolete_prs_for_unit(
+                        forge,
+                        fresh_issue,
+                        fresh_folded,
+                        unit_id,
+                        current_attempt=attempt,
+                        current_branch=branch or "",
+                        reason=f"新血统 {unit_id}#{attempt}（分支 {branch}）已开启，关闭废弃旧 PR",
                     )
+                emit_obsolete_pr_warnings(obsolete_pr_close_warnings, label="关闭废弃旧 PR 告警")
         out_new: dict[str, Any] = {
             "status": res["status"],
             "url": res["url"],

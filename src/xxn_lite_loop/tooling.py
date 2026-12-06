@@ -370,6 +370,11 @@ def evaluate_guard_command(
             elif role == "搭档":
                 if subcmd not in ("new", "design", "reask", "ask-downgrade", "void", "close", "sync", "record"):
                     return False, f"搭档禁止执行 loop {subcmd}", "请由调度或对应工作会话执行该命令"
+                if subcmd == "sync" and any(
+                    tok == "--cleanup-obsolete-prs" or tok.startswith("--cleanup-obsolete-prs=")
+                    for tok in tokens[j + 1 :]
+                ):
+                    return False, "搭档禁止执行 loop sync --cleanup-obsolete-prs（I5）", "废弃旧 PR 清理补偿仅允许由调度执行"
                 if subcmd == "record" and subarg not in ("plan", "run", "confirm", "follow", "problem"):
                     return False, f"搭档禁止执行 loop record {subarg}", "搭档只允许记 plan/run/confirm/follow/problem"
             else:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +17,7 @@ from .engine import (
     loop_next,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
-from .pr_hydration import cleanup_obsolete_prs_for_issue
+from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings
 from .schema import (
     VALID_TIERS,
     ValidationError,
@@ -28,7 +27,7 @@ from .schema import (
     parse_markdown_frontmatter,
     validate_record,
 )
-from .store import issue_visible_to_owner, now_iso, parse_fq_key
+from .store import issue_assignees, issue_visible_to_owner, now_iso, parse_fq_key
 from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
@@ -655,6 +654,20 @@ def cmd_design(
         return 0
 
 
+def _issue_eligible_for_sync(
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    cleanup_obsolete: bool,
+    explicit_issue: bool,
+) -> bool:
+    """Normal sync uses `issue_visible_to_owner`; explicit `--issue --cleanup-obsolete-prs` also allows
+    closed/finished (`loop:已结束`) issues still owned by `owner` so post-close PR cleanup never silently skips."""
+    if cleanup_obsolete and explicit_issue:
+        return owner in issue_assignees(issue) and "loop" in set(issue.get("labels", []))
+    return issue_visible_to_owner(issue, owner)
+
+
 def cmd_sync(
     args: argparse.Namespace,
     forge: Any,
@@ -664,6 +677,7 @@ def cmd_sync(
 ) -> int:
     owner = config["owner"]
     cleanup_obsolete = bool(getattr(args, "cleanup_obsolete_prs", False))
+    explicit_issue = bool(args.issue)
     if cleanup_obsolete:
         ctx = _require_workdir_ctx(os.getcwd())
         if ctx.role != "调度":
@@ -673,7 +687,11 @@ def cmd_sync(
 
     if args.issue:
         iss = forge.get_issue(args.issue)
-        target_refs = [args.issue] if issue_visible_to_owner(iss, owner) else []
+        target_refs = (
+            [args.issue]
+            if _issue_eligible_for_sync(iss, owner, cleanup_obsolete=cleanup_obsolete, explicit_issue=True)
+            else []
+        )
     else:
         target_refs = [
             str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
@@ -688,19 +706,16 @@ def cmd_sync(
             with _issue_lock_for(ref, write_log=write_log, forge=forge):
                 forge.refresh()
                 fresh = forge.get_issue(ref)
-                if not issue_visible_to_owner(fresh, owner):
+                if not _issue_eligible_for_sync(
+                    fresh, owner, cleanup_obsolete=cleanup_obsolete, explicit_issue=explicit_issue
+                ):
                     continue
                 if cleanup_obsolete:
                     folded = fold_issue(fresh, owner)
                     c_prs, c_warns = cleanup_obsolete_prs_for_issue(forge, fresh, folded)
                     closed_obsolete_prs.extend(c_prs)
                     obsolete_pr_close_warnings.extend(c_warns)
-                    for warn in c_warns:
-                        print(
-                            f"WARNING: 补偿清理废弃旧 PR 告警（{warn.get('stage')} / {warn.get('unit_attempt')}）："
-                            f"{warn.get('error')}；恢复：{warn.get('recovery')}",
-                            file=sys.stderr,
-                        )
+                    emit_obsolete_pr_warnings(c_warns, label="补偿清理废弃旧 PR 告警")
                 else:
                     _sync_labels_and_ledger(forge, ref, owner)
                 synced.append(ref)

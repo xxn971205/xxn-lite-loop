@@ -512,6 +512,251 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             self.assertEqual(warns, [])
             self.assertEqual(ext.close_calls, 0)
 
+    def test_r1_b1_brief_cleanup_get_issue_timeout_still_returns_rc0_with_warning(self) -> None:
+        from xxn_lite_loop.commands_session import cmd_brief
+        from xxn_lite_loop.forge import ForgeNetworkError
+        import argparse, io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            loop_home = root / "loop-home"
+            sched_dir = loop_home / "roles" / "调度"
+            sched_dir.mkdir(parents=True)
+            forge = FakeForge(root / "forge.json", default_author="alice")
+            iss = forge.create_issue("team/api", "p12-b1", "body", "alice", ["loop"])
+            ref = iss["ref"]
+            base = default_baseline_branch(iss)
+
+            for rec in (
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": [], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"]}],
+                    "at": "2026-12-06T00:00:00Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "refs": [], "title": "t1", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#1/team+api",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1", "at": "2026-12-06T00:00:01Z",
+                },
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "stage": "", "refs": [],
+                    "version": 2, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": ["3.1"], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"]}],
+                    "at": "2026-12-06T00:00:02Z",
+                },
+            ):
+                forge.add_comment(ref, render_record_comment("p12-b1", rec, rec["kind"]), author="alice")
+            forge.set_pr(ref, "3.1#1", pr_id="team/api#10", head="1" * 40, repo="team/api", branch="loopwork/team+api-1-3.1", base_branch=base)
+
+            orig_get_issue = forge.get_issue
+            state = {"fail_after_brief": False}
+
+            def _wrapped_get_issue(issue_ref: str) -> dict[str, Any]:
+                if state["fail_after_brief"]:
+                    raise ForgeNetworkError("simulated post-brief get_issue timeout", sent=None)
+                return orig_get_issue(issue_ref)
+
+            orig_add_comment = forge.add_comment
+
+            def _wrapped_add_comment(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                c = orig_add_comment(*args, **kwargs)
+                if "brief:3.1#2" in str(c.get("body", "")):
+                    state["fail_after_brief"] = True
+                return c
+
+            forge.get_issue = _wrapped_get_issue  # type: ignore[method-assign]
+            forge.add_comment = _wrapped_add_comment  # type: ignore[method-assign]
+
+            old_cwd = os.getcwd()
+            old_home = os.environ.get("XXN_LOOP_HOME")
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            try:
+                os.environ["XXN_LOOP_HOME"] = str(loop_home)
+                os.chdir(sched_dir)
+                ns = argparse.Namespace(
+                    action=None, issue=ref, stage="3.1", attempt=2, session="阶段",
+                    key=None, refs="plan:v2", title=None, workdir=None,
+                )
+                with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                    rc = cmd_brief(ns, forge, {"owner": "alice", "repos": ["team/api"]})
+            finally:
+                os.chdir(old_cwd)
+                if old_home is None:
+                    os.environ.pop("XXN_LOOP_HOME", None)
+                else:
+                    os.environ["XXN_LOOP_HOME"] = old_home
+
+            self.assertEqual(rc, 0, stderr_buf.getvalue())
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["key"], "brief:3.1#2")
+            warns = payload.get("obsolete_pr_close_warnings") or []
+            self.assertEqual(len(warns), 1, payload)
+            self.assertEqual(warns[0]["stage"], "lookup")
+            self.assertEqual(warns[0]["issue"], ref)
+            self.assertIn("--cleanup-obsolete-prs", warns[0]["recovery"])
+            self.assertIn("WARNING:", stderr_buf.getvalue())
+
+    def test_r1_b2_repo_change_across_plan_versions_closes_old_repo_pr(self) -> None:
+        from xxn_lite_loop.pr_hydration import cleanup_obsolete_prs_for_issue
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "forge.json", default_author="alice")
+            iss = forge.create_issue("team/api", "p12-b2-repo-change", "body", "alice", ["loop"])
+            ref = iss["ref"]
+            base = default_baseline_branch(iss)
+
+            for rec in (
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": [], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"], "repo": "team/backend"}],
+                    "at": "2026-12-06T00:00:00Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "refs": [], "title": "t1", "session": "阶段",
+                    "workdir": {"team/backend": "~/.xxn-loop/work/team+api-1/3.1#1/team+backend", "team/web": "~/.xxn-loop/work/team+api-1/3.1#1/team+web"},
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1", "at": "2026-12-06T00:00:01Z",
+                },
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "stage": "", "refs": [],
+                    "version": 2, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": ["3.1"], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"], "repo": "team/web"}],
+                    "at": "2026-12-06T00:00:02Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2,
+                    "refs": ["plan:v2"], "title": "t2", "session": "阶段",
+                    "workdir": {"team/backend": "~/.xxn-loop/work/team+api-1/3.1#2/team+backend", "team/web": "~/.xxn-loop/work/team+api-1/3.1#2/team+web"},
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1-r2", "at": "2026-12-06T00:00:03Z",
+                },
+            ):
+                forge.add_comment(ref, render_record_comment("p12-b2-repo-change", rec, rec["kind"]), author="alice")
+
+            forge.add_repo_pr(
+                "team/backend", pr_id="team/backend#77", head="7" * 40,
+                head_branch="loopwork/team+api-1-3.1", base_branch=base, state="open",
+            )
+            fresh = forge.get_issue(ref)
+            folded = fold_issue(fresh, "alice")
+            closed, warns = cleanup_obsolete_prs_for_issue(forge, fresh, folded)
+            self.assertEqual(warns, [], warns)
+            self.assertEqual([(c["issue"], c["repo"], c["pr"]) for c in closed], [(ref, "team/backend", "team/backend#77")])
+            forge.reload()
+            self.assertEqual(forge.get_pr(ref, "3.1#1", repo="team/backend", pr_id="team/backend#77")["state"], "closed")
+
+    def test_r1_b3_guard_and_r1_b4_finished_issue_explicit_cleanup(self) -> None:
+        from xxn_lite_loop.tooling import evaluate_guard_command
+
+        # R1 B3: loop guard blocks partner on --cleanup-obsolete-prs and allows scheduler
+        ok_partner, reason_partner, _ = evaluate_guard_command(
+            "loop sync --issue team/api#1 --cleanup-obsolete-prs", role="搭档"
+        )
+        self.assertFalse(ok_partner)
+        self.assertIn("cleanup-obsolete-prs", reason_partner)
+        ok_partner_normal, _, _ = evaluate_guard_command("loop sync --issue team/api#1", role="搭档")
+        self.assertTrue(ok_partner_normal)
+        ok_sched, _, _ = evaluate_guard_command(
+            "loop sync --issue team/api#1 --cleanup-obsolete-prs", role="调度"
+        )
+        self.assertTrue(ok_sched)
+
+        # R1 B4: Finished (`loop:已结束`) issue owned by owner still cleans up via explicit --issue --cleanup-obsolete-prs,
+        # while an issue assigned to another user is strictly skipped.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            loop_home = root / "loop-home"
+            sched_dir = loop_home / "roles" / "调度"
+            sched_dir.mkdir(parents=True)
+            store_path = root / "forge.json"
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
+
+            forge = FakeForge(store_path, default_author="alice")
+            iss_done = forge.create_issue("team/api", "p12-done", "body", "alice", ["loop", "loop:已结束"])
+            ref_done = iss_done["ref"]
+            base_done = default_baseline_branch(iss_done)
+            for rec in (
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": [], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"]}],
+                    "at": "2026-12-06T00:00:00Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "refs": [], "title": "t1", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#1/team+api",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1", "at": "2026-12-06T00:00:01Z",
+                },
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "stage": "", "refs": [],
+                    "version": 2, "retro": False, "prod_verify": False, "review_limit": 2,
+                    "follow_group": "", "redo": ["3.1"], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                    "stages": [{"id": "3.1", "name": "交付", "task": "做", "done_when": ["C1"]}],
+                    "at": "2026-12-06T00:00:02Z",
+                },
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2,
+                    "refs": ["plan:v2"], "title": "t2", "session": "阶段", "workdir": "~/.xxn-loop/work/team+api-1/3.1#2/team+api",
+                    "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1-r2", "at": "2026-12-06T00:00:03Z",
+                },
+            ):
+                forge.add_comment(ref_done, render_record_comment("p12-done", rec, rec["kind"]), author="alice")
+            forge.set_pr(
+                ref_done, "3.1#1", pr_id="team/api#88", head="8" * 40,
+                repo="team/api", branch="loopwork/team+api-1-3.1", base_branch=base_done,
+            )
+
+            # Another owner's finished issue must remain untouched
+            iss_other = forge.create_issue("team/api", "p12-other", "body", "bob", ["loop", "loop:已结束"])
+            ref_other = iss_other["ref"]
+            forge.set_pr(
+                ref_other, "3.1#1", pr_id="team/api#89", head="9" * 40,
+                repo="team/api", branch="loopwork/team+api-2-3.1", base_branch=default_baseline_branch(iss_other),
+            )
+
+            env = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(loop_home),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "xxn_lite_loop",
+                    "--store", str(store_path), "--config", str(cfg_path),
+                    "sync", "--issue", ref_done, "--cleanup-obsolete-prs",
+                ],
+                cwd=str(sched_dir), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["synced"], [ref_done])
+            self.assertEqual([c["pr"] for c in out["closed_obsolete_prs"]], ["team/api#88"])
+            forge.reload()
+            self.assertEqual(forge.get_pr(ref_done, "3.1#1")["state"], "closed")
+
+            proc_other = subprocess.run(
+                [
+                    sys.executable, "-m", "xxn_lite_loop",
+                    "--store", str(store_path), "--config", str(cfg_path),
+                    "sync", "--issue", ref_other, "--cleanup-obsolete-prs",
+                ],
+                cwd=str(sched_dir), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_other.returncode, 0, proc_other.stderr)
+            self.assertEqual(json.loads(proc_other.stdout)["synced"], [])
+            forge.reload()
+            self.assertEqual(forge.get_pr(ref_other, "3.1#1")["state"], "open")
+
 
 if __name__ == "__main__":
     unittest.main()

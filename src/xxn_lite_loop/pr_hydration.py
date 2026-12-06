@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,7 +36,7 @@ def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
 
 
 def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:
-    """Determine target repository for a merge unit attempt from brief/plan metadata, falling back to main issue repo."""
+    """Determine target repository for a merge unit attempt using brief metadata or the plan effective at `att`."""
     if att is not None and isinstance(att.brief, dict):
         brief_repo = att.brief.get("repo")
         if isinstance(brief_repo, str) and brief_repo.strip():
@@ -45,12 +46,17 @@ def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | No
             only_repo = next(iter(workdir.keys()))
             if isinstance(only_repo, str) and only_repo.strip():
                 return only_repo.strip()
-    if folded.plan and isinstance(folded.plan.get("stages"), list):
-        for st in folded.plan["stages"]:
-            if isinstance(st, dict) and st.get("id") == unit_id:
-                st_repo = st.get("repo")
-                if isinstance(st_repo, str) and st_repo.strip():
-                    return st_repo.strip()
+    plans_to_check: list[dict[str, Any] | None] = []
+    if att is not None:
+        plans_to_check.append(folded.plan_effective_at(att.first_idx))
+    plans_to_check.append(folded.plan)
+    for pl in plans_to_check:
+        if pl and isinstance(pl.get("stages"), list):
+            for st in pl["stages"]:
+                if isinstance(st, dict) and st.get("id") == unit_id:
+                    st_repo = st.get("repo")
+                    if isinstance(st_repo, str) and st_repo.strip():
+                        return st_repo.strip()
     return str(folded.issue["repo"])
 
 
@@ -502,6 +508,17 @@ def _collect_merged_pr_identities(issue: dict[str, Any], folded: FoldedIssue) ->
     return merged_ids
 
 
+def emit_obsolete_pr_warnings(warnings: list[dict[str, Any]], *, label: str = "关闭废弃旧 PR 告警") -> None:
+    """Print standardized non-fatal obsolete PR cleanup warnings to stderr."""
+    for warn in warnings:
+        issue_tag = f"{warn.get('issue')} " if warn.get("issue") else ""
+        print(
+            f"WARNING: {label}（{issue_tag}{warn.get('stage')} / {warn.get('unit_attempt')}）："
+            f"{warn.get('error')}；恢复：{warn.get('recovery')}",
+            file=sys.stderr,
+        )
+
+
 def cleanup_obsolete_prs_for_unit(
     forge: Any,
     issue: dict[str, Any],
@@ -562,6 +579,7 @@ def cleanup_obsolete_prs_for_unit(
         except ForgeError as exc:
             warnings.append(
                 {
+                    "issue": issue_ref,
                     "stage": "lookup",
                     "unit_attempt": ua_key,
                     "repo": lookup_repo,
@@ -590,6 +608,7 @@ def cleanup_obsolete_prs_for_unit(
             ]
             warnings.append(
                 {
+                    "issue": issue_ref,
                     "stage": "ambiguous_lookup",
                     "unit_attempt": ua_key,
                     "repo": lookup_repo,
@@ -637,6 +656,7 @@ def cleanup_obsolete_prs_for_unit(
         except ForgeError as exc:
             warnings.append(
                 {
+                    "issue": issue_ref,
                     "stage": "close",
                     "unit_attempt": ua_key,
                     "repo": pr_repo,
@@ -651,6 +671,7 @@ def cleanup_obsolete_prs_for_unit(
         if close_res.closed:
             closed_prs.append(
                 {
+                    "issue": issue_ref,
                     "unit_attempt": ua_key,
                     "repo": close_res.repo or pr_repo,
                     "pr": close_res.pr_id or resolved_pr_id,
