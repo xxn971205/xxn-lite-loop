@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -13,8 +12,6 @@ from typing import Any
 from .commands_merge import cmd_merge
 from .engine import (
     _batch_problems_for_unit,
-    _host_contradictions_for_issue,
-    _host_running_briefs_for_issue,
     all_running_briefs,
     check_d1_completion_conditions,
     compute_branch_lineage,
@@ -22,7 +19,6 @@ from .engine import (
     default_work_branch,
     default_workdir,
     fold_issue,
-    is_mainline_unit,
     is_merge_unit,
     render_brief_body,
 )
@@ -30,6 +26,7 @@ from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .pr_hydration import cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings
 from .receipt import cmd_receipt
 from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
+from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import (
     ValidationError,
     is_cwd_within_brief_workdir,
@@ -43,7 +40,7 @@ from .write_log import (
     WriteLogStore,
     find_verified_duplicate_cids,
     load_write_log_entries,
-    reconcile_issue_write_log,
+    resolve_trusted_voided_ids,
 )
 from .write_ops import (
     CommitStageError,
@@ -377,6 +374,7 @@ def cmd_close(
 
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
+    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
@@ -401,6 +399,41 @@ def cmd_close(
             if act["type"] == "收尾步骤":
                 step = act["step"]
                 issue = forge.get_issue(issue_ref)
+                report_step = reconcile_issue(
+                    issue,
+                    owner,
+                    write_log=wl_store,
+                    forge=forge,
+                    config=config,
+                    intent_store=intent_store,
+                    check_body=True,
+                    check_host=False,
+                )
+                if not report_step.ok:
+                    bell_res = _record_reconcile_mismatch_bell(
+                        forge,
+                        config,
+                        issue_ref,
+                        f"close-step:{step}",
+                        report_step.mismatches,
+                        cwd,
+                        write_log=wl_store,
+                    )
+                    print(
+                        json.dumps(
+                            {
+                                "status": "对账不符",
+                                "closed": False,
+                                "step": step,
+                                "bell_key": bell_res["key"],
+                                "mismatches": report_step.mismatches,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 0
+                if report_step.pending_duplicates:
+                    commit_pending_duplicates(wl_store, report_step.pending_duplicates, issue_ref=issue_ref)
                 if step == "close_issue":
                     forge.update_issue(issue_ref, state="closed")
                 else:
@@ -437,16 +470,25 @@ def cmd_close(
                     + "；".join(d1_errs)
                 )
 
-        # 5.1/5.2 D1 (R4-I3): Read-only pre-check first so rc=1 rejections never mutate write-log.jsonl
-        mismatches = reconcile_issue_write_log(issue, owner, write_log=wl_store, record_duplicates=False)
-        if mismatches:
+        # 5.1/5.2 D1 (R4-I3): Pure read-only reconciliation first so rc=1 rejections never mutate write-log.jsonl
+        report = reconcile_issue(
+            issue,
+            owner,
+            write_log=wl_store,
+            forge=forge,
+            config=config,
+            intent_store=intent_store,
+            check_body=True,
+            check_host=False,
+        )
+        if not report.ok:
             if ctx.role == "调度":
                 bell_res = _record_reconcile_mismatch_bell(
                     forge,
                     config,
                     issue_ref,
                     "close",
-                    mismatches,
+                    report.mismatches,
                     cwd,
                     write_log=wl_store,
                 )
@@ -456,17 +498,18 @@ def cmd_close(
                             "status": "对账不符",
                             "closed": False,
                             "bell_key": bell_res["key"],
-                            "mismatches": mismatches,
+                            "mismatches": report.mismatches,
                         },
                         ensure_ascii=False,
                     )
                 )
                 return 0
-            raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{mismatches}")
+            raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
-        # All pre-checks passed; hold write-log lock across duplicate_delivery mark + close record write
+        # All pre-checks passed; hold write-log lock across duplicate_delivery commit + close record write
         with wl_store.write_session():
-            reconcile_issue_write_log(issue, owner, write_log=wl_store, record_duplicates=True)
+            if report.pending_duplicates:
+                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
             cur = current_stage_obj(folded)
             at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
@@ -737,6 +780,21 @@ def cmd_patrol(
             dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
             iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
             intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+            host_sessions = query_host_sessions_for_eval(hstore)
+            report = reconcile_issue(
+                iss,
+                owner,
+                write_log=wl_store,
+                forge=forge,
+                config=config,
+                intent_store=intent_store,
+                host_sessions=host_sessions,
+                check_body=True,
+                check_host=True,
+            )
+            if report.ok and report.pending_duplicates:
+                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+
             inf_info = evaluate_trusted_inflight(
                 issue_ref,
                 iss,
@@ -747,40 +805,10 @@ def cmd_patrol(
                 write_log_entries=wl_entries,
                 verified_dup_cids=dup_cids,
             )
-            exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids
+            _, untrusted_void_cids = resolve_trusted_voided_ids(iss, owner, wl_entries, require_logged=True)
+            exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids | untrusted_void_cids
             folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
-            host_sessions = query_host_sessions_for_eval(hstore)
-
-            raw_mismatches = reconcile_issue_write_log(iss, owner, write_log=wl_store, record_duplicates=True)
-            reconcile_issues: list[dict[str, Any]] = [
-                m for m in raw_mismatches if m.get("comment_id") not in inf_info.reconcile_cids
-            ]
-            seen_bad_cids = {m.get("comment_id") for m in reconcile_issues}
-            for bad_cid in sorted(inf_info.tampered_cids):
-                if bad_cid not in seen_bad_cids:
-                    reconcile_issues.append({"comment_id": bad_cid, "reason": "在途评论标记或语义内容被篡改"})
-            if folded.design is not None:
-                actual_body_full = hashlib.sha256((iss.get("body") or "").encode("utf-8")).hexdigest()
-                actual_body_hash = actual_body_full[:12]
-                if actual_body_hash != folded.design.get("hash") and actual_body_full not in inf_info.inflight_body_hashes:
-                    reconcile_issues.append(
-                        {
-                            "target": "body",
-                            "reason": f"issue 正文摘要（{actual_body_hash}）与最新有效设计记录（{folded.design.get('hash')}）不符",
-                        }
-                    )
-            if host_sessions is not None:
-                host_running = _host_running_briefs_for_issue(folded, host_sessions)
-                running_mainline = [fq for fq, h_u, _ in host_running if is_mainline_unit(h_u)]
-                if len(running_mainline) > 1:
-                    reconcile_issues.append(
-                        {
-                            "target": "host",
-                            "reason": f"宿主同时运行多条主线会话：{running_mainline}",
-                        }
-                    )
-                for c_u, c_a, c_msg in _host_contradictions_for_issue(folded, host_sessions):
-                    reconcile_issues.append({"target": f"brief:{c_u}#{c_a}", "reason": c_msg})
+            reconcile_issues = report.mismatches
 
             if reconcile_issues:
                 ev_sig = json.dumps(reconcile_issues, ensure_ascii=False, sort_keys=True)

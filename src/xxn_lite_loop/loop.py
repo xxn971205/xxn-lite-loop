@@ -48,6 +48,12 @@ from .forge import (
     ForgeRateLimitError,
 )
 from .receipt import cmd_receipt
+from .reconcile import (
+    ReconcileReport,
+    cmd_reconcile,
+    commit_pending_duplicates,
+    reconcile_issue,
+)
 from .schema import ValidationError
 from .store import FakeForge
 from .tooling import (
@@ -64,12 +70,14 @@ from .write_log import (
     JsonlWriteLogStore,
     WriteLogCorruptedError,
     WriteLogStore,
+    analyze_issue_write_log,
     comment_semantic_hash,
     content_digest as _content_digest,
     issue_lock,
     issue_lock_path,
     reconcile_issue_write_log,
     resolve_loop_storage_dir,
+    resolve_trusted_voided_ids,
     write_log_path,
 )
 from .write_ops import (
@@ -108,6 +116,7 @@ __all__ = [
     "FakeForge",
     "JsonlWriteLogStore",
     "MergePendingStore",
+    "ReconcileReport",
     "WriteLogCorruptedError",
     "WriteLogStore",
     "_append_write_log",
@@ -136,6 +145,7 @@ __all__ = [
     "_tokenize_segment",
     "_try_nonfatal_sync",
     "_write_log_path",
+    "analyze_issue_write_log",
     "build_parser",
     "cmd_ask_downgrade",
     "cmd_brief",
@@ -153,6 +163,7 @@ __all__ = [
     "cmd_patrol",
     "cmd_reask",
     "cmd_receipt",
+    "cmd_reconcile",
     "cmd_record",
     "cmd_ruling",
     "cmd_status",
@@ -162,6 +173,7 @@ __all__ = [
     "cmd_void",
     "cmd_where",
     "comment_semantic_hash",
+    "commit_pending_duplicates",
     "default_workdir",
     "evaluate_guard_command",
     "fold_issue_for_command",
@@ -172,11 +184,13 @@ __all__ = [
     "load_config",
     "main",
     "query_host_sessions_for_eval",
+    "reconcile_issue",
     "reconcile_issue_write_log",
     "record_entry",
     "resolve_expected_base_branch",
     "resolve_loop_storage_dir",
     "resolve_target_repo",
+    "resolve_trusted_voided_ids",
     "write_log_path",
 ]
 
@@ -295,6 +309,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_wh = sub.add_parser("where")
     p_wh.add_argument("--issue", required=True)
 
+    p_rc = sub.add_parser("reconcile")
+    p_rc.add_argument("--issue")
+
     sub.add_parser("doctor")
 
     p_dc = sub.add_parser("design-check")
@@ -394,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_next(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "where":
             return cmd_where(args, forge, config, write_log=write_log)
+        if args.cmd == "reconcile":
+            return cmd_reconcile(args, forge, config, write_log=write_log)
     except CommitStageError as exc:
         payload: dict[str, Any] = {
             "status": "待重试" if exc.exit_code == 3 else "部分提交失败",

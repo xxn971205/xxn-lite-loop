@@ -61,6 +61,7 @@ _LOOP_READONLY_CMDS = {
     "next",
     "status",
     "where",
+    "reconcile",
     "doctor",
     "guard",
     "design-check",

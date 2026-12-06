@@ -762,6 +762,21 @@ def record_entry(
     return result
 
 
+def _format_reconcile_mismatch_tag(m: dict[str, Any]) -> str:
+    cid = m.get("comment_id")
+    if cid is not None:
+        return str(cid)
+    return str(m.get("target") or m.get("category") or "issue").replace(":", "_")
+
+
+def _format_reconcile_mismatch_detail(m: dict[str, Any]) -> str:
+    cid = m.get("comment_id")
+    if cid is not None:
+        return f"评论 #{cid}：{m['reason']}"
+    target = m.get("target") or m.get("category") or "issue"
+    return f"{target}：{m['reason']}"
+
+
 def _record_reconcile_mismatch_bell(
     forge: Any,
     config: dict[str, Any],
@@ -772,9 +787,9 @@ def _record_reconcile_mismatch_bell(
     *,
     write_log: WriteLogStore | None = None,
 ) -> dict[str, Any]:
-    cids_tag = ",".join(str(m["comment_id"]) for m in mismatches)
+    cids_tag = ",".join(_format_reconcile_mismatch_tag(m) for m in mismatches)
     action_tag = f"reconcile-mismatch:{issue_ref}:{scope}:{cids_tag}"
-    detail = "；".join(f"评论 #{m['comment_id']}：{m['reason']}" for m in mismatches)
+    detail = "；".join(_format_reconcile_mismatch_detail(m) for m in mismatches)
     fields = {
         "key": f"bell:{action_tag}",
         "stage": "",
