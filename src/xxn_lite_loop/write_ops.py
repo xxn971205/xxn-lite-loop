@@ -296,6 +296,8 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
 def _require_workdir_ctx(cwd: str) -> WorkdirContext:
     """5.1 I5 & 5.10 (R4-N9/N11): 工作目录只取真实 os.getcwd()（先 realpath），必须在 Loop 根目录内，
     且在设置 XXN_LOOP_SESSION_ROOT 时严格收紧在其子树与同一角色/单元上下文内（只收紧、绝不放宽）。"""
+    if "XXN_LOOP_SESSION_ROOT" in os.environ and os.environ.get("XXN_LOOP_HOME") == "":
+        raise ValidationError("已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串，拒绝写入（I5）")
     ctx = parse_loop_workdir(cwd)
     if ctx is None:
         raise ValidationError(

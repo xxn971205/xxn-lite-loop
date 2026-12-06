@@ -108,12 +108,19 @@ def _default_tool_probe(name: str) -> bool:
     exe = shutil.which(name)
     if not exe:
         return False
+    probe_env = os.environ.copy()
+    probe_env["GH_NO_UPDATE_NOTIFIER"] = "1"
+    probe_env["GH_NO_EXTENSION_UPDATE_NOTIFIER"] = "1"
+    probe_env["GH_PROMPT_DISABLED"] = "1"
+    probe_env["GLAB_CHECK_UPDATE"] = "false"
+    probe_env["GIT_TERMINAL_PROMPT"] = "0"
     try:
         proc = subprocess.run(
             [exe, "--version"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=probe_env,
             timeout=10,
             check=False,
         )
@@ -311,6 +318,8 @@ def check_write_host_yaml_permission(
     eff_cwd = os.getcwd() if cwd is None else cwd
 
     if "XXN_LOOP_SESSION_ROOT" in env_map:
+        if env_map.get("XXN_LOOP_HOME") == "":
+            raise ValidationError("已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串，禁止写入 host.yaml")
         raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
         if not _is_valid_abs_session_root_syntax(raw_sr):
             raise ValidationError(

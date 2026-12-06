@@ -32,30 +32,215 @@ _SUDO_VALUE_OPTS = frozenset({
     "-T", "--command-timeout", "-U", "--other-user", "-R", "--chroot", "-D", "--chdir",
 })
 _LOOP_PY_MODULES = frozenset({"xxn_lite_loop", "xxn_lite_loop.cli", "xxn_lite_loop.loop"})
+_XARGS_SHORT_VAL_OPTS = frozenset({"I", "L", "n", "P", "s", "E", "d", "a", "J", "R", "S"})
+_XARGS_SHORT_BOOL_OPTS = frozenset({"0", "r", "t", "p", "x", "o"})
+_XARGS_LONG_VAL_OPTS = frozenset({
+    "--max-args", "--max-lines", "--max-procs", "--max-chars",
+    "--delimiter", "--arg-file", "--process-slot-var",
+})
+_XARGS_LONG_BOOL_OPTS = frozenset({
+    "--null", "--no-run-if-empty", "--verbose", "--interactive", "--exit", "--open-tty",
+    "--replace", "--eof",
+})
+_SHELL_WORD_BREAKS = frozenset(" \t\n;|&()<>")
 
 
-def _split_shell_segments(cmd_text: str) -> list[str]:
-    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines."""
+def _scan_paren_body(text: str, start: int, shell: str = "auto", *, _depth: int = 0) -> int | None:
+    """Return index of the matching `)` for an opening `(` right before `start`, or None if unclosed."""
+    if _depth >= 32:
+        return None
+    depth = 1
+    quote: str | None = None
+    i, n = start, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                if shell == "powershell" and i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if shell != "powershell" and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if shell == "powershell" and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                nested_end = _scan_paren_body(text, i + 2, shell, _depth=_depth + 1)
+                if nested_end is not None:
+                    i = nested_end + 1
+                    continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if shell != "powershell" and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if shell == "powershell" and ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+            i += 1
+            continue
+        i += 1
+    return None
+
+
+def is_balanced_outer_parens(seg: str, shell: str = "auto") -> bool:
+    """Return True if `seg` is wrapped by a single matching `(...)` pair."""
+    return len(seg) >= 2 and seg[0] == "(" and seg[-1] == ")" and _scan_paren_body(seg, 1, shell) == len(seg) - 1
+
+
+def _parse_heredoc_delim(text: str, pos: int) -> tuple[str, bool, int] | None:
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n or text[pos] in ("\n", ";", "|", "&", "<", ">", "(", ")"):
+        return None
+    buf: list[str] = []
+    quoted = False
+    quote: str | None = None
+    while pos < n:
+        ch = text[pos]
+        if quote:
+            if ch == quote:
+                quote = None
+                pos += 1
+                continue
+            buf.append(ch)
+            pos += 1
+            continue
+        if ch in (" ", "\t", "\n", ";", "|", "&", "<", ">", "(", ")"):
+            break
+        if ch in ('"', "'"):
+            quoted = True
+            quote = ch
+            pos += 1
+            continue
+        if ch == "\\" and pos + 1 < n and text[pos + 1] != "\n":
+            quoted = True
+            buf.append(text[pos + 1])
+            pos += 2
+            continue
+        buf.append(ch)
+        pos += 1
+    delim = "".join(buf)
+    return (delim, quoted, pos) if (delim or quoted) else None
+
+
+def _scan_backtick_body(text: str, start: int, *, in_double_quotes: bool) -> tuple[str, int] | None:
+    buf: list[str] = []
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch == "`":
+            return "".join(buf), i
+        if ch == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            buf.append(nxt if nxt in "`$\\" or (in_double_quotes and nxt == '"') else ch + nxt)
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    return None
+
+
+def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`, `>|`, line continuations, and here-docs)."""
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
     segments: list[str] = []
     buf: list[str] = []
     in_quote: str | None = None
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     i, n = 0, len(normalized)
+    word_start = 0
+    posix_escapes = shell not in {"powershell", "cmd"}
     while i < n:
         ch = normalized[i]
+        if ch == "\\" and posix_escapes and in_quote != "'" and i + 1 < n:
+            nxt = normalized[i + 1]
+            if nxt == "\n":
+                if shell != "auto" or not _WIN_DRIVE_RAW_RE.search(normalized[word_start : i + 1]):
+                    if i == word_start:
+                        word_start = i + 2
+                    i += 2
+                    continue
+            elif in_quote is None or nxt in '\\$"`':
+                buf.append(normalized[i : i + 2])
+                i += 2
+                continue
+        if ch == "`" and in_quote != "'" and i + 1 < n:
+            if shell == "powershell":
+                buf.append(normalized[i : i + 2])
+                i += 2
+                continue
+            parsed = _scan_backtick_body(normalized, i + 1, in_double_quotes=in_quote == '"')
+            if parsed is not None:
+                _, end = parsed
+                buf.append(normalized[i : end + 1])
+                i = end + 1
+                continue
         if in_quote:
+            if in_quote == '"' and ch == "$" and i + 1 < n and normalized[i + 1] == "(":
+                end = _scan_paren_body(normalized, i + 2, shell)
+                if end is not None:
+                    buf.append(normalized[i : end + 1])
+                    i = end + 1
+                    continue
             buf.append(ch)
             if ch == in_quote:
                 in_quote = None
-            elif in_quote == '"' and ch in ("\\", "`") and i + 1 < n:
-                buf.append(normalized[i + 1])
-                i += 1
             i += 1
             continue
+        if ch == "#" and shell != "cmd" and i == word_start:
+            nl = normalized.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if ch == "$" and i + 1 < n and normalized[i + 1] == "(":
+            end = _scan_paren_body(normalized, i + 2, shell)
+            if end is not None:
+                buf.append(normalized[i : end + 1])
+                i = end + 1
+                continue
         if ch in ('"', "'"):
             in_quote = ch
             buf.append(ch)
             i += 1
+            continue
+        if ch == "<" and i + 1 < n and normalized[i + 1] == "<":
+            if i + 2 < n and normalized[i + 2] == "<":
+                buf.append("<<<")
+                i += 3
+                continue
+            strip_tabs = i + 2 < n and normalized[i + 2] == "-"
+            op_len = 3 if strip_tabs else 2
+            parsed_hd = _parse_heredoc_delim(normalized, i + op_len)
+            if parsed_hd is not None:
+                delim, is_quoted, end_pos = parsed_hd
+                pending_heredocs.append((delim, strip_tabs, is_quoted))
+                buf.append(normalized[i:end_pos])
+                i = end_pos
+                continue
+        if ch == ">" and i + 1 < n and normalized[i + 1] == "|":
+            buf.append(">|")
+            i += 2
+            word_start = i
             continue
         if ch in (";", "\n"):
             seg = "".join(buf).strip()
@@ -63,6 +248,24 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
                 segments.append(seg)
             buf = []
             i += 1
+            if ch == "\n" and pending_heredocs:
+                for delim, strip_tabs, is_quoted in pending_heredocs:
+                    body_lines: list[str] = []
+                    while i < n:
+                        nl = normalized.find("\n", i)
+                        line = normalized[i:] if nl < 0 else normalized[i:nl]
+                        i = n if nl < 0 else nl + 1
+                        if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            break
+                        body_lines.append(line)
+                    if not is_quoted and body_lines:
+                        for inner in extract_command_substitutions(
+                            "\n".join(body_lines), "posix", ignore_outer_quotes=True
+                        ):
+                            if inner.strip():
+                                segments.append(inner.strip())
+                pending_heredocs.clear()
+            word_start = i
             continue
         if ch == "&" and i + 1 < n and normalized[i + 1] == "&":
             seg = "".join(buf).strip()
@@ -70,6 +273,7 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
                 segments.append(seg)
             buf = []
             i += 2
+            word_start = i
             continue
         if ch == "|":
             seg = "".join(buf).strip()
@@ -77,13 +281,84 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
                 segments.append(seg)
             buf = []
             i += 2 if (i + 1 < n and normalized[i + 1] == "|") else 1
+            word_start = i
             continue
         buf.append(ch)
         i += 1
+        if ch in _SHELL_WORD_BREAKS:
+            word_start = i
     tail = "".join(buf).strip()
     if tail:
         segments.append(tail)
     return segments
+
+
+def extract_command_substitutions(
+    text: str, shell: str = "auto", *, ignore_outer_quotes: bool = False
+) -> list[str]:
+    """Extract executable `$(...)` and POSIX backtick substitutions, ignoring single-quoted literals."""
+    results: list[str] = []
+    in_quote: str | None = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote == "'":
+            if ch == "'":
+                if shell == "powershell" and i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if in_quote == '"':
+            if shell != "powershell" and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if shell == "powershell" and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+                i += 1
+                continue
+        else:
+            if shell != "powershell" and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if shell == "powershell" and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if not ignore_outer_quotes and ch in ('"', "'"):
+                in_quote = ch
+                i += 1
+                continue
+
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            outer_end = _scan_paren_body(text, i + 2, shell)
+            if outer_end is not None:
+                if i + 2 < outer_end and text[i + 2] == "(":
+                    inner_end = _scan_paren_body(text, i + 3, shell)
+                    if inner_end == outer_end - 1:
+                        results.extend(extract_command_substitutions(text[i + 3 : inner_end], shell))
+                        i = outer_end + 1
+                        continue
+                body = text[i + 2 : outer_end].strip()
+                if body:
+                    results.append(body)
+                i = outer_end + 1
+                continue
+
+        if shell != "powershell" and ch == "`":
+            parsed = _scan_backtick_body(text, i + 1, in_double_quotes=in_quote == '"')
+            if parsed is not None:
+                body, end = parsed
+                body = body.strip()
+                if body:
+                    results.append(body)
+                i = end + 1
+                continue
+        i += 1
+    return results
 
 
 def _deescape_shell_text(seg: str, shell: str) -> str:
@@ -517,3 +792,39 @@ def find_python_loop_sub_idx(tokens: Sequence[str]) -> int | None:
 
 def is_python_exe(exe: str) -> bool:
     return bool(_PYTHON_EXE_RE.match(exe))
+
+
+def unwrap_xargs_tokens(tokens: Sequence[str]) -> list[str]:
+    """Skip `xargs` own options and return the wrapped command tokens."""
+    j, n = 1, len(tokens)
+    while j < n:
+        tok = tokens[j]
+        if tok == "--":
+            j += 1
+            break
+        if tok in _XARGS_LONG_VAL_OPTS:
+            j += 2 if j + 1 < n else 1
+            continue
+        if any(tok.startswith(f"{opt}=") for opt in _XARGS_LONG_VAL_OPTS):
+            j += 1
+            continue
+        if tok in _XARGS_LONG_BOOL_OPTS:
+            j += 1
+            continue
+        if tok.startswith("--"):
+            j += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            consumed_next = False
+            for ci, ch in enumerate(tok[1:], start=1):
+                if ch in _XARGS_SHORT_VAL_OPTS:
+                    if ci == len(tok) - 1 and j + 1 < n:
+                        consumed_next = True
+                    break
+                if ch in _XARGS_SHORT_BOOL_OPTS:
+                    continue
+                break
+            j += 2 if consumed_next else 1
+            continue
+        break
+    return list(tokens[j:])

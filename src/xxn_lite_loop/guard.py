@@ -25,12 +25,20 @@ from .guard_http import (
     parse_http_client_command,
     parse_http_client_requests,
 )
+from .guard_follow import (
+    FOLLOW_FS_WRITE_EXES as _FOLLOW_FS_WRITE_EXES,
+    find_write_redirection,
+    is_inplace_sed_or_perl,
+    is_readonly_patch as _is_readonly_patch,
+)
 from .guard_shell import (
     _deescape_shell_text,
     _normalize_exe_name,
     _split_shell_segments,
     _tokenize_segment,
+    extract_command_substitutions,
     find_python_loop_sub_idx,
+    is_balanced_outer_parens,
     is_python_exe,
     parse_start_process,
     resolve_relative_dir,
@@ -38,6 +46,7 @@ from .guard_shell import (
     unwrap_powershell_command,
     unwrap_sudo_tokens,
     unwrap_uv_run_tokens,
+    unwrap_xargs_tokens,
 )
 from .paths import (
     _is_valid_abs_session_root_syntax,
@@ -162,6 +171,14 @@ def resolve_guard_scope(
     """Resolve effective session root & Loop role scope per Blueprint §1.2 and §3.2.2."""
     active_loop_home()
     env_map = os.environ if env is None else env
+
+    has_explicit_session_root = (
+        arg_session_root is not None
+        or "XXN_LOOP_SESSION_ROOT" in env_map
+        or stdin_has_session_root
+    )
+    if has_explicit_session_root and env_map.get("XXN_LOOP_HOME") == "":
+        raise ValueError("已提供会话启动根目录时，XXN_LOOP_HOME 不得为空字符串")
 
     explicit: list[tuple[Literal["arg", "env", "stdin"], str, str]] = []
     if arg_session_root is not None:
@@ -507,6 +524,10 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         rest, cur_cwd = unwrap_sudo_tokens(tokens, ctx.cwd)
         return _evaluate_tokens(rest, ctx.next(cwd=cur_cwd))
 
+    if exe == "xargs":
+        rem = unwrap_xargs_tokens(tokens)
+        return _evaluate_tokens(rem, ctx.next())
+
     if exe == "cmd":
         for i, tok in enumerate(tokens[1:], start=1):
             if tok.lower() in {"/c", "/k"}:
@@ -597,6 +618,26 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
     if exe == "loop":
         return _evaluate_loop_cli(tokens, 1, ctx.role)
 
+    if ctx.role == "跟进":
+        if exe in _FOLLOW_FS_WRITE_EXES:
+            return (
+                False,
+                f"跟进会话禁止执行写文件系统命令（{exe}）",
+                "跟进会话严格只读，只允许只读排查命令与 loop record follow",
+            )
+        if exe == "patch" and not _is_readonly_patch(tokens[1:]):
+            return (
+                False,
+                "跟进会话禁止执行写文件系统命令（patch）",
+                "跟进会话严格只读，patch 仅允许带 --dry-run/--check/-C 的只读预检且不得写输出文件",
+            )
+        if exe in {"sed", "perl"} and is_inplace_sed_or_perl(exe, tokens[1:]):
+            return (
+                False,
+                f"跟进会话禁止执行原地修改文件命令（{exe} -i/--in-place）",
+                "跟进会话严格只读，禁止使用 -i/--in-place 修改文件",
+            )
+
     return True, "放行", ""
 
 
@@ -607,9 +648,28 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
         return True, "空命令放行", ""
 
     cur_ctx = ctx
-    for raw_seg in _split_shell_segments(cmd_text):
+    for raw_seg in _split_shell_segments(cmd_text, shell=cur_ctx.shell):
+        for inner in extract_command_substitutions(raw_seg, cur_ctx.shell):
+            ok, reason, hint = _evaluate_command(inner, cur_ctx.next())
+            if not ok:
+                return False, reason, hint
+
+        if cur_ctx.role == "跟进":
+            redir = find_write_redirection(raw_seg, cur_ctx.shell)
+            if redir is not None:
+                return (
+                    False,
+                    f"跟进会话禁止输出重定向写文件（{redir}）",
+                    "跟进会话严格只读，禁止通过重定向写入文件（仅允许 /dev/null、NUL 或文件描述符复制如 2>&1）",
+                )
+
         seg = _deescape_shell_text(raw_seg, cur_ctx.shell)
         if not seg:
+            continue
+        if is_balanced_outer_parens(seg, cur_ctx.shell):
+            ok, reason, hint = _evaluate_command(seg[1:-1].strip(), cur_ctx.next())
+            if not ok:
+                return False, reason, hint
             continue
         if re.match(r"^(?:&|\.)\s*(?:\$|\(\s*\$)", seg):
             return False, "拦截 PowerShell 变量间接调用（& $var / . $var）", "请直接执行明确的只读或授权 loop 命令"
@@ -640,7 +700,7 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
 
 
 def evaluate_guard_command(
-    cmd_text: str,
+    cmd_text: str | list[str],
     role: str | None,
     unit_id: str | None = None,
     shell: str = "auto",
@@ -652,7 +712,7 @@ def evaluate_guard_command(
     extra_protected_branches: Collection[str] | None = None,
     config_path: str | Path | None = None,
 ) -> tuple[bool, str, str]:
-    """5.10 Guard evaluator for POSIX, PowerShell, and cmd. Returns (allowed, reason, hint)."""
+    """Evaluate shell text or an argument vector. Returns (allowed, reason, hint)."""
     ctx = _EvalCtx(
         role=role,
         unit_id=unit_id,
@@ -666,7 +726,9 @@ def evaluate_guard_command(
         extra_protected_branches=extra_protected_branches,
         config_path=config_path,
     )
-    return _evaluate_command(cmd_text, ctx)
+    if isinstance(cmd_text, str):
+        return _evaluate_command(cmd_text, ctx)
+    return _evaluate_tokens(cmd_text, ctx)
 
 
 def _parse_stdin_json_payload(raw_text: str) -> tuple[str, Any, bool, str | None, str | None]:
@@ -716,17 +778,18 @@ def cmd_guard(args: argparse.Namespace) -> int:
     stdin_sr: Any = None
     stdin_has_sr = False
     stdin_cwd: str | None = None
+    command: str | list[str]
 
     try:
         if getattr(args, "stdin_json", False):
-            cmd_text, stdin_sr, stdin_has_sr, stdin_cwd, stdin_shell = _parse_stdin_json_payload(sys.stdin.read())
+            command, stdin_sr, stdin_has_sr, stdin_cwd, stdin_shell = _parse_stdin_json_payload(sys.stdin.read())
             if eff_shell == "auto" and stdin_shell is not None:
                 eff_shell = stdin_shell
         else:
             cmd_parts = list(getattr(args, "command", None) or [])
             if cmd_parts and cmd_parts[0] == "--":
                 cmd_parts = cmd_parts[1:]
-            cmd_text = " ".join(cmd_parts) if len(cmd_parts) > 1 else (cmd_parts[0] if cmd_parts else "")
+            command = cmd_parts if len(cmd_parts) > 1 else (cmd_parts[0] if cmd_parts else "")
 
         eval_cwd = stdin_cwd if stdin_cwd is not None else os.getcwd()
         scope = resolve_guard_scope(
@@ -751,7 +814,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
         return 0
 
     allowed, reason, hint = evaluate_guard_command(
-        cmd_text,
+        command,
         scope.role,
         scope.unit_id,
         shell=eff_shell,

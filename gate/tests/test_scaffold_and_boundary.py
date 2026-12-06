@@ -103,7 +103,7 @@ class TestCliScaffold(unittest.TestCase):
                 encoding="utf-8",
                 check=False,
             )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr!r}\nstdout={res.stdout!r}")
             payload = json.loads(res.stdout)
             self.assertTrue(payload["ok"])
 
@@ -160,7 +160,7 @@ class TestCliScaffold(unittest.TestCase):
                 encoding="utf-8",
                 check=False,
             )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr!r}\nstdout={res.stdout!r}")
             data = json.loads(res.stdout)
             self.assertEqual(data["issue"], "team/api#1")
             self.assertEqual(data["role"], "搭档")
@@ -329,7 +329,7 @@ class TestLoopGuardShells(unittest.TestCase):
             for cmd_text in allowed_cmds:
                 with self.subTest(shell=shell, cmd=cmd_text):
                     res = self._run_guard(shell, cmd_text)
-                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.returncode, 0, f"stderr={res.stderr!r}\nstdout={res.stdout!r}")
                     payload = json.loads(res.stdout)
                     self.assertTrue(payload["allowed"])
                     self.assertEqual(payload["role"], "阶段")
