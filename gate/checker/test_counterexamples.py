@@ -2854,12 +2854,12 @@ class PR3CHardeningContract(unittest.TestCase):
         self.assertEqual(caught.exception.code,code,str(caught.exception))
         return caught.exception
 
-    def _log_issue_comments(self,f,*,extra_by_cid=None):
+    def _log_issue_comments(self,f,*,extra_by_cid=None,skip_cids=()):
         f.home.mkdir(parents=True,exist_ok=True)
         extra_by_cid=extra_by_cid or {}
         lines=[]
         for comment in f.issue["comments"]:
-            if comment.get("author")!=OWNER:
+            if comment.get("author")!=OWNER or comment["id"] in skip_cids:
                 continue
             body=comment["body"]
             rec=json.loads(body.split("<!-- loop:v1 ",1)[1].split(" -->",1)[0])
@@ -3208,6 +3208,144 @@ class PR3CHardeningContract(unittest.TestCase):
         f.add("design","design:rogue",hash="x")
         self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
 
+    def test_receipt_recovery_can_append_only_the_matching_intents_planned_logs(self):
+        f=self.fixture(); f.plan(["3.1"])
+        f.brief("4"); f.receipt("4",result="通过",stop=True); other_unit_cid=f.i-1
+        f.brief("3.1"); pre_max=f.i
+        review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        review_cid=f.i
+        unplanned=f.add("review","review:3.1#1-r2","3.1",1,round=2,blocking=0,**{"pass":True})
+        unplanned_cid=f.i
+        voided=f.add("review","review:3.1#1-r3","3.1",1,round=3,blocking=0,**{"pass":True})
+        voided_cid=f.i
+        f.add("void",f"void:{voided_cid}",comment=voided_cid)
+        receipt=f.receipt("3.1"); receipt_cid=f.i
+        f.brief("3.1",2); f.receipt("3.1",2); other_attempt_cid=f.i
+        cmd=["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"]
+        cwd=f.directory("3.1")
+        planned=[review["key"],receipt["key"]]
+
+        def retry(intents,delta):
+            check_after_write(f.data,f.home,OWNER,cmd,cwd,{
+                "rc":0,"written_records":[],"body_changed_issues":[],"pre_intents":intents,
+                "log_delta":delta,"stdout":json.dumps({"key":receipt["key"]}),
+            },"test")
+
+        for pending in ("landed_unlogged","delivery_unknown"):
+            with self.subTest(pending=pending):
+                self._log_issue_comments(f,skip_cids={review_cid,receipt_cid})
+                _,intent=self._write_intent(f,"3.1",1,pre_max=pre_max,planned_keys=planned,items={
+                    review["key"]:{"state":"landed_unlogged","comment_id":review_cid},
+                    receipt["key"]:{"state":pending,**({"comment_id":receipt_cid} if pending=="landed_unlogged" else {})},
+                })
+                before={e["comment_id"] for e in checker._write_log_entries(f.home)}
+                self._log_issue_comments(f,extra_by_cid={
+                    receipt_cid:{"author":OWNER,"brief_key":f"{f.ref}:brief:3.1#1"},
+                })
+                logs={e["comment_id"]:e for e in checker._write_log_entries(f.home)}
+                delta=[e for cid,e in logs.items() if cid not in before]
+                self.assertEqual([e["comment_id"] for e in delta],[review_cid,receipt_cid])
+                self.bad("I4",lambda:retry([intent],delta))  # The intent still exists.
+                self._clear_intents(f)
+                retry([intent],delta)
+
+        review_entry,receipt_entry=delta
+        for case,bad_entry,plans in (
+            ("unplanned",logs[unplanned_cid],planned),
+            ("other unit",logs[other_unit_cid],[*planned,logs[other_unit_cid]["key"]]),
+            ("other attempt",logs[other_attempt_cid],[*planned,logs[other_attempt_cid]["key"]]),
+            ("voided",logs[voided_cid],[*planned,voided["key"]]),
+            ("digest",dict(review_entry,digest="tampered"),planned),
+            ("issue",dict(review_entry,issue="other/repo#9"),planned),
+            ("key",dict(review_entry,key=unplanned["key"]),planned),
+            ("kind",dict(review_entry,kind="receipt"),planned),
+            ("author",dict(review_entry,author="other"),planned),
+            ("brief",dict(review_entry,brief_key="other/repo#9:brief:3.1#1"),planned),
+            ("missing comment",dict(review_entry,comment_id=999),planned),
+            ("non-dict",False,planned),
+        ):
+            with self.subTest(case=case):
+                self.bad("I4",lambda:retry([dict(intent,planned_keys=plans)],[receipt_entry,bad_entry]))
+        self.bad("I4",lambda:retry([intent],receipt_entry))
+        self.bad("I4",lambda:retry([dict(intent,planned_keys=[key]) for key in planned],delta))
+        self.bad("I4",lambda:retry([],delta))
+        f.stopped("3.1")
+        self.bad("I4",lambda:retry([intent],delta))
+        retry([intent],[])
+
+    def test_receipt_recovery_can_append_a_verified_duplicate_log(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); pre_max=f.i
+        receipt=f.receipt("1"); primary=f.issue["comments"][-1]
+        f.receipt("1"); dup_cid=f.i
+        sem_hash=checker._comment_semantic_hash(primary)
+        primary_log={"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":"brief:1#1"}
+        self._log_issue_comments(f,extra_by_cid={primary["id"]:primary_log},skip_cids={dup_cid})
+        _,intent=self._write_intent(f,"1",1,pre_max=pre_max,planned_keys=[receipt["key"]],
+                                    items={receipt["key"]:{"state":"delivery_unknown"}})
+        self._log_issue_comments(f,extra_by_cid={
+            primary["id"]:primary_log,dup_cid:{"duplicate_delivery":True,"primary_comment_id":primary["id"]},
+        })
+        self._clear_intents(f)
+        dup_entry=checker._write_log_entries(f.home)[-1]
+
+        def retry(entry):
+            check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:1#1"],f.directory("1"),{
+                "rc":0,"written_records":[],"pre_intents":[intent],"log_delta":[entry],
+            },"test")
+
+        retry(dup_entry)
+        self.bad("I4",lambda:retry(dict(dup_entry,primary_comment_id=dup_cid)))
+        f.stopped("1")
+        self.bad("I4",lambda:retry(dup_entry))
+
+    def test_closed_issue_trusts_only_unfinished_retro_receipt_intents(self):
+        for case in ("pending","external","non-retro","ended-label","stopped","voided-close","wrong-close-role",
+                     "wrong-close-author","retro-paused","retro-abandoned"):
+            with self.subTest(case=case):
+                f=self.fixture(); f.plan(["4"]); f.brief("4"); f.receipt("4",result="通过",stop=True)
+                if case!="external":
+                    f.add("close","close:1",result="完成",by="阶段" if case=="wrong-close-role" else "调度")
+                    close_cid=f.i
+                    if case=="wrong-close-author":
+                        f.issue["comments"][-1]["author"]="other"
+                    if case=="voided-close":
+                        f.add("void",f"void:{close_cid}",comment=close_cid)
+                f.issue.update(state="closed",labels=["loop","loop:待复盘"])
+                unit="3.1" if case=="non-retro" else "6"
+                brief=f.brief(unit); f.host(unit,state="exited" if case=="stopped" else "running")
+                pre_max=f.i
+                receipt=f.receipt(unit)
+                receipt_cid=f.i
+                if case=="ended-label":
+                    f.issue["labels"].append("loop:已结束")
+                if case=="stopped":
+                    f.stopped(unit)
+                if case in {"retro-paused","retro-abandoned"}:
+                    ruling=f"裁决:{receipt['key']}"
+                    f.brief(ruling)
+                    f.add("ruling",f"ruling:{ruling}#1",ruling,1,outcome="超出授权")
+                    f.stopped(ruling)
+                    ask=f.add("ask",f"ask:待您裁决:{ruling}#1",ruling,1,topic="待您裁决")
+                    choice="收尾（暂停）" if case=="retro-paused" else "收尾（放弃）"
+                    f.add("confirm","confirm:"+ask["key"],ruling,1,refs=[ask["key"]],choice=choice)
+                self._log_issue_comments(f,skip_cids={receipt_cid})
+                _,intent=self._write_intent(f,unit,1,pre_max=pre_max,planned_keys=[receipt["key"]],
+                                            items={receipt["key"]:{"state":"landed_unlogged","comment_id":receipt_cid}})
+                out=f.out(waiting=[f.wait(brief["key"],"会话",unit)])
+                patrol_cwd=f.directory(role="巡检")
+
+                def patrol():
+                    check_after_write(f.data,f.home,OWNER,["loop","patrol"],patrol_cwd,{"rc":0},"test")
+
+                if case=="pending":
+                    f.next(out)
+                    patrol()
+                else:
+                    self.assertFalse(checker._is_valid_inflight_intent(intent,f.ref,f.issue,OWNER))
+                    self.bad("I1",lambda:f.next(out))
+                    error=self.bad("I1",patrol)
+                    self.assertIn(f"('{receipt_cid}', '平台评论缺少日志或全文摘要不一致')",error.detail)
+
     def test_B3_reconciliation_duplicate_delivery_verification(self):
         f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); pre_max=f.i
         f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); dup_cid=f.i
@@ -3432,7 +3570,7 @@ class PR3CHardeningContract(unittest.TestCase):
                 self._log_issue_comments(f,extra_by_cid=bad_extra_no_bind)
                 self.bad("A1",lambda:f.next(f.out([f.action("4")])))
 
-                # Negative 2: unbound (no duplicate_delivery: true) -> blocks with A1!
+                # A duplicate logged as another primary is not unlogged.
                 self._log_issue_comments(f,extra_by_cid={
                     pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"},
                 })
@@ -3443,6 +3581,83 @@ class PR3CHardeningContract(unittest.TestCase):
                 f.issue["comments"][dup_idx]["body"]="篡改文本\n"+f.issue["comments"][dup_idx]["body"]
                 self._log_issue_comments(f,extra_by_cid=extra)
                 self.bad("A1",lambda:f.next(f.out([f.action("4")])))
+
+    def test_next_observes_unlogged_duplicates_only_with_primary_evidence(self):
+        for kind in ("review","receipt"):
+            with self.subTest(kind=kind):
+                f=self.fixture(); f.plan(["3.1","4"],confirm={"合并进基线":"关"})
+                f.brief("3.1"); pre_max=f.i
+                if kind=="review":
+                    f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+                    primary=f.issue["comments"][-1]
+                    f.receipt("3.1")
+                else:
+                    f.receipt("3.1")
+                    primary=f.issue["comments"][-1]
+                f.stopped("3.1")
+                f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+                dup=dict(primary,id=f.i+1)
+                f.i+=1
+                f.issue["comments"].append(dup)
+                original=checker._parse_comment_record_dict(dup)
+                original["at"]="2026-12-05T10:01:00Z"
+                body="<!-- loop:v1 "+json.dumps(original,ensure_ascii=False)+" -->"
+                dup["body"]=body
+                primary_log={"semantic_hash":checker._comment_semantic_hash(primary),
+                             "pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"}
+                skip={dup["id"]}
+                out=f.out([f.action("4")])
+                self._log_issue_comments(f,extra_by_cid={primary["id"]:primary_log},skip_cids=skip)
+                f.next(out)
+                error=self.bad("I1",lambda:check_after_write(
+                    f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test",
+                ))
+                self.assertIn(f"('{dup['id']}', '平台评论缺少日志或全文摘要不一致')",error.detail)
+                self.bad("I4",lambda:check_after_write(
+                    f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"],f.directory("3.1"),
+                    {"rc":0,"written_records":[]},"test",
+                ))
+
+                for field,value in (
+                    ("semantic_hash",""),("semantic_hash","incorrect"),("pre_write_max_comment_id",True),
+                    ("pre_write_max_comment_id",dup["id"]),("brief_key","brief:3.1#2"),("digest","tampered"),
+                ):
+                    with self.subTest(field=field,value=value):
+                        self._log_issue_comments(f,extra_by_cid={primary["id"]:dict(primary_log,**{field:value})},skip_cids=skip)
+                        self.bad("A1",lambda:f.next(out))
+                for field in ("semantic_hash","pre_write_max_comment_id"):
+                    with self.subTest(missing=field):
+                        incomplete={k:v for k,v in primary_log.items() if k!=field}
+                        self._log_issue_comments(f,extra_by_cid={primary["id"]:incomplete},skip_cids=skip)
+                        self.bad("A1",lambda:f.next(out))
+                self._log_issue_comments(f,skip_cids=skip|{primary["id"]})
+                self.bad("A1",lambda:f.next(out))
+
+                self._log_issue_comments(f,extra_by_cid={primary["id"]:primary_log},skip_cids=skip)
+                primary["author"]="other"
+                self.bad("A1",lambda:f.next(out))
+                primary["author"]=OWNER
+                dup["author"]="other"
+                self.assertFalse(checker._is_verified_duplicate_comment(
+                    f.ref,f.issue,checker._write_log_entries(f.home),str(dup["id"]),owner=OWNER,allow_unlogged=True,
+                ))
+                dup["author"]=OWNER
+                dup["body"]="篡改正文\n"+body
+                self.bad("A1",lambda:f.next(out))
+                for field,value in (("refs",["brief:3.1#2"]),("by","修复"),("stage","4"),("attempt",2)):
+                    with self.subTest(record_field=field):
+                        tampered=dict(original,**{field:value})
+                        dup["body"]="<!-- loop:v1 "+json.dumps(tampered,ensure_ascii=False)+" -->"
+                        self.bad("A1",lambda:f.next(out))
+                dup["body"]=body
+
+                # The same evidence also keeps the base of a later in-flight bundle clean.
+                f.brief("4"); f.host("4"); later_pre_max=f.i
+                f.receipt("4",result="通过"); later_cid=f.i
+                self._log_issue_comments(f,extra_by_cid={primary["id"]:primary_log},skip_cids=skip|{later_cid})
+                self._write_intent(f,"4",1,pre_max=later_pre_max,planned_keys=["receipt:4#1"],
+                                   items={"receipt:4#1":{"state":"landed_unlogged","comment_id":later_cid}})
+                f.next(f.out(waiting=[f.wait("brief:4#1","会话","4")]))
 
     def test_R1_B5_intent_recovery_tightening_and_truncated_utf8_log_tolerance(self):
         # 1) Tightened rc=0 intent-cleanup recovery in _check_i5
@@ -3730,7 +3945,7 @@ class PR3CHardeningContract(unittest.TestCase):
         check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
                           {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"key":"receipt:1#1"})},"test")
 
-        # 2) Late duplicate log line missing trailing '\n' -> check_after_next opening stage 4 MUST fail A1!
+        # 2) An incomplete duplicate line has no effect until committed. Only next can use the primary alone.
         for late_kind in ("review","receipt"):
             with self.subTest(late_kind=late_kind):
                 g=self.fixture(); g.plan(["3.1","4"],confirm={"合并进基线":"关"})
@@ -3754,9 +3969,14 @@ class PR3CHardeningContract(unittest.TestCase):
                 g_log=g.home/"write-log.jsonl"
                 raw_no_nl=g_log.read_bytes().rstrip(b"\n")
                 g_log.write_bytes(raw_no_nl)
-                self.bad("A1",lambda:g.next(g.out([g.action("4")])))
+                self.assertNotIn(dup_cid,{e["comment_id"] for e in checker._write_log_entries(g.home)})
+                g.next(g.out([g.action("4")]))
+                self.bad("I1",lambda:check_after_write(
+                    g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test",
+                ))
                 g_log.write_bytes(raw_no_nl+b"\n")
                 g.next(g.out([g.action("4")]))
+                check_after_write(g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test")
 
     def test_R2_note_duplicate_recovery_rejects_stale_and_skipped_statuses(self):
         f=self.fixture(); f.plan(["1"]); f.brief("1"); pre_max=f.i

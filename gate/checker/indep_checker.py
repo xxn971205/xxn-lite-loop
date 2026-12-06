@@ -122,10 +122,12 @@ def _has_host_sessions(store):
     return _host_sessions(store) is not None
 
 class _Issue:
-    def __init__(self, issue_ref, issue, owner, _history_cache=None, exclude_comment_ids=None, inflight_cids=None, write_log_entries=None):
+    def __init__(self, issue_ref, issue, owner, _history_cache=None, exclude_comment_ids=None,
+                 inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False):
         self.ref,self.issue,self.owner=issue_ref,issue,owner
         self._history_cache={} if _history_cache is None else _history_cache
         self._write_log_entries=list(write_log_entries) if write_log_entries else []
+        self._allow_unlogged_duplicates=allow_unlogged_duplicates
         exclude_ids={int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
         inflight_ids={int(x) for x in inflight_cids} if inflight_cids else set()
         raw_comments_by_cid={}
@@ -158,7 +160,10 @@ class _Issue:
             for bad_cid in sorted(_invalid_logged_cids(self.ref,self.issue,self.owner,raw_comments_by_cid,voids,self._write_log_entries,exclude_ids)):
                 if bad_cid not in self.corrupt:
                     self.corrupt.append(bad_cid)
-        verified_dups=_verified_duplicate_cids(self.ref,self.issue,self.raw_records,voids,self._write_log_entries,owner=self.owner) if has_issue_log else set()
+        verified_dups=_verified_duplicate_cids(
+            self.ref,self.issue,self.raw_records,voids,self._write_log_entries,owner=self.owner,
+            allow_unlogged=allow_unlogged_duplicates,
+        ) if has_issue_log else set()
         self.records=[]; self.observed={}; seen=set(); briefs={}; frozen={}
         for rec in sorted(raw,key=lambda r:r["_id"]):
             if str(rec["_id"]) in voids: continue
@@ -288,7 +293,10 @@ class _Issue:
                         issue["prs"][key].update(state="open",merged=False)
                 else:
                     issue["merged_prs"][key]=info
-            self._history_cache[cache_key]=_Issue(self.ref,issue,self.owner,self._history_cache,write_log_entries=self._write_log_entries)
+            self._history_cache[cache_key]=_Issue(
+                self.ref,issue,self.owner,self._history_cache,write_log_entries=self._write_log_entries,
+                allow_unlogged_duplicates=self._allow_unlogged_duplicates,
+            )
         return self._history_cache[cache_key]
 
 def _tier_plan_allowed(state,prev_tier,plan,until=None):
@@ -508,11 +516,15 @@ def _platform_merge(state,session,confirm):
         if isinstance(info,dict) and confirm.get("_id",0)>info.get("after_comment_id",float("inf")): return False
     return True
 
-def _unit_done(state,unit,until=None):
+def _latest_unit_session(state,unit,until=None):
     cutoff=state.cutoff(unit,until)
     candidates=[s for s in state.sessions if s.unit==unit and s.brief["_id"]>cutoff and (until is None or s.brief["_id"]<=until)]
-    if not candidates: return False,"没有有效简报"
-    session=max(candidates,key=lambda s:s.attempt); evidence=_completion_evidence(state,session,until)
+    return max(candidates,key=lambda s:s.attempt,default=None)
+
+def _unit_done(state,unit,until=None):
+    session=_latest_unit_session(state,unit,until)
+    if not session: return False,"没有有效简报"
+    evidence=_completion_evidence(state,session,until)
     if not evidence: return False,"没有有效完成依据"
     confirmations={}
     for node in _nodes(unit):
@@ -761,6 +773,21 @@ def _merge_ask_stale(state,ask):
     token=hashlib.sha256(str(pid).encode()).hexdigest()[:8]
     return not key.endswith(f":{token}:{str(head)[:8]}")
 
+def _retro_finished(state):
+    session=_latest_unit_session(state,"6")
+    if session and session.stop and _completion_evidence(state,session):
+        return True
+    for c in state.records_of("confirm"):
+        if c.get("choice") not in {"收尾（暂停）","收尾（放弃）"}: continue
+        for ref in _refs(c):
+            ask=state.record(ref)
+            if not ask: continue
+            unit,attempt=_unit_attempt(ask); typ,target=_trigger(state,unit)
+            ruling=state.session_for(unit,attempt)
+            if typ=="unit" and _target_attempt(state,target)[0]=="6" and ruling and ruling.stop:
+                return True
+    return False
+
 def _check_closed_label(state,step):
     if any(_running(state,s) for s in state.sessions) or _orphan_host_sessions(state):
         _fail("I4",step,f"{state.ref} 会话尚未结束就打了 loop:已结束")
@@ -773,18 +800,8 @@ def _check_closed_label(state,step):
     plan=state.effective_plan()
     retro=(plan or {}).get("retro",(plan or {}).get("复盘"))
     labels=set(state.issue.get("labels",[]))
-    if retro in (True,"开","on") or labels & {"loop:待复盘","loop:采集分析复盘"}:
-        finished=_unit_done(state,"6")[0] and any(s.unit=="6" and s.stop for s in state.sessions)
-        for c in state.records_of("confirm"):
-            if c.get("choice") not in {"收尾（暂停）","收尾（放弃）"}: continue
-            for ref in _refs(c):
-                ask=state.record(ref)
-                if not ask: continue
-                unit,attempt=_unit_attempt(ask); typ,target=_trigger(state,unit)
-                ruling=state.session_for(unit,attempt)
-                if typ=="unit" and _target_attempt(state,target)[0]=="6" and ruling and ruling.stop:
-                    finished=True
-        if not finished: _fail("I4",step,f"{state.ref} 开启复盘但复盘未结束")
+    if (retro in (True,"开","on") or labels & {"loop:待复盘","loop:采集分析复盘"}) and not _retro_finished(state):
+        _fail("I4",step,f"{state.ref} 开启复盘但复盘未结束")
 
 def _action_issue(action): return str(action.get("issue") or "")
 def _key_issue(value):
@@ -1642,8 +1659,10 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
     entries=_write_log_entries(home)
     all_states={}
     for ref,issue in _issues(store,owner):
-        inflight_cids,inflight_briefs,_,tampered_cids=_evaluate_trusted_inflight_with_tamper(ref,issue,owner,intents,cfg,write_log_entries=entries)
-        st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries)
+        inflight_cids,inflight_briefs,_,tampered_cids=_evaluate_trusted_inflight_with_tamper(
+            ref,issue,owner,intents,cfg,write_log_entries=entries,allow_unlogged_duplicates=True,
+        )
+        st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries,allow_unlogged_duplicates=True)
         st.inflight_briefs=inflight_briefs
         for bad_cid in sorted(tampered_cids):
             if bad_cid not in st.corrupt:
@@ -1985,9 +2004,10 @@ def _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config=None,now=
         return False
     if intent.get("aborted_by_stop_trigger") is True:
         return False
-    if issue_dict.get("state")=="closed":
-        return False
     unit=str(intent.get("unit") or "")
+    closed=issue_dict.get("state")=="closed"
+    if closed and (unit!="6" or "loop:已结束" in issue_dict.get("labels",[])):
+        return False
     attempt=intent.get("attempt")
     if not unit or not isinstance(attempt,int) or isinstance(attempt,bool) or attempt<1:
         return False
@@ -2026,9 +2046,14 @@ def _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config=None,now=
         rec=_parse_comment_record_dict(c)
         if rec and rec.get("key")==stopped_key and rec.get("kind")=="stopped":
             return False
+    if closed:
+        state=_Issue(issue_ref,issue_dict,owner)
+        if not state.records_of("close") or _retro_finished(state):
+            return False
     return True
 
-def _evaluate_trusted_inflight_with_tamper(issue_ref,issue_dict,owner,intents,config=None,now=None,*,check_clean_base=True,write_log_entries=None):
+def _evaluate_trusted_inflight_with_tamper(issue_ref,issue_dict,owner,intents,config=None,now=None,*,
+                                          check_clean_base=True,write_log_entries=None,allow_unlogged_duplicates=False):
     inflight_cids=set()
     inflight_briefs=set()
     reconcile_cids=set()
@@ -2182,7 +2207,10 @@ def _evaluate_trusted_inflight_with_tamper(issue_ref,issue_dict,owner,intents,co
         if tampered:
             continue
         if check_clean_base and (candidate_all_cids or has_pending_item):
-            base_state=_Issue(issue_ref,issue_dict,owner,exclude_comment_ids=bundle_all_cids,write_log_entries=write_log_entries)
+            base_state=_Issue(
+                issue_ref,issue_dict,owner,exclude_comment_ids=bundle_all_cids,write_log_entries=write_log_entries,
+                allow_unlogged_duplicates=allow_unlogged_duplicates,
+            )
             if base_state.corrupt:
                 continue
             sess=base_state.session_for(unit,attempt)
@@ -2214,7 +2242,7 @@ def _trusted_inflight_reconcile_cids(state,intents,config=None,now=None):
 def _entry_digest(entry):
     return entry.get("digest") or entry.get("body_sha256") or entry.get("sha256") or entry.get("body_hash") or entry.get("hash")
 
-def _is_verified_duplicate_comment(issue_ref,issue_dict,entries,cid_str,comments=None,voids=None,*,owner=None):
+def _is_verified_duplicate_comment(issue_ref,issue_dict,entries,cid_str,comments=None,voids=None,*,owner=None,allow_unlogged=False):
     if comments is None:
         comments={str(c.get("id")):c for c in issue_dict.get("comments",[]) if c.get("id") is not None}
     voids=voids or set()
@@ -2227,8 +2255,10 @@ def _is_verified_duplicate_comment(issue_ref,issue_dict,entries,cid_str,comments
     if owner is not None and dup_comment.get("author")!=owner:
         return False
     dup_digest=hashlib.sha256(dup_comment["body"].encode("utf-8")).hexdigest()
-    dup_entries=[e for e in issue_entries if str(e.get("comment_id"))==cid_str and _entry_digest(e)==dup_digest and e.get("duplicate_delivery") is True]
-    if not dup_entries:
+    own_entries=[e for e in issue_entries if str(e.get("comment_id"))==cid_str]
+    dup_entries=[e for e in own_entries if _entry_digest(e)==dup_digest and e.get("duplicate_delivery") is True]
+    unlogged=allow_unlogged and not own_entries
+    if not dup_entries and not unlogged:
         return False
     dup_rec=_parse_comment_record_dict(dup_comment)
     if not dup_rec or not isinstance(dup_rec.get("key"),str) or not dup_rec["key"]:
@@ -2263,6 +2293,13 @@ def _is_verified_duplicate_comment(issue_ref,issue_dict,entries,cid_str,comments
             continue
         if _comment_semantic_signature(pcomment)!=dup_sig:
             continue
+        if unlogged:
+            unit,attempt=_unit_attempt(dup_rec)
+            if (pre_max>=0 and pcomment.get("author")==dup_comment.get("author") and
+                    _comment_semantic_hash(dup_comment)==sem_hash and
+                    ("brief_key" not in primary_entry or
+                     _same_ref(primary_entry["brief_key"],f"brief:{unit}#{attempt}",issue_ref))):
+                return True
         if any((de.get("semantic_hash") is None or de.get("semantic_hash")==sem_hash) and
                de.get("primary_comment_id") is not None and str(de.get("primary_comment_id"))==str(pcid)
                for de in dup_entries):
@@ -2315,7 +2352,7 @@ def _invalid_logged_cids(issue_ref,issue_dict,owner,raw_comments_by_cid,voids,en
             invalid.add(cid_int)
     return invalid
 
-def _verified_duplicate_cids(issue_ref,issue_dict,raw_records,voids,entries,*,owner=None):
+def _verified_duplicate_cids(issue_ref,issue_dict,raw_records,voids,entries,*,owner=None,allow_unlogged=False):
     key_counts=Counter(r.get("key") for r in raw_records if str(r.get("_id")) not in voids and isinstance(r.get("key"),str))
     dup_keys={k for k,cnt in key_counts.items() if cnt>1}
     if not dup_keys:
@@ -2326,7 +2363,8 @@ def _verified_duplicate_cids(issue_ref,issue_dict,raw_records,voids,entries,*,ow
         cid=r.get("_id")
         if str(cid) in voids or r.get("key") not in dup_keys:
             continue
-        if _is_verified_duplicate_comment(issue_ref,issue_dict,entries,str(cid),comments,voids,owner=owner):
+        if _is_verified_duplicate_comment(issue_ref,issue_dict,entries,str(cid),comments,voids,
+                                          owner=owner,allow_unlogged=allow_unlogged):
             verified.add(int(cid))
     return verified
 
@@ -2454,6 +2492,37 @@ def _obsolete_pr_warnings(result,payload):
             warnings.extend(w for w in src["obsolete_pr_close_warnings"] if isinstance(w,dict))
     return warnings
 
+def _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,entries,comments):
+    keys={delivery["key"]}
+    if log_delta:
+        if session.stop is not None or not isinstance(log_delta,list):
+            return False
+        voids=_effective_voids(state.raw_records)
+        for entry in log_delta:
+            if not isinstance(entry,dict) or _log_issue(entry)!=state.ref:
+                return False
+            cid=str(entry.get("comment_id"))
+            comment=comments.get(cid)
+            if (not re.fullmatch(r"[1-9][0-9]*",cid) or cid in voids or not comment or
+                    comment.get("author")!=state.owner or not isinstance(comment.get("body"),str)):
+                return False
+            if _entry_digest(entry)!=hashlib.sha256(comment["body"].encode("utf-8")).hexdigest():
+                return False
+            rec=_parse_comment_record_dict(comment)
+            if not rec or not isinstance(rec.get("key"),str) or not rec["key"] or _unit_attempt(rec)!=(session.unit,session.attempt):
+                return False
+            if (any(field in entry and entry[field]!=rec.get(field) for field in ("key","kind")) or
+                    ("author" in entry and entry["author"]!=state.owner) or
+                    ("brief_key" in entry and not _same_ref(entry["brief_key"],session.key,state.ref))):
+                return False
+            if entry.get("duplicate_delivery") is True:
+                primary_entries=[e for e in entries if e.get("duplicate_delivery") is not True]
+                if not _is_verified_duplicate_comment(state.ref,state.issue,[*primary_entries,entry],cid,comments,voids,owner=state.owner):
+                    return False
+            keys.add(rec["key"])
+    return any(isinstance(m.get("planned_keys"),list) and all(key in m["planned_keys"] for key in keys)
+               for m in pre_matched)
+
 def _check_i5(store, home, owner, argv, cwd, result, records, step):
     for arg in argv:
         if isinstance(arg, str) and (arg.split("=", 1)[0] in {"--cwd", "--author", "--by"}):
@@ -2522,7 +2591,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
                                     _log_issue(e)==state.ref and str(e.get("comment_id"))==str(delivery["_id"]) and _entry_digest(e)==ddigest
                                     for e in entries
                                 )
-                        has_log_delta=bool(result.get("log_delta")) if isinstance(result,dict) else False
+                        log_delta=result.get("log_delta") if isinstance(result,dict) else None
                         has_body_delta=_reported_body_changed(result)
                         valid_recovery_output=True
                         if isinstance(result,dict):
@@ -2538,16 +2607,12 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
                                 valid_recovery_output=False
                             if payload_i5.get("status") in {"已存在","已失效","跳过"}:
                                 valid_recovery_output=False
-                        # Legal Recovery 1: already-logged terminal receipt, clean intent, zero new comments/body/log changes
-                        if (pre_matched and not post_matched and not written_list and delivery_logged and
-                                not has_body_delta and not has_log_delta and valid_recovery_output and
-                                delivery is not None and any(delivery["key"] in (m.get("planned_keys") or []) for m in pre_matched)):
-                            recovered=True
-                        # Legal Recovery 2: verified duplicate_delivery (either written terminal this step or recovered with pre-intent)
-                        elif duplicate and session.stop is None and delivery_logged and not has_body_delta and valid_recovery_output:
-                            if terminal["key"] in written_keys or (
-                                    not written_list and pre_matched and not post_matched and not has_log_delta and
-                                    delivery is not None and any(delivery["key"] in (m.get("planned_keys") or []) for m in pre_matched)):
+                        if delivery_logged and not has_body_delta and valid_recovery_output:
+                            # Both recovery paths can clear an intent without platform writes.
+                            if (pre_matched and not post_matched and not written_list and
+                                    _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,entries,comments_map)):
+                                recovered=True
+                            elif duplicate and session.stop is None and terminal["key"] in written_keys:
                                 recovered=True
                     if not recovered:
                         _fail("I4",step,f"{ref}:{session.key} 已交回或结束，单元会话不能再写入")
@@ -3136,6 +3201,16 @@ def _log_issue(entry):
     repo,number=entry.get("repo"),entry.get("number") or entry.get("issue_number") or ref
     return f"{repo}#{number}" if repo and number else None
 
+def _effective_voids(raw_records):
+    # A void can itself be voided. Only an effective owner-authored void exempts its target.
+    voided=set()
+    for rec in reversed(raw_records):
+        if str(rec["_id"]) in voided: continue
+        if (rec.get("kind")=="void" and rec.get("by")=="搭档" and
+                isinstance(rec.get("key"),str) and rec.get("key") and rec.get("comment") is not None):
+            voided.add(str(rec["comment"]))
+    return voided
+
 def _reconciliation_mismatches(state,entries,*,allow_inflight=False,intents=None,config=None,now=None):
     entries=[e for e in entries if _log_issue(e)==state.ref]
     issue_intents=[i for i in (intents or []) if isinstance(i,dict) and i.get("issue")==state.ref] if allow_inflight else []
@@ -3149,13 +3224,7 @@ def _reconciliation_mismatches(state,entries,*,allow_inflight=False,intents=None
     mismatches=[(str(cid),"在途评论标记或语义内容被篡改") for cid in sorted(tampered_cids)]
     tampered_cid_strs={str(cid) for cid in tampered_cids}
     if not entries: return mismatches
-    # A void can itself be voided. Only an effective owner-authored void exempts its target.
-    voided=set()
-    for rec in reversed(state.raw_records):
-        if str(rec["_id"]) in voided: continue
-        if (rec.get("kind")=="void" and rec.get("by")=="搭档" and
-                isinstance(rec.get("key"),str) and rec.get("key") and rec.get("comment") is not None):
-            voided.add(str(rec["comment"]))
+    voided=_effective_voids(state.raw_records)
     logs={}
     for entry in entries:
         if entry.get("comment_id") is not None:
