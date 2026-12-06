@@ -47,6 +47,7 @@ from .forge import (
     ForgeNetworkError,
     ForgeRateLimitError,
 )
+from .forge_factory import MultiRepoForge, build_cli_runtime, create_multi_repo_forge, resolve_forge_mode
 from .receipt import cmd_receipt
 from .reconcile import (
     ReconcileReport,
@@ -127,6 +128,7 @@ __all__ = [
     "GuardScope",
     "JsonlWriteLogStore",
     "MergePendingStore",
+    "MultiRepoForge",
     "ReconcileReport",
     "WriteLogAnalysis",
     "WriteLogCorruptedError",
@@ -158,6 +160,7 @@ __all__ = [
     "_try_nonfatal_sync",
     "_write_log_path",
     "analyze_issue_write_log",
+    "build_cli_runtime",
     "build_parser",
     "cmd_ask_downgrade",
     "cmd_brief",
@@ -186,6 +189,7 @@ __all__ = [
     "cmd_where",
     "comment_semantic_hash",
     "commit_pending_duplicates",
+    "create_multi_repo_forge",
     "default_workdir",
     "evaluate_guard_command",
     "fold_issue_for_command",
@@ -203,6 +207,7 @@ __all__ = [
     "reconcile_issue_write_log",
     "record_entry",
     "resolve_expected_base_branch",
+    "resolve_forge_mode",
     "resolve_git_context",
     "resolve_guard_scope",
     "resolve_loop_storage_dir",
@@ -212,10 +217,46 @@ __all__ = [
 ]
 
 
+class _TrackExplicitAction(argparse.Action):
+    """Store option value while recording that the user explicitly passed the flag on argv."""
+
+    def __init__(self, option_strings: list[str], dest: str, *, flag_attr: str, **kwargs: Any) -> None:
+        self._flag_attr = flag_attr
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
+        setattr(namespace, self._flag_attr, True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="loop", description="xxn-lite-loop CLI")
-    p.add_argument("--store", default=os.environ.get("LOOP_STORE", ".fake-forge.json"))
-    p.add_argument("--config", default=os.environ.get("LOOP_CONFIG", ".loop-config.json"))
+    p.set_defaults(_store_explicit=False, _config_explicit=False)
+    p.add_argument(
+        "--forge",
+        default=None,
+        choices=["auto", "fake", "github", "gitlab"],
+        help="Forge backend mode (auto|fake|github|gitlab); overrides LOOP_FORGE and config.forge",
+    )
+    p.add_argument(
+        "--store",
+        action=_TrackExplicitAction,
+        flag_attr="_store_explicit",
+        default=os.environ.get("LOOP_STORE", ".fake-forge.json"),
+    )
+    p.add_argument(
+        "--config",
+        action=_TrackExplicitAction,
+        flag_attr="_config_explicit",
+        default=os.environ.get("LOOP_CONFIG", ".loop-config.json"),
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_new = sub.add_parser("new")
@@ -398,10 +439,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd in {"problem", "ask"}:
             return cmd_forbidden_session_cmd(args.cmd)
 
-        config = load_config(args.config)
-        forge = FakeForge(args.store)
-        host_store = forge
-        write_log = JsonlWriteLogStore(fallback_dir=Path(args.store).parent)
+        runtime = build_cli_runtime(args, fake_forge_cls=FakeForge, config_loader=load_config)
+        config = runtime.config
+        forge = runtime.forge
+        host_store = runtime.host_store
+        write_log = runtime.write_log
 
         if args.cmd == "new":
             return cmd_new(args, forge, config, write_log=write_log)

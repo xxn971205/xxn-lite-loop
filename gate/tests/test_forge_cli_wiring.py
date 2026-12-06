@@ -1,0 +1,412 @@
+"""Unit and black-box wiring tests for forge_factory.py and loop.py CLI integration (Phase 3 PR 3B)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from pathlib import Path
+from typing import Any, Sequence
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+TESTS_DIR = Path(__file__).resolve().parent
+for _p in (str(SRC_DIR), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from test_forge_github import MockGitHubServer, _http_bytes as _gh_http, _proc  # noqa: E402
+from test_forge_gitlab import _OfflineGitLabServer, _http_bytes as _gl_http, _parse_glab_cmd  # noqa: E402
+from xxn_lite_loop import forge_factory as ff_mod  # noqa: E402
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.forge import Forge, ForgeAuthError, UnavailableHostSessionStore  # noqa: E402
+from xxn_lite_loop.forge_factory import (  # noqa: E402
+    MultiRepoForge,
+    RemoteRepoInfo,
+    build_cli_runtime,
+    create_multi_repo_forge,
+    parse_git_remote_url,
+    resolve_forge_mode,
+)
+from xxn_lite_loop.schema import ValidationError, render_record_comment  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
+
+
+class TestForgeModeAndRemoteParsing(unittest.TestCase):
+    def test_parse_git_remote_url_variants(self) -> None:
+        cases = (
+            ("https://github.com/team/api.git", RemoteRepoInfo("github", "github.com", "https", "team/api")),
+            ("git@github.com:team/api.git", RemoteRepoInfo("github", "github.com", "https", "team/api")),
+            ("https://acme.ghe.com/org/svc", RemoteRepoInfo("github", "acme.ghe.com", "https", "org/svc")),
+            ("http://gitlab.example.local/group/sub/svc.git", RemoteRepoInfo("gitlab", "gitlab.example.local", "http", "group/sub/svc")),
+            ("ssh://git@gitlab.example.local:2222/group/sub/svc.git", RemoteRepoInfo("gitlab", "gitlab.example.local:2222", "https", "group/sub/svc")),
+            ("git@gitlab.com:acme/nested/repo.git", RemoteRepoInfo("gitlab", "gitlab.com", "https", "acme/nested/repo")),
+            ("https://git.custom.example/team/repo.git", RemoteRepoInfo(None, "git.custom.example", "https", "team/repo")),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_git_remote_url(raw), expected)
+        self.assertIsNone(parse_git_remote_url(""))
+        self.assertIsNone(parse_git_remote_url("/local/path/repo"))
+
+    def test_resolve_forge_mode_precedence_and_store_backward_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_store = Path(tmp) / "missing.json"
+            existing_store = Path(tmp) / ".fake-forge.json"
+            existing_store.write_text("{}", encoding="utf-8")
+
+            # Explicit --forge beats LOOP_FORGE, config.forge, and --store
+            self.assertEqual(
+                resolve_forge_mode(
+                    cli_forge="github", env={"LOOP_FORGE": "gitlab"}, config={"forge": "fake"},
+                    store_explicit=True, store_path=existing_store, origin_remote=None,
+                ),
+                "github",
+            )
+            # LOOP_FORGE beats config.forge and --store
+            self.assertEqual(
+                resolve_forge_mode(
+                    cli_forge=None, env={"LOOP_FORGE": "gitlab"}, config={"forge": "fake"},
+                    store_explicit=True, store_path=existing_store, origin_remote=None,
+                ),
+                "gitlab",
+            )
+            # auto + explicit --store -> fake (beats config.forge for 100% backward compat)
+            self.assertEqual(
+                resolve_forge_mode(
+                    cli_forge="auto", env={}, config={"forge": "gitlab"},
+                    store_explicit=True, store_path=missing_store,
+                    origin_remote=RemoteRepoInfo("github", "github.com", "https", "team/api"),
+                ),
+                "fake",
+            )
+            # auto + existing .fake-forge.json -> fake
+            self.assertEqual(
+                resolve_forge_mode(
+                    cli_forge=None, env={}, config={},
+                    store_explicit=False, store_path=existing_store,
+                    origin_remote=RemoteRepoInfo("github", "github.com", "https", "team/api"),
+                ),
+                "fake",
+            )
+            # auto + no store + origin remote -> github/gitlab
+            self.assertEqual(
+                resolve_forge_mode(
+                    cli_forge=None, env={}, config={},
+                    store_explicit=False, store_path=missing_store,
+                    origin_remote=RemoteRepoInfo("gitlab", "gitlab.example.local", "http", "g/r"),
+                ),
+                "gitlab",
+            )
+            # auto + no store + no remote -> ValidationError
+            with self.assertRaises(ValidationError):
+                resolve_forge_mode(
+                    cli_forge=None, env={}, config={},
+                    store_explicit=False, store_path=missing_store, origin_remote=None,
+                )
+            # Invalid LOOP_FORGE -> ValidationError
+            with self.assertRaises(ValidationError):
+                resolve_forge_mode(
+                    cli_forge=None, env={"LOOP_FORGE": "bitbucket"}, config={},
+                    store_explicit=False, store_path=missing_store, origin_remote=None,
+                )
+
+
+class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
+    def test_zero_personal_config_cold_start_resolves_owner_and_uses_unavailable_host_store(self) -> None:
+        gh_srv = MockGitHubServer(active_token="ghp_cold_start_1234", active_login="alice")
+
+        def _combined_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd and cmd[0] == "git":
+                return _proc(cmd, stdout=b"https://github.com/team/demo.git\n", rc=0)
+            return gh_srv(cmd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            parser = loop_mod.build_parser()
+            args = parser.parse_args(["status", "--json"])
+            runtime = build_cli_runtime(args, env={}, cwd=cwd, runner=_combined_runner)
+
+            self.assertEqual(runtime.mode, "github")
+            self.assertIsInstance(runtime.forge, MultiRepoForge)
+            self.assertIsInstance(runtime.forge, Forge)
+            self.assertFalse(runtime.forge.self_hydrated_prs)
+            self.assertEqual(runtime.config["owner"], "alice")
+            self.assertEqual(runtime.config["repos"], ["team/demo"])
+            self.assertIsInstance(runtime.host_store, UnavailableHostSessionStore)
+            self.assertIsNot(runtime.host_store, runtime.forge)
+            snap = runtime.host_store.query_sessions()
+            self.assertFalse(snap.trusted)
+            self.assertTrue(snap.error)
+
+            # Verify resolved owner is bound on main adapter (closes PR 3A R3 note: unpinned/cold-start owner binding)
+            self.assertEqual(runtime.forge.main_adapter.owner, "alice")
+
+    def test_store_mode_stays_100_percent_backward_compatible_with_fake_forge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / ".loop-config.json"
+            store = root / ".fake-forge.json"
+            cfg.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
+            FakeForge(store).save()
+
+            args = loop_mod.build_parser().parse_args(["--store", str(store), "--config", str(cfg), "status", "--json"])
+            runtime = build_cli_runtime(args, env={}, cwd=root)
+            self.assertEqual(runtime.mode, "fake")
+            self.assertIsInstance(runtime.forge, FakeForge)
+            self.assertIs(runtime.host_store, runtime.forge)
+
+    def test_cli_mismatched_identity_blocks_with_zero_writes_and_matching_identity_records_and_reads_back(self) -> None:
+        gh_srv = MockGitHubServer(active_token="ghp_bob_token_9999", active_login="bob")
+        gh_srv.tokens["ghp_alice_token_1111"] = "alice"
+        # Seed an open issue on team/api
+        setup_forge = ff_mod._build_single_adapter(
+            kind="github", host="github.com", scheme="https", owner="alice",
+            repos_config={}, runner=gh_srv, base_env={"GH_TOKEN": "ghp_alice_token_1111"},
+        )
+        iss = setup_forge.create_issue("team/api", "WiringDemo", "## 目标\nDemo\n", "alice", labels=["loop"])
+        issue_ref = iss["ref"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            partner_dir = home / "roles" / "搭档"
+            partner_dir.mkdir(parents=True)
+            cfg_path = root / ".loop-config.json"
+            cfg_path.write_text(json.dumps({"forge": "github", "owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
+
+            # 1) Mismatched CLI identity (authenticated as bob, config owner is alice) -> rc=1, ZERO writes
+            run_file = root / "run.md"
+            run_file.write_text('---\nstate: "on"\n---\n开工\n', encoding="utf-8")
+            writes_before = len([c for c in gh_srv.calls if c["kind"] == "api" and c["method"] in {"POST", "PATCH", "PUT", "DELETE"}])
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(partner_dir)
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home), "GH_TOKEN": "ghp_bob_token_9999"}, clear=False):
+                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=gh_srv, **kw)):
+                        with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
+                            rc_bad = loop_mod.main([
+                                "--forge", "github", "--config", str(cfg_path),
+                                "record", "run", "--issue", issue_ref, "--file", str(run_file),
+                            ])
+            finally:
+                os.chdir(prev_cwd)
+            writes_after = len([c for c in gh_srv.calls if c["kind"] == "api" and c["method"] in {"POST", "PATCH", "PUT", "DELETE"}])
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(writes_after, writes_before, "mismatched CLI identity MUST emit zero remote writes")
+            self.assertIn("bob", err_buf.getvalue())
+
+            # 2) Matching CLI identity (alice) -> record run writes + reads back cleanly via status --json
+            out_buf_rec = io.StringIO()
+            err_buf_rec = io.StringIO()
+            out_buf2 = io.StringIO()
+            err_buf2 = io.StringIO()
+            try:
+                os.chdir(partner_dir)
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home), "GH_TOKEN": "ghp_alice_token_1111"}, clear=False):
+                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=gh_srv, **kw)):
+                        with mock.patch("sys.stdout", out_buf_rec), redirect_stderr(err_buf_rec):
+                            rc_rec = loop_mod.main([
+                                "--forge", "github", "--config", str(cfg_path),
+                                "record", "run", "--issue", issue_ref, "--file", str(run_file),
+                            ])
+                        with mock.patch("sys.stdout", out_buf2), redirect_stderr(err_buf2):
+                            rc_ok = loop_mod.main([
+                                "--forge", "github", "--config", str(cfg_path),
+                                "status", "--json", "--issue", issue_ref,
+                            ])
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(rc_rec, 0, err_buf_rec.getvalue())
+            self.assertTrue("新记" in out_buf_rec.getvalue() or "run" in out_buf_rec.getvalue(), out_buf_rec.getvalue())
+            self.assertEqual(rc_ok, 0, err_buf2.getvalue())
+            status_payload = json.loads(out_buf2.getvalue())
+            self.assertEqual(status_payload["owner"], "alice")
+            self.assertEqual(status_payload["summary"]["total_issues"], 1)
+            self.assertEqual(status_payload["issues"][0]["issue"], issue_ref)
+            # Confirm run record (and derived ledger sync) persisted on server under alice and read back
+            fetched = setup_forge.get_issue(issue_ref)
+            self.assertGreaterEqual(len(fetched["comments"]), 1)
+            self.assertTrue(all(c["author"] == "alice" for c in fetched["comments"]))
+            self.assertTrue(any('"kind": "run"' in c["body"] or '"kind":"run"' in c["body"] for c in fetched["comments"]))
+
+    def test_real_forge_mode_h6_unavailable_blocks_running_session_fail_closed(self) -> None:
+        gh_srv = MockGitHubServer(active_token="ghp_alice_h6_1234", active_login="alice")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            (home / "roles" / "调度").mkdir(parents=True)
+            wl = JsonlWriteLogStore(home / "write-log.jsonl")
+            cfg = {"forge": "github", "owner": "alice", "repos": ["team/api"]}
+            router, _ = create_multi_repo_forge(cfg, default_forge="github", runner=gh_srv, base_env={})
+
+            iss = router.create_issue("team/api", "H6Demo", "## 目标\nH6\n", "alice", labels=["loop"])
+            ref = iss["ref"]
+
+            def _add(rec: dict[str, Any], body: str) -> None:
+                full = {"v": 1, "at": "2026-12-06T12:00:00Z", **rec}
+                c = router.add_comment(ref, render_record_comment("H6Demo", full, body), author="alice")
+                wl.append(ref, c, full)
+
+            _add({"kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": "alice", "source": "用户", "repos": ["team/api"], "brought": {"需求说明": "正文"}}, "登记")
+            _add({"kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付1", "kind": "交付"}], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "review_limit": 3, "retro": False}, "路线")
+            _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "开工")
+            _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "H6Demo·3.1", "session": "阶段", "workdir": str(home / "work/team+api-1/3.1#1/team+api"), "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1"}, "简报")
+
+            # Run `loop patrol` and `loop close --result 完成` with UnavailableHostSessionStore -> H6 fail-closed!
+            cfg_path = root / ".loop-config.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            patrol_dir = home / "roles" / "巡检"
+            partner_dir = home / "roles" / "搭档"
+            patrol_dir.mkdir(parents=True, exist_ok=True)
+            partner_dir.mkdir(parents=True, exist_ok=True)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            out_cl = io.StringIO()
+            err_cl = io.StringIO()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(patrol_dir)
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
+                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=patrol_dir, runner=gh_srv, **kw)):
+                        with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
+                            rc_pat = loop_mod.main(["--forge", "github", "--config", str(cfg_path), "patrol", "--ignore-grace", "--issue", ref])
+                os.chdir(partner_dir)
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=False):
+                    with mock.patch.object(loop_mod, "build_cli_runtime", side_effect=lambda a, **kw: build_cli_runtime(a, env=os.environ, cwd=partner_dir, runner=gh_srv, **kw)):
+                        with mock.patch("sys.stdout", out_cl), redirect_stderr(err_cl):
+                            rc_cl = loop_mod.main([
+                                "--forge", "github", "--config", str(cfg_path),
+                                "close", "--issue", ref, "--result", "完成", "--reason", "try close",
+                            ])
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(rc_pat, 0, err_buf.getvalue())
+            pat = json.loads(out_buf.getvalue())
+            # Must NOT fabricate that session exited (zero `失联` rulings) when H6 is unavailable
+            self.assertEqual(pat.get("findings"), [])
+            # `close --result 完成` MUST fail closed (rc=1) when host snapshot is untrusted
+            self.assertEqual(rc_cl, 1)
+            self.assertIn("宿主", err_cl.getvalue())
+
+
+class TestMultiRepoOwnerRoutingCh5Section510(unittest.TestCase):
+    """Verify Ch5 §5.10 cross-platform multi-repo routing (main GitHub issue repo + sub GitLab PR/MR repo)."""
+
+    def test_main_github_issue_repo_and_sub_gitlab_repo_routing_including_merge_pr_cross_platform_window(self) -> None:
+        gh_srv = MockGitHubServer(active_token="ghp_main_alice_1234", active_login="alice_gh")
+        gl_srv = _OfflineGitLabServer(host="gitlab.example.local", scheme="http", auth_user="alice_gl")
+
+        def _dispatch_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd and cmd[0] == "gh":
+                return gh_srv(cmd, **kwargs)
+            if cmd and cmd[0] == "glab":
+                return gl_srv.runner(cmd, **kwargs)
+            raise AssertionError(f"unexpected executable: {cmd}")
+
+        cfg = {
+            "forge": "github",
+            "host": "github.com",
+            "owner": "alice_gh",
+            "repos": ["team/main"],
+            "repos_config": {
+                "team/main": {
+                    "forge": "github",
+                    "host": "github.com",
+                    "owner": "alice_gh",
+                },
+                "group/sub/svc": {
+                    "forge": "gitlab",
+                    "host": "gitlab.example.local",
+                    "scheme": "http",
+                    "owner": "alice_gl",
+                    "allow_no_ci": True,
+                },
+            },
+        }
+        router, resolved_owner = create_multi_repo_forge(
+            cfg, default_forge="github", runner=_dispatch_runner, base_env={}, retry_sleep=lambda _: None
+        )
+        self.assertEqual(resolved_owner, "alice_gh")
+        self.assertEqual(router.authenticated_user(), "alice_gh")
+        self.assertEqual(router.authenticated_user("group/sub/svc"), "alice_gl")
+
+        # 1) Main repo issue create / comment / scan routes strictly to GitHub under alice_gh
+        iss = router.create_issue("team/main", "MultiRepo", "body", "alice_gh", labels=["loop"])
+        issue_ref = iss["ref"]
+        self.assertEqual(issue_ref, "team/main#1")
+        listed = router.list_loop_issues(["team/main"], "alice_gh")
+        self.assertEqual([i["ref"] for i in listed], [issue_ref])
+
+        # Seed a critical confirm comment on GitHub main issue repo strictly before server Date
+        confirm_rec = {
+            "v": 1, "kind": "confirm", "key": "confirm:ask:合并进基线:3.1#1:group_sub_svc_15:eeeeeeee",
+            "by": "用户", "stage": "3.1", "attempt": 1, "refs": [], "decision": "同意",
+            "pr": "group/sub/svc!15", "head": "e" * 40, "at": "2026-12-06T11:59:50Z",
+        }
+        c = router.add_comment(issue_ref, render_record_comment("MultiRepo", confirm_rec, "同意"), author="alice_gh")
+        gh_srv.comment_index[c["id"]][2]["created_at"] = "2026-12-06T11:59:50Z"
+
+        # 2) Participating sub-repo PR lookup, CI check (D1=A allow_no_ci), merge_pr, and close_pr route to GitLab under alice_gl
+        sha = "e" * 40
+        base = "loop/team+main-1"
+        mr_id = gl_srv.seed_mr(
+            "group/sub/svc", number=15, head=sha, head_branch="loopwork/team+main-1-3.1",
+            base_branch=base, required_ci=None,
+        )
+        got_mr = router.get_pr(issue_ref, "3.1#1", repo="group/sub/svc", pr_id=mr_id)
+        self.assertIsNotNone(got_mr)
+        assert got_mr is not None
+        self.assertEqual(got_mr["pr"], mr_id)
+
+        # Sub-repo D1=A allow_no_ci=True (unprotected loop/* branch) passes CI check via GitLab adapter
+        ci_ok, ci_reason, _ = router.check_pr_required_ci(issue_ref, "3.1#1", repo="group/sub/svc", pr_id=mr_id)
+        self.assertTrue(ci_ok)
+        self.assertIsNone(ci_reason)
+
+        # Sub-repo merge_pr fetches main GitHub issue comments via router.get_issue, verifies B1 window under alice_gh, and merges on GitLab under alice_gl!
+        m_res = router.merge_pr(
+            issue_ref, "3.1#1", repo="group/sub/svc", pr_id=mr_id,
+            expected_head=sha, expected_base_branch=base,
+        )
+        self.assertTrue(m_res.merged)
+        self.assertEqual(m_res.status, "merged")
+        self.assertTrue(router.is_pr_merged(issue_ref, "3.1#1", repo="group/sub/svc", pr_id=mr_id))
+
+        # Sub-repo close_pr on an open secondary MR also routes to GitLab
+        mr_close = gl_srv.seed_mr(
+            "group/sub/svc", number=16, head="f" * 40, head_branch="loopwork/team+main-1-3.2", base_branch=base
+        )
+        cl_res = router.close_pr(issue_ref, "3.2#1", repo="group/sub/svc", pr_id=mr_close, reason="cleanup")
+        self.assertTrue(cl_res.closed)
+        self.assertEqual(cl_res.status, "closed")
+
+        # Sub-repo wrong owner fails closed with ForgeAuthError & zero writes on GitLab
+        gl_srv.auth_user = "intruder_gl"
+        router.refresh()
+        mr_denied = gl_srv.seed_mr(
+            "group/sub/svc", number=17, head="9" * 40, head_branch="loopwork/team+main-1-3.3", base_branch=base
+        )
+        gl_puts_before = len([x for x in gl_srv.calls if x["method"] == "PUT" and x["endpoint"].endswith("/merge")])
+        with self.assertRaises(ForgeAuthError):
+            router.merge_pr(
+                issue_ref, "3.3#1", repo="group/sub/svc", pr_id=mr_denied,
+                expected_head="9" * 40, expected_base_branch=base,
+            )
+        gl_puts_after = len([x for x in gl_srv.calls if x["method"] == "PUT" and x["endpoint"].endswith("/merge")])
+        self.assertEqual(gl_puts_after, gl_puts_before)
+
+
+if __name__ == "__main__":
+    unittest.main()

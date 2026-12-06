@@ -1,0 +1,95 @@
+# Real Forge Adapters (GitHub `gh` & GitLab `glab`)
+
+`xxn-lite-loop` talks to real GitHub and GitLab repositories through the standard `gh` and `glab` CLIs using direct REST API calls (`gh api -i` / `glab api -i`) with UTF-8 JSON payloads streamed over stdin (`--input -`).
+
+## 1. CLI Backend Selection & Backward Compatibility
+
+The `--forge` top-level option selects the backend (precedence: `--forge` > `LOOP_FORGE` > explicit `--store` / `LOOP_STORE` > `.loop-config.json` `forge` > `auto`):
+
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Uses `FakeForge` when `--store` or `LOOP_STORE` is explicitly set or `.fake-forge.json` exists; otherwise inspects `repos_config` or `git remote get-url origin` to select `github` or `gitlab`. |
+| `fake` | Local file-backed `FakeForge` (for offline tests and black-box scenarios). |
+| `github` | Real GitHub REST adapter (`GitHubForge` via `gh api -i`). |
+| `gitlab` | Real GitLab REST v4 adapter (`GitLabForge` via `glab api -i`). |
+
+In real-forge mode (`github` / `gitlab`), the CLI wires a fail-closed `UnavailableHostSessionStore` instead of reusing the forge object as a host session registry. Whenever an active session requires host verification (H6), commands refuse to guess whether the session exited.
+
+## 2. Zero-Personal-Config Cold Start
+
+You do not need a personal configuration directory or pre-authored `.loop-config.json` to inspect or run a repository:
+
+```bash
+# Inside any cloned GitHub or GitLab repository (after `gh auth login` or `glab auth login`)
+uv run --locked python -m xxn_lite_loop status --json
+uv run --locked python -m xxn_lite_loop next --json
+```
+
+When `.loop-config.json` is absent or omits `owner` / `repos`:
+- `repos` is inferred from CLI flags (`--repo`, `--issue`, `--brief`, `--action`, `--ask`) or `git remote get-url origin`.
+- `owner` is resolved from the main repository adapter's `authenticated_user()` and bound in memory for subsequent write checks.
+- No local `.fake-forge.json` is created.
+
+## 3. Multi-Repo Configuration & Owner Routing
+
+For multi-repository demands (including mixed GitHub + self-hosted GitLab setups), configure defaults and per-repo overrides in `.loop-config.json`:
+
+```json
+{
+  "forge": "github",
+  "host": "github.com",
+  "owner": "alice_gh",
+  "repos": ["team/main"],
+  "repos_config": {
+    "team/main": {
+      "forge": "github",
+      "host": "github.com",
+      "owner": "alice_gh",
+      "required_ci": ["Fast Gate (macos-latest)", "Fast Gate (windows-latest)"],
+      "allow_no_ci": false,
+      "merge_method": "squash"
+    },
+    "group/sub/service": {
+      "forge": "gitlab",
+      "host": "gitlab.example.local",
+      "scheme": "http",
+      "owner": "alice_gl",
+      "required_ci": ["unit-test"],
+      "allow_no_ci": false
+    }
+  }
+}
+```
+
+Routing rules:
+- **Main issue repository** `(forge, host, owner)` governs `list_loop_issues`, issue/comment CRUD, write-log reconciliation, and `fold_issue`.
+- **Each participating sub-repository** `(forge, host, owner)` governs `find_prs`, `get_pr`, `check_pr_required_ci`, `close_pr`, `carry_over_pr`, and `merge_pr` for PRs/MRs in that repository.
+
+## 4. Safety Invariants
+
+### Identity Binding & Credential Pinning (B7)
+- Adapters resolve and pin the host token in memory (passed via child process `env`, never argv or disk, and scrubbed from logs/errors).
+- Before any remote write, `authenticated_user()` must exactly match the configured `owner`; mismatches fail closed with `ForgeAuthError` and emit zero writes.
+- Unpinned fallbacks re-verify identity before every sub-write and after any retry sleep.
+- If a landed comment/note ever reports a different author, `ForgeAuthorMismatchError` preserves the in-flight B3 intent and exits with `rc=4` for manual reconciliation.
+
+### Required CI Evaluation (D1=A)
+- **Fail-closed by default**: repositories reporting zero CI checks or pipelines return `"缺必需的 CI 结果"`.
+- `repos_config.<repo>.allow_no_ci: true` takes effect **only** when the target branch is confirmed unprotected (GitHub `branch["protected"] is False` and `GET /rules/branches/{base}` returns `200 []`; GitLab `protected_branches` has no matching pattern) **and** `required_ci` is empty.
+- GitHub evaluates `check-runs` and paginated `commit statuses` independently with App ID isolation.
+- GitLab enforces a 3-layer evaluator (pipeline SHA / merged-results parent SHA association and overall pipeline status, explicit `required_ci` jobs, and remaining jobs with at least one `status == "success"` job).
+
+### Atomic Anti-Drift Merge (D2=A, B1/B2/B6)
+- Both adapters call REST `PUT .../merge` directly (`gh api -i` / `glab api -i`), **never** `gh pr merge` or `glab mr merge` (which can silently enable auto-merge or merge queues).
+- `allow_auto_merge=True` or `allow_merge_queue=True` raises `ValueError`; non-`loop/*` base branches return `base_mismatch`; incomplete SHAs (< 40/64 hex chars) return `head_mismatch`.
+- **Stage-1**: Computes the maximum whole-second timestamp over non-voided, non-duplicate B1 order-critical comments and waits on platform HTTP `Date` headers (ignoring local clock) strictly **before** the final pre-merge `GET`. All Stage-1 network/rate-limit failures normalize to `sent=False` (zero `PUT`s, zero `MergePendingStore` locks).
+- **Stage-2**: Executes `PUT .../merge` immediately after the final pre-merge `GET` with zero intervening wait. GitHub sends `{"sha", "merge_method"}`; GitLab sends `{"sha", "auto_merge": false, "merge_when_pipeline_succeeds": false}` with explicit `Content-Type: application/json`. Truncated or key-missing `2xx` responses (`200 {}`) raise `ForgeNetworkError(sent=True)`; `429` and rate-limit `403` raise `ForgeRateLimitError(sent=False)`.
+- **Stage-3**: Post-rejection diagnostic re-reads (`405`/`406`/`409`/`422`) are wrapped in `try ... except ForgeError` so diagnostic timeouts never erase definitive rejections.
+- **Post-merge Settlement**: `loop merge` re-reads the locked 4-tuple `(repo, pr_id, expected_head, expected_base_branch)` and verifies B1 `_derive_merge_order`; any base/head drift (`merged_drift`) or same-second ambiguity (`merge_order_unknown`) halts in pending without claiming success or re-issuing `PUT`.
+
+## 5. GitLab 14.x Compatibility Notes
+
+Older self-hosted GitLab 14.x instances (verified against GitLab 14.0.12) differ from GitLab 16/17 in three ways handled automatically by `GitLabForge`:
+1. `glab api --input -` requires an explicit `-H "Content-Type: application/json"` header (otherwise GitLab returns HTTP `415`).
+2. MR payloads omit `detailed_merge_status` and `auto_merge`; the adapter reads `state`, `merge_status`, `has_conflicts`, `draft`/`work_in_progress`, and `merge_when_pipeline_succeeds`.
+3. Generic `406 Branch cannot be merged` (e.g., fast-forward rebase required) maps to `failed` with the platform message preserved unless conflicts are explicitly confirmed, preventing false `conflict` reports.
