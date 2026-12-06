@@ -14,7 +14,6 @@ from typing import Any
 from .engine import (
     all_unstopped_briefs,
     current_stage_obj,
-    fold_issue,
     issue_lifecycle,
     load_methods_for_unit,
     parse_session_limit,
@@ -28,7 +27,8 @@ from .schema import (
     parse_loop_workdir,
     to_windows_extended_path,
 )
-from .write_ops import load_config
+from .write_log import WriteLogStore
+from .write_ops import fold_issue_for_command, load_config
 
 __all__ = [
     "_GH_WRITE_SUBCMDS",
@@ -416,13 +416,19 @@ def cmd_guard(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_where(args: argparse.Namespace, forge: Any, config: dict[str, Any]) -> int:
+def cmd_where(
+    args: argparse.Namespace,
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     """R5-P2: `loop where --issue <仓#号>` (只读，零写入)."""
     owner = config["owner"]
     cwd = os.getcwd()
     ctx = parse_loop_workdir(cwd)
     issue = forge.get_issue(args.issue)
-    folded = fold_issue(issue, owner)
+    folded = fold_issue_for_command(issue, owner, write_log=write_log, forge=forge, ignore_corrupt_log=True)
     st = current_stage_obj(folded)
     unstopped = []
     for u_id, att in all_unstopped_briefs(folded):

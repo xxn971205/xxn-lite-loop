@@ -403,18 +403,6 @@ def _evaluate_unit(
     unstopped_now = is_session_unstopped(unit_id, att)
 
     if is_inflight_delivered(folded, unit_id, att):
-        assert att.brief is not None
-        waiting.append(
-            {
-                "issue": ref,
-                "unit": unit_id,
-                "attempt": att.attempt,
-                "on": "会话",
-                "ref": format_fq_key(ref, att.brief["key"]),
-                "brief": att.brief["key"],
-                "why": "回执在途待确认或补账",
-            }
-        )
         return actions, waiting
 
     # R5-H2: Delivered non-follow session MUST be stopped before any further progression

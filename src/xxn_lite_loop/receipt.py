@@ -435,7 +435,7 @@ def cmd_receipt(
             if hstore is not forge and hasattr(hstore, "refresh"):
                 hstore.refresh()
 
-            issue_ref, brief_rec = _resolve_fq_record(forge, config, args.brief)
+            issue_ref, brief_rec = _resolve_fq_record(forge, config, args.brief, write_log=wl_store)
             if brief_rec["kind"] != "brief":
                 raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
             if ctx.issue_ref and (ctx.issue_ref.lower() != issue_ref.lower() if ctx.is_windows else ctx.issue_ref != issue_ref):

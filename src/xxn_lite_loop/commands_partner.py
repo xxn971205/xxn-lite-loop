@@ -13,7 +13,6 @@ from .engine import (
     ENTRY_ASK_RE,
     check_d1_completion_conditions,
     current_stage_obj,
-    fold_issue,
     issue_lifecycle,
     loop_next,
 )
@@ -35,7 +34,12 @@ from .schema import (
     validate_record,
 )
 from .store import issue_assignees, issue_visible_to_owner, now_iso, parse_fq_key
-from .write_log import WriteLogStore, reconcile_issue_write_log
+from .write_log import (
+    WriteLogStore,
+    find_verified_duplicate_cids,
+    load_write_log_entries,
+    reconcile_issue_write_log,
+)
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
@@ -47,6 +51,8 @@ from .write_ops import (
     _resolve_write_log,
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
+    fold_issue_for_command,
+    hydrate_and_fold_issue,
     hydrate_issue_prs,
     query_host_sessions_for_eval,
     raise_stage_b_partial_remote_error,
@@ -179,7 +185,7 @@ def cmd_record(
 
         if args.action:
             st, resolved_issue, act = _recheck_action(
-                forge, config, args.action, args.issue, host_store=host_store
+                forge, config, args.action, args.issue, host_store=host_store, write_log=wl_store
             )
             issue_ref = resolved_issue
             if st == "已失效":
@@ -275,8 +281,9 @@ def cmd_record(
             hstore = host_store if host_store is not None else forge
             if hstore is not forge and hasattr(hstore, "refresh"):
                 hstore.refresh()
-            hydrated_iss = hydrate_issue_prs(forge, forge.get_issue(issue_ref), config["owner"])
-            folded_close = fold_issue(hydrated_iss, config["owner"])
+            hydrated_iss, folded_close = hydrate_and_fold_issue(
+                forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
+            )
             replay_key = meta.get("key")
             if not (isinstance(replay_key, str) and replay_key in folded_close.by_key):
                 host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
@@ -292,7 +299,7 @@ def cmd_record(
         bundled_problems: list[tuple[dict[str, Any], str]] = []
         if ctx.role == "搭档" and args.kind == "confirm" and "problems" in meta:
             raw_probs = meta.pop("problems")
-            owner_folded = fold_issue(forge.get_issue(issue_ref), config["owner"])
+            owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
             target_confirm_key = meta.get("key")
             if not target_confirm_key:
                 for rk in meta.get("refs") or []:
@@ -443,14 +450,14 @@ def cmd_reask(
     wl_store = _resolve_write_log(write_log, forge=forge)
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         forge.refresh()
-        issue_ref, old_ask = _resolve_fq_record(forge, config, args.ask)
+        issue_ref, old_ask = _resolve_fq_record(forge, config, args.ask, write_log=wl_store)
         if old_ask["kind"] != "ask":
             raise ValidationError(f"{args.ask!r} 不是 ask 记录")
         m = ENTRY_ASK_RE.match(old_ask["key"])
         if not m:
             raise ValidationError(f"loop reask 仅适用于入口卡点 ask（ask:入口:<阶段>:p<版本>:r<轮次>），收到 {old_ask['key']!r}")
 
-        owner_folded = fold_issue(forge.get_issue(issue_ref), config["owner"])
+        owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
         conf = owner_folded.confirms_by_ask.get(old_ask["key"])
         if conf is None or conf.get("decision") != "拒绝":
             raise ValidationError(f"入口卡点 {old_ask['key']} 尚未被拒绝，无需 reask")
@@ -510,7 +517,7 @@ def cmd_ask_downgrade(
     with _issue_lock_for(args.issue, write_log=wl_store, forge=forge):
         forge.refresh()
         issue = forge.get_issue(args.issue)
-        folded = fold_issue(issue, config["owner"])
+        folded = fold_issue_for_command(issue, config["owner"], write_log=wl_store, forge=forge)
         existing_seq = sum(
             1 for k in folded.asks.keys() if k.startswith(f"ask:降档:{to_tier}:")
         )
@@ -610,7 +617,7 @@ def cmd_design(
     with _issue_lock_for(args.issue, write_log=wl_store, forge=forge):
         forge.refresh()
         issue = forge.get_issue(args.issue)
-        folded = fold_issue(issue, owner)
+        folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         next_ver = (folded.design["version"] + 1) if folded.design else 1
         full_hash, d_hash, t_hash = compute_design_hashes(content)
         missing = check_design_sections(content)
@@ -722,7 +729,7 @@ def cmd_sync(
                 ):
                     continue
                 if cleanup_obsolete:
-                    folded = fold_issue(fresh, owner)
+                    folded = fold_issue_for_command(fresh, owner, write_log=write_log, forge=forge)
                     c_prs, c_warns = cleanup_obsolete_prs_for_issue(forge, fresh, folded)
                     closed_obsolete_prs.extend(c_prs)
                     obsolete_pr_close_warnings.extend(c_warns)
@@ -879,16 +886,30 @@ def cmd_sync(
     return 0
 
 
-def cmd_status(args: argparse.Namespace, forge: Any, config: dict[str, Any]) -> int:
+def cmd_status(
+    args: argparse.Namespace,
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
     owner = config["owner"]
     if args.issue:
         iss = forge.get_issue(args.issue)
         issues = [iss] if issue_visible_to_owner(iss, owner) else []
     else:
         issues = forge.list_loop_issues(config.get("repos", []), owner)
+    wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=True)
     out = []
     for iss in issues:
-        folded = fold_issue(hydrate_issue_prs(forge, iss, owner), owner)
+        hydrated, folded = hydrate_and_fold_issue(
+            forge,
+            iss,
+            owner,
+            write_log=write_log,
+            write_log_entries=wl_entries,
+            ignore_corrupt_log=True,
+        )
         st = current_stage_obj(folded)
         out.append(
             {
@@ -925,19 +946,37 @@ def cmd_next(
     hstore = host_store if host_store is not None else forge
     wl_store = _resolve_write_log(write_log, forge=forge)
     intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
     # R5-R10: Always pass ALL visible issues so global session limits & FIFO queue order apply even with --issue!
-    issues = [hydrate_issue_prs(forge, i, owner) for i in forge.list_loop_issues(config.get("repos", []), owner)]
+    issue_pairs: list[tuple[dict[str, Any], set[int]]] = []
+    for raw_i in forge.list_loop_issues(config.get("repos", []), owner):
+        dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
+        issue_pairs.append((hydrate_issue_prs(forge, raw_i, owner, write_log=wl_store, verified_dup_cids=dup_i), dup_i))
     if args.issue:
-        iss = hydrate_issue_prs(forge, forge.get_issue(args.issue), owner)
-        if issue_visible_to_owner(iss, owner):
-            if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == args.issue for i in issues):
-                issues = list(issues) + [iss]
+        raw_iss = forge.get_issue(args.issue)
+        if issue_visible_to_owner(raw_iss, owner):
+            if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == args.issue for i, _ in issue_pairs):
+                dup_arg = find_verified_duplicate_cids(raw_iss, owner, wl_entries)
+                iss = hydrate_issue_prs(forge, raw_iss, owner, write_log=wl_store, verified_dup_cids=dup_arg)
+                issue_pairs.append((iss, dup_arg))
         else:
-            issues = [i for i in issues if (i.get("ref") or f"{i['repo']}#{i['number']}") != args.issue]
+            issue_pairs = [
+                (i, d) for i, d in issue_pairs if (i.get("ref") or f"{i['repo']}#{i['number']}") != args.issue
+            ]
+    issues = [i for i, _ in issue_pairs]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
-    for iss_item in issues:
+    for iss_item, dup_item in issue_pairs:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
-        inf_info = evaluate_trusted_inflight(ref_item, iss_item, owner, intent_store, wl_store, config)
+        inf_info = evaluate_trusted_inflight(
+            ref_item,
+            iss_item,
+            owner,
+            intent_store,
+            wl_store,
+            config,
+            write_log_entries=wl_entries,
+            verified_dup_cids=dup_item,
+        )
         inflight_by_issue[ref_item] = {
             "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,
             "inflight_briefs": inf_info.inflight_briefs,

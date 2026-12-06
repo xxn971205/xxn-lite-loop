@@ -9,7 +9,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .engine import (
     FoldedIssue,
@@ -24,7 +24,30 @@ from .engine import (
 from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, pr_identity
 from .schema import ValidationError, parse_comment_record
 from .store import now_iso
-from .write_log import canonical_issue_lock_key, resolve_loop_storage_dir
+from .write_log import (
+    WriteLogStore,
+    canonical_issue_lock_key,
+    find_verified_duplicate_cids,
+    load_write_log_entries,
+    resolve_loop_storage_dir,
+)
+
+
+def _resolve_hydration_fold(
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    forge: Any | None = None,
+    write_log: WriteLogStore | None = None,
+    verified_dup_cids: Iterable[int] | None = None,
+    ignore_corrupt_log: bool = False,
+) -> tuple[FoldedIssue, set[int]]:
+    if verified_dup_cids is None:
+        entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
+        dup_cids = find_verified_duplicate_cids(issue, owner, entries)
+    else:
+        dup_cids = set(verified_dup_cids)
+    return fold_issue(issue, owner, exclude_comment_ids=dup_cids or None), dup_cids
 
 
 def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
@@ -198,6 +221,10 @@ def _apply_pending_merge_guards(
     owner: str,
     *,
     pending_store: MergePendingStore | None = None,
+    write_log: WriteLogStore | None = None,
+    base_folded: FoldedIssue | None = None,
+    verified_dup_cids: Iterable[int] | None = None,
+    ignore_corrupt_log: bool = False,
 ) -> dict[str, Any]:
     """Ensure unresolved local pending merge drift blocks next/close identically to cmd_merge (B2)."""
     store = pending_store
@@ -211,7 +238,15 @@ def _apply_pending_merge_guards(
         store = MergePendingStore(fallback_dir=fallback_dir)
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
-    base_folded = fold_issue(issue, owner)
+    if base_folded is None:
+        base_folded, _ = _resolve_hydration_fold(
+            issue,
+            owner,
+            forge=forge,
+            write_log=write_log,
+            verified_dup_cids=verified_dup_cids,
+            ignore_corrupt_log=ignore_corrupt_log,
+        )
     mutated_prs: dict[str, dict[str, Any]] | None = None
     mutated_merged: dict[str, dict[str, Any]] | None = None
 
@@ -272,6 +307,9 @@ def hydrate_issue_prs(
     owner: str,
     *,
     pending_store: MergePendingStore | None = None,
+    write_log: WriteLogStore | None = None,
+    verified_dup_cids: Iterable[int] | None = None,
+    ignore_corrupt_log: bool = False,
 ) -> dict[str, Any]:
     """B1/B2: Assemble `prs` and `merged_prs` snapshot at command boundary and apply pending-merge drift guards.
 
@@ -281,12 +319,26 @@ def hydrate_issue_prs(
       checking merge attribution, refuse to guess on unbound multi-candidates or same-second timestamps, and
       never fabricate `(0, 1)` fallback ordering.
     """
+    base_folded, dup_cids = _resolve_hydration_fold(
+        issue,
+        owner,
+        forge=forge,
+        write_log=write_log,
+        verified_dup_cids=verified_dup_cids,
+        ignore_corrupt_log=ignore_corrupt_log,
+    )
     if getattr(forge, "self_hydrated_prs", False) is True:
-        return _apply_pending_merge_guards(forge, issue, owner, pending_store=pending_store)
+        return _apply_pending_merge_guards(
+            forge,
+            issue,
+            owner,
+            pending_store=pending_store,
+            write_log=write_log,
+            base_folded=base_folded,
+        )
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     expected_base = resolve_expected_base_branch(issue)
-    base_folded = fold_issue(issue, owner)
 
     hydrated = dict(issue)
     prs: dict[str, dict[str, Any]] = {}
@@ -351,7 +403,7 @@ def hydrate_issue_prs(
                         ua_key,
                         entry_copy,
                         expected_base,
-                        voided_ids=base_folded.voided_comment_ids,
+                        voided_ids=base_folded.voided_comment_ids | dup_cids,
                     )
                     if unknown_reason is not None or after_cid is None:
                         entry_copy["merge_order_unknown"] = True
@@ -369,7 +421,14 @@ def hydrate_issue_prs(
 
     hydrated["prs"] = prs
     hydrated["merged_prs"] = merged_prs
-    return _apply_pending_merge_guards(forge, hydrated, owner, pending_store=pending_store)
+    return _apply_pending_merge_guards(
+        forge,
+        hydrated,
+        owner,
+        pending_store=pending_store,
+        write_log=write_log,
+        base_folded=base_folded,
+    )
 
 
 # ---------------------------------------------------------------------------

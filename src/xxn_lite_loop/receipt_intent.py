@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .engine import fold_issue, running_session_stop_reason
 from .forge import ForgeNetworkError, ForgeRateLimitError
@@ -606,12 +606,22 @@ def evaluate_trusted_inflight(
     config: dict[str, Any] | None,
     *,
     now: datetime | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
+    verified_dup_cids: Iterable[int] | None = None,
 ) -> TrustedInflightInfo:
     """Read-only evaluation of valid in-flight receipt intents, tampered bindings, and verified duplicates."""
     info = TrustedInflightInfo()
-    all_entries = write_log.load_all_entries() if write_log is not None else []
+    all_entries = (
+        list(write_log_entries)
+        if write_log_entries is not None
+        else (write_log.load_all_entries() if write_log is not None else [])
+    )
     voided = owner_voided_ids(issue, owner)
-    info.verified_dup_cids = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided)
+    info.verified_dup_cids = (
+        set(verified_dup_cids)
+        if verified_dup_cids is not None
+        else find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided)
+    )
     intents = intent_store.list_for_issue(issue_ref)
     if not intents:
         return info

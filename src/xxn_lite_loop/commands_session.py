@@ -38,7 +38,13 @@ from .schema import (
     unit_to_session_role,
 )
 from .store import issue_visible_to_owner, parse_fq_key
-from .write_log import WriteLogCorruptedError, WriteLogStore, reconcile_issue_write_log
+from .write_log import (
+    WriteLogCorruptedError,
+    WriteLogStore,
+    find_verified_duplicate_cids,
+    load_write_log_entries,
+    reconcile_issue_write_log,
+)
 from .write_ops import (
     CommitStageError,
     _is_late_before_delivery,
@@ -51,6 +57,8 @@ from .write_ops import (
     _resolve_fq_record,
     _resolve_write_log,
     _try_nonfatal_sync,
+    fold_issue_for_command,
+    hydrate_and_fold_issue,
     hydrate_issue_prs,
     query_host_sessions_for_eval,
     record_entry,
@@ -88,6 +96,7 @@ def cmd_brief(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
@@ -96,7 +105,7 @@ def cmd_brief(
         branch_override: str | None = None
         if args.action:
             st, resolved_issue, info = _recheck_action(
-                forge, config, args.action, args.issue, host_store=host_store
+                forge, config, args.action, args.issue, host_store=host_store, write_log=wl_store
             )
             issue_ref = resolved_issue
             if st == "已失效":
@@ -143,7 +152,7 @@ def cmd_brief(
             title_override = args.title
 
         issue = forge.get_issue(issue_ref)
-        folded = fold_issue(issue, owner)
+        folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         repos = (folded.intake or {}).get("repos")
         if not workdir:
             workdir = default_workdir(issue, unit_id, attempt, repos=repos)
@@ -198,7 +207,7 @@ def cmd_brief(
             elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None:
                 try:
                     fresh_issue = forge.get_issue(issue_ref)
-                    fresh_folded = fold_issue(fresh_issue, owner)
+                    fresh_folded = fold_issue_for_command(fresh_issue, owner, write_log=wl_store, forge=forge)
                 except ForgeError as exc:
                     obsolete_pr_close_warnings = [
                         {
@@ -273,11 +282,12 @@ def cmd_ruling(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
 
-        issue_ref, brief_rec = _resolve_fq_record(forge, config, args.brief)
+        issue_ref, brief_rec = _resolve_fq_record(forge, config, args.brief, write_log=wl_store)
         if brief_rec["kind"] != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
 
@@ -316,7 +326,9 @@ def cmd_ruling(
         meta["refs"] = base_refs
 
         # P-1: Pre-write late-delivery check shares the same single predicate as cmd_receipt / fold_issue / evaluate_issue
-        pre_folded = fold_issue(forge.get_issue(issue_ref), config["owner"])
+        pre_folded = fold_issue_for_command(
+            forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge
+        )
         pre_att = (pre_folded.unit_attempts.get(unit_id) or {}).get(attempt)
         if _is_late_before_delivery(forge, config, pre_folded, unit_id, attempt, pre_att, host_store=hstore):
             meta["late"] = True
@@ -368,13 +380,14 @@ def cmd_close(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
         issue_ref = lock_issue_ref
         if args.action:
             st, resolved_issue, act = _recheck_action(
-                forge, config, args.action, args.issue, host_store=host_store
+                forge, config, args.action, args.issue, host_store=host_store, write_log=wl_store
             )
             issue_ref = resolved_issue
             if st == "已失效":
@@ -397,7 +410,7 @@ def cmd_close(
                     if act.get("label_add"):
                         labels.add(act["label_add"])
                     forge.update_issue(issue_ref, labels=sorted(labels))
-                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner)
+                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
                 out_step: dict[str, Any] = {"status": "新记", "step": step, "issue": issue_ref}
                 if sync_warn:
                     out_step["sync_warning"] = sync_warn
@@ -412,8 +425,7 @@ def cmd_close(
             reason_val = args.reason
             refs = []
 
-        issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
-        folded = fold_issue(issue, owner)
+        issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & trusted H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
         if result_val == "完成":
@@ -476,7 +488,7 @@ def cmd_close(
                 skip_sync=True,
                 write_log=wl_store,
             )
-        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner)
+        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
         out_close: dict[str, Any] = {"status": res["status"], "url": res["url"], "key": res["key"]}
         if sync_warn:
             out_close["sync_warning"] = sync_warn
@@ -503,8 +515,9 @@ def cmd_stop(
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+        wl_store.verify_writable()
         st, issue_ref, info = _recheck_action(
-            forge, config, args.action, args.issue, host_store=hstore
+            forge, config, args.action, args.issue, host_store=hstore, write_log=wl_store
         )
         if st == "已失效":
             print(json.dumps({"status": "已失效", "stopped": False, "action": args.action}, ensure_ascii=False))
@@ -720,9 +733,20 @@ def cmd_patrol(
             iss = forge.get_issue(issue_ref)
             if not issue_visible_to_owner(iss, owner):
                 continue
-            iss = hydrate_issue_prs(forge, iss, owner)
+            wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+            dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
+            iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
             intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
-            inf_info = evaluate_trusted_inflight(issue_ref, iss, owner, intent_store, wl_store, config)
+            inf_info = evaluate_trusted_inflight(
+                issue_ref,
+                iss,
+                owner,
+                intent_store,
+                wl_store,
+                config,
+                write_log_entries=wl_entries,
+                verified_dup_cids=dup_cids,
+            )
             exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids
             folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
             host_sessions = query_host_sessions_for_eval(hstore)

@@ -1033,7 +1033,8 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     assert h.patrol(iss3_retry)["findings"] == []
     nx3_lu = h.next(iss3_retry)
     assert nx3_lu["actions"] == [] and nx3_lu["patrol_needed"] is True and nx3_lu["idle"] is False, nx3_lu
-    assert any(w.get("on") == "会话" and w.get("ref") == b3_retry["fq_key"] for w in nx3_lu["waiting"]), nx3_lu
+    lu_sess_waits = [w for w in nx3_lu["waiting"] if w.get("on") == "会话" and w.get("ref") == b3_retry["fq_key"]]
+    assert len(lu_sess_waits) == 1, f"Expected exactly 1 waiting entry for landed_unlogged brief, got {nx3_lu['waiting']}"
 
     pre_lu_cids = [c["id"] for c in h.issue_data(iss3_retry)["comments"]]
     p3_lu_ok = h.cli(
@@ -1116,7 +1117,8 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
 
     nx6_inf = h.next(iss4)
     assert nx6_inf["actions"] == [], f"retro 6#1 trusted_inflight must defer stop/close actions: {nx6_inf}"
-    assert any(w.get("on") == "会话" and w.get("ref") == b6["fq_key"] for w in nx6_inf["waiting"]), nx6_inf
+    retro_sess_waits = [w for w in nx6_inf["waiting"] if w.get("on") == "会话" and w.get("ref") == b6["fq_key"]]
+    assert len(retro_sess_waits) == 1, f"Expected exactly 1 waiting entry for retro inflight brief, got {nx6_inf['waiting']}"
     assert h.patrol(iss4)["findings"] == []
 
     p6_ok = h.cli("receipt", "--brief", b6["fq_key"], "--file", str(rcpt6_file), cwd_role=b6["workdir"])
@@ -1124,6 +1126,80 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     assert "\t已恢复" in p6_ok.stdout, p6_ok.stdout
     assert not _list_intents(h)
     assert reconcile_issue_write_log(h.issue_data(iss4), OWNER, write_log=wl) == []
+
+    # PR 4B: 迟到同语义副本经 patrol 归类后，stop -> merge -> close(完成) -> close_issue -> label_done 端到端闭环
+    iss5, b5 = _open_b3_stage31(h, "V3-B3-1-迟到副本归类后完整闭环收尾", with_stage4=False, retro=False)
+    rcpt5_file = h.write_md("b3_dup_close_rcpt", _receipt_with_reviews_md(reviews=2))
+    h.forge.reload()
+    h.forge.inject_fault(
+        "add_comment",
+        error="network",
+        sent=True,
+        persist_before_raise=False,
+        match_issue=iss5,
+        match_key="review:3.1#1-r2",
+        message="timeout sending review r2 for closeout",
+    )
+    h.forge.inject_fault(
+        "get_issue",
+        error="network",
+        sent=None,
+        match_issue=iss5,
+        after_calls=4,
+        message="read-back timeout after review r2 for closeout",
+    )
+    p5_drop = h.cli(
+        "receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"], expect_ok=False
+    )
+    assert p5_drop.returncode == 3, p5_drop
+    intents5 = _list_intents(h)
+    assert len(intents5) == 1, intents5
+    intent5_data = json.loads(intents5[0].read_text(encoding="utf-8"))
+    intent5_data["items"]["review:3.1#1-r2"]["attempted_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=150)
+    ).isoformat(timespec="seconds")
+    intents5[0].write_text(json.dumps(intent5_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    p5_resend = h.cli("receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"])
+    assert p5_resend.returncode == 0, p5_resend
+    assert not _list_intents(h)
+
+    iss5_data = h.issue_data(iss5)
+    r2_primary5 = next(
+        c
+        for c in iss5_data["comments"]
+        if isinstance(parse_comment_record(c), dict) and parse_comment_record(c)["key"] == "review:3.1#1-r2"  # type: ignore[index]
+    )
+    r2_rec5 = parse_comment_record(r2_primary5)
+    assert isinstance(r2_rec5, dict)
+    dup_body5 = r2_primary5["body"].replace(r2_rec5["at"], "2026-04-20T00:00:05+00:00")
+    h.forge.reload()
+    dup_c5 = h.forge.add_comment(iss5, OWNER, dup_body5)
+
+    nx5_pre = h.next(iss5)
+    assert not any("corrupt" in str(a.get("key", "")) for a in nx5_pre["actions"]), nx5_pre
+    assert h.patrol(iss5)["findings"] == []
+    entries5 = wl.load_issue_entries(iss5)
+    assert entries5[dup_c5["id"]].get("duplicate_delivery") is True
+    assert entries5[dup_c5["id"]].get("primary_comment_id") == r2_primary5["id"]
+
+    h.stop_delivered(b5["fq_key"])
+    h.drain_merge_auto_confirm(iss5, "3.1", 1)
+    nx5_close = h.next(iss5)
+    assert any(a["key"] == f"close:{iss5}:完成" for a in nx5_close["actions"]), nx5_close
+    p5_cl = h.cli("close", "--action", f"close:{iss5}:完成", cwd_role=ROLE_SCHED)
+    assert p5_cl.returncode == 0, p5_cl
+    assert json.loads(p5_cl.stdout)["status"] == "新记" and json.loads(p5_cl.stdout)["key"] == "close:1", p5_cl.stdout
+    p5_st_pre = json.loads(h.cli("status", "--issue", iss5, cwd_role=ROLE_SCHED).stdout)
+    assert len(p5_st_pre) == 1 and p5_st_pre[0]["closed"] == "完成" and p5_st_pre[0]["lifecycle"] == "收尾中", p5_st_pre
+    h.cli("close", "--action", f"close-step:{iss5}:close_issue", cwd_role=ROLE_SCHED)
+    h.cli("close", "--action", f"close-step:{iss5}:label_done", cwd_role=ROLE_SCHED)
+    final5 = h.issue_data(iss5)
+    assert final5["state"] == "closed" and "loop:已结束" in final5["labels"], final5
+    p5_st = h.cli("status", "--issue", iss5, cwd_role=ROLE_SCHED)
+    assert json.loads(p5_st.stdout) == [], p5_st.stdout
+    p5_wh = h.cli("where", "--issue", iss5, cwd_role=ROLE_SCHED)
+    assert p5_wh.returncode == 0 and json.loads(p5_wh.stdout).get("issue") == iss5, p5_wh.stdout
 
 
 def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
