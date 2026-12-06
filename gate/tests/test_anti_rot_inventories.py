@@ -13,6 +13,7 @@ required consumers or explicit whitelists are updated in lockstep:
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib
 import inspect
 import pkgutil
@@ -65,47 +66,68 @@ def _resolve_str_pieces(
     expr: ast.AST,
     env: dict[str, list[ast.AST]],
     seen: frozenset[str] = frozenset(),
-) -> list[str]:
-    """Resolve leading static string prefixes from constants, f-strings, `+`, and local bindings."""
+) -> tuple[list[str], bool]:
+    """Resolve leading static string prefixes from constants, f-strings, `+`, `IfExp`, and bindings.
+
+    Returns `(pieces, all_branches_resolved)`. If any branch of a variable or conditional cannot be
+    resolved to a static leading string, `all_branches_resolved` is `False` so unresolved branches
+    cannot be masked by sibling static assignments.
+    """
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        return [expr.value]
+        return [expr.value], True
+    if isinstance(expr, ast.IfExp):
+        b_pieces, b_ok = _resolve_str_pieces(expr.body, env, seen)
+        e_pieces, e_ok = _resolve_str_pieces(expr.orelse, env, seen)
+        return b_pieces + e_pieces, (b_ok and e_ok)
     if isinstance(expr, ast.Name):
         if expr.id in seen or expr.id not in env:
-            return []
+            return [], False
         next_seen = seen | {expr.id}
         out: list[str] = []
+        all_ok = True
         for bound in env[expr.id]:
-            out.extend(_resolve_str_pieces(bound, env, next_seen))
-        return out
+            pieces, ok = _resolve_str_pieces(bound, env, next_seen)
+            out.extend(pieces)
+            if not ok or not pieces:
+                all_ok = False
+        return out, all_ok
     if isinstance(expr, ast.JoinedStr) and expr.values:
-        # Accumulate leading static pieces until the first colon is resolved (or unresolvable)
         prefixes = [""]
+        all_ok = True
         for val in expr.values:
-            if isinstance(val, ast.FormattedValue):
-                part_opts = _resolve_str_pieces(val.value, env, seen)
-            else:
-                part_opts = _resolve_str_pieces(val, env, seen)
-            if not part_opts:
+            inner = val.value if isinstance(val, ast.FormattedValue) else val
+            part_opts, part_ok = _resolve_str_pieces(inner, env, seen)
+            if not part_ok or not part_opts:
+                all_ok = False
                 break
             prefixes = [p + opt for p in prefixes for opt in part_opts]
             if all(":" in p for p in prefixes):
-                break
-        return [p for p in prefixes if p]
+                return prefixes, True
+        valid = [p for p in prefixes if ":" in p]
+        return valid, (all_ok and bool(valid) and len(valid) == len(prefixes))
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        left_opts = _resolve_str_pieces(expr.left, env, seen)
-        if not left_opts:
-            return []
+        left_opts, left_ok = _resolve_str_pieces(expr.left, env, seen)
+        if not left_ok or not left_opts:
+            return [], False
         if all(":" in p for p in left_opts):
-            return left_opts
-        right_opts = _resolve_str_pieces(expr.right, env, seen)
-        if not right_opts:
-            return left_opts
-        return [l + r for l in left_opts for r in right_opts]
-    return []
+            return left_opts, True
+        right_opts, right_ok = _resolve_str_pieces(expr.right, env, seen)
+        if not right_ok or not right_opts:
+            return [], False
+        combined = [l + r for l in left_opts for r in right_opts]
+        valid = [p for p in combined if ":" in p]
+        return valid, (bool(valid) and len(valid) == len(combined))
+    return [], False
 
 
-def _extract_colon_prefixes(expr: ast.AST, env: dict[str, list[ast.AST]]) -> set[str]:
-    return {text.split(":", 1)[0] for text in _resolve_str_pieces(expr, env) if ":" in text}
+def _extract_colon_prefixes(expr: ast.AST, env: dict[str, list[ast.AST]]) -> tuple[set[str], bool]:
+    pieces, all_ok = _resolve_str_pieces(expr, env)
+    if not pieces:
+        return set(), False
+    with_colon = [text.split(":", 1)[0] for text in pieces if ":" in text]
+    if len(with_colon) != len(pieces):
+        return set(with_colon), False
+    return set(with_colon), all_ok
 
 
 def _collect_bindings(stmts: list[ast.stmt]) -> dict[str, list[ast.AST]]:
@@ -205,26 +227,33 @@ def _extract_emitted_action_prefixes() -> tuple[set[str], list[str]]:
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_bell_action":
                     key_expr = next((kw.value for kw in node.keywords if kw.arg == "action_key"), None)
-                    if key_expr is None and len(node.args) >= 2:
+                    if (
+                        key_expr is None
+                        and len(node.args) >= 2
+                        and not any(isinstance(a, ast.Starred) for a in node.args[:2])
+                    ):
                         key_expr = node.args[1]
-                    if key_expr is not None:
-                        found = _extract_colon_prefixes(key_expr, env)
-                        if found:
-                            prefixes.update(found)
-                        else:
+                    if key_expr is None:
+                        unresolved.append(f"{py_path.name}:{node.lineno} (_bell_action missing static action_key)")
+                    else:
+                        found, ok = _extract_colon_prefixes(key_expr, env)
+                        prefixes.update(found)
+                        if not ok or not found:
                             unresolved.append(f"{py_path.name}:{node.lineno} (_bell_action)")
                 elif isinstance(node, ast.Dict) and fn.name != "_bell_action":
+                    has_unpack = any(k is None for k in node.keys)
                     kv = {
                         k.value: v
                         for k, v in zip(node.keys, node.values)
                         if isinstance(k, ast.Constant) and isinstance(k.value, str)
                     }
                     if "type" in kv and "key" in kv:
-                        found = _extract_colon_prefixes(kv["key"], env)
-                        if found:
-                            prefixes.update(found)
-                        else:
+                        found, ok = _extract_colon_prefixes(kv["key"], env)
+                        prefixes.update(found)
+                        if not ok or not found:
                             unresolved.append(f"{py_path.name}:{node.lineno} (action dict)")
+                    elif "type" in kv and has_unpack:
+                        unresolved.append(f"{py_path.name}:{node.lineno} (action dict unpack)")
 
     for rel in ("commands_session.py", "write_ops.py"):
         tree = _parse_module(rel)
@@ -239,10 +268,9 @@ def _extract_emitted_action_prefixes() -> tuple[set[str], list[str]]:
                         if isinstance(k, ast.Constant) and isinstance(k.value, str)
                     }
                     if "for" in kv and "to" in kv and "key" in kv:
-                        found = _extract_colon_prefixes(kv["for"], env)
-                        if found:
-                            prefixes.update(found)
-                        else:
+                        found, ok = _extract_colon_prefixes(kv["for"], env)
+                        prefixes.update(found)
+                        if not ok or not found:
                             unresolved.append(f"{rel}:{node.lineno} (direct bell dict)")
     return prefixes, unresolved
 
@@ -390,20 +418,15 @@ class TestCliSubcommandInventory(unittest.TestCase):
             argv, expected_target = self.CLI_DISPATCH_CASES[subcmd]
             with self.subTest(subcmd=subcmd):
                 mocks: dict[str, mock.MagicMock] = {}
-                stack_patches = [
-                    mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", return_value=dummy_runtime),
-                ]
-                for target in unique_targets:
-                    m = mock.MagicMock(return_value=idx if target == expected_target else 999)
-                    mocks[target] = m
-                    stack_patches.append(mock.patch(target, m))
-                for p in stack_patches:
-                    p.start()
-                try:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", return_value=dummy_runtime)
+                    )
+                    for target in unique_targets:
+                        m = mock.MagicMock(return_value=idx if target == expected_target else 999)
+                        mocks[target] = m
+                        stack.enter_context(mock.patch(target, m))
                     rc = loop.main(argv)
-                finally:
-                    for p in reversed(stack_patches):
-                        p.stop()
                 self.assertEqual(rc, idx, f"`loop {subcmd}` did not dispatch to {expected_target} (got rc={rc})")
                 self.assertEqual(
                     mocks[expected_target].call_count,
@@ -486,7 +509,9 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
                 and node.func.attr == "startswith"
                 and node.args
             ):
-                special_in_code.update(_extract_colon_prefixes(node.args[0], recheck_env))
+                found_sp, ok_sp = _extract_colon_prefixes(node.args[0], recheck_env)
+                self.assertTrue(ok_sp and found_sp, f"unresolvable action_key.startswith in _recheck_action:{node.lineno}")
+                special_in_code.update(found_sp)
 
         self.assertEqual(
             special_in_code,
