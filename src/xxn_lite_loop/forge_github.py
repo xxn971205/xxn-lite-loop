@@ -1,0 +1,790 @@
+"""GitHub REST Forge adapter backed by `gh api -i` with B4/B6/B7 invariants."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Literal, Mapping, Sequence
+from urllib.parse import quote
+
+from .forge import (
+    AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
+    ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
+    ForgeRateLimitError, MergeResult, extract_pr_repo, pr_identity,
+)
+from .forge_http import (
+    CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
+    SubprocessRunner, assert_authenticated_owner, classify_http_error,
+    compute_loop_label_delta, extract_next_page_path, redact_secrets, validate_repo_slug,
+)
+from .store import format_issue_ref, issue_visible_to_owner, parse_issue_ref
+
+_CHECK_RUN_PASS = frozenset({"success", "neutral", "skipped"})
+_CHECK_RUN_FAIL = frozenset({"failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure"})
+
+
+@dataclass(frozen=True)
+class RequiredCheckSpec:
+    """Single required GitHub check context with optional GitHub App ID pin."""
+
+    context: str
+    app_id: int | None = None
+
+
+def _normalize_app_id(raw: Any) -> int | None:
+    return raw if (isinstance(raw, int) and not isinstance(raw, bool) and raw > 0) else None
+
+
+def _require_non_bool_int(obj: Mapping[str, Any], key: str, context: str) -> int:
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ForgeNetworkError(f"github {context} returned invalid integer {key}={val!r} (delivery uncertain)", sent=True)
+    return val
+
+
+def _require_dicts(items: Sequence[Any], desc: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ForgeNetworkError(f"github {desc} contained non-object item", sent=True)
+        out.append(dict(item))
+    return out
+
+
+def _parse_github_issue_ref(issue_ref: str) -> tuple[str, int]:
+    repo, number = parse_issue_ref(issue_ref)
+    validate_repo_slug("github", repo)
+    if number <= 0:
+        raise ValueError(f"invalid github issue number in {issue_ref!r}")
+    return repo, number
+
+
+def _try_parse_github_pr_id(pr_id: str) -> tuple[str, int] | None:
+    if not isinstance(pr_id, str):
+        return None
+    try:
+        repo, number = parse_issue_ref(pr_id)
+        validate_repo_slug("github", repo)
+    except ValueError:
+        return None
+    return (repo, number) if number > 0 else None
+
+
+def _extract_label_names(raw_labels: Any) -> list[str]:
+    if not isinstance(raw_labels, list):
+        return []
+    return sorted({
+        name for item in raw_labels
+        if isinstance(name := (item.get("name") if isinstance(item, Mapping) else item), str) and name
+    })
+
+
+def _extract_assignees(raw: Mapping[str, Any]) -> list[str]:
+    entries = raw["assignees"] if isinstance(raw.get("assignees"), list) and raw["assignees"] else (
+        [raw["assignee"]] if raw.get("assignee") is not None else []
+    )
+    logins: list[str] = []
+    for item in entries:
+        login = item.get("login") if isinstance(item, Mapping) else item
+        if isinstance(login, str) and login and login not in logins:
+            logins.append(login)
+    return logins
+
+
+def _normalize_comment(raw: Mapping[str, Any]) -> dict[str, Any]:
+    cid = _require_non_bool_int(raw, "id", "comment")
+    user = raw.get("user") if isinstance(raw.get("user"), Mapping) else {}
+    created_at = str(raw.get("created_at") or "")
+    return {
+        "id": cid, "author": str(user.get("login") or ""),
+        "body": "" if raw.get("body") is None else str(raw["body"]),
+        "created_at": created_at, "updated_at": str(raw.get("updated_at") or created_at),
+        "url": str(raw.get("html_url") or raw.get("url") or ""),
+    }
+
+
+def _normalize_issue(repo: str, raw: Mapping[str, Any], *, comments: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+    number = _require_non_bool_int(raw, "number", "issue")
+    assignees = _extract_assignees(raw)
+    return {
+        "repo": repo, "number": number, "ref": format_issue_ref(repo, number),
+        "title": str(raw.get("title") or ""), "body": "" if raw.get("body") is None else str(raw["body"]),
+        "assignee": assignees[0] if assignees else "", "assignees": assignees,
+        "labels": _extract_label_names(raw.get("labels")),
+        "state": str(raw.get("state") or "open"), "closed_at": raw.get("closed_at"),
+        "merged_prs": {}, "prs": {}, "comments": list(comments),
+    }
+
+
+def _is_same_repo_pr(raw_pr: Mapping[str, Any], repo: str) -> bool:
+    """Anti-fork guard: head.repo.full_name must exist and match `repo` case-insensitively."""
+    head = raw_pr.get("head")
+    head_repo = head.get("repo") if isinstance(head, Mapping) else None
+    full_name = head_repo.get("full_name") if isinstance(head_repo, Mapping) else None
+    return isinstance(full_name, str) and bool(full_name.strip()) and full_name.strip().lower() == repo.lower()
+
+
+def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    number = _require_non_bool_int(raw, "number", "pull_request")
+    head_obj = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
+    base_obj = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
+    merged = bool(raw.get("merged") is True or bool(raw.get("merged_at")))
+    state = "merged" if merged else ("open" if str(raw.get("state") or "").lower() == "open" else "closed")
+    conflict = bool(raw.get("mergeable") is False or str(raw.get("mergeable_state") or "").lower() == "dirty")
+    return {
+        "repo": repo, "pr": format_issue_ref(repo, number),
+        "head": str(head_obj.get("sha") or ""), "head_branch": str(head_obj.get("ref") or ""),
+        "base_branch": str(base_obj.get("ref") or ""),
+        "state": state, "merged": merged, "merged_at": raw.get("merged_at") if merged else None,
+        "conflict": conflict, "draft": bool(raw.get("draft")), "altered": False,
+        "auto_merge": raw.get("auto_merge") is not None, "queued": False,
+        "url": str(raw.get("html_url") or raw.get("url") or ""),
+    }
+
+
+def _pr_matches_filters(
+    pr: Mapping[str, Any], *, head_branch: str | None = None, base_branch: str | None = None, state: str = "all"
+) -> bool:
+    return (
+        (head_branch is None or pr.get("head_branch") == head_branch)
+        and (base_branch is None or pr.get("base_branch") == base_branch)
+        and (state == "all" or pr.get("state") == state)
+    )
+
+
+def _wrap_partial_failure(exc: ForgeError, completed_steps: Sequence[str]) -> ForgeError:
+    """Attach completed sub-step progress without altering ForgeError subclass, sent, or retryable."""
+    if not completed_steps:
+        return exc
+    msg = f"{exc} [partial update_issue failure; completed_steps={list(completed_steps)}]"
+    if isinstance(exc, ForgeAuthorMismatchError):
+        return ForgeAuthorMismatchError(
+            msg, landed_comment_id=exc.landed_comment_id,
+            expected_author=exc.expected_author, actual_author=exc.actual_author, cause=exc,
+        )
+    if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
+        return type(exc)(msg, sent=exc.sent, cause=exc)
+    if isinstance(exc, (ForgeNotFoundError, ForgeAuthError, ForgeConflictError)):
+        return type(exc)(msg, cause=exc)
+    return ForgeError(msg, code=exc.code, retryable=exc.retryable, cause=exc)
+
+
+def _classify_check_run_state(raw: Mapping[str, Any]) -> tuple[str, bool]:
+    if str(raw.get("status") or "").lower() != "completed":
+        return "pending", False
+    conclusion = str(raw.get("conclusion") or "").lower()
+    if conclusion in _CHECK_RUN_PASS:
+        return "pass", conclusion == "skipped"
+    return ("fail" if conclusion in _CHECK_RUN_FAIL else "pending"), False
+
+
+def _classify_commit_status_state(raw: Mapping[str, Any]) -> str:
+    state = str(raw.get("state") or "").lower()
+    return "pass" if state == "success" else ("fail" if state in ("failure", "error") else "pending")
+
+
+def _parse_required_specs_from_protection(protection: Mapping[str, Any]) -> list[RequiredCheckSpec]:
+    rsc = protection.get("required_status_checks")
+    if not isinstance(rsc, Mapping):
+        return []
+    specs = [
+        RequiredCheckSpec(context=ctx, app_id=_normalize_app_id(entry.get("app_id")))
+        for entry in (rsc.get("checks") if isinstance(rsc.get("checks"), list) else ())
+        if isinstance(entry, Mapping) and (ctx := str(entry.get("context") or "").strip())
+    ]
+    seen_ctx = {s.context for s in specs}
+    for item in rsc.get("contexts") if isinstance(rsc.get("contexts"), list) else ():
+        if (ctx := str(item or "").strip()) and ctx not in seen_ctx:
+            specs.append(RequiredCheckSpec(context=ctx, app_id=None))
+    return specs
+
+
+def _parse_required_specs_from_rules(rules: Sequence[Any]) -> list[RequiredCheckSpec]:
+    specs: list[RequiredCheckSpec] = []
+    for rule in rules:
+        if not isinstance(rule, Mapping) or rule.get("type") != "required_status_checks":
+            continue
+        params = rule.get("parameters")
+        checks = params.get("required_status_checks") if isinstance(params, Mapping) else None
+        for entry in checks if isinstance(checks, list) else ():
+            if isinstance(entry, Mapping) and (ctx := str(entry.get("context") or "").strip()):
+                specs.append(RequiredCheckSpec(ctx, _normalize_app_id(entry.get("integration_id")) or _normalize_app_id(entry.get("app_id"))))
+    return specs
+
+
+def _parse_required_specs_from_config(repo_cfg: Mapping[str, Any]) -> list[RequiredCheckSpec]:
+    raw_req = repo_cfg.get("required_ci")
+    if not isinstance(raw_req, (list, tuple)):
+        return []
+    specs: list[RequiredCheckSpec] = []
+    for item in raw_req:
+        if isinstance(item, str) and item.strip():
+            specs.append(RequiredCheckSpec(item.strip(), None))
+        elif isinstance(item, Mapping) and (ctx := str(item.get("context") or item.get("name") or "").strip()):
+            specs.append(RequiredCheckSpec(ctx, _normalize_app_id(item.get("app_id")) or _normalize_app_id(item.get("integration_id"))))
+    return specs
+
+
+def evaluate_github_ci(
+    pr_id: str,
+    check_runs: Sequence[Mapping[str, Any]],
+    commit_statuses: Sequence[Mapping[str, Any]],
+    *,
+    required_checks: Sequence[RequiredCheckSpec] = (),
+    allow_no_ci: bool = False,
+) -> tuple[bool, str | None, str]:
+    """Evaluate GitHub PR CI with strict source (check_run vs commit_status) & App ID isolation (B4 + D1=A)."""
+    latest_cr: dict[tuple[str, int | None], tuple[int, str, bool]] = {}
+    for cr in check_runs:
+        if not isinstance(cr, Mapping) or not (name := str(cr.get("name") or "").strip()):
+            continue
+        app_id = _normalize_app_id(cr["app"].get("id") if isinstance(cr.get("app"), Mapping) else None)
+        cr_id = cr["id"] if (isinstance(cr.get("id"), int) and not isinstance(cr.get("id"), bool)) else 0
+        key = (name, app_id)
+        if key not in latest_cr or cr_id >= latest_cr[key][0]:
+            st, is_skipped = _classify_check_run_state(cr)
+            latest_cr[key] = (cr_id, st, is_skipped)
+
+    latest_cs: dict[str, tuple[int, str]] = {}
+    for cs in commit_statuses:
+        if not isinstance(cs, Mapping) or not (ctx := str(cs.get("context") or "").strip()):
+            continue
+        cs_id = cs["id"] if (isinstance(cs.get("id"), int) and not isinstance(cs.get("id"), bool)) else 0
+        if ctx not in latest_cs or cs_id >= latest_cs[ctx][0]:
+            latest_cs[ctx] = (cs_id, _classify_commit_status_state(cs))
+
+    if dedup_specs := list(dict.fromkeys(required_checks)):
+        failed: list[str] = []
+        missing: list[str] = []
+        for spec in dedup_specs:
+            same_cs = latest_cs.get(spec.context)
+            if spec.app_id is None:
+                signals = [(f"check_run({spec.context}, app_id={aid})", st) for (n, aid), (_, st, _) in latest_cr.items() if n == spec.context]
+                if same_cs is not None:
+                    signals.append((f"commit_status({spec.context})", same_cs[1]))
+                if not signals:
+                    missing.append(f"{spec.context}=missing")
+                for lbl, st in signals:
+                    if st != "pass":
+                        (failed if st == "fail" else missing).append(f"{lbl}={st}")
+            else:
+                if same_cs is not None and same_cs[1] in ("fail", "pending"):
+                    (failed if same_cs[1] == "fail" else missing).append(f"commit_status({spec.context})={same_cs[1]}")
+                matched_cr = latest_cr.get((spec.context, spec.app_id))
+                if matched_cr is None:
+                    suffix = "missing(commit_status_only)" if same_cs is not None else "missing"
+                    missing.append(f"check_run({spec.context}, app_id={spec.app_id})={suffix}")
+                elif matched_cr[1] != "pass":
+                    (failed if matched_cr[1] == "fail" else missing).append(f"check_run({spec.context}, app_id={spec.app_id})={matched_cr[1]}")
+        if failed:
+            return False, "CI 不过", f"{pr_id} 必需 CI 未通过：{failed}"
+        if missing:
+            return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需的 CI 结果：{missing}"
+        return True, None, ""
+
+    all_signals = [(f"check_run({n}, app_id={aid})", st, sk) for (n, aid), (_, st, sk) in latest_cr.items()]
+    all_signals.extend((f"commit_status({ctx})", st, False) for ctx, (_, st) in latest_cs.items())
+    if not all_signals:
+        if allow_no_ci:
+            return True, None, f"{pr_id} 无 CI 检查（已显式允许 allow_no_ci）"
+        return False, "缺必需的 CI 结果", f"{pr_id} 未上报任何 CI 检查结果"
+    if failed := [f"{lbl}=fail" for lbl, st, _ in all_signals if st == "fail"]:
+        return False, "CI 不过", f"{pr_id} CI 检查未通过：{failed}"
+    if pending := [f"{lbl}=pending" for lbl, st, _ in all_signals if st == "pending"]:
+        return False, "缺必需的 CI 结果", f"{pr_id} 仍有未完成的 CI 检查：{pending}"
+    if not any(st == "pass" and not sk for _, st, sk in all_signals):
+        return False, "缺必需的 CI 结果", f"{pr_id} 所有 CI 检查均为 skipped，无有效通过结果"
+    return True, None, ""
+
+
+class GitHubForge:
+    """Real GitHub Forge adapter via `gh api -i` (non-merge read/write; merge_pr arrives in PR 3A)."""
+
+    self_hydrated_prs: bool = False
+
+    def __init__(
+        self, host: str = "github.com", owner: str | None = None,
+        repos_config: Mapping[str, Mapping[str, Any]] | None = None,
+        pinned_token: str | None = None, resolve_token: bool = True,
+        timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS, runner: SubprocessRunner | None = None,
+        base_env: Mapping[str, str] | None = None, scheme: str = "https",
+        max_pages: int = DEFAULT_MAX_PAGES, mergeable_retries: int = 2,
+        retry_sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        if max_pages < 1:
+            raise ValueError(f"max_pages must be >= 1, got {max_pages}")
+        if mergeable_retries < 0:
+            raise ValueError(f"mergeable_retries must be >= 0, got {mergeable_retries}")
+        self._explicit_pinned_token, self._resolve_token, self._runner = pinned_token, bool(resolve_token), runner
+        self._base_env = dict(base_env) if base_env is not None else None
+        effective_token = pinned_token if (pinned_token is not None or not self._resolve_token) else CliHttpClient.resolve_pinned_token(
+            "github", host, runner=runner, env=self._base_env,
+        )
+        self._client = CliHttpClient(
+            "github", host, pinned_token=effective_token, timeout=timeout,
+            runner=runner, base_env=self._base_env, scheme=scheme,
+        )
+        self._owner: str | None = owner.strip() if isinstance(owner, str) and owner.strip() else None
+        self._repos_config = {str(k): dict(v) for k, v in (repos_config or {}).items() if isinstance(v, Mapping)}
+        self._max_pages, self._mergeable_retries = int(max_pages), int(mergeable_retries)
+        self._retry_sleep: Callable[[float], None] = retry_sleep or time.sleep
+        self._auth_user: str | None = None
+
+    @property
+    def host(self) -> str:
+        return self._client.host
+
+    @property
+    def owner(self) -> str | None:
+        return self._owner
+
+    def authenticated_user(self) -> str:
+        """Fetch authenticated GitHub login; cached until refresh() only when credential is memory-pinned."""
+        if self._client.pinned_token and self._auth_user:
+            return self._auth_user
+        data = self._client.get_json("user")
+        if not isinstance(data, Mapping):
+            raise ForgeNetworkError("github GET user returned non-object JSON", sent=True)
+        login = str(data.get("login") or "").strip()
+        if not login:
+            raise ForgeAuthError("无法从 GitHub GET user 获取有效 login（B7）")
+        self._auth_user = login if self._client.pinned_token else None
+        return login
+
+    def refresh(self) -> None:
+        self._auth_user = None
+        if self._explicit_pinned_token is None and self._resolve_token:
+            self._client.pinned_token = CliHttpClient.resolve_pinned_token(
+                "github", self._client.host, runner=self._runner, env=self._base_env,
+            )
+
+    def _ensure_write_owner(self, expected_owner: str | None = None) -> str:
+        actual = self.authenticated_user()
+        assert_authenticated_owner(actual, self._owner)
+        if expected_owner is not None and expected_owner.strip():
+            assert_authenticated_owner(actual, expected_owner)
+        return actual
+
+    # ------------------------------------------------------------------
+    # Issue & comment operations
+    # ------------------------------------------------------------------
+
+    def _fetch_issue_raw(self, repo: str, number: int, issue_ref: str) -> dict[str, Any]:
+        raw = self._client.get_json(f"repos/{repo}/issues/{number}")
+        if not isinstance(raw, Mapping):
+            raise ForgeNetworkError("github get_issue returned non-object JSON", sent=True)
+        if "pull_request" in raw:
+            raise ForgeNotFoundError(f"issue not found (number refers to a pull request): {issue_ref}")
+        _require_non_bool_int(raw, "number", "get_issue")
+        return dict(raw)
+
+    def _fetch_issue_comments(self, repo: str, number: int) -> list[dict[str, Any]]:
+        raw_items = _require_dicts(
+            self._client.paginate_list(f"repos/{repo}/issues/{number}/comments?per_page=100", max_pages=self._max_pages),
+            "issue comments",
+        )
+        comments = [_normalize_comment(item) for item in raw_items]
+        comments.sort(key=lambda c: c["id"])
+        return comments
+
+    def create_issue(
+        self, repo: str, title: str, body: str, assignee: str, labels: Sequence[str] | None = None
+    ) -> dict[str, Any]:
+        validate_repo_slug("github", repo)
+        self._ensure_write_owner()
+        payload = {"title": title, "body": body, "assignees": [assignee] if assignee else [], "labels": sorted(set(labels or []))}
+        raw = self._client.write_json("POST", f"repos/{repo}/issues", json_body=payload, required_keys=("number",))
+        assert raw is not None
+        return _normalize_issue(repo, raw, comments=[])
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        repo, number = _parse_github_issue_ref(issue_ref)
+        raw = self._fetch_issue_raw(repo, number, issue_ref)
+        return _normalize_issue(repo, raw, comments=self._fetch_issue_comments(repo, number))
+
+    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+        enc_owner = quote(owner, safe="")
+        results: list[dict[str, Any]] = []
+        for repo in repos:
+            validate_repo_slug("github", repo)
+            raw_items = _require_dicts(
+                self._client.paginate_list(
+                    f"repos/{repo}/issues?state=all&labels=loop&assignee={enc_owner}&per_page=100", max_pages=self._max_pages,
+                ),
+                "list_loop_issues",
+            )
+            for raw in raw_items:
+                if "pull_request" in raw:
+                    continue
+                issue = _normalize_issue(repo, raw, comments=[])
+                if issue_visible_to_owner(issue, owner):
+                    issue["comments"] = self._fetch_issue_comments(repo, issue["number"])
+                    results.append(issue)
+        return results
+
+    def add_comment(
+        self, issue_ref: str, body: str, *, author: str | None = None, created_at: str | None = None
+    ) -> dict[str, Any]:
+        del created_at
+        repo, number = _parse_github_issue_ref(issue_ref)
+        expected_owner = self._ensure_write_owner(expected_owner=author)
+        raw = self._client.write_json("POST", f"repos/{repo}/issues/{number}/comments", json_body={"body": body}, required_keys=("id",))
+        assert raw is not None
+        comment = _normalize_comment(raw)
+        actual_author = comment["author"].strip()
+        if actual_author != expected_owner:
+            raise ForgeAuthorMismatchError(
+                f"评论 #{comment['id']} 写后返回作者 {actual_author!r} 与期望负责人 {expected_owner!r} 不一致（B7）",
+                landed_comment_id=comment["id"], expected_author=expected_owner, actual_author=actual_author,
+            )
+        return comment
+
+    def update_comment(self, issue_ref: str, comment_id: int, body: str) -> dict[str, Any]:
+        repo, _ = _parse_github_issue_ref(issue_ref)
+        if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id <= 0:
+            raise ValueError(f"invalid github comment_id: {comment_id!r}")
+        self._ensure_write_owner()
+        raw = self._client.write_json("PATCH", f"repos/{repo}/issues/comments/{comment_id}", json_body={"body": body}, required_keys=("id",))
+        assert raw is not None
+        return _normalize_comment(raw)
+
+    def _validate_label_list_response(self, resp: HttpApiResponse, op_desc: str) -> list[Any]:
+        secrets = self._client._secrets()
+        if resp.status is None or not (200 <= resp.status < 300):
+            raise classify_http_error("github", resp, secrets=secrets)
+        if resp.returncode != 0:
+            raise ForgeNetworkError(redact_secrets(f"github {op_desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+        if not isinstance(resp.body_json, list):
+            raise ForgeNetworkError(redact_secrets(f"github {op_desc} HTTP {resp.status} returned truncated or non-list JSON (delivery uncertain)", secrets), sent=True)
+        return resp.body_json
+
+    def update_issue(
+        self, issue_ref: str, *, body: str | None = None, labels: Sequence[str] | None = None,
+        state: str | None = None, closed_at: str | None = None, assignees: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        del closed_at
+        repo, number = _parse_github_issue_ref(issue_ref)
+        if state is not None and state not in ("open", "closed"):
+            raise ValueError(f"invalid issue state: {state!r}")
+        self._ensure_write_owner()
+
+        completed: list[str] = []
+        patch_payload = {
+            k: v for k, v in (("body", body), ("state", state), ("assignees", list(assignees) if assignees is not None else None))
+            if v is not None
+        }
+        latest_raw: dict[str, Any] | None = None
+        if patch_payload:
+            patched = self._client.write_json("PATCH", f"repos/{repo}/issues/{number}", json_body=patch_payload, required_keys=("number",))
+            assert patched is not None
+            _require_non_bool_int(patched, "number", "update_issue")
+            latest_raw = dict(patched)
+            completed.append("patch_issue:" + ",".join(sorted(patch_payload)))
+
+        if labels is not None:
+            latest_raw = latest_raw if latest_raw is not None else self._fetch_issue_raw(repo, number, issue_ref)
+            to_add, to_remove = compute_loop_label_delta(_extract_label_names(latest_raw.get("labels")), labels)
+            if to_add:
+                try:
+                    self._ensure_write_owner()
+                    resp = self._client.request("POST", f"repos/{repo}/issues/{number}/labels", json_body={"labels": to_add})
+                    latest_raw["labels"] = self._validate_label_list_response(resp, "add_labels")
+                    completed.append("add_labels:" + ",".join(to_add))
+                except ForgeError as exc:
+                    raise _wrap_partial_failure(exc, completed) from exc
+            for lb in to_remove:
+                try:
+                    self._ensure_write_owner()
+                    resp = self._client.request("DELETE", f"repos/{repo}/issues/{number}/labels/{quote(lb, safe='')}")
+                    if resp.status == 404 or (resp.status == 204 and resp.returncode == 0 and not resp.body_text.strip()):
+                        latest_raw["labels"] = [x for x in _extract_label_names(latest_raw.get("labels")) if x != lb]
+                    elif resp.status == 200:
+                        latest_raw["labels"] = self._validate_label_list_response(resp, "remove_label")
+                    elif resp.status is not None and 200 <= resp.status < 300:
+                        raise ForgeNetworkError(redact_secrets(f"github remove_label HTTP {resp.status} unexpected status/body/exit={resp.returncode}", self._client._secrets()), sent=True)
+                    else:
+                        raise classify_http_error("github", resp, secrets=self._client._secrets())
+                    completed.append(f"remove_label:{lb}")
+                except ForgeError as exc:
+                    raise _wrap_partial_failure(exc, completed) from exc
+
+        latest_raw = latest_raw if latest_raw is not None else self._fetch_issue_raw(repo, number, issue_ref)
+        return _normalize_issue(repo, latest_raw, comments=[])
+
+    # ------------------------------------------------------------------
+    # PR operations (anti-fork, detail hydration, CI evaluation, close)
+    # ------------------------------------------------------------------
+
+    def _fetch_pr_detail(self, repo: str, number: int, *, retry_mergeable: bool = True) -> dict[str, Any] | None:
+        endpoint = f"repos/{repo}/pulls/{number}"
+        result: dict[str, Any] | None = None
+        for idx in range((self._mergeable_retries + 1) if retry_mergeable else 1):
+            if idx > 0:
+                self._retry_sleep(0.25 * idx)
+            try:
+                raw = self._client.get_json(endpoint)
+            except ForgeNotFoundError:
+                return None
+            if not isinstance(raw, Mapping):
+                raise ForgeNetworkError("github get_pr detail returned non-object JSON", sent=True)
+            _require_non_bool_int(raw, "number", "get_pr")
+            result = dict(raw)
+            if str(result.get("state") or "").lower() != "open" or result.get("mergeable") is not None:
+                break
+        return result
+
+    def find_prs(
+        self, repo: str, *, head_branch: str | None = None, base_branch: str | None = None,
+        pr_id: str | None = None, state: Literal["open", "closed", "merged", "all"] = "all",
+    ) -> list[dict[str, Any]]:
+        validate_repo_slug("github", repo)
+        if state not in ("open", "closed", "merged", "all"):
+            raise ValueError(f"invalid PR state filter: {state!r}")
+
+        if pr_id is not None:
+            parsed = _try_parse_github_pr_id(pr_id)
+            if parsed is None or parsed[0] != repo:
+                return []
+            raw = self._fetch_pr_detail(repo, parsed[1], retry_mergeable=False)
+            if raw is None or not _is_same_repo_pr(raw, repo):
+                return []
+            pr = _normalize_pr(repo, raw)
+            return [pr] if _pr_matches_filters(pr, head_branch=head_branch, base_branch=base_branch, state=state) else []
+
+        params = [f"state={'closed' if state == 'merged' else state}", "per_page=100"]
+        if head_branch is not None:
+            owner_seg = repo.split("/", 1)[0]
+            params.append(f"head={quote(f'{owner_seg}:{head_branch}', safe='')}")
+        if base_branch is not None:
+            params.append(f"base={quote(base_branch, safe='')}")
+        raw_items = _require_dicts(
+            self._client.paginate_list(f"repos/{repo}/pulls?{'&'.join(params)}", max_pages=self._max_pages),
+            "find_prs",
+        )
+        seen: dict[tuple[str, str], dict[str, Any]] = {}
+        for raw in raw_items:
+            if not _is_same_repo_pr(raw, repo):
+                continue
+            pr = _normalize_pr(repo, raw)
+            if _pr_matches_filters(pr, head_branch=head_branch, base_branch=base_branch, state=state):
+                seen.setdefault(pr_identity(repo, pr["pr"]), pr)
+        return list(seen.values())
+
+    def get_pr(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        branch: str | None = None, base_branch: str | None = None, pr_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        del unit_attempt_key
+        issue_repo, _ = _parse_github_issue_ref(issue_ref)
+        target_repo = repo or (extract_pr_repo(pr_id) if pr_id else "") or issue_repo
+        validate_repo_slug("github", target_repo)
+
+        if pr_id is not None:
+            parsed = _try_parse_github_pr_id(pr_id)
+            if parsed is None or parsed[0] != target_repo:
+                return None
+            pr_num = parsed[1]
+        else:
+            matches = self.find_prs(target_repo, head_branch=branch, base_branch=base_branch, state="all")
+            if not matches:
+                return None
+            if len(matches) > 1:
+                return {"error": AMBIGUOUS_PR_ERROR, "candidates": matches}
+            parsed_match = _try_parse_github_pr_id(str(matches[0].get("pr") or ""))
+            if parsed_match is None:
+                return None
+            pr_num = parsed_match[1]
+
+        raw = self._fetch_pr_detail(target_repo, pr_num, retry_mergeable=True)
+        if raw is None or not _is_same_repo_pr(raw, target_repo):
+            return None
+        pr = _normalize_pr(target_repo, raw)
+        return pr if _pr_matches_filters(pr, head_branch=branch, base_branch=base_branch) else None
+
+    def _paginate_pages(
+        self, endpoint: str, extract_items: Callable[[Any], list[Any] | None], desc: str, *, optional_first_page: bool = False,
+    ) -> tuple[list[Any] | None, bool]:
+        seen, collected, current, secrets = {endpoint.strip("/")}, [], endpoint, self._client._secrets()
+        for page_idx in range(1, self._max_pages + 1):
+            resp = self._client.request("GET", current)
+            if resp.status is None or not (200 <= resp.status < 300):
+                err = classify_http_error("github", resp, secrets=secrets)
+                if optional_first_page and page_idx == 1 and resp.status in (403, 404) and isinstance(err, (ForgeAuthError, ForgeNotFoundError)):
+                    return None, True
+                raise err
+            if resp.returncode != 0:
+                raise ForgeNetworkError(redact_secrets(f"github {desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            page_items = extract_items(resp.body_json)
+            if page_items is None:
+                raise ForgeNetworkError(redact_secrets(f"github {desc} HTTP {resp.status} returned invalid payload on page {page_idx}", secrets), sent=True)
+            collected.extend(page_items)
+            next_ep = extract_next_page_path(
+                "github", resp.headers, self._client.expected_api_host, current,
+                expected_scheme=self._client.scheme, seen_endpoints=seen,
+            )
+            if next_ep is None:
+                return collected, False
+            if page_idx >= self._max_pages:
+                raise ForgeError(f"github {desc} pagination exceeded max_pages={self._max_pages} at {redact_secrets(next_ep, secrets)!r}", code="pagination_limit", retryable=False)
+            current = next_ep
+        return collected, False
+
+    def _optional_get_dict(self, endpoint: str, desc: str) -> tuple[Mapping[str, Any] | None, bool]:
+        resp = self._client.request("GET", endpoint)
+        if resp.status is not None and 200 <= resp.status < 300:
+            if resp.returncode != 0 or not isinstance(resp.body_json, Mapping):
+                raise ForgeNetworkError(f"github {desc} returned invalid JSON", sent=True)
+            return resp.body_json, False
+        err = classify_http_error("github", resp, secrets=self._client._secrets())
+        if resp.status in (403, 404) and isinstance(err, (ForgeAuthError, ForgeNotFoundError)):
+            return None, True
+        raise err
+
+    def _query_branch_ci_policy(self, repo: str, base_branch: str) -> tuple[list[RequiredCheckSpec], bool, bool]:
+        repo_cfg = self._repos_config.get(repo, {})
+        required_specs: list[RequiredCheckSpec] = []
+        branch_protected: bool | None = None
+        rules_empty, protection_unverifiable = False, not base_branch
+
+        if base_branch:
+            enc_base = quote(base_branch, safe="")
+            br_obj, br_unreadable = self._optional_get_dict(f"repos/{repo}/branches/{enc_base}", "branch metadata")
+            if br_unreadable or br_obj is None or not isinstance(br_obj.get("protected"), bool):
+                protection_unverifiable = True
+            else:
+                branch_protected = br_obj["protected"]
+            if branch_protected is True:
+                prot_obj, prot_unreadable = self._optional_get_dict(f"repos/{repo}/branches/{enc_base}/protection", "branch protection")
+                if not prot_unreadable and prot_obj is not None:
+                    required_specs.extend(_parse_required_specs_from_protection(prot_obj))
+                else:
+                    emb_prot = br_obj.get("protection") if isinstance(br_obj, Mapping) else None
+                    emb_rsc = emb_prot.get("required_status_checks") if isinstance(emb_prot, Mapping) else None
+                    if isinstance(emb_rsc, Mapping) and (isinstance(emb_rsc.get("checks"), list) or isinstance(emb_rsc.get("contexts"), list)):
+                        required_specs.extend(_parse_required_specs_from_protection(emb_prot))
+                    else:
+                        protection_unverifiable = True
+            rules_list, rules_unreadable = self._paginate_pages(
+                f"repos/{repo}/rules/branches/{enc_base}",
+                lambda body: body if isinstance(body, list) else None, "branch rules", optional_first_page=True,
+            )
+            if rules_unreadable or rules_list is None:
+                protection_unverifiable = True
+            else:
+                rules_empty = len(rules_list) == 0
+                required_specs.extend(_parse_required_specs_from_rules(rules_list))
+
+        required_specs.extend(_parse_required_specs_from_config(repo_cfg))
+        dedup_specs = list(dict.fromkeys(required_specs))
+        effective_allow_no_ci = bool(
+            repo_cfg.get("allow_no_ci", False) and branch_protected is False and rules_empty and not dedup_specs and not protection_unverifiable
+        )
+        return dedup_specs, effective_allow_no_ci, protection_unverifiable
+
+    def check_pr_required_ci(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None,
+    ) -> tuple[bool, str | None, str]:
+        pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
+        if pr is None:
+            return False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR"
+        if pr.get("error"):
+            return False, "找不到 PR", str(pr["error"])
+        target_repo, resolved_pr_id = str(pr.get("repo") or repo or ""), str(pr.get("pr") or f"PR #{unit_attempt_key}")
+        head_sha = str(pr.get("head") or "")
+        if not head_sha:
+            return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少 head SHA"
+        required_specs, effective_allow_no_ci, protection_unverifiable = self._query_branch_ci_policy(target_repo, str(pr.get("base_branch") or ""))
+        if protection_unverifiable:
+            return False, "缺必需的 CI 结果", f"{resolved_pr_id} 分支保护/规则集策略不可验证，无法确认必需 CI"
+        enc_sha = quote(head_sha, safe="")
+        raw_runs, _ = self._paginate_pages(
+            f"repos/{target_repo}/commits/{enc_sha}/check-runs?per_page=100",
+            lambda body: body["check_runs"] if (isinstance(body, Mapping) and isinstance(body.get("check_runs"), list)) else None,
+            "check-runs",
+        )
+        check_runs = _require_dicts(raw_runs or (), "check-runs")
+        commit_statuses = _require_dicts(
+            self._client.paginate_list(f"repos/{target_repo}/commits/{enc_sha}/statuses?per_page=100", max_pages=self._max_pages),
+            "commit statuses",
+        )
+        return evaluate_github_ci(
+            resolved_pr_id, check_runs, commit_statuses,
+            required_checks=required_specs, allow_no_ci=effective_allow_no_ci,
+        )
+
+    def merge_pr(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
+        expected_head: str, expected_base_branch: str, allow_auto_merge: bool = False, allow_merge_queue: bool = False,
+    ) -> MergeResult:
+        del issue_ref, unit_attempt_key, repo, pr_id, expected_head, expected_base_branch, allow_auto_merge, allow_merge_queue
+        raise NotImplementedError("GitHubForge.merge_pr is scheduled for Phase 3 PR 3A")
+
+    def is_pr_merged(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None
+    ) -> bool:
+        pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
+        return bool(isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "merged" and pr.get("merged"))
+
+    @staticmethod
+    def _terminal_close_result(pr: Mapping[str, Any], pr_id: str, repo: str, suffix: str = "") -> ClosePrResult | None:
+        if pr.get("state") == "merged" or pr.get("merged") is True or bool(pr.get("merged_at")):
+            return ClosePrResult(closed=False, status="already_merged", pr_id=pr_id, repo=repo, detail=f"PR already merged{suffix}")
+        if str(pr.get("state") or "").lower() == "closed":
+            return ClosePrResult(closed=False, status="already_closed", pr_id=pr_id, repo=repo, detail=f"PR already closed{suffix}")
+        return None
+
+    def close_pr(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        pr_id: str | None = None, branch: str | None = None, reason: str = "",
+    ) -> ClosePrResult:
+        issue_repo, _ = _parse_github_issue_ref(issue_ref)
+        self._ensure_write_owner()
+        pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
+        fallback_repo = repo or (extract_pr_repo(pr_id) if pr_id else "") or issue_repo
+        if pr is None:
+            return ClosePrResult(closed=False, status="not_found", pr_id=pr_id or "", repo=fallback_repo, detail="PR not found")
+        if pr.get("error"):
+            raise ForgeConflictError(str(pr["error"]))
+
+        resolved_repo, resolved_pr_id = str(pr.get("repo") or fallback_repo), str(pr.get("pr") or pr_id or "")
+        if term := self._terminal_close_result(pr, resolved_pr_id, resolved_repo):
+            return term
+        parsed = _try_parse_github_pr_id(resolved_pr_id)
+        if parsed is None:
+            return ClosePrResult(closed=False, status="not_found", pr_id=resolved_pr_id, repo=resolved_repo, detail="invalid PR id")
+        self._ensure_write_owner()
+        try:
+            patched = self._client.write_json(
+                "PATCH", f"repos/{resolved_repo}/pulls/{parsed[1]}",
+                json_body={"state": "closed"}, required_keys=("number", "state"),
+            )
+            assert patched is not None
+            _require_non_bool_int(patched, "number", "close_pr")
+            if patched.get("merged") is True or bool(patched.get("merged_at")):
+                return ClosePrResult(closed=False, status="already_merged", pr_id=resolved_pr_id, repo=resolved_repo, detail="PR already merged")
+            if str(patched.get("state") or "").lower() != "closed":
+                raise ForgeNetworkError(f"github close_pr HTTP 200 returned unexpected state={patched.get('state')!r} (delivery uncertain)", sent=True)
+            return ClosePrResult(closed=True, status="closed", pr_id=resolved_pr_id, repo=resolved_repo, detail=reason)
+        except ForgeNotFoundError:
+            return ClosePrResult(closed=False, status="not_found", pr_id=resolved_pr_id, repo=resolved_repo, detail="PR not found")
+        except ForgeConflictError as exc:
+            try:
+                reread = self.get_pr(issue_ref, unit_attempt_key, repo=resolved_repo, pr_id=resolved_pr_id)
+            except ForgeError:
+                raise exc
+            if reread is None:
+                return ClosePrResult(closed=False, status="not_found", pr_id=resolved_pr_id, repo=resolved_repo, detail="PR not found after close conflict")
+            if isinstance(reread, dict) and not reread.get("error"):
+                if term := self._terminal_close_result(reread, resolved_pr_id, resolved_repo, " (race)"):
+                    return term
+            raise
+
+    def carry_over_pr(
+        self, issue_ref: str, from_ua_key: str, to_ua_key: str, *, repo: str | None = None, branch: str | None = None
+    ) -> dict[str, Any] | None:
+        del to_ua_key
+        _parse_github_issue_ref(issue_ref)
+        if not repo or not branch:
+            return None
+        pr = self.get_pr(issue_ref, from_ua_key, repo=repo, branch=branch)
+        return pr if (isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "open") else None
