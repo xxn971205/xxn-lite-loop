@@ -913,7 +913,7 @@ def cmd_status(
                 write_log=wl_store,
                 write_log_entries=wl_entries,
                 host_store=host_store,
-                ignore_corrupt_log=False,
+                ignore_corrupt_log=True,
             )
             result = loop_status(
                 issues,

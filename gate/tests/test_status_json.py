@@ -1452,6 +1452,8 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         assert_status_matches_next(st_ok, nx_ok)
         self.assertFalse(st_ok["issues"][0]["blocked"])
         self.assertEqual(st_ok["issues"][0]["blockers"], [])
+        self.assertEqual(st_ok["issues"][0]["current_unit"]["status"], "delivered_unstopped")
+        self.assertEqual([a["type"] for a in st_ok["issues"][0]["pending_actions"]], ["结束会话"])
 
         # 2) Trailing half-line truncation -> still recognizes primary entry & duplicate receipt, blocked=False
         wl_path.write_text(primary_entry + '\n{"issue": "team/api#1", "comment_id": 999', encoding="utf-8")
@@ -1459,6 +1461,28 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         nx_trail = self._cli_next_json("--issue", ref)
         assert_status_matches_next(st_trail, nx_trail)
         self.assertFalse(st_trail["issues"][0]["blocked"])
+        self.assertEqual(st_trail["issues"][0]["current_unit"]["status"], "delivered_unstopped")
+        self.assertEqual([a["type"] for a in st_trail["issues"][0]["pending_actions"]], ["结束会话"])
+
+        # 2b) Healthy write-log + unreadable receipt-intents (OSError) still degrades cleanly in status --json
+        from unittest.mock import patch
+        wl_path.write_text(primary_entry + "\n", encoding="utf-8")
+        buf_perm = io.StringIO()
+        with (
+            patch("xxn_lite_loop.action_recheck.evaluate_trusted_inflight", side_effect=PermissionError("denied")),
+            redirect_stdout(buf_perm),
+        ):
+            rc_perm = cmd_status(
+                argparse.Namespace(issue=ref, json=True, include_ended=False),
+                FakeForge(self.store_path),
+                self.config,
+                write_log=JsonlWriteLogStore(path=wl_path),
+            )
+        self.assertEqual(rc_perm, 0)
+        st_perm = json.loads(buf_perm.getvalue())
+        assert_valid_status_v1(st_perm)
+        self.assertFalse(st_perm["issues"][0]["blocked"])
+        self.assertEqual(st_perm["issues"][0]["current_unit"]["status"], "delivered_unstopped")
 
         # 3) Corrupted interior line -> status --json fails closed (rc=1, matching loop next), NEVER misreports dup_c as corrupted_record
         wl_path.write_text(
