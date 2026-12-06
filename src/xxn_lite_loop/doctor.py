@@ -114,7 +114,7 @@ def _default_tool_probe(name: str) -> bool:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=3,
+            timeout=10,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
