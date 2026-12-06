@@ -345,6 +345,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "where": (["where", "--issue", "o/r#1"], "xxn_lite_loop.tooling.cmd_where"),
         "reconcile": (["reconcile"], "xxn_lite_loop.reconcile.cmd_reconcile"),
         "doctor": (["doctor"], "xxn_lite_loop.doctor.cmd_doctor"),
+        "config": (["config", "show", "--json"], "xxn_lite_loop.config_layers.cmd_config"),
         "design-check": (["design-check", "--file", "f.md"], "xxn_lite_loop.commands_template.cmd_design_check"),
         "design-convert": (["design-convert", "--file", "f.md", "--source-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_convert"),
         "design-split": (["design-split", "--file", "f.md", "--max-chars", "1000", "--detail-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_split"),

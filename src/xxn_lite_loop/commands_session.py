@@ -728,7 +728,8 @@ def cmd_patrol(
             for iss in forge.list_loop_issues(config.get("repos", []), owner)
         ]
 
-    grace_sec = 0 if getattr(args, "ignore_grace", False) else int(config.get("patrol_grace_seconds", 0) or 0)
+    from .config_layers import resolve_patrol_grace_seconds_map
+    grace_by_issue = resolve_patrol_grace_seconds_map(config, target_refs, ignore_grace=bool(getattr(args, "ignore_grace", False)))
 
     findings: list[dict[str, Any]] = []
     committed_entries: list[dict[str, Any]] = []
@@ -860,6 +861,7 @@ def cmd_patrol(
                     iss = forge.get_issue(folded.ref)
                     folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
 
+            grace_sec = grace_by_issue.get(folded.ref, grace_by_issue.get(issue_ref, 0))
             for unit_id, att in all_running_briefs(folded):
                 assert att.brief is not None
                 bkey = att.brief["key"]
@@ -966,7 +968,7 @@ def cmd_patrol(
             if committed_entries or findings:
                 _raise_patrol_partial(issue_ref, exc, exit_code=3)
             raise
-        except (ForgeError, WriteLogCorruptedError, OSError) as exc:
+        except (ForgeError, ValidationError, WriteLogCorruptedError, OSError) as exc:
             if committed_entries or findings:
                 _raise_patrol_partial(issue_ref, exc, exit_code=4)
             raise

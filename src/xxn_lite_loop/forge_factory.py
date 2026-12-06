@@ -785,11 +785,13 @@ def build_cli_runtime(
         trusted_config_path = home_dir / ".loop-config.json"
 
     config: dict[str, Any] | None = None
+    loaded_config_path: Path | None = None
     if trusted_config_path is not None and trusted_config_path.exists():
         loaded = config_loader(trusted_config_path)
         if not isinstance(loaded, dict):
             raise ValidationError(f"配置文件 {trusted_config_path} 根节点必须是 JSON 对象")
         config = dict(loaded)
+        loaded_config_path = trusted_config_path
 
     origin_remote: RemoteRepoInfo | None = None
     trusted_config = config if config is not None else {}
@@ -819,6 +821,18 @@ def build_cli_runtime(
             if not isinstance(loaded_fake, dict):
                 raise ValidationError(f"配置文件 {config_path} 根节点必须是 JSON 对象")
             config = dict(loaded_fake)
+            loaded_config_path = config_path
+        from .config_layers import hydrate_runtime_config
+
+        hydrate_runtime_config(
+            config,
+            config_explicit=config_explicit,
+            config_path=config_path if config_explicit else loaded_config_path,
+            repo_dir=getattr(args, "repo_dir", None),
+            target_repo=_extract_repo_hint_from_args(args),
+            cwd=eff_cwd,
+            env=eff_env,
+        )
         forge_store_arg = str(store_path) if cwd is not None else getattr(args, "store", str(store_path))
         forge = fake_forge_cls(forge_store_arg)
         write_log: WriteLogStore = JsonlWriteLogStore(fallback_dir=store_path.parent)
@@ -870,6 +884,17 @@ def build_cli_runtime(
         base_env=eff_env,
     )
     config["owner"] = resolved_owner
+    from .config_layers import hydrate_runtime_config
+
+    hydrate_runtime_config(
+        config,
+        config_explicit=config_explicit,
+        config_path=config_path if config_explicit else loaded_config_path,
+        repo_dir=getattr(args, "repo_dir", None),
+        target_repo=_extract_repo_hint_from_args(args),
+        cwd=eff_cwd,
+        env=eff_env,
+    )
     host_store: HostSessionStore = UnavailableHostSessionStore(
         "真实 Forge 模式未配置本机宿主会话注册表（H6 不可验证，按 fail-closed 停机）"
     )
