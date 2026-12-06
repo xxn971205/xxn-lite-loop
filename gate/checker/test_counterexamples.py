@@ -2915,6 +2915,109 @@ class PR3CHardeningContract(unittest.TestCase):
             for p in intents_dir.glob("*.json"):
                 p.unlink()
 
+    def _late_receipt_duplicate(self,f,unit,**fields):
+        pre_max=f.i
+        f.receipt(unit,**fields)
+        primary=f.issue["comments"][-1]
+        f.receipt(unit,at="2026-12-05T10:01:00Z",**fields)
+        duplicate=f.issue["comments"][-1]
+        semantic_hash=checker._comment_semantic_hash(primary)
+        logs={
+            primary["id"]:{
+                "author":OWNER,"brief_key":f"{f.ref}:brief:{unit}#1",
+                "pre_write_max_comment_id":pre_max,"semantic_hash":semantic_hash,
+            },
+            duplicate["id"]:{
+                "author":OWNER,"duplicate_delivery":True,"primary_comment_id":primary["id"],
+                "semantic_hash":semantic_hash,
+            },
+        }
+        return primary,duplicate,logs
+
+    def test_logged_late_duplicate_allows_stop_merge_and_complete_close(self):
+        f=self.fixture()
+        f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1")
+        _,_,logs=self._late_receipt_duplicate(f,"3.1")
+        self._log_issue_comments(f,extra_by_cid=logs)
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test")
+
+        scheduler=f.directory(role="调度")
+        stop_cmd=["loop","stop","--action",f"stop:{f.ref}:3.1#1"]
+        f.host("3.1",state="exited")
+        stopped=f.stopped("3.1")
+        f.write(stopped,stop_cmd,scheduler)
+        check_after_write(f.data,f.home,OWNER,stop_cmd,scheduler,{"rc":0,"status":"已失效"},"test")
+
+        f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.issue["prs"]["3.1#1"]["required_ci"]={"unit":"pass"}
+        self._log_issue_comments(f,extra_by_cid=logs)
+        merge_cmd=["loop","merge","--action",f"merge:{f.ref}:3.1#1"]
+        check_after_write(f.data,f.home,OWNER,merge_cmd,scheduler,{"rc":0,"merged":True},"test")
+
+        close=f.add("close","close:1",result="完成",by="调度")
+        self._log_issue_comments(f,extra_by_cid=logs)
+        f.write(close,["loop","close","--action",f"close:{f.ref}:完成","--result","完成"],scheduler)
+
+    def test_logged_late_duplicate_allows_later_receipt_and_merge(self):
+        f=self.fixture()
+        f.plan(["3.1","3.2"],confirm={"合并进基线":"关"}); f.brief("3.1")
+        _,_,logs=self._late_receipt_duplicate(f,"3.1")
+        f.stopped("3.1"); f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+        f.brief("3.2")
+        receipt=f.receipt("3.2")
+        cmd=["loop","receipt","--brief",f"{f.ref}:brief:3.2#1"]
+        cwd=f.directory("3.2")
+        self._log_issue_comments(f,extra_by_cid=logs,skip_cids={f.i})
+        for rc in (3,4):
+            with self.subTest(rc=rc):
+                check_after_write(f.data,f.home,OWNER,cmd,cwd,{
+                    "rc":rc,"written_records":[dict(receipt,issue=f.ref,comment_id=f.i)],
+                },"test")
+        self._log_issue_comments(f,extra_by_cid=logs)
+        with self.subTest(rc=0):
+            f.write(receipt,cmd,cwd)
+
+        f.stopped("3.2"); f.confirm("合并进基线","3.2",by="偏好",head="sha1"); f.merged("3.2")
+        f.issue["prs"]["3.2#1"]["required_ci"]={"unit":"pass"}
+        self._log_issue_comments(f,extra_by_cid=logs)
+        check_after_write(f.data,f.home,OWNER,["loop","merge","--action",f"merge:{f.ref}:3.2#1"],
+                          f.directory(role="调度"),{"rc":0,"merged":True},"test")
+
+    def test_unclassified_or_forged_late_duplicate_blocks_complete_close(self):
+        for case in ("unlogged","unmarked","wrong-primary","wrong-digest","wrong-semantic-hash",
+                     "tampered-body","wrong-author"):
+            with self.subTest(case=case):
+                f=self.fixture()
+                f.plan(["4"]); f.brief("4")
+                primary,duplicate,logs=self._late_receipt_duplicate(f,"4",result="通过")
+                f.stopped("4")
+                close=f.add("close","close:1",result="完成",by="调度")
+                dup_cid=duplicate["id"]
+                dup_log=logs[dup_cid]
+                if case=="unmarked":
+                    del dup_log["duplicate_delivery"]
+                elif case=="wrong-primary":
+                    dup_log["primary_comment_id"]=dup_cid
+                elif case=="wrong-digest":
+                    dup_log["digest"]=hashlib.sha256(primary["body"].encode("utf-8")).hexdigest()
+                elif case=="wrong-semantic-hash":
+                    dup_log["semantic_hash"]="forged"
+                elif case=="tampered-body":
+                    duplicate["body"]="篡改正文\n"+duplicate["body"]
+                self._log_issue_comments(f,extra_by_cid=logs,skip_cids={dup_cid} if case=="unlogged" else ())
+                if case=="wrong-author":
+                    duplicate["author"]="other"
+
+                state=_Issue(f.ref,f.issue,OWNER,write_log_entries=checker._write_log_entries(f.home))
+                self.assertIn(dup_cid,state.before(f.i).corrupt)
+                self.assertEqual(checker._d1(state,f.i-1),(False,"存在坏记录"))
+                error=self.bad("I2",lambda:f.write(
+                    close,["loop","close","--action",f"close:{f.ref}:完成","--result","完成"],
+                    f.directory(role="调度"),
+                ))
+                expected="未满足完成收尾条件：存在坏记录" if case=="unmarked" else "写入日志对账不符"
+                self.assertIn(expected,error.detail)
+
     def test_B2_historical_d1_slices_post_close_void_and_retro_while_allowing_follow(self):
         f=self.fixture()
         f.plan(["3.1","4"],confirm={"合并进基线":"关"})
