@@ -25,6 +25,7 @@ from .forge import (
     ForgeRateLimitError,
     extract_pr_repo,
 )
+from .pr_hydration import _derive_merge_order, _resolve_hydration_fold
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
@@ -234,6 +235,53 @@ def cmd_merge(
         except ForgeError as exc:
             reread_err = str(exc)
 
+        def _persist_pending_and_return(
+            pending_status: str,
+            detail: str,
+            *,
+            err_prefix: str,
+            recovery: str,
+        ) -> int:
+            try:
+                pending_store.save(
+                    target_issue_ref,
+                    target_ua_key,
+                    unit=target_unit_id,
+                    attempt=target_attempt,
+                    repo=repo,
+                    pr_id=pr_id,
+                    expected_head=expected_head,
+                    expected_base_branch=expected_base,
+                    status=pending_status,
+                    detail=detail,
+                )
+            except OSError as exc:
+                raise CommitStageError(
+                    f"{err_prefix}（{pr_id}）：{exc}。补救路径：{recovery}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=target_issue_ref,
+                    recovery=recovery,
+                    details={"pr": pr_id, "merge_status": pending_status},
+                    cause=exc,
+                ) from exc
+            print(
+                json.dumps(
+                    {
+                        "status": "待确认",
+                        "merged": False,
+                        "pending": True,
+                        "unit": target_unit_id,
+                        "attempt": target_attempt,
+                        "pr": pr_id,
+                        "merge_status": pending_status,
+                        "detail": detail,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 3
+
         if isinstance(reread, dict) and not reread.get("error"):
             r_state = str(reread.get("state") or "")
             r_merged = bool(reread.get("merged"))
@@ -241,6 +289,34 @@ def cmd_merge(
             r_base = str(reread.get("base_branch") or "")
             if r_state == "merged" and r_merged:
                 if r_head == expected_head and _base_branch_matches(forge, r_base, expected_base):
+                    if not getattr(forge, "self_hydrated_prs", False):
+                        order_err: str | None = None
+                        try:
+                            issue_for_order = forge.get_issue(target_issue_ref)
+                            folded_for_order, dup_cids = _resolve_hydration_fold(
+                                issue_for_order, owner, forge=forge, write_log=wl_store
+                            )
+                            after_cid, unknown_reason = _derive_merge_order(
+                                issue_for_order,
+                                owner,
+                                target_unit_id,
+                                target_attempt,
+                                target_ua_key,
+                                reread,
+                                expected_base,
+                                voided_ids=folded_for_order.voided_comment_ids | dup_cids,
+                            )
+                            if after_cid is None or unknown_reason is not None:
+                                order_err = unknown_reason or f"{target_ua_key} 缺少可信合并顺序证据，拿不准就停"
+                        except ForgeError as exc:
+                            order_err = f"{pr_id} 合并顺序核验读取 issue 失败（拿不准就停）：{exc}"
+                        if order_err is not None:
+                            return _persist_pending_and_return(
+                                "merge_order_unknown",
+                                order_err,
+                                err_prefix="阶段 B 待决合并顺序不明记录持久化失败",
+                                recovery=f"修复本机磁盘/权限后核对平台 PR {pr_id} 合并时间顺序，勿重复合并，再重跑 `loop merge --action {args.action}`",
+                            )
                     pending_store.clear(target_issue_ref, target_ua_key)
                     sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner)
                     out_ok: dict[str, Any] = {
@@ -262,46 +338,12 @@ def cmd_merge(
                     f"{pr_id} 已合并但锁定四元组不符（head={r_head!r} vs {expected_head!r}, "
                     f"base={r_base!r} vs {expected_base!r}），阻断推进待人工核查"
                 )
-                try:
-                    pending_store.save(
-                        target_issue_ref,
-                        target_ua_key,
-                        unit=target_unit_id,
-                        attempt=target_attempt,
-                        repo=repo,
-                        pr_id=pr_id,
-                        expected_head=expected_head,
-                        expected_base_branch=expected_base,
-                        status="merged_drift",
-                        detail=drift_detail,
-                    )
-                except OSError as exc:
-                    recovery = f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复合并，再重跑 `loop merge --action {args.action}`"
-                    raise CommitStageError(
-                        f"阶段 B 待决合并漂移记录持久化失败（{pr_id}）：{exc}。补救路径：{recovery}",
-                        exit_code=4,
-                        stage="B",
-                        issue_ref=target_issue_ref,
-                        recovery=recovery,
-                        details={"pr": pr_id, "merge_status": "merged_drift"},
-                        cause=exc,
-                    ) from exc
-                print(
-                    json.dumps(
-                        {
-                            "status": "待确认",
-                            "merged": False,
-                            "pending": True,
-                            "unit": target_unit_id,
-                            "attempt": target_attempt,
-                            "pr": pr_id,
-                            "merge_status": "merged_drift",
-                            "detail": drift_detail,
-                        },
-                        ensure_ascii=False,
-                    )
+                return _persist_pending_and_return(
+                    "merged_drift",
+                    drift_detail,
+                    err_prefix="阶段 B 待决合并漂移记录持久化失败",
+                    recovery=f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复合并，再重跑 `loop merge --action {args.action}`",
                 )
-                return 3
 
             if r_state == "closed" and not r_merged:
                 if from_pending:
@@ -382,46 +424,12 @@ def cmd_merge(
                 or f"{pr_id} 回读未获取到确定终态（trigger={trigger_status}）"
             )
 
-        try:
-            pending_store.save(
-                target_issue_ref,
-                target_ua_key,
-                unit=target_unit_id,
-                attempt=target_attempt,
-                repo=repo,
-                pr_id=pr_id,
-                expected_head=expected_head,
-                expected_base_branch=expected_base,
-                status=trigger_status,
-                detail=pending_detail,
-            )
-        except OSError as exc:
-            recovery = f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复发起合并，再重跑 `loop merge --action {args.action}`"
-            raise CommitStageError(
-                f"阶段 B 待决合并四元组持久化失败（{pr_id}, trigger={trigger_status}）：{exc}。补救路径：{recovery}",
-                exit_code=4,
-                stage="B",
-                issue_ref=target_issue_ref,
-                recovery=recovery,
-                details={"pr": pr_id, "merge_status": trigger_status},
-                cause=exc,
-            ) from exc
-        print(
-            json.dumps(
-                {
-                    "status": "待确认",
-                    "merged": False,
-                    "pending": True,
-                    "unit": target_unit_id,
-                    "attempt": target_attempt,
-                    "pr": pr_id,
-                    "merge_status": trigger_status,
-                    "detail": pending_detail,
-                },
-                ensure_ascii=False,
-            )
+        return _persist_pending_and_return(
+            trigger_status,
+            pending_detail,
+            err_prefix=f"阶段 B 待决合并四元组持久化失败（trigger={trigger_status}）",
+            recovery=f"修复本机磁盘/权限后核对平台 PR {pr_id} 状态，勿重复发起合并，再重跑 `loop merge --action {args.action}`",
         )
-        return 3
 
     with _issue_lock_for(hinted_issue_ref, write_log=wl_store, forge=forge):
         # Fail closed on interior write-log corruption BEFORE pending-merge settlement or any state mutation.

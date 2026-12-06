@@ -22,7 +22,7 @@ if str(SRC_DIR) not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from forge_contract_mixin import ForgeNonMergeContractMixin  # noqa: E402
+from forge_contract_mixin import ForgeContractMixin  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.engine import default_workdir  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
@@ -193,6 +193,7 @@ class _OfflineGitLabServer:
         self.pipeline_jobs: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.pipeline_bridges: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.protected_branches: dict[str, list[dict[str, Any]]] = {}
+        self.mr_merge_behaviors: dict[tuple[str, int], dict[str, Any]] = {}
         self.calls: list[dict[str, Any]] = []
         self.force_note_author: str | None = None
 
@@ -216,6 +217,8 @@ class _OfflineGitLabServer:
         self, repo: str, *, number: int, head: str, head_branch: str, base_branch: str,
         state: str = "open", conflict: bool = False, draft: bool = False, auto_merge: bool = False,
         queued: bool = False, is_fork: bool = False, required_ci: dict[str, str | None] | None = None,
+        merge_base_override: str | None = None, merge_rejected_queue: bool = False,
+        merge_queued: bool = False, merge_unknown_outcome: str | None = None,
     ) -> str:
         pid = self._project_id(repo)
         gl_state = {"open": "opened", "closed": "closed", "merged": "merged"}[state]
@@ -270,6 +273,12 @@ class _OfflineGitLabServer:
             "head_pipeline": head_pipeline,
         }
         self.mrs.setdefault(repo, {})[number] = raw_mr
+        self.mr_merge_behaviors[(repo, number)] = {
+            "merge_base_override": merge_base_override,
+            "merge_rejected_queue": merge_rejected_queue,
+            "merge_queued": merge_queued,
+            "merge_unknown_outcome": merge_unknown_outcome,
+        }
         return f"{repo}!{number}"
 
     def scramble_notes(self, repo: str, iid: int) -> None:
@@ -441,6 +450,45 @@ class _OfflineGitLabServer:
                 if payload.get("state_event") == "close" and mr_obj["state"] == "opened":
                     mr_obj["state"] = "closed"
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", mr_obj), stderr=b"")
+            if len(rest) == 2 and rest[1] == "merge" and method == "PUT":
+                assert isinstance(payload, dict)
+                beh = self.mr_merge_behaviors.get((repo, mr_iid), {})
+                if beh.get("merge_base_override"):
+                    mr_obj["target_branch"] = beh["merge_base_override"]
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1, stdout=_http_bytes("HTTP/1.1 409 Conflict", {"message": "Target branch was modified"}), stderr=b""
+                    )
+                if beh.get("merge_rejected_queue"):
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1, stdout=_http_bytes("HTTP/1.1 405 Method Not Allowed", {"message": "Merge train must be used"}), stderr=b""
+                    )
+                if beh.get("merge_queued"):
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_bytes("HTTP/1.1 202 Accepted", {"message": "Queued"}), stderr=b""
+                    )
+                if beh.get("merge_unknown_outcome"):
+                    outcome = beh["merge_unknown_outcome"]
+                    resp_obj = dict(mr_obj)
+                    resp_obj["state"] = "locked"
+                    if outcome == "merged":
+                        mr_obj["state"] = "merged"
+                        mr_obj["merged_at"] = "2026-12-06T12:00:05.123Z"
+                    elif outcome == "closed":
+                        mr_obj["state"] = "closed"
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", resp_obj), stderr=b"")
+                if mr_obj["state"] != "opened":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1, stdout=_http_bytes("HTTP/1.1 405 Method Not Allowed", {"message": "405 Method Not Allowed"}), stderr=b""
+                    )
+                if payload.get("sha") != mr_obj["sha"]:
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1,
+                        stdout=_http_bytes("HTTP/1.1 409 Conflict", {"message": f"SHA does not match HEAD of source branch: {mr_obj['sha']}"}),
+                        stderr=b"",
+                    )
+                mr_obj["state"] = "merged"
+                mr_obj["merged_at"] = "2026-12-06T12:00:05.123Z"
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", mr_obj), stderr=b"")
             if len(rest) == 2 and rest[1] == "pipelines" and method == "GET":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", self.mr_pipelines.get((repo, mr_iid), [])), stderr=b"")
 
@@ -464,8 +512,8 @@ class _OfflineGitLabServer:
         return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": f"Unhandled {method} {endpoint}"}), stderr=b"")
 
 
-class TestGitLabForgeContract(ForgeNonMergeContractMixin, unittest.TestCase):
-    """Shared Forge non-merge contract suite running on GitLabForge with multi-level group slugs."""
+class TestGitLabForgeContract(ForgeContractMixin, unittest.TestCase):
+    """Shared Forge full 14-member contract suite running on GitLabForge with multi-level group slugs."""
 
     def setUp(self) -> None:
         self.server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
@@ -497,13 +545,17 @@ class TestGitLabForgeContract(ForgeNonMergeContractMixin, unittest.TestCase):
         self, issue_ref: str, ua_key: str, *, repo: str, number: int, head: str,
         head_branch: str, base_branch: str, state: str = "open", conflict: bool = False,
         draft: bool = False, auto_merge: bool = False, queued: bool = False,
-        is_fork: bool = False, required_ci: dict[str, str | None] | None = None, **_: Any,
+        is_fork: bool = False, required_ci: dict[str, str | None] | None = None,
+        merge_base_override: str | None = None, merge_rejected_queue: bool = False,
+        merge_queued: bool = False, merge_unknown_outcome: str | None = None, **_: Any,
     ) -> str:
         del issue_ref, ua_key
         return self.server.seed_mr(
             repo, number=number, head=head, head_branch=head_branch, base_branch=base_branch,
             state=state, conflict=conflict, draft=draft, auto_merge=auto_merge,
             queued=queued, is_fork=is_fork, required_ci=required_ci,
+            merge_base_override=merge_base_override, merge_rejected_queue=merge_rejected_queue,
+            merge_queued=merge_queued, merge_unknown_outcome=merge_unknown_outcome,
         )
 
     def seed_extra_pr(
@@ -1226,7 +1278,7 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
         self.assertEqual(unpinned_user_calls, 6)
         self.assertEqual(write_calls, 1)  # Zero additional writes!
 
-    def test_user_id_cache_project_fallback_refresh_and_merge_pr_not_implemented(self) -> None:
+    def test_user_id_cache_project_fallback_refresh(self) -> None:
         user_queries: list[str] = []
 
         def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
@@ -1271,14 +1323,6 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
         # Missing user everywhere raises ForgeNotFoundError
         with self.assertRaises(ForgeNotFoundError):
             forge.create_issue("g/sub/r", "t4", "b", "ghost", labels=["loop"])
-
-        # merge_pr raises NotImplementedError scheduled for Phase 3 PR 3A
-        with self.assertRaises(NotImplementedError) as ctx_merge:
-            forge.merge_pr(
-                "g/sub/r#1", "3.1#1", repo="g/sub/r", pr_id="g/sub/r!1",
-                expected_head="a" * 40, expected_base_branch="loop/base",
-            )
-        self.assertIn("Phase 3 PR 3A", str(ctx_merge.exception))
 
     def test_post_write_author_mismatch_and_receipt_linkage_preserves_b3_intent_rc4(self) -> None:
         server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")

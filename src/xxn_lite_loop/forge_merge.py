@@ -1,0 +1,463 @@
+"""Shared anti-drift merge_pr helpers for GitHubForge and GitLabForge (Phase 3 PR 3A).
+
+Centralizes local invariant guards, Stage-1 B1 critical-comment server-Date boundary waiting
+(strictly before the final pre-merge GET, normalizing all Stage-1 network/rate-limit errors
+to `sent=False`), and Stage-3 rejection classification so definitive 405/406/409/422 outcomes
+survive diagnostic re-read timeouts.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Sequence, TypeVar
+
+from .forge import (
+    ForgeError,
+    ForgeNetworkError,
+    ForgeRateLimitError,
+    MergeResult,
+    MergeStatus,
+    extract_pr_repo,
+)
+from .forge_http import (
+    HttpApiResponse,
+    PlatformKind,
+    classify_http_error,
+    parse_server_date_second,
+    redact_secrets,
+    validate_repo_slug,
+)
+from .pr_hydration import (
+    _is_order_critical_comment_for_attempt,
+    _parse_iso_with_precision,
+    _resolve_hydration_fold,
+)
+from .schema import parse_comment_record
+
+_T = TypeVar("_T")
+
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+_QUEUE_OR_AUTO_RE = re.compile(
+    r"(?:merge\s+queue|must\s+be\s+merged\s+via|merge\s+train|auto[-_ ]?merge)",
+    re.IGNORECASE,
+)
+_BASE_MODIFIED_RE = re.compile(
+    r"(?:base\s+branch\s+(?:was\s+modified|changed|mismatch)|target\s+branch\s+(?:was\s+modified|changed|mismatch))",
+    re.IGNORECASE,
+)
+_HEAD_MODIFIED_RE = re.compile(
+    r"(?:head\s+branch\s+was\s+modified|head\s+commit|sha\s+does\s+not\s+match|\bsha\b)",
+    re.IGNORECASE,
+)
+_CONFLICT_EXPLICIT_RE = re.compile(
+    r"(?:merge\s+conflict|has\s+conflicts?|\bconflicts?\b)",
+    re.IGNORECASE,
+)
+_GITHUB_NOT_MERGEABLE_RE = re.compile(r"not\s+mergeable", re.IGNORECASE)
+
+_GITLAB_TRAIN_STATUSES = frozenset({"merge_train_waiting", "merge_train_must_be_used"})
+_GITLAB_FAILED_DETAILED_STATUSES = frozenset(
+    {
+        "draft_status",
+        "ci_must_pass",
+        "ci_still_running",
+        "not_approved",
+        "discussions_not_resolved",
+        "blocked_status",
+        "need_rebase",
+        "commits_status",
+    }
+)
+
+MAX_SERVER_DATE_WAIT_ATTEMPTS = 3
+MAX_SERVER_CLOCK_SKEW_SECONDS = 30
+
+
+@dataclass(frozen=True)
+class CriticalCommentWindow:
+    """Maximum whole-second timestamp across B1 non-voided order-critical comments."""
+
+    max_sec: int | None
+    unparseable_cid: int | None = None
+
+
+def make_merge_result(
+    status: MergeStatus,
+    *,
+    pr_id: str,
+    repo: str,
+    head: str = "",
+    base_branch: str = "",
+    detail: str = "",
+    merged: bool = False,
+) -> MergeResult:
+    return MergeResult(
+        merged=merged,
+        status=status,
+        pr_id=pr_id,
+        repo=repo,
+        head=head,
+        base_branch=base_branch,
+        detail=detail,
+    )
+
+
+def validate_merge_local_invariants(
+    platform: PlatformKind,
+    *,
+    repo: str,
+    pr_id: str,
+    expected_head: str,
+    expected_base_branch: str,
+    allow_auto_merge: bool,
+    allow_merge_queue: bool,
+    parse_pr_id: Callable[[str], tuple[str, int] | None],
+) -> tuple[int | None, MergeResult | None]:
+    """Validate local merge invariants before any remote request.
+
+    Returns `(pr_number, None)` when valid, or `(None, MergeResult)` on immediate local rejection.
+    Raises `ValueError` when auto-merge or merge-queue flags are requested.
+    """
+    if allow_auto_merge or allow_merge_queue:
+        raise ValueError("merge_pr requires allow_auto_merge=False and allow_merge_queue=False")
+
+    validate_repo_slug(platform, repo)
+
+    if not isinstance(expected_base_branch, str) or not expected_base_branch.startswith("loop/"):
+        return None, make_merge_result(
+            "base_mismatch",
+            pr_id=pr_id,
+            repo=repo,
+            head=expected_head,
+            base_branch=str(expected_base_branch or ""),
+            detail=f"expected_base_branch 必须以 loop/ 开头，收到 {expected_base_branch!r}",
+        )
+
+    parsed = parse_pr_id(pr_id)
+    pr_repo = parsed[0] if parsed is not None else extract_pr_repo(pr_id)
+    if parsed is None or pr_repo != repo:
+        return None, make_merge_result(
+            "pr_mismatch",
+            pr_id=pr_id,
+            repo=repo,
+            head=expected_head,
+            base_branch=expected_base_branch,
+            detail=f"pr_id {pr_id!r} 与目标仓库 {repo!r} 不匹配或格式非法",
+        )
+
+    if not isinstance(expected_head, str) or not _FULL_SHA_RE.fullmatch(expected_head):
+        return None, make_merge_result(
+            "head_mismatch",
+            pr_id=pr_id,
+            repo=repo,
+            head=str(expected_head or ""),
+            base_branch=expected_base_branch,
+            detail=f"expected_head 必须为完整 40/64 位十六进制 SHA，收到 {expected_head!r}",
+        )
+
+    return parsed[1], None
+
+
+def run_stage1_read(fn: Callable[[], _T]) -> _T:
+    """Execute a pre-PUT Stage-1 read; normalize network/rate-limit errors to `sent=False` (B2)."""
+    try:
+        return fn()
+    except ForgeRateLimitError as exc:
+        if exc.sent is False:
+            raise
+        raise ForgeRateLimitError(str(exc), sent=False, cause=exc) from exc
+    except ForgeNetworkError as exc:
+        if exc.sent is False:
+            raise
+        raise ForgeNetworkError(str(exc), sent=False, cause=exc) from exc
+
+
+def decode_get_json_response(
+    platform: PlatformKind,
+    resp: HttpApiResponse,
+    *,
+    desc: str,
+    secrets: Sequence[str] = (),
+) -> tuple[Any, Mapping[str, str]]:
+    """Decode a GET HttpApiResponse and return `(body_json, headers)`."""
+    if resp.status is None or not (200 <= resp.status < 300):
+        raise classify_http_error(platform, resp, secrets=secrets)
+    if resp.returncode != 0:
+        raise ForgeNetworkError(
+            redact_secrets(
+                f"{platform} {desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}",
+                secrets,
+            ),
+            sent=True,
+        )
+    if resp.body_json is None:
+        raise ForgeNetworkError(
+            redact_secrets(f"{platform} {desc} HTTP {resp.status} returned empty or malformed JSON", secrets),
+            sent=True,
+        )
+    return resp.body_json, resp.headers
+
+
+def _parse_ua_key(unit_attempt_key: str) -> tuple[str, int]:
+    if isinstance(unit_attempt_key, str) and "#" in unit_attempt_key:
+        unit_id, att_s = unit_attempt_key.rsplit("#", 1)
+        if unit_id and att_s.isascii() and att_s.isdigit():
+            return unit_id, int(att_s)
+    return "", -1
+
+
+def compute_critical_comment_window(
+    issue: Mapping[str, Any],
+    owner: str,
+    unit_attempt_key: str,
+    *,
+    forge: Any | None = None,
+    write_log: Any | None = None,
+    verified_dup_cids: Sequence[int] | set[int] | None = None,
+) -> CriticalCommentWindow:
+    """Compute max whole-second UTC timestamp over B1 non-voided, non-duplicate order-critical comments."""
+    unit_id, attempt = _parse_ua_key(unit_attempt_key)
+    issue_dict = dict(issue)
+    folded, dup_cids = _resolve_hydration_fold(
+        issue_dict,
+        owner,
+        forge=forge,
+        write_log=write_log,
+        verified_dup_cids=verified_dup_cids,
+        ignore_corrupt_log=True,
+    )
+    skip_ids = folded.voided_comment_ids | dup_cids
+
+    max_sec: int | None = None
+    for comment in issue_dict.get("comments", []) or ():
+        if not isinstance(comment, Mapping):
+            continue
+        cid = comment.get("id")
+        if not isinstance(cid, int) or isinstance(cid, bool):
+            continue
+        if cid in skip_ids:
+            continue
+        if comment.get("author") != owner:
+            continue
+        parsed = parse_comment_record(dict(comment))
+        if not isinstance(parsed, dict):
+            continue
+        if not _is_order_critical_comment_for_attempt(parsed, unit_id, attempt, unit_attempt_key):
+            continue
+        raw_ts = comment.get("created_at") or parsed.get("at")
+        ts = _parse_iso_with_precision(raw_ts)
+        if ts is None:
+            return CriticalCommentWindow(max_sec=None, unparseable_cid=cid)
+        sec = int(ts[0].timestamp())
+        if max_sec is None or sec > max_sec:
+            max_sec = sec
+
+    return CriticalCommentWindow(max_sec=max_sec)
+
+
+def prepare_merge_server_date_window(
+    *,
+    issue_ref: str,
+    unit_attempt_key: str,
+    issue_owner: str,
+    forge: Any,
+    fetch_issue: Callable[[str], Mapping[str, Any]],
+    probe_target: Callable[[], tuple[int | None, bool]],
+    sleep_fn: Callable[[float], None],
+    recheck_unpinned_owner: Callable[[], str] | None = None,
+) -> tuple[int | None, bool]:
+    """Run Stage-1 B1 critical-comment lookup and server-Date cross-second wait before final pre-merge GET.
+
+    Returns `(max_critical_sec, target_exists)`. All network/rate-limit errors normalize to `sent=False`.
+    When credentials are not memory-pinned (`recheck_unpinned_owner` provided), re-verifies identity
+    immediately after any wait and right before the final pre-merge GET.
+    """
+    issue = run_stage1_read(lambda: fetch_issue(issue_ref))
+    window = compute_critical_comment_window(issue, issue_owner, unit_attempt_key, forge=forge)
+    if window.unparseable_cid is not None:
+        raise ForgeNetworkError(
+            f"关键评论 #{window.unparseable_cid} 缺少可解析时间戳，中止合并（未发送 PUT）", sent=False
+        )
+
+    if window.max_sec is not None:
+        init_sec, exists = run_stage1_read(probe_target)
+        if not exists:
+            return window.max_sec, False
+        if init_sec is None or init_sec <= window.max_sec:
+            def _probe_only() -> int | None:
+                sec, _ = probe_target()
+                return sec
+
+            run_stage1_read(
+                lambda: wait_for_server_second_boundary(
+                    window.max_sec,
+                    initial_server_date_sec=init_sec,
+                    probe_server_date=_probe_only,
+                    sleep_fn=sleep_fn,
+                )
+            )
+
+    if recheck_unpinned_owner is not None:
+        run_stage1_read(recheck_unpinned_owner)
+    return window.max_sec, True
+
+
+def wait_for_server_second_boundary(
+    max_critical_sec: int,
+    *,
+    initial_server_date_sec: int | None,
+    probe_server_date: Callable[[], int | None],
+    sleep_fn: Callable[[float], None],
+    max_attempts: int = MAX_SERVER_DATE_WAIT_ATTEMPTS,
+) -> int:
+    """Wait using ONLY platform HTTP `Date` headers (never local clock) until `server_sec > max_critical_sec`.
+
+    Must run BEFORE the final pre-merge GET. Aborts with `ForgeNetworkError(..., sent=False)` if
+    the server `Date` header is missing, skewed too far behind, or still `<= max_critical_sec`.
+    """
+    cur_sec = initial_server_date_sec
+    if cur_sec is None:
+        cur_sec = probe_server_date()
+    if cur_sec is not None and cur_sec > max_critical_sec:
+        return cur_sec
+
+    for _ in range(max(1, max_attempts)):
+        if cur_sec is None:
+            raise ForgeNetworkError(
+                "平台响应缺失有效的 HTTP Date 头，无法确认跨秒安全边界，中止合并（未发送 PUT）",
+                sent=False,
+            )
+        behind = max_critical_sec - cur_sec
+        if behind > MAX_SERVER_CLOCK_SKEW_SECONDS:
+            raise ForgeNetworkError(
+                f"服务端 HTTP Date ({cur_sec}) 落后关键评论秒 ({max_critical_sec}) 超过 {MAX_SERVER_CLOCK_SKEW_SECONDS}s，中止合并（未发送 PUT）",
+                sent=False,
+            )
+        wait_sec = min(max(1.05, float(behind) + 0.1), 5.0)
+        sleep_fn(wait_sec)
+        cur_sec = probe_server_date()
+        if cur_sec is not None and cur_sec > max_critical_sec:
+            return cur_sec
+
+    raise ForgeNetworkError(
+        f"服务端 HTTP Date ({cur_sec}) 在等待后仍未严格大于关键评论秒 ({max_critical_sec})，中止合并（未发送 PUT）",
+        sent=False,
+    )
+
+
+def assert_final_get_after_critical_second(
+    final_get_headers: Mapping[str, str],
+    max_critical_sec: int | None,
+) -> None:
+    """Assert the final pre-merge GET's HTTP `Date` header strictly exceeds `max_critical_sec`."""
+    if max_critical_sec is None:
+        return
+    final_sec = parse_server_date_second(final_get_headers)
+    if final_sec is None or final_sec <= max_critical_sec:
+        raise ForgeNetworkError(
+            f"最终 pre-merge GET 的服务端 HTTP Date ({final_sec}) 未严格大于关键评论秒 ({max_critical_sec})，中止合并（未发送 PUT）",
+            sent=False,
+        )
+
+
+def extract_error_message(resp: HttpApiResponse, secrets: Sequence[str] = ()) -> str:
+    """Extract clean diagnostic text from an HTTP error response."""
+    parts: list[str] = []
+    if isinstance(resp.body_json, Mapping):
+        for key in ("message", "error", "error_description"):
+            val = resp.body_json.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        errs = resp.body_json.get("errors")
+        if isinstance(errs, list):
+            for entry in errs:
+                if isinstance(entry, Mapping):
+                    m = entry.get("message")
+                    if isinstance(m, str) and m.strip():
+                        parts.append(m.strip())
+                elif isinstance(entry, str) and entry.strip():
+                    parts.append(entry.strip())
+    elif resp.body_text.strip():
+        parts.append(resp.body_text.strip()[:240])
+    if resp.stderr.strip() and not parts:
+        parts.append(resp.stderr.strip()[:240])
+    return redact_secrets("; ".join(dict.fromkeys(parts)), secrets)
+
+
+def classify_merge_rejection(
+    platform: PlatformKind,
+    *,
+    http_status: int,
+    err_msg: str,
+    repo: str,
+    pr_id: str,
+    expected_head: str,
+    expected_base_branch: str,
+    reread_pr: Mapping[str, Any] | None,
+    reread_raw: Mapping[str, Any] | None = None,
+) -> MergeResult:
+    """Classify a definitive 405/406/409/422 merge PUT rejection using optional Stage-3 re-read (B2).
+
+    If Stage-3 diagnostic re-read timed out (`reread_pr is None`), falls back cleanly to HTTP status
+    and response message so definitive rejections are never erased into pending deadlocks.
+    """
+    actual_head = str(reread_pr.get("head") or expected_head) if reread_pr else expected_head
+    actual_base = str(reread_pr.get("base_branch") or expected_base_branch) if reread_pr else expected_base_branch
+    detail = err_msg or f"{platform} merge PUT rejected with HTTP {http_status}"
+
+    def _out(status: MergeStatus, msg: str = detail) -> MergeResult:
+        return make_merge_result(
+            status,
+            pr_id=pr_id,
+            repo=repo,
+            head=actual_head,
+            base_branch=actual_base,
+            detail=msg,
+        )
+
+    dms = str((reread_raw or {}).get("detailed_merge_status") or "").strip().lower()
+    raw_state = str((reread_raw or {}).get("state") or "").strip().lower()
+
+    # 1. Explicit state from Stage-3 re-read (if available)
+    if reread_pr is not None:
+        r_state = str(reread_pr.get("state") or "").strip().lower()
+        if r_state and r_state != "open":
+            return _out("not_open", f"{detail} (reread state={r_state})")
+        if platform == "gitlab" and raw_state == "locked":
+            return _out("unknown_outcome", f"{detail} (reread state=locked)")
+        r_base = str(reread_pr.get("base_branch") or "")
+        if r_base and (r_base != expected_base_branch or not r_base.startswith("loop/")):
+            return _out("base_mismatch", f"{detail} (reread base_branch={r_base!r} != {expected_base_branch!r})")
+        r_head = str(reread_pr.get("head") or "")
+        if r_head and r_head != expected_head:
+            return _out("head_mismatch", f"{detail} (reread head={r_head!r} != {expected_head!r})")
+        if platform == "gitlab" and dms in _GITLAB_TRAIN_STATUSES:
+            return _out("rejected_auto_merge_or_queue", f"{detail} (detailed_merge_status={dms})")
+
+    # 2. Definitive rejection classification from HTTP status + error message + Stage-3 signals
+    if _QUEUE_OR_AUTO_RE.search(err_msg):
+        return _out("rejected_auto_merge_or_queue")
+
+    if _BASE_MODIFIED_RE.search(err_msg):
+        return _out("base_mismatch")
+
+    if http_status in (409, 422) and _HEAD_MODIFIED_RE.search(err_msg):
+        return _out("head_mismatch")
+
+    if reread_pr is not None and reread_pr.get("conflict") is True:
+        return _out("conflict")
+
+    if platform == "gitlab" and dms in _GITLAB_FAILED_DETAILED_STATUSES:
+        return _out("failed", f"{detail} (detailed_merge_status={dms})")
+
+    if reread_pr is not None and reread_pr.get("draft") is True:
+        return _out("failed", f"{detail} (reread draft=True)")
+
+    if http_status in (405, 406, 409):
+        if _CONFLICT_EXPLICIT_RE.search(err_msg):
+            return _out("conflict")
+        if platform == "github" and reread_pr is None and _GITHUB_NOT_MERGEABLE_RE.search(err_msg):
+            return _out("conflict")
+
+    return _out("failed")
