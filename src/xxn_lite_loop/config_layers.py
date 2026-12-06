@@ -22,7 +22,9 @@ from .config_schema import (
     PatrolPreferences,
     _discover_repo_dir_from_cwd,
     _lookup_repo_dir_in_config,
+    _loop_worktree_root,
     _merge_repo_targets,
+    _norm_path,
     _unique_config_repos,
     discover_mapped_repo_dirs,
     extract_legacy_json_preferences,
@@ -31,7 +33,7 @@ from .config_schema import (
     validate_preferences_for_doctor,
 )
 from .design_validate import ValidationError, check_no_host_call_table
-from .paths import active_loop_home, is_windows_style_path
+from .paths import active_loop_home, decode_repo_path, is_windows_style_path
 
 __all__ = [
     "ConfigConflict",
@@ -237,7 +239,7 @@ def resolve_repo_dir_for_issue(
     loop_home: str | Path | None = None,
     discover_from_cwd: bool = False,
 ) -> Path | None:
-    """Locate business repository directory via explicit flag, target repo/issue mapping, unique single repo, or optional cwd discovery."""
+    """Locate the repo via an explicit path, the target repo, or optional cwd discovery."""
     if explicit_repo_dir is not None and str(explicit_repo_dir).strip():
         return Path(str(explicit_repo_dir).strip())
 
@@ -252,15 +254,20 @@ def resolve_repo_dir_for_issue(
     elif len(unique_repos) >= 2:
         return None
 
-    if isinstance(config, Mapping) and main_repo:
-        mapped = _lookup_repo_dir_in_config(config, main_repo)
-        if mapped is not None:
-            return mapped
+    mapped = _lookup_repo_dir_in_config(config, main_repo) if isinstance(config, Mapping) and main_repo else None
+    if not discover_from_cwd or cwd is None:
+        return mapped
 
-    if discover_from_cwd and cwd is not None and len(unique_repos) <= 1:
-        home_path = _local_home_path(str(loop_home) if loop_home is not None else None)
-        return _discover_repo_dir_from_cwd(cwd, home_path)
-    return None
+    home_path = _local_home_path(str(loop_home) if loop_home is not None else None)
+    if home_path is not None:
+        worktree = _loop_worktree_root(_norm_path(Path(cwd)), _norm_path(home_path))
+        if worktree is not None:
+            if main_repo is None or decode_repo_path(worktree.name) == main_repo:
+                return _discover_repo_dir_from_cwd(cwd, home_path) or mapped
+            return mapped
+    if mapped is not None or len(unique_repos) > 1:
+        return mapped
+    return _discover_repo_dir_from_cwd(cwd, home_path)
 
 
 def resolve_layered_config(
@@ -585,17 +592,15 @@ def resolve_patrol_grace_seconds_map(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, int]:
     """Pre-resolve and validate `patrol.grace_seconds` for all target issues (deduped by repo) before patrol writes."""
-    if ignore_grace:
-        return {ref: 0 for ref in issue_refs}
     by_repo: dict[str, int] = {}
     out: dict[str, int] = {}
     for ref in issue_refs:
         repo_key = ref.rsplit("#", 1)[0].strip() if "#" in ref else ""
         if repo_key not in by_repo:
             by_repo[repo_key] = resolve_patrol_grace_seconds_for_issue(
-                config, ref, ignore_grace=False, loop_home=loop_home, env=env
+                config, ref, loop_home=loop_home, env=env
             )
-        out[ref] = by_repo[repo_key]
+        out[ref] = 0 if ignore_grace else by_repo[repo_key]
     return out
 
 
@@ -885,6 +890,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                     _append_unique(config_errors, str(exc))
 
         ok = not (layout_errors or config_errors or hints_errors)
+        if config_errors:
+            layered = None
         payload: dict[str, Any] = {
             "ok": ok,
             "action": "check",

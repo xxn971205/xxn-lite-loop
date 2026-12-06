@@ -744,16 +744,28 @@ def _norm_path(path: Path) -> Path:
         return path
 
 
+def _loop_worktree_root(cwd: Path, loop_home: Path) -> Path | None:
+    if not cwd.is_relative_to(loop_home):
+        return None
+    rel = cwd.relative_to(loop_home).parts
+    if len(rel) >= 4 and rel[0].lower() == "work":
+        return loop_home.joinpath(*rel[:4])
+    return None
+
+
 def _discover_repo_dir_from_cwd(cwd: str | Path, loop_home: Path | None) -> Path | None:
     cur = _norm_path(Path(cwd))
     resolved_home = _norm_path(loop_home) if loop_home is not None else None
-    if resolved_home is not None and (cur == resolved_home or resolved_home in cur.parents):
-        return None
+    stop_root = None
+    if resolved_home is not None and cur.is_relative_to(resolved_home):
+        stop_root = _loop_worktree_root(cur, resolved_home)
+        if stop_root is None:
+            return None
     while True:
         xxn_dir = cur / ".xxn-loop"
         if (xxn_dir / "preferences.yaml").is_file() or (xxn_dir / "hints.md").is_file():
             return cur
-        if (cur / ".git").exists():
+        if cur == stop_root or (cur / ".git").exists():
             return None
         parent = cur.parent
         if parent == cur:

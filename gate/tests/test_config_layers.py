@@ -1069,6 +1069,14 @@ class TestR1BlockerRegressions(unittest.TestCase):
             flagged_issues = [f["issue"] for f in res_all["findings"] if f.get("finding") == "失联"]
             self.assertEqual(flagged_issues, [iss_a["ref"]])
 
+            out_ignore, err_ignore = io.StringIO(), io.StringIO()
+            with chdir(patrol_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_ignore), redirect_stderr(err_ignore):
+                rc_ignore = loop_mod.main(
+                    ["--store", str(store_path), "--config", str(cfg_path), "patrol", "--issue", iss_b["ref"], "--ignore-grace"]
+                )
+            self.assertEqual(rc_ignore, 0, err_ignore.getvalue())
+            self.assertIn("失联", [finding["finding"] for finding in json.loads(out_ignore.getvalue())["findings"]])
+
     def test_blocker3_personal_null_concurrency_and_models_clear_legacy_json_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1527,19 +1535,21 @@ class TestR1BlockerRegressions(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
             env["XXN_LOOP_HOME"] = str(home)
 
-            initial_a_comments = len(ff.get_issue(iss_a["ref"])["comments"])
-            wl_store = _resolve_write_log(None, forge=ff)
-            initial_wl_entries = len(wl_store.load_all_entries())
-
-            # 1) Global `loop patrol` fails atomically BEFORE writing anything to repo A when repo B config is invalid.
-            out_fail, err_fail = io.StringIO(), io.StringIO()
-            with chdir(patrol_dir), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_fail), redirect_stderr(err_fail):
-                rc_fail = loop_mod.main(["--store", str(store_path), "--config", str(cfg_path), "patrol"])
-            self.assertEqual(rc_fail, 1)
-            self.assertIn("models", err_fail.getvalue())
-            ff.refresh()
-            self.assertEqual(len(ff.get_issue(iss_a["ref"])["comments"]), initial_a_comments)
-            self.assertEqual(len(wl_store.load_all_entries()), initial_wl_entries)
+            refs = [iss_a["ref"], iss_b["ref"]]
+            initial_comments = [ff.get_issue(ref)["comments"] for ref in refs]
+            with chdir(patrol_dir), mock.patch.dict(os.environ, env, clear=True):
+                wl_store = _resolve_write_log(None, forge=ff)
+                initial_wl_entries = wl_store.load_all_entries()
+                for flags in ([], ["--ignore-grace"]):
+                    with self.subTest(flags=flags):
+                        out_fail, err_fail = io.StringIO(), io.StringIO()
+                        with redirect_stdout(out_fail), redirect_stderr(err_fail):
+                            rc_fail = loop_mod.main(["--store", str(store_path), "--config", str(cfg_path), "patrol", *flags])
+                        self.assertEqual(rc_fail, 1, out_fail.getvalue())
+                        self.assertIn("models", err_fail.getvalue())
+                        ff.refresh()
+                        self.assertEqual([ff.get_issue(ref)["comments"] for ref in refs], initial_comments)
+                        self.assertEqual(wl_store.load_all_entries(), initial_wl_entries)
 
             # 2) If a ValidationError happens mid-loop AFTER repo A committed a finding, partial-commit contract (rc=4) fires.
             (repo_b / ".xxn-loop" / "preferences.yaml").write_text("patrol:\n  grace_seconds: 300\n", encoding="utf-8")
@@ -1687,6 +1697,8 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     p_chk_wt = json.loads(out_chk_wt.getvalue())
                     self.assertFalse(p_chk_wt["ok"])
                     self.assertEqual(Path(p_chk_wt["repo_dir"]).resolve(), wt_b.resolve())
+                    self.assertIsNone(p_chk_wt["effective"])
+                    self.assertEqual(p_chk_wt["sources"], {})
                     self.assertTrue(
                         any("models" in e and str(wt_b.resolve()) in e for e in p_chk_wt["config_errors"]),
                         p_chk_wt,
@@ -1708,6 +1720,110 @@ class TestR1BlockerRegressions(unittest.TestCase):
             self.assertFalse(pref_chk["ok"])
             self.assertIn("models", pref_chk["error"])
             self.assertIn(str(wt_b.resolve()), pref_chk["error"])
+
+    def test_default_loop_worktree_config_discovery_and_runtime_repo_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            role = home / "roles" / "搭档"
+            issue_dir = home / "work" / "team+B-1"
+            unit_dir = issue_dir / "3.1#1"
+            worktree = unit_dir / "team+B"
+            worktree_subdir = worktree / "src" / "pkg"
+            repo_a, repo_b = root / "repo-a", root / "repo-b"
+            bad_yaml = "models:\n  stage: forbidden-in-repo\n"
+
+            subprocess.run(["git", "init", "--quiet", str(repo_b)], check=True, capture_output=True)
+            git_b = ["git", "-C", str(repo_b)]
+            subprocess.run(
+                [*git_b, "-c", "user.name=Loop Test", "-c", "user.email=loop@example.test",
+                 "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={root / 'no-hooks'}",
+                 "commit", "--quiet", "--allow-empty", "-m", "Initialize fixture"],
+                check=True, capture_output=True,
+            )
+            unit_dir.mkdir(parents=True)
+            subprocess.run([*git_b, "worktree", "add", "--quiet", "--detach", str(worktree), "HEAD"], check=True, capture_output=True)
+            self.assertTrue((worktree / ".git").is_file())
+            worktree_subdir.mkdir(parents=True)
+
+            for directory, contents in (
+                (repo_a, "patrol:\n  grace_seconds: 0\n"), (repo_b, "patrol:\n  grace_seconds: 60\n"),
+                (worktree, bad_yaml), (role, bad_yaml), (issue_dir, bad_yaml), (unit_dir, bad_yaml),
+            ):
+                dot_loop = directory / ".xxn-loop"
+                dot_loop.mkdir(parents=True)
+                (dot_loop / "preferences.yaml").write_text(contents, encoding="utf-8")
+
+            cfg_path = home / ".loop-config.json"
+            cfg = {"owner": "alice", "repos": ["team/A", "team/B"], "repo_dirs": {"team/A": str(repo_a), "team/B": str(repo_b)}}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            env = {"XXN_LOOP_HOME": str(home)}
+
+            def run_json(cwd: Path, *args: str) -> tuple[int, dict[str, Any]]:
+                out = io.StringIO()
+                with (
+                    chdir(cwd), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out),
+                    mock.patch.object(doctor_mod, "probe_cli_tools", return_value={"git": True, "uv": True, "gh": True, "glab": False}),
+                ):
+                    rc = loop_mod.main([*args, "--json"])
+                return rc, json.loads(out.getvalue())
+
+            worktree_pref = worktree / ".xxn-loop" / "preferences.yaml"
+            for cwd in (worktree, worktree_subdir):
+                with self.subTest(cwd=cwd):
+                    rc, checked = run_json(cwd, "config", "check")
+                    self.assertEqual(rc, 1, checked)
+                    self.assertFalse(checked["ok"])
+                    self.assertEqual(Path(checked["repo_dir"]), worktree.resolve())
+                    self.assertTrue(any("models" in error and str(worktree_pref.resolve()) in error for error in checked["config_errors"]))
+
+                    rc, doctor = run_json(cwd, "doctor")
+                    self.assertEqual(rc, 1, doctor)
+                    self.assertFalse(doctor["ok"])
+                    prefs = next(check for check in doctor["checks"] if check["name"] == "preferences")
+                    failed = [repo for repo in prefs["repo_preferences"] if not repo["ok"]]
+                    self.assertEqual([Path(repo["path"]) for repo in failed], [worktree_pref.resolve()])
+                    self.assertIn("models", failed[0]["error"])
+
+            cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/A", "team/B"]}), encoding="utf-8")
+            rc, unmapped = run_json(worktree, "config", "check")
+            self.assertEqual(rc, 1, unmapped)
+            self.assertFalse(unmapped["ok"])
+            self.assertEqual(Path(unmapped["repo_dir"]), worktree.resolve())
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            worktree_pref.write_text("patrol:\n  grace_seconds: 300\nretro: false\n", encoding="utf-8")
+            rc, shown = run_json(worktree, "config", "show")
+            self.assertEqual(rc, 0, shown)
+            self.assertEqual(Path(shown["repo_dir"]), worktree.resolve())
+            self.assertEqual(shown["effective"]["patrol"]["grace_seconds"], 300)
+            rc, checked = run_json(worktree_subdir, "config", "check")
+            self.assertEqual(rc, 0, checked)
+            self.assertEqual(checked["effective"]["patrol"]["grace_seconds"], 300)
+            self.assertEqual(Path(checked["sources"]["repo_yaml"]["path"]), worktree_pref.resolve())
+            rc, defaults = run_json(worktree_subdir, "config", "plan-defaults")
+            self.assertEqual(rc, 0, defaults)
+            self.assertEqual(Path(defaults["repo_dir"]), worktree.resolve())
+            self.assertIs(defaults["plan_defaults"]["retro"], False)
+
+            empty_checkout = unit_dir / "team+empty" / "src"
+            empty_checkout.mkdir(parents=True)
+            for cwd in (role, issue_dir, unit_dir, empty_checkout):
+                with self.subTest(cwd=cwd):
+                    rc, checked = run_json(cwd, "config", "check")
+                    self.assertEqual(rc, 0, checked)
+                    self.assertIsNone(checked["repo_dir"])
+
+            parser = loop_mod.build_parser()
+            runtime_args = ["--store", str(root / "forge.json"), "--config", str(cfg_path), "patrol"]
+            for cwd, issue, expected_grace in (
+                (worktree_subdir, "team/B#1", 300), (worktree_subdir, "team/A#1", 0),
+                (worktree_subdir, None, None), (role, None, None), (role, "team/B#1", 60),
+            ):
+                with self.subTest(cwd=cwd, issue=issue):
+                    args = parser.parse_args([*runtime_args, *(["--issue", issue] if issue else [])])
+                    runtime = build_cli_runtime(args, env=env, cwd=cwd)
+                    self.assertEqual(runtime.config.get("patrol_grace_seconds"), expected_grace)
 
 
 if __name__ == "__main__":
