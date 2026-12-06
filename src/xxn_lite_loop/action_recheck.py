@@ -395,17 +395,15 @@ def _recheck_action(
     if not issue_visible_to_owner(issue, owner):
         return "已失效", issue_ref, None
 
-    all_issues: list[dict[str, Any]] = []
-    dup_cids_by_ref: dict[str, set[int]] = {issue_ref: dup_cids}
+    all_pairs: list[tuple[dict[str, Any], set[int]]] = []
     for raw_i in forge.list_loop_issues(config.get("repos", []), owner):
-        ref_i = raw_i.get("ref") or f"{raw_i['repo']}#{raw_i['number']}"
         dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
-        dup_cids_by_ref[ref_i] = dup_i
-        all_issues.append(hydrate_issue_prs(forge, raw_i, owner, write_log=wl_store, verified_dup_cids=dup_i))
-    if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == issue_ref for i in all_issues):
-        all_issues = list(all_issues) + [issue]
+        all_pairs.append((hydrate_issue_prs(forge, raw_i, owner, write_log=wl_store, verified_dup_cids=dup_i), dup_i))
+    if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == issue_ref for i, _ in all_pairs):
+        all_pairs.append((issue, dup_cids))
+    all_issues = [i for i, _ in all_pairs]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
-    for iss_item in all_issues:
+    for iss_item, dup_item in all_pairs:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
         try:
             inf_item = evaluate_trusted_inflight(
@@ -416,7 +414,7 @@ def _recheck_action(
                 wl_store,
                 config,
                 write_log_entries=wl_entries,
-                verified_dup_cids=dup_cids_by_ref.get(ref_item),
+                verified_dup_cids=dup_item,
             )
             inflight_by_issue[ref_item] = {
                 "exclude_cids": inf_item.partial_cids | inf_item.verified_dup_cids,
@@ -424,10 +422,9 @@ def _recheck_action(
                 "tampered_cids": inf_item.tampered_cids,
             }
         except (OSError, ValidationError):
-            fallback_dups = dup_cids_by_ref.get(ref_item, set())
-            if fallback_dups:
+            if dup_item:
                 inflight_by_issue[ref_item] = {
-                    "exclude_cids": set(fallback_dups),
+                    "exclude_cids": set(dup_item),
                     "inflight_briefs": set(),
                     "tampered_cids": set(),
                 }

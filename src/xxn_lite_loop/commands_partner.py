@@ -948,26 +948,24 @@ def cmd_next(
     intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
     # R5-R10: Always pass ALL visible issues so global session limits & FIFO queue order apply even with --issue!
-    dup_cids_by_ref: dict[str, set[int]] = {}
-    issues: list[dict[str, Any]] = []
+    issue_pairs: list[tuple[dict[str, Any], set[int]]] = []
     for raw_i in forge.list_loop_issues(config.get("repos", []), owner):
-        ref_i = raw_i.get("ref") or f"{raw_i['repo']}#{raw_i['number']}"
         dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
-        dup_cids_by_ref[ref_i] = dup_i
-        issues.append(hydrate_issue_prs(forge, raw_i, owner, write_log=wl_store, verified_dup_cids=dup_i))
+        issue_pairs.append((hydrate_issue_prs(forge, raw_i, owner, write_log=wl_store, verified_dup_cids=dup_i), dup_i))
     if args.issue:
         raw_iss = forge.get_issue(args.issue)
-        ref_arg = raw_iss.get("ref") or f"{raw_iss['repo']}#{raw_iss['number']}"
-        dup_arg = find_verified_duplicate_cids(raw_iss, owner, wl_entries)
-        dup_cids_by_ref[ref_arg] = dup_arg
-        iss = hydrate_issue_prs(forge, raw_iss, owner, write_log=wl_store, verified_dup_cids=dup_arg)
-        if issue_visible_to_owner(iss, owner):
-            if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == args.issue for i in issues):
-                issues = list(issues) + [iss]
+        if issue_visible_to_owner(raw_iss, owner):
+            if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == args.issue for i, _ in issue_pairs):
+                dup_arg = find_verified_duplicate_cids(raw_iss, owner, wl_entries)
+                iss = hydrate_issue_prs(forge, raw_iss, owner, write_log=wl_store, verified_dup_cids=dup_arg)
+                issue_pairs.append((iss, dup_arg))
         else:
-            issues = [i for i in issues if (i.get("ref") or f"{i['repo']}#{i['number']}") != args.issue]
+            issue_pairs = [
+                (i, d) for i, d in issue_pairs if (i.get("ref") or f"{i['repo']}#{i['number']}") != args.issue
+            ]
+    issues = [i for i, _ in issue_pairs]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
-    for iss_item in issues:
+    for iss_item, dup_item in issue_pairs:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
         inf_info = evaluate_trusted_inflight(
             ref_item,
@@ -977,7 +975,7 @@ def cmd_next(
             wl_store,
             config,
             write_log_entries=wl_entries,
-            verified_dup_cids=dup_cids_by_ref.get(ref_item),
+            verified_dup_cids=dup_item,
         )
         inflight_by_issue[ref_item] = {
             "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,

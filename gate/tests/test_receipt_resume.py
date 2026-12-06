@@ -1937,6 +1937,59 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(len(sess_waits), 1, f"Expected 1 session wait after stop-fail, got: {nx['waiting']}")
         self.assertEqual(len(partner_waits), 1, f"Expected 1 partner wait after stop-fail, got: {nx['waiting']}")
 
+    def test_pr4b_cmd_next_pairs_duplicate_cids_with_retained_list_snapshot(self) -> None:
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        from xxn_lite_loop.commands_partner import cmd_next
+        from xxn_lite_loop.write_log import JsonlWriteLogStore
+
+        patrol_dir = self.home / "roles" / "巡检"
+        issue_ref, _, _, _, dup_cid = self._inject_stage31_r2_verified_duplicate(
+            title="PR4B-NextSnapshotPair", with_stage4=False
+        )
+        self.assertEqual(self._run_cli(["patrol", "--issue", issue_ref], cwd=patrol_dir)[0], 0)
+
+        base_forge = FakeForge(self.store_path)
+
+        class _DriftingDetailForge:
+            """List snapshot still contains verified duplicate `dup_cid`, while subsequent `get_issue` removed it."""
+
+            self_hydrated_prs = True
+
+            def __init__(self, inner: FakeForge, removed_cid: int) -> None:
+                self._inner = inner
+                self._removed_cid = removed_cid
+
+            def local_fallback_dir(self) -> Path | None:
+                return self._inner.local_fallback_dir()
+
+            def list_loop_issues(self, repos: list[str], owner: str) -> list[dict[str, Any]]:
+                return self._inner.list_loop_issues(repos, owner)
+
+            def get_issue(self, ref: str) -> dict[str, Any]:
+                iss = dict(self._inner.get_issue(ref))
+                iss["comments"] = [c for c in iss["comments"] if c.get("id") != self._removed_cid]
+                return iss
+
+            def query_sessions(self) -> Any:
+                return self._inner.query_sessions()
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            with redirect_stdout(buf):
+                rc = cmd_next(
+                    argparse.Namespace(issue=issue_ref, json=True),
+                    _DriftingDetailForge(base_forge, dup_cid),
+                    self.config,
+                    write_log=JsonlWriteLogStore(path=self.wl_path),
+                    host_store=base_forge,
+                )
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertFalse(any("corrupt:" in str(a.get("key", "")) for a in out["actions"]), out)
+        self.assertTrue(any(a.get("type") == "结束会话" for a in out["actions"]), out)
+
 
 if __name__ == "__main__":
     unittest.main()
