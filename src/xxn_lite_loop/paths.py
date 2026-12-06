@@ -422,17 +422,30 @@ def canonicalize_posix_path(raw: str) -> str:
         candidate = os.path.join(cur, seg)
         try:
             cand_st = os.lstat(candidate)
-            matched = seg
+            seg_low = seg.lower()
+            matched: str | None = None
+            deferred: list[os.DirEntry[str]] = []
             with os.scandir(cur) as it:
                 for entry in it:
                     try:
-                        if entry.inode() == cand_st.st_ino and os.path.samestat(
-                            cand_st, entry.stat(follow_symlinks=False)
-                        ):
+                        if entry.inode() == cand_st.st_ino or entry.name.lower() == seg_low:
+                            if os.path.samestat(cand_st, entry.stat(follow_symlinks=False)):
+                                matched = entry.name
+                                break
+                        else:
+                            deferred.append(entry)
+                    except OSError:
+                        continue
+            if matched is None:
+                for entry in deferred:
+                    try:
+                        if os.path.samestat(cand_st, entry.stat(follow_symlinks=False)):
                             matched = entry.name
                             break
                     except OSError:
                         continue
+            if matched is None:
+                matched = seg
             resolved.append(matched)
             cur = os.path.join(cur, matched)
         except OSError:
