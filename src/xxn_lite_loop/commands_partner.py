@@ -691,12 +691,12 @@ def cmd_sync(
     owner = config["owner"]
     cleanup_obsolete = bool(getattr(args, "cleanup_obsolete_prs", False))
     explicit_issue = bool(args.issue)
+    ctx = _require_workdir_ctx(os.getcwd())
     if cleanup_obsolete:
-        ctx = _require_workdir_ctx(os.getcwd())
         if ctx.role != "调度":
-            raise ValidationError(
-                f"loop sync --cleanup-obsolete-prs 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）"
-            )
+            raise ValidationError(f"loop sync --cleanup-obsolete-prs 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
+    elif ctx.role not in {"搭档", "调度"}:
+        raise ValidationError(f"loop sync 只能由搭档或调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
     if args.issue:
         iss = forge.get_issue(args.issue)
@@ -769,7 +769,7 @@ def cmd_sync(
                                 exit_code=4,
                                 stage="B",
                                 issue_ref=ref,
-                                recovery=f"请修复磁盘后重试 `loop sync --issue {ref}`",
+                                recovery=f"请修复磁盘后由搭档或调度重试 `loop sync --issue {ref}`",
                                 cause=exc,
                             ) from exc
                         fresh = sres.issue
@@ -819,7 +819,7 @@ def cmd_sync(
                     exit_code=3,
                     stage="B",
                     issue_ref=ref,
-                    recovery=f"请重试 `{cmd_hint}`",
+                    recovery=f"请由{'调度' if cleanup_obsolete else '搭档或调度'}重试 `{cmd_hint}`",
                     details=details,
                     cause=exc,
                 ) from exc
@@ -841,7 +841,7 @@ def cmd_sync(
                     exit_code=3,
                     stage="B",
                     issue_ref=ref,
-                    recovery=f"请重试 `{cmd_hint}`",
+                    recovery=f"请由{'调度' if cleanup_obsolete else '搭档或调度'}重试 `{cmd_hint}`",
                     details=details,
                     cause=exc,
                 ) from exc
@@ -863,7 +863,7 @@ def cmd_sync(
                     exit_code=4,
                     stage="B",
                     issue_ref=ref,
-                    recovery=f"请排查权限或状态后运行 `{cmd_hint}`",
+                    recovery=f"请排查权限或状态后由{'调度' if cleanup_obsolete else '搭档或调度'}运行 `{cmd_hint}`",
                     details=details,
                     cause=exc,
                 ) from exc
