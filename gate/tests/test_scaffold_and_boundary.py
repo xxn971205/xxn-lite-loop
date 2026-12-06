@@ -540,6 +540,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("fast     -> boundary, unit, checker, core-scenarios", res.stdout)
+        self.assertIn("local    -> boundary, unit, checker, scenarios", res.stdout)
         self.assertIn("full     -> boundary, unit, checker, scenarios, exhaustive", res.stdout)
         for lane in ("boundary", "unit", "checker", "core-scenarios", "scenarios", "exhaustive"):
             self.assertIn(f"  {lane}", res.stdout)
@@ -549,7 +550,12 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
 
         called: list[tuple[str, int]] = []
 
-        def _fake_run_lane(lane: str, *, exhaustive_seconds: int = gate_run.EXHAUSTIVE_DEFAULT_SECONDS):
+        def _fake_run_lane(
+            lane: str,
+            *,
+            exhaustive_seconds: int = gate_run.EXHAUSTIVE_DEFAULT_SECONDS,
+            exhaustive_jobs: int | None = None,
+        ):
             called.append((lane, exhaustive_seconds))
             return gate_run.LaneResult(lane=lane, passed=True, elapsed_s=0.01, detail="ok")
 
