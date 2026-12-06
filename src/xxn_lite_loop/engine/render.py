@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ..design_doc import compute_design_hashes
+from ..messages import COMPACTION_REREAD_CLAUSE, load_hints
 from ..schema import (
     active_loop_home,
     extract_test_expectations,
@@ -157,8 +159,37 @@ def load_methods_for_unit(
     }
 
 
-def _render_methods_block(session: str, unit_id: str, tier: str, loop_home: str | None = None) -> str:
+def _format_workdir_display(wd: str | dict[str, str] | list[str]) -> str:
+    if isinstance(wd, dict):
+        return "；".join(f"{repo} -> {path}" for repo, path in wd.items())
+    if isinstance(wd, list):
+        return "；".join(str(x) for x in wd)
+    return str(wd)
+
+
+def _format_design_info(folded: FoldedIssue) -> str:
+    if not folded.design:
+        return "见 issue 正文"
+    full_h = folded.design.get("hash") or ""
+    d_h = folded.design.get("design_hash")
+    t_h = folded.design.get("te_hash")
+    if not d_h or not t_h:
+        calc_full, calc_d, calc_t = compute_design_hashes(folded.issue.get("body") or "")
+        full_h = full_h or calc_full
+        d_h = d_h or calc_d
+        t_h = t_h or calc_t
+    return f"v{folded.design['version']} (hash={full_h}, design_hash={d_h}, te_hash={t_h})"
+
+
+def _render_methods_block(
+    session: str,
+    unit_id: str,
+    tier: str,
+    loop_home: str | None = None,
+    repo_dir: str | Path | None = None,
+) -> str:
     m = load_methods_for_unit(session, unit_id, loop_home=loop_home)
+    hints = load_hints(repo_dir=repo_dir, loop_home=loop_home)
     lines = [
         f"档位：{tier}（三档：直行 / 定型 / 实证）",
         "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
@@ -171,6 +202,13 @@ def _render_methods_block(session: str, unit_id: str, tier: str, loop_home: str 
         f"--- 方法论：{m['stage_file']}（来源：{m['stage_source']}，路径：{m['stage_path']}） ---",
         m["stage_text"] or "（空）",
     ]
+    if hints:
+        lines.append("提示词说明：以下 hints.md 仅作提醒，若与 Loop 规范或工程规范冲突一律让位于前两者。")
+        for h_item in hints:
+            lines.append(f"--- 提示词：hints.md（来源：{h_item['source']}，路径：{h_item['path']}） ---")
+            lines.append(h_item["content"])
+    else:
+        lines.append("提示词（hints.md）：无（零个人配置默认运行）。")
     return "\n".join(lines)
 
 
@@ -186,60 +224,88 @@ def render_brief_body(
     branch: str | None = None,
     carried_over_pr: dict[str, Any] | None = None,
     loop_home: str | None = None,
+    repo_dir: str | Path | None = None,
 ) -> tuple[str, str, list[str]]:
     """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
     issue_title = folded.issue["title"]
     issue_ref = folded.ref
     repos = (folded.intake or {}).get("repos")
     wd = workdir or default_workdir(folded.issue, unit_id, attempt, repos=repos)
+    wd_str = _format_workdir_display(wd)
     batch_problems = _batch_problems_for_unit(folded, unit_id, problems) if is_fix_batch_unit(unit_id) else None
     task, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems)
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief_key = format_fq_key(issue_ref, brief_key)
     title = session_title(issue_title, unit_id, attempt, stage_name=st_name, reason_label=reason_label)
     tier = folded.effective_plan_tier
-    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home)
+    inferred_repo_dir: str | Path | None = repo_dir
+    if inferred_repo_dir is None:
+        cand_path: str | None = None
+        if isinstance(wd, str):
+            cand_path = wd
+        elif isinstance(wd, dict) and wd:
+            main_r = folded.issue.get("repo")
+            cand_path = str(wd.get(main_r) or next(iter(wd.values())))
+        if cand_path and not (os.name != "nt" and is_windows_style_path(cand_path)):
+            p_cand = Path(os.path.expanduser(cand_path))
+            if (p_cand / ".xxn-loop" / "hints.md").is_file():
+                inferred_repo_dir = p_cand
+    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home, repo_dir=inferred_repo_dir)
+    design_info = _format_design_info(folded)
 
     if session == "裁决":
         policy = ruling_policy_for_unit(folded, unit_id)
         allowed_str = "、".join(sorted(policy["allowed_outcomes"]))
         opts_str = " / ".join(policy["ask_options"])
+        design_part = f"；设计版本 {design_info}" if folded.design else ""
         body = "\n".join(
             [
-                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
-                f"2. 要裁的事：refs={refs}",
-                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 loop ask。",
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
+                f"2. 要裁的事：refs={refs}{design_part}",
+                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --file 裁决.md`；"
                     f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '裁决已记')}`。"
                     f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
+                    f"{COMPACTION_REREAD_CLAUSE}"
                 ),
             ]
         )
         return title, body, done_when
 
     if session == "跟进":
+        design_part = f"；设计版本 {design_info}" if folded.design else ""
         body = "\n".join(
             [
-                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}",
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}",
                 f"2. 任务：{task}",
-                f"3. 依据：refs={refs}",
+                f"3. 依据：refs={refs}{design_part}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：在未记 stopped 前，有摘要或新承诺时记 `loop record follow --issue {issue_ref}`，新承诺敲搭档。"
                     f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。"
+                    f"{COMPACTION_REREAD_CLAUSE}"
                 ),
             ]
         )
         return title, body, done_when
 
-    design_info = f"v{folded.design['version']} ({folded.design['hash']})" if folded.design else "见 issue 正文"
     dw_lines = "\n".join(f"  - C{i + 1}: {c}" for i, c in enumerate(done_when))
     if unit_id == "4":
         te_block = extract_test_expectations(folded.issue.get("body") or "")
         if te_block:
             dw_lines += f"\n  测试期望（TE）：\n{te_block}"
+    if is_fix_batch_unit(unit_id) and batch_problems:
+        prob_lines: list[str] = []
+        for pid in batch_problems:
+            prob = folded.problems.get(pid)
+            if prob is not None:
+                repro_part = f"，repro={prob.repro}" if prob.repro else ""
+                prob_lines.append(f"  - {pid}（baseline={prob.baseline}{repro_part}）")
+            else:
+                prob_lines.append(f"  - {pid}")
+        dw_lines += "\n  冻结待修问题清单：\n" + "\n".join(prob_lines)
 
     ref_notes: list[str] = []
     for rk in refs:
@@ -256,6 +322,37 @@ def render_brief_body(
             ref_notes.append(f"巡检（{rk}）：finding={rec.get('finding')} evidence={rec.get('evidence')}")
         elif rec["kind"] == "problem":
             ref_notes.append(f"问题（{rk}）：pid={rec.get('pid')} repro={rec.get('repro', '')}")
+        elif rec["kind"] == "design":
+            ref_notes.append(
+                f"设计（{rk}）：v{rec.get('version')} hash={rec.get('hash', '')} "
+                f"design_hash={rec.get('design_hash', '')} te_hash={rec.get('te_hash', '')} "
+                f"missing={rec.get('missing', [])}"
+            )
+        elif rec["kind"] == "receipt":
+            parts = [f"status={rec.get('status', '')}"]
+            if rec.get("reason"):
+                parts.append(f"reason={rec.get('reason')}")
+            if rec.get("result"):
+                parts.append(f"result={rec.get('result')}")
+            if rec.get("question"):
+                parts.append(f"question={rec.get('question')}")
+            if rec.get("options"):
+                parts.append(f"options={rec.get('options')}")
+            if rec.get("after_confirm"):
+                parts.append(f"after_confirm={rec.get('after_confirm')}")
+            detail = (folded.comment_body_by_key.get(rk) or "").strip()
+            if detail:
+                summary = " ".join(detail.splitlines()).strip()
+                if len(summary) > 300:
+                    summary = summary[:297] + "..."
+                parts.append(f"正文摘要={summary}")
+            ref_notes.append(f"回执（{rk}）：" + " ".join(parts))
+        elif rec["kind"] == "stopped":
+            ref_notes.append(f"已结束（{rk}）：brief={rec.get('brief', '')} reason={rec.get('reason', '')}")
+        elif rec["kind"] == "plan":
+            ref_notes.append(
+                f"路线（{rk}）：v{rec.get('version', '')} tier={rec.get('tier', '')} redo={rec.get('redo', [])}"
+            )
         elif rec["kind"] == "merge":
             detail = folded.comment_body_by_key.get(rk, "")
             ref_notes.append(
@@ -289,7 +386,7 @@ def render_brief_body(
     head_branch_str = f" | 分支：{branch}" if branch else ""
     body = "\n".join(
         [
-            f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd}{head_branch_str} | 身份：{session}会话 | 第 {attempt} 次 | 档位：{tier}",
+            f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str}{head_branch_str} | 身份：{session}会话 | 第 {attempt} 次 | 档位：{tier}",
             f"2. 任务：{task}",
             f"3. 完成判定：\n{dw_lines}",
             f"4. 依据：设计版本 {design_info}；关联记录 refs={refs}{ref_detail}",
@@ -299,6 +396,7 @@ def render_brief_body(
                 f"7. 交回：写回执文件并只运行一次 `loop receipt --brief {fq_brief_key} --file 回执.md`{bundle_hint}；"
                 f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"
                 f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
+                f"{COMPACTION_REREAD_CLAUSE}"
             ),
         ]
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..messages import render_bell_message
 from ..schema import ValidationError, is_fix_batch_unit, unit_to_session_role
 from ..store import format_fq_key
 
@@ -423,15 +424,7 @@ def _follow_stop_record_action(folded: FoldedIssue, group: Any, follow_brief_key
 
 
 def _format_bell_text(issue_title: str, unit_id: str, event: str, url: str = "<记录链接>") -> str:
-    if not issue_title:
-        obj = "Loop"
-    elif unit_id:
-        obj = f"{issue_title}·{unit_id}"
-    else:
-        obj = issue_title
-    if url:
-        return f"【Loop】{obj}：{event}，见 {url}"
-    return f"【Loop】{obj}：{event}"
+    return render_bell_message(issue_title, unit_id, event, url=url)
 
 
 def _dispatch_pending_problems_d6(
@@ -802,7 +795,7 @@ def _evaluate_mainline(
                         to="搭档",
                         unit_id=st_id,
                         refs=[folded.design["key"]] if folded.design else [],
-                        message=f"进入阶段交付前设计缺失必填项：{missing_list}，请补齐并记新版 design",
+                        message=f"进入阶段交付前设计缺失必填项：{missing_list}，请先询问用户「自己补还是让 Loop 补」，补齐后记新版 design",
                     )
                 )
             return actions, waiting

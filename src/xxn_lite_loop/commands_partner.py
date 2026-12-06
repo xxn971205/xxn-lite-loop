@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .action_recheck import collect_eval_inputs
+from .design_doc import build_design_cli_summary, expected_repos_for_issue, prepare_design_submission, write_companion_file
 from .engine import (
     ENTRY_ASK_RE,
     check_d1_completion_conditions,
@@ -28,8 +29,6 @@ from .receipt_intent import (
 from .schema import (
     VALID_TIERS,
     ValidationError,
-    check_design_sections,
-    compute_design_hashes,
     is_valid_pid,
     parse_markdown_frontmatter,
     validate_record,
@@ -611,56 +610,54 @@ def cmd_design(
 
     content = Path(args.file).read_text(encoding="utf-8")
     wl_store = _resolve_write_log(write_log, forge=forge)
+    max_chars = getattr(args, "max_chars", None)
+    detail_link = getattr(args, "detail_link", None)
+    companion_out = getattr(args, "companion_out", None)
 
     with _issue_lock_for(args.issue, write_log=wl_store, forge=forge):
         forge.refresh()
         issue = forge.get_issue(args.issue)
         folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         next_ver = (folded.design["version"] + 1) if folded.design else 1
-        full_hash, d_hash, t_hash = compute_design_hashes(content)
-        missing = check_design_sections(content)
-
+        prep = prepare_design_submission(
+            content,
+            prev_design=folded.design,
+            expected_repos=expected_repos_for_issue(folded, issue),
+            max_chars=max_chars,
+            detail_link=detail_link,
+            companion_out=companion_out,
+            cwd=cwd,
+        )
+        full_hash, d_hash, t_hash = prep.full_hash, prep.design_hash, prep.te_hash
+        missing = list(prep.report.missing)
         fields: dict[str, Any] = {
-            "key": f"design:v{next_ver}",
-            "stage": args.stage or "",
-            "version": next_ver,
-            "hash": full_hash,
-            "design_hash": d_hash,
-            "te_hash": t_hash,
-            "origin": args.origin or args.file,
-            "missing": missing,
+            "key": f"design:v{next_ver}", "stage": args.stage or "", "version": next_ver,
+            "hash": full_hash, "design_hash": d_hash, "te_hash": t_hash,
+            "origin": args.origin or args.file, "missing": missing,
         }
         body_msg = f"更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
 
-        # Atomicity: dry-run validate + acquire write-log lock BEFORE mutating issue["body"]!
+        # Atomicity: dry-run validate + write companion file BEFORE mutating issue["body"]!
         record_entry(forge, config, args.issue, "design", fields, body_msg, cwd=cwd, dry_run=True, write_log=wl_store)
+        written_comp = write_companion_file(prep.companion_doc, companion_out, cwd=cwd)
 
         with wl_store.write_session():
-            forge.update_issue(args.issue, body=content)
+            forge.update_issue(args.issue, body=prep.content)
             try:
                 res = record_entry(
-                    forge,
-                    config,
-                    args.issue,
-                    "design",
-                    fields,
-                    body_msg,
-                    cwd=cwd,
-                    skip_sync=True,
-                    write_log=wl_store,
+                    forge, config, args.issue, "design", fields, body_msg, cwd=cwd, skip_sync=True, write_log=wl_store,
                 )
             except ForgeError as exc:
                 raise_stage_b_partial_remote_error(args.issue, [], exc, mutated_body=True)
 
         sync_warn = _try_nonfatal_sync(forge, args.issue, owner)
         out: dict[str, Any] = {
-            "url": res["url"],
-            "key": res["key"],
-            "hash": full_hash,
-            "design_hash": d_hash,
-            "te_hash": t_hash,
-            "missing": missing,
+            "url": res["url"], "key": res["key"], "hash": full_hash,
+            "design_hash": d_hash, "te_hash": t_hash, "missing": missing,
+            **build_design_cli_summary(prep.report),
         }
+        if prep.oversized_split is not None:
+            out["oversized_split"] = {**prep.oversized_split, "companion_out": written_comp}
         if sync_warn:
             out["sync_warning"] = sync_warn
         print(json.dumps(out, ensure_ascii=False))

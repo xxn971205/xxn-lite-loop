@@ -35,6 +35,12 @@ from .commands_session import (
     cmd_ruling,
     cmd_stop,
 )
+from .commands_template import (
+    cmd_design_check,
+    cmd_design_convert,
+    cmd_design_split,
+    cmd_template,
+)
 from .engine import default_workdir
 from .forge import (
     ForgeError,
@@ -135,6 +141,9 @@ __all__ = [
     "cmd_brief",
     "cmd_close",
     "cmd_design",
+    "cmd_design_check",
+    "cmd_design_convert",
+    "cmd_design_split",
     "cmd_doctor",
     "cmd_forbidden_session_cmd",
     "cmd_guard",
@@ -149,6 +158,7 @@ __all__ = [
     "cmd_status",
     "cmd_stop",
     "cmd_sync",
+    "cmd_template",
     "cmd_void",
     "cmd_where",
     "comment_semantic_hash",
@@ -197,6 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_rcpt.add_argument("--file", required=True)
     p_rcpt.add_argument("--design-file", dest="design_file")
+    p_rcpt.add_argument("--max-chars", dest="max_chars", type=int)
+    p_rcpt.add_argument("--detail-link", dest="detail_link")
+    p_rcpt.add_argument("--companion-out", dest="companion_out")
     p_rcpt.add_argument("--refs")
 
     p_rul = sub.add_parser("ruling")
@@ -247,6 +260,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_des.add_argument("--file", required=True)
     p_des.add_argument("--origin")
     p_des.add_argument("--stage")
+    p_des.add_argument("--max-chars", dest="max_chars", type=int)
+    p_des.add_argument("--detail-link", dest="detail_link")
+    p_des.add_argument("--companion-out", dest="companion_out")
 
     p_mg = sub.add_parser("merge")
     p_mg.add_argument("--action", required=True)
@@ -281,6 +297,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("doctor")
 
+    p_dc = sub.add_parser("design-check")
+    p_dc.add_argument("--file", required=True)
+    p_dc.add_argument("--repos")
+    p_dc.add_argument("--json", action="store_true")
+
+    p_dv = sub.add_parser("design-convert", allow_abbrev=False)
+    p_dv.add_argument("--file", required=True)
+    p_dv.add_argument("--source-link", dest="source_link", required=True)
+    p_dv.add_argument("--title")
+    p_dv.add_argument("--repo")
+    p_dv.add_argument("--repos")
+    p_dv.add_argument("--finalized")
+    p_dv.add_argument("--out")
+    p_dv.add_argument("--max-chars", dest="max_chars", type=int)
+    p_dv.add_argument("--detail-link", dest="detail_link")
+    p_dv.add_argument("--companion-out", dest="companion_out")
+    p_dv.add_argument("--json", action="store_true")
+
+    p_ds = sub.add_parser("design-split", allow_abbrev=False)
+    p_ds.add_argument("--file", required=True)
+    p_ds.add_argument("--max-chars", dest="max_chars", type=int, required=True)
+    p_ds.add_argument("--detail-link", dest="detail_link", required=True)
+    p_ds.add_argument("--out-body", dest="out_body")
+    p_ds.add_argument("--out-companion", dest="out_companion")
+    p_ds.add_argument("--json", action="store_true")
+
+    p_tpl = sub.add_parser("template")
+    p_tpl.add_argument("name", choices=["design", "brief", "receipt", "ruling", "bell"])
+    p_tpl.add_argument("--repo-dir", dest="repo_dir")
+    p_tpl.add_argument("--validate", action="store_true")
+    p_tpl.add_argument("--file")
+    p_tpl.add_argument("--session")
+    p_tpl.add_argument("--unit")
+    p_tpl.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -293,6 +344,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_guard(args)
         if args.cmd == "doctor":
             return cmd_doctor(args)
+        if args.cmd == "design-check":
+            return cmd_design_check(args)
+        if args.cmd == "design-convert":
+            return cmd_design_convert(args)
+        if args.cmd == "design-split":
+            return cmd_design_split(args)
+        if args.cmd == "template":
+            return cmd_template(args)
         if args.cmd in {"problem", "ask"}:
             return cmd_forbidden_session_cmd(args.cmd)
 
