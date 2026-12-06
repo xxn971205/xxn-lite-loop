@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -39,15 +40,19 @@ from .pr_hydration import (
     resolve_expected_base_branch,
     resolve_target_repo,
 )
+from .paths import (
+    WorkdirContext,
+    is_cwd_within_brief_workdir,
+    is_path_within_session_root,
+    parse_loop_workdir,
+    resolve_ctx_unit_against_briefs,
+)
 from .schema import (
     DOWNGRADE_ASK_KEY_RE,
     MERGE_ASK_KEY_RE,
     TIER_ORDER,
     ValidationError,
-    is_cwd_within_brief_workdir,
-    parse_loop_workdir,
     render_record_comment,
-    resolve_ctx_unit_against_briefs,
     validate_confirm_against_ask,
     validate_receipt_against_context,
     validate_record,
@@ -253,13 +258,19 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def _require_workdir_ctx(cwd: str) -> Any:
-    """5.1 I5 & 5.10 (R4-N9/N11): 工作目录只取真实 os.getcwd()（先 realpath），必须在 Loop 根目录内。"""
+def _require_workdir_ctx(cwd: str) -> WorkdirContext:
+    """5.1 I5 & 5.10 (R4-N9/N11): 工作目录只取真实 os.getcwd()（先 realpath），必须在 Loop 根目录内，
+    且在设置 XXN_LOOP_SESSION_ROOT 时严格收紧在其子树与同一角色/单元上下文内（只收紧、绝不放宽）。"""
     ctx = parse_loop_workdir(cwd)
     if ctx is None:
         raise ValidationError(
             f"工作目录 {cwd!r} 不在 ~/.xxn-loop/ 合法角色（roles/搭档、roles/调度、roles/巡检）或单元（work/...）目录下，拒绝写入（I5）"
         )
+    raw_session_root = os.environ.get("XXN_LOOP_SESSION_ROOT")
+    if raw_session_root is not None:
+        ok, _, _, reason = is_path_within_session_root(cwd, raw_session_root)
+        if not ok:
+            raise ValidationError(reason)
     return ctx
 
 
@@ -391,7 +402,7 @@ def _sync_labels_and_ledger(
             forge.add_comment(issue_ref, owner, rendered)
     except ForgeError as exc:
         code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
-        recovery = f"需求 {issue_ref} 标签已更新但台账评论刷新状态未确认或失败，请核对权限或状态后重试 `loop sync --issue {issue_ref}`"
+        recovery = f"需求 {issue_ref} 标签已更新但台账评论刷新状态未确认或失败，请核对权限或状态后由搭档或调度重试 `loop sync --issue {issue_ref}`"
         details: dict[str, Any] = {"labels_updated": True, "ledger_status": "unknown" if code == 3 else "failed"}
         if code == 4:
             details["ledger_updated"] = False
@@ -418,7 +429,7 @@ def _try_nonfatal_sync(
         _sync_labels_and_ledger(forge, issue_ref, owner, write_log=write_log)
         return None
     except (ForgeError, CommitStageError) as exc:
-        msg = f"派生视图刷新失败（不影响已提交结果），请运行 `loop sync --issue {issue_ref}` 修复：{exc}"
+        msg = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue_ref}` 修复：{exc}"
         print(f"WARNING: {msg}", file=sys.stderr)
         return msg
 

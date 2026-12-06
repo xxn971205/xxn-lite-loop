@@ -448,7 +448,7 @@ def cmd_receipt(
             if pre_intent_has_remote and not isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
                 entry_recovery = (
                     f"需求 {lock_issue_ref} 已有在途回执写入，排查权限或平台状态后请在原工作目录重跑 `{retry_cmd}` "
-                    f"或执行 `loop sync --issue {shlex.quote(lock_issue_ref)}`"
+                    f"或由搭档或调度执行 `loop sync --issue {shlex.quote(lock_issue_ref)}`"
                 )
                 raise_stage_b_partial_remote_error(
                     lock_issue_ref, pre_intent_landed, exc, mutated_body=pre_intent_body_mutated, recovery_override=entry_recovery
@@ -541,7 +541,7 @@ def cmd_receipt(
                 raise CommitStageError(
                     f"阶段 B 结算在途回执补记 write-log.jsonl 失败：{exc}", exit_code=3, stage="B", issue_ref=issue_ref,
                     landed_comment_ids=cur_landed,
-                    recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}` 或由调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账",
+                    recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账",
                     cause=exc,
                 ) from exc
             except ForgeError as exc:
@@ -550,7 +550,7 @@ def cmd_receipt(
                 body_rec = (
                     f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
                     if (pre_body_mutated and not pre_landed)
-                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
                 )
                 raise_stage_b_partial_remote_error(issue_ref, pre_landed, exc, mutated_body=pre_body_mutated, recovery_override=body_rec)
             issue, intent = settle_res.issue, settle_res.intent
@@ -559,7 +559,7 @@ def cmd_receipt(
                 raise CommitStageError(
                     f"在途回执项 {settle_res.exhausted_resend_keys} 已重发一次仍未在平台确认，停止自动重发，请人工核查平台评论",
                     exit_code=4, stage="B", issue_ref=issue_ref,
-                    recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
+                    recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
                     details={"exhausted_resend_keys": settle_res.exhausted_resend_keys},
                 )
             if settle_res.network_retry_keys or settle_res.settle_wait_keys:
@@ -619,7 +619,7 @@ def cmd_receipt(
             body_rec = (
                 f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
                 if (mutated_body and not landed_cids)
-                else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
             )
             if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
                 raise CommitStageError(
@@ -761,7 +761,7 @@ def cmd_receipt(
                 raise CommitStageError(
                     f"在途回执项 {key} 当前状态为 {state!r}（resend_of={item.get('resend_of')!r}），禁止再次发送 POST，请核查平台状态",
                     exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                    recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
+                    recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
                     details={"state": state, "key": key, "resend_of": item.get("resend_of")},
                 )
 
@@ -811,7 +811,7 @@ def cmd_receipt(
                         exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
                         recovery=(
                             f"请排查需求 {issue_ref} 权限或平台状态后在原工作目录重跑 `{retry_cmd}` "
-                            f"或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
                         ),
                         details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
                         cause=read_exc,
@@ -871,7 +871,7 @@ def cmd_receipt(
                         f"在途回执项 {key} 唯一一次重发遭遇不可重试平台错误：{exc}，停止自动重发，请人工核查平台评论",
                         exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
                         recovery=(
-                            f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需执行 "
+                            f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需由搭档或调度执行 "
                             f"`loop sync --issue {shlex.quote(issue_ref)}` 或人工介入（原命令：`{retry_cmd}`）"
                         ),
                         details={"state": "delivery_unknown", "key": key, "resend_of": item["resend_of"], "mutated_body": mutated_body},
@@ -880,7 +880,7 @@ def cmd_receipt(
                 body_recovery = (
                     f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
                     if (mutated_body and not landed_cids)
-                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
                 )
                 raise_stage_b_partial_remote_error(issue_ref, landed_cids, exc, mutated_body=mutated_body, recovery_override=body_recovery)
 
@@ -905,13 +905,13 @@ def cmd_receipt(
                     raise CommitStageError(
                         f"阶段 B 本机 write-log.jsonl 与意图文件均持久化失败（远端评论 #{cid} 已落盘于 {issue_ref}）：{exc}",
                         exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=f"修复磁盘后请在原工作目录重跑 `{retry_cmd}` 或由调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账；若无法恢复则 {format_void_recovery(issue_ref, landed_cids)}",
+                        recovery=f"修复磁盘后请在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账；若无法恢复则 {format_void_recovery(issue_ref, landed_cids)}",
                         details={"state": "landed_unlogged", "key": key}, cause=exc,
                     ) from exc
                 raise CommitStageError(
                     f"阶段 B 本机 write-log.jsonl 持久化失败（远端评论 #{cid} 已落盘并记入在途意图）：{exc}",
                     exit_code=3, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                    recovery=f"修复磁盘后请在原工作目录重跑 `{retry_cmd}` 或由调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补记日志",
+                    recovery=f"修复磁盘后请在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补记日志",
                     details={"state": "landed_unlogged", "key": key}, cause=exc,
                 ) from exc
 
