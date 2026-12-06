@@ -30,7 +30,11 @@ from .guard_shell import (
     _normalize_exe_name,
     _split_shell_segments,
     _tokenize_segment,
+    extract_command_substitutions,
     find_python_loop_sub_idx,
+    find_write_redirection,
+    is_balanced_outer_parens,
+    is_inplace_sed_or_perl,
     is_python_exe,
     parse_start_process,
     resolve_relative_dir,
@@ -38,6 +42,7 @@ from .guard_shell import (
     unwrap_powershell_command,
     unwrap_sudo_tokens,
     unwrap_uv_run_tokens,
+    unwrap_xargs_tokens,
 )
 from .paths import (
     _is_valid_abs_session_root_syntax,
@@ -81,6 +86,12 @@ _LOOP_READONLY_CMDS = {
     "--help", "-h", "help",
 }
 _DESIGN_WRITE_FLAGS = ("--out", "--out-body", "--out-companion", "--companion-out")
+_FOLLOW_FS_WRITE_EXES = frozenset({
+    "touch", "rm", "rmdir", "mv", "cp", "mkdir", "chmod", "chown", "chgrp",
+    "ln", "dd", "truncate", "tee", "install", "patch", "mktemp",
+    "set-content", "add-content", "out-file", "new-item", "remove-item",
+    "move-item", "copy-item", "clear-content", "rename-item",
+})
 
 
 @dataclass(frozen=True)
@@ -162,6 +173,14 @@ def resolve_guard_scope(
     """Resolve effective session root & Loop role scope per Blueprint §1.2 and §3.2.2."""
     active_loop_home()
     env_map = os.environ if env is None else env
+
+    has_explicit_session_root = (
+        arg_session_root is not None
+        or "XXN_LOOP_SESSION_ROOT" in env_map
+        or stdin_has_session_root
+    )
+    if has_explicit_session_root and env_map.get("XXN_LOOP_HOME") == "":
+        raise ValueError("已提供会话启动根目录时，XXN_LOOP_HOME 不得为空字符串")
 
     explicit: list[tuple[Literal["arg", "env", "stdin"], str, str]] = []
     if arg_session_root is not None:
@@ -507,6 +526,10 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         rest, cur_cwd = unwrap_sudo_tokens(tokens, ctx.cwd)
         return _evaluate_tokens(rest, ctx.next(cwd=cur_cwd))
 
+    if exe == "xargs":
+        rem = unwrap_xargs_tokens(tokens)
+        return _evaluate_tokens(rem, ctx.next())
+
     if exe == "cmd":
         for i, tok in enumerate(tokens[1:], start=1):
             if tok.lower() in {"/c", "/k"}:
@@ -597,6 +620,20 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
     if exe == "loop":
         return _evaluate_loop_cli(tokens, 1, ctx.role)
 
+    if ctx.role == "跟进":
+        if exe in _FOLLOW_FS_WRITE_EXES:
+            return (
+                False,
+                f"跟进会话禁止执行写文件系统命令（{exe}）",
+                "跟进会话严格只读，只允许只读排查命令与 loop record follow",
+            )
+        if exe in {"sed", "perl"} and is_inplace_sed_or_perl(exe, tokens[1:]):
+            return (
+                False,
+                f"跟进会话禁止执行原地修改文件命令（{exe} -i/--in-place）",
+                "跟进会话严格只读，禁止使用 -i/--in-place 修改文件",
+            )
+
     return True, "放行", ""
 
 
@@ -606,10 +643,37 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
     if not cmd_text or not cmd_text.strip():
         return True, "空命令放行", ""
 
+    segments = _split_shell_segments(cmd_text)
+    if ctx.shell != "powershell" and "`" in cmd_text and len(segments) > 1:
+        for inner in extract_command_substitutions(cmd_text, ctx.shell):
+            if any(ch in inner for ch in (";", "|", "&", "\n")):
+                ok, reason, hint = _evaluate_command(inner, ctx.next())
+                if not ok:
+                    return False, reason, hint
+
     cur_ctx = ctx
-    for raw_seg in _split_shell_segments(cmd_text):
+    for raw_seg in segments:
+        for inner in extract_command_substitutions(raw_seg, cur_ctx.shell):
+            ok, reason, hint = _evaluate_command(inner, cur_ctx.next())
+            if not ok:
+                return False, reason, hint
+
+        if cur_ctx.role == "跟进":
+            redir = find_write_redirection(raw_seg, cur_ctx.shell)
+            if redir is not None:
+                return (
+                    False,
+                    f"跟进会话禁止输出重定向写文件（{redir}）",
+                    "跟进会话严格只读，禁止通过重定向写入文件（仅允许 /dev/null、NUL 或文件描述符复制如 2>&1）",
+                )
+
         seg = _deescape_shell_text(raw_seg, cur_ctx.shell)
         if not seg:
+            continue
+        if is_balanced_outer_parens(seg, cur_ctx.shell):
+            ok, reason, hint = _evaluate_command(seg[1:-1].strip(), cur_ctx.next())
+            if not ok:
+                return False, reason, hint
             continue
         if re.match(r"^(?:&|\.)\s*(?:\$|\(\s*\$)", seg):
             return False, "拦截 PowerShell 变量间接调用（& $var / . $var）", "请直接执行明确的只读或授权 loop 命令"

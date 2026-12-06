@@ -9,6 +9,14 @@ import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
+from .guard_git_config import (
+    _is_git_follow_conditional_readonly,
+    _is_readonly_git_config,
+    _split_git_config_key,
+    evaluate_working_git_config_write,
+    extract_env_git_configs,
+    inspect_git_aliases,
+)
 from .guard_http import extract_host_from_url, is_loopback_host
 from .paths import is_windows_style_path
 from .schema import AUTO_CLOSE_RE
@@ -55,17 +63,6 @@ def parse_git_bool(raw: str | None) -> bool | None:
     if low in {"false", "no", "off", "0", ""}:
         return False
     return None
-
-
-def _split_git_config_key(key: str) -> tuple[str, str | None, str] | None:
-    parts = key.strip().split(".")
-    if len(parts) < 2:
-        return None
-    section, var = parts[0].lower(), parts[-1].lower()
-    if not section or not var:
-        return None
-    subsection = ".".join(parts[1:-1]) if len(parts) > 2 else None
-    return section, subsection, var
 
 
 def _join_dir(base: str | None, target: str) -> str:
@@ -536,163 +533,6 @@ def collect_protected_branches(
     return frozenset(branches)
 
 
-def _is_readonly_git_config(args: Sequence[str]) -> bool:
-    write_flags = {
-        "--set", "--add", "--replace-all", "--unset", "--unset-all",
-        "--rename-section", "--remove-section", "-e", "--edit",
-    }
-    ro_flags = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
-    info_flags = {"--show-origin", "--show-scope"}
-    val_opts = {"-f", "--file", "--blob", "--type", "--default", "--value"}
-    write_subcmds = {"set", "unset", "rename-section", "remove-section", "edit"}
-    ro_subcmds = {"get", "list"}
-    has_ro, has_info, positionals, i, end_opts = False, False, [], 0, False
-    first_pre_dd_pos: str | None = None
-    while i < len(args):
-        tok = args[i]
-        if not end_opts and tok == "--":
-            end_opts = True
-            i += 1
-            continue
-        if not end_opts:
-            if tok in write_flags or any(tok.startswith(f"{f}=") for f in write_flags if f.startswith("--")):
-                return False
-            if tok in ro_flags or tok.startswith("--get-"):
-                has_ro = True
-                i += 1
-                continue
-            if tok in info_flags:
-                has_info = True
-                i += 1
-                continue
-            if tok in val_opts:
-                i += 2 if i + 1 < len(args) else 1
-                continue
-            if any(tok.startswith(f"{o}=") for o in val_opts if o.startswith("--")):
-                i += 1
-                continue
-            if tok.startswith("-"):
-                if not tok.startswith("--"):
-                    consumed_next = False
-                    for ci, ch in enumerate(tok[1:], start=1):
-                        if ch == "f":
-                            if ci == len(tok) - 1 and i + 1 < len(args):
-                                consumed_next = True
-                            break
-                        if ch == "e":
-                            return False
-                        if ch == "l":
-                            has_ro = True
-                    i += 2 if consumed_next else 1
-                    continue
-                i += 1
-                continue
-            if first_pre_dd_pos is None:
-                first_pre_dd_pos = tok.lower()
-        positionals.append(tok)
-        i += 1
-    if not has_ro and first_pre_dd_pos in write_subcmds:
-        return False
-    if not has_ro and first_pre_dd_pos in ro_subcmds:
-        return True
-    return has_ro or (has_info and len(positionals) <= 1)
-
-
-def _is_git_follow_conditional_readonly(sub: str, args: Sequence[str]) -> bool:
-    if sub == "branch":
-        write_flags = {
-            "-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy",
-            "--force", "--set-upstream-to", "--unset-upstream", "--edit-description",
-            "--track", "--no-track", "--create-reflog",
-        }
-        value_ro = {"--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
-        is_list, positionals, i = False, [], 0
-        while i < len(args):
-            tok = args[i]
-            if tok == "--":
-                positionals.extend(args[i + 1 :])
-                break
-            if tok in write_flags or any(tok.startswith(f"{f}=") for f in write_flags if f.startswith("--")):
-                return False
-            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-                if any(ch in "dDmMcCf" for ch in tok[1:]):
-                    return False
-                if "l" in tok[1:]:
-                    is_list = True
-                i += 1
-                continue
-            if tok in {"--list", "-l"}:
-                is_list = True
-                i += 1
-                continue
-            if tok in value_ro:
-                i += 2 if i + 1 < len(args) else 1
-                continue
-            if tok.startswith("--"):
-                i += 1
-                continue
-            positionals.append(tok)
-            i += 1
-        return is_list or len(positionals) == 0
-
-    if sub == "tag":
-        if not args:
-            return True
-        write_flags = {
-            "-a", "--annotate", "-s", "--sign", "-u", "--local-user",
-            "-d", "--delete", "-f", "--force", "-m", "--message", "-F", "--file", "-e", "--edit",
-        }
-        has_ro = False
-        for tok in args:
-            if tok in write_flags or any(tok.startswith(f"{f}=") for f in write_flags if f.startswith("--")):
-                return False
-            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-                if any(ch in "asudfmFe" for ch in tok[1:]):
-                    return False
-                if any(ch in "lv" for ch in tok[1:]):
-                    has_ro = True
-            elif tok in {"--list", "--verify"}:
-                has_ro = True
-        return has_ro
-
-    if sub == "remote":
-        if not args:
-            return True
-        non_flags = [t for t in args if not t.startswith("-")]
-        if not non_flags:
-            return all(t in {"-v", "--verbose"} for t in args)
-        return non_flags[0].lower() in {"show", "get-url"}
-
-    if sub == "reflog":
-        reflog_write_subs = {"expire", "delete", "drop"}
-        value_opts = {
-            "-n", "--max-count", "--skip", "--since", "--after",
-            "--until", "--before", "--format", "--pretty", "--grep",
-        }
-        i = 0
-        while i < len(args):
-            tok = args[i]
-            if tok == "--":
-                return True
-            if tok in value_opts:
-                i += 2 if i + 1 < len(args) else 1
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-            return tok.lower() not in reflog_write_subs
-        return True
-
-    if sub == "config":
-        return _is_readonly_git_config(args)
-
-    if sub == "stash":
-        non_flags = [t for t in args if not t.startswith("-")]
-        return bool(non_flags) and non_flags[0].lower() in {"list", "show"}
-
-    return False
-
-
 def _check_dst_branch(dst: str, protected: frozenset[str], *, context_label: str = "") -> tuple[bool, str, str]:
     suffix = f"（{context_label}{dst}）" if context_label else f"（{dst}）"
     if dst.startswith("refs/"):
@@ -786,8 +626,10 @@ def evaluate_git_command(
     extra_protected_branches: Collection[str] | None,
     env_overrides: Mapping[str, str] | None = None,
     effective_env: Mapping[str, str] | None = None,
+    _alias_depth: int = 0,
+    _expanded_aliases: frozenset[str] = frozenset(),
 ) -> tuple[bool, str, str]:
-    """Evaluate a `git` command against role read-only rules, AUTO_CLOSE_RE, and `git push` policy."""
+    """Evaluate a `git` command against role read-only rules, aliases, config writes, AUTO_CLOSE_RE, and `git push` policy."""
     eff_env: Mapping[str, str] | None = (
         effective_env if effective_env is not None else ({**os.environ, **env_overrides} if env_overrides else None)
     )
@@ -796,15 +638,47 @@ def evaluate_git_command(
     )
     if explicit_git_dir is None:
         explicit_git_dir = env_git_dir
+
+    env_source: Mapping[str, str] = os.environ if eff_env is None else eff_env
+    all_configs = [*extract_env_git_configs(env_source), *inline_configs]
+    sub_raw = tokens[sub_idx] if sub_idx < len(tokens) else None
+    alias_ok, alias_reason, alias_hint, expanded = inspect_git_aliases(all_configs, sub_raw)
+    if not alias_ok:
+        return False, alias_reason, alias_hint
     if sub_idx >= len(tokens):
         return True, "放行", ""
 
     sub = tokens[sub_idx].lower()
     sub_args = list(tokens[sub_idx + 1 :])
 
+    if expanded is not None:
+        if _alias_depth >= 4 or sub in _expanded_aliases:
+            return (
+                False,
+                f"拦截循环或过深 Git 别名嵌套（alias.{sub}）",
+                "禁止循环或过深 Git 别名嵌套，请直接执行明确 Git 命令",
+            )
+        return evaluate_git_command(
+            [*tokens[:sub_idx], *expanded, *sub_args],
+            role,
+            effective_cwd=effective_cwd,
+            env_git_dir=env_git_dir,
+            git_context_resolver=git_context_resolver,
+            extra_protected_branches=extra_protected_branches,
+            env_overrides=env_overrides,
+            effective_env=effective_env,
+            _alias_depth=_alias_depth + 1,
+            _expanded_aliases=_expanded_aliases | {sub},
+        )
+
     if role == "跟进":
         if sub not in _GIT_FOLLOW_READONLY_SUBCMDS and not _is_git_follow_conditional_readonly(sub, sub_args):
             return False, f"跟进会话禁止执行写 Git 命令（git {sub}）", "跟进会话只允许只读 Git 查询（status/log/diff/show 等），严禁修改仓库或推送代码"
+
+    if sub == "config" and role in {"阶段", "修复", "复盘", "裁决", None}:
+        ok_cfg, reason_cfg, hint_cfg = evaluate_working_git_config_write(sub_args)
+        if not ok_cfg:
+            return False, reason_cfg, hint_cfg
 
     if sub in {"commit", "tag", "push"} and AUTO_CLOSE_RE.search(" ".join(sub_args)):
         return False, "拦截自动关单关键词（Closes/Fixes/Resolves #n）", "请改用 Loop: <仓>#<号>"

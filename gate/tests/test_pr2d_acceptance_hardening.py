@@ -1,0 +1,461 @@
+"""PR 2D regression tests for all 4 real defect classes from Issue #7 acceptance testing."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop.doctor import _default_tool_probe, check_write_host_yaml_permission  # noqa: E402
+from xxn_lite_loop.guard import GitContext, evaluate_guard_command, resolve_guard_scope  # noqa: E402
+from xxn_lite_loop.guard_shell import extract_command_substitutions  # noqa: E402
+from xxn_lite_loop.paths import active_loop_home  # noqa: E402
+from xxn_lite_loop.schema import ValidationError  # noqa: E402
+from xxn_lite_loop.write_ops import _require_workdir_ctx  # noqa: E402
+
+
+def _static_resolver(ctx: GitContext):
+    def _resolver(repo_dir: str | None, explicit_git_dir: str | None = None, remote_hint: str | None = None) -> GitContext:
+        return ctx
+
+    return _resolver
+
+
+def _run_loop_cli(args: list[str], *, cwd: Path, env: dict[str, str], stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "xxn_lite_loop", *args],
+        cwd=str(cwd),
+        env=env,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+class TestDefect1EmptyLoopHomeWithExplicitSessionRoot(unittest.TestCase):
+    """Defect 1: XXN_LOOP_HOME='' + explicit session root must fail-closed across guard, doctor, and write_ops."""
+
+    def test_guard_doctor_write_ops_fail_closed_on_empty_loop_home_with_session_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            loop_home = root / "loop-home"
+            stage_dir = loop_home / "work" / "o+r-1" / "1#1" / "o+r"
+            outside_dir = root / "outside"
+            fake_home.mkdir()
+            stage_dir.mkdir(parents=True)
+            outside_dir.mkdir()
+
+            base_env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "PYTHONPATH": str(SRC_DIR),
+                "XXN_LOOP_HOME": "",
+                "XXN_LOOP_SESSION_ROOT": str(stage_dir),
+            }
+
+            # 1. resolve_guard_scope raises ValueError for env / arg / stdin explicit session root
+            with self.assertRaisesRegex(ValueError, "XXN_LOOP_HOME"):
+                resolve_guard_scope(cwd=str(outside_dir), env={"XXN_LOOP_HOME": "", "XXN_LOOP_SESSION_ROOT": str(stage_dir)})
+            with self.assertRaisesRegex(ValueError, "XXN_LOOP_HOME"):
+                resolve_guard_scope(cwd=str(outside_dir), arg_session_root=str(stage_dir), env={"XXN_LOOP_HOME": ""})
+            with self.assertRaisesRegex(ValueError, "XXN_LOOP_HOME"):
+                resolve_guard_scope(
+                    cwd=str(outside_dir),
+                    stdin_session_root=str(stage_dir),
+                    stdin_has_session_root=True,
+                    env={"XXN_LOOP_HOME": ""},
+                )
+
+            # 2. Real CLI repro: loop guard returns rc=1 (NOT outside_loop_home=true / rc=0)
+            res_guard = _run_loop_cli(["guard", "--", "git push origin main"], cwd=outside_dir, env=base_env)
+            self.assertEqual(res_guard.returncode, 1, f"stdout={res_guard.stdout!r}\nstderr={res_guard.stderr!r}")
+            self.assertIn("ERROR:", res_guard.stderr)
+            self.assertIn("XXN_LOOP_HOME", res_guard.stderr)
+
+            # Also via --session-root and --stdin-json without env XXN_LOOP_SESSION_ROOT
+            env_no_sr = {k: v for k, v in base_env.items() if k != "XXN_LOOP_SESSION_ROOT"}
+            res_arg = _run_loop_cli(
+                ["guard", "--session-root", str(stage_dir), "--", "git push origin main"],
+                cwd=outside_dir,
+                env=env_no_sr,
+            )
+            self.assertEqual(res_arg.returncode, 1, f"stdout={res_arg.stdout!r}\nstderr={res_arg.stderr!r}")
+            res_stdin = _run_loop_cli(
+                ["guard", "--stdin-json"],
+                cwd=outside_dir,
+                env=env_no_sr,
+                stdin_text=json.dumps({"command": "git push origin main", "session_root": str(stage_dir)}),
+            )
+            self.assertEqual(res_stdin.returncode, 1, f"stdout={res_stdin.stdout!r}\nstderr={res_stdin.stderr!r}")
+
+            # 3. doctor --write-host-yaml fails closed and does NOT write ~/.xxn-loop/host.yaml
+            with self.assertRaisesRegex(ValidationError, "XXN_LOOP_HOME"):
+                check_write_host_yaml_permission(
+                    cwd=str(outside_dir),
+                    env={"XXN_LOOP_HOME": "", "XXN_LOOP_SESSION_ROOT": str(stage_dir)},
+                )
+            res_doc = _run_loop_cli(["doctor", "--write-host-yaml"], cwd=outside_dir, env=base_env)
+            self.assertEqual(res_doc.returncode, 1, f"stdout={res_doc.stdout!r}\nstderr={res_doc.stderr!r}")
+            self.assertIn("XXN_LOOP_HOME", res_doc.stderr)
+            self.assertFalse((fake_home / ".xxn-loop" / "host.yaml").exists())
+
+            # 4. write_ops._require_workdir_ctx fails closed even if cwd is inside default ~/.xxn-loop/roles/搭档
+            default_partner = fake_home / ".xxn-loop" / "roles" / "搭档"
+            default_partner.mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(fake_home), "XXN_LOOP_HOME": "", "XXN_LOOP_SESSION_ROOT": str(stage_dir)},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(ValidationError, "XXN_LOOP_HOME"):
+                    _require_workdir_ctx(str(default_partner))
+
+            # 5. Preserved contracts:
+            # (a) XXN_LOOP_HOME="" without explicit session root still falls back to ~/.xxn-loop
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home), "XXN_LOOP_HOME": ""}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                self.assertTrue(active_loop_home().endswith(".xxn-loop"))
+                scope_fallback = resolve_guard_scope(cwd=str(outside_dir))
+                self.assertTrue(scope_fallback.outside_loop_home)
+            # (b) Normal XXN_LOOP_HOME with stdin.session_root=outside_dir still allows outside_loop_home
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(loop_home)}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                scope_out = resolve_guard_scope(
+                    cwd=str(stage_dir),
+                    stdin_session_root=str(outside_dir),
+                    stdin_has_session_root=True,
+                )
+                self.assertTrue(scope_out.outside_loop_home)
+
+
+class TestDefect2GuardWrappersAliasesAndGitConfig(unittest.TestCase):
+    """Defect 2: command substitutions, xargs unwrapping, git aliases, and working-session git config writes."""
+
+    def setUp(self) -> None:
+        self.safe_ctx = _static_resolver(
+            GitContext(is_git_repo=True, current_branch="loopwork/team+api-1-1", remote="origin")
+        )
+
+    def test_2a_extract_command_substitutions_and_guard_blocking(self) -> None:
+        self.assertEqual(extract_command_substitutions("echo '$(git push origin main)'", "posix"), [])
+        self.assertEqual(extract_command_substitutions("echo '$(git push origin main)'", "powershell"), [])
+        self.assertEqual(extract_command_substitutions("echo '`git push origin main`'", "posix"), [])
+        self.assertEqual(extract_command_substitutions('echo "\\$(git push origin main)"', "posix"), [])
+        self.assertEqual(extract_command_substitutions("echo $((1 + 2))", "posix"), [])
+        self.assertEqual(extract_command_substitutions("echo $(( $(git push origin main) + 1 ))", "posix"), ["git push origin main"])
+        self.assertEqual(extract_command_substitutions('printf "%s" "$(git push origin main)"', "posix"), ["git push origin main"])
+        self.assertEqual(extract_command_substitutions("echo `git push origin main`", "posix"), ["git push origin main"])
+        self.assertEqual(extract_command_substitutions("echo `git push origin main`", "powershell"), [])
+
+        blocked_cmds = [
+            ('printf "%s" "$(git push origin main)"', "auto"),
+            ("echo `git push origin main`", "auto"),
+            ("echo $(echo hi; git push origin main)", "auto"),
+            ("echo `echo hi; git push origin main`", "auto"),
+            ('echo "$(echo "$(git push origin main)")"', "auto"),
+            ("echo $(( $(git push origin main) + 1 ))", "auto"),
+            ("echo $((git push origin main); echo ok)", "auto"),
+            ('Write-Output "$(git push origin main)"', "powershell"),
+        ]
+        for cmd, sh in blocked_cmds:
+            with self.subTest(blocked=cmd, shell=sh):
+                ok, reason, _ = evaluate_guard_command(cmd, role="阶段", shell=sh, git_context_resolver=self.safe_ctx)
+                self.assertFalse(ok, f"Must block {cmd!r}, got ok={ok}, reason={reason}")
+
+        allowed_cmds = [
+            ("echo '$(git push origin main)'", "auto"),
+            ("echo '`git push origin main`'", "auto"),
+            ('echo "\\$(git push origin main)"', "auto"),
+            ("echo $((1 + 2))", "auto"),
+            ('printf "%s" "$(git status)"', "auto"),
+            ("echo '$(git push origin main)'", "powershell"),
+        ]
+        for cmd, sh in allowed_cmds:
+            with self.subTest(allowed=cmd, shell=sh):
+                ok, reason, _ = evaluate_guard_command(cmd, role="阶段", shell=sh, git_context_resolver=self.safe_ctx)
+                self.assertTrue(ok, f"Must allow {cmd!r}, got reason={reason}")
+
+    def test_2b_xargs_unwrapping(self) -> None:
+        blocked = [
+            "printf x | xargs -I{} git push origin main",
+            "printf x | xargs -I {} git push origin main",
+            "printf x | xargs -0 -n 1 sh -c 'git push origin main'",
+            "printf x | xargs -0n1 -P4 --no-run-if-empty git push --force origin loopwork/a",
+            "printf x | xargs --replace={} --max-args=1 --max-procs 2 -- git push origin main",
+            "printf x | xargs -a list.txt -d '\\n' -E EOF -L 1 -s 1024 -J {} -R 1 -S 255 gh pr merge 1",
+            "printf x | xargs --arg-file=list.txt --delimiter=x --eof=EOF --max-lines=1 --max-chars=1024 --process-slot-var=SLOT git push origin main",
+        ]
+        for cmd in blocked:
+            with self.subTest(blocked=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="阶段", git_context_resolver=self.safe_ctx)
+                self.assertFalse(ok, f"Must block {cmd!r}, got reason={reason}")
+
+        allowed = [
+            "printf a | xargs echo",
+            "printf a | xargs -0 -r -t -p -x -o echo",
+            "printf a | xargs --null --no-run-if-empty --verbose --interactive --exit --open-tty echo",
+            "printf a | xargs",
+            "printf a | xargs -I{} git status",
+        ]
+        for cmd in allowed:
+            with self.subTest(allowed=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="阶段", git_context_resolver=self.safe_ctx)
+                self.assertTrue(ok, f"Must allow {cmd!r}, got reason={reason}")
+
+    def test_2c_git_aliases_inline_and_env(self) -> None:
+        blocked_cases = [
+            ("阶段", "git -c alias.ship='!git push origin main' ship"),
+            ("阶段", "git -c alias.ship='   !git push origin main' ship"),
+            ("阶段", "git -c alias.ship='!echo hi' status"),
+            ("跟进", "git -c alias.ship='!touch /tmp/x' ship"),
+            ("阶段", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ship GIT_CONFIG_VALUE_0='!git push origin main' git ship"),
+            ("阶段", "GIT_CONFIG_KEY_0=alias.ship GIT_CONFIG_VALUE_0='!git push origin main' git ship"),
+            ("阶段", "GIT_CONFIG_PARAMETERS=\"'alias.ship=!git push origin main'\" git ship"),
+            ("阶段", "git -c alias.ship='push origin main' ship"),
+            ("阶段", "git -c alias.p='push origin' p main"),
+            ("阶段", "git -c alias.p='push --force' p origin loopwork/a"),
+            ("阶段", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push origin main' git p"),
+            ("阶段", "GIT_CONFIG_PARAMETERS=\"'alias.p=push origin main'\" git p"),
+            ("阶段", "git -c alias.a='b main' -c alias.b='push origin' a"),
+            ("阶段", "git -c alias.loop='loop' loop"),
+            ("阶段", "git -c alias.push='status' push origin main"),
+            ("跟进", "git -c alias.cm='commit -m hi' cm"),
+        ]
+        for role, cmd in blocked_cases:
+            with self.subTest(role=role, blocked=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role=role, git_context_resolver=self.safe_ctx)
+                self.assertFalse(ok, f"Must block ({role}) {cmd!r}, got reason={reason}")
+
+        allowed_cases = [
+            ("阶段", "git -c alias.st='status' st"),
+            ("跟进", "git -c alias.st='status' st"),
+            ("阶段", "git -c alias.ship='push origin HEAD:loopwork/ok' ship"),
+        ]
+        for role, cmd in allowed_cases:
+            with self.subTest(role=role, allowed=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role=role, git_context_resolver=self.safe_ctx)
+                self.assertTrue(ok, f"Must allow ({role}) {cmd!r}, got reason={reason}")
+
+    def test_2d_working_session_git_config_write_protection(self) -> None:
+        blocked_cmds = [
+            "git config --global user.name evil",
+            "git config --system user.name evil",
+            "git config -f /tmp/x user.name evil",
+            "git config -f/tmp/x user.name evil",
+            "git config --file /tmp/x user.name evil",
+            "git config --file=/tmp/x user.name evil",
+            "git config core.hooksPath /tmp/nohooks",
+            "git config CORE.HOOKSPATH /tmp/nohooks",
+            "git config core.sshCommand 'ssh -o ProxyCommand=evil'",
+            "git config core.fsmonitor /tmp/evil",
+            "git config alias.ship '!git push origin main'",
+            "git config include.path /tmp/evil",
+            "git config includeIf.gitdir:/tmp/.path /tmp/evil",
+            "git config remote.origin.push HEAD:main",
+            "git config remote.origin.mirror true",
+            "git config push.default matching",
+            "git config push.followTags true",
+            "git config set core.hooksPath /tmp/nohooks",
+            "git config --add remote.origin.push HEAD:main",
+            "git config --unset push.followTags",
+            "git config --type bool push.followTags true",
+        ]
+        for role in ("阶段", "修复", "复盘", "裁决"):
+            for cmd in blocked_cmds:
+                with self.subTest(role=role, blocked=cmd):
+                    ok, reason, _ = evaluate_guard_command(cmd, role=role, git_context_resolver=self.safe_ctx)
+                    self.assertFalse(ok, f"Must block ({role}) {cmd!r}, got reason={reason}")
+
+        allowed_cmds = [
+            "git config --get user.name",
+            "git config --get core.hooksPath",
+            "git config --global --get user.name",
+            "git config -f /tmp/x --list",
+            "git config --list",
+            "git config user.name 'Alice'",
+            "git config --local user.email 'alice@example.com'",
+        ]
+        for role in ("阶段", "修复", "复盘", "裁决"):
+            for cmd in allowed_cmds:
+                with self.subTest(role=role, allowed=cmd):
+                    ok, reason, _ = evaluate_guard_command(cmd, role=role, git_context_resolver=self.safe_ctx)
+                    self.assertTrue(ok, f"Must allow ({role}) {cmd!r}, got reason={reason}")
+
+
+class TestDefect3FollowSessionReadonlyFilesystemAndRedirects(unittest.TestCase):
+    """Defect 3: 跟进 session must block shell output redirections and filesystem write commands while allowing read-only inspection."""
+
+    def test_follow_redirections_blocked_and_safe_sinks_allowed(self) -> None:
+        blocked = [
+            ("echo hi > out.txt", "auto"),
+            ("echo hi >> out.txt", "auto"),
+            ("echo hi >| out.txt", "auto"),
+            ("echo hi <> out.txt", "auto"),
+            ("echo hi &> out.txt", "auto"),
+            ("echo hi &>> out.txt", "auto"),
+            ("echo hi 1> out.txt", "auto"),
+            ("echo hi 2> err.txt", "auto"),
+            ("echo hi >& out.txt", "auto"),
+            ("echo hi &> 1", "auto"),
+            ("echo $(echo hi > out.txt)", "auto"),
+            ("sh -c 'echo hi > out.txt'", "auto"),
+            ("git status > /dev/null > leak.txt", "auto"),
+        ]
+        for cmd, sh in blocked:
+            with self.subTest(blocked=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=sh)
+                self.assertFalse(ok, f"Follow must block {cmd!r}, got reason={reason}")
+
+        allowed = [
+            ("git status > /dev/null", "auto"),
+            ("git status 2>/dev/null", "auto"),
+            ("git status 1> /dev/null 2>&1", "auto"),
+            ("git log 2>&1 | head -n 5", "auto"),
+            ("echo hi >&2", "auto"),
+            ("echo hi 2>&-", "auto"),
+            ("git status > NUL", "auto"),
+            ("git status 2>NUL", "auto"),
+            ("echo 'a > b'", "auto"),
+            ('echo "a > b"', "auto"),
+            ("grep 'foo > bar' README.md", "auto"),
+            ('loop record follow --issue a/b#1 --summary "a > b"', "auto"),
+            ("cat < README.md", "auto"),
+        ]
+        for cmd, sh in allowed:
+            with self.subTest(allowed=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=sh)
+                self.assertTrue(ok, f"Follow must allow {cmd!r}, got reason={reason}")
+
+    def test_follow_filesystem_write_commands_blocked_and_readonly_allowed(self) -> None:
+        blocked_fs_cmds = [
+            "touch acceptance-follow-marker",
+            "rm -f a.txt",
+            "rmdir empty_dir",
+            "mv a b",
+            "cp a b",
+            "mkdir newdir",
+            "chmod +x run.sh",
+            "chown root a",
+            "chgrp staff a",
+            "ln -s a b",
+            "dd if=/dev/zero of=out bs=1 count=1",
+            "truncate -s 0 a.txt",
+            "echo hi | tee out.txt",
+            "install -m 755 a b",
+            "patch -p1 < fix.diff",
+            "mktemp",
+            "Set-Content -Path a.txt -Value hi",
+            "Add-Content a.txt hi",
+            "echo hi | Out-File a.txt",
+            "New-Item -ItemType File a.txt",
+            "Remove-Item a.txt",
+            "Move-Item a.txt b.txt",
+            "Copy-Item a.txt b.txt",
+            "Clear-Content a.txt",
+            "Rename-Item a.txt b.txt",
+            "sed -i 's/a/b/' file.txt",
+            "sed -i.bak 's/a/b/' file.txt",
+            "sed -ni 's/a/b/p' file.txt",
+            "sed --in-place 's/a/b/' file.txt",
+            "sed --in-place=.bak 's/a/b/' file.txt",
+            "perl -i -pe 's/a/b/' file.txt",
+            "perl -pi -e 's/a/b/' file.txt",
+            "perl -i.bak -pe 's/a/b/' file.txt",
+            "perl --in-place -pe 's/a/b/' file.txt",
+            "env touch wrapped.txt",
+            "printf x | xargs rm",
+            "echo $(touch sub.txt)",
+        ]
+        for cmd in blocked_fs_cmds:
+            with self.subTest(blocked=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进")
+                self.assertFalse(ok, f"Follow must block {cmd!r}, got reason={reason}")
+
+        allowed_ro_cmds = [
+            "ls -la",
+            "cat README.md",
+            "head -n 20 README.md",
+            "tail -n 20 README.md",
+            "rg pattern src/",
+            "grep -rn pattern src/",
+            "wc -l README.md",
+            "diff a.txt b.txt",
+            "echo hello",
+            "printf '%s\\n' hello",
+            "sed -n '1,10p' file.txt",
+            "sed -e 's/foo/bar/i' file.txt",
+            "perl -e 'print 1'",
+            "perl -I/tmp/dir -e 'print 1'",
+            "perl -pe 's/a/b/i' file.txt",
+            "git log -n 5",
+            "git diff HEAD~1",
+            "git show HEAD",
+            "git status",
+            "gh pr view 1",
+            "glab mr list",
+            "curl -s https://example.com",
+            "loop status",
+            "loop where",
+            "loop doctor",
+            "loop record follow --issue a/b#1 --summary ok",
+        ]
+        for cmd in allowed_ro_cmds:
+            with self.subTest(allowed=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进")
+                self.assertTrue(ok, f"Follow must allow {cmd!r}, got reason={reason}")
+
+        # Working session (阶段) must still allow normal filesystem writes & redirects
+        for cmd in ("touch marker.txt", "echo hi > out.txt", "sed -i 's/a/b/' file.txt"):
+            with self.subTest(stage_allowed=cmd):
+                ok, reason, _ = evaluate_guard_command(cmd, role="阶段")
+                self.assertTrue(ok, f"Stage must still allow {cmd!r}, got reason={reason}")
+
+
+class TestDefect4DoctorToolProbeEnv(unittest.TestCase):
+    """Defect 4: _default_tool_probe disables gh/glab update notifiers & prompts to prevent Windows CI hangs."""
+
+    def test_default_tool_probe_sets_non_interactive_no_update_env(self) -> None:
+        captured: dict[str, object] = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("xxn_lite_loop.doctor.shutil.which", return_value="/usr/bin/gh"):
+            with mock.patch("xxn_lite_loop.doctor.subprocess.run", side_effect=_fake_run):
+                self.assertTrue(_default_tool_probe("gh"))
+
+        self.assertEqual(captured["cmd"], ["/usr/bin/gh", "--version"])
+        kwargs = captured["kwargs"]
+        assert isinstance(kwargs, dict)
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["timeout"], 10)
+        self.assertFalse(kwargs["check"])
+        probe_env = kwargs["env"]
+        assert isinstance(probe_env, dict)
+        self.assertEqual(probe_env["GH_NO_UPDATE_NOTIFIER"], "1")
+        self.assertEqual(probe_env["GH_NO_EXTENSION_UPDATE_NOTIFIER"], "1")
+        self.assertEqual(probe_env["GH_PROMPT_DISABLED"], "1")
+        self.assertEqual(probe_env["GLAB_CHECK_UPDATE"], "false")
+        self.assertEqual(probe_env["GIT_TERMINAL_PROMPT"], "0")
+
+
+if __name__ == "__main__":
+    unittest.main()

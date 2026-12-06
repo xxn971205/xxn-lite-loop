@@ -32,10 +32,81 @@ _SUDO_VALUE_OPTS = frozenset({
     "-T", "--command-timeout", "-U", "--other-user", "-R", "--chroot", "-D", "--chdir",
 })
 _LOOP_PY_MODULES = frozenset({"xxn_lite_loop", "xxn_lite_loop.cli", "xxn_lite_loop.loop"})
+_XARGS_SHORT_VAL_OPTS = frozenset({"I", "L", "n", "P", "s", "E", "e", "d", "a", "J", "R", "S"})
+_XARGS_SHORT_BOOL_OPTS = frozenset({"0", "r", "t", "p", "x", "o"})
+_XARGS_LONG_VAL_OPTS = frozenset({
+    "--replace", "--max-args", "--max-lines", "--max-procs", "--max-chars",
+    "--eof", "--delimiter", "--arg-file", "--process-slot-var",
+})
+_XARGS_LONG_BOOL_OPTS = frozenset({
+    "--null", "--no-run-if-empty", "--verbose", "--interactive", "--exit", "--open-tty",
+})
+
+
+def _scan_paren_body(text: str, start: int, shell: str = "auto", *, _depth: int = 0) -> int | None:
+    """Return index of the matching `)` for an opening `(` right before `start`, or None if unclosed."""
+    if _depth >= 32:
+        return None
+    depth = 1
+    quote: str | None = None
+    i, n = start, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                if shell == "powershell" and i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if shell != "powershell" and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if shell == "powershell" and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                nested_end = _scan_paren_body(text, i + 2, shell, _depth=_depth + 1)
+                if nested_end is not None:
+                    i = nested_end + 1
+                    continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if shell != "powershell" and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if shell == "powershell" and ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+            i += 1
+            continue
+        i += 1
+    return None
+
+
+def is_balanced_outer_parens(seg: str, shell: str = "auto") -> bool:
+    """Return True if `seg` is wrapped by a single matching `(...)` pair."""
+    return len(seg) >= 2 and seg[0] == "(" and seg[-1] == ")" and _scan_paren_body(seg, 1, shell) == len(seg) - 1
 
 
 def _split_shell_segments(cmd_text: str) -> list[str]:
-    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines."""
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`)."""
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
     segments: list[str] = []
     buf: list[str] = []
@@ -44,6 +115,12 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
     while i < n:
         ch = normalized[i]
         if in_quote:
+            if in_quote == '"' and ch == "$" and i + 1 < n and normalized[i + 1] == "(":
+                end = _scan_paren_body(normalized, i + 2, "auto")
+                if end is not None:
+                    buf.append(normalized[i : end + 1])
+                    i = end + 1
+                    continue
             buf.append(ch)
             if ch == in_quote:
                 in_quote = None
@@ -52,6 +129,12 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
                 i += 1
             i += 1
             continue
+        if ch == "$" and i + 1 < n and normalized[i + 1] == "(":
+            end = _scan_paren_body(normalized, i + 2, "auto")
+            if end is not None:
+                buf.append(normalized[i : end + 1])
+                i = end + 1
+                continue
         if ch in ('"', "'"):
             in_quote = ch
             buf.append(ch)
@@ -84,6 +167,89 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
     if tail:
         segments.append(tail)
     return segments
+
+
+def extract_command_substitutions(text: str, shell: str = "auto") -> list[str]:
+    """Extract executable `$(...)` and POSIX backtick substitutions, ignoring single-quoted literals."""
+    results: list[str] = []
+    in_quote: str | None = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote == "'":
+            if ch == "'":
+                if shell == "powershell" and i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if in_quote == '"':
+            if shell != "powershell" and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if shell == "powershell" and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+                i += 1
+                continue
+        else:
+            if shell != "powershell" and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if shell == "powershell" and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+                i += 1
+                continue
+
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            outer_end = _scan_paren_body(text, i + 2, shell)
+            if outer_end is not None:
+                if i + 2 < outer_end and text[i + 2] == "(":
+                    inner_end = _scan_paren_body(text, i + 3, shell)
+                    if inner_end == outer_end - 1:
+                        results.extend(extract_command_substitutions(text[i + 3 : inner_end], shell))
+                        i = outer_end + 1
+                        continue
+                body = text[i + 2 : outer_end].strip()
+                if body:
+                    results.append(body)
+                i = outer_end + 1
+                continue
+
+        if shell != "powershell" and ch == "`":
+            j = i + 1
+            buf: list[str] = []
+            closed = False
+            while j < n:
+                c = text[j]
+                if c == "\\" and j + 1 < n:
+                    nxt = text[j + 1]
+                    if nxt in ("`", "$", "\\") or (in_quote == '"' and nxt == '"'):
+                        buf.append(nxt)
+                    else:
+                        buf.append("\\")
+                        buf.append(nxt)
+                    j += 2
+                    continue
+                if c == "`":
+                    closed = True
+                    break
+                buf.append(c)
+                j += 1
+            if closed:
+                body = "".join(buf).strip()
+                if body:
+                    results.append(body)
+                i = j + 1
+                continue
+        i += 1
+    return results
 
 
 def _deescape_shell_text(seg: str, shell: str) -> str:
@@ -517,3 +683,234 @@ def find_python_loop_sub_idx(tokens: Sequence[str]) -> int | None:
 
 def is_python_exe(exe: str) -> bool:
     return bool(_PYTHON_EXE_RE.match(exe))
+
+
+def unwrap_xargs_tokens(tokens: Sequence[str]) -> list[str]:
+    """Skip `xargs` own options and return the wrapped command tokens."""
+    j, n = 1, len(tokens)
+    while j < n:
+        tok = tokens[j]
+        if tok == "--":
+            j += 1
+            break
+        if tok in _XARGS_LONG_VAL_OPTS:
+            j += 2 if j + 1 < n else 1
+            continue
+        if any(tok.startswith(f"{opt}=") for opt in _XARGS_LONG_VAL_OPTS):
+            j += 1
+            continue
+        if tok in _XARGS_LONG_BOOL_OPTS:
+            j += 1
+            continue
+        if tok.startswith("--"):
+            j += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            consumed_next = False
+            for ci, ch in enumerate(tok[1:], start=1):
+                if ch in _XARGS_SHORT_VAL_OPTS:
+                    if ci == len(tok) - 1 and j + 1 < n:
+                        consumed_next = True
+                    break
+                if ch in _XARGS_SHORT_BOOL_OPTS:
+                    continue
+                break
+            j += 2 if consumed_next else 1
+            continue
+        break
+    return list(tokens[j:])
+
+
+def _read_redir_target(seg: str, pos: int, shell: str) -> tuple[str, int]:
+    n = len(seg)
+    while pos < n and seg[pos] in (" ", "\t"):
+        pos += 1
+    buf: list[str] = []
+    quote: str | None = None
+    while pos < n:
+        ch = seg[pos]
+        if quote:
+            if quote == '"' and shell != "powershell" and ch == "\\" and pos + 1 < n:
+                buf.append(seg[pos + 1])
+                pos += 2
+                continue
+            if ch == quote:
+                quote = None
+                pos += 1
+                continue
+            buf.append(ch)
+            pos += 1
+            continue
+        if ch in (" ", "\t", "\n", ";", "|", "&", "<", ">", "(", ")"):
+            break
+        if ch in ('"', "'"):
+            quote = ch
+            pos += 1
+            continue
+        if shell != "powershell" and ch == "\\" and pos + 1 < n:
+            buf.append(seg[pos + 1])
+            pos += 2
+            continue
+        buf.append(ch)
+        pos += 1
+    return "".join(buf), pos
+
+
+def _is_safe_null_target(target: str, shell: str) -> bool:
+    if not target:
+        return False
+    low = target.lower()
+    if low in {"/dev/null", "nul", "nul:"}:
+        return True
+    if shell == "powershell" and low == "$null":
+        return True
+    return False
+
+
+def find_write_redirection(seg: str, shell: str = "auto") -> str | None:
+    """Detect unquoted shell output redirections (`>`, `>>`, `>|`, `<>`, `&>`, `1>`, `2>`) except null sinks and fd dups."""
+    quote: str | None = None
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                if shell == "powershell" and i + 1 < n and seg[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if shell != "powershell" and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if shell == "powershell" and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and seg[i + 1] == "(":
+                end = _scan_paren_body(seg, i + 2, shell)
+                if end is not None:
+                    i = end + 1
+                    continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+
+        if shell != "powershell" and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if shell in ("powershell", "auto") and ch == "`" and i + 1 < n and seg[i + 1] in (">", "<"):
+            i += 2
+            continue
+        if shell in ("cmd", "auto") and ch == "^" and i + 1 < n and seg[i + 1] in (">", "<"):
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and seg[i + 1] == "(":
+            end = _scan_paren_body(seg, i + 2, shell)
+            if end is not None:
+                i = end + 1
+                continue
+
+        op: str | None = None
+        op_end = i
+        if ch == "<":
+            if i + 1 < n and seg[i + 1] == ">":
+                op, op_end = "<>", i + 2
+            elif i + 1 < n and seg[i + 1] == "<":
+                i += 3 if (i + 2 < n and seg[i + 2] == "<") else 2
+                continue
+            else:
+                i += 1
+                continue
+        elif ch == "&" and i + 1 < n and seg[i + 1] == ">":
+            if i + 2 < n and seg[i + 2] == ">":
+                op, op_end = "&>>", i + 3
+            else:
+                op, op_end = "&>", i + 2
+        elif ch == ">":
+            if i + 1 < n and seg[i + 1] == ">":
+                op, op_end = ">>", i + 2
+            elif i + 1 < n and seg[i + 1] == "|":
+                op, op_end = ">|", i + 2
+            elif i + 1 < n and seg[i + 1] == "&":
+                op, op_end = ">&", i + 2
+            else:
+                op, op_end = ">", i + 1
+
+        if op is not None:
+            target, next_i = _read_redir_target(seg, op_end, shell)
+            if op == ">&" and (target == "-" or target.isdigit()):
+                i = next_i
+                continue
+            if _is_safe_null_target(target, shell):
+                i = next_i
+                continue
+            return f"{op} {target}".strip()
+        i += 1
+    return None
+
+
+def is_inplace_sed_or_perl(exe: str, args: Sequence[str]) -> bool:
+    """Return True if `sed` or `perl` is invoked with `-i` / `--in-place`."""
+    if exe == "sed":
+        val_long = {"--expression", "--file"}
+        val_short = {"e", "f"}
+        i, n = 0, len(args)
+        while i < n:
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok == "--in-place" or tok.startswith("--in-place="):
+                return True
+            if tok in val_long:
+                i += 2 if i + 1 < n else 1
+                continue
+            if any(tok.startswith(f"{o}=") for o in val_long):
+                i += 1
+                continue
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                consumed_next = False
+                for ci, ch in enumerate(tok[1:], start=1):
+                    if ch == "i":
+                        return True
+                    if ch in val_short:
+                        if ci == len(tok) - 1 and i + 1 < n:
+                            consumed_next = True
+                        break
+                i += 2 if consumed_next else 1
+                continue
+            i += 1
+        return False
+
+    if exe == "perl":
+        val_short = {"e", "E", "I", "M", "m", "F", "0", "x", "d", "D"}
+        i, n = 0, len(args)
+        while i < n:
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok == "--in-place" or tok.startswith("--in-place="):
+                return True
+            if not tok.startswith("-") or tok == "-":
+                break
+            if tok.startswith("--"):
+                i += 1
+                continue
+            consumed_next = False
+            for ci, ch in enumerate(tok[1:], start=1):
+                if ch == "i":
+                    return True
+                if ch in val_short:
+                    if ci == len(tok) - 1 and i + 1 < n:
+                        consumed_next = True
+                    break
+            i += 2 if consumed_next else 1
+        return False
+
+    return False
