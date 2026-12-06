@@ -39,7 +39,6 @@ from .write_log import (
     WriteLogCorruptedError,
     WriteLogStore,
     find_verified_duplicate_cids,
-    load_write_log_entries,
 )
 from .write_ops import (
     CommitStageError,
@@ -504,10 +503,10 @@ def cmd_close(
                 return 0
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
-        with wl_store.write_session():
-            if report.pending_duplicates:
-                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+        if report.pending_duplicates:
+            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
+        with wl_store.write_session():
             cur = current_stage_obj(folded)
             at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
             fields = {
@@ -699,7 +698,9 @@ def cmd_patrol(
 
     if args.issue:
         iss = forge.get_issue(args.issue)
-        target_refs = [args.issue] if issue_visible_to_owner(iss, owner) else []
+        target_refs = (
+            [str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")] if issue_visible_to_owner(iss, owner) else []
+        )
     else:
         target_refs = [
             str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
@@ -783,7 +784,7 @@ def cmd_patrol(
             iss = forge.get_issue(issue_ref)
             if not issue_visible_to_owner(iss, owner):
                 continue
-            wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+            wl_entries = wl_store.load_all_entries()
             dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
             iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
             intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))

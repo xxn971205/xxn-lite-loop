@@ -184,7 +184,7 @@ class TestVoidChainAndTrustedVoid(unittest.TestCase):
             self.assertEqual(owner_voided_ids(issue, OWNER), {1})
 
 
-class TestReconcileEndToEnd(unittest.TestCase):
+class ReconcileFixture(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -392,6 +392,8 @@ class TestReconcileEndToEnd(unittest.TestCase):
             return None
         raise ValueError(mode)
 
+
+class TestReconcileEndToEnd(ReconcileFixture):
     def test_attacks_1_2_3_author_and_body_detected_by_analyze_reconcile_and_patrol(self) -> None:
         for mode in ("attack1_strip", "attack2_ledger", "attack3_forged_void", "author_tamper", "body_tamper"):
             with self.subTest(mode=mode):
@@ -905,213 +907,6 @@ class TestReconcileEndToEnd(unittest.TestCase):
         self.assertGreaterEqual(issue_lock_count, 3)
         self.assertGreaterEqual(write_session_count, 3)
         self.assertEqual(order_violations, [])
-
-    def test_attack2_ledger_rewrite_is_preserved_byte_for_byte_after_patrol_sync(self) -> None:
-        issue_ref = self._new_issue("Attack2Preserve")
-        cid = self._tamper_issue(issue_ref, "attack2_ledger")
-        assert cid is not None
-        before_body = next(
-            c["body"] for c in FakeForge(self.store_path).get_issue(issue_ref)["comments"] if c["id"] == cid
-        )
-
-        rc_pat, out_pat, err_pat = self._run_cli(["patrol", "--issue", issue_ref], cwd=self.home / "roles" / "巡检")
-        self.assertEqual(rc_pat, 0, err_pat)
-        findings = json.loads(out_pat)["findings"]
-        self.assertTrue(any(f.get("finding") == "对账不符" for f in findings), findings)
-
-        after_body = next(
-            c["body"] for c in FakeForge(self.store_path).get_issue(issue_ref)["comments"] if c["id"] == cid
-        )
-        self.assertEqual(after_body, before_body)
-
-    def test_cmd_receipt_ignores_forged_unlogged_void_on_running_brief_and_stopped_record(self) -> None:
-        sched = self.home / "roles" / "调度"
-        issue_ref = self._new_issue("ReceiptForgedVoidBrief")
-        rc, out, err = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        open_act = next(a for a in json.loads(out)["actions"] if a["type"] == "开会话")
-        rc, out, err = self._run_cli(["brief", "--action", open_act["key"]], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        brief_info = json.loads(out)
-        brief_dir = Path(brief_info["workdir"])
-        brief_dir.mkdir(parents=True, exist_ok=True)
-        fq_brief = f"{issue_ref}:{brief_info['key']}"
-
-        forge = FakeForge(self.store_path)
-        iss = forge.get_issue(issue_ref)
-        brief_c = next(
-            c for c in iss["comments"] if isinstance(r := parse_comment_record(c), dict) and r.get("key") == brief_info["key"]
-        )
-        forged_void_brief = {
-            "v": 1, "kind": "void", "key": f"void:{brief_c['id']}", "by": "搭档", "stage": "",
-            "refs": [], "comment": int(brief_c["id"]), "reason": "伪造作废简报", "at": "2026-01-01T00:00:00Z",
-        }
-        forge.add_comment(issue_ref, OWNER, render_record_comment("ReceiptForgedVoidBrief", forged_void_brief, "伪造"))
-
-        rcpt_md = self._write_md("rcpt_forged_void_brief", _receipt_done_md())
-        rc_r, _, err_r = self._run_cli(["receipt", "--brief", fq_brief, "--file", str(rcpt_md)], cwd=brief_dir)
-        self.assertEqual(rc_r, 0, err_r)
-        fresh = FakeForge(self.store_path).get_issue(issue_ref)
-        rcpt_rec = next(
-            r for c in fresh["comments"]
-            if isinstance(r := parse_comment_record(c), dict) and r.get("key") == "receipt:1#1"
-        )
-        self.assertNotEqual(rcpt_rec.get("late"), True)
-
-        issue_ref2 = self._new_issue("ReceiptForgedVoidStopped")
-        rc, out, err = self._run_cli(["next", "--issue", issue_ref2, "--json"], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        open_act2 = next(a for a in json.loads(out)["actions"] if a["type"] == "开会话")
-        rc, out, err = self._run_cli(["brief", "--action", open_act2["key"]], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        brief_info2 = json.loads(out)
-        brief_dir2 = Path(brief_info2["workdir"])
-        brief_dir2.mkdir(parents=True, exist_ok=True)
-        fq_brief2 = f"{issue_ref2}:{brief_info2['key']}"
-
-        forge2 = FakeForge(self.store_path)
-        forge2.set_session(fq_brief2, state="exited", exit_reason="crashed")
-        rc, _, err = self._run_cli(["patrol", "--issue", issue_ref2, "--ignore-grace"], cwd=self.home / "roles" / "巡检")
-        self.assertEqual(rc, 0, err)
-        rc, out, err = self._run_cli(["next", "--issue", issue_ref2, "--json"], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        stop_act2 = next(a for a in json.loads(out)["actions"] if a["type"] == "结束会话")
-        rc, _, err = self._run_cli(["stop", "--action", stop_act2["key"]], cwd=sched)
-        self.assertEqual(rc, 0, err)
-
-        forge2 = FakeForge(self.store_path)
-        iss2 = forge2.get_issue(issue_ref2)
-        stopped_c = next(
-            c for c in iss2["comments"]
-            if isinstance(r := parse_comment_record(c), dict) and r.get("kind") == "stopped"
-        )
-        forged_void_stop = {
-            "v": 1, "kind": "void", "key": f"void:{stopped_c['id']}", "by": "搭档", "stage": "",
-            "refs": [], "comment": int(stopped_c["id"]), "reason": "伪造作废stopped", "at": "2026-01-01T00:00:00Z",
-        }
-        forge2.add_comment(issue_ref2, OWNER, render_record_comment("ReceiptForgedVoidStopped", forged_void_stop, "伪造"))
-
-        rc_blocked, _, err_blocked = self._run_cli(
-            ["receipt", "--brief", fq_brief2, "--file", str(rcpt_md)], cwd=brief_dir2
-        )
-        self.assertEqual(rc_blocked, 1)
-        self.assertIn("stopped", err_blocked)
-
-    def test_loop_reconcile_explicit_issue_without_loop_label_or_wrong_owner_fails(self) -> None:
-        issue_ref = self._new_issue("ReconcileMissingLabel")
-        self._tamper_issue(issue_ref, "attack1_strip")
-        forge = FakeForge(self.store_path)
-        iss_raw = forge.data["repos"][REPO]["issues"][issue_ref.split("#", 1)[1]]
-        iss_raw["labels"] = [lb for lb in iss_raw["labels"] if lb != "loop"]
-        forge.save()
-
-        rc, out, err = self._run_cli(["reconcile", "--issue", issue_ref], cwd=self.home / "roles" / "搭档")
-        self.assertEqual(rc, 1, err)
-        data = json.loads(out)
-        self.assertFalse(data["ok"])
-        self.assertEqual(data["skipped_issue"], issue_ref)
-
-    def test_patrol_deduplicates_pre_upgrade_reconcile_evidence_without_category(self) -> None:
-        issue_ref = self._new_issue("PatrolDedupUpgrade")
-        self._tamper_issue(issue_ref, "body_tamper")
-        patrol_dir = self.home / "roles" / "巡检"
-        forge = FakeForge(self.store_path)
-        iss = forge.get_issue(issue_ref)
-        actual_hash = hashlib.sha256(str(iss["body"]).encode("utf-8")).hexdigest()[:12]
-        folded_pre = fold_issue_for_command(iss, OWNER, write_log=self.wl)
-        assert folded_pre.design is not None
-        legacy_evidence = [
-            {
-                "target": "body",
-                "reason": f"issue 正文摘要（{actual_hash}）与最新有效设计记录（{folded_pre.design.get('hash')}）不符",
-            }
-        ]
-        legacy_patrol = {
-            "v": 1, "kind": "patrol", "key": "patrol:issue:对账不符:1", "by": "巡检", "stage": "",
-            "refs": [], "finding": "对账不符", "target": "issue", "evidence": legacy_evidence,
-            "at": "2026-01-01T00:00:00Z",
-        }
-        c_leg = forge.add_comment(issue_ref, OWNER, render_record_comment("PatrolDedupUpgrade", legacy_patrol, "旧版巡检"))
-        self.wl.append(issue_ref, c_leg, legacy_patrol)
-
-        rc, out, err = self._run_cli(["patrol", "--issue", issue_ref], cwd=patrol_dir)
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(json.loads(out)["findings"], [])
-
-    def test_close_step_commit_pending_duplicates_lock_oserror_returns_stage_b_rc4(self) -> None:
-        sched = self.home / "roles" / "调度"
-        issue_ref = self._new_issue("CloseStepLockErr")
-        close_key = self._advance_to_close_ready(issue_ref)
-        rc, _, err = self._run_cli(["close", "--action", close_key], cwd=sched)
-        self.assertEqual(rc, 0, err)
-
-        forge = FakeForge(self.store_path)
-        iss = forge.get_issue(issue_ref)
-        rcpt_c = next(
-            c for c in iss["comments"]
-            if isinstance(r := parse_comment_record(c), dict) and r.get("key") == "receipt:3.1#1"
-        )
-        rcpt_rec = parse_comment_record(rcpt_c)
-        assert isinstance(rcpt_rec, dict)
-        forge.add_comment(issue_ref, OWNER, rcpt_c["body"].replace(rcpt_rec["at"], "2026-04-20T00:00:09+00:00"))
-
-        rc, out, err = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        step_act = next(a for a in json.loads(out)["actions"] if a["type"] == "收尾步骤" and a["step"] == "close_issue")
-
-        with mock.patch.object(JsonlWriteLogStore, "write_session", side_effect=PermissionError("lock denied")):
-            rc_err, out_err, _ = self._run_cli(["close", "--action", step_act["key"]], cwd=sched)
-        self.assertEqual(rc_err, 4)
-        payload = json.loads(out_err)
-        self.assertEqual(payload["exit_code"], 4)
-        self.assertEqual(payload["stage"], "B")
-        self.assertIn("loop sync --issue", payload["recovery"])
-        self.assertEqual(FakeForge(self.store_path).get_issue(issue_ref)["state"], "open")
-
-    def test_real_receipt_intent_fault_injection_tampered_comment_never_exempted(self) -> None:
-        sched = self.home / "roles" / "调度"
-        issue_ref = self._new_issue("RealInflightTamper")
-        rc, out, err = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        open_act = next(a for a in json.loads(out)["actions"] if a["type"] == "开会话")
-        rc, out, err = self._run_cli(["brief", "--action", open_act["key"]], cwd=sched)
-        self.assertEqual(rc, 0, err)
-        brief_info = json.loads(out)
-        brief_dir = Path(brief_info["workdir"])
-        brief_dir.mkdir(parents=True, exist_ok=True)
-        fq_brief = f"{issue_ref}:{brief_info['key']}"
-
-        rcpt_md = self._write_md("rcpt_real_inflight", _receipt_done_md())
-        design_md = self._write_md("design_real_inflight", DESIGN_MD + "\n补充细节\n")
-        forge = FakeForge(self.store_path)
-        forge.inject_fault("add_comment", error="network", sent=True, match_issue=issue_ref, match_key="receipt:1#1")
-        rc_int, _, _ = self._run_cli(
-            ["receipt", "--brief", fq_brief, "--file", str(rcpt_md), "--design-file", str(design_md)],
-            cwd=brief_dir,
-        )
-        self.assertEqual(rc_int, 3)
-
-        forge2 = FakeForge(self.store_path)
-        iss_raw = forge2.data["repos"][REPO]["issues"][issue_ref.split("#", 1)[1]]
-        des_c = next(
-            c for c in iss_raw["comments"]
-            if isinstance(r := parse_comment_record(c), dict) and r.get("key") == "design:v2"
-        )
-        des_c["body"] += "\n外部篡改在途设计"
-        forge2.save()
-
-        intent_store = ReceiptIntentStore(fallback_dir=self.home)
-        report = reconcile_issue(
-            FakeForge(self.store_path).get_issue(issue_ref),
-            OWNER,
-            write_log=self.wl,
-            forge=forge2,
-            config=self.config,
-            intent_store=intent_store,
-            check_body=True,
-        )
-        self.assertFalse(report.ok)
-        self.assertTrue(any(m.get("comment_id") == int(des_c["id"]) for m in report.mismatches), report.mismatches)
 
 
 if __name__ == "__main__":

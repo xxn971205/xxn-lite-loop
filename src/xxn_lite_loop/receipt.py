@@ -859,9 +859,22 @@ def cmd_receipt(
 
             def _readback_after_uncertain(trigger_exc: ForgeError) -> dict[str, Any] | None:
                 try:
+                    cur_entries = wl_store.load_all_entries()
+                except OSError as log_exc:
+                    raise CommitStageError(
+                        f"阶段 B 发送 {key} 后响应未确认且读取本机 write-log.jsonl 失败：{log_exc}",
+                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                        recovery=(
+                            f"修复磁盘或权限后请在原工作目录重跑 `{retry_cmd}` "
+                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                        ),
+                        details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
+                        cause=log_exc,
+                    ) from log_exc
+                try:
                     return immediate_readback_match(
                         forge, issue_ref, owner, key=key, sem_hash=sem_hash,
-                        pre_max=int(intent["pre_write_max_comment_id"]), logged_entries=wl_store.load_all_entries(),
+                        pre_max=int(intent["pre_write_max_comment_id"]), logged_entries=cur_entries,
                     )
                 except ForgeError as read_exc:
                     raise CommitStageError(

@@ -698,7 +698,7 @@ def cmd_sync(
     if args.issue:
         iss = forge.get_issue(args.issue)
         target_refs = (
-            [args.issue]
+            [str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")]
             if _issue_eligible_for_sync(iss, owner, cleanup_obsolete=cleanup_obsolete, explicit_issue=True)
             else []
         )

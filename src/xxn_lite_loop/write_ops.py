@@ -63,7 +63,6 @@ from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
     issue_lock,
-    load_write_log_entries,
     write_log_path,
 )
 
@@ -401,25 +400,38 @@ def _sync_labels_and_ledger(
     write_log: WriteLogStore | None = None,
 ) -> None:
     wl_store = _resolve_write_log(write_log, forge=forge)
-    all_entries = load_write_log_entries(write_log=wl_store, forge=forge)
+    raw_issue = forge.get_issue(issue_ref)
+    canonical_ref = str(raw_issue.get("ref") or f"{raw_issue['repo']}#{raw_issue['number']}")
+    try:
+        all_entries = wl_store.load_all_entries()
+    except OSError as exc:
+        recovery = f"修复磁盘或权限后由搭档或调度重试 `loop sync --issue {canonical_ref}`"
+        raise CommitStageError(
+            f"阶段 B sync 读取本机 write-log.jsonl 失败，已跳过台账刷新以保护过程评论（{canonical_ref}）：{exc}。补救路径：{recovery}",
+            exit_code=4,
+            stage="B",
+            issue_ref=canonical_ref,
+            recovery=recovery,
+            cause=exc,
+        ) from exc
     logged_issue = {
         int(e["comment_id"]): e
         for e in all_entries
         if isinstance(e, dict)
-        and e.get("issue") == issue_ref
+        and e.get("issue") in {canonical_ref, issue_ref}
         and isinstance(e.get("comment_id"), int)
         and not isinstance(e.get("comment_id"), bool)
     }
     issue, folded = hydrate_and_fold_issue(
         forge,
-        forge.get_issue(issue_ref),
+        raw_issue,
         owner,
         write_log=wl_store,
         write_log_entries=all_entries,
     )
 
     new_labels = compute_labels(folded)
-    forge.update_issue(issue_ref, labels=new_labels)
+    forge.update_issue(canonical_ref, labels=new_labels)
 
     body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
     ledger_record = {
@@ -438,20 +450,20 @@ def _sync_labels_and_ledger(
     target_ledger_cid = _resolve_safe_ledger_comment_id(issue, owner, folded, logged_issue)
     try:
         if target_ledger_cid is not None:
-            forge.update_comment(issue_ref, target_ledger_cid, rendered)
+            forge.update_comment(canonical_ref, target_ledger_cid, rendered)
         else:
-            forge.add_comment(issue_ref, owner, rendered)
+            forge.add_comment(canonical_ref, owner, rendered)
     except ForgeError as exc:
         code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
-        recovery = f"需求 {issue_ref} 标签已更新但台账评论刷新状态未确认或失败，请核对权限或状态后由搭档或调度重试 `loop sync --issue {issue_ref}`"
+        recovery = f"需求 {canonical_ref} 标签已更新但台账评论刷新状态未确认或失败，请核对权限或状态后由搭档或调度重试 `loop sync --issue {canonical_ref}`"
         details: dict[str, Any] = {"labels_updated": True, "ledger_status": "unknown" if code == 3 else "failed"}
         if code == 4:
             details["ledger_updated"] = False
         raise CommitStageError(
-            f"阶段 B sync 部分写入（{issue_ref} 标签已更新，台账评论更新异常）：{exc}。补救路径：{recovery}",
+            f"阶段 B sync 部分写入（{canonical_ref} 标签已更新，台账评论更新异常）：{exc}。补救路径：{recovery}",
             exit_code=code,
             stage="B",
-            issue_ref=issue_ref,
+            issue_ref=canonical_ref,
             recovery=recovery,
             details=details,
             cause=exc,

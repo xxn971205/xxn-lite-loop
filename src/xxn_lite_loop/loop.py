@@ -445,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
         TimeoutError,
         KeyError,
         ValueError,
-        FileNotFoundError,
+        OSError,
     ) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
