@@ -1,4 +1,4 @@
-"""Contract tests for Forge, HostSessionStore, FakeForge, and hidden-block escaping (PR 1A)."""
+"""Forge contract tests: shared ForgeContractMixin on FakeForge + FakeForge-specific regressions."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from xxn_lite_loop.engine import _merged_pr_order, fold_issue
+from xxn_lite_loop.engine import UnitAttempt, _merged_pr_order, default_baseline_branch, fold_issue
 from xxn_lite_loop.forge import (
     AMBIGUOUS_PR_ERROR,
     ClosePrResult,
-    Forge,
     ForgeAuthError,
+    ForgeAuthorMismatchError,
     ForgeConflictError,
     ForgeError,
     ForgeNetworkError,
@@ -23,14 +23,136 @@ from xxn_lite_loop.forge import (
     ForgeRateLimitError,
     HostSessionSnapshot,
     HostSessionStore,
-    MergeResult,
+    UnavailableHostSessionStore,
     is_repo_qualified_pr_id,
 )
-from xxn_lite_loop.schema import parse_comment_record, pr_token, render_record_comment
+from xxn_lite_loop.loop import _recheck_action
+from xxn_lite_loop.schema import pr_token, render_record_comment
 from xxn_lite_loop.store import FakeForge
+
+if __package__:
+    from .forge_contract_mixin import (
+        ForgeContractAdapter,
+        ForgeContractMixin,
+        ForgeMergeContractMixin,
+        ForgeNonMergeContractMixin,
+    )
+else:
+    _TESTS_DIR = str(Path(__file__).resolve().parent)
+    if _TESTS_DIR not in sys.path:
+        sys.path.insert(0, _TESTS_DIR)
+    from forge_contract_mixin import (
+        ForgeContractAdapter,
+        ForgeContractMixin,
+        ForgeMergeContractMixin,
+        ForgeNonMergeContractMixin,
+    )
+
+__all__ = [
+    "ForgeContractAdapter",
+    "ForgeNonMergeContractMixin",
+    "ForgeMergeContractMixin",
+    "ForgeContractMixin",
+    "TestFakeForgeContract",
+    "TestForgeContract",
+]
+
+
+class TestFakeForgeContract(ForgeContractMixin, unittest.TestCase):
+    """Run the full backend-agnostic ForgeContractMixin against FakeForge."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._fake_forge: FakeForge | None = None
+
+    def make_forge(self) -> FakeForge:
+        self._fake_forge = FakeForge(
+            Path(self._tmp.name) / "forge.json",
+            default_author=self.default_owner(),
+        )
+        return self._fake_forge
+
+    def seed_pr(
+        self,
+        issue_ref: str,
+        ua_key: str,
+        *,
+        repo: str,
+        number: int,
+        head: str,
+        head_branch: str,
+        base_branch: str,
+        state: str = "open",
+        conflict: bool = False,
+        draft: bool = False,
+        auto_merge: bool = False,
+        queued: bool = False,
+        is_fork: bool = False,
+        required_ci: dict[str, str | None] | None = None,
+        merge_base_override: str | None = None,
+        merge_rejected_queue: bool = False,
+        merge_queued: bool = False,
+        merge_unknown_outcome: str | None = None,
+    ) -> str:
+        assert self._fake_forge is not None
+        pr_id = self.format_pr_id(repo, number)
+        self._fake_forge.set_pr(
+            issue_ref,
+            ua_key,
+            repo=repo,
+            pr_id=pr_id,
+            head=head,
+            branch=head_branch,
+            base_branch=base_branch,
+            state=state,
+            conflict=conflict,
+            draft=draft,
+            auto_merge=auto_merge,
+            queued=queued,
+            is_fork=is_fork,
+            required_ci=required_ci,
+            merge_base_override=merge_base_override,
+            merge_rejected_queue=merge_rejected_queue,
+            merge_queued=merge_queued,
+            merge_unknown_outcome=merge_unknown_outcome,
+        )
+        return pr_id
+
+    def seed_extra_pr(
+        self,
+        repo: str,
+        *,
+        number: int,
+        head: str,
+        head_branch: str,
+        base_branch: str,
+        state: str = "open",
+        is_fork: bool = False,
+    ) -> str:
+        assert self._fake_forge is not None
+        pr_id = self.format_pr_id(repo, number)
+        self._fake_forge.add_repo_pr(
+            repo,
+            pr_id=pr_id,
+            head=head,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            state=state,
+            is_fork=is_fork,
+        )
+        return pr_id
+
+    def seed_comment_out_of_order(self, issue_ref: str) -> None:
+        assert self._fake_forge is not None
+        issue = self._fake_forge._get_issue_raw(issue_ref)
+        issue["comments"].reverse()
+        self._fake_forge.save()
 
 
 class TestForgeContract(unittest.TestCase):
+    """FakeForge-specific tests: HostSessionStore, error hierarchy, fault injection, and R1 regressions."""
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.store_path = Path(self._tmp.name) / "forge.json"
@@ -47,8 +169,7 @@ class TestForgeContract(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_dual_protocol_conformance_and_host_snapshot_trust(self) -> None:
-        self.assertIsInstance(self.forge, Forge)
+    def test_host_session_store_conformance_and_unavailable_store(self) -> None:
         self.assertIsInstance(self.forge, HostSessionStore)
         self.assertTrue(self.forge.self_hydrated_prs)
         self.assertFalse(hasattr(HostSessionStore, "register_session"))
@@ -82,179 +203,99 @@ class TestForgeContract(unittest.TestCase):
         self.assertFalse(snap_down.trusted)
         self.assertIn("tmux", snap_down.error)
 
+        # Fail-closed UnavailableHostSessionStore for real forge backends
+        unavail = UnavailableHostSessionStore("no local tmux registry")
+        self.assertIsInstance(unavail, HostSessionStore)
+        self.assertIsNone(unavail.refresh())
+        snap_u = unavail.query_sessions()
+        self.assertEqual(snap_u, HostSessionSnapshot(trusted=False, sessions={}, error="no local tmux registry"))
+        self.assertIsNone(unavail.get_session(f"{self.issue_ref}:brief:1#1"))
+        self.assertFalse(unavail.is_session_running_on_host(f"{self.issue_ref}:brief:1#1"))
+        self.assertFalse(unavail.terminate_session(f"{self.issue_ref}:brief:1#1"))
+
     def test_error_hierarchy_and_network_sent_classification(self) -> None:
         nf = ForgeNotFoundError("issue missing")
         self.assertIsInstance(nf, ForgeError)
         self.assertIsInstance(nf, KeyError)
         self.assertEqual(str(nf), "issue missing")
+        self.assertEqual(nf.code, "not_found")
         self.assertFalse(nf.retryable)
 
         auth = ForgeAuthError("403 forbidden")
         rl = ForgeRateLimitError("403 secondary rate limit", sent=False)
         conflict = ForgeConflictError("409 head mismatch")
+        self.assertEqual(auth.code, "auth_error")
         self.assertFalse(auth.retryable)
+        self.assertEqual(rl.code, "rate_limit")
         self.assertTrue(rl.retryable)
         self.assertIs(rl.sent, False)
+        self.assertEqual(conflict.code, "conflict")
         self.assertFalse(conflict.retryable)
+
+        am = ForgeAuthorMismatchError(
+            "landed under wrong user",
+            landed_comment_id=42,
+            expected_author="alice",
+            actual_author="bot",
+        )
+        self.assertIsInstance(am, ForgeAuthError)
+        self.assertIsInstance(am, ForgeError)
+        self.assertEqual(am.code, "author_mismatch")
+        self.assertFalse(am.retryable)
+        self.assertEqual(am.landed_comment_id, 42)
+        self.assertEqual(am.expected_author, "alice")
+        self.assertEqual(am.actual_author, "bot")
+        with self.assertRaises(TypeError):
+            ForgeAuthorMismatchError("bad id", landed_comment_id=True)  # type: ignore[arg-type]
 
         net_unsent = ForgeNetworkError("dns failure", sent=False)
         net_sent = ForgeNetworkError("read timeout", sent=True)
         net_unknown = ForgeNetworkError("connection reset")
+        self.assertEqual(net_unsent.code, "network_error")
         self.assertTrue(net_unsent.retryable)
         self.assertIs(net_unsent.sent, False)
         self.assertIs(net_sent.sent, True)
         self.assertIsNone(net_unknown.sent)
 
-        with self.assertRaises(ForgeNotFoundError):
-            self.forge.get_issue("team/api#999")
-        with self.assertRaises(KeyError):
-            self.forge.update_comment(self.issue_ref, 9999, "body")
+    def test_legacy_add_comment_and_default_author_fallback(self) -> None:
+        c1 = self.forge.add_comment(self.issue_ref, "bob", "plain comment")
+        c2 = self.forge.add_comment(self.issue_ref, "default author comment")
+        self.assertEqual(c1["author"], "bob")
+        self.assertEqual(c1["body"], "plain comment")
+        self.assertEqual(c2["author"], "alice")
+        self.assertEqual(c2["body"], "default author comment")
+        with self.assertRaises(TypeError):
+            self.forge.add_comment(self.issue_ref, "bob", "body", author="alice")
 
-    def test_hidden_block_escape_and_comment_ordering_roundtrip(self) -> None:
-        record = {
-            "v": 1,
-            "kind": "receipt",
-            "key": "receipt:3.1#1",
-            "stage": "3.1",
-            "attempt": 1,
-            "status": "完成",
-            "result": "通过",
-            "note": "edge --> arrow and a-->b",
-            "at": "2026-12-06T00:00:00+08:00",
-        }
-        rendered = render_record_comment("Title", record, "visible --> text")
-        block_body = rendered.split("<!-- loop:v1\n", 1)[1].rsplit("\n-->", 1)[0]
-        self.assertNotIn("-->", block_body)
-        self.assertIn(r"--\u003e", block_body)
-
-        # Protocol calling style (issue_ref, body, author=..., created_at=...)
-        c1 = self.forge.add_comment(
-            self.issue_ref,
-            rendered,
-            author="alice",
-            created_at="2026-12-06T00:00:01+08:00",
-        )
-        # Legacy FakeForge calling style (issue_ref, author, body)
-        c2 = self.forge.add_comment(self.issue_ref, "bob", "plain comment")
-        # Default author fallback
-        c3 = self.forge.add_comment(self.issue_ref, "default author comment")
-        self.assertEqual(c1["author"], "alice")
-        self.assertEqual(c2["author"], "bob")
-        self.assertEqual(c3["author"], "alice")
-
-        # Shuffle comments in raw storage and verify get_issue returns ascending id order
-        self.forge.data["repos"]["team/api"]["issues"]["1"]["comments"].reverse()
-        self.forge.save()
-        self.forge.refresh()
-        fetched = self.forge.get_issue(self.issue_ref)
-        self.assertEqual([c["id"] for c in fetched["comments"]], [c1["id"], c2["id"], c3["id"]])
-
-        parsed = parse_comment_record(fetched["comments"][0])
-        self.assertIsInstance(parsed, dict)
-        assert isinstance(parsed, dict)
-        self.assertEqual(parsed["note"], "edge --> arrow and a-->b")
-
-    def test_repo_qualified_pr_cross_repo_isolation_and_disambiguation(self) -> None:
+    def test_pr_token_reused_branch_history_and_unconditional_fork_lookup(self) -> None:
         self.assertTrue(is_repo_qualified_pr_id("team/api#10"))
         self.assertTrue(is_repo_qualified_pr_id("group/sub/proj!42"))
         self.assertFalse(is_repo_qualified_pr_id("PR #10"))
         self.assertNotEqual(pr_token("team/api#10"), pr_token("team/web#10"))
 
-        # Main repo has no PR, sub-repo has team/web#10
+        # Reused branch with closed + merged PRs stays ambiguous without pr_id, disambiguated with pr_id
         self.forge.set_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/web",
-            pr_id="team/web#10",
-            head="a" * 40,
-            branch="loopwork/team+api-1-3.1",
-            base_branch="loop/team+api-1",
-            required_ci={"ci": "pass"},
+            self.issue_ref, "3.1#1", repo="team/web", pr_id="team/web#10",
+            head="a" * 40, branch="loopwork/team+api-1-3.1", base_branch="loop/team+api-1",
         )
-        self.assertIsNone(
-            self.forge.get_pr(
-                self.issue_ref,
-                "3.1#1",
-                repo="team/api",
-                branch="loopwork/team+api-1-3.1",
-                base_branch="loop/team+api-1",
-            )
-        )
-        sub_pr = self.forge.get_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/web",
-            branch="loopwork/team+api-1-3.1",
-            base_branch="loop/team+api-1",
-        )
-        self.assertIsNotNone(sub_pr)
-        assert sub_pr is not None
-        self.assertEqual(sub_pr["pr"], "team/web#10")
-        self.assertEqual(sub_pr["repo"], "team/web")
-
-        # Same PR number in main repo stays isolated
-        self.forge.set_pr(
-            self.issue_ref,
-            "3.2#1",
-            repo="team/api",
-            pr_id="team/api#10",
-            head="b" * 40,
-            branch="loopwork/team+api-1-3.2",
-            base_branch="loop/team+api-1",
-            required_ci={"ci": "pass"},
-        )
-        self.assertEqual(len(self.forge.find_prs("team/web", state="open")), 1)
-        self.assertEqual(len(self.forge.find_prs("team/api", state="open")), 1)
-
-        # Multiple open PRs on same (repo, branch, base_branch) -> ambiguous sentinel
         self.forge.add_repo_pr(
-            "team/web",
-            pr_id="team/web#11",
-            head="c" * 40,
-            head_branch="loopwork/team+api-1-3.1",
-            base_branch="loop/team+api-1",
-            state="open",
+            "team/web", pr_id="team/web#11", head="c" * 40,
+            head_branch="loopwork/team+api-1-3.1", base_branch="loop/team+api-1", state="open",
         )
-        ambig = self.forge.get_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/web",
-            branch="loopwork/team+api-1-3.1",
-            base_branch="loop/team+api-1",
-        )
-        self.assertIsNotNone(ambig)
-        assert ambig is not None
-        self.assertEqual(ambig["error"], AMBIGUOUS_PR_ERROR)
-        self.assertEqual(len(ambig["candidates"]), 2)
-        with self.assertRaises(ForgeConflictError):
-            self.forge.close_pr(
-                self.issue_ref,
-                "3.1#1",
-                repo="team/web",
-                branch="loopwork/team+api-1-3.1",
-            )
-
-        # Bound pr_id disambiguates even on reused branch with closed + merged PRs
         self.forge.close_pr(self.issue_ref, "3.1#1", repo="team/web", pr_id="team/web#10", reason="superseded")
         self.forge.mark_pr_merged(self.issue_ref, "3.1#2", repo="team/web", pr_id="team/web#11", head="c" * 40)
+
         unbound_hist = self.forge.get_pr(
-            self.issue_ref,
-            "3.1#2",
-            repo="team/web",
-            branch="loopwork/team+api-1-3.1",
-            base_branch="loop/team+api-1",
+            self.issue_ref, "3.1#2", repo="team/web",
+            branch="loopwork/team+api-1-3.1", base_branch="loop/team+api-1",
         )
         self.assertIsNotNone(unbound_hist)
         assert unbound_hist is not None
         self.assertEqual(unbound_hist["error"], AMBIGUOUS_PR_ERROR)
 
         bound = self.forge.get_pr(
-            self.issue_ref,
-            "3.1#2",
-            repo="team/web",
-            branch="loopwork/team+api-1-3.1",
-            base_branch="loop/team+api-1",
-            pr_id="team/web#11",
+            self.issue_ref, "3.1#2", repo="team/web",
+            branch="loopwork/team+api-1-3.1", base_branch="loop/team+api-1", pr_id="team/web#11",
         )
         self.assertIsNotNone(bound)
         assert bound is not None
@@ -262,105 +303,32 @@ class TestForgeContract(unittest.TestCase):
         self.assertEqual(bound["state"], "merged")
         self.assertTrue(bound["merged"])
 
-        # Bound pr_id still enforces explicit base_branch and branch constraints (R1 B3)
-        self.assertIsNone(
-            self.forge.get_pr(
-                self.issue_ref,
-                "3.1#2",
-                repo="team/web",
-                base_branch="loop/other-99",
-                pr_id="team/web#11",
-            )
+        # Unconditional ua_key lookup and carry_over_pr hide fork PRs
+        self.forge.set_pr(
+            self.issue_ref, "3.8#1", repo="team/api", pr_id="team/api#88",
+            head="9" * 40, branch="loopwork/team+api-1-fork", base_branch="loop/team+api-1", is_fork=True,
         )
-        self.assertIsNone(
-            self.forge.get_pr(
-                self.issue_ref,
-                "3.1#2",
-                repo="team/web",
-                branch="loopwork/other-branch",
-                pr_id="team/web#11",
-            )
-        )
+        self.assertIsNone(self.forge.get_pr(self.issue_ref, "3.8#1"))
+        self.assertIsNone(self.forge.carry_over_pr(self.issue_ref, "3.8#1", "3.8#2"))
 
-    def test_merge_pr_locks_repo_pr_head_base_and_separates_queue_vs_unknown(self) -> None:
+    def test_merge_pr_base_drift_preview_queue_state_and_unknown_outcome_reread(self) -> None:
         base = "loop/team+api-1"
         sha = "1" * 40
         self.forge.set_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            head=sha,
-            branch="loopwork/team+api-1-3.1",
-            base_branch=base,
-            required_ci={"ci": "pass"},
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            head=sha, branch="loopwork/team+api-1-3.1", base_branch=base, required_ci={"ci": "pass"},
         )
-
-        # Forbids auto-merge and merge queue flags
-        with self.assertRaises(ValueError):
-            self.forge.merge_pr(
-                self.issue_ref,
-                "3.1#1",
-                repo="team/api",
-                pr_id="team/api#21",
-                expected_head=sha,
-                expected_base_branch=base,
-                allow_auto_merge=True,
-            )
-        with self.assertRaises(ValueError):
-            self.forge.merge_pr(
-                self.issue_ref,
-                "3.1#1",
-                repo="team/api",
-                pr_id="team/api#21",
-                expected_head=sha,
-                expected_base_branch=base,
-                allow_merge_queue=True,
-            )
-
-        # Rejects merging into default branch (non-loop/*)
-        res_main = self.forge.merge_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            expected_head=sha,
-            expected_base_branch="main",
-        )
-        self.assertEqual(res_main.status, "base_mismatch")
-        self.assertFalse(res_main.merged)
-
-        # Rejects PR mismatch and head mismatch
+        # Same-repo different PR number returns pr_mismatch against bound ua_entry
         res_pr = self.forge.merge_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#99",
-            expected_head=sha,
-            expected_base_branch=base,
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#99",
+            expected_head=sha, expected_base_branch=base,
         )
         self.assertEqual(res_pr.status, "pr_mismatch")
 
-        res_head = self.forge.merge_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            expected_head="2" * 40,
-            expected_base_branch=base,
-        )
-        self.assertEqual(res_head.status, "head_mismatch")
-
-        # Rejects merge-time base drift to main (get_pr still sees current base_branch before merge_pr catches drift)
+        # get_pr still sees current base_branch before merge_pr catches merge_base_override drift
         self.forge.set_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            head=sha,
-            branch="loopwork/team+api-1-3.1",
-            base_branch=base,
-            merge_base_override="main",
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            head=sha, branch="loopwork/team+api-1-3.1", base_branch=base, merge_base_override="main",
         )
         for lookup_kwargs in (
             {"repo": "team/api", "pr_id": "team/api#21", "base_branch": base},
@@ -370,42 +338,22 @@ class TestForgeContract(unittest.TestCase):
             self.assertIsNotNone(found_drift)
             assert found_drift is not None
             self.assertEqual(found_drift["base_branch"], base)
-        self.assertIsNone(
-            self.forge.get_pr(self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21", base_branch="main")
-        )
-        self.assertIsNone(
-            self.forge.get_pr(
-                self.issue_ref, "3.1#1", repo="team/api", branch="loopwork/team+api-1-3.1", base_branch="main"
-            )
-        )
+        self.assertIsNone(self.forge.get_pr(self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21", base_branch="main"))
+        self.assertIsNone(self.forge.get_pr(self.issue_ref, "3.1#1", repo="team/api", branch="loopwork/team+api-1-3.1", base_branch="main"))
         res_drift = self.forge.merge_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            expected_head=sha,
-            expected_base_branch=base,
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            expected_head=sha, expected_base_branch=base,
         )
         self.assertEqual(res_drift.status, "base_mismatch")
-        self.assertFalse(self.forge.is_pr_merged(self.issue_ref, "3.1#1"))
 
-        # Explicitly separates rejected_auto_merge_or_queue vs queued_or_deferred
+        # rejected_auto_merge_or_queue vs queued_or_deferred side effects on PR entry
         self.forge.set_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            head=sha,
-            base_branch=base,
-            merge_rejected_queue=True,
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            head=sha, base_branch=base, merge_rejected_queue=True,
         )
         res_rej = self.forge.merge_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            expected_head=sha,
-            expected_base_branch=base,
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            expected_head=sha, expected_base_branch=base,
         )
         self.assertEqual(res_rej.status, "rejected_auto_merge_or_queue")
         pr_after_rej = self.forge.get_pr(self.issue_ref, "3.1#1")
@@ -414,21 +362,12 @@ class TestForgeContract(unittest.TestCase):
         self.assertFalse(pr_after_rej["queued"])
 
         self.forge.set_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            head=sha,
-            base_branch=base,
-            merge_queued=True,
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            head=sha, base_branch=base, merge_queued=True,
         )
         res_q = self.forge.merge_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#21",
-            expected_head=sha,
-            expected_base_branch=base,
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            expected_head=sha, expected_base_branch=base,
         )
         self.assertEqual(res_q.status, "queued_or_deferred")
         pr_after_q = self.forge.get_pr(self.issue_ref, "3.1#1")
@@ -436,33 +375,20 @@ class TestForgeContract(unittest.TestCase):
         self.assertTrue(pr_after_q["queued"])
         self.assertFalse(pr_after_q["merged"])
 
-        # unknown_outcome: re-read distinguishes merged / closed / queued (canonical numeric PR IDs)
+        # unknown_outcome: re-read distinguishes merged / closed / queued
         for idx, (outcome, expected_state, expected_merged, expected_queued) in enumerate(
-            (
-                ("merged", "merged", True, False),
-                ("closed", "closed", False, False),
-                ("queued", "open", False, True),
-            ),
+            (("merged", "merged", True, False), ("closed", "closed", False, False), ("queued", "open", False, True)),
             start=1,
         ):
             ua_key = f"3.2#{idx}"
             pr_id = f"team/api#{30 + idx}"
             self.forge.set_pr(
-                self.issue_ref,
-                ua_key,
-                repo="team/api",
-                pr_id=pr_id,
-                head=sha,
-                base_branch="" if outcome == "merged" else base,
-                merge_unknown_outcome=outcome,
+                self.issue_ref, ua_key, repo="team/api", pr_id=pr_id, head=sha,
+                base_branch="" if outcome == "merged" else base, merge_unknown_outcome=outcome,
             )
             res_u = self.forge.merge_pr(
-                self.issue_ref,
-                ua_key,
-                repo="team/api",
-                pr_id=pr_id,
-                expected_head=sha,
-                expected_base_branch=base,
+                self.issue_ref, ua_key, repo="team/api", pr_id=pr_id,
+                expected_head=sha, expected_base_branch=base,
             )
             self.assertEqual(res_u.status, "unknown_outcome")
             self.assertFalse(res_u.merged)
@@ -477,51 +403,18 @@ class TestForgeContract(unittest.TestCase):
                 self.assertEqual(reread["base_branch"], base)
                 self.assertEqual(reread["head"], sha)
 
-        # Clean merge succeeds and persists merged_prs
-        self.forge.set_pr(
-            self.issue_ref,
-            "3.3#1",
-            repo="team/api",
-            pr_id="team/api#40",
-            head=sha,
-            base_branch=base,
-        )
-        res_ok = self.forge.merge_pr(
-            self.issue_ref,
-            "3.3#1",
-            repo="team/api",
-            pr_id="team/api#40",
-            expected_head=sha,
-            expected_base_branch=base,
-        )
-        self.assertIsInstance(res_ok, MergeResult)
-        self.assertTrue(res_ok.merged)
-        self.assertEqual(res_ok.status, "merged")
-        self.assertTrue(self.forge.is_pr_merged(self.issue_ref, "3.3#1", repo="team/api", pr_id="team/api#40"))
-
-    def test_close_pr_idempotency_alias_sync_and_merged_protection(self) -> None:
+    def test_close_pr_alias_sync_and_pr_level_faults(self) -> None:
         base = "loop/team+api-1"
         sha = "d" * 40
-        # Carry over PR from 3.1#1 -> 3.1#2, merge via 3.1#2, verify 3.1#1 syncs to merged and cannot be closed
+        # Carry over 3.1#1 -> 3.1#2, merge via 3.1#2, verify 3.1#1 syncs to merged and cannot be closed
         self.forge.set_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#51",
-            head=sha,
-            branch="loopwork/team+api-1-3.1",
-            base_branch=base,
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#51",
+            head=sha, branch="loopwork/team+api-1-3.1", base_branch=base,
         )
-        carried = self.forge.carry_over_pr(self.issue_ref, "3.1#1", "3.1#2")
-        self.assertIsNotNone(carried)
-
-        # Deduplicating carried-over aliases yields 1 PR (NOT ambiguous)
+        self.assertIsNotNone(self.forge.carry_over_pr(self.issue_ref, "3.1#1", "3.1#2"))
         single = self.forge.get_pr(
-            self.issue_ref,
-            "3.1#2",
-            repo="team/api",
-            branch="loopwork/team+api-1-3.1",
-            base_branch=base,
+            self.issue_ref, "3.1#2", repo="team/api",
+            branch="loopwork/team+api-1-3.1", base_branch=base,
         )
         self.assertIsNotNone(single)
         assert single is not None
@@ -529,26 +422,15 @@ class TestForgeContract(unittest.TestCase):
         self.assertEqual(single["pr"], "team/api#51")
 
         self.forge.merge_pr(
-            self.issue_ref,
-            "3.1#2",
-            repo="team/api",
-            pr_id="team/api#51",
-            expected_head=sha,
-            expected_base_branch=base,
+            self.issue_ref, "3.1#2", repo="team/api", pr_id="team/api#51",
+            expected_head=sha, expected_base_branch=base,
         )
         alias_old = self.forge.get_pr(self.issue_ref, "3.1#1")
         assert alias_old is not None
         self.assertEqual(alias_old["state"], "merged")
         self.assertTrue(alias_old["merged"])
 
-        # Attempting to close old attempt alias after carry-over merge is refused
-        res_merged = self.forge.close_pr(
-            self.issue_ref,
-            "3.1#1",
-            repo="team/api",
-            pr_id="team/api#51",
-            reason="redo",
-        )
+        res_merged = self.forge.close_pr(self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#51", reason="redo")
         self.assertIsInstance(res_merged, ClosePrResult)
         self.assertFalse(res_merged.closed)
         self.assertEqual(res_merged.status, "already_merged")
@@ -556,13 +438,8 @@ class TestForgeContract(unittest.TestCase):
 
         # Closing an open carried-over PR closes all aliases and is idempotent
         self.forge.set_pr(
-            self.issue_ref,
-            "3.2#1",
-            repo="team/api",
-            pr_id="team/api#52",
-            head="e" * 40,
-            branch="loopwork/team+api-1-3.2",
-            base_branch=base,
+            self.issue_ref, "3.2#1", repo="team/api", pr_id="team/api#52",
+            head="e" * 40, branch="loopwork/team+api-1-3.2", base_branch=base,
         )
         self.forge.carry_over_pr(self.issue_ref, "3.2#1", "3.2#2")
         res_close = self.forge.close_pr(self.issue_ref, "3.2#1", reason="reset lineage")
@@ -578,41 +455,19 @@ class TestForgeContract(unittest.TestCase):
         self.assertFalse(res_again.closed)
         self.assertEqual(res_again.status, "already_closed")
 
-        res_missing = self.forge.close_pr(self.issue_ref, "3.9#1")
-        self.assertFalse(res_missing.closed)
-        self.assertEqual(res_missing.status, "not_found")
-
         # PR-level lookup_fail & close_fail raise ForgeNetworkError
-        self.forge.set_pr(
-            self.issue_ref,
-            "3.4#1",
-            repo="team/api",
-            pr_id="team/api#54",
-            head="f" * 40,
-            lookup_fail=True,
-        )
+        self.forge.set_pr(self.issue_ref, "3.4#1", repo="team/api", pr_id="team/api#54", head="f" * 40, lookup_fail=True)
         with self.assertRaises(ForgeNetworkError):
             self.forge.get_pr(self.issue_ref, "3.4#1")
 
-        self.forge.set_pr(
-            self.issue_ref,
-            "3.5#1",
-            repo="team/api",
-            pr_id="team/api#55",
-            head="f" * 40,
-            close_fail=True,
-        )
+        self.forge.set_pr(self.issue_ref, "3.5#1", repo="team/api", pr_id="team/api#55", head="f" * 40, close_fail=True)
         with self.assertRaises(ForgeNetworkError):
             self.forge.close_pr(self.issue_ref, "3.5#1")
 
     def test_declarative_fault_injection_for_b3_and_403_auth_vs_rate_limit(self) -> None:
         # sent=False leaves zero comments persisted
         self.forge.inject_fault(
-            "add_comment",
-            error="network",
-            sent=False,
-            persist_before_raise=False,
-            match_key="unsent-marker",
+            "add_comment", error="network", sent=False, persist_before_raise=False, match_key="unsent-marker",
         )
         with self.assertRaises(ForgeNetworkError) as ctx_unsent:
             self.forge.add_comment(self.issue_ref, "unsent-marker", author="alice")
@@ -621,11 +476,7 @@ class TestForgeContract(unittest.TestCase):
 
         # sent=True with persist_before_raise=True persists comment then raises timeout
         self.forge.inject_fault(
-            "add_comment",
-            error="network",
-            sent=True,
-            persist_before_raise=True,
-            match_key="lost-response",
+            "add_comment", error="network", sent=True, persist_before_raise=True, match_key="lost-response",
         )
         with self.assertRaises(ForgeNetworkError) as ctx_sent:
             self.forge.add_comment(self.issue_ref, "lost-response", author="alice")
@@ -652,7 +503,6 @@ class TestForgeContract(unittest.TestCase):
         self.assertIn("loop:进行中", updated["labels"])
 
     def test_r1_regressions_alias_consistency_legacy_archive_merged_order_and_host_unavailable_stop(self) -> None:
-        from xxn_lite_loop.engine import UnitAttempt, default_baseline_branch
         base = default_baseline_branch(self.forge.get_issue(self.issue_ref))
         sha_old = "a" * 40
         sha_new = "b" * 40
@@ -669,8 +519,6 @@ class TestForgeContract(unittest.TestCase):
             expected_head=sha_old, expected_base_branch=base,
         )
         folded = fold_issue(self.forge.get_issue(self.issue_ref), "alice")
-        from xxn_lite_loop.engine import UnitAttempt
-        from xxn_lite_loop.loop import _recheck_action
         self.assertIsNone(_merged_pr_order(folded, "3.1", UnitAttempt(attempt=1, first_idx=0)))
         self.assertEqual(_merged_pr_order(folded, "3.1", UnitAttempt(attempt=2, first_idx=1)), (1, 1))
         # R2 B03: replaying stale merge action for 3.1#1 returns 已失效, while 3.1#2 returns 已存在
@@ -731,7 +579,6 @@ class TestForgeContract(unittest.TestCase):
                         "PYTHONIOENCODING": "utf-8",
                         "PYTHONDONTWRITEBYTECODE": "1",
                     }
-                    # Seed a minimal brief + receipt so `loop next` emits a `stop` action
                     brief_rec = {
                         "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1",
                         "attempt": 1, "refs": [], "title": "t", "session": "阶段",
