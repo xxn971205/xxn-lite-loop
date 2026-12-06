@@ -298,7 +298,7 @@ def _split_pipe_row(line: str) -> list[str]:
 
 
 def _is_pipe_separator(cells: list[str]) -> bool:
-    return bool(cells) and all(bool(_PIPE_SEP_CELL_RE.fullmatch(c.strip())) for c in cells if c.strip() or True)
+    return bool(cells) and all(bool(_PIPE_SEP_CELL_RE.fullmatch(c.strip())) for c in cells)
 
 
 def _check_structured_labels(text: str, labels: Sequence[str], item_tag: str, errors: list[str]) -> bool:
@@ -376,30 +376,49 @@ def validate_design_doc(
         ac_ok = False
         errors.append("缺少「验收标准」章节")
     else:
+        seen_ac_header = False
         for ln, inf in _iter_fenced_lines(ac_sec):
             if inf or not ln.strip():
                 continue
-            if _AC_ZERO_RE.search(ln):
-                ac_ok = False
-                errors.append("「验收标准」禁止使用 AC-0，必须从 AC-1 起编号")
-            matches = list(_AC_ID_RE.finditer(ln))
-            if not matches:
-                continue
-            for m in matches:
-                ac_ids_all.append(f"AC-{m.group(1)}")
-            # Verify description after the AC token is non-empty
-            last_m = matches[-1]
-            tail = ln[last_m.end() :].strip(" ：:|-\t")
-            # Pipe-table row format in AC section: check other cells
-            if ln.strip().startswith("|"):
-                cells = _split_pipe_row(ln)
+            s = ln.strip()
+            if s.startswith("|"):
+                cells = _split_pipe_row(s)
+                if _is_pipe_separator(cells):
+                    continue
+                if cells and _AC_ZERO_RE.search(cells[0]):
+                    ac_ok = False
+                    errors.append("「验收标准」禁止使用 AC-0，必须从 AC-1 起编号")
+                    continue
+                m_cell = _AC_ID_RE.search(cells[0]) if cells else None
+                if not m_cell:
+                    if not seen_ac_header:
+                        seen_ac_header = True
+                    continue
+                ac_id = f"AC-{m_cell.group(1)}"
+                ac_ids_all.append(ac_id)
                 desc_cells = [c for c in cells[1:] if c and not _is_placeholder(c)]
                 if not desc_cells:
                     ac_ok = False
-                    errors.append(f"验收标准 {ac_ids_all[-1]} 缺少非空描述")
-            elif not tail or _is_placeholder(tail):
+                    errors.append(f"验收标准 {ac_id} 缺少非空描述")
+                continue
+
+            lead = re.sub(r"^(?:[-*+]|\d+[.)]|#{1,6})\s+", "", s).lstrip("*_` ")
+            if re.match(r"^AC-0\b", lead):
                 ac_ok = False
-                errors.append(f"验收标准 {ac_ids_all[-1]} 缺少非空描述")
+                errors.append("「验收标准」禁止使用 AC-0，必须从 AC-1 起编号")
+                continue
+            m_lead = re.match(r"^AC-([1-9]\d*)\b", lead)
+            if not m_lead:
+                if _AC_ZERO_RE.search(s):
+                    ac_ok = False
+                    errors.append("「验收标准」禁止使用 AC-0，必须从 AC-1 起编号")
+                continue
+            ac_id = f"AC-{m_lead.group(1)}"
+            ac_ids_all.append(ac_id)
+            tail = lead[m_lead.end() :].strip("*_` ：:|-\t")
+            if not tail or _is_placeholder(tail):
+                ac_ok = False
+                errors.append(f"验收标准 {ac_id} 缺少非空描述")
         if not ac_ids_all:
             ac_ok = False
             errors.append("「验收标准」至少需要 1 条 AC-1 起的编号项")

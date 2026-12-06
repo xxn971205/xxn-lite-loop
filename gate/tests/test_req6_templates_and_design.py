@@ -98,6 +98,15 @@ class TestDesignDocValidationAndParsing(unittest.TestCase):
         self.assertEqual(schema.check_design_sections(VALID_DESIGN_PIPE_WITH_SEP), [])
         self.assertEqual(schema.check_design_sections(EXPLORE_STYLE_DESIGN), [])
 
+        # AC description referencing another AC must not trigger false duplicate AC error
+        cross_ref_ac = VALID_DESIGN_PIPE_WITH_SEP.replace(
+            "- AC-1 导出文件包含门店编码与订单号列",
+            "- AC-1 导出文件包含门店编码与订单号列（与 AC-2 脱敏规则协同）",
+        )
+        r_cross = design_doc.validate_design_doc(cross_ref_ac)
+        self.assertTrue(r_cross.ok, r_cross.errors)
+        self.assertEqual(r_cross.ac_ids, ["AC-1", "AC-2"])
+
     def test_fenced_code_blocks_do_not_corrupt_sections_or_split_hashes(self) -> None:
         base_full, base_d, base_te = design_doc.compute_design_hashes(VALID_DESIGN_PIPE_WITH_SEP)
         with_backtick_fence = (
@@ -278,6 +287,23 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
         # Missing check fails validation
         bad_rcpt = "---\nstatus: 完成\nchecks:\n  - {id: C1, ok: true, evidence: ok}\n---\n缺 C2\n"
         self.assertNotEqual(messages.validate_receipt_markdown(bad_rcpt, brief_rec=brief_rec), [])
+
+        # Stage 4 retest receipt closing previously pending P1 passes with result=通过
+        retest_rcpt = (
+            "---\nstatus: 完成\nresult: 通过\n"
+            "checks:\n  - {id: C1, ok: true, evidence: 复测通过}\n"
+            "problems:\n  - {pid: P1, triage: 修, state: 关闭, baseline: rel-2, repro: 已复测关闭}\n"
+            "---\n复测清零。\n"
+        )
+        brief_s4 = {"key": "brief:4#2", "stage": "4", "attempt": 2, "done_when": ["复测通过"]}
+        self.assertEqual(
+            messages.validate_receipt_markdown(
+                retest_rcpt,
+                brief_rec=brief_s4,
+                pending_problems=[{"pid": "P1", "triage": "修", "state": "待修"}],
+            ),
+            [],
+        )
 
         # Ruling render & validate
         rul_md = messages.render_ruling_template("裁决:3.1#1", allowed_outcomes=["返工", "超出授权"], ask_options=["返工", "放行"])

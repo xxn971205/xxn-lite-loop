@@ -238,7 +238,19 @@ def render_brief_body(
     fq_brief_key = format_fq_key(issue_ref, brief_key)
     title = session_title(issue_title, unit_id, attempt, stage_name=st_name, reason_label=reason_label)
     tier = folded.effective_plan_tier
-    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home, repo_dir=repo_dir)
+    inferred_repo_dir: str | Path | None = repo_dir
+    if inferred_repo_dir is None:
+        cand_path: str | None = None
+        if isinstance(wd, str):
+            cand_path = wd
+        elif isinstance(wd, dict) and wd:
+            main_r = folded.issue.get("repo")
+            cand_path = str(wd.get(main_r) or next(iter(wd.values())))
+        if cand_path and not (os.name != "nt" and is_windows_style_path(cand_path)):
+            p_cand = Path(os.path.expanduser(cand_path))
+            if (p_cand / ".xxn-loop" / "hints.md").is_file():
+                inferred_repo_dir = p_cand
+    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home, repo_dir=inferred_repo_dir)
     design_info = _format_design_info(folded)
 
     if session == "裁决":

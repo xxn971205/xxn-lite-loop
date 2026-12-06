@@ -360,7 +360,10 @@ def validate_receipt_markdown(
             if eff_latest_review is None and reviews_raw and isinstance(reviews_raw[-1], dict):
                 eff_latest_review = reviews_raw[-1]
 
-    eff_pending: list[dict[str, Any]] = list(pending_problems or [])
+    eff_probs: dict[str, tuple[Any, Any]] = {}
+    for p in pending_problems or []:
+        if isinstance(p, dict) and p.get("pid"):
+            eff_probs[str(p["pid"])] = (p.get("triage"), p.get("state"))
     if problems_raw is not None:
         if eff_unit != "4":
             errors.append(f"只有阶段 4 的回执允许携带 problems，当前单元为 {eff_unit!r}")
@@ -395,8 +398,12 @@ def validate_receipt_markdown(
                     validate_record(p_rec, str(item.get("body") or item.get("repro") or pid))
                 except ValidationError as exc:
                     errors.append(str(exc))
-                if item.get("state") == "待修" or item.get("triage") in {"有争议", "改设计"}:
-                    eff_pending.append(p_rec)
+                eff_probs[str(pid)] = (item.get("triage"), item.get("state"))
+    eff_pending: list[dict[str, Any]] = [
+        {"pid": pid, "triage": tr, "state": st}
+        for pid, (tr, st) in sorted(eff_probs.items())
+        if st != "关闭" and ((tr == "修" and st == "待修") or tr in {"有争议", "改设计"})
+    ]
 
     rcpt_rec: dict[str, Any] = {
         "v": 1,
