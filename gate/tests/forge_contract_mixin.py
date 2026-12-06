@@ -33,6 +33,10 @@ class ForgeContractAdapter(_TestCaseBase):
     def make_forge(self) -> Forge:
         raise NotImplementedError
 
+    def expected_self_hydrated_prs(self) -> bool:
+        """Expected `forge.self_hydrated_prs` value (True for FakeForge, False for real adapters)."""
+        raise NotImplementedError
+
     def default_owner(self) -> str:
         return "alice"
 
@@ -83,7 +87,8 @@ class ForgeContractAdapter(_TestCaseBase):
         raise NotImplementedError
 
     def seed_comment_out_of_order(self, issue_ref: str) -> None:
-        return None
+        """Scramble raw comment storage order so `get_issue` ascending sort is actually exercised."""
+        raise NotImplementedError
 
     def _forge(self) -> Forge:
         forge = getattr(self, "_contract_forge", None)
@@ -117,7 +122,7 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
     def test_contract_protocol_conformance_and_refresh(self) -> None:
         forge = self._forge()
         self.assertIsInstance(forge, Forge)
-        self.assertIsInstance(forge.self_hydrated_prs, bool)
+        self.assertIs(forge.self_hydrated_prs, self.expected_self_hydrated_prs())
         self.assertIsNone(forge.refresh())
         self.assertIsNone(forge.refresh())
 
@@ -221,6 +226,7 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
 
         updated_c2 = forge.update_comment(issue_ref, c2["id"], "刷新后的台账内容")
         self.assertEqual(updated_c2["body"], "刷新后的台账内容")
+        forge.refresh()
         after_update = forge.get_issue(issue_ref)
         self.assertEqual(after_update["comments"][0]["body"], rendered)
         self.assertEqual(after_update["comments"][1]["body"], "刷新后的台账内容")
@@ -239,43 +245,56 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         )
         issue_ref = issue["ref"]
 
-        # Updating body leaves labels, assignees, and state intact
-        u_body = forge.update_issue(issue_ref, body="body v2")
-        self.assertEqual(u_body["body"], "body v2")
-        self.assertEqual(set(u_body["labels"]), {"loop", "P1", "backend", "loop-extra"})
-        self.assertEqual(u_body["assignees"], [owner])
-        self.assertEqual(u_body["assignee"], owner)
-        self.assertEqual(u_body["state"], "open")
+        def _reread() -> dict[str, Any]:
+            forge.refresh()
+            return forge.get_issue(issue_ref)
 
-        # Non-loop: business labels stay intact while loop:* labels replace cleanly
+        # Updating body persists and leaves labels, assignees, and state intact
+        u_body = forge.update_issue(issue_ref, body="body v2")
+        for snap in (u_body, _reread()):
+            self.assertEqual(snap["body"], "body v2")
+            self.assertEqual(set(snap["labels"]), {"loop", "P1", "backend", "loop-extra"})
+            self.assertEqual(snap["assignees"], [owner])
+            self.assertEqual(snap["assignee"], owner)
+            self.assertEqual(snap["state"], "open")
+
+        # Non-loop: business labels stay intact while loop:* labels replace cleanly (verified after refresh)
         u_lbl1 = forge.update_issue(issue_ref, labels=["loop", "loop:进行中"])
-        self.assertEqual(set(u_lbl1["labels"]), {"loop", "loop:进行中", "P1", "backend", "loop-extra"})
+        for snap in (u_lbl1, _reread()):
+            self.assertEqual(set(snap["labels"]), {"loop", "loop:进行中", "P1", "backend", "loop-extra"})
 
         u_lbl2 = forge.update_issue(issue_ref, labels=["loop", "loop:阶段交付"])
-        self.assertEqual(set(u_lbl2["labels"]), {"loop", "loop:阶段交付", "P1", "backend", "loop-extra"})
-        self.assertNotIn("loop:进行中", u_lbl2["labels"])
+        for snap in (u_lbl2, _reread()):
+            self.assertEqual(set(snap["labels"]), {"loop", "loop:阶段交付", "P1", "backend", "loop-extra"})
+            self.assertNotIn("loop:进行中", snap["labels"])
 
-        # assignees tri-state: None preserves, ["bob"] replaces, [] clears
+        # assignees tri-state: None preserves, ["bob"] replaces, [] clears (verified after refresh)
         u_keep = forge.update_issue(issue_ref, body="body v3", assignees=None)
-        self.assertEqual(u_keep["assignees"], [owner])
-        self.assertEqual(u_keep["assignee"], owner)
+        for snap in (u_keep, _reread()):
+            self.assertEqual(snap["body"], "body v3")
+            self.assertEqual(snap["assignees"], [owner])
+            self.assertEqual(snap["assignee"], owner)
 
         u_bob = forge.update_issue(issue_ref, assignees=["bob"])
-        self.assertEqual(u_bob["assignees"], ["bob"])
-        self.assertEqual(u_bob["assignee"], "bob")
+        for snap in (u_bob, _reread()):
+            self.assertEqual(snap["assignees"], ["bob"])
+            self.assertEqual(snap["assignee"], "bob")
 
         u_clear = forge.update_issue(issue_ref, assignees=[])
-        self.assertEqual(u_clear["assignees"], [])
-        self.assertEqual(u_clear["assignee"], "")
+        for snap in (u_clear, _reread()):
+            self.assertEqual(snap["assignees"], [])
+            self.assertEqual(snap["assignee"], "")
 
-        # state open <-> closed toggles closed_at
+        # state open <-> closed toggles closed_at (verified after refresh)
         u_closed = forge.update_issue(issue_ref, state="closed")
-        self.assertEqual(u_closed["state"], "closed")
-        self.assertTrue(u_closed["closed_at"])
+        for snap in (u_closed, _reread()):
+            self.assertEqual(snap["state"], "closed")
+            self.assertTrue(snap["closed_at"])
 
         u_reopen = forge.update_issue(issue_ref, state="open")
-        self.assertEqual(u_reopen["state"], "open")
-        self.assertIsNone(u_reopen["closed_at"])
+        for snap in (u_reopen, _reread()):
+            self.assertEqual(snap["state"], "open")
+            self.assertIsNone(snap["closed_at"])
 
     def test_contract_pr_cross_repo_anti_fork_and_disambiguation(self) -> None:
         forge = self._forge()
@@ -416,15 +435,25 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         self.assertIsNone(forge.carry_over_pr(issue_ref, "3.2#1", "3.2#2", repo=repo, branch=branch_closed))
         self.assertIsNone(forge.carry_over_pr(issue_ref, "3.9#1", "3.9#2", repo=repo, branch="loopwork/missing"))
 
-        # close_pr: open -> closed; repeat -> already_closed; missing -> not_found
+        # close_pr: open -> closed (persisted across refresh); repeat -> already_closed; missing -> not_found
         res_close = forge.close_pr(issue_ref, "3.1#1", repo=repo, pr_id=pr_open, reason="obsolete")
         self.assertIsInstance(res_close, ClosePrResult)
         self.assertTrue(res_close.closed)
         self.assertEqual(res_close.status, "closed")
+        forge.refresh()
+        reread_closed = forge.get_pr(issue_ref, "3.1#1", repo=repo, pr_id=pr_open)
+        self.assertIsNotNone(reread_closed)
+        assert reread_closed is not None
+        self.assertEqual(reread_closed["state"], "closed")
+        self.assertFalse(reread_closed["merged"])
 
         res_again = forge.close_pr(issue_ref, "3.1#1", repo=repo, pr_id=pr_open, reason="retry")
         self.assertFalse(res_again.closed)
         self.assertEqual(res_again.status, "already_closed")
+        forge.refresh()
+        reread_again = forge.get_pr(issue_ref, "3.1#1", repo=repo, pr_id=pr_open)
+        assert reread_again is not None
+        self.assertEqual(reread_again["state"], "closed")
 
         res_missing = forge.close_pr(issue_ref, "3.9#1", repo=repo, pr_id=self.format_pr_id(repo, 9999))
         self.assertFalse(res_missing.closed)
@@ -606,6 +635,12 @@ class ForgeMergeContractMixin(ForgeContractAdapter):
             "merged",
             expected_merged=True,
         )
+        forge.refresh()
+        reread_merged = forge.get_pr(issue_ref, "3.8#1", repo=repo1, pr_id=pr_ok)
+        self.assertIsNotNone(reread_merged)
+        assert reread_merged is not None
+        self.assertEqual(reread_merged["state"], "merged")
+        self.assertTrue(reread_merged["merged"])
         self.assertTrue(forge.is_pr_merged(issue_ref, "3.8#1", repo=repo1, pr_id=pr_ok))
         res_close_merged = forge.close_pr(issue_ref, "3.8#1", repo=repo1, pr_id=pr_ok, reason="post-merge")
         self.assertFalse(res_close_merged.closed)

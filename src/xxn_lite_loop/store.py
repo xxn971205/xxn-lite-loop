@@ -309,9 +309,18 @@ class FakeForge:
                 comments.sort(key=lambda c: int(c.get("id", 0)))
         return issue
 
+    @classmethod
+    def _sanitize_issue_snapshot(cls, issue: dict[str, Any]) -> dict[str, Any]:
+        cls._ensure_comments_sorted(issue)
+        prs = issue.get("prs")
+        if isinstance(prs, dict) and any(isinstance(v, dict) and v.get("is_fork") is True for v in prs.values()):
+            filtered_prs = {k: v for k, v in prs.items() if not (isinstance(v, dict) and v.get("is_fork") is True)}
+            return {**issue, "prs": filtered_prs}
+        return issue
+
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         self._raise_if_fault("get_issue", issue_ref=issue_ref, target=issue_ref)
-        return self._ensure_comments_sorted(self._get_issue_raw(issue_ref))
+        return self._sanitize_issue_snapshot(self._get_issue_raw(issue_ref))
 
     def list_loop_issues(
         self, repos: Sequence[str], owner: str, *, include_ended: bool = False
@@ -327,7 +336,7 @@ class FakeForge:
             repo_obj = self.data["repos"].get(repo)
             if repo_obj:
                 for num_str in sorted(repo_obj["issues"].keys(), key=int):
-                    result.append(self._ensure_comments_sorted(repo_obj["issues"][num_str]))
+                    result.append(self._sanitize_issue_snapshot(repo_obj["issues"][num_str]))
         return result
 
     def add_comment(
@@ -709,7 +718,7 @@ class FakeForge:
         issue = self._get_issue_raw(issue_ref)
         prs = issue.setdefault("prs", {})
         if to_ua_key in prs and isinstance(prs[to_ua_key], dict):
-            return dict(prs[to_ua_key])
+            return None if prs[to_ua_key].get("is_fork") is True else dict(prs[to_ua_key])
         prev = prs.get(from_ua_key)
         if not isinstance(prev, dict) or prev.get("is_fork") is True or prev.get("state") != "open":
             return None
@@ -752,11 +761,13 @@ class FakeForge:
         self._raise_if_fault("merge_pr", issue_ref=issue_ref, target=pr_id)
         issue = self._get_issue_raw(issue_ref)
         ua_entry = (issue.get("prs") or {}).get(unit_attempt_key)
-        if isinstance(ua_entry, dict) and ua_entry.get("is_fork") is not True:
+        if isinstance(ua_entry, dict):
             ua_repo = self._entry_repo(ua_entry, issue["repo"])
             ua_pr_id = str(ua_entry.get("pr") or "")
             if pr_identity(ua_repo, ua_pr_id) != pr_identity(repo, pr_id):
                 return _res("pr_mismatch", f"expected ({repo}, {pr_id}), found ({ua_repo}, {ua_pr_id})", head=str(ua_entry.get("head") or ""), base=str(ua_entry.get("base_branch") or ""))
+            if ua_entry.get("is_fork") is True:
+                return _res("not_found", f"PR not found: {repo} {pr_id}")
             pr_entry: dict[str, Any] | None = ua_entry
         else:
             pr_entry = self._find_pr_entry_by_id(issue, repo, pr_id)

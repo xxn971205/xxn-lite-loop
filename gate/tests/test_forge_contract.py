@@ -73,6 +73,9 @@ class TestFakeForgeContract(ForgeContractMixin, unittest.TestCase):
         )
         return self._fake_forge
 
+    def expected_self_hydrated_prs(self) -> bool:
+        return True
+
     def seed_pr(
         self,
         issue_ref: str,
@@ -623,6 +626,50 @@ class TestForgeContract(unittest.TestCase):
                     self.assertFalse(f.query_sessions().trusted)
                     comment_bodies = [c["body"] for c in f.get_issue(iss_ref)["comments"]]
                     self.assertFalse(any('"kind":"stopped"' in b for b in comment_bodies))
+
+    def test_fork_binding_guards_for_merge_carry_over_and_issue_snapshot(self) -> None:
+        base = "loop/team+api-1"
+        sha = "a" * 40
+        # B1: attempt bound to fork #20 + normal PR #21 in same repo -> pr_mismatch & zero mutation
+        self.forge.set_pr(
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#20",
+            head=sha, branch="loopwork/team+api-1-3.1", base_branch=base, is_fork=True,
+        )
+        self.forge.add_repo_pr(
+            "team/api", pr_id="team/api#21", head=sha,
+            head_branch="loopwork/team+api-1-3.1", base_branch=base, state="open",
+        )
+        res_other = self.forge.merge_pr(
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#21",
+            expected_head=sha, expected_base_branch=base,
+        )
+        self.assertEqual(res_other.status, "pr_mismatch")
+        self.assertFalse(res_other.merged)
+        res_fork = self.forge.merge_pr(
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#20",
+            expected_head=sha, expected_base_branch=base,
+        )
+        self.assertEqual(res_fork.status, "not_found")
+        self.assertFalse(res_fork.merged)
+        self.forge.refresh()
+        self.assertEqual(self.forge.data["repos"]["team/api"]["issues"]["1"]["merged_prs"], {})
+        self.assertEqual(self.forge.data["repos"]["team/api"]["issues"]["1"]["prs"]["3.1#1"]["state"], "open")
+        self.assertEqual(self.forge.find_prs("team/api", pr_id="team/api#21")[0]["state"], "open")
+
+        # B2: issue snapshots hide fork PRs and carry_over_pr refuses fork target binding
+        self.assertNotIn("3.1#1", self.forge.get_issue(self.issue_ref)["prs"])
+        listed = self.forge.list_loop_issues(["team/api"], "alice")
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("3.1#1", listed[0]["prs"])
+        self.forge.set_pr(
+            self.issue_ref, "3.2#1", repo="team/api", pr_id="team/api#22",
+            head=sha, branch="loopwork/team+api-1-3.2", base_branch=base, state="open",
+        )
+        self.forge.set_pr(
+            self.issue_ref, "3.2#2", repo="team/api", pr_id="team/api#23",
+            head=sha, branch="loopwork/team+api-1-3.2", base_branch=base, is_fork=True,
+        )
+        self.assertIsNone(self.forge.carry_over_pr(self.issue_ref, "3.2#1", "3.2#2"))
 
 
 if __name__ == "__main__":
