@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,12 @@ from .engine import (
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings
+from .receipt_intent import (
+    ReceiptIntentStore,
+    evaluate_trusted_inflight,
+    settle_pending_intent,
+    verify_intent_body_integrity,
+)
 from .schema import (
     VALID_TIERS,
     ValidationError,
@@ -28,13 +35,14 @@ from .schema import (
     validate_record,
 )
 from .store import issue_assignees, issue_visible_to_owner, now_iso, parse_fq_key
-from .write_log import WriteLogStore
+from .write_log import WriteLogStore, reconcile_issue_write_log
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
     _recheck_action,
     _require_workdir_ctx,
     _resolve_action_or_issue_ref,
+    _resolve_fallback_dir,
     _resolve_fq_record,
     _resolve_write_log,
     _sync_labels_and_ledger,
@@ -699,6 +707,9 @@ def cmd_sync(
         ]
 
     synced: list[str] = []
+    recovered_intents: list[str] = []
+    logged_duplicates: list[dict[str, Any]] = []
+    sync_warnings: list[str] = []
     closed_obsolete_prs: list[dict[str, Any]] = []
     obsolete_pr_close_warnings: list[dict[str, Any]] = []
     for ref in target_refs:
@@ -717,16 +728,87 @@ def cmd_sync(
                     obsolete_pr_close_warnings.extend(c_warns)
                     emit_obsolete_pr_warnings(c_warns, label="补偿清理废弃旧 PR 告警")
                 else:
-                    _sync_labels_and_ledger(forge, ref, owner)
+                    wl_store = _resolve_write_log(write_log, forge=forge)
+                    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+                    issue_had_local_recovery = False
+                    for intent in intent_store.list_for_issue(ref):
+                        if intent.get("aborted_by_stop_trigger") is True:
+                            continue
+                        fq_brief = str(intent.get("fq_brief") or "")
+                        has_design_or_receipt = bool(
+                            intent.get("body_updated") is True
+                            or any(
+                                (k.startswith("design:") or k.startswith("receipt:"))
+                                and (intent.get("items") or {}).get(k, {}).get("state") in {"committed", "landed_unlogged"}
+                                for k in (intent.get("planned_keys") or [])
+                            )
+                        )
+                        ok_body, body_err = verify_intent_body_integrity(intent, fresh, require_target=has_design_or_receipt)
+                        if not ok_body:
+                            warn_msg = f"拒绝为在途回执 {fq_brief} 补账或清理意图：{body_err}"
+                            print(f"WARNING: {warn_msg}", file=sys.stderr)
+                            sync_warnings.append(warn_msg)
+                            continue
+                        try:
+                            sres = settle_pending_intent(
+                                forge, wl_store, intent_store, intent, fresh, owner, config, allow_resend=False
+                            )
+                        except ValidationError as exc:
+                            warn_msg = f"拒绝为在途回执 {fq_brief} 补账或清理意图：{exc}"
+                            print(f"WARNING: {warn_msg}", file=sys.stderr)
+                            sync_warnings.append(warn_msg)
+                            continue
+                        except OSError as exc:
+                            raise CommitStageError(
+                                f"sync 结算在途回执补记 write-log.jsonl 失败（{ref}）：{exc}",
+                                exit_code=4,
+                                stage="B",
+                                issue_ref=ref,
+                                recovery=f"请修复磁盘后重试 `loop sync --issue {ref}`",
+                                cause=exc,
+                            ) from exc
+                        fresh = sres.issue
+                        if sres.changed:
+                            issue_had_local_recovery = True
+                        if sres.all_committed:
+                            ok_done_body, done_body_err = verify_intent_body_integrity(intent, fresh, require_target=True)
+                            if not ok_done_body:
+                                warn_msg = f"拒绝清理在途回执 {fq_brief} 意图：{done_body_err}"
+                                print(f"WARNING: {warn_msg}", file=sys.stderr)
+                                sync_warnings.append(warn_msg)
+                                continue
+                            intent_store.delete(fq_brief)
+                            issue_had_local_recovery = True
+                            if fq_brief not in recovered_intents:
+                                recovered_intents.append(fq_brief)
+                        elif sres.changed and fq_brief not in recovered_intents:
+                            recovered_intents.append(fq_brief)
+                    before_cids = set(wl_store.load_issue_entries(ref).keys())
+                    reconcile_issue_write_log(fresh, owner, write_log=wl_store, record_duplicates=True)
+                    after_entries = wl_store.load_issue_entries(ref)
+                    for cid in sorted(set(after_entries.keys()) - before_cids):
+                        if after_entries[cid].get("duplicate_delivery") is True:
+                            issue_had_local_recovery = True
+                            logged_duplicates.append({"issue": ref, "comment_id": cid})
+                    if issue_had_local_recovery:
+                        warn_msg = _try_nonfatal_sync(forge, ref, owner, write_log=wl_store)
+                        if warn_msg:
+                            sync_warnings.append(warn_msg)
+                    else:
+                        _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
                 synced.append(ref)
         except TimeoutError as exc:
-            if synced:
+            if synced or recovered_intents or logged_duplicates:
                 cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
-                details = (
+                details: dict[str, Any] = (
                     {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
                     if cleanup_obsolete
                     else {}
                 )
+                if recovered_intents:
+                    details["recovered_intents"] = list(recovered_intents)
+                if logged_duplicates:
+                    details["logged_duplicates"] = list(logged_duplicates)
                 raise CommitStageError(
                     f"sync 已完成 {len(synced)} 个需求（{synced}）后等待需求 {ref} 锁超时：{exc}",
                     exit_code=3,
@@ -738,13 +820,17 @@ def cmd_sync(
                 ) from exc
             raise
         except (ForgeNetworkError, ForgeRateLimitError) as exc:
-            if synced:
+            if synced or recovered_intents or logged_duplicates:
                 cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
                 details = (
                     {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
                     if cleanup_obsolete
                     else {}
                 )
+                if recovered_intents:
+                    details["recovered_intents"] = list(recovered_intents)
+                if logged_duplicates:
+                    details["logged_duplicates"] = list(logged_duplicates)
                 raise CommitStageError(
                     f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到可重试平台错误：{exc}",
                     exit_code=3,
@@ -756,13 +842,17 @@ def cmd_sync(
                 ) from exc
             raise
         except ForgeError as exc:
-            if synced:
+            if synced or recovered_intents or logged_duplicates:
                 cmd_hint = f"loop sync --issue {ref}" + (" --cleanup-obsolete-prs" if cleanup_obsolete else "")
                 details = (
                     {"closed_obsolete_prs": closed_obsolete_prs, "obsolete_pr_close_warnings": obsolete_pr_close_warnings}
                     if cleanup_obsolete
                     else {}
                 )
+                if recovered_intents:
+                    details["recovered_intents"] = list(recovered_intents)
+                if logged_duplicates:
+                    details["logged_duplicates"] = list(logged_duplicates)
                 raise CommitStageError(
                     f"sync 已完成 {len(synced)} 个需求（{synced}）后在 {ref} 遇到不可重试平台错误：{exc}",
                     exit_code=4,
@@ -775,6 +865,13 @@ def cmd_sync(
             raise
 
     out_sync: dict[str, Any] = {"synced": synced}
+    if recovered_intents:
+        out_sync["recovered_intents"] = recovered_intents
+    if logged_duplicates:
+        out_sync["logged_duplicates"] = logged_duplicates
+    if sync_warnings:
+        out_sync["sync_warning"] = "；".join(sync_warnings)
+        out_sync["sync_warnings"] = sync_warnings
     if cleanup_obsolete:
         out_sync["closed_obsolete_prs"] = closed_obsolete_prs
         out_sync["obsolete_pr_close_warnings"] = obsolete_pr_close_warnings
@@ -821,10 +918,13 @@ def cmd_next(
     forge: Any,
     config: dict[str, Any],
     *,
+    write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
     owner = config["owner"]
     hstore = host_store if host_store is not None else forge
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
     # R5-R10: Always pass ALL visible issues so global session limits & FIFO queue order apply even with --issue!
     issues = [hydrate_issue_prs(forge, i, owner) for i in forge.list_loop_issues(config.get("repos", []), owner)]
     if args.issue:
@@ -834,12 +934,22 @@ def cmd_next(
                 issues = list(issues) + [iss]
         else:
             issues = [i for i in issues if (i.get("ref") or f"{i['repo']}#{i['number']}") != args.issue]
+    inflight_by_issue: dict[str, dict[str, Any]] = {}
+    for iss_item in issues:
+        ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
+        inf_info = evaluate_trusted_inflight(ref_item, iss_item, owner, intent_store, wl_store, config)
+        inflight_by_issue[ref_item] = {
+            "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,
+            "inflight_briefs": inf_info.inflight_briefs,
+            "tampered_cids": inf_info.tampered_cids,
+        }
     host_sessions = query_host_sessions_for_eval(hstore)
     result = loop_next(
         issues,
         config,
         issue_filter=args.issue,
         host_sessions=host_sessions,
+        inflight_by_issue=inflight_by_issue,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

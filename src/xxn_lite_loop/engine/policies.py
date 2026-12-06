@@ -655,6 +655,8 @@ def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
     att = folded.effective_latest_attempt(unit_id)
     if att is None:
         return False
+    if att.brief and att.brief["key"] in folded.inflight_briefs and att.stopped is None:
+        return False
     return _attempt_done_order(folded, unit_id, att) is not None
 
 

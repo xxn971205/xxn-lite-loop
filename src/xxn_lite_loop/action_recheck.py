@@ -11,8 +11,10 @@ from .engine import (
     loop_next,
 )
 from .pr_hydration import hydrate_issue_prs
+from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
 from .schema import ValidationError
 from .store import issue_visible_to_owner, parse_fq_key
+from .write_log import JsonlWriteLogStore, WriteLogCorruptedError, WriteLogStore
 
 __all__ = [
     "_deterministic_key",
@@ -194,6 +196,7 @@ def _recheck_action(
     issue_hint: str | None = None,
     *,
     host_store: Any | None = None,
+    write_log: WriteLogStore | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
     """5.1 #8 & 5.2 #5 pre-execution re-check:
     Reload Git, check if already recorded ('已存在'), else recompute loop next ('新记' / '已失效')."""
@@ -205,8 +208,21 @@ def _recheck_action(
     owner = config["owner"]
     issue_ref = _resolve_action_or_issue_ref(action_key, issue_hint)
 
+    fb = None
+    if isinstance(write_log, JsonlWriteLogStore) and write_log.fallback_dir is not None:
+        fb = write_log.fallback_dir
+    elif hasattr(forge, "local_fallback_dir") and callable(forge.local_fallback_dir):
+        fb = forge.local_fallback_dir()
+    wl_store = write_log if write_log is not None else JsonlWriteLogStore(fallback_dir=fb)
+    intent_store = ReceiptIntentStore(fallback_dir=fb)
+
     issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
-    folded = fold_issue(issue, owner)
+    try:
+        iss_inf = evaluate_trusted_inflight(issue_ref, issue, owner, intent_store, wl_store, config)
+        exclude_ids = iss_inf.partial_cids | iss_inf.verified_dup_cids
+    except (OSError, WriteLogCorruptedError, ValidationError):
+        exclude_ids = set()
+    folded = fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
 
     # 1. Check if this action's record / platform effect ALREADY exists -> "已存在"
     rec_key = _expected_record_key_for_action(action_key)
@@ -280,12 +296,25 @@ def _recheck_action(
     all_issues = [hydrate_issue_prs(forge, i, owner) for i in forge.list_loop_issues(config.get("repos", []), owner)]
     if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == issue_ref for i in all_issues):
         all_issues = list(all_issues) + [issue]
+    inflight_by_issue: dict[str, dict[str, Any]] = {}
+    for iss_item in all_issues:
+        ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
+        try:
+            inf_item = evaluate_trusted_inflight(ref_item, iss_item, owner, intent_store, wl_store, config)
+            inflight_by_issue[ref_item] = {
+                "exclude_cids": inf_item.partial_cids | inf_item.verified_dup_cids,
+                "inflight_briefs": inf_item.inflight_briefs,
+                "tampered_cids": inf_item.tampered_cids,
+            }
+        except (OSError, WriteLogCorruptedError, ValidationError):
+            pass
     host_sessions = query_host_sessions_for_eval(hstore)
     next_out = loop_next(
         all_issues,
         config,
         issue_filter=issue_ref,
         host_sessions=host_sessions,
+        inflight_by_issue=inflight_by_issue,
     )
     for act in next_out["actions"]:
         if act["key"] == action_key:

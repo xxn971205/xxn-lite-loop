@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from ..schema import is_fix_batch_unit
+from ..schema import CorruptedRecord, is_fix_batch_unit
 from ..store import format_fq_key, issue_assignees
 
 from .state import (
@@ -16,6 +16,7 @@ from .state import (
     all_unstopped_briefs,
     is_confirm_node_off,
     is_delivered_unstopped,
+    is_inflight_delivered,
     is_mainline_unit,
     is_retro_on,
     collect_merge_evidence_errors,
@@ -51,6 +52,23 @@ from .actions import (
 )
 from .unit_eval import _collect_ruling_units_for_stage, _evaluate_unit
 from .fold import fold_issue
+
+def _append_inflight_delivered_wait(
+    waiting: list[dict[str, Any]], ref: str, unit_id: str, att: UnitAttempt
+) -> None:
+    assert att.brief is not None
+    waiting.append(
+        {
+            "issue": ref,
+            "unit": unit_id,
+            "attempt": att.attempt,
+            "on": "会话",
+            "ref": format_fq_key(ref, att.brief["key"]),
+            "brief": att.brief["key"],
+            "why": "回执在途待确认或补账",
+        }
+    )
+
 
 def evaluate_issue(
     folded: FoldedIssue,
@@ -291,8 +309,10 @@ def evaluate_issue(
         target_unstopped: list[tuple[str, UnitAttempt]] = []
         for unit_id, att in all_unstopped_briefs(folded):
             assert att.brief is not None
+            if is_inflight_delivered(folded, unit_id, att):
+                _append_inflight_delivered_wait(waiting, ref, unit_id, att)
+                continue
             b_idx = folded.record_index.get(att.brief["key"], att.first_idx)
-            # Before retro starts, stop pre-close sessions; if retro off or ended, stop ALL unstopped sessions
             if b_idx >= folded.close_index and is_retro_on(folded.plan) and not retro_ended:
                 continue
             target_unstopped.append((unit_id, att))
@@ -395,6 +415,9 @@ def evaluate_issue(
         retro_stops: list[dict[str, Any]] = []
         has_stop_fail = False
         for unit_id, att in all_unstopped_briefs(folded):
+            if is_inflight_delivered(folded, unit_id, att):
+                _append_inflight_delivered_wait(waiting, ref, unit_id, att)
+                continue
             if is_delivered_unstopped(unit_id, att):
                 dkey = att.ruling["key"] if (unit_id.startswith("裁决:") and att.ruling) else (att.receipt["key"] if att.receipt else "")
                 if not _emit_or_wait_stop(
@@ -468,6 +491,9 @@ def evaluate_issue(
         # First stop any delivered-unstopped or non-current (deleted stage / redo / superseded) unstopped sessions!
         paused_stops: list[dict[str, Any]] = []
         for unit_id, att in all_unstopped_briefs(folded):
+            if is_inflight_delivered(folded, unit_id, att):
+                _append_inflight_delivered_wait(waiting, ref, unit_id, att)
+                continue
             if is_delivered_unstopped(unit_id, att):
                 dkey = att.ruling["key"] if (unit_id.startswith("裁决:") and att.ruling) else (att.receipt["key"] if att.receipt else "")
                 _emit_or_wait_stop(
@@ -535,6 +561,9 @@ def evaluate_issue(
     i4_stop_actions: list[dict[str, Any]] = []
     blocking_stop_fail = False
     for unit_id, att in all_unstopped_briefs(folded):
+        if is_inflight_delivered(folded, unit_id, att):
+            _append_inflight_delivered_wait(waiting, ref, unit_id, att)
+            continue
         if is_delivered_unstopped(unit_id, att):
             dkey = att.ruling["key"] if (unit_id.startswith("裁决:") and att.ruling) else (att.receipt["key"] if att.receipt else "")
             if not _emit_or_wait_stop(
@@ -769,6 +798,7 @@ def loop_next(
     config: dict[str, Any],
     issue_filter: str | None = None,
     host_sessions: dict[str, Any] | None = None,
+    inflight_by_issue: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> 5.2 JSON output (with R5-R10 concurrency limits)."""
     owner = config["owner"]
@@ -787,7 +817,23 @@ def loop_next(
         if ref in folded_map:
             continue
         ordered_refs.append(ref)
-        folded = fold_issue(issue, owner)
+        inf_entry = (inflight_by_issue or {}).get(ref)
+        exclude_cids = inf_entry.get("exclude_cids") if isinstance(inf_entry, dict) else None
+        folded = fold_issue(issue, owner, exclude_comment_ids=exclude_cids)
+        if isinstance(inf_entry, dict):
+            folded.inflight_briefs = set(inf_entry.get("inflight_briefs") or ())
+            existing_bad = {c.comment_id for c in folded.corrupted}
+            comments_by_cid = {c.get("id"): c for c in issue.get("comments", []) if isinstance(c.get("id"), int)}
+            for bad_cid in sorted(inf_entry.get("tampered_cids") or ()):
+                if bad_cid not in existing_bad:
+                    c_obj = comments_by_cid.get(bad_cid) or {}
+                    folded.corrupted.append(
+                        CorruptedRecord(
+                            comment_id=bad_cid,
+                            url=str(c_obj.get("url", "")),
+                            error="在途评论标记或语义内容被篡改",
+                        )
+                    )
         lc = issue_lifecycle(folded)
         folded_map[ref] = folded
         lc_map[ref] = lc

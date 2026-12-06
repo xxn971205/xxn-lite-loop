@@ -19,6 +19,7 @@ from .state import (
     _valid_patrols_for_attempt,
     is_confirm_node_off,
     is_delivered_unstopped,
+    is_inflight_delivered,
     is_merge_unit,
     is_session_running,
     is_session_unstopped,
@@ -400,6 +401,21 @@ def _evaluate_unit(
     next_att = folded.max_attempt_num(unit_id) + 1
     running_now = is_session_running(unit_id, att)
     unstopped_now = is_session_unstopped(unit_id, att)
+
+    if is_inflight_delivered(folded, unit_id, att):
+        assert att.brief is not None
+        waiting.append(
+            {
+                "issue": ref,
+                "unit": unit_id,
+                "attempt": att.attempt,
+                "on": "会话",
+                "ref": format_fq_key(ref, att.brief["key"]),
+                "brief": att.brief["key"],
+                "why": "回执在途待确认或补账",
+            }
+        )
+        return actions, waiting
 
     # R5-H2: Delivered non-follow session MUST be stopped before any further progression
     if is_delivered_unstopped(unit_id, att):

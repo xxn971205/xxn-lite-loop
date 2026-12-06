@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from ..schema import (
@@ -143,35 +144,23 @@ def has_stop_trigger_before_delivery(
     return running_session_stop_reason(folded, unit_id, att) is not None
 
 
-def _delivery_bundle_start_idx(
-    records: list[dict[str, Any]],
-    delivery_idx: int,
-    unit_id: str,
-    attempt: int,
-) -> int:
-    """Return index of the first record belonging to the same atomic `loop receipt` bundle."""
-    start_idx = delivery_idx
-    for j in range(delivery_idx - 1, -1, -1):
-        prev_r = records[j]
-        if (
-            prev_r.get("by") in {"阶段", "修复"}
-            and prev_r.get("kind") in {"design", "review", "problem"}
-            and (prev_r.get("stage") or "") == unit_id
-            and prev_r.get("attempt") == attempt
-        ):
-            start_idx = j
-    return start_idx
-
-
-def fold_issue(issue: dict[str, Any], owner: str) -> FoldedIssue:
+def fold_issue(
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    exclude_comment_ids: Collection[int] | None = None,
+) -> FoldedIssue:
     """Fold an issue's comments into structured state per 5.1 & 5.2 (R5)."""
     ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
     folded = FoldedIssue(issue=issue, ref=ref, owner=owner)
     folded.merged_prs = dict(issue.get("merged_prs") or {})
+    exclude_ids: set[int] = {int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
 
     # Pass 1: find all valid void records from owner WITH by == 搭档 (I5)
     voided_at_cid: dict[int, int] = {}
     for comment in issue.get("comments", []):
+        if exclude_ids and comment.get("id") in exclude_ids:
+            continue
         if comment.get("author") != owner:
             continue
         parsed = parse_comment_record(comment)
@@ -190,6 +179,8 @@ def fold_issue(issue: dict[str, Any], owner: str) -> FoldedIssue:
     delivered_briefs_seen: set[str] = set()
     voided_corrupted: list[tuple[int, int, CorruptedRecord]] = []
     for comment in issue.get("comments", []):
+        if exclude_ids and comment.get("id") in exclude_ids:
+            continue
         if comment.get("author") != owner:
             continue
         c_id = comment.get("id")
@@ -439,25 +430,35 @@ def _fold_clean_records(
     def _check_delivery_late(kind_name: str, delivery_idx: int, u_id: str, att_n: int) -> bool:
         if precomputed_late is not None:
             return (u_id, att_n) in precomputed_late
-        bundle_start = (
-            _delivery_bundle_start_idx(records, delivery_idx, u_id, att_n)
-            if kind_name == "receipt"
-            else delivery_idx
+        delivery_cid = comment_id_by_key.get(records[delivery_idx]["key"], -1)
+        bundle_cids: set[int] = set()
+        prefix_recs: list[dict[str, Any]] = []
+        for r in records[:delivery_idx]:
+            if (
+                kind_name == "receipt"
+                and r.get("by") in {"阶段", "修复"}
+                and r.get("kind") in {"design", "review", "problem"}
+                and (r.get("stage") or "") == u_id
+                and r.get("attempt") == att_n
+            ):
+                rcid = comment_id_by_key.get(r["key"], -1)
+                if rcid > 0:
+                    bundle_cids.add(rcid)
+                continue
+            prefix_recs.append(r)
+        prefix_max_cid = (
+            delivery_cid - 1
+            if delivery_cid > 0
+            else max((comment_id_by_key.get(r["key"], 0) for r in prefix_recs), default=0)
         )
-        prefix_recs = records[:bundle_start]
-        prefix_max_cid = max(
-            (comment_id_by_key.get(r["key"], 0) for r in prefix_recs),
-            default=0,
-        )
-        bundle_first_cid = comment_id_by_key.get(records[bundle_start]["key"], -1)
         pre_corrupted: list[CorruptedRecord] = []
-        if bundle_first_cid > 0:
+        if delivery_cid > 0:
             for bad in corrupted:
-                if 0 < bad.comment_id < bundle_first_cid:
+                if 0 < bad.comment_id < delivery_cid and bad.comment_id not in bundle_cids:
                     pre_corrupted.append(bad)
             if voided_corrupted:
                 for bad_cid, v_cid, bad_obj in voided_corrupted:
-                    if 0 < bad_cid < bundle_first_cid and v_cid > bundle_first_cid:
+                    if 0 < bad_cid < delivery_cid and v_cid > delivery_cid and bad_cid not in bundle_cids:
                         pre_corrupted.append(bad_obj)
         pre_state = _fold_clean_records(
             issue=issue,
