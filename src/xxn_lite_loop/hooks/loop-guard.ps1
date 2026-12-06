@@ -123,10 +123,95 @@ function Test-XxnLiteLoopPyproject {
     try {
         $toml = Join-Path $DirPath "pyproject.toml"
         if (-not [System.IO.File]::Exists($toml)) { return $false }
+        $cliPy = Join-Path (Join-Path (Join-Path $DirPath "src") "xxn_lite_loop") "cli.py"
+        if (-not [System.IO.File]::Exists($cliPy)) { return $false }
+
         $lines = [System.IO.File]::ReadAllLines($toml, $utf8NoBom)
         $inProject = $false
+        $mlQuote = ""
+
         foreach ($rawLine in $lines) {
-            $line = ($rawLine -replace '#.*$', '').Trim()
+            $len = $rawLine.Length
+            $i = 0
+            $startedInMl = ($mlQuote.Length -gt 0)
+            $codeSb = New-Object System.Text.StringBuilder
+
+            while ($i -lt $len) {
+                if ($mlQuote -ceq '"""') {
+                    if ($rawLine[$i] -eq [char]'\') {
+                        $i += 2
+                        continue
+                    }
+                    if (($i + 2) -lt $len -and $rawLine.Substring($i, 3) -ceq '"""') {
+                        $i += 3
+                        while ($i -lt $len -and $rawLine[$i] -eq [char]'"') { $i++ }
+                        $mlQuote = ""
+                        continue
+                    }
+                    $i++
+                    continue
+                }
+                if ($mlQuote -ceq "'''") {
+                    if (($i + 2) -lt $len -and $rawLine.Substring($i, 3) -ceq "'''") {
+                        $i += 3
+                        while ($i -lt $len -and $rawLine[$i] -eq [char]"'") { $i++ }
+                        $mlQuote = ""
+                        continue
+                    }
+                    $i++
+                    continue
+                }
+
+                $ch = $rawLine[$i]
+                if ($ch -eq [char]'#') {
+                    break
+                }
+                if (($i + 2) -lt $len -and $rawLine.Substring($i, 3) -ceq '"""') {
+                    $mlQuote = '"""'
+                    [void]$codeSb.Append('"""')
+                    $i += 3
+                    continue
+                }
+                if (($i + 2) -lt $len -and $rawLine.Substring($i, 3) -ceq "'''") {
+                    $mlQuote = "'''"
+                    [void]$codeSb.Append("'''")
+                    $i += 3
+                    continue
+                }
+                if ($ch -eq [char]'"') {
+                    [void]$codeSb.Append($ch)
+                    $i++
+                    while ($i -lt $len) {
+                        $sc = $rawLine[$i]
+                        [void]$codeSb.Append($sc)
+                        if ($sc -eq [char]'\' -and ($i + 1) -lt $len) {
+                            $i++
+                            [void]$codeSb.Append($rawLine[$i])
+                            $i++
+                            continue
+                        }
+                        $i++
+                        if ($sc -eq [char]'"') { break }
+                    }
+                    continue
+                }
+                if ($ch -eq [char]"'") {
+                    [void]$codeSb.Append($ch)
+                    $i++
+                    while ($i -lt $len) {
+                        $sc = $rawLine[$i]
+                        [void]$codeSb.Append($sc)
+                        $i++
+                        if ($sc -eq [char]"'") { break }
+                    }
+                    continue
+                }
+                [void]$codeSb.Append($ch)
+                $i++
+            }
+
+            if ($startedInMl) { continue }
+            $line = $codeSb.ToString().Trim()
             if ($line.Length -eq 0) { continue }
             if ($line.StartsWith("[", [System.StringComparison]::Ordinal) -and $line.EndsWith("]", [System.StringComparison]::Ordinal)) {
                 $inProject = ($line -cmatch '^\[\s*project\s*\]$')
@@ -353,94 +438,14 @@ function Resolve-WinPhysicalNative {
     return $baseNorm
 }
 
-function Resolve-WinPhysicalFast {
-    param([string]$NormSlash)
-    $prefixWin = $null
-    $rest = ""
-    if ($NormSlash -match '^//([^/]+)/([^/]+)(?:/(.*))?$') {
-        $prefixWin = "\\" + $Matches[1] + "\" + $Matches[2]
-        $rest = if ($null -ne $Matches[3]) { $Matches[3] } else { "" }
-    } elseif ($NormSlash -match '^([A-Za-z]:)/(.*)$') {
-        $prefixWin = $Matches[1] + "\"
-        $rest = $Matches[2]
-    } else {
-        return $null
-    }
-
-    $fullWinCandidate = if ([string]::IsNullOrEmpty($rest)) {
-        $prefixWin
-    } else {
-        $prefixWin.TrimEnd('\') + "\" + ($rest -replace '/', '\')
-    }
-    if ($fullWinCandidate.Length -ge 248) {
-        return (Resolve-WinPhysicalNative $NormSlash)
-    }
-    if ([string]::IsNullOrEmpty($rest)) {
-        return $NormSlash
-    }
-
-    $segs = $rest -split '/'
-    $rebuilt = New-Object System.Collections.Generic.List[string]
-    $curWin = $prefixWin.TrimEnd('\')
-    $stillExisting = $true
-
-    for ($i = 0; $i -lt $segs.Length; $i++) {
-        $seg = $segs[$i]
-        if (-not $stillExisting) {
-            $rebuilt.Add($seg)
-            continue
-        }
-        $candWin = $curWin + "\" + $seg
-        try {
-            $attrs = [System.IO.File]::GetAttributes($candWin)
-            if ([int]$attrs -eq -1) {
-                $stillExisting = $false
-                $rebuilt.Add($seg)
-                continue
-            }
-            if (([int]$attrs -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                return (Resolve-WinPhysicalNative $NormSlash)
-            }
-            $resolvedSeg = $seg
-            if ($seg.IndexOf('~') -ge 0 -and $seg.IndexOf('*') -lt 0 -and $seg.IndexOf('?') -lt 0) {
-                try {
-                    $parentDirWin = if ($rebuilt.Count -eq 0) { $prefixWin } else { $curWin }
-                    $fsMatches = @((New-Object System.IO.DirectoryInfo($parentDirWin)).GetFileSystemInfos($seg))
-                    if ($fsMatches.Length -eq 1 -and (-not [string]::IsNullOrEmpty($fsMatches[0].Name))) {
-                        $resolvedSeg = $fsMatches[0].Name
-                    }
-                } catch {}
-            }
-            $rebuilt.Add($resolvedSeg)
-            $curWin = $curWin + "\" + $resolvedSeg
-        } catch [System.IO.FileNotFoundException] {
-            $stillExisting = $false
-            $rebuilt.Add($seg)
-        } catch [System.IO.DirectoryNotFoundException] {
-            $stillExisting = $false
-            $rebuilt.Add($seg)
-        } catch {
-            return (Resolve-WinPhysicalNative $NormSlash)
-        }
-    }
-
-    $finalWin = $prefixWin.TrimEnd('\') + "\" + ($rebuilt -join "\")
-    try {
-        $fullPath = [System.IO.Path]::GetFullPath($finalWin)
-    } catch {
-        return (Resolve-WinPhysicalNative $NormSlash)
-    }
-    return (Fold-WinAbsPath $fullPath)
-}
-
 function Resolve-WinPhysicalPath {
     param([string]$Raw)
     $folded = Fold-WinAbsPath $Raw
     if ($null -eq $folded) { return $null }
-    $pass1 = Resolve-WinPhysicalFast $folded
+    $pass1 = Resolve-WinPhysicalNative $folded
     if ($null -eq $pass1) { return $null }
     if ($pass1 -cne $folded) {
-        $pass2 = Resolve-WinPhysicalFast $pass1
+        $pass2 = Resolve-WinPhysicalNative $pass1
         if ($null -eq $pass2) { return $null }
         return $pass2
     }

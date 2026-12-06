@@ -21,9 +21,11 @@ from hooks_e2e_helpers import (  # noqa: E402
     ARGV_ECHO_CASES,
     B1_BLOCKED_COMMANDS,
     FALSE_POSITIVE_PYPROJECT,
+    MULTILINE_FALSE_POSITIVE_PYPROJECT,
     POSIX_HOOK,
     PS_HOOK,
     REPO_ROOT,
+    SAME_LINE_MULTILINE_TRUE_PYPROJECT,
     available_posix_shells,
     base_env,
     create_posix_argv_echo_stub,
@@ -492,33 +494,81 @@ class TestPosixHookEndToEnd(unittest.TestCase):
         os.symlink(uv_exe, uv_only_bin / "uv")
 
         uv_env = base_env(self.dirs["loop_home"], extra={"PATH": str(uv_only_bin)})
-        shell_exe = self.shells[0][1]
 
-        # 1. Repo hook resolves [project].name == "xxn-lite-loop" -> uv run works
-        r_blk = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["stage"], env=uv_env)
-        self.assertEqual(r_blk.returncode, 2, decode_utf8(r_blk.stderr))
-        self.assertFalse(json.loads(decode_utf8(r_blk.stdout))["allowed"])
-
-        r_out = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["outside"], env=uv_env)
-        self.assertEqual(r_out.returncode, 0, decode_utf8(r_out.stderr))
-        self.assertTrue(json.loads(decode_utf8(r_out.stdout))["outside_loop_home"])
-
-        # 2. B-1 / QN-1: Ordinary project mentioning `xxn-lite-loop` in description/dependencies/other section
-        #    MUST NOT trigger `uv run` — passes through missing-loop branch with rc=0 and empty stdout!
-        unrelated_proj = self.root / "unrelated-python-project"
-        unrelated_proj.mkdir()
-        (unrelated_proj / "pyproject.toml").write_text(FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
+        # Fixtures for strict uv-fallback scoping (B-1 / QN-1 / R2 TOML multiline & cli.py checks)
         copied_hook = self.root / "standalone-hooks" / "loop-guard.sh"
         copied_hook.parent.mkdir()
         shutil.copy2(POSIX_HOOK, copied_hook)
 
-        r_unrel_ok = run_posix_hook(shell_exe, copied_hook, ["--", "git status"], cwd=unrelated_proj, env=uv_env)
-        self.assertEqual(r_unrel_ok.returncode, 0, decode_utf8(r_unrel_ok.stderr))
-        self.assertEqual(r_unrel_ok.stdout, b"", "Must not invoke uv run / loop guard JSON on unrelated pyproject.toml")
-        self.assertEqual(r_unrel_ok.stderr, b"")
+        unrelated_proj = self.root / "unrelated-python-project"
+        unrelated_proj.mkdir()
+        (unrelated_proj / "pyproject.toml").write_text(FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
 
-        r_unrel_in_loop = run_posix_hook(shell_exe, copied_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_env)
-        self.assertEqual(r_unrel_in_loop.returncode, 1)
+        multiline_no_cli = self.root / "multiline-no-cli"
+        multiline_no_cli.mkdir()
+        (multiline_no_cli / "pyproject.toml").write_text(MULTILINE_FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
+
+        multiline_with_cli = self.root / "multiline-with-cli"
+        (multiline_with_cli / "src" / "xxn_lite_loop").mkdir(parents=True)
+        (multiline_with_cli / "src" / "xxn_lite_loop" / "cli.py").write_text("", encoding="utf-8")
+        (multiline_with_cli / "pyproject.toml").write_text(MULTILINE_FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
+
+        name_without_cli = self.root / "name-without-cli"
+        name_without_cli.mkdir()
+        (name_without_cli / "pyproject.toml").write_text('[project]\nname = "xxn-lite-loop"\n', encoding="utf-8")
+
+        same_line_ml_proj = self.root / "same-line-ml-proj"
+        (same_line_ml_proj / "src" / "xxn_lite_loop").mkdir(parents=True)
+        (same_line_ml_proj / "src" / "xxn_lite_loop" / "cli.py").write_text("", encoding="utf-8")
+        (same_line_ml_proj / "pyproject.toml").write_text(SAME_LINE_MULTILINE_TRUE_PYPROJECT, encoding="utf-8")
+        stub_uv_bin = self.root / "stub-uv-bin"
+        stub_uv = create_posix_argv_echo_stub(stub_uv_bin)
+        stub_uv_link = stub_uv_bin / "uv"
+        os.symlink(stub_uv, stub_uv_link)
+        stub_uv_env = base_env(self.dirs["loop_home"], extra={"PATH": str(stub_uv_bin)})
+
+        for name, shell_exe in self.shells:
+            with self.subTest(shell=name):
+                # 1. Repo hook resolves [project].name == "xxn-lite-loop" + cli.py across sh/bash/zsh
+                r_blk = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["stage"], env=uv_env)
+                self.assertEqual(r_blk.returncode, 2, decode_utf8(r_blk.stderr))
+                self.assertFalse(json.loads(decode_utf8(r_blk.stdout))["allowed"])
+
+                r_out = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["outside"], env=uv_env)
+                self.assertEqual(r_out.returncode, 0, decode_utf8(r_out.stderr))
+                self.assertTrue(json.loads(decode_utf8(r_out.stdout))["outside_loop_home"])
+
+                # 2. Negative regressions: unrelated / multiline TOML (with & without cli.py) / missing cli.py
+                for neg_label, neg_dir in (
+                    ("unrelated", unrelated_proj),
+                    ("multiline_no_cli", multiline_no_cli),
+                    ("multiline_with_cli", multiline_with_cli),
+                    ("name_without_cli", name_without_cli),
+                ):
+                    r_neg = run_posix_hook(shell_exe, copied_hook, ["--", "git status"], cwd=neg_dir, env=uv_env)
+                    self.assertEqual(r_neg.returncode, 0, f"{name}/{neg_label}: {decode_utf8(r_neg.stderr)}")
+                    self.assertEqual(
+                        r_neg.stdout,
+                        b"",
+                        f"{name}/{neg_label}: must not invoke uv run on non-xxn-lite-loop project",
+                    )
+                    self.assertEqual(r_neg.stderr, b"", f"{name}/{neg_label}: unexpected stderr")
+
+                # 3. Same-line triple quotes before name = "xxn-lite-loop" must still match when cli.py exists
+                r_same = run_posix_hook(
+                    shell_exe, copied_hook, ["--", "git status"], cwd=same_line_ml_proj, env=stub_uv_env
+                )
+                self.assertEqual(r_same.returncode, 0, decode_utf8(r_same.stderr))
+                self.assertEqual(
+                    json.loads(decode_utf8(r_same.stdout)),
+                    ["run", "--quiet", "--no-sync", "loop", "guard", "--shell", "posix", "--", "git status"],
+                )
+
+                # 4. Standalone hook inside loop_home fails closed without loop
+                r_unrel_in_loop = run_posix_hook(
+                    shell_exe, copied_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_env
+                )
+                self.assertEqual(r_unrel_in_loop.returncode, 1)
 
 
 if __name__ == "__main__":

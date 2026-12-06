@@ -56,6 +56,25 @@ FALSE_POSITIVE_PYPROJECT = (
     'name = "xxn-lite-loop"\n'
 )
 
+MULTILINE_FALSE_POSITIVE_PYPROJECT = (
+    "[project]\n"
+    'name = "integration-example"\n'
+    'readme = """\n'
+    "Example config:\n"
+    'name = "xxn-lite-loop"\n'
+    '"""\n'
+    "notes = '''\n"
+    "name = 'xxn-lite-loop'\n"
+    "'''\n"
+)
+
+SAME_LINE_MULTILINE_TRUE_PYPROJECT = (
+    "[project]\n"
+    'description = """one-line # triple quotes"""\n'
+    "summary = '''single-line # triple quotes'''\n"
+    'name = "xxn-lite-loop"\n'
+)
+
 _WIN_ARGV_ECHO_CS = r"""
 using System;
 using System.Text;

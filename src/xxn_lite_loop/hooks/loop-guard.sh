@@ -192,12 +192,185 @@ trim_ws() {
 }
 
 pyproject_is_xxn_lite_loop() {
-    _py_file=$1
+    _py_dir=$1
+    [ -n "$_py_dir" ] || return 1
+    _py_file="${_py_dir}/pyproject.toml"
     [ -f "$_py_file" ] && [ -r "$_py_file" ] || return 1
+    [ -f "${_py_dir}/src/xxn_lite_loop/cli.py" ] || return 1
+
+    _py_dq='"'
+    _py_sq="'"
+    _py_tq='"""'
+    _py_ts="'''"
+    _py_bs='\'
     _py_in_project="0"
-    while IFS= read -r _py_line || [ -n "$_py_line" ]; do
-        _py_line=${_py_line%%#*}
-        trim_ws "$_py_line"
+    _py_ml=""
+
+    while IFS= read -r _py_raw || [ -n "$_py_raw" ]; do
+        _py_raw=${_py_raw%"$CR"}
+        _py_started_ml=$_py_ml
+        _py_code=""
+        _py_rest=$_py_raw
+
+        while [ -n "$_py_rest" ]; do
+            if [ "$_py_ml" = "$_py_tq" ]; then
+                case "$_py_rest" in
+                    *"$_py_tq"*)
+                        _py_pre=${_py_rest%%"$_py_tq"*}
+                        _py_after=${_py_rest#*"$_py_tq"}
+                        _py_bs_odd="0"
+                        _py_tmp=$_py_pre
+                        while :; do
+                            case "$_py_tmp" in
+                                *"$_py_bs")
+                                    if [ "$_py_bs_odd" = "0" ]; then
+                                        _py_bs_odd="1"
+                                    else
+                                        _py_bs_odd="0"
+                                    fi
+                                    _py_tmp=${_py_tmp%"$_py_bs"}
+                                    ;;
+                                *)
+                                    break
+                                    ;;
+                            esac
+                        done
+                        if [ "$_py_bs_odd" = "1" ]; then
+                            _py_rest="${_py_dq}${_py_dq}${_py_after}"
+                        else
+                            while :; do
+                                case "$_py_after" in
+                                    "$_py_dq"*) _py_after=${_py_after#"$_py_dq"} ;;
+                                    *) break ;;
+                                esac
+                            done
+                            _py_ml=""
+                            _py_rest=$_py_after
+                        fi
+                        ;;
+                    *)
+                        _py_rest=""
+                        ;;
+                esac
+            elif [ "$_py_ml" = "$_py_ts" ]; then
+                case "$_py_rest" in
+                    *"$_py_ts"*)
+                        _py_after=${_py_rest#*"$_py_ts"}
+                        while :; do
+                            case "$_py_after" in
+                                "$_py_sq"*) _py_after=${_py_after#"$_py_sq"} ;;
+                                *) break ;;
+                            esac
+                        done
+                        _py_ml=""
+                        _py_rest=$_py_after
+                        ;;
+                    *)
+                        _py_rest=""
+                        ;;
+                esac
+            else
+                case "$_py_rest" in
+                    *"#"*|*"$_py_tq"*|*"$_py_ts"*)
+                        _py_p1=${_py_rest%%"#"*}
+                        _py_p2=${_py_rest%%"$_py_dq"*}
+                        _py_p3=${_py_rest%%"$_py_sq"*}
+                        _py_l1=${#_py_p1}
+                        _py_l2=${#_py_p2}
+                        _py_l3=${#_py_p3}
+                        _py_lr=${#_py_rest}
+
+                        if [ "$_py_l1" -lt "$_py_lr" ] && [ "$_py_l1" -le "$_py_l2" ] && [ "$_py_l1" -le "$_py_l3" ]; then
+                            _py_code="${_py_code}${_py_p1}"
+                            _py_rest=""
+                        elif [ "$_py_l2" -lt "$_py_lr" ] && [ "$_py_l2" -le "$_py_l3" ]; then
+                            _py_code="${_py_code}${_py_p2}"
+                            _py_rest=${_py_rest#"$_py_p2"}
+                            case "$_py_rest" in
+                                "$_py_tq"*)
+                                    _py_ml=$_py_tq
+                                    _py_code="${_py_code}${_py_tq}"
+                                    _py_rest=${_py_rest#"$_py_tq"}
+                                    ;;
+                                *)
+                                    _py_code="${_py_code}${_py_dq}"
+                                    _py_rest=${_py_rest#"$_py_dq"}
+                                    while [ -n "$_py_rest" ]; do
+                                        case "$_py_rest" in
+                                            *"$_py_dq"*)
+                                                _py_pre=${_py_rest%%"$_py_dq"*}
+                                                _py_after=${_py_rest#*"$_py_dq"}
+                                                _py_bs_odd="0"
+                                                _py_tmp=$_py_pre
+                                                while :; do
+                                                    case "$_py_tmp" in
+                                                        *"$_py_bs")
+                                                            if [ "$_py_bs_odd" = "0" ]; then
+                                                                _py_bs_odd="1"
+                                                            else
+                                                                _py_bs_odd="0"
+                                                            fi
+                                                            _py_tmp=${_py_tmp%"$_py_bs"}
+                                                            ;;
+                                                        *)
+                                                            break
+                                                            ;;
+                                                    esac
+                                                done
+                                                _py_code="${_py_code}${_py_pre}${_py_dq}"
+                                                _py_rest=$_py_after
+                                                if [ "$_py_bs_odd" = "0" ]; then
+                                                    break
+                                                fi
+                                                ;;
+                                            *)
+                                                _py_code="${_py_code}${_py_rest}"
+                                                _py_rest=""
+                                                ;;
+                                        esac
+                                    done
+                                    ;;
+                            esac
+                        elif [ "$_py_l3" -lt "$_py_lr" ]; then
+                            _py_code="${_py_code}${_py_p3}"
+                            _py_rest=${_py_rest#"$_py_p3"}
+                            case "$_py_rest" in
+                                "$_py_ts"*)
+                                    _py_ml=$_py_ts
+                                    _py_code="${_py_code}${_py_ts}"
+                                    _py_rest=${_py_rest#"$_py_ts"}
+                                    ;;
+                                *)
+                                    _py_code="${_py_code}${_py_sq}"
+                                    _py_rest=${_py_rest#"$_py_sq"}
+                                    case "$_py_rest" in
+                                        *"$_py_sq"*)
+                                            _py_pre=${_py_rest%%"$_py_sq"*}
+                                            _py_code="${_py_code}${_py_pre}${_py_sq}"
+                                            _py_rest=${_py_rest#*"$_py_sq"}
+                                            ;;
+                                        *)
+                                            _py_code="${_py_code}${_py_rest}"
+                                            _py_rest=""
+                                            ;;
+                                    esac
+                                    ;;
+                            esac
+                        else
+                            _py_code="${_py_code}${_py_rest}"
+                            _py_rest=""
+                        fi
+                        ;;
+                    *)
+                        _py_code="${_py_code}${_py_rest}"
+                        _py_rest=""
+                        ;;
+                esac
+            fi
+        done
+
+        [ -z "$_py_started_ml" ] || continue
+        trim_ws "$_py_code"
         _py_line=$TRIM_OUT
         [ -n "$_py_line" ] || continue
         case "$_py_line" in
@@ -225,9 +398,9 @@ pyproject_is_xxn_lite_loop() {
                     _py_after=${_py_line#name}
                     trim_ws "$_py_after"
                     case "$TRIM_OUT" in
-                        =*)
+                        "="*)
                             _py_key="name"
-                            _py_val=${TRIM_OUT#=}
+                            _py_val=${TRIM_OUT#"="}
                             ;;
                     esac
                     ;;
@@ -409,11 +582,11 @@ else
                     if [ -n "$_hook_dir" ]; then
                         _cand_root=$(cd -P -- "${_hook_dir}/../../.." 2>/dev/null && pwd -P) || _cand_root=""
                     fi
-                    if [ -n "$_cand_root" ] && pyproject_is_xxn_lite_loop "${_cand_root}/pyproject.toml"; then
+                    if [ -n "$_cand_root" ] && pyproject_is_xxn_lite_loop "$_cand_root"; then
                         LOOP_MODE="uv_project"
                         UV_BIN=$_found_uv
                         LOOP_PROJECT_ROOT=$_cand_root
-                    elif pyproject_is_xxn_lite_loop "./pyproject.toml"; then
+                    elif pyproject_is_xxn_lite_loop "."; then
                         LOOP_MODE="uv_cwd"
                         UV_BIN=$_found_uv
                     fi

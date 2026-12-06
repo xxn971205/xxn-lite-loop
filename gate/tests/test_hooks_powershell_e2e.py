@@ -21,8 +21,10 @@ from hooks_e2e_helpers import (  # noqa: E402
     ARGV_ECHO_CASES,
     B1_BLOCKED_COMMANDS,
     FALSE_POSITIVE_PYPROJECT,
+    MULTILINE_FALSE_POSITIVE_PYPROJECT,
     PS_HOOK,
     PS_OBFUSCATION_COMMANDS,
+    SAME_LINE_MULTILINE_TRUE_PYPROJECT,
     available_powershell_shells,
     base_env,
     create_windows_argv_echo_stub,
@@ -609,42 +611,184 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
 
         uv_env = base_env(self.dirs["loop_home"], extra={"PATH": uv_path_str})
 
-        unrelated_proj = self.root / "ps-unrelated-proj"
-        unrelated_proj.mkdir()
-        (unrelated_proj / "pyproject.toml").write_text(FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
         copied_hook = self.root / "ps-standalone-hooks" / "loop-guard.ps1"
         copied_hook.parent.mkdir()
         shutil.copy2(PS_HOOK, copied_hook)
 
-        results = _run_parallel_checks(
-            [
-                (
-                    "repo_uv_block",
-                    lambda: run_ps_hook(self.primary_exe, PS_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["stage"], env=uv_env),
+        unrelated_proj = self.root / "ps-unrelated-proj"
+        unrelated_proj.mkdir()
+        (unrelated_proj / "pyproject.toml").write_text(FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
+
+        multiline_no_cli = self.root / "ps-multiline-no-cli"
+        multiline_no_cli.mkdir()
+        (multiline_no_cli / "pyproject.toml").write_text(MULTILINE_FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
+
+        multiline_with_cli = self.root / "ps-multiline-with-cli"
+        (multiline_with_cli / "src" / "xxn_lite_loop").mkdir(parents=True)
+        (multiline_with_cli / "src" / "xxn_lite_loop" / "cli.py").write_text("", encoding="utf-8")
+        (multiline_with_cli / "pyproject.toml").write_text(MULTILINE_FALSE_POSITIVE_PYPROJECT, encoding="utf-8")
+
+        name_without_cli = self.root / "ps-name-without-cli"
+        name_without_cli.mkdir()
+        (name_without_cli / "pyproject.toml").write_text('[project]\nname = "xxn-lite-loop"\n', encoding="utf-8")
+
+        tasks: list[tuple[str, Callable[[], subprocess.CompletedProcess[bytes]]]] = [
+            (
+                "repo_uv_block",
+                lambda: run_ps_hook(self.primary_exe, PS_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["stage"], env=uv_env),
+            ),
+            (
+                "unrelated_pyproject_no_uv",
+                lambda: run_ps_hook(self.primary_exe, copied_hook, ["--", "git status"], cwd=unrelated_proj, env=uv_env),
+            ),
+            (
+                "multiline_no_cli_no_uv",
+                lambda: run_ps_hook(self.primary_exe, copied_hook, ["--", "git status"], cwd=multiline_no_cli, env=uv_env),
+            ),
+            (
+                "multiline_with_cli_no_uv",
+                lambda: run_ps_hook(
+                    self.primary_exe, copied_hook, ["--", "git status"], cwd=multiline_with_cli, env=uv_env
                 ),
+            ),
+            (
+                "name_without_cli_no_uv",
+                lambda: run_ps_hook(self.primary_exe, copied_hook, ["--", "git status"], cwd=name_without_cli, env=uv_env),
+            ),
+            (
+                "standalone_in_loop_fail_closed",
+                lambda: run_ps_hook(self.primary_exe, copied_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_env),
+            ),
+        ]
+
+        if self._argv_echo_stub is not None:
+            same_line_ml_proj = self.root / "ps-same-line-ml-proj"
+            (same_line_ml_proj / "src" / "xxn_lite_loop").mkdir(parents=True)
+            (same_line_ml_proj / "src" / "xxn_lite_loop" / "cli.py").write_text("", encoding="utf-8")
+            (same_line_ml_proj / "pyproject.toml").write_text(SAME_LINE_MULTILINE_TRUE_PYPROJECT, encoding="utf-8")
+            stub_uv_bin = self.root / "ps-stub-uv-bin"
+            stub_uv_bin.mkdir()
+            if os.name == "nt":
+                shutil.copy2(self._argv_echo_stub, stub_uv_bin / "uv.exe")
+            else:
+                os.symlink(self._argv_echo_stub, stub_uv_bin / "uv")
+            stub_uv_env = base_env(self.dirs["loop_home"], extra={"PATH": str(stub_uv_bin)})
+            tasks.append(
                 (
-                    "unrelated_pyproject_no_uv",
-                    lambda: run_ps_hook(self.primary_exe, copied_hook, ["--", "git status"], cwd=unrelated_proj, env=uv_env),
-                ),
-                (
-                    "standalone_in_loop_fail_closed",
-                    lambda: run_ps_hook(self.primary_exe, copied_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_env),
-                ),
-            ]
-        )
-        res_map = dict(results)
+                    "same_line_triple_quote_invokes_uv",
+                    lambda: run_ps_hook(
+                        self.primary_exe, copied_hook, ["--", "git status"], cwd=same_line_ml_proj, env=stub_uv_env
+                    ),
+                )
+            )
+
+        res_map = dict(_run_parallel_checks(tasks))
 
         r_blk = res_map["repo_uv_block"]
         self.assertEqual(r_blk.returncode, 2, decode_utf8(r_blk.stderr))
         self.assertFalse(json.loads(decode_utf8(r_blk.stdout))["allowed"])
 
-        r_ok = res_map["unrelated_pyproject_no_uv"]
-        self.assertEqual(r_ok.returncode, 0, decode_utf8(r_ok.stderr))
-        self.assertEqual(r_ok.stdout, b"", "Must not invoke uv run / loop guard JSON on unrelated pyproject.toml")
-        self.assertEqual(r_ok.stderr, b"")
+        for neg_key in (
+            "unrelated_pyproject_no_uv",
+            "multiline_no_cli_no_uv",
+            "multiline_with_cli_no_uv",
+            "name_without_cli_no_uv",
+        ):
+            with self.subTest(case=neg_key):
+                r_ok = res_map[neg_key]
+                self.assertEqual(r_ok.returncode, 0, decode_utf8(r_ok.stderr))
+                self.assertEqual(r_ok.stdout, b"", f"{neg_key}: must not invoke uv run on non-xxn-lite-loop project")
+                self.assertEqual(r_ok.stderr, b"")
+
+        if "same_line_triple_quote_invokes_uv" in res_map:
+            r_same = res_map["same_line_triple_quote_invokes_uv"]
+            self.assertEqual(r_same.returncode, 0, decode_utf8(r_same.stderr))
+            self.assertEqual(
+                json.loads(decode_utf8(r_same.stdout)),
+                ["run", "--quiet", "--no-sync", "loop", "guard", "--shell", "powershell", "--", "git status"],
+            )
 
         r_loop = res_map["standalone_in_loop_fail_closed"]
         self.assertEqual(r_loop.returncode, 1)
+
+    def test_windows_subst_drive_missing_loop_fail_closed(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows subst drive test runs on Windows only")
+        subst_exe = shutil.which("subst")
+        if not subst_exe:
+            self.skipTest("subst command not available on this Windows host")
+
+        mapped_drive: str | None = None
+        last_err = ""
+        for code in range(ord("Z"), ord("C"), -1):
+            drive = f"{chr(code)}:"
+            if Path(f"{drive}\\").exists():
+                continue
+            res = subprocess.run(
+                [subst_exe, drive, str(self.dirs["loop_home"])],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and Path(f"{drive}\\").exists():
+                mapped_drive = drive
+                break
+            last_err = f"{res.stdout.strip()} {res.stderr.strip()}".strip()
+
+        if mapped_drive is None:
+            self.skipTest(f"No free drive letter or subst restricted: {last_err}")
+
+        try:
+            miss_env = base_env(self.dirs["loop_home"], clear_path=True)
+            subst_root = Path(f"{mapped_drive}\\")
+            subst_stage = subst_root / "work" / "team+api-1" / "3.1#1" / "team+api"
+            subst_home_env = base_env(subst_root, clear_path=True)
+
+            tasks: list[tuple[str, int, Callable[[], subprocess.CompletedProcess[bytes]]]] = []
+            for sh_name, sh_exe in self.shells:
+                tasks.extend(
+                    [
+                        (
+                            f"{sh_name}:subst_cwd_root",
+                            1,
+                            lambda e=sh_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=subst_root, env=miss_env),
+                        ),
+                        (
+                            f"{sh_name}:subst_cwd_stage",
+                            1,
+                            lambda e=sh_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=subst_stage, env=miss_env),
+                        ),
+                    ]
+                )
+            tasks.extend(
+                [
+                    (
+                        f"{self.primary_name}:subst_home_stage_rc1",
+                        1,
+                        lambda: run_ps_hook(
+                            self.primary_exe, PS_HOOK, ["--", "git status"], cwd=self.dirs["stage"], env=subst_home_env
+                        ),
+                    ),
+                    (
+                        f"{self.primary_name}:subst_home_outside_rc0",
+                        0,
+                        lambda: run_ps_hook(
+                            self.primary_exe, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env=subst_home_env
+                        ),
+                    ),
+                ]
+            )
+
+            expected_rc = {label: rc for label, rc, _ in tasks}
+            for label, proc in _run_parallel_checks([(label, fn) for label, _, fn in tasks]):
+                with self.subTest(case=label):
+                    self.assertEqual(
+                        proc.returncode,
+                        expected_rc[label],
+                        f"{label}: expected rc={expected_rc[label]}, got {proc.returncode}, stderr={decode_utf8(proc.stderr)}",
+                    )
+        finally:
+            subprocess.run([subst_exe, mapped_drive, "/D"], capture_output=True, check=False)
 
 
 if __name__ == "__main__":
