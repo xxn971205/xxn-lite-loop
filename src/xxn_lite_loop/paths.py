@@ -247,30 +247,25 @@ def _windows_fs_path_for_stat(norm_slash: str) -> str:
     return win_path
 
 
-def _windows_is_physical_subtree(cwd_norm: str, root_norm: str) -> bool | None:
-    if os.name != "nt":
-        return None
+def _windows_is_physical_subtree(cwd_norm: str, root_norm: str) -> bool:
     try:
         root_st = os.lstat(_windows_fs_path_for_stat(root_norm))
     except OSError:
-        return None
+        return False
 
-    found_existing = False
     cur: str | None = cwd_norm
     while cur is not None:
         try:
             cur_st = os.lstat(_windows_fs_path_for_stat(cur))
         except OSError:
             cur_st = None
-        if cur_st is not None:
-            found_existing = True
-            if os.path.samestat(cur_st, root_st):
-                return True
+        if cur_st is not None and os.path.samestat(cur_st, root_st):
+            return True
         nxt = _windows_parent_norm(cur)
         if nxt == cur:
             break
         cur = nxt
-    return False if found_existing else None
+    return False
 
 
 def to_windows_extended_path(raw: str) -> str:
@@ -741,15 +736,13 @@ def is_path_within_session_root(
     if os.name == "nt" and resolved_cwd_ctx.is_windows and root_ctx.is_windows:
         cwd_norm = normalize_windows_abs_path(cwd)
         root_norm = normalize_windows_abs_path(session_root)
-        if cwd_norm is not None and root_norm is not None:
-            phys_ok = _windows_is_physical_subtree(cwd_norm, root_norm)
-            if phys_ok is False:
-                return (
-                    False,
-                    resolved_cwd_ctx,
-                    root_ctx,
-                    f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 在物理文件系统上不位于会话启动根目录 {root_ctx.rel_path!r} 子树内，拒绝写入（I5）",
-                )
+        if cwd_norm is None or root_norm is None or not _windows_is_physical_subtree(cwd_norm, root_norm):
+            return (
+                False,
+                resolved_cwd_ctx,
+                root_ctx,
+                f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 在物理文件系统上无法确认位于会话启动根目录 {root_ctx.rel_path!r} 子树内，拒绝写入（I5）",
+            )
     if resolved_cwd_ctx.role != root_ctx.role or resolved_cwd_ctx.attempt != root_ctx.attempt:
         return (
             False,

@@ -577,12 +577,29 @@ class TestSessionRootTightening(unittest.TestCase):
                         _require_workdir_ctx(str(outside_dir))
 
     def test_session_root_windows_case_insensitive_simulation(self) -> None:
-        realpath_ctx = (
-            mock.patch.object(paths_mod.os.path, "realpath", side_effect=lambda p: p)
-            if os.name == "nt"
-            else nullcontext()
-        )
-        with realpath_ctx, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": r"C:\Loop"}):
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "Loop"
+                root_dir = home / "work" / "team+api-1" / "3.1#1" / "team+api"
+                sub_dir = root_dir / "src"
+                partner_dir = home / "roles" / "搭档"
+                sub_dir.mkdir(parents=True)
+                partner_dir.mkdir(parents=True)
+                sub_alias = to_windows_extended_path(
+                    str(home).lower() + r"\WORK\TEAM+API-1\3.1#1\TEAM+API\src"
+                )
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                    ok_sub, cwd_ctx, root_ctx, err = is_path_within_session_root(sub_alias, str(root_dir))
+                    self.assertTrue(ok_sub, err)
+                    assert cwd_ctx is not None and root_ctx is not None
+                    self.assertEqual(cwd_ctx.role, "阶段")
+                    self.assertEqual(root_ctx.role, "阶段")
+
+                    ok_cross, _, _, _ = is_path_within_session_root(str(partner_dir), str(root_dir))
+                    self.assertFalse(ok_cross)
+            return
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": r"C:\Loop"}):
             root_w = r"C:\Loop\work\team+api-1\3.1#1\team+api"
             sub_w = r"\\?\c:\loop\WORK\TEAM+API-1\3.1#1\TEAM+API\src"
             partner_w = r"C:\Loop\roles\搭档"
@@ -641,6 +658,15 @@ class TestSessionRootTightening(unittest.TestCase):
 
             ok_real_sub, _, _, err_sub = is_path_within_session_root(r"C:\Loop\roles\搭档\API\sub", root_api)
             self.assertTrue(ok_real_sub, err_sub)
+
+            inodes.pop(r"C:\Loop\roles\搭档\API")
+            inodes.pop(r"C:\Loop\roles\搭档\API\sub")
+            inodes.pop(r"C:\Loop\ROLES\搭档\API")
+            ok_missing_root, _, _, _ = is_path_within_session_root(r"C:\Loop\roles\搭档\api", root_api)
+            self.assertFalse(ok_missing_root)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_SESSION_ROOT": root_api}):
+                with self.assertRaises(ValidationError):
+                    _require_workdir_ctx(r"C:\Loop\roles\搭档\api")
 
 
 class TestCmdSyncI5PermissionClosure(unittest.TestCase):
