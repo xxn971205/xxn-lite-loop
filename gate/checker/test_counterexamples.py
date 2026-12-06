@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import indep_checker as checker
@@ -1584,7 +1585,7 @@ class R5Contract(unittest.TestCase):
     def test_R1_close_complete_requires_and_accepts_D1(self):
         f=self.fixture(); f.plan(["4"]); r=f.add("close","close:1",result="完成")
         self.bad("I2",lambda:f.write(r,["loop","close","--issue",f.ref]))
-        g=self.fixture(); g.plan(["4"]); g.brief("4"); g.receipt("4",result="通过",stop=True)
+        g=self.fixture(); g.data["sessions"]={}; g.plan(["4"]); g.brief("4"); g.receipt("4",result="通过",stop=True)
         r=g.add("close","close:1",result="完成")
         g.write(r,["loop","close","--issue",g.ref])
 
@@ -1981,6 +1982,7 @@ class R5Contract(unittest.TestCase):
         f.add("design","design:v2",hash="b",design_hash="b",te_hash="t")
         r=f.add("close","close:1",result="完成")
         self.bad("I2",lambda:f.write(r,["loop","close","--issue",f.ref]))
+        f.data["sessions"]={}
         f.add("confirm","confirm:自动:需求设计:design:v2",by="偏好",decision="同意")
         r=f.add("close","close:2",result="完成")
         f.write(r,["loop","close","--issue",f.ref])
@@ -2838,6 +2840,419 @@ class R5PatchContract(unittest.TestCase):
         imports={alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node,ast.Import) for alias in node.names}
         imports.update(node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node,ast.ImportFrom) and node.module)
         self.assertFalse(imports-set(sys.stdlib_module_names)-{"__future__","indep_checker"})
+
+
+class PR3CHardeningContract(unittest.TestCase):
+    def fixture(self):
+        f=Fixture(self)
+        f.data["sessions"]={}
+        return f
+
+    def bad(self,code,call):
+        with self.assertRaises(CheckerViolation) as caught:
+            call()
+        self.assertEqual(caught.exception.code,code,str(caught.exception))
+        return caught.exception
+
+    def _log_issue_comments(self,f,*,extra_by_cid=None):
+        f.home.mkdir(parents=True,exist_ok=True)
+        extra_by_cid=extra_by_cid or {}
+        lines=[]
+        for comment in f.issue["comments"]:
+            if comment.get("author")!=OWNER:
+                continue
+            body=comment["body"]
+            rec=json.loads(body.split("<!-- loop:v1 ",1)[1].split(" -->",1)[0])
+            entry={
+                "issue":f.ref,
+                "comment_id":comment["id"],
+                "kind":rec["kind"],
+                "key":rec["key"],
+                "at":rec["at"],
+                "digest":hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            }
+            entry.update(extra_by_cid.get(comment["id"],{}))
+            lines.append(json.dumps(entry,ensure_ascii=False))
+        (f.home/"write-log.jsonl").write_text("\n".join(lines)+("\n" if lines else ""),encoding="utf-8")
+
+    def _write_intent(self,f,unit,attempt,*,pre_max,planned_keys,items,created_at=None,aborted=False):
+        intents_dir=f.home/"receipt-intents"
+        intents_dir.mkdir(parents=True,exist_ok=True)
+        fq=f"{f.ref}:brief:{unit}#{attempt}"
+        hashes={k:hashlib.sha256(k.encode("utf-8")).hexdigest() for k in planned_keys}
+        intent={
+            "fq_brief":fq,
+            "issue":f.ref,
+            "unit":unit,
+            "attempt":attempt,
+            "by":"阶段",
+            "workdir":str(f.directory(unit,attempt)),
+            "pre_write_max_comment_id":pre_max,
+            "planned_keys":list(planned_keys),
+            "planned_semantic_hashes":hashes,
+            "items":items,
+            "created_at":created_at or datetime.now(timezone.utc).isoformat(),
+            "aborted_by_stop_trigger":aborted,
+        }
+        path=intents_dir/f"{unit}-{attempt}.json"
+        path.write_text(json.dumps(intent,ensure_ascii=False,indent=2),encoding="utf-8")
+        return path,intent
+
+    def _clear_intents(self,f):
+        intents_dir=f.home/"receipt-intents"
+        if intents_dir.is_dir():
+            for p in intents_dir.glob("*.json"):
+                p.unlink()
+
+    def test_B2_historical_d1_slices_post_close_void_and_retro_while_allowing_follow(self):
+        f=self.fixture()
+        f.plan(["3.1","4"],confirm={"合并进基线":"关"})
+        f.brief("3.1"); f.receipt("3.1",stop=True)
+        conf=f.confirm("合并进基线","3.1",by="偏好",head="sha1")
+        conf_cid=f.i
+        f.merged("3.1")
+        f.brief("4"); f.receipt("4",result="通过",stop=True)
+        f.add("follow","follow:1",action="开始"); f.brief("跟进"); f.host("跟进")
+        # Post-follow running is allowed on both 记收尾(完成) and close(完成)
+        close_act=f.action("4","记收尾",{"key":f"close:{f.ref}:完成","result":"完成"})
+        f.next(f.out([close_act]))
+        close_rec=f.add("close","close:1",result="完成")
+        f.write(close_rec,["loop","close","--issue",f.ref])
+        # Post-close: stop follow, open 6#1, void pre-close confirm, finish 6#1, mark loop:已结束
+        f.add("follow","follow:2",by="调度",action="停"); f.host("跟进",state="exited"); f.stopped("跟进")
+        f.issue["state"]="closed"; f.issue["labels"].append("loop:待复盘")
+        f.brief("6"); f.add("void",f"void:{conf_cid}",comment=conf_cid,reason="收尾后作废前序确认")
+        f.receipt("6",stop=True); f.issue["labels"].append("loop:已结束")
+        f.next(f.out(idle=True,patrol=False))
+        # Negative: if 4#1 had NOT been stopped before close, historical _d1 fails I4 at loop:已结束
+        g=self.fixture(); g.plan(["4"]); g.brief("4"); g.receipt("4",result="通过",stop=False)
+        g.add("close","close:1",result="完成"); g.issue["state"]="closed"; g.issue["labels"].append("loop:已结束")
+        self.bad("I4",lambda:g.next(g.out(idle=True,patrol=False)))
+
+    def test_B2_host_sessions_none_vs_empty_and_realtime_h6_on_close_complete(self):
+        f=self.fixture()
+        f.plan(["4"]); f.brief("4"); f.receipt("4",result="通过",stop=True)
+        # 1) H6 unavailable (sessions=None or host_unavailable=True or non-dict) rejects close(完成) & 记收尾(完成)
+        for bad_host in ({"sessions":None},{"sessions":{},"host_unavailable":True},{"sessions":"bad"}):
+            with self.subTest(bad_host=bad_host):
+                f.data["sessions"]=bad_host["sessions"]
+                if "host_unavailable" in bad_host:
+                    f.data["host_unavailable"]=bad_host["host_unavailable"]
+                else:
+                    f.data.pop("host_unavailable",None)
+                self.assertIsNone(checker._host_sessions(f.data))
+                close_rec=f.add("close","close:1",result="完成")
+                self.bad("I4",lambda:f.write(close_rec,["loop","close","--issue",f.ref]))
+                f.issue["comments"].pop()
+                close_act=f.action("4","记收尾",{"key":f"close:{f.ref}:完成","result":"完成"})
+                self.bad("I4",lambda:f.next(f.out([close_act])))
+        # 2) H6 None with running follow session does NOT falsely demand patrol
+        f.data.pop("host_unavailable",None); f.data["sessions"]=None
+        f.add("follow","follow:1",action="开始"); f.brief("跟进")
+        f.next(f.out(waiting=[f.wait("brief:跟进#1","会话","跟进")]))
+        # 3) Git stopped 4#1, but host still running 4#1 -> real-time H6 rejects close(完成) & 记收尾(完成)
+        f.data["sessions"]={}; f.host("跟进"); f.host("4")
+        close_rec=f.add("close","close:2",result="完成")
+        self.bad("I4",lambda:f.write(close_rec,["loop","close","--issue",f.ref]))
+        f.issue["comments"].pop()
+        close_act=f.action("4","记收尾",{"key":f"close:{f.ref}:完成","result":"完成"})
+        self.bad("I4",lambda:f.next(f.out([close_act])))
+        # 4) Trusted empty/follow-only host allows close(完成) & 记收尾(完成)
+        f.host("4",state="exited"); f.host("跟进")
+        f.next(f.out([close_act]))
+        close_ok=f.add("close","close:3",result="完成")
+        f.write(close_ok,["loop","close","--issue",f.ref])
+
+    def test_Opus7_models_exact_per_role_and_rejects_stage_fallback(self):
+        cfg_stage_only={"models":{"stage":"sonnet"}}
+        cfg_all={"models":{"stage":" m-stage ","fix":"m-fix","ruling":"m-ruling","follow":"m-follow","retro":"m-retro"}}
+        cfg_bad_vals={"models":{"stage":0,"fix":"","ruling":"   ","follow":False,"retro":None}}
+        # Role 阶段 positive + non-stage roles falling back to None when unconfigured
+        f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",hash="h",missing=[]); f.confirm("确认开工","3.1")
+        f.next(f.out([f.action("3.1",extra={"model":"sonnet"})]),config=cfg_stage_only)
+        self.bad("I5",lambda:f.next(f.out([f.action("3.1",extra={"model":"wrong"})]),config=cfg_stage_only))
+        self.bad("I5",lambda:f.next(f.out([f.action("3.1",extra={"model":"0"})]),config=cfg_bad_vals))
+        f.next(f.out([f.action("3.1",extra={"model":None})]),config=cfg_bad_vals)
+        # Role 修复: stage-only must yield None, NOT sonnet!
+        f_fix=self.fixture(); f_fix.plan(["4"]); f_fix.brief("4")
+        f_fix.add("problem","problem:P1:1","4",1,pid="P1",triage="修",state="待修")
+        f_fix.receipt("4",result="有问题",stop=True)
+        self.bad("I5",lambda:f_fix.next(f_fix.out([f_fix.action("3.修-B1",extra={"problems":["P1"],"model":"sonnet"})]),config=cfg_stage_only))
+        f_fix.next(f_fix.out([f_fix.action("3.修-B1",extra={"problems":["P1"],"model":None})]),config=cfg_stage_only)
+        f_fix.next(f_fix.out([f_fix.action("3.修-B1",extra={"problems":["P1"],"model":"m-fix"})]),config=cfg_all)
+        # Roles 裁决 / 跟进 / 复盘
+        f_rul=self.fixture(); f_rul.plan(["1"]); f_rul.brief("1"); f_rul.receipt("1",status="卡住",stop=True)
+        ru="裁决:receipt:1#1"
+        self.bad("I5",lambda:f_rul.next(f_rul.out([f_rul.action(ru,extra={"model":"sonnet"})]),config=cfg_stage_only))
+        f_rul.next(f_rul.out([f_rul.action(ru,extra={"model":"m-ruling"})]),config=cfg_all)
+        f_fol=self.fixture(); f_fol.plan(["1"]); f_fol.add("follow","follow:1",action="开始")
+        self.bad("I5",lambda:f_fol.next(f_fol.out([f_fol.action("跟进",extra={"session":"跟进","model":"sonnet"})]),config=cfg_stage_only))
+        f_fol.next(f_fol.out([f_fol.action("跟进",extra={"session":"跟进","model":"m-follow"})]),config=cfg_all)
+        f_ret=self.fixture(); f_ret.plan(["4"]); f_ret.brief("4"); f_ret.receipt("4",result="通过",stop=True)
+        f_ret.add("close","close:1",result="暂停"); f_ret.issue["state"]="closed"
+        self.bad("I5",lambda:f_ret.next(f_ret.out([f_ret.action("6",extra={"session":"复盘","model":"sonnet"})]),config=cfg_stage_only))
+        f_ret.next(f_ret.out([f_ret.action("6",extra={"session":"复盘","model":"m-retro"})]),config=cfg_all)
+
+    def test_Opus12_new_lineage_protects_merged_pr_and_closes_obsolete_open_pr(self):
+        # 1) Merged PR in old lineage MUST remain merged (even if listed in warnings)
+        f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"})
+        b1=f.brief("3.1",1); f.set_workdir(b1,str(f.directory("3.1",1)))
+        b1["branch"]="loopwork/o+repo-1-3.1-r1"
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b1,ensure_ascii=False)+" -->"
+        f.receipt("3.1",1,stop=True); f.confirm("合并进基线","3.1",by="偏好",head="1"*40); f.merged("3.1",1,head="1"*40)
+        f.issue["prs"]["3.1#1"]["repo"]="o/repo"; f.issue["prs"]["3.1#1"]["base_branch"]="loop/o+repo-1-demo"
+        pre_prs={f.ref:{"3.1#1":dict(f.issue["prs"]["3.1#1"])}}
+        f.plan(["3.1"],2,redo=["3.1"])
+        b2=f.brief("3.1",2); b2["branch"]="loopwork/o+repo-1-3.1-r2"
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b2,ensure_ascii=False)+" -->"
+        f.issue["prs"]["3.1#1"]["state"]="closed"; f.issue["prs"]["3.1#1"]["merged"]=False
+        post_prs={f.ref:{"3.1#1":dict(f.issue["prs"]["3.1#1"])}}
+        self.bad("I2",lambda:f.write(b2,["loop","brief","--action",f"open:{f.ref}:3.1#2"],f.directory(role="调度"),
+                                     {"pre_prs":pre_prs,"post_prs":post_prs,"obsolete_pr_close_warnings":[{"unit_attempt":"3.1#1","pr":"PR 1"}]}))
+        # 2) Open PR on target baseline left open without warning fails I5
+        g=self.fixture(); g.plan(["3.1"]); gb1=g.brief("3.1",1); gb1["branch"]="loopwork/o+repo-1-3.1-r1"
+        g.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(gb1,ensure_ascii=False)+" -->"
+        g.receipt("3.1",1,status="卡住",stop=True)
+        g.issue["prs"]["3.1#1"]={"pr":"o/repo#11","repo":"o/repo","state":"open","merged":False,"head":"2"*40,"base_branch":"loop/o+repo-1-demo"}
+        g_pre={g.ref:{"3.1#1":dict(g.issue["prs"]["3.1#1"])}}
+        g.plan(["3.1"],2,redo=["3.1"])
+        gb2=g.brief("3.1",2); gb2["branch"]="loopwork/o+repo-1-3.1-r2"
+        g.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(gb2,ensure_ascii=False)+" -->"
+        g_post_open={g.ref:{"3.1#1":dict(g.issue["prs"]["3.1#1"])}}
+        self.bad("I5",lambda:g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                                     {"pre_prs":g_pre,"post_prs":g_post_open}))
+        # Replay dedup skips close check even if PR is open; and non-baseline (main) PR does not need closing
+        g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                {"status":"已存在","dedup":True,"pre_prs":g_pre,"post_prs":g_post_open})
+        g_post_closed={g.ref:{"3.1#1":dict(g.issue["prs"]["3.1#1"],state="closed")}}
+        g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                {"pre_prs":g_pre,"post_prs":g_post_closed})
+
+    def test_Opus12_single_target_warning_exemption_is_scoped_per_target(self):
+        f=self.fixture(); f.plan(["3.1"])
+        b1=f.brief("3.1",1); b1["branch"]="loopwork/o+repo-1-3.1-r1"
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b1,ensure_ascii=False)+" -->"
+        f.receipt("3.1",1,status="卡住",stop=True)
+        f.plan(["3.1"],2,redo=["3.1"])
+        b2=f.brief("3.1",2); b2["branch"]="loopwork/o+repo-1-3.1-r2"
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b2,ensure_ascii=False)+" -->"
+        f.receipt("3.1",2,status="卡住",stop=True)
+        f.issue["prs"]["3.1#1"]={"pr":"o/repo#11","repo":"o/repo","state":"open","merged":False,"head":"1"*40,"base_branch":"loop/o+repo-1-demo"}
+        f.issue["prs"]["3.1#2"]={"pr":"o/repo#12","repo":"o/repo","state":"open","merged":False,"head":"2"*40,"base_branch":"loop/o+repo-1-demo"}
+        pre_prs={f.ref:{"3.1#1":dict(f.issue["prs"]["3.1#1"]),"3.1#2":dict(f.issue["prs"]["3.1#2"])}}
+        f.plan(["3.1"],3,redo=["3.1"])
+        b3=f.brief("3.1",3); b3["branch"]="loopwork/o+repo-1-3.1-r3"
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b3,ensure_ascii=False)+" -->"
+        # #11 closed, #12 left open: warning for #11 does NOT exempt #12!
+        post_prs={f.ref:{"3.1#1":dict(f.issue["prs"]["3.1#1"],state="closed"),"3.1#2":dict(f.issue["prs"]["3.1#2"])}}
+        self.bad("I5",lambda:f.write(b3,["loop","brief","--action",f"open:{f.ref}:3.1#3"],f.directory(role="调度"),
+                                     {"pre_prs":pre_prs,"post_prs":post_prs,"obsolete_pr_close_warnings":[{"unit_attempt":"3.1#1","pr":"o/repo#11","stage":"close"}]}))
+        # Warning specifically naming 3.1#2 / o/repo#12 (via stdout JSON) exempts #12 cleanly!
+        stdout_json=json.dumps({"obsolete_pr_close_warnings":[{"unit_attempt":"3.1#2","pr":"o/repo#12","stage":"close"}]})
+        f.write(b3,["loop","brief","--action",f"open:{f.ref}:3.1#3"],f.directory(role="调度"),
+                {"pre_prs":pre_prs,"post_prs":post_prs,"stdout":stdout_json})
+
+    def test_B3_rc1_zero_writes_including_log_delta(self):
+        f=self.fixture(); cwd=f.directory(role="搭档")
+        check_after_write(f.data,f.home,OWNER,["loop","record","run","--issue",f.ref],cwd,
+                          {"rc":1,"written_records":[],"body_changed":False,"body_changed_issues":[],"log_delta":[]},"test")
+        self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,["loop","record","run","--issue",f.ref],cwd,
+                                               {"rc":1,"written_records":[],"body_changed":False,"log_delta":[{"issue":f.ref,"comment_id":1}]},"test"))
+
+    def test_B3_rc3_rc4_narrow_assertions_cwd_freeze_cross_issue_and_prefix(self):
+        for rc in (3,4):
+            with self.subTest(rc=rc):
+                f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+                rev1=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+                cmd=["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"]
+                wd=f.directory("3.1")
+                # Positive: valid partial prefix on target issue with matching cwd
+                check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                  {"rc":rc,"written_records":[dict(rev1,issue=f.ref)],"body_changed_issues":[]},"test")
+                # Negative 1: wrong cwd
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="搭档"),
+                                                       {"rc":rc,"written_records":[dict(rev1,issue=f.ref)]},"test"))
+                # Negative 2: cross-issue or disallowed body change
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[dict(rev1,issue=f.ref)],"body_changed_issues":["other/repo#9"]},"test"))
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[dict(rev1,issue=f.ref)],"body_changed_issues":[f.ref]},"test"))
+                # Negative 3: invalid order (review after receipt) or duplicate key
+                rec=f.receipt("3.1")
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[dict(rec,issue=f.ref),dict(rev1,issue=f.ref)]},"test"))
+                self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[dict(rev1,issue=f.ref),dict(rev1,issue=f.ref)]},"test"))
+                # Negative 4: writing after pre-existing stopped freeze
+                f.stopped("3.1")
+                self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[dict(rev1,issue=f.ref)]},"test"))
+
+    def test_B3_rc3_rc4_forbidden_when_terminal_receipt_already_landed_and_logged(self):
+        for rc in (3,4):
+            with self.subTest(rc=rc):
+                f=self.fixture(); f.plan(["1"]); f.brief("1"); rec=f.receipt("1")
+                cmd=["loop","receipt","--brief",f"{f.ref}:brief:1#1"]
+                wd=f.directory("1")
+                # Landed but NOT yet logged (landed_unlogged) -> rc=3/4 is allowed!
+                check_after_write(f.data,f.home,OWNER,cmd,wd,{"rc":rc,"written_records":[dict(rec,issue=f.ref)]},"test")
+                # Once logged in write-log.jsonl, rc=3/4 MUST be rejected!
+                self._log_issue_comments(f)
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,{"rc":rc,"written_records":[]},"test"))
+
+    def test_B3_receipt_rc0_rejects_conflicting_duplicate_or_missing_digest(self):
+        # 1) Duplicate review without duplicate_delivery: true -> fails I4
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        r1=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        rec=f.receipt("3.1")
+        self._log_issue_comments(f)
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"],
+                                               f.directory("3.1"),{"rc":0,"written_records":[dict(r1,issue=f.ref),dict(rec,issue=f.ref)]},"test"))
+        # 2) Missing digest in write-log.jsonl for active review when issue has log entries -> fails I5
+        g=self.fixture(); g.plan(["3.1"]); g.brief("3.1")
+        self._log_issue_comments(g)  # log plan + brief
+        gr1=g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        grec=g.receipt("3.1")  # neither review nor receipt logged!
+        self.bad("I5",lambda:check_after_write(g.data,g.home,OWNER,["loop","receipt","--brief",f"{g.ref}:brief:3.1#1"],
+                                               g.directory("3.1"),{"rc":0,"written_records":[dict(gr1,issue=g.ref),dict(grec,issue=g.ref)]},"test"))
+
+    def test_B3_check_i5_allows_only_two_legal_recoveries_and_preserves_h1_freeze(self):
+        # Recovery 1: already-logged receipt + pre_intents existed + intent cleared on disk + zero new comments (even if stopped!)
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); pre_max=f.i
+        rec=f.receipt("1",stop=True)
+        self._log_issue_comments(f)
+        _,intent=self._write_intent(f,"1",1,pre_max=pre_max,planned_keys=["receipt:1#1"],
+                                    items={"receipt:1#1":{"state":"landed_unlogged","comment_id":rec["_id"] if "_id" in rec else f.i-1}})
+        pre_intents={"1-1.json":intent}
+        self._clear_intents(f)  # cleared during recovery
+        cmd=["loop","receipt","--brief",f"{f.ref}:brief:1#1"]
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                          {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"key":"receipt:1#1"})},"test")
+        # Without pre_intents -> ordinary second receipt is STILL rejected (R5-H1)!
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                                               {"rc":0,"written_records":[],"stdout":json.dumps({"key":"receipt:1#1"})},"test"))
+        # If status == "已存在", rejected even with pre_intents!
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                                               {"rc":0,"status":"已存在","written_records":[],"pre_intents":pre_intents},"test"))
+        # Recovery 2: verified duplicate_delivery: true with matching semantic content and primary log
+        g=self.fixture(); g.plan(["1"]); g.brief("1"); g_pre_max=g.i
+        g_dup=g.receipt("1"); dup_cid=g.i
+        g_pri=g.receipt("1"); pri_cid=g.i
+        sem_hash=hashlib.sha256(b"receipt:1#1").hexdigest()
+        g._log_extra={
+            pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":g_pre_max,"brief_key":f"{g.ref}:brief:1#1"},
+            dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+        }
+        self._log_issue_comments(g,extra_by_cid=g._log_extra)
+        g_cmd=["loop","receipt","--brief",f"{g.ref}:brief:1#1"]
+        check_after_write(g.data,g.home,OWNER,g_cmd,g.directory("1"),
+                          {"rc":0,"written_records":[dict(g_pri,issue=g.ref)]},"test")
+        # Tamper duplicate body -> rejected I4
+        g.issue["comments"][dup_cid-1]["body"]+=" tampered"
+        self.bad("I4",lambda:check_after_write(g.data,g.home,OWNER,g_cmd,g.directory("1"),
+                                               {"rc":0,"written_records":[dict(g_pri,issue=g.ref)]},"test"))
+
+    def test_B3_reconciliation_trusted_inflight_patrol_deferral_and_strict_bounds(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); pre_max=f.i
+        self._log_issue_comments(f)  # plan + brief logged
+        rev=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        rev_cid=f.i  # unlogged partial child on platform
+        # 1) Without intent -> patrol must report I1, close/merge fail I2
+        self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
+        # 2) Valid trusted_inflight intent -> patrol defers cleanly!
+        self._write_intent(f,"3.1",1,pre_max=pre_max,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+                           items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":rev_cid},"receipt:3.1#1":{"state":"unsent"}})
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test")
+        # 3) close/merge do NOT defer inflight gaps -> still fail I2!
+        close_rec=f.add("close","close:1",result="暂停")
+        self.bad("I2",lambda:check_after_write(f.data,f.home,OWNER,["loop","close","--issue",f.ref],
+                                               f.directory(role="搭档"),{"rc":0,"written_records":[dict(close_rec,issue=f.ref)]},"test"))
+        f.issue["comments"].pop()
+        # 4) Negative intent bounds: expired TTL, aborted, bad watermark, committed state -> patrol fails I1!
+        expired_ts=(datetime.now(timezone.utc)-timedelta(seconds=400)).isoformat()
+        for bad_kwargs in (
+            {"created_at":expired_ts},
+            {"aborted":True},
+            {"pre_max":rev_cid},
+            {"items":{"review:3.1#1-r1":{"state":"committed"},"receipt:3.1#1":{"state":"unsent"}}},
+            {"items":{"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":rev_cid+99},"receipt:3.1#1":{"state":"unsent"}}},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                self._clear_intents(f)
+                kw={"pre_max":pre_max,"planned_keys":["review:3.1#1-r1","receipt:3.1#1"],
+                    "items":{"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":rev_cid},"receipt:3.1#1":{"state":"unsent"}}}
+                kw.update(bad_kwargs)
+                self._write_intent(f,"3.1",1,**kw)
+                self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
+        # 5) Unrelated missing-log comment still fails I1 even when trusted_inflight is valid
+        self._clear_intents(f)
+        self._write_intent(f,"3.1",1,pre_max=pre_max,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+                           items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":rev_cid},"receipt:3.1#1":{"state":"unsent"}})
+        f.add("design","design:rogue",hash="x")
+        self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
+
+    def test_B3_reconciliation_duplicate_delivery_verification(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); pre_max=f.i
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); dup_cid=f.i
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); pri_cid=f.i
+        f.receipt("3.1")
+        sem_hash=hashlib.sha256(b"review:3.1#1-r1").hexdigest()
+        self._log_issue_comments(f,extra_by_cid={
+            pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"},
+            dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+        })
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test")
+        # Watermark violation (cid <= pre_write_max_comment_id) -> patrol MUST fail I1!
+        self._log_issue_comments(f,extra_by_cid={
+            pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":dup_cid,"brief_key":f"{f.ref}:brief:3.1#1"},
+            dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+        })
+        self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
+        # Semantic mismatch (tampered body) -> patrol MUST fail I1!
+        f.issue["comments"][dup_cid-1]["body"]+=" altered"
+        self._log_issue_comments(f,extra_by_cid={
+            pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"},
+            dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+        })
+        self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test"))
+
+    def test_B3_trusted_inflight_in_loop_next_avoids_false_corrupt_and_respects_real_stop(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.host("3.1"); pre_max=f.i
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); rev_cid=f.i
+        # Without intent -> partial review is corrupt -> waiting on 会话 fails I4!
+        self.bad("I4",lambda:f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")])))
+        # With valid trusted_inflight intent -> waiting on 会话 passes!
+        self._write_intent(f,"3.1",1,pre_max=pre_max,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+                           items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":rev_cid},"receipt:3.1#1":{"state":"unsent"}})
+        f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")]))
+        # Terminal receipt landed_unlogged in valid trusted_inflight -> waiting on 会话 also passes!
+        rec=f.receipt("3.1"); rec_cid=f.i
+        self._write_intent(f,"3.1",1,pre_max=pre_max,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+                           items={"review:3.1#1-r1":{"state":"committed"},"receipt:3.1#1":{"state":"landed_unlogged","comment_id":rec_cid}})
+        f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")]))
+        # Real stop trigger (patrol 上下文过长) ALWAYS takes priority over trusted_inflight
+        f.patrol("3.1",finding="上下文过长")
+        self.bad("I1",lambda:f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")])))
+        f.next(f.out([f.stop_action("3.1")]))
+        # Also verify partial-only inflight + real stop trigger fails I4 if waiting on 会话 without stop
+        g=self.fixture(); g.plan(["3.1"]); g.brief("3.1"); g.host("3.1"); g_pre=g.i
+        g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); g_rev_cid=g.i
+        self._write_intent(g,"3.1",1,pre_max=g_pre,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+                           items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":g_rev_cid},"receipt:3.1#1":{"state":"unsent"}})
+        g.patrol("3.1",finding="上下文过长")
+        self.bad("I4",lambda:g.next(g.out(waiting=[g.wait("brief:3.1#1","会话","3.1")])))
+
+    def test_B3_delivery_pre_state_full_window_catches_mid_bundle_stop_trigger(self):
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+        rev=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        # Mid-bundle stop trigger AFTER partial review and BEFORE receipt!
+        f.patrol("3.1",finding="上下文过长")
+        rec=f.receipt("3.1")  # late is absent/False!
+        state=_Issue(f.ref,f.issue,OWNER)
+        self.assertTrue(state.session_for("3.1",1).late_delivery)
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"],
+                                               f.directory("3.1"),{"rc":0,"written_records":[dict(rev,issue=f.ref),dict(rec,issue=f.ref)]},"test"))
 
 
 if __name__ == "__main__":

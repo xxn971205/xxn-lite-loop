@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -136,6 +137,72 @@ def _snapshot_bodies(store_path: Path) -> dict[str, str]:
     return snap
 
 
+def _snapshot_prs(store_path: Path) -> dict[str, dict[str, Any]]:
+    if not store_path.exists():
+        return {}
+    data = json.loads(store_path.read_text(encoding="utf-8"))
+    snap: dict[str, dict[str, Any]] = {}
+    for repo, r_obj in (data.get("repos") or {}).items():
+        for num_str, iss in (r_obj.get("issues") or {}).items():
+            ref = iss.get("ref") or f"{repo}#{num_str}"
+            prs = iss.get("prs")
+            snap[ref] = copy.deepcopy(prs) if isinstance(prs, dict) else {}
+    return snap
+
+
+def _snapshot_intents(home_raw: str) -> dict[str, dict[str, Any]]:
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", home_raw):
+        return {}
+    intents_dir = Path(home_raw) / "receipt-intents"
+    if not intents_dir.is_dir():
+        return {}
+    snap: dict[str, dict[str, Any]] = {}
+    for p in sorted(intents_dir.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict):
+            snap[p.name] = copy.deepcopy(data)
+    return snap
+
+
+def _snapshot_write_log(home_raw: str) -> list[dict[str, Any]]:
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", home_raw):
+        return []
+    log_path = Path(home_raw) / "write-log.jsonl"
+    if not log_path.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def _diff_write_log(pre_entries: list[dict[str, Any]], post_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(post_entries) >= len(pre_entries) and post_entries[: len(pre_entries)] == pre_entries:
+        return post_entries[len(pre_entries) :]
+    pre_remaining = list(pre_entries)
+    delta: list[dict[str, Any]] = []
+    for entry in post_entries:
+        if entry in pre_remaining:
+            pre_remaining.remove(entry)
+        else:
+            delta.append(entry)
+    return delta
+
+
 def _skip_indep_checker() -> bool:
     return os.environ.get("LOOP_SKIP_INDEP_CHECKER") == "1"
 
@@ -256,6 +323,7 @@ class Harness:
         step = self._next_step(" ".join(args[:3]))
         pre_snap = _snapshot_comments(self.store)
         pre_bodies = _snapshot_bodies(self.store)
+        pre_prs = _snapshot_prs(self.store)
         cmd = [sys.executable, "-m", "xxn_lite_loop", "--store", str(self.store), "--config", str(self.config)]
         cmd += list(args)
         env = {
@@ -267,6 +335,9 @@ class Harness:
         }
         if env_extra:
             env.update(env_extra)
+        home_raw = os.path.expanduser(env["XXN_LOOP_HOME"])
+        pre_intents = _snapshot_intents(home_raw)
+        pre_log = _snapshot_write_log(home_raw)
         target_cwd = self._resolve_target_cwd(cwd_role, real_cwd)
         proc = subprocess.run(
             cmd,
@@ -282,10 +353,12 @@ class Harness:
             self.forge.reload()
             written = _diff_written_records(pre_snap, self.forge)
             post_bodies = _snapshot_bodies(self.store)
-            body_changed = any(
-                post_bodies.get(k) != pre_bodies.get(k) for k in set(post_bodies) | set(pre_bodies)
+            body_changed_issues = sorted(
+                k for k in (set(post_bodies) | set(pre_bodies)) if post_bodies.get(k) != pre_bodies.get(k)
             )
-            home_raw = os.path.expanduser(env["XXN_LOOP_HOME"])
+            body_changed = bool(body_changed_issues)
+            post_prs = _snapshot_prs(self.store)
+            log_delta = _diff_write_log(pre_log, _snapshot_write_log(home_raw))
             check_after_write(
                 self.forge,
                 home_raw,
@@ -298,6 +371,11 @@ class Harness:
                     "stderr": proc.stderr,
                     "written_records": written,
                     "body_changed": body_changed,
+                    "body_changed_issues": body_changed_issues,
+                    "pre_prs": pre_prs,
+                    "post_prs": post_prs,
+                    "pre_intents": pre_intents,
+                    "log_delta": log_delta,
                 },
                 step,
                 config=self._load_config(),
