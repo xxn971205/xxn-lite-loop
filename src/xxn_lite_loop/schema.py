@@ -584,11 +584,18 @@ def _parse_yaml_block(
                 colon = _find_colon(rest)
                 if colon >= 0 and not rest.startswith("{") and not rest.startswith("["):
                     item_dict: dict[str, Any] = {}
+                    key_col = cur_indent + (len(cur_text) - len(cur_text[1:].lstrip(" ")))
                     k = str(_parse_scalar_or_flow(rest[:colon].strip(), reject_duplicate_keys=reject_duplicate_keys))
                     v_str = rest[colon + 1 :].strip()
                     if v_str:
                         item_dict[k] = _parse_scalar_or_flow(v_str, reject_duplicate_keys=reject_duplicate_keys)
-                    elif idx < len(lines) and lines[idx][0] > cur_indent + 1:
+                    elif idx < len(lines) and (
+                        lines[idx][0] > key_col
+                        or (
+                            lines[idx][0] == key_col
+                            and (lines[idx][1].startswith("- ") or lines[idx][1] == "-")
+                        )
+                    ):
                         item_dict[k], idx = _parse_yaml_block(
                             lines, idx, lines[idx][0], reject_duplicate_keys=reject_duplicate_keys
                         )
@@ -596,6 +603,8 @@ def _parse_yaml_block(
                         item_dict[k] = None
                     if idx < len(lines) and lines[idx][0] > cur_indent:
                         sub_indent = lines[idx][0]
+                        if sub_indent != key_col:
+                            raise ValidationError(f"unexpected indentation in YAML: {lines[idx][1]!r}")
                         sub_map, idx = _parse_yaml_block(
                             lines, idx, sub_indent, reject_duplicate_keys=reject_duplicate_keys
                         )

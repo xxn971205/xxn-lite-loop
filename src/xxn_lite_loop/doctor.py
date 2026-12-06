@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -111,7 +112,8 @@ def _default_tool_probe(name: str) -> bool:
         proc = subprocess.run(
             [exe, "--version"],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=3,
             check=False,
         )
@@ -501,14 +503,34 @@ def _validate_host_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:
     }
 
 
-def _readonly_host_yaml_path(resolved_home: str) -> Path | None:
-    """Resolve `<loop_home>/host.yaml` purely in memory without touching `tempfile.gettempdir()`.
+def _readonly_host_yaml_path(resolved_home: str, env: Mapping[str, str] | None = None) -> Path:
+    """Resolve `<loop_home>/host.yaml` without calling `tempfile.gettempdir()` (`O_CREAT` probing).
 
-    On POSIX when simulating a Windows-style `XXN_LOOP_HOME`, returns None so read-only
-    diagnostics never trigger `tempfile.gettempdir()` (`O_CREAT` probing).
+    On POSIX when simulating a Windows-style `XXN_LOOP_HOME`, mirrors `resolve_loop_storage_dir()`
+    using `tempfile.tempdir` (if already cached) and standard temp-dir env/default candidates via
+    read-only `stat` checks only, so persisted profiles are loaded without any write side effects.
     """
     if os.name != "nt" and is_windows_style_path(resolved_home):
-        return None
+        tag = hashlib.sha256(resolved_home.lower().encode("utf-8")).hexdigest()[:12]
+        env_map = os.environ if env is None else env
+        candidates: list[str] = []
+        if tempfile.tempdir is not None:
+            candidates.append(os.fspath(tempfile.tempdir))
+        for key in ("TMPDIR", "TEMP", "TMP"):
+            val = env_map.get(key)
+            if val and val not in candidates:
+                candidates.append(val)
+        for default_dir in ("/tmp", "/var/tmp", "/usr/tmp"):
+            if default_dir not in candidates:
+                candidates.append(default_dir)
+        for d in candidates:
+            cand = Path(os.path.abspath(d)) / f"xxn-loop-win-sim-{tag}" / "host.yaml"
+            if cand.exists():
+                return cand
+        for d in candidates:
+            if os.path.isdir(d):
+                return Path(os.path.abspath(d)) / f"xxn-loop-win-sim-{tag}" / "host.yaml"
+        return Path("/tmp") / f"xxn-loop-win-sim-{tag}" / "host.yaml"
     return Path(resolved_home) / "host.yaml"
 
 
@@ -516,10 +538,8 @@ def load_host_profile(loop_home: str | Path | None = None) -> dict[str, Any] | N
     """Read-only loader for `<loop_home>/host.yaml`. Returns None if absent; raises ValidationError if malformed."""
     if loop_home is None:
         host_yaml = _readonly_host_yaml_path(active_loop_home())
-        if host_yaml is None:
-            return None
     else:
-        host_yaml = Path(loop_home) / "host.yaml"
+        host_yaml = _readonly_host_yaml_path(str(loop_home))
     if not host_yaml.exists():
         return None
     try:
@@ -607,8 +627,8 @@ def run_doctor(
             storage_dir = resolve_loop_storage_dir()
             host_yaml_target = storage_dir / "host.yaml"
         else:
-            host_yaml_target = _readonly_host_yaml_path(resolved_home)
-            storage_dir = host_yaml_target.parent if host_yaml_target is not None else None
+            host_yaml_target = _readonly_host_yaml_path(resolved_home, env=env_map)
+            storage_dir = host_yaml_target.parent
         if raw_env_home and os.name != "nt" and not is_windows_style_path(raw_env_home):
             raw_real = os.path.realpath(os.path.expanduser(raw_env_home)).rstrip("/")
             case_normalized = raw_real != resolved_home

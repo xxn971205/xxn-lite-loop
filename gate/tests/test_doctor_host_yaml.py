@@ -708,15 +708,24 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
         self.assertEqual(report["host_status"], "ineligible")
 
         # Also verify timeout / OSError in subprocess probe returns False cleanly
+        # and uses DEVNULL (never PIPE) so grandchild-inherited handles cannot hang on timeout (CPython #87512).
+        seen_kwargs: list[dict[str, Any]] = []
+
+        def _timeout_run(cmd: list[str], **kwargs: Any) -> Any:
+            seen_kwargs.append(kwargs)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=3)
+
         with (
             mock.patch.object(doctor_mod.shutil, "which", return_value="/fake/git"),
-            mock.patch.object(
-                doctor_mod.subprocess,
-                "run",
-                side_effect=subprocess.TimeoutExpired(cmd=["/fake/git", "--version"], timeout=3),
-            ),
+            mock.patch.object(doctor_mod.subprocess, "run", side_effect=_timeout_run),
         ):
             self.assertIs(probe_cli_tools()["git"], False)
+        self.assertTrue(seen_kwargs)
+        for kw in seen_kwargs:
+            self.assertEqual(kw.get("stdin"), subprocess.DEVNULL)
+            self.assertEqual(kw.get("stdout"), subprocess.DEVNULL)
+            self.assertEqual(kw.get("stderr"), subprocess.DEVNULL)
+            self.assertFalse(kw.get("capture_output", False))
 
     def test_b2_refresh_host_yaml_preserves_declared_h3_false_across_tool_outage(self) -> None:
         env = self._clean_env()
@@ -788,7 +797,10 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX-only simulated Windows XXN_LOOP_HOME read-only check")
     def test_b3_readonly_doctor_on_posix_with_windows_loop_home_zero_gettempdir_and_zero_creat(self) -> None:
-        env = self._clean_env(XXN_LOOP_HOME=r"C:\Users\demo\.xxn-loop")
+        import shutil as _shutil
+
+        sim_win_home = rf"C:\Users\demo-{os.getpid()}-{id(self)}\.xxn-loop"
+        env = self._clean_env(XXN_LOOP_HOME=sim_win_home)
         orig_os_open = os.open
 
         def _forbid_o_creat(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
@@ -796,22 +808,88 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
                 raise AssertionError(f"readonly doctor must not O_CREAT: {path!r}")
             return orig_os_open(path, flags, *args, **kwargs)
 
-        with (
-            mock.patch.dict(os.environ, env, clear=True),
-            mock.patch("tempfile.gettempdir", side_effect=AssertionError("readonly doctor must not call gettempdir")),
-            mock.patch("os.open", side_effect=_forbid_o_creat),
-        ):
-            rc, report = run_doctor(
-                config_path=self.missing_cfg,
-                tool_probe=_all_tools_ok,
-                cwd=str(self.outside_dir),
-                env=env,
-            )
-            self.assertIsNone(load_host_profile())
-        self.assertEqual(rc, 0)
-        self.assertTrue(report["ok"])
-        self.assertIsNone(report["host_yaml_path"])
-        self.assertFalse(report["host_yaml_written"])
+        written_dir: Path | None = None
+        try:
+            # 1) Before any host.yaml exists: read-only doctor must NOT call gettempdir or O_CREAT
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("tempfile.gettempdir", side_effect=AssertionError("readonly doctor must not call gettempdir")),
+                mock.patch("os.open", side_effect=_forbid_o_creat),
+            ):
+                rc0, report0 = run_doctor(
+                    config_path=self.missing_cfg,
+                    tool_probe=_all_tools_ok,
+                    cwd=str(self.outside_dir),
+                    env=env,
+                )
+                self.assertIsNone(load_host_profile())
+            self.assertEqual(rc0, 0)
+            self.assertTrue(report0["ok"])
+            self.assertIsNotNone(report0["host_yaml_path"])
+            self.assertFalse(report0["host_yaml_written"])
+
+            # 2) Write H3=false to simulated Windows XXN_LOOP_HOME, then verify read-only doctor loads it
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_w1, rep_w1 = run_doctor(
+                    config_path=self.missing_cfg,
+                    cap_overrides=["H3=false"],
+                    write_host_yaml=True,
+                    tool_probe=_all_tools_ok,
+                    cwd=str(self.outside_dir),
+                    env=env,
+                )
+            self.assertEqual(rc_w1, 1)
+            self.assertTrue(rep_w1["host_yaml_written"])
+            written_dir = Path(rep_w1["host_yaml_path"]).parent
+            self.assertEqual(rep_w1["host_yaml_path"], report0["host_yaml_path"])
+
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("tempfile.gettempdir", side_effect=AssertionError("readonly doctor must not call gettempdir")),
+                mock.patch("os.open", side_effect=_forbid_o_creat),
+            ):
+                rc_r1, rep_r1 = run_doctor(
+                    config_path=self.missing_cfg,
+                    tool_probe=_all_tools_ok,
+                    cwd=str(self.outside_dir),
+                    env=env,
+                )
+                loaded = load_host_profile()
+            self.assertEqual(rc_r1, 1)
+            self.assertEqual(rep_r1["host_status"], "ineligible")
+            self.assertEqual(rep_r1["capabilities"]["H3"], {"supported": False, "source": "declared"})
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["host_status"], "ineligible")
+
+            # 3) Write eligible host.yaml, then verify read-only `--strict-host` succeeds without gettempdir/O_CREAT
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_w2, _ = run_doctor(
+                    config_path=self.missing_cfg,
+                    cap_overrides=[f"{c}=true" for c in ALL_CAPABILITIES],
+                    write_host_yaml=True,
+                    tool_probe=_all_tools_ok,
+                    cwd=str(self.outside_dir),
+                    env=env,
+                )
+            self.assertEqual(rc_w2, 0)
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("tempfile.gettempdir", side_effect=AssertionError("readonly doctor must not call gettempdir")),
+                mock.patch("os.open", side_effect=_forbid_o_creat),
+            ):
+                rc_strict, rep_strict = run_doctor(
+                    config_path=self.missing_cfg,
+                    strict_host=True,
+                    tool_probe=_all_tools_ok,
+                    cwd=str(self.outside_dir),
+                    env=env,
+                )
+            self.assertEqual(rc_strict, 0)
+            self.assertEqual(rep_strict["host_status"], "eligible")
+        finally:
+            if written_dir is not None and written_dir.exists():
+                _shutil.rmtree(written_dir, ignore_errors=True)
 
     def test_b4_duplicate_keys_rejected_in_capabilities_yaml_inline_json_and_host_yaml(self) -> None:
         env = self._clean_env()
@@ -841,14 +919,41 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("duplicate", err_buf.getvalue().lower())
 
-        # Duplicate keys inside persisted host.yaml must also fail closed
-        (self.loop_home / "host.yaml").write_text(
-            "v: 1\ncapabilities:\n  H7: { supported: false, source: declared }\n  H7: { supported: true, source: declared }\n"
-            "host_status: unverified\nhost_eligible: null\n",
-            encoding="utf-8",
+        # Duplicate keys inside persisted host.yaml (including sequence-item empty-value sibling duplicate) must fail closed
+        dup_host_cases = (
+            (
+                "mapping_dup",
+                "v: 1\ncapabilities:\n  H7: { supported: false, source: declared }\n  H7: { supported: true, source: declared }\n"
+                "host_status: unverified\nhost_eligible: null\n",
+            ),
+            (
+                "seq_item_empty_val_dup",
+                "v: 1\ncapabilities:\n"
+                + "\n".join(f"  {c}: {{ supported: true, source: declared }}" for c in ALL_CAPABILITIES)
+                + "\nhost_status: eligible\nhost_eligible: true\nchecks:\n  - name:\n    name: loop_home\n",
+            ),
+            (
+                "seq_item_nested_then_sibling_dup",
+                "v: 1\ncapabilities:\n"
+                + "\n".join(f"  {c}: {{ supported: true, source: declared }}" for c in ALL_CAPABILITIES)
+                + "\nhost_status: eligible\nhost_eligible: true\nchecks:\n  - name:\n      nested: 1\n    name: loop_home\n",
+            ),
         )
-        with self.assertRaises(ValidationError):
-            load_host_profile(self.loop_home)
+        for label, body in dup_host_cases:
+            with self.subTest(host_yaml_dup=label):
+                (self.loop_home / "host.yaml").write_text(body, encoding="utf-8")
+                with self.assertRaises(ValidationError):
+                    load_host_profile(self.loop_home)
+
+        # Valid sequence-item nested mapping and same-indent nested sequence must still parse cleanly
+        valid_seq_doc = parse_yaml_document(
+            "checks:\n  - name:\n      nested: 1\n    ok: true\n  - tags:\n    - a\n    - b\n    ok: false\n",
+            reject_duplicate_keys=True,
+        )
+        self.assertEqual(
+            valid_seq_doc,
+            {"checks": [{"name": {"nested": 1}, "ok": True}, {"tags": ["a", "b"], "ok": False}]},
+        )
 
     def test_n1_load_host_profile_rejects_malformed_types_and_status_inconsistency(self) -> None:
         all_unknown_caps = "\n".join(
