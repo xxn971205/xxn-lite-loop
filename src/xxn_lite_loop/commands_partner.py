@@ -9,18 +9,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .action_recheck import collect_eval_inputs
 from .engine import (
     ENTRY_ASK_RE,
     check_d1_completion_conditions,
     current_stage_obj,
     issue_lifecycle,
     loop_next,
+    loop_status,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings
 from .receipt_intent import (
     ReceiptIntentStore,
-    evaluate_trusted_inflight,
     settle_pending_intent,
     verify_intent_body_integrity,
 )
@@ -36,7 +37,6 @@ from .schema import (
 from .store import issue_assignees, issue_visible_to_owner, now_iso, parse_fq_key
 from .write_log import (
     WriteLogStore,
-    find_verified_duplicate_cids,
     load_write_log_entries,
     reconcile_issue_write_log,
 )
@@ -53,8 +53,6 @@ from .write_ops import (
     _try_nonfatal_sync,
     fold_issue_for_command,
     hydrate_and_fold_issue,
-    hydrate_issue_prs,
-    query_host_sessions_for_eval,
     raise_stage_b_partial_remote_error,
     raise_stage_b_write_log_error,
     record_entry,
@@ -892,46 +890,82 @@ def cmd_status(
     config: dict[str, Any],
     *,
     write_log: WriteLogStore | None = None,
+    host_store: Any | None = None,
 ) -> int:
     owner = config["owner"]
-    if args.issue:
-        iss = forge.get_issue(args.issue)
-        issues = [iss] if issue_visible_to_owner(iss, owner) else []
-    else:
-        issues = forge.list_loop_issues(config.get("repos", []), owner)
-    wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=True)
-    out = []
-    for iss in issues:
-        hydrated, folded = hydrate_and_fold_issue(
-            forge,
-            iss,
-            owner,
-            write_log=write_log,
-            write_log_entries=wl_entries,
-            ignore_corrupt_log=True,
-        )
-        st = current_stage_obj(folded)
-        out.append(
-            {
-                "issue": folded.ref,
-                "title": iss["title"],
-                "state": iss["state"],
-                "lifecycle": issue_lifecycle(folded),
-                "labels": iss["labels"],
-                "run": folded.run["state"] if folded.run else None,
-                "plan_version": folded.plan["version"] if folded.plan else None,
-                "ineffective_plans": [pl["version"] for pl, _ in folded.ineffective_plans],
-                "current_stage": st["id"] if st else None,
-                "unanswered_asks": [a["key"] for a in folded.active_unanswered_asks],
-                "problems": {
-                    pid: {"triage": p.triage, "state": p.state}
-                    for pid, p in sorted(folded.problems.items())
-                },
-                "closed": folded.close["result"] if folded.close else None,
-            }
-        )
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+    as_json = bool(getattr(args, "json", False))
+    include_ended = bool(getattr(args, "include_ended", False))
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
+
+    has_ro_flag = hasattr(forge, "read_only")
+    prev_ro = getattr(forge, "read_only", False) if has_ro_flag else False
+    if has_ro_flag:
+        forge.read_only = True
+    try:
+        if as_json:
+            issues, inflight_by_issue, host_sessions = collect_eval_inputs(
+                forge,
+                config,
+                issue_ref=args.issue,
+                include_ended=include_ended,
+                allow_ended_explicit=True,
+                write_log=wl_store,
+                write_log_entries=wl_entries,
+                host_store=host_store,
+                ignore_corrupt_log=True,
+            )
+            result = loop_status(
+                issues,
+                config,
+                issue_filter=args.issue,
+                host_sessions=host_sessions,
+                inflight_by_issue=inflight_by_issue,
+                include_ended=include_ended,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.issue:
+            iss = forge.get_issue(args.issue)
+            issues = [iss] if issue_visible_to_owner(iss, owner) else []
+        else:
+            issues = forge.list_loop_issues(config.get("repos", []), owner)
+        out = []
+        for iss in issues:
+            _, folded = hydrate_and_fold_issue(
+                forge,
+                iss,
+                owner,
+                write_log=wl_store,
+                write_log_entries=wl_entries,
+                ignore_corrupt_log=True,
+            )
+            st = current_stage_obj(folded)
+            out.append(
+                {
+                    "issue": folded.ref,
+                    "title": iss["title"],
+                    "state": iss["state"],
+                    "lifecycle": issue_lifecycle(folded),
+                    "labels": iss["labels"],
+                    "run": folded.run["state"] if folded.run else None,
+                    "plan_version": folded.plan["version"] if folded.plan else None,
+                    "ineffective_plans": [pl["version"] for pl, _ in folded.ineffective_plans],
+                    "current_stage": st["id"] if st else None,
+                    "unanswered_asks": [a["key"] for a in folded.active_unanswered_asks],
+                    "problems": {
+                        pid: {"triage": p.triage, "state": p.state}
+                        for pid, p in sorted(folded.problems.items())
+                    },
+                    "closed": folded.close["result"] if folded.close else None,
+                }
+            )
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        if has_ro_flag:
+            forge.read_only = prev_ro
 
 
 def cmd_next(
@@ -942,47 +976,16 @@ def cmd_next(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    owner = config["owner"]
-    hstore = host_store if host_store is not None else forge
-    wl_store = _resolve_write_log(write_log, forge=forge)
-    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
-    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
-    # R5-R10: Always pass ALL visible issues so global session limits & FIFO queue order apply even with --issue!
-    issue_pairs: list[tuple[dict[str, Any], set[int]]] = []
-    for raw_i in forge.list_loop_issues(config.get("repos", []), owner):
-        dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
-        issue_pairs.append((hydrate_issue_prs(forge, raw_i, owner, write_log=wl_store, verified_dup_cids=dup_i), dup_i))
-    if args.issue:
-        raw_iss = forge.get_issue(args.issue)
-        if issue_visible_to_owner(raw_iss, owner):
-            if not any((i.get("ref") or f"{i['repo']}#{i['number']}") == args.issue for i, _ in issue_pairs):
-                dup_arg = find_verified_duplicate_cids(raw_iss, owner, wl_entries)
-                iss = hydrate_issue_prs(forge, raw_iss, owner, write_log=wl_store, verified_dup_cids=dup_arg)
-                issue_pairs.append((iss, dup_arg))
-        else:
-            issue_pairs = [
-                (i, d) for i, d in issue_pairs if (i.get("ref") or f"{i['repo']}#{i['number']}") != args.issue
-            ]
-    issues = [i for i, _ in issue_pairs]
-    inflight_by_issue: dict[str, dict[str, Any]] = {}
-    for iss_item, dup_item in issue_pairs:
-        ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
-        inf_info = evaluate_trusted_inflight(
-            ref_item,
-            iss_item,
-            owner,
-            intent_store,
-            wl_store,
-            config,
-            write_log_entries=wl_entries,
-            verified_dup_cids=dup_item,
-        )
-        inflight_by_issue[ref_item] = {
-            "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids,
-            "inflight_briefs": inf_info.inflight_briefs,
-            "tampered_cids": inf_info.tampered_cids,
-        }
-    host_sessions = query_host_sessions_for_eval(hstore)
+    issues, inflight_by_issue, host_sessions = collect_eval_inputs(
+        forge,
+        config,
+        issue_ref=args.issue,
+        include_ended=False,
+        allow_ended_explicit=False,
+        write_log=write_log,
+        host_store=host_store,
+        ignore_corrupt_log=False,
+    )
     result = loop_next(
         issues,
         config,

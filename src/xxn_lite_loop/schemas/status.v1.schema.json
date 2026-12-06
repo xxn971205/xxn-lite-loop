@@ -1,0 +1,1037 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xxn-lite-loop.local/schemas/status.v1.schema.json",
+  "title": "xxn-lite-loop status JSON output (v1)",
+  "description": "Versioned read-only status snapshot derived strictly from Git issue facts via the loop state-machine fold model.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "owner",
+    "filter",
+    "summary",
+    "issues"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "owner": {
+      "type": "string"
+    },
+    "filter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issue",
+        "include_ended"
+      ],
+      "properties": {
+        "issue": {
+          "type": ["string", "null"]
+        },
+        "include_ended": {
+          "type": "boolean"
+        }
+      }
+    },
+    "summary": {
+      "$ref": "#/$defs/StatusSummary"
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/IssueStatus"
+      }
+    }
+  },
+  "$defs": {
+    "NonNegativeInt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "Workdir": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "Lifecycle": {
+      "type": "string",
+      "enum": [
+        "未开工/已停",
+        "在跑",
+        "收尾中",
+        "复盘中",
+        "被外部关闭",
+        "已结束"
+      ]
+    },
+    "StatusSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_issues",
+        "by_lifecycle",
+        "blocked_issues",
+        "waiting_user_issues",
+        "active_session_count",
+        "pending_action_count",
+        "idle",
+        "patrol_needed"
+      ],
+      "properties": {
+        "total_issues": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "by_lifecycle": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "未开工/已停",
+            "在跑",
+            "收尾中",
+            "复盘中",
+            "被外部关闭",
+            "已结束"
+          ],
+          "properties": {
+            "未开工/已停": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "在跑": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "收尾中": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "复盘中": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "被外部关闭": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "已结束": {
+              "$ref": "#/$defs/NonNegativeInt"
+            }
+          }
+        },
+        "blocked_issues": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "waiting_user_issues": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "active_session_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "pending_action_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "idle": {
+          "type": "boolean"
+        },
+        "patrol_needed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "Blocker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "summary",
+        "ref"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "corrupted_record",
+            "external_close",
+            "host_contradiction",
+            "reconcile_mismatch",
+            "merge_evidence",
+            "stop_fail",
+            "missing_plan",
+            "design_missing",
+            "placeholder_3",
+            "plan_incomplete",
+            "host_unavailable",
+            "design_reconfirm",
+            "review_limit_locked",
+            "unit_stuck",
+            "unrecognized_state"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "ref": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "IneffectivePlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "waiting_on"
+      ],
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "waiting_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "PlanInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "tier",
+        "review_limit",
+        "retro",
+        "follow_group",
+        "redo",
+        "ineffective_plans"
+      ],
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tier": {
+          "type": "string",
+          "enum": [
+            "直行",
+            "定型",
+            "实证"
+          ]
+        },
+        "review_limit": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "retro": {
+          "type": "boolean"
+        },
+        "follow_group": {
+          "type": "string"
+        },
+        "redo": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ineffective_plans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IneffectivePlan"
+          }
+        }
+      }
+    },
+    "DesignInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "key",
+        "hash",
+        "design_hash",
+        "te_hash",
+        "missing",
+        "baseline_established",
+        "reconfirm_needed"
+      ],
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "key": {
+          "type": "string"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "design_hash": {
+          "type": "string"
+        },
+        "te_hash": {
+          "type": "string"
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "baseline_established": {
+          "type": "boolean"
+        },
+        "reconfirm_needed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "CurrentUnit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "attempt",
+        "status",
+        "branch",
+        "workdir",
+        "brief_key",
+        "fq_brief_key",
+        "design_invalidated",
+        "review_limit_locked"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "stage",
+            "fix_batch",
+            "ruling",
+            "retro",
+            "follow"
+          ]
+        },
+        "attempt": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending_open",
+            "running",
+            "delivered_unstopped",
+            "waiting_confirm",
+            "ready_to_merge",
+            "blocked",
+            "done"
+          ]
+        },
+        "branch": {
+          "type": ["string", "null"]
+        },
+        "workdir": {
+          "$ref": "#/$defs/Workdir"
+        },
+        "brief_key": {
+          "type": ["string", "null"]
+        },
+        "fq_brief_key": {
+          "type": ["string", "null"]
+        },
+        "design_invalidated": {
+          "type": "boolean"
+        },
+        "review_limit_locked": {
+          "type": "boolean"
+        }
+      }
+    },
+    "StageProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "done",
+        "current",
+        "attempts",
+        "redo_cutoff"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "current": {
+          "type": "boolean"
+        },
+        "attempts": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "redo_cutoff": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ActiveSession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unit",
+        "attempt",
+        "session",
+        "brief_key",
+        "fq_brief_key",
+        "git_state",
+        "host_state",
+        "stop_fail",
+        "workdir",
+        "branch"
+      ],
+      "properties": {
+        "unit": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "session": {
+          "type": "string"
+        },
+        "brief_key": {
+          "type": "string"
+        },
+        "fq_brief_key": {
+          "type": "string"
+        },
+        "git_state": {
+          "type": "string",
+          "enum": [
+            "running",
+            "delivered_unstopped",
+            "inflight_delivered"
+          ]
+        },
+        "host_state": {
+          "type": "string",
+          "enum": [
+            "running",
+            "exited",
+            "missing",
+            "unknown"
+          ]
+        },
+        "stop_fail": {
+          "type": "boolean"
+        },
+        "workdir": {
+          "$ref": "#/$defs/Workdir"
+        },
+        "branch": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "WaitingItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "on",
+        "unit",
+        "attempt",
+        "ref",
+        "why",
+        "ask",
+        "brief",
+        "session"
+      ],
+      "properties": {
+        "on": {
+          "type": "string",
+          "enum": [
+            "用户",
+            "搭档",
+            "会话",
+            "巡检"
+          ]
+        },
+        "unit": {
+          "type": ["string", "null"]
+        },
+        "attempt": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "ref": {
+          "type": "string"
+        },
+        "why": {
+          "type": ["string", "null"]
+        },
+        "ask": {
+          "type": ["string", "null"]
+        },
+        "brief": {
+          "type": ["string", "null"]
+        },
+        "session": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "PendingAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "key",
+        "unit",
+        "attempt",
+        "session",
+        "to",
+        "step"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "unit": {
+          "type": ["string", "null"]
+        },
+        "attempt": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "session": {
+          "type": ["string", "null"]
+        },
+        "to": {
+          "type": ["string", "null"]
+        },
+        "step": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "UnansweredAsk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "fq_key",
+        "topic",
+        "stage",
+        "attempt",
+        "options",
+        "recommendation",
+        "pr",
+        "head",
+        "summary"
+      ],
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "fq_key": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recommendation": {
+          "type": ["string", "null"]
+        },
+        "pr": {
+          "type": ["string", "null"]
+        },
+        "head": {
+          "type": ["string", "null"]
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "OpenProblem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pid",
+        "key",
+        "triage",
+        "state",
+        "baseline",
+        "repro",
+        "unfixed_streak"
+      ],
+      "properties": {
+        "pid": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "triage": {
+          "type": "string",
+          "enum": [
+            "修",
+            "不修",
+            "有争议",
+            "改设计"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "待修",
+            "已修",
+            "已复测",
+            "关闭"
+          ]
+        },
+        "baseline": {
+          "type": "string"
+        },
+        "repro": {
+          "type": "string"
+        },
+        "unfixed_streak": {
+          "$ref": "#/$defs/NonNegativeInt"
+        }
+      }
+    },
+    "ProblemsSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "open",
+        "by_triage",
+        "by_state"
+      ],
+      "properties": {
+        "total": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "open": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "by_triage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "修",
+            "不修",
+            "有争议",
+            "改设计"
+          ],
+          "properties": {
+            "修": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "不修": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "有争议": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "改设计": {
+              "$ref": "#/$defs/NonNegativeInt"
+            }
+          }
+        },
+        "by_state": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "待修",
+            "已修",
+            "已复测",
+            "关闭"
+          ],
+          "properties": {
+            "待修": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "已修": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "已复测": {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            "关闭": {
+              "$ref": "#/$defs/NonNegativeInt"
+            }
+          }
+        }
+      }
+    },
+    "ClosedInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result",
+        "reason",
+        "at_stage",
+        "key"
+      ],
+      "properties": {
+        "result": {
+          "type": "string",
+          "enum": [
+            "完成",
+            "暂停",
+            "放弃"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "at_stage": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        }
+      }
+    },
+    "MergedPrInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unit_attempt",
+        "pr",
+        "repo",
+        "head",
+        "base_branch"
+      ],
+      "properties": {
+        "unit_attempt": {
+          "type": "string"
+        },
+        "pr": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "base_branch": {
+          "type": "string"
+        }
+      }
+    },
+    "FollowSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active",
+        "group",
+        "summaries_count",
+        "commitments_count"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "group": {
+          "type": "string"
+        },
+        "summaries_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "commitments_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        }
+      }
+    },
+    "HistorySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_records",
+        "voided_comments",
+        "design_versions",
+        "plan_versions",
+        "redo_units",
+        "unit_attempts_total",
+        "reopen_count",
+        "review_rounds",
+        "review_blocking_rounds",
+        "rulings_count",
+        "merge_failures_count",
+        "patrol_findings_count",
+        "merged_prs",
+        "follow"
+      ],
+      "properties": {
+        "total_records": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "voided_comments": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "design_versions": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "plan_versions": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "redo_units": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unit_attempts_total": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "reopen_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "review_rounds": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "review_blocking_rounds": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "rulings_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "merge_failures_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "patrol_findings_count": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "merged_prs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MergedPrInfo"
+          }
+        },
+        "follow": {
+          "$ref": "#/$defs/FollowSummary"
+        }
+      }
+    },
+    "IssueStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issue",
+        "repo",
+        "number",
+        "title",
+        "state",
+        "lifecycle",
+        "labels",
+        "derived_labels",
+        "run",
+        "blocked",
+        "blockers",
+        "plan",
+        "design",
+        "current_unit",
+        "stages",
+        "active_sessions",
+        "waiting",
+        "pending_actions",
+        "unanswered_asks",
+        "open_problems",
+        "problems_summary",
+        "closed",
+        "history"
+      ],
+      "properties": {
+        "issue": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "derived_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "run": {
+          "type": ["string", "null"],
+          "enum": [
+            "on",
+            "off",
+            null
+          ]
+        },
+        "blocked": {
+          "type": "boolean"
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Blocker"
+          }
+        },
+        "plan": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/PlanInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "design": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DesignInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_unit": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CurrentUnit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StageProgress"
+          }
+        },
+        "active_sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ActiveSession"
+          }
+        },
+        "waiting": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitingItem"
+          }
+        },
+        "pending_actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingAction"
+          }
+        },
+        "unanswered_asks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnansweredAsk"
+          }
+        },
+        "open_problems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OpenProblem"
+          }
+        },
+        "problems_summary": {
+          "$ref": "#/$defs/ProblemsSummary"
+        },
+        "closed": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ClosedInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history": {
+          "$ref": "#/$defs/HistorySummary"
+        }
+      }
+    }
+  }
+}

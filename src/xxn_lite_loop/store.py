@@ -171,9 +171,10 @@ class FakeForge:
 
     self_hydrated_prs: bool = True
 
-    def __init__(self, path: str | Path, *, default_author: str = "") -> None:
+    def __init__(self, path: str | Path, *, default_author: str = "", read_only: bool = False) -> None:
         self.path = Path(path)
         self.default_author = default_author
+        self.read_only = bool(read_only)
         self.reload()
 
     def refresh(self) -> None:
@@ -192,6 +193,8 @@ class FakeForge:
             self.data = {"next_comment_id": 1, "repos": {}, "sessions": {}}
 
     def save(self) -> None:
+        if self.read_only:
+            raise RuntimeError("FakeForge opened in read_only mode cannot write to disk")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -239,12 +242,14 @@ class FakeForge:
                 continue
             after_calls = int(rule.get("after_calls", 0))
             if after_calls > 0:
-                rule["after_calls"] = after_calls - 1
-                self.save()
+                if not self.read_only:
+                    rule["after_calls"] = after_calls - 1
+                    self.save()
                 continue
-            if remaining > 0:
-                rule["remaining"] = remaining - 1
-            self.save()
+            if not self.read_only:
+                if remaining > 0:
+                    rule["remaining"] = remaining - 1
+                self.save()
             return dict(rule)
         return None
 
@@ -299,8 +304,20 @@ class FakeForge:
                 comments.sort(key=lambda c: int(c.get("id", 0)))
         return issue
 
-    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+    def list_loop_issues(
+        self,
+        repos: Sequence[str],
+        owner: str,
+        *,
+        include_ended: bool = False,
+    ) -> list[dict[str, Any]]:
         self._raise_if_fault("list_loop_issues", target=",".join(repos))
+        if include_ended:
+            return [
+                iss
+                for iss in self.list_all_issues(repos)
+                if owner in issue_assignees(iss) and "loop" in set(iss.get("labels", []))
+            ]
         return [iss for iss in self.list_all_issues(repos) if issue_visible_to_owner(iss, owner)]
 
     def list_all_issues(self, repos: Sequence[str]) -> list[dict[str, Any]]:

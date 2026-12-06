@@ -1,0 +1,248 @@
+# `loop status --json` 状态接口参考（Schema v1）
+
+`loop status --json` 提供版本化、纯只读的需求状态快照，以 Git 事实为主源，并结合只读 H6 宿主会话快照与本机可信在途回执证据经状态机折叠模型推算（与 `loop next` 保持一致），不依赖任何个人偏好配置，也不对 Git 远端或本机磁盘产生任何写入副作用。
+
+机器可校验的 JSON Schema Draft 2020-12 定义位于 [`src/xxn_lite_loop/schemas/status.v1.schema.json`](../src/xxn_lite_loop/schemas/status.v1.schema.json)，所有顶层与子对象均启用 `additionalProperties: false`（`Workdir` 的多仓路径字典分支除外，该字段支持字符串、字符串列表、仓库路径映射或 `null`）。
+
+## 命令用法
+
+```bash
+# 查看当前负责人所有未结束（未打 loop:已结束）的 loop 需求状态
+loop status --json
+
+# 精准查看单个需求（无论是否已打 loop:已结束，只要属于当前负责人且带 loop 标签即返回）
+loop status --json --issue <repo>#<number>
+
+# 包含已结束（loop:已结束）需求的全量列表（若底层 Forge 适配器不支持全量列出已结束需求，命令显式返回错误，不静默漏数）
+loop status --json --include-ended
+```
+
+不传 `--json` 时，`loop status` 保持原有旧版列表输出格式不变。
+
+## 一致性、只读与零个人配置保证
+
+1. **与 `loop next` 100% 同源**：`loop status --json` 与 `loop next` 共用 `evaluate_all_issues(...)` 折叠与全局并发名额排队（`max_mainline_sessions` / `max_follow_sessions`）。对于所有非 `已结束` 目标需求，两者输出的 `waiting`、`pending_actions`、`summary.idle` 与 `summary.patrol_needed` 逐条等价。即使传 `--issue`，仍先按全局活跃需求计算并发名额排队（`why: "等名额"`）。
+2. **绝对只读、零写入**：命令不创建或修改任何 Git Issue、评论、标签、PR、本机存储目录、`write-log.jsonl` 或 `receipt-intents`。批量查询仅读取一次 `write-log.jsonl`，且在 `write-log.jsonl` 出现损坏行时容错降级而不中断查询。
+3. **零个人配置依赖**：最小配置仅需 `{"owner": "<账号>", "repos": ["<owner>/<repo>"]}`，在空或不存在的 `XXN_LOOP_HOME` 下可直接运行。
+4. **权限隔离**：仅返回 `assignees` 包含当前 `owner` 且带 `loop` 标签的需求；他人需求或非 `loop` 需求不会出现在列表或 `--issue` 结果中。
+
+## Schema v1 字段说明
+
+### 顶层结构
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `schema_version` | `1`（const） | Schema 主版本号，破坏性变更递增 |
+| `owner` | `string` | 当前查询负责人账号 |
+| `filter` | `object` | 查询过滤条件：`{"issue": string \| null, "include_ended": boolean}` |
+| `summary` | `object` | 跨需求聚合摘要 |
+| `issues` | `IssueStatus[]` | 命中的需求状态数组 |
+
+### `summary`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `total_issues` | `integer >= 0` | `issues` 数组长度 |
+| `by_lifecycle` | `object` | 6 个生命周期键的计数映射（键固定齐全） |
+| `blocked_issues` | `integer >= 0` | `blocked == true` 的需求数 |
+| `waiting_user_issues` | `integer >= 0` | `waiting` 中存在 `on == "用户"` 的需求数 |
+| `active_session_count` | `integer >= 0` | 所有目标需求 `active_sessions` 数量之和 |
+| `pending_action_count` | `integer >= 0` | 所有目标需求 `pending_actions` 数量之和 |
+| `idle` | `boolean` | 无待执行动作、无在跑/待停会话且无待巡检核实（与 `loop next` 同构） |
+| `patrol_needed` | `boolean` | 有会话在跑、等巡检核实或存在非 `已结束` 需求有待执行动作（与 `loop next` 同构） |
+
+### `issues[i]`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `issue` | `string` | 规范引用 `<repo>#<number>` |
+| `repo` | `string` | 仓库名 |
+| `number` | `integer >= 1` | Issue 编号 |
+| `title` | `string` | Issue 标题 |
+| `state` | `"open" \| "closed"` | 平台 Issue 开闭状态 |
+| `lifecycle` | `enum` | 6 值之一：`未开工/已停`、`在跑`、`收尾中`、`复盘中`、`被外部关闭`、`已结束` |
+| `labels` | `string[]` | 平台当前标签列表 |
+| `derived_labels` | `string[]` | 状态机推算的应同步标签（`compute_labels`） |
+| `run` | `"on" \| "off" \| null` | 最新运行开关状态；未记过 `run` 时为 `null` |
+| `blocked` | `boolean` | 严格等于 `len(blockers) > 0` |
+| `blockers` | `Blocker[]` | 当前阻塞原因列表：`{kind, summary, ref}` |
+| `plan` | `PlanInfo \| null` | 当前有效路线摘要（含 `version`、`tier`、`review_limit`、`retro`、`follow_group`、`redo`、`ineffective_plans`） |
+| `design` | `DesignInfo \| null` | 最新设计摘要（含 `version`、`key`、`hash`、`design_hash`、`te_hash`、`missing`、`baseline_established`、`reconfirm_needed`） |
+| `current_unit` | `CurrentUnit \| null` | 当前焦点工作单元（选定优先级见下） |
+| `stages` | `StageProgress[]` | 有效路线中各阶段进度：`{id, name, done, current, attempts, redo_cutoff}` |
+| `active_sessions` | `ActiveSession[]` | Git 中未记 `stopped` 的在跑/待停会话列表 |
+| `waiting` | `WaitingItem[]` | 逐条投影自 `evaluate_all_issues` 的等待项 |
+| `pending_actions` | `PendingAction[]` | 逐条投影自 `evaluate_all_issues` 的待执行动作摘要 |
+| `unanswered_asks` | `UnansweredAsk[]` | 当前有效未答确认（含 `key`、`fq_key`、`topic`、`stage`、`attempt`、`options`、`recommendation`、`pr`、`head`、`summary`） |
+| `open_problems` | `OpenProblem[]` | 仍待处理的问题列表（`待修` 且 `修`，或 `有争议`、`改设计`） |
+| `problems_summary` | `ProblemsSummary` | 问题总量、未结数及按 `triage` / `state` 分布 |
+| `closed` | `ClosedInfo \| null` | 收尾记录：`{result, reason, at_stage, key}` |
+| `history` | `HistorySummary` | 折叠历史统计与已合 PR、跟进摘要 |
+
+### 关键枚举与规则
+
+- **`blockers[].kind`**：
+  `corrupted_record`、`external_close`、`host_contradiction`、`reconcile_mismatch`、`merge_evidence`、`stop_fail`、`missing_plan`、`design_missing`、`placeholder_3`、`plan_incomplete`、`host_unavailable`、`design_reconfirm`、`review_limit_locked`、`unit_stuck`、`unrecognized_state`。
+- **`current_unit` 选定优先级**：
+  1. `lifecycle` 为 `已结束` 或 `收尾中` 时为 `null`。
+  2. 存在活跃未结束主线裁决单元（未完成且未失效，或在跑、待停、待用户裁决）时取稳定排序首项（`kind: "ruling"`）。
+  3. `lifecycle == "复盘中"` 时取阶段 `6`（`kind: "retro"`）。
+  4. 存在未完成修复批次 `3.修-B<k>` 时取按批次号升序首项（`kind: "fix_batch"`）。
+  5. 有效路线当前未完成阶段 `current_stage_obj` 非空时取该阶段（`kind: "stage"`）。
+  6. 其余情况为 `null`。
+- **`current_unit.status`**：
+  `pending_open`、`running`、`delivered_unstopped`、`waiting_confirm`、`ready_to_merge`、`blocked`、`done`。
+- **`active_sessions[].git_state`**：
+  `running`（未交回且未停）、`delivered_unstopped`（已交回但未记 `stopped`）、`inflight_delivered`（回执在途待确认或补账）。
+- **`active_sessions[].host_state`**：
+  `running`（宿主在跑）、`exited`（宿主已退出）、`missing`（宿主快照可信但无此会话）、`unknown`（宿主会话快照不可用）。
+- **`waiting[].on`**：
+  `用户`、`搭档`、`会话`、`巡检`。
+- **`plan.tier`**：`直行`、`定型`、`实证`。
+- **`closed.result`**：`完成`、`暂停`、`放弃`。
+- **`history.reopen_count`**：所有工作单元 `max(0, len(attempts) - 1)` 之和。
+- **`history.follow.active`**：存在未停跟进会话，或最新 `follow` 开关为 `开始` 且需求未收尾结束时为 `true`。
+
+## 输出示例
+
+```json
+{
+  "schema_version": 1,
+  "owner": "alice",
+  "filter": {
+    "issue": "team/api#1",
+    "include_ended": false
+  },
+  "summary": {
+    "total_issues": 1,
+    "by_lifecycle": {
+      "未开工/已停": 0,
+      "在跑": 1,
+      "收尾中": 0,
+      "复盘中": 0,
+      "被外部关闭": 0,
+      "已结束": 0
+    },
+    "blocked_issues": 0,
+    "waiting_user_issues": 0,
+    "active_session_count": 1,
+    "pending_action_count": 0,
+    "idle": false,
+    "patrol_needed": true
+  },
+  "issues": [
+    {
+      "issue": "team/api#1",
+      "repo": "team/api",
+      "number": 1,
+      "title": "导出功能",
+      "state": "open",
+      "lifecycle": "在跑",
+      "labels": ["loop"],
+      "derived_labels": ["loop", "loop:阶段交付"],
+      "run": "on",
+      "blocked": false,
+      "blockers": [],
+      "plan": {
+        "version": 1,
+        "tier": "定型",
+        "review_limit": 2,
+        "retro": false,
+        "follow_group": "",
+        "redo": [],
+        "ineffective_plans": []
+      },
+      "design": {
+        "version": 1,
+        "key": "design:v1",
+        "hash": "d1111111t1111111",
+        "design_hash": "d1111111",
+        "te_hash": "t1111111",
+        "missing": [],
+        "baseline_established": false,
+        "reconfirm_needed": []
+      },
+      "current_unit": {
+        "id": "3.1",
+        "name": "交付 1",
+        "kind": "stage",
+        "attempt": 1,
+        "status": "running",
+        "branch": "loopwork/team+api-1-3.1-r1",
+        "workdir": "~/.xxn-loop/work/team+api-1/3.1#1/team+api/",
+        "brief_key": "brief:3.1#1",
+        "fq_brief_key": "team/api#1:brief:3.1#1",
+        "design_invalidated": false,
+        "review_limit_locked": false
+      },
+      "stages": [
+        {
+          "id": "3.1",
+          "name": "交付 1",
+          "done": false,
+          "current": true,
+          "attempts": 1,
+          "redo_cutoff": false
+        }
+      ],
+      "active_sessions": [
+        {
+          "unit": "3.1",
+          "attempt": 1,
+          "session": "阶段",
+          "brief_key": "brief:3.1#1",
+          "fq_brief_key": "team/api#1:brief:3.1#1",
+          "git_state": "running",
+          "host_state": "running",
+          "stop_fail": false,
+          "workdir": "~/.xxn-loop/work/team+api-1/3.1#1/team+api/",
+          "branch": "loopwork/team+api-1-3.1-r1"
+        }
+      ],
+      "waiting": [
+        {
+          "on": "会话",
+          "unit": "3.1",
+          "attempt": 1,
+          "ref": "team/api#1:brief:3.1#1",
+          "why": null,
+          "ask": null,
+          "brief": "brief:3.1#1",
+          "session": "阶段"
+        }
+      ],
+      "pending_actions": [],
+      "unanswered_asks": [],
+      "open_problems": [],
+      "problems_summary": {
+        "total": 0,
+        "open": 0,
+        "by_triage": {"修": 0, "不修": 0, "有争议": 0, "改设计": 0},
+        "by_state": {"待修": 0, "已修": 0, "已复测": 0, "关闭": 0}
+      },
+      "closed": null,
+      "history": {
+        "total_records": 4,
+        "voided_comments": 0,
+        "design_versions": 1,
+        "plan_versions": 1,
+        "redo_units": [],
+        "unit_attempts_total": 1,
+        "reopen_count": 0,
+        "review_rounds": 0,
+        "review_blocking_rounds": 0,
+        "rulings_count": 0,
+        "merge_failures_count": 0,
+        "patrol_findings_count": 0,
+        "merged_prs": [],
+        "follow": {
+          "active": false,
+          "group": "",
+          "summaries_count": 0,
+          "commitments_count": 0
+        }
+      }
+    }
+  ]
+}
+```
