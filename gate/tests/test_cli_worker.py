@@ -168,7 +168,7 @@ class TestCliWorkerBoundaryAndConfig(unittest.TestCase):
 
 class TestRotatingCliWorkerProtocol(unittest.TestCase):
     def test_exit_codes_sysexit_and_uncaught_exception_keep_worker_healthy(self) -> None:
-        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=20) as worker:
+        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=20, cold_spawn=False) as worker:
             r_none = worker.run(["return-none"])
             self.assertEqual(r_none.returncode, 0)
             self.assertEqual(r_none.stdout.strip(), "ret-none")
@@ -210,7 +210,7 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
         self.assertGreater(len(expected_out.encode("utf-8")), 128 * 1024)
         self.assertGreater(len(expected_err.encode("utf-8")), 128 * 1024)
 
-        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT) as worker:
+        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as worker:
             res = worker.run(["large-utf8", str(repeats)], timeout=10.0)
             self.assertEqual(res.returncode, 0)
             self.assertEqual(res.stdout, expected_out)
@@ -229,7 +229,7 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
-            with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT) as worker:
+            with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as worker:
                 env1 = {**os.environ, "TEST_VAR_A": "alpha", "TEST_ONLY_ONCE": "present"}
                 env1.pop("TEST_VAR_B", None)
                 r1 = worker.run(["echo"], cwd=td1, env=env1)
@@ -253,7 +253,7 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
         ephemeral = Path(tempfile.mkdtemp(prefix="loop_worker_rmtree_"))
         missing_dir = ephemeral / "never-created-dir"
         try:
-            with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT) as worker:
+            with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as worker:
                 r1 = worker.run(["echo"], cwd=ephemeral)
                 self.assertEqual(r1.returncode, 0)
                 pid1 = json.loads(r1.stdout)["pid"]
@@ -273,7 +273,7 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
                 shutil.rmtree(ephemeral, ignore_errors=True)
 
     def test_rotation_switches_pid_and_exits_previous_worker(self) -> None:
-        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=3) as worker:
+        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=3, cold_spawn=False) as worker:
             pids = []
             for idx in range(4):
                 res = worker.run(["echo", str(idx)])
@@ -288,7 +288,7 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
             self.assertTrue(_wait_pid_exited(pids[0]))
 
     def test_timeout_kills_old_worker_and_auto_restarts(self) -> None:
-        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10) as worker:
+        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as worker:
             r1 = worker.run(["echo", "before-timeout"])
             old_pid = json.loads(r1.stdout)["pid"]
 
@@ -303,7 +303,7 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
             self.assertNotEqual(new_pid, old_pid)
 
     def test_unexpected_os_exit_returns_exit_code_and_auto_restarts(self) -> None:
-        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10) as worker:
+        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as worker:
             r1 = worker.run(["echo", "before-crash"])
             old_pid = json.loads(r1.stdout)["pid"]
 
@@ -319,7 +319,7 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
             self.assertNotEqual(new_pid, old_pid)
 
     def test_protocol_fd_physically_isolated_from_stdout_and_fd1(self) -> None:
-        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT) as worker:
+        with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, max_calls=10, cold_spawn=False) as worker:
             r1 = worker.run(["corrupt-fd1"])
             self.assertEqual(r1.returncode, 0)
             self.assertEqual(r1.stdout, '{"broken": [1, 2\nplain-line\n}\n')
@@ -329,6 +329,77 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
             r2 = worker.run(["echo", "after-corrupt"])
             self.assertEqual(r2.returncode, 0)
             self.assertEqual(json.loads(r2.stdout)["pid"], pid1)
+
+    def test_relative_cwd_resolves_against_caller_cwd_in_both_modes(self) -> None:
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="loop_rel_cwd_") as td:
+            base = Path(td)
+            sub = base / "nested_sub_only_here"
+            sub.mkdir()
+            expected = os.path.realpath(str(sub))
+            os.chdir(base)
+            try:
+                for cold in (True, False):
+                    with self.subTest(client="RotatingCliWorker", cold_spawn=cold):
+                        with cli_worker.RotatingCliWorker(
+                            entrypoint=_TEST_ENTRYPOINT,
+                            max_calls=10,
+                            cold_spawn=cold,
+                        ) as worker:
+                            res = worker.run(["echo", "rel"], cwd="nested_sub_only_here")
+                            self.assertEqual(res.returncode, 0, res.stderr)
+                            self.assertEqual(os.path.realpath(json.loads(res.stdout)["cwd"]), expected)
+
+                    with self.subTest(client="_ExploreCliWorker", cold_spawn=cold):
+                        exp_worker = explore._ExploreCliWorker(
+                            entrypoint=_TEST_ENTRYPOINT,
+                            max_calls=10,
+                            cold_spawn=cold,
+                        )
+                        try:
+                            res = exp_worker.run(
+                                ["echo", "rel"],
+                                cwd="nested_sub_only_here",
+                                env={**os.environ, "PYTHONUTF8": "1"},
+                                timeout=5.0,
+                            )
+                            self.assertEqual(res.returncode, 0, res.stderr)
+                            self.assertEqual(os.path.realpath(json.loads(res.stdout)["cwd"]), expected)
+                        finally:
+                            exp_worker.close()
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_large_request_write_and_startup_respect_timeout_budget(self) -> None:
+        # 128 KiB env payload exceeds OS pipe buffer so initial write+startup blocks unless deadline-bounded
+        big_env = {**os.environ, "LOOP_BIG_PAYLOAD": "X" * (128 * 1024)}
+
+        with cli_worker.RotatingCliWorker(max_calls=10, cold_spawn=False) as worker:
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                worker.run(["--help"], cwd=cli_worker.REPO_ROOT, env=big_env, timeout=0.01)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            if worker.last_pid is not None:
+                self.assertTrue(_wait_pid_exited(worker.last_pid))
+
+            ok = worker.run(["--help"], cwd=cli_worker.REPO_ROOT, env=os.environ, timeout=10.0)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        exp_worker = explore._ExploreCliWorker(max_calls=10, cold_spawn=False)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                exp_worker.run(["--help"], cwd=explore.ROOT, env=big_env, timeout=0.01)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            if exp_worker.last_pid is not None:
+                self.assertTrue(_wait_pid_exited(exp_worker.last_pid))
+
+            ok = exp_worker.run(["--help"], cwd=explore.ROOT, env=os.environ, timeout=10.0)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+        finally:
+            exp_worker.close()
 
 
 class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
@@ -367,6 +438,15 @@ class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(observed, [True])
 
+        # Explicit --cold-spawn must not fail on invalid LOOP_CLI_WORKER_MAX_CALLS
+        observed.clear()
+        with mock.patch.dict(os.environ, {"LOOP_CLI_WORKER_MAX_CALLS": "bad"}, clear=False):
+            with mock.patch.object(run_scenarios, "RotatingCliWorker", side_effect=_capture_worker):
+                with redirect_stdout(io.StringIO()):
+                    rc = run_scenarios.main(["--cold-spawn", "__nonexistent_scenario__"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed, [True])
+
     def test_explore_cold_spawn_flag_and_invalid_max_calls_env(self) -> None:
         dummy_specs = [types.SimpleNamespace(name="c0", cap=1, depth=1, rollout_cap=1)]
         seen_jobs: list[tuple] = []
@@ -376,6 +456,7 @@ class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
             return {"cut": []}
 
         with (
+            mock.patch.dict(os.environ, {"LOOP_CLI_WORKER_MAX_CALLS": "bad"}, clear=False),
             mock.patch.object(explore, "campaigns", return_value=dummy_specs),
             mock.patch.object(explore, "host_campaigns", return_value=[]),
             mock.patch.object(explore, "patch_campaigns", return_value=[]),
@@ -401,7 +482,8 @@ class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
         self.assertTrue(seen_jobs[0][3])
 
         stderr_buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"LOOP_CLI_WORKER_MAX_CALLS": "bad"}, clear=False):
+        with mock.patch.dict(os.environ, {"LOOP_CLI_WORKER_MAX_CALLS": "bad"}, clear=False) as patched_env:
+            patched_env.pop("LOOP_GATE_COLD_SPAWN", None)
             with redirect_stderr(stderr_buf), self.assertRaises(SystemExit) as ctx:
                 explore.main(["--jobs", "1"])
         self.assertEqual(ctx.exception.code, 2)

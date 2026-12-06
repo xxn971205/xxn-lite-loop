@@ -19,6 +19,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import weakref
 from collections.abc import Callable, Mapping, Sequence
@@ -286,6 +287,40 @@ def _stderr_drainer_loop(stream: Any, chunks: list[bytes], lock: threading.Lock)
         pass
 
 
+def _write_frame_with_deadline(
+    stdin_stream: Any,
+    data: bytes,
+    deadline: float | None,
+) -> threading.Thread | None:
+    """Write a protocol frame within `deadline`, returning an active writer thread if timed out."""
+    if deadline is None:
+        stdin_stream.write(data)
+        stdin_stream.flush()
+        return None
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("request write exceeded timeout budget")
+
+    err_box: list[BaseException] = []
+
+    def _do_write() -> None:
+        try:
+            stdin_stream.write(data)
+            stdin_stream.flush()
+        except BaseException as exc:
+            err_box.append(exc)
+
+    writer = threading.Thread(target=_do_write, daemon=True)
+    writer.start()
+    writer.join(timeout=remaining)
+    if writer.is_alive():
+        return writer
+    if err_box:
+        raise err_box[0]
+    return None
+
+
 class RotatingCliWorker:
     """Client managing a rotating persistent CLI worker subprocess."""
 
@@ -299,8 +334,12 @@ class RotatingCliWorker:
         worker_cwd: str | os.PathLike[str] | None = None,
         env: Mapping[str, str] | None = None,
     ) -> None:
-        self.max_calls = resolve_max_calls(max_calls, env=env)
         self.cold_spawn = is_cold_spawn_enabled(False, env=env) if cold_spawn is None else bool(cold_spawn)
+        self.max_calls = (
+            DEFAULT_MAX_CALLS
+            if (self.cold_spawn and max_calls is None)
+            else resolve_max_calls(max_calls, env=env)
+        )
         self.entrypoint = entrypoint
         self.python_executable = python_executable or sys.executable
         self.worker_cwd = str(REPO_ROOT if worker_cwd is None else Path(worker_cwd))
@@ -341,7 +380,12 @@ class RotatingCliWorker:
         self._call_count = 0
         self._owner_pid = None
 
-    def _terminate_worker_locked(self, *, graceful: bool) -> tuple[int | None, str]:
+    def _terminate_worker_locked(
+        self,
+        *,
+        graceful: bool,
+        writer_thread: threading.Thread | None = None,
+    ) -> tuple[int | None, str]:
         proc = self._proc
         if proc is None:
             return None, ""
@@ -376,11 +420,6 @@ class RotatingCliWorker:
                 proc.kill()
                 proc.wait()
         else:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
             if proc.poll() is None:
                 try:
                     proc.kill()
@@ -388,6 +427,8 @@ class RotatingCliWorker:
                     pass
             proc.wait()
 
+        if writer_thread is not None:
+            writer_thread.join(timeout=1.0)
         if reader_thread is not None:
             reader_thread.join(timeout=1.0)
         if stderr_thread is not None:
@@ -397,7 +438,7 @@ class RotatingCliWorker:
             if stream is not None:
                 try:
                     stream.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
         with stderr_lock:
@@ -514,8 +555,13 @@ class RotatingCliWorker:
 
         str_argv = [str(a) for a in argv]
         display_cmd = [self.python_executable, "-m", "xxn_lite_loop", *str_argv]
-        req_cwd = os.fspath(cwd) if cwd is not None else os.getcwd()
+        req_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else os.getcwd()
         req_env = {str(k): str(v) for k, v in (os.environ if env is None else env).items()}
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+
+        if self._owner_pid is not None and self._owner_pid != os.getpid():
+            self._detach_inherited_state()
+            self._lock = threading.Lock()
 
         with self._lock:
             self._ensure_started_locked()
@@ -540,16 +586,29 @@ class RotatingCliWorker:
 
             worker_pid = self._proc.pid
             try:
-                self._proc.stdin.write(req_bytes)
-                self._proc.stdin.flush()
+                timed_out_writer = _write_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
+            except TimeoutError as exc:
+                self._terminate_worker_locked(graceful=False)
+                self.last_pid = worker_pid
+                raise subprocess.TimeoutExpired(
+                    cmd=display_cmd,
+                    timeout=0.0 if timeout is None else timeout,
+                ) from exc
             except (BrokenPipeError, OSError):
                 if self._call_count > 0:
                     self._terminate_worker_locked(graceful=False)
                     self._ensure_started_locked()
                     assert self._proc is not None and self._resp_queue is not None and self._proc.stdin is not None
                     worker_pid = self._proc.pid
-                    self._proc.stdin.write(req_bytes)
-                    self._proc.stdin.flush()
+                    try:
+                        timed_out_writer = _write_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
+                    except TimeoutError as exc:
+                        self._terminate_worker_locked(graceful=False)
+                        self.last_pid = worker_pid
+                        raise subprocess.TimeoutExpired(
+                            cmd=display_cmd,
+                            timeout=0.0 if timeout is None else timeout,
+                        ) from exc
                 else:
                     rc, stderr_text = self._terminate_worker_locked(graceful=False)
                     self.last_pid = worker_pid
@@ -559,8 +618,27 @@ class RotatingCliWorker:
                         f"CLI worker (pid={worker_pid}) terminated before accepting request: {stderr_text!r}"
                     )
 
+            if timed_out_writer is not None:
+                self._terminate_worker_locked(graceful=False, writer_thread=timed_out_writer)
+                self.last_pid = worker_pid
+                raise subprocess.TimeoutExpired(
+                    cmd=display_cmd,
+                    timeout=0.0 if timeout is None else timeout,
+                )
+
+            wait_timeout: float | None = None
+            if deadline is not None:
+                wait_timeout = deadline - time.monotonic()
+                if wait_timeout <= 0:
+                    self._terminate_worker_locked(graceful=False)
+                    self.last_pid = worker_pid
+                    raise subprocess.TimeoutExpired(
+                        cmd=display_cmd,
+                        timeout=0.0 if timeout is None else timeout,
+                    )
+
             try:
-                raw_resp = self._resp_queue.get(timeout=timeout)
+                raw_resp = self._resp_queue.get(timeout=wait_timeout)
             except queue.Empty as exc:
                 self._terminate_worker_locked(graceful=False)
                 self.last_pid = worker_pid
@@ -609,6 +687,10 @@ class RotatingCliWorker:
             )
 
     def close(self) -> None:
+        if self._owner_pid is not None and self._owner_pid != os.getpid():
+            self._detach_inherited_state()
+            self._lock = threading.Lock()
+            return
         with self._lock:
             self._terminate_worker_locked(graceful=True)
 
@@ -627,7 +709,7 @@ def get_shared_worker(
     """Return a process-local shared RotatingCliWorker matching current env/config."""
     global _SHARED_WORKER, _SHARED_WORKER_PID, _SHARED_WORKER_CONFIG
     eff_cold = is_cold_spawn_enabled(False) if cold_spawn is None else bool(cold_spawn)
-    eff_max = resolve_max_calls(max_calls)
+    eff_max = DEFAULT_MAX_CALLS if (eff_cold and max_calls is None) else resolve_max_calls(max_calls)
     cur_pid = os.getpid()
     desired_cfg = (eff_cold, eff_max)
 

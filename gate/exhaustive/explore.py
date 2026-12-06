@@ -246,12 +246,43 @@ def _worker_stderr_drainer(stream, chunks, lock):
         pass
 
 
+def _write_worker_frame_with_deadline(stdin_stream, data, deadline):
+    if deadline is None:
+        stdin_stream.write(data)
+        stdin_stream.flush()
+        return None
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("request write exceeded timeout budget")
+    err_box = []
+
+    def _do_write():
+        try:
+            stdin_stream.write(data)
+            stdin_stream.flush()
+        except BaseException as exc:
+            err_box.append(exc)
+
+    writer = threading.Thread(target=_do_write, daemon=True)
+    writer.start()
+    writer.join(timeout=remaining)
+    if writer.is_alive():
+        return writer
+    if err_box:
+        raise err_box[0]
+    return None
+
+
 class _ExploreCliWorker:
     """Stdlib-only rotating CLI worker client for explore.py (keeps boundary clean)."""
 
     def __init__(self, *, max_calls=None, cold_spawn=None, entrypoint=None, env=None):
-        self.max_calls = _resolve_cli_worker_max_calls(max_calls, env=env)
         self.cold_spawn = _is_cold_spawn_enabled(False, env=env) if cold_spawn is None else bool(cold_spawn)
+        self.max_calls = (
+            DEFAULT_CLI_WORKER_MAX_CALLS
+            if (self.cold_spawn and max_calls is None)
+            else _resolve_cli_worker_max_calls(max_calls, env=env)
+        )
         self.entrypoint = entrypoint
         self._lock = threading.Lock()
         self._proc = None
@@ -274,7 +305,7 @@ class _ExploreCliWorker:
         self._call_count = 0
         self._owner_pid = None
 
-    def _terminate_locked(self, *, graceful):
+    def _terminate_locked(self, *, graceful, writer_thread=None):
         proc = self._proc
         if proc is None:
             return None, ""
@@ -299,11 +330,6 @@ class _ExploreCliWorker:
                 proc.kill()
                 proc.wait()
         else:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
             if proc.poll() is None:
                 try:
                     proc.kill()
@@ -311,6 +337,8 @@ class _ExploreCliWorker:
                     pass
             proc.wait()
 
+        if writer_thread is not None:
+            writer_thread.join(timeout=1.0)
         if reader is not None:
             reader.join(timeout=1.0)
         if drainer is not None:
@@ -319,7 +347,7 @@ class _ExploreCliWorker:
             if stream is not None:
                 try:
                     stream.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
         with chunks_lock:
             stderr_text = b"".join(chunks).decode("utf-8", errors="replace")
@@ -380,15 +408,22 @@ class _ExploreCliWorker:
                 cmd,
                 cwd=cwd,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
 
         display_cmd = [sys.executable, "-B", "-m", "xxn_lite_loop", *str_argv]
-        req_cwd = os.fspath(cwd)
+        req_cwd = os.path.abspath(os.fspath(cwd))
         req_env = {str(k): str(v) for k, v in env.items()}
+        deadline = (monotonic() + timeout) if timeout is not None else None
+
+        if self._owner_pid is not None and self._owner_pid != os.getpid():
+            self._detach()
+            self._lock = threading.Lock()
 
         with self._lock:
             self._ensure_started_locked()
@@ -404,15 +439,22 @@ class _ExploreCliWorker:
             ).encode("utf-8")
             worker_pid = self._proc.pid
             try:
-                self._proc.stdin.write(req_bytes)
-                self._proc.stdin.flush()
+                timed_out_writer = _write_worker_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
+            except TimeoutError as exc:
+                self._terminate_locked(graceful=False)
+                self.last_pid = worker_pid
+                raise subprocess.TimeoutExpired(cmd=display_cmd, timeout=0.0 if timeout is None else timeout) from exc
             except (BrokenPipeError, OSError):
                 if self._call_count > 0:
                     self._terminate_locked(graceful=False)
                     self._ensure_started_locked()
                     worker_pid = self._proc.pid
-                    self._proc.stdin.write(req_bytes)
-                    self._proc.stdin.flush()
+                    try:
+                        timed_out_writer = _write_worker_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
+                    except TimeoutError as exc:
+                        self._terminate_locked(graceful=False)
+                        self.last_pid = worker_pid
+                        raise subprocess.TimeoutExpired(cmd=display_cmd, timeout=0.0 if timeout is None else timeout) from exc
                 else:
                     rc, stderr_text = self._terminate_locked(graceful=False)
                     self.last_pid = worker_pid
@@ -420,8 +462,21 @@ class _ExploreCliWorker:
                         return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
                     raise RuntimeError(f"CLI worker (pid={worker_pid}) died before accepting request: {stderr_text!r}")
 
+            if timed_out_writer is not None:
+                self._terminate_locked(graceful=False, writer_thread=timed_out_writer)
+                self.last_pid = worker_pid
+                raise subprocess.TimeoutExpired(cmd=display_cmd, timeout=0.0 if timeout is None else timeout)
+
+            wait_timeout = None
+            if deadline is not None:
+                wait_timeout = deadline - monotonic()
+                if wait_timeout <= 0:
+                    self._terminate_locked(graceful=False)
+                    self.last_pid = worker_pid
+                    raise subprocess.TimeoutExpired(cmd=display_cmd, timeout=0.0 if timeout is None else timeout)
+
             try:
-                raw_resp = self._resp_queue.get(timeout=timeout)
+                raw_resp = self._resp_queue.get(timeout=wait_timeout)
             except queue.Empty as exc:
                 self._terminate_locked(graceful=False)
                 self.last_pid = worker_pid
@@ -460,6 +515,10 @@ class _ExploreCliWorker:
             )
 
     def close(self):
+        if self._owner_pid is not None and self._owner_pid != os.getpid():
+            self._detach()
+            self._lock = threading.Lock()
+            return
         with self._lock:
             self._terminate_locked(graceful=True)
 
@@ -484,7 +543,11 @@ def _close_process_cli_worker():
 def _get_process_cli_worker(*, cold_spawn=False, max_calls=None):
     global _PROCESS_CLI_WORKER, _PROCESS_CLI_WORKER_PID, _PROCESS_CLI_WORKER_CONFIG, _PROCESS_ATEXIT_PID
     cur_pid = os.getpid()
-    eff_max = _resolve_cli_worker_max_calls(max_calls)
+    eff_max = (
+        DEFAULT_CLI_WORKER_MAX_CALLS
+        if (bool(cold_spawn) and max_calls is None)
+        else _resolve_cli_worker_max_calls(max_calls)
+    )
     desired_cfg = (bool(cold_spawn), eff_max)
     if (
         _PROCESS_CLI_WORKER is not None
@@ -2168,11 +2231,12 @@ def main(argv=None):
             parser.error(str(exc))
     else:
         resolved_jobs = args.jobs
-    try:
-        _resolve_cli_worker_max_calls()
-    except ValueError as exc:
-        parser.error(str(exc))
     cold_spawn = _is_cold_spawn_enabled(args.cold_spawn)
+    if not cold_spawn:
+        try:
+            _resolve_cli_worker_max_calls()
+        except ValueError as exc:
+            parser.error(str(exc))
     all_specs = [] if args.host_races else campaigns(args.quick)
     if not args.baseline_host and (not args.quick or args.host_races):
         all_specs += host_campaigns()

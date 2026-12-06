@@ -3189,10 +3189,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional scenario IDs to run (e.g. S1 R5-P2).",
     )
     args = parser.parse_args(argv)
-    try:
-        max_calls = resolve_max_calls()
-    except ValueError as exc:
-        parser.error(str(exc))
+    cold_spawn = is_cold_spawn_enabled(args.cold_spawn)
+    max_calls = None
+    if not cold_spawn:
+        try:
+            max_calls = resolve_max_calls()
+        except ValueError as exc:
+            parser.error(str(exc))
 
     from gate.scenarios.r2_scenarios import R2_SCENARIOS
     from gate.scenarios.r4_scenarios import R4_SCENARIOS
@@ -3219,7 +3222,6 @@ def main(argv: list[str] | None = None) -> int:
     blocked = 0
     failed = 0
     inv_violations: list[tuple[str, str, str, str]] = []
-    cold_spawn = is_cold_spawn_enabled(args.cold_spawn)
     with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
         for sid, desc, fn in all_scenarios:
             with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_") as td:
