@@ -276,6 +276,13 @@ def cmd_record(
             if not body:
                 body = f"新建需求 {issue_ref}"
 
+        if ctx.role == "搭档" and args.kind == "plan":
+            from .config_layers import maybe_apply_plan_preferences
+            meta, _ = maybe_apply_plan_preferences(
+                meta, config=config, issue_ref=issue_ref, repo_dir=getattr(args, "repo_dir", None),
+                no_apply_preferences=bool(getattr(args, "no_apply_preferences", False)),
+            )
+
         if args.kind == "close" and meta.get("result") == "完成":
             hstore = host_store if host_store is not None else forge
             if hstore is not forge and hasattr(hstore, "refresh"):

@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .config_layers import GENERIC_RULE_ISOLATION_GUIDANCE
+from .config_schema import load_preferences_file, validate_loop_home_layout
 from .engine import load_methods_for_unit, parse_session_limit
 from .guard import hook_script_paths
 from .paths import (
@@ -603,6 +605,7 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
 
     yaml_state = "已原子写入" if report.get("host_yaml_written") else "只读未写入"
     lines.append(f"host.yaml：{yaml_state}（{report.get('host_yaml_path') or '(不可用)'}）")
+    lines.append(f"全局规则隔离：{report.get('rule_isolation') or GENERIC_RULE_ISOLATION_GUIDANCE}")
 
     failed_checks = [c for c in report.get("checks", []) if isinstance(c, dict) and not c.get("ok")]
     if failed_checks:
@@ -667,6 +670,26 @@ def run_doctor(
     else:
         checks.append({"name": "config", "ok": True, "path": str(cfg_path), "exists": False})
 
+    if resolved_home is not None:
+        layout_errors = validate_loop_home_layout(resolved_home)
+        if layout_errors:
+            env_ok = False
+            checks.append({"name": "loop_home_layout", "ok": False, "errors": layout_errors, "error": "；".join(layout_errors)})
+        else:
+            checks.append({"name": "loop_home_layout", "ok": True, "errors": []})
+
+        local_home = None if (os.name != "nt" and is_windows_style_path(resolved_home)) else Path(resolved_home)
+        pref_path = (local_home / "preferences.yaml") if local_home is not None else None
+        if pref_path is not None and pref_path.is_file():
+            try:
+                load_preferences_file(pref_path, scope="personal")
+                checks.append({"name": "preferences", "ok": True, "path": str(pref_path), "exists": True})
+            except ValidationError as exc:
+                env_ok = False
+                checks.append({"name": "preferences", "ok": False, "path": str(pref_path), "exists": True, "error": str(exc)})
+        else:
+            checks.append({"name": "preferences", "ok": True, "path": str(pref_path) if pref_path is not None else None, "exists": False})
+
     methods = load_methods_for_unit("阶段", "1", loop_home=resolved_home)
     methods_ok = bool(methods["common_text"])
     env_ok = env_ok and methods_ok
@@ -721,7 +744,9 @@ def run_doctor(
         "checked_at": checked_at, "loop_home": resolved_home, "raw_loop_home": raw_env_home,
         "windows_long_path": windows_long_path, "cli_tools": cli_tools, "hooks": hooks, **eval_result,
         "host_yaml_path": str(host_yaml_target) if host_yaml_target is not None else None,
-        "host_yaml_written": host_yaml_written, "checks": checks,
+        "host_yaml_written": host_yaml_written,
+        "rule_isolation": GENERIC_RULE_ISOLATION_GUIDANCE,
+        "checks": checks,
     }
     return (0 if ok_all else 1), report
 
@@ -735,6 +760,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         strict_host=bool(getattr(args, "strict_host", False)),
         write_host_yaml=bool(getattr(args, "write_host_yaml", False)),
     )
-    fmt = getattr(args, "format", "json") or "json"
+    fmt = "json" if getattr(args, "json_flag", False) else (getattr(args, "format", "json") or "json")
     print(format_doctor_text(report) if fmt == "text" else json.dumps(report, ensure_ascii=False, indent=2))
     return rc

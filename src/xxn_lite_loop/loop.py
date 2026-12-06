@@ -69,6 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--stage")
     p_rec.add_argument("--attempt", type=int)
     p_rec.add_argument("--refs")
+    p_rec.add_argument("--repo-dir", dest="repo_dir")
+    p_rec.add_argument("--no-apply-preferences", dest="no_apply_preferences", action="store_true")
 
     p_rcpt = sub.add_parser("receipt")
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
@@ -175,6 +177,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--strict-host", dest="strict_host", action="store_true")
     p_doc.add_argument("--write-host-yaml", dest="write_host_yaml", action="store_true")
     p_doc.add_argument("--format", dest="format", choices=["json", "text"], default="json")
+    p_doc.add_argument("--json", dest="json_flag", action="store_true")
+
+    p_cfg = sub.add_parser("config", allow_abbrev=False)
+    p_cfg.add_argument("action", choices=["show", "check", "plan-defaults"])
+    p_cfg.add_argument("--repo-dir", dest="repo_dir")
+    p_cfg.add_argument("--json", action="store_true")
 
     p_dc = sub.add_parser("design-check")
     p_dc.add_argument("--file", required=True)
@@ -223,6 +231,10 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
         from .doctor import cmd_doctor
 
         return cmd_doctor(args)
+    if args.cmd == "config":
+        from .config_layers import cmd_config
+
+        return cmd_config(args)
     if args.cmd == "design-check":
         from .commands_template import cmd_design_check
 

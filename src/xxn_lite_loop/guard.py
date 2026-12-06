@@ -86,7 +86,7 @@ _ENV_CLEAR_PRESERVE_KEYS = frozenset(
 _UNSET = object()
 
 _LOOP_READONLY_CMDS = {
-    "next", "status", "where", "reconcile", "doctor", "guard",
+    "next", "status", "where", "reconcile", "doctor", "guard", "config",
     "design-check", "design-convert", "design-split", "template",
     "--help", "-h", "help",
 }
