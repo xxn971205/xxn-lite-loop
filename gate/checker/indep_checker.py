@@ -1881,7 +1881,7 @@ def _repo_from_dir(name):
     return "/".join(parts) if len(parts) >= 2 and all(parts) else None
 
 
-def _record_state(store, owner, record, argv):
+def _record_state(store, owner, record, argv, *, write_log_entries=None):
     record = _unpack_observed_record(record)
     if not isinstance(record, dict):
         return None, record
@@ -1896,7 +1896,7 @@ def _record_state(store, owner, record, argv):
     for ref, issue in _issues(store, owner, issue_ref):
         if issue_ref and ref != issue_ref:
             continue
-        state = _Issue(ref, issue, owner)
+        state = _Issue(ref, issue, owner, write_log_entries=write_log_entries)
         existing = state.record(record.get("key"))
         observed = state.observed.get(record.get("key"), [])
         if cid is not None and observed:
@@ -1999,7 +1999,8 @@ def _matching_intent_in(intents,issue_ref,unit,attempt):
             matched.append(intent)
     return matched
 
-def _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config=None,now=None):
+def _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config=None,now=None,*,
+                             write_log_entries=None,allow_unlogged_duplicates=False):
     if not isinstance(intent,dict) or intent.get("issue")!=issue_ref:
         return False
     if intent.get("aborted_by_stop_trigger") is True:
@@ -2047,7 +2048,10 @@ def _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config=None,now=
         if rec and rec.get("key")==stopped_key and rec.get("kind")=="stopped":
             return False
     if closed:
-        state=_Issue(issue_ref,issue_dict,owner)
+        state=_Issue(
+            issue_ref,issue_dict,owner,write_log_entries=write_log_entries,
+            allow_unlogged_duplicates=allow_unlogged_duplicates,
+        )
         if not state.records_of("close") or _retro_finished(state):
             return False
     return True
@@ -2149,7 +2153,10 @@ def _evaluate_trusted_inflight_with_tamper(issue_ref,issue_dict,owner,intents,co
                 continue
         if intent_tampered:
             continue
-        if not _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config,now):
+        if not _is_valid_inflight_intent(
+            intent,issue_ref,issue_dict,owner,config,now,write_log_entries=write_log_entries,
+            allow_unlogged_duplicates=allow_unlogged_duplicates,
+        ):
             continue
         has_pending_item=any(
             isinstance(items.get(k),dict) and items[k].get("state") in {"unsent","not_delivered","delivery_unknown","landed_unlogged"}
@@ -2523,7 +2530,7 @@ def _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,
     return any(isinstance(m.get("planned_keys"),list) and all(key in m["planned_keys"] for key in keys)
                for m in pre_matched)
 
-def _check_i5(store, home, owner, argv, cwd, result, records, step):
+def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None):
     for arg in argv:
         if isinstance(arg, str) and (arg.split("=", 1)[0] in {"--cwd", "--author", "--by"}):
             _fail("I5", step, f"被接受的写命令含禁止的身份或目录参数: {arg}")
@@ -2536,10 +2543,11 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
     if context is None:
         _fail("I5", step, f"实际工作目录不在合法的 Loop 角色或单元目录: {cwd}")
     role = context["role"]
+    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     partner_rejection_batch=False
     if (role=="搭档" and argv[:3]==["loop","record","confirm"] and len(records)>1 and
             not any(isinstance(arg,str) and (arg=="--action" or arg.startswith("--action=")) for arg in argv)):
-        batch=[_record_state(store,owner,item,argv)[1] for item in records]
+        batch=[_record_state(store,owner,item,argv,write_log_entries=entries)[1] for item in records]
         last=batch[-1]
         partner_rejection_batch=(last.get("kind")=="confirm" and last.get("by") in {"用户","模拟用户"} and
                                  last.get("decision")=="拒绝" and all(
@@ -2551,7 +2559,6 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
         if requested and not _same_path_value(context["issue_ref"],requested,context["windows"]):
             _fail("I5",step,f"单元目录不属于需求 {requested}")
         own_session=None
-        entries=_write_log_entries(home)
         raw_written=result["written_records"] if isinstance(result,dict) and isinstance(result.get("written_records"),list) else records
         written_list=[_unpack_observed_record(r) for r in raw_written if isinstance(r,dict)]
         written_keys={r.get("key") for r in written_list if isinstance(r,dict)}
@@ -2560,7 +2567,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
         disk_intents=_load_disk_intents(home)
         for ref,issue in _issues(store,owner):
             if not _same_path_value(ref,context["issue_ref"],context["windows"]): continue
-            state=_Issue(ref,issue,owner)
+            state=_Issue(ref,issue,owner,write_log_entries=entries)
             for session in state.sessions:
                 if not (_same_path_value(session.unit,context["unit"],context["windows"]) and
                         session.attempt==context["attempt"]): continue
@@ -2635,7 +2642,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
                     sum(r.get("kind")==terminal for r in returned)!=1):
                 _fail("I5",step,"同批拆出的单元记录必须以唯一回执或裁决结尾")
     for item in records:
-        state, rec = _record_state(store, owner, item, argv)
+        state, rec = _record_state(store, owner, item, argv, write_log_entries=entries)
         kind, by = rec.get("kind"), rec.get("by")
         actor = by
         if kind == "confirm" and by in {"用户", "模拟用户"}:
@@ -2756,9 +2763,9 @@ def _ask_ruling_unit(rec):
     return ""
 
 
-def _check_i3(store, owner, argv, records, step):
+def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
     for item in records:
-        state, rec = _record_state(store, owner, item, argv)
+        state, rec = _record_state(store, owner, item, argv, write_log_entries=write_log_entries)
         if not state:
             continue
         kind = rec.get("kind")
@@ -2824,9 +2831,9 @@ def _reported_body_changed(result):
     return bool(result.get("body_changed") or result.get("body_changed_issues")) or any(
         _reported_body_changed(result.get(key)) for key in ("result","stdout"))
 
-def _check_write_transitions(store, owner, argv, records, result, step):
+def _check_write_transitions(store, owner, argv, records, result, step, *, write_log_entries=None):
     for item in records:
-        state,rec=_record_state(store,owner,item,argv)
+        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
         if not state: continue
         kind=rec.get("kind")
         if kind in {"receipt","ruling"}:
@@ -3108,7 +3115,7 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                         _fail("I7",step,f"环境验证通过时仍有待处理问题: {sorted(pending)}")
 
 
-def _check_merge_result(store,owner,argv,result,step):
+def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None):
     if "merge" not in argv or not isinstance(result,dict): return
     payload=result
     if isinstance(result.get("stdout"),str):
@@ -3124,7 +3131,7 @@ def _check_merge_result(store,owner,argv,result,step):
     unit,attempt=match.group(1),int(match.group(2))
     issues=_issues(store,owner,ref)
     if not issues: _fail("I2",step,"合并成功的结果找不到所属需求")
-    state=_Issue(*issues[0],owner)
+    state=_Issue(*issues[0],owner,write_log_entries=write_log_entries)
     pr=state.issue.get("prs",{}).get(f"{unit}#{attempt}")
     if not isinstance(pr,dict) or pr.get("state")!="merged" or pr.get("merged") is not True:
         _fail("I2",step,f"{ref}:{unit}#{attempt} 声称合并成功，但平台没有已合 PR")
@@ -3138,7 +3145,7 @@ def _check_merge_result(store,owner,argv,result,step):
     if not done: _fail("I2",step,f"{ref}:{unit}#{attempt} 合并后未满足完成条件：{why}")
 
 
-def _check_stopped_host(store,owner,argv,records,step):
+def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
     data=store.data if isinstance(getattr(store,"data",None),dict) else _parse_data(store)
     hosts=_host_sessions(store)
     for item in records:
@@ -3147,7 +3154,7 @@ def _check_stopped_host(store,owner,argv,records,step):
             if data.get("host_unavailable") is True or "sessions" in data:
                 _fail("I4",step,"H6 宿主状态不可用，不能记 stopped")
             continue
-        state,rec=_record_state(store,owner,item,argv)
+        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
         if not state: continue
         brief=_local(rec.get("brief"),state.ref)
         host=hosts.get(f"{state.ref}:{brief}")
@@ -3262,9 +3269,9 @@ def _reconciliation_mismatches(state,entries,*,allow_inflight=False,intents=None
                 mismatches.append((cid,"平台评论缺少合法 loop:v1 载荷或作者不符"))
     return mismatches
 
-def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=None):
+def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=None,write_log_entries=None):
     if len(argv)<2 or argv[1] not in {"merge","close","patrol"}: return
-    entries=_write_log_entries(home)
+    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     intents=_load_disk_intents(home) if argv[1]=="patrol" else []
     if not entries and not intents: return
     cfg=_load_config(store,config)
@@ -3287,7 +3294,7 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
     elif argv[1]=="close":
         for rec in records:
             if rec.get("kind")!="close": continue
-            state,_=_record_state(store,owner,rec,argv)
+            state,_=_record_state(store,owner,rec,argv,write_log_entries=entries)
             if state and state.ref in mismatched:
                 _fail("I2",step,f"{state.ref} 写入日志对账不符，却写入收尾记录：{mismatched[state.ref]}")
     else:
@@ -3297,7 +3304,7 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
             reported=False
             for r in records:
                 if r.get("kind")!="patrol" or r.get("finding")!="对账不符" or r.get("target")!="issue": continue
-                record_state,_=_record_state(store,owner,r,argv)
+                record_state,_=_record_state(store,owner,r,argv,write_log_entries=entries)
                 if record_state and record_state.ref==ref: reported=True; break
             if not existing and not reported:
                 _fail("I1",step,f"{ref} 写入日志对账不符，巡检未报告：{problems}")
@@ -3351,7 +3358,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
     for item in records:
         if not isinstance(item,dict):
             continue
-        st,rec=_record_state(store,owner,item,argv)
+        st,rec=_record_state(store,owner,item,argv,write_log_entries=entries)
         resolved_items.append((item,st,rec))
         if isinstance(rec.get("_id"),int):
             written_cids.add(rec["_id"])
@@ -3373,8 +3380,8 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
         for ref,issue in _issues(store,owner):
             if not _same_path_value(ref,context["issue_ref"],context["windows"]):
                 continue
-            raw_state=_Issue(ref,issue,owner,exclude_comment_ids=written_cids)
-            full_state=_Issue(ref,issue,owner)
+            raw_state=_Issue(ref,issue,owner,exclude_comment_ids=written_cids,write_log_entries=entries)
+            full_state=_Issue(ref,issue,owner,write_log_entries=entries)
             for session in raw_state.sessions:
                 if _same_path_value(session.unit,context["unit"],context["windows"]) and session.attempt==context["attempt"]:
                     own_session=session
@@ -3475,20 +3482,6 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     """Audit command effects and the independent history, including rejected writes."""
     rc = result.get("rc", result.get("returncode")) if isinstance(result, dict) else getattr(result, "returncode", None)
     args = list(argv)
-    if rc==0 and len(args)>1 and args[1]=="stop" and isinstance(result,dict):
-        payload=result
-        if isinstance(result.get("stdout"),str):
-            try: payload=json.loads(result["stdout"])
-            except ValueError: pass
-        if isinstance(payload,dict) and payload.get("status")=="已失效":
-            action=_arg_value(args,"--action"); ref=_key_issue(action)
-            m=re.match(r"^stop:[^:#]+#\d+:(.*)#(\d+)$",str(action))
-            if ref and m:
-                for issue_ref,issue in _issues(store,owner,ref):
-                    state=_Issue(issue_ref,issue,owner)
-                    session=state.session_for(m.group(1),int(m.group(2)))
-                    if session and not session.stop:
-                        _fail("I4",step,f"{ref}:{session.key} 尚未 stopped，结束动作不能判已失效")
     readonly=len(args)>1 and args[1] in {"next","status","guard","where","doctor"}
     if not readonly and rc in {3, 4}:
         _check_interrupted_write(store, home, owner, args, cwd, result, step, config=config)
@@ -3499,6 +3492,21 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         if not readonly:
             _check_reconciliation(store,home,owner,args,result,_result_records(result),step,config=config)
         return
+    entries=_write_log_entries(home)
+    if len(args)>1 and args[1]=="stop" and isinstance(result,dict):
+        payload=result
+        if isinstance(result.get("stdout"),str):
+            try: payload=json.loads(result["stdout"])
+            except ValueError: pass
+        if isinstance(payload,dict) and payload.get("status")=="已失效":
+            action=_arg_value(args,"--action"); ref=_key_issue(action)
+            m=re.match(r"^stop:[^:#]+#\d+:(.*)#(\d+)$",str(action))
+            if ref and m:
+                for issue_ref,issue in _issues(store,owner,ref):
+                    state=_Issue(issue_ref,issue,owner,write_log_entries=entries)
+                    session=state.session_for(m.group(1),int(m.group(2)))
+                    if session and not session.stop:
+                        _fail("I4",step,f"{ref}:{session.key} 尚未 stopped，结束动作不能判已失效")
     _check_command_keys(args, step)
     if args[1:3]==["record","confirm"] and isinstance(result,dict):
         payload=result
@@ -3512,9 +3520,9 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                         (isinstance(part.get("record"),dict) and part["record"].get("kind")=="problem")):
                     _fail("I5",step,"重放已有确认不得新增问题或其他记录")
     records = _result_records(result)
-    _check_reconciliation(store,home,owner,args,result,records,step,config=config)
+    _check_reconciliation(store,home,owner,args,result,records,step,config=config,write_log_entries=entries)
     for item in records:
-        state, rec = _record_state(store, owner, item, args)
+        state, rec = _record_state(store, owner, item, args, write_log_entries=entries)
         if not state or rec.get("kind") != "brief" or "_id" not in rec:
             continue
         comment = next((c for c in state.issue.get("comments", []) if c.get("id") == rec["_id"]), None)
@@ -3526,8 +3534,8 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                 _check_command_keys(shlex.split(command), step)
             except ValueError:
                 _fail("I6", step, f"简报里的命令无法解析: {command!r}")
-    _check_i5(store, home, owner, args, cwd, result, records, step)
-    _check_stopped_host(store, owner, args, records, step)
-    _check_i3(store, owner, args, records, step)
-    _check_write_transitions(store, owner, args, records, result, step)
-    _check_merge_result(store, owner, args, result, step)
+    _check_i5(store, home, owner, args, cwd, result, records, step, write_log_entries=entries)
+    _check_stopped_host(store, owner, args, records, step, write_log_entries=entries)
+    _check_i3(store, owner, args, records, step, write_log_entries=entries)
+    _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries)
+    _check_merge_result(store, owner, args, result, step, write_log_entries=entries)
