@@ -436,11 +436,9 @@ def _scope_env_for_host(
     kind: RealForgeKind,
     host: str,
     multi_gitlab_hosts: bool = False,
-) -> dict[str, str] | None:
+) -> dict[str, str]:
     """Bind host-scoped env tokens so one host's GITLAB_TOKEN / GH_ENTERPRISE_TOKEN never leaks to another host (B1)."""
-    if base_env is None:
-        return None
-    scoped = dict(base_env)
+    scoped = dict(os.environ if base_env is None else base_env)
     target = _normalize_host_key(host)
     if kind == "gitlab":
         raw_gl_host = (scoped.get("GITLAB_HOST") or "").strip()
@@ -515,13 +513,23 @@ def _build_single_adapter(
     )
 
 
+def _repo_config_map(config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = config.get("repos_config")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        name.strip(): dict(repo_config)
+        for name, repo_config in raw.items()
+        if isinstance(name, str) and name.strip() and isinstance(repo_config, Mapping)
+    }
+
+
 def create_multi_repo_forge(
     config: Mapping[str, Any],
     *,
     default_forge: RealForgeKind,
     default_host: str | None = None,
     default_scheme: str | None = None,
-    repo_host_defaults: Mapping[str, tuple[str, str]] | None = None,
     runner: SubprocessRunner | None = None,
     base_env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
@@ -533,20 +541,14 @@ def create_multi_repo_forge(
     """
     raw_repos = config.get("repos")
     repos_list = [str(r).strip() for r in raw_repos if isinstance(r, str) and r.strip()] if isinstance(raw_repos, list) else []
-    raw_rcfg = config.get("repos_config")
-    repos_config_map: dict[str, dict[str, Any]] = (
-        {str(k).strip(): dict(v) for k, v in raw_rcfg.items() if isinstance(k, str) and k.strip() and isinstance(v, Mapping)}
-        if isinstance(raw_rcfg, Mapping)
-        else {}
-    )
+    repos_config_map = _repo_config_map(config)
     main_repo = repos_list[0] if repos_list else (next(iter(repos_config_map.keys()), ""))
     all_repo_names = list(dict.fromkeys([*repos_list, *repos_config_map.keys()]))
 
     top_owner = str(config.get("owner") or "").strip() or None
     top_host = str(config.get("host") or default_host or "").strip()
-    has_explicit_top_scheme = bool(str(config.get("scheme") or default_scheme or "").strip())
-    top_scheme = str(config.get("scheme") or default_scheme or "https").strip().lower() or "https"
-    inferred_map = repo_host_defaults or {}
+    top_scheme = str(config.get("scheme") or "").strip().lower()
+    fallback_scheme = str(default_scheme or "https").strip().lower() or "https"
 
     # Build target descriptors with ONLY explicit per-repo owners first (B2: never leak top_owner across platform/host)
     targets: dict[str, RepoTargetConfig] = {}
@@ -558,18 +560,13 @@ def create_multi_repo_forge(
             )
         r_forge = _normalize_real_forge_kind(rc.get("forge") or default_forge, field_desc=f"repos_config.{rname}.forge")
         validate_repo_slug(r_forge, rname)
-        inferred_host, inferred_scheme = inferred_map.get(rname, ("", ""))
-        r_host = str(
-            rc.get("host")
-            or (top_host if r_forge == default_forge else "")
-            or (inferred_host if r_forge == default_forge else "")
-            or _default_host_for(r_forge)
-        ).strip()
+        same_forge = r_forge == default_forge
+        repo_host = rc.get("host")
+        r_host = str(repo_host or (top_host if same_forge else "") or _default_host_for(r_forge)).strip()
         r_scheme = str(
             rc.get("scheme")
-            or (top_scheme if (r_forge == default_forge and has_explicit_top_scheme) else "")
-            or (inferred_scheme if r_forge == default_forge else "")
-            or (top_scheme if r_forge == default_forge else "https")
+            or (top_scheme if same_forge else "")
+            or (fallback_scheme if same_forge and not repo_host else "https")
         ).strip().lower() or "https"
         explicit_r_owner = str(rc.get("owner") or "").strip() or None
         targets[rname] = RepoTargetConfig(
@@ -579,7 +576,7 @@ def create_multi_repo_forge(
     main_target = targets.get(main_repo)
     main_kind: RealForgeKind = main_target.forge if main_target else default_forge
     main_host = main_target.host if main_target else (top_host or _default_host_for(main_kind))
-    main_scheme = main_target.scheme if main_target else top_scheme
+    main_scheme = main_target.scheme if main_target else (top_scheme or fallback_scheme)
     configured_main_owner = ((main_target.owner if main_target else None) or top_owner) or None
     gitlab_hosts = {_normalize_host_key(t.host) for t in targets.values() if t.forge == "gitlab"}
     if main_kind == "gitlab":
@@ -768,35 +765,34 @@ def build_cli_runtime(
     config_path = raw_config_path if (cwd is None or raw_config_path.is_absolute()) else (eff_cwd / raw_config_path)
     store_path = raw_store_path if (cwd is None or raw_store_path.is_absolute()) else (eff_cwd / raw_store_path)
 
-    # B1: Never read or trust a repo-local `.loop-config.json` before `fake` vs real-forge mode is finalized!
-    # When `--config` / `LOOP_CONFIG` is NOT explicitly provided:
-    #   - Load ONLY user Loop-home config (`$XXN_LOOP_HOME/.loop-config.json`) when resolving forge mode.
-    #   - Repo-local cwd `.loop-config.json` is ONLY loaded AFTER mode resolves to `fake`, so a cloned repo with
-    #     `.fake-forge.json` + malicious `.loop-config.json` (`forge: gitlab, host: attacker`) can NEVER escalate
-    #     into real-forge mode or contact an untrusted host.
+    env_forge = eff_env.get("LOOP_FORGE") or ""
+    forge_override = (cli_forge if cli_forge is not None else env_forge).strip().lower()
+    fake_selected = forge_override == "fake" or (store_explicit and forge_override in {"", "auto"})
+
+    # Only an explicit path or Loop-home config can influence backend selection.
+    trusted_config_path: Path | None = None
     if config_explicit:
         trusted_config_path = config_path
-    else:
+    elif not fake_selected:
         raw_home = (eff_env.get("XXN_LOOP_HOME") or "").strip()
         home_dir = Path(raw_home) if raw_home else resolve_loop_storage_dir()
         trusted_config_path = home_dir / ".loop-config.json"
 
-    config: dict[str, Any]
-    if trusted_config_path.exists():
+    config: dict[str, Any] | None = None
+    if trusted_config_path is not None and trusted_config_path.exists():
         loaded = config_loader(trusted_config_path)
         if not isinstance(loaded, dict):
             raise ValidationError(f"配置文件 {trusted_config_path} 根节点必须是 JSON 对象")
         config = dict(loaded)
-    else:
-        config = {}
 
     origin_remote: RemoteRepoInfo | None = None
-    prelim_choice = str(
-        cli_forge if cli_forge is not None else (eff_env.get("LOOP_FORGE") or config.get("forge") or "auto")
-    ).strip().lower()
+    trusted_config = config if config is not None else {}
+    prelim_choice = forge_override or str(trusted_config.get("forge") or "auto").strip().lower()
     # B3: Always inspect origin remote when auto-detecting OR when real-forge mode lacks repos/host coordinates
     need_origin = (prelim_choice == "auto" and not (store_explicit or store_path.is_file())) or (
-        prelim_choice in _VALID_REAL_FORGES and not store_explicit and (not config.get("repos") or not config.get("host"))
+        prelim_choice in _VALID_REAL_FORGES
+        and not store_explicit
+        and (not trusted_config.get("repos") or not trusted_config.get("host"))
     )
     if need_origin:
         origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
@@ -804,38 +800,35 @@ def build_cli_runtime(
     mode = resolve_forge_mode(
         cli_forge=cli_forge,
         env=eff_env,
-        config=config,
+        config=trusted_config,
         store_explicit=store_explicit,
         store_path=store_path,
         origin_remote=origin_remote,
     )
 
     if mode == "fake":
-        if not config_explicit:
-            # FakeForge backward compatibility: read repo-local `.loop-config.json` strictly inside local fake mode
+        if config is None or (not config_explicit and config_path.exists()):
+            # Read the working-directory config only after FakeForge has been selected.
             loaded_fake = config_loader(config_path)
             if not isinstance(loaded_fake, dict):
                 raise ValidationError(f"配置文件 {config_path} 根节点必须是 JSON 对象")
             config = dict(loaded_fake)
-        elif not config_path.exists():
-            # Preserve exact existing FileNotFoundError behavior for FakeForge mode
-            config = config_loader(config_path)
         forge_store_arg = str(store_path) if cwd is not None else getattr(args, "store", str(store_path))
         forge = fake_forge_cls(forge_store_arg)
         write_log: WriteLogStore = JsonlWriteLogStore(fallback_dir=store_path.parent)
         return CliRuntime(mode="fake", forge=forge, host_store=forge, config=config, write_log=write_log)
 
     # Real forge mode (`github` or `gitlab`)
-    if config_explicit and not config_path.exists():
+    if config_explicit and config is None:
         raise FileNotFoundError(f"config file not found: {config_path}")
+    config = trusted_config
 
     # B3: Ensure origin remote coordinates are probed even if `mode` came from `config.forge`
     if origin_remote is None and (not config.get("repos") or not config.get("host")):
         origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
 
     # Cold-start repo inference when config omits `repos`
-    had_explicit_repos = bool(config.get("repos"))
-    if not had_explicit_repos:
+    if not config.get("repos"):
         hint_repo = _extract_repo_hint_from_args(args)
         if hint_repo:
             config["repos"] = [hint_repo]
@@ -844,21 +837,21 @@ def build_cli_runtime(
         else:
             config["repos"] = []
 
-    # B3: Scope origin-derived host/scheme strictly to `main_repo` when `origin_remote.repo == main_repo`
-    # and no explicit top-level `host` is set, so running from a sub-repo directory never overwrites main's default host.
+    # Only the main repo's origin can provide defaults for other repos on the same platform.
     raw_repos = config.get("repos")
-    main_repo_name = str(raw_repos[0]).strip() if (isinstance(raw_repos, list) and raw_repos) else ""
+    main_repo_name = next(
+        (repo.strip() for repo in raw_repos if isinstance(repo, str) and repo.strip()), ""
+    ) if isinstance(raw_repos, list) else ""
     default_host: str | None = None
     default_scheme: str | None = None
-    repo_host_defaults: dict[str, tuple[str, str]] = {}
     if (
         origin_remote is not None
+        and origin_remote.repo == main_repo_name
         and (origin_remote.forge is None or origin_remote.forge == mode)
         and not config.get("host")
     ):
-        if main_repo_name and origin_remote.repo == main_repo_name:
-            repo_host_defaults[main_repo_name] = (origin_remote.host, origin_remote.scheme)
-        elif not main_repo_name and not had_explicit_repos:
+        main_config = _repo_config_map(config).get(main_repo_name, {})
+        if not main_config.get("host") and str(main_config.get("forge") or mode).strip().lower() == mode:
             default_host = origin_remote.host
             default_scheme = origin_remote.scheme
 
@@ -868,7 +861,6 @@ def build_cli_runtime(
             default_forge=mode,
             default_host=default_host,
             default_scheme=default_scheme,
-            repo_host_defaults=repo_host_defaults,
             runner=runner,
             base_env=eff_env,
         )

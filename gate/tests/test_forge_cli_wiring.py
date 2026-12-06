@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
@@ -164,6 +164,63 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             self.assertEqual(runtime.mode, "fake")
             self.assertIsInstance(runtime.forge, FakeForge)
             self.assertIs(runtime.host_store, runtime.forge)
+
+    def test_b1a_fake_mode_uses_loop_home_config_when_cwd_config_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            home = Path(tmp) / "loop-home"
+            home.mkdir()
+            (home / ".loop-config.json").write_text(
+                json.dumps({"forge": "fake", "owner": "alice", "repos": ["team/api"]}), encoding="utf-8"
+            )
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=True),
+                mock.patch.object(loop_mod, "FakeForge", wraps=FakeForge) as fake_factory,
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                self.assertEqual(loop_mod.main(["status", "--json"]), 0, err.getvalue())
+            fake_factory.assert_called_once_with(".fake-forge.json")
+            self.assertEqual(json.loads(out.getvalue())["owner"], "alice")
+
+    def test_b1a_explicit_fake_selection_ignores_malformed_loop_home_config(self) -> None:
+        cases = (
+            (["--store", "store.json"], {}),
+            ([], {"LOOP_STORE": "store.json"}),
+            (["--forge", "fake"], {}),
+            ([], {"LOOP_FORGE": " FaKe "}),
+        )
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            home = Path(tmp) / "loop-home"
+            home.mkdir()
+            (home / ".loop-config.json").write_text("[]", encoding="utf-8")
+            Path(".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8"
+            )
+            for flags, env in cases:
+                with self.subTest(flags=flags, env=env):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home), **env}, clear=True),
+                        redirect_stdout(out),
+                        redirect_stderr(err),
+                    ):
+                        self.assertEqual(loop_mod.main([*flags, "status", "--json"]), 0, err.getvalue())
+                    self.assertEqual(json.loads(out.getvalue())["owner"], "alice")
+
+    def test_b1a_explicit_fake_selection_calls_config_loader_without_cwd_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            home = Path(tmp) / "loop-home"
+            home.mkdir()
+            for flags in (["--store", "store.json"], ["--forge", "fake"]):
+                with (
+                    self.subTest(flags=flags),
+                    mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=True),
+                    mock.patch.object(loop_mod, "load_config", return_value={"owner": "alice", "repos": []}) as load,
+                    redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(loop_mod.main([*flags, "status", "--json"]), 0)
+                    load.assert_called_once_with(Path(".loop-config.json"))
 
     def test_cli_mismatched_identity_blocks_with_zero_writes_and_matching_identity_records_and_reads_back(self) -> None:
         gh_srv = MockGitHubServer(active_token="ghp_bob_token_9999", active_login="bob")
@@ -686,6 +743,43 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
             self.assertTrue(bound_envs)
             self.assertEqual(bound_envs[0].get("GH_ENTERPRISE_TOKEN"), "ghe_secret_bound_ok")
 
+    def test_b1b_factory_scopes_process_tokens_to_matching_hosts(self) -> None:
+        cases = (
+            ("github", "gh", "ghe.corp.local", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"),
+            ("gitlab", "glab", "gitlab.corp.local", "GITLAB_HOST", "GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN"),
+        )
+        for forge, exe, host, host_var, token_var, token_alias in cases:
+            api_envs: list[dict[str, str]] = []
+
+            def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                if cmd[:3] in (["gh", "auth", "token"], ["glab", "config", "get"]):
+                    return _proc(cmd, rc=1)
+                self.assertEqual(cmd[:2], [exe, "api"])
+                self.assertEqual(cmd[3:5], ["--hostname", host])
+                api_envs.append(dict(kwargs["env"]))
+                return _proc(cmd, stdout=_gh_http(200, "OK", {"login": "alice", "username": "alice"}), rc=0)
+
+            for bound in (False, True):
+                with self.subTest(forge=forge, bound=bound):
+                    env = {token_var: "primary-test-token", token_alias: "alias-test-token"}
+                    if bound:
+                        env[host_var] = host
+                    api_envs.clear()
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        _, owner = create_multi_repo_forge(
+                            {"host": host, "repos": ["acme/main"]},
+                            default_forge=forge,
+                            runner=_runner,
+                            base_env=None,
+                        )
+                    self.assertEqual(owner, "alice")
+                    self.assertEqual(len(api_envs), 1)
+                    if bound:
+                        self.assertEqual(api_envs[0].get(token_var), env[token_var])
+                    else:
+                        self.assertNotIn(token_var, api_envs[0])
+                        self.assertNotIn(token_alias, api_envs[0])
+
     def test_b2_r2_top_level_owner_never_leaks_to_cross_host_subrepo_even_with_matching_login(self) -> None:
         gh_srv = MockGitHubServer(active_token="ghp_alice_top", active_login="alice")
         gl_srv = _OfflineGitLabServer(host="gitlab.example.local", scheme="http", auth_user="alice")
@@ -743,6 +837,46 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
         with self.assertRaises(ForgeAuthError):
             router_gl.close_pr(iss_gl["ref"], "3.1#1", repo="acme/sub", pr_id=mr_corp, reason="cleanup")
         self.assertEqual([c for c in gl_corp.calls if c["method"] in {"POST", "PUT", "PATCH", "DELETE"}], [])
+
+    def test_b3_main_origin_supplies_default_host_to_same_platform_subrepo(self) -> None:
+        host = "gitlab.corp.local"
+        gl_srv = _OfflineGitLabServer(host=host, scheme="http", auth_user="alice")
+
+        def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd[0] == "git":
+                return _proc(cmd, stdout=f"http://{host}/acme/main.git\n".encode(), rc=0)
+            return gl_srv.runner(cmd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            cfg = Path("multi.json")
+            cfg.write_text(json.dumps({
+                "owner": "alice",
+                "repos": ["acme/main", "acme/sub"],
+                "repos_config": {"acme/external": {"host": "gitlab.example.local"}},
+            }), encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"XXN_LOOP_HOME": tmp}, clear=True),
+                mock.patch.object(ff_mod.subprocess, "run", side_effect=_runner),
+                mock.patch.object(loop_mod, "cmd_status", wraps=loop_mod.cmd_status) as status,
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                self.assertEqual(loop_mod.main(["--forge", "gitlab", "--config", str(cfg), "status", "--json"]), 0, err.getvalue())
+
+        self.assertEqual(json.loads(out.getvalue())["owner"], "alice")
+        self.assertEqual(
+            [(call["host"], call["method"], call["endpoint"].split("?")[0]) for call in gl_srv.calls],
+            [(host, "GET", "projects/acme%2Fmain/issues"), (host, "GET", "projects/acme%2Fsub/issues")],
+        )
+        router = status.call_args.args[1]
+        self.assertEqual(router.main_adapter.scheme, "http")
+        sub = router.adapter_for_repo("acme/sub")
+        self.assertEqual((sub.host, sub.scheme, sub._owner), (host, "http", "alice"))
+        external = router.adapter_for_repo("acme/external")
+        self.assertEqual((external.host, external.scheme), ("gitlab.example.local", "https"))
+        with self.assertRaises(ForgeAuthError):
+            router.close_pr("acme/main#1", "1.1#1", repo="acme/external", pr_id="acme/external!1")
 
     def test_b3_r2_subrepo_cwd_origin_does_not_overwrite_main_repo_default_host(self) -> None:
         gl_com = _OfflineGitLabServer(host="gitlab.com", scheme="https", auth_user="alice_com")

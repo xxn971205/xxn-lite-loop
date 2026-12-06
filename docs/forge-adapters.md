@@ -13,6 +13,10 @@ The `--forge` top-level option selects the backend (precedence: `--forge` > `LOO
 | `github` | Real GitHub REST adapter (`GitHubForge` via `gh api -i`). |
 | `gitlab` | Real GitLab REST v4 adapter (`GitLabForge` via `glab api -i`). |
 
+The CLI uses `--config` or `LOOP_CONFIG` when supplied. Otherwise it checks `$XXN_LOOP_HOME/.loop-config.json` for backend selection.
+Once FakeForge is selected, an existing working-directory `.loop-config.json` overrides the Loop-home file when no explicit config path was supplied.
+An explicit FakeForge selection with no explicit config path reads the working-directory file directly.
+
 In real-forge mode (`github` / `gitlab`), the CLI wires a fail-closed `UnavailableHostSessionStore` instead of reusing the forge object as a host session registry. Whenever an active session requires host verification (H6), commands refuse to guess whether the session exited.
 
 ## 2. Zero-Personal-Config Cold Start
