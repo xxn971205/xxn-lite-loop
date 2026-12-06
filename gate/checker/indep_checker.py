@@ -2919,6 +2919,7 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                             cand["raw_pids"].add(str(rp_pid))
                         old_branch=s.brief.get("branch")
                         known_key=_canonical_pr_key(target_repo,known_pr_id) if known_pr_id else None
+                        matched_keys=set()
                         open_keys=set()
                         merged_keys=set()
                         for gkey,cand in candidates_by_key.items():
@@ -2933,12 +2934,14 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                                 and (p.get("head_branch") or p.get("branch") or issue_head)==old_branch
                                 and (p.get("base_branch") or issue_base)==expected_base
                             ]
+                            if matching:
+                                matched_keys.add(gkey)
                             if any(p.get("state")=="merged" or p.get("merged") is True for p in objs):
                                 if matching or cand["from_issue"] or gkey==known_key:
                                     merged_keys.add(gkey)
                             elif any(p.get("state")=="open" for p in matching):
                                 open_keys.add(gkey)
-                        selected_open={known_key} if known_key in open_keys else open_keys
+                        selected_open=({known_key} if known_key in open_keys else set()) if known_key in matched_keys else open_keys
                         for gkey,cand in candidates_by_key.items():
                             if gkey not in selected_open and gkey not in merged_keys:
                                 continue

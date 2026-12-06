@@ -3532,16 +3532,19 @@ class PR3CHardeningContract(unittest.TestCase):
                 {"pre_prs":g_pre,"post_prs":g_post_right})
 
     def test_R3_B2_vanished_confirmed_pr_falls_back_to_open_candidate(self):
-        for previous_pr in (None,{"state":"closed"},{"state":"merged","merged":True}):
-            with self.subTest(previous_pr=previous_pr):
-                self._assert_R3_B2_checks_fallback_pr(previous_pr)
+        self._assert_obsolete_pr_selection(None,expect_fallback=True)
 
     def test_R3_B2_retargeted_confirmed_pr_falls_back_to_open_candidate(self):
         for previous_pr in ({"base_branch":"loop/o+repo-2-main"},{"head_branch":"another-work-branch"}):
             with self.subTest(previous_pr=previous_pr):
-                self._assert_R3_B2_checks_fallback_pr(previous_pr)
+                self._assert_obsolete_pr_selection(previous_pr,expect_fallback=True)
 
-    def _assert_R3_B2_checks_fallback_pr(self, previous_pr):
+    def test_R4_B1_closed_or_merged_confirmed_pr_keeps_unrelated_pr_open(self):
+        for previous_pr in ({"state":"closed"},{"state":"merged","merged":True}):
+            with self.subTest(previous_pr=previous_pr):
+                self._assert_obsolete_pr_selection(previous_pr,expect_fallback=False)
+
+    def _assert_obsolete_pr_selection(self, previous_pr, *, expect_fallback):
         for mode in ("redo","reset"):
             with self.subTest(mode=mode):
                 f=self.fixture(); f.plan(["3.1"])
@@ -3570,6 +3573,9 @@ class PR3CHardeningContract(unittest.TestCase):
                 args=["loop","brief","--action",f"open:{f.ref}:3.1#2"]
                 cwd=f.directory(role="调度")
                 open_result={"pre_prs":pre_prs,"post_prs":pre_prs}
+                if not expect_fallback:
+                    f.write(b2,args,cwd,open_result)
+                    continue
                 err=self.bad("I5",lambda:f.write(b2,args,cwd,open_result))
                 self.assertIn("802",err.detail)
                 wrong_warning={"repo":"o/repo","pr":"o/repo#801","unit_attempt":"3.1#1","stage":"close"}
