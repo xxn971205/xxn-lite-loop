@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://xxn-lite-loop.local/schemas/status.v1.schema.json",
   "title": "xxn-lite-loop status JSON output (v1)",
-  "description": "Versioned read-only status snapshot derived strictly from Git issue facts via the loop state-machine fold model.",
+  "description": "Versioned read-only status snapshot derived from Git issue facts, read-only H6 host session snapshots, and trusted local in-flight receipt evidence via the loop state-machine fold model.",
   "type": "object",
   "additionalProperties": false,
   "required": [
