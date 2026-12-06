@@ -896,7 +896,7 @@ def cmd_status(
     as_json = bool(getattr(args, "json", False))
     include_ended = bool(getattr(args, "include_ended", False))
     wl_store = _resolve_write_log(write_log, forge=forge)
-    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
+    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=(not as_json))
 
     has_ro_flag = hasattr(forge, "read_only")
     prev_ro = getattr(forge, "read_only", False) if has_ro_flag else False

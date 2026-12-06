@@ -24,7 +24,7 @@ from xxn_lite_loop.engine import default_baseline_branch, loop_next  # noqa: E40
 from xxn_lite_loop.forge import HostSessionSnapshot  # noqa: E402
 from xxn_lite_loop.schema import ValidationError, pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore, comment_semantic_hash, content_digest  # noqa: E402
 
 SCHEMA_PATH = SRC_DIR / "xxn_lite_loop" / "schemas" / "status.v1.schema.json"
 OWNER = "alice"
@@ -1069,7 +1069,9 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         _add_rec(self.forge, iss2["ref"], _plan_rec(1))
         self.forge.update_issue(iss2["ref"], state="closed", closed_at=TS, labels=["loop", "loop:已结束"])
 
-        # 1) Corrupt interior line in write-log.jsonl -> status --json tolerates it
+        # 1) Corrupt interior line in write-log.jsonl -> status --json fails closed (rc=1, matching loop next),
+        #    NEVER silently drops local dedup evidence to misreport a valid duplicate receipt as corrupted_record;
+        #    while trailing half-line truncation still succeeds (rc=0) and legacy `loop status` remains rc=0.
         wl_path = self.home_dir / "write-log.jsonl"
         wl_path.write_text(
             '{"issue": "team/api#1", "comment_id": 1}\n'
@@ -1077,8 +1079,30 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             '{"issue": "team/api#1", "comment_id": 2}\n',
             encoding="utf-8",
         )
-        st_corrupt = self._cli_status_json("--include-ended")
-        self.assertEqual(st_corrupt["summary"]["total_issues"], 2)
+        rc_bad, out_bad, err_bad = self._run_cli(["status", "--json", "--include-ended"])
+        self.assertEqual(rc_bad, 1, f"status --json must fail closed on interior corrupt write-log: {out_bad}\n{err_bad}")
+        self.assertEqual(out_bad.strip(), "")
+        self.assertIn("已损坏", err_bad)
+        rc_nx_bad, _, err_nx_bad = self._run_cli(["next", "--json"])
+        self.assertEqual(rc_nx_bad, 1)
+        self.assertIn("已损坏", err_nx_bad)
+
+        # Legacy `loop status` (without --json) still tolerates interior corrupt write-log
+        rc_leg_bad, out_leg_bad, err_leg_bad = self._run_cli(["status"])
+        self.assertEqual(rc_leg_bad, 0, err_leg_bad)
+        self.assertIsInstance(json.loads(out_leg_bad), list)
+
+        # Trailing half-line (incomplete last line without newline) is tolerated cleanly by status --json
+        wl_path.write_text(
+            '{"issue": "team/api#1", "comment_id": 1}\n'
+            '{"issue": "team/api#1", "comment_id": 2',
+            encoding="utf-8",
+        )
+        st_trailing = self._cli_status_json("--include-ended")
+        self.assertEqual(st_trailing["summary"]["total_issues"], 2)
+
+        # Clean write-log for remaining checks
+        wl_path.write_text('{"issue": "team/api#1", "comment_id": 1}\n', encoding="utf-8")
 
         # 2) Single write-log read across multiple issues
         wl_counter = _CountingWriteLog(wl_path)
@@ -1374,6 +1398,107 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         self.assertEqual(reloaded["faults"][0]["after_calls"], 1)
         self.assertEqual(reloaded["faults"][0]["remaining"], 1)
         self.forge.clear_faults()
+
+    def test_verified_duplicate_receipt_with_corrupt_vs_trailing_write_log(self) -> None:
+        """Acceptance regression: verified duplicate receipt must NEVER be misreported as corrupted_record
+        when write-log.jsonl has a corrupted interior line; status --json must fail closed (rc=1) just like loop next."""
+        iss = self.forge.create_issue(REPO, "重复回执坏日志回归", "body", OWNER, ["loop"])
+        ref = iss["ref"]
+        _add_rec(self.forge, ref, _design_rec(1))
+        _add_rec(
+            self.forge,
+            ref,
+            _plan_rec(1, stages=[{"id": "3.1", "name": "交付 1", "task": "交付实现", "done_when": ["C1"]}], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关", "合并进基线": "关"}),
+        )
+        _add_rec(self.forge, ref, _run_rec("on"))
+        brief_c = _add_rec(self.forge, ref, _brief_rec("3.1", 1))
+        self.forge.register_session(f"{ref}:brief:3.1#1")
+
+        rcpt_rec = {
+            "v": 1,
+            "kind": "receipt",
+            "key": "receipt:3.1#1",
+            "by": "阶段",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1"],
+            "at": TS,
+            "status": "完成",
+            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+        }
+        primary_c = _add_rec(self.forge, ref, rcpt_rec, body="交付完成")
+        dup_c = _add_rec(self.forge, ref, rcpt_rec, body="交付完成")
+
+        primary_entry = json.dumps(
+            {
+                "issue": ref,
+                "comment_id": int(primary_c["id"]),
+                "key": "receipt:3.1#1",
+                "kind": "receipt",
+                "digest": content_digest(primary_c["body"]),
+                "semantic_hash": comment_semantic_hash(primary_c),
+                "brief_key": f"{ref}:brief:3.1#1",
+                "pre_write_max_comment_id": int(brief_c["id"]),
+                "at": TS,
+            },
+            ensure_ascii=False,
+        )
+        wl_path = self.home_dir / "write-log.jsonl"
+
+        # 1) Healthy write-log -> duplicate receipt verified, blocked=False, matches loop next
+        wl_path.write_text(primary_entry + "\n", encoding="utf-8")
+        st_ok = self._cli_status_json("--issue", ref)
+        nx_ok = self._cli_next_json("--issue", ref)
+        assert_status_matches_next(st_ok, nx_ok)
+        self.assertFalse(st_ok["issues"][0]["blocked"])
+        self.assertEqual(st_ok["issues"][0]["blockers"], [])
+        self.assertEqual(st_ok["issues"][0]["current_unit"]["status"], "delivered_unstopped")
+        self.assertEqual([a["type"] for a in st_ok["issues"][0]["pending_actions"]], ["结束会话"])
+
+        # 2) Trailing half-line truncation -> still recognizes primary entry & duplicate receipt, blocked=False
+        wl_path.write_text(primary_entry + '\n{"issue": "team/api#1", "comment_id": 999', encoding="utf-8")
+        st_trail = self._cli_status_json("--issue", ref)
+        nx_trail = self._cli_next_json("--issue", ref)
+        assert_status_matches_next(st_trail, nx_trail)
+        self.assertFalse(st_trail["issues"][0]["blocked"])
+        self.assertEqual(st_trail["issues"][0]["current_unit"]["status"], "delivered_unstopped")
+        self.assertEqual([a["type"] for a in st_trail["issues"][0]["pending_actions"]], ["结束会话"])
+
+        # 2b) Healthy write-log + unreadable receipt-intents (OSError) still degrades cleanly in status --json
+        from unittest.mock import patch
+        wl_path.write_text(primary_entry + "\n", encoding="utf-8")
+        buf_perm = io.StringIO()
+        with (
+            patch("xxn_lite_loop.action_recheck.evaluate_trusted_inflight", side_effect=PermissionError("denied")),
+            redirect_stdout(buf_perm),
+        ):
+            rc_perm = cmd_status(
+                argparse.Namespace(issue=ref, json=True, include_ended=False),
+                FakeForge(self.store_path),
+                self.config,
+                write_log=JsonlWriteLogStore(path=wl_path),
+            )
+        self.assertEqual(rc_perm, 0)
+        st_perm = json.loads(buf_perm.getvalue())
+        assert_valid_status_v1(st_perm)
+        self.assertFalse(st_perm["issues"][0]["blocked"])
+        self.assertEqual(st_perm["issues"][0]["current_unit"]["status"], "delivered_unstopped")
+
+        # 3) Corrupted interior line -> status --json fails closed (rc=1, matching loop next), NEVER misreports dup_c as corrupted_record
+        wl_path.write_text(
+            primary_entry + "\n{corrupt-interior-line\n" + '{"issue": "team/api#999", "comment_id": 1}\n',
+            encoding="utf-8",
+        )
+        pre_wl_bytes = wl_path.read_bytes()
+        rc_st, out_st, err_st = self._run_cli(["status", "--json", "--issue", ref])
+        rc_nx, out_nx, err_nx = self._run_cli(["next", "--json", "--issue", ref])
+        self.assertEqual(rc_st, 1, f"Expected rc=1 on corrupt interior write-log, got stdout={out_st!r} stderr={err_st!r}")
+        self.assertEqual(rc_nx, 1)
+        self.assertEqual(out_st.strip(), "")
+        self.assertEqual(out_nx.strip(), "")
+        self.assertIn("已损坏", err_st)
+        self.assertNotIn(str(dup_c["id"]), out_st)
+        self.assertEqual(wl_path.read_bytes(), pre_wl_bytes, "Failed-closed status --json must not modify write-log.jsonl")
 
 
 if __name__ == "__main__":
