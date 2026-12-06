@@ -385,6 +385,7 @@ class RotatingCliWorker:
         *,
         graceful: bool,
         writer_thread: threading.Thread | None = None,
+        wait_before_kill: float = 0.0,
     ) -> tuple[int | None, str]:
         proc = self._proc
         if proc is None:
@@ -420,6 +421,11 @@ class RotatingCliWorker:
                 proc.kill()
                 proc.wait()
         else:
+            if wait_before_kill > 0 and proc.poll() is None:
+                try:
+                    proc.wait(timeout=wait_before_kill)
+                except subprocess.TimeoutExpired:
+                    pass
             if proc.poll() is None:
                 try:
                     proc.kill()
@@ -614,7 +620,7 @@ class RotatingCliWorker:
                             timeout=0.0 if timeout is None else timeout,
                         ) from exc
                 else:
-                    rc, stderr_text = self._terminate_worker_locked(graceful=False)
+                    rc, stderr_text = self._terminate_worker_locked(graceful=False, wait_before_kill=1.0)
                     self.last_pid = worker_pid
                     if rc is not None and rc != 0:
                         return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
@@ -652,7 +658,7 @@ class RotatingCliWorker:
                 ) from exc
 
             if raw_resp is None:
-                rc, stderr_text = self._terminate_worker_locked(graceful=False)
+                rc, stderr_text = self._terminate_worker_locked(graceful=False, wait_before_kill=1.0)
                 self.last_pid = worker_pid
                 if rc is not None and rc != 0:
                     return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)

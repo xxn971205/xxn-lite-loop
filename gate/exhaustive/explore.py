@@ -305,7 +305,7 @@ class _ExploreCliWorker:
         self._call_count = 0
         self._owner_pid = None
 
-    def _terminate_locked(self, *, graceful, writer_thread=None):
+    def _terminate_locked(self, *, graceful, writer_thread=None, wait_before_kill=0.0):
         proc = self._proc
         if proc is None:
             return None, ""
@@ -330,6 +330,11 @@ class _ExploreCliWorker:
                 proc.kill()
                 proc.wait()
         else:
+            if wait_before_kill > 0 and proc.poll() is None:
+                try:
+                    proc.wait(timeout=wait_before_kill)
+                except subprocess.TimeoutExpired:
+                    pass
             if proc.poll() is None:
                 try:
                     proc.kill()
@@ -457,7 +462,7 @@ class _ExploreCliWorker:
                         self.last_pid = worker_pid
                         raise subprocess.TimeoutExpired(cmd=display_cmd, timeout=0.0 if timeout is None else timeout) from exc
                 else:
-                    rc, stderr_text = self._terminate_locked(graceful=False)
+                    rc, stderr_text = self._terminate_locked(graceful=False, wait_before_kill=1.0)
                     self.last_pid = worker_pid
                     if rc is not None and rc != 0:
                         return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
@@ -484,7 +489,7 @@ class _ExploreCliWorker:
                 raise subprocess.TimeoutExpired(cmd=display_cmd, timeout=0.0 if timeout is None else timeout) from exc
 
             if raw_resp is None:
-                rc, stderr_text = self._terminate_locked(graceful=False)
+                rc, stderr_text = self._terminate_locked(graceful=False, wait_before_kill=1.0)
                 self.last_pid = worker_pid
                 if rc is not None and rc != 0:
                     return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
