@@ -313,6 +313,34 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
                 post_data,
             )
 
+            # R2 Blocker 2: Idempotent replay of an already-recorded `loop record close --key close:1` succeeds under H6 down
+            forge.reload()
+            forge.data["sessions"] = None
+            forge.save()
+            res_replay_close = _cli(
+                "record", "close", "--issue", ref, "--key", "close:1", "--file", str(close_md), cwd=partner_dir
+            )
+            self.assertEqual(res_replay_close.returncode, 0, res_replay_close.stdout + res_replay_close.stderr)
+            self.assertIn("\t已存在", res_replay_close.stdout)
+
+    def test_r2_legacy_two_segment_host_unavailable_bell_does_not_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "forge.json", default_author="alice")
+            ref = _seed_completed_issue(forge, stopped=True, with_follow=False)
+            legacy_bell = {
+                "v": 1, "kind": "bell", "key": f"bell:host-unavailable:{ref}", "by": "调度",
+                "stage": "", "refs": [], "to": "搭档", "for": f"host-unavailable:{ref}",
+                "at": "2026-12-06T00:00:10Z",
+            }
+            forge.add_comment(ref, render_record_comment("d1-unit", legacy_bell, "bell"), author="alice")
+            folded = fold_issue(forge.get_issue(ref), "alice")
+            acts, wait = evaluate_issue(folded, {"owner": "alice", "repos": ["team/api"]}, host_sessions=None)
+            self.assertEqual(acts, [], acts)
+            self.assertTrue(
+                any(w.get("on") == "搭档" and f"bell:host-unavailable:{ref}" in str(w.get("ref", "")) for w in wait),
+                wait,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

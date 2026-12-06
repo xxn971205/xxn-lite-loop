@@ -268,13 +268,15 @@ def cmd_record(
                 hstore.refresh()
             hydrated_iss = hydrate_issue_prs(forge, forge.get_issue(issue_ref), config["owner"])
             folded_close = fold_issue(hydrated_iss, config["owner"])
-            host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
-            d1_errs = check_d1_completion_conditions(folded_close, host_snapshot, require_host_snapshot=True)
-            if d1_errs:
-                raise ValidationError(
-                    "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
-                    + "；".join(d1_errs)
-                )
+            replay_key = meta.get("key")
+            if not (isinstance(replay_key, str) and replay_key in folded_close.by_key):
+                host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+                d1_errs = check_d1_completion_conditions(folded_close, host_snapshot, require_host_snapshot=True)
+                if d1_errs:
+                    raise ValidationError(
+                        "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
+                        + "；".join(d1_errs)
+                    )
 
         # R5-R9 & P-5: Partner attaching `problems: [...]` on reject confirm -> check parent confirm
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!
