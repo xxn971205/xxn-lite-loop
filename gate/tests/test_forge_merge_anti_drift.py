@@ -550,6 +550,56 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
             gl_forge.merge_pr(gl_iss["ref"], "3.1#1", repo="g/api", pr_id=gl_pr, expected_head=sha, expected_base_branch=base)
         self.assertEqual([x for x in gl_srv.calls if x["method"] == "PUT" and x["endpoint"].endswith("/merge")], [])
 
+        # Final-GET retry sleep (GitHub mergeable=None / GitLab checking) also rechecks unpinned identity before next GET
+        gh_srv2 = MockGitHubServer(active_token="ghp_alice_retry_1", active_login="alice")
+        gh_srv2.tokens["ghp_bob_retry_2"] = "bob"
+        gh_retry_gets = {"n": 0}
+        gh_forge2 = GitHubForge(
+            owner="alice", resolve_token=False, runner=gh_srv2, base_env={},
+            retry_sleep=lambda _: setattr(gh_srv2, "active_cli_token", "ghp_bob_retry_2"),
+        )
+        iss2 = gh_forge2.create_issue("team/api", "RetrySwitchGH", "b", "alice", labels=["loop"])
+        pr2 = gh_srv2.seed_pr("team/api", number=83, head=sha, head_branch="feat", base_branch=base, mergeable_override=None)
+
+        def _gh_mergeable_step(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            del b, env
+            if m == "GET" and ep == "repos/team/api/pulls/83":
+                gh_retry_gets["n"] += 1
+                pr_obj = dict(gh_srv2.prs["team/api"][83])
+                pr_obj["mergeable"] = None if gh_retry_gets["n"] == 1 else True
+                return _proc(["gh"], stdout=_gh_http(200, "OK", pr_obj), rc=0)
+            return None
+
+        gh_srv2.custom_handler = _gh_mergeable_step
+        with self.assertRaises(ForgeAuthError):
+            gh_forge2.merge_pr(iss2["ref"], "3.1#1", repo="team/api", pr_id=pr2, expected_head=sha, expected_base_branch=base)
+        self.assertEqual([x for x in gh_srv2.calls if x["kind"] == "api" and x["method"] == "PUT"], [])
+
+        gl_srv2 = _OfflineGitLabServer(auth_user="alice")
+        gl_retry_gets = {"n": 0}
+        orig_runner2 = gl_srv2.runner
+
+        def _gl_checking_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd[:2] == ["glab", "api"]:
+                _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                if m == "GET" and ep == "projects/g%2Fapi/merge_requests/83":
+                    gl_retry_gets["n"] += 1
+                    mr_obj = dict(gl_srv2.mrs["g/api"][83])
+                    mr_obj["merge_status"] = "checking" if gl_retry_gets["n"] == 1 else "can_be_merged"
+                    mr_obj.pop("detailed_merge_status", None)
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", mr_obj), stderr=b"")
+            return orig_runner2(cmd, **kwargs)
+
+        gl_forge2 = GitLabForge(
+            host="gitlab.example.com", owner="alice", resolve_token=False, runner=_gl_checking_runner, base_env={},
+            retry_sleep=lambda _: setattr(gl_srv2, "auth_user", "bob"),
+        )
+        gl_iss2 = gl_forge2.create_issue("g/api", "RetrySwitchGL", "b", "alice", labels=["loop"])
+        gl_pr2 = gl_srv2.seed_mr("g/api", number=83, head=sha, head_branch="feat", base_branch=base)
+        with self.assertRaises(ForgeAuthError):
+            gl_forge2.merge_pr(gl_iss2["ref"], "3.1#1", repo="g/api", pr_id=gl_pr2, expected_head=sha, expected_base_branch=base)
+        self.assertEqual([x for x in gl_srv2.calls if x["method"] == "PUT" and x["endpoint"].endswith("/merge")], [])
+
     def test_stage1_excludes_verified_duplicate_delivery_from_cross_second_wait(self) -> None:
         sha = "b" * 40
         base = "loop/team+api-1"

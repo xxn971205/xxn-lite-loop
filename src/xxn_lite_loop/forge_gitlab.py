@@ -542,7 +542,8 @@ class GitLabForge:
         return _normalize_gitlab_issue(repo, current_raw, comments=[])
 
     def _get_raw_mr_with_headers(
-        self, repo: str, iid: int, *, wait_checking: bool = False
+        self, repo: str, iid: int, *, wait_checking: bool = False,
+        before_retry: Callable[[], Any] | None = None,
     ) -> tuple[dict[str, Any] | None, Mapping[str, str]]:
         enc = _encode_project(repo)
         last_headers: Mapping[str, str] = {}
@@ -565,6 +566,8 @@ class GitLabForge:
                 and (ms in _CHECKING_MERGE_STATUSES or dms in _CHECKING_DETAILED_STATUSES)
             ):
                 self._retry_sleep(0.5)
+                if before_retry is not None:
+                    before_retry()
                 continue
             return dict(raw), last_headers
         return None, last_headers  # pragma: no cover
@@ -856,8 +859,13 @@ class GitLabForge:
         if not exists:
             return _res("not_found", f"MR not found: {pr_id}")
 
-        # Final pre-merge GET (zero wait between this GET and Stage-2 PUT)
-        raw_mr, final_headers = run_stage1_read(lambda: self._get_raw_mr_with_headers(repo, iid, wait_checking=True))
+        # Final pre-merge GET (zero wait between final GET and Stage-2 PUT; unpinned rechecks after retry sleep)
+        unpinned_recheck = self._ensure_write_owner if not self._client.pinned_token else None
+        raw_mr, final_headers = run_stage1_read(
+            lambda: self._get_raw_mr_with_headers(
+                repo, iid, wait_checking=True, before_retry=unpinned_recheck
+            )
+        )
         if raw_mr is None:
             return _res("not_found", f"MR not found: {pr_id}")
         assert_final_get_after_critical_second(final_headers, max_critical_sec)

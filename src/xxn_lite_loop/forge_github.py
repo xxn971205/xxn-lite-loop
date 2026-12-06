@@ -534,7 +534,8 @@ class GitHubForge:
     # ------------------------------------------------------------------
 
     def _fetch_pr_detail_with_headers(
-        self, repo: str, number: int, *, retry_mergeable: bool = True
+        self, repo: str, number: int, *, retry_mergeable: bool = True,
+        before_retry: Callable[[], Any] | None = None,
     ) -> tuple[dict[str, Any] | None, Mapping[str, str]]:
         endpoint = f"repos/{repo}/pulls/{number}"
         result: dict[str, Any] | None = None
@@ -542,6 +543,8 @@ class GitHubForge:
         for idx in range((self._mergeable_retries + 1) if retry_mergeable else 1):
             if idx > 0:
                 self._retry_sleep(0.25 * idx)
+                if before_retry is not None:
+                    before_retry()
             resp = self._client.request("GET", endpoint)
             if resp.status == 404:
                 return None, resp.headers
@@ -806,8 +809,13 @@ class GitHubForge:
         if not exists:
             return _res("not_found", f"PR not found: {pr_id}")
 
-        # Final pre-merge GET (zero wait between this GET and Stage-2 PUT)
-        raw_pr, final_headers = run_stage1_read(lambda: self._fetch_pr_detail_with_headers(repo, pr_num, retry_mergeable=True))
+        # Final pre-merge GET (zero wait between final GET and Stage-2 PUT; unpinned rechecks after retry sleep)
+        unpinned_recheck = self._ensure_write_owner if not self._client.pinned_token else None
+        raw_pr, final_headers = run_stage1_read(
+            lambda: self._fetch_pr_detail_with_headers(
+                repo, pr_num, retry_mergeable=True, before_retry=unpinned_recheck
+            )
+        )
         if raw_pr is None or not _is_same_repo_pr(raw_pr, repo):
             return _res("not_found", f"PR not found: {pr_id}")
         assert_final_get_after_critical_second(final_headers, max_critical_sec)
