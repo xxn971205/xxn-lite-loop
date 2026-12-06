@@ -803,5 +803,85 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             self.assertEqual(forge.get_pr(ref_other, "3.1#1")["state"], "open")
 
 
+class TestRunScenariosObservationHardening(unittest.TestCase):
+    def test_snapshot_prs_captures_repo_standalone_extra_prs(self) -> None:
+        from gate.scenarios.run_scenarios import _snapshot_prs
+
+        with tempfile.TemporaryDirectory() as td:
+            store_path = Path(td) / "forge.json"
+            forge = FakeForge(store_path, default_author="alice")
+            iss = forge.create_issue("team/api", "demo", "body", "alice", ["loop"])
+            base = default_baseline_branch(iss)
+            forge.add_repo_pr(
+                "team/api",
+                pr_id="team/api#77",
+                head="7" * 40,
+                head_branch="loopwork/team+api-1-3.1",
+                base_branch=base,
+                state="open",
+            )
+            snap = _snapshot_prs(store_path)
+            self.assertIn(iss["ref"], snap)
+            self.assertEqual(snap[iss["ref"]], {})
+            repo_prs = snap.get("__repo_prs__", {}).get("team/api", [])
+            self.assertEqual([p["pr"] for p in repo_prs], ["team/api#77"])
+
+    def test_diff_write_log_detects_deletions_modifications_and_snapshot_tolerates_half_utf8(self) -> None:
+        from gate.checker.indep_checker import CheckerViolation, check_after_write
+        from gate.scenarios.run_scenarios import _diff_write_log, _snapshot_write_log
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "loop-home"
+            partner_dir = home / "roles" / "搭档"
+            partner_dir.mkdir(parents=True)
+            forge = FakeForge(Path(td) / "forge.json", default_author="alice")
+            iss = forge.create_issue("team/api", "demo", "body", "alice", ["loop"])
+
+            e1 = {"issue": iss["ref"], "comment_id": 1, "kind": "intake", "key": "intake", "digest": "a" * 64}
+            e2 = {"issue": iss["ref"], "comment_id": 2, "kind": "run", "key": "run:1", "digest": "b" * 64}
+            log_file = home / "write-log.jsonl"
+            good_bytes = (
+                json.dumps(e1, ensure_ascii=False) + "\n" + json.dumps(e2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+
+            # 1) Truncated half multi-byte UTF-8 Chinese character at EOF must not raise UnicodeDecodeError
+            half_utf8 = '{"issue":"team/api#1","comment_id":3,"kind":"开'.encode("utf-8")[:-1]
+            log_file.write_bytes(good_bytes + half_utf8)
+            snap = _snapshot_write_log(str(home))
+            self.assertEqual(snap, [e1, e2])
+
+            # 2) Deleting or modifying an existing log entry produces non-empty delta and fails rc=1 zero-write check
+            log_file.write_bytes((json.dumps(e1, ensure_ascii=False) + "\n").encode("utf-8"))
+            post_deleted = _snapshot_write_log(str(home))
+            del_delta = _diff_write_log(snap, post_deleted)
+            self.assertTrue(del_delta)
+            with self.assertRaises(CheckerViolation) as caught_del:
+                check_after_write(
+                    forge.data,
+                    str(home),
+                    "alice",
+                    ["loop", "record", "run", "--issue", iss["ref"]],
+                    str(partner_dir),
+                    {"rc": 1, "written_records": [], "body_changed": False, "body_changed_issues": [], "log_delta": del_delta},
+                    "test-del",
+                )
+            self.assertEqual(caught_del.exception.code, "I5")
+
+            e2_mod = dict(e2, digest="c" * 64)
+            mod_delta = _diff_write_log(snap, [e1, e2_mod])
+            self.assertTrue(mod_delta)
+            with self.assertRaises(CheckerViolation) as caught_mod:
+                check_after_write(
+                    forge.data,
+                    str(home),
+                    "alice",
+                    ["loop", "record", "run", "--issue", iss["ref"]],
+                    str(partner_dir),
+                    {"rc": 1, "written_records": [], "body_changed": False, "body_changed_issues": [], "log_delta": mod_delta},
+                    "test-mod",
+                )
+            self.assertEqual(caught_mod.exception.code, "I5")
+
+
 if __name__ == "__main__":
     unittest.main()

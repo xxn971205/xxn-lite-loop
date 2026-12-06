@@ -2875,11 +2875,22 @@ class PR3CHardeningContract(unittest.TestCase):
             lines.append(json.dumps(entry,ensure_ascii=False))
         (f.home/"write-log.jsonl").write_text("\n".join(lines)+("\n" if lines else ""),encoding="utf-8")
 
-    def _write_intent(self,f,unit,attempt,*,pre_max,planned_keys,items,created_at=None,aborted=False):
+    def _write_intent(self,f,unit,attempt,*,pre_max,planned_keys,items,created_at=None,aborted=False,hashes=None):
         intents_dir=f.home/"receipt-intents"
         intents_dir.mkdir(parents=True,exist_ok=True)
         fq=f"{f.ref}:brief:{unit}#{attempt}"
-        hashes={k:hashlib.sha256(k.encode("utf-8")).hexdigest() for k in planned_keys}
+        computed={}
+        for c in f.issue.get("comments",[]):
+            if not isinstance(c.get("id"),int) or c["id"]<=pre_max:
+                continue
+            rec=checker._parse_comment_record_dict(c)
+            if rec and rec.get("key") in planned_keys:
+                h=checker._comment_semantic_hash(c)
+                if h:
+                    computed[rec["key"]]=h
+        final_hashes={k:computed.get(k,hashlib.sha256(k.encode("utf-8")).hexdigest()) for k in planned_keys}
+        if hashes:
+            final_hashes.update(hashes)
         intent={
             "fq_brief":fq,
             "issue":f.ref,
@@ -2889,7 +2900,7 @@ class PR3CHardeningContract(unittest.TestCase):
             "workdir":str(f.directory(unit,attempt)),
             "pre_write_max_comment_id":pre_max,
             "planned_keys":list(planned_keys),
-            "planned_semantic_hashes":hashes,
+            "planned_semantic_hashes":final_hashes,
             "items":items,
             "created_at":created_at or datetime.now(timezone.utc).isoformat(),
             "aborted_by_stop_trigger":aborted,
@@ -2924,10 +2935,13 @@ class PR3CHardeningContract(unittest.TestCase):
         f.brief("6"); f.add("void",f"void:{conf_cid}",comment=conf_cid,reason="收尾后作废前序确认")
         f.receipt("6",stop=True); f.issue["labels"].append("loop:已结束")
         f.next(f.out(idle=True,patrol=False))
-        # Negative: if 4#1 had NOT been stopped before close, historical _d1 fails I4 at loop:已结束
+        # Negative: if 4#1 was NOT stopped before close (even if stopped later), historical _d1 fails I4 at loop:已结束
         g=self.fixture(); g.plan(["4"]); g.brief("4"); g.receipt("4",result="通过",stop=False)
-        g.add("close","close:1",result="完成"); g.issue["state"]="closed"; g.issue["labels"].append("loop:已结束")
-        self.bad("I4",lambda:g.next(g.out(idle=True,patrol=False)))
+        g.add("close","close:1",result="完成"); g.stopped("4")
+        g.issue["state"]="closed"; g.issue["labels"].append("loop:已结束")
+        err=self.bad("I4",lambda:g.next(g.out(idle=True,patrol=False)))
+        self.assertIn("主线会话",err.detail)
+        self.assertIn("尚未停止",err.detail)
 
     def test_B2_host_sessions_none_vs_empty_and_realtime_h6_on_close_complete(self):
         f=self.fixture()
@@ -3000,7 +3014,7 @@ class PR3CHardeningContract(unittest.TestCase):
         b1["branch"]="loopwork/o+repo-1-3.1-r1"
         f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b1,ensure_ascii=False)+" -->"
         f.receipt("3.1",1,stop=True); f.confirm("合并进基线","3.1",by="偏好",head="1"*40); f.merged("3.1",1,head="1"*40)
-        f.issue["prs"]["3.1#1"]["repo"]="o/repo"; f.issue["prs"]["3.1#1"]["base_branch"]="loop/o+repo-1-demo"
+        f.issue["prs"]["3.1#1"]["repo"]="o/repo"; f.issue["prs"]["3.1#1"]["base_branch"]="loop/o+repo-1-main"
         pre_prs={f.ref:{"3.1#1":dict(f.issue["prs"]["3.1#1"])}}
         f.plan(["3.1"],2,redo=["3.1"])
         b2=f.brief("3.1",2); b2["branch"]="loopwork/o+repo-1-3.1-r2"
@@ -3013,7 +3027,7 @@ class PR3CHardeningContract(unittest.TestCase):
         g=self.fixture(); g.plan(["3.1"]); gb1=g.brief("3.1",1); gb1["branch"]="loopwork/o+repo-1-3.1-r1"
         g.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(gb1,ensure_ascii=False)+" -->"
         g.receipt("3.1",1,status="卡住",stop=True)
-        g.issue["prs"]["3.1#1"]={"pr":"o/repo#11","repo":"o/repo","state":"open","merged":False,"head":"2"*40,"base_branch":"loop/o+repo-1-demo"}
+        g.issue["prs"]["3.1#1"]={"pr":"o/repo#11","repo":"o/repo","state":"open","merged":False,"head":"2"*40,"base_branch":"loop/o+repo-1-main"}
         g_pre={g.ref:{"3.1#1":dict(g.issue["prs"]["3.1#1"])}}
         g.plan(["3.1"],2,redo=["3.1"])
         gb2=g.brief("3.1",2); gb2["branch"]="loopwork/o+repo-1-3.1-r2"
@@ -3037,8 +3051,8 @@ class PR3CHardeningContract(unittest.TestCase):
         b2=f.brief("3.1",2); b2["branch"]="loopwork/o+repo-1-3.1-r2"
         f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b2,ensure_ascii=False)+" -->"
         f.receipt("3.1",2,status="卡住",stop=True)
-        f.issue["prs"]["3.1#1"]={"pr":"o/repo#11","repo":"o/repo","state":"open","merged":False,"head":"1"*40,"base_branch":"loop/o+repo-1-demo"}
-        f.issue["prs"]["3.1#2"]={"pr":"o/repo#12","repo":"o/repo","state":"open","merged":False,"head":"2"*40,"base_branch":"loop/o+repo-1-demo"}
+        f.issue["prs"]["3.1#1"]={"pr":"o/repo#11","repo":"o/repo","state":"open","merged":False,"head":"1"*40,"base_branch":"loop/o+repo-1-main"}
+        f.issue["prs"]["3.1#2"]={"pr":"o/repo#12","repo":"o/repo","state":"open","merged":False,"head":"2"*40,"base_branch":"loop/o+repo-1-main"}
         pre_prs={f.ref:{"3.1#1":dict(f.issue["prs"]["3.1#1"]),"3.1#2":dict(f.issue["prs"]["3.1#2"])}}
         f.plan(["3.1"],3,redo=["3.1"])
         b3=f.brief("3.1",3); b3["branch"]="loopwork/o+repo-1-3.1-r3"
@@ -3081,8 +3095,10 @@ class PR3CHardeningContract(unittest.TestCase):
                 rec=f.receipt("3.1")
                 self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
                                                        {"rc":rc,"written_records":[dict(rec,issue=f.ref),dict(rev1,issue=f.ref)]},"test"))
-                self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
-                                                       {"rc":rc,"written_records":[dict(rev1,issue=f.ref),dict(rev1,issue=f.ref)]},"test"))
+                f.issue["comments"].pop()  # remove rec so duplicate-key check isn't shadowed by delivered-session freeze
+                dup_err=self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                               {"rc":rc,"written_records":[dict(rev1,issue=f.ref),dict(rev1,issue=f.ref)]},"test"))
+                self.assertIn("单步写出重复 key",dup_err.detail)
                 # Negative 4: writing after pre-existing stopped freeze
                 f.stopped("3.1")
                 self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
@@ -3253,6 +3269,212 @@ class PR3CHardeningContract(unittest.TestCase):
         self.assertTrue(state.session_for("3.1",1).late_delivery)
         self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"],
                                                f.directory("3.1"),{"rc":0,"written_records":[dict(rev,issue=f.ref),dict(rec,issue=f.ref)]},"test"))
+
+    def test_R1_B1_nested_written_records_rc3_rc4_positive_and_negative(self):
+        for rc in (3,4):
+            with self.subTest(rc=rc):
+                f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
+                rev=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+                rev_cid=f.i
+                cmd=["loop","receipt","--brief",f"{f.ref}:brief:3.1#1"]
+                wd=f.directory("3.1")
+                nested_rev={"issue":f.ref,"comment_id":rev_cid,"author":OWNER,"record":dict(rev)}
+                # Positive: real nested structure {issue, comment_id, author, record} passes for rc=3 & rc=4
+                check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                  {"rc":rc,"written_records":[nested_rev],"body_changed_issues":[]},"test")
+                # Negative 1: unparseable/None inner record in nested entry -> rejected I5
+                bad_nested={"issue":f.ref,"comment_id":rev_cid+1,"author":OWNER,"record":None}
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[bad_nested]},"test"))
+                # Negative 2: wrong issue in outer wrapper -> rejected I5
+                cross_nested={"issue":"other/repo#9","comment_id":rev_cid,"author":OWNER,"record":dict(rev)}
+                self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[cross_nested]},"test"))
+                # Negative 3: writing after pre-existing stopped freeze with nested record -> rejected I4
+                f.stopped("3.1")
+                self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,
+                                                       {"rc":rc,"written_records":[nested_rev]},"test"))
+
+    def test_R1_B2_exact_baseline_exempts_other_issue_and_catches_repo_standalone_pr(self):
+        # 1) Open PR with same loop/ prefix pointing to ANOTHER issue's baseline stays open cleanly on reset: true
+        f=self.fixture(); f.plan(["3.1"])
+        b1=f.brief("3.1",1); b1["branch"]="loopwork/o+repo-1-3.1-r1"
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b1,ensure_ascii=False)+" -->"
+        f.receipt("3.1",1,status="卡住",stop=True)
+        other_issue_pr={"pr":"o/repo#101","repo":"o/repo","state":"open","merged":False,"head":"1"*40,
+                        "head_branch":b1["branch"],"base_branch":"loop/o+repo-2-main"}
+        same_prefix_other_base={"pr":"o/repo#102","repo":"o/repo","state":"open","merged":False,"head":"2"*40,
+                                "head_branch":b1["branch"],"base_branch":"loop/o+repo-1-main-other"}
+        f.issue["prs"]["3.1#1"]=dict(other_issue_pr)
+        pre_prs={f.ref:{"3.1#1":dict(other_issue_pr)},"__repo_prs__":{"o/repo":[dict(other_issue_pr),dict(same_prefix_other_base)]}}
+        post_prs={f.ref:{"3.1#1":dict(other_issue_pr)},"__repo_prs__":{"o/repo":[dict(other_issue_pr),dict(same_prefix_other_base)]}}
+        f.add("confirm","confirm:reset:3.1#1","3.1",1,decision="拒绝",reset=True)
+        b2=f.brief("3.1",2); b2["branch"]="loopwork/o+repo-1-3.1-r2"
+        f.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(b2,ensure_ascii=False)+" -->"
+        f.write(b2,["loop","brief","--action",f"open:{f.ref}:3.1#2"],f.directory(role="调度"),
+                {"pre_prs":pre_prs,"post_prs":post_prs})
+
+        # 2) Repo-level standalone PR (not in issue["prs"]) on old branch targeting THIS issue's baseline
+        # left open without warning MUST fail I5; closed or single-target warned passes!
+        g=self.fixture(); g.plan(["3.1"])
+        gb1=g.brief("3.1",1); gb1["branch"]="loopwork/o+repo-1-3.1-r1"
+        g.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(gb1,ensure_ascii=False)+" -->"
+        g.receipt("3.1",1,status="卡住",stop=True)
+        standalone_pr={"pr":"o/repo#202","repo":"o/repo","state":"open","merged":False,"head":"3"*40,
+                       "head_branch":gb1["branch"],"base_branch":"loop/o+repo-1-main"}
+        g.plan(["3.1"],2,redo=["3.1"])
+        gb2=g.brief("3.1",2); gb2["branch"]="loopwork/o+repo-1-3.1-r2"
+        g.issue["comments"][-1]["body"]="<!-- loop:v1 "+json.dumps(gb2,ensure_ascii=False)+" -->"
+        g_pre={g.ref:{},"__repo_prs__":{"o/repo":[dict(standalone_pr)]}}
+        g_post_open={g.ref:{},"__repo_prs__":{"o/repo":[dict(standalone_pr)]}}
+        self.bad("I5",lambda:g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                                     {"pre_prs":g_pre,"post_prs":g_post_open}))
+        g_post_closed={g.ref:{},"__repo_prs__":{"o/repo":[dict(standalone_pr,state="closed")]}}
+        g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                {"pre_prs":g_pre,"post_prs":g_post_closed})
+        g.write(gb2,["loop","brief","--action",f"open:{g.ref}:3.1#2"],g.directory(role="调度"),
+                {"pre_prs":g_pre,"post_prs":g_post_open,"obsolete_pr_close_warnings":[{"repo":"o/repo","pr":"o/repo#202","stage":"close"}]})
+
+    def test_R1_B3_committed_child_with_delivery_unknown_receipt_and_tamper_and_patrol_stop(self):
+        # 1) Committed child review + delivery_unknown unlanded receipt -> next waiting on 会话 & patrol BOTH pass!
+        f=self.fixture(); f.plan(["3.1"]); f.brief("3.1"); f.host("3.1"); pre_max=f.i
+        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); rev_cid=f.i
+        self._log_issue_comments(f)  # plan, brief, and review all committed & logged!
+        self._write_intent(
+            f,"3.1",1,pre_max=pre_max,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+            items={"review:3.1#1-r1":{"state":"committed","comment_id":rev_cid},"receipt:3.1#1":{"state":"delivery_unknown"}},
+        )
+        f.next(f.out(waiting=[f.wait("brief:3.1#1","会话","3.1")]))
+        check_after_write(f.data,f.home,OWNER,["loop","patrol"],f.directory(role="巡检"),{"rc":0},"test")
+
+        # 2) Tampering platform comment body for landed_unlogged child OR terminal receipt breaks semantic hash -> BOTH patrol (I1) & next (I4) reject!
+        g=self.fixture(); g.plan(["3.1"]); g.brief("3.1"); g.host("3.1"); g_pre=g.i
+        g._log_extra={}
+        self._log_issue_comments(g)  # plan + brief logged
+        g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); g_rev_cid=g.i
+        self._write_intent(
+            g,"3.1",1,pre_max=g_pre,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+            items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":g_rev_cid},"receipt:3.1#1":{"state":"unsent"}},
+        )
+        # Valid first
+        g.next(f.out(waiting=[g.wait("brief:3.1#1","会话","3.1")]))
+        check_after_write(g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test")
+        # Tamper human body of g_rev_cid on platform -> semantic hash mismatch!
+        orig_body=g.issue["comments"][g_rev_cid-1]["body"]
+        g.issue["comments"][g_rev_cid-1]["body"]="被篡改正文\n"+orig_body
+        self.bad("I4",lambda:g.next(g.out(waiting=[g.wait("brief:3.1#1","会话","3.1")])))
+        self.bad("I1",lambda:check_after_write(g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test"))
+        # Restore body, and also test tampering a landed_unlogged terminal receipt
+        g.issue["comments"][g_rev_cid-1]["body"]=orig_body
+        g.receipt("3.1"); g_rec_cid=g.i
+        self._write_intent(
+            g,"3.1",1,pre_max=g_pre,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+            items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":g_rev_cid},"receipt:3.1#1":{"state":"landed_unlogged","comment_id":g_rec_cid}},
+        )
+        g.next(g.out(waiting=[g.wait("brief:3.1#1","会话","3.1")]))
+        check_after_write(g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test")
+        g.issue["comments"][g_rec_cid-1]["body"]="篡改回执\n"+g.issue["comments"][g_rec_cid-1]["body"]
+        self.bad("I1",lambda:g.next(g.out(waiting=[g.wait("brief:3.1#1","会话","3.1")])))
+        self.bad("I1",lambda:check_after_write(g.data,g.home,OWNER,["loop","patrol"],g.directory(role="巡检"),{"rc":0},"test"))
+
+        # 3) Patrol recorded 上下文过长 -> patrol MUST NOT exempt landed_unlogged via trusted_inflight (fails I1 without 对账不符)!
+        h=self.fixture(); h.plan(["3.1"]); h.brief("3.1"); h.host("3.1"); h_pre=h.i
+        h.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); h_rev_cid=h.i
+        self._write_intent(
+            h,"3.1",1,pre_max=h_pre,planned_keys=["review:3.1#1-r1","receipt:3.1#1"],
+            items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":h_rev_cid},"receipt:3.1#1":{"state":"unsent"}},
+        )
+        h.patrol("3.1",finding="上下文过长")
+        # Log plan, brief, and patrol (leaving h_rev_cid unlogged)
+        for c in h.issue["comments"]:
+            if c["id"]!=h_rev_cid:
+                pass
+        # Write logs for everything except h_rev_cid
+        self._log_issue_comments(h)
+        h_log_lines=[line for line in (h.home/"write-log.jsonl").read_text(encoding="utf-8").splitlines()
+                     if json.loads(line)["comment_id"]!=h_rev_cid]
+        (h.home/"write-log.jsonl").write_text("\n".join(h_log_lines)+"\n",encoding="utf-8")
+        self.bad("I1",lambda:check_after_write(h.data,h.home,OWNER,["loop","patrol"],h.directory(role="巡检"),{"rc":0},"test"))
+
+    def test_R1_B4_check_after_next_late_duplicate_delivery_positive_and_negative(self):
+        # Simulate fault 5: resend succeeded -> receipt + stopped -> original late duplicate lands AFTER stopped
+        for late_kind in ("review","receipt"):
+            with self.subTest(late_kind=late_kind):
+                f=self.fixture(); f.plan(["3.1","4"],confirm={"合并进基线":"关"})
+                f.brief("3.1"); pre_max=f.i
+                rev_pri=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); rev_pri_cid=f.i
+                rec_pri=f.receipt("3.1"); rec_pri_cid=f.i
+                f.stopped("3.1")
+                f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
+                if late_kind=="review":
+                    f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True}); dup_cid=f.i
+                    pri_cid=rev_pri_cid
+                    sem_key="review:3.1#1-r1"
+                else:
+                    f.receipt("3.1"); dup_cid=f.i
+                    pri_cid=rec_pri_cid
+                    sem_key="receipt:3.1#1"
+                pri_comment=next(c for c in f.issue["comments"] if c["id"]==pri_cid)
+                sem_hash=checker._comment_semantic_hash(pri_comment)
+                extra={
+                    pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"},
+                    dup_cid:{"duplicate_delivery":True,"primary_comment_id":pri_cid,"semantic_hash":sem_hash},
+                }
+                self._log_issue_comments(f,extra_by_cid=extra)
+                # Positive: verified bound late duplicate does NOT block check_after_next opening stage 4!
+                f.next(f.out([f.action("4")]))
+
+                # Negative 1: missing primary_comment_id binding in write-log.jsonl -> check_after_next blocks with A1!
+                bad_extra_no_bind={
+                    pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"},
+                    dup_cid:{"duplicate_delivery":True,"semantic_hash":sem_hash},
+                }
+                self._log_issue_comments(f,extra_by_cid=bad_extra_no_bind)
+                self.bad("A1",lambda:f.next(f.out([f.action("4")])))
+
+                # Negative 2: unbound (no duplicate_delivery: true) -> blocks with A1!
+                self._log_issue_comments(f,extra_by_cid={
+                    pri_cid:{"semantic_hash":sem_hash,"pre_write_max_comment_id":pre_max,"brief_key":f"{f.ref}:brief:3.1#1"},
+                })
+                self.bad("A1",lambda:f.next(f.out([f.action("4")])))
+
+                # Negative 3: semantically tampered duplicate (even with matching log digest & primary_comment_id) -> blocks with A1!
+                dup_idx=next(i for i,c in enumerate(f.issue["comments"]) if c["id"]==dup_cid)
+                f.issue["comments"][dup_idx]["body"]="篡改文本\n"+f.issue["comments"][dup_idx]["body"]
+                self._log_issue_comments(f,extra_by_cid=extra)
+                self.bad("A1",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R1_B5_intent_recovery_tightening_and_truncated_utf8_log_tolerance(self):
+        # 1) Tightened rc=0 intent-cleanup recovery in _check_i5
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); pre_max=f.i
+        rec=f.receipt("1",stop=True); rec_cid=f.i-1
+        self._log_issue_comments(f)
+        _,intent=self._write_intent(f,"1",1,pre_max=pre_max,planned_keys=["receipt:1#1"],
+                                    items={"receipt:1#1":{"state":"landed_unlogged","comment_id":rec_cid}})
+        pre_intents={"1-1.json":intent}
+        self._clear_intents(f)
+        cmd=["loop","receipt","--brief",f"{f.ref}:brief:1#1"]
+        # Body changed (body_changed_issues) -> MUST fail I4!
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                                               {"rc":0,"written_records":[],"pre_intents":pre_intents,"body_changed_issues":[f.ref],"stdout":json.dumps({"key":"receipt:1#1"})},"test"))
+        # Fake status: 已存在 inside stdout JSON OR tab-separated stdout -> MUST fail I4!
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                                               {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"status":"已存在","key":"receipt:1#1"})},"test"))
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                                               {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":"receipt:1#1\t已存在\thttps://fake.git/1"},"test"))
+        # Unexpected log_delta during rc=0 recovery -> MUST fail I4!
+        self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                                               {"rc":0,"written_records":[],"pre_intents":pre_intents,"log_delta":[{"op":"removed","entry":{}}],"stdout":json.dumps({"key":"receipt:1#1"})},"test"))
+
+        # 2) _write_log_entries tolerates truncated half multi-byte UTF-8 Chinese character at EOF without crashing
+        log_path=f.home/"write-log.jsonl"
+        orig_bytes=log_path.read_bytes()
+        truncated_utf8='{"issue":"o/repo#1","comment_id":99,"kind":"开'.encode("utf-8")[:-1]
+        log_path.write_bytes(orig_bytes+truncated_utf8)
+        entries=checker._write_log_entries(f.home)
+        self.assertEqual(len(entries),len(f.issue["comments"]))
+        check_after_write(f.data,f.home,OWNER,cmd,f.directory("1"),
+                          {"rc":0,"written_records":[],"pre_intents":pre_intents,"stdout":json.dumps({"key":"receipt:1#1"})},"test")
 
 
 if __name__ == "__main__":

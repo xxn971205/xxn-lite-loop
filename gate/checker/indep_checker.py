@@ -122,9 +122,10 @@ def _has_host_sessions(store):
     return _host_sessions(store) is not None
 
 class _Issue:
-    def __init__(self, issue_ref, issue, owner, _history_cache=None, exclude_comment_ids=None, inflight_cids=None):
+    def __init__(self, issue_ref, issue, owner, _history_cache=None, exclude_comment_ids=None, inflight_cids=None, write_log_entries=None):
         self.ref,self.issue,self.owner=issue_ref,issue,owner
         self._history_cache={} if _history_cache is None else _history_cache
+        self._write_log_entries=list(write_log_entries) if write_log_entries else []
         exclude_ids={int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
         inflight_ids={int(x) for x in inflight_cids} if inflight_cids else set()
         raw,malformed=[],[]
@@ -143,6 +144,8 @@ class _Issue:
         self.raw_records=sorted(raw,key=lambda r:r["_id"])
         voids={str(r.get("comment")) for r in raw if r.get("kind")=="void" and r.get("by")=="搭档"}
         self.corrupt=[n for n in malformed if str(n) not in voids]
+        has_issue_log=any(_log_issue(e)==self.ref for e in self._write_log_entries)
+        verified_dups=_verified_duplicate_cids(self.ref,self.issue,self.raw_records,voids,self._write_log_entries) if has_issue_log else set()
         self.records=[]; self.observed={}; seen=set(); briefs={}; frozen={}
         for rec in sorted(raw,key=lambda r:r["_id"]):
             if str(rec["_id"]) in voids: continue
@@ -154,6 +157,8 @@ class _Issue:
                      (kind=="problem" and role=="搭档" and
                       (rec.get("triage")!="修" or rec.get("state")!="待修")))
             if isinstance(key,str): self.observed.setdefault(key,[]).append(rec)
+            if rec["_id"] in verified_dups and not invalid:
+                continue
             unit,attempt=_unit_attempt(rec)
             if kind=="stopped":
                 brief=f"brief:{unit}#{attempt}"
@@ -169,6 +174,9 @@ class _Issue:
                     not any(_same_ref(ref,brief,self.ref) for ref in _refs(rec)))
             if (role in _UNIT_ROLES and unit and attempt and
                 (unit,attempt) in frozen):
+                invalid=True
+            if (has_issue_log and role in _UNIT_ROLES and isinstance(key,str) and key in seen and
+                rec["_id"] not in inflight_ids):
                 invalid=True
             if unit and not _valid_unit(unit): invalid=True
             if kind=="problem" and not _valid_pid(rec.get("pid")): invalid=True
@@ -267,7 +275,7 @@ class _Issue:
                         issue["prs"][key].update(state="open",merged=False)
                 else:
                     issue["merged_prs"][key]=info
-            self._history_cache[cache_key]=_Issue(self.ref,issue,self.owner,self._history_cache)
+            self._history_cache[cache_key]=_Issue(self.ref,issue,self.owner,self._history_cache,write_log_entries=self._write_log_entries)
         return self._history_cache[cache_key]
 
 def _tier_plan_allowed(state,prev_tier,plan,until=None):
@@ -1618,10 +1626,11 @@ def _check_capacity(states,out,config,step,issue_filter=None):
 def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None):
     cfg=_load_config(store,config)
     intents=_load_disk_intents(home)
+    entries=_write_log_entries(home)
     all_states={}
     for ref,issue in _issues(store,owner):
-        inflight_cids,inflight_briefs=_trusted_inflight_info(ref,issue,owner,intents,cfg)
-        st=_Issue(ref,issue,owner,inflight_cids=inflight_cids)
+        inflight_cids,inflight_briefs=_trusted_inflight_info(ref,issue,owner,intents,cfg,write_log_entries=entries)
+        st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries)
         st.inflight_briefs=inflight_briefs
         all_states[ref]=st
     wanted={ref for ref,_ in _issues(store,owner,issue_filter)}
@@ -1662,6 +1671,18 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
     _check_i4(states,next_out,step); _check_scan_scope(states,next_out,step)
     _check_lost_recovery(states,next_out,step); _check_late_recovery(states,next_out,step); _check_i2(states,next_out,step)
     _check_known_exits(states,next_out,step)
+def _unpack_observed_record(entry):
+    if not isinstance(entry, dict):
+        return entry
+    inner = entry.get("record")
+    if isinstance(inner, dict):
+        merged = dict(inner)
+        for field in ("issue", "issue_ref", "comment_id", "author"):
+            if entry.get(field) is not None:
+                merged[field] = entry[field]
+        return merged
+    return entry
+
 def _result_records(result):
     found = []
     def visit(obj):
@@ -1670,7 +1691,10 @@ def _result_records(result):
                 found.append(obj)
             for name in ("record", "records", "written", "written_records", "result", "stdout"):
                 if name in obj:
-                    visit(obj[name])
+                    if name == "record" and isinstance(obj.get("record"), dict):
+                        visit(_unpack_observed_record(obj))
+                    else:
+                        visit(obj[name])
         elif isinstance(obj, list):
             for item in obj:
                 visit(item)
@@ -1823,6 +1847,9 @@ def _repo_from_dir(name):
 
 
 def _record_state(store, owner, record, argv):
+    record = _unpack_observed_record(record)
+    if not isinstance(record, dict):
+        return None, record
     issue_ref = record.get("issue") or record.get("issue_ref") or _arg_value(argv, "--issue")
     if not issue_ref:
         brief = _arg_value(argv, "--brief")
@@ -1830,12 +1857,17 @@ def _record_state(store, owner, record, argv):
             issue_ref = brief.split(":", 1)[0]
     if not issue_ref:
         issue_ref = _key_issue(_arg_value(argv, "--action"))
+    cid = record.get("comment_id") if record.get("comment_id") is not None else record.get("_id")
     for ref, issue in _issues(store, owner, issue_ref):
         if issue_ref and ref != issue_ref:
             continue
         state = _Issue(ref, issue, owner)
         existing = state.record(record.get("key"))
         observed = state.observed.get(record.get("key"), [])
+        if cid is not None and observed:
+            matched = next((r for r in observed if r.get("_id") == cid), None)
+            if matched is not None:
+                return state, matched
         if observed and (not existing or observed[-1]["_id"]>existing["_id"]):
             return state, observed[-1]
         if existing:
@@ -1870,6 +1902,14 @@ def _comment_semantic_signature(comment):
     human=_BLOCK.sub("",body).strip()
     clean_rec={k:v for k,v in rec.items() if k not in {"at","_id"}}
     return human,clean_rec
+
+def _comment_semantic_hash(comment):
+    sig=_comment_semantic_signature(comment)
+    if sig is None:
+        return None
+    human,clean_rec=sig
+    payload=json.dumps({"body":human,"record":clean_rec},ensure_ascii=False,sort_keys=True,separators=(",",":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 def _parse_iso_datetime(value):
     if not isinstance(value,str) or not value.strip():
@@ -1972,9 +2012,10 @@ def _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config=None,now=
             return False
     return True
 
-def _trusted_inflight_info(issue_ref,issue_dict,owner,intents,config=None,now=None,*,check_clean_base=True):
+def _evaluate_trusted_inflight(issue_ref,issue_dict,owner,intents,config=None,now=None,*,check_clean_base=True,write_log_entries=None):
     inflight_cids=set()
     inflight_briefs=set()
+    reconcile_cids=set()
     for intent in intents:
         if not _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config,now):
             continue
@@ -1982,19 +2023,26 @@ def _trusted_inflight_info(issue_ref,issue_dict,owner,intents,config=None,now=No
         attempt=intent["attempt"]
         pre_max=intent["pre_write_max_comment_id"]
         planned_keys=set(intent["planned_keys"])
+        planned_hashes=intent["planned_semantic_hashes"]
         items=intent["items"]
         brief_key=f"brief:{unit}#{attempt}"
-        candidate_partial_cids=set()
-        candidate_all_cids=set()
-        bundle_all_cids=set()
         has_pending_item=any(
             isinstance(items.get(k),dict) and items[k].get("state") in {"unsent","not_delivered","delivery_unknown","landed_unlogged"}
             for k in planned_keys
         )
+        if not has_pending_item:
+            continue
+        candidate_partial_cids=set()
+        candidate_all_cids=set()
+        candidate_reconcile_cids=set()
+        bundle_all_cids=set()
+        comments_by_cid={}
+        tampered=False
         for c in issue_dict.get("comments",[]):
             cid=c.get("id")
             if not isinstance(cid,int) or cid<=pre_max or c.get("author")!=owner:
                 continue
+            comments_by_cid[cid]=c
             rec=_parse_comment_record_dict(c)
             if not rec:
                 continue
@@ -2003,65 +2051,68 @@ def _trusted_inflight_info(issue_ref,issue_dict,owner,intents,config=None,now=No
                 continue
             if rec.get("kind") in {"design","review","problem"} and not any(_same_ref(ref,brief_key,issue_ref) for ref in _refs(rec)):
                 continue
+            actual_sem=_comment_semantic_hash(c)
+            if not actual_sem or actual_sem!=planned_hashes.get(key):
+                tampered=True
+                break
             bundle_all_cids.add(cid)
             item=items.get(key)
-            if not isinstance(item,dict) or item.get("state") not in {"delivery_unknown","landed_unlogged"}:
+            if not isinstance(item,dict):
                 continue
-            if item.get("state")=="landed_unlogged" and item.get("comment_id") is not None:
-                if item.get("comment_id")!=cid:
-                    continue
+            istate=item.get("state")
+            if istate not in {"delivery_unknown","landed_unlogged","committed"}:
+                continue
+            if istate in {"landed_unlogged","committed"} and item.get("comment_id") is not None and item.get("comment_id")!=cid:
+                continue
             if rec.get("kind") in {"design","review","problem"}:
                 candidate_partial_cids.add(cid)
             candidate_all_cids.add(cid)
+            if istate in {"delivery_unknown","landed_unlogged"}:
+                candidate_reconcile_cids.add(str(cid))
+        if not tampered:
+            for k in planned_keys:
+                item=items.get(k)
+                if isinstance(item,dict) and item.get("comment_id") is not None:
+                    expected_cid=item["comment_id"]
+                    if expected_cid in comments_by_cid and expected_cid not in bundle_all_cids:
+                        tampered=True
+                        break
+        if tampered:
+            continue
         if check_clean_base and (candidate_all_cids or has_pending_item):
-            base_state=_Issue(issue_ref,issue_dict,owner,exclude_comment_ids=bundle_all_cids)
+            base_state=_Issue(issue_ref,issue_dict,owner,exclude_comment_ids=bundle_all_cids,write_log_entries=write_log_entries)
             if base_state.corrupt:
                 continue
             sess=base_state.session_for(unit,attempt)
             if not sess or _exit_reason(base_state,sess):
                 continue
         inflight_cids.update(candidate_partial_cids)
-        if candidate_all_cids or has_pending_item:
-            inflight_briefs.add(brief_key)
+        inflight_briefs.add(brief_key)
+        reconcile_cids.update(candidate_reconcile_cids)
+    return inflight_cids,inflight_briefs,reconcile_cids
+
+def _trusted_inflight_info(issue_ref,issue_dict,owner,intents,config=None,now=None,*,check_clean_base=True,write_log_entries=None):
+    inflight_cids,inflight_briefs,_=_evaluate_trusted_inflight(
+        issue_ref,issue_dict,owner,intents,config,now,check_clean_base=check_clean_base,write_log_entries=write_log_entries
+    )
     return inflight_cids,inflight_briefs
 
 def _trusted_inflight_reconcile_cids(state,intents,config=None,now=None):
-    covered=set()
-    for intent in intents:
-        if not _is_valid_inflight_intent(intent,state.ref,state.issue,state.owner,config,now):
-            continue
-        unit=str(intent["unit"])
-        attempt=intent["attempt"]
-        pre_max=intent["pre_write_max_comment_id"]
-        planned_keys=set(intent["planned_keys"])
-        items=intent["items"]
-        brief_key=f"brief:{unit}#{attempt}"
-        for c in state.issue.get("comments",[]):
-            cid=c.get("id")
-            if not isinstance(cid,int) or cid<=pre_max or c.get("author")!=state.owner:
-                continue
-            rec=_parse_comment_record_dict(c)
-            if not rec:
-                continue
-            key=rec.get("key")
-            if key not in planned_keys or _unit_attempt(rec)!=(unit,attempt):
-                continue
-            item=items.get(key)
-            if not isinstance(item,dict) or item.get("state") not in {"delivery_unknown","landed_unlogged"}:
-                continue
-            if item.get("state")=="landed_unlogged" and item.get("comment_id") is not None:
-                if item.get("comment_id")!=cid:
-                    continue
-            if rec.get("kind") in {"design","review","problem"} and not any(_same_ref(ref,brief_key,state.ref) for ref in _refs(rec)):
-                continue
-            covered.add(str(cid))
-    return covered
+    _,_,reconcile_cids=_evaluate_trusted_inflight(
+        state.ref,state.issue,state.owner,intents,config,now,check_clean_base=True,write_log_entries=state._write_log_entries
+    )
+    return reconcile_cids
 
 def _entry_digest(entry):
     return entry.get("digest") or entry.get("body_sha256") or entry.get("sha256") or entry.get("body_hash") or entry.get("hash")
 
-def _verify_duplicate_comment_against_logs(state,entries,cid_str,comments):
-    issue_entries=[e for e in entries if _log_issue(e)==state.ref]
+def _is_verified_duplicate_comment(issue_ref,issue_dict,entries,cid_str,comments=None,voids=None):
+    if comments is None:
+        comments={str(c.get("id")):c for c in issue_dict.get("comments",[]) if c.get("id") is not None}
+    voids=voids or set()
+    if cid_str in voids:
+        return False
+    issue_entries=[e for e in entries if _log_issue(e)==issue_ref]
     dup_comment=comments.get(cid_str)
     if not dup_comment or not isinstance(dup_comment.get("body"),str):
         return False
@@ -2076,12 +2127,15 @@ def _verify_duplicate_comment_against_logs(state,entries,cid_str,comments):
     dup_sig=_comment_semantic_signature(dup_comment)
     if dup_sig is None:
         return False
-    cid_int=int(cid_str)
+    try:
+        cid_int=int(cid_str)
+    except (TypeError,ValueError):
+        return False
     for primary_entry in issue_entries:
         if primary_entry.get("key")!=key or primary_entry.get("duplicate_delivery") is True:
             continue
         pcid=primary_entry.get("comment_id")
-        if pcid is None or str(pcid)==cid_str:
+        if pcid is None or str(pcid)==cid_str or str(pcid) in voids:
             continue
         pcomment=comments.get(str(pcid))
         if not pcomment or not isinstance(pcomment.get("body"),str):
@@ -2098,10 +2152,29 @@ def _verify_duplicate_comment_against_logs(state,entries,cid_str,comments):
         if _comment_semantic_signature(pcomment)!=dup_sig:
             continue
         if any((de.get("semantic_hash") is None or de.get("semantic_hash")==sem_hash) and
-               (de.get("primary_comment_id") is None or str(de.get("primary_comment_id"))==str(pcid))
+               de.get("primary_comment_id") is not None and str(de.get("primary_comment_id"))==str(pcid)
                for de in dup_entries):
             return True
     return False
+
+def _verified_duplicate_cids(issue_ref,issue_dict,raw_records,voids,entries):
+    key_counts=Counter(r.get("key") for r in raw_records if str(r.get("_id")) not in voids and isinstance(r.get("key"),str))
+    dup_keys={k for k,cnt in key_counts.items() if cnt>1}
+    if not dup_keys:
+        return set()
+    comments={str(c.get("id")):c for c in issue_dict.get("comments",[]) if c.get("id") is not None}
+    verified=set()
+    for r in raw_records:
+        cid=r.get("_id")
+        if str(cid) in voids or r.get("key") not in dup_keys:
+            continue
+        if _is_verified_duplicate_comment(issue_ref,issue_dict,entries,str(cid),comments,voids):
+            verified.add(int(cid))
+    return verified
+
+def _verify_duplicate_comment_against_logs(state,entries,cid_str,comments):
+    voids={str(r.get("comment")) for r in state.raw_records if r.get("kind")=="void" and r.get("by")=="搭档"}
+    return _is_verified_duplicate_comment(state.ref,state.issue,entries,cid_str,comments,voids)
 
 def _verify_duplicate_deliveries(state,entries,unit,attempt,step):
     comments={str(c.get("id")):c for c in state.issue.get("comments",[]) if c.get("id") is not None}
@@ -2169,6 +2242,41 @@ def _issue_prs_from_snapshot(snapshot,issue_ref):
         return snapshot
     return {}
 
+def _expected_baseline_branch(state):
+    repo=state.issue.get("repo")
+    number=state.issue.get("number")
+    if (not repo or number is None) and isinstance(state.ref,str):
+        sep="#" if "#" in state.ref else "!" if "!" in state.ref else None
+        if sep:
+            repo,number=state.ref.rsplit(sep,1)
+    if repo and number is not None:
+        return f"loop/{str(repo).replace('/','+')}-{number}-main"
+    return None
+
+def _repo_prs_from_snapshot(snapshot,repo):
+    if not isinstance(snapshot,dict):
+        return []
+    out=[]
+    for key in ("__repo_prs__","repo_prs"):
+        container=snapshot.get(key)
+        if isinstance(container,dict) and isinstance(container.get(repo),list):
+            out.extend(p for p in container[repo] if isinstance(p,dict))
+    if isinstance(snapshot.get(repo),list):
+        out.extend(p for p in snapshot[repo] if isinstance(p,dict))
+    return out
+
+def _has_status_existing(result,payload=None):
+    if isinstance(result,dict):
+        if result.get("status")=="已存在" or result.get("dedup") is True:
+            return True
+        stdout=result.get("stdout")
+        if isinstance(stdout,str) and "\t已存在" in stdout:
+            return True
+    if isinstance(payload,dict):
+        if payload.get("status")=="已存在" or payload.get("dedup") is True:
+            return True
+    return False
+
 def _obsolete_pr_warnings(result,payload):
     warnings=[]
     for src in (result,payload):
@@ -2205,8 +2313,10 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
             _fail("I5",step,f"单元目录不属于需求 {requested}")
         own_session=None
         entries=_write_log_entries(home)
-        written_list=result["written_records"] if isinstance(result,dict) and "written_records" in result else records
+        raw_written=result["written_records"] if isinstance(result,dict) and isinstance(result.get("written_records"),list) else records
+        written_list=[_unpack_observed_record(r) for r in raw_written if isinstance(r,dict)]
         written_keys={r.get("key") for r in written_list if isinstance(r,dict)}
+        payload_i5=_parse_stdout_json(result)
         pre_intents=_normalize_intents(result.get("pre_intents")) if isinstance(result,dict) else []
         disk_intents=_load_disk_intents(home)
         for ref,issue in _issues(store,owner):
@@ -2222,16 +2332,18 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
                 keys={r.get("key") for r in records}
                 terminal=session.stop or session.delivery
                 duplicate=terminal and len(state.observed.get(terminal["key"],[]))>1
+                status_existing=_has_status_existing(result,payload_i5)
                 already=terminal and (terminal["kind"]=="stopped" or terminal["key"] not in keys or
-                         duplicate or (isinstance(result,dict) and result.get("status")=="已存在"))
+                         duplicate or status_existing)
                 if already:
                     recovered=False
-                    if command_name=="receipt" and (not isinstance(result,dict) or result.get("status")!="已存在"):
+                    if command_name=="receipt" and not status_existing:
                         pre_matched=_matching_intent_in(pre_intents,state.ref,session.unit,session.attempt)
                         post_matched=_matching_intent_in(disk_intents,state.ref,session.unit,session.attempt)
                         comments_map={str(c.get("id")):c for c in state.issue.get("comments",[]) if c.get("id") is not None}
                         delivery=session.delivery
                         delivery_logged=False
+                        dc=None
                         if delivery is not None:
                             dc=comments_map.get(str(delivery["_id"]))
                             if dc and isinstance(dc.get("body"),str):
@@ -2240,12 +2352,27 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step):
                                     _log_issue(e)==state.ref and str(e.get("comment_id"))==str(delivery["_id"]) and _entry_digest(e)==ddigest
                                     for e in entries
                                 )
-                        # Legal Recovery 1: already-logged terminal receipt, clean intent, zero new comments
-                        if pre_matched and not post_matched and not written_list and delivery_logged:
+                        has_log_delta=bool(result.get("log_delta")) if isinstance(result,dict) else False
+                        has_body_delta=_reported_body_changed(result)
+                        valid_recovery_output=True
+                        if isinstance(result,dict) and isinstance(result.get("stdout"),str):
+                            if "\t已失效" in result["stdout"]:
+                                valid_recovery_output=False
+                        if isinstance(payload_i5,dict):
+                            if "key" in payload_i5 and (delivery is None or payload_i5.get("key")!=delivery["key"]):
+                                valid_recovery_output=False
+                            if "url" in payload_i5 and isinstance(dc,dict) and dc.get("url") and payload_i5.get("url")!=dc.get("url"):
+                                valid_recovery_output=False
+                            if payload_i5.get("status") in {"已存在","已失效","跳过"}:
+                                valid_recovery_output=False
+                        # Legal Recovery 1: already-logged terminal receipt, clean intent, zero new comments/body/log changes
+                        if (pre_matched and not post_matched and not written_list and delivery_logged and
+                                not has_body_delta and not has_log_delta and valid_recovery_output and
+                                delivery is not None and any(delivery["key"] in (m.get("planned_keys") or []) for m in pre_matched)):
                             recovered=True
                         # Legal Recovery 2: verified duplicate_delivery (either written terminal this step or recovered with pre-intent)
-                        elif duplicate and session.stop is None and delivery_logged:
-                            if terminal["key"] in written_keys or (pre_matched and not post_matched):
+                        elif duplicate and session.stop is None and delivery_logged and not has_body_delta:
+                            if terminal["key"] in written_keys or (pre_matched and not post_matched and not has_log_delta):
                                 recovered=True
                     if not recovered:
                         _fail("I4",step,f"{ref}:{session.key} 已交回或结束，单元会话不能再写入")
@@ -2454,7 +2581,7 @@ def _reported_body_changed(result):
         except (ValueError,TypeError): return False
     if isinstance(result,list): return any(_reported_body_changed(item) for item in result)
     if not isinstance(result,dict): return False
-    return bool(result.get("body_changed")) or any(
+    return bool(result.get("body_changed") or result.get("body_changed_issues")) or any(
         _reported_body_changed(result.get(key)) for key in ("result","stdout"))
 
 def _check_write_transitions(store, owner, argv, records, result, step):
@@ -2563,7 +2690,8 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                     pre_issue_prs=_issue_prs_from_snapshot(pre_prs,state.ref)
                     post_issue_prs=_issue_prs_from_snapshot(post_prs,state.ref)
                     warnings=_obsolete_pr_warnings(result,payload)
-                    default_repo=state.ref.rsplit("#",1)[0]
+                    default_repo=state.issue.get("repo") or (state.ref.rsplit("#",1)[0] if "#" in state.ref else state.ref.rsplit("!",1)[0])
+                    expected_base=_expected_baseline_branch(state)
                     older_sessions=[
                         s for s in prev_sessions
                         if (s.brief.get("branch") and s.brief.get("branch")!=new_branch)
@@ -2572,17 +2700,51 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                     grouped={}
                     for s in older_sessions:
                         ua=f"{unit}#{s.attempt}"
+                        plan_s=state.effective_plan(s.brief["_id"])
+                        stage_repo=next(
+                            (str(st.get("repo")) for st in (plan_s or {}).get("stages",[])
+                             if isinstance(st,dict) and str(st.get("id"))==s.unit and st.get("repo")),
+                            None,
+                        )
+                        target_repo=str(stage_repo or s.brief.get("repo") or default_repo)
+                        known_pr_id=(state.issue.get("merged_prs",{}).get(ua) or {}).get("pr")
+                        if not known_pr_id:
+                            for r in state.records:
+                                if r["_id"]>=rec["_id"]:
+                                    continue
+                                if _unit_attempt(r)!=(unit,s.attempt):
+                                    continue
+                                if r.get("kind")=="confirm" and ("合并进基线" in str(r.get("key") or "") or r.get("topic")=="合并进基线" or r.get("node")=="合并进基线"):
+                                    if r.get("pr"):
+                                        known_pr_id=r["pr"]
+                                elif r.get("kind")=="merge" and r.get("pr"):
+                                    known_pr_id=r["pr"]
                         pr_obj=pre_issue_prs.get(ua)
-                        if not isinstance(pr_obj,dict) or pr_obj.get("error"):
-                            continue
-                        pid=pr_obj.get("pr") or pr_obj.get("id") or pr_obj.get("number")
-                        if pid is None:
-                            continue
-                        repo=str(pr_obj.get("repo") or default_repo)
-                        gkey=(repo,str(pid))
-                        grp=grouped.setdefault(gkey,{"uas":set(),"pre_objs":[]})
-                        grp["uas"].add(ua)
-                        grp["pre_objs"].append(pr_obj)
+                        if isinstance(pr_obj,dict) and not pr_obj.get("error"):
+                            pid=pr_obj.get("pr") or pr_obj.get("id") or pr_obj.get("number")
+                            if pid is not None:
+                                repo=str(pr_obj.get("repo") or target_repo)
+                                gkey=(repo,str(pid))
+                                grp=grouped.setdefault(gkey,{"uas":set(),"pre_objs":[],"from_repo_only":False})
+                                grp["uas"].add(ua)
+                                grp["pre_objs"].append(pr_obj)
+                        old_branch=s.brief.get("branch")
+                        if not known_pr_id and old_branch and expected_base:
+                            for rp in _repo_prs_from_snapshot(pre_prs,target_repo):
+                                if rp.get("error"):
+                                    continue
+                                rp_branch=rp.get("head_branch") or rp.get("branch")
+                                if rp_branch!=old_branch or rp.get("base_branch")!=expected_base:
+                                    continue
+                                rp_pid=rp.get("pr") or rp.get("id") or rp.get("number")
+                                if rp_pid is None:
+                                    continue
+                                rp_repo=str(rp.get("repo") or target_repo)
+                                gkey=(rp_repo,str(rp_pid))
+                                grp=grouped.setdefault(gkey,{"uas":set(),"pre_objs":[],"from_repo_only":True})
+                                grp["uas"].add(ua)
+                                if rp not in grp["pre_objs"]:
+                                    grp["pre_objs"].append(rp)
                     for (repo,pid_str),grp in grouped.items():
                         uas=grp["uas"]
                         pre_objs=grp["pre_objs"]
@@ -2593,6 +2755,10 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                                 or (k in uas and p.get("pr") is None and p.get("id") is None and p.get("number") is None)
                             )
                         ]
+                        post_matches.extend(
+                            p for p in _repo_prs_from_snapshot(post_prs,repo)
+                            if (str(p.get("repo") or repo),str(p.get("pr") or p.get("id") or p.get("number")))==(repo,pid_str)
+                        )
                         was_merged=any(p.get("state")=="merged" or p.get("merged") is True for p in pre_objs)
                         if was_merged:
                             if not post_matches or any(p.get("state")!="merged" or p.get("merged") is not True for p in post_matches):
@@ -2603,8 +2769,8 @@ def _check_write_transitions(store, owner, argv, records, result, step):
                             continue
                         has_base=any("base_branch" in p and p.get("base_branch") is not None for p in pre_objs)
                         if has_base:
-                            targets_baseline=any(
-                                isinstance(p.get("base_branch"),str) and p["base_branch"].startswith("loop/")
+                            targets_baseline=bool(expected_base) and any(
+                                p.get("base_branch")==expected_base
                                 for p in pre_objs
                             )
                             if not targets_baseline:
@@ -2729,7 +2895,7 @@ def _reported_mutations(result):
         except (ValueError,TypeError): return False
     if isinstance(result,list): return any(_reported_mutations(item) for item in result)
     if not isinstance(result,dict): return False
-    if result.get("body_changed"): return True
+    if result.get("body_changed") or result.get("body_changed_issues"): return True
     for key in ("records","written_records","written"):
         if result.get(key): return True
     if _result_records(result): return True
@@ -2740,12 +2906,20 @@ def _write_log_entries(home):
     if not normalized or (normalized[0]=="windows")!=(os.name=="nt"): return []
     path=Path(normalized[1])/"write-log.jsonl"
     if not path.is_file(): return []
+    try:
+        raw_bytes=path.read_bytes()
+    except OSError:
+        return []
     entries=[]
-    with path.open(encoding="utf-8") as log:
-        for line in log:
-            try: entry=json.loads(line)
-            except (ValueError,TypeError): continue
-            if isinstance(entry,dict): entries.append(entry)
+    for raw_line in raw_bytes.splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            line=raw_line.decode("utf-8")
+            entry=json.loads(line)
+        except (UnicodeDecodeError,ValueError,TypeError):
+            continue
+        if isinstance(entry,dict): entries.append(entry)
     return entries
 
 def _log_issue(entry):
@@ -2804,7 +2978,7 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
     intents=_load_disk_intents(home) if argv[1]=="patrol" else []
     allow_inflight=(argv[1]=="patrol")
     selected=_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action"))
-    states={ref:_Issue(ref,issue,owner) for ref,issue in _issues(store,owner,selected)}
+    states={ref:_Issue(ref,issue,owner,write_log_entries=entries) for ref,issue in _issues(store,owner,selected)}
     mismatched={ref:_reconciliation_mismatches(state,entries,allow_inflight=allow_inflight,intents=intents,config=cfg) for ref,state in states.items()}
     mismatched={ref:issues for ref,issues in mismatched.items() if issues}
     if not mismatched: return
@@ -2849,11 +3023,12 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
         _fail("I5",step,f"rc={rc} 实际工作目录不在合法的 Loop 角色或单元目录: {cwd}")
     role=context["role"]
     command=argv[1] if len(argv)>1 else ""
-    records=(
+    raw_records=(
         list(result["written_records"])
         if isinstance(result,dict) and isinstance(result.get("written_records"),list)
         else _result_records(result)
     )
+    records=[_unpack_observed_record(item) for item in raw_records]
     target_issue=None
     brief_arg=_arg_value(argv,"--brief")
     if isinstance(brief_arg,str) and _FQ.fullmatch(brief_arg):
@@ -2888,6 +3063,8 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
         resolved_items.append((item,st,rec))
         if isinstance(rec.get("_id"),int):
             written_cids.add(rec["_id"])
+        elif isinstance(item.get("comment_id"),int):
+            written_cids.add(item["comment_id"])
 
     own_session=None
     full_state=None
