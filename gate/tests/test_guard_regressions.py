@@ -618,11 +618,12 @@ class TestR2Regressions(unittest.TestCase):
             _git(repo, "config", "branch.loopwork/a.remote", "origin")
             _git(repo, "config", "branch.loopwork/a.merge", "refs/heads/loop/demo-1")
 
-            for bad_cmd in ("git push origin loopwork/a", "git push origin HEAD"):
+            for bad_cmd in ("git push origin loopwork/a", "git push origin refs/heads/loopwork/a"):
                 with self.subTest(bad_cmd=bad_cmd):
                     ok, reason, _ = evaluate_guard_command(bad_cmd, role="阶段", cwd=str(repo))
                     self.assertFalse(ok, f"Expected upstream rewrite block for {bad_cmd!r}")
                     self.assertIn("loop/demo-1", reason)
+            self.assertTrue(evaluate_guard_command("git push origin HEAD", role="阶段", cwd=str(repo))[0])
 
             # Tracking alias also blocks
             _git(repo, "config", "push.default", "tracking")

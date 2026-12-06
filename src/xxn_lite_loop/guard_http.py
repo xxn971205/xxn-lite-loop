@@ -43,12 +43,13 @@ _GH_WRITE_SUBCMDS = {
 _GLAB_WRITE_SUBCMDS = {
     ("issue", "note"), ("issue", "close"), ("issue", "create"),
     ("issue", "update"), ("issue", "reopen"), ("issue", "delete"),
-    ("issue", "subscribe"), ("issue", "unsubscribe"),
+    ("issue", "subscribe"), ("issue", "unsubscribe"), ("issue", "del"),
     ("mr", "merge"), ("mr", "close"), ("mr", "create"), ("mr", "note"),
     ("mr", "update"), ("mr", "approve"), ("mr", "reopen"),
     ("mr", "revoke"), ("mr", "todo"), ("mr", "subscribe"), ("mr", "unsubscribe"), ("mr", "rebase"), ("mr", "delete"),
-    ("release", "create"), ("release", "delete"), ("release", "upload"),
-    ("label", "create"), ("label", "edit"), ("label", "delete"),
+    ("mr", "del"),
+    ("release", "create"), ("release", "delete"), ("release", "del"), ("release", "upload"),
+    ("label", "create"), ("label", "edit"), ("label", "delete"), ("label", "del"),
 }
 _GH_FOLLOW_BLOCKED_SUBCMDS = {
     ("pr", "checkout"), ("repo", "clone"),
@@ -521,6 +522,31 @@ def is_platform_http_url(url: str, forge_hosts: Collection[str]) -> bool:
     return bool(re.search(r"/(?:issues|pulls|merge_requests)(?:/|$)", path))
 
 
+def _is_readonly_issue_develop(args: Sequence[str]) -> bool:
+    list_mode = False
+    read_value_opts = {"-i", "--issue-repo", "-R", "--repo", "-H", "--hostname"}
+    remaining = iter(args)
+    for tok in remaining:
+        if tok == "--":
+            break
+        if not tok.startswith("-") or tok == "-":
+            continue
+        flag, sep, value = tok.partition("=")
+        if flag in {"-l", "--list"}:
+            if not sep or value in {"1", "t", "T", "true", "TRUE", "True"}:
+                list_mode = True
+            elif value in {"0", "f", "F", "false", "FALSE", "False"}:
+                list_mode = False
+            else:
+                return False
+        elif flag in read_value_opts:
+            if not sep and next(remaining, None) is None:
+                return False
+        elif not tok.startswith(("-i", "-R", "-H")):
+            return False
+    return list_mode
+
+
 def evaluate_forge_cli(exe: str, tokens: Sequence[str], *, role: str | None = None) -> tuple[bool, str, str]:
     """Evaluate `gh` / `glab` commands after skipping global flags (-R/--repo/-H/--hostname)."""
     write_subcmds = _GH_WRITE_SUBCMDS if exe == "gh" else _GLAB_WRITE_SUBCMDS
@@ -599,40 +625,9 @@ def evaluate_forge_cli(exe: str, tokens: Sequence[str], *, role: str | None = No
         return True, "放行", ""
 
     if exe == "gh" and (sub1, sub2) == ("issue", "develop"):
-        dev_args = list(tokens[pos[1][0] + 1 :])
-        dev_val_opts = {
-            "-b", "--base", "--branch-repo", "-i", "--issue-repo",
-            "-n", "--name", "-R", "--repo", "-H", "--hostname",
-        }
-        dev_write_opts = {"-c", "--checkout", "-b", "--base", "--branch-repo", "-n", "--name"}
-        is_list, has_write_opt, j = False, False, 0
-        while j < len(dev_args):
-            tok = dev_args[j]
-            if tok == "--":
-                break
-            if tok in dev_val_opts:
-                has_write_opt = has_write_opt or tok in dev_write_opts
-                j += 2 if j + 1 < len(dev_args) else 1
-                continue
-            if any(tok.startswith(f"{o}=") for o in dev_val_opts if o.startswith("--")):
-                has_write_opt = has_write_opt or tok.split("=", 1)[0] in dev_write_opts
-                j += 1
-                continue
-            if not tok.startswith("--") and len(tok) > 2 and tok[:2] in {"-b", "-i", "-n", "-R", "-H"}:
-                has_write_opt = has_write_opt or tok[:2] in dev_write_opts
-                j += 1
-                continue
-            if tok in {"-l", "--list"}:
-                is_list = True
-            elif tok in {"-c", "--checkout"}:
-                has_write_opt = True
-            elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
-                if "c" in tok[1:]:
-                    has_write_opt = True
-                if "l" in tok[1:]:
-                    is_list = True
-            j += 1
-        if is_list and not has_write_opt:
+        sub2_idx = pos[1][0]
+        dev_args = [*tokens[1:sub1_idx], *tokens[sub1_idx + 1 : sub2_idx], *tokens[sub2_idx + 1 :]]
+        if _is_readonly_issue_develop(dev_args):
             return True, "放行", ""
         if AUTO_CLOSE_RE.search(" ".join(tokens[1:])):
             return False, "拦截自动关单关键词（Closes/Fixes/Resolves #n）", "请改用 Loop: <仓>#<号>"

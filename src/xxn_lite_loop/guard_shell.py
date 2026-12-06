@@ -155,14 +155,14 @@ def _tokenize_quote_aware(seg: str, *, allow_posix_quote_escape: bool) -> list[s
 
 
 _WIN_DRIVE_RAW_RE = re.compile(r"""(?:^|[="']|-C)[A-Za-z]:\\""")
-_WIN_UNC_RAW_RE = re.compile(r"""^["']?\\\\[^\\\s"']""")
+_WIN_UNC_RAW_RE = re.compile(r"""(?:^|=|-C)["']?\\\\[^\\\s"']""")
 _WIN_REL_RAW_RE = re.compile(r"""(?:^|[="'])\.\.?\\""")
 
 
 def _is_windows_path_raw_token(raw: str) -> bool:
     return bool(
         _WIN_DRIVE_RAW_RE.search(raw)
-        or _WIN_UNC_RAW_RE.match(raw)
+        or _WIN_UNC_RAW_RE.search(raw)
         or _WIN_REL_RAW_RE.search(raw)
     )
 
@@ -205,10 +205,7 @@ def _split_auto_raw_tokens(seg: str) -> list[str]:
         if ch == "\\" and i + 1 < n:
             prefix = "".join(buf)
             next_ch = seg[i + 1]
-            looks_win = _is_windows_path_raw_token(prefix + ch + next_ch) or (
-                not prefix and next_ch == "\\" and i + 2 < n and not seg[i + 2].isspace()
-            )
-            if looks_win:
+            if _is_windows_path_raw_token(prefix + seg[i : i + 3]):
                 buf.append(ch)
                 i += 1
                 continue
