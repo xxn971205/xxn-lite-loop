@@ -14,6 +14,7 @@ from ..schema import (
     MERGE_AUTO_CONFIRM_KEY_RE,
     VALID_RULING_TRIAGE_VALUES,
     check_record_role_authorization,
+    evaluate_void_chain,
     is_fix_batch_unit,
     parse_comment_record,
 )
@@ -156,23 +157,25 @@ def fold_issue(
     folded.merged_prs = dict(issue.get("merged_prs") or {})
     exclude_ids: set[int] = {int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
 
-    # Pass 1: find all valid void records from owner WITH by == 搭档 (I5)
-    voided_at_cid: dict[int, int] = {}
+    # Pass 1: find all valid void records from owner WITH by == 搭档 (I5), evaluated newest -> oldest
+    void_pairs: list[tuple[int, int]] = []
+    unindexed_voided: set[int] = set()
     for comment in issue.get("comments", []):
         if exclude_ids and comment.get("id") in exclude_ids:
             continue
         if comment.get("author") != owner:
             continue
         parsed = parse_comment_record(comment)
-        if isinstance(parsed, dict) and parsed.get("kind") == "void":
-            if parsed.get("by") == "搭档":
-                cid = parsed.get("comment")
-                if isinstance(cid, int) and not isinstance(cid, bool):
-                    folded.voided_comment_ids.add(cid)
-                    v_cid = comment.get("id")
-                    if isinstance(v_cid, int) and not isinstance(v_cid, bool):
-                        if cid not in voided_at_cid or v_cid < voided_at_cid[cid]:
-                            voided_at_cid[cid] = v_cid
+        if isinstance(parsed, dict) and parsed.get("kind") == "void" and parsed.get("by") == "搭档":
+            cid = parsed.get("comment")
+            if isinstance(cid, int) and not isinstance(cid, bool):
+                v_cid = comment.get("id")
+                if isinstance(v_cid, int) and not isinstance(v_cid, bool):
+                    void_pairs.append((v_cid, cid))
+                else:
+                    unindexed_voided.add(cid)
+    active_voided, voided_at_cid = evaluate_void_chain(void_pairs)
+    folded.voided_comment_ids = active_voided | unindexed_voided
 
     # Pass 2: collect non-voided owner records & corrupted / unauthorized blocks
     stopped_briefs_seen: set[str] = set()

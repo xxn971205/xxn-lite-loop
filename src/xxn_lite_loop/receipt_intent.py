@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from .engine import fold_issue, running_session_stop_reason
 from .forge import ForgeNetworkError, ForgeRateLimitError
@@ -23,6 +23,7 @@ from .write_log import (
     content_digest,
     find_verified_duplicate_cids,
     resolve_loop_storage_dir,
+    resolve_trusted_voided_ids,
 )
 
 DEFAULT_POST_SETTLE_SECONDS = 120
@@ -183,16 +184,17 @@ class TrustedInflightInfo:
     verified_dup_cids: set[int] = field(default_factory=set)
 
 
-def owner_voided_ids(issue: dict[str, Any], owner: str) -> set[int]:
-    voided: set[int] = set()
-    for c in issue.get("comments", []):
-        if c.get("author") != owner:
-            continue
-        parsed = parse_comment_record(c)
-        if isinstance(parsed, dict) and parsed.get("kind") == "void" and parsed.get("by") == "搭档":
-            cid = parsed.get("comment")
-            if isinstance(cid, int) and not isinstance(cid, bool):
-                voided.add(cid)
+def owner_voided_ids(
+    issue: dict[str, Any],
+    owner: str,
+    logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]] | None = None,
+) -> set[int]:
+    voided, _ = resolve_trusted_voided_ids(
+        issue,
+        owner,
+        logged_entries,
+        require_logged=(logged_entries is not None),
+    )
     return voided
 
 
@@ -460,7 +462,7 @@ def settle_pending_intent(
                     result.network_retry_keys.append(key)
                     continue
                 target_c = next((c for c in curr_issue.get("comments", []) if c.get("id") == cid), None)
-            voided = owner_voided_ids(curr_issue, owner)
+            voided = owner_voided_ids(curr_issue, owner, logged)
             verified_c, verified_rec = _validate_bound_comment(
                 key=key, state=state, cid=cid, pre_max=pre_max, sem_hash=sem_hash,
                 target_c=target_c, owner=owner, voided_ids=voided, logged=logged,
@@ -480,7 +482,7 @@ def settle_pending_intent(
             except (ForgeNetworkError, ForgeRateLimitError):
                 result.network_retry_keys.append(key)
                 continue
-            voided = owner_voided_ids(curr_issue, owner)
+            voided = owner_voided_ids(curr_issue, owner, logged)
             verify_intent_bound_items(intent, curr_issue, owner, logged=logged, voided_ids=voided)
             matches = _find_matching_intent_comments(
                 curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided
@@ -508,7 +510,7 @@ def settle_pending_intent(
             except (ForgeNetworkError, ForgeRateLimitError):
                 result.network_retry_keys.append(key)
                 continue
-            voided_after = owner_voided_ids(curr_issue, owner)
+            voided_after = owner_voided_ids(curr_issue, owner, logged)
             verify_intent_bound_items(intent, curr_issue, owner, logged=logged, voided_ids=voided_after)
             matches = _find_matching_intent_comments(
                 curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided_after
@@ -611,12 +613,15 @@ def evaluate_trusted_inflight(
 ) -> TrustedInflightInfo:
     """Read-only evaluation of valid in-flight receipt intents, tampered bindings, and verified duplicates."""
     info = TrustedInflightInfo()
+    has_log_source = write_log is not None or write_log_entries is not None
     all_entries = (
         list(write_log_entries)
         if write_log_entries is not None
         else (write_log.load_all_entries() if write_log is not None else [])
     )
-    voided = owner_voided_ids(issue, owner)
+    voided, untrusted_void_cids = resolve_trusted_voided_ids(
+        issue, owner, all_entries if has_log_source else None, require_logged=has_log_source
+    )
     info.verified_dup_cids = (
         set(verified_dup_cids)
         if verified_dup_cids is not None
@@ -720,7 +725,7 @@ def evaluate_trusted_inflight(
         if tampered:
             continue
 
-        base_folded = fold_issue(issue, owner, exclude_comment_ids=bundle_all_cids | info.verified_dup_cids)
+        base_folded = fold_issue(issue, owner, exclude_comment_ids=bundle_all_cids | info.verified_dup_cids | untrusted_void_cids)
         if issue.get("state") == "closed" and base_folded.close is None:
             continue
         att_obj = (base_folded.unit_attempts.get(unit) or {}).get(attempt)

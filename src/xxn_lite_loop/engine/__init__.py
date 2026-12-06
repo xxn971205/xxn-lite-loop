@@ -134,6 +134,7 @@ from .unit_eval import (
 )
 from .fold import (
     _fold_clean_records,
+    evaluate_void_chain,
     fold_issue,
     has_stop_trigger_before_delivery,
     running_session_stop_reason,
@@ -284,6 +285,7 @@ __all__ = [
     "_collect_ruling_units_for_stage",
     "running_session_stop_reason",
     "has_stop_trigger_before_delivery",
+    "evaluate_void_chain",
     "fold_issue",
     "_fold_clean_records",
     "evaluate_all_issues",

@@ -492,7 +492,7 @@ def cmd_receipt(
             int(e["comment_id"]): e for e in all_entries
             if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
         }
-        voided_ids = owner_voided_ids(issue, owner)
+        voided_ids = owner_voided_ids(issue, owner, logged)
         verified_dups = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided_ids)
         existing_intent = intent_store.load(fq_brief)
 
@@ -714,18 +714,24 @@ def cmd_receipt(
                 if _has_any_side_effect_or_inflight():
                     _abort_with_stop_trigger(f"在途回执封口前检测到需求正文被外部篡改（{body_err}），已中止封口")
                 raise ValidationError(f"{body_err}，拒绝提交（B3/B5）")
-            fresh_voided = owner_voided_ids(issue, owner)
+            cur_all_entries = wl_store.load_all_entries()
+            cur_logged = {
+                int(e["comment_id"]): e
+                for e in cur_all_entries
+                if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
+            }
+            fresh_voided = owner_voided_ids(issue, owner, cur_logged)
             try:
                 verify_intent_bound_items(
                     intent, issue, owner,
-                    logged=wl_store.load_issue_entries(issue_ref),
+                    logged=cur_logged,
                     voided_ids=fresh_voided,
                 )
             except ValidationError as exc:
                 if _has_any_side_effect_or_inflight():
                     _abort_with_stop_trigger(f"在途回执封口前检测到已绑定评论被外部修改或作废（{exc}），已中止封口")
                 raise
-            cur_dups = find_verified_duplicate_cids(issue, owner, wl_store.load_all_entries())
+            cur_dups = find_verified_duplicate_cids(issue, owner, cur_all_entries, voided_ids=fresh_voided)
             p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=fresh_voided, verified_dups=cur_dups)
             own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
             fresh_base = fold_issue(issue, owner, exclude_comment_ids=own_cids | cur_dups)
