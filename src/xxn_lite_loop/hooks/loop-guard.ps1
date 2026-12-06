@@ -50,7 +50,8 @@ function Get-EnvEntry {
     if (Test-Path ("Env:" + $Name)) {
         $item = Get-Item ("Env:" + $Name) -ErrorAction SilentlyContinue
         if ($null -ne $item) {
-            return @($true, [string]$item.Value)
+            $val = [string]$item.Value
+            return @($true, $val)
         }
     }
     try {
@@ -58,7 +59,8 @@ function Get-EnvEntry {
         $cmp = if ($isWinHost) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
         foreach ($entry in $allEnv.GetEnumerator()) {
             if ([string]::Equals([string]$entry.Key, $Name, $cmp)) {
-                return @($true, [string]$entry.Value)
+                $val = [string]$entry.Value
+                return @($true, $val)
             }
         }
     } catch {}
@@ -121,8 +123,20 @@ function Test-XxnLiteLoopPyproject {
     try {
         $toml = Join-Path $DirPath "pyproject.toml"
         if (-not [System.IO.File]::Exists($toml)) { return $false }
-        $content = [System.IO.File]::ReadAllText($toml, $utf8NoBom)
-        return $content.Contains("xxn-lite-loop")
+        $lines = [System.IO.File]::ReadAllLines($toml, $utf8NoBom)
+        $inProject = $false
+        foreach ($rawLine in $lines) {
+            $line = ($rawLine -replace '#.*$', '').Trim()
+            if ($line.Length -eq 0) { continue }
+            if ($line.StartsWith("[", [System.StringComparison]::Ordinal) -and $line.EndsWith("]", [System.StringComparison]::Ordinal)) {
+                $inProject = ($line -cmatch '^\[\s*project\s*\]$')
+                continue
+            }
+            if ($inProject -and ($line -cmatch '^name\s*=\s*(?:"xxn-lite-loop"|''xxn-lite-loop'')$')) {
+                return $true
+            }
+        }
+        return $false
     } catch {
         return $false
     }
@@ -282,25 +296,29 @@ function Split-WinParentAndLeaf {
         $segs = $Matches[3] -split '/'
         $leaf = $segs[$segs.Length - 1]
         if ($segs.Length -eq 1) {
-            return @("//" + $Matches[1] + "/" + $Matches[2], $leaf)
+            $parent = "//" + $Matches[1] + "/" + $Matches[2]
+            return @($parent, $leaf)
         }
         $parentRest = ($segs[0..($segs.Length - 2)] -join '/')
-        return @("//" + $Matches[1] + "/" + $Matches[2] + "/" + $parentRest, $leaf)
+        $parent = "//" + $Matches[1] + "/" + $Matches[2] + "/" + $parentRest
+        return @($parent, $leaf)
     }
     if ($NormSlash -match '^([A-Za-z]:)/(.*)$') {
         if ([string]::IsNullOrEmpty($Matches[2])) { return $null }
         $segs = $Matches[2] -split '/'
         $leaf = $segs[$segs.Length - 1]
         if ($segs.Length -eq 1) {
-            return @($Matches[1] + "/", $leaf)
+            $parent = $Matches[1] + "/"
+            return @($parent, $leaf)
         }
         $parentRest = ($segs[0..($segs.Length - 2)] -join '/')
-        return @($Matches[1] + "/" + $parentRest, $leaf)
+        $parent = $Matches[1] + "/" + $parentRest
+        return @($parent, $leaf)
     }
     return $null
 }
 
-function Resolve-WinPhysicalOnce {
+function Resolve-WinPhysicalNative {
     param([string]$NormSlash)
     Ensure-WinPathNative
     $cur = $NormSlash
@@ -335,14 +353,94 @@ function Resolve-WinPhysicalOnce {
     return $baseNorm
 }
 
+function Resolve-WinPhysicalFast {
+    param([string]$NormSlash)
+    $prefixWin = $null
+    $rest = ""
+    if ($NormSlash -match '^//([^/]+)/([^/]+)(?:/(.*))?$') {
+        $prefixWin = "\\" + $Matches[1] + "\" + $Matches[2]
+        $rest = if ($null -ne $Matches[3]) { $Matches[3] } else { "" }
+    } elseif ($NormSlash -match '^([A-Za-z]:)/(.*)$') {
+        $prefixWin = $Matches[1] + "\"
+        $rest = $Matches[2]
+    } else {
+        return $null
+    }
+
+    $fullWinCandidate = if ([string]::IsNullOrEmpty($rest)) {
+        $prefixWin
+    } else {
+        $prefixWin.TrimEnd('\') + "\" + ($rest -replace '/', '\')
+    }
+    if ($fullWinCandidate.Length -ge 248) {
+        return (Resolve-WinPhysicalNative $NormSlash)
+    }
+    if ([string]::IsNullOrEmpty($rest)) {
+        return $NormSlash
+    }
+
+    $segs = $rest -split '/'
+    $rebuilt = New-Object System.Collections.Generic.List[string]
+    $curWin = $prefixWin.TrimEnd('\')
+    $stillExisting = $true
+
+    for ($i = 0; $i -lt $segs.Length; $i++) {
+        $seg = $segs[$i]
+        if (-not $stillExisting) {
+            $rebuilt.Add($seg)
+            continue
+        }
+        $candWin = $curWin + "\" + $seg
+        try {
+            $attrs = [System.IO.File]::GetAttributes($candWin)
+            if ([int]$attrs -eq -1) {
+                $stillExisting = $false
+                $rebuilt.Add($seg)
+                continue
+            }
+            if (([int]$attrs -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return (Resolve-WinPhysicalNative $NormSlash)
+            }
+            $resolvedSeg = $seg
+            if ($seg.IndexOf('~') -ge 0 -and $seg.IndexOf('*') -lt 0 -and $seg.IndexOf('?') -lt 0) {
+                try {
+                    $parentDirWin = if ($rebuilt.Count -eq 0) { $prefixWin } else { $curWin }
+                    $fsMatches = @((New-Object System.IO.DirectoryInfo($parentDirWin)).GetFileSystemInfos($seg))
+                    if ($fsMatches.Length -eq 1 -and (-not [string]::IsNullOrEmpty($fsMatches[0].Name))) {
+                        $resolvedSeg = $fsMatches[0].Name
+                    }
+                } catch {}
+            }
+            $rebuilt.Add($resolvedSeg)
+            $curWin = $curWin + "\" + $resolvedSeg
+        } catch [System.IO.FileNotFoundException] {
+            $stillExisting = $false
+            $rebuilt.Add($seg)
+        } catch [System.IO.DirectoryNotFoundException] {
+            $stillExisting = $false
+            $rebuilt.Add($seg)
+        } catch {
+            return (Resolve-WinPhysicalNative $NormSlash)
+        }
+    }
+
+    $finalWin = $prefixWin.TrimEnd('\') + "\" + ($rebuilt -join "\")
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($finalWin)
+    } catch {
+        return (Resolve-WinPhysicalNative $NormSlash)
+    }
+    return (Fold-WinAbsPath $fullPath)
+}
+
 function Resolve-WinPhysicalPath {
     param([string]$Raw)
     $folded = Fold-WinAbsPath $Raw
     if ($null -eq $folded) { return $null }
-    $pass1 = Resolve-WinPhysicalOnce $folded
+    $pass1 = Resolve-WinPhysicalFast $folded
     if ($null -eq $pass1) { return $null }
     if ($pass1 -cne $folded) {
-        $pass2 = Resolve-WinPhysicalOnce $pass1
+        $pass2 = Resolve-WinPhysicalFast $pass1
         if ($null -eq $pass2) { return $null }
         return $pass2
     }
@@ -446,16 +544,6 @@ function Test-SameOrWithin {
     }
     if ($t -ceq $r) { return $true }
     return $t.StartsWith($r + "/", [System.StringComparison]::Ordinal)
-}
-
-function Compare-CanonicalPathsEqual {
-    param([string]$LeftNorm, [string]$RightNorm)
-    $l = if ($LeftNorm -ceq "/") { "/" } else { $LeftNorm.TrimEnd('/') }
-    $r = if ($RightNorm -ceq "/") { "/" } else { $RightNorm.TrimEnd('/') }
-    if ($isCaseInsensitiveHost) {
-        return ($l.ToLowerInvariant() -ceq $r.ToLowerInvariant())
-    }
-    return ($l -ceq $r)
 }
 
 function Resolve-ExpectedLoopHome {
@@ -562,6 +650,19 @@ try {
         }
         if ($tok.StartsWith("--session-root=", [System.StringComparison]::Ordinal)) {
             $val = $tok.Substring("--session-root=".Length)
+            $consumed = 1
+            if (($idx + 1) -lt $argCount) {
+                $nextTok = [string]$scriptArgs[$idx + 1]
+                if ($nextTok.StartsWith("\", [System.StringComparison]::Ordinal) -or $nextTok.StartsWith("/", [System.StringComparison]::Ordinal)) {
+                    if ($val -match '^[A-Za-z]$') {
+                        $val = $val + ":" + $nextTok
+                        $consumed = 2
+                    } elseif ($val -match '^[A-Za-z]:$') {
+                        $val = $val + $nextTok
+                        $consumed = 2
+                    }
+                }
+            }
             if (Test-HasOuterWhitespace $val) {
                 Fail-Closed (Decode-U '\u53c2\u6570 --session-root \u4e0d\u80fd\u4e3a\u7a7a\u6216\u542b\u9996\u5c3e\u7a7a\u767d')
             }
@@ -570,7 +671,7 @@ try {
             }
             $hasSessionRoot = $true
             $hookSessionRoot = $val
-            $idx++
+            $idx += $consumed
             continue
         }
         if ($tok -ceq "--shell") {
@@ -769,35 +870,15 @@ try {
         Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u5df2\u542f\u7528\u4e25\u683c\u6a21\u5f0f\uff08XXN_LOOP_HOOK_STRICT=1 \u6216 --require-session-root\uff09\uff0c\u62d2\u7edd\u653e\u884c')
     }
 
-    # Entry 2: explicit --session-root
-    $canonArgSr = $null
+    # Entry 2: explicit --session-root (carrying a Loop session root entrypoint always fails closed without `loop`)
     if ($hasSessionRoot) {
-        $canonArgSr = Resolve-PhysicalPath $hookSessionRoot
-        if ($null -eq $canonArgSr) {
-            Fail-Closed ((Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14 --session-root \u975e\u6cd5\u6216\u65e0\u6cd5\u89c4\u8303\u5316: ') + $hookSessionRoot)
-        }
-        if (Test-SameOrWithin $canonArgSr $canonLoopHome) {
-            Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14 --session-root \u4f4d\u4e8e Loop \u6839\u76ee\u5f55\u5185\uff0c\u62d2\u7edd\u653e\u884c')
-        }
+        Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14\u663e\u5f0f\u4f20\u5165\u4e86 --session-root\uff08\u643a\u5e26 Loop \u4f1a\u8bdd\u6839\u5165\u53e3\uff09\uff0c\u62d2\u7edd\u653e\u884c')
     }
 
-    # Entry 3: environment XXN_LOOP_SESSION_ROOT (including explicit empty string)
+    # Entry 3: environment XXN_LOOP_SESSION_ROOT (including empty or outside Loop home, always fails closed without `loop`)
     $envSrEntry = Get-EnvEntry "XXN_LOOP_SESSION_ROOT"
     if ($envSrEntry[0]) {
-        $rawEnvSr = [string]$envSrEntry[1]
-        if (Test-HasOuterWhitespace $rawEnvSr) {
-            Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14\u73af\u5883\u53d8\u91cf XXN_LOOP_SESSION_ROOT \u4e3a\u7a7a\u3001\u975e\u6cd5\u6216\u65e0\u6cd5\u89c4\u8303\u5316')
-        }
-        $canonEnvSr = Resolve-PhysicalPath $rawEnvSr
-        if ($null -eq $canonEnvSr) {
-            Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14\u73af\u5883\u53d8\u91cf XXN_LOOP_SESSION_ROOT \u4e3a\u7a7a\u3001\u975e\u6cd5\u6216\u65e0\u6cd5\u89c4\u8303\u5316')
-        }
-        if (Test-SameOrWithin $canonEnvSr $canonLoopHome) {
-            Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14\u73af\u5883\u53d8\u91cf XXN_LOOP_SESSION_ROOT \u4f4d\u4e8e Loop \u6839\u76ee\u5f55\u5185\uff0c\u62d2\u7edd\u653e\u884c')
-        }
-        if ($null -ne $canonArgSr -and (-not (Compare-CanonicalPathsEqual $canonArgSr $canonEnvSr))) {
-            Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14 --session-root \u4e0e XXN_LOOP_SESSION_ROOT \u4e0d\u4e00\u81f4\uff0c\u62d2\u7edd\u653e\u884c')
-        }
+        Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14\u5df2\u8bbe\u7f6e\u73af\u5883\u53d8\u91cf XXN_LOOP_SESSION_ROOT\uff08\u643a\u5e26 Loop \u4f1a\u8bdd\u6839\u5165\u53e3\uff09\uff0c\u62d2\u7edd\u653e\u884c')
     }
 
     # Entry 4: stdin payload mode (cannot inspect JSON session_root/cwd without `loop`)

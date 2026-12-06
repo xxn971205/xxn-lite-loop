@@ -171,13 +171,74 @@ is_same_or_within() {
     esac
 }
 
+trim_ws() {
+    _tw=$1
+    _tw=${_tw%"$CR"}
+    while :; do
+        case "$_tw" in
+            " "*) _tw=${_tw#" "} ;;
+            "${TAB}"*) _tw=${_tw#"$TAB"} ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case "$_tw" in
+            *" ") _tw=${_tw%" "} ;;
+            *"${TAB}") _tw=${_tw%"$TAB"} ;;
+            *) break ;;
+        esac
+    done
+    TRIM_OUT=$_tw
+}
+
 pyproject_is_xxn_lite_loop() {
     _py_file=$1
     [ -f "$_py_file" ] && [ -r "$_py_file" ] || return 1
+    _py_in_project="0"
     while IFS= read -r _py_line || [ -n "$_py_line" ]; do
+        _py_line=${_py_line%%#*}
+        trim_ws "$_py_line"
+        _py_line=$TRIM_OUT
+        [ -n "$_py_line" ] || continue
         case "$_py_line" in
-            *xxn-lite-loop*) return 0 ;;
+            "["*"]")
+                _py_sec=${_py_line#"["}
+                _py_sec=${_py_sec%"]"}
+                trim_ws "$_py_sec"
+                if [ "$TRIM_OUT" = "project" ]; then
+                    _py_in_project="1"
+                else
+                    _py_in_project="0"
+                fi
+                continue
+                ;;
         esac
+        if [ "$_py_in_project" = "1" ]; then
+            _py_key=""
+            _py_val=""
+            case "$_py_line" in
+                name=*)
+                    _py_key="name"
+                    _py_val=${_py_line#name=}
+                    ;;
+                name" "*|name"${TAB}"*)
+                    _py_after=${_py_line#name}
+                    trim_ws "$_py_after"
+                    case "$TRIM_OUT" in
+                        =*)
+                            _py_key="name"
+                            _py_val=${TRIM_OUT#=}
+                            ;;
+                    esac
+                    ;;
+            esac
+            if [ "$_py_key" = "name" ]; then
+                trim_ws "$_py_val"
+                if [ "$TRIM_OUT" = '"xxn-lite-loop"' ] || [ "$TRIM_OUT" = "'xxn-lite-loop'" ]; then
+                    return 0
+                fi
+            fi
+        fi
     done < "$_py_file"
     return 1
 }
@@ -203,7 +264,10 @@ resolve_loop_home() {
                     return 1
                 fi
                 case "$HOME" in
-                    /*) _lh_raw="${HOME%/}/${_lh_raw#~/}" ;;
+                    /*)
+                        _lh_rest=${_lh_raw#"~/"}
+                        _lh_raw="${HOME%/}/${_lh_rest}"
+                        ;;
                     *) return 1 ;;
                 esac
                 ;;
@@ -228,20 +292,6 @@ resolve_loop_home() {
         return 1
     fi
     CANON_LOOP_HOME=$CANON_OUT
-    return 0
-}
-
-resolve_abs_session_root() {
-    _sr_raw=$1
-    if has_outer_ws "$_sr_raw"; then
-        return 1
-    fi
-    case "$_sr_raw" in
-        /*) ;;
-        *) return 1 ;;
-    esac
-    canon_posix_path "$_sr_raw" || return 1
-    CANON_SR_OUT=$CANON_OUT
     return 0
 }
 
@@ -435,34 +485,14 @@ if [ "${XXN_LOOP_HOOK_STRICT:-}" = "1" ] || [ "$REQUIRE_SESSION_ROOT" = "1" ]; t
     fail_closed "找不到可执行 loop，已启用严格模式（XXN_LOOP_HOOK_STRICT=1 或 --require-session-root），拒绝放行"
 fi
 
-# Entry 2: explicit --session-root
-CANON_ARG_SR=""
+# Entry 2: explicit --session-root (carrying a Loop session root entrypoint always fails closed without `loop`)
 if [ "$HAS_SESSION_ROOT" = "1" ]; then
-    if ! resolve_abs_session_root "$HOOK_SESSION_ROOT"; then
-        fail_closed "找不到可执行 loop，且 --session-root 非法或无法规范化: ${HOOK_SESSION_ROOT}"
-    fi
-    CANON_ARG_SR=$CANON_SR_OUT
-    if is_same_or_within "$CANON_ARG_SR" "$CANON_LOOP_HOME"; then
-        fail_closed "找不到可执行 loop，且 --session-root 位于 Loop 根目录内，拒绝放行"
-    fi
+    fail_closed "找不到可执行 loop，且显式传入了 --session-root（携带 Loop 会话根入口），拒绝放行"
 fi
 
-# Entry 3: environment XXN_LOOP_SESSION_ROOT (including explicit empty string)
+# Entry 3: environment XXN_LOOP_SESSION_ROOT (including empty or outside Loop home, always fails closed without `loop`)
 if [ "${XXN_LOOP_SESSION_ROOT+x}" = "x" ]; then
-    if ! resolve_abs_session_root "$XXN_LOOP_SESSION_ROOT"; then
-        fail_closed "找不到可执行 loop，且环境变量 XXN_LOOP_SESSION_ROOT 为空、非法或无法规范化"
-    fi
-    CANON_ENV_SR=$CANON_SR_OUT
-    if is_same_or_within "$CANON_ENV_SR" "$CANON_LOOP_HOME"; then
-        fail_closed "找不到可执行 loop，且环境变量 XXN_LOOP_SESSION_ROOT 位于 Loop 根目录内，拒绝放行"
-    fi
-    if [ -n "$CANON_ARG_SR" ]; then
-        _cmp_arg=$(norm_cmp_path "$CANON_ARG_SR")
-        _cmp_env=$(norm_cmp_path "$CANON_ENV_SR")
-        if [ "$_cmp_arg" != "$_cmp_env" ]; then
-            fail_closed "找不到可执行 loop，且 --session-root 与 XXN_LOOP_SESSION_ROOT 不一致，拒绝放行"
-        fi
-    fi
+    fail_closed "找不到可执行 loop，且已设置环境变量 XXN_LOOP_SESSION_ROOT（携带 Loop 会话根入口），拒绝放行"
 fi
 
 # Entry 4: stdin payload mode (cannot inspect JSON session_root/cwd without `loop`)
