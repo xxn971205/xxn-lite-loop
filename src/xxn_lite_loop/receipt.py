@@ -10,7 +10,7 @@ import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from .engine import evaluate_reviews_against_limit, fold_issue, is_merge_unit, review_limit_exceeded
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
@@ -21,7 +21,8 @@ from .receipt_intent import (
     owner_voided_ids,
     resolve_post_settle_seconds,
     settle_pending_intent,
-    verified_duplicate_cids,
+    verify_intent_body_integrity,
+    verify_intent_bound_items,
 )
 from .schema import (
     ValidationError,
@@ -36,7 +37,7 @@ from .schema import (
     validate_record,
 )
 from .store import now_iso, parse_fq_key
-from .write_log import WriteLogStore, comment_semantic_hash, content_digest
+from .write_log import WriteLogStore, comment_semantic_hash, content_digest, find_verified_duplicate_cids
 from .write_ops import (
     CommitStageError,
     _append_write_log,
@@ -74,13 +75,28 @@ def _sha256_text(text: str) -> str:
 
 
 def _format_receipt_retry_cmd(args: argparse.Namespace) -> str:
-    """Format exact shell-safe `loop receipt` retry command with shlex.quote and `--refs` passthrough."""
+    """Format a POSIX shell-quoted `loop receipt` retry command with shlex.quote and `--refs` passthrough."""
     parts = ["loop", "receipt", "--brief", shlex.quote(str(args.brief)), "--file", shlex.quote(str(args.file))]
     if getattr(args, "design_file", None):
         parts.extend(["--design-file", shlex.quote(str(args.design_file))])
     if getattr(args, "refs", None):
         parts.extend(["--refs", shlex.quote(str(args.refs))])
     return " ".join(parts)
+
+
+def _intent_body_mutated(intent: dict[str, Any] | None, issue: dict[str, Any]) -> bool:
+    if not intent:
+        return False
+    if intent.get("body_updated") is True:
+        return True
+    target_sha = intent.get("target_body_sha256")
+    old_sha = intent.get("expected_old_body_sha256")
+    return bool(
+        target_sha
+        and old_sha
+        and target_sha != old_sha
+        and _sha256_text(str(issue.get("body") or "")) == target_sha
+    )
 
 
 def _compute_bundle_digest(
@@ -128,6 +144,7 @@ def _build_planned_bundle(
     wl_store: WriteLogStore,
     is_late: bool,
     validate_live: bool = True,
+    render_title: str | None = None,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -279,9 +296,10 @@ def _build_planned_bundle(
     comments.append((receipt_rec, body))
 
     planned_keys = [rec["key"] for rec, _ in comments]
+    title_for_render = render_title if render_title is not None else str(issue.get("title") or "")
     planned_sem_hashes: dict[str, str] = {}
     for rec_obj, rec_body in comments:
-        sh = comment_semantic_hash({"body": render_record_comment(issue["title"], rec_obj, rec_body)})
+        sh = comment_semantic_hash({"body": render_record_comment(title_for_render, rec_obj, rec_body)})
         if not sh:
             raise ValidationError(f"无法计算记录 {rec_obj['key']!r} 的语义哈希")
         planned_sem_hashes[rec_obj["key"]] = sh
@@ -308,10 +326,12 @@ def _validate_existing_intent_and_partials(
     intent: dict[str, Any],
     planned: _PlannedBundle,
     issue: dict[str, Any],
+    owner: str,
     brief_rec: dict[str, Any],
     partials: list[tuple[dict[str, Any], dict[str, Any]]],
     receipts: list[tuple[dict[str, Any], dict[str, Any]]],
     logged: dict[int, dict[str, Any]],
+    voided_ids: set[int],
 ) -> None:
     if intent.get("aborted_by_stop_trigger") is True:
         raise ValidationError(f"简报 {brief_rec['key']} 的在途回执已因叫停或状态变更中止，无法继续续写（B3/I4）")
@@ -320,14 +340,12 @@ def _validate_existing_intent_and_partials(
     if planned.bundle_digest != intent.get("bundle_digest"):
         raise ValidationError("重试输入与首次中断时记录的回执/设计内容不一致，拒绝续写（B3）")
 
-    target_sha, old_sha = intent.get("target_body_sha256"), intent.get("expected_old_body_sha256")
-    actual_body = str(issue.get("body") or "")
-    actual_body_sha = _sha256_text(actual_body)
-    if target_sha:
-        if actual_body_sha not in {old_sha, target_sha}:
-            raise ValidationError("中断期间需求正文被外部修改，与在途意图 64 位摘要不符，拒绝续写（B3/B5）")
-        if actual_body_sha == target_sha and intent.get("design_short_hash") and compute_design_hashes(actual_body)[0] != intent["design_short_hash"]:
-            raise ValidationError("需求正文 12 位设计摘要与在途意图不符，拒绝续写（B3/B5）")
+    require_target = bool(intent.get("body_updated") is True or partials or receipts)
+    ok_body, body_err = verify_intent_body_integrity(intent, issue, require_target=require_target)
+    if not ok_body:
+        raise ValidationError(f"{body_err}，拒绝续写（B3/B5）")
+
+    verify_intent_bound_items(intent, issue, owner, logged, voided_ids)
 
     pre_max = int(intent.get("pre_write_max_comment_id", 0))
     planned_key_set = set(intent.get("planned_keys") or [])
@@ -346,13 +364,22 @@ def _validate_existing_intent_and_partials(
 
 
 def _build_new_intent(
-    *, fq_brief: str, issue_ref: str, unit_id: str, attempt: int, role: str, workdir: Any, pre_max: int, planned: _PlannedBundle
+    *,
+    fq_brief: str,
+    issue_ref: str,
+    issue_title: str,
+    unit_id: str,
+    attempt: int,
+    role: str,
+    workdir: Any,
+    pre_max: int,
+    planned: _PlannedBundle,
 ) -> dict[str, Any]:
     return {
-        "fq_brief": fq_brief, "issue": issue_ref, "unit": unit_id, "attempt": attempt, "by": role, "workdir": workdir,
-        "bundle_digest": planned.bundle_digest, "pre_write_max_comment_id": pre_max,
+        "fq_brief": fq_brief, "issue": issue_ref, "issue_title": issue_title, "unit": unit_id, "attempt": attempt,
+        "by": role, "workdir": workdir, "bundle_digest": planned.bundle_digest, "pre_write_max_comment_id": pre_max,
         "expected_old_body_sha256": planned.expected_old_body_sha256, "target_body_sha256": planned.target_body_sha256,
-        "design_short_hash": planned.design_short_hash, "planned_keys": list(planned.planned_keys),
+        "design_short_hash": planned.design_short_hash, "body_updated": False, "planned_keys": list(planned.planned_keys),
         "planned_semantic_hashes": dict(planned.planned_semantic_hashes),
         "items": {k: {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None} for k in planned.planned_keys},
         "created_at": now_iso(), "aborted_by_stop_trigger": False, "is_late": planned.is_late,
@@ -407,10 +434,9 @@ def cmd_receipt(
             if e.get("issue") == issue_ref and isinstance(e.get("comment_id"), int) and not isinstance(e.get("comment_id"), bool)
         }
         voided_ids = owner_voided_ids(issue, owner)
-        verified_dups = verified_duplicate_cids(issue_ref, issue, owner, all_entries)
+        verified_dups = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided_ids)
         existing_intent = intent_store.load(fq_brief)
 
-        # Step 1a: Priority cleanup recovery (BEFORE stopped check, ZERO POST, NO _sync_labels_and_ledger)
         if existing_intent is not None and existing_intent.get("aborted_by_stop_trigger") is not True:
             logged_rc = find_logged_terminal_receipt(issue, owner, receipt_key, existing_intent, logged, voided_ids)
             if logged_rc is not None:
@@ -421,6 +447,7 @@ def cmd_receipt(
                 cleanup_bundle = _build_planned_bundle(
                     args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=pre_folded,
                     brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=was_late, validate_live=False,
+                    render_title=existing_intent.get("issue_title") or str(issue.get("title") or ""),
                 )
                 if existing_intent.get("workdir") != brief_rec.get("workdir") or cleanup_bundle.bundle_digest != existing_intent.get("bundle_digest"):
                     raise ValidationError("清理残留回执意图时核对原输入或 workdir 不符，拒绝清理（I5/B3）")
@@ -428,7 +455,6 @@ def cmd_receipt(
                 print(f"{logged_rc['url']}\t已恢复")
                 return 0
 
-        # Step 1b & 1c: Stopped check & R5-H1 freeze / external orphan rejection
         full_folded = fold_issue(issue, owner, exclude_comment_ids=verified_dups)
         if f"stopped:{bkey}" in full_folded.by_key:
             raise ValidationError("该简报已记 stopped，不再收任何回执或记录（I4/I5/R5-H1）")
@@ -442,30 +468,54 @@ def cmd_receipt(
             if existing_partials:
                 raise ValidationError(f"检测到无在途意图的孤儿工作会话子评论 {[int(c['id']) for c, _ in existing_partials]}，拒绝洗白写入（B3/R5-S1）")
 
-        # Step 2 & 3: Resume existing intent OR plan & persist new intent
+        resend_ready_keys: set[str] = set()
         if existing_intent is not None:
             own_cids = {int(c["id"]) for c, _ in [*existing_partials, *existing_receipts]}
             base_folded = fold_issue(issue, owner, exclude_comment_ids=own_cids | verified_dups)
+            frozen_title = str(existing_intent.get("issue_title") or issue.get("title") or "")
             planned = _build_planned_bundle(
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
                 brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=bool(existing_intent.get("is_late")),
-                validate_live=not bool(existing_receipts),
+                validate_live=not bool(existing_receipts), render_title=frozen_title,
             )
             _validate_existing_intent_and_partials(
-                intent=existing_intent, planned=planned, issue=issue, brief_rec=brief_rec,
-                partials=existing_partials, receipts=existing_receipts, logged=logged,
+                intent=existing_intent, planned=planned, issue=issue, owner=owner, brief_rec=brief_rec,
+                partials=existing_partials, receipts=existing_receipts, logged=logged, voided_ids=voided_ids,
+            )
+            pre_body_mutated = _intent_body_mutated(existing_intent, issue)
+            pre_landed = [
+                int(it["comment_id"]) for k in planned.planned_keys
+                if isinstance(it := (existing_intent.get("items") or {}).get(k), dict) and isinstance(it.get("comment_id"), int)
+            ]
+            pre_has_remote = bool(
+                pre_body_mutated
+                or pre_landed
+                or any(
+                    isinstance(it := (existing_intent.get("items") or {}).get(k), dict)
+                    and (it.get("state") in {"committed", "landed_unlogged", "delivery_unknown"} or bool(it.get("resend_of")))
+                    for k in planned.planned_keys
+                )
             )
             try:
                 settle_res = settle_pending_intent(forge, wl_store, intent_store, existing_intent, issue, owner, config, allow_resend=True)
             except OSError as exc:
-                landed_now = [int(it["comment_id"]) for it in (existing_intent.get("items") or {}).values() if isinstance(it, dict) and isinstance(it.get("comment_id"), int)]
                 raise CommitStageError(
                     f"阶段 B 结算在途回执补记 write-log.jsonl 失败：{exc}", exit_code=3, stage="B", issue_ref=issue_ref,
-                    landed_comment_ids=landed_now,
+                    landed_comment_ids=pre_landed,
                     recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}` 或由调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账",
                     cause=exc,
                 ) from exc
+            except ForgeError as exc:
+                if not pre_has_remote:
+                    raise
+                body_rec = (
+                    f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
+                    if (pre_body_mutated and not pre_landed)
+                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                )
+                raise_stage_b_partial_remote_error(issue_ref, pre_landed, exc, mutated_body=pre_body_mutated, recovery_override=body_rec)
             issue, intent = settle_res.issue, settle_res.intent
+            resend_ready_keys = set(settle_res.resend_allowed_keys)
             if settle_res.exhausted_resend_keys:
                 raise CommitStageError(
                     f"在途回执项 {settle_res.exhausted_resend_keys} 已重发一次仍未在平台确认，停止自动重发，请人工核查平台评论",
@@ -496,8 +546,8 @@ def cmd_receipt(
             )
             pre_max = max((int(c["id"]) for c in issue.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)), default=0)
             intent = _build_new_intent(
-                fq_brief=fq_brief, issue_ref=issue_ref, unit_id=unit_id, attempt=attempt,
-                role=ctx.role, workdir=brief_rec.get("workdir"), pre_max=pre_max, planned=planned,
+                fq_brief=fq_brief, issue_ref=issue_ref, issue_title=str(issue.get("title") or ""), unit_id=unit_id,
+                attempt=attempt, role=ctx.role, workdir=brief_rec.get("workdir"), pre_max=pre_max, planned=planned,
             )
             try:
                 intent_store.save(intent)
@@ -508,41 +558,95 @@ def cmd_receipt(
                 ) from exc
             was_resumed = False
 
-        mutated_body = bool(
-            planned.target_body_sha256
-            and _sha256_text(str(issue.get("body") or "")) == planned.target_body_sha256
-            and planned.expected_old_body_sha256 != planned.target_body_sha256
-        )
+        mutated_body = _intent_body_mutated(existing_intent, issue) if was_resumed else False
         landed_cids: list[int] = [
             int(it["comment_id"]) for k in planned.planned_keys
             if isinstance(it := intent["items"].get(k), dict) and isinstance(it.get("comment_id"), int)
         ]
 
-        def _has_partial_or_body() -> bool:
-            return mutated_body or any(
-                k != receipt_key and (intent["items"].get(k) or {}).get("state") in {"committed", "landed_unlogged", "delivery_unknown"}
-                for k in planned.planned_keys
+        def _has_any_side_effect_or_inflight() -> bool:
+            return bool(
+                mutated_body
+                or _intent_body_mutated(intent, issue)
+                or landed_cids
+                or any(
+                    isinstance(it := intent["items"].get(k), dict)
+                    and (it.get("state") in {"committed", "landed_unlogged", "delivery_unknown"} or bool(it.get("resend_of")))
+                    for k in planned.planned_keys
+                )
             )
 
-        def _recheck_stop_trigger_before_commit() -> None:
+        def _raise_stage_b_forge_error(exc: ForgeError, *, context_msg: str) -> NoReturn:
+            body_rec = (
+                f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
+                if (mutated_body and not landed_cids)
+                else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+            )
+            if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
+                raise CommitStageError(
+                    f"阶段 B {context_msg}遇到可重试平台错误：{exc}",
+                    exit_code=3, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                    recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`",
+                    details={"mutated_body": mutated_body} if mutated_body else None,
+                    cause=exc,
+                ) from exc
+            raise_stage_b_partial_remote_error(
+                issue_ref, landed_cids, exc, mutated_body=mutated_body, recovery_override=body_rec
+            )
+
+        def _abort_with_stop_trigger(reason_msg: str) -> NoReturn:
+            intent["aborted_by_stop_trigger"] = True
+            try:
+                intent_store.save(intent)
+            except OSError:
+                pass
+            recovery_msg = (
+                format_void_recovery(issue_ref, landed_cids) if landed_cids
+                else f"需求 {issue_ref} 正文已更新或在途项已发出期间发生叫停/状态变更，请核对平台状态并由搭档介入处理"
+            )
+            raise CommitStageError(
+                f"{reason_msg}：{recovery_msg}",
+                exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids, recovery=recovery_msg,
+                details={"aborted_by_stop_trigger": True, "mutated_body": mutated_body},
+            )
+
+        def _recheck_stop_trigger_before_commit(*, sealing_terminal: bool = False) -> None:
             nonlocal issue, planned
             if planned.is_late:
                 return
-            forge.refresh()
-            if hstore is not forge and hasattr(hstore, "refresh"):
-                hstore.refresh()
-            issue = forge.get_issue(issue_ref)
-            cur_dups = verified_duplicate_cids(issue_ref, issue, owner, wl_store.load_all_entries())
+            try:
+                forge.refresh()
+                if hstore is not forge and hasattr(hstore, "refresh"):
+                    hstore.refresh()
+                issue = forge.get_issue(issue_ref)
+            except ForgeError as exc:
+                if _has_any_side_effect_or_inflight():
+                    _raise_stage_b_forge_error(exc, context_msg="封口前复核")
+                raise
+            require_target = bool(sealing_terminal or mutated_body or _intent_body_mutated(intent, issue))
+            ok_body, body_err = verify_intent_body_integrity(intent, issue, require_target=require_target)
+            if not ok_body:
+                if _has_any_side_effect_or_inflight():
+                    _abort_with_stop_trigger(f"在途回执封口前检测到需求正文被外部篡改（{body_err}），已中止封口")
+                raise ValidationError(f"{body_err}，拒绝提交（B3/B5）")
+            cur_dups = find_verified_duplicate_cids(issue, owner, wl_store.load_all_entries())
             p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=owner_voided_ids(issue, owner), verified_dups=cur_dups)
             own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
             fresh_base = fold_issue(issue, owner, exclude_comment_ids=own_cids | cur_dups)
             fresh_att = (fresh_base.unit_attempts.get(unit_id) or {}).get(attempt)
-            if not (fresh_att is None or fresh_att.stopped is not None or _is_late_before_delivery(forge, config, fresh_base, unit_id, attempt, fresh_att, host_store=hstore)):
+            try:
+                stop_triggered = fresh_att is None or fresh_att.stopped is not None or _is_late_before_delivery(forge, config, fresh_base, unit_id, attempt, fresh_att, host_store=hstore)
+            except ForgeError as exc:
+                if _has_any_side_effect_or_inflight():
+                    _raise_stage_b_forge_error(exc, context_msg="封口前复核叫停状态")
+                raise
+            if not stop_triggered:
                 return
-            if not _has_partial_or_body():
+            if not _has_any_side_effect_or_inflight():
                 late_planned = _build_planned_bundle(
                     args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=fresh_base,
                     brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=True,
+                    render_title=str(intent.get("issue_title") or issue.get("title") or ""),
                 )
                 planned = late_planned
                 intent.update({
@@ -553,25 +657,11 @@ def cmd_receipt(
                 })
                 intent_store.save(intent)
                 return
-            intent["aborted_by_stop_trigger"] = True
-            try:
-                intent_store.save(intent)
-            except OSError:
-                pass
-            recovery_msg = (
-                format_void_recovery(issue_ref, landed_cids) if landed_cids
-                else f"需求 {issue_ref} 正文已更新但在途期间发生叫停/状态变更，请核对正文并由搭档介入处理"
-            )
-            raise CommitStageError(
-                f"在途回执封口前检测到叫停/坏记录/外部关单/状态变更，已中止封口（解除 trusted_inflight，禁止在拆包子评论后补写 late=True）：{recovery_msg}",
-                exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids, recovery=recovery_msg,
-                details={"aborted_by_stop_trigger": True, "mutated_body": mutated_body},
-            )
+            _abort_with_stop_trigger("在途回执封口前检测到叫停/坏记录/外部关单/状态变更，已中止封口（解除 trusted_inflight，禁止补写 late=True）")
 
         if was_resumed:
-            _recheck_stop_trigger_before_commit()
+            _recheck_stop_trigger_before_commit(sealing_terminal=False)
 
-        # Step 5a: Body update (skip if target_body_sha256 already matches)
         if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
             if _sha256_text(str(issue.get("body") or "")) != planned.target_body_sha256:
                 try:
@@ -581,32 +671,72 @@ def cmd_receipt(
                         f"阶段 B 更新需求正文时遇到可重试错误：{exc}", exit_code=3, stage="B", issue_ref=issue_ref,
                         landed_comment_ids=landed_cids, recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`", cause=exc,
                     ) from exc
-                except ForgeError:
-                    if not was_resumed and not mutated_body and not landed_cids:
+                except ForgeError as exc:
+                    if not _has_any_side_effect_or_inflight():
                         intent_store.delete(fq_brief)
-                    raise
+                        raise
+                    _raise_stage_b_forge_error(exc, context_msg="更新需求正文")
                 mutated_body = True
-                issue = forge.get_issue(issue_ref)
+                intent["body_updated"] = True
+                try:
+                    intent_store.save(intent)
+                except OSError as exc:
+                    raise CommitStageError(
+                        f"阶段 B 更新需求正文后落盘在途意图失败：{exc}", exit_code=4, stage="B", issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=f"需求 {issue_ref} 正文已更新，请修复磁盘后在原工作目录重跑 `{retry_cmd}`",
+                        details={"mutated_body": True}, cause=exc,
+                    ) from exc
+                try:
+                    issue = forge.get_issue(issue_ref)
+                except ForgeError as exc:
+                    _raise_stage_b_forge_error(exc, context_msg="更新需求正文后回读需求")
 
-        # Step 5b: Write-ahead delivery_unknown -> POST -> immediate read-back -> write-log
         terminal_comment: dict[str, Any] | None = None
         for rec_obj, rec_body in planned.comments:
             key = rec_obj["key"]
             item, sem_hash = intent["items"][key], intent["planned_semantic_hashes"][key]
-            if item.get("state") == "committed":
+            state = item.get("state")
+            if state == "committed":
                 if key == receipt_key and isinstance(item.get("comment_id"), int):
                     terminal_comment = next((c for c in issue.get("comments", []) if c.get("id") == item["comment_id"]), None)
                 continue
 
+            is_sendable = (
+                state == "unsent"
+                or (state == "not_delivered" and not item.get("resend_of"))
+                or (state == "delivery_unknown" and key in resend_ready_keys and not item.get("resend_of"))
+            )
+            if not is_sendable:
+                raise CommitStageError(
+                    f"在途回执项 {key} 当前状态为 {state!r}（resend_of={item.get('resend_of')!r}），禁止再次发送 POST，请核查平台状态",
+                    exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                    recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
+                    details={"state": state, "key": key, "resend_of": item.get("resend_of")},
+                )
+
             if key == receipt_key:
-                _recheck_stop_trigger_before_commit()
+                _recheck_stop_trigger_before_commit(sealing_terminal=True)
                 if planned.is_late:
                     rec_obj, rec_body = planned.comments[-1]
                     item, sem_hash = intent["items"][key], intent["planned_semantic_hashes"][key]
 
-            prev_attempted = item.get("attempted_at")
-            if item.get("state") == "delivery_unknown" and prev_attempted:
-                item["resend_of"] = prev_attempted
+            render_title = str(intent.get("issue_title") or issue.get("title") or "")
+            rendered = render_record_comment(render_title, rec_obj, rec_body)
+            actual_render_sem = comment_semantic_hash({"body": rendered})
+            if actual_render_sem != sem_hash:
+                if _has_any_side_effect_or_inflight():
+                    raise CommitStageError(
+                        f"发送 {key} 前核对渲染语义哈希与在途意图不一致（expected={sem_hash}, actual={actual_render_sem}），拒绝发送",
+                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                        recovery=f"请核对需求 {issue_ref} 平台状态与原输入后人工处理",
+                    )
+                raise ValidationError(f"发送 {key} 前核对渲染语义哈希与在途意图不一致，拒绝发送（B3）")
+
+            orig_state, orig_attempted, orig_resend_of = item.get("state"), item.get("attempted_at"), item.get("resend_of")
+            if orig_state == "delivery_unknown" and orig_attempted:
+                item["resend_of"] = orig_attempted
+                item.pop("nonretryable_error", None)
             item["state"], item["attempted_at"] = "delivery_unknown", now_iso()
             try:
                 intent_store.save(intent)
@@ -616,22 +746,24 @@ def cmd_receipt(
                     landed_comment_ids=landed_cids, recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}`", cause=exc,
                 ) from exc
 
-            rendered = render_record_comment(issue["title"], rec_obj, rec_body)
             posted_comment: dict[str, Any] | None = None
             try:
                 posted_comment = forge.add_comment(issue_ref, owner, rendered)
             except ForgeNetworkError as exc:
                 if exc.sent is False:
-                    item["state"], item["attempted_at"] = "not_delivered", None
+                    if orig_state == "delivery_unknown":
+                        item["state"], item["attempted_at"], item["resend_of"] = "delivery_unknown", orig_attempted, orig_resend_of
+                    else:
+                        item["state"], item["attempted_at"], item["resend_of"] = "not_delivered", None, None
                     try:
                         intent_store.save(intent)
                     except OSError:
                         pass
                     raise CommitStageError(
-                        f"阶段 B 连接前传输失败（{key} 未发出，已标记 not_delivered）：{exc}", exit_code=3, stage="B",
+                        f"阶段 B 连接前传输失败（{key} 未发出，已标记 {item['state']}）：{exc}", exit_code=3, stage="B",
                         issue_ref=issue_ref, landed_comment_ids=landed_cids,
                         recovery=f"网络恢复后可在原工作目录立即重跑 `{retry_cmd}`",
-                        details={"state": "not_delivered", "key": key, "mutated_body": mutated_body}, cause=exc,
+                        details={"state": item["state"], "key": key, "mutated_body": mutated_body}, cause=exc,
                     ) from exc
                 posted_comment = immediate_readback_match(forge, issue_ref, owner, key=key, sem_hash=sem_hash, pre_max=int(intent["pre_write_max_comment_id"]))
                 if posted_comment is None:
@@ -651,17 +783,26 @@ def cmd_receipt(
                         details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body}, cause=exc,
                     ) from exc
             except ForgeError as exc:
-                if not mutated_body and not landed_cids and not was_resumed:
+                if not mutated_body and not landed_cids and not was_resumed and orig_state == "unsent" and not orig_resend_of:
                     intent_store.delete(fq_brief)
                     raise
-                item["state"], item["attempted_at"] = "not_delivered", None
+                item["nonretryable_error"] = str(exc)
                 try:
                     intent_store.save(intent)
                 except OSError:
                     pass
+                if item.get("resend_of"):
+                    raise CommitStageError(
+                        f"在途回执项 {key} 唯一一次重发遭遇不可重试平台错误：{exc}，停止自动重发，请人工核查平台评论",
+                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                        recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
+                        details={"state": "delivery_unknown", "key": key, "resend_of": item["resend_of"], "mutated_body": mutated_body},
+                        cause=exc,
+                    ) from exc
                 body_recovery = (
                     f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
-                    if (mutated_body and not landed_cids) else None
+                    if (mutated_body and not landed_cids)
+                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或执行 `loop sync --issue {shlex.quote(issue_ref)}`"
                 )
                 raise_stage_b_partial_remote_error(issue_ref, landed_cids, exc, mutated_body=mutated_body, recovery_override=body_recovery)
 

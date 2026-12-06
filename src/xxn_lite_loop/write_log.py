@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, ContextManager, Iterator, Protocol, runtime_checkable
+from typing import Any, ContextManager, Iterable, Iterator, Mapping, Protocol, runtime_checkable
 
 from .schema import LOOP_BLOCK_RE, active_loop_home, is_windows_style_path, parse_comment_record
 from .store import now_iso
@@ -497,56 +497,146 @@ def _brief_key_matches_record(brief_key: str, rec: dict[str, Any]) -> bool:
     return False
 
 
+def _is_valid_duplicate_primary(
+    comment: dict[str, Any],
+    parsed: dict[str, Any],
+    actual_sem_hash: str,
+    primary_cid: int,
+    entry: dict[str, Any],
+    comments_by_id: dict[int, dict[str, Any]],
+    voided_ids: set[int],
+) -> bool:
+    cid = comment.get("id")
+    if not isinstance(cid, int) or isinstance(cid, bool):
+        return False
+    if primary_cid == cid or primary_cid in voided_ids:
+        return False
+    if entry.get("duplicate_delivery") is True:
+        return False
+    if entry.get("key") != parsed.get("key"):
+        return False
+    primary_sem_hash = entry.get("semantic_hash")
+    if not isinstance(primary_sem_hash, str) or primary_sem_hash != actual_sem_hash:
+        return False
+    pre_max = entry.get("pre_write_max_comment_id")
+    if not isinstance(pre_max, int) or isinstance(pre_max, bool) or cid <= pre_max:
+        return False
+    brief_key = entry.get("brief_key")
+    if not isinstance(brief_key, str) or not _brief_key_matches_record(brief_key, parsed):
+        return False
+
+    primary_comment = comments_by_id.get(primary_cid)
+    if primary_comment is None or primary_comment.get("author") != comment.get("author"):
+        return False
+    if content_digest(str(primary_comment.get("body", ""))) != entry.get("digest"):
+        return False
+    primary_rec = parse_comment_record(primary_comment)
+    if not isinstance(primary_rec, dict) or primary_rec.get("key") != parsed.get("key"):
+        return False
+    if comment_semantic_hash(primary_comment) != primary_sem_hash:
+        return False
+    return (
+        parsed.get("by") == primary_rec.get("by")
+        and parsed.get("stage") == primary_rec.get("stage")
+        and parsed.get("attempt") == primary_rec.get("attempt")
+        and parsed.get("refs") == primary_rec.get("refs")
+    )
+
+
 def _find_duplicate_delivery_primary(
     comment: dict[str, Any],
     parsed: dict[str, Any],
-    logged: dict[int, dict[str, Any]],
+    logged: Mapping[int, dict[str, Any]],
     comments_by_id: dict[int, dict[str, Any]],
     voided_ids: set[int],
 ) -> int | None:
     """Return primary comment_id iff `comment` is a provable duplicate delivery of an already logged primary."""
-    cid = comment.get("id")
-    if not isinstance(cid, int) or isinstance(cid, bool):
-        return None
     actual_sem_hash = comment_semantic_hash(comment)
     if not actual_sem_hash:
         return None
-
     for primary_cid, entry in sorted(logged.items()):
-        if primary_cid == cid or primary_cid in voided_ids:
-            continue
-        if entry.get("duplicate_delivery") is True:
-            continue
-        if entry.get("key") != parsed.get("key"):
-            continue
-        primary_sem_hash = entry.get("semantic_hash")
-        if not isinstance(primary_sem_hash, str) or primary_sem_hash != actual_sem_hash:
-            continue
-        pre_max = entry.get("pre_write_max_comment_id")
-        if not isinstance(pre_max, int) or isinstance(pre_max, bool) or cid <= pre_max:
-            continue
-        brief_key = entry.get("brief_key")
-        if not isinstance(brief_key, str) or not _brief_key_matches_record(brief_key, parsed):
-            continue
-
-        primary_comment = comments_by_id.get(primary_cid)
-        if primary_comment is None:
-            continue
-        if content_digest(str(primary_comment.get("body", ""))) != entry.get("digest"):
-            continue
-        primary_rec = parse_comment_record(primary_comment)
-        if not isinstance(primary_rec, dict):
-            continue
-        if comment_semantic_hash(primary_comment) != primary_sem_hash:
-            continue
-        if (
-            parsed.get("by") == primary_rec.get("by")
-            and parsed.get("stage") == primary_rec.get("stage")
-            and parsed.get("attempt") == primary_rec.get("attempt")
-            and parsed.get("refs") == primary_rec.get("refs")
-        ):
+        if _is_valid_duplicate_primary(comment, parsed, actual_sem_hash, primary_cid, entry, comments_by_id, voided_ids):
             return primary_cid
     return None
+
+
+def find_verified_duplicate_cids(
+    issue: dict[str, Any],
+    owner: str,
+    logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]],
+    voided_ids: set[int] | None = None,
+) -> set[int]:
+    """Read-only identification of verified `duplicate_delivery` comments:
+    both entries already logged with `duplicate_delivery: true` and unlogged late duplicates
+    verified against a logged primary entry."""
+    issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
+    logged_by_cid: dict[int, dict[str, Any]] = {}
+    dup_entries_by_cid: dict[int, list[dict[str, Any]]] = {}
+    if isinstance(logged_entries, Mapping):
+        for raw_cid, entry in logged_entries.items():
+            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and isinstance(entry, dict):
+                logged_by_cid[raw_cid] = entry
+                if entry.get("duplicate_delivery") is True:
+                    dup_entries_by_cid.setdefault(raw_cid, []).append(entry)
+    else:
+        for entry in logged_entries:
+            if not isinstance(entry, dict) or entry.get("issue") != issue_ref:
+                continue
+            raw_cid = entry.get("comment_id")
+            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool):
+                logged_by_cid[raw_cid] = entry
+                if entry.get("duplicate_delivery") is True:
+                    dup_entries_by_cid.setdefault(raw_cid, []).append(entry)
+
+    if not logged_by_cid:
+        return set()
+
+    comments_by_id: dict[int, dict[str, Any]] = {}
+    computed_voided: set[int] = set(voided_ids) if voided_ids is not None else set()
+    for c in issue.get("comments", []):
+        cid = c.get("id")
+        if isinstance(cid, int) and not isinstance(cid, bool):
+            comments_by_id[cid] = c
+        if voided_ids is None and c.get("author") == owner:
+            parsed = parse_comment_record(c)
+            if isinstance(parsed, dict) and parsed.get("kind") == "void" and parsed.get("by") == "搭档":
+                vcid = parsed.get("comment")
+                if isinstance(vcid, int) and not isinstance(vcid, bool):
+                    computed_voided.add(vcid)
+
+    verified: set[int] = set()
+    for c in issue.get("comments", []):
+        cid = c.get("id")
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid in computed_voided or c.get("author") != owner:
+            continue
+        parsed = parse_comment_record(c)
+        if not isinstance(parsed, dict) or parsed.get("kind") == "ledger" or not isinstance(parsed.get("key"), str) or not parsed["key"]:
+            continue
+        actual_sem = comment_semantic_hash(c)
+        if not actual_sem:
+            continue
+        log_entry = logged_by_cid.get(cid)
+        if log_entry is None:
+            if _find_duplicate_delivery_primary(c, parsed, logged_by_cid, comments_by_id, computed_voided) is not None:
+                verified.add(cid)
+            continue
+        if log_entry.get("duplicate_delivery") is not True:
+            continue
+        actual_digest = content_digest(str(c.get("body", "")))
+        for de in dup_entries_by_cid.get(cid, [log_entry]):
+            if de.get("digest") != actual_digest:
+                continue
+            if de.get("semantic_hash") is not None and de.get("semantic_hash") != actual_sem:
+                continue
+            pcid = de.get("primary_comment_id")
+            if isinstance(pcid, int) and not isinstance(pcid, bool):
+                p_entry = logged_by_cid.get(pcid)
+                if p_entry is not None and _is_valid_duplicate_primary(
+                    c, parsed, actual_sem, pcid, p_entry, comments_by_id, computed_voided
+                ):
+                    verified.add(cid)
+                    break
+    return verified
 
 
 def reconcile_issue_write_log(

@@ -727,7 +727,6 @@ def cmd_patrol(
             folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
             host_sessions = query_host_sessions_for_eval(hstore)
 
-            # R5-R7 & B3: Bidirectional write-log reconciliation + trusted_inflight + tamper + body hash + host checks
             raw_mismatches = reconcile_issue_write_log(iss, owner, write_log=wl_store, record_duplicates=True)
             reconcile_issues: list[dict[str, Any]] = [
                 m for m in raw_mismatches if m.get("comment_id") not in inf_info.reconcile_cids
@@ -791,7 +790,6 @@ def cmd_patrol(
                     iss = forge.get_issue(folded.ref)
                     folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
 
-            # Session liveness & context checks (R5-H3)
             for unit_id, att in all_running_briefs(folded):
                 assert att.brief is not None
                 bkey = att.brief["key"]

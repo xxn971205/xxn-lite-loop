@@ -1,5 +1,5 @@
 """Unit & fault-injection tests for Astra B3 4-state `loop receipt` resume engine,
-bidirectional write-log synergy, trusted_inflight, and PR #20 recovery quoting/refs."""
+bidirectional write-log synergy, trusted_inflight, and POSIX shlex recovery guidance."""
 
 from __future__ import annotations
 
@@ -10,10 +10,10 @@ import shlex
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -22,14 +22,14 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop import receipt_intent as ri_mod  # noqa: E402
 from xxn_lite_loop.engine import fold_issue  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
     ForgeAuthError,
     ForgeNetworkError,
-    ForgeRateLimitError,
 )
 from xxn_lite_loop.schema import parse_comment_record  # noqa: E402
-from xxn_lite_loop.store import FakeForge, now_iso  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import (  # noqa: E402
     JsonlWriteLogStore,
     comment_semantic_hash,
@@ -91,7 +91,7 @@ class TestReceiptResume(unittest.TestCase):
         argv: list[str],
         *,
         cwd: Path,
-        forge_factory: Any | None = None,
+        patch_forge: Callable[[FakeForge, ExitStack], None] | None = None,
     ) -> tuple[int, str, str]:
         full_argv = ["--store", str(self.store_path), "--config", str(self.config_path), *argv]
         out_buf = io.StringIO()
@@ -99,13 +99,18 @@ class TestReceiptResume(unittest.TestCase):
         prev_cwd = os.getcwd()
         try:
             os.chdir(cwd)
-            env_patch = mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)})
-            with env_patch, redirect_stdout(out_buf), redirect_stderr(err_buf):
-                if forge_factory is not None:
-                    with mock.patch.object(loop_mod, "FakeForge", side_effect=forge_factory):
-                        rc = loop_mod.main(full_argv)
-                else:
-                    rc = loop_mod.main(full_argv)
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}))
+                stack.enter_context(redirect_stdout(out_buf))
+                stack.enter_context(redirect_stderr(err_buf))
+                if patch_forge is not None:
+                    def _factory(path: str) -> FakeForge:
+                        live = FakeForge(path)
+                        patch_forge(live, stack)
+                        return live
+
+                    stack.enter_context(mock.patch.object(loop_mod, "FakeForge", side_effect=_factory))
+                rc = loop_mod.main(full_argv)
         finally:
             os.chdir(prev_cwd)
         return rc, out_buf.getvalue(), err_buf.getvalue()
@@ -114,10 +119,21 @@ class TestReceiptResume(unittest.TestCase):
         d = self.home / "receipt-intents"
         return sorted(d.glob("*.json")) if d.is_dir() else []
 
+    def _intent_path(self, fq_brief: str) -> Path:
+        return self.home / "receipt-intents" / ri_mod._safe_intent_filename(fq_brief)
+
     def _read_single_intent(self) -> tuple[Path, dict[str, Any]]:
         files = self._intent_files()
         self.assertEqual(len(files), 1, f"Expected 1 intent file, got {files}")
         return files[0], json.loads(files[0].read_text(encoding="utf-8"))
+
+    def _work_dir_for(self, raw_wd: str) -> Path:
+        if raw_wd.startswith("~/.xxn-loop"):
+            wd = self.home / raw_wd[len("~/.xxn-loop") :].lstrip("/")
+        else:
+            wd = Path(raw_wd)
+        wd.mkdir(parents=True, exist_ok=True)
+        return wd
 
     def _setup_stage_session(
         self,
@@ -125,6 +141,7 @@ class TestReceiptResume(unittest.TestCase):
         title: str = "B3Demo",
         stage: str = "3.1",
         with_design: bool = True,
+        retro: bool = False,
     ) -> tuple[str, dict[str, Any], Path]:
         partner_dir = self.home / "roles" / "搭档"
         sched_dir = self.home / "roles" / "调度"
@@ -156,7 +173,7 @@ class TestReceiptResume(unittest.TestCase):
         plan_md = self.root / f"plan-{title}.md"
         plan_md.write_text(
             "---\nversion: 1\ntier: 定型\ngates:\n  进入阶段交付: 自动\n  进入环境验证: 自动\n"
-            "review_limit: 3\nretro: false\nconfirm:\n  承接: 关\n  确认开工: 关\n  合并进基线: 关\n  合并主分支: 开\n"
+            f"review_limit: 3\nretro: {'true' if retro else 'false'}\nconfirm:\n  承接: 关\n  确认开工: 关\n  合并进基线: 关\n  合并主分支: 开\n"
             f"stages:\n{stages_yaml}---\n路线 v1\n",
             encoding="utf-8",
         )
@@ -174,15 +191,8 @@ class TestReceiptResume(unittest.TestCase):
         )
         self.assertEqual(rc_b, 0, err_b)
         binfo = json.loads(out_b)
-        raw_wd = binfo["workdir"]
-        if raw_wd.startswith("~/.xxn-loop"):
-            work_dir = self.home / raw_wd[len("~/.xxn-loop") :].lstrip("/")
-        else:
-            work_dir = Path(raw_wd)
-        work_dir.mkdir(parents=True, exist_ok=True)
-        # Register running session on host
-        f = FakeForge(self.store_path)
-        f.set_session(binfo["fq_key"], state="running")
+        work_dir = self._work_dir_for(binfo["workdir"])
+        FakeForge(self.store_path).set_session(binfo["fq_key"], state="running")
         return issue_ref, binfo, work_dir
 
     def _write_stage31_receipt(self, work_dir: Path, binfo: dict[str, Any], *, reviews: int = 2, filename: str = "receipt.md") -> Path:
@@ -207,16 +217,29 @@ class TestReceiptResume(unittest.TestCase):
         )
         return p
 
-    # ------------------------------------------------------------------
-    # Fault Fixture 1: POST drops response (persist_before_raise=True, sent=True)
-    # -> immediate read-back confirms -> logs provenance + deletes intent -> rc=0
-    # ------------------------------------------------------------------
+    def _write_stage1_receipt_and_design(
+        self,
+        work_dir: Path,
+        binfo: dict[str, Any],
+        *,
+        receipt_name: str = "receipt.md",
+        design_name: str = "design.md",
+    ) -> tuple[Path, Path]:
+        design_doc = work_dir / design_name
+        design_doc.write_text(FULL_DESIGN_MD, encoding="utf-8")
+        checks_yaml = "\n".join(
+            f"  - id: {dw['id'] if isinstance(dw, dict) else f'C{i + 1}'}\n    ok: true\n    evidence: 设计已定稿"
+            for i, dw in enumerate(binfo["done_when"])
+        )
+        rcpt_md = work_dir / receipt_name
+        rcpt_md.write_text(f"---\nstatus: 完成\nchecks:\n{checks_yaml}\n---\n阶段 1 完成\n", encoding="utf-8")
+        return rcpt_md, design_doc
+
     def test_fault1_post_drop_response_immediate_readback_confirms_rc0(self) -> None:
         issue_ref, binfo, work_dir = self._setup_stage_session(title="Fault1", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=1)
 
-        f = FakeForge(self.store_path)
-        f.inject_fault(
+        FakeForge(self.store_path).inject_fault(
             "add_comment",
             error="network",
             sent=True,
@@ -230,7 +253,7 @@ class TestReceiptResume(unittest.TestCase):
             cwd=work_dir,
         )
         self.assertEqual(rc, 0, f"Fault 1 should recover via immediate read-back to rc=0, got err={err}")
-        self.assertEqual(self._intent_files(), [], "Intent file must be deleted after convergence")
+        self.assertEqual(self._intent_files(), [])
 
         fresh = FakeForge(self.store_path).get_issue(issue_ref)
         self.assertEqual(reconcile_issue_write_log(fresh, "alice", write_log=self.wl), [])
@@ -242,20 +265,11 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(rcpt_entries[0].get("brief_key"), binfo["fq_key"])
         self.assertNotIn("已存在", out)
 
-    # ------------------------------------------------------------------
-    # Fault Fixtures 2, 3, 4, 5:
-    # 2) POST & immediate read-back both fail -> delivery_unknown, rc=3
-    # 3) Re-entry before post_settle_seconds -> ZERO POST, rc=3
-    # 4) Re-entry after post_settle_seconds -> single resend with resend_of -> rc=0
-    # 5) Late duplicate after intent deletion -> duplicate_delivery, no mismatch, no A1
-    # ------------------------------------------------------------------
     def test_faults_2_3_4_5_unknown_settle_wait_resend_and_late_duplicate_delivery(self) -> None:
         issue_ref, binfo, work_dir = self._setup_stage_session(title="Fault2345", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
 
-        # Fault 2: review-r2 POST fails (sent=True, not persisted) AND read-back fails -> delivery_unknown, rc=3
-        def _fault2_forge(path: str) -> FakeForge:
-            live = FakeForge(path)
+        def _patch_fault2(live: FakeForge, stack: ExitStack) -> None:
             orig_add = live.add_comment
             orig_get = live.get_issue
             state = {"dropped_r2": False}
@@ -272,54 +286,47 @@ class TestReceiptResume(unittest.TestCase):
                     raise ForgeNetworkError("read-back timeout after r2", sent=None)
                 return orig_get(ref)
 
-            live.add_comment = _add  # type: ignore[method-assign]
-            live.get_issue = _get  # type: ignore[method-assign]
-            return live
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
 
-        rc2, out2, err2 = self._run_cli(
+        rc2, _, err2 = self._run_cli(
             ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
             cwd=work_dir,
-            forge_factory=_fault2_forge,
+            patch_forge=_patch_fault2,
         )
         self.assertEqual(rc2, 3, f"Fault 2 must exit rc=3, got {rc2}, err={err2}")
         intent_path, intent = self._read_single_intent()
         self.assertEqual(intent["items"]["review:3.1#1-r1"]["state"], "committed")
         self.assertEqual(intent["items"]["review:3.1#1-r2"]["state"], "delivery_unknown")
-        orig_attempted_at = intent["items"]["review:3.1#1-r2"]["attempted_at"]
-        self.assertIsNotNone(orig_attempted_at)
+        self.assertIsNotNone(intent["items"]["review:3.1#1-r2"]["attempted_at"])
         self.assertEqual(intent["items"]["receipt:3.1#1"]["state"], "unsent")
 
-        # Fault 3: Re-entry before post_settle_seconds -> ZERO POST, rc=3
         post_calls = {"n": 0}
 
-        def _counting_forge(path: str) -> FakeForge:
-            live = FakeForge(path)
+        def _patch_count_posts(live: FakeForge, stack: ExitStack) -> None:
             orig_add = live.add_comment
 
             def _add(*args: Any, **kwargs: Any) -> dict[str, Any]:
                 post_calls["n"] += 1
                 return orig_add(*args, **kwargs)
 
-            live.add_comment = _add  # type: ignore[method-assign]
-            return live
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
 
         rc3, _, err3 = self._run_cli(
             ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
             cwd=work_dir,
-            forge_factory=_counting_forge,
+            patch_forge=_patch_count_posts,
         )
         self.assertEqual(rc3, 3, f"Fault 3 within post_settle_seconds must exit rc=3, got {rc3}, err={err3}")
-        self.assertEqual(post_calls["n"], 0, "Fault 3 must make ZERO add_comment POSTs before post_settle_seconds")
+        self.assertEqual(post_calls["n"], 0)
 
-        # Fault 4: Backdate attempted_at past post_settle_seconds (150s ago, still inside 300s TTL) -> single resend with resend_of
         past_ts = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat(timespec="seconds")
         intent["items"]["review:3.1#1-r2"]["attempted_at"] = past_ts
         intent_path.write_text(json.dumps(intent, ensure_ascii=False, indent=2), encoding="utf-8")
 
         observed_disk_before_post: list[dict[str, Any]] = []
 
-        def _observe_write_ahead_forge(path: str) -> FakeForge:
-            live = FakeForge(path)
+        def _patch_observe_write_ahead(live: FakeForge, stack: ExitStack) -> None:
             orig_add = live.add_comment
 
             def _add(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -328,23 +335,21 @@ class TestReceiptResume(unittest.TestCase):
                     observed_disk_before_post.append(json.loads(intent_path.read_text(encoding="utf-8")))
                 return orig_add(*args, **kwargs)
 
-            live.add_comment = _add  # type: ignore[method-assign]
-            return live
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
 
-        rc4, out4, err4 = self._run_cli(
+        rc4, _, err4 = self._run_cli(
             ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
             cwd=work_dir,
-            forge_factory=_observe_write_ahead_forge,
+            patch_forge=_patch_observe_write_ahead,
         )
         self.assertEqual(rc4, 0, f"Fault 4 after post_settle_seconds must converge rc=0, got {rc4}, err={err4}")
-        self.assertEqual(self._intent_files(), [], "Intent must be deleted after convergence")
-        self.assertEqual(len(observed_disk_before_post), 1, "Must persist write-ahead delivery_unknown BEFORE resend POST")
+        self.assertEqual(self._intent_files(), [])
+        self.assertEqual(len(observed_disk_before_post), 1)
         r2_snap = observed_disk_before_post[0]["items"]["review:3.1#1-r2"]
         self.assertEqual(r2_snap["state"], "delivery_unknown")
         self.assertEqual(r2_snap["resend_of"], past_ts)
         self.assertNotEqual(r2_snap["attempted_at"], past_ts)
 
-        # Verify write-log primary entry carries pre_write_max_comment_id, semantic_hash, brief_key, resend_of
         entries = self.wl.load_issue_entries(issue_ref)
         r2_entries = [e for e in entries.values() if e.get("key") == "review:3.1#1-r2"]
         self.assertEqual(len(r2_entries), 1)
@@ -354,27 +359,23 @@ class TestReceiptResume(unittest.TestCase):
         self.assertTrue(r2_entries[0].get("semantic_hash"))
         r2_pri_cid = r2_entries[0]["comment_id"]
 
-        # Fault 5: Late duplicate of review:3.1#1-r2 arrives AFTER receipt & intent deletion!
         f = FakeForge(self.store_path)
         pri_comment = next(c for c in f.get_issue(issue_ref)["comments"] if c["id"] == r2_pri_cid)
         dup_body = pri_comment["body"].replace(
             parse_comment_record(pri_comment)["at"],  # type: ignore[index]
             "2026-04-20T00:00:01+00:00",
         )
-        dup_comment = f.add_comment(issue_ref, "alice", dup_body)
-        dup_cid = dup_comment["id"]
+        dup_cid = f.add_comment(issue_ref, "alice", dup_body)["id"]
 
-        # Patrol classifies late duplicate as duplicate_delivery with semantic_hash & primary_comment_id -> 0 findings!
         rc_pat, out_pat, err_pat = self._run_cli(["patrol", "--issue", issue_ref], cwd=self.home / "roles" / "巡检")
         self.assertEqual(rc_pat, 0, err_pat)
-        self.assertEqual(json.loads(out_pat)["findings"], [], f"Late duplicate must NOT trigger patrol finding: {out_pat}")
+        self.assertEqual(json.loads(out_pat)["findings"], [])
 
         entries_after = self.wl.load_issue_entries(issue_ref)
         self.assertTrue(entries_after[dup_cid].get("duplicate_delivery"))
         self.assertEqual(entries_after[dup_cid].get("primary_comment_id"), r2_pri_cid)
         self.assertEqual(entries_after[dup_cid].get("semantic_hash"), comment_semantic_hash(pri_comment))
 
-        # loop next sees NO corrupted/A1 stop and emits normal 结束会话 for 3.1#1!
         rc_nx, out_nx, err_nx = self._run_cli(["next", "--issue", issue_ref], cwd=self.home / "roles" / "调度")
         self.assertEqual(rc_nx, 0, err_nx)
         nx_data = json.loads(out_nx)
@@ -383,15 +384,11 @@ class TestReceiptResume(unittest.TestCase):
             f"Expected normal 结束会话 after verified duplicate_delivery, got {nx_data}",
         )
 
-    # ------------------------------------------------------------------
-    # Connection-stage failure sent=False -> not_delivered -> immediate resend allowed
-    # ------------------------------------------------------------------
     def test_sent_false_records_not_delivered_and_allows_immediate_resend(self) -> None:
-        issue_ref, binfo, work_dir = self._setup_stage_session(title="SentFalse", stage="3.1")
+        _, binfo, work_dir = self._setup_stage_session(title="SentFalse", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=1)
 
-        f = FakeForge(self.store_path)
-        f.inject_fault(
+        FakeForge(self.store_path).inject_fault(
             "add_comment",
             error="network",
             sent=False,
@@ -405,29 +402,15 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(intent["items"]["review:3.1#1-r1"]["state"], "not_delivered")
         self.assertIsNone(intent["items"]["review:3.1#1-r1"]["attempted_at"])
 
-        # Immediate retry (0s elapsed) succeeds cleanly without waiting post_settle_seconds!
         rc2, _, err2 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
         self.assertEqual(rc2, 0, err2)
         self.assertEqual(self._intent_files(), [])
 
-    # ------------------------------------------------------------------
-    # Write-point faults: after body update, write_log OSError -> landed_unlogged,
-    # both write_log & intent OSError -> rc=4, and loop sync recovery
-    # ------------------------------------------------------------------
     def test_body_update_interrupt_and_write_log_oserror_landed_unlogged_and_sync_recovery(self) -> None:
-        # Case A: Stage 1 body update succeeds, design comment hits rate_limit -> resume skips redundant body update
         issue_ref, binfo, work_dir = self._setup_stage_session(title="BodyResume", stage="1", with_design=False)
-        design_doc = work_dir / "design.md"
-        design_doc.write_text(FULL_DESIGN_MD, encoding="utf-8")
-        checks_yaml = "\n".join(
-            f"  - id: {dw['id'] if isinstance(dw, dict) else f'C{i + 1}'}\n    ok: true\n    evidence: 设计已定稿"
-            for i, dw in enumerate(binfo["done_when"])
-        )
-        rcpt_md = work_dir / "receipt.md"
-        rcpt_md.write_text(f"---\nstatus: 完成\nchecks:\n{checks_yaml}\n---\n阶段 1 完成\n", encoding="utf-8")
+        rcpt_md, design_doc = self._write_stage1_receipt_and_design(work_dir, binfo)
 
-        f = FakeForge(self.store_path)
-        f.inject_fault("add_comment", error="network", sent=False, match_key="design:v1")
+        FakeForge(self.store_path).inject_fault("add_comment", error="network", sent=False, match_key="design:v1")
         rc1, _, err1 = self._run_cli(
             ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md), "--design-file", str(design_doc)],
             cwd=work_dir,
@@ -435,11 +418,9 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(rc1, 3, err1)
         self.assertEqual(FakeForge(self.store_path).get_issue(issue_ref)["body"], FULL_DESIGN_MD)
 
-        # Resume MUST skip redundant update_issue(body=...) and converge rc=0!
         body_updates = {"n": 0}
 
-        def _track_body_updates(path: str) -> FakeForge:
-            live = FakeForge(path)
+        def _patch_track_body_updates(live: FakeForge, stack: ExitStack) -> None:
             orig_upd = live.update_issue
 
             def _upd(ref: str, **kwargs: Any) -> dict[str, Any]:
@@ -447,63 +428,56 @@ class TestReceiptResume(unittest.TestCase):
                     body_updates["n"] += 1
                 return orig_upd(ref, **kwargs)
 
-            live.update_issue = _upd  # type: ignore[method-assign]
-            return live
+            stack.enter_context(mock.patch.object(live, "update_issue", side_effect=_upd))
 
         rc2, _, err2 = self._run_cli(
             ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md), "--design-file", str(design_doc)],
             cwd=work_dir,
-            forge_factory=_track_body_updates,
+            patch_forge=_patch_track_body_updates,
         )
         self.assertEqual(rc2, 0, err2)
-        self.assertEqual(body_updates["n"], 0, "Resume must skip body update when target_body_sha256 already matches")
+        self.assertEqual(body_updates["n"], 0)
 
-        # Case B: write_log.append OSError on terminal receipt -> landed_unlogged rc=3 -> loop sync settles & deletes intent!
         issue2, binfo2, work_dir2 = self._setup_stage_session(title="LandedUnlogged", stage="3.1")
         rcpt2 = self._write_stage31_receipt(work_dir2, binfo2, reviews=0)
         with mock.patch.object(JsonlWriteLogStore, "append", side_effect=OSError("disk full")):
-            rc_u, out_u, err_u = self._run_cli(
+            rc_u, _, err_u = self._run_cli(
                 ["receipt", "--brief", binfo2["fq_key"], "--file", str(rcpt2)],
                 cwd=work_dir2,
             )
-        self.assertEqual(rc_u, 3, f"landed_unlogged with saved intent must exit rc=3, got {rc_u}, err={err_u}")
+        self.assertEqual(rc_u, 3, err_u)
         _, intent2 = self._read_single_intent()
         self.assertEqual(intent2["items"]["receipt:3.1#1"]["state"], "landed_unlogged")
         self.assertIsInstance(intent2["items"]["receipt:3.1#1"]["comment_id"], int)
         self.assertIn(f"loop sync --issue {shlex.quote(issue2)}", err_u)
 
-        # While landed_unlogged & within TTL: loop next holds session in waiting (NO 结束会话!), patrol has 0 findings!
         rc_nx, out_nx, err_nx = self._run_cli(["next", "--issue", issue2], cwd=self.home / "roles" / "调度")
         self.assertEqual(rc_nx, 0, err_nx)
         nx_data = json.loads(out_nx)
-        self.assertEqual(nx_data["actions"], [], f"landed_unlogged trusted_inflight must defer 结束会话: {nx_data}")
+        self.assertEqual(nx_data["actions"], [])
         self.assertTrue(nx_data["patrol_needed"])
         self.assertFalse(nx_data["idle"])
         self.assertTrue(any(w.get("on") == "会话" and w.get("ref") == binfo2["fq_key"] for w in nx_data["waiting"]))
 
         rc_pt, out_pt, err_pt = self._run_cli(["patrol", "--issue", issue2], cwd=self.home / "roles" / "巡检")
         self.assertEqual(rc_pt, 0, err_pt)
-        self.assertEqual(json.loads(out_pt)["findings"], [], f"landed_unlogged must not false-positive patrol: {out_pt}")
+        self.assertEqual(json.loads(out_pt)["findings"], [])
 
-        # loop sync --issue settles landed_unlogged -> writes log & deletes intent!
         rc_sy, _, err_sy = self._run_cli(["sync", "--issue", issue2], cwd=self.home / "roles" / "调度")
         self.assertEqual(rc_sy, 0, err_sy)
-        self.assertEqual(self._intent_files(), [], "loop sync must clear intent once all items committed")
+        self.assertEqual(self._intent_files(), [])
         self.assertEqual(reconcile_issue_write_log(FakeForge(self.store_path).get_issue(issue2), "alice", write_log=self.wl), [])
 
-        # Case B2: Multi-comment bundle (review-r1 committed + terminal receipt landed_unlogged) -> direct `loop receipt` verbatim retry settles with ZERO POST!
         issue2b, binfo2b, work_dir2b = self._setup_stage_session(title="LandedUnloggedDirectRetry", stage="3.1")
         rcpt2b = self._write_stage31_receipt(work_dir2b, binfo2b, reviews=1)
         orig_append = JsonlWriteLogStore.append
-        append_calls = {"n": 0}
 
-        def _fail_second_append(self_wl: Any, *a: Any, **kw: Any) -> dict[str, Any]:
-            append_calls["n"] += 1
-            if append_calls["n"] == 2:
+        def _fail_terminal_append(self_wl: Any, issue_arg: str, comment_arg: dict[str, Any], rec_arg: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            if rec_arg.get("key") == "receipt:3.1#1":
                 raise OSError("disk full on terminal receipt")
-            return orig_append(self_wl, *a, **kw)
+            return orig_append(self_wl, issue_arg, comment_arg, rec_arg, **kw)
 
-        with mock.patch.object(JsonlWriteLogStore, "append", autospec=True, side_effect=_fail_second_append):
+        with mock.patch.object(JsonlWriteLogStore, "append", autospec=True, side_effect=_fail_terminal_append):
             rc_ub, _, err_ub = self._run_cli(
                 ["receipt", "--brief", binfo2b["fq_key"], "--file", str(rcpt2b)],
                 cwd=work_dir2b,
@@ -511,8 +485,7 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(rc_ub, 3, err_ub)
         post_calls_b2 = {"n": 0}
 
-        def _zero_post_forge(path: str) -> FakeForge:
-            live = FakeForge(path)
+        def _patch_zero_business_posts(live: FakeForge, stack: ExitStack) -> None:
             orig_add = live.add_comment
 
             def _add(*a: Any, **kw: Any) -> dict[str, Any]:
@@ -521,64 +494,49 @@ class TestReceiptResume(unittest.TestCase):
                     post_calls_b2["n"] += 1
                 return orig_add(*a, **kw)
 
-            live.add_comment = _add  # type: ignore[method-assign]
-            return live
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
 
         rc_retry_b2, out_retry_b2, err_retry_b2 = self._run_cli(
             ["receipt", "--brief", binfo2b["fq_key"], "--file", str(rcpt2b)],
             cwd=work_dir2b,
-            forge_factory=_zero_post_forge,
+            patch_forge=_patch_zero_business_posts,
         )
-        self.assertEqual(rc_retry_b2, 0, f"Direct verbatim retry on multi-comment landed_unlogged must succeed rc=0, got {rc_retry_b2}, err={err_retry_b2}")
+        self.assertEqual(rc_retry_b2, 0, err_retry_b2)
         self.assertIn("\t已恢复", out_retry_b2)
-        self.assertEqual(post_calls_b2["n"], 0, "Direct retry settling landed_unlogged must make ZERO business POSTs")
+        self.assertEqual(post_calls_b2["n"], 0)
         self.assertEqual(self._intent_files(), [])
         self.assertEqual(reconcile_issue_write_log(FakeForge(self.store_path).get_issue(issue2b), "alice", write_log=self.wl), [])
 
-        # Case C: BOTH write_log.append AND intent save raise OSError -> rc=4 (NEVER rc=1!)
-        issue3, binfo3, work_dir3 = self._setup_stage_session(title="DoubleOSError", stage="3.1")
+        _, binfo3, work_dir3 = self._setup_stage_session(title="DoubleOSError", stage="3.1")
         rcpt3 = self._write_stage31_receipt(work_dir3, binfo3, reviews=0)
-        from xxn_lite_loop import receipt_intent as ri_mod  # noqa: E402
-
         orig_save = ri_mod.ReceiptIntentStore.save
-        save_calls = {"n": 0}
 
-        def _fail_after_write_ahead(self_store: Any, intent_obj: dict[str, Any]) -> Path:
-            save_calls["n"] += 1
-            if save_calls["n"] >= 3:  # 1=initial unsent, 2=write-ahead delivery_unknown, 3=landed_unlogged
+        def _fail_on_landed_unlogged_save(self_store: Any, intent_obj: dict[str, Any]) -> Path:
+            if (intent_obj.get("items") or {}).get("receipt:3.1#1", {}).get("state") == "landed_unlogged":
                 raise OSError("read-only filesystem")
             return orig_save(self_store, intent_obj)
 
         with (
             mock.patch.object(JsonlWriteLogStore, "append", side_effect=OSError("disk full")),
-            mock.patch.object(ri_mod.ReceiptIntentStore, "save", autospec=True, side_effect=_fail_after_write_ahead),
+            mock.patch.object(ri_mod.ReceiptIntentStore, "save", autospec=True, side_effect=_fail_on_landed_unlogged_save),
         ):
             rc_4, out_4, err_4 = self._run_cli(
                 ["receipt", "--brief", binfo3["fq_key"], "--file", str(rcpt3)],
                 cwd=work_dir3,
             )
-        self.assertEqual(rc_4, 4, f"Double OSError must return rc=4 (never rc=1), got {rc_4}, err={err_4}")
+        self.assertEqual(rc_4, 4, err_4)
         self.assertEqual(json.loads(out_4)["exit_code"], 4)
 
-    # ------------------------------------------------------------------
-    # Priority Cleanup Recovery: terminal receipt ALREADY logged, intent still on disk,
-    # even AFTER `stopped:brief:<u#a>` -> pure zero-POST cleanup, NO _sync_labels_and_ledger, rc=0!
-    # ------------------------------------------------------------------
     def test_already_logged_cleanup_even_after_stopped_is_pure_zero_post_and_skips_sync(self) -> None:
         issue_ref, binfo, work_dir = self._setup_stage_session(title="CleanupStopped", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=1)
-
-        # Simulate crash right after terminal receipt committed + logged, BEFORE intent deletion
-        from xxn_lite_loop import receipt_intent as ri_mod  # noqa: E402
 
         with mock.patch.object(ri_mod.ReceiptIntentStore, "delete", return_value=False):
             rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
         self.assertEqual(rc1, 0, err1)
         self.assertEqual(len(self._intent_files()), 1)
 
-        # Scheduler stops the session (writes stopped:brief:3.1#1)
-        f = FakeForge(self.store_path)
-        f.set_session(binfo["fq_key"], state="exited")
+        FakeForge(self.store_path).set_session(binfo["fq_key"], state="exited")
         rc_st, _, err_st = self._run_cli(
             ["stop", "--action", f"stop:{issue_ref}:3.1#1"],
             cwd=self.home / "roles" / "调度",
@@ -586,36 +544,29 @@ class TestReceiptResume(unittest.TestCase):
         self.assertEqual(rc_st, 0, err_st)
         self.assertIn("stopped:brief:3.1#1", fold_issue(FakeForge(self.store_path).get_issue(issue_ref), "alice").by_key)
 
-        # Re-run `loop receipt` -> MUST delete intent, ZERO POST, ZERO update_issue, ZERO log growth, rc=0, \t已恢复!
         log_before = self.wl_path.read_text(encoding="utf-8")
         comments_before = len(FakeForge(self.store_path).get_issue(issue_ref)["comments"])
 
-        def _strict_readonly_forge(path: str) -> FakeForge:
-            live = FakeForge(path)
-            live.add_comment = mock.MagicMock(side_effect=AssertionError("cleanup recovery must NOT call add_comment"))  # type: ignore[method-assign]
-            live.update_comment = mock.MagicMock(side_effect=AssertionError("cleanup recovery must NOT call update_comment"))  # type: ignore[method-assign]
-            live.update_issue = mock.MagicMock(side_effect=AssertionError("cleanup recovery must NOT call update_issue"))  # type: ignore[method-assign]
-            return live
+        def _patch_strict_readonly(live: FakeForge, stack: ExitStack) -> None:
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=AssertionError("cleanup must not call add_comment")))
+            stack.enter_context(mock.patch.object(live, "update_comment", side_effect=AssertionError("cleanup must not call update_comment")))
+            stack.enter_context(mock.patch.object(live, "update_issue", side_effect=AssertionError("cleanup must not call update_issue")))
 
         rc2, out2, err2 = self._run_cli(
             ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
             cwd=work_dir,
-            forge_factory=_strict_readonly_forge,
+            patch_forge=_patch_strict_readonly,
         )
-        self.assertEqual(rc2, 0, f"Priority cleanup after stopped must succeed rc=0, got {rc2}, err={err2}")
+        self.assertEqual(rc2, 0, err2)
         self.assertIn("\t已恢复", out2)
         self.assertNotIn("已存在", out2)
-        self.assertEqual(self._intent_files(), [], "Intent file must be deleted")
-        self.assertEqual(self.wl_path.read_text(encoding="utf-8"), log_before, "Zero log append on cleanup")
+        self.assertEqual(self._intent_files(), [])
+        self.assertEqual(self.wl_path.read_text(encoding="utf-8"), log_before)
         self.assertEqual(len(FakeForge(self.store_path).get_issue(issue_ref)["comments"]), comments_before)
 
-        # Subsequent call with no intent file -> R5-H1 normal freeze rc=1!
         rc3, _, _ = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
         self.assertEqual(rc3, 1)
 
-    # ------------------------------------------------------------------
-    # Config validation: post_settle_seconds >= 300 or >= receipt_resume_grace_seconds -> rc=1 zero writes
-    # ------------------------------------------------------------------
     def test_post_settle_seconds_config_validation_rejects_rc1_zero_writes(self) -> None:
         issue_ref, binfo, work_dir = self._setup_stage_session(title="BadConfig", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=0)
@@ -635,95 +586,64 @@ class TestReceiptResume(unittest.TestCase):
                     ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
                     cwd=work_dir,
                 )
-                self.assertEqual(rc, 1, f"Illegal config {bad_cfg} must fail rc=1, got {rc}")
+                self.assertEqual(rc, 1)
                 self.assertIn("ERROR:", err)
                 self.assertEqual(self._intent_files(), [])
                 self.assertEqual(len(FakeForge(self.store_path).get_issue(issue_ref)["comments"]), before_cnt)
 
-    # ------------------------------------------------------------------
-    # Trailing half-line in write-log.jsonl during receipt settlement & append
-    # ------------------------------------------------------------------
     def test_write_log_trailing_half_line_fixture_recovers_cleanly_on_receipt(self) -> None:
         issue_ref, binfo, work_dir = self._setup_stage_session(title="HalfLine", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=1)
 
-        # Append a torn trailing half-line (no trailing newline, incomplete JSON) to write-log.jsonl
         with self.wl_path.open("ab") as fh:
             fh.write(b'{"issue":"o/r#1","comment_id":999,"key":"torn')
 
         rc, out, err = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
-        self.assertEqual(rc, 0, f"Receipt must recover cleanly from trailing half-line, got err={err}")
+        self.assertEqual(rc, 0, err)
         self.assertIn("\t新记", out)
 
-        # Verify every line in write-log.jsonl is valid JSON and reconciliation is 100% green
-        raw_lines = self.wl_path.read_text(encoding="utf-8").splitlines()
-        for ln in raw_lines:
-            parsed = json.loads(ln)
-            self.assertIsInstance(parsed, dict)
+        for ln in self.wl_path.read_text(encoding="utf-8").splitlines():
+            self.assertIsInstance(json.loads(ln), dict)
         self.assertEqual(reconcile_issue_write_log(FakeForge(self.store_path).get_issue(issue_ref), "alice", write_log=self.wl), [])
 
-    # ------------------------------------------------------------------
-    # Phase 2 PR #20 closure: shlex.quote for spaced filenames + --refs passthrough
-    # ------------------------------------------------------------------
     def test_recovery_guidance_quotes_spaces_and_passes_through_refs(self) -> None:
-        issue_ref, binfo, work_dir = self._setup_stage_session(title="SpaceRefs", stage="1", with_design=False)
-        design_doc = work_dir / "my design doc.md"
-        design_doc.write_text(FULL_DESIGN_MD, encoding="utf-8")
-        checks_yaml = "\n".join(
-            f"  - id: {dw['id'] if isinstance(dw, dict) else f'C{i + 1}'}\n    ok: true\n    evidence: 设计通过"
-            for i, dw in enumerate(binfo["done_when"])
+        _, binfo, work_dir = self._setup_stage_session(title="SpaceRefs", stage="1", with_design=False)
+        rcpt_md, design_doc = self._write_stage1_receipt_and_design(
+            work_dir, binfo, receipt_name="my receipt file.md", design_name="my design doc.md"
         )
-        rcpt_md = work_dir / "my receipt file.md"
-        rcpt_md.write_text(f"---\nstatus: 完成\nchecks:\n{checks_yaml}\n---\n带空格路径回执\n", encoding="utf-8")
 
-        f = FakeForge(self.store_path)
-        f.inject_fault("add_comment", error="auth", match_key="design:v1", message="403 after body update")
+        FakeForge(self.store_path).inject_fault("add_comment", error="auth", match_key="design:v1", message="403 after body update")
         rc, out, err = self._run_cli(
             [
-                "receipt",
-                "--brief",
-                binfo["fq_key"],
-                "--file",
-                str(rcpt_md),
-                "--design-file",
-                str(design_doc),
-                "--refs",
-                "intake",
+                "receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md),
+                "--design-file", str(design_doc), "--refs", "intake",
             ],
             cwd=work_dir,
         )
         self.assertEqual(rc, 4, err)
-        payload = json.loads(out)
-        recovery = payload["recovery"]
+        recovery = json.loads(out)["recovery"]
         self.assertIn(shlex.quote(str(rcpt_md)), recovery)
         self.assertIn(shlex.quote(str(design_doc)), recovery)
         self.assertIn("--refs", recovery)
         self.assertIn("intake", recovery)
 
-    # ------------------------------------------------------------------
-    # Resend exhaustion: already resent once (resend_of set), still missing -> rc=4, no infinite loop
-    # ------------------------------------------------------------------
     def test_resend_exhausted_returns_rc4_without_infinite_resend(self) -> None:
-        issue_ref, binfo, work_dir = self._setup_stage_session(title="ResendMax", stage="3.1")
+        _, binfo, work_dir = self._setup_stage_session(title="ResendMax", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=0)
 
-        f = FakeForge(self.store_path)
-        f.inject_fault("add_comment", error="network", sent=True, persist_before_raise=False, match_key="receipt:3.1#1")
+        FakeForge(self.store_path).inject_fault("add_comment", error="network", sent=True, persist_before_raise=False, match_key="receipt:3.1#1")
         rc1, _, _ = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
         self.assertEqual(rc1, 3)
 
-        # Backdate past post_settle_seconds -> first resend ALSO drops without persisting -> rc=3 with resend_of set
         intent_path, intent = self._read_single_intent()
         t1 = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat(timespec="seconds")
         intent["items"]["receipt:3.1#1"]["attempted_at"] = t1
         intent_path.write_text(json.dumps(intent, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        f = FakeForge(self.store_path)
-        f.inject_fault("add_comment", error="rate_limit", sent=True, persist_before_raise=False, match_key="receipt:3.1#1")
+        FakeForge(self.store_path).inject_fault("add_comment", error="rate_limit", sent=True, persist_before_raise=False, match_key="receipt:3.1#1")
         rc2, _, _ = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
         self.assertEqual(rc2, 3)
 
-        # Backdate again past post_settle_seconds -> already has resend_of -> MUST stop resending and return rc=4!
         _, intent2 = self._read_single_intent()
         self.assertEqual(intent2["items"]["receipt:3.1#1"]["resend_of"], t1)
         t2 = (datetime.now(timezone.utc) - timedelta(seconds=140)).isoformat(timespec="seconds")
@@ -732,65 +652,478 @@ class TestReceiptResume(unittest.TestCase):
 
         post_calls = {"n": 0}
 
-        def _counting(path: str) -> FakeForge:
-            live = FakeForge(path)
+        def _patch_count(live: FakeForge, stack: ExitStack) -> None:
             orig = live.add_comment
 
             def _add(*a: Any, **kw: Any) -> dict[str, Any]:
                 post_calls["n"] += 1
                 return orig(*a, **kw)
 
-            live.add_comment = _add  # type: ignore[method-assign]
-            return live
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
 
-        rc3, out3, err3 = self._run_cli(
+        rc3, _, err3 = self._run_cli(
             ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
             cwd=work_dir,
-            forge_factory=_counting,
+            patch_forge=_patch_count,
         )
-        self.assertEqual(rc3, 4, f"Second resend exhaustion must return rc=4, got {rc3}, err={err3}")
-        self.assertEqual(post_calls["n"], 0, "Exhausted resend must NOT post again")
+        self.assertEqual(rc3, 4, err3)
+        self.assertEqual(post_calls["n"], 0)
 
-    # ------------------------------------------------------------------
-    # R5-H4 regression & Stage C 403 warning
-    # ------------------------------------------------------------------
     def test_r5_h4_late_delivery_single_receipt_and_stage_c_403_warning(self) -> None:
-        # 1) R5-H4: session already has stop trigger (上下文过长 patrol) & zero partial writes -> single late=True receipt
         issue_ref, binfo, work_dir = self._setup_stage_session(title="R5H4", stage="3.1")
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
 
-        f = FakeForge(self.store_path)
-        f.set_session(binfo["fq_key"], state="running", context_pct=85, turns=20)
+        FakeForge(self.store_path).set_session(binfo["fq_key"], state="running", context_pct=85, turns=20)
         rc_p, _, err_p = self._run_cli(["patrol", "--issue", issue_ref], cwd=self.home / "roles" / "巡检")
         self.assertEqual(rc_p, 0, err_p)
 
-        rc_l, out_l, err_l = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+        rc_l, _, err_l = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
         self.assertEqual(rc_l, 0, err_l)
         self.assertEqual(self._intent_files(), [])
         folded = fold_issue(FakeForge(self.store_path).get_issue(issue_ref), "alice")
         att = folded.unit_attempts["3.1"][1]
         self.assertIsNotNone(att.receipt)
         self.assertTrue(att.receipt.get("late"))  # type: ignore[union-attr]
-        self.assertEqual(att.reviews, [], "R5-H4 late delivery must write ZERO bundled sub-comments")
+        self.assertEqual(att.reviews, [])
 
-        # 2) Stage C derived sync 403 -> rc=0 + WARNING:
-        issue2, binfo2, work_dir2 = self._setup_stage_session(title="StageC403", stage="3.1")
+        _, binfo2, work_dir2 = self._setup_stage_session(title="StageC403", stage="3.1")
         rcpt2 = self._write_stage31_receipt(work_dir2, binfo2, reviews=1)
 
-        def _stage_c_403(path: str) -> FakeForge:
-            live = FakeForge(path)
-            live.update_issue = mock.MagicMock(side_effect=ForgeAuthError("403 label sync forbidden"))  # type: ignore[method-assign]
-            return live
+        def _patch_stage_c_403(live: FakeForge, stack: ExitStack) -> None:
+            stack.enter_context(mock.patch.object(live, "update_issue", side_effect=ForgeAuthError("403 label sync forbidden")))
 
         rc_c, out_c, err_c = self._run_cli(
             ["receipt", "--brief", binfo2["fq_key"], "--file", str(rcpt2)],
             cwd=work_dir2,
-            forge_factory=_stage_c_403,
+            patch_forge=_patch_stage_c_403,
         )
         self.assertEqual(rc_c, 0, err_c)
         self.assertIn("\t新记", out_c)
         self.assertIn("WARNING:", err_c)
         self.assertEqual(self._intent_files(), [])
+
+    def test_r1_e1_body_updated_zero_comments_stop_trigger_aborts_rc4_and_retry_403_keeps_recovery(self) -> None:
+        for trigger in ("external_close", "patrol"):
+            with self.subTest(trigger=trigger):
+                issue_ref, binfo, work_dir = self._setup_stage_session(title=f"R1E1-{trigger}", stage="1", with_design=False)
+                rcpt_md, design_doc = self._write_stage1_receipt_and_design(work_dir, binfo)
+                FakeForge(self.store_path).inject_fault("add_comment", error="network", sent=False, match_key="design:v1")
+                rc1, _, err1 = self._run_cli(
+                    ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md), "--design-file", str(design_doc)],
+                    cwd=work_dir,
+                )
+                self.assertEqual(rc1, 3, err1)
+                intent_path = self._intent_path(binfo["fq_key"])
+                self.assertTrue(json.loads(intent_path.read_text(encoding="utf-8"))["body_updated"])
+
+                if trigger == "external_close":
+                    FakeForge(self.store_path).update_issue(issue_ref, state="closed")
+                else:
+                    FakeForge(self.store_path).set_session(binfo["fq_key"], state="running", context_pct=88, turns=25)
+                    rc_pt, _, err_pt = self._run_cli(["patrol", "--issue", issue_ref], cwd=self.home / "roles" / "巡检")
+                    self.assertEqual(rc_pt, 0, err_pt)
+
+                pre_comments = len(FakeForge(self.store_path).get_issue(issue_ref)["comments"])
+                rc2, out2, err2 = self._run_cli(
+                    ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md), "--design-file", str(design_doc)],
+                    cwd=work_dir,
+                )
+                self.assertEqual(rc2, 4, err2)
+                self.assertTrue(json.loads(out2)["aborted_by_stop_trigger"])
+                self.assertEqual(len(FakeForge(self.store_path).get_issue(issue_ref)["comments"]), pre_comments)
+                self.assertTrue(json.loads(intent_path.read_text(encoding="utf-8"))["aborted_by_stop_trigger"])
+
+        _, binfo3, work_dir3 = self._setup_stage_session(title="R1E1-Retry403", stage="1", with_design=False)
+        rcpt3, design3 = self._write_stage1_receipt_and_design(
+            work_dir3, binfo3, receipt_name="space receipt.md", design_name="space design.md"
+        )
+        FakeForge(self.store_path).inject_fault("add_comment", error="network", sent=False, match_key="design:v1")
+        rc_a, _, err_a = self._run_cli(
+            [
+                "receipt", "--brief", binfo3["fq_key"], "--file", str(rcpt3),
+                "--design-file", str(design3), "--refs", "intake",
+            ],
+            cwd=work_dir3,
+        )
+        self.assertEqual(rc_a, 3, err_a)
+
+        FakeForge(self.store_path).inject_fault("add_comment", error="auth", match_key="design:v1", message="403 on retry")
+        rc_b, out_b, err_b = self._run_cli(
+            [
+                "receipt", "--brief", binfo3["fq_key"], "--file", str(rcpt3),
+                "--design-file", str(design3), "--refs", "intake",
+            ],
+            cwd=work_dir3,
+        )
+        self.assertEqual(rc_b, 4, err_b)
+        recovery = json.loads(out_b)["recovery"]
+        self.assertIn(shlex.quote(str(rcpt3)), recovery)
+        self.assertIn(shlex.quote(str(design3)), recovery)
+        self.assertIn("--refs", recovery)
+        self.assertIn("intake", recovery)
+
+    def test_r1_e2_committed_voided_or_edited_and_landed_unlogged_missing_reject_rc1_zero_post(self) -> None:
+        for mode in ("committed_voided", "committed_edited", "landed_unlogged_missing"):
+            with self.subTest(mode=mode):
+                issue_ref, binfo, work_dir = self._setup_stage_session(title=f"R1E2-{mode}", stage="3.1")
+                rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
+
+                if mode == "landed_unlogged_missing":
+                    orig_append = JsonlWriteLogStore.append
+
+                    def _fail_r2_log(self_wl: Any, iss: str, cmt: dict[str, Any], rec: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                        if rec.get("key") == "review:3.1#1-r2":
+                            raise OSError("disk full on r2")
+                        return orig_append(self_wl, iss, cmt, rec, **kw)
+
+                    with mock.patch.object(JsonlWriteLogStore, "append", autospec=True, side_effect=_fail_r2_log):
+                        rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+                    self.assertEqual(rc1, 3, err1)
+                    intent_path = self._intent_path(binfo["fq_key"])
+                    r2_cid = json.loads(intent_path.read_text(encoding="utf-8"))["items"]["review:3.1#1-r2"]["comment_id"]
+                    f = FakeForge(self.store_path)
+                    repo, num = issue_ref.split("#", 1)
+                    comments = f.data["repos"][repo]["issues"][num]["comments"]
+                    f.data["repos"][repo]["issues"][num]["comments"] = [c for c in comments if c["id"] != r2_cid]
+                    f.save()
+                else:
+                    FakeForge(self.store_path).inject_fault("add_comment", error="network", sent=False, match_key="review:3.1#1-r2")
+                    rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+                    self.assertEqual(rc1, 3, err1)
+                    intent_path = self._intent_path(binfo["fq_key"])
+                    r1_cid = json.loads(intent_path.read_text(encoding="utf-8"))["items"]["review:3.1#1-r1"]["comment_id"]
+                    if mode == "committed_voided":
+                        rc_v, _, err_v = self._run_cli(
+                            ["void", "--issue", issue_ref, "--comment", str(r1_cid), "--reason", "测试作废已提交子评论"],
+                            cwd=self.home / "roles" / "搭档",
+                        )
+                        self.assertEqual(rc_v, 0, err_v)
+                    else:
+                        FakeForge(self.store_path).update_comment(issue_ref, r1_cid, "外部编辑删掉了隐藏块")
+
+                posts = {"n": 0}
+
+                def _patch_count(live: FakeForge, stack: ExitStack) -> None:
+                    orig = live.add_comment
+
+                    def _add(*a: Any, **kw: Any) -> dict[str, Any]:
+                        posts["n"] += 1
+                        return orig(*a, **kw)
+
+                    stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+
+                rc2, _, err2 = self._run_cli(
+                    ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
+                    cwd=work_dir,
+                    patch_forge=_patch_count,
+                )
+                self.assertEqual(rc2, 1, err2)
+                self.assertEqual(posts["n"], 0)
+
+    def test_r1_e3_unique_resend_403_stays_delivery_unknown_and_blocks_third_post(self) -> None:
+        _, binfo, work_dir = self._setup_stage_session(title="R1E3", stage="3.1")
+        rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=0)
+
+        FakeForge(self.store_path).inject_fault(
+            "add_comment", error="network", sent=True, persist_before_raise=False, match_key="receipt:3.1#1"
+        )
+        rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+        self.assertEqual(rc1, 3, err1)
+
+        intent_path, intent = self._read_single_intent()
+        t1 = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat(timespec="seconds")
+        intent["items"]["receipt:3.1#1"]["attempted_at"] = t1
+        intent_path.write_text(json.dumps(intent, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        FakeForge(self.store_path).inject_fault("add_comment", error="auth", match_key="receipt:3.1#1", message="403 on unique resend")
+        rc2, _, err2 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+        self.assertEqual(rc2, 4, err2)
+
+        _, intent_after_403 = self._read_single_intent()
+        item = intent_after_403["items"]["receipt:3.1#1"]
+        self.assertEqual(item["state"], "delivery_unknown")
+        self.assertEqual(item["resend_of"], t1)
+
+        posts = {"n": 0}
+
+        def _patch_count(live: FakeForge, stack: ExitStack) -> None:
+            orig = live.add_comment
+
+            def _add(*a: Any, **kw: Any) -> dict[str, Any]:
+                posts["n"] += 1
+                return orig(*a, **kw)
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+
+        rc3, _, err3 = self._run_cli(
+            ["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)],
+            cwd=work_dir,
+            patch_forge=_patch_count,
+        )
+        self.assertEqual(rc3, 4, err3)
+        self.assertEqual(posts["n"], 0)
+
+    def test_r1_e4_inflight_zero_subcomment_stop_and_title_change_preserve_semantics(self) -> None:
+        issue1, binfo1, work_dir1 = self._setup_stage_session(title="R1E4-Stop", stage="3.1")
+        rcpt1 = self._write_stage31_receipt(work_dir1, binfo1, reviews=0)
+        FakeForge(self.store_path).inject_fault(
+            "add_comment", error="network", sent=True, persist_before_raise=False, match_key="receipt:3.1#1"
+        )
+        rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo1["fq_key"], "--file", str(rcpt1)], cwd=work_dir1)
+        self.assertEqual(rc1, 3, err1)
+
+        intent1_path = self._intent_path(binfo1["fq_key"])
+        intent1 = json.loads(intent1_path.read_text(encoding="utf-8"))
+        intent1["items"]["receipt:3.1#1"]["attempted_at"] = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat(timespec="seconds")
+        intent1_path.write_text(json.dumps(intent1, ensure_ascii=False, indent=2), encoding="utf-8")
+        FakeForge(self.store_path).update_issue(issue1, state="closed")
+
+        pre_cnt = len(FakeForge(self.store_path).get_issue(issue1)["comments"])
+        rc2, out2, err2 = self._run_cli(["receipt", "--brief", binfo1["fq_key"], "--file", str(rcpt1)], cwd=work_dir1)
+        self.assertEqual(rc2, 4, err2)
+        self.assertTrue(json.loads(out2)["aborted_by_stop_trigger"])
+        self.assertEqual(len(FakeForge(self.store_path).get_issue(issue1)["comments"]), pre_cnt)
+        self.assertTrue(json.loads(intent1_path.read_text(encoding="utf-8"))["aborted_by_stop_trigger"])
+
+        issue2, binfo2, work_dir2 = self._setup_stage_session(title="R1E4-OldTitle", stage="3.1")
+        rcpt2 = self._write_stage31_receipt(work_dir2, binfo2, reviews=0)
+        FakeForge(self.store_path).inject_fault(
+            "add_comment", error="network", sent=True, persist_before_raise=False, match_key="receipt:3.1#1"
+        )
+        rc_t1, _, err_t1 = self._run_cli(["receipt", "--brief", binfo2["fq_key"], "--file", str(rcpt2)], cwd=work_dir2)
+        self.assertEqual(rc_t1, 3, err_t1)
+
+        intent2_path = self._intent_path(binfo2["fq_key"])
+        intent2 = json.loads(intent2_path.read_text(encoding="utf-8"))
+        intent2["items"]["receipt:3.1#1"]["attempted_at"] = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat(timespec="seconds")
+        intent2_path.write_text(json.dumps(intent2, ensure_ascii=False, indent=2), encoding="utf-8")
+        f2 = FakeForge(self.store_path)
+        repo2, num2 = issue2.split("#", 1)
+        f2.data["repos"][repo2]["issues"][num2]["title"] = "R1E4-RenamedTitle"
+        f2.save()
+
+        rc_t2, _, err_t2 = self._run_cli(["receipt", "--brief", binfo2["fq_key"], "--file", str(rcpt2)], cwd=work_dir2)
+        self.assertEqual(rc_t2, 0, err_t2)
+        fresh2 = FakeForge(self.store_path).get_issue(issue2)
+        rcpt_c = next(
+            c for c in fresh2["comments"]
+            if isinstance(parse_comment_record(c), dict) and parse_comment_record(c).get("key") == "receipt:3.1#1"  # type: ignore[union-attr]
+        )
+        logged2 = self.wl.load_issue_entries(issue2)[rcpt_c["id"]]
+        self.assertEqual(logged2["semantic_hash"], comment_semantic_hash(rcpt_c))
+        self.assertEqual(reconcile_issue_write_log(fresh2, "alice", write_log=self.wl), [])
+
+    def test_r1_e5_seal_recheck_and_sync_reject_external_body_tamper(self) -> None:
+        issue1, binfo1, work_dir1 = self._setup_stage_session(title="R1E5-Seal", stage="1", with_design=False)
+        rcpt1, design1 = self._write_stage1_receipt_and_design(work_dir1, binfo1)
+
+        def _patch_tamper_after_design_comment(live: FakeForge, stack: ExitStack) -> None:
+            orig_add = live.add_comment
+
+            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+                res = orig_add(ref, author, body)
+                if "design:v1" in body:
+                    live.update_issue(ref, body=FULL_DESIGN_MD + "\n封口前外部私改正文\n")
+                return res
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+
+        rc1, out1, err1 = self._run_cli(
+            ["receipt", "--brief", binfo1["fq_key"], "--file", str(rcpt1), "--design-file", str(design1)],
+            cwd=work_dir1,
+            patch_forge=_patch_tamper_after_design_comment,
+        )
+        self.assertEqual(rc1, 4, err1)
+        self.assertTrue(json.loads(out1)["aborted_by_stop_trigger"])
+        self.assertNotIn("receipt:1#1", fold_issue(FakeForge(self.store_path).get_issue(issue1), "alice").by_key)
+
+        issue2, binfo2, work_dir2 = self._setup_stage_session(title="R1E5-Sync", stage="1", with_design=False)
+        rcpt2, design2 = self._write_stage1_receipt_and_design(work_dir2, binfo2)
+        orig_append = JsonlWriteLogStore.append
+
+        def _fail_terminal_log(self_wl: Any, iss: str, cmt: dict[str, Any], rec: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            if rec.get("key") == "receipt:1#1":
+                raise OSError("disk full on receipt:1#1")
+            return orig_append(self_wl, iss, cmt, rec, **kw)
+
+        with mock.patch.object(JsonlWriteLogStore, "append", autospec=True, side_effect=_fail_terminal_log):
+            rc_u, _, err_u = self._run_cli(
+                ["receipt", "--brief", binfo2["fq_key"], "--file", str(rcpt2), "--design-file", str(design2)],
+                cwd=work_dir2,
+            )
+        self.assertEqual(rc_u, 3, err_u)
+
+        FakeForge(self.store_path).update_issue(issue2, body=FULL_DESIGN_MD + "\n补账前外部私改正文\n")
+        rc_sy, _, err_sy = self._run_cli(["sync", "--issue", issue2], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_sy, 0, err_sy)
+        self.assertIn("WARNING:", err_sy)
+        intent2_path = self._intent_path(binfo2["fq_key"])
+        self.assertTrue(intent2_path.exists())
+        logged_keys = {e.get("key") for e in self.wl.load_issue_entries(issue2).values()}
+        self.assertNotIn("receipt:1#1", logged_keys)
+
+    def test_r1_e6_post_body_get_issue_403_and_sync_post_recovery_label_403(self) -> None:
+        _, binfo1, work_dir1 = self._setup_stage_session(title="R1E6-BodyGet", stage="1", with_design=False)
+        rcpt1, design1 = self._write_stage1_receipt_and_design(
+            work_dir1, binfo1, receipt_name="r e6.md", design_name="d e6.md"
+        )
+
+        def _patch_get_403_after_body_update(live: FakeForge, stack: ExitStack) -> None:
+            orig_upd = live.update_issue
+            orig_get = live.get_issue
+            flag = {"body_done": False}
+
+            def _upd(ref: str, **kw: Any) -> dict[str, Any]:
+                res = orig_upd(ref, **kw)
+                if kw.get("body") is not None:
+                    flag["body_done"] = True
+                return res
+
+            def _get(ref: str) -> dict[str, Any]:
+                if flag["body_done"]:
+                    raise ForgeAuthError("403 reading issue right after body update")
+                return orig_get(ref)
+
+            stack.enter_context(mock.patch.object(live, "update_issue", side_effect=_upd))
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
+
+        rc1, out1, err1 = self._run_cli(
+            [
+                "receipt", "--brief", binfo1["fq_key"], "--file", str(rcpt1),
+                "--design-file", str(design1), "--refs", "intake",
+            ],
+            cwd=work_dir1,
+            patch_forge=_patch_get_403_after_body_update,
+        )
+        self.assertEqual(rc1, 4, err1)
+        recovery = json.loads(out1)["recovery"]
+        self.assertIn(shlex.quote(str(rcpt1)), recovery)
+        self.assertIn(shlex.quote(str(design1)), recovery)
+        self.assertIn("--refs", recovery)
+
+        issue2, binfo2, work_dir2 = self._setup_stage_session(title="R1E6-Sync403", stage="3.1")
+        rcpt2 = self._write_stage31_receipt(work_dir2, binfo2, reviews=0)
+        with mock.patch.object(JsonlWriteLogStore, "append", side_effect=OSError("disk full")):
+            rc_u, _, err_u = self._run_cli(["receipt", "--brief", binfo2["fq_key"], "--file", str(rcpt2)], cwd=work_dir2)
+        self.assertEqual(rc_u, 3, err_u)
+
+        def _patch_sync_labels_403(live: FakeForge, stack: ExitStack) -> None:
+            stack.enter_context(mock.patch.object(live, "update_issue", side_effect=ForgeAuthError("403 label refresh forbidden")))
+
+        rc_sy, out_sy, err_sy = self._run_cli(
+            ["sync", "--issue", issue2],
+            cwd=self.home / "roles" / "调度",
+            patch_forge=_patch_sync_labels_403,
+        )
+        self.assertEqual(rc_sy, 0, err_sy)
+        self.assertIn("WARNING:", err_sy)
+        sy_data = json.loads(out_sy)
+        self.assertIn("sync_warning", sy_data)
+        self.assertIn(binfo2["fq_key"], sy_data.get("recovered_intents", []))
+        self.assertFalse(self._intent_path(binfo2["fq_key"]).exists())
+        self.assertEqual(reconcile_issue_write_log(FakeForge(self.store_path).get_issue(issue2), "alice", write_log=self.wl), [])
+
+    def test_r1_e7_readonly_late_duplicate_next_before_patrol_and_normal_close_retro_6_1(self) -> None:
+        issue1, binfo1, work_dir1 = self._setup_stage_session(title="R1E7-LateDup", stage="3.1")
+        rcpt1 = self._write_stage31_receipt(work_dir1, binfo1, reviews=2)
+        rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo1["fq_key"], "--file", str(rcpt1)], cwd=work_dir1)
+        self.assertEqual(rc1, 0, err1)
+
+        f = FakeForge(self.store_path)
+        r2_pri = next(
+            c for c in f.get_issue(issue1)["comments"]
+            if isinstance(parse_comment_record(c), dict) and parse_comment_record(c).get("key") == "review:3.1#1-r2"  # type: ignore[union-attr]
+        )
+        dup_body = r2_pri["body"].replace(parse_comment_record(r2_pri)["at"], "2026-04-20T00:00:09+00:00")  # type: ignore[index]
+        f.add_comment(issue1, "alice", dup_body)
+
+        rc_nx, out_nx, err_nx = self._run_cli(["next", "--issue", issue1], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_nx, 0, err_nx)
+        nx_data = json.loads(out_nx)
+        self.assertFalse(any("corrupt" in str(a.get("key", "")) for a in nx_data["actions"]), nx_data)
+        self.assertTrue(
+            any(a.get("type") == "结束会话" and a.get("local_brief_key") == "brief:3.1#1" for a in nx_data["actions"]),
+            nx_data,
+        )
+
+        rc_pt, out_pt, err_pt = self._run_cli(["patrol", "--issue", issue1], cwd=self.home / "roles" / "巡检")
+        self.assertEqual(rc_pt, 0, err_pt)
+        self.assertEqual(json.loads(out_pt)["findings"], [])
+
+        issue2, binfo2, _ = self._setup_stage_session(title="R1E7-Retro6", stage="3.1", retro=True)
+        rc_cl, _, err_cl = self._run_cli(
+            ["close", "--issue", issue2, "--result", "暂停", "--reason", "阶段性暂停进入复盘"],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_cl, 0, err_cl)
+        FakeForge(self.store_path).set_session(binfo2["fq_key"], state="exited")
+        rc_st, _, err_st = self._run_cli(["stop", "--action", f"stop:{issue2}:3.1#1"], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_st, 0, err_st)
+        rc_ci, _, err_ci = self._run_cli(["close", "--action", f"close-step:{issue2}:close_issue"], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_ci, 0, err_ci)
+        rc_lr, _, err_lr = self._run_cli(["close", "--action", f"close-step:{issue2}:label_retro"], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_lr, 0, err_lr)
+
+        rc_b6, out_b6, err_b6 = self._run_cli(
+            ["brief", "--action", f"open:{issue2}:6#1"],
+            cwd=self.home / "roles" / "调度",
+        )
+        self.assertEqual(rc_b6, 0, err_b6)
+        b6 = json.loads(out_b6)
+        wd6 = self._work_dir_for(b6["workdir"])
+        FakeForge(self.store_path).set_session(b6["fq_key"], state="running")
+        rcpt6 = wd6 / "retro_receipt.md"
+        checks6 = "\n".join(
+            f"  - id: {dw['id'] if isinstance(dw, dict) else f'C{i + 1}'}\n    ok: true\n    evidence: 复盘完成"
+            for i, dw in enumerate(b6["done_when"])
+        )
+        rcpt6.write_text(f"---\nstatus: 完成\nchecks:\n{checks6}\n---\n复盘总结\n", encoding="utf-8")
+
+        def _patch_retro_dual_drop(live: FakeForge, stack: ExitStack) -> None:
+            orig_add = live.add_comment
+            orig_get = live.get_issue
+            state = {"persisted": False}
+
+            def _add(ref: str, author: str, body: str) -> dict[str, Any]:
+                if "receipt:6#1" in body and not state["persisted"]:
+                    orig_add(ref, author, body)
+                    state["persisted"] = True
+                    raise ForgeNetworkError("response dropped after persisting receipt:6#1", sent=True)
+                return orig_add(ref, author, body)
+
+            def _get(ref: str) -> dict[str, Any]:
+                if state["persisted"]:
+                    raise ForgeNetworkError("read-back failed for receipt:6#1", sent=None)
+                return orig_get(ref)
+
+            stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
+            stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
+
+        rc_r6, _, err_r6 = self._run_cli(
+            ["receipt", "--brief", b6["fq_key"], "--file", str(rcpt6)],
+            cwd=wd6,
+            patch_forge=_patch_retro_dual_drop,
+        )
+        self.assertEqual(rc_r6, 3, err_r6)
+
+        rc_nx6, out_nx6, err_nx6 = self._run_cli(["next", "--issue", issue2], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_nx6, 0, err_nx6)
+        nx6 = json.loads(out_nx6)
+        self.assertEqual(nx6["actions"], [], nx6)
+        self.assertTrue(any(w.get("on") == "会话" and w.get("ref") == b6["fq_key"] for w in nx6["waiting"]), nx6)
+
+        rc_pt6, out_pt6, err_pt6 = self._run_cli(["patrol", "--issue", issue2], cwd=self.home / "roles" / "巡检")
+        self.assertEqual(rc_pt6, 0, err_pt6)
+        self.assertEqual(json.loads(out_pt6)["findings"], [])
+
+        rc_r6_ok, out_r6_ok, err_r6_ok = self._run_cli(
+            ["receipt", "--brief", b6["fq_key"], "--file", str(rcpt6)],
+            cwd=wd6,
+        )
+        self.assertEqual(rc_r6_ok, 0, err_r6_ok)
+        self.assertIn("\t已恢复", out_r6_ok)
+        self.assertEqual(self._intent_files(), [])
+        self.assertEqual(reconcile_issue_write_log(FakeForge(self.store_path).get_issue(issue2), "alice", write_log=self.wl), [])
 
 
 if __name__ == "__main__":

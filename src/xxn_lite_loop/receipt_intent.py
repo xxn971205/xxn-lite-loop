@@ -15,9 +15,15 @@ from typing import Any
 
 from .engine import fold_issue, running_session_stop_reason
 from .forge import ForgeNetworkError, ForgeRateLimitError
-from .schema import ValidationError, parse_comment_record
+from .schema import ValidationError, compute_design_hashes, parse_comment_record
 from .store import now_iso
-from .write_log import WriteLogStore, comment_semantic_hash, content_digest, resolve_loop_storage_dir
+from .write_log import (
+    WriteLogStore,
+    comment_semantic_hash,
+    content_digest,
+    find_verified_duplicate_cids,
+    resolve_loop_storage_dir,
+)
 
 DEFAULT_POST_SETTLE_SECONDS = 120
 MAX_POST_SETTLE_SECONDS_EXCLUSIVE = 300
@@ -202,83 +208,97 @@ def _entry_digest(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def _is_verified_duplicate_comment(
-    issue_ref: str,
+def verify_intent_body_integrity(
+    intent: dict[str, Any],
+    issue: dict[str, Any],
+    *,
+    require_target: bool = False,
+) -> tuple[bool, str]:
+    """Verify issue body SHA-256 (and 12-char design hash) against an intent's design-update contract."""
+    target_sha = intent.get("target_body_sha256")
+    if not isinstance(target_sha, str) or not target_sha:
+        return True, ""
+    actual_body = str(issue.get("body") or "")
+    actual_sha = hashlib.sha256(actual_body.encode("utf-8")).hexdigest()
+    design_short_hash = intent.get("design_short_hash")
+    if require_target:
+        if actual_sha != target_sha:
+            return False, f"需求正文 64 位摘要与在途意图目标摘要不符（expected={target_sha[:12]}..., actual={actual_sha[:12]}...）"
+        if design_short_hash and compute_design_hashes(actual_body)[0] != design_short_hash:
+            return False, f"需求正文 12 位设计摘要与在途意图不符（expected={design_short_hash}）"
+        return True, ""
+    old_sha = intent.get("expected_old_body_sha256")
+    if actual_sha not in {old_sha, target_sha}:
+        return False, f"中断期间需求正文被外部修改，与在途意图 64 位摘要不符（actual={actual_sha[:12]}...）"
+    if actual_sha == target_sha and design_short_hash and compute_design_hashes(actual_body)[0] != design_short_hash:
+        return False, f"需求正文 12 位设计摘要与在途意图不符（expected={design_short_hash}）"
+    return True, ""
+
+
+def _validate_bound_comment(
+    *,
+    key: str,
+    state: str,
+    cid: Any,
+    pre_max: int,
+    sem_hash: str,
+    target_c: dict[str, Any] | None,
     owner: str,
-    issue_entries: list[dict[str, Any]],
-    cid: int,
-    comments_by_id: dict[int, dict[str, Any]],
     voided_ids: set[int],
-) -> bool:
+    logged: dict[int, dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not isinstance(cid, int) or isinstance(cid, bool) or cid <= pre_max:
+        raise ValidationError(f"在途意图项 {key}（状态={state}）缺少合法 comment_id={cid!r}，拒绝跳过或重发（B3）")
     if cid in voided_ids:
-        return False
-    dup_c = comments_by_id.get(cid)
-    if not dup_c or dup_c.get("author") != owner or not isinstance(dup_c.get("body"), str):
-        return False
-    dup_digest = content_digest(dup_c["body"])
-    dup_entries = [
-        e for e in issue_entries
-        if e.get("comment_id") == cid and _entry_digest(e) == dup_digest and e.get("duplicate_delivery") is True
-    ]
-    if not dup_entries:
-        return False
-    dup_rec = parse_comment_record(dup_c)
-    dup_sem = comment_semantic_hash(dup_c)
-    if not isinstance(dup_rec, dict) or not isinstance(dup_rec.get("key"), str) or not dup_rec["key"] or not dup_sem:
-        return False
-    key = dup_rec["key"]
-    for pe in issue_entries:
-        if pe.get("key") != key or pe.get("duplicate_delivery") is True:
-            continue
-        pcid = pe.get("comment_id")
-        if not isinstance(pcid, int) or isinstance(pcid, bool) or pcid == cid or pcid in voided_ids:
-            continue
-        pc = comments_by_id.get(pcid)
-        if not pc or pc.get("author") != owner or not isinstance(pc.get("body"), str):
-            continue
-        if _entry_digest(pe) != content_digest(pc["body"]):
-            continue
-        pre_max, sem_hash = pe.get("pre_write_max_comment_id"), pe.get("semantic_hash")
-        if not isinstance(pre_max, int) or isinstance(pre_max, bool) or cid <= pre_max:
-            continue
-        if not isinstance(sem_hash, str) or not sem_hash.strip() or comment_semantic_hash(pc) != dup_sem:
-            continue
-        if any(
-            (de.get("semantic_hash") is None or de.get("semantic_hash") == sem_hash) and de.get("primary_comment_id") == pcid
-            for de in dup_entries
+        raise ValidationError(f"在途意图项 {key}（状态={state}）绑定的评论 #{cid} 已被作废，拒绝跳过或重发（B3）")
+    if target_c is None:
+        raise ValidationError(f"在途意图项 {key}（状态={state}）绑定的远端评论 #{cid} 在平台不存在，拒绝跳过或重发（B3）")
+    if target_c.get("author") != owner:
+        raise ValidationError(f"在途意图项 {key}（状态={state}）绑定的评论 #{cid} 作者非 owner，拒绝跳过或重发（B3）")
+    rec = parse_comment_record(target_c)
+    if not isinstance(rec, dict) or rec.get("key") != key:
+        raise ValidationError(f"在途意图项 {key}（状态={state}）绑定的评论 #{cid} 结构化记录损坏或 key 不符，拒绝跳过或重发（B3）")
+    if comment_semantic_hash(target_c) != sem_hash:
+        raise ValidationError(f"在途意图项 {key}（状态={state}）绑定的评论 #{cid} 语义哈希与在途意图不符，拒绝跳过或重发（B3）")
+    if state == "committed":
+        log_entry = logged.get(cid)
+        if (
+            log_entry is None
+            or log_entry.get("duplicate_delivery") is True
+            or log_entry.get("digest") != content_digest(str(target_c.get("body", "")))
         ):
-            return True
-    return False
+            raise ValidationError(f"在途意图已入账项 {key}（评论 #{cid}）与本机 write-log.jsonl 不符，拒绝跳过或重发（B3）")
+    return target_c, rec
 
 
-def verified_duplicate_cids(issue_ref: str, issue: dict[str, Any], owner: str, all_entries: list[dict[str, Any]]) -> set[int]:
-    """Return comment IDs verified as `duplicate_delivery: true` against primary write-log entries."""
-    issue_entries = [e for e in all_entries if e.get("issue") == issue_ref]
-    if not issue_entries:
-        return set()
-    voided = owner_voided_ids(issue, owner)
-    comments_by_id: dict[int, dict[str, Any]] = {}
-    key_counts: dict[str, int] = {}
-    parsed_by_cid: dict[int, dict[str, Any]] = {}
-    for c in issue.get("comments", []):
-        cid = c.get("id")
-        if not isinstance(cid, int) or isinstance(cid, bool):
-            continue
-        comments_by_id[cid] = c
-        if c.get("author") != owner or cid in voided:
-            continue
-        rec = parse_comment_record(c)
-        if isinstance(rec, dict) and isinstance(rec.get("key"), str):
-            parsed_by_cid[cid] = rec
-            key_counts[rec["key"]] = key_counts.get(rec["key"], 0) + 1
-    dup_keys = {k for k, cnt in key_counts.items() if cnt > 1}
-    if not dup_keys:
-        return set()
-    return {
-        cid
-        for cid, rec in parsed_by_cid.items()
-        if rec["key"] in dup_keys and _is_verified_duplicate_comment(issue_ref, owner, issue_entries, cid, comments_by_id, voided)
+def verify_intent_bound_items(
+    intent: dict[str, Any],
+    issue: dict[str, Any],
+    owner: str,
+    logged: dict[int, dict[str, Any]],
+    voided_ids: set[int],
+) -> None:
+    """Verify every `committed` or `landed_unlogged` bound comment ID against raw platform comments and write-log."""
+    pre_max = int(intent.get("pre_write_max_comment_id", 0))
+    planned_keys: list[str] = list(intent.get("planned_keys") or [])
+    planned_hashes: dict[str, str] = dict(intent.get("planned_semantic_hashes") or {})
+    items: dict[str, Any] = intent.get("items") or {}
+    comments_by_id = {
+        c["id"]: c for c in issue.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
     }
+    for key in planned_keys:
+        item = items.get(key)
+        sem_hash = planned_hashes.get(key)
+        if not isinstance(item, dict) or not isinstance(sem_hash, str) or not sem_hash:
+            continue
+        state = item.get("state")
+        if state in {"committed", "landed_unlogged"}:
+            cid = item.get("comment_id")
+            target_c = comments_by_id.get(cid) if isinstance(cid, int) and not isinstance(cid, bool) else None
+            _validate_bound_comment(
+                key=key, state=state, cid=cid, pre_max=pre_max, sem_hash=sem_hash,
+                target_c=target_c, owner=owner, voided_ids=voided_ids, logged=logged,
+            )
 
 
 def _find_matching_intent_comments(
@@ -323,6 +343,7 @@ def find_logged_terminal_receipt(
     if receipt_key not in planned_keys:
         return None
     planned_hashes = intent.get("planned_semantic_hashes") or {}
+    items = intent.get("items") or {}
     pre_max = int(intent.get("pre_write_max_comment_id", 0))
     logged_by_key: dict[str, dict[str, Any]] = {}
     for c in sorted(issue.get("comments", []), key=lambda x: int(x.get("id", 0))):
@@ -334,6 +355,9 @@ def find_logged_terminal_receipt(
             continue
         rkey = rec.get("key")
         if rkey not in planned_keys or rkey in logged_by_key:
+            continue
+        bound_cid = (items.get(rkey) or {}).get("comment_id")
+        if isinstance(bound_cid, int) and not isinstance(bound_cid, bool) and bound_cid != cid:
             continue
         expected_sem = planned_hashes.get(rkey)
         if expected_sem and comment_semantic_hash(c) != expected_sem:
@@ -408,18 +432,26 @@ def settle_pending_intent(
         intent_store.save(intent)
         result.changed = True
 
+    def _check_body_for_key(key: str) -> None:
+        if intent.get("target_body_sha256") and (key.startswith("design:") or key.startswith("receipt:")):
+            ok_body, body_err = verify_intent_body_integrity(intent, curr_issue, require_target=True)
+            if not ok_body:
+                raise ValidationError(f"{body_err}，拒绝补账或续写（B3/B5）")
+
     for key in planned_keys:
         item = items.get(key)
         sem_hash = planned_hashes.get(key)
         if not isinstance(item, dict) or not isinstance(sem_hash, str) or not sem_hash:
             continue
         state = item.get("state")
-        if state == "landed_unlogged":
+        if state in {"committed", "landed_unlogged"}:
             cid = item.get("comment_id")
-            if not isinstance(cid, int) or isinstance(cid, bool):
-                continue
-            target_c = next((c for c in curr_issue.get("comments", []) if c.get("id") == cid), None)
-            if target_c is None:
+            target_c = (
+                next((c for c in curr_issue.get("comments", []) if c.get("id") == cid), None)
+                if isinstance(cid, int) and not isinstance(cid, bool)
+                else None
+            )
+            if target_c is None and isinstance(cid, int) and not isinstance(cid, bool):
                 try:
                     forge.refresh()
                     curr_issue = forge.get_issue(issue_ref)
@@ -429,17 +461,18 @@ def settle_pending_intent(
                     continue
                 target_c = next((c for c in curr_issue.get("comments", []) if c.get("id") == cid), None)
             voided = owner_voided_ids(curr_issue, owner)
-            if target_c is None or cid in voided or target_c.get("author") != owner:
-                continue
-            rec = parse_comment_record(target_c)
-            if not isinstance(rec, dict) or rec.get("key") != key or comment_semantic_hash(target_c) != sem_hash:
-                continue
-            matches = _find_matching_intent_comments(
-                curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided
+            verified_c, verified_rec = _validate_bound_comment(
+                key=key, state=state, cid=cid, pre_max=pre_max, sem_hash=sem_hash,
+                target_c=target_c, owner=owner, voided_ids=voided, logged=logged,
             )
-            _commit_matches(key, item, [(target_c, rec)] + [(mc, mr) for mc, mr in matches if int(mc["id"]) != cid], sem_hash)
+            _check_body_for_key(key)
+            if state == "landed_unlogged":
+                matches = _find_matching_intent_comments(
+                    curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided
+                )
+                _commit_matches(key, item, [(verified_c, verified_rec)] + [(mc, mr) for mc, mr in matches if int(mc["id"]) != cid], sem_hash)
 
-        elif state == "delivery_unknown":
+        elif state == "delivery_unknown" or item.get("resend_of"):
             try:
                 forge.refresh()
                 curr_issue = forge.get_issue(issue_ref)
@@ -452,16 +485,21 @@ def settle_pending_intent(
                 curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=voided
             )
             if matches:
+                _check_body_for_key(key)
                 _commit_matches(key, item, matches, sem_hash)
                 continue
             if not allow_resend:
                 result.settle_wait_keys.append(key)
                 continue
-            attempted_dt = _parse_iso_utc(item.get("attempted_at"))
-            elapsed = (now_dt - attempted_dt).total_seconds() if attempted_dt is not None else 0.0
-            if elapsed < post_settle_sec:
-                result.settle_wait_keys.append(key)
+            if item.get("resend_of") and (state != "delivery_unknown" or item.get("nonretryable_error")):
+                result.exhausted_resend_keys.append(key)
                 continue
+            if not item.get("nonretryable_error"):
+                attempted_dt = _parse_iso_utc(item.get("attempted_at"))
+                elapsed = (now_dt - attempted_dt).total_seconds() if attempted_dt is not None else 0.0
+                if elapsed < post_settle_sec:
+                    result.settle_wait_keys.append(key)
+                    continue
             try:
                 forge.refresh()
                 curr_issue = forge.get_issue(issue_ref)
@@ -473,6 +511,7 @@ def settle_pending_intent(
                 curr_issue, owner, key=key, expected_sem_hash=sem_hash, pre_max=pre_max, voided_ids=owner_voided_ids(curr_issue, owner)
             )
             if matches:
+                _check_body_for_key(key)
                 _commit_matches(key, item, matches, sem_hash)
             elif item.get("resend_of"):
                 result.exhausted_resend_keys.append(key)
@@ -503,10 +542,31 @@ def _has_valid_intent_shape(intent: dict[str, Any], issue_ref: str) -> bool:
 
 
 def _is_valid_inflight_intent(
-    intent: dict[str, Any], issue_ref: str, issue: dict[str, Any], owner: str, config: dict[str, Any] | None, now_dt: datetime
+    intent: dict[str, Any],
+    issue_ref: str,
+    issue: dict[str, Any],
+    owner: str,
+    config: dict[str, Any] | None,
+    now_dt: datetime,
+    *,
+    voided_ids: set[int] | None = None,
 ) -> bool:
-    if issue.get("state") == "closed" or not _has_valid_intent_shape(intent, issue_ref):
+    if not _has_valid_intent_shape(intent, issue_ref):
         return False
+    voided = voided_ids if voided_ids is not None else owner_voided_ids(issue, owner)
+    if issue.get("state") == "closed":
+        labels = set(issue.get("labels") or ())
+        if "loop:已结束" in labels or str(intent.get("unit") or "") != "6":
+            return False
+        has_valid_close = any(
+            c.get("author") == owner
+            and c.get("id") not in voided
+            and isinstance(r := parse_comment_record(c), dict)
+            and r.get("kind") == "close"
+            for c in issue.get("comments", [])
+        )
+        if not has_valid_close:
+            return False
     created_dt = _parse_iso_utc(intent.get("created_at"))
     if created_dt is None:
         return False
@@ -525,7 +585,11 @@ def _is_valid_inflight_intent(
         return False
     stopped_key = f"stopped:brief:{intent['unit']}#{intent['attempt']}"
     return not any(
-        c.get("author") == owner and isinstance(r := parse_comment_record(c), dict) and r.get("key") == stopped_key and r.get("kind") == "stopped"
+        c.get("author") == owner
+        and c.get("id") not in voided
+        and isinstance(r := parse_comment_record(c), dict)
+        and r.get("key") == stopped_key
+        and r.get("kind") == "stopped"
         for c in issue.get("comments", [])
     )
 
@@ -543,13 +607,13 @@ def evaluate_trusted_inflight(
     """Read-only evaluation of valid in-flight receipt intents, tampered bindings, and verified duplicates."""
     info = TrustedInflightInfo()
     all_entries = write_log.load_all_entries() if write_log is not None else []
-    info.verified_dup_cids = verified_duplicate_cids(issue_ref, issue, owner, all_entries)
+    voided = owner_voided_ids(issue, owner)
+    info.verified_dup_cids = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided)
     intents = intent_store.list_for_issue(issue_ref)
     if not intents:
         return info
 
     now_dt = now or datetime.now(timezone.utc)
-    voided = owner_voided_ids(issue, owner)
     raw_comments_by_cid = {
         c["id"]: c for c in issue.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
     }
@@ -596,7 +660,9 @@ def evaluate_trusted_inflight(
             if bad_rec:
                 intent_tampered = True
                 info.tampered_cids.add(expected_cid)
-        if intent_tampered or not _is_valid_inflight_intent(intent, issue_ref, issue, owner, config, now_dt):
+        if intent_tampered or not _is_valid_inflight_intent(intent, issue_ref, issue, owner, config, now_dt, voided_ids=voided):
+            continue
+        if not verify_intent_body_integrity(intent, issue, require_target=False)[0]:
             continue
         if not any(isinstance(items.get(k), dict) and items[k].get("state") in _PENDING_ITEM_STATES for k in planned_keys):
             continue
@@ -642,6 +708,8 @@ def evaluate_trusted_inflight(
             continue
 
         base_folded = fold_issue(issue, owner, exclude_comment_ids=bundle_all_cids | info.verified_dup_cids)
+        if issue.get("state") == "closed" and base_folded.close is None:
+            continue
         att_obj = (base_folded.unit_attempts.get(unit) or {}).get(attempt)
         if base_folded.corrupted or att_obj is None or att_obj.brief is None or running_session_stop_reason(base_folded, unit, att_obj) is not None:
             continue

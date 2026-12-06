@@ -38,7 +38,6 @@ from .pr_hydration import (
     resolve_expected_base_branch,
     resolve_target_repo,
 )
-from .receipt_intent import verified_duplicate_cids
 from .schema import (
     DOWNGRADE_ASK_KEY_RE,
     MERGE_ASK_KEY_RE,
@@ -56,6 +55,7 @@ from .store import now_iso
 from .write_log import (
     JsonlWriteLogStore,
     WriteLogStore,
+    find_verified_duplicate_cids,
     issue_lock,
     write_log_path,
 )
@@ -365,7 +365,7 @@ def _sync_labels_and_ledger(
     issue = hydrate_issue_prs(forge, forge.get_issue(issue_ref), owner)
     wl_store = _resolve_write_log(write_log, forge=forge)
     try:
-        dup_cids = verified_duplicate_cids(issue_ref, issue, owner, wl_store.load_all_entries())
+        dup_cids = find_verified_duplicate_cids(issue, owner, wl_store.load_all_entries())
     except OSError:
         dup_cids = set()
     folded = fold_issue(issue, owner, exclude_comment_ids=dup_cids or None)

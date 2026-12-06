@@ -790,7 +790,6 @@ def is_delivered_unstopped(unit_id: str, att: UnitAttempt) -> bool:
 
 
 def is_inflight_delivered(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> bool:
-    """B3: Receipt landed on platform but still in trusted_inflight (e.g. landed_unlogged / delivery_unknown)."""
     return bool(att.brief and att.brief["key"] in folded.inflight_briefs and att.receipt is not None and att.stopped is None)
 
 

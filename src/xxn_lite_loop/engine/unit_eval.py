@@ -402,7 +402,6 @@ def _evaluate_unit(
     running_now = is_session_running(unit_id, att)
     unstopped_now = is_session_unstopped(unit_id, att)
 
-    # B3: Trusted in-flight receipt (e.g. landed_unlogged / delivery_unknown) defers stop & progression
     if is_inflight_delivered(folded, unit_id, att):
         assert att.brief is not None
         waiting.append(

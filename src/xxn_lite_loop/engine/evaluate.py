@@ -53,6 +53,23 @@ from .actions import (
 from .unit_eval import _collect_ruling_units_for_stage, _evaluate_unit
 from .fold import fold_issue
 
+def _append_inflight_delivered_wait(
+    waiting: list[dict[str, Any]], ref: str, unit_id: str, att: UnitAttempt
+) -> None:
+    assert att.brief is not None
+    waiting.append(
+        {
+            "issue": ref,
+            "unit": unit_id,
+            "attempt": att.attempt,
+            "on": "会话",
+            "ref": format_fq_key(ref, att.brief["key"]),
+            "brief": att.brief["key"],
+            "why": "回执在途待确认或补账",
+        }
+    )
+
+
 def evaluate_issue(
     folded: FoldedIssue,
     config: dict[str, Any],
@@ -292,8 +309,10 @@ def evaluate_issue(
         target_unstopped: list[tuple[str, UnitAttempt]] = []
         for unit_id, att in all_unstopped_briefs(folded):
             assert att.brief is not None
+            if is_inflight_delivered(folded, unit_id, att):
+                _append_inflight_delivered_wait(waiting, ref, unit_id, att)
+                continue
             b_idx = folded.record_index.get(att.brief["key"], att.first_idx)
-            # Before retro starts, stop pre-close sessions; if retro off or ended, stop ALL unstopped sessions
             if b_idx >= folded.close_index and is_retro_on(folded.plan) and not retro_ended:
                 continue
             target_unstopped.append((unit_id, att))
@@ -397,18 +416,7 @@ def evaluate_issue(
         has_stop_fail = False
         for unit_id, att in all_unstopped_briefs(folded):
             if is_inflight_delivered(folded, unit_id, att):
-                assert att.brief is not None
-                waiting.append(
-                    {
-                        "issue": ref,
-                        "unit": unit_id,
-                        "attempt": att.attempt,
-                        "on": "会话",
-                        "ref": format_fq_key(ref, att.brief["key"]),
-                        "brief": att.brief["key"],
-                        "why": "回执在途待确认或补账",
-                    }
-                )
+                _append_inflight_delivered_wait(waiting, ref, unit_id, att)
                 continue
             if is_delivered_unstopped(unit_id, att):
                 dkey = att.ruling["key"] if (unit_id.startswith("裁决:") and att.ruling) else (att.receipt["key"] if att.receipt else "")
@@ -484,18 +492,7 @@ def evaluate_issue(
         paused_stops: list[dict[str, Any]] = []
         for unit_id, att in all_unstopped_briefs(folded):
             if is_inflight_delivered(folded, unit_id, att):
-                assert att.brief is not None
-                waiting.append(
-                    {
-                        "issue": ref,
-                        "unit": unit_id,
-                        "attempt": att.attempt,
-                        "on": "会话",
-                        "ref": format_fq_key(ref, att.brief["key"]),
-                        "brief": att.brief["key"],
-                        "why": "回执在途待确认或补账",
-                    }
-                )
+                _append_inflight_delivered_wait(waiting, ref, unit_id, att)
                 continue
             if is_delivered_unstopped(unit_id, att):
                 dkey = att.ruling["key"] if (unit_id.startswith("裁决:") and att.ruling) else (att.receipt["key"] if att.receipt else "")
@@ -565,18 +562,7 @@ def evaluate_issue(
     blocking_stop_fail = False
     for unit_id, att in all_unstopped_briefs(folded):
         if is_inflight_delivered(folded, unit_id, att):
-            assert att.brief is not None
-            waiting.append(
-                {
-                    "issue": ref,
-                    "unit": unit_id,
-                    "attempt": att.attempt,
-                    "on": "会话",
-                    "ref": format_fq_key(ref, att.brief["key"]),
-                    "brief": att.brief["key"],
-                    "why": "回执在途待确认或补账",
-                }
-            )
+            _append_inflight_delivered_wait(waiting, ref, unit_id, att)
             continue
         if is_delivered_unstopped(unit_id, att):
             dkey = att.ruling["key"] if (unit_id.startswith("裁决:") and att.ruling) else (att.receipt["key"] if att.receipt else "")
