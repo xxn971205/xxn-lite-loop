@@ -1,0 +1,790 @@
+"""GitLab REST API v4 Forge adapter backed by `glab api -i` (non-merge Phase 2 PR 2B)."""
+
+from __future__ import annotations
+
+import fnmatch
+import time
+from typing import Any, Callable, Literal, Mapping, Sequence
+from urllib.parse import quote
+
+from .forge import (
+    AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError, ForgeAuthorMismatchError,
+    ForgeConflictError, ForgeNetworkError, ForgeNotFoundError, MergeResult, extract_pr_repo,
+)
+from .forge_http import (
+    DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
+    assert_authenticated_owner, compute_loop_label_delta, validate_repo_slug,
+)
+from .store import format_issue_ref, issue_visible_to_owner, parse_issue_ref
+
+_CHECKING_MERGE_STATUSES: frozenset[str] = frozenset({"checking", "unchecked", "cannot_be_merged_recheck"})
+_CHECKING_DETAILED_STATUSES: frozenset[str] = frozenset({"checking", "unchecked"})
+_PENDING_STATUSES: frozenset[str] = frozenset(
+    {"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"}
+)
+_FAILED_STATUSES: frozenset[str] = frozenset({"failed", "canceled"})
+_VALID_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_GL_STATE_MAP: dict[str, str] = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _require_mapping(value: Any, ctx: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ForgeNetworkError(f"GitLab {ctx} returned non-object payload", sent=True)
+    return value
+
+
+def _encode_project(repo: str) -> str:
+    validate_repo_slug("gitlab", repo)
+    return quote(repo, safe="")
+
+
+def _parse_mr_id(pr_id: str) -> tuple[str, int]:
+    if not isinstance(pr_id, str) or "!" not in pr_id:
+        raise ValueError(f"invalid GitLab MR id (expected <group>/<project>!<iid>): {pr_id!r}")
+    repo, iid_str = pr_id.rsplit("!", 1)
+    validate_repo_slug("gitlab", repo)
+    if not iid_str.isascii() or not iid_str.isdigit() or int(iid_str) <= 0:
+        raise ValueError(f"invalid GitLab MR iid in {pr_id!r}")
+    return repo, int(iid_str)
+
+
+def _extract_username(obj: Any) -> str:
+    return str(obj.get("username") or "").strip() if isinstance(obj, Mapping) else ""
+
+
+def _find_user_id_in_list(entries: Any, username: str) -> int | None:
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if isinstance(entry, Mapping) and entry.get("username") == username and _is_strict_int(entry.get("id")):
+            return int(entry["id"])
+    return None
+
+
+def _extract_labels(raw_labels: Any) -> list[str]:
+    if not isinstance(raw_labels, list):
+        return []
+    return sorted({
+        item if isinstance(item, str) else str(item.get("name") or "")
+        for item in raw_labels
+        if (isinstance(item, str) and item) or (isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"])
+    })
+
+
+def _extract_required_ci(raw_cfg: Any) -> list[str]:
+    if not isinstance(raw_cfg, Sequence) or isinstance(raw_cfg, (str, bytes)):
+        return []
+    names = [
+        item.strip() if isinstance(item, str) else (
+            str(item.get("name") or item.get("context") or "").strip() if isinstance(item, Mapping) else ""
+        )
+        for item in raw_cfg
+    ]
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def _is_same_project_mr(raw_mr: Mapping[str, Any]) -> bool:
+    src, tgt = raw_mr.get("source_project_id"), raw_mr.get("target_project_id")
+    return _is_strict_int(src) and _is_strict_int(tgt) and int(src) == int(tgt)
+
+
+def _matches_mr_filters(
+    norm: Mapping[str, Any], *, head_branch: str | None = None, base_branch: str | None = None, state: str = "all"
+) -> bool:
+    if head_branch is not None and norm["head_branch"] != head_branch:
+        return False
+    if base_branch is not None and norm["base_branch"] != base_branch:
+        return False
+    return state == "all" or norm["state"] == state
+
+
+def _normalize_gitlab_note(raw_note: Mapping[str, Any], *, issue_web_url: str = "", fallback_url: str = "") -> dict[str, Any]:
+    nid = raw_note.get("id")
+    if not _is_strict_int(nid):
+        raise ForgeNetworkError(f"GitLab note missing integer id: {nid!r}", sent=True)
+    nid_int = int(nid)
+    body = raw_note.get("body")
+    created_at = str(raw_note.get("created_at") or "")
+    url = str(raw_note.get("web_url") or "") or (f"{issue_web_url}#note_{nid_int}" if issue_web_url else fallback_url)
+    return {
+        "id": nid_int, "author": _extract_username(raw_note.get("author")),
+        "body": "" if body is None else str(body),
+        "created_at": created_at, "updated_at": str(raw_note.get("updated_at") or created_at), "url": url,
+    }
+
+
+def _normalize_gitlab_issue(
+    repo: str, raw_issue: Mapping[str, Any], *, comments: Sequence[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    iid = raw_issue.get("iid")
+    if not _is_strict_int(iid):
+        raise ForgeNetworkError(f"GitLab issue missing integer iid: {iid!r}", sent=True)
+    iid_int = int(iid)
+    raw_assignees = raw_issue.get("assignees")
+    if isinstance(raw_assignees, list):
+        assignees = [u for u in (_extract_username(a) for a in raw_assignees) if u]
+    else:
+        single = _extract_username(raw_issue.get("assignee"))
+        assignees = [single] if single else []
+    state = "closed" if str(raw_issue.get("state") or "").strip().lower() == "closed" else "open"
+    raw_closed_at, raw_desc = raw_issue.get("closed_at"), raw_issue.get("description")
+    return {
+        "repo": repo, "number": iid_int, "ref": format_issue_ref(repo, iid_int),
+        "title": str(raw_issue.get("title") or ""), "body": "" if raw_desc is None else str(raw_desc),
+        "assignee": assignees[0] if assignees else "", "assignees": assignees,
+        "labels": _extract_labels(raw_issue.get("labels")), "state": state,
+        "closed_at": str(raw_closed_at) if (state == "closed" and raw_closed_at) else None,
+        "merged_prs": {}, "prs": {}, "comments": list(comments) if comments is not None else [],
+    }
+
+
+def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a GitLab MR payload (14.0.12 and 16/17 compatible) into canonical Loop PR snapshot."""
+    iid = raw_mr.get("iid")
+    if not _is_strict_int(iid):
+        raise ForgeNetworkError(f"GitLab MR missing integer iid: {iid!r}", sent=True)
+    iid_int = int(iid)
+    raw_state = str(raw_mr.get("state") or "").strip().lower()
+    state = "merged" if raw_state == "merged" else ("closed" if raw_state == "closed" else "open")
+    diff_refs = raw_mr.get("diff_refs")
+    diff_head = str(diff_refs.get("head_sha") or "") if isinstance(diff_refs, Mapping) else ""
+    dms = str(raw_mr.get("detailed_merge_status") or "")
+    ms = str(raw_mr.get("merge_status") or "")
+    merged_at = raw_mr.get("merged_at")
+    return {
+        "repo": repo, "pr": f"{repo}!{iid_int}", "head": str(raw_mr.get("sha") or "") or diff_head,
+        "head_branch": str(raw_mr.get("source_branch") or ""), "base_branch": str(raw_mr.get("target_branch") or ""),
+        "state": state, "merged": state == "merged", "merged_at": str(merged_at) if merged_at else None,
+        "conflict": bool(raw_mr.get("has_conflicts") is True or dms == "conflict"),
+        "draft": bool(raw_mr.get("draft") or raw_mr.get("work_in_progress")), "altered": False,
+        "auto_merge": bool(
+            raw_mr.get("auto_merge_enabled") or raw_mr.get("auto_merge") or raw_mr.get("merge_when_pipeline_succeeds")
+        ),
+        "queued": bool(dms == "merge_train_waiting" or raw_state == "locked"),
+        "url": str(raw_mr.get("web_url") or ""),
+        "_gitlab_raw_state": raw_state, "_gitlab_detailed_merge_status": dms, "_gitlab_merge_status": ms,
+    }
+
+
+def _resolve_mr_iid(pr_id: str, mr_iid: int | None) -> int | None:
+    if _is_strict_int(mr_iid) and int(mr_iid) > 0:
+        return int(mr_iid)
+    try:
+        return _parse_mr_id(pr_id)[1]
+    except ValueError:
+        return None
+
+
+def _is_gitlab14_merged_results_ref(pipeline_ref: str, mr_iid: int | None) -> bool:
+    return bool(mr_iid is not None and pipeline_ref == f"refs/merge-requests/{mr_iid}/merge")
+
+
+def _pipeline_sha_matches(
+    head_sha: str, pipeline_sha: str, pipeline_source: str, pipeline_commit_parents: Sequence[str] | None,
+    *, pipeline_ref: str = "", mr_iid: int | None = None,
+) -> bool:
+    if not head_sha or not pipeline_sha:
+        return False
+    if pipeline_sha == head_sha:
+        return True
+    if not pipeline_commit_parents or head_sha not in pipeline_commit_parents:
+        return False
+    return pipeline_source == "merge_request_event" or (
+        pipeline_source == "" and _is_gitlab14_merged_results_ref(pipeline_ref, mr_iid) and len(pipeline_commit_parents) >= 2
+    )
+
+
+def _dedup_latest_by_name(
+    jobs: Sequence[Mapping[str, Any]], bridges: Sequence[Mapping[str, Any]]
+) -> dict[str, Mapping[str, Any]]:
+    latest: dict[str, tuple[int, int, Mapping[str, Any]]] = {}
+    for idx, entry in enumerate((*jobs, *bridges)):
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        jid = int(entry["id"]) if _is_strict_int(entry.get("id")) else -1
+        prev = latest.get(name)
+        if prev is None or (jid, idx) > (prev[0], prev[1]):
+            latest[name] = (jid, idx, entry)
+    return {name: triple[2] for name, triple in latest.items()}
+
+
+def evaluate_gitlab_ci(
+    *, pr_id: str, head_sha: str, head_pipeline: Mapping[str, Any] | None, jobs: Sequence[Mapping[str, Any]],
+    bridges: Sequence[Mapping[str, Any]] = (), required_ci: Sequence[str] = (), allow_no_ci: bool = False,
+    base_branch_protected: bool | None = None, pipeline_commit_parents: Sequence[str] | None = None,
+    mr_iid: int | None = None,
+) -> tuple[bool, str | None, str]:
+    """Pure 3-layer GitLab CI evaluator enforcing R2 B5 + D1=A fail-closed invariants."""
+    req_names = _extract_required_ci(required_ci)
+
+    # Layer 1A: No pipeline -> D1=A opt-in only when allow_no_ci=True, unprotected, and no required_ci
+    if head_pipeline is None:
+        if allow_no_ci is True and not req_names and base_branch_protected is False:
+            return True, None, ""
+        return False, "缺必需的 CI 结果", f"{pr_id} 缺少关联流水线且不满足无 CI 放行条件"
+
+    # Layer 1B & 1C: Pipeline SHA association and overall pipeline status (never bypassed by required_ci)
+    p_id = head_pipeline.get("id")
+    p_sha = str(head_pipeline.get("sha") or "")
+    p_source = str(head_pipeline.get("source") or "").strip().lower()
+    p_ref = str(head_pipeline.get("ref") or "").strip()
+    p_status = str(head_pipeline.get("status") or "").strip().lower()
+    resolved_iid = _resolve_mr_iid(pr_id, mr_iid)
+    if not _pipeline_sha_matches(head_sha, p_sha, p_source, pipeline_commit_parents, pipeline_ref=p_ref, mr_iid=resolved_iid):
+        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} SHA {p_sha!r} 与 MR HEAD {head_sha!r} 不匹配（source={p_source!r}）"
+    if p_status in _PENDING_STATUSES:
+        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 仍在执行（status={p_status!r}）"
+    if p_status in _FAILED_STATUSES:
+        return False, "CI 不过", f"{pr_id} 流水线 #{p_id} 整体未通过（status={p_status!r}）"
+    if p_status != "success":
+        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 未达到成功状态（status={p_status!r}）"
+
+    latest_jobs = _dedup_latest_by_name(jobs, bridges)
+
+    # Layer 2: Explicit required_ci jobs must exist and strictly have status == "success"
+    failed_req: list[str] = []
+    missing_req: list[str] = []
+    for name in req_names:
+        job = latest_jobs.get(name)
+        if job is None:
+            missing_req.append(f"{name}=missing")
+            continue
+        st = str(job.get("status") or "").strip().lower()
+        if st != "success":
+            (failed_req if st in _FAILED_STATUSES else missing_req).append(f"{name}={st or 'unknown'}")
+    if failed_req:
+        return False, "CI 不过", f"{pr_id} 必需 CI 未通过：{failed_req}"
+    if missing_req:
+        return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需的 CI 结果：{missing_req}"
+
+    # Layer 3: Remaining/optional jobs + strict ban on empty jobs / zero success jobs
+    if not latest_jobs:
+        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 作业列表为空，拒绝空 jobs 放行"
+
+    req_set = set(req_names)
+    failed_opt: list[str] = []
+    pending_opt: list[str] = []
+    success_count = 0
+    for name, job in latest_jobs.items():
+        st = str(job.get("status") or "").strip().lower()
+        if st == "success":
+            success_count += 1
+            continue
+        if name in req_set or st == "skipped":
+            continue
+        allow_fail = job.get("allow_failure") is True
+        if st in _FAILED_STATUSES:
+            if not allow_fail:
+                failed_opt.append(f"{name}={st}")
+        elif st == "manual":
+            if not allow_fail:
+                pending_opt.append(f"{name}=manual")
+        elif st in _PENDING_STATUSES or not allow_fail:
+            pending_opt.append(f"{name}={st or 'unknown'}")
+
+    if failed_opt:
+        return False, "CI 不过", f"{pr_id} 流水线作业未通过：{failed_opt}"
+    if pending_opt:
+        return False, "缺必需的 CI 结果", f"{pr_id} 存在未完成或阻塞性手动作业：{pending_opt}"
+    if success_count < 1:
+        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 无任何成功作业（status=success）"
+    return True, None, ""
+
+
+class GitLabForge:
+    """GitLab REST API v4 Forge implementation (non-merge Phase 2 PR 2B)."""
+
+    self_hydrated_prs: bool = False
+
+    def __init__(
+        self, host: str = "gitlab.com", scheme: str = "https", owner: str | None = None,
+        repos_config: Mapping[str, Mapping[str, Any]] | None = None, pinned_token: str | None = None,
+        resolve_token: bool = True, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        runner: SubprocessRunner | None = None, base_env: Mapping[str, str] | None = None,
+        max_pages: int = DEFAULT_MAX_PAGES, checking_retries: int = 2,
+        retry_sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        clean_scheme = scheme.strip().lower()
+        if clean_scheme not in _VALID_SCHEMES:
+            raise ValueError(f"unsupported GitLab scheme {scheme!r}; expected 'http' or 'https'")
+        if max_pages < 1:
+            raise ValueError(f"max_pages must be >= 1, got {max_pages}")
+        if checking_retries < 0:
+            raise ValueError(f"checking_retries must be >= 0, got {checking_retries}")
+
+        self._explicit_pinned_token = pinned_token
+        self._resolve_token = bool(resolve_token)
+        self._runner = runner
+        self._base_env = dict(base_env) if base_env is not None else None
+        self._owner = owner.strip() if isinstance(owner, str) and owner.strip() else None
+        self._repos_config: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in (repos_config or {}).items() if isinstance(v, Mapping)
+        }
+        self._max_pages, self._checking_retries = int(max_pages), int(checking_retries)
+        self._retry_sleep = retry_sleep if retry_sleep is not None else time.sleep
+        self._auth_user: str | None = None
+        self._user_id_cache: dict[str, int] = {}
+
+        effective_token = (
+            pinned_token if pinned_token is not None else (
+                CliHttpClient.resolve_pinned_token("gitlab", host, runner=runner, env=self._base_env)
+                if self._resolve_token else None
+            )
+        )
+        self._client = CliHttpClient(
+            "gitlab", host, scheme=clean_scheme, pinned_token=effective_token,
+            timeout=timeout, runner=runner, base_env=self._base_env,
+        )
+
+    @property
+    def host(self) -> str:
+        return self._client.host
+
+    @property
+    def scheme(self) -> str:
+        return self._client.scheme
+
+    def refresh(self) -> None:
+        self._auth_user = None
+        self._user_id_cache.clear()
+        if self._explicit_pinned_token is None and self._resolve_token:
+            self._client.pinned_token = CliHttpClient.resolve_pinned_token(
+                "gitlab", self._client.host, runner=self._runner, env=self._base_env
+            )
+
+    def authenticated_user(self, *, force_refresh: bool = False) -> str:
+        if not force_refresh and self._client.pinned_token and self._auth_user:
+            return self._auth_user
+        data = self._client.get_json("user")
+        if not isinstance(data, Mapping):
+            raise ForgeAuthError("GitLab GET user 返回非对象响应，无法确认当前登录账号（B7）")
+        username = str(data.get("username") or "").strip()
+        if not username:
+            raise ForgeAuthError("GitLab GET user 缺少 username 字段，无法确认当前登录账号（B7）")
+        self._auth_user = username if self._client.pinned_token else None
+        return username
+
+    def _ensure_write_owner(self, expected_owner: str | None = None) -> str:
+        actual = self.authenticated_user(force_refresh=not bool(self._client.pinned_token))
+        assert_authenticated_owner(actual, self._owner)
+        assert_authenticated_owner(actual, expected_owner)
+        return actual
+
+    def _resolve_user_id(self, username: str, *, repo: str | None = None) -> int:
+        clean = username.strip()
+        if not clean:
+            raise ForgeNotFoundError("GitLab username must be non-empty")
+        if clean in self._user_id_cache:
+            return self._user_id_cache[clean]
+
+        enc_user = quote(clean, safe="")
+        global_auth_err: ForgeAuthError | None = None
+        try:
+            raw_users = self._client.get_json(f"users?username={enc_user}")
+        except ForgeAuthError as exc:
+            raw_users, global_auth_err = None, exc
+
+        matched_id = _find_user_id_in_list(raw_users, clean)
+        if matched_id is None and repo:
+            matched_id = _find_user_id_in_list(
+                self._client.get_json(f"projects/{_encode_project(repo)}/users?username={enc_user}"), clean
+            )
+        elif matched_id is None and global_auth_err is not None:
+            raise global_auth_err
+
+        if matched_id is None:
+            raise ForgeNotFoundError(f"GitLab user not found: {clean!r}")
+        self._user_id_cache[clean] = matched_id
+        return matched_id
+
+    def _fetch_notes(self, repo: str, iid: int, *, issue_web_url: str = "") -> list[dict[str, Any]]:
+        enc = _encode_project(repo)
+        raw_notes = self._client.paginate_list(
+            f"projects/{enc}/issues/{iid}/notes?sort=asc&order_by=created_at&per_page=100", max_pages=self._max_pages
+        )
+        notes = [
+            _normalize_gitlab_note(_require_mapping(item, "notes list entry"), issue_web_url=issue_web_url)
+            for item in raw_notes
+            if not (isinstance(item, Mapping) and item.get("system") is True)
+        ]
+        notes.sort(key=lambda c: int(c["id"]))
+        return notes
+
+    def create_issue(
+        self, repo: str, title: str, body: str, assignee: str, labels: Sequence[str] | None = None
+    ) -> dict[str, Any]:
+        enc = _encode_project(repo)
+        self._ensure_write_owner()
+        assignee_ids = [self._resolve_user_id(assignee, repo=repo)] if (assignee and assignee.strip()) else []
+        payload = {
+            "title": title, "description": body, "assignee_ids": assignee_ids,
+            "labels": ",".join(sorted({lb for lb in (labels or []) if lb})),
+        }
+        raw = self._client.write_json("POST", f"projects/{enc}/issues", json_body=payload, required_keys=("iid",))
+        assert raw is not None
+        return _normalize_gitlab_issue(repo, raw, comments=[])
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        repo, iid = parse_issue_ref(issue_ref)
+        raw = _require_mapping(self._client.get_json(f"projects/{_encode_project(repo)}/issues/{iid}"), f"get_issue({issue_ref})")
+        comments = self._fetch_notes(repo, iid, issue_web_url=str(raw.get("web_url") or ""))
+        return _normalize_gitlab_issue(repo, raw, comments=comments)
+
+    def list_loop_issues(self, repos: Sequence[str], owner: str) -> list[dict[str, Any]]:
+        enc_owner = quote(owner, safe="")
+        results: list[dict[str, Any]] = []
+        for repo in repos:
+            endpoint = f"projects/{_encode_project(repo)}/issues?state=all&labels=loop&assignee_username={enc_owner}&per_page=100"
+            for item in self._client.paginate_list(endpoint, max_pages=self._max_pages):
+                raw = _require_mapping(item, f"list_loop_issues({repo})")
+                norm = _normalize_gitlab_issue(repo, raw, comments=[])
+                if issue_visible_to_owner(norm, owner):
+                    norm["comments"] = self._fetch_notes(repo, norm["number"], issue_web_url=str(raw.get("web_url") or ""))
+                    results.append(norm)
+        return results
+
+    def add_comment(
+        self, issue_ref: str, body: str, *, author: str | None = None, created_at: str | None = None
+    ) -> dict[str, Any]:
+        del created_at
+        repo, iid = parse_issue_ref(issue_ref)
+        expected_owner = self._ensure_write_owner(expected_owner=author)
+        raw = self._client.write_json(
+            "POST", f"projects/{_encode_project(repo)}/issues/{iid}/notes", json_body={"body": body}, required_keys=("id",)
+        )
+        assert raw is not None
+        raw_id = raw.get("id")
+        if not _is_strict_int(raw_id):
+            raise ForgeNetworkError(f"GitLab add_comment returned non-integer note id: {raw_id!r}", sent=True)
+        cid = int(raw_id)
+        actual_author = _extract_username(raw.get("author"))
+        if actual_author != expected_owner:
+            raise ForgeAuthorMismatchError(
+                f"GitLab 评论 #{cid} 落库作者 {actual_author!r} 与预期负责人 {expected_owner!r} 不一致（B7）",
+                landed_comment_id=cid, expected_author=expected_owner, actual_author=actual_author,
+            )
+        return _normalize_gitlab_note(raw, fallback_url=f"{self.scheme}://{self.host}/{repo}/-/issues/{iid}#note_{cid}")
+
+    def update_comment(self, issue_ref: str, comment_id: int, body: str) -> dict[str, Any]:
+        repo, iid = parse_issue_ref(issue_ref)
+        if not _is_strict_int(comment_id) or comment_id <= 0:
+            raise ValueError(f"invalid comment_id: {comment_id!r}")
+        self._ensure_write_owner()
+        raw = self._client.write_json(
+            "PUT", f"projects/{_encode_project(repo)}/issues/{iid}/notes/{comment_id}",
+            json_body={"body": body}, required_keys=("id",),
+        )
+        assert raw is not None
+        return _normalize_gitlab_note(raw, fallback_url=f"{self.scheme}://{self.host}/{repo}/-/issues/{iid}#note_{comment_id}")
+
+    def update_issue(
+        self, issue_ref: str, *, body: str | None = None, labels: Sequence[str] | None = None,
+        state: str | None = None, closed_at: str | None = None, assignees: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        del closed_at
+        repo, iid = parse_issue_ref(issue_ref)
+        enc = _encode_project(repo)
+        if state is not None and state not in ("open", "closed"):
+            raise ValueError(f"invalid issue state: {state!r}")
+        self._ensure_write_owner()
+
+        payload: dict[str, Any] = {}
+        current_raw: Mapping[str, Any] | None = None
+        if body is not None:
+            payload["description"] = body
+        if state is not None:
+            payload["state_event"] = "close" if state == "closed" else "reopen"
+        if assignees is not None:
+            payload["assignee_ids"] = [self._resolve_user_id(u, repo=repo) for u in assignees if isinstance(u, str) and u.strip()]
+        if labels is not None:
+            current_raw = _require_mapping(self._client.get_json(f"projects/{enc}/issues/{iid}"), f"update_issue({issue_ref})")
+            to_add, to_remove = compute_loop_label_delta(_extract_labels(current_raw.get("labels")), list(labels))
+            if to_add:
+                payload["add_labels"] = ",".join(to_add)
+            if to_remove:
+                payload["remove_labels"] = ",".join(to_remove)
+
+        if payload:
+            updated = self._client.write_json("PUT", f"projects/{enc}/issues/{iid}", json_body=payload, required_keys=("iid",))
+            assert updated is not None
+            return _normalize_gitlab_issue(repo, updated, comments=[])
+        if current_raw is None:
+            current_raw = _require_mapping(self._client.get_json(f"projects/{enc}/issues/{iid}"), f"update_issue({issue_ref})")
+        return _normalize_gitlab_issue(repo, current_raw, comments=[])
+
+    def _get_raw_mr(self, repo: str, iid: int, *, wait_checking: bool = False) -> dict[str, Any] | None:
+        enc = _encode_project(repo)
+        for attempt in range(self._checking_retries + 1):
+            try:
+                raw = self._client.get_json(f"projects/{enc}/merge_requests/{iid}")
+            except ForgeNotFoundError:
+                return None
+            if not isinstance(raw, Mapping) or not _is_strict_int(raw.get("iid")):
+                raise ForgeNetworkError(f"GitLab MR detail invalid for {repo}!{iid}", sent=True)
+            if not _is_same_project_mr(raw):
+                return None
+            raw_state = str(raw.get("state") or "").strip().lower()
+            ms = str(raw.get("merge_status") or "").strip().lower()
+            dms = str(raw.get("detailed_merge_status") or "").strip().lower()
+            if (
+                wait_checking and attempt < self._checking_retries and raw_state in {"opened", "locked"}
+                and (ms in _CHECKING_MERGE_STATUSES or dms in _CHECKING_DETAILED_STATUSES)
+            ):
+                self._retry_sleep(0.5)
+                continue
+            return dict(raw)
+        return None  # pragma: no cover
+
+    def find_prs(
+        self, repo: str, *, head_branch: str | None = None, base_branch: str | None = None,
+        pr_id: str | None = None, state: Literal["open", "closed", "merged", "all"] = "all",
+    ) -> list[dict[str, Any]]:
+        enc = _encode_project(repo)
+        if state not in _GL_STATE_MAP:
+            raise ValueError(f"invalid PR state filter: {state!r}")
+        if pr_id is not None:
+            try:
+                pr_repo, iid = _parse_mr_id(pr_id)
+            except ValueError:
+                return []
+            if pr_repo != repo:
+                return []
+            raw = self._get_raw_mr(repo, iid, wait_checking=False)
+            if raw is None:
+                return []
+            norm = normalize_gitlab_mr(repo, raw)
+            return [norm] if _matches_mr_filters(norm, head_branch=head_branch, base_branch=base_branch, state=state) else []
+
+        gl_states = ("opened", "locked") if state == "open" else (_GL_STATE_MAP[state],)
+        base_params = ["per_page=100"]
+        if head_branch is not None:
+            base_params.append(f"source_branch={quote(head_branch, safe='')}")
+        if base_branch is not None:
+            base_params.append(f"target_branch={quote(base_branch, safe='')}")
+        matches: list[dict[str, Any]] = []
+        seen_prs: set[str] = set()
+        for gl_state in gl_states:
+            query = "&".join([f"state={gl_state}", *base_params])
+            for item in self._client.paginate_list(f"projects/{enc}/merge_requests?{query}", max_pages=self._max_pages):
+                raw_item = _require_mapping(item, f"find_prs({repo})")
+                if not _is_same_project_mr(raw_item):
+                    continue
+                norm = normalize_gitlab_mr(repo, raw_item)
+                pr_key = str(norm["pr"])
+                if pr_key in seen_prs:
+                    continue
+                if _matches_mr_filters(norm, head_branch=head_branch, base_branch=base_branch, state=state):
+                    seen_prs.add(pr_key)
+                    matches.append(norm)
+        return matches
+
+    def _resolve_mr_detail(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        branch: str | None = None, base_branch: str | None = None, pr_id: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+        del unit_attempt_key
+        issue_repo, _ = parse_issue_ref(issue_ref)
+        target_repo = repo or (extract_pr_repo(pr_id) if pr_id else "") or issue_repo
+        validate_repo_slug("gitlab", target_repo)
+
+        if pr_id is not None:
+            try:
+                pr_repo, iid = _parse_mr_id(pr_id)
+            except ValueError:
+                return target_repo, None, None
+            if pr_repo != target_repo:
+                return target_repo, None, None
+        else:
+            if branch is None:
+                return target_repo, None, None
+            matches = self.find_prs(target_repo, head_branch=branch, base_branch=base_branch, state="all")
+            if not matches:
+                return target_repo, None, None
+            if len(matches) > 1:
+                return target_repo, {"error": AMBIGUOUS_PR_ERROR, "candidates": matches}, None
+            _, iid = _parse_mr_id(str(matches[0]["pr"]))
+
+        raw = self._get_raw_mr(target_repo, iid, wait_checking=True)
+        if raw is None:
+            return target_repo, None, None
+        norm = normalize_gitlab_mr(target_repo, raw)
+        if not _matches_mr_filters(norm, head_branch=branch, base_branch=base_branch):
+            return target_repo, None, None
+        return target_repo, norm, raw
+
+    def get_pr(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        branch: str | None = None, base_branch: str | None = None, pr_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        _, norm, _ = self._resolve_mr_detail(
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, base_branch=base_branch, pr_id=pr_id
+        )
+        return norm
+
+    def _is_branch_protected(self, repo: str, branch_name: str) -> bool | None:
+        if not branch_name:
+            return None
+        try:
+            rules = self._client.paginate_list(
+                f"projects/{_encode_project(repo)}/protected_branches?per_page=100", max_pages=self._max_pages
+            )
+        except (ForgeAuthError, ForgeNotFoundError):
+            return None
+        for rule in rules:
+            if not isinstance(rule, Mapping):
+                return None
+            pattern = str(rule.get("name") or "")
+            if pattern and (branch_name == pattern or fnmatch.fnmatchcase(branch_name, pattern)):
+                return True
+        return False
+
+    def _hydrate_pipeline(self, enc: str, iid: int, raw_mr: Mapping[str, Any]) -> dict[str, Any] | None:
+        raw_hp = raw_mr.get("head_pipeline")
+        if isinstance(raw_hp, Mapping):
+            return dict(raw_hp)
+        mr_pipes = self._client.paginate_list(f"projects/{enc}/merge_requests/{iid}/pipelines?per_page=100", max_pages=self._max_pages)
+        valid = [dict(p) for p in mr_pipes if isinstance(p, Mapping) and _is_strict_int(p.get("id"))]
+        return max(valid, key=lambda p: int(p["id"])) if valid else None
+
+    def check_pr_required_ci(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        branch: str | None = None, pr_id: str | None = None,
+    ) -> tuple[bool, str | None, str]:
+        resolved_repo, mr_norm, raw_mr = self._resolve_mr_detail(
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id
+        )
+        if mr_norm is None:
+            return False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR"
+        if mr_norm.get("error"):
+            return False, "找不到 PR", str(mr_norm["error"])
+        assert raw_mr is not None
+
+        resolved_pr_id = str(mr_norm["pr"])
+        _, iid = _parse_mr_id(resolved_pr_id)
+        enc = _encode_project(resolved_repo)
+        head_sha, base_branch = str(mr_norm.get("head") or ""), str(mr_norm.get("base_branch") or "")
+        repo_cfg = self._repos_config.get(resolved_repo) or {}
+        allow_no_ci, req_ci = (repo_cfg.get("allow_no_ci") is True), _extract_required_ci(repo_cfg.get("required_ci"))
+
+        head_pipeline = self._hydrate_pipeline(enc, iid, raw_mr)
+        if head_pipeline is None:
+            base_prot = self._is_branch_protected(resolved_repo, base_branch) if (allow_no_ci and not req_ci) else None
+            return evaluate_gitlab_ci(
+                pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=None, jobs=(),
+                required_ci=req_ci, allow_no_ci=allow_no_ci, base_branch_protected=base_prot,
+            )
+
+        pid = head_pipeline.get("id")
+        if not _is_strict_int(pid):
+            return False, "缺必需的 CI 结果", f"{resolved_pr_id} 流水线缺少整数 id"
+        pid_int = int(pid)
+        if not str(head_pipeline.get("source") or "").strip():
+            detail = self._client.get_json(f"projects/{enc}/pipelines/{pid_int}")
+            if isinstance(detail, Mapping):
+                head_pipeline = {**head_pipeline, **detail}
+
+        p_sha, p_ref = str(head_pipeline.get("sha") or ""), str(head_pipeline.get("ref") or "").strip()
+        p_source = str(head_pipeline.get("source") or "").strip().lower()
+        p_status = str(head_pipeline.get("status") or "").strip().lower()
+        commit_parents: list[str] | None = None
+        allow_parent_lookup = p_source == "merge_request_event" or (
+            p_source == "" and _is_gitlab14_merged_results_ref(p_ref, iid)
+        )
+        if head_sha and p_sha and p_sha != head_sha and allow_parent_lookup:
+            try:
+                commit_obj = self._client.get_json(f"projects/{enc}/repository/commits/{quote(p_sha, safe='')}")
+            except ForgeNotFoundError:
+                commit_obj = None
+            if isinstance(commit_obj, Mapping) and isinstance(commit_obj.get("parent_ids"), list):
+                commit_parents = [str(x) for x in commit_obj["parent_ids"] if isinstance(x, str)]
+
+        jobs, bridges = [], []
+        if _pipeline_sha_matches(head_sha, p_sha, p_source, commit_parents, pipeline_ref=p_ref, mr_iid=iid) and p_status == "success":
+            jobs = self._client.paginate_list(f"projects/{enc}/pipelines/{pid_int}/jobs?per_page=100", max_pages=self._max_pages)
+            try:
+                bridges = self._client.paginate_list(f"projects/{enc}/pipelines/{pid_int}/bridges?per_page=100", max_pages=self._max_pages)
+            except ForgeNotFoundError:
+                bridges = []
+
+        return evaluate_gitlab_ci(
+            pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=head_pipeline, jobs=jobs, bridges=bridges,
+            required_ci=req_ci, allow_no_ci=allow_no_ci, pipeline_commit_parents=commit_parents, mr_iid=iid,
+        )
+
+    def is_pr_merged(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        branch: str | None = None, pr_id: str | None = None,
+    ) -> bool:
+        pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
+        return bool(isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "merged" and pr.get("merged"))
+
+    def close_pr(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        pr_id: str | None = None, branch: str | None = None, reason: str = "",
+    ) -> ClosePrResult:
+        self._ensure_write_owner()
+        issue_repo, _ = parse_issue_ref(issue_ref)
+        fallback_repo = repo or (extract_pr_repo(pr_id) if pr_id else "") or issue_repo
+
+        def _res(status: ClosePrStatus, pid_str: str, repo_str: str, detail: str, *, closed: bool = False) -> ClosePrResult:
+            return ClosePrResult(closed=closed, status=status, pr_id=pid_str, repo=repo_str, detail=detail)
+
+        pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
+        if pr is None:
+            return _res("not_found", pr_id or "", fallback_repo, "MR not found")
+        if pr.get("error"):
+            raise ForgeConflictError(str(pr["error"]))
+
+        resolved_repo, resolved_pr_id = str(pr.get("repo") or fallback_repo), str(pr.get("pr") or pr_id or "")
+        if pr.get("state") == "merged" or pr.get("merged") is True:
+            return _res("already_merged", resolved_pr_id, resolved_repo, "MR already merged")
+        if pr.get("state") == "closed":
+            return _res("already_closed", resolved_pr_id, resolved_repo, "MR already closed")
+
+        _, iid = _parse_mr_id(resolved_pr_id)
+        enc = _encode_project(resolved_repo)
+        try:
+            updated_raw = self._client.write_json(
+                "PUT", f"projects/{enc}/merge_requests/{iid}", json_body={"state_event": "close"}, required_keys=("iid", "state")
+            )
+        except ForgeConflictError:
+            reread = self._get_raw_mr(resolved_repo, iid, wait_checking=False)
+            if reread is None:
+                return _res("not_found", resolved_pr_id, resolved_repo, "MR not found on reread")
+            reread_state = normalize_gitlab_mr(resolved_repo, reread)["state"]
+            if reread_state == "merged":
+                return _res("already_merged", resolved_pr_id, resolved_repo, "MR merged concurrently")
+            if reread_state == "closed":
+                return _res("already_closed", resolved_pr_id, resolved_repo, "MR closed concurrently")
+            raise
+
+        assert updated_raw is not None
+        updated_state = normalize_gitlab_mr(resolved_repo, updated_raw)["state"]
+        if updated_state == "merged":
+            return _res("already_merged", resolved_pr_id, resolved_repo, "MR already merged")
+        if updated_state != "closed":
+            raise ForgeConflictError(f"GitLab close_pr expected state='closed', got {updated_state!r}")
+        return _res("closed", resolved_pr_id, resolved_repo, reason, closed=True)
+
+    def carry_over_pr(
+        self, issue_ref: str, from_ua_key: str, to_ua_key: str, *, repo: str | None = None, branch: str | None = None
+    ) -> dict[str, Any] | None:
+        del to_ua_key
+        if not repo or not branch:
+            return None
+        pr = self.get_pr(issue_ref, from_ua_key, repo=repo, branch=branch)
+        return pr if (isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "open") else None
+
+    def merge_pr(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
+        expected_head: str, expected_base_branch: str, allow_auto_merge: bool = False, allow_merge_queue: bool = False,
+    ) -> MergeResult:
+        del issue_ref, unit_attempt_key, repo, pr_id, expected_head, expected_base_branch, allow_auto_merge, allow_merge_queue
+        raise NotImplementedError("GitLabForge.merge_pr is scheduled for Phase 3 PR 3A")

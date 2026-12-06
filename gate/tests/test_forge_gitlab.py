@@ -1,0 +1,1389 @@
+"""100% offline unit & contract tests for GitLabForge (Issue #6 Phase 2 PR 2B)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from unittest import mock
+from urllib.parse import parse_qs, unquote, urlsplit
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from forge_contract_mixin import ForgeNonMergeContractMixin  # noqa: E402
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.engine import default_workdir  # noqa: E402
+from xxn_lite_loop.forge import (  # noqa: E402
+    ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeNetworkError, ForgeNotFoundError,
+)
+from xxn_lite_loop.forge_gitlab import GitLabForge, evaluate_gitlab_ci, normalize_gitlab_mr  # noqa: E402
+from xxn_lite_loop.receipt_intent import ReceiptIntentStore  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
+from xxn_lite_loop.write_ops import record_entry  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Embedded sanitized GitLab 14.0.12 HTTP response fixtures (100% offline)
+# ---------------------------------------------------------------------------
+
+GL14_USER_HTTP = (
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: application/json\r\n"
+    "Date: Sun, 06 Dec 2026 11:27:21 GMT\r\n\r\n"
+    '{"id":101,"name":"Alice Demo","username":"alice","state":"active",'
+    '"web_url":"http://gitlab.example.local/alice"}'
+)
+
+GL14_ISSUE_CREATE_NULL_DESC_HTTP = (
+    "HTTP/1.1 201 Created\r\n"
+    "Content-Type: application/json\r\n"
+    "Date: Sun, 06 Dec 2026 11:28:44 GMT\r\n\r\n"
+    '{"id":201,"iid":1,"project_id":301,'
+    '"title":"[loop-probe] gitlab 14.0.12 hidden block & forge contract probe",'
+    '"description":null,"state":"opened","created_at":"2026-12-06T19:28:44.640+08:00",'
+    '"updated_at":"2026-12-06T19:28:44.640+08:00","closed_at":null,"labels":[],'
+    '"assignees":[],"assignee":null,'
+    '"author":{"id":101,"name":"Alice Demo","username":"alice"},'
+    '"web_url":"http://gitlab.example.local/acme/demo-repo/-/issues/1"}'
+)
+
+GL14_ISSUE_LABELS_DELTA_HTTP = (
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: application/json\r\n"
+    "Date: Sun, 06 Dec 2026 11:28:47 GMT\r\n\r\n"
+    '{"id":201,"iid":1,"project_id":301,'
+    '"title":"[loop-probe] gitlab 14.0.12 hidden block & forge contract probe",'
+    '"description":null,"state":"opened","created_at":"2026-12-06T19:28:44.640+08:00",'
+    '"updated_at":"2026-12-06T19:28:46.628+08:00","closed_at":null,'
+    '"labels":["biz:keep","loop","loop:待确认"],"assignees":[],"assignee":null,'
+    '"author":{"id":101,"name":"Alice Demo","username":"alice"},'
+    '"web_url":"http://gitlab.example.local/acme/demo-repo/-/issues/1"}'
+)
+
+GL14_NOTES_PAGE_1_HTTP = (
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: application/json\r\n"
+    "Date: Sun, 06 Dec 2026 11:28:48 GMT\r\n"
+    'Link: <http://gitlab.example.local/api/v4/projects/acme%2Fdemo-repo/issues/1/notes'
+    '?order_by=created_at&page=2&per_page=2&sort=asc>; rel="next", '
+    '<http://gitlab.example.local/api/v4/projects/acme%2Fdemo-repo/issues/1/notes'
+    '?order_by=created_at&page=2&per_page=2&sort=asc>; rel="last"\r\n'
+    "X-Next-Page: 2\r\n"
+    "X-Page: 1\r\n"
+    "X-Per-Page: 2\r\n"
+    "X-Total: 4\r\n"
+    "X-Total-Pages: 2\r\n\r\n"
+    '[{"id":502,"body":"UTF-8 second\\n\\n<!-- loop:v1\\n{\\"v\\":1,\\"note\\":\\"a--\\\\u003eb\\"}\\n-->",'
+    '"author":{"id":101,"username":"alice"},'
+    '"created_at":"2026-12-06T19:28:45.994+08:00","updated_at":"2026-12-06T19:28:45.994+08:00","system":false},'
+    '{"id":501,"body":"UTF-8 first 中文","author":{"id":101,"username":"alice"},'
+    '"created_at":"2026-12-06T19:28:45.386+08:00","updated_at":"2026-12-06T19:28:45.386+08:00","system":false}]'
+)
+
+GL14_NOTES_PAGE_2_HTTP = (
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: application/json\r\n"
+    "Date: Sun, 06 Dec 2026 11:28:48 GMT\r\n"
+    'Link: <http://gitlab.example.local/api/v4/projects/acme%2Fdemo-repo/issues/1/notes'
+    '?order_by=created_at&page=1&per_page=2&sort=asc>; rel="prev"\r\n'
+    "X-Next-Page: \r\n"
+    "X-Page: 2\r\n"
+    "X-Per-Page: 2\r\n"
+    "X-Total: 4\r\n"
+    "X-Total-Pages: 2\r\n\r\n"
+    '[{"id":503,"body":"assigned to @alice","author":{"id":101,"username":"alice"},'
+    '"created_at":"2026-12-06T19:28:47.335+08:00","updated_at":"2026-12-06T19:28:47.336+08:00","system":true},'
+    '{"id":504,"body":"unassigned @alice","author":{"id":101,"username":"alice"},'
+    '"created_at":"2026-12-06T19:28:47.704+08:00","updated_at":"2026-12-06T19:28:47.705+08:00","system":true}]'
+)
+
+GL14_MR_OPEN_CHECKING_HTTP = (
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: application/json\r\n"
+    "Date: Sun, 06 Dec 2026 11:29:49 GMT\r\n\r\n"
+    '{"id":601,"iid":1,"project_id":301,"title":"[loop-probe] GitLab 14 merge contract",'
+    '"description":null,"state":"opened","merged_at":null,"closed_at":null,'
+    '"target_branch":"loop/probe-base-14","source_branch":"loopwork/probe-gitlab-14",'
+    '"source_project_id":301,"target_project_id":301,"draft":false,"work_in_progress":false,'
+    '"merge_when_pipeline_succeeds":false,"merge_status":"checking",'
+    '"sha":"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",'
+    '"web_url":"http://gitlab.example.local/acme/demo-repo/-/merge_requests/1",'
+    '"has_conflicts":false,"blocking_discussions_resolved":true,"pipeline":null,"head_pipeline":null,'
+    '"diff_refs":{"base_sha":"f0e1d2c3f0e1d2c3f0e1d2c3f0e1d2c3f0e1d2c3",'
+    '"head_sha":"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4","start_sha":"f0e1d2c3f0e1d2c3f0e1d2c3f0e1d2c3f0e1d2c3"}}'
+)
+
+GL14_PROTECTED_BRANCHES_HTTP = (
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: application/json\r\n"
+    "Date: Sun, 06 Dec 2026 11:27:21 GMT\r\n\r\n"
+    '[{"id":701,"name":"master","push_access_levels":[{"access_level":40}],'
+    '"merge_access_levels":[{"access_level":40}],"allow_force_push":false}]'
+)
+
+
+def _http_bytes(
+    status_line: str, body: Any, *, headers: Mapping[str, str] | None = None
+) -> bytes:
+    hdrs = {"Content-Type": "application/json", "Date": "Sun, 06 Dec 2026 12:00:00 GMT", **(headers or {})}
+    head = "\r\n".join([status_line, *(f"{k}: {v}" for k, v in hdrs.items())])
+    body_text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+    return (head + "\r\n\r\n" + body_text).encode("utf-8")
+
+
+def _parse_glab_cmd(cmd: Sequence[str], input_bytes: bytes | None) -> tuple[str, str, str, dict[str, str], Any]:
+    """Extract (host, method, endpoint, headers, json_payload) from `glab api -i ...` argv."""
+    assert cmd[0] == "glab" and cmd[1] == "api", f"unexpected cmd: {cmd}"
+    host, method, headers = "", "GET", {}
+    idx = 2
+    endpoint = ""
+    while idx < len(cmd):
+        tok = cmd[idx]
+        if tok == "--hostname":
+            host = cmd[idx + 1]
+            idx += 2
+        elif tok == "-X":
+            method = cmd[idx + 1].upper()
+            idx += 2
+        elif tok == "-H":
+            k, v = cmd[idx + 1].split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+            idx += 2
+        elif tok == "--input":
+            idx += 2
+        elif tok == "-i":
+            idx += 1
+        else:
+            endpoint = tok
+            idx += 1
+    payload = json.loads(input_bytes.decode("utf-8")) if input_bytes is not None else None
+    return host, method, endpoint, headers, payload
+
+
+class _OfflineGitLabServer:
+    """In-memory offline GitLab REST v4 simulator for contract and integration tests."""
+
+    def __init__(self, *, host: str = "gitlab.example.com", scheme: str = "https", auth_user: str = "alice") -> None:
+        self.host = host
+        self.scheme = scheme
+        self.auth_user = auth_user
+        self.users: dict[str, int] = {"alice": 101, "bob": 102, "charlie": 103}
+        self.project_ids: dict[str, int] = {}
+        self.next_project_id = 500
+        self.next_issue_iid: dict[str, int] = {}
+        self.next_note_id = 1000
+        self.next_pipeline_id = 2000
+        self.next_job_id = 3000
+        self.issues: dict[str, dict[int, dict[str, Any]]] = {}
+        self.notes: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.mrs: dict[str, dict[int, dict[str, Any]]] = {}
+        self.pipelines: dict[tuple[str, int], dict[str, Any]] = {}
+        self.mr_pipelines: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.pipeline_jobs: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.pipeline_bridges: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.protected_branches: dict[str, list[dict[str, Any]]] = {}
+        self.calls: list[dict[str, Any]] = []
+        self.force_note_author: str | None = None
+
+    def _project_id(self, repo: str) -> int:
+        if repo not in self.project_ids:
+            self.project_ids[repo] = self.next_project_id
+            self.next_project_id += 1
+        return self.project_ids[repo]
+
+    def _user_obj(self, username: str) -> dict[str, Any]:
+        uid = self.users.setdefault(username, 100 + len(self.users) + 1)
+        return {"id": uid, "username": username, "name": username}
+
+    def _user_by_id(self, uid: int) -> dict[str, Any] | None:
+        for uname, uval in self.users.items():
+            if uval == uid:
+                return {"id": uval, "username": uname, "name": uname}
+        return None
+
+    def seed_mr(
+        self, repo: str, *, number: int, head: str, head_branch: str, base_branch: str,
+        state: str = "open", conflict: bool = False, draft: bool = False, auto_merge: bool = False,
+        queued: bool = False, is_fork: bool = False, required_ci: dict[str, str | None] | None = None,
+    ) -> str:
+        pid = self._project_id(repo)
+        gl_state = {"open": "opened", "closed": "closed", "merged": "merged"}[state]
+        head_pipeline: dict[str, Any] | None = None
+        if required_ci is not None:
+            pipe_id = self.next_pipeline_id
+            self.next_pipeline_id += 1
+            jobs: list[dict[str, Any]] = []
+            has_fail = False
+            has_pending = False
+            for name, val in required_ci.items():
+                jid = self.next_job_id
+                self.next_job_id += 1
+                if val == "pass":
+                    jobs.append({"id": jid, "name": name, "status": "success", "allow_failure": False})
+                elif val in (None, "", "missing"):
+                    has_pending = True
+                elif val == "pending":
+                    has_pending = True
+                    jobs.append({"id": jid, "name": name, "status": "running", "allow_failure": False})
+                else:
+                    has_fail = True
+                    jobs.append({"id": jid, "name": name, "status": "failed", "allow_failure": False})
+            p_status = "failed" if has_fail else ("running" if has_pending else "success")
+            head_pipeline = {"id": pipe_id, "sha": head, "status": p_status, "source": "push"}
+            self.pipelines[(repo, pipe_id)] = head_pipeline
+            self.mr_pipelines[(repo, number)] = [head_pipeline]
+            self.pipeline_jobs[(repo, pipe_id)] = jobs
+            self.pipeline_bridges[(repo, pipe_id)] = []
+        else:
+            self.mr_pipelines[(repo, number)] = []
+
+        raw_mr: dict[str, Any] = {
+            "id": 9000 + number,
+            "iid": number,
+            "project_id": pid,
+            "title": f"MR !{number}",
+            "state": gl_state,
+            "sha": head,
+            "source_branch": head_branch,
+            "target_branch": base_branch,
+            "source_project_id": pid + 9999 if is_fork else pid,
+            "target_project_id": pid,
+            "merged_at": "2026-12-06T12:00:00Z" if state == "merged" else None,
+            "has_conflicts": conflict,
+            "draft": draft,
+            "work_in_progress": draft,
+            "merge_when_pipeline_succeeds": auto_merge,
+            "merge_status": "can_be_merged" if not conflict else "cannot_be_merged",
+            "detailed_merge_status": "merge_train_waiting" if queued else ("conflict" if conflict else "mergeable"),
+            "web_url": f"{self.scheme}://{self.host}/{repo}/-/merge_requests/{number}",
+            "head_pipeline": head_pipeline,
+        }
+        self.mrs.setdefault(repo, {})[number] = raw_mr
+        return f"{repo}!{number}"
+
+    def scramble_notes(self, repo: str, iid: int) -> None:
+        notes = self.notes.get((repo, iid), [])
+        notes.reverse()
+
+    def runner(
+        self, cmd: Sequence[str], *, input: bytes | None = None, capture_output: bool = True,
+        timeout: float | None = None, env: Mapping[str, str] | None = None, check: bool = False,
+    ) -> subprocess.CompletedProcess[bytes]:
+        del capture_output, timeout, check
+        if cmd[:3] == ["glab", "config", "get"]:
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=b"glpat-pinned-test-token\n", stderr=b"")
+        host, method, endpoint, headers, payload = _parse_glab_cmd(cmd, input)
+        self.calls.append({"host": host, "method": method, "endpoint": endpoint, "headers": headers, "payload": payload, "env": dict(env or {})})
+        if method in {"POST", "PUT", "PATCH"} and payload is not None:
+            if headers.get("content-type", "").lower() != "application/json":
+                return subprocess.CompletedProcess(
+                    list(cmd), 1, stdout=_http_bytes("HTTP/1.1 415 Unsupported Media Type", {"error": "The provided content-type '' is not supported."}), stderr=b""
+                )
+
+        parsed = urlsplit(endpoint)
+        path = parsed.path.lstrip("/")
+        qs = parse_qs(parsed.query)
+        parts = path.split("/")
+
+        # GET user
+        if method == "GET" and path == "user":
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", self._user_obj(self.auth_user)), stderr=b"")
+
+        # GET users?username=...
+        if method == "GET" and path == "users":
+            uname = (qs.get("username") or [""])[0]
+            items = [self._user_obj(uname)] if uname in self.users else []
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", items), stderr=b"")
+
+        if len(parts) < 3 or parts[0] != "projects":
+            return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Not found"}), stderr=b"")
+
+        repo = unquote(parts[1])
+        res = parts[2]
+        rest = parts[3:]
+
+        # GET projects/{enc}/users
+        if method == "GET" and res == "users":
+            uname = (qs.get("username") or [""])[0]
+            items = [self._user_obj(uname)] if uname in self.users else []
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", items), stderr=b"")
+
+        # Issues & Notes
+        if res == "issues":
+            if not rest and method == "POST":
+                assert isinstance(payload, dict)
+                iid = self.next_issue_iid.get(repo, 1)
+                self.next_issue_iid[repo] = iid + 1
+                assignees = [u for uid in (payload.get("assignee_ids") or []) if (u := self._user_by_id(int(uid))) is not None]
+                labels = sorted({lb.strip() for lb in str(payload.get("labels") or "").split(",") if lb.strip()})
+                issue_obj = {
+                    "id": 5000 + iid, "iid": iid, "project_id": self._project_id(repo),
+                    "title": payload.get("title", ""), "description": payload.get("description", ""),
+                    "state": "opened", "closed_at": None, "labels": labels,
+                    "assignees": assignees, "assignee": assignees[0] if assignees else None,
+                    "web_url": f"{self.scheme}://{self.host}/{repo}/-/issues/{iid}",
+                }
+                self.issues.setdefault(repo, {})[iid] = issue_obj
+                self.notes[(repo, iid)] = []
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", issue_obj), stderr=b"")
+
+            if not rest and method == "GET":
+                state_f = (qs.get("state") or ["all"])[0]
+                label_f = (qs.get("labels") or [""])[0]
+                assignee_f = (qs.get("assignee_username") or [""])[0]
+                out = []
+                for iss in self.issues.get(repo, {}).values():
+                    if state_f != "all" and iss["state"] != state_f:
+                        continue
+                    if label_f and label_f not in iss["labels"]:
+                        continue
+                    if assignee_f and assignee_f not in [a["username"] for a in iss["assignees"]]:
+                        continue
+                    out.append(iss)
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", out), stderr=b"")
+
+            iid = int(rest[0])
+            issue_obj = self.issues.get(repo, {}).get(iid)
+            if issue_obj is None:
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Issue Not Found"}), stderr=b"")
+
+            if len(rest) == 1 and method == "GET":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", issue_obj), stderr=b"")
+
+            if len(rest) == 1 and method == "PUT":
+                assert isinstance(payload, dict)
+                if "description" in payload:
+                    issue_obj["description"] = payload["description"]
+                if payload.get("state_event") == "close":
+                    issue_obj["state"] = "closed"
+                    issue_obj["closed_at"] = "2026-12-06T12:05:00Z"
+                elif payload.get("state_event") == "reopen":
+                    issue_obj["state"] = "opened"
+                    issue_obj["closed_at"] = None
+                if "assignee_ids" in payload:
+                    assignees = [u for uid in payload["assignee_ids"] if (u := self._user_by_id(int(uid))) is not None]
+                    issue_obj["assignees"] = assignees
+                    issue_obj["assignee"] = assignees[0] if assignees else None
+                cur_labels = set(issue_obj["labels"])
+                if payload.get("remove_labels"):
+                    cur_labels -= {x.strip() for x in str(payload["remove_labels"]).split(",") if x.strip()}
+                if payload.get("add_labels"):
+                    cur_labels |= {x.strip() for x in str(payload["add_labels"]).split(",") if x.strip()}
+                issue_obj["labels"] = sorted(cur_labels)
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", issue_obj), stderr=b"")
+
+            if len(rest) >= 2 and rest[1] == "notes":
+                if len(rest) == 2 and method == "GET":
+                    # Inject a system note to verify GitLabForge always filters system=True
+                    sys_note = {
+                        "id": 999999, "body": "added label", "author": self._user_obj(self.auth_user),
+                        "created_at": "2026-12-06T12:00:00Z", "updated_at": "2026-12-06T12:00:00Z", "system": True,
+                    }
+                    all_notes = [*self.notes.get((repo, iid), []), sys_note]
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", all_notes), stderr=b"")
+                if len(rest) == 2 and method == "POST":
+                    assert isinstance(payload, dict)
+                    nid = self.next_note_id
+                    self.next_note_id += 1
+                    author_name = self.force_note_author or self.auth_user
+                    note = {
+                        "id": nid, "body": payload.get("body", ""), "author": self._user_obj(author_name),
+                        "created_at": "2026-12-06T12:01:00Z", "updated_at": "2026-12-06T12:01:00Z", "system": False,
+                    }
+                    self.notes.setdefault((repo, iid), []).append(note)
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", note), stderr=b"")
+                if len(rest) == 3 and method == "PUT":
+                    assert isinstance(payload, dict)
+                    nid = int(rest[2])
+                    for note in self.notes.get((repo, iid), []):
+                        if note["id"] == nid:
+                            note["body"] = payload.get("body", "")
+                            note["updated_at"] = "2026-12-06T12:02:00Z"
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", note), stderr=b"")
+                    return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Note Not Found"}), stderr=b"")
+
+        # Merge Requests
+        if res == "merge_requests":
+            if not rest and method == "GET":
+                state_f = (qs.get("state") or ["all"])[0]
+                src_f = (qs.get("source_branch") or [None])[0]
+                tgt_f = (qs.get("target_branch") or [None])[0]
+                out = []
+                for mr in self.mrs.get(repo, {}).values():
+                    if state_f != "all" and mr["state"] != state_f:
+                        continue
+                    if src_f is not None and mr["source_branch"] != src_f:
+                        continue
+                    if tgt_f is not None and mr["target_branch"] != tgt_f:
+                        continue
+                    out.append(mr)
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", out), stderr=b"")
+
+            mr_iid = int(rest[0])
+            mr_obj = self.mrs.get(repo, {}).get(mr_iid)
+            if mr_obj is None:
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 MR Not Found"}), stderr=b"")
+            if len(rest) == 1 and method == "GET":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", mr_obj), stderr=b"")
+            if len(rest) == 1 and method == "PUT":
+                assert isinstance(payload, dict)
+                if payload.get("state_event") == "close" and mr_obj["state"] == "opened":
+                    mr_obj["state"] = "closed"
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", mr_obj), stderr=b"")
+            if len(rest) == 2 and rest[1] == "pipelines" and method == "GET":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", self.mr_pipelines.get((repo, mr_iid), [])), stderr=b"")
+
+        # Pipelines & Jobs & Bridges
+        if res == "pipelines" and rest:
+            pid = int(rest[0])
+            if len(rest) == 1 and method == "GET":
+                pipe = self.pipelines.get((repo, pid))
+                if pipe is None:
+                    return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Pipeline Not Found"}), stderr=b"")
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", pipe), stderr=b"")
+            if len(rest) == 2 and rest[1] == "jobs" and method == "GET":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", self.pipeline_jobs.get((repo, pid), [])), stderr=b"")
+            if len(rest) == 2 and rest[1] == "bridges" and method == "GET":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", self.pipeline_bridges.get((repo, pid), [])), stderr=b"")
+
+        # Protected branches
+        if res == "protected_branches" and method == "GET":
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", self.protected_branches.get(repo, [])), stderr=b"")
+
+        return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": f"Unhandled {method} {endpoint}"}), stderr=b"")
+
+
+class TestGitLabForgeContract(ForgeNonMergeContractMixin, unittest.TestCase):
+    """Shared Forge non-merge contract suite running on GitLabForge with multi-level group slugs."""
+
+    def setUp(self) -> None:
+        self.server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+        self._contract_forge = None
+
+    def expected_self_hydrated_prs(self) -> bool:
+        return False
+
+    def default_repo(self) -> str:
+        return "group/sub/api"
+
+    def secondary_repo(self) -> str:
+        return "group/sub/web"
+
+    def format_pr_id(self, repo: str, number: int) -> str:
+        return f"{repo}!{number}"
+
+    def make_forge(self) -> GitLabForge:
+        return GitLabForge(
+            host="gitlab.example.com",
+            scheme="https",
+            owner="alice",
+            runner=self.server.runner,
+            base_env={},
+            retry_sleep=lambda _: None,
+        )
+
+    def seed_pr(
+        self, issue_ref: str, ua_key: str, *, repo: str, number: int, head: str,
+        head_branch: str, base_branch: str, state: str = "open", conflict: bool = False,
+        draft: bool = False, auto_merge: bool = False, queued: bool = False,
+        is_fork: bool = False, required_ci: dict[str, str | None] | None = None, **_: Any,
+    ) -> str:
+        del issue_ref, ua_key
+        return self.server.seed_mr(
+            repo, number=number, head=head, head_branch=head_branch, base_branch=base_branch,
+            state=state, conflict=conflict, draft=draft, auto_merge=auto_merge,
+            queued=queued, is_fork=is_fork, required_ci=required_ci,
+        )
+
+    def seed_extra_pr(
+        self, repo: str, *, number: int, head: str, head_branch: str, base_branch: str,
+        state: str = "open", is_fork: bool = False,
+    ) -> str:
+        return self.server.seed_mr(
+            repo, number=number, head=head, head_branch=head_branch, base_branch=base_branch,
+            state=state, is_fork=is_fork,
+        )
+
+    def seed_comment_out_of_order(self, issue_ref: str) -> None:
+        repo, iid_s = issue_ref.rsplit("#", 1)
+        self.server.scramble_notes(repo, int(iid_s))
+
+
+class TestGitLab14EmbeddedFixtures(unittest.TestCase):
+    """Offline replay of sanitized GitLab 14.0.12 HTTP samples (http scheme, null description, checking MR)."""
+
+    def test_gitlab14_http_user_issue_labels_notes_pagination_and_mr_checking_retries(self) -> None:
+        mr_calls = 0
+        sleeps: list[float] = []
+        recorded_puts: list[tuple[str, Any]] = []
+
+        def fake_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal mr_calls
+            host, method, endpoint, headers, payload = _parse_glab_cmd(cmd, kwargs.get("input"))
+            self.assertEqual(host, "gitlab.example.local")
+            if method in {"POST", "PUT"}:
+                self.assertEqual(headers.get("content-type"), "application/json")
+            if method == "GET" and endpoint == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_USER_HTTP.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint == "users?username=alice":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 101, "username": "alice"}]), stderr=b""
+                )
+            if method == "POST" and endpoint == "projects/acme%2Fdemo-repo/issues":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_ISSUE_CREATE_NULL_DESC_HTTP.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint == "projects/acme%2Fdemo-repo/issues/1":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_ISSUE_LABELS_DELTA_HTTP.encode("utf-8"), stderr=b"")
+            if method == "PUT" and endpoint == "projects/acme%2Fdemo-repo/issues/1":
+                recorded_puts.append((endpoint, payload))
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_ISSUE_LABELS_DELTA_HTTP.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint.startswith("projects/acme%2Fdemo-repo/issues/1/notes"):
+                if "page=2" in endpoint:
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_NOTES_PAGE_2_HTTP.encode("utf-8"), stderr=b"")
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_NOTES_PAGE_1_HTTP.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint == "projects/acme%2Fdemo-repo/merge_requests/1":
+                mr_calls += 1
+                if mr_calls < 3:
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_MR_OPEN_CHECKING_HTTP.encode("utf-8"), stderr=b"")
+                ready_http = GL14_MR_OPEN_CHECKING_HTTP.replace('"merge_status":"checking"', '"merge_status":"can_be_merged"')
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=ready_http.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint.startswith("projects/acme%2Fdemo-repo/merge_requests/1/pipelines"):
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+            if method == "GET" and endpoint.startswith("projects/acme%2Fdemo-repo/protected_branches"):
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_PROTECTED_BRANCHES_HTTP.encode("utf-8"), stderr=b"")
+            raise AssertionError(f"unexpected call: {method} {endpoint}")
+
+        forge = GitLabForge(
+            host="gitlab.example.local",
+            scheme="http",
+            owner="alice",
+            repos_config={"acme/demo-repo": {"allow_no_ci": True}},
+            pinned_token="glpat-demo-offline",
+            runner=fake_runner,
+            base_env={},
+            checking_retries=2,
+            retry_sleep=sleeps.append,
+        )
+        self.assertEqual(forge.authenticated_user(), "alice")
+
+        created = forge.create_issue("acme/demo-repo", "t", "", "alice", labels=["loop"])
+        self.assertEqual(created["ref"], "acme/demo-repo#1")
+        self.assertEqual(created["body"], "")
+        self.assertEqual(created["state"], "open")
+
+        fetched = forge.get_issue("acme/demo-repo#1")
+        self.assertEqual(fetched["body"], "")
+        self.assertEqual([c["id"] for c in fetched["comments"]], [501, 502])
+        self.assertEqual(
+            fetched["comments"][0]["url"],
+            "http://gitlab.example.local/acme/demo-repo/-/issues/1#note_501",
+        )
+        self.assertIn("<!-- loop:v1", fetched["comments"][1]["body"])
+
+        updated = forge.update_issue("acme/demo-repo#1", labels=["loop", "loop:进行中"], assignees=[])
+        self.assertEqual(len(recorded_puts), 1)
+        put_payload = recorded_puts[0][1]
+        self.assertEqual(put_payload["add_labels"], "loop:进行中")
+        self.assertEqual(put_payload["remove_labels"], "loop:待确认")
+        self.assertEqual(put_payload["assignee_ids"], [])
+        self.assertIn("biz:keep", updated["labels"])
+
+        mr = forge.get_pr("acme/demo-repo#1", "3.1#1", pr_id="acme/demo-repo!1")
+        assert mr is not None
+        self.assertEqual(mr_calls, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(mr["pr"], "acme/demo-repo!1")
+        self.assertEqual(mr["state"], "open")
+        self.assertEqual(mr["head"], "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4")
+        self.assertFalse(mr["conflict"])
+        self.assertFalse(mr["draft"])
+        self.assertFalse(mr["auto_merge"])
+        self.assertFalse(mr["queued"])
+        self.assertEqual(mr["_gitlab_detailed_merge_status"], "")
+        self.assertEqual(mr["_gitlab_merge_status"], "can_be_merged")
+
+        # D1=A with synthetic GitLab 14 protected_branches (`master` only) allows unprotected `loop/probe-base-14`
+        ok_ci, reason_ci, _ = forge.check_pr_required_ci(
+            "acme/demo-repo#1", "3.1#1", pr_id="acme/demo-repo!1"
+        )
+        self.assertTrue(ok_ci)
+        self.assertIsNone(reason_ci)
+
+    def test_x_next_page_without_link_and_mr_pipelines_fallback_highest_id(self) -> None:
+        head_sha = "f" * 40
+
+        def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if method == "GET" and ep == "projects/g%2Fr/issues/2":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "iid": 2, "title": "t", "description": "d", "state": "opened", "labels": ["loop"],
+                        "assignees": [{"id": 1, "username": "alice"}],
+                        "web_url": "https://gitlab.example.com/g/r/-/issues/2",
+                    }), stderr=b""
+                )
+            if method == "GET" and ep.startswith("projects/g%2Fr/issues/2/notes"):
+                if "page=2" not in ep:
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [
+                            {"id": 11, "body": "p1", "author": {"username": "alice"}, "system": False}
+                        ], headers={"X-Next-Page": "2"}), stderr=b""
+                    )
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [
+                        {"id": 12, "body": "sys", "author": {"username": "alice"}, "system": True},
+                        {"id": 13, "body": "p2", "author": {"username": "alice"}, "system": False},
+                    ], headers={"X-Next-Page": ""}), stderr=b""
+                )
+            if method == "GET" and ep == "projects/g%2Fr/merge_requests/8":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "iid": 8, "state": "opened", "sha": head_sha,
+                        "source_project_id": 1, "target_project_id": 1,
+                        "source_branch": "loopwork/8", "target_branch": "loop/base", "head_pipeline": None,
+                    }), stderr=b""
+                )
+            if method == "GET" and ep == "projects/g%2Fr/merge_requests/8/pipelines?per_page=100":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [
+                        {"id": 100, "sha": head_sha, "status": "failed"},
+                        {"id": 200, "sha": head_sha, "status": "success"},
+                    ]), stderr=b""
+                )
+            if method == "GET" and ep == "projects/g%2Fr/pipelines/200":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "id": 200, "sha": head_sha, "status": "success", "source": "push",
+                    }), stderr=b""
+                )
+            if method == "GET" and ep == "projects/g%2Fr/pipelines/200/jobs?per_page=100":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 1, "name": "ci", "status": "success"}]), stderr=b""
+                )
+            if method == "GET" and ep == "projects/g%2Fr/pipelines/200/bridges?per_page=100":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        forge = GitLabForge(host="gitlab.example.com", pinned_token="tok", runner=runner, base_env={})
+        iss = forge.get_issue("g/r#2")
+        self.assertEqual([c["id"] for c in iss["comments"]], [11, 13])
+
+        ok, reason, _ = forge.check_pr_required_ci("g/r#2", "3.1#1", repo="g/r", pr_id="g/r!8")
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+
+
+class TestGitLab16And17AndCloseRaces(unittest.TestCase):
+    """GitLab 16/17 MR normalization fields, bridge jobs, and close_pr 409/422 concurrency re-read."""
+
+    def test_normalize_gitlab16_17_fields(self) -> None:
+        raw_locked = {
+            "iid": 9, "state": "locked", "sha": "", "diff_refs": {"head_sha": "a" * 40},
+            "source_branch": "loopwork/a", "target_branch": "loop/base",
+            "has_conflicts": False, "detailed_merge_status": "conflict", "merge_status": "cannot_be_merged",
+            "draft": False, "work_in_progress": True, "auto_merge_enabled": True,
+            "web_url": "https://gitlab.example.com/g/s/r/-/merge_requests/9",
+        }
+        norm = normalize_gitlab_mr("g/s/r", raw_locked)
+        self.assertEqual(norm["pr"], "g/s/r!9")
+        self.assertEqual(norm["state"], "open")
+        self.assertEqual(norm["head"], "a" * 40)
+        self.assertTrue(norm["conflict"])
+        self.assertTrue(norm["draft"])
+        self.assertTrue(norm["auto_merge"])
+        self.assertTrue(norm["queued"])
+        self.assertEqual(norm["_gitlab_raw_state"], "locked")
+        self.assertEqual(norm["_gitlab_detailed_merge_status"], "conflict")
+
+        raw_train = {
+            "iid": 10, "state": "opened", "sha": "b" * 40,
+            "source_branch": "loopwork/b", "target_branch": "loop/base",
+            "detailed_merge_status": "merge_train_waiting", "auto_merge": True,
+        }
+        norm_train = normalize_gitlab_mr("g/s/r", raw_train)
+        self.assertTrue(norm_train["queued"])
+        self.assertTrue(norm_train["auto_merge"])
+
+    def test_close_pr_handles_409_race_reread(self) -> None:
+        for concurrent_state, expected_status in (("merged", "already_merged"), ("closed", "already_closed")):
+            with self.subTest(concurrent_state=concurrent_state):
+                get_count = 0
+
+                def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal get_count
+                    _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                    if method == "GET" and ep == "user":
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+                    if method == "GET" and ep == "projects/g%2Fr/merge_requests/5":
+                        get_count += 1
+                        st = "opened" if get_count == 1 else concurrent_state
+                        return subprocess.CompletedProcess(
+                            list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                                "iid": 5, "state": st, "sha": "a" * 40, "source_project_id": 1, "target_project_id": 1,
+                                "source_branch": "loopwork/x", "target_branch": "loop/y",
+                            }), stderr=b""
+                        )
+                    if method == "PUT" and ep == "projects/g%2Fr/merge_requests/5":
+                        return subprocess.CompletedProcess(
+                            list(cmd), 1, stdout=_http_bytes("HTTP/1.1 409 Conflict", {"message": "State changed"}), stderr=b""
+                        )
+                    raise AssertionError(f"unexpected: {method} {ep}")
+
+                forge = GitLabForge(host="gitlab.example.com", owner="alice", pinned_token="tok", runner=runner, base_env={})
+                res = forge.close_pr("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!5", reason="race")
+                self.assertFalse(res.closed)
+                self.assertEqual(res.status, expected_status)
+
+    def test_find_prs_open_includes_locked_mrs_and_matches_pr_id_lookup(self) -> None:
+        queried_states: list[str] = []
+        opened_mr = {
+            "iid": 11, "state": "opened", "sha": "a" * 40,
+            "source_project_id": 301, "target_project_id": 301,
+            "source_branch": "loopwork/11", "target_branch": "loop/base",
+            "web_url": "https://gitlab.example.local/acme/demo-repo/-/merge_requests/11",
+        }
+        locked_mr = {
+            "iid": 12, "state": "locked", "sha": "b" * 40,
+            "source_project_id": 301, "target_project_id": 301,
+            "source_branch": "loopwork/12", "target_branch": "loop/base",
+            "web_url": "https://gitlab.example.local/acme/demo-repo/-/merge_requests/12",
+        }
+        fork_locked_mr = {
+            "iid": 13, "state": "locked", "sha": "c" * 40,
+            "source_project_id": 999, "target_project_id": 301,
+            "source_branch": "loopwork/13", "target_branch": "loop/base",
+        }
+        closed_mr = {
+            "iid": 14, "state": "closed", "sha": "d" * 40,
+            "source_project_id": 301, "target_project_id": 301,
+            "source_branch": "loopwork/14", "target_branch": "loop/base",
+        }
+
+        def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            parsed = urlsplit(ep)
+            qs = parse_qs(parsed.query)
+            if method == "GET" and parsed.path == "projects/acme%2Fdemo-repo/merge_requests":
+                state_q = (qs.get("state") or [""])[0]
+                self.assertNotEqual(state_q, "all", "find_prs(state='open') must not scan state=all")
+                queried_states.append(state_q)
+                if state_q == "opened":
+                    # Simulate strictly filtering out locked MRs, as GitLab server does for state=opened
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [opened_mr]), stderr=b"")
+                if state_q == "locked":
+                    # Include a concurrent duplicate of !11 plus fork !13 to verify dedup and fork filtering
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [locked_mr, opened_mr, fork_locked_mr]), stderr=b""
+                    )
+                if state_q == "closed":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [closed_mr]), stderr=b"")
+            if method == "GET" and parsed.path == "projects/acme%2Fdemo-repo/merge_requests/12":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", locked_mr), stderr=b"")
+            raise AssertionError(f"unexpected: {method} {ep}")
+
+        forge = GitLabForge(host="gitlab.example.local", pinned_token="tok", runner=runner, base_env={})
+        open_prs = forge.find_prs("acme/demo-repo", base_branch="loop/base", state="open")
+        self.assertEqual(queried_states, ["opened", "locked"])
+        self.assertEqual([p["pr"] for p in open_prs], ["acme/demo-repo!11", "acme/demo-repo!12"])
+        locked_from_list = open_prs[1]
+        self.assertEqual(locked_from_list["state"], "open")
+        self.assertTrue(locked_from_list["queued"])
+
+        locked_by_id = forge.find_prs("acme/demo-repo", pr_id="acme/demo-repo!12", state="open")
+        self.assertEqual(len(locked_by_id), 1)
+        self.assertEqual(locked_by_id[0], locked_from_list)
+
+
+class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
+    """Exhaustive B5 + D1=A negative controls for evaluate_gitlab_ci & check_pr_required_ci."""
+
+    def test_pure_evaluate_gitlab_ci_matrix(self) -> None:
+        sha = "a" * 40
+        p_ok = {"id": 10, "sha": sha, "status": "success", "source": "push"}
+
+        # Overall failed pipeline is NEVER bypassed by a passing required_ci subset
+        ok, reason, _ = evaluate_gitlab_ci(
+            pr_id="g/r!1", head_sha=sha,
+            head_pipeline={"id": 10, "sha": sha, "status": "failed", "source": "push"},
+            jobs=[{"id": 1, "name": "unit", "status": "success"}, {"id": 2, "name": "e2e", "status": "failed"}],
+            required_ci=["unit"],
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "CI 不过")
+
+        # Overall pending pipeline -> missing CI
+        for pending_st in ("created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"):
+            with self.subTest(pending_st=pending_st):
+                ok_p, r_p, _ = evaluate_gitlab_ci(
+                    pr_id="g/r!1", head_sha=sha,
+                    head_pipeline={"id": 10, "sha": sha, "status": pending_st, "source": "push"},
+                    jobs=[{"id": 1, "name": "unit", "status": "success"}],
+                )
+                self.assertFalse(ok_p)
+                self.assertEqual(r_p, "缺必需的 CI 结果")
+
+        # Required job failed even with allow_failure=True -> CI 不过
+        ok, reason, _ = evaluate_gitlab_ci(
+            pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok,
+            jobs=[
+                {"id": 1, "name": "unit", "status": "success"},
+                {"id": 2, "name": "lint", "status": "failed", "allow_failure": True},
+            ],
+            required_ci=["unit", "lint"],
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "CI 不过")
+
+        # Required job manual or skipped -> 缺必需的 CI 结果
+        for req_bad_st in ("manual", "skipped"):
+            with self.subTest(req_bad_st=req_bad_st):
+                ok_r, r_r, _ = evaluate_gitlab_ci(
+                    pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok,
+                    jobs=[{"id": 1, "name": "unit", "status": req_bad_st, "allow_failure": True}],
+                    required_ci=["unit"],
+                )
+                self.assertFalse(ok_r)
+                self.assertEqual(r_r, "缺必需的 CI 结果")
+
+        # Empty jobs list even with pipeline status=success -> 缺必需的 CI 结果 (no empty-jobs early return!)
+        ok, reason, _ = evaluate_gitlab_ci(pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok, jobs=[], bridges=[])
+        self.assertFalse(ok)
+        self.assertEqual(reason, "缺必需的 CI 结果")
+
+        # Zero success jobs (only skipped) -> 缺必需的 CI 结果
+        ok, reason, _ = evaluate_gitlab_ci(
+            pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok,
+            jobs=[{"id": 1, "name": "docs", "status": "skipped"}],
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "缺必需的 CI 结果")
+
+        # Optional allow_failure=True failed + passing job -> PASS
+        ok, reason, _ = evaluate_gitlab_ci(
+            pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok,
+            jobs=[
+                {"id": 1, "name": "unit", "status": "success"},
+                {"id": 2, "name": "opt_lint", "status": "failed", "allow_failure": True},
+            ],
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+
+        # Blocking manual (allow_failure=False) -> 缺必需的 CI 结果; non-blocking manual -> PASS
+        ok_bm, r_bm, _ = evaluate_gitlab_ci(
+            pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok,
+            jobs=[
+                {"id": 1, "name": "unit", "status": "success"},
+                {"id": 2, "name": "gate", "status": "manual", "allow_failure": False},
+            ],
+        )
+        self.assertFalse(ok_bm)
+        self.assertEqual(r_bm, "缺必需的 CI 结果")
+
+        ok_om, r_om, _ = evaluate_gitlab_ci(
+            pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok,
+            jobs=[
+                {"id": 1, "name": "unit", "status": "success"},
+                {"id": 2, "name": "deploy", "status": "manual", "allow_failure": True},
+            ],
+        )
+        self.assertTrue(ok_om)
+        self.assertIsNone(r_om)
+
+        # Highest job ID deduplication + bridge job integration
+        ok_dedup, r_dedup, _ = evaluate_gitlab_ci(
+            pr_id="g/r!1", head_sha=sha, head_pipeline=p_ok,
+            jobs=[
+                {"id": 10, "name": "unit", "status": "failed"},
+                {"id": 20, "name": "unit", "status": "success"},
+            ],
+            bridges=[{"id": 30, "name": "downstream", "status": "success"}],
+            required_ci=["unit", "downstream"],
+        )
+        self.assertTrue(ok_dedup)
+        self.assertIsNone(r_dedup)
+
+    def test_source_hydration_merged_results_parent_sha_and_bridges_404_fallback(self) -> None:
+        head_sha = "1" * 40
+        merged_sha = "2" * 40
+        parent_match = True
+        bridges_status = 404
+        called_endpoints: list[str] = []
+
+        def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            called_endpoints.append(f"{method} {ep}")
+            if ep == "projects/g%2Fr/merge_requests/7":
+                # head_pipeline omits `source`, triggering GET pipelines/701 hydration
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "iid": 7, "state": "opened", "sha": head_sha,
+                        "source_project_id": 1, "target_project_id": 1,
+                        "source_branch": "loopwork/7", "target_branch": "loop/base",
+                        "head_pipeline": {"id": 701, "sha": merged_sha, "status": "success"},
+                    }), stderr=b""
+                )
+            if ep == "projects/g%2Fr/pipelines/701":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "id": 701, "sha": merged_sha, "status": "success", "source": "merge_request_event",
+                    }), stderr=b""
+                )
+            if ep == f"projects/g%2Fr/repository/commits/{merged_sha}":
+                parents = ["3" * 40, head_sha] if parent_match else ["3" * 40, "4" * 40]
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": merged_sha, "parent_ids": parents}), stderr=b""
+                )
+            if ep == "projects/g%2Fr/pipelines/701/jobs?per_page=100":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 1, "name": "test", "status": "success"}]), stderr=b""
+                )
+            if ep == "projects/g%2Fr/pipelines/701/bridges?per_page=100":
+                if bridges_status == 404:
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Not Found"}), stderr=b""
+                    )
+                return subprocess.CompletedProcess(
+                    list(cmd), 1, stdout=_http_bytes("HTTP/1.1 403 Forbidden", {"message": "Forbidden"}), stderr=b""
+                )
+            raise AssertionError(f"unexpected: {method} {ep}")
+
+        forge = GitLabForge(host="gitlab.example.com", pinned_token="tok", runner=runner, base_env={})
+        ok, reason, _ = forge.check_pr_required_ci("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!7")
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+        self.assertIn("GET projects/g%2Fr/pipelines/701", called_endpoints)
+        self.assertIn(f"GET projects/g%2Fr/repository/commits/{merged_sha}", called_endpoints)
+
+        # Parent SHA mismatch -> fail closed
+        parent_match = False
+        ok_bad, r_bad, _ = forge.check_pr_required_ci("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!7")
+        self.assertFalse(ok_bad)
+        self.assertEqual(r_bad, "缺必需的 CI 结果")
+
+        # Bridges 403 does NOT silently fall back to []
+        parent_match = True
+        bridges_status = 403
+        with self.assertRaises(ForgeAuthError):
+            forge.check_pr_required_ci("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!7")
+
+    def test_gitlab14_merged_results_pipeline_missing_source(self) -> None:
+        head_sha = "1" * 40
+        merged_sha = "2" * 40
+        base_sha = "3" * 40
+        other_sha = "4" * 40
+
+        def _make_runner(
+            *, pipe_ref: str, parent_ids: list[str], pipe_source: str | None = None, called: list[str]
+        ) -> Any:
+            def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                called.append(f"{method} {ep}")
+                if ep == "projects/acme%2Fdemo-repo/merge_requests/7":
+                    hp: dict[str, Any] = {"id": 701, "sha": merged_sha, "ref": pipe_ref, "status": "success"}
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                            "iid": 7, "state": "opened", "sha": head_sha,
+                            "source_project_id": 301, "target_project_id": 301,
+                            "source_branch": "loopwork/7", "target_branch": "loop/base",
+                            "head_pipeline": hp,
+                        }), stderr=b""
+                    )
+                if ep == "projects/acme%2Fdemo-repo/pipelines/701":
+                    detail: dict[str, Any] = {"id": 701, "sha": merged_sha, "ref": pipe_ref, "status": "success"}
+                    if pipe_source is not None:
+                        detail["source"] = pipe_source
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", detail), stderr=b"")
+                if ep == f"projects/acme%2Fdemo-repo/repository/commits/{merged_sha}":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": merged_sha, "parent_ids": parent_ids}), stderr=b""
+                    )
+                if ep == "projects/acme%2Fdemo-repo/pipelines/701/jobs?per_page=100":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 1, "name": "test", "status": "success"}]), stderr=b""
+                    )
+                if ep == "projects/acme%2Fdemo-repo/pipelines/701/bridges?per_page=100":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                raise AssertionError(f"unexpected: {method} {ep}")
+            return runner
+
+        # 1. Positive case: GitLab 14.0.12 omits `source` everywhere, ref matches refs/merge-requests/7/merge, >=2 parents incl. head_sha
+        called_ok: list[str] = []
+        forge_ok = GitLabForge(
+            host="gitlab.example.local", pinned_token="tok",
+            runner=_make_runner(pipe_ref="refs/merge-requests/7/merge", parent_ids=[base_sha, head_sha], called=called_ok),
+            base_env={},
+        )
+        ok, reason, msg = forge_ok.check_pr_required_ci("acme/demo-repo#1", "3.1#1", repo="acme/demo-repo", pr_id="acme/demo-repo!7")
+        self.assertTrue(ok, msg)
+        self.assertIsNone(reason)
+        self.assertEqual(msg, "")
+        self.assertIn(f"GET projects/acme%2Fdemo-repo/repository/commits/{merged_sha}", called_ok)
+
+        # 2. Negative control A: missing `source` + non-MR ref ("main", "loopwork/7", or wrong MR iid) -> fail closed even if parents contain head_sha
+        for bad_ref in ("main", "loopwork/7", "refs/merge-requests/8/merge"):
+            with self.subTest(bad_ref=bad_ref):
+                called_a: list[str] = []
+                forge_a = GitLabForge(
+                    host="gitlab.example.local", pinned_token="tok",
+                    runner=_make_runner(pipe_ref=bad_ref, parent_ids=[base_sha, head_sha], called=called_a),
+                    base_env={},
+                )
+                ok_a, reason_a, _ = forge_a.check_pr_required_ci("acme/demo-repo#1", "3.1#1", repo="acme/demo-repo", pr_id="acme/demo-repo!7")
+                self.assertFalse(ok_a)
+                self.assertEqual(reason_a, "缺必需的 CI 结果")
+                self.assertNotIn(f"GET projects/acme%2Fdemo-repo/repository/commits/{merged_sha}", called_a)
+
+                # Pure evaluator check with parents explicitly passed still rejects
+                ok_eval_a, reason_eval_a, _ = evaluate_gitlab_ci(
+                    pr_id="acme/demo-repo!7", head_sha=head_sha, mr_iid=7,
+                    head_pipeline={"id": 701, "sha": merged_sha, "ref": bad_ref, "status": "success"},
+                    jobs=[{"id": 1, "name": "test", "status": "success"}],
+                    pipeline_commit_parents=[base_sha, head_sha],
+                )
+                self.assertFalse(ok_eval_a)
+                self.assertEqual(reason_eval_a, "缺必需的 CI 结果")
+
+        # 3. Negative control B: missing `source` + matching ref, but <2 parents or missing head_sha -> fail closed
+        for bad_parents in ([head_sha], [base_sha, other_sha], []):
+            with self.subTest(bad_parents=bad_parents):
+                called_b: list[str] = []
+                forge_b = GitLabForge(
+                    host="gitlab.example.local", pinned_token="tok",
+                    runner=_make_runner(pipe_ref="refs/merge-requests/7/merge", parent_ids=bad_parents, called=called_b),
+                    base_env={},
+                )
+                ok_b, reason_b, _ = forge_b.check_pr_required_ci("acme/demo-repo#1", "3.1#1", repo="acme/demo-repo", pr_id="acme/demo-repo!7")
+                self.assertFalse(ok_b)
+                self.assertEqual(reason_b, "缺必需的 CI 结果")
+
+        # 4. Negative control C: explicit non-MR source ("push"/"web"/"schedule") even with MR ref and 2 parents -> fail closed
+        for bad_source in ("push", "web", "schedule"):
+            with self.subTest(bad_source=bad_source):
+                called_c: list[str] = []
+                forge_c = GitLabForge(
+                    host="gitlab.example.local", pinned_token="tok",
+                    runner=_make_runner(
+                        pipe_ref="refs/merge-requests/7/merge", parent_ids=[base_sha, head_sha],
+                        pipe_source=bad_source, called=called_c,
+                    ),
+                    base_env={},
+                )
+                ok_c, reason_c, _ = forge_c.check_pr_required_ci("acme/demo-repo#1", "3.1#1", repo="acme/demo-repo", pr_id="acme/demo-repo!7")
+                self.assertFalse(ok_c)
+                self.assertEqual(reason_c, "缺必需的 CI 结果")
+
+    def test_d1_allow_no_ci_protected_branch_wildcard_and_403_fail_closed(self) -> None:
+        cases = (
+            ("loop/feat-1", [{"name": "main"}, {"name": "release/*"}], 200, [], True, None),
+            ("main", [{"name": "main"}], 200, [], False, "缺必需的 CI 结果"),
+            ("release/v2", [{"name": "release/*"}], 200, [], False, "缺必需的 CI 结果"),
+            ("loop/feat-1", [], 403, [], False, "缺必需的 CI 结果"),
+            ("loop/feat-1", [], 200, ["unit"], False, "缺必需的 CI 结果"),
+        )
+        for target_branch, prot_rules, prot_status, req_ci, exp_ok, exp_reason in cases:
+            with self.subTest(target_branch=target_branch, prot_status=prot_status, req_ci=req_ci):
+                def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    _, _, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                    if ep == "projects/g%2Fr/merge_requests/3":
+                        return subprocess.CompletedProcess(
+                            list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                                "iid": 3, "state": "opened", "sha": "a" * 40,
+                                "source_project_id": 1, "target_project_id": 1,
+                                "source_branch": "loopwork/3", "target_branch": target_branch, "head_pipeline": None,
+                            }), stderr=b""
+                        )
+                    if ep.startswith("projects/g%2Fr/merge_requests/3/pipelines"):
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                    if ep.startswith("projects/g%2Fr/protected_branches"):
+                        if prot_status == 403:
+                            return subprocess.CompletedProcess(
+                                list(cmd), 1, stdout=_http_bytes("HTTP/1.1 403 Forbidden", {"message": "403 Forbidden"}), stderr=b""
+                            )
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", prot_rules), stderr=b"")
+                    raise AssertionError(f"unexpected {ep}")
+
+                forge = GitLabForge(
+                    host="gitlab.example.com",
+                    repos_config={"g/r": {"allow_no_ci": True, "required_ci": req_ci}},
+                    pinned_token="tok",
+                    runner=runner,
+                    base_env={},
+                )
+                ok, reason, _ = forge.check_pr_required_ci("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!3")
+                self.assertEqual(ok, exp_ok)
+                self.assertEqual(reason, exp_reason)
+
+
+class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
+    """B6 truncated 2xx, B7 pinned vs unpinned credential checks, user-id cache/fallback, receipt linkage, merge_pr."""
+
+    def test_b6_truncated_201_empty_200_and_bool_id_raise_sent_true(self) -> None:
+        responses = [
+            b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n\r\n{\"id\": 12",
+            _http_bytes("HTTP/1.1 200 OK", {}),
+            _http_bytes("HTTP/1.1 201 Created", {"id": True, "author": {"username": "alice"}, "body": "x"}),
+        ]
+        for raw_post_resp in responses:
+            with self.subTest(resp=raw_post_resp[:40]):
+                def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                    if method == "GET" and ep == "user":
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+                    if method == "POST" and ep.endswith("/notes"):
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=raw_post_resp, stderr=b"")
+                    raise AssertionError(f"unexpected {method} {ep}")
+
+                forge = GitLabForge(host="gitlab.example.com", owner="alice", pinned_token="tok", runner=runner, base_env={})
+                with self.assertRaises(ForgeNetworkError) as ctx:
+                    forge.add_comment("g/r#1", "hello", author="alice")
+                self.assertIs(ctx.exception.sent, True)
+
+    def test_b7_pinned_immunity_unpinned_live_check_and_zero_writes_on_mismatch(self) -> None:
+        # 1. Pinned token: resolves once from os.environ (no base_env), caches GET user until refresh(), ignores os.environ drift
+        user_calls = 0
+        seen_tokens: list[str | None] = []
+
+        def pinned_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal user_calls
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            seen_tokens.append((kwargs.get("env") or {}).get("GITLAB_TOKEN"))
+            if method == "GET" and ep == "user":
+                user_calls += 1
+                tok = (kwargs.get("env") or {}).get("GITLAB_TOKEN")
+                uname = "alice" if tok == "glpat-initial-alice" else "bob"
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": uname}), stderr=b"")
+            if method == "POST" and ep.endswith("/notes"):
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", {"id": 77, "body": "ok", "author": {"username": "alice"}}), stderr=b""
+                )
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        with mock.patch.dict(os.environ, {"GITLAB_TOKEN": "glpat-initial-alice"}):
+            forge_pinned = GitLabForge(host="gitlab.example.com", owner="alice", runner=pinned_runner)
+            self.assertEqual(forge_pinned.authenticated_user(), "alice")
+            # Simulate external account switch directly in process os.environ
+            os.environ["GITLAB_TOKEN"] = "glpat-switched-bob"
+            forge_pinned.add_comment("g/r#1", "msg1", author="alice")
+            forge_pinned.add_comment("g/r#1", "msg2", author="alice")
+            self.assertEqual(user_calls, 1)
+            self.assertEqual(len(seen_tokens), 3)
+            self.assertTrue(all(t == "glpat-initial-alice" for t in seen_tokens))
+
+            # Explicit refresh() re-reads os.environ and detects the switched account via B7
+            forge_pinned.refresh()
+            with self.assertRaises(ForgeAuthError):
+                forge_pinned.add_comment("g/r#1", "msg3", author="alice")
+            self.assertEqual(seen_tokens[-1], "glpat-switched-bob")
+
+        # 2. Unpinned token: checks GET user live before EVERY write; mismatch blocks with ZERO remote writes
+        unpinned_user_calls = 0
+        write_calls = 0
+        current_user = "alice"
+
+        def unpinned_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal unpinned_user_calls, write_calls
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if method == "GET" and ep == "user":
+                unpinned_user_calls += 1
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": current_user}), stderr=b"")
+            if method in {"POST", "PUT"}:
+                write_calls += 1
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", {"id": 88, "body": "ok", "author": {"username": current_user}}), stderr=b""
+                )
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        forge_unpinned = GitLabForge(
+            host="gitlab.example.com", owner="alice", pinned_token=None, resolve_token=False,
+            runner=unpinned_runner, base_env={},
+        )
+        forge_unpinned.add_comment("g/r#1", "ok1", author="alice")
+        self.assertEqual(unpinned_user_calls, 1)
+        self.assertEqual(write_calls, 1)
+
+        current_user = "bob"  # Switched externally before next write
+        with self.assertRaises(ForgeAuthError):
+            forge_unpinned.add_comment("g/r#1", "blocked", author="alice")
+        with self.assertRaises(ForgeAuthError):
+            forge_unpinned.create_issue("g/r", "t", "b", "alice")
+        with self.assertRaises(ForgeAuthError):
+            forge_unpinned.update_comment("g/r#1", 88, "blocked")
+        with self.assertRaises(ForgeAuthError):
+            forge_unpinned.update_issue("g/r#1", body="blocked")
+        with self.assertRaises(ForgeAuthError):
+            forge_unpinned.close_pr("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!1")
+        self.assertEqual(unpinned_user_calls, 6)
+        self.assertEqual(write_calls, 1)  # Zero additional writes!
+
+    def test_user_id_cache_project_fallback_refresh_and_merge_pr_not_implemented(self) -> None:
+        user_queries: list[str] = []
+
+        def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, method, ep, _, payload = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if method == "GET" and ep == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+            if method == "GET" and ep.startswith("users?username="):
+                user_queries.append(ep)
+                if "username=bob" in ep:
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                if "username=charlie" in ep:
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 303, "username": "charlie"}]), stderr=b"")
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+            if method == "GET" and ep.startswith("projects/g%2Fsub%2Fr/users?username="):
+                user_queries.append(ep)
+                if "username=bob" in ep:
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 202, "username": "bob"}]), stderr=b"")
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+            if method == "POST" and ep == "projects/g%2Fsub%2Fr/issues":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", {
+                        "iid": 1, "title": payload["title"], "description": payload["description"],
+                        "state": "opened", "labels": ["loop"], "assignees": [{"id": payload["assignee_ids"][0], "username": "bob"}],
+                    }), stderr=b""
+                )
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        forge = GitLabForge(host="gitlab.example.com", owner="alice", pinned_token="tok", runner=runner, base_env={})
+        # Global /users returns [] for bob -> falls back to project /users and caches 202
+        forge.create_issue("g/sub/r", "t1", "b", "bob", labels=["loop"])
+        self.assertEqual(user_queries, ["users?username=bob", "projects/g%2Fsub%2Fr/users?username=bob"])
+
+        # Second call reuses cache (zero extra user queries)
+        forge.create_issue("g/sub/r", "t2", "b", "bob", labels=["loop"])
+        self.assertEqual(len(user_queries), 2)
+
+        # refresh() clears cache so next call queries again
+        forge.refresh()
+        forge.create_issue("g/sub/r", "t3", "b", "bob", labels=["loop"])
+        self.assertEqual(len(user_queries), 4)
+
+        # Missing user everywhere raises ForgeNotFoundError
+        with self.assertRaises(ForgeNotFoundError):
+            forge.create_issue("g/sub/r", "t4", "b", "ghost", labels=["loop"])
+
+        # merge_pr raises NotImplementedError scheduled for Phase 3 PR 3A
+        with self.assertRaises(NotImplementedError) as ctx_merge:
+            forge.merge_pr(
+                "g/sub/r#1", "3.1#1", repo="g/sub/r", pr_id="g/sub/r!1",
+                expected_head="a" * 40, expected_base_branch="loop/base",
+            )
+        self.assertIn("Phase 3 PR 3A", str(ctx_merge.exception))
+
+    def test_post_write_author_mismatch_and_receipt_linkage_preserves_b3_intent_rc4(self) -> None:
+        server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+        forge = GitLabForge(host="gitlab.example.com", owner="alice", pinned_token="tok", runner=server.runner, base_env={})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            dispatch_dir = home / "roles" / "调度"
+            partner_dir = home / "roles" / "搭档"
+            dispatch_dir.mkdir(parents=True, exist_ok=True)
+            partner_dir.mkdir(parents=True, exist_ok=True)
+            cfg = {"owner": "alice", "repos": ["g/r"], "forge": "gitlab"}
+            cfg_path = tmp_path / ".loop-config.json"
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+            store_placeholder = tmp_path / "unused-store.json"
+            wl = JsonlWriteLogStore(home / "write-log.jsonl")
+
+            # Seed issue + intake + run + plan + brief via real record_entry on GitLabForge
+            issue = forge.create_issue("g/r", "B7 Receipt Test", "design doc", "alice", labels=["loop"])
+            issue_ref = issue["ref"]
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                stage_dir = Path(str(default_workdir(issue, "3.1", 1, repos=["g/r"])))
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                record_entry(
+                    forge, cfg, issue_ref, "intake",
+                    {"key": "intake:1", "stage": "", "refs": [], "owner": "alice", "source": "用户", "repos": ["g/r"], "brought": []},
+                    "intake", cwd=str(partner_dir), write_log=wl, skip_sync=True,
+                )
+                record_entry(
+                    forge, cfg, issue_ref, "run",
+                    {"key": "run:1", "stage": "", "refs": [], "state": "on"},
+                    "go", cwd=str(partner_dir), write_log=wl, skip_sync=True,
+                )
+                record_entry(
+                    forge, cfg, issue_ref, "plan",
+                    {
+                        "key": "plan:v1", "stage": "", "refs": [], "version": 1, "tier": "直行",
+                        "gates": {"进入阶段交付": "自动", "进入环境验证": "自动"},
+                        "stages": [{"id": "3.1", "name": "实现", "task": "t", "done_when": ["d"], "repo": "g/r"}],
+                    },
+                    "plan", cwd=str(partner_dir), write_log=wl, skip_sync=True,
+                )
+                record_entry(
+                    forge, cfg, issue_ref, "brief",
+                    {
+                        "key": "brief:3.1#1", "stage": "3.1", "attempt": 1, "refs": [], "title": "s1",
+                        "session": "阶段", "workdir": str(stage_dir), "done_when": ["d"],
+                    },
+                    "brief", cwd=str(dispatch_dir), write_log=wl, skip_sync=True,
+                )
+
+            # Simulate platform returning wrong author on the next note POST after landing
+            server.force_note_author = "impostor"
+            post_notes_before = sum(1 for c in server.calls if c["method"] == "POST" and "/notes" in c["endpoint"])
+
+            receipt_file = stage_dir / "receipt.md"
+            receipt_file.write_text(
+                "---\nstatus: 卡住\nreason: 卡住\nchecks:\n  - id: C1\n    ok: false\n    evidence: blocked\n---\n详细说明\n",
+                encoding="utf-8",
+            )
+            fq_brief = f"{issue_ref}:brief:3.1#1"
+
+            def _run_receipt() -> tuple[int, str, str]:
+                prev_cwd = os.getcwd()
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                try:
+                    os.chdir(stage_dir)
+                    with (
+                        mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}),
+                        mock.patch.object(loop_mod, "FakeForge", return_value=forge),
+                        redirect_stdout(out_buf),
+                        redirect_stderr(err_buf),
+                    ):
+                        rc = loop_mod.main([
+                            "--store", str(store_placeholder),
+                            "--config", str(cfg_path),
+                            "receipt", "--brief", fq_brief, "--file", str(receipt_file),
+                        ])
+                finally:
+                    os.chdir(prev_cwd)
+                return rc, out_buf.getvalue(), err_buf.getvalue()
+
+            rc1, out1, err1 = _run_receipt()
+            self.assertEqual(rc1, 4, err1 or out1)
+            self.assertIn("loop void", out1 + err1)
+            post_notes_after_1 = sum(1 for c in server.calls if c["method"] == "POST" and "/notes" in c["endpoint"])
+            self.assertEqual(post_notes_after_1 - post_notes_before, 1)
+
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                saved_intent = ReceiptIntentStore().load(fq_brief)
+            self.assertIsNotNone(saved_intent)
+            assert saved_intent is not None
+            item = saved_intent["items"]["receipt:3.1#1"]
+            self.assertEqual(item["state"], "landed_unlogged")
+            self.assertIsInstance(item["comment_id"], int)
+            self.assertEqual(item["attempt_outcome"], "author_mismatch")
+            self.assertTrue(item.get("resend_of"))
+
+            # Re-running receipt refuses blind resend (non-zero exit, still 1 POST total)
+            rc2, _, _ = _run_receipt()
+            self.assertNotEqual(rc2, 0)
+            post_notes_after_2 = sum(1 for c in server.calls if c["method"] == "POST" and "/notes" in c["endpoint"])
+            self.assertEqual(post_notes_after_2 - post_notes_before, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

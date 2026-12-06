@@ -229,11 +229,13 @@ class TestWriteProbeSafeguardsAndMockedRoundtrip(unittest.TestCase):
         self.assertTrue(cmp_data["payload_roundtrip_match"])  # type: ignore[index]
         self.assertTrue(cmp_data["chinese_preserved"])  # type: ignore[index]
         self.assertTrue(cmp_data["newlines_preserved"])  # type: ignore[index]
-        # Verify URL encoding of project path in glab api endpoint
+        # Verify URL encoding of project path and JSON Content-Type header in glab api POST
         post_cmd = mocked_run.call_args_list[0].args[0]
         get_cmd = mocked_run.call_args_list[1].args[0]
         self.assertIn("projects/my-group%2Fsandbox-repo/issues/7/notes", post_cmd)
         self.assertIn("projects/my-group%2Fsandbox-repo/issues/7/notes/8801", get_cmd)
+        header_pairs = [(post_cmd[i], post_cmd[i + 1]) for i in range(len(post_cmd) - 1) if post_cmd[i] == "-H"]
+        self.assertIn(("-H", "Content-Type: application/json"), header_pairs)
 
         # Case A: Platform strips HTML comments completely
         def fake_run_stripped(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -301,6 +303,81 @@ class TestWriteProbeSafeguardsAndMockedRoundtrip(unittest.TestCase):
         self.assertFalse(out_mut["comparison"]["payload_roundtrip_match"])  # type: ignore[index]
         self.assertFalse(out_mut["comparison"]["chinese_preserved"])  # type: ignore[index]
         self.assertTrue(out_mut["comparison"]["field_diffs"])  # type: ignore[index]
+
+    def test_write_probe_enforces_json_content_type_and_handles_gitlab14_415(self) -> None:
+        captured: dict[str, str] = {}
+
+        def _has_json_content_type(cmd: list[str]) -> bool:
+            return any(
+                cmd[i] == "-H" and cmd[i + 1].lower() == "content-type: application/json"
+                for i in range(len(cmd) - 1)
+            )
+
+        def fake_gitlab14_strict(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "POST" in cmd:
+                if not _has_json_content_type(cmd):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="",
+                        stderr='glab: HTTP 415 Unsupported Media Type: {"error":"The provided content-type \'\' is not supported."}',
+                    )
+                body_obj = json.loads(str(kwargs["input"]))
+                captured["sent_body"] = body_obj["body"]
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"id": 9901, "body": captured["sent_body"]}, ensure_ascii=False),
+                    stderr="",
+                )
+            if "GET" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"id": 9901, "body": captured["sent_body"]}, ensure_ascii=False),
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        base_argv = [
+            "--write-probe",
+            "--allow-write-probe",
+            "--host",
+            "gitlab.example.local",
+            "--project",
+            "acme/demo-repo",
+            "--issue",
+            "1",
+        ]
+
+        # Fixed write-probe sends `-H Content-Type: application/json` and passes GitLab 14 strict check
+        with mock.patch("gate.probes.gitlab_hidden_block_probe.subprocess.run", side_effect=fake_gitlab14_strict) as mocked_run:
+            code_ok, out_ok = self._run_cli(base_argv)
+        self.assertEqual(code_ok, 0)
+        self.assertEqual(out_ok["verdict"], "PASS")
+        self.assertTrue(out_ok["ok"])
+        post_cmd = mocked_run.call_args_list[0].args[0]
+        self.assertTrue(_has_json_content_type(post_cmd), f"missing Content-Type header in {post_cmd!r}")
+
+        # Negative control: if the Content-Type header were stripped/omitted, GitLab 14 returns 415 -> FAIL at create_note
+        def fake_missing_header_415(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            stripped_cmd: list[str] = []
+            idx = 0
+            while idx < len(cmd):
+                if cmd[idx] == "-H" and idx + 1 < len(cmd) and cmd[idx + 1].lower().startswith("content-type:"):
+                    idx += 2
+                    continue
+                stripped_cmd.append(cmd[idx])
+                idx += 1
+            return fake_gitlab14_strict(stripped_cmd, **kwargs)
+
+        with mock.patch("gate.probes.gitlab_hidden_block_probe.subprocess.run", side_effect=fake_missing_header_415):
+            code_415, out_415 = self._run_cli(base_argv)
+        self.assertEqual(code_415, 1)
+        self.assertFalse(out_415["ok"])
+        self.assertEqual(out_415["verdict"], "FAIL")
+        self.assertEqual(out_415["stage"], "create_note")
+        self.assertIn("415", str(out_415["error"]))
 
 
 if __name__ == "__main__":
