@@ -671,6 +671,99 @@ class TestForgeContract(unittest.TestCase):
         )
         self.assertIsNone(self.forge.carry_over_pr(self.issue_ref, "3.2#1", "3.2#2"))
 
+    def test_carry_over_pr_backfills_and_syncs_non_fork_aliases(self) -> None:
+        base = "loop/team+api-1"
+        sha = "c" * 40
+        branch_r1 = "loopwork/team+api-1-3.1-r1"
+
+        # Seed open PR with empty head_branch & empty repo (plus missing merged key) on 3.1#1,
+        # another non-fork ua_key alias (3.1#0), a repo extra_prs alias, and a same-id fork distractor.
+        self.forge.set_pr(
+            self.issue_ref, "3.1#1", repo="team/api", pr_id="team/api#71",
+            head=sha, base_branch=base, required_ci={"ci": "pass"},
+        )
+        self.forge.add_repo_pr(
+            "team/api", pr_id="team/api#71", head=sha,
+            head_branch="", base_branch=base, state="open",
+        )
+        self.forge.add_repo_pr(
+            "team/api", pr_id="team/api#71", head=sha,
+            head_branch="", base_branch=base, state="open", is_fork=True,
+        )
+        raw_issue = self.forge._get_issue_raw(self.issue_ref)
+        raw_issue["prs"]["3.1#1"]["repo"] = ""
+        raw_issue["prs"]["3.1#1"].pop("merged", None)
+        raw_issue["prs"]["3.1#0"] = {
+            "repo": "",
+            "pr": "team/api#71",
+            "head": sha,
+            "head_branch": "",
+            "base_branch": base,
+            "state": "open",
+            "merged": False,
+        }
+        extra_prs = self.forge.data["repos"]["team/api"]["extra_prs"]
+        extra_prs[0]["repo"] = ""
+        extra_prs[1]["repo"] = ""
+        self.forge.save()
+
+        carried = self.forge.carry_over_pr(
+            self.issue_ref, "3.1#1", "3.1#2", repo="team/api", branch=branch_r1,
+        )
+        self.assertIsNotNone(carried)
+        assert carried is not None
+
+        def _assert_synced() -> None:
+            old_pr = self.forge.get_pr(self.issue_ref, "3.1#1")
+            new_pr = self.forge.get_pr(self.issue_ref, "3.1#2")
+            alias_pr = self.forge.get_pr(self.issue_ref, "3.1#0")
+            self.assertIsNotNone(old_pr)
+            self.assertIsNotNone(new_pr)
+            self.assertIsNotNone(alias_pr)
+            assert old_pr is not None and new_pr is not None and alias_pr is not None
+            self.assertEqual(old_pr, new_pr)
+            self.assertEqual(carried, new_pr)
+            self.assertEqual(old_pr["head_branch"], branch_r1)
+            self.assertEqual(new_pr["head_branch"], branch_r1)
+            self.assertEqual(old_pr["repo"], "team/api")
+            self.assertEqual(new_pr["repo"], "team/api")
+            self.assertIs(old_pr["merged"], False)
+            self.assertIs(new_pr["merged"], False)
+            self.assertEqual(alias_pr["head_branch"], branch_r1)
+            self.assertEqual(alias_pr["repo"], "team/api")
+
+            reloaded_extra = self.forge.data["repos"]["team/api"]["extra_prs"]
+            non_fork_extra = next(e for e in reloaded_extra if not e.get("is_fork"))
+            fork_extra = next(e for e in reloaded_extra if e.get("is_fork") is True)
+            self.assertEqual(non_fork_extra["head_branch"], branch_r1)
+            self.assertEqual(non_fork_extra["repo"], "team/api")
+            self.assertEqual(fork_extra["head_branch"], "")
+            self.assertEqual(fork_extra["repo"], "")
+
+        _assert_synced()
+        self.forge.refresh()
+        _assert_synced()
+
+        # Non-empty repo / head_branch must never be overwritten on carry_over_pr
+        self.forge.set_pr(
+            self.issue_ref, "3.2#1", repo="team/web", pr_id="team/web#72",
+            head=sha, branch="loopwork/existing", base_branch=base,
+        )
+        carried_keep = self.forge.carry_over_pr(
+            self.issue_ref, "3.2#1", "3.2#2", repo="team/other", branch="loopwork/override",
+        )
+        self.assertIsNotNone(carried_keep)
+        assert carried_keep is not None
+        self.forge.refresh()
+        old_keep = self.forge.get_pr(self.issue_ref, "3.2#1")
+        new_keep = self.forge.get_pr(self.issue_ref, "3.2#2")
+        self.assertEqual(old_keep, new_keep)
+        self.assertEqual(carried_keep, new_keep)
+        assert new_keep is not None
+        self.assertEqual(new_keep["repo"], "team/web")
+        self.assertEqual(new_keep["head_branch"], "loopwork/existing")
+        self.assertIs(new_keep["merged"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
