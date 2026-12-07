@@ -43,7 +43,7 @@ def _auto_open_31(h: Harness, title: str, **plan_kw: Any) -> tuple[str, dict[str
 # ===========================================================================
 
 def scenario_r2_a1_stage5(h: Harness) -> None:
-    """R2-A-1-stage5 阶段 5 卡住：I3 拒收裁决放行，只收超出授权；用户选放行后 I2 仍须过合并主分支确认"""
+    """R2-A-1-stage5 阶段 5 卡住：I3 拒收裁决放行，只收超出授权；用户选放行后 I2 仍须过合并主分支确认 # Covers N3a"""
     iss = h.new_issue("R2-A1-阶段5放行不绕过合并主分支", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("5", "上线准备")], gates={"进入上线准备": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -145,7 +145,7 @@ def scenario_r2_a6_a19_stop_wait(h: Harness) -> None:
 
 
 def scenario_r2_a7_a20_problem(h: Harness) -> None:
-    """R2-A-7-a20-problem 争议问题触发的裁决交超出授权：B7 补记问题选项待您裁决，用户选收尾（暂停）正常收尾"""
+    """R2-A-7-a20-problem 争议问题触发的裁决交超出授权：B7 补记问题选项待您裁决，用户选收尾（暂停）正常收尾 # Covers N2a"""
     iss = h.new_issue("R2-A7-问题裁决超出授权")
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -173,7 +173,7 @@ def scenario_r2_a7_a20_problem(h: Harness) -> None:
 
 
 def scenario_r2_a8_premerge_confirm(h: Harness) -> None:
-    """R2-A-8-premerge-confirm 修复单元完成判定只到 PR 可合，确认在合并前，确认后调度同 attempt loop merge 并自动折叠已修"""
+    """R2-A-8-premerge-confirm 修复单元完成判定只到 PR 可合，确认在合并前，确认后调度同 attempt loop merge 并自动折叠已修 # Covers A8, B1b"""
     iss = h.new_issue("R2-A8-合并前确认与调度合并")
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, confirm={"合并进基线": "开"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -345,7 +345,7 @@ def scenario_r2_a14_a22_cross_repo(h: Harness) -> None:
 
 
 def scenario_r2_a_nb1_review_limit_ruling(h: Harness) -> None:
-    """R2-A-NB1-review-limit-ruling 超评审上限开裁决：I3 拒收放行只收超出授权；用户放行后 B8 仍走合并进基线确认并由 B9 合并"""
+    """R2-A-NB1-review-limit-ruling 超评审上限开裁决：I3 拒收放行只收超出授权；用户放行后 B8 仍走合并进基线确认并由 B9 合并 # Covers N3b-0"""
     iss, b1 = _auto_open_31(h, "R2-NB1-评审上限裁决授权", review_limit=1, confirm={"合并进基线": "开"}, retro=False)
     h.submit_receipt(
         b1["fq_key"],
@@ -444,11 +444,6 @@ def scenario_n1(h: Harness) -> None:
     assert out["actions"][0]["type"] == "开会话" and out["actions"][0]["unit"] == "4" and out["actions"][0]["attempt"] == 2, out
 
 
-def scenario_n2a(h: Harness) -> None:
-    """N2a 问题分诊裁决交超出授权后崩溃未记 ask：B7 补记待您裁决（问题触发 5 选项），绝不死锁"""
-    scenario_r2_a7_a20_problem(h)
-
-
 def scenario_n2b(h: Harness) -> None:
     """N2b 问题分诊裁决超出授权全出口：修→开3.修-P2，不修→开4#2，回需求规划→等搭档(redo>=2,4)，收尾→记收尾"""
     # Exit 1: 修
@@ -527,16 +522,6 @@ def scenario_n2c(h: Harness) -> None:
     h.submit_ruling(rb["fq_key"], "---\noutcome: 问题分诊\ninstructions: 漏覆盖P2\ntriage:\n  P9: 不修\n---\n", workdir=rb["workdir"], expect_ok=False)
     # outcome=放行 on problem trigger -> rejected
     h.submit_ruling(rb["fq_key"], "---\noutcome: 放行\ninstructions: 越权\n---\n", workdir=rb["workdir"], expect_ok=False)
-
-
-def scenario_n3a(h: Harness) -> None:
-    """N3a 阶段 5 裁决放行被 I3 拒收；用户放行后仍强制过合并主分支确认（I2）"""
-    scenario_r2_a1_stage5(h)
-
-
-def scenario_n3b_0(h: Harness) -> None:
-    """N3b-0 超 review_limit 裁决放行被 I3 拒收；用户放行后仍强制过 confirm.合并进基线=开 再合并（I2）"""
-    scenario_r2_a_nb1_review_limit_ruling(h)
 
 
 def scenario_n3b_1(h: Harness) -> None:
@@ -1020,11 +1005,8 @@ R2_SCENARIOS = [
     ("R2-A-NB2-retro-exit", "Astra 新阻塞 2: 复盘 6#1 待您裁决选收尾直接结束复盘不重复记 close，去待复盘打已结束", scenario_r2_a_nb2_retro_exit),
     ("R2-A-NB3-follow-recipient", "Astra 新阻塞 3: 跟进换新第 2 次后停跟门铃收件方取 brief:跟进#2 会话标题", scenario_r2_a_nb3_follow_recipient),
     ("N1", "Carbon N1: 修复会话照 5.3 简报交回（不写 problem）→ 合并后自动折叠已修 → D7 复测", scenario_n1),
-    ("N2a", "Carbon N2a: 问题分诊裁决交超出授权后崩溃 → B7 按问题选项补记待您裁决", scenario_n2a),
     ("N2b", "Carbon N2b: 问题分诊裁决超出授权全出口（修/不修/回需求规划/收尾）", scenario_n2b),
     ("N2c", "Carbon N2c: 问题分诊裁决填有争议、漏覆盖或越权放行均被 I3 拒收", scenario_n2c),
-    ("N3a", "Carbon N3a: 阶段 5 裁决放行被拒，用户放行仍强制过合并主分支确认（I2）", scenario_n3a),
-    ("N3b-0", "Carbon N3b-0: 超 review_limit 裁决放行被拒，用户放行仍过合并进基线确认再合并", scenario_n3b_0),
     ("N3b-1", "Carbon N3b-1: 阶段会话越权写 ruling/void/plan 被拒；直接注入坏角色记录命中 A1", scenario_n3b_1),
     ("N3b-2", "Carbon N3b-2: 禁 --by、非 roles/work 目录、跨简报 workdir 与越权 merge 均被 I5 拒收", scenario_n3b_2),
     ("N3c", "Carbon N3c: 达 review_limit 失败后脚本拒收后续 review（I3），注入亦不翻回通过", scenario_n3c),

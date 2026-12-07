@@ -142,7 +142,7 @@ _TITLE_SPLIT_RE = re.compile(r"[\s,，。、：:；;（）()\[\]【】/\\\-_|·�
 class RedactionBlockedError(ValidationError):
     """Fail-closed outbound redaction block (maps to CLI exit code 2)."""
 
-    def __init__(self, message: str, *, violations: Sequence[Mapping[str, str]] = ()) -> None:
+    def __init__(self, message: str, *, violations: Sequence[Mapping[str, Any]] = ()) -> None:
         super().__init__(message)
         self.violations = [dict(v) for v in violations]
 
@@ -186,7 +186,7 @@ class RedactionResult:
 @dataclass(frozen=True)
 class OutboundCheckResult:
     ok: bool
-    violations: tuple[dict[str, str], ...]
+    violations: tuple[dict[str, Any], ...]
 
     def to_dict(self) -> dict[str, Any]:
         return {"ok": self.ok, "violations": [dict(v) for v in self.violations]}
@@ -598,34 +598,37 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
     )
 
 
-def _has_bare_select_sql(text: str) -> bool:
-    """Scan forward for a SELECT and a table-bearing FROM in the same statement."""
+def _find_bare_select_sql_line(text: str) -> int | None:
+    """Scan forward for a SELECT and a table-bearing FROM in the same statement; return 1-based line or None."""
     pos = 0
-    has_select = False
+    select_pos: int | None = None
     while token := _SQL_SELECT_TOKEN_RE.search(text, pos):
         pos = token.end()
         kind = token.lastgroup
         if kind == "select":
-            has_select = True
+            select_pos = token.start()
         elif token[0] == ";":
-            has_select = False
-        elif has_select and kind == "from":
+            select_pos = None
+        elif select_pos is not None and kind == "from":
             if _SQL_TABLE_AFTER_FROM_RE.match(text, pos):
-                return True
-        elif has_select and kind == "quote":
+                return text.count("\n", 0, select_pos) + 1
+        elif select_pos is not None and kind == "quote":
             # The token excludes apostrophes following a word character. A
             # quoted tail consumes doubled escapes and ends by the line break,
             # so an unfinished quote in prose cannot hide the next line's SQL.
             pos = _SQL_QUOTED_TAIL_RE[token[0]].match(text, pos).end()
-    return False
+    return None
 
 
 def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> OutboundCheckResult:
     """Independent fail-closed scan on final outbound payload (terms, secrets, fenced & inline code/SQL)."""
-    violations: list[dict[str, str]] = []
+    violations: list[dict[str, Any]] = []
 
-    def _add(rule: str, detail: str) -> None:
-        violations.append({"rule": rule, "detail": detail})
+    def _line_of(offset: int) -> int:
+        return text.count("\n", 0, offset) + 1
+
+    def _add(rule: str, detail: str, *, line: int) -> None:
+        violations.append({"rule": rule, "detail": detail, "line": line})
 
     # 1. Built-in high-risk secret / path / private network checks
     for rule, pat in (
@@ -637,38 +640,45 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         ("internal_domain", _DOMAIN_IN_TEXT_RE),
     ):
         for m in pat.finditer(text):
-            _add(rule, f"命中未脱敏高危信息（{rule}）")
+            _add(rule, f"命中未脱敏高危信息（{rule}）", line=_line_of(m.start()))
             break
 
     # 2. Vocabulary terms & custom regex residuals
     for term, cat, _ in _ordered_vocab_entries(vocab):
-        if _term_pattern(term).search(text):
-            _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，词长={len(term)}）")
+        m_term = _term_pattern(term).search(text)
+        if m_term is not None:
+            _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，词长={len(term)}）", line=_line_of(m_term.start()))
 
     for pat_str, comp in vocab.custom_regexes:
-        if comp.search(text):
-            _add("custom_regex", f"命中 redact.yaml 自定义脱敏正则 {pat_str!r}")
+        m_custom = comp.search(text)
+        if m_custom is not None:
+            _add("custom_regex", f"命中 redact.yaml 自定义脱敏正则 {pat_str!r}", line=_line_of(m_custom.start()))
 
     # 3. Fenced and inline / bare unredacted business code & SQL hard blocker
-    if _ANY_FENCE_MARKER_RE.search(text):
-        _add("code_block_not_redacted", "包含未替换为 [已脱敏代码块-<n>] 的围栏代码块")
+    m_fence = _ANY_FENCE_MARKER_RE.search(text)
+    if m_fence is not None:
+        fence_offset = m_fence.start() + (1 if m_fence.group(0).startswith("\n") else 0)
+        _add("code_block_not_redacted", "包含未替换为 [已脱敏代码块-<n>] 的围栏代码块", line=_line_of(fence_offset))
 
     for m in _INLINE_CODE_RE.finditer(text):
         snippet = m.group(1).strip()
         if not snippet or _SAFE_INLINE_TOKEN_RE.match(snippet):
             continue
         if _INLINE_CODE_EXPR_RE.search(snippet):
-            _add("code_block_not_redacted", f"行内反引号包含未脱敏业务代码/表达式片段：{snippet[:48]!r}")
+            _add("code_block_not_redacted", f"行内反引号包含未脱敏业务代码/表达式片段：{snippet[:48]!r}", line=_line_of(m.start()))
 
-    if _BARE_SQL_BLOCK_RE.search(text) or _has_bare_select_sql(text):
-        _add("code_block_not_redacted", "包含未脱敏裸 SQL 语句（支持多行与带引号表名）")
+    m_sql = _BARE_SQL_BLOCK_RE.search(text)
+    sel_line = _find_bare_select_sql_line(text) if m_sql is None else None
+    if m_sql is not None or sel_line is not None:
+        sql_line = _line_of(m_sql.start()) if m_sql is not None else int(sel_line or 1)
+        _add("code_block_not_redacted", "包含未脱敏裸 SQL 语句（支持多行与带引号表名）", line=sql_line)
 
-    for line in text.splitlines():
+    for line_no, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("[已脱敏"):
             continue
         if _BARE_CODE_LINE_RE.search(line):
-            _add("code_block_not_redacted", f"包含未脱敏裸业务代码行：{stripped[:48]!r}")
+            _add("code_block_not_redacted", f"包含未脱敏裸业务代码行：{stripped[:48]!r}", line=line_no)
 
     return OutboundCheckResult(ok=not violations, violations=tuple(violations))
 

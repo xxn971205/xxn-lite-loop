@@ -223,7 +223,7 @@ def cmd_template(args: argparse.Namespace) -> int:
             text = file_path.read_text(encoding="utf-8")
             meta["file"] = str(file_path)
             if name == "design":
-                report = validate_design_doc(text)
+                report = validate_design_doc(text, allow_template_placeholders=True)
                 errors.extend(report.errors)
                 errors.extend(check_no_host_call_table(text))
             elif name == "brief":

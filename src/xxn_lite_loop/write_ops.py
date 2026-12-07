@@ -109,7 +109,10 @@ __all__ = [
 def load_config(config_path: str | Path) -> dict[str, Any]:
     p = Path(config_path)
     if not p.exists():
-        raise FileNotFoundError(f"config file not found: {p}")
+        raise FileNotFoundError(
+            f"config file not found: {p}（请通过 --config <path> 指定配置、在业务 Git 仓目录运行、"
+            '执行 `loop help` / `loop config check`，或提供最小配置 {"owner": "<账号>", "repos": ["<owner>/<repo>"]}）'
+        )
     return json.loads(p.read_text(encoding="utf-8"))
 
 

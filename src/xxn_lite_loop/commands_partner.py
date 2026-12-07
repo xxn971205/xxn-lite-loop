@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -606,5 +607,10 @@ def cmd_design(
             out["view_sync_skipped_due_to_anomaly"] = True
         if sync_warn:
             out["sync_warning"] = sync_warn
+        if missing:
+            print(
+                f"WARNING: 设计文档尚未通过完整性校验（missing={missing}），草稿已落盘；请补齐缺项后再确认进入后续阶段",
+                file=sys.stderr,
+            )
         print(json.dumps(out, ensure_ascii=False))
         return 0

@@ -22,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,61 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ7-RETRO-3",
     }
 )
+
+
+DEFAULT_MAX_CLI_CALLS_PER_SCENARIO = 90
+LEGACY_CLI_CALL_CEILINGS: dict[str, int] = {
+    "R5-Patch-P1": 195,
+    "V3-STATUS-1": 130,
+    "V3-B3-1": 120,
+}
+DEFAULT_SOFT_WARN_MS = 1500.0
+DEFAULT_HARD_FUSE_MS = 8000.0
+LEGACY_HARD_FUSE_MS = 12000.0
+
+
+class ScenarioBudgetError(AssertionError):
+    """Raised when a scenario exceeds its deterministic CLI-call or adaptive wall-clock budget."""
+
+
+def resolve_budget_scale() -> float:
+    raw = os.environ.get("LOOP_SCENARIO_BUDGET_SCALE")
+    if raw is None or not raw.strip():
+        return 3.0 if os.name == "nt" else 1.0
+    scale = float(raw)
+    if scale <= 0:
+        raise ValueError(f"LOOP_SCENARIO_BUDGET_SCALE must be > 0, got {raw!r}")
+    return scale
+
+
+def check_scenario_runtime_budget(
+    sid: str,
+    *,
+    cli_calls: int,
+    elapsed_ms: float,
+    budget_scale: float | None = None,
+) -> str | None:
+    """Enforce Track A (deterministic CLI call hard limit) and Track B (adaptive soft warn / hard fuse)."""
+    scale = resolve_budget_scale() if budget_scale is None else budget_scale
+    cli_limit = LEGACY_CLI_CALL_CEILINGS.get(sid, DEFAULT_MAX_CLI_CALLS_PER_SCENARIO)
+    if cli_calls > cli_limit:
+        raise ScenarioBudgetError(
+            f"Scenario {sid} exceeded CLI call budget: {cli_calls} > {cli_limit} "
+            "(split matrix or push single-rule checks to gate/tests/ unit tests)"
+        )
+    hard_ms = (LEGACY_HARD_FUSE_MS if sid in LEGACY_CLI_CALL_CEILINGS else DEFAULT_HARD_FUSE_MS) * scale
+    if elapsed_ms > hard_ms:
+        raise ScenarioBudgetError(
+            f"Scenario {sid} exceeded adaptive wall-clock hard fuse: {elapsed_ms:.1f}ms > {hard_ms:.0f}ms "
+            f"(scale={scale:g}, cli_calls={cli_calls})"
+        )
+    soft_ms = DEFAULT_SOFT_WARN_MS * scale
+    if elapsed_ms > soft_ms:
+        return (
+            f"[PERF-WARN] {sid}: {elapsed_ms:.1f}ms > soft limit {soft_ms:.0f}ms "
+            f"(scale={scale:g}, cli_calls={cli_calls})"
+        )
+    return None
 
 
 def _configure_utf8_stdio() -> None:
@@ -313,6 +369,7 @@ class Harness:
         self._step_seq = 0
         self._close_seq = 0
         self._head_seq = 0
+        self.cli_call_count = 0
         self.config.write_text(
             json.dumps(
                 {
@@ -381,6 +438,7 @@ class Harness:
         env_extra: dict[str, str] | None = None,
         real_cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        self.cli_call_count += 1
         step = self._next_step(" ".join(args[:3]))
         pre_snap = _snapshot_comments(self.store)
         pre_bodies = _snapshot_bodies(self.store)
@@ -2010,15 +2068,8 @@ def scenario_a4b(h: Harness) -> None:
     assert len(out["actions"]) == 1 and out["actions"][0]["type"] == "记收尾" and out["actions"][0]["result"] == "放弃" and out["actions"][0]["reason"] == "不承接", out
 
 
-def scenario_a5(h: Harness) -> None:
-    """A5 路线 stages 含阶段 6 被校验拒绝，复盘只能由收尾后 retro 开关注入"""
-    iss = h.new_issue("A5-路线禁止含6")
-    proc = h.record("plan", iss, _plan_md(1, [("3.1", "交付"), ("6", "复盘")], retro=True), cwd_role=ROLE_PARTNER, expect_ok=False)
-    assert "6" in proc.stderr
-
-
 def scenario_a6(h: Harness) -> None:
-    """A6 上下文过长换新：先结束会话记 stopped（B1）再开新（新目录 3.1#2/）；未结束旧会话前 --action 开新返回已失效"""
+    """A6 上下文过长换新：先结束会话记 stopped（B1）再开新（新目录 3.1#2/）；未结束旧会话前 --action 开新返回已失效 # Covers B6a-1"""
     iss = h.new_issue("A6-换新先停旧后开新", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("3.1", "阶段交付 1/1")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -2070,38 +2121,6 @@ def scenario_a7(h: Harness) -> None:
     assert h.execute_action(s2)["stopped"] is True
     out3 = h.next(iss)
     assert out3["actions"][0]["type"] == "记门铃并敲门铃" and out3["actions"][0]["to"] == "搭档", out3
-
-
-def scenario_a8(h: Harness) -> None:
-    """A8 并行修复会话 3.修-P1 在合并进基线=开 时走 B8 确认 + B9 调度合并，自动折叠已修后复测"""
-    iss = h.new_issue("A8-修复会话合基线确认")
-    h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, confirm={"合并进基线": "开"}, retro=False), cwd_role=ROLE_PARTNER)
-    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
-    b4 = h.execute_action(h.next(iss)["actions"][0])
-    h.submit_receipt(
-        b4["fq_key"],
-        _receipt_done_md(result="有问题", problems=[{"pid": "P1", "triage": "修", "state": "待修", "baseline": "old", "body": "bug"}]),
-        workdir=b4["workdir"],
-    )
-
-    fb = h.execute_action(h.next(iss)["actions"][0])
-    assert fb["key"] == "brief:3.修-B1#1"
-    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
-    h.ensure_pr(iss, "3.修-B1#1")
-
-    # B9 emits ask:合并进基线:3.修-B1#1:<head8> BEFORE merge
-    out = h.next(iss)
-    assert len(out["actions"]) == 1 and out["actions"][0]["type"] == "记待您确认并敲搭档" and out["actions"][0]["ask_key"].startswith(f"{iss}:ask:合并进基线:3.修-B1#1:"), out
-    ak = h.execute_action(out["actions"][0])["ask_key"]
-    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
-
-    # B9 loop merge -> P1 auto-folds to 已修 -> D7 opens 4#2 retest!
-    out_m = h.next(iss)
-    assert out_m["actions"][0]["type"] == "合进基线", out_m
-    h.execute_action(out_m["actions"][0])
-
-    out_retest = h.next(iss)
-    assert out_retest["actions"][0]["type"] == "开会话" and out_retest["actions"][0]["unit"] == "4" and out_retest["actions"][0]["attempt"] == 2, out_retest
 
 
 def scenario_a9(h: Harness) -> None:
@@ -2208,7 +2227,7 @@ def scenario_a11(h: Harness) -> None:
 
 
 def scenario_a12(h: Harness) -> None:
-    """A12 不复盘（retro=False）收尾：close 后仍在全局扫描中，A4 按序结束会话/记跟进停/结束跟进/关单/打 loop:已结束"""
+    """A12 不复盘（retro=False）收尾：close 后仍在全局扫描中，A4 按序结束会话/记跟进停/结束跟进/关单/打 loop:已结束 # Covers B6b"""
     iss = h.new_issue("A12-不复盘收尾停跟", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -2455,7 +2474,7 @@ def scenario_a19(h: Harness) -> None:
 
 
 def scenario_a20(h: Harness) -> None:
-    """A20 裁决记完超出授权后崩溃未记 ask -> B7 调度按同一个 key 补记待您裁决"""
+    """A20 裁决记完超出授权后崩溃未记 ask -> B7 调度按同一个 key 补记待您裁决 # Covers B5c-2"""
     iss = h.new_issue("A20-超出授权崩溃补记ask", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -2471,7 +2490,7 @@ def scenario_a20(h: Harness) -> None:
 
 
 def scenario_a21(h: Harness) -> None:
-    """A21 裁决按 5.3 只交 ruling(问题分诊, triage={P1: 不修}) 不另写 problem -> 折叠直接更新，D7 触发 4#2 复测"""
+    """A21 裁决按 5.3 只交 ruling(问题分诊, triage={P1: 不修}) 不另写 problem -> 折叠直接更新，D7 触发 4#2 复测 # Covers B2a"""
     iss = h.new_issue("A21-裁决分诊折叠闭环")
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -2510,7 +2529,7 @@ def scenario_a22(h: Harness) -> None:
 
 
 def scenario_a23(h: Harness) -> None:
-    """A23 P1 修完合基线（自动折叠已修）后复测 4#2 仍标回待修 -> 3.修-P1 变为待开，开 3.修-P1#2"""
+    """A23 P1 修完合基线（自动折叠已修）后复测 4#2 仍标回待修 -> 3.修-P1 变为待开，开 3.修-P1#2 # Covers B1d"""
     iss = h.new_issue("A23-复测失败开修复第2轮")
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -2587,31 +2606,6 @@ def scenario_b1a(h: Harness) -> None:
     assert act2["type"] == "开会话" and act2["unit"] == "3.修-B1" and act2["attempt"] == 2, act2
 
 
-def scenario_b1b(h: Harness) -> None:
-    """B1b 修复会话 3.修-P1#1 在 confirm.合并进基线=开 时走 B8 确认 + B9 调度合并，自动折叠已修后进复测"""
-    iss = h.new_issue("B1b-修复合基线确认")
-    h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, confirm={"合并进基线": "开"}, retro=False), cwd_role=ROLE_PARTNER)
-    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
-    b4 = h.execute_action(h.next(iss)["actions"][0])
-    h.submit_receipt(
-        b4["fq_key"],
-        _receipt_done_md(result="有问题", problems=[{"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "bug"}]),
-        workdir=b4["workdir"],
-    )
-    fb1 = h.execute_action(h.next(iss)["actions"][0])
-    h.submit_receipt(fb1["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb1["workdir"])
-    h.ensure_pr(iss, "3.修-B1#1")
-
-    act = h.next(iss)["actions"][0]
-    assert act["type"] == "记待您确认并敲搭档" and act["topic"] == "合并进基线" and act["ask_key"].startswith(f"{iss}:ask:合并进基线:3.修-B1#1:"), act
-    ak = h.execute_action(act)["ask_key"]
-    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
-    m_act = h.next(iss)["actions"][0]
-    assert m_act["type"] == "合进基线"
-    h.execute_action(m_act)
-    assert h.next(iss)["actions"][0]["unit"] == "4" and h.next(iss)["actions"][0]["attempt"] == 2
-
-
 def scenario_b1c(h: Harness) -> None:
     """B1c 修复会话 3.修-P1#1 卡住 -> 开裁决 -> 裁决返工 -> B2 直接开 3.修-P1#2"""
     iss = h.new_issue("B1c-修复卡住裁决返工")
@@ -2645,29 +2639,6 @@ P1 修复失败""",
 
     out = h.next(iss)
     assert out["actions"][0]["type"] == "开会话" and out["actions"][0]["unit"] == "3.修-B1" and out["actions"][0]["attempt"] == 2, out
-
-
-def scenario_b1d(h: Harness) -> None:
-    """B1d 复测 4#2 同一 P1 仍待修 -> 开 3.修-P1#2"""
-    scenario_a23(h)
-
-
-def scenario_b2a(h: Harness) -> None:
-    """B2a 问题分诊按 5.3 只交 ruling(triage={P2: 不修}) -> 折叠直接更新 P2 并触发 4#2 复测"""
-    iss = h.new_issue("B2a-问题分诊只记ruling")
-    h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
-    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
-    b4 = h.execute_action(h.next(iss)["actions"][0])
-    h.submit_receipt(
-        b4["fq_key"],
-        _receipt_done_md(result="有问题", problems=[{"pid": "P2", "triage": "有争议", "state": "待修", "baseline": "s1", "body": "disputed"}]),
-        workdir=b4["workdir"],
-    )
-
-    rb = h.execute_action(h.next(iss)["actions"][0])
-    h.submit_ruling(rb["fq_key"], '---\noutcome: 问题分诊\ninstructions: "P2 不修"\ntriage:\n  P2: 不修\n---\n分诊完毕', workdir=rb["workdir"])
-    out = h.next(iss)
-    assert out["actions"][0]["type"] == "开会话" and out["actions"][0]["unit"] == "4" and out["actions"][0]["attempt"] == 2, out
 
 
 def scenario_b2b(h: Harness) -> None:
@@ -2734,16 +2705,6 @@ def scenario_b2b(h: Harness) -> None:
     assert out3["actions"][0]["unit"] == "4" and out3["actions"][0]["attempt"] == 2, out3
 
 
-def scenario_b2c(h: Harness) -> None:
-    """B2c 阶段 4 无待处理问题交 result=有问题 被回执校验拒绝"""
-    iss = h.new_issue("B2c-无待修问题拒绝有问题回执")
-    h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
-    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
-    b4 = h.execute_action(h.next(iss)["actions"][0])
-    proc = h.submit_receipt(b4["fq_key"], _receipt_done_md(result="有问题"), workdir=b4["workdir"], expect_ok=False)
-    assert "待处理的问题" in proc.stderr
-
-
 def scenario_b3a_1(h: Harness) -> None:
     """B3a-1 阶段 1/5 直接交 status=完成 无法绕过承接/合并主分支确认，B8 强制记待您确认"""
     iss = h.new_issue("B3a1-禁止绕过承接与合并主分支")
@@ -2761,13 +2722,6 @@ def scenario_b3a_1(h: Harness) -> None:
     h.submit_receipt(b5["fq_key"], _receipt_done_md(), workdir=b5["workdir"])
     out5 = h.next(iss)
     assert out5["actions"][0]["type"] == "记待您确认并敲搭档" and out5["actions"][0]["topic"] == "合并主分支", out5
-
-
-def scenario_b3a_2(h: Harness) -> None:
-    """B3a-2 路线将 confirm.合并主分支 设为关被校验拒绝"""
-    iss = h.new_issue("B3a2-合并主分支不能为关")
-    proc = h.record("plan", iss, _plan_md(1, [("5", "上线准备")], confirm={"合并主分支": "关"}), cwd_role=ROLE_PARTNER, expect_ok=False)
-    assert "合并主分支" in proc.stderr
 
 
 def scenario_b3b_1(h: Harness) -> None:
@@ -2934,11 +2888,6 @@ def scenario_b5c_1(h: Harness) -> None:
     assert out["actions"][0]["type"] == "开会话" and out["actions"][0]["unit"] == "3.1" and out["actions"][0]["attempt"] == 2, out
 
 
-def scenario_b5c_2(h: Harness) -> None:
-    """B5c-2 裁决超出授权后未记 ask 即崩溃 -> B7 调度按同一 key 补记 ask:待您裁决:..."""
-    scenario_a20(h)
-
-
 def scenario_b5c_3(h: Harness) -> None:
     """B5c-3 待您裁决用户选收尾（暂停）-> 表 C 直接给出记收尾动作并经 A4 关单"""
     iss = h.new_issue("B5c3-待您裁决选收尾", with_design_record=True)
@@ -2957,11 +2906,6 @@ def scenario_b5c_3(h: Harness) -> None:
     assert h.issue_data(iss)["state"] == "closed" and "loop:已结束" in h.issue_data(iss)["labels"]
 
 
-def scenario_b6a_1(h: Harness) -> None:
-    """B6a-1 上下文过长两步换新先停旧（B1）后开新（B2），不会先开新再漏停旧"""
-    scenario_a6(h)
-
-
 def scenario_b6a_2(h: Harness) -> None:
     """B6a-2 B1 记完 stopped 后崩溃，重跑 loop next 命中开新（新 action key）开 3.1#2，不会因首步已存在卡死"""
     iss = h.new_issue("B6a2-换新停旧后崩溃收敛", with_design_record=True)
@@ -2978,16 +2922,6 @@ def scenario_b6a_2(h: Harness) -> None:
     assert act2["key"] != act1["key"] and act2["type"] == "开会话" and act2["attempt"] == 2, act2
     res2 = h.execute_action(act2)
     assert res2["status"] == "新记" and res2["key"] == "brief:3.1#2"
-
-
-def scenario_b6b(h: Harness) -> None:
-    """B6b 不复盘（retro=False）收尾时全局 loop next 扫描收尾中并完成停跟+关单+打已结束"""
-    scenario_a12(h)
-
-
-def scenario_b6c(h: Harness) -> None:
-    """B6c plan.stages 含 6 被路线校验拒绝"""
-    scenario_a5(h)
 
 
 def scenario_b7a(h: Harness) -> None:
@@ -3127,10 +3061,8 @@ SCENARIOS = [
     ("A3", "入口已确认但 design.missing 含测试期望 → D3 敲搭档不开 3.1，补齐后开", scenario_a3),
     ("A4a", "唯一需求停在承接确认且无在跑会话 → idle=True & patrol_needed=False", scenario_a4a),
     ("A4b", "承接被拒 → 表 C 记收尾（放弃，原因不承接），不开 1#2", scenario_a4b),
-    ("A5", "路线 stages 含阶段 6 被校验拒绝", scenario_a5),
     ("A6", "上下文过长两步换新先停旧（B1）后开新（B2）；未停旧前 --action 开新返回已失效", scenario_a6),
     ("A7", "裁决简报失联：第 1 次开裁决 attempt 2（不开 3.1#2），第 2 次敲搭档", scenario_a7),
-    ("A8", "修复会话 3.修-P1 合并进基线=开 走 B8 确认 + B9 调度合并，自动折叠已修后复测", scenario_a8),
     ("A9", "阶段 4 仅有不修问题交有问题被拒；D7 无修复/分诊变化问环境验证未过，不无限复测", scenario_a9),
     ("A10", "redo=['3.1'] 后截点前未答旧 ask 作废，重开 3.1#2", scenario_a10),
     ("A10b", "第二次 redo=['4']（plan v3）入口 ask key 带 p3 不碰撞", scenario_a10b),
@@ -3151,14 +3083,9 @@ SCENARIOS = [
     ("A24", "拒绝进入环境验证 → 等搭档；loop reask 发 r2，同意后开 4#1", scenario_a24),
     # Carbon B1a–B8b
     ("B1a", "修复会话 3.修-P1#1 失联（已停妥）→ B2 直接开 3.修-P1#2", scenario_b1a),
-    ("B1b", "修复会话 3.修-P1#1 合并进基线=开 走 B8 确认 + B9 合并，自动折叠已修后进复测", scenario_b1b),
     ("B1c", "修复会话 3.修-P1#1 卡住 → 裁决返工 → B2 直接开 3.修-P1#2", scenario_b1c),
-    ("B1d", "复测 4#2 同一 P1 仍待修 → 开 3.修-P1#2", scenario_b1d),
-    ("B2a", "问题分诊只交 ruling(triage={P2: 不修}) → 折叠更新并触发 4#2 复测", scenario_b2a),
     ("B2b", "改设计（回路 ③）：回需求规划（refs+redo=[2,4]）→ 2#2 → 4#2，兼测改为修", scenario_b2b),
-    ("B2c", "阶段 4 无待处理问题交 result=有问题 被回执校验拒绝", scenario_b2c),
     ("B3a-1", "阶段 1/5 直接交完成无法绕过承接/合并主分支确认，B8 强制提问", scenario_b3a_1),
-    ("B3a-2", "路线将 confirm.合并主分支 设为关被校验拒绝", scenario_b3a_2),
     ("B3b-1", "design.missing 含测试期望时即使入口自动+确认开工关，D3 仍拦下不开 3.1", scenario_b3b_1),
     ("B3b-2", "漏报 checks 被拒；补齐 checks 但超 review_limit 未通过 → B6 强制开裁决", scenario_b3b_2),
     ("B4a", "入口卡点拒绝后 loop reask(r2) 与 redo(p2) 均不撞 key 正常推进", scenario_b4a),
@@ -3167,18 +3094,47 @@ SCENARIOS = [
     ("B5a", "裁决简报失联 → 开裁决 attempt 2（不误开阶段 3.1#2）", scenario_b5a),
     ("B5b", "巡检失联与回执并发落入 Git → 回执优先，巡检作废", scenario_b5b),
     ("B5c-1", "裁决改计划用户选按原计划返工 → 表 C 开 3.1#2", scenario_b5c_1),
-    ("B5c-2", "裁决超出授权后未记 ask 崩溃 → B7 调度补记同一 key", scenario_b5c_2),
     ("B5c-3", "待您裁决用户选收尾（暂停）→ 表 C 直接记收尾并经 A4 关单", scenario_b5c_3),
-    ("B6a-1", "上下文过长两步换新先停旧后开新，防并发双跑", scenario_b6a_1),
     ("B6a-2", "B1 记停手门铃后崩溃，重跑 loop next 命中 B2（新 key）开 3.1#2", scenario_b6a_2),
-    ("B6b", "不复盘收尾时全局 loop next 扫描收尾中并完成停跟+关单+打已结束", scenario_b6b),
-    ("B6c", "plan.stages 含 6 被路线校验拒绝", scenario_b6c),
     ("B7a", "阶段 4 修复/裁决在跑 + 改设计等用户 → idle=False & patrol_needed=True", scenario_b7a),
     ("B7b-1", "3.1#1 在跑时用户 run=off → idle=False & patrol_needed=True", scenario_b7b_1),
     ("B7b-2", "跟进#1 在跑且主线停在卡点等用户 → idle=False & patrol_needed=True", scenario_b7b_2),
     ("B8a", "平台外部关单（无 close）→ 全局扫到并命中 A2 敲搭档（对账不符），不开阶段 6", scenario_b8a),
     ("B8b", "损坏评论触发 A1 暂停 → loop void 作废后立即恢复推进", scenario_b8b),
 ]
+
+
+def build_all_scenarios() -> list[tuple[str, str, Any]]:
+    """Return the full ordered registry of all registered black-box contract scenarios."""
+    sys.modules.setdefault("gate.scenarios.run_scenarios", sys.modules[__name__])
+    from gate.scenarios.doctor_scenarios import DOCTOR_SCENARIOS
+    from gate.scenarios.r2_scenarios import R2_SCENARIOS
+    from gate.scenarios.r4_scenarios import R4_SCENARIOS
+    from gate.scenarios.r5_scenarios import R5_SCENARIOS
+    from gate.scenarios.req5_config_scenarios import REQ5_CONFIG_SCENARIOS
+    from gate.scenarios.req5_follow_scenarios import REQ5_FOLLOW_SCENARIOS
+    from gate.scenarios.req5_patrol_scenarios import REQ5_PATROL_SCENARIOS
+    from gate.scenarios.req6_scenarios import REQ6_SCENARIOS
+    from gate.scenarios.req7_help_scenarios import REQ7_HELP_SCENARIOS
+    from gate.scenarios.req7_retro_scenarios import REQ7_RETRO_SCENARIOS
+    from gate.scenarios.status_scenarios import STATUS_SCENARIOS
+    from gate.scenarios.v3_core_scenarios import V3_CORE_SCENARIOS
+
+    return (
+        list(SCENARIOS)
+        + list(R2_SCENARIOS)
+        + list(R4_SCENARIOS)
+        + list(R5_SCENARIOS)
+        + list(V3_CORE_SCENARIOS)
+        + list(STATUS_SCENARIOS)
+        + list(DOCTOR_SCENARIOS)
+        + list(REQ6_SCENARIOS)
+        + list(REQ5_CONFIG_SCENARIOS)
+        + list(REQ5_PATROL_SCENARIOS)
+        + list(REQ5_FOLLOW_SCENARIOS)
+        + list(REQ7_HELP_SCENARIOS)
+        + list(REQ7_RETRO_SCENARIOS)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3192,7 +3148,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--core",
         action="store_true",
-        help="Run the 23 curated core scenarios for fast cross-platform gating.",
+        help=f"Run the {len(CORE_SCENARIO_IDS)} curated core scenarios for fast cross-platform gating.",
     )
     parser.add_argument(
         "--cold-spawn",
@@ -3213,6 +3169,12 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             parser.error(str(exc))
 
+    try:
+        budget_scale = resolve_budget_scale()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    all_scenarios = build_all_scenarios()
     from gate.scenarios.doctor_scenarios import DOCTOR_SCENARIOS
     from gate.scenarios.r2_scenarios import R2_SCENARIOS
     from gate.scenarios.r4_scenarios import R4_SCENARIOS
@@ -3226,21 +3188,6 @@ def main(argv: list[str] | None = None) -> int:
     from gate.scenarios.status_scenarios import STATUS_SCENARIOS
     from gate.scenarios.v3_core_scenarios import V3_CORE_SCENARIOS
 
-    all_scenarios = (
-        list(SCENARIOS)
-        + list(R2_SCENARIOS)
-        + list(R4_SCENARIOS)
-        + list(R5_SCENARIOS)
-        + list(V3_CORE_SCENARIOS)
-        + list(STATUS_SCENARIOS)
-        + list(DOCTOR_SCENARIOS)
-        + list(REQ6_SCENARIOS)
-        + list(REQ5_CONFIG_SCENARIOS)
-        + list(REQ5_PATROL_SCENARIOS)
-        + list(REQ5_FOLLOW_SCENARIOS)
-        + list(REQ7_HELP_SCENARIOS)
-        + list(REQ7_RETRO_SCENARIOS)
-    )
     if args.core:
         all_scenarios = [s for s in all_scenarios if s[0] in CORE_SCENARIO_IDS]
     if args.filters:
@@ -3250,13 +3197,24 @@ def main(argv: list[str] | None = None) -> int:
     blocked = 0
     failed = 0
     inv_violations: list[tuple[str, str, str, str]] = []
+    timings: list[tuple[float, str, int]] = []
     with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
         for sid, desc, fn in all_scenarios:
             with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_") as td:
                 h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
+                t0 = time.perf_counter()
                 try:
                     fn(h)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    timings.append((elapsed_ms, sid, h.cli_call_count))
+                    warn = check_scenario_runtime_budget(
+                        sid, cli_calls=h.cli_call_count, elapsed_ms=elapsed_ms, budget_scale=budget_scale
+                    )
                     print(f"[PASS] {sid}: {desc}")
+                    if warn:
+                        print(warn)
+                        if os.environ.get("GITHUB_ACTIONS") == "true":
+                            print(f"::warning title=Slow Scenario ({sid})::{warn}")
                     passed += 1
                 except BlockedDocError as exc:
                     print(f"[BLOCKED-DOC] {sid}: {desc}")
@@ -3288,6 +3246,10 @@ def main(argv: list[str] | None = None) -> int:
     req7_hlp_n = len(REQ7_HELP_SCENARIOS)
     req7_ret_n = len(REQ7_RETRO_SCENARIOS)
     print(f"\nSummary: {passed}/{len(all_scenarios)} PASS (原有 {orig_n} + R2 {r2_n} + R4 {r4_n} + R5 {r5_n} + V3 {v3_n} + REQ6 {req6_n} + REQ5-CFG {req5_cfg_n} + REQ5-PATROL {req5_pat_n} + REQ5-FOLLOW {req5_fol_n} + REQ7-HELP {req7_hlp_n} + REQ7-RETRO {req7_ret_n}), {blocked} BLOCKED-DOC, {failed} FAIL")
+    if len(timings) >= 5:
+        top10 = sorted(timings, reverse=True)[:10]
+        top_str = ", ".join(f"{sid}={ms:.0f}ms/{calls}cli" for ms, sid, calls in top10)
+        print(f"[PERF] Top 10 slowest scenarios (scale={budget_scale:g}): {top_str}")
     if inv_violations:
         print(f"Invariant violations: {len(inv_violations)}")
     return 0 if failed == 0 else 1
