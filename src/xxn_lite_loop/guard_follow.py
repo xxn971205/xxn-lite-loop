@@ -486,8 +486,7 @@ def _evaluate_kubectl(args: Sequence[str]) -> tuple[bool, str, str]:
     if sub1 in _KUBECTL_READONLY_SINGLE:
         return True, "放行", ""
     if sub1 == "cluster-info":
-        rest = args[idx1:]
-        if _find_flag_before_ddash(rest, long_flags=frozenset({"--output-directory"})) is not None:
+        if _find_flag_before_ddash(args, long_flags=frozenset({"--output-directory"})) is not None:
             return False, "跟进会话禁止 kubectl cluster-info --output-directory 写本地文件", _FOLLOW_ENV_HINT
         sub2, _ = _next_positional(args, idx1, value_long=_KUBECTL_VALUE_LONG, value_short=_KUBECTL_VALUE_SHORT)
         if sub2 is None or sub2 == "dump":
@@ -507,16 +506,15 @@ def _evaluate_kubectl(args: Sequence[str]) -> tuple[bool, str, str]:
 
 
 def _evaluate_helm(args: Sequence[str]) -> tuple[bool, str, str]:
+    if _find_flag_before_ddash(args, long_flags=frozenset({"--output-dir"})) is not None:
+        return False, "跟进会话禁止 helm --output-dir 写本地文件", _FOLLOW_ENV_HINT
+    if _is_bool_flag_enabled(args, "--dependency-update"):
+        return False, "跟进会话禁止 helm --dependency-update 写入本地 charts/ 或 Chart.lock", _FOLLOW_ENV_HINT
+
     sub1, idx1 = _next_positional(args, 0, value_long=_HELM_VALUE_LONG, value_short=_HELM_VALUE_SHORT)
     if sub1 is None:
         return True, "放行", ""
     if sub1 in _HELM_READONLY_SINGLE:
-        if sub1 == "template":
-            rest = args[idx1:]
-            if _find_flag_before_ddash(rest, long_flags=frozenset({"--output-dir"})) is not None:
-                return False, "跟进会话禁止 helm template --output-dir 写本地文件", _FOLLOW_ENV_HINT
-            if _is_bool_flag_enabled(rest, "--dependency-update"):
-                return False, "跟进会话禁止 helm template --dependency-update 写入本地 charts/ 或 Chart.lock", _FOLLOW_ENV_HINT
         return True, "放行", ""
     if sub1 in _HELM_READONLY_TWO_WORD:
         return _evaluate_two_word_subcommand(
@@ -532,7 +530,7 @@ def _evaluate_helm(args: Sequence[str]) -> tuple[bool, str, str]:
 
 
 def _evaluate_compose_cli(exe_label: str, args: Sequence[str], start: int = 0) -> tuple[bool, str, str]:
-    sub, idx = _next_positional(args, start, value_long=_COMPOSE_VALUE_LONG, value_short=_COMPOSE_VALUE_SHORT)
+    sub, _ = _next_positional(args, start, value_long=_COMPOSE_VALUE_LONG, value_short=_COMPOSE_VALUE_SHORT)
     if sub is None:
         if _is_bare_or_help(args[start:]):
             return True, "放行", ""
@@ -540,7 +538,7 @@ def _evaluate_compose_cli(exe_label: str, args: Sequence[str], start: int = 0) -
     if sub in _COMPOSE_READONLY_SUBCMDS:
         if sub == "config":
             out_flag = _find_flag_before_ddash(
-                args[idx:],
+                args[start:],
                 long_flags=frozenset({"--output"}),
                 short_flags=frozenset({"-o"}),
             )
@@ -609,9 +607,10 @@ _SQLITE_DUCKDB_VALUE_FLAGS = frozenset({
     "-init", "-separator", "-newline", "-nullvalue", "-cmd", "-c",
     "-maxrows", "-unsafe-testing", "-s",
 })
-_SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
-_SQL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_SQL_SINGLE_QUOTED_RE = re.compile(r"'(?:''|[^'])*'")
+_SQL_COMMENT_OR_LITERAL_RE = re.compile(
+    r"'(?:''|[^'])*'|\$([A-Za-z_][A-Za-z0-9_]*|)\$.*?\$\1\$|/\*.*?\*/|--[^\n]*",
+    re.DOTALL,
+)
 _SQL_WRITE_VERB_RE = re.compile(
     r"(?:^|[;(])\s*(?P<verb>"
     r"INSERT(?!\s*\()|"
@@ -738,10 +737,15 @@ def _has_mutating_sql_copy(cleaned_sql: str) -> bool:
     return False
 
 
+def _strip_sql_comments_and_literals(sql_text: str) -> str:
+    return _SQL_COMMENT_OR_LITERAL_RE.sub(
+        lambda m: "''" if m.group(0)[0] in {"'", "$"} else " ",
+        sql_text,
+    )
+
+
 def _detect_sql_write_verb(sql_text: str) -> str | None:
-    cleaned = _SQL_BLOCK_COMMENT_RE.sub(" ", sql_text)
-    cleaned = _SQL_LINE_COMMENT_RE.sub(" ", cleaned)
-    cleaned = _SQL_SINGLE_QUOTED_RE.sub("''", cleaned)
+    cleaned = _strip_sql_comments_and_literals(sql_text)
     m = _SQL_WRITE_VERB_RE.search(cleaned)
     if m is not None:
         return " ".join(m.group("verb").upper().split())
