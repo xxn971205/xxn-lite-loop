@@ -197,6 +197,9 @@ def serve(entrypoint_spec: str = DEFAULT_ENTRYPOINT) -> int:
             req = json.loads(raw_line.decode("utf-8"))
             if req.get("cmd") == "shutdown":
                 break
+            if req.get("cmd") == "ping":
+                _write_protocol_frame(proto_out, {"id": req.get("id", 0), "pong": True, "pid": pid})
+                continue
 
             req_id = req["id"]
             req_argv = [str(a) for a in req.get("argv", ())]
@@ -401,6 +404,64 @@ class RotatingCliWorker:
         finally:
             self.last_scope_calls = self._scope_calls
             self._scope_label, self._scope_max_calls, self._scope_deadline, self._scope_calls = prev
+
+    def warmup(self, *, timeout: float = 30.0) -> None:
+        """Pre-start the persistent worker and wait until its entrypoint is loaded, without consuming max_calls quota."""
+        if self.cold_spawn:
+            return
+        if self._owner_pid is not None and self._owner_pid != os.getpid():
+            self._detach_inherited_state()
+            self._lock = threading.Lock()
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            self._ensure_started_locked()
+            assert self._proc is not None and self._resp_queue is not None and self._proc.stdin is not None
+            self._req_seq += 1
+            req_id = self._req_seq
+            req_bytes = (
+                json.dumps({"id": req_id, "cmd": "ping"}, ensure_ascii=False, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+            worker_pid = self._proc.pid
+            in_flight = True
+            try:
+                try:
+                    timed_out_writer = _write_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
+                except TimeoutError as exc:
+                    self._terminate_worker_locked(graceful=False)
+                    self.last_pid = worker_pid
+                    in_flight = False
+                    raise subprocess.TimeoutExpired(cmd=[self.python_executable, str(WORKER_SCRIPT)], timeout=timeout) from exc
+                if timed_out_writer is not None:
+                    self._terminate_worker_locked(graceful=False, writer_thread=timed_out_writer)
+                    self.last_pid = worker_pid
+                    in_flight = False
+                    raise subprocess.TimeoutExpired(cmd=[self.python_executable, str(WORKER_SCRIPT)], timeout=timeout)
+                wait_timeout = deadline - time.monotonic()
+                if wait_timeout <= 0:
+                    self._terminate_worker_locked(graceful=False)
+                    self.last_pid = worker_pid
+                    in_flight = False
+                    raise subprocess.TimeoutExpired(cmd=[self.python_executable, str(WORKER_SCRIPT)], timeout=timeout)
+                try:
+                    raw_resp = self._resp_queue.get(timeout=wait_timeout)
+                except queue.Empty as exc:
+                    self._terminate_worker_locked(graceful=False)
+                    self.last_pid = worker_pid
+                    in_flight = False
+                    raise subprocess.TimeoutExpired(cmd=[self.python_executable, str(WORKER_SCRIPT)], timeout=timeout) from exc
+                in_flight = False
+            except BaseException:
+                if in_flight:
+                    self._terminate_worker_locked(graceful=False)
+                raise
+            if raw_resp is None:
+                _, stderr_text = self._terminate_worker_locked(graceful=False, wait_before_kill=1.0)
+                raise RuntimeError(f"CLI worker (pid={worker_pid}) terminated during warmup: {stderr_text!r}")
+            resp = json.loads(raw_resp.decode("utf-8"))
+            if resp.get("id") != req_id or not resp.get("pong"):
+                self._terminate_worker_locked(graceful=False)
+                raise RuntimeError(f"Unexpected warmup response from CLI worker: {resp!r}")
+            self.last_pid = int(resp.get("pid", worker_pid))
 
     def abort_active(self) -> None:
         """Best-effort kill of an in-flight worker process (used by cross-platform hard-fuse watchdog)."""

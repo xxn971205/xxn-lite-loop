@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import weakref
 from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest import mock
@@ -190,6 +191,121 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
                 {"issue": "o/other#999", "comment_id": 999, "key": "patrol:probe", "kind": "patrol", "digest": "1" * 64, "at": "2026-01-01T00:00:01Z"}
             )
         self.assertEqual(deepcopy_list_calls, 0, "append_entry must NOT deepcopy historical entry lists under global lock")
+
+        # (2b) Verify strict worst-case O(1) memory allocation on cache-hit append_entry
+        # Test at 55,540 (CPython list resize boundary) AND after concurrent verify_writable() cache replacement!
+        import tracemalloc
+
+        big_log = self.root / "big-write-log.jsonl"
+        n_big = 55540
+        big_lines = [
+            json.dumps(
+                {"issue": "o/other#1", "comment_id": i, "key": f"k:{i}", "kind": "patrol", "digest": "2" * 64, "at": "2026-01-01T00:00:00Z"},
+                ensure_ascii=False,
+            )
+            for i in range(1, n_big + 1)
+        ]
+        big_log.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+        big_store = JsonlWriteLogStore(big_log)
+        big_store.verify_writable()
+        old_cache = big_store._cache
+        assert old_cache is not None and len(old_cache.base_entries) == n_big and old_cache.delta_count == 0
+        # Pre-parse an independent snapshot before tracemalloc starts so tracemalloc measures ONLY append_entry()
+        alt_store = JsonlWriteLogStore(big_log)
+        alt_store.verify_writable()
+        assert alt_store._cache is not None
+        file_lock_held = False
+        lock_state_at_finalization: list[tuple[bool, bool]] = []
+        orig_file_lock = wl.file_lock
+
+        @contextmanager
+        def _track_file_lock(path: Path, *, timeout_seconds: float):
+            nonlocal file_lock_held
+            try:
+                with orig_file_lock(path, timeout_seconds=timeout_seconds) as locked:
+                    file_lock_held = True
+                    yield locked
+            finally:
+                file_lock_held = False
+
+        def _record_finalization() -> None:
+            cache_lock_available = big_store._cache_lock.acquire(blocking=False)
+            if cache_lock_available:
+                big_store._cache_lock.release()
+            lock_state_at_finalization.append((cache_lock_available, file_lock_held))
+
+        weakref.finalize(alt_store._cache, _record_finalization).atexit = False
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            big_store.append_entry(
+                {"issue": "o/other#1", "comment_id": n_big + 1, "key": f"k:{n_big + 1}", "kind": "patrol", "digest": "3" * 64, "at": "2026-01-01T00:00:01Z"}
+            )
+            _, peak_bytes_1 = tracemalloc.get_traced_memory()
+            # Simulate a concurrent verify_writable() publishing an independent 55,540-entry snapshot right before
+            # cache publish. The overwritten snapshot must be finalized after both locks have been released.
+            orig_match = big_store._match_cache_fd
+            replaced_once = False
+
+            def _match_then_replace(target: Path, fd: int):
+                nonlocal replaced_once
+                hit = orig_match(target, fd)
+                if not replaced_once and hit is not None:
+                    replaced_once = True
+                    with big_store._cache_lock:
+                        big_store._cache = alt_store._cache
+                    alt_store._cache = None
+                return hit
+
+            tracemalloc.reset_peak()
+            with (
+                mock.patch.object(big_store, "_match_cache_fd", side_effect=_match_then_replace),
+                mock.patch.object(wl, "file_lock", _track_file_lock),
+            ):
+                big_store.append_entry(
+                    {"issue": "o/other#1", "comment_id": n_big + 2, "key": f"k:{n_big + 2}", "kind": "patrol", "digest": "4" * 64, "at": "2026-01-01T00:00:02Z"}
+                )
+            _, peak_bytes_2 = tracemalloc.get_traced_memory()
+            self.assertTrue(replaced_once)
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(
+            lock_state_at_finalization, [(True, False)],
+            "Replaced snapshot must be finalized with _cache_lock and the write-log file lock released",
+        )
+        # Any O(N) list copy or resize at 55,540 entries would allocate > 400 KiB; immutable delta append stays < 64 KiB.
+        self.assertLess(peak_bytes_1, 65536, f"Cache-hit append_entry allocated {peak_bytes_1} B (expected O(1) < 64 KB)")
+        self.assertLess(peak_bytes_2, 65536, f"Second cache-hit append_entry allocated {peak_bytes_2} B (expected O(1) < 64 KB)")
+        # Older immutable cache snapshot stays strictly at n_big while new cache sees n_big + 2
+        self.assertEqual(len(old_cache.materialize_copies()), n_big)
+        assert big_store._cache is not None and big_store._cache.delta_count == 2
+        self.assertEqual(len(big_store.load_all_entries()), n_big + 2)
+
+        # (2c) Verify first-read (cache miss) snapshot isolation against concurrent append_entry (PR #70 R1 Blocker #1)
+        iso_log = self.root / "iso-write-log.jsonl"
+        iso_store = JsonlWriteLogStore(iso_log)
+        iso_store.append_entry(
+            {"issue": "o/iso#1", "comment_id": 1, "key": "k:1", "kind": "patrol", "digest": "a" * 64, "at": "2026-01-01T00:00:00Z"}
+        )
+        iso_store._invalidate_cache()
+        orig_store_cache = iso_store._store_cache
+        injected = False
+
+        def _store_then_concurrent_append(*a, **kw):
+            nonlocal injected
+            res_cache = orig_store_cache(*a, **kw)
+            if not injected:
+                injected = True
+                iso_store.append_entry(
+                    {"issue": "o/iso#1", "comment_id": 2, "key": "k:2", "kind": "patrol", "digest": "b" * 64, "at": "2026-01-01T00:00:01Z"}
+                )
+            return res_cache
+
+        with mock.patch.object(iso_store, "_store_cache", side_effect=_store_then_concurrent_append):
+            first_read = iso_store.load_all_entries()
+        self.assertEqual([e["comment_id"] for e in first_read], [1])
+        self.assertEqual([e["comment_id"] for e in iso_store.load_all_entries()], [1, 2])
 
         # (3) Verify true nested-object isolation on load_all_entries() snapshots (R2 Quality Note #4)
         snap1 = wl_store.load_all_entries()

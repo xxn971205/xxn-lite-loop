@@ -12,7 +12,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ContextManager, Iterable, Iterator, Mapping, Protocol, runtime_checkable
+from typing import Any, ContextManager, Iterable, Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
 from .file_locks import _lock_fd, _unlock_fd, file_lock, resolve_compat_fallback_dir
 from .forge import now_iso
@@ -253,15 +253,35 @@ def _read_tail_fd(fd: int, size: int) -> bytes:
     return b"".join(parts)
 
 
-@dataclass
+@dataclass(frozen=True)
+class _WriteLogDelta:
+    prev: _WriteLogDelta | None
+    entry: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class _WriteLogCache:
     target: Path
     stat_sig: tuple[int, int, int, int, int]
     tail_bytes: bytes
-    entries: list[dict[str, Any]]
+    base_entries: tuple[dict[str, Any], ...]
+    delta_tail: _WriteLogDelta | None
+    delta_count: int
     valid_prefix_len: int
     raw_len: int
     pending_warning: str | None = None
+
+    def materialize_copies(self) -> list[dict[str, Any]]:
+        out = [copy.deepcopy(e) for e in self.base_entries]
+        if self.delta_tail is not None:
+            appended: list[dict[str, Any]] = []
+            node: _WriteLogDelta | None = self.delta_tail
+            while node is not None:
+                appended.append(node.entry)
+                node = node.prev
+            appended.reverse()
+            out.extend(copy.deepcopy(e) for e in appended)
+        return out
 
 
 class JsonlWriteLogStore:
@@ -281,12 +301,24 @@ class JsonlWriteLogStore:
         self._cache_lock = threading.Lock()
         self._cache: _WriteLogCache | None = None
 
-    def _invalidate_cache(self, target: Path | None = None) -> None:
+    def _invalidate_cache(
+        self,
+        target: Path | None = None,
+        *,
+        retired_out: list[_WriteLogCache] | None = None,
+    ) -> None:
+        resolved = _resolve_target_path(target) if target is not None else None
         with self._cache_lock:
-            if target is None or self._cache is None:
+            prev_cache = self._cache
+            if resolved is None or prev_cache is None:
                 self._cache = None
-            elif self._cache.target == _resolve_target_path(target):
+            elif prev_cache.target == resolved:
                 self._cache = None
+            else:
+                prev_cache = None
+        if retired_out is not None and prev_cache is not None:
+            retired_out.append(prev_cache)
+        del prev_cache
 
     def _match_cache_fd(self, target: Path, fd: int) -> _WriteLogCache | None:
         resolved = _resolve_target_path(target)
@@ -312,24 +344,33 @@ class JsonlWriteLogStore:
         target: Path,
         st: os.stat_result,
         tail_bytes: bytes,
-        entries: list[dict[str, Any]],
+        entries: Sequence[dict[str, Any]],
         valid_prefix_len: int,
         raw_len: int,
         pending_warning: str | None,
         *,
         copy_entries: bool = True,
-    ) -> None:
+        retired_out: list[_WriteLogCache] | None = None,
+    ) -> _WriteLogCache:
+        stored = tuple(copy.deepcopy(e) for e in entries) if copy_entries else tuple(entries)
         cache = _WriteLogCache(
             target=_resolve_target_path(target),
             stat_sig=_stat_sig(st),
             tail_bytes=tail_bytes,
-            entries=copy.deepcopy(entries) if copy_entries else entries,
+            base_entries=stored,
+            delta_tail=None,
+            delta_count=0,
             valid_prefix_len=valid_prefix_len,
             raw_len=raw_len,
             pending_warning=pending_warning,
         )
         with self._cache_lock:
+            prev_cache = self._cache
             self._cache = cache
+        if retired_out is not None and prev_cache is not None:
+            retired_out.append(prev_cache)
+        del prev_cache
+        return cache
 
     @property
     def path(self) -> Path:
@@ -386,81 +427,111 @@ class JsonlWriteLogStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
 
-        with file_lock(self._lock_file_path(target), timeout_seconds=self.lock_timeout_seconds):
-            open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
-            fd = os.open(str(target), open_flags, 0o666)
-            try:
-                cached = self._match_cache_fd(target, fd)
-                if cached is not None:
-                    if cached.pending_warning:
-                        self.last_warnings.append(cached.pending_warning)
-                        print(f"WARNING: {cached.pending_warning}", file=sys.stderr)
-                    if cached.valid_prefix_len < cached.raw_len:
-                        os.ftruncate(fd, cached.valid_prefix_len)
-                        os.fsync(fd)
-                    pre_append_offset = cached.valid_prefix_len
-                    entries_after = list(cached.entries)
-                else:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    chunks: list[bytes] = []
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                    raw = b"".join(chunks)
-                    entries_after, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=True)
-                    if warning:
-                        self.last_warnings.append(warning)
-                        print(f"WARNING: {warning}", file=sys.stderr)
-                    if truncate_offset is not None:
-                        os.ftruncate(fd, truncate_offset)
-                        os.fsync(fd)
-                        pre_append_offset = truncate_offset
+        retired_caches: list[_WriteLogCache] = []
+        try:
+            with file_lock(self._lock_file_path(target), timeout_seconds=self.lock_timeout_seconds):
+                open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+                fd = os.open(str(target), open_flags, 0o666)
+                try:
+                    cached = self._match_cache_fd(target, fd)
+                    entries_from_scan: list[dict[str, Any]] | None = None
+                    if cached is not None:
+                        if cached.pending_warning:
+                            self.last_warnings.append(cached.pending_warning)
+                            print(f"WARNING: {cached.pending_warning}", file=sys.stderr)
+                        if cached.valid_prefix_len < cached.raw_len:
+                            os.ftruncate(fd, cached.valid_prefix_len)
+                            os.fsync(fd)
+                        pre_append_offset = cached.valid_prefix_len
                     else:
-                        pre_append_offset = len(raw)
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        chunks: list[bytes] = []
+                        while True:
+                            chunk = os.read(fd, 65536)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                        raw = b"".join(chunks)
+                        entries_from_scan, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=True)
+                        if warning:
+                            self.last_warnings.append(warning)
+                            print(f"WARNING: {warning}", file=sys.stderr)
+                        if truncate_offset is not None:
+                            os.ftruncate(fd, truncate_offset)
+                            os.fsync(fd)
+                            pre_append_offset = truncate_offset
+                        else:
+                            pre_append_offset = len(raw)
 
-                os.lseek(fd, pre_append_offset, os.SEEK_SET)
-                try:
-                    written = os.write(fd, payload)
-                except OSError:
-                    self._invalidate_cache(target)
+                    os.lseek(fd, pre_append_offset, os.SEEK_SET)
                     try:
-                        os.ftruncate(fd, pre_append_offset)
-                        os.fsync(fd)
+                        written = os.write(fd, payload)
                     except OSError:
-                        pass
-                    raise
-                if written != len(payload):
-                    self._invalidate_cache(target)
+                        self._invalidate_cache(target, retired_out=retired_caches)
+                        try:
+                            os.ftruncate(fd, pre_append_offset)
+                            os.fsync(fd)
+                        except OSError:
+                            pass
+                        raise
+                    if written != len(payload):
+                        self._invalidate_cache(target, retired_out=retired_caches)
+                        try:
+                            os.ftruncate(fd, pre_append_offset)
+                            os.fsync(fd)
+                        except OSError:
+                            pass
+                        raise OSError(
+                            f"incomplete single write to write-log.jsonl: wrote {written} of {len(payload)} bytes"
+                        )
+                    os.fsync(fd)
+                    entry_copy = copy.deepcopy(entry)
                     try:
-                        os.ftruncate(fd, pre_append_offset)
-                        os.fsync(fd)
+                        post_st = os.fstat(fd)
+                        post_tail = _read_tail_fd(fd, post_st.st_size)
                     except OSError:
-                        pass
-                    raise OSError(
-                        f"incomplete single write to write-log.jsonl: wrote {written} of {len(payload)} bytes"
-                    )
-                os.fsync(fd)
-                entries_after.append(copy.deepcopy(entry))
-                try:
-                    post_st = os.fstat(fd)
-                    post_tail = _read_tail_fd(fd, post_st.st_size)
-                except OSError:
-                    self._invalidate_cache(target)
-                else:
-                    self._store_cache(
-                        target,
-                        post_st,
-                        post_tail,
-                        entries_after,
-                        post_st.st_size,
-                        post_st.st_size,
-                        None,
-                        copy_entries=False,
-                    )
-            finally:
-                os.close(fd)
+                        self._invalidate_cache(target, retired_out=retired_caches)
+                    else:
+                        if cached is not None:
+                            # Strict worst-case O(1) time & O(1) memory: prepend one immutable delta node
+                            # without resizing or copying `cached.base_entries` (even under concurrent verify_writable).
+                            new_cache = _WriteLogCache(
+                                target=_resolve_target_path(target),
+                                stat_sig=_stat_sig(post_st),
+                                tail_bytes=post_tail,
+                                base_entries=cached.base_entries,
+                                delta_tail=_WriteLogDelta(prev=cached.delta_tail, entry=entry_copy),
+                                delta_count=cached.delta_count + 1,
+                                valid_prefix_len=post_st.st_size,
+                                raw_len=post_st.st_size,
+                                pending_warning=None,
+                            )
+                            with self._cache_lock:
+                                prev_cache = self._cache
+                                self._cache = new_cache
+                            if prev_cache is not None:
+                                retired_caches.append(prev_cache)
+                            del prev_cache
+                        else:
+                            assert entries_from_scan is not None
+                            entries_from_scan.append(entry_copy)
+                            self._store_cache(
+                                target,
+                                post_st,
+                                post_tail,
+                                entries_from_scan,
+                                post_st.st_size,
+                                post_st.st_size,
+                                None,
+                                copy_entries=False,
+                                retired_out=retired_caches,
+                            )
+                finally:
+                    os.close(fd)
+        finally:
+            # A raised write error can keep this frame alive through its traceback.
+            cached = None
+            retired_caches.clear()
         return entry
 
     def append(
@@ -495,7 +566,7 @@ class JsonlWriteLogStore:
                     if cached.pending_warning:
                         self.last_warnings.append(cached.pending_warning)
                         print(f"WARNING: {cached.pending_warning}", file=sys.stderr)
-                    return copy.deepcopy(cached.entries)
+                    return cached.materialize_copies()
                 st_before = os.fstat(fh.fileno())
                 fh.seek(0)
                 raw = fh.read()
@@ -509,7 +580,7 @@ class JsonlWriteLogStore:
             print(f"WARNING: {warning}", file=sys.stderr)
         if _stat_sig(st_before) == _stat_sig(st_after) and len(raw) == st_after.st_size:
             valid_prefix_len = truncate_offset if truncate_offset is not None else len(raw)
-            self._store_cache(
+            stored_cache = self._store_cache(
                 target,
                 st_after,
                 raw[-_TAIL_FINGERPRINT_BYTES:],
@@ -519,7 +590,7 @@ class JsonlWriteLogStore:
                 warning,
                 copy_entries=False,
             )
-            return copy.deepcopy(entries)
+            return stored_cache.materialize_copies()
         return entries
 
     def load_issue_entries(self, issue_ref: str) -> dict[int, dict[str, Any]]:
