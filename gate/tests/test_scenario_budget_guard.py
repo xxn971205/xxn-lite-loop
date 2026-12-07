@@ -351,7 +351,7 @@ class TestScenarioBudgetGuard(unittest.TestCase):
 
     def test_worker_warmup_does_not_consume_rotation_or_budget_quota(self) -> None:
         """PR #70 R1 Blocker #3: warmup() pre-loads worker without consuming max_calls or total_runs."""
-        with RotatingCliWorker(max_calls=1) as worker:
+        with RotatingCliWorker(max_calls=1, cold_spawn=False) as worker:
             worker.warmup(timeout=30.0)
             pid_after_warmup = worker.last_pid
             self.assertIsNotNone(pid_after_warmup)

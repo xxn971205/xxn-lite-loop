@@ -12,7 +12,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ContextManager, Iterable, Iterator, Mapping, Protocol, runtime_checkable
+from typing import Any, ContextManager, Iterable, Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
 from .file_locks import _lock_fd, _unlock_fd, file_lock, resolve_compat_fallback_dir
 from .forge import now_iso
@@ -302,11 +302,16 @@ class JsonlWriteLogStore:
         self._cache: _WriteLogCache | None = None
 
     def _invalidate_cache(self, target: Path | None = None) -> None:
+        resolved = _resolve_target_path(target) if target is not None else None
         with self._cache_lock:
-            if target is None or self._cache is None:
+            prev_cache = self._cache
+            if resolved is None or prev_cache is None:
                 self._cache = None
-            elif self._cache.target == _resolve_target_path(target):
+            elif prev_cache.target == resolved:
                 self._cache = None
+            else:
+                prev_cache = None
+        del prev_cache
 
     def _match_cache_fd(self, target: Path, fd: int) -> _WriteLogCache | None:
         resolved = _resolve_target_path(target)
@@ -352,7 +357,9 @@ class JsonlWriteLogStore:
             pending_warning=pending_warning,
         )
         with self._cache_lock:
+            prev_cache = self._cache
             self._cache = cache
+        del prev_cache
         return cache
 
     @property
@@ -488,7 +495,9 @@ class JsonlWriteLogStore:
                             pending_warning=None,
                         )
                         with self._cache_lock:
+                            prev_cache = self._cache
                             self._cache = new_cache
+                        del prev_cache
                     else:
                         assert entries_from_scan is not None
                         entries_from_scan.append(entry_copy)

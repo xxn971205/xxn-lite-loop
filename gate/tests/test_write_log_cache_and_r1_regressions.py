@@ -209,6 +209,9 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
         big_store.verify_writable()
         old_cache = big_store._cache
         assert old_cache is not None and len(old_cache.base_entries) == n_big and old_cache.delta_count == 0
+        # Pre-parse an independent snapshot before tracemalloc starts so tracemalloc measures ONLY append_entry()
+        alt_store = JsonlWriteLogStore(big_log)
+        alt_store.verify_writable()
 
         tracemalloc.start()
         try:
@@ -217,13 +220,28 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
                 {"issue": "o/other#1", "comment_id": n_big + 1, "key": f"k:{n_big + 1}", "kind": "patrol", "digest": "3" * 64, "at": "2026-01-01T00:00:01Z"}
             )
             _, peak_bytes_1 = tracemalloc.get_traced_memory()
-            # Simulate concurrent cache replacement by verify_writable() and append again
-            big_store.verify_writable()
+            # Simulate a concurrent verify_writable() publishing an independent 55,540-entry snapshot right before
+            # cache publish; dropping the overwritten snapshot MUST happen outside _cache_lock (O(1) lock hold & alloc).
+            orig_match = big_store._match_cache_fd
+            replaced_once = False
+
+            def _match_then_replace(target: Path, fd: int):
+                nonlocal replaced_once
+                hit = orig_match(target, fd)
+                if not replaced_once and hit is not None:
+                    replaced_once = True
+                    with big_store._cache_lock:
+                        big_store._cache = alt_store._cache
+                    alt_store._cache = None
+                return hit
+
             tracemalloc.reset_peak()
-            big_store.append_entry(
-                {"issue": "o/other#1", "comment_id": n_big + 2, "key": f"k:{n_big + 2}", "kind": "patrol", "digest": "4" * 64, "at": "2026-01-01T00:00:02Z"}
-            )
+            with mock.patch.object(big_store, "_match_cache_fd", side_effect=_match_then_replace):
+                big_store.append_entry(
+                    {"issue": "o/other#1", "comment_id": n_big + 2, "key": f"k:{n_big + 2}", "kind": "patrol", "digest": "4" * 64, "at": "2026-01-01T00:00:02Z"}
+                )
             _, peak_bytes_2 = tracemalloc.get_traced_memory()
+            self.assertTrue(replaced_once)
         finally:
             tracemalloc.stop()
         # Any O(N) list copy or resize at 55,540 entries would allocate > 400 KiB; immutable delta append stays < 64 KiB.
