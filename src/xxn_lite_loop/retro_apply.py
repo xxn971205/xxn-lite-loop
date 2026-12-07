@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -25,14 +26,14 @@ from .action_recheck import fold_issue_for_command
 from .commands_partner import cmd_new
 from .config_schema import parse_preferences_yaml
 from .design_validate import check_no_host_call_table
-from .forge_factory import MultiRepoForge, _scope_env_for_host
+from .forge_factory import MultiRepoForge, _scope_env_for_host, parse_git_remote_url
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
+from .forge_http import _normalize_github_cli_host
 from .paths import (
     _is_valid_abs_session_root_syntax,
     classify_loop_workdir,
     is_path_within_session_root,
-    parse_loop_workdir,
 )
 from .retro_redact import (
     RedactionBlockedError,
@@ -49,7 +50,7 @@ from .retro_report import ALLOWED_PERSONAL_TARGET_FILES, validate_retro_report
 from .schema import ValidationError, active_loop_home, parse_markdown_frontmatter, validate_record
 from .store import FakeForge, now_iso
 from .write_log import WriteLogStore, resolve_write_log_store
-from .write_ops import CommitStageError
+from .write_ops import CommitStageError, _require_workdir_ctx
 
 PROTECTED_BRANCH_NAMES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
 PROTECTED_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "hotfix/")
@@ -265,8 +266,17 @@ def _verify_engineering_forge_routing(
         raise ValidationError(f"目标仓 {repo!r} 审批主机 {host!r} 与适配器主机 {actual_host!r} 不一致，拒绝写入")
 
 
+def _resolve_repo_owner(forge: Any, repo: str, config: Mapping[str, Any]) -> str:
+    """Resolve effective write owner for `repo` (honoring MultiRepoForge cross-repo target owner overrides)."""
+    if isinstance(forge, MultiRepoForge):
+        rt = forge._repo_targets.get(repo)
+        if rt is not None and rt.owner:
+            return str(rt.owner).strip()
+    return str(config.get("owner") or "").strip()
+
+
 def _validate_loop_platform_target(target: Mapping[str, Any], *, business_forge: Any) -> tuple[str, str]:
-    """Shared platform/host guard for BOTH Loop `issue` and Loop `fork_pr` modes."""
+    """Shared platform/host guard for BOTH Loop `issue` and Loop `fork_pr` modes (normalizes GitHub host aliases)."""
     fk = str(target.get("forge_kind") or "").strip().lower()
     host = str(target.get("host") or "").strip()
     if not host:
@@ -277,7 +287,7 @@ def _validate_loop_platform_target(target: Mapping[str, Any], *, business_forge:
         raise ValidationError("Loop 去向 target.forge_kind='fake' 仅允许在 FakeForge 测试态下使用")
     if fk != "github":
         raise ValidationError(f"Loop 去向仅支持公开 GitHub（或测试态 fake），拒绝 forge_kind={fk!r}")
-    return fk, host
+    return fk, _normalize_github_cli_host(host)
 
 
 def _resolve_independent_loop_forge(
@@ -288,18 +298,18 @@ def _resolve_independent_loop_forge(
     loop_forge_factory: Callable[[str, str], Any] | None = None,
 ) -> Any:
     """Resolve dedicated host-scoped Loop-repo Forge adapter; NEVER fall back to business MultiRepoForge._default_adapter."""
-    fk, host = _validate_loop_platform_target(target, business_forge=business_forge)
+    fk, norm_host = _validate_loop_platform_target(target, business_forge=business_forge)
     if fk == "fake":
         return business_forge
     if loop_forge_factory is not None:
-        return loop_forge_factory(fk, host)
-    scoped_env = _scope_env_for_host(env, kind="github", host=host)
+        return loop_forge_factory(fk, norm_host)
+    scoped_env = _scope_env_for_host(env, kind="github", host=norm_host)
     for k in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GITLAB_HOST"):
         scoped_env.pop(k, None)
-    if host.strip().lower() == "github.com":
+    if norm_host.strip().lower() == "github.com":
         for k in ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST"):
             scoped_env.pop(k, None)
-    return GitHubForge(host=host, base_env=scoped_env)
+    return GitHubForge(host=norm_host, base_env=scoped_env)
 
 
 def _preflight_personal_item(item: Mapping[str, Any], home_canon: Path) -> dict[str, Any]:
@@ -368,7 +378,9 @@ def _preflight_engineering_item(
     iid = str(item["id"])
     mode = str(item["delivery_mode"])
     target = item["target"]
-    repo = str(target["repo"])
+    repo = str(target.get("repo") or "").strip()
+    fk = str(target.get("forge_kind") or "").strip().lower()
+    host = str(target.get("host") or "").strip()
 
     if mode == "issue":
         title = str(item.get("title") or "").strip()
@@ -377,19 +389,18 @@ def _preflight_engineering_item(
             raise ValidationError(f"工程 issue 项 {iid!r} 必须提供非空 title 与 body")
         labels = _validate_engineering_issue_labels(item.get("labels"), iid)
         _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
-        return {"repo": repo, "title": title, "body": body, "labels": labels}
+        return {
+            "repo": repo,
+            "owner": _resolve_repo_owner(forge, repo, config),
+            "title": title,
+            "body": body,
+            "labels": labels,
+        }
 
     if mode == "new_loop_demand":
         if caller_role != "搭档":
             raise ValidationError(
                 f"工程 new_loop_demand 项 {iid!r} 需写 intake，强制要求在搭档角色目录下执行，当前角色为 {caller_role!r}（I5）"
-            )
-        eff_cwd = os.getcwd() if cwd is None else cwd
-        with _patched_env(env):
-            cwd_ctx = parse_loop_workdir(eff_cwd)
-        if cwd_ctx is None or cwd_ctx.role != "搭档":
-            raise ValidationError(
-                f"工程 new_loop_demand 项 {iid!r} 要求当前工作目录位于搭档角色目录内（I5），收到：{eff_cwd!r}"
             )
         title = str(item.get("title") or "").strip()
         body = str(item.get("body") or "").strip()
@@ -398,6 +409,9 @@ def _preflight_engineering_item(
         meta, _ = parse_markdown_frontmatter(body)
         if "by" in meta:
             raise ValidationError("工程 new_loop_demand 正文 frontmatter 不允许手动填写 by（I5）")
+        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
+        effective_owner = _resolve_repo_owner(forge, repo, config)
+        effective_config = {**config, "owner": effective_owner}
         intake_fields = {
             "v": 1,
             "kind": "intake",
@@ -406,7 +420,7 @@ def _preflight_engineering_item(
             "stage": "",
             "refs": [],
             "at": now_iso(),
-            "owner": meta.get("owner", config.get("owner", "")),
+            "owner": meta.get("owner", effective_owner),
             "source": meta.get("source", "用户"),
             "repos": meta.get("repos", [repo]),
             "brought": meta.get(
@@ -415,10 +429,16 @@ def _preflight_engineering_item(
             ),
         }
         validate_record(dict(intake_fields), f"新建需求 {repo}")
-        wl_store = resolve_write_log_store(write_log, forge=forge)
-        wl_store.verify_writable()
-        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
-        return {"repo": repo, "title": title, "body": body}
+        eff_cwd = os.getcwd() if cwd is None else cwd
+        with _patched_env(env):
+            cwd_ctx = _require_workdir_ctx(eff_cwd)
+            if cwd_ctx.role != "搭档":
+                raise ValidationError(
+                    f"工程 new_loop_demand 项 {iid!r} 要求当前工作目录位于搭档角色目录内（I5），收到：{cwd_ctx.role!r}"
+                )
+            wl_store = resolve_write_log_store(write_log, forge=forge)
+            wl_store.verify_writable()
+        return {"repo": repo, "title": title, "body": body, "effective_config": effective_config}
 
     if mode == "branch_pr":
         stem = _safe_bundle_stem(iid)
@@ -441,8 +461,8 @@ def _preflight_engineering_item(
             "schema_version": 1,
             "plan_id": plan_id,
             "item_id": iid,
-            "forge_kind": str(target.get("forge_kind") or ""),
-            "host": str(target.get("host") or ""),
+            "forge_kind": fk,
+            "host": host,
             "repo": repo,
             "target_branch": target_branch,
             "proposal": item.get("proposal"),
@@ -494,6 +514,8 @@ def _preflight_loop_item(
             f"收到：{sorted(set(cli_issues)) if cli_issues is not None else None}，fail-closed 拒绝执行"
         )
 
+    fork_repo = ""
+    head_branch = ""
     if mode == "fork_pr":
         fork_repo = str(target.get("fork_repo") or "").strip()
         head_branch = str(target.get("head_branch") or "").strip()
@@ -561,8 +583,8 @@ def _preflight_loop_item(
             "forge_kind": fk,
             "host": host,
             "loop_repo": loop_repo,
-            "fork_repo": str(target.get("fork_repo") or ""),
-            "head_branch": str(target.get("head_branch") or ""),
+            "fork_repo": fork_repo,
+            "head_branch": head_branch,
             "outbound_title": out_title,
             "outbound_body": out_body,
             "counterexample_summary": counterexample,
@@ -572,25 +594,90 @@ def _preflight_loop_item(
         return {
             "bundle_path": bundle_dir / f"{stem}-fork-pr-bundle.json",
             "bundle_doc": bundle_doc,
-            "fork_repo": str(target.get("fork_repo") or ""),
-            "head_branch": str(target.get("head_branch") or ""),
+            "fork_repo": fork_repo,
+            "head_branch": head_branch,
         }
 
     raise ValidationError(f"Loop 去向不支持 delivery_mode={mode!r}")
 
 
+def _verify_repo_dir_matches_slug(repo_dir: Path, expected_repo: str, *, forge: Any) -> None:
+    """Verify `repo_dir` is the git worktree/repository root for `expected_repo` (prevents wrong-dir redact.yaml bypass)."""
+    if not repo_dir.is_dir():
+        raise ValidationError(f"来源仓 {expected_repo!r} 目录不存在或不是目录：{repo_dir}")
+    top_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--show-toplevel"],
+        capture_output=True, text=True, check=False, timeout=5.0,
+    )
+    if top_proc.returncode != 0 or not top_proc.stdout.strip():
+        raise ValidationError(
+            f"来源仓 {expected_repo!r} 目录 {repo_dir} 不是合法 Git 仓库根目录，无法信任 .xxn-loop/redact.yaml 校验，fail-closed 阻断"
+        )
+    if _canonical_fs_path(top_proc.stdout.strip()) != _canonical_fs_path(repo_dir):
+        raise ValidationError(
+            f"来源仓 {expected_repo!r} 目录 {repo_dir} 不是 Git 仓库根目录（应为 {top_proc.stdout.strip()}），fail-closed 阻断"
+        )
+    rem_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "--get-regexp", r"^remote\..*\.url$"],
+        capture_output=True, text=True, check=False, timeout=5.0,
+    )
+    if rem_proc.returncode != 0 or not rem_proc.stdout.strip():
+        raise ValidationError(
+            f"来源仓 {expected_repo!r} 目录 {repo_dir} 未配置任何 Git remote，无法校验仓库归属，fail-closed 阻断"
+        )
+    exp_low = expected_repo.strip().lower()
+    exp_host = ""
+    if isinstance(forge, MultiRepoForge):
+        rt = forge._repo_targets.get(expected_repo)
+        if rt is not None and rt.host:
+            exp_host = _normalize_github_cli_host(rt.host).lower() if rt.forge == "github" else rt.host.strip().lower()
+    found_slugs: list[str] = []
+    for line in rem_proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        url = parts[1].strip()
+        parsed = parse_git_remote_url(url)
+        if parsed is not None and parsed.repo:
+            found_slugs.append(parsed.repo)
+            if parsed.repo.lower() == exp_low:
+                if exp_host and parsed.host:
+                    p_host = _normalize_github_cli_host(parsed.host).lower() if parsed.forge == "github" else parsed.host.strip().lower()
+                    if p_host != exp_host:
+                        continue
+                return
+        elif not exp_host:
+            norm_u = url.replace("\\", "/").rstrip("/")
+            if norm_u.lower().endswith(f"/{exp_low}.git") or norm_u.lower().endswith(f"/{exp_low}"):
+                return
+    raise ValidationError(
+        f"来源仓 {expected_repo!r} 映射目录 {repo_dir} 的 Git remote（{found_slugs}）与预期仓名/主机不匹配，fail-closed 阻断"
+    )
+
+
 def _load_loop_vocab_for_sources(
     source_issues: Sequence[str],
     *,
+    cli_issues: Sequence[str] | None,
     forge: Any,
     config: Mapping[str, Any],
     home_canon: Path,
+    cwd: str | None,
     repo_dirs: Mapping[str, str | Path] | Sequence[str | Path] | None,
     redact_configs: Sequence[str | Path],
 ) -> Any:
     if not source_issues:
         raise ValidationError("Loop 去向必须绑定非空 source_issues")
-    owner = str(config["owner"])
+    if cli_issues is None or not list(cli_issues) or set(cli_issues) != set(source_issues):
+        raise ValidationError(
+            f"Loop 去向必须显式传入与计划 source_issues {sorted(set(source_issues))} 一致的 --issue 列表，"
+            f"收到：{sorted(set(cli_issues)) if cli_issues is not None else None}，fail-closed 拒绝执行"
+        )
+    if not isinstance(repo_dirs, Mapping):
+        raise ValidationError(
+            "Loop 去向必须提供覆盖全部来源仓的 repo_dirs 映射（dict[repo, path]）以加载全部 .xxn-loop/redact.yaml，fail-closed 阻断出仓"
+        )
+    owner = str(config.get("owner") or "")
     folded_issues = []
     involved_repos: set[str] = set()
     has_ro = hasattr(forge, "read_only")
@@ -615,16 +702,21 @@ def _load_loop_vocab_for_sources(
         if has_ro:
             forge.read_only = prev_ro
 
-    if not isinstance(repo_dirs, Mapping):
-        raise ValidationError(
-            f"Loop 去向必须提供覆盖全部来源仓 {sorted(involved_repos)} 的 repo_dirs 映射以加载全部 .xxn-loop/redact.yaml，fail-closed 阻断出仓"
-        )
     missing_repos = sorted(r for r in involved_repos if r not in repo_dirs)
     if missing_repos:
         raise ValidationError(
             f"缺少来源仓本地目录映射 {missing_repos}，无法加载全部来源仓 .xxn-loop/redact.yaml，fail-closed 阻断出仓"
         )
-    resolved_repo_dirs = [repo_dirs[r] for r in sorted(repo_dirs.keys())]
+    eff_cwd = Path(os.getcwd() if cwd is None else cwd)
+    resolved_repo_dirs: list[Path] = []
+    for r in sorted(repo_dirs.keys()):
+        raw_val = repo_dirs[r]
+        if not isinstance(raw_val, (str, Path)) or not str(raw_val).strip():
+            raise ValidationError(f"来源仓 {r!r} 的本地目录映射不能为空，fail-closed 阻断出仓")
+        raw_rp = Path(raw_val)
+        abs_rp = raw_rp if raw_rp.is_absolute() else (eff_cwd / raw_rp)
+        _verify_repo_dir_matches_slug(abs_rp, r, forge=forge)
+        resolved_repo_dirs.append(abs_rp)
 
     redact_union = load_redact_yaml_union(
         loop_home=home_canon,
@@ -707,9 +799,11 @@ def apply_retro_plan(
     loop_vocab = (
         _load_loop_vocab_for_sources(
             source_issues,
+            cli_issues=cli_issues,
             forge=forge,
             config=config,
             home_canon=home_canon,
+            cwd=cwd,
             repo_dirs=repo_dirs,
             redact_configs=redact_configs,
         )
@@ -770,7 +864,6 @@ def apply_retro_plan(
 
     # Phase 2: Execute only after 100% preflight passed
     results: list[dict[str, Any]] = []
-    owner = str(config.get("owner") or "")
     for p_it, ctx in prepared:
         iid = str(p_it["id"])
         dest = str(p_it["destination"])
@@ -788,13 +881,8 @@ def apply_retro_plan(
             )
         elif dest == "工程" and mode == "issue":
             # Keep `forge` router as sole write entrypoint so MultiRepoForge owner guards are never bypassed
-            repo_owner = owner
-            if isinstance(forge, MultiRepoForge):
-                rt = forge._repo_targets.get(ctx["repo"])
-                if rt is not None and rt.owner:
-                    repo_owner = rt.owner
             created = forge.create_issue(
-                repo=ctx["repo"], title=ctx["title"], body=ctx["body"], assignee=repo_owner, labels=ctx["labels"],
+                repo=ctx["repo"], title=ctx["title"], body=ctx["body"], assignee=ctx["owner"], labels=ctx["labels"],
             )
             results.append(
                 {
@@ -814,7 +902,7 @@ def apply_retro_plan(
                     ns = argparse.Namespace(repo=ctx["repo"], title=ctx["title"], file=tmp_md)
                     buf = io.StringIO()
                     with redirect_stdout(buf):
-                        cmd_new(ns, forge, config, write_log=write_log)
+                        cmd_new(ns, forge, ctx["effective_config"], write_log=write_log)
                     payload = json.loads(buf.getvalue().strip())
             except CommitStageError as exc:
                 # Preserve recovery contract & abort remaining batch items immediately

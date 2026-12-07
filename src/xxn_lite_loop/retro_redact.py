@@ -85,7 +85,8 @@ _SAFE_INLINE_TOKEN_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_.\-/]{0,48}"
     r")$"
 )
-_SQL_IDENT = r"(?:[\"`\[]?[A-Za-z_][\w$.-]*[\"`\]]?(?:\s*\.\s*[\"`\[]?[A-Za-z_][\w$-]*[\"`\]]?)*)"
+_SQL_ATOM = r"(?:\"[^\"\n]+\"|`[^`\n]+`|\[[^\]\n]+\]|[^\W\d][\w$-]*)"
+_SQL_IDENT = rf"(?:{_SQL_ATOM}(?:\s*\.\s*{_SQL_ATOM})*)"
 _INLINE_CODE_EXPR_RE = re.compile(
     rf"(?:"
     rf"[A-Za-z_]\w*\s*\([^)]*\)|"  # function/method call foo(x, y)
@@ -99,12 +100,12 @@ _INLINE_CODE_EXPR_RE = re.compile(
 )
 _BARE_SQL_BLOCK_RE = re.compile(
     rf"\b(?:"
-    rf"SELECT\s+[\s\S]{{1,200}}?\bFROM\s+{_SQL_IDENT}|"
+    rf"SELECT\s+[^;]+?\bFROM\s+{_SQL_IDENT}|"
     rf"INSERT\s+INTO\s+{_SQL_IDENT}|"
     rf"UPDATE\s+{_SQL_IDENT}\s+SET\s+|"
     rf"DELETE\s+FROM\s+{_SQL_IDENT}|"
     rf"CREATE\s+TABLE\s+{_SQL_IDENT}"
-    rf")\b",
+    rf")",
     re.IGNORECASE,
 )
 _BARE_CODE_LINE_RE = re.compile(
@@ -204,13 +205,14 @@ def _compile_safe_regex(raw_pattern: str, source_label: str) -> re.Pattern[str]:
         compiled = re.compile(raw_pattern)
     except re.error as exc:
         raise ValidationError(f"{source_label} 包含非法正则表达式 {raw_pattern!r}：{exc}") from exc
-    # Reject empty-matching and zero-width assertion regexes (e.g. `.*`, `^`, `a*`, `(?=a)`, `\b`)
+    # Reject empty-matching and zero-width assertion regexes structurally via regex AST min_width (e.g. `.*`, `^`, `a*`, `(?=example)`, `\b`)
+    re_parser = getattr(re, "_parser", None)
+    if re_parser is not None:
+        min_width, _ = re_parser.parse(raw_pattern).getwidth()
+        if min_width == 0:
+            raise ValidationError(f"{source_label} 禁止零宽或可空匹配正则表达式 {raw_pattern!r}（fail-closed）")
     if compiled.search("") is not None:
         raise ValidationError(f"{source_label} 禁止空匹配正则表达式 {raw_pattern!r}（fail-closed）")
-    for probe in ("a", "0", "测试", "foo bar\nbaz"):
-        m = compiled.search(probe)
-        if m is not None and m.group(0) == "":
-            raise ValidationError(f"{source_label} 禁止零宽匹配正则表达式 {raw_pattern!r}（fail-closed）")
     return compiled
 
 
@@ -306,7 +308,12 @@ def load_redact_yaml_union(
         rp = Path(rdir)
         if not rp.is_dir():
             raise ValidationError(f"来源仓目录不存在或不是目录，无法校验 .xxn-loop/redact.yaml：{rdir}")
-        candidates.append((rp / ".xxn-loop" / "redact.yaml", False))
+        cfg_dir = rp / ".xxn-loop"
+        if cfg_dir.is_symlink() and not cfg_dir.exists():
+            raise ValidationError(f"来源仓 .xxn-loop 为悬空符号链接，fail-closed 阻断：{cfg_dir}")
+        if cfg_dir.exists() and not cfg_dir.is_dir():
+            raise ValidationError(f"来源仓 .xxn-loop 不是目录，fail-closed 阻断：{cfg_dir}")
+        candidates.append((cfg_dir / "redact.yaml", False))
     for ep in extra_paths:
         candidates.append((Path(ep), True))
 
@@ -319,6 +326,8 @@ def load_redact_yaml_union(
     sources: list[str] = []
 
     for path, required in candidates:
+        if path.parent.is_symlink() and not path.parent.exists():
+            raise ValidationError(f"redact.yaml 父目录为悬空符号链接，fail-closed 阻断：{path.parent}")
         if path.is_symlink() and not path.exists():
             raise ValidationError(f"redact.yaml 为悬空符号链接，fail-closed 阻断：{path}")
         if not path.exists():
@@ -447,7 +456,7 @@ def extract_sensitive_terms(
         domains.extend(redact_cfg.domains)
         explicit_people.extend(redact_cfg.people)
 
-    auto_people = [x for x in people if _is_valid_term(x, min_ascii_len=2)]
+    auto_people = [x.strip() for x in people if isinstance(x, str) and x.strip()]
     terms_by_category = {
         "repo": tuple(dict.fromkeys(x for x in repos if x)),
         "org": tuple(dict.fromkeys(x for x in orgs if _is_valid_term(x, min_ascii_len=2))),
@@ -651,12 +660,87 @@ def _is_subpath(child: Path, parent: Path) -> bool:
         return False
 
 
-def _reject_loop_home_symlinks(abs_raw: Path, home_canon: Path, *, label: str) -> None:
-    cur = Path(os.path.normpath(str(abs_raw)))
-    while cur.parent != cur:
-        if cur.is_symlink() and _is_subpath(_canonical_fs_path(cur.parent), home_canon):
-            raise ValidationError(f"{label} 路径在 Loop 根目录内包含符号链接组件 {cur}，拒绝写入")
-        cur = cur.parent
+def _resolve_and_check_no_loop_home_symlinks(
+    abs_raw: Path,
+    home_canon: Path,
+    *,
+    label: str,
+    require_directory_leaf: bool = False,
+) -> Path:
+    """Walk raw path components left-to-right (POSIX semantics without pre-normpath collapse).
+    Rejects any symlink component whose parent sits inside `<loop_home>` (even if followed by `..`),
+    any dangling symlink along the path, and any existing non-directory file used as a parent (or leaf dir).
+    """
+    parts = abs_raw.parts
+    if not parts:
+        raise ValidationError(f"{label} 路径不能为空")
+    cur = Path(parts[0])
+    for idx, part in enumerate(parts[1:], start=1):
+        is_last = idx == len(parts) - 1
+        if part in ("", "."):
+            continue
+        if part == "..":
+            # `cur` was already checked for `<loop_home>` symlinks and resolved if outside `<loop_home>`
+            if cur.exists() and not cur.is_dir():
+                raise ValidationError(f"{label} 路径包含非目录父级 {cur}，拒绝写入")
+            cur = cur.parent
+            continue
+        if cur.exists() and not cur.is_dir():
+            raise ValidationError(f"{label} 路径包含非目录父级 {cur}，拒绝写入")
+        cur = cur / part
+        if cur.is_symlink():
+            if _is_subpath(_canonical_fs_path(cur.parent), home_canon):
+                raise ValidationError(f"{label} 路径在 Loop 根目录内包含符号链接组件 {cur}，拒绝写入")
+            if is_last:
+                raise ValidationError(f"{label} 禁止指向符号链接：{abs_raw}")
+            if not cur.exists():
+                raise ValidationError(f"{label} 路径包含悬空符号链接 {cur}，拒绝写入")
+            cur = _canonical_fs_path(cur)
+        if is_last and require_directory_leaf and cur.exists() and not cur.is_dir():
+            raise ValidationError(f"{label} 目标已存在且不是目录：{abs_raw}")
+
+    if require_directory_leaf and cur.exists() and not cur.is_dir():
+        raise ValidationError(f"{label} 目标已存在且不是目录：{abs_raw}")
+
+    # Canonicalize deepest existing prefix (preserving macOS case-canonicalization) + non-existent tail
+    tail: list[str] = []
+    probe = cur
+    while not probe.exists() and probe.parent != probe:
+        tail.append(probe.name)
+        probe = probe.parent
+    resolved = _canonical_fs_path(probe)
+    for seg in reversed(tail):
+        resolved = resolved / seg
+    return resolved
+
+
+def _assert_within_loop_handoff(
+    resolved: Path,
+    home_canon: Path,
+    *,
+    label: str,
+    allow_handoff_root: bool,
+    reject_hidden: bool,
+) -> None:
+    """Single shared `<loop_home>/handoff/` whitelist guard for both `--out-dir` and `--out`."""
+    handoff_dir = home_canon / "handoff"
+    if handoff_dir.is_symlink():
+        raise ValidationError(f"<loop_home>/handoff 禁止为符号链接，拒绝写入 {label}")
+    if handoff_dir.exists() and not handoff_dir.is_dir():
+        raise ValidationError(f"<loop_home>/handoff 不是目录，拒绝写入 {label}")
+    handoff_canon = _canonical_fs_path(handoff_dir)
+    if (
+        not _is_subpath(handoff_canon, home_canon)
+        or not _is_subpath(resolved, handoff_canon)
+        or (not allow_handoff_root and resolved == handoff_canon)
+    ):
+        raise ValidationError(
+            f"<loop_home> 内的 {label} 仅允许位于 <loop_home>/handoff/ 下，禁止覆盖配置或运行态文件"
+        )
+    if reject_hidden:
+        rel_parts = Path(canonicalize_posix_path(str(resolved))).relative_to(handoff_canon).parts
+        if _has_git_or_hidden_component(rel_parts, check_all_hidden=True):
+            raise ValidationError(f"{label} 禁止写入 handoff 内的隐藏文件或 .git")
 
 
 def validate_out_dir_path(
@@ -665,31 +749,25 @@ def validate_out_dir_path(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Shared whitelist validator for controlled bundle `--out-dir` (safe on macOS case aliases & symlinks)."""
+    """Shared whitelist validator for controlled bundle `--out-dir` (safe on macOS case aliases, symlinks & non-dir files)."""
     if not str(out_dir).strip():
         raise ValidationError("--out-dir 不能为空")
     eff_cwd = Path(os.getcwd() if cwd is None else cwd)
     raw_p = Path(out_dir)
     abs_raw = raw_p if raw_p.is_absolute() else (eff_cwd / raw_p)
-    if abs_raw.is_symlink():
-        raise ValidationError(f"--out-dir 禁止指向符号链接：{out_dir}")
 
     with _patched_env(env):
         home_canon = _canonical_fs_path(active_loop_home())
 
-    _reject_loop_home_symlinks(abs_raw, home_canon, label="--out-dir")
-    resolved = _canonical_fs_path(abs_raw) if abs_raw.exists() else (_canonical_fs_path(abs_raw.parent) / abs_raw.name)
+    resolved = _resolve_and_check_no_loop_home_symlinks(
+        abs_raw, home_canon, label="--out-dir", require_directory_leaf=True
+    )
     if any(part.lower() == ".git" for part in resolved.parts):
         raise ValidationError(f"--out-dir 禁止指向 .git：{out_dir}")
     if _is_subpath(resolved, home_canon):
-        handoff_dir = home_canon / "handoff"
-        if handoff_dir.is_symlink():
-            raise ValidationError("<loop_home>/handoff 禁止为符号链接，拒绝写入 --out-dir")
-        handoff_canon = _canonical_fs_path(handoff_dir)
-        if not _is_subpath(handoff_canon, home_canon) or not _is_subpath(resolved, handoff_canon):
-            raise ValidationError(
-                f"<loop_home> 内的 --out-dir 仅允许位于 <loop_home>/handoff/ 下，收到：{out_dir}"
-            )
+        _assert_within_loop_handoff(
+            resolved, home_canon, label="--out-dir", allow_handoff_root=True, reject_hidden=False
+        )
     return resolved
 
 
@@ -762,17 +840,12 @@ def validate_redact_out_path(
     eff_cwd = Path(os.getcwd() if cwd is None else cwd)
     abs_raw = raw_p if raw_p.is_absolute() else (eff_cwd / raw_p)
 
-    # Reject symlink target directly before resolution
-    if abs_raw.is_symlink():
-        raise ValidationError(f"--out 禁止指向符号链接：{out_path}")
-
     with _patched_env(env):
         home_canon = _canonical_fs_path(active_loop_home())
 
-    _reject_loop_home_symlinks(abs_raw, home_canon, label="--out")
-
-    real_parent = _canonical_fs_path(abs_raw.parent)
-    real_target = real_parent / abs_raw.name
+    real_target = _resolve_and_check_no_loop_home_symlinks(
+        abs_raw, home_canon, label="--out", require_directory_leaf=False
+    )
     if real_target.exists() and real_target.is_dir():
         raise ValidationError(f"--out 目标不能是目录：{out_path}")
     if real_target.is_symlink():
@@ -800,17 +873,9 @@ def validate_redact_out_path(
 
     # 搭档 or outside_loop_home: strict whitelist inside <loop_home> -> ONLY <loop_home>/handoff/
     if in_loop_home:
-        handoff_dir = home_canon / "handoff"
-        if handoff_dir.is_symlink():
-            raise ValidationError("<loop_home>/handoff 禁止为符号链接，拒绝写入 --out")
-        handoff_canon = _canonical_fs_path(handoff_dir)
-        if not _is_subpath(handoff_canon, home_canon) or not _is_subpath(real_target, handoff_canon) or real_target == handoff_canon:
-            raise ValidationError(
-                "向 <loop_home> 内写脱敏草案仅允许写入 <loop_home>/handoff/ 子路径，禁止覆盖配置或运行态文件"
-            )
-        rel_parts = Path(canonicalize_posix_path(str(real_target))).relative_to(handoff_canon).parts
-        if _has_git_or_hidden_component(rel_parts, check_all_hidden=True):
-            raise ValidationError("--out 禁止写入 handoff 内的隐藏文件或 .git")
+        _assert_within_loop_handoff(
+            real_target, home_canon, label="--out", allow_handoff_root=False, reject_hidden=True
+        )
         return real_target
 
     return real_target
