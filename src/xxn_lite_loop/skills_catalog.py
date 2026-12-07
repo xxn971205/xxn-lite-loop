@@ -125,7 +125,7 @@ _METHOD_NON_SKILL_TOKENS: frozenset[str] = frozenset({
     "recommendation", "refs", "reviews", "stopped", "void",
 })
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
-_MD_REF_LINK_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?")
+_MD_REF_LINK_DEF_RE = re.compile(r"(?m)^ {0,3}\[[^\]]+\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s<>]+))")
 _REL_PATH_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])((?:\.\./|references/|scripts/|agents/)[A-Za-z0-9_./-]+)")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---", re.DOTALL)
 
@@ -235,32 +235,32 @@ def _iter_non_fenced_lines(text: str) -> list[str]:
     fence_len = 0
     for line in text.replace("\r\n", "\n").splitlines():
         if fence_char is None:
-            m = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
             if m:
-                fence_char, fence_len = m.group(1)[0], len(m.group(1))
-                continue
+                marker, info = m.group(1), m.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    fence_char, fence_len = marker[0], len(marker)
+                    continue
             lines.append(line)
         else:
             stripped = line.lstrip(" ")
-            if len(line) - len(stripped) <= 3 and stripped.startswith(fence_char * fence_len) and stripped.rstrip() == fence_char * len(stripped.rstrip()):
+            tail = stripped.rstrip(" \t")
+            if len(line) - len(stripped) <= 3 and tail.startswith(fence_char * fence_len) and tail == fence_char * len(tail):
                 fence_char, fence_len = None, 0
     return lines
 
 
 def _validate_skill_links(md_path: Path, skills_root: Path, text: str, label: str, errors: list[str]) -> None:
     targets: list[str] = []
-    non_fenced_lines = _iter_non_fenced_lines(text)
-    non_fenced_text = "\n".join(non_fenced_lines)
+    non_fenced_text = "\n".join(_iter_non_fenced_lines(text))
     for raw in _MD_LINK_RE.findall(non_fenced_text):
         cleaned = raw.strip().strip("<>").split("#", 1)[0]
         if cleaned and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned) and cleaned not in targets:
             targets.append(cleaned)
-    for line in non_fenced_lines:
-        ref_m = _MD_REF_LINK_DEF_RE.match(line)
-        if ref_m:
-            cleaned = ref_m.group(1).strip().strip("<>").split("#", 1)[0]
-            if cleaned and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned) and cleaned not in targets:
-                targets.append(cleaned)
+    for angled, bare in _MD_REF_LINK_DEF_RE.findall(non_fenced_text):
+        cleaned = (angled or bare).strip().split("#", 1)[0]
+        if cleaned and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned) and cleaned not in targets:
+            targets.append(cleaned)
     for raw in _REL_PATH_REF_RE.findall(non_fenced_text):
         cleaned = raw.rstrip(".,;:)`'\"").split("#", 1)[0]
         if cleaned and cleaned not in targets:

@@ -299,7 +299,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
             self.assertIn("new-unregistered", joined)
             self.assertIn("未在 SKILL_REGISTRY 登记", joined)
 
-        # 3. Standard Markdown reference-style link to a missing file must fail closure.
+        # 3. Standard Markdown reference-style link to a missing file must fail closure (single-line & multiline).
         with tempfile.TemporaryDirectory() as tmp:
             tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
             shutil.copytree(METHODS_REPO_DIR, tmp_methods)
@@ -311,6 +311,33 @@ class TestNegativeViolationDetection(unittest.TestCase):
             report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
             self.assertFalse(report.ok)
             self.assertTrue(any("does-not-exist.md" in e for e in report.errors), report.errors)
+
+        # 4. Multiline CommonMark link reference definition (target on next line) on create-verification-skill must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+            shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+            shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+            (tmp_skills / "create-verification-skill" / "SKILL.md").write_text(
+                "---\nname: create-verification-skill\n---\nSee [example][feature-map-example].\n\n"
+                "[feature-map-example]:\n  ./references/feature-map-example/READMEE.md\n",
+                encoding="utf-8",
+            )
+            report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
+            self.assertFalse(report.ok)
+            self.assertTrue(any("READMEE.md" in e for e in report.errors), report.errors)
+
+        # 5. Tab-indented triple backticks are NOT a CommonMark code fence; broken links after them must still fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+            shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+            shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+            (tmp_skills / "how" / "SKILL.md").write_text(
+                "---\nname: how\n---\n\t```bash\n\techo hi\n\nSee [broken](./missing-after-tab.md).\n",
+                encoding="utf-8",
+            )
+            report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
+            self.assertFalse(report.ok)
+            self.assertTrue(any("missing-after-tab.md" in e for e in report.errors), report.errors)
 
     def test_make_pr_easy_to_review_respects_loop_guard_boundaries(self) -> None:
         text = (SKILLS_REPO_DIR / "make-pr-easy-to-review" / "SKILL.md").read_text(encoding="utf-8")
