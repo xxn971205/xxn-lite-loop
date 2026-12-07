@@ -127,7 +127,7 @@ def probe_origin_remote(cwd: str | Path | None = None, *, runner: SubprocessRunn
     if remote is not None:
         return OriginProbeResult(status="ok", remote=remote)
     if stdout:
-        return OriginProbeResult(status="git_error", error=f"已检测到 git origin 远端，但无法解析其地址: {stdout!r}")
+        return OriginProbeResult(status="git_error", error="已检测到 git origin 远端，但无法解析其仓库地址（请检查 origin 配置或显式指定 --forge）")
     return OriginProbeResult(status="no_remote")
 
 
@@ -169,9 +169,33 @@ def _collect_doctor_summary(*, cfg_path: Path, config_explicit: bool, cwd: Path,
 
 def _collect_config_summary(
     *, resolved_home: str | None, resolved_repo_dir: Path | None, cfg_path: Path,
-    config_explicit: bool, env: Mapping[str, str],
+    config_explicit: bool, env: Mapping[str, str], runtime_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if config_explicit:
+    cfg_sources = runtime_config.get("config_sources") if (isinstance(runtime_config, Mapping) and isinstance(runtime_config.get("config_sources"), Mapping)) else None
+    if cfg_sources is not None:
+        exp_src = cfg_sources.get("explicit_config") if isinstance(cfg_sources.get("explicit_config"), Mapping) else {}
+        leg_src = cfg_sources.get("legacy_auto_json") if isinstance(cfg_sources.get("legacy_auto_json"), Mapping) else {}
+        exp_path = Path(str(exp_src["path"])) if (exp_src.get("applied") and exp_src.get("path")) else None
+        leg_path = Path(str(leg_src["path"])) if (leg_src.get("applied") and leg_src.get("path")) else None
+        if exp_path is not None:
+            layered = resolve_layered_config(
+                loop_home=resolved_home, repo_dir=resolved_repo_dir,
+                explicit_config_path=exp_path, include_hints=True, env=env,
+            )
+        else:
+            try:
+                layered = resolve_layered_config(
+                    loop_home=resolved_home, repo_dir=resolved_repo_dir,
+                    legacy_auto_path=leg_path, discover_legacy_home_json=False, include_hints=True, env=env,
+                )
+            except (ValidationError, ValueError, OSError) as exc:
+                return {
+                    "ok": False, "error": str(exc), "loop_home": resolved_home,
+                    "repo_dir": str(resolved_repo_dir) if resolved_repo_dir is not None else None,
+                    "has_personal_preferences": False, "has_repo_preferences": False,
+                    "conflicts": [], "hints_count": 0, "hints_errors": [],
+                }
+    elif config_explicit:
         layered = resolve_layered_config(
             loop_home=resolved_home, repo_dir=resolved_repo_dir,
             explicit_config_path=cfg_path, include_hints=True, env=env,
@@ -615,6 +639,7 @@ def run_help(
         cfg_path=cfg_path,
         config_explicit=(cfg_flag_explicit if skill_only_mode else config_explicit),
         env=eff_env,
+        runtime_config=runtime_config,
     )
 
     buckets = _classify_issues(status_payload)

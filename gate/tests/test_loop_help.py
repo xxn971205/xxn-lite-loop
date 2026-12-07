@@ -603,6 +603,72 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertIn("已结束", p_en["plain_summary"])
             self.assertTrue(any(ref_e in r["situation"] for r in p_en["recommendations"]))
 
+    def test_r2_regressions_no_credential_leak_and_default_fake_config_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            home.mkdir()
+            env_base = {"XXN_LOOP_HOME": str(home)}
+
+            # R2 B1: unparseable origin URL with embedded credentials must NOT leak secret to stderr/stdout.
+            work_cred = root / "cred-repo"
+            work_cred.mkdir()
+            secret_token = "ghp_secret_test_token_987654321"
+
+            def _cred_url_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"https://alice:{secret_token}@code.example.com/single-segment.git\n", stderr=""
+                )
+
+            with mock.patch("xxn_lite_loop.loop_help.subprocess.run", side_effect=_cred_url_runner):
+                rc_c, out_c, err_c = _run_loop_cli(["help", "--json"], cwd=work_cred, env_overrides=env_base)
+            self.assertEqual(rc_c, 1)
+            self.assertNotIn(secret_token, err_c)
+            self.assertNotIn(secret_token, out_c)
+            self.assertNotIn("https://alice:", err_c)
+            self.assertIn("无法解析", err_c)
+
+            # R2 B2: default cwd `.fake-forge.json` + `.loop-config.json` (prod_verify=true) + cross-repo B (review_limit=9)
+            # must produce identical config_summary & runtime config.
+            repo_a = root / "repo-a-default"
+            repo_b = root / "repo-b-default"
+            (repo_a / ".xxn-loop").mkdir(parents=True)
+            (repo_b / ".xxn-loop").mkdir(parents=True)
+            (repo_a / ".xxn-loop" / "preferences.yaml").write_text("review_limit: 4\n", encoding="utf-8")
+            (repo_b / ".xxn-loop" / "preferences.yaml").write_text("review_limit: 9\n", encoding="utf-8")
+
+            (repo_a / ".loop-config.json").write_text(
+                json.dumps(
+                    {
+                        "owner": "alice",
+                        "repos": ["team/A", "team/B"],
+                        "prod_verify": True,
+                        "repo_dirs": {"team/A": str(repo_a), "team/B": str(repo_b)},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            ff = FakeForge(repo_a / ".fake-forge.json")
+            iss_b = ff.create_issue("team/B", "默认Fake跨仓需求", "# 设计", "alice", labels=["loop"])
+            ref_b = iss_b["ref"]
+            _seed_record(ff, ref_b, "alice", {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:00:00+08:00", "source": "口头", "repos": ["team/B"], "title": "默认Fake跨仓需求",
+            })
+
+            rc_def, out_def, err_def = _run_loop_cli(
+                ["help", "--issue", ref_b, "--json"],
+                cwd=repo_a,
+                env_overrides=env_base,
+            )
+            self.assertEqual(rc_def, 0, err_def)
+            p_def = json.loads(out_def)
+            eff = p_def["config_summary"]["effective_summary"]
+            self.assertEqual(eff["review_limit"], 9)
+            self.assertTrue(eff["prod_verify"])
+            self.assertEqual(Path(p_def["config_summary"]["repo_dir"]).resolve(), repo_b.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
