@@ -357,6 +357,93 @@ class TestGuardFollowDualPlatformShellsAndRoles(unittest.TestCase):
                 ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=shell)
                 self.assertFalse(ok, f"shell={shell} cmd={cmd!r} unexpectedly allowed")
 
+    def test_single_ampersand_command_separator_blocked_across_shells(self) -> None:
+        blocked = (
+            ("cmd", "git status & git push"),
+            ("cmd", "git status&git push"),
+            ("cmd", "git status 2>&1 & git push"),
+            ("cmd", "git status ^^& git push"),
+            ("cmd", 'echo ^" & git push'),
+            ("cmd", "echo ^>& git push"),
+            ("cmd", "(git push & echo ok)"),
+            ("auto", 'cmd /c "git status & git push"'),
+            ("powershell", 'cmd /c "kubectl get pods & kubectl delete pod p"'),
+            ("cmd", 'cmd /c "docker ps & docker rm api"'),
+            ("posix", "git status & git push"),
+            ("posix", "(git push & wait)"),
+            ("auto", "(git push & wait)"),
+            ("posix", "(wait & git push)"),
+            ("posix", "(cat <<EOF\n(\n$(git push)\nEOF\n)"),
+            ("posix", r"echo \>& git push"),
+            ("posix", 'bash -lc "kubectl get pods & kubectl apply -f x.yaml"'),
+            ("auto", "git show HEAD^& git push"),
+            ("powershell", "git status & git push"),
+            ("powershell", "& $cmd pr merge 1"),
+            ("auto", "& $cmd pr merge 1"),
+            ("posix", "git status &>/tmp/out.txt"),
+            ("posix", "git status &>>/tmp/out.txt"),
+        )
+        allowed = (
+            ("cmd", "git status 2>&1"),
+            ("cmd", "echo ^& git push"),
+            ("cmd", 'echo ^" & echo ^"'),
+            ("cmd", 'curl "https://example.invalid/?a=1&b=2"'),
+            ("posix", "git status 2>&1"),
+            ("posix", "(git status & wait)"),
+            ("auto", "(git status & wait)"),
+            ("posix", "(wait & git status)"),
+            ("posix", "(echo ok & wait # don't exit early\n)"),
+            ("posix", "(echo ok # comment with (\n)"),
+            ("posix", "(cat <<'EOF'\n(unmatched paren & don't quote\nEOF\n)"),
+            ("posix", "git status &>/dev/null"),
+            ("posix", 'curl "https://example.invalid/?a=1&b=2"'),
+            ("powershell", "git status 2>&1"),
+        )
+        for shell, cmd in blocked:
+            with self.subTest(blocked=(shell, cmd)):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=shell)
+                self.assertFalse(ok, f"shell={shell} cmd={cmd!r} unexpectedly allowed")
+        for shell, cmd in allowed:
+            with self.subTest(allowed=(shell, cmd)):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=shell)
+                self.assertTrue(ok, f"shell={shell} cmd={cmd!r} blocked: {reason}")
+
+    def test_posix_background_cd_does_not_change_following_command_cwd(self) -> None:
+        from xxn_lite_loop.guard_git import GitContext
+
+        seen_cwds: list[str | None] = []
+
+        def _resolver(cwd: str | None, _git_dir: str | None, _remote_hint: str | None) -> GitContext:
+            seen_cwds.append(cwd)
+            return GitContext(
+                is_git_repo=True,
+                current_branch="main",
+                default_branch="main",
+            )
+
+        ok, _reason, _hint = evaluate_guard_command(
+            "cd /tmp & git push origin main",
+            role="阶段",
+            shell="posix",
+            cwd="/repo/worktree",
+            session_root="/repo/worktree",
+            git_context_resolver=_resolver,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(seen_cwds, ["/repo/worktree"])
+
+        seen_cwds.clear()
+        ok_cmd, _r2, _h2 = evaluate_guard_command(
+            "cd /tmp & git push origin main",
+            role="阶段",
+            shell="cmd",
+            cwd="/repo/worktree",
+            session_root="/repo/worktree",
+            git_context_resolver=_resolver,
+        )
+        self.assertFalse(ok_cmd)
+        self.assertEqual(seen_cwds, ["/tmp"])
+
     def test_non_follow_stage_role_unaffected_by_follow_restrictions(self) -> None:
         stage_allowed = (
             "kubectl apply -f deploy.yaml",

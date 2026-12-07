@@ -115,6 +115,8 @@ def step_shell_atom(
         return i + 2, None, text[i + 1]
     if dialect.backtick_escape and ch == "`" and i + 1 < n:
         return i + 2, None, text[i + 1]
+    if dialect.name == "cmd" and ch == "^" and i + 1 < n and text[i + 1] != "\n":
+        return i + 2, None, text[i + 1]
     if allow_quote_open and ch in dialect.quote_chars:
         return i + 1, ch, ""
     return None
@@ -127,25 +129,61 @@ def _scan_paren_body(text: str, start: int, shell: str | ShellDialect = "auto", 
     d = get_shell_dialect(shell)
     depth = 1
     quote: str | None = None
+    pending_heredocs: list[tuple[str, bool]] = []
     i, n = start, len(text)
+    word_start = start
     while i < n:
-        if quote == '"' and text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+        ch = text[i]
+        if quote == '"' and ch == "$" and i + 1 < n and text[i + 1] == "(":
             nested_end = _scan_paren_body(text, i + 2, d, _depth=_depth + 1)
             if nested_end is None:
                 return None
             i = nested_end + 1
             continue
-        if quote == '"' and d.backtick_subst and text[i] == "`":
+        if quote == '"' and d.backtick_subst and ch == "`":
             parsed = _scan_backtick_body(text, i + 1, in_double_quotes=True)
             if parsed is None:
                 return None
             i = parsed[1] + 1
             continue
-        stepped = step_shell_atom(text, i, quote, d)
+        stepped = step_shell_atom(text, i, quote, d, word_start=word_start)
         if stepped is not None:
             i, quote, _ = stepped
             continue
-        ch = text[i]
+        if ch == "#" and d.hash_comment and i == word_start:
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if d.heredoc and ch == "<" and i + 1 < n and text[i + 1] == "<":
+            if i + 2 < n and text[i + 2] == "<":
+                i += 3
+                continue
+            strip_tabs = i + 2 < n and text[i + 2] == "-"
+            parsed_hd = _parse_heredoc_delim(text, i + (3 if strip_tabs else 2))
+            if parsed_hd is not None:
+                delim, _is_quoted, end_pos = parsed_hd
+                pending_heredocs.append((delim, strip_tabs))
+                i = end_pos
+                word_start = i
+                continue
+        if ch == "\n":
+            i += 1
+            if pending_heredocs:
+                for delim, strip_tabs in pending_heredocs:
+                    closed_hd = False
+                    while i < n:
+                        nl = text.find("\n", i)
+                        raw_line = text[i:] if nl < 0 else text[i:nl]
+                        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                        i = n if nl < 0 else nl + 1
+                        if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            closed_hd = True
+                            break
+                    if not closed_hd:
+                        return None
+                pending_heredocs.clear()
+            word_start = i
+            continue
         if ch == "(":
             depth += 1
         elif ch == ")":
@@ -153,6 +191,8 @@ def _scan_paren_body(text: str, start: int, shell: str | ShellDialect = "auto", 
             if depth == 0:
                 return i
         i += 1
+        if ch in _SHELL_WORD_BREAKS:
+            word_start = i
     return None
 
 
@@ -217,17 +257,17 @@ def _scan_backtick_body(text: str, start: int, *, in_double_quotes: bool) -> tup
     return None
 
 
-def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
-    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`, `>|`, line continuations, and here-docs)."""
+def _split_shell_segments_with_seps(cmd_text: str, shell: str = "auto") -> list[tuple[str, str]]:
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, `&`, and newlines, returning `(segment, trailing_sep)` pairs."""
     d = get_shell_dialect(shell)
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
-    segments: list[str] = []
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
 
-    def _flush() -> None:
+    def _flush(sep: str = "") -> None:
         seg = "".join(buf).strip()
         if seg:
-            segments.append(seg)
+            segments.append((seg, sep))
         buf.clear()
 
     in_quote: str | None = None
@@ -269,6 +309,14 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             buf.append(normalized[i : parsed[1] + 1])
             i = parsed[1] + 1
             continue
+        if in_quote is None and ch == "(" and not "".join(buf).strip():
+            end = _scan_paren_body(normalized, i + 1, d)
+            if end is None:
+                raise ShellSyntaxAmbiguousError("未闭合的括号命令组")
+            buf.append(normalized[i : end + 1])
+            i = end + 1
+            word_start = i
+            continue
         stepped = step_shell_atom(normalized, i, in_quote, d, word_start=word_start)
         if stepped is not None:
             next_i, in_quote, _ = stepped
@@ -298,7 +346,7 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             word_start = i
             continue
         if ch in (";", "\n"):
-            _flush()
+            _flush(ch)
             i += 1
             if ch == "\n" and pending_heredocs:
                 for delim, strip_tabs, is_quoted in pending_heredocs:
@@ -319,18 +367,39 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
                             "\n".join(body_lines), "posix", ignore_outer_quotes=True
                         ):
                             if inner.strip():
-                                segments.append(inner.strip())
+                                segments.append((inner.strip(), ""))
                 pending_heredocs.clear()
             word_start = i
             continue
-        if ch == "&" and i + 1 < n and normalized[i + 1] == "&":
-            _flush()
-            i += 2
+        if ch == "&":
+            if i + 1 < n and normalized[i + 1] == "&":
+                _flush("&&")
+                i += 2
+                word_start = i
+                continue
+            if d.name in {"posix", "auto"} and i + 1 < n and normalized[i + 1] == ">":
+                step = 3 if (i + 2 < n and normalized[i + 2] == ">") else 2
+                buf.append(normalized[i : i + step])
+                i += step
+                word_start = i
+                continue
+            if buf and buf[-1] in (">", "<"):
+                buf.append(ch)
+                i += 1
+                continue
+            if d.name in {"powershell", "auto"} and not "".join(buf).strip():
+                buf.append(ch)
+                i += 1
+                word_start = i
+                continue
+            _flush("&")
+            i += 1
             word_start = i
             continue
         if ch == "|":
-            _flush()
-            i += 2 if (i + 1 < n and normalized[i + 1] == "|") else 1
+            is_or = i + 1 < n and normalized[i + 1] == "|"
+            _flush("||" if is_or else "|")
+            i += 2 if is_or else 1
             word_start = i
             continue
         buf.append(ch)
@@ -341,8 +410,13 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
         raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
     if pending_heredocs:
         raise ShellSyntaxAmbiguousError(f"未闭合的 heredoc（缺少结束标记 {pending_heredocs[0][0]}）")
-    _flush()
+    _flush("")
     return segments
+
+
+def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, `&`, and newlines."""
+    return [seg for seg, _sep in _split_shell_segments_with_seps(cmd_text, shell=shell)]
 
 
 def extract_command_substitutions(

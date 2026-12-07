@@ -34,9 +34,11 @@ from .guard_shell import (
     _deescape_shell_text,
     _normalize_exe_name,
     _split_shell_segments,
+    _split_shell_segments_with_seps,
     _tokenize_segment,
     extract_command_substitutions,
     find_python_loop_sub_idx,
+    get_shell_dialect,
     is_balanced_outer_parens,
     is_python_exe,
     parse_start_process,
@@ -651,7 +653,14 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
 
     cur_ctx = ctx
     try:
-        for raw_seg in _split_shell_segments(cmd_text, shell=cur_ctx.shell):
+        for raw_seg, trailing_sep in _split_shell_segments_with_seps(cmd_text, shell=cur_ctx.shell):
+            stripped_raw = raw_seg.strip()
+            if is_balanced_outer_parens(stripped_raw, cur_ctx.shell):
+                ok, reason, hint = _evaluate_command(stripped_raw[1:-1].strip(), cur_ctx.next())
+                if not ok:
+                    return False, reason, hint
+                continue
+
             for inner in extract_command_substitutions(raw_seg, cur_ctx.shell):
                 ok, reason, hint = _evaluate_command(inner, cur_ctx.next())
                 if not ok:
@@ -691,9 +700,10 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
                 continue
 
             if _normalize_exe_name(tokens[0]) in {"cd", "set-location", "sl", "pushd"}:
-                target = next((t for t in tokens[1:] if not t.startswith("-")), None)
-                if target:
-                    cur_ctx = cur_ctx.next(cwd=resolve_relative_dir(cur_ctx.cwd, target), inc_depth=False)
+                if not (trailing_sep == "&" and get_shell_dialect(cur_ctx.shell).name != "cmd"):
+                    target = next((t for t in tokens[1:] if not t.startswith("-")), None)
+                    if target:
+                        cur_ctx = cur_ctx.next(cwd=resolve_relative_dir(cur_ctx.cwd, target), inc_depth=False)
                 continue
 
             ok, reason, hint = _evaluate_tokens(tokens, cur_ctx)
