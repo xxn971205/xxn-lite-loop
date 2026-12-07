@@ -32,7 +32,7 @@ class _TrackExplicitAction(argparse.Action):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="loop", description="xxn-lite-loop CLI")
+    p = argparse.ArgumentParser(prog="loop", description="xxn-lite-loop CLI", allow_abbrev=False)
     p.set_defaults(_store_explicit=False, _config_explicit=False)
     p.add_argument(
         "--forge",
@@ -266,6 +266,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_hlp.add_argument("--repo-dir", dest="repo_dir")
     p_hlp.add_argument("--json", action="store_true")
 
+    p_ret = sub.add_parser("retro", allow_abbrev=False)
+    ret_sub = p_ret.add_subparsers(dest="retro_action", required=True)
+
+    p_rmet = ret_sub.add_parser("metrics", allow_abbrev=False)
+    p_rmet.add_argument("--issue", action="append", default=[])
+    p_rmet.add_argument("--all-ended", dest="all_ended", action="store_true")
+    p_rmet.add_argument("--repo-dir", dest="repo_dirs", action="append", default=[])
+    p_rmet.add_argument("--json", action="store_true")
+
+    p_rval = ret_sub.add_parser("validate", allow_abbrev=False)
+    p_rval.add_argument("--file", required=True)
+    p_rval.add_argument("--json", action="store_true")
+
+    p_rred = ret_sub.add_parser("redact", allow_abbrev=False)
+    p_rred.add_argument("--file", required=True)
+    p_rred.add_argument("--issue", action="append", default=[])
+    p_rred.add_argument("--redact-config", dest="redact_config", action="append", default=[])
+    p_rred.add_argument("--repo-dir", dest="repo_dirs", action="append", default=[])
+    p_rred.add_argument("--check", action="store_true")
+    p_rred.add_argument("--out")
+    p_rred.add_argument("--json", action="store_true")
+
+    p_rapp = ret_sub.add_parser("apply", allow_abbrev=False)
+    p_rapp.add_argument("--plan", required=True)
+    p_rapp.add_argument("--approval", required=True)
+    p_rapp.add_argument("--issue", action="append", default=[])
+    p_rapp.add_argument("--redact-config", dest="redact_config", action="append", default=[])
+    p_rapp.add_argument("--repo-dir", dest="repo_dirs", action="append", default=[])
+    p_rapp.add_argument("--loop-repo", dest="loop_repo")
+    p_rapp.add_argument("--out-dir", dest="out_dir")
+    p_rapp.add_argument("--dry-run", dest="dry_run", action="store_true")
+    p_rapp.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -323,12 +356,18 @@ def main(argv: list[str] | None = None) -> int:
 
     from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
     from .forge_factory import build_cli_runtime
+    from .retro_redact import RedactionBlockedError
     from .schema import ValidationError
     from .store import FakeForge
     from .write_log import WriteLogCorruptedError
     from .write_ops import CommitStageError, load_config
 
     try:
+        if args.cmd == "retro":
+            from .commands_retro import cmd_retro
+
+            return cmd_retro(args)
+
         runtime = build_cli_runtime(args, fake_forge_cls=FakeForge, config_loader=load_config)
         config = runtime.config
         forge = runtime.forge
@@ -413,6 +452,17 @@ def main(argv: list[str] | None = None) -> int:
         print(payload_json, file=sys.stderr)
         print(payload_json)
         return exc.exit_code
+    except RedactionBlockedError as exc:
+        payload = {
+            "ok": False,
+            "status": "脱敏阻断",
+            "exit_code": 2,
+            "error": str(exc),
+            "violations": list(exc.violations),
+        }
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(json.dumps(payload, ensure_ascii=False))
+        return 2
     except (ForgeNetworkError, ForgeRateLimitError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 3
