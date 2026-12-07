@@ -17,6 +17,7 @@ import contextlib
 import copy
 import ctypes
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -219,6 +220,26 @@ def _inject_thread_exception(thread_id: int | None, exc_type: type[BaseException
         pass
 
 
+def _stop_scenario_subprocesses(processes: list[subprocess.Popen[Any]]) -> None:
+    for proc in processes:
+        if os.name == "nt":
+            if proc.poll() is None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.25, check=False,
+                    )
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+        else:
+            # A descendant may still be in the group after the leader exits.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+    for proc in processes:
+        proc.wait(timeout=0.2)
+
+
 def run_scenario_with_budget(
     sid: str,
     fn: Any,
@@ -249,11 +270,10 @@ def run_scenario_with_budget(
     )
     prev_handler: Any = None
     t0 = time.perf_counter()
+    hard_fuse_message = f"Scenario {sid} interrupted by wall-clock hard fuse ({hard_ms:.0f}ms, scale={scale:g})"
 
     def _on_alarm(_signum: int, _frame: Any) -> None:
-        raise ScenarioBudgetError(
-            f"Scenario {sid} interrupted by wall-clock hard fuse ({hard_ms:.0f}ms, scale={scale:g})"
-        )
+        raise ScenarioBudgetError(hard_fuse_message)
 
     with worker.budget_scope(sid, max_calls=cli_limit, deadline_monotonic=deadline), _track_inprocess_cli_calls(worker):
         if use_posix_timer:
@@ -274,14 +294,59 @@ def run_scenario_with_budget(
                     err_box.append(exc)
 
             runner = threading.Thread(target=_run_target, name=f"scenario-{sid}", daemon=True)
-            runner.start()
-            runner.join(timeout=hard_s)
-            if runner.is_alive():
-                worker.abort_active()
-                _inject_thread_exception(runner.ident, ScenarioBudgetError)
-                raise ScenarioBudgetError(
-                    f"Scenario {sid} interrupted by wall-clock hard fuse ({hard_ms:.0f}ms, scale={scale:g})"
-                )
+            processes: list[subprocess.Popen[Any]] = []
+            launch_lock = threading.Lock()
+            timed_out = False
+            popen_init = subprocess.Popen.__init__
+            popen_signature = inspect.signature(popen_init)
+
+            def _init_scenario_popen(proc: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
+                if threading.current_thread() is not runner:
+                    popen_init(proc, *args, **kwargs)
+                    return
+                # Skip stdlib wrappers such as subprocess.run to find the launch owner.
+                caller = sys._getframe(1)
+                while caller.f_globals is vars(subprocess) and caller.f_back is not None:
+                    caller = caller.f_back
+                if caller.f_globals.get("__name__") == RotatingCliWorker.__module__:
+                    popen_init(proc, *args, **kwargs)
+                    return
+
+                with launch_lock:
+                    if timed_out:
+                        raise ScenarioBudgetError(hard_fuse_message)
+                    launch = popen_signature.bind(proc, *args, **kwargs)
+                    if os.name == "nt":
+                        flags = launch.arguments.get("creationflags", 0)
+                        launch.arguments["creationflags"] = flags | subprocess.CREATE_NEW_PROCESS_GROUP
+                    else:
+                        launch.arguments["start_new_session"] = True
+                        launch.arguments["process_group"] = None
+                    popen_init(*launch.args, **launch.kwargs)
+                    processes.append(proc)
+
+            # Keep Popen's type intact for unrelated threads and existing instances.
+            subprocess.Popen.__init__ = _init_scenario_popen
+            try:
+                runner.start()
+                runner.join(timeout=hard_s)
+                if runner.is_alive():
+                    # An in-progress launch must register before cleanup can take ownership.
+                    with launch_lock:
+                        timed_out = True
+                    try:
+                        _stop_scenario_subprocesses(processes)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        raise ScenarioBudgetError(f"{hard_fuse_message}; subprocess cleanup failed: {exc}") from exc
+                    finally:
+                        worker.abort_active()
+                        _inject_thread_exception(runner.ident, ScenarioBudgetError)
+                        runner.join(timeout=0.2)
+                    raise ScenarioBudgetError(hard_fuse_message)
+                _stop_scenario_subprocesses([proc for proc in processes if proc.poll() is None])
+            finally:
+                subprocess.Popen.__init__ = popen_init
+                processes.clear()
             if err_box:
                 raise err_box[0]
 

@@ -48,6 +48,17 @@ _SUBPROCESS_EXEC_FUNCS: frozenset[str] = frozenset({"run", "Popen", "call", "che
 def find_untracked_cli_subprocesses(source: str, filename: str) -> list[str]:
     """AST guard: forbid scenario modules from bypassing RotatingCliWorker or in-process CLI call tracking."""
     tree = ast.parse(source, filename=filename)
+    allowed_bins = _ALLOWED_RAW_SUBPROCESS_BINS
+    if filename == "run_scenarios.py":
+        allowed_bins = allowed_bins | {"taskkill"}  # Windows hard-fuse cleanup in the harness.
+    subprocess_aliases = {"subprocess"}
+    subprocess_aliases.update(
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "subprocess"
+    )
     bad: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -63,7 +74,7 @@ def find_untracked_cli_subprocesses(source: str, filename: str) -> list[str]:
         is_subproc = (
             isinstance(func, ast.Attribute)
             and isinstance(func.value, ast.Name)
-            and func.value.id == "subprocess"
+            and func.value.id in subprocess_aliases
             and func.attr in _SUBPROCESS_EXEC_FUNCS
         )
         if not is_subproc:
@@ -74,9 +85,11 @@ def find_untracked_cli_subprocesses(source: str, filename: str) -> list[str]:
             head = first_arg.elts[0]
             if isinstance(head, ast.Constant) and isinstance(head.value, str):
                 bin_name = head.value
-        if bin_name not in _ALLOWED_RAW_SUBPROCESS_BINS:
+        if bin_name not in allowed_bins:
             bad.append(f"{filename}:{node.lineno} subprocess.{func.attr}({bin_name!r})")
     return bad
+
+
 def find_alias_shell_scenarios(source: str, filename: str) -> list[str]:
     """Detect 1-line alias shell `def scenario_*` functions that merely forward to another `scenario_*`."""
     tree = ast.parse(source, filename=filename)
@@ -244,6 +257,12 @@ class TestScenarioBudgetGuard(unittest.TestCase):
             len(find_untracked_cli_subprocesses('subprocess.run([sys.executable, "-m", "xxn_lite_loop"])', "bad.py")),
             1,
         )
+        self.assertEqual(
+            find_untracked_cli_subprocesses(
+                'import subprocess as sp\nsp.run([sys.executable, "-m", "xxn_lite_loop"])', "bad.py"
+            ),
+            ["bad.py:2 subprocess.run(None)"],
+        )
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, RotatingCliWorker() as worker:
             h = run_scenarios.Harness(Path(td), scenario_id="FORGED-BUDGET", cli_worker=worker)
@@ -329,6 +348,62 @@ class TestScenarioBudgetGuard(unittest.TestCase):
                         700.0,
                         f"Hung scenario ({label}, force_thread={force_thread}) was not interrupted promptly ({elapsed_ms:.1f}ms)",
                     )
+
+    def test_hard_fuse_prevents_subprocess_from_recreating_cleaned_workspace(self) -> None:
+        write_later = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "if sys.argv[2]:\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "time.sleep(0.45)\n"
+            "marker = Path(sys.argv[1])\n"
+            "marker.parent.mkdir(parents=True, exist_ok=True)\n"
+            "marker.write_text('late write', encoding='utf-8')\n"
+        )
+        run_writer = (
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "with subprocess.Popen(sys.argv[2:]) as child:\n"
+            "    Path(sys.argv[1]).touch()\n"
+            "    child.wait()\n"
+        )
+        for force_thread in (False, True):
+            with (
+                self.subTest(force_thread=force_thread),
+                tempfile.TemporaryDirectory() as outer,
+                RotatingCliWorker() as worker,
+            ):
+                started = Path(outer) / "started"
+                with tempfile.TemporaryDirectory(dir=outer) as td:
+                    workspace = Path(td)
+                    marker = workspace / ".git" / "HEAD"
+                    h = run_scenarios.Harness(workspace, scenario_id="FORGED-DELAYED-WRITE", cli_worker=worker)
+                    command = [sys.executable, "-c", write_later, str(marker), "" if force_thread else str(started)]
+                    if force_thread:
+                        # The fallback must kill the writer even when it is a grandchild.
+                        command = [sys.executable, "-c", run_writer, str(started), *command]
+
+                    def _block_on_writer(_h: run_scenarios.Harness) -> None:
+                        subprocess.run(command, check=True)
+
+                    popen_init = subprocess.Popen.__init__
+                    t0 = time.perf_counter()
+                    with self.assertRaises(run_scenarios.ScenarioBudgetError):
+                        run_scenarios.run_scenario_with_budget(
+                            "FORGED-DELAYED-WRITE",
+                            _block_on_writer,
+                            h,
+                            worker=worker,
+                            hard_fuse_ms=120.0,
+                            _force_thread_interrupt=force_thread,
+                        )
+                    elapsed = time.perf_counter() - t0
+                time.sleep(0.55)
+                self.assertTrue(started.is_file(), "The timed-out process must have launched the delayed write")
+                self.assertFalse(marker.exists(), "The timed-out process wrote after workspace cleanup")
+                self.assertFalse(workspace.exists(), "The timed-out process recreated the workspace")
+                self.assertLess(elapsed, 0.35, f"Hard fuse took {elapsed * 1000:.1f}ms")
+                self.assertIs(subprocess.Popen.__init__, popen_init)
 
 
 if __name__ == "__main__":
