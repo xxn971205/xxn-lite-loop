@@ -37,6 +37,7 @@ from gate.scenarios.run_scenarios import (
     _snapshot_write_log,
 )
 from xxn_lite_loop import loop as loop_cli
+from xxn_lite_loop.config_schema import parse_preferences_yaml
 from xxn_lite_loop.forge import ForgeNetworkError
 from xxn_lite_loop.forge_factory import MultiRepoForge, RepoTargetConfig
 from xxn_lite_loop.forge_gitlab import GitLabForge
@@ -50,6 +51,15 @@ def _init_git_repo(path: Path, slug: str, host: str = "fake.local") -> Path:
     subprocess.run(["git", "init", "-q", str(path)], check=True)
     subprocess.run(["git", "-C", str(path), "remote", "add", "origin", f"https://{host}/{slug}.git"], check=True)
     return path
+
+
+def _all_store_issues(forge: FakeForge) -> dict[str, dict[str, Any]]:
+    forge.reload()
+    out: dict[str, dict[str, Any]] = {}
+    for repo_name, repo_obj in (forge.data.get("repos") or {}).items():
+        for num, iss_obj in (repo_obj.get("issues") or {}).items():
+            out[f"{repo_name}#{num}"] = iss_obj
+    return out
 
 
 def _snapshot_file_sha(path: Path) -> str | None:
@@ -710,7 +720,7 @@ def scenario_req7_retro_2(h: Harness) -> None:
         pass
 
     # 7) Selective 3-destination compliant batch execution + exact value/zero-skip checks + `Harness.next` verification
-    pre_all_issue_refs = set((h.forge.data.get("repos") or {}).get(REPO, {}).get("issues", {}).keys())
+    pre_all_issues = _all_store_issues(h.forge)
     p_all, a_all = _make_plan_and_approval(
         "p2-all", [ref],
         [dict(item_per), item_eng, item_new, item_bpr, item_loop, item_skip],
@@ -735,17 +745,24 @@ def scenario_req7_retro_2(h: Harness) -> None:
     by_id = {r["id"]: r for r in res_all["results"]}
     assert by_id["R-PER"]["execution_status"] == "applied"
     pref_text = (h.loop_home / "preferences.yaml").read_text(encoding="utf-8")
-    assert "合并进基线: 关" in pref_text, f"preferences.yaml corrupted by tamper test: {pref_text!r}"
+    parsed_pref = parse_preferences_yaml(pref_text, scope="personal", source_label="REQ7-RETRO-2:preferences.yaml")
+    assert parsed_pref["confirm"]["合并进基线"] == "关", (
+        f"preferences.yaml confirm.合并进基线 corrupted: {parsed_pref!r}"
+    )
     assert by_id["R-ENG"]["execution_status"] == "applied"
     assert by_id["R-NEW"]["execution_status"] == "applied"
     assert by_id["R-BPR"]["execution_status"] == "prepared_bundle"
     assert by_id["R-LOOP"]["execution_status"] == "prepared_bundle"
     assert "audit_map" not in json.loads(Path(by_id["R-LOOP"]["bundle_path"]).read_text(encoding="utf-8"))
-    # Strict unchecked-item zero-write check across ALL issues in store
-    all_issues_map = (h.forge.data.get("repos") or {}).get(REPO, {}).get("issues", {})
-    created_nums = set(all_issues_map.keys()) - pre_all_issue_refs
-    assert len(created_nums) == 2, f"expected exactly 2 created issues (R-ENG + R-NEW), got {created_nums}"
-    assert all(iss_obj.get("title") != "绝对不应创建" for iss_obj in all_issues_map.values()), "unchecked R-SKIP leaked into store"
+    # Strict unchecked-item zero-write check across ALL repos in store
+    post_all_issues = _all_store_issues(h.forge)
+    created_refs = set(post_all_issues.keys()) - set(pre_all_issues.keys())
+    assert created_refs == {by_id["R-ENG"]["issue"], by_id["R-NEW"]["issue"]}, (
+        f"expected exact created issue refs {{R-ENG, R-NEW}}, got {created_refs}"
+    )
+    assert all(
+        iss_obj.get("title") != "绝对不应创建" for iss_obj in post_all_issues.values()
+    ), "unchecked R-SKIP leaked into store"
 
     # Verify the newly created `new_loop_demand` issue enters real `loop next` & passes `check_after_next` (invoked by Harness.next)
     new_issue_ref = by_id["R-NEW"]["issue"]

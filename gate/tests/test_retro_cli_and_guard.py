@@ -337,6 +337,23 @@ class TestRetroCliCommands(unittest.TestCase):
             self.assertEqual(rc_case_app, 0)
             self.assertTrue(json.loads(out_case_app)["preflight_ok"])
 
+            # 5) R2 regression: malformed non-list `source_issues: 1` fails cleanly with rc=1 ValidationError (no TypeError)
+            bad_src_plan_f = root / "bad_src_plan.json"
+            bad_src_plan_f.write_text(
+                json.dumps({"v": 1, "plan_id": "p-bad-src", "source_issues": 1, "summary": "s", "repeated_noncompliance": [], "items": []}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rc_bad_src, _, err_bad_src = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(bad_src_plan_f), "--approval", str(app_f),
+                    "--dry-run", "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_bad_src, 1)
+            self.assertIn("source_issues", err_bad_src)
+
 
 if __name__ == "__main__":
     unittest.main()

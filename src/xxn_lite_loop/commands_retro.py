@@ -380,10 +380,12 @@ def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argp
     cli_issues = _clean_issue_args(getattr(args, "issue", None))
     raw_repo_dirs = list(getattr(args, "repo_dirs", None) or [])
     expected_repos: list[str] = []
-    for r in rt.config.get("repos") or ():
+    raw_cfg_repos = rt.config.get("repos") if isinstance(rt.config, dict) else None
+    for r in raw_cfg_repos if isinstance(raw_cfg_repos, list) else ():
         if isinstance(r, str) and r.strip():
             expected_repos.append(r.strip())
-    for src in (plan.get("source_issues") or ()) if isinstance(plan, dict) else ():
+    raw_src_issues = plan.get("source_issues") if isinstance(plan, dict) else None
+    for src in raw_src_issues if isinstance(raw_src_issues, list) else ():
         if isinstance(src, str) and "#" in src:
             expected_repos.append(src.rsplit("#", 1)[0].strip())
     for src in cli_issues:
