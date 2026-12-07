@@ -197,7 +197,7 @@ def cmd_merge(
         )
         if clear_pending:
             pending_store.clear(target_issue_ref, target_ua_key)
-        sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner)
+        sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, write_log=wl_store)
         out_fail: dict[str, Any] = {
             "status": res["status"],
             "merged": False,
@@ -320,7 +320,7 @@ def cmd_merge(
                                 recovery=f"修复本机磁盘/权限后核对平台 PR {pr_id} 合并时间顺序，勿重复合并，再重跑 `loop merge --action {args.action}`",
                             )
                     pending_store.clear(target_issue_ref, target_ua_key)
-                    sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner)
+                    sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, write_log=wl_store)
                     out_ok: dict[str, Any] = {
                         "status": "新记",
                         "merged": True,
@@ -616,26 +616,21 @@ def cmd_merge(
             )
 
         # Record immutable baseline start anchor ONLY before the first merge into `target_repo`
-        # (never overwrite an existing local/Git anchor or backfill legacy repos with prior merges).
+        # (never overwrite an existing local/trusted remote anchor or backfill legacy repos with prior merges).
         base_sha = str(pr_info.get("base_sha") or "").strip() if isinstance(pr_info, dict) else ""
         if base_sha:
-            from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore
+            from .baseline_integrity import BaselineAnchorStore, _iter_hydrated_pr_entries, extract_trusted_remote_anchors
 
             main_repo_name = str(issue.get("repo") or "")
             repo_has_prior_merge = any(
-                isinstance(p, dict)
-                and not p.get("error")
-                and str(p.get("repo") or main_repo_name) == target_repo
+                str(p.get("repo") or extract_pr_repo(str(p.get("pr") or "")) or main_repo_name) == target_repo
                 and (map_key == "merged_prs" or p.get("state") == "merged" or p.get("merged") is True)
                 for map_key in ("merged_prs", "prs")
-                for p in (issue.get(map_key) or {}).values()
+                for raw_p in (issue.get(map_key) or {}).values()
+                for p in _iter_hydrated_pr_entries(raw_p)
             )
-            has_git_anchor = any(
-                isinstance(ref_item, str) and ref_item.startswith(f"{BASELINE_ANCHOR_REF_PREFIX}{target_repo}:")
-                for rec in folded.records
-                for ref_item in (rec.get("refs") or [])
-            )
-            if not repo_has_prior_merge and not has_git_anchor:
+            trusted_remote_anchors = extract_trusted_remote_anchors(issue, folded)
+            if not repo_has_prior_merge and target_repo not in trusted_remote_anchors:
                 anchor_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
                 if anchor_store.get_anchor(issue_ref, target_repo, baseline_branch=expected_base) is None:
                     anchor_store.record_anchor_immutable(issue_ref, target_repo, expected_base, base_sha)

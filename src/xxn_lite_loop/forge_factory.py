@@ -430,9 +430,10 @@ class MultiRepoForge:
         *,
         anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (),
+        require_anchor: bool = True,
     ) -> dict[str, Any]:
         return self.adapter_for_repo(repo).inspect_baseline_integrity(
-            repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits
+            repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits, require_anchor=require_anchor
         )
 
 

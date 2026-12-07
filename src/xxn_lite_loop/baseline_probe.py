@@ -98,6 +98,7 @@ def inspect_github_baseline_integrity(
     anchor_sha: str | None = None,
     expected_commits: Sequence[str] = (),
     max_pages: int = DEFAULT_MAX_PAGES,
+    require_anchor: bool = True,
 ) -> dict[str, Any]:
     """Read-only GitHub baseline integrity inspection over `anchor_sha...baseline_branch`."""
     validate_repo_slug("github", repo)
@@ -110,7 +111,7 @@ def inspect_github_baseline_integrity(
             status="unavailable",
             error=f"非法需求基线分支名：{baseline_branch!r}",
         )
-    if not clean_anchor:
+    if not clean_anchor and require_anchor:
         return _make_integrity_result(
             repo=repo,
             baseline_branch=baseline_branch,
@@ -119,86 +120,88 @@ def inspect_github_baseline_integrity(
             error=f"仓库 {repo} 基线 {baseline_branch} 缺少不可变起点锚点 baseline_anchor_sha（禁止用移动中的默认分支充当起点）",
         )
 
-    compare_ep = f"repos/{repo}/compare/{_encode_ref(clean_anchor)}...{_encode_ref(baseline_branch)}"
-    try:
-        compare_data = client.get_json(compare_ep)
-    except ForgeError as exc:
-        return _make_integrity_result(
-            repo=repo,
-            baseline_branch=baseline_branch,
-            anchor_sha=clean_anchor,
-            status="unavailable",
-            error=f"GitHub compare 查询失败（{repo} {clean_anchor[:8]}...{baseline_branch}）：{exc}",
-        )
-    if not isinstance(compare_data, Mapping):
-        return _make_integrity_result(
-            repo=repo,
-            baseline_branch=baseline_branch,
-            anchor_sha=clean_anchor,
-            status="unavailable",
-            error=f"GitHub compare 返回非对象载荷（{repo}）",
-        )
-
-    raw_commits = compare_data.get("commits")
-    if not isinstance(raw_commits, list):
-        return _make_integrity_result(
-            repo=repo,
-            baseline_branch=baseline_branch,
-            anchor_sha=clean_anchor,
-            status="unavailable",
-            error=f"GitHub compare 缺少 commits 列表（{repo}）",
-        )
-    compare_status = str(compare_data.get("status") or "").strip().lower()
-    total_commits = compare_data.get("total_commits")
     truncated = False
-    if isinstance(total_commits, int) and not isinstance(total_commits, bool) and total_commits > len(raw_commits):
-        truncated = True
-    if len(raw_commits) >= GITHUB_COMPARE_MAX_COMMITS:
-        truncated = True
-
     compare_shas: list[str] = []
-    for item in raw_commits:
-        if isinstance(item, Mapping):
-            sha = _clean_sha(item.get("sha"))
-            if sha:
-                compare_shas.append(sha)
-
     unlinked: list[dict[str, Any]] = []
-    if compare_status in {"diverged", "behind"}:
-        unlinked.append(
-            {
-                "sha": clean_anchor,
-                "reason": f"基线 {baseline_branch} 相对不可变锚点 {clean_anchor[:12]} 状态为 {compare_status}（疑似强推改写基线历史）",
-            }
-        )
     verified: list[str] = []
-    for sha in compare_shas:
+
+    if clean_anchor:
+        compare_ep = f"repos/{repo}/compare/{_encode_ref(clean_anchor)}...{_encode_ref(baseline_branch)}"
         try:
-            pulls = client.paginate_list(
-                f"repos/{repo}/commits/{_encode_ref(sha)}/pulls?per_page=100",
-                max_pages=max_pages,
-            )
+            compare_data = client.get_json(compare_ep)
         except ForgeError as exc:
-            if _is_pagination_truncation_error(exc):
-                truncated = True
-                unlinked.append({"sha": sha, "reason": f"提交关联 PR 分页截断：{exc}"})
-                continue
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,
                 anchor_sha=clean_anchor,
                 status="unavailable",
-                truncated=truncated,
-                commits_checked=len(compare_shas),
-                unlinked_commits=unlinked,
-                pr_commits_verified=verified,
-                error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{exc}",
+                error=f"GitHub compare 查询失败（{repo} {clean_anchor[:8]}...{baseline_branch}）：{exc}",
             )
-        matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in pulls if isinstance(pr, Mapping))
-        if matched:
-            verified.append(sha)
-        else:
-            unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"})
+        if not isinstance(compare_data, Mapping):
+            return _make_integrity_result(
+                repo=repo,
+                baseline_branch=baseline_branch,
+                anchor_sha=clean_anchor,
+                status="unavailable",
+                error=f"GitHub compare 返回非对象载荷（{repo}）",
+            )
+
+        raw_commits = compare_data.get("commits")
+        if not isinstance(raw_commits, list):
+            return _make_integrity_result(
+                repo=repo,
+                baseline_branch=baseline_branch,
+                anchor_sha=clean_anchor,
+                status="unavailable",
+                error=f"GitHub compare 缺少 commits 列表（{repo}）",
+            )
+        compare_status = str(compare_data.get("status") or "").strip().lower()
+        total_commits = compare_data.get("total_commits")
+        if isinstance(total_commits, int) and not isinstance(total_commits, bool) and total_commits > len(raw_commits):
+            truncated = True
+        if len(raw_commits) >= GITHUB_COMPARE_MAX_COMMITS:
+            truncated = True
+
+        for item in raw_commits:
+            if isinstance(item, Mapping):
+                sha = _clean_sha(item.get("sha"))
+                if sha:
+                    compare_shas.append(sha)
+
+        if compare_status in {"diverged", "behind"}:
+            unlinked.append(
+                {
+                    "sha": clean_anchor,
+                    "reason": f"基线 {baseline_branch} 相对不可变锚点 {clean_anchor[:12]} 状态为 {compare_status}（疑似强推改写基线历史）",
+                }
+            )
+        for sha in compare_shas:
+            try:
+                pulls = client.paginate_list(
+                    f"repos/{repo}/commits/{_encode_ref(sha)}/pulls?per_page=100",
+                    max_pages=max_pages,
+                )
+            except ForgeError as exc:
+                if _is_pagination_truncation_error(exc):
+                    truncated = True
+                    unlinked.append({"sha": sha, "reason": f"提交关联 PR 分页截断：{exc}"})
+                    continue
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    pr_commits_verified=verified,
+                    error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{exc}",
+                )
+            matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in pulls if isinstance(pr, Mapping))
+            if matched:
+                verified.append(sha)
+            else:
+                unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"})
 
     compare_sha_set = set(compare_shas)
     missing_expected: list[str] = []
@@ -249,6 +252,7 @@ def inspect_gitlab_baseline_integrity(
     anchor_sha: str | None = None,
     expected_commits: Sequence[str] = (),
     max_pages: int = DEFAULT_MAX_PAGES,
+    require_anchor: bool = True,
 ) -> dict[str, Any]:
     """Read-only GitLab baseline integrity inspection over `from=anchor_sha&to=baseline_branch`."""
     validate_repo_slug("gitlab", repo)
@@ -261,7 +265,7 @@ def inspect_gitlab_baseline_integrity(
             status="unavailable",
             error=f"非法需求基线分支名：{baseline_branch!r}",
         )
-    if not clean_anchor:
+    if not clean_anchor and require_anchor:
         return _make_integrity_result(
             repo=repo,
             baseline_branch=baseline_branch,
@@ -271,135 +275,138 @@ def inspect_gitlab_baseline_integrity(
         )
 
     enc = _encode_gitlab_project(repo)
-    compare_ep = f"projects/{enc}/repository/compare?from={_encode_ref(clean_anchor)}&to={_encode_ref(baseline_branch)}"
-    try:
-        compare_data = client.get_json(compare_ep)
-    except ForgeError as exc:
-        return _make_integrity_result(
-            repo=repo,
-            baseline_branch=baseline_branch,
-            anchor_sha=clean_anchor,
-            status="unavailable",
-            error=f"GitLab compare 查询失败（{repo} {clean_anchor[:8]}...{baseline_branch}）：{exc}",
-        )
-    if not isinstance(compare_data, Mapping):
-        return _make_integrity_result(
-            repo=repo,
-            baseline_branch=baseline_branch,
-            anchor_sha=clean_anchor,
-            status="unavailable",
-            error=f"GitLab compare 返回非对象载荷（{repo}）",
-        )
-    if compare_data.get("compare_timeout") is True:
-        return _make_integrity_result(
-            repo=repo,
-            baseline_branch=baseline_branch,
-            anchor_sha=clean_anchor,
-            status="unavailable",
-            truncated=True,
-            error=f"GitLab compare 超时截断（{repo} {baseline_branch}）",
-        )
-
-    raw_commits = compare_data.get("commits")
-    if not isinstance(raw_commits, list):
-        return _make_integrity_result(
-            repo=repo,
-            baseline_branch=baseline_branch,
-            anchor_sha=clean_anchor,
-            status="unavailable",
-            error=f"GitLab compare 缺少 commits 列表（{repo}）",
-        )
-    truncated = bool(compare_data.get("truncated") is True or len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS)
-
+    truncated = False
     compare_shas: list[str] = []
-    for item in raw_commits:
-        if isinstance(item, Mapping):
-            sha = _clean_sha(item.get("id") or item.get("sha"))
-            if sha:
-                compare_shas.append(sha)
-
     unlinked: list[dict[str, Any]] = []
-    # Verify ancestry: anchor_sha MUST still be an ancestor of baseline_branch (reverse compare must have 0 commits).
-    if compare_data.get("compare_same_ref") is not True:
-        rev_ep = f"projects/{enc}/repository/compare?from={_encode_ref(baseline_branch)}&to={_encode_ref(clean_anchor)}"
+    verified: list[str] = []
+
+    if clean_anchor:
+        compare_ep = f"projects/{enc}/repository/compare?from={_encode_ref(clean_anchor)}&to={_encode_ref(baseline_branch)}"
         try:
-            rev_data = client.get_json(rev_ep)
+            compare_data = client.get_json(compare_ep)
         except ForgeError as exc:
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,
                 anchor_sha=clean_anchor,
                 status="unavailable",
-                truncated=truncated,
-                error=f"GitLab 反向祖先校验失败（{repo} {baseline_branch}...{clean_anchor[:8]}）：{exc}",
+                error=f"GitLab compare 查询失败（{repo} {clean_anchor[:8]}...{baseline_branch}）：{exc}",
             )
-        if not isinstance(rev_data, Mapping) or not isinstance(rev_data.get("commits"), list):
+        if not isinstance(compare_data, Mapping):
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,
                 anchor_sha=clean_anchor,
                 status="unavailable",
-                truncated=truncated,
-                error=f"GitLab 反向祖先校验返回非法载荷（{repo}）",
+                error=f"GitLab compare 返回非对象载荷（{repo}）",
             )
-        if rev_data.get("compare_timeout") is True:
+        if compare_data.get("compare_timeout") is True:
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,
                 anchor_sha=clean_anchor,
                 status="unavailable",
                 truncated=True,
-                error=f"GitLab 反向祖先校验超时截断（{repo} {baseline_branch}）",
-            )
-        if rev_data["commits"]:
-            unlinked.append(
-                {
-                    "sha": clean_anchor,
-                    "reason": f"GitLab 基线 {baseline_branch} 已回退到不可变锚点 {clean_anchor[:12]} 之前或发生强推分叉（反向多出 {len(rev_data['commits'])} 个提交）",
-                }
+                error=f"GitLab compare 超时截断（{repo} {baseline_branch}）",
             )
 
-    verified: list[str] = []
-    for sha in compare_shas:
-        try:
-            mrs = client.paginate_list(
-                f"projects/{enc}/repository/commits/{_encode_ref(sha)}/merge_requests?per_page=100",
-                max_pages=max_pages,
-            )
-        except ForgeError as exc:
-            if _is_pagination_truncation_error(exc):
-                truncated = True
-                unlinked.append({"sha": sha, "reason": f"提交关联 MR 分页截断：{exc}"})
-                continue
+        raw_commits = compare_data.get("commits")
+        if not isinstance(raw_commits, list):
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,
                 anchor_sha=clean_anchor,
                 status="unavailable",
-                truncated=truncated,
-                commits_checked=len(compare_shas),
-                unlinked_commits=unlinked,
-                pr_commits_verified=verified,
-                error=f"GitLab 查询提交 {sha[:8]} 关联 MR 失败：{exc}",
+                error=f"GitLab compare 缺少 commits 列表（{repo}）",
             )
-        matched = False
-        for mr in mrs:
-            if not isinstance(mr, Mapping):
-                continue
-            if str(mr.get("state") or "").strip().lower() != "merged":
-                continue
-            if str(mr.get("target_branch") or "") != baseline_branch:
-                continue
-            src_pid = mr.get("source_project_id")
-            tgt_pid = mr.get("target_project_id")
-            if src_pid is not None and tgt_pid is not None and src_pid != tgt_pid:
-                continue
-            matched = True
-            break
-        if matched:
-            verified.append(sha)
-        else:
-            unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 MR（疑似私推）"})
+        truncated = bool(compare_data.get("truncated") is True or len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS)
+
+        for item in raw_commits:
+            if isinstance(item, Mapping):
+                sha = _clean_sha(item.get("id") or item.get("sha"))
+                if sha:
+                    compare_shas.append(sha)
+
+        # Verify ancestry: anchor_sha MUST still be an ancestor of baseline_branch (reverse compare must have 0 commits).
+        if compare_data.get("compare_same_ref") is not True:
+            rev_ep = f"projects/{enc}/repository/compare?from={_encode_ref(baseline_branch)}&to={_encode_ref(clean_anchor)}"
+            try:
+                rev_data = client.get_json(rev_ep)
+            except ForgeError as exc:
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    error=f"GitLab 反向祖先校验失败（{repo} {baseline_branch}...{clean_anchor[:8]}）：{exc}",
+                )
+            if not isinstance(rev_data, Mapping) or not isinstance(rev_data.get("commits"), list):
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    error=f"GitLab 反向祖先校验返回非法载荷（{repo}）",
+                )
+            if rev_data.get("compare_timeout") is True:
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=True,
+                    error=f"GitLab 反向祖先校验超时截断（{repo} {baseline_branch}）",
+                )
+            if rev_data["commits"]:
+                unlinked.append(
+                    {
+                        "sha": clean_anchor,
+                        "reason": f"GitLab 基线 {baseline_branch} 已回退到不可变锚点 {clean_anchor[:12]} 之前或发生强推分叉（反向多出 {len(rev_data['commits'])} 个提交）",
+                    }
+                )
+
+        for sha in compare_shas:
+            try:
+                mrs = client.paginate_list(
+                    f"projects/{enc}/repository/commits/{_encode_ref(sha)}/merge_requests?per_page=100",
+                    max_pages=max_pages,
+                )
+            except ForgeError as exc:
+                if _is_pagination_truncation_error(exc):
+                    truncated = True
+                    unlinked.append({"sha": sha, "reason": f"提交关联 MR 分页截断：{exc}"})
+                    continue
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    pr_commits_verified=verified,
+                    error=f"GitLab 查询提交 {sha[:8]} 关联 MR 失败：{exc}",
+                )
+            matched = False
+            for mr in mrs:
+                if not isinstance(mr, Mapping):
+                    continue
+                if str(mr.get("state") or "").strip().lower() != "merged":
+                    continue
+                if str(mr.get("target_branch") or "") != baseline_branch:
+                    continue
+                src_pid = mr.get("source_project_id")
+                tgt_pid = mr.get("target_project_id")
+                if src_pid is not None and tgt_pid is not None and src_pid != tgt_pid:
+                    continue
+                matched = True
+                break
+            if matched:
+                verified.append(sha)
+            else:
+                unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 MR（疑似私推）"})
 
     compare_sha_set = set(compare_shas)
     missing_expected: list[str] = []
@@ -449,6 +456,7 @@ def inspect_fake_baseline_integrity(
     *,
     anchor_sha: str | None = None,
     expected_commits: Sequence[str] = (),
+    require_anchor: bool = True,
 ) -> dict[str, Any]:
     """Read-only FakeForge baseline integrity inspection supporting full test fixtures and legacy compat."""
     clean_anchor = _clean_sha(anchor_sha)
@@ -499,7 +507,7 @@ def inspect_fake_baseline_integrity(
                 status="unavailable",
                 error=str(bl_entry.get("error") or f"基线 {repo}:{baseline_branch} 完整性查询不可用"),
             )
-        if bl_entry.get("require_anchor") is True and not clean_anchor:
+        if require_anchor and bl_entry.get("require_anchor") is True and not clean_anchor:
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,

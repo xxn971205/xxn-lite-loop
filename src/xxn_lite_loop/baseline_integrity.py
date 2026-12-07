@@ -18,8 +18,10 @@ from .baseline_probe import (
     inspect_github_baseline_integrity,
     inspect_gitlab_baseline_integrity,
 )
-from .engine import FoldedIssue, default_baseline_branch, is_merge_unit
+from .engine import FoldedIssue, is_merge_unit
 from .forge import ForgeError, extract_pr_repo
+from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
+from .schema import parse_comment_record
 from .store import now_iso
 from .write_log import canonicalize_issue_ref, file_lock, resolve_loop_storage_dir
 
@@ -29,7 +31,9 @@ __all__ = [
     "BaselineAnchorStore",
     "GITHUB_COMPARE_MAX_COMMITS",
     "GITLAB_COMPARE_MAX_COMMITS",
+    "collect_issue_anchors",
     "evaluate_issue_baseline_integrity",
+    "extract_trusted_remote_anchors",
     "inspect_fake_baseline_integrity",
     "inspect_github_baseline_integrity",
     "inspect_gitlab_baseline_integrity",
@@ -37,7 +41,21 @@ __all__ = [
 
 BASELINE_ANCHORS_FILENAME = "baseline-anchors.json"
 BASELINE_ANCHOR_REF_PREFIX = "baseline-anchor:"
+_TRUSTED_ANCHOR_RECORD_KINDS = frozenset({"intake", "plan", "brief"})
+_GITHUB_PR_URL_RE = re.compile(
+    r"https?://[^/\s]+/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/(\d+)(?=[/#?\s,;)\]\"'”’。，]|$)"
+)
+_GITLAB_MR_URL_RE = re.compile(
+    r"https?://[^/\s]+/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+?)(?:/-)?/merge_requests/(\d+)(?=[/#?\s,;)\]\"'”’。，]|$)"
+)
+_GITLAB_COMMIT_URL_RE = re.compile(
+    r"https?://[^/\s]+/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+?)/-/commit/([0-9a-fA-F]{7,64})(?=[/#?\s,;)\]\"'”’。，]|$)"
+)
+_GITHUB_COMMIT_URL_RE = re.compile(
+    r"https?://[^/\s]+/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/commit/([0-9a-fA-F]{7,64})(?=[/#?\s,;)\]\"'”’。，]|$)"
+)
 _PR_REF_IN_TEXT_RE = re.compile(r"\b([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+(?:#|!)\d+)\b")
+_BARE_PR_NUM_RE = re.compile(r"^(?:(?:PR|MR)\s*)?(#|!)?(\d+)$", re.IGNORECASE)
 _LABELED_SHA_RE = re.compile(r"(?i)\b(?:commit|sha|head)\s*[:=]\s*([0-9a-f]{7,64})\b")
 _FULL_SHA_RE = re.compile(r"\b([0-9a-fA-F]{40})\b")
 
@@ -166,6 +184,101 @@ class BaselineAnchorStore:
             return clean_sha, True
 
 
+def extract_trusted_remote_anchors(
+    issue: Mapping[str, Any],
+    folded: FoldedIssue,
+) -> dict[str, str]:
+    """Extract immutable anchors ONLY from trusted controller records (`intake`/`plan`/`brief`) and owner `ledger`.
+
+    Stage-authored records (e.g. `receipt`, `review`, `ruling`, `problem`, `design`, `follow`, `patrol`) are
+    strictly ignored so untrusted stage sessions can never dictate or poison anchor recovery.
+    """
+    anchors: dict[str, str] = {}
+    for rec in folded.records:
+        if rec.get("kind") not in _TRUSTED_ANCHOR_RECORD_KINDS:
+            continue
+        for ref_item in rec.get("refs") or []:
+            parsed_anchor = _extract_anchor_from_ref(ref_item)
+            if parsed_anchor is not None and parsed_anchor[0] not in anchors:
+                anchors[parsed_anchor[0]] = parsed_anchor[1]
+        meta_anchors = rec.get("baseline_anchors")
+        if isinstance(meta_anchors, Mapping):
+            for rk, rv in meta_anchors.items():
+                if isinstance(rk, str) and rk not in anchors and (sha := _clean_sha(rv)):
+                    anchors[rk] = sha
+
+    ledger_cid = getattr(folded, "ledger_comment_id", None)
+    if ledger_cid is not None:
+        for comment in issue.get("comments") or []:
+            if not isinstance(comment, Mapping) or comment.get("id") != ledger_cid:
+                continue
+            parsed = parse_comment_record(dict(comment))
+            if isinstance(parsed, Mapping) and parsed.get("kind") == "ledger":
+                for ref_item in parsed.get("refs") or []:
+                    parsed_anchor = _extract_anchor_from_ref(ref_item)
+                    if parsed_anchor is not None and parsed_anchor[0] not in anchors:
+                        anchors[parsed_anchor[0]] = parsed_anchor[1]
+            break
+    return anchors
+
+
+def collect_issue_anchors(
+    issue: Mapping[str, Any],
+    folded: FoldedIssue,
+    *,
+    anchor_store: BaselineAnchorStore | None = None,
+    fallback_dir: Path | None = None,
+) -> dict[str, str]:
+    """Resolve immutable anchors per repo combining local store, issue metadata, and trusted remote records."""
+    store = anchor_store or BaselineAnchorStore(fallback_dir=fallback_dir)
+    baseline_branch = resolve_expected_base_branch(dict(issue))
+    anchors: dict[str, str] = {}
+
+    # 1. Local locked immutable anchor store (highest priority on the machine that recorded it)
+    canon_ref = canonicalize_issue_ref(folded.ref)
+    local_map = store.load_all().get(canon_ref) or {}
+    for rname, entry in local_map.items():
+        if not isinstance(rname, str) or not isinstance(entry, Mapping):
+            continue
+        if baseline_branch and entry.get("baseline_branch") and entry.get("baseline_branch") != baseline_branch:
+            continue
+        if sha := _clean_sha(entry.get("anchor_sha")):
+            anchors[rname] = sha
+
+    # 2. Explicit issue metadata (e.g. fixtures/config)
+    issue_anchors = issue.get("baseline_anchors") if isinstance(issue.get("baseline_anchors"), Mapping) else {}
+    for rk, rv in issue_anchors.items():
+        if isinstance(rk, str) and rk not in anchors and (sha := _clean_sha(rv)):
+            anchors[rk] = sha
+
+    # 3. Trusted remote records (`intake`/`plan`/`brief` -> owner `ledger`)
+    for rk, rv in extract_trusted_remote_anchors(issue, folded).items():
+        if rk not in anchors:
+            anchors[rk] = rv
+    return anchors
+
+
+def _parse_pr_field_value(raw_val: str, *, default_repo: str, is_mr: bool = False) -> tuple[str, str] | None:
+    text = raw_val.strip()
+    if not text:
+        return None
+    m_gh = _GITHUB_PR_URL_RE.search(text)
+    if m_gh:
+        repo, num = m_gh.group(1), m_gh.group(2)
+        return repo, f"{repo}#{num}"
+    m_gl = _GITLAB_MR_URL_RE.search(text)
+    if m_gl:
+        repo, num = m_gl.group(1), m_gl.group(2)
+        return repo, f"{repo}!{num}"
+    if repo := extract_pr_repo(text):
+        return repo, text
+    m_bare = _BARE_PR_NUM_RE.match(text)
+    if m_bare and default_repo:
+        sep = m_bare.group(1) or ("!" if is_mr else "#")
+        return default_repo, f"{default_repo}{sep}{m_bare.group(2)}"
+    return default_repo, text
+
+
 def _collect_claims_from_output_item(
     item: Any,
     *,
@@ -173,14 +286,29 @@ def _collect_claims_from_output_item(
     add_commit: Any,
     add_pr: Any,
 ) -> None:
-    """Extract PR identifiers and commit SHAs claimed inside a `receipt.outputs` entry."""
+    """Extract PR/MR identifiers (including GitHub/GitLab URLs) and commit SHAs claimed in `receipt.outputs`."""
     if isinstance(item, str):
-        for m_pr in _PR_REF_IN_TEXT_RE.finditer(item):
+        remaining = item
+        for m_gh in _GITHUB_PR_URL_RE.finditer(item):
+            repo, num = m_gh.group(1), m_gh.group(2)
+            add_pr(repo, f"{repo}#{num}")
+        remaining = _GITHUB_PR_URL_RE.sub(" ", remaining)
+        for m_gl in _GITLAB_MR_URL_RE.finditer(remaining):
+            repo, num = m_gl.group(1), m_gl.group(2)
+            add_pr(repo, f"{repo}!{num}")
+        remaining = _GITLAB_MR_URL_RE.sub(" ", remaining)
+        for m_glc in _GITLAB_COMMIT_URL_RE.finditer(remaining):
+            add_commit(m_glc.group(1), m_glc.group(2))
+        remaining = _GITLAB_COMMIT_URL_RE.sub(" ", remaining)
+        for m_ghc in _GITHUB_COMMIT_URL_RE.finditer(remaining):
+            add_commit(m_ghc.group(1), m_ghc.group(2))
+        remaining = _GITHUB_COMMIT_URL_RE.sub(" ", remaining)
+        for m_pr in _PR_REF_IN_TEXT_RE.finditer(remaining):
             pr_tok = m_pr.group(1)
             add_pr(extract_pr_repo(pr_tok) or default_repo, pr_tok)
-        for m_sha in _LABELED_SHA_RE.finditer(item):
+        for m_sha in _LABELED_SHA_RE.finditer(remaining):
             add_commit(default_repo, m_sha.group(1))
-        for m_full in _FULL_SHA_RE.finditer(item):
+        for m_full in _FULL_SHA_RE.finditer(remaining):
             add_commit(default_repo, m_full.group(1))
         return
 
@@ -188,9 +316,12 @@ def _collect_claims_from_output_item(
         item_repo = str(item.get("repo") or default_repo)
         for pr_fld in ("pr", "pr_id", "mr", "mr_id"):
             val = item.get(pr_fld)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                val = str(val)
             if isinstance(val, str) and val.strip():
-                pr_str = val.strip()
-                add_pr(extract_pr_repo(pr_str) or item_repo, pr_str)
+                parsed_pr = _parse_pr_field_value(val, default_repo=item_repo, is_mr=pr_fld.startswith("mr"))
+                if parsed_pr is not None:
+                    add_pr(parsed_pr[0], parsed_pr[1])
         for sha_fld in ("commit", "sha", "head", "merge_commit_sha", "squash_commit_sha"):
             if sha := _clean_sha(item.get(sha_fld)):
                 add_commit(item_repo, sha)
@@ -213,6 +344,18 @@ def _collect_claims_from_output_item(
             )
 
 
+def _iter_hydrated_pr_entries(raw_entry: Any) -> list[Mapping[str, Any]]:
+    """Expand a hydrated PR map value, preserving merged candidates even when marked ambiguous."""
+    if not isinstance(raw_entry, Mapping):
+        return []
+    if raw_entry.get("error"):
+        cands = raw_entry.get("candidates")
+        if isinstance(cands, Sequence) and not isinstance(cands, (str, bytes)):
+            return [c for c in cands if isinstance(c, Mapping) and not c.get("error")]
+        return []
+    return [raw_entry]
+
+
 def _collect_issue_baseline_inputs(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
@@ -225,7 +368,6 @@ def _collect_issue_baseline_inputs(
         if isinstance(r, str) and r.strip() and r.strip() not in repos:
             repos.append(r.strip())
 
-    baseline_branch = default_baseline_branch(dict(issue))
     expected_by_repo: dict[str, list[str]] = {r: [] for r in repos}
     claimed_prs_by_repo: dict[str, list[str]] = {r: [] for r in repos}
     merged_repos: set[str] = set()
@@ -256,23 +398,23 @@ def _collect_issue_baseline_inputs(
         if p not in bucket:
             bucket.append(p)
 
-    # 1. Single pass over hydrated PR & merged_prs snapshots
+    # 1. Single pass over hydrated PR & merged_prs snapshots (including merged candidates in ambiguous entries)
     for pr_map_key in ("merged_prs", "prs"):
         pr_map = issue.get(pr_map_key)
         if not isinstance(pr_map, Mapping):
             continue
-        for pr in pr_map.values():
-            if not isinstance(pr, Mapping) or pr.get("error"):
-                continue
-            pr_repo = str(pr.get("repo") or main_repo)
-            if pr_map_key == "merged_prs" or pr.get("state") == "merged" or pr.get("merged") is True:
-                if pr_repo:
-                    merged_repos.add(pr_repo)
-                _add_expected(pr_repo, pr.get("head"))
-                _add_expected(pr_repo, pr.get("merge_commit_sha"))
-                _add_expected(pr_repo, pr.get("squash_commit_sha"))
+        for raw_pr in pr_map.values():
+            for pr in _iter_hydrated_pr_entries(raw_pr):
+                pr_repo = str(pr.get("repo") or extract_pr_repo(str(pr.get("pr") or "")) or main_repo)
+                if pr_map_key == "merged_prs" or pr.get("state") == "merged" or pr.get("merged") is True:
+                    if pr_repo:
+                        _ensure_repo(pr_repo)
+                        merged_repos.add(pr_repo)
+                    _add_expected(pr_repo, pr.get("head"))
+                    _add_expected(pr_repo, pr.get("merge_commit_sha"))
+                    _add_expected(pr_repo, pr.get("squash_commit_sha"))
 
-    # 2. Receipt-claimed PRs and commits from real schema field `receipt.outputs`
+    # 2. Receipt-claimed PRs and commits from real schema field `receipt.outputs` routed via `resolve_target_repo`
     for unit_id, attempts in folded.unit_attempts.items():
         if not is_merge_unit(unit_id):
             continue
@@ -280,9 +422,7 @@ def _collect_issue_baseline_inputs(
             rcpt = att.receipt
             if not isinstance(rcpt, Mapping) or att.late_delivery:
                 continue
-            target_repo = main_repo
-            if isinstance(att.brief, Mapping) and isinstance(att.brief.get("repo"), str) and att.brief["repo"].strip():
-                target_repo = att.brief["repo"].strip()
+            target_repo = resolve_target_repo(folded, unit_id, att) or main_repo
             outputs = rcpt.get("outputs")
             if outputs is not None:
                 _collect_claims_from_output_item(
@@ -292,29 +432,9 @@ def _collect_issue_baseline_inputs(
                     add_pr=_add_claimed_pr,
                 )
 
-    # 3. Resolve immutable anchor SHA per repo: local store -> issue metadata -> Git record refs/metadata
-    anchors: dict[str, str] = {}
-    issue_anchors = issue.get("baseline_anchors") if isinstance(issue.get("baseline_anchors"), Mapping) else {}
-    git_ref_anchors: dict[str, str] = {}
-    for rec in folded.records:
-        for ref_item in rec.get("refs") or []:
-            parsed_anchor = _extract_anchor_from_ref(ref_item)
-            if parsed_anchor is not None and parsed_anchor[0] not in git_ref_anchors:
-                git_ref_anchors[parsed_anchor[0]] = parsed_anchor[1]
-        meta_anchors = rec.get("baseline_anchors")
-        if isinstance(meta_anchors, Mapping):
-            for rk, rv in meta_anchors.items():
-                if isinstance(rk, str) and rk not in git_ref_anchors and (sha := _clean_sha(rv)):
-                    git_ref_anchors[rk] = sha
-
-    for r in repos:
-        found = anchor_store.get_anchor(folded.ref, r, baseline_branch=baseline_branch)
-        if not found and isinstance(issue_anchors.get(r), str):
-            found = _clean_sha(issue_anchors.get(r))
-        if not found and r in git_ref_anchors:
-            found = git_ref_anchors[r]
-        if found:
-            anchors[r] = found
+    # 3. Resolve immutable anchor SHA per repo from trusted sources only (local store -> issue meta -> controller records -> owner ledger)
+    all_anchors = collect_issue_anchors(issue, folded, anchor_store=anchor_store)
+    anchors = {r: all_anchors[r] for r in repos if r in all_anchors}
 
     return repos, anchors, expected_by_repo, claimed_prs_by_repo, merged_repos
 
@@ -337,7 +457,7 @@ def evaluate_issue_baseline_integrity(
             }
         ]
 
-    baseline_branch = default_baseline_branch(dict(issue))
+    baseline_branch = resolve_expected_base_branch(dict(issue))
     store = anchor_store or BaselineAnchorStore(fallback_dir=fallback_dir)
     repos, anchors, expected_by_repo, claimed_prs_by_repo, merged_repos = _collect_issue_baseline_inputs(
         issue, folded, store
@@ -376,7 +496,8 @@ def evaluate_issue_baseline_integrity(
                     }
                 )
 
-        if not is_fake and repo not in merged_repos and not exp_commits and not anchor_sha:
+        pre_first_merge = not is_fake and repo not in merged_repos and not anchor_sha
+        if pre_first_merge and not exp_commits:
             continue
 
         res = forge.inspect_baseline_integrity(
@@ -384,6 +505,7 @@ def evaluate_issue_baseline_integrity(
             baseline_branch,
             anchor_sha=anchor_sha,
             expected_commits=tuple(exp_commits),
+            require_anchor=not pre_first_merge,
         )
         st = str(res.get("status") or "unavailable")
         if st == "unavailable":

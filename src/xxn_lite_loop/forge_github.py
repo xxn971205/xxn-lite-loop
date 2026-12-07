@@ -961,10 +961,11 @@ class GitHubForge:
         return pr if (isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "open") else None
 
     def inspect_baseline_integrity(
-        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None, expected_commits: Sequence[str] = ()
+        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
+        expected_commits: Sequence[str] = (), require_anchor: bool = True,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_github_baseline_integrity
         return inspect_github_baseline_integrity(
             self._client, repo, baseline_branch, anchor_sha=anchor_sha,
-            expected_commits=expected_commits, max_pages=self._max_pages,
+            expected_commits=expected_commits, max_pages=self._max_pages, require_anchor=require_anchor,
         )

@@ -101,25 +101,26 @@ def _attempt_worktree_should_be_cleaned(
     return False, ""
 
 
-def _iter_git_worktree_dirs_under(root_dir: Path, *, max_depth: int = 6) -> list[Path]:
-    """Recursively find real `.git` worktree roots under `root_dir`, pruning once a `.git` repo is matched."""
+def _iter_git_worktree_dirs_under(root_dir: Path) -> tuple[list[Path], list[str]]:
+    """Recursively find real `.git` worktree roots at arbitrary depth, pruning at `.git` repos and reporting walk errors."""
     if is_real_git_worktree(root_dir):
-        return [root_dir]
+        return [root_dir], []
     if not root_dir.is_dir():
-        return []
+        return [], []
     found: list[Path] = []
-    root_depth = len(root_dir.parts)
-    for cur_str, dirnames, _ in os.walk(root_dir, topdown=True, followlinks=False):
+    errors: list[str] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        errors.append(f"{exc.filename or root_dir}: {exc.strerror or exc}")
+
+    for cur_str, dirnames, _ in os.walk(root_dir, topdown=True, followlinks=False, onerror=_on_walk_error):
         cur_path = Path(cur_str)
         if cur_path != root_dir and is_real_git_worktree(cur_path):
             found.append(cur_path)
             dirnames.clear()
             continue
-        if len(cur_path.parts) - root_depth >= max_depth:
-            dirnames.clear()
-            continue
         dirnames[:] = sorted(d for d in dirnames if d != ".git")
-    return found
+    return found, errors
 
 
 def evaluate_issue_worktrees(
@@ -144,12 +145,22 @@ def evaluate_issue_worktrees(
                 folded, unit_id, att_num, require_all_cleaned=require_all_cleaned
             )
             for raw_p in _extract_workdir_paths(att.brief.get("workdir"), base_home=base_home):
-                for wt_dir in _iter_git_worktree_dirs_under(raw_p):
+                wt_dirs, walk_errors = _iter_git_worktree_dirs_under(raw_p)
+                for wt_dir in wt_dirs:
                     norm = os.path.normcase(os.path.realpath(str(wt_dir)))
                     if not must_clean:
                         allowed_active_paths.add(norm)
                     else:
                         candidates.append((unit_id, att_num, wt_dir, reason))
+                for err in walk_errors:
+                    mismatches.append(
+                        {
+                            "category": "worktrees",
+                            "target": f"brief:{unit_id}#{att_num}",
+                            "path": str(raw_p),
+                            "reason": f"扫描 worktree 目录失败（fail-closed）：{err}",
+                        }
+                    )
 
     for unit_id, att_num, wt_dir, reason in candidates:
         norm = os.path.normcase(os.path.realpath(str(wt_dir)))
@@ -165,8 +176,16 @@ def evaluate_issue_worktrees(
     if issue_work_dir.is_dir():
         try:
             entries = sorted(issue_work_dir.iterdir(), key=lambda p: p.name)
-        except OSError:
+        except OSError as exc:
             entries = []
+            mismatches.append(
+                {
+                    "category": "worktrees",
+                    "target": f"worktree:{issue_work_dir.name}",
+                    "path": str(issue_work_dir),
+                    "reason": f"扫描需求 worktree 根目录失败（fail-closed）：{exc}",
+                }
+            )
         for entry in entries:
             if not entry.is_dir():
                 continue
@@ -183,11 +202,21 @@ def evaluate_issue_worktrees(
                 )
             else:
                 must_clean, reason = True, f"存在孤立或未登记的临时 worktree 目录 {dir_name}"
+            wt_dirs, walk_errors = _iter_git_worktree_dirs_under(entry)
+            for err in walk_errors:
+                mismatches.append(
+                    {
+                        "category": "worktrees",
+                        "target": f"worktree:{dir_name}",
+                        "path": str(entry),
+                        "reason": f"扫描 worktree 目录失败（fail-closed）：{err}",
+                    }
+                )
             if not must_clean:
-                for wt_dir in _iter_git_worktree_dirs_under(entry):
+                for wt_dir in wt_dirs:
                     allowed_active_paths.add(os.path.normcase(os.path.realpath(str(wt_dir))))
                 continue
-            for wt_dir in _iter_git_worktree_dirs_under(entry):
+            for wt_dir in wt_dirs:
                 norm = os.path.normcase(os.path.realpath(str(wt_dir)))
                 if norm in allowed_active_paths or norm in checked_paths:
                     continue

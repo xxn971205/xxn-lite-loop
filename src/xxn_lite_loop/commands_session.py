@@ -151,16 +151,17 @@ def cmd_brief(
             title = title_override
 
         if is_merge_unit(unit_id):
-            from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore
+            from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore, extract_trusted_remote_anchors
             from .engine import default_baseline_branch
 
             bl_branch = default_baseline_branch(issue)
             a_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+            remote_anchors = extract_trusted_remote_anchors(issue, folded)
             cfg_anchors = config.get("baseline_anchors") if isinstance(config.get("baseline_anchors"), dict) else {}
             for r_name in (repos or [issue["repo"]]):
                 if not isinstance(r_name, str) or not r_name.strip():
                     continue
-                eff_anchor = a_store.get_anchor(issue_ref, r_name, baseline_branch=bl_branch)
+                eff_anchor = a_store.get_anchor(issue_ref, r_name, baseline_branch=bl_branch) or remote_anchors.get(r_name)
                 if not eff_anchor and isinstance(cfg_anchors.get(r_name), str) and cfg_anchors[r_name].strip():
                     eff_anchor, _ = a_store.record_anchor_immutable(issue_ref, r_name, bl_branch, cfg_anchors[r_name].strip())
                 if eff_anchor:

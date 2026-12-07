@@ -442,13 +442,19 @@ def _sync_labels_and_ledger(
     forge.update_issue(canonical_ref, labels=new_labels)
 
     body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
+    from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, collect_issue_anchors
+
+    anchors_for_ledger = collect_issue_anchors(
+        issue, folded, fallback_dir=_resolve_fallback_dir(wl_store, forge=forge)
+    )
+    ledger_refs = [f"{BASELINE_ANCHOR_REF_PREFIX}{r}:{sha}" for r, sha in sorted(anchors_for_ledger.items())]
     ledger_record = {
         "v": 1,
         "kind": "ledger",
         "key": "ledger",
         "by": "调度",
         "stage": "",
-        "refs": [],
+        "refs": ledger_refs,
         "labels": new_labels,
         "body_hash": body_hash,
         "at": now_iso(),

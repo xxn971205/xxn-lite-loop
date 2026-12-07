@@ -306,6 +306,7 @@ class Forge(Protocol):
         *,
         anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (),
+        require_anchor: bool = True,
     ) -> dict[str, Any]:
         """Read-only baseline integrity check from immutable `anchor_sha...baseline_branch`."""
         ...

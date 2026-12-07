@@ -11,16 +11,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from xxn_lite_loop import loop as loop_cli  # noqa: E402
+from xxn_lite_loop.commands_merge import cmd_merge  # noqa: E402
 from xxn_lite_loop.baseline_integrity import (  # noqa: E402
     BaselineAnchorStore,
     evaluate_issue_baseline_integrity,
@@ -41,7 +44,7 @@ from xxn_lite_loop.host_sessions import (  # noqa: E402
     require_full_scheduling_host_store,
     resolve_host_session_store,
 )
-from xxn_lite_loop.schema import ValidationError, render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import ValidationError, pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
@@ -1069,6 +1072,533 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         self.assertEqual(leg_rep["checks"]["write_log"], "pass", leg_rep)
         self.assertEqual(leg_rep["checks"]["baseline_commits"], "unavailable", leg_rep)
         self.assertFalse(leg_rep["ok"])
+
+    def test_r2_regressions_cross_machine_anchor_untrusted_receipt_premerge_sha_urls_multirepo_depth7_and_ambiguous_prs(
+        self,
+    ) -> None:
+        """Dedicated regressions for all 6 PR 2A R2 blockers (R2-1 through R2-6)."""
+        # --- R2-1 & R2-3: First (and only) merge with valid receipt PR URL + SHA succeeds (no anchor deadlock),
+        # persists immutable anchor to remote ledger, and fresh Machine B reconciles with baseline_commits=pass ---
+        anchor_sha = "1" * 40
+        head_sha = "2" * 40
+        merge_sha = "3" * 40
+        baseline_80 = "loop/org+app-80-main"
+        branch_80 = "loopwork/org+app-80-3.1-r1"
+
+        intake_rec = {
+            "v": 1,
+            "kind": "intake",
+            "key": "intake",
+            "by": "搭档",
+            "stage": "",
+            "refs": [],
+            "owner": OWNER,
+            "source": "用户",
+            "repos": [REPO],
+            "brought": {"需求说明": "正文"},
+            "at": "2026-01-01T00:00:00Z",
+        }
+        plan_rec = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v1",
+            "by": "搭档",
+            "stage": "",
+            "refs": [],
+            "version": 1,
+            "tier": "直行",
+            "stages": [{"id": "3.1", "name": "交付", "kind": "交付", "task": "交付", "done_when": ["C1"]}],
+            "gates": {},
+            "confirm": {"确认开工": "关", "合并进基线": "开"},
+            "review_limit": 3,
+            "retro": False,
+            "at": "2026-01-01T00:00:10Z",
+        }
+        run_rec = {
+            "v": 1,
+            "kind": "run",
+            "key": "run:1",
+            "by": "搭档",
+            "stage": "",
+            "refs": [],
+            "state": "on",
+            "at": "2026-01-01T00:00:20Z",
+        }
+        brief_rec = {
+            "v": 1,
+            "kind": "brief",
+            "key": "brief:3.1#1",
+            "by": "调度",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": [],
+            "title": "SingleUnit",
+            "session": "阶段",
+            "branch": branch_80,
+            "done_when": ["C1"],
+            "at": "2026-01-01T00:00:30Z",
+        }
+        review_rec = {
+            "v": 1,
+            "kind": "review",
+            "key": "review:3.1#1-r1",
+            "by": "阶段",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1"],
+            "round": 1,
+            "pass": True,
+            "blocking": 0,
+            "at": "2026-01-01T00:00:45Z",
+        }
+        rcpt_rec = {
+            "v": 1,
+            "kind": "receipt",
+            "key": "receipt:3.1#1",
+            "by": "阶段",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1"],
+            "status": "完成",
+            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            "outputs": [f"https://github.com/{REPO}/pull/801", f"commit: {head_sha}"],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        stopped_rec = {
+            "v": 1,
+            "kind": "stopped",
+            "key": "stopped:brief:3.1#1",
+            "by": "调度",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1", "receipt:3.1#1"],
+            "brief": "brief:3.1#1",
+            "reason": "已交回",
+            "at": "2026-01-01T00:01:10Z",
+        }
+        ask_key = f"ask:合并进基线:3.1#1:{pr_token(f'{REPO}#801')}:{head_sha[:8]}"
+        ask_rec = {
+            "v": 1,
+            "kind": "ask",
+            "key": ask_key,
+            "by": "调度",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["receipt:3.1#1"],
+            "topic": "合并进基线",
+            "recommendation": "同意",
+            "pr": f"{REPO}#801",
+            "head": head_sha,
+            "at": "2026-01-01T00:01:30Z",
+        }
+        conf_rec = {
+            "v": 1,
+            "kind": "confirm",
+            "key": f"confirm:{ask_key}",
+            "by": "用户",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": [ask_key],
+            "decision": "同意",
+            "answer": "同意合并",
+            "pr": f"{REPO}#801",
+            "head": head_sha,
+            "at": "2026-01-01T00:02:00Z",
+        }
+
+        seed_recs = (intake_rec, plan_rec, run_rec, brief_rec, review_rec, rcpt_rec, stopped_rec, ask_rec, conf_rec)
+        state: dict[str, Any] = {
+            "merged": False,
+            "labels": ["loop"],
+            "comments": [
+                {
+                    "id": idx + 1,
+                    "user": {"login": OWNER},
+                    "body": render_record_comment("SingleUnit", rec, rec["kind"]),
+                    "created_at": rec["at"],
+                    "html_url": f"https://gh/c{idx + 1}",
+                }
+                for idx, rec in enumerate(seed_recs)
+            ],
+            "next_cid": len(seed_recs) + 1,
+        }
+
+        def _pr801_payload() -> dict[str, Any]:
+            return {
+                "number": 801,
+                "state": "closed" if state["merged"] else "open",
+                "merged": state["merged"],
+                "merged_at": "2026-01-01T00:03:00Z" if state["merged"] else None,
+                "merge_commit_sha": merge_sha if state["merged"] else None,
+                "draft": False,
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "head": {"sha": head_sha, "ref": branch_80, "repo": {"full_name": REPO}},
+                "base": {"ref": baseline_80, "sha": anchor_sha, "repo": {"full_name": REPO}},
+                "html_url": f"https://github.com/{REPO}/pull/801",
+            }
+
+        def _stateful_gh_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            method = "GET"
+            endpoint = argv[-1]
+            i = 0
+            while i < len(argv):
+                if argv[i] == "-X" and i + 1 < len(argv):
+                    method = argv[i + 1].upper()
+                    i += 2
+                else:
+                    i += 1
+            raw_in = kwargs.get("input")
+            body_obj = json.loads(raw_in.decode("utf-8")) if isinstance(raw_in, (bytes, bytearray)) and raw_in else {}
+            pr_obj = _pr801_payload()
+            status, payload = 200, {}
+            issue_80_obj = {
+                "number": 80,
+                "title": "SingleUnit",
+                "body": "body",
+                "state": "open",
+                "labels": [{"name": lb} for lb in state["labels"]],
+                "assignees": [{"login": OWNER}],
+            }
+            if endpoint == "user" and method == "GET":
+                payload = {"login": OWNER}
+            elif endpoint.startswith(f"repos/{REPO}/issues?") and method == "GET":
+                payload = [issue_80_obj]
+            elif endpoint == f"repos/{REPO}/issues/80" and method == "GET":
+                payload = issue_80_obj
+            elif endpoint == f"repos/{REPO}/issues/80/labels" and method == "POST":
+                for lb in body_obj.get("labels") or []:
+                    if lb not in state["labels"]:
+                        state["labels"].append(lb)
+                payload = [{"name": lb} for lb in state["labels"]]
+            elif endpoint.startswith(f"repos/{REPO}/issues/80/labels/") and method == "DELETE":
+                rm_lb = endpoint.rsplit("/", 1)[-1]
+                state["labels"] = [lb for lb in state["labels"] if lb != rm_lb and quote(lb, safe="") != rm_lb]
+                payload = [{"name": lb} for lb in state["labels"]]
+            elif endpoint == f"repos/{REPO}/issues/80" and method == "PATCH":
+                if isinstance(body_obj.get("labels"), list):
+                    state["labels"] = list(body_obj["labels"])
+                payload = {"number": 80}
+            elif endpoint.startswith(f"repos/{REPO}/issues/80/comments") and method == "GET":
+                payload = list(state["comments"])
+            elif endpoint == f"repos/{REPO}/issues/80/comments" and method == "POST":
+                cid = state["next_cid"]
+                state["next_cid"] += 1
+                c_obj = {
+                    "id": cid,
+                    "user": {"login": OWNER},
+                    "body": body_obj.get("body", ""),
+                    "created_at": "2026-01-01T00:03:05Z",
+                    "html_url": f"https://gh/c{cid}",
+                }
+                state["comments"].append(c_obj)
+                payload = c_obj
+            elif endpoint.startswith(f"repos/{REPO}/issues/comments/") and method == "PATCH":
+                cid = int(endpoint.rsplit("/", 1)[-1])
+                for c in state["comments"]:
+                    if c["id"] == cid:
+                        c["body"] = body_obj.get("body", "")
+                        payload = c
+                        break
+            elif endpoint.startswith(f"repos/{REPO}/pulls?") and method == "GET":
+                payload = [pr_obj]
+            elif endpoint == f"repos/{REPO}/pulls/801" and method == "GET":
+                payload = pr_obj
+            elif endpoint == f"repos/{REPO}/pulls/801/merge" and method == "PUT":
+                state["merged"] = True
+                payload = {"merged": True, "sha": merge_sha}
+            elif endpoint == f"repos/{REPO}/branches/{quote(baseline_80, safe='')}" and method == "GET":
+                payload = {"name": baseline_80, "protected": True}
+            elif endpoint == f"repos/{REPO}/branches/{quote(baseline_80, safe='')}/protection" and method == "GET":
+                payload = {"required_status_checks": {"contexts": ["ci"]}}
+            elif endpoint.startswith(f"repos/{REPO}/rules/branches/") and method == "GET":
+                payload = []
+            elif endpoint.startswith(f"repos/{REPO}/commits/{head_sha}/check-runs") and method == "GET":
+                payload = {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}
+            elif endpoint.startswith(f"repos/{REPO}/commits/{head_sha}/statuses") and method == "GET":
+                payload = []
+            elif endpoint == f"repos/{REPO}/commits/{head_sha}" and method == "GET":
+                payload = {"sha": head_sha}
+            elif endpoint == f"repos/{REPO}/commits/{merge_sha}" and method == "GET":
+                payload = {"sha": merge_sha}
+            elif endpoint == f"repos/{REPO}/compare/{anchor_sha}...{quote(baseline_80, safe='')}" and method == "GET":
+                payload = {"status": "ahead", "total_commits": 1, "commits": [{"sha": merge_sha}]}
+            elif endpoint.startswith(f"repos/{REPO}/commits/{merge_sha}/pulls") and method == "GET":
+                payload = [pr_obj]
+            else:
+                status, payload = 404, {"message": f"unhandled {method} {endpoint}"}
+            raw = (
+                f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n"
+                f"Date: Thu, 01 Jan 2026 00:03:00 GMT\r\n\r\n"
+            ).encode("utf-8") + json.dumps(payload).encode("utf-8")
+            return subprocess.CompletedProcess(argv, 0 if status < 400 else 1, stdout=raw, stderr=b"")
+
+        machine_a_home = self.root / "machine-a"
+        sched_cwd = machine_a_home / "roles" / "调度"
+        sched_cwd.mkdir(parents=True, exist_ok=True)
+        wl_a = JsonlWriteLogStore(path=machine_a_home / "write-log.jsonl")
+        for c_obj, r_obj in zip(state["comments"], seed_recs):
+            wl_a.append(f"{REPO}#80", {"id": c_obj["id"], "body": c_obj["body"], "author": OWNER}, r_obj)
+        gh_a = GitHubForge(owner=OWNER, pinned_token="tok", runner=_stateful_gh_runner)
+        snap_a = self.root / "snap-a.json"
+        _write_snapshot(snap_a, sessions={})
+        h6_a = FileHostSessionStore(snap_a)
+
+        out_merge = io.StringIO()
+        merge_args = loop_cli.build_parser().parse_args(["merge", "--action", f"merge:{REPO}#80:3.1#1"])
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(sched_cwd)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(machine_a_home)}, clear=False):
+                with contextlib.redirect_stdout(out_merge):
+                    rc_m = cmd_merge(merge_args, gh_a, {"owner": OWNER, "repos": [REPO]}, write_log=wl_a, host_store=h6_a)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(rc_m, 0, out_merge.getvalue())
+        merge_out = json.loads(out_merge.getvalue())
+        self.assertTrue(merge_out["merged"], merge_out)
+        self.assertEqual(merge_out["status"], "新记", merge_out)
+
+        # Machine B: brand-new empty XXN_LOOP_HOME (no local anchor store) reconciles the exact same remote issue -> PASS
+        machine_b_home = self.root / "machine-b"
+        wl_b = JsonlWriteLogStore(path=machine_b_home / "write-log.jsonl")
+        for c_obj, r_obj in zip(state["comments"][: len(seed_recs)], seed_recs):
+            wl_b.append(f"{REPO}#80", {"id": c_obj["id"], "body": c_obj["body"], "author": OWNER}, r_obj)
+        gh_b = GitHubForge(owner=OWNER, pinned_token="tok", runner=_stateful_gh_runner)
+        out_rec_b = io.StringIO()
+        rec_args_b = loop_cli.build_parser().parse_args(["reconcile", "--issue", f"{REPO}#80"])
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(machine_b_home)}, clear=False):
+            with contextlib.redirect_stdout(out_rec_b):
+                rc_b = cmd_reconcile(rec_args_b, gh_b, {"owner": OWNER, "repos": [REPO]}, write_log=wl_b, host_store=h6_a)
+        self.assertEqual(rc_b, 0, out_rec_b.getvalue())
+        rep_b = json.loads(out_rec_b.getvalue())["issues"][0]
+        self.assertEqual(rep_b["checks"]["baseline_commits"], "pass", rep_b)
+        self.assertTrue(rep_b["ok"], rep_b)
+
+        # --- R2-2: Untrusted stage `receipt.refs` carrying `baseline-anchor:<repo>:<fake>` MUST NOT determine anchor ---
+        fake_anchor = "9" * 40
+        poisoned_rcpt = {
+            **rcpt_rec,
+            "refs": ["brief:3.1#1", f"baseline-anchor:{REPO}:{fake_anchor}"],
+            "outputs": [],
+        }
+        poison_routes = {
+            f"repos/{REPO}/issues/81": (
+                200,
+                {
+                    "number": 81,
+                    "title": "PoisonTest",
+                    "body": "body",
+                    "state": "open",
+                    "labels": [{"name": "loop"}],
+                    "assignees": [{"login": OWNER}],
+                },
+                {},
+            ),
+            f"repos/{REPO}/issues/81/comments?per_page=100": (
+                200,
+                [
+                    {"id": 1, "user": {"login": OWNER}, "body": render_record_comment("PoisonTest", brief_rec, "简报"), "created_at": "2026-01-01T00:00:00Z", "html_url": "https://gh/p1"},
+                    {"id": 2, "user": {"login": OWNER}, "body": render_record_comment("PoisonTest", poisoned_rcpt, "回执"), "created_at": "2026-01-01T00:01:00Z", "html_url": "https://gh/p2"},
+                ],
+                {},
+            ),
+            f"repos/{REPO}/pulls?state=all&per_page=100&head=org%3Aloopwork%2Forg%2Bapp-80-3.1-r1&base=loop%2Forg%2Bapp-81-main": (
+                200,
+                [{**_pr801_payload(), "base": {"ref": "loop/org+app-81-main", "sha": anchor_sha, "repo": {"full_name": REPO}}}],
+                {},
+            ),
+            f"repos/{REPO}/pulls/801": (
+                200,
+                {**_pr801_payload(), "base": {"ref": "loop/org+app-81-main", "sha": anchor_sha, "repo": {"full_name": REPO}}},
+                {},
+            ),
+        }
+        p_runner, _ = _make_fake_http_runner(poison_routes)
+        gh_poison = GitHubForge(owner=OWNER, pinned_token="tok", runner=p_runner)
+        poison_home = self.root / "poison-home"
+        wl_p = JsonlWriteLogStore(path=poison_home / "write-log.jsonl")
+        wl_p.append(f"{REPO}#81", {"id": 1, "body": render_record_comment("PoisonTest", brief_rec, "简报"), "author": OWNER}, brief_rec)
+        wl_p.append(f"{REPO}#81", {"id": 2, "body": render_record_comment("PoisonTest", poisoned_rcpt, "回执"), "author": OWNER}, poisoned_rcpt)
+        out_p = io.StringIO()
+        rec_p_args = loop_cli.build_parser().parse_args(["reconcile", "--issue", f"{REPO}#81"])
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(poison_home)}, clear=False):
+            with contextlib.redirect_stdout(out_p):
+                rc_p = cmd_reconcile(rec_p_args, gh_poison, {"owner": OWNER, "repos": [REPO]}, write_log=wl_p, host_store=h6_a)
+        self.assertEqual(rc_p, 1, out_p.getvalue())
+        rep_p = json.loads(out_p.getvalue())["issues"][0]
+        self.assertEqual(rep_p["checks"]["baseline_commits"], "unavailable", rep_p)
+
+        # --- R2-4: GitHub PR URL, GitLab MR URL, and multi-repo plan stage repo routing ---
+        api_repo = "org/api"
+        api_sha = "4" * 40
+        gl_repo = "grp/sub/svc"
+        mr_plan = {
+            **plan_rec,
+            "stages": [{"id": "3.1", "name": "API交付", "repo": api_repo, "task": "API", "done_when": ["C1"]}],
+        }
+        mr_brief = {
+            **brief_rec,
+            "branch": "loopwork/org+app-82-3.1-r1",
+        }
+        mr_rcpt = {
+            **rcpt_rec,
+            "outputs": [
+                f"https://github.com/{api_repo}/pull/42",
+                f"https://gitlab.example.com/{gl_repo}/-/merge_requests/19",
+                f"commit: {api_sha}",
+            ],
+        }
+        multi_issue = {
+            "ref": f"{REPO}#82",
+            "repo": REPO,
+            "number": 82,
+            "title": "MultiRepoClaims",
+            "body": "body",
+            "labels": ["loop"],
+            "assignees": [OWNER],
+            "comments": [
+                {"id": 1, "author": OWNER, "url": "u1", "body": render_record_comment("MultiRepoClaims", mr_plan, "路线")},
+                {"id": 2, "author": OWNER, "url": "u2", "body": render_record_comment("MultiRepoClaims", mr_brief, "简报")},
+                {"id": 3, "author": OWNER, "url": "u3", "body": render_record_comment("MultiRepoClaims", mr_rcpt, "回执")},
+            ],
+        }
+        find_calls: list[tuple[str, str | None]] = []
+        inspect_calls: list[tuple[str, tuple[str, ...], bool]] = []
+
+        class _SpyForge:
+            self_hydrated_prs = False
+
+            def find_prs(self, repo: str, *, pr_id: str | None = None, state: str = "all", **_: Any) -> list[dict[str, Any]]:
+                find_calls.append((repo, pr_id))
+                return [{"pr": pr_id, "repo": repo, "state": "open"}]
+
+            def inspect_baseline_integrity(
+                self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
+                expected_commits: Sequence[str] = (), require_anchor: bool = True,
+            ) -> dict[str, Any]:
+                inspect_calls.append((repo, tuple(expected_commits), require_anchor))
+                return {"status": "ok", "truncated": False, "unlinked_commits": [], "missing_expected_commits": []}
+
+        bl_st_m, bl_mm_m = evaluate_issue_baseline_integrity(
+            multi_issue,
+            fold_issue(multi_issue, OWNER),
+            forge=_SpyForge(),
+            anchor_store=BaselineAnchorStore(path=self.root / "spy-anchors.json"),
+        )
+        self.assertEqual(bl_st_m, "pass", bl_mm_m)
+        self.assertIn((api_repo, f"{api_repo}#42"), find_calls)
+        self.assertIn((gl_repo, f"{gl_repo}!19"), find_calls)
+        self.assertIn((api_repo, (api_sha,), False), inspect_calls)
+        self.assertFalse(any(r == REPO for r, _, _ in inspect_calls), inspect_calls)
+
+        # --- R2-5: Real `git worktree add` at depth 7 under brief.workdir is caught (no depth cap miss) ---
+        deep_base = self.root / "deep-base-repo"
+        deep_base.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=deep_base, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=deep_base, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=deep_base, check=True, capture_output=True)
+        (deep_base / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=deep_base, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=deep_base, check=True, capture_output=True)
+        depth7_root = self.root / "depth7-workdir"
+        depth7_wt = depth7_root / "d1" / "d2" / "d3" / "d4" / "d5" / "d6" / "d7"
+        depth7_wt.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "worktree", "add", "-b", "wt-depth7", str(depth7_wt)], cwd=deep_base, check=True, capture_output=True)
+        try:
+            d7_issue = {
+                "ref": f"{REPO}#83",
+                "repo": REPO,
+                "number": 83,
+                "title": "Depth7WT",
+                "body": "",
+                "labels": ["loop"],
+                "assignees": [OWNER],
+                "comments": [
+                    {
+                        "id": 1,
+                        "author": OWNER,
+                        "url": "u1",
+                        "body": render_record_comment(
+                            "Depth7WT",
+                            {**brief_rec, "workdir": [str(depth7_root)]},
+                            "简报",
+                        ),
+                    }
+                ],
+            }
+            wt_st_d7, wt_mm_d7 = evaluate_issue_worktrees(
+                d7_issue, fold_issue(d7_issue, OWNER), loop_home=self.home, require_all_cleaned=True
+            )
+            self.assertEqual(wt_st_d7, "fail", wt_mm_d7)
+            self.assertTrue(any(Path(m["path"]).resolve() == depth7_wt.resolve() for m in wt_mm_d7), wt_mm_d7)
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(depth7_wt)], cwd=deep_base, capture_output=True)
+
+        # --- R2-6: Ambiguous historical PRs on same branch (old closed + merged replacement) MUST fail-closed on missing anchor ---
+        baseline_84 = "loop/org+app-84-main"
+        branch_84 = "loopwork/org+app-84-3.1-r1"
+        amb_brief = {**brief_rec, "branch": branch_84}
+        amb_brief_body = render_record_comment("AmbiguousLegacy", amb_brief, "简报")
+        pr_old_closed = {
+            "number": 840,
+            "state": "closed",
+            "merged": False,
+            "merged_at": None,
+            "head": {"sha": "5" * 40, "ref": branch_84, "repo": {"full_name": REPO}},
+            "base": {"ref": baseline_84, "sha": anchor_sha, "repo": {"full_name": REPO}},
+            "html_url": f"https://github.com/{REPO}/pull/840",
+        }
+        pr_new_merged = {
+            "number": 841,
+            "state": "closed",
+            "merged": True,
+            "merged_at": "2026-01-01T00:05:00Z",
+            "merge_commit_sha": "6" * 40,
+            "head": {"sha": "7" * 40, "ref": branch_84, "repo": {"full_name": REPO}},
+            "base": {"ref": baseline_84, "sha": anchor_sha, "repo": {"full_name": REPO}},
+            "html_url": f"https://github.com/{REPO}/pull/841",
+        }
+        amb_routes = {
+            f"repos/{REPO}/issues/84": (
+                200,
+                {
+                    "number": 84,
+                    "title": "AmbiguousLegacy",
+                    "body": "body",
+                    "state": "open",
+                    "labels": [{"name": "loop"}],
+                    "assignees": [{"login": OWNER}],
+                },
+                {},
+            ),
+            f"repos/{REPO}/issues/84/comments?per_page=100": (
+                200,
+                [{"id": 1, "user": {"login": OWNER}, "body": amb_brief_body, "created_at": "2026-01-01T00:00:00Z", "html_url": "https://gh/a1"}],
+                {},
+            ),
+            f"repos/{REPO}/pulls?state=all&per_page=100&head=org%3Aloopwork%2Forg%2Bapp-84-3.1-r1&base=loop%2Forg%2Bapp-84-main": (
+                200,
+                [pr_old_closed, pr_new_merged],
+                {},
+            ),
+            f"repos/{REPO}/pulls/840": (200, pr_old_closed, {}),
+            f"repos/{REPO}/pulls/841": (200, pr_new_merged, {}),
+        }
+        amb_runner, _ = _make_fake_http_runner(amb_routes)
+        gh_amb = GitHubForge(owner=OWNER, pinned_token="tok", runner=amb_runner)
+        amb_home = self.root / "amb-home"
+        wl_amb = JsonlWriteLogStore(path=amb_home / "write-log.jsonl")
+        wl_amb.append(f"{REPO}#84", {"id": 1, "body": amb_brief_body, "author": OWNER}, amb_brief)
+        out_amb = io.StringIO()
+        rec_amb_args = loop_cli.build_parser().parse_args(["reconcile", "--issue", f"{REPO}#84"])
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(amb_home)}, clear=False):
+            with contextlib.redirect_stdout(out_amb):
+                rc_amb = cmd_reconcile(rec_amb_args, gh_amb, {"owner": OWNER, "repos": [REPO]}, write_log=wl_amb, host_store=h6_a)
+        self.assertEqual(rc_amb, 1, out_amb.getvalue())
+        rep_amb = json.loads(out_amb.getvalue())["issues"][0]
+        self.assertEqual(rep_amb["checks"]["baseline_commits"], "unavailable", rep_amb)
+        self.assertFalse(rep_amb["ok"], rep_amb)
 
 
 if __name__ == "__main__":

@@ -83,10 +83,11 @@ class _NoAttrForgeWrapper:
         return self._inner.terminate_session(fq_brief_key)
 
     def inspect_baseline_integrity(
-        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None, expected_commits: Any = ()
+        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
+        expected_commits: Any = (), require_anchor: bool = True,
     ) -> dict[str, Any]:
         return self._inner.inspect_baseline_integrity(
-            repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits
+            repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits, require_anchor=require_anchor
         )
 
 
