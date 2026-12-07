@@ -66,12 +66,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_new = sub.add_parser("new")
+    def _add_sub(parent_sub: Any, name: str, **kwargs: Any) -> argparse.ArgumentParser:
+        kwargs.setdefault("allow_abbrev", False)
+        return parent_sub.add_parser(name, **kwargs)
+
+    p_new = _add_sub(sub, "new")
     p_new.add_argument("--repo", required=True)
     p_new.add_argument("--title", required=True)
     p_new.add_argument("--file", required=True)
+    p_new.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_rec = sub.add_parser("record")
+    p_rec = _add_sub(sub, "record")
     p_rec.add_argument("kind")
     p_rec.add_argument("--issue")
     p_rec.add_argument("--action")
@@ -84,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--repo-dir", dest="repo_dir")
     p_rec.add_argument("--no-apply-preferences", dest="no_apply_preferences", action="store_true")
 
-    p_rcpt = sub.add_parser("receipt")
+    p_rcpt = _add_sub(sub, "receipt")
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_rcpt.add_argument("--file", required=True)
     p_rcpt.add_argument("--design-file", dest="design_file")
@@ -93,23 +98,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_rcpt.add_argument("--companion-out", dest="companion_out")
     p_rcpt.add_argument("--refs")
 
-    p_rul = sub.add_parser("ruling")
+    p_rul = _add_sub(sub, "ruling")
     p_rul.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:裁决:...#<att>")
     p_rul.add_argument("--file", required=True)
     p_rul.add_argument("--refs")
 
     # R5-S1: Keep parsers for `problem` and `ask` so calling them produces clean rc=1 ValidationError
     for sub_kind in ("problem", "ask"):
-        p_forb = sub.add_parser(sub_kind)
+        p_forb = _add_sub(sub, sub_kind)
         p_forb.add_argument("--brief")
         p_forb.add_argument("--file")
         p_forb.add_argument("--refs")
 
-    p_stop = sub.add_parser("stop")
+    p_stop = _add_sub(sub, "stop")
     p_stop.add_argument("--action", required=True)
     p_stop.add_argument("--issue")
 
-    p_pat = sub.add_parser("patrol")
+    p_pat = _add_sub(sub, "patrol")
     p_pat.add_argument("--issue")
     p_pat.add_argument("--ignore-grace", action="store_true")
     p_pat.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -118,20 +123,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_pat.add_argument("--obs-id", dest="obs_id")
     p_pat.add_argument("--observed-at", dest="observed_at")
     p_pat.add_argument("--evidence")
+    p_pat.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_reask = sub.add_parser("reask")
+    p_reask = _add_sub(sub, "reask")
     p_reask.add_argument("--ask", required=True, help="Fully-qualified ask key <repo>#<num>:ask:入口:...")
+    p_reask.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_dg = sub.add_parser("ask-downgrade")
+    p_dg = _add_sub(sub, "ask-downgrade")
     p_dg.add_argument("--issue", required=True)
     p_dg.add_argument("--to", required=True, choices=["直行", "定型", "实证"])
+    p_dg.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_void = sub.add_parser("void")
+    p_void = _add_sub(sub, "void")
     p_void.add_argument("--issue", required=True)
     p_void.add_argument("--comment", required=True, type=int)
     p_void.add_argument("--reason", required=True)
 
-    p_br = sub.add_parser("brief")
+    p_br = _add_sub(sub, "brief")
     p_br.add_argument("--action")
     p_br.add_argument("--issue")
     p_br.add_argument("--stage", default="")
@@ -142,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--title")
     p_br.add_argument("--workdir")
 
-    p_des = sub.add_parser("design")
+    p_des = _add_sub(sub, "design")
     p_des.add_argument("--issue", required=True)
     p_des.add_argument("--file", required=True)
     p_des.add_argument("--origin")
@@ -151,46 +159,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_des.add_argument("--max-chars", dest="max_chars", type=int)
     p_des.add_argument("--detail-link", dest="detail_link")
     p_des.add_argument("--companion-out", dest="companion_out")
+    p_des.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_mg = sub.add_parser("merge")
+    p_mg = _add_sub(sub, "merge")
     p_mg.add_argument("--action", required=True)
     p_mg.add_argument("--issue")
 
-    p_cl = sub.add_parser("close")
+    p_cl = _add_sub(sub, "close")
     p_cl.add_argument("--action")
     p_cl.add_argument("--issue")
     p_cl.add_argument("--result", choices=["完成", "暂停", "放弃"])
     p_cl.add_argument("--reason")
     p_cl.add_argument("--at-stage")
 
-    p_sy = sub.add_parser("sync", allow_abbrev=False)
+    p_sy = _add_sub(sub, "sync")
     p_sy.add_argument("--issue")
     p_sy.add_argument("--cleanup-obsolete-prs", action="store_true")
+    p_sy.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_st = sub.add_parser("status")
+    p_st = _add_sub(sub, "status")
     p_st.add_argument("--issue")
     p_st.add_argument("--json", action="store_true")
     p_st.add_argument("--include-ended", action="store_true")
 
-    p_nx = sub.add_parser("next")
+    p_nx = _add_sub(sub, "next")
     p_nx.add_argument("--issue")
     p_nx.add_argument("--json", action="store_true")
 
-    p_gd = sub.add_parser("guard", allow_abbrev=False)
+    p_gd = _add_sub(sub, "guard")
     p_gd.add_argument("--shell", default="auto", choices=["auto", "posix", "powershell", "cmd"])
     p_gd.add_argument("--session-root", dest="session_root", default=None)
     p_gd.add_argument("--require-session-root", dest="require_session_root", action="store_true")
     p_gd.add_argument("--stdin-json", dest="stdin_json", action="store_true")
     p_gd.add_argument("--print-hook-paths", dest="print_hook_paths", action="store_true")
+    p_gd.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     p_gd.add_argument("command", nargs=argparse.REMAINDER)
 
-    p_wh = sub.add_parser("where")
+    p_wh = _add_sub(sub, "where")
     p_wh.add_argument("--issue", required=True)
+    p_wh.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_rc = sub.add_parser("reconcile")
+    p_rc = _add_sub(sub, "reconcile")
     p_rc.add_argument("--issue")
+    p_rc.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_doc = sub.add_parser("doctor", allow_abbrev=False)
+    p_doc = _add_sub(sub, "doctor")
     p_doc.add_argument("--capabilities", dest="capabilities", default=None)
     p_doc.add_argument("--cap", dest="cap", action="append", default=[])
     p_doc.add_argument("--strict-host", dest="strict_host", action="store_true")
@@ -198,31 +211,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--format", dest="format", choices=["json", "text"], default="json")
     p_doc.add_argument("--json", dest="json_flag", action="store_true")
 
-    p_cfg = sub.add_parser("config", allow_abbrev=False)
+    p_cfg = _add_sub(sub, "config")
     p_cfg.add_argument("action", choices=["show", "check", "plan-defaults"])
     p_cfg.add_argument("--repo-dir", dest="repo_dir")
     p_cfg.add_argument("--json", action="store_true")
 
-    p_fol = sub.add_parser("follow", allow_abbrev=False)
+    p_fol = _add_sub(sub, "follow")
     fol_sub = p_fol.add_subparsers(dest="follow_action", required=True)
-    p_fcur = fol_sub.add_parser("cursor", allow_abbrev=False)
+    p_fcur = _add_sub(fol_sub, "cursor")
     p_fcur.add_argument("--issue", required=True)
     p_fcur.add_argument("--group")
     p_fcur.add_argument("--expected-cursor", "--expected-git-cursor", dest="expected_cursor")
     p_fcur.add_argument("--save-poll-cursor", dest="save_poll_cursor")
     p_fcur.add_argument("--json", action="store_true")
-    p_fchk = fol_sub.add_parser("check-reply", allow_abbrev=False)
+    p_fchk = _add_sub(fol_sub, "check-reply")
     p_fchk.add_argument("--issue", required=True)
     p_fchk.add_argument("--file", required=True)
     p_fchk.add_argument("--scenario", choices=["normal", "need-confirm", "defect-triage"], default="normal")
     p_fchk.add_argument("--json", action="store_true")
 
-    p_dc = sub.add_parser("design-check")
+    p_dc = _add_sub(sub, "design-check")
     p_dc.add_argument("--file", required=True)
     p_dc.add_argument("--repos")
     p_dc.add_argument("--json", action="store_true")
 
-    p_dv = sub.add_parser("design-convert", allow_abbrev=False)
+    p_dv = _add_sub(sub, "design-convert")
     p_dv.add_argument("--file", required=True)
     p_dv.add_argument("--source-link", dest="source_link", required=True)
     p_dv.add_argument("--title")
@@ -235,7 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dv.add_argument("--companion-out", dest="companion_out")
     p_dv.add_argument("--json", action="store_true")
 
-    p_ds = sub.add_parser("design-split", allow_abbrev=False)
+    p_ds = _add_sub(sub, "design-split")
     p_ds.add_argument("--file", required=True)
     p_ds.add_argument("--max-chars", dest="max_chars", type=int, required=True)
     p_ds.add_argument("--detail-link", dest="detail_link", required=True)
@@ -243,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--out-companion", dest="out_companion")
     p_ds.add_argument("--json", action="store_true")
 
-    p_tpl = sub.add_parser("template")
+    p_tpl = _add_sub(sub, "template")
     p_tpl.add_argument("name", choices=["design", "brief", "receipt", "ruling", "bell"])
     p_tpl.add_argument("--repo-dir", dest="repo_dir")
     p_tpl.add_argument("--validate", action="store_true")
@@ -252,7 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tpl.add_argument("--unit")
     p_tpl.add_argument("--json", action="store_true")
 
-    p_hlp = sub.add_parser("help", allow_abbrev=False)
+    p_hlp = _add_sub(sub, "help")
     p_hlp.add_argument("--issue")
     p_hlp.add_argument("--include-ended", action="store_true")
     p_hlp.add_argument(
@@ -266,20 +279,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_hlp.add_argument("--repo-dir", dest="repo_dir")
     p_hlp.add_argument("--json", action="store_true")
 
-    p_ret = sub.add_parser("retro", allow_abbrev=False)
+    p_ret = _add_sub(sub, "retro")
     ret_sub = p_ret.add_subparsers(dest="retro_action", required=True)
 
-    p_rmet = ret_sub.add_parser("metrics", allow_abbrev=False)
+    p_rmet = _add_sub(ret_sub, "metrics")
     p_rmet.add_argument("--issue", action="append", default=[])
     p_rmet.add_argument("--all-ended", dest="all_ended", action="store_true")
     p_rmet.add_argument("--repo-dir", dest="repo_dirs", action="append", default=[])
     p_rmet.add_argument("--json", action="store_true")
 
-    p_rval = ret_sub.add_parser("validate", allow_abbrev=False)
+    p_rval = _add_sub(ret_sub, "validate")
     p_rval.add_argument("--file", required=True)
     p_rval.add_argument("--json", action="store_true")
 
-    p_rred = ret_sub.add_parser("redact", allow_abbrev=False)
+    p_rred = _add_sub(ret_sub, "redact")
     p_rred.add_argument("--file", required=True)
     p_rred.add_argument("--issue", action="append", default=[])
     p_rred.add_argument("--redact-config", dest="redact_config", action="append", default=[])
@@ -288,7 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rred.add_argument("--out")
     p_rred.add_argument("--json", action="store_true")
 
-    p_rapp = ret_sub.add_parser("apply", allow_abbrev=False)
+    p_rapp = _add_sub(ret_sub, "apply")
     p_rapp.add_argument("--plan", required=True)
     p_rapp.add_argument("--approval", required=True)
     p_rapp.add_argument("--issue", action="append", default=[])

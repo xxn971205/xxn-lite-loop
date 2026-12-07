@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from gate.cli_worker import get_shared_worker
 from gate.scenarios.run_scenarios import (
     FULL_DESIGN_MD,
     REPO,
@@ -41,14 +42,11 @@ def _run_loop_in_workdir(h: Harness, workdir: str, *args: str) -> subprocess.Com
         "PYTHONIOENCODING": "utf-8",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    return subprocess.run(
-        [sys.executable, "-m", "xxn_lite_loop", "--store", str(h.store), "--config", str(h.config), *args],
-        cwd=str(target),
+    worker = h.cli_worker or get_shared_worker()
+    return worker.run(
+        ["--store", str(h.store), "--config", str(h.config), *args],
+        cwd=target,
         env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
     )
 
 
@@ -508,26 +506,19 @@ def scenario_req5_follow_3_reply_check_five_nos_and_zero_config(h: Harness) -> N
         z_env.pop("LOOP_CONFIG", None)
         z_env.pop("LOOP_STORE", None)
 
-        p_zcur = subprocess.run(
-            [sys.executable, "-m", "xxn_lite_loop", "--store", str(z_store), "--config", str(z_cfg), "follow", "cursor", "--issue", f"{REPO}#1", "--json"],
-            cwd=str(zpath),
+        worker = h.cli_worker or get_shared_worker()
+        p_zcur = worker.run(
+            ["--store", str(z_store), "--config", str(z_cfg), "follow", "cursor", "--issue", f"{REPO}#1", "--json"],
+            cwd=zpath,
             env=z_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
         )
         assert p_zcur.returncode == 0, p_zcur.stderr
         assert json.loads(p_zcur.stdout)["pending_high_priority_commitments"] == []
 
-        p_zchk = subprocess.run(
-            [sys.executable, "-m", "xxn_lite_loop", "--store", str(z_store), "--config", str(z_cfg), "follow", "check-reply", "--issue", f"{REPO}#1", "--file", str(z_reply), "--scenario", "need-confirm", "--json"],
-            cwd=str(zpath),
+        p_zchk = worker.run(
+            ["--store", str(z_store), "--config", str(z_cfg), "follow", "check-reply", "--issue", f"{REPO}#1", "--file", str(z_reply), "--scenario", "need-confirm", "--json"],
+            cwd=zpath,
             env=z_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
         )
         assert p_zchk.returncode == 0, p_zchk.stderr
         assert json.loads(p_zchk.stdout)["ok"] is True

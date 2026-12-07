@@ -340,7 +340,8 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
             else:
                 print(f"BLOCKED: 出仓脱敏硬复检拦截（命中 {len(check_res.violations)} 项）", file=sys.stderr)
                 for v in check_res.violations:
-                    print(f"  - [{v.get('rule')}] {v.get('detail')}", file=sys.stderr)
+                    line_prefix = f"L{v['line']} " if v.get("line") else ""
+                    print(f"  - {line_prefix}[{v.get('rule')}] {v.get('detail')}", file=sys.stderr)
         return 0 if check_res.ok else 2
 
     red_res = redact_text(raw_text, vocab)

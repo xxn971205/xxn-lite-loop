@@ -14,6 +14,7 @@ from .forge import (
     ForgeError,
     ForgeNetworkError,
     ForgeRateLimitError,
+    is_owned_loop_issue,
     issue_assignees,
     issue_visible_to_owner,
     readonly_forge_guard,
@@ -275,9 +276,10 @@ def cmd_status(
 
         if args.issue:
             iss = forge.get_issue(args.issue)
-            issues = [iss] if issue_visible_to_owner(iss, owner) else []
+            visible = is_owned_loop_issue(iss, owner) if include_ended else issue_visible_to_owner(iss, owner)
+            issues = [iss] if visible else []
         else:
-            issues = forge.list_loop_issues(config.get("repos", []), owner)
+            issues = forge.list_loop_issues(config.get("repos", []), owner, include_ended=include_ended)
         out = []
         for iss in issues:
             _, folded = hydrate_and_fold_issue(

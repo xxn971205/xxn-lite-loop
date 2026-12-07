@@ -175,7 +175,12 @@ def validate_follow_record(record: Mapping[str, Any]) -> None:
             raise ValidationError(f"follow.priority 仅允许用于 action='新承诺'，收到 action={action!r}")
 
     _normalize_scalar_token(record.get("msg_id"), "follow.msg_id")
-    _normalize_scalar_token(record.get("cursor"), "follow.cursor")
+    norm_cursor = _normalize_scalar_token(record.get("cursor"), "follow.cursor")
+    if norm_cursor is not None and action in {"开始", "停"}:
+        raise ValidationError(
+            f"follow.cursor 不支持用于 action={action!r}（仅 action='摘要' 推进群水位；"
+            "纯闲聊翻页请改用 `loop follow cursor --save-poll-cursor`）"
+        )
 
     items = record.get("items")
     if items is not None:
@@ -399,6 +404,10 @@ def save_follow_poll_cursor(
             actual = effective_cursor or ""
             expected = expected_effective_cursor.strip()
             if expected != actual:
+                if effective_cursor is None:
+                    raise ValidationError(
+                        f"群 {grp!r} 当前尚无已生效游标（null，预期 {expected!r}），拒绝写入过期本地拉取水位缓存"
+                    )
                 raise ValidationError(
                     f"群 {grp!r} 的生效游标已推进为 {actual!r}（预期 {expected!r}），拒绝写入过期本地拉取水位缓存"
                 )

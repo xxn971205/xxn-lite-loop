@@ -852,7 +852,10 @@ def build_cli_runtime(
 
     # Real forge mode (`github` or `gitlab`)
     if config_explicit and config is None:
-        raise FileNotFoundError(f"config file not found: {config_path}")
+        raise FileNotFoundError(
+            f"config file not found: {config_path}（请检查 --config / LOOP_CONFIG 路径，"
+            '或提供最小配置 {"owner": "<账号>", "repos": ["<owner>/<repo>"]}）'
+        )
     config = trusted_config
 
     # B3: Ensure origin remote coordinates are probed even if `mode` came from `config.forge`

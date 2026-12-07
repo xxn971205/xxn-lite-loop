@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import importlib
 import io
 import json
@@ -34,6 +35,10 @@ COLD_SPAWN_ENV = "LOOP_GATE_COLD_SPAWN"
 MAX_CALLS_ENV = "LOOP_CLI_WORKER_MAX_CALLS"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 2.0
+
+
+class CliBudgetExceededError(AssertionError):
+    """Raised when a scenario exceeds its CLI-call or wall-clock budget."""
 
 
 def is_cold_spawn_enabled(
@@ -355,6 +360,12 @@ class RotatingCliWorker:
         self._req_seq = 0
         self._owner_pid: int | None = None
         self.last_pid: int | None = None
+        self.total_runs: int = 0
+        self._scope_label: str = ""
+        self._scope_max_calls: int | None = None
+        self._scope_deadline: float | None = None
+        self._scope_calls: int = 0
+        self.last_scope_calls: int = 0
 
         self_ref = weakref.ref(self)
 
@@ -370,6 +381,58 @@ class RotatingCliWorker:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    @contextlib.contextmanager
+    def budget_scope(
+        self,
+        label: str,
+        *,
+        max_calls: int | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> Any:
+        prev = (self._scope_label, self._scope_max_calls, self._scope_deadline, self._scope_calls)
+        self._scope_label = label
+        self._scope_max_calls = max_calls
+        self._scope_deadline = deadline_monotonic
+        self._scope_calls = 0
+        self.last_scope_calls = 0
+        try:
+            yield self
+        finally:
+            self.last_scope_calls = self._scope_calls
+            self._scope_label, self._scope_max_calls, self._scope_deadline, self._scope_calls = prev
+
+    def abort_active(self) -> None:
+        """Best-effort kill of an in-flight worker process (used by cross-platform hard-fuse watchdog)."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def charge_cli_call(self) -> tuple[str, float | None]:
+        """Account one CLI invocation (worker or in-process) against active budget scope; return `(label, remaining_s)`."""
+        self.total_runs += 1
+        scope_label = self._scope_label
+        scope_max = self._scope_max_calls
+        scope_deadline = self._scope_deadline
+        if scope_label or scope_max is not None or scope_deadline is not None:
+            self._scope_calls += 1
+            self.last_scope_calls = self._scope_calls
+            if scope_max is not None and self._scope_calls > scope_max:
+                raise CliBudgetExceededError(
+                    f"Scenario {scope_label} exceeded CLI call budget: {self._scope_calls} > {scope_max} "
+                    "(split matrix or push single-rule checks to gate/tests/ unit tests)"
+                )
+        if scope_deadline is not None:
+            remaining = scope_deadline - time.monotonic()
+            if remaining <= 0:
+                raise CliBudgetExceededError(
+                    f"Scenario {scope_label} exceeded wall-clock hard fuse before CLI call #{self._scope_calls}"
+                )
+            return scope_label, remaining
+        return scope_label, None
 
     def _detach_inherited_state(self) -> None:
         self._proc = None
@@ -556,8 +619,23 @@ class RotatingCliWorker:
         stdin: str = "",
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        scope_label, remaining = self.charge_cli_call()
+        eff_timeout = timeout
+        budget_clamped = False
+        if remaining is not None:
+            if eff_timeout is None or remaining < eff_timeout:
+                eff_timeout = remaining
+                budget_clamped = True
+
         if self.cold_spawn:
-            return self._run_cold_spawn(argv, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+            try:
+                return self._run_cold_spawn(argv, cwd=cwd, env=env, stdin=stdin, timeout=eff_timeout)
+            except subprocess.TimeoutExpired as exc:
+                if budget_clamped:
+                    raise CliBudgetExceededError(
+                        f"Scenario {scope_label} aborted by wall-clock hard fuse during cold CLI call #{self._scope_calls}"
+                    ) from exc
+                raise
 
         str_argv = [str(a) for a in argv]
         display_cmd = [self.python_executable, "-m", "xxn_lite_loop", *str_argv]
@@ -567,12 +645,40 @@ class RotatingCliWorker:
             raw_cwd = os.fspath(cwd)
             req_cwd = raw_cwd if os.path.isabs(raw_cwd) else os.path.join(os.getcwd(), raw_cwd)
         req_env = {str(k): str(v) for k, v in (os.environ if env is None else env).items()}
-        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
 
         if self._owner_pid is not None and self._owner_pid != os.getpid():
             self._detach_inherited_state()
             self._lock = threading.Lock()
 
+        try:
+            return self._run_persistent(
+                str_argv=str_argv,
+                display_cmd=display_cmd,
+                req_cwd=req_cwd,
+                req_env=req_env,
+                stdin=stdin,
+                timeout=eff_timeout,
+                deadline=deadline,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if budget_clamped:
+                raise CliBudgetExceededError(
+                    f"Scenario {scope_label} aborted by wall-clock hard fuse during CLI call #{self._scope_calls}"
+                ) from exc
+            raise
+
+    def _run_persistent(
+        self,
+        *,
+        str_argv: list[str],
+        display_cmd: list[str],
+        req_cwd: str,
+        req_env: dict[str, str],
+        stdin: str,
+        timeout: float | None,
+        deadline: float | None,
+    ) -> subprocess.CompletedProcess[str]:
         with self._lock:
             self._ensure_started_locked()
             assert self._proc is not None and self._resp_queue is not None and self._proc.stdin is not None
@@ -595,67 +701,82 @@ class RotatingCliWorker:
             ).encode("utf-8")
 
             worker_pid = self._proc.pid
+            in_flight = False
             try:
-                timed_out_writer = _write_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
-            except TimeoutError as exc:
-                self._terminate_worker_locked(graceful=False)
-                self.last_pid = worker_pid
-                raise subprocess.TimeoutExpired(
-                    cmd=display_cmd,
-                    timeout=0.0 if timeout is None else timeout,
-                ) from exc
-            except (BrokenPipeError, OSError):
-                if self._call_count > 0:
+                in_flight = True
+                try:
+                    timed_out_writer = _write_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
+                except TimeoutError as exc:
                     self._terminate_worker_locked(graceful=False)
-                    self._ensure_started_locked()
-                    assert self._proc is not None and self._resp_queue is not None and self._proc.stdin is not None
-                    worker_pid = self._proc.pid
-                    try:
-                        timed_out_writer = _write_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
-                    except TimeoutError as exc:
+                    self.last_pid = worker_pid
+                    in_flight = False
+                    raise subprocess.TimeoutExpired(
+                        cmd=display_cmd,
+                        timeout=0.0 if timeout is None else timeout,
+                    ) from exc
+                except (BrokenPipeError, OSError):
+                    if self._call_count > 0:
                         self._terminate_worker_locked(graceful=False)
+                        self._ensure_started_locked()
+                        assert self._proc is not None and self._resp_queue is not None and self._proc.stdin is not None
+                        worker_pid = self._proc.pid
+                        try:
+                            timed_out_writer = _write_frame_with_deadline(self._proc.stdin, req_bytes, deadline)
+                        except TimeoutError as exc:
+                            self._terminate_worker_locked(graceful=False)
+                            self.last_pid = worker_pid
+                            in_flight = False
+                            raise subprocess.TimeoutExpired(
+                                cmd=display_cmd,
+                                timeout=0.0 if timeout is None else timeout,
+                            ) from exc
+                    else:
+                        rc, stderr_text = self._terminate_worker_locked(graceful=False, wait_before_kill=1.0)
                         self.last_pid = worker_pid
-                        raise subprocess.TimeoutExpired(
-                            cmd=display_cmd,
-                            timeout=0.0 if timeout is None else timeout,
-                        ) from exc
-                else:
-                    rc, stderr_text = self._terminate_worker_locked(graceful=False, wait_before_kill=1.0)
-                    self.last_pid = worker_pid
-                    if rc is not None and rc != 0:
-                        return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
-                    raise RuntimeError(
-                        f"CLI worker (pid={worker_pid}) terminated before accepting request: {stderr_text!r}"
-                    )
+                        in_flight = False
+                        if rc is not None and rc != 0:
+                            return subprocess.CompletedProcess(display_cmd, rc, stdout="", stderr=stderr_text)
+                        raise RuntimeError(
+                            f"CLI worker (pid={worker_pid}) terminated before accepting request: {stderr_text!r}"
+                        )
 
-            if timed_out_writer is not None:
-                self._terminate_worker_locked(graceful=False, writer_thread=timed_out_writer)
-                self.last_pid = worker_pid
-                raise subprocess.TimeoutExpired(
-                    cmd=display_cmd,
-                    timeout=0.0 if timeout is None else timeout,
-                )
-
-            wait_timeout: float | None = None
-            if deadline is not None:
-                wait_timeout = deadline - time.monotonic()
-                if wait_timeout <= 0:
-                    self._terminate_worker_locked(graceful=False)
+                if timed_out_writer is not None:
+                    self._terminate_worker_locked(graceful=False, writer_thread=timed_out_writer)
                     self.last_pid = worker_pid
+                    in_flight = False
                     raise subprocess.TimeoutExpired(
                         cmd=display_cmd,
                         timeout=0.0 if timeout is None else timeout,
                     )
 
-            try:
-                raw_resp = self._resp_queue.get(timeout=wait_timeout)
-            except queue.Empty as exc:
-                self._terminate_worker_locked(graceful=False)
-                self.last_pid = worker_pid
-                raise subprocess.TimeoutExpired(
-                    cmd=display_cmd,
-                    timeout=0.0 if timeout is None else timeout,
-                ) from exc
+                wait_timeout: float | None = None
+                if deadline is not None:
+                    wait_timeout = deadline - time.monotonic()
+                    if wait_timeout <= 0:
+                        self._terminate_worker_locked(graceful=False)
+                        self.last_pid = worker_pid
+                        in_flight = False
+                        raise subprocess.TimeoutExpired(
+                            cmd=display_cmd,
+                            timeout=0.0 if timeout is None else timeout,
+                        )
+
+                try:
+                    raw_resp = self._resp_queue.get(timeout=wait_timeout)
+                except queue.Empty as exc:
+                    self._terminate_worker_locked(graceful=False)
+                    self.last_pid = worker_pid
+                    in_flight = False
+                    raise subprocess.TimeoutExpired(
+                        cmd=display_cmd,
+                        timeout=0.0 if timeout is None else timeout,
+                    ) from exc
+
+                in_flight = False
+            except BaseException:
+                if in_flight:
+                    self._terminate_worker_locked(graceful=False)
+                raise
 
             if raw_resp is None:
                 rc, stderr_text = self._terminate_worker_locked(graceful=False, wait_before_kill=1.0)

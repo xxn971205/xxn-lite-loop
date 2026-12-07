@@ -288,7 +288,8 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
                 self.assertTrue(Path(tpl["path"]).is_file())
                 self.assertEqual(messages.check_no_host_call_table(tpl["content"]), [], f"{name} contains host call table")
             design_tpl = messages.load_template("design", loop_home=empty_home)
-            self.assertTrue(design_doc.validate_design_doc(design_tpl["content"]).ok)
+            self.assertTrue(design_doc.validate_design_doc(design_tpl["content"], allow_template_placeholders=True).ok)
+            self.assertFalse(design_doc.validate_design_doc(design_tpl["content"]).ok)
 
     def test_template_override_priority_and_host_table_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:

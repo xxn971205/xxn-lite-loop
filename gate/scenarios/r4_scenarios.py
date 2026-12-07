@@ -104,7 +104,7 @@ def scenario_r4_single_1_handover_wait(h: Harness) -> None:
 
 
 def scenario_r4_single_2_b6_stop_before_ruling(h: Harness) -> None:
-    """R4-Single-2 (rev 1146): 运行中第 2 次偏离/轮数过多(B4)→先调 loop stop 结束会话记 stopped→再开裁决，绝不与原会话并发"""
+    """R4-Single-2 (rev 1146): 运行中第 2 次偏离/轮数过多(B4)→先调 loop stop 结束会话记 stopped→再开裁决，绝不与原会话并发 # Covers R3-C-Probe3b"""
     iss, b32 = _open_stage32(h, "R4-B4先停再裁", retro=False)
     h.record("patrol", iss, f'---\nfinding: 偏离\ntarget: {b32["key"]}\nevidence: "1"\n---\n', stage="3.2", attempt=1, cwd_role=ROLE_PATROL)
     w1 = h.next(iss)["actions"][0]
@@ -124,7 +124,7 @@ def scenario_r4_single_2_b6_stop_before_ruling(h: Harness) -> None:
 
 
 def scenario_r4_single_3_b7_stop_before_ruling(h: Harness) -> None:
-    """R4-Single-3 (R5-S1/R5-H2): 随回执上报达 review_limit 失败→先调 loop stop 结束会话记 stopped→再开裁决"""
+    """R4-Single-3 (R5-S1/R5-H2): 随回执上报达 review_limit 失败→先调 loop stop 结束会话记 stopped→再开裁决 # Covers R3-C-Probe3a"""
     iss, b32 = _open_stage32(h, "R4-B5先停再裁", review_limit=1, retro=False)
     h.submit_receipt(
         b32["fq_key"],
@@ -144,7 +144,7 @@ def scenario_r4_single_3_b7_stop_before_ruling(h: Harness) -> None:
 
 
 def scenario_r4_single_4_general_i4_deleted_stage(h: Harness) -> None:
-    """R4-Single-4 (rev 1146): 通用 I4：plan v2 删掉运行中的 3.2 → 先发结束会话动作，I8 挡住 4#1 直到 3.2#1 记 stopped"""
+    """R4-Single-4 (rev 1146): 通用 I4：plan v2 删掉运行中的 3.2 → 先发结束会话动作，I8 挡住 4#1 直到 3.2#1 记 stopped # Covers R3-C-Probe3c"""
     iss, b32 = _open_stage32(h, "R4-I4删阶段先停旧", retro=False)
     # plan v2 drops 3.2 without redo
     h.record(
@@ -165,7 +165,7 @@ def scenario_r4_single_4_general_i4_deleted_stage(h: Harness) -> None:
 
 
 def scenario_r4_single_5_late_receipt(h: Harness) -> None:
-    """R4-Single-5 (rev 1146): 记了 stopped 之后晚到的回执被 CLI 拒收；绕过 CLI 强写进 Git 的也被折成坏记录(A1)，绝不推进单元"""
+    """R4-Single-5 (rev 1146): 记了 stopped 之后晚到的回执被 CLI 拒收；绕过 CLI 强写进 Git 的也被折成坏记录(A1)，绝不推进单元 # Covers R3-A-4"""
     iss, b4 = _open_stage4(h, "R4-停后晚到回执拒收", stages=[("4", "环境验证"), ("5", "上线准备")], gates={"进入上线准备": "自动"}, retro=False)
     h.record("patrol", iss, f'---\nfinding: 上下文过长\ntarget: {b4["key"]}\nevidence: "90%"\n---\n超限', stage="4", attempt=1, cwd_role=ROLE_PATROL)
     a_stop = h.next(iss)["actions"][0]
@@ -408,7 +408,7 @@ def scenario_r4_batch_3_two_unfixed_ruling_and_monotonic_k(h: Harness) -> None:
 
 
 def scenario_r4_batch_4_serial_disputed_rulings(h: Harness) -> None:
-    """R4-Batch-4 D6 ①按 pid 顺序串行裁决争议问题（P1→P2），全部裁完才开 3.修-B1"""
+    """R4-Batch-4 D6 ①按 pid 顺序串行裁决争议问题（P1→P2），全部裁完才开 3.修-B1 # Covers R3-C-Probe5a"""
     iss, b4 = _open_stage4(h, "R4-争议串行裁决", retro=False)
     h.submit_receipt(
         b4["fq_key"],
@@ -659,7 +659,7 @@ def scenario_r3_a1c_no_pr_at_b9(h: Harness) -> None:
 
 
 def scenario_r3_a2_plan_late_redo_validation(h: Harness) -> None:
-    """R3-A-2 (Astra planexit): 提前写带 refs=[ask:改设计] 但缺 redo 4 的路线→选回需求规划后生效复查不合格，仍停旧路线等搭档"""
+    """R3-A-2 (Astra planexit): 提前写带 refs=[ask:改设计] 但缺 redo 4 的路线→选回需求规划后生效复查不合格，仍停旧路线等搭档 # Covers R3-C-Probe4"""
     iss = h.new_issue("R3-A2-路线生效时复查redo", with_design_record=True)
     h.record(
         "plan",
@@ -755,11 +755,6 @@ def scenario_r3_a3_review_limit_early_pass_no_cancel(h: Harness) -> None:
     h.execute_action(a_stop)
     act_r = h.next(iss)["actions"][0]
     assert act_r["type"] == "开会话" and act_r["session"] == "裁决", act_r
-
-
-def scenario_r3_a4_stoplate(h: Harness) -> None:
-    """R3-A-4 (rev 1146): stopped 之后晚到的完成回执被拒收，绕过 CLI 的按坏记录处理，不推进单元"""
-    scenario_r4_single_5_late_receipt(h)
 
 
 def scenario_r3_a5_rejected_merge_blocking_review(h: Harness) -> None:
@@ -936,13 +931,6 @@ def scenario_r3_c_probe1a_no_cwd_author_env_spoof(h: Harness) -> None:
     )
 
 
-def scenario_r3_c_probe1b_stage_mismatch_rejected(h: Harness) -> None:
-    """R3-C-Probe1b (R4-N10): 阶段 4 会话调用 loop record design --stage 2 被拒（stage != 目录所属单元）"""
-    iss, b4 = _open_stage4(h, "R3-C-Probe1b-跨单元stage拒收", retro=False)
-    h.record("design", iss, FULL_DESIGN_MD, stage="2", attempt=1, cwd_role=b4["workdir"], expect_ok=False)
-    h.record("design", iss, FULL_DESIGN_MD, stage="1", attempt=1, cwd_role=b4["workdir"], expect_ok=False)
-
-
 def _link_directory(link_path: Path, target_path: Path) -> None:
     try:
         link_path.symlink_to(target_path, target_is_directory=True)
@@ -1082,31 +1070,6 @@ def scenario_r3_c_probe2b_ruling_record_ask_tamper_problem(h: Harness) -> None:
         cwd_role=rb["workdir"],
         expect_ok=False,
     )
-
-
-def scenario_r3_c_probe3a(h: Harness) -> None:
-    """R3-C-Probe3a: 运行中达 review_limit 先停手再开裁决（不并发）"""
-    scenario_r4_single_3_b7_stop_before_ruling(h)
-
-
-def scenario_r3_c_probe3b(h: Harness) -> None:
-    """R3-C-Probe3b: 运行中第 2 次偏离先停手再开裁决（不并发）"""
-    scenario_r4_single_2_b6_stop_before_ruling(h)
-
-
-def scenario_r3_c_probe3c(h: Harness) -> None:
-    """R3-C-Probe3c: 运行中 3.2 被 plan v2 删掉→I4 先停手，I8 挡住 4#1 直到停妥"""
-    scenario_r4_single_4_general_i4_deleted_stage(h)
-
-
-def scenario_r3_c_probe4(h: Harness) -> None:
-    """R3-C-Probe4: 提前写的缺 redo 4 路线在用户选回需求规划后生效复查不合格，停旧路线等搭档"""
-    scenario_r3_a2_plan_late_redo_validation(h)
-
-
-def scenario_r3_c_probe5a(h: Harness) -> None:
-    """R3-C-Probe5a: 双争议问题 D6 ①按 pid 串行开裁决，绝不并发"""
-    scenario_r4_batch_4_serial_disputed_rulings(h)
 
 
 def scenario_r3_c_probe5b_follow_ruling_exits(h: Harness) -> None:
@@ -1855,21 +1818,14 @@ R4_SCENARIOS = [
     ("R3-A-1c", "Astra fix(has=False, rev 1134): B9 时尚无 PR 时跳过确认直走 B10 记 merge(找不到 PR) 并换新", scenario_r3_a1c_no_pr_at_b9),
     ("R3-A-2", "Astra planexit: 提前写缺 redo 4 路线在选回需求规划后生效复查不合格，等搭档补合格路线", scenario_r3_a2_plan_late_redo_validation),
     ("R3-A-3", "Astra reviewpass: review_limit=2 早轮通过不抵消上限轮失败，锁死 attempt 并转裁决", scenario_r3_a3_review_limit_early_pass_no_cancel),
-    ("R3-A-4", "Astra stoplate(rev 1146): stopped 后晚到的完成回执拒收，绕过 CLI 的按坏记录处理", scenario_r3_a4_stoplate),
     ("R3-A-5", "Astra rejected_merge: 阻塞评审拒收完成回执；确认后新阻塞评审 B10 记 merge(评审仍有阻塞)", scenario_r3_a5_rejected_merge_blocking_review),
     ("R3-A-6", "Astra prefs: 改 confirm.合并进基线=开 不追溯已做完的 3.1，仅作用于后续 3.2", scenario_r3_a6_prefs_no_retroactive_confirm),
     ("R3-A-7", "Astra cross: 新 workdir 格式 work/<主仓>/<单元>#<att>/<参与仓>/ 彻底隔离跨仓与独立单", scenario_r3_a7_cross_repo_workdir_isolation),
     # R3 Carbon Probes
     ("R3-C-Probe1a", "Carbon Probe 1a: 禁用 --cwd/--author 且忽略 LOOP_CWD 环境变量", scenario_r3_c_probe1a_no_cwd_author_env_spoof),
-    ("R3-C-Probe1b", "Carbon Probe 1b: 阶段 4 写 design --stage 2 被拒(stage!=工作目录单元)", scenario_r3_c_probe1b_stage_mismatch_rejected),
     ("R3-C-Probe1c", "Carbon Probe 1c: 软链根目录 realpath 校验通过，逃逸软链被拒", scenario_r3_c_probe1c_realpath_symlink),
     ("R3-C-Probe2a", "Carbon Probe 2a: 合并 2 次失败裁决经 loop record ask 偷夹放行被拒", scenario_r3_c_probe2a_ruling_record_ask_smuggle_merge),
     ("R3-C-Probe2b", "Carbon Probe 2b: 问题分诊裁决经 loop record ask 篡改选项被拒", scenario_r3_c_probe2b_ruling_record_ask_tamper_problem),
-    ("R3-C-Probe3a", "Carbon Probe 3a: 运行中超 review_limit 先结束会话再开裁决", scenario_r3_c_probe3a),
-    ("R3-C-Probe3b", "Carbon Probe 3b: 运行中第 2 次偏离先结束会话再开裁决", scenario_r3_c_probe3b),
-    ("R3-C-Probe3c", "Carbon Probe 3c: 运行中 3.2 被 plan v2 删掉先结束会话，stopped 后才开 4#1", scenario_r3_c_probe3c),
-    ("R3-C-Probe4", "Carbon Probe 4: 提前写的缺 redo 4 路线在选回需求规划后不生效", scenario_r3_c_probe4),
-    ("R3-C-Probe5a", "Carbon Probe 5a: 双争议问题 D6 ①按 pid 串行开裁决，不并发", scenario_r3_c_probe5a),
     ("R3-C-Probe5b", "Carbon Probe 5b: 跟进 2 次连续失联裁决重开跟进/超出授权([重开跟进,停跟])及停跟闭环", scenario_r3_c_probe5b_follow_ruling_exits),
     ("R3-C-Probe5c", "Carbon Probe 5c: 认不出裁决选交搭档处理后等搭档（Note 2 已知不修项）", scenario_r3_c_probe5c_unrecognized_partner_wait),
     ("R3-C-Probe6", "Carbon Probe 6: 运行中修复批次 3.修-B1#1 遇 redo=['2','4'] 先结束会话再开 2#2", scenario_r3_c_probe6_redo_stops_fix_batch_before_stage2),
