@@ -97,6 +97,16 @@ class Fixture:
         return self.add("patrol",f"patrol:brief:{unit}#{attempt}:{finding}:{n}",unit,attempt,
                         target=f"brief:{unit}#{attempt}",finding=finding,evidence="e")
 
+    def reconcile_patrol(self,n=1):
+        return self.add("patrol",f"patrol:reconcile:{n}",finding="对账不符",target="issue")
+
+    def reconcile_action(self,patrol_key):
+        return self.action("","记门铃并敲门铃",{"key":f"reconcile-mismatch:{self.ref}:{patrol_key}"})
+
+    def reconcile_bell(self,patrol_key):
+        action=self.reconcile_action(patrol_key)
+        return self.add("bell","bell:"+action["key"],to="搭档",**{"for":action["key"]})
+
     def bell(self,unit,attempt=1,to=None):
         key=f"stop:{self.ref}:{unit}#{attempt}:reason"
         return self.add("bell",f"bell:{key}",unit,attempt,refs=[f"brief:{unit}#{attempt}"],
@@ -1680,9 +1690,72 @@ class R5Contract(unittest.TestCase):
         self.bad("I2",lambda:f.next(f.out([action])))
 
     def test_R7_reconciliation_waits_without_progress(self):
-        f=self.fixture(); f.plan(["1"]); f.add("patrol","patrol:mismatch",finding="对账不符",target="issue")
+        f=self.fixture(); f.plan(["1"]); patrol=f.reconcile_patrol()
+        action=f.reconcile_action(patrol["key"])
         self.bad("I4",lambda:f.next(f.out([f.action("1","记收尾",{"key":f"close:{f.ref}:暂停"})])))
-        f.next(f.out(waiting=[f.wait("patrol:mismatch","搭档")],idle=True,patrol=False))
+        self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(patrol["key"])])))
+        f.next(f.out([action]))
+        bell=f.reconcile_bell(patrol["key"])
+        self.bad("I4",lambda:f.next(f.out([action])))
+        f.next(f.out(waiting=[f.wait(bell["key"])],idle=True,patrol=False))
+        older=f.reconcile_patrol(2)
+        latest=f.reconcile_patrol(3)
+        self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(bell["key"])])))
+        self.bad("I4",lambda:f.next(f.out([action])))
+        self.bad("I4",lambda:f.next(f.out([f.reconcile_action(older["key"])])))
+        stale_bell=f.reconcile_bell(older["key"])
+        self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(stale_bell["key"])])))
+        f.next(f.out([f.reconcile_action(latest["key"])]))
+
+    def test_D2_reconciliation_requires_stop_for_running_and_delivered_sessions(self):
+        for source in ("patrol","bell"):
+            for delivered in (False,True):
+                with self.subTest(source=source,delivered=delivered):
+                    f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1")
+                    if delivered: f.receipt("1")
+                    trigger=f.reconcile_patrol() if source=="patrol" else f.reconcile_bell("older-patrol")
+                    bell_action=f.reconcile_action(trigger["key"])
+                    stop=f.stop_action("1")
+                    self.bad("I4",lambda:f.next(f.out([bell_action])))
+                    self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(trigger["key"])])))
+                    self.bad("I4",lambda:f.next(f.out([stop,bell_action])))
+                    f.next(f.out([stop]))
+                    f.host("1",state="exited"); f.stopped("1")
+                    if source=="patrol":
+                        f.next(f.out([bell_action]))
+                        trigger=f.reconcile_bell(trigger["key"])
+                    f.next(f.out(waiting=[f.wait(trigger["key"])],idle=True,patrol=False))
+
+    def test_D2_reconciliation_waits_only_when_all_remaining_stops_failed(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.brief("跟进")
+        patrol=f.reconcile_patrol(); first=f.stop_fail("1")
+        waits=[f.wait(first["key"]),f.wait("brief:1#1","会话")]
+        self.bad("I4",lambda:f.next(f.out(waiting=waits)))
+        f.next(f.out([f.stop_action("跟进")],waiting=waits))
+        second=f.stop_fail("跟进"); failed_id=f.i
+        waits.extend([f.wait(second["key"],unit="跟进"),f.wait("brief:跟进#1","会话","跟进")])
+        self.bad("I1",lambda:f.next(f.out(waiting=waits[:-1])))
+        self.bad("I4",lambda:f.next(f.out([f.reconcile_action(patrol["key"])],waiting=waits)))
+        f.next(f.out(waiting=waits))
+        f.add("void","void:stop-fail",comment=failed_id,reason="已修复")
+        f.next(f.out([f.stop_action("跟进")],waiting=waits[:2]))
+
+    def test_D2_host_contradiction_still_allows_immediate_partner_bell(self):
+        for known in (False,True):
+            with self.subTest(known=known):
+                f=self.fixture(); f.plan(["1"])
+                if known: f.brief("1"); f.stopped("1")
+                f.host("1")
+                f.reconcile_patrol()
+                action=f.action("","记门铃并敲门铃",{"key":f"host-contradict:{f.ref}:brief:1#1"})
+                f.next(f.out([action]))
+
+    def test_D2_reconciliation_does_not_reschedule_ended_issue(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.stopped("1")
+        f.add("close","close:1",result="暂停")
+        f.issue.update(state="closed",labels=["loop","loop:已结束"])
+        f.reconcile_patrol()
+        f.next(f.out(idle=True,patrol=False))
 
     def test_R9_new_user_problem_reopens_fix_loop(self):
         f=self.fixture(); f.plan(["4","5"]); f.brief("4"); f.receipt("4",result="通过",stop=True)
@@ -2544,6 +2617,58 @@ class R5PatchContract(unittest.TestCase):
                 else:
                     self.assertIsNone(checker._completion_evidence(state,state.session_for("1",1)))
                     f.next(f.out([f.action(unit,extra={"key":f"open:{f.ref}:{unit}#2","attempt":2})]))
+
+    def test_D2_reconciliation_requires_late_receipt_and_ruling(self):
+        for kind in ("receipt","ruling"):
+            for source in ("patrol","bell"):
+                for marker in (None,False,True):
+                    with self.subTest(kind=kind,source=source,marker=marker):
+                        f,unit=self.delivery_start(kind)
+                        trigger=f.reconcile_patrol() if source=="patrol" else f.reconcile_bell("older-patrol")
+                        f.next(f.out([f.stop_action(unit)]))
+                        fields={} if marker is None else {"late":marker}
+                        rec=self.deliver(f,unit,kind,**fields)
+                        if marker is not True:
+                            self.bad("I4",lambda:self.write_delivery(f,unit,kind,rec))
+                            continue
+                        self.write_delivery(f,unit,kind,rec)
+                        f.next(f.out([f.stop_action(unit)]))
+                        f.stopped(unit)
+                        state=_Issue(f.ref,f.issue,OWNER)
+                        target=unit if kind=="receipt" else "1"
+                        self.assertIsNone(checker._completion_evidence(state,state.session_for(target,1)))
+                        if source=="patrol": f.next(f.out([f.reconcile_action(trigger["key"])]))
+                        else: f.next(f.out(waiting=[f.wait(trigger["key"])]))
+
+    def test_D2_late_receipt_does_not_write_child_records(self):
+        f=self.design_start(); f.reconcile_patrol()
+        review=f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=0,**{"pass":True})
+        receipt=f.receipt("3.1",late=True)
+        self.bad("I4",lambda:self.batch(f,"3.1",[review],receipt))
+
+    def test_D2_void_allows_same_branch_recovery_without_counting_stop_as_failure(self):
+        for finding in (None,"失联","上下文过长","偏离"):
+            with self.subTest(finding=finding):
+                f=self.design_start()
+                unit="3.1"; branch="loopwork/o+repo-1-3.1-r1"
+                f.patrol(unit,finding="失联"); f.stopped(unit)
+                f.brief(unit,2)
+                patrol=f.reconcile_patrol(); patrol_id=f.i
+                patrol_failure=f.patrol(unit,2,finding=finding) if finding else None
+                if finding=="偏离": patrol_failure=f.patrol(unit,2,finding="轮数过多",n=2)
+                receipt=f.receipt(unit,2,status="卡住",late=True)
+                f.stopped(unit,2)
+                f.next(f.out([f.reconcile_action(patrol["key"])]))
+                bell=f.reconcile_bell(patrol["key"]); bell_id=f.i
+                f.add("void","void:patrol",comment=patrol_id,reason="已修复")
+                f.next(f.out(waiting=[f.wait(bell["key"])]))
+                f.add("void","void:bell",comment=bell_id,reason="已修复")
+                self.bad("I4",lambda:f.next(f.out([f.action("裁决:"+receipt["key"])])))
+                if finding in {"失联","偏离"}:
+                    self.bad("I4",lambda:f.next(f.out([f.action("裁决:"+patrol_failure["key"])])))
+                f.next(f.out([f.action(unit,extra={"key":f"open:{f.ref}:{unit}#3","attempt":3,"branch":branch})]))
+                f.brief(unit,3); f.patrol(unit,3,finding="失联"); f.stopped(unit,3)
+                f.next(f.out([f.action(unit,extra={"key":f"open:{f.ref}:{unit}#4","attempt":4,"branch":branch})]))
 
     def test_P1_historical_corruption_is_replayed_without_marker(self):
         f=self.fixture(); f.plan(["1"]); f.brief("1")
