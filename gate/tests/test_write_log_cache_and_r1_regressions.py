@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import weakref
 from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest import mock
@@ -212,6 +213,28 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
         # Pre-parse an independent snapshot before tracemalloc starts so tracemalloc measures ONLY append_entry()
         alt_store = JsonlWriteLogStore(big_log)
         alt_store.verify_writable()
+        assert alt_store._cache is not None
+        file_lock_held = False
+        lock_state_at_finalization: list[tuple[bool, bool]] = []
+        orig_file_lock = wl.file_lock
+
+        @contextmanager
+        def _track_file_lock(path: Path, *, timeout_seconds: float):
+            nonlocal file_lock_held
+            try:
+                with orig_file_lock(path, timeout_seconds=timeout_seconds) as locked:
+                    file_lock_held = True
+                    yield locked
+            finally:
+                file_lock_held = False
+
+        def _record_finalization() -> None:
+            cache_lock_available = big_store._cache_lock.acquire(blocking=False)
+            if cache_lock_available:
+                big_store._cache_lock.release()
+            lock_state_at_finalization.append((cache_lock_available, file_lock_held))
+
+        weakref.finalize(alt_store._cache, _record_finalization).atexit = False
 
         tracemalloc.start()
         try:
@@ -221,7 +244,7 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
             )
             _, peak_bytes_1 = tracemalloc.get_traced_memory()
             # Simulate a concurrent verify_writable() publishing an independent 55,540-entry snapshot right before
-            # cache publish; dropping the overwritten snapshot MUST happen outside _cache_lock (O(1) lock hold & alloc).
+            # cache publish. The overwritten snapshot must be finalized after both locks have been released.
             orig_match = big_store._match_cache_fd
             replaced_once = False
 
@@ -236,7 +259,10 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
                 return hit
 
             tracemalloc.reset_peak()
-            with mock.patch.object(big_store, "_match_cache_fd", side_effect=_match_then_replace):
+            with (
+                mock.patch.object(big_store, "_match_cache_fd", side_effect=_match_then_replace),
+                mock.patch.object(wl, "file_lock", _track_file_lock),
+            ):
                 big_store.append_entry(
                     {"issue": "o/other#1", "comment_id": n_big + 2, "key": f"k:{n_big + 2}", "kind": "patrol", "digest": "4" * 64, "at": "2026-01-01T00:00:02Z"}
                 )
@@ -244,6 +270,10 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
             self.assertTrue(replaced_once)
         finally:
             tracemalloc.stop()
+        self.assertEqual(
+            lock_state_at_finalization, [(True, False)],
+            "Replaced snapshot must be finalized with _cache_lock and the write-log file lock released",
+        )
         # Any O(N) list copy or resize at 55,540 entries would allocate > 400 KiB; immutable delta append stays < 64 KiB.
         self.assertLess(peak_bytes_1, 65536, f"Cache-hit append_entry allocated {peak_bytes_1} B (expected O(1) < 64 KB)")
         self.assertLess(peak_bytes_2, 65536, f"Second cache-hit append_entry allocated {peak_bytes_2} B (expected O(1) < 64 KB)")
