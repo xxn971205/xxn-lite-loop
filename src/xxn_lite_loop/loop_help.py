@@ -478,7 +478,7 @@ def _build_recommendations_and_summary(
             "我本地的 Loop 配置检查有报错，请帮我看一下具体是哪一项写错了并给出最小修复建议。",
             "loop config check --json",
         ))
-    if not doctor_summary.get("ok", True):
+    if doctor_summary.get("ok") is False:
         recs.append(HelpRecommendation(
             "medium", "本机环境或宿主能力自检发现未就绪项",
             "运行只读自检查看缺失的命令行工具或未核验项，补齐后再正式推进",
@@ -492,10 +492,16 @@ def format_help_text(payload: Mapping[str, Any]) -> str:
     """Render plain-language Chinese guidance output for non-JSON `loop help`."""
     topic = str(payload.get("topic") or "setup")
     doc, cfg = payload.get("doctor_summary") or {}, payload.get("config_summary") or {}
+    if doc.get("skipped") or doc.get("ok") is None:
+        doc_label = "未检查（仅查技能）"
+    elif doc.get("ok"):
+        doc_label = "通过"
+    else:
+        doc_label = "待处理"
     lines: list[str] = [
         f"Loop 只读向导（主题：{_TOPIC_LABELS.get(topic, topic)}）",
         f"现状说明：{payload.get('plain_summary', '')}",
-        f"环境与配置：环境自检={'通过' if doc.get('ok') else '待处理'} | 配置检查={'通过' if cfg.get('ok') else '异常'} | 需求状态={'已读取' if payload.get('status_available') else '未加载'}",
+        f"环境与配置：环境自检={doc_label} | 配置检查={'通过' if cfg.get('ok') else '异常'} | 需求状态={'已读取' if payload.get('status_available') else '未加载'}",
     ]
     recs = list(payload.get("recommendations") or [])
     if recs:
@@ -572,11 +578,11 @@ def run_help(
 
     if skill_only_mode:
         doctor_summary = {
-            "ok": True,
+            "ok": None,
             "skipped": True,
             "host_status": "skipped",
             "cli_tools": {},
-            "hooks_ready": True,
+            "hooks_ready": None,
             "degradations": [],
             "rejection_reasons": [],
             "failed_checks": [],

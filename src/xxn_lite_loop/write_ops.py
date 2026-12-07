@@ -485,7 +485,6 @@ def record_entry(
     if voided_skip is not None:
         return voided_skip
 
-    post_write_entries: list[dict[str, Any]] | None = None
     with wl_store.write_session():
         forge.refresh()
         fresh_issue = forge.get_issue(issue_ref)
@@ -518,8 +517,6 @@ def record_entry(
             _append_write_log(issue_ref, comment, rec, write_log=wl_store)
         except OSError as exc:
             raise_stage_b_write_log_error(issue_ref, [comment["id"]], exc)
-        if not skip_sync:
-            post_write_entries = wl_store.load_all_entries()
 
     # Stage C: Non-fatal derived view refresh after primary comment + write-log committed
     sync_warn: str | None = None
@@ -530,7 +527,6 @@ def record_entry(
             issue_ref,
             owner,
             write_log=wl_store,
-            write_log_entries=post_write_entries,
         )
 
     result: dict[str, Any] = {
@@ -634,7 +630,6 @@ def create_demand_issue_with_intake(
     wl_store = _resolve_write_log(write_log, forge=forge)
     validate_record(dict(intake_fields), f"新建需求 {repo}")
 
-    post_write_entries: list[dict[str, Any]] | None = None
     with wl_store.write_session():
         issue = forge.create_issue(
             repo=repo,
@@ -664,14 +659,12 @@ def create_demand_issue_with_intake(
             )
         except ForgeError as exc:
             raise_stage_b_partial_remote_error(issue["ref"], [], exc, created_issue=True)
-        post_write_entries = wl_store.load_all_entries()
 
     sync_warn, sync_status = _try_nonfatal_sync_detail(
         forge,
         issue["ref"],
         owner,
         write_log=wl_store,
-        write_log_entries=post_write_entries,
     )
     out: dict[str, Any] = {"issue": issue["ref"], "intake_url": res["url"]}
     if sync_status.get("view_sync_skipped_due_to_anomaly"):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -222,14 +223,45 @@ class WriteLogStore(Protocol):
     def load_all_entries(self) -> list[dict[str, Any]]: ...
 
 
+_TAIL_FINGERPRINT_BYTES = 256
+
+
+def _resolve_target_path(target: Path) -> Path:
+    try:
+        return target.resolve()
+    except OSError:
+        return target
+
+
+def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_tail_fd(fd: int, size: int) -> bytes:
+    if size <= 0:
+        return b""
+    start = max(0, size - _TAIL_FINGERPRINT_BYTES)
+    os.lseek(fd, start, os.SEEK_SET)
+    remaining = size - start
+    parts: list[bytes] = []
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        parts.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(parts)
+
+
 @dataclass
-class _WriteSessionState:
+class _WriteLogCache:
     target: Path
+    stat_sig: tuple[int, int, int, int, int]
+    tail_bytes: bytes
     entries: list[dict[str, Any]]
     valid_prefix_len: int
     raw_len: int
     pending_warning: str | None = None
-    depth: int = 1
 
 
 class JsonlWriteLogStore:
@@ -246,19 +278,56 @@ class JsonlWriteLogStore:
         self.fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
         self.lock_timeout_seconds = lock_timeout_seconds
         self.last_warnings: list[str] = []
-        self._session_local = threading.local()
+        self._cache_lock = threading.Lock()
+        self._cache: _WriteLogCache | None = None
 
-    def _active_session(self, target: Path) -> _WriteSessionState | None:
-        state: _WriteSessionState | None = getattr(self._session_local, "state", None)
-        if state is None:
-            return None
+    def _invalidate_cache(self, target: Path | None = None) -> None:
+        with self._cache_lock:
+            if target is None or self._cache is None:
+                self._cache = None
+            elif self._cache.target == _resolve_target_path(target):
+                self._cache = None
+
+    def _match_cache_fd(self, target: Path, fd: int) -> _WriteLogCache | None:
+        resolved = _resolve_target_path(target)
         try:
-            if state.target == target.resolve():
-                return state
+            st = os.fstat(fd)
         except OSError:
-            if state.target == target:
-                return state
-        return None
+            return None
+        sig = _stat_sig(st)
+        with self._cache_lock:
+            cache = self._cache
+            if cache is None or cache.target != resolved or cache.stat_sig != sig:
+                return None
+        try:
+            tail = _read_tail_fd(fd, st.st_size)
+        except OSError:
+            return None
+        if tail != cache.tail_bytes:
+            return None
+        return cache
+
+    def _store_cache(
+        self,
+        target: Path,
+        st: os.stat_result,
+        tail_bytes: bytes,
+        entries: list[dict[str, Any]],
+        valid_prefix_len: int,
+        raw_len: int,
+        pending_warning: str | None,
+    ) -> None:
+        cache = _WriteLogCache(
+            target=_resolve_target_path(target),
+            stat_sig=_stat_sig(st),
+            tail_bytes=tail_bytes,
+            entries=copy.deepcopy(entries),
+            valid_prefix_len=valid_prefix_len,
+            raw_len=raw_len,
+            pending_warning=pending_warning,
+        )
+        with self._cache_lock:
+            self._cache = cache
 
     @property
     def path(self) -> Path:
@@ -272,58 +341,36 @@ class JsonlWriteLogStore:
     def verify_writable(self) -> None:
         """Fail fast before any remote platform write if the existing log has corrupted interior lines."""
         target = self.path
-        if self._active_session(target) is not None:
-            return
         try:
-            raw = target.read_bytes()
+            with target.open("rb") as fh:
+                if self._match_cache_fd(target, fh.fileno()) is not None:
+                    return
+                st_before = os.fstat(fh.fileno())
+                fh.seek(0)
+                raw = fh.read()
+                st_after = os.fstat(fh.fileno())
         except FileNotFoundError:
+            self._invalidate_cache(target)
             return
-        _inspect_jsonl_bytes(raw, collect_entries=False)
+        entries, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=True)
+        if _stat_sig(st_before) == _stat_sig(st_after) and len(raw) == st_after.st_size:
+            valid_prefix_len = truncate_offset if truncate_offset is not None else len(raw)
+            self._store_cache(
+                target, st_after, raw[-_TAIL_FINGERPRINT_BYTES:], entries, valid_prefix_len, len(raw), warning
+            )
 
     @contextmanager
     def write_session(self, *, timeout_seconds: float | None = None) -> Iterator[None]:
-        """Acquire the write-log lock and inspect the log once, caching verified entries for the session."""
+        """Acquire the write-log lock and verify writability before executing a Stage B write."""
         target = self.path
         budget = self.lock_timeout_seconds if timeout_seconds is None else timeout_seconds
         with file_lock(self._lock_file_path(target), timeout_seconds=budget):
-            existing = self._active_session(target)
-            if existing is not None:
-                existing.depth += 1
-                try:
-                    yield
-                finally:
-                    existing.depth -= 1
-                return
-
-            try:
-                raw = target.read_bytes()
-            except FileNotFoundError:
-                raw = b""
-            entries, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=True)
-            valid_prefix_len = truncate_offset if truncate_offset is not None else len(raw)
-            try:
-                resolved = target.resolve()
-            except OSError:
-                resolved = target
-            state = _WriteSessionState(
-                target=resolved,
-                entries=entries,
-                valid_prefix_len=valid_prefix_len,
-                raw_len=len(raw),
-                pending_warning=warning,
-                depth=1,
-            )
-            self._session_local.state = state
-            try:
-                yield
-            finally:
-                state.depth -= 1
-                if state.depth <= 0:
-                    self._session_local.state = None
+            self.verify_writable()
+            yield
 
     def append_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Under lock, truncate any trailing incomplete half-line, then single-write + fsync the new entry."""
-        entry = dict(entry)
+        entry = copy.deepcopy(entry)
         if isinstance(ref := entry.get("issue"), str):
             entry["issue"] = canonicalize_issue_ref(ref)
         target = self.path
@@ -331,29 +378,19 @@ class JsonlWriteLogStore:
         payload = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
 
         with file_lock(self._lock_file_path(target), timeout_seconds=self.lock_timeout_seconds):
-            session = self._active_session(target)
             open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
             fd = os.open(str(target), open_flags, 0o666)
             try:
-                use_session_cache = False
-                if session is not None:
-                    try:
-                        disk_size = os.fstat(fd).st_size
-                    except OSError:
-                        disk_size = -1
-                    use_session_cache = disk_size == session.raw_len
-
-                if use_session_cache:
-                    assert session is not None
-                    if session.pending_warning:
-                        self.last_warnings.append(session.pending_warning)
-                        print(f"WARNING: {session.pending_warning}", file=sys.stderr)
-                        session.pending_warning = None
-                    if session.valid_prefix_len < session.raw_len:
-                        os.ftruncate(fd, session.valid_prefix_len)
+                cached = self._match_cache_fd(target, fd)
+                if cached is not None:
+                    if cached.pending_warning:
+                        self.last_warnings.append(cached.pending_warning)
+                        print(f"WARNING: {cached.pending_warning}", file=sys.stderr)
+                    if cached.valid_prefix_len < cached.raw_len:
+                        os.ftruncate(fd, cached.valid_prefix_len)
                         os.fsync(fd)
-                        session.raw_len = session.valid_prefix_len
-                    pre_append_offset = session.valid_prefix_len
+                    pre_append_offset = cached.valid_prefix_len
+                    entries_after = copy.deepcopy(cached.entries)
                 else:
                     os.lseek(fd, 0, os.SEEK_SET)
                     chunks: list[bytes] = []
@@ -363,9 +400,7 @@ class JsonlWriteLogStore:
                             break
                         chunks.append(chunk)
                     raw = b"".join(chunks)
-                    parsed_entries, truncate_offset, warning = _inspect_jsonl_bytes(
-                        raw, collect_entries=(session is not None)
-                    )
+                    entries_after, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=True)
                     if warning:
                         self.last_warnings.append(warning)
                         print(f"WARNING: {warning}", file=sys.stderr)
@@ -375,16 +410,12 @@ class JsonlWriteLogStore:
                         pre_append_offset = truncate_offset
                     else:
                         pre_append_offset = len(raw)
-                    if session is not None:
-                        session.entries = parsed_entries
-                        session.valid_prefix_len = pre_append_offset
-                        session.raw_len = pre_append_offset
-                        session.pending_warning = None
 
                 os.lseek(fd, pre_append_offset, os.SEEK_SET)
                 try:
                     written = os.write(fd, payload)
                 except OSError:
+                    self._invalidate_cache(target)
                     try:
                         os.ftruncate(fd, pre_append_offset)
                         os.fsync(fd)
@@ -392,6 +423,7 @@ class JsonlWriteLogStore:
                         pass
                     raise
                 if written != len(payload):
+                    self._invalidate_cache(target)
                     try:
                         os.ftruncate(fd, pre_append_offset)
                         os.fsync(fd)
@@ -401,10 +433,16 @@ class JsonlWriteLogStore:
                         f"incomplete single write to write-log.jsonl: wrote {written} of {len(payload)} bytes"
                     )
                 os.fsync(fd)
-                if session is not None:
-                    session.valid_prefix_len = pre_append_offset + len(payload)
-                    session.raw_len = session.valid_prefix_len
-                    session.entries.append(dict(entry))
+                entries_after.append(copy.deepcopy(entry))
+                try:
+                    post_st = os.fstat(fd)
+                    post_tail = _read_tail_fd(fd, post_st.st_size)
+                except OSError:
+                    self._invalidate_cache(target)
+                else:
+                    self._store_cache(
+                        target, post_st, post_tail, entries_after, post_st.st_size, post_st.st_size, None
+                    )
             finally:
                 os.close(fd)
         return entry
@@ -434,34 +472,31 @@ class JsonlWriteLogStore:
     def load_all_entries(self) -> list[dict[str, Any]]:
         self.last_warnings = []
         target = self.path
-        session = self._active_session(target)
-        if session is not None:
-            try:
-                disk_size = target.stat().st_size
-            except FileNotFoundError:
-                disk_size = 0
-            except OSError:
-                disk_size = -1
-            if disk_size == session.raw_len:
-                if session.pending_warning:
-                    self.last_warnings.append(session.pending_warning)
-                    print(f"WARNING: {session.pending_warning}", file=sys.stderr)
-                    session.pending_warning = None
-                return [dict(e) for e in session.entries]
         try:
-            raw = target.read_bytes()
+            with target.open("rb") as fh:
+                cached = self._match_cache_fd(target, fh.fileno())
+                if cached is not None:
+                    if cached.pending_warning:
+                        self.last_warnings.append(cached.pending_warning)
+                        print(f"WARNING: {cached.pending_warning}", file=sys.stderr)
+                    return copy.deepcopy(cached.entries)
+                st_before = os.fstat(fh.fileno())
+                fh.seek(0)
+                raw = fh.read()
+                st_after = os.fstat(fh.fileno())
         except FileNotFoundError:
+            self._invalidate_cache(target)
             return []
         entries, truncate_offset, warning = _inspect_jsonl_bytes(raw)
         if warning:
             self.last_warnings.append(warning)
             print(f"WARNING: {warning}", file=sys.stderr)
-        if session is not None:
-            session.entries = [dict(e) for e in entries]
-            session.valid_prefix_len = truncate_offset if truncate_offset is not None else len(raw)
-            session.raw_len = len(raw)
-            session.pending_warning = None
-        return entries
+        if _stat_sig(st_before) == _stat_sig(st_after) and len(raw) == st_after.st_size:
+            valid_prefix_len = truncate_offset if truncate_offset is not None else len(raw)
+            self._store_cache(
+                target, st_after, raw[-_TAIL_FINGERPRINT_BYTES:], entries, valid_prefix_len, len(raw), warning
+            )
+        return copy.deepcopy(entries)
 
     def load_issue_entries(self, issue_ref: str) -> dict[int, dict[str, Any]]:
         return index_issue_entries(issue_ref, self.load_all_entries())

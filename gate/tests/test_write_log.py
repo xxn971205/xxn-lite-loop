@@ -868,7 +868,245 @@ with file_lock(Path({str(lock_path)!r})):
             os.chdir(prev_cwd)
         self.assertEqual(rc, 0)
         self.assertLessEqual(scan_calls, 2, f"3-comment cmd_receipt triggered {scan_calls} full write-log scans (limit <= 2)")
+        logged_after = wl_store.load_issue_entries(iss["ref"])
+        logged_keys = {e["key"] for e in logged_after.values()}
+        self.assertTrue(
+            {"review:3.1#1-r1", "review:3.1#1-r2", "receipt:3.1#1"}.issubset(logged_keys),
+            f"All 3 receipt bundle comments must be logged, got {logged_keys}",
+        )
+        # Verify returned snapshots are deep-copied (mutating nested dicts never leaks into cache)
+        first_snap = wl_store.load_all_entries()
+        first_snap[0]["_nested_probe"] = {"mut": 1}
+        second_snap = wl_store.load_all_entries()
+        self.assertNotIn("_nested_probe", second_snap[0])
         self.assertEqual(reconcile_issue_write_log(forge.get_issue(iss["ref"]), "alice", write_log=wl_store), [])
+
+    def test_r1_receipt_does_not_hold_global_write_log_lock_during_remote_calls(self) -> None:
+        """PR 2 R1 Blocker #1: cmd_receipt remote HTTP calls must NOT hold the global write-log.jsonl.lock."""
+        import threading
+        from xxn_lite_loop.engine import default_workdir
+        from xxn_lite_loop.receipt import cmd_receipt
+        from xxn_lite_loop.write_ops import record_entry
+
+        forge = FakeForge(self.store_path)
+        iss1 = forge.create_issue("o/r", "SlowReceipt", "body1", "alice", labels=["loop"])
+        iss2 = forge.create_issue("o/r", "FastRecord", "body2", "alice", labels=["loop"])
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        log_path = self.home / "write-log.jsonl"
+        wl_store = JsonlWriteLogStore(log_path)
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            brief_dir = Path(default_workdir(iss1, "3.1", 1))
+        brief_dir.mkdir(parents=True, exist_ok=True)
+
+        for iss in (iss1, iss2):
+            intake_rec = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": {"需求说明": "正文"},
+                "at": "2026-01-01T00:00:00Z",
+            }
+            c_in = forge.add_comment(iss["ref"], "alice", render_record_comment(iss["title"], intake_rec, "登记"))
+            wl_store.append(iss["ref"], c_in, intake_rec)
+            plan_rec = {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "version": 1, "tier": "直行",
+                "stages": [{"id": "3.1", "name": "交付1", "kind": "交付"}],
+                "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "review_limit": 3, "retro": False,
+                "at": "2026-01-01T00:00:10Z",
+            }
+            c_pl = forge.add_comment(iss["ref"], "alice", render_record_comment(iss["title"], plan_rec, "路线"))
+            wl_store.append(iss["ref"], c_pl, plan_rec)
+
+        run_rec = {
+            "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+            "state": "on", "at": "2026-01-01T00:00:20Z",
+        }
+        c_ru = forge.add_comment(iss1["ref"], "alice", render_record_comment(iss1["title"], run_rec, "开工"))
+        wl_store.append(iss1["ref"], c_ru, run_rec)
+        brief_rec = {
+            "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+            "refs": [], "title": "t", "session": "阶段", "workdir": str(brief_dir), "done_when": ["C1"],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        c_br = forge.add_comment(iss1["ref"], "alice", render_record_comment(iss1["title"], brief_rec, "简报"))
+        wl_store.append(iss1["ref"], c_br, brief_rec)
+        forge.register_session(f"{iss1['ref']}:brief:3.1#1")
+
+        receipt_md = self.root / "slow_receipt.md"
+        receipt_md.write_text(
+            "---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n"
+            "reviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: ok\n---\n交付\n",
+            encoding="utf-8",
+        )
+        args = loop_mod.build_parser().parse_args(
+            [
+                "--store", str(self.store_path), "--config", str(self.config_path),
+                "receipt", "--brief", f"{iss1['ref']}:brief:3.1#1", "--file", str(receipt_md),
+            ]
+        )
+
+        in_remote_call = threading.Event()
+        release_remote_call = threading.Event()
+        orig_add_comment = forge.add_comment
+
+        def _slow_add_comment(ref: str, *a, **kw):
+            if ref == iss1["ref"] and not in_remote_call.is_set():
+                in_remote_call.set()
+                release_remote_call.wait(timeout=5.0)
+            return orig_add_comment(ref, *a, **kw)
+
+        receipt_rc: list[int] = []
+        receipt_err: list[BaseException] = []
+
+        def _run_receipt() -> None:
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(brief_dir)
+                with mock.patch("sys.stdout", io.StringIO()):
+                    receipt_rc.append(cmd_receipt(args, forge, cfg, write_log=wl_store))
+            except BaseException as exc:  # pragma: no cover - diagnostic
+                receipt_err.append(exc)
+            finally:
+                os.chdir(prev_cwd)
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            with mock.patch.object(forge, "add_comment", side_effect=_slow_add_comment):
+                t = threading.Thread(target=_run_receipt, daemon=True)
+                t.start()
+                self.assertTrue(in_remote_call.wait(timeout=5.0), "cmd_receipt never reached add_comment")
+                try:
+                    # While iss1 is blocked inside remote HTTP add_comment, iss2 MUST acquire write-log lock immediately
+                    fast_store = JsonlWriteLogStore(log_path, lock_timeout_seconds=0.3)
+                    forge2 = FakeForge(self.store_path)
+                    res2 = record_entry(
+                        forge2, cfg, iss2["ref"], "run", {"key": "run:1", "state": "on"}, "并发开工",
+                        cwd=str(self.partner_dir), write_log=fast_store,
+                    )
+                    self.assertEqual(res2["status"], "新记")
+                finally:
+                    release_remote_call.set()
+                    t.join(timeout=5.0)
+        self.assertEqual(receipt_err, [])
+        self.assertEqual(receipt_rc, [0])
+
+    def test_r1_stage_c_read_failure_nonfatal_and_concurrent_void_preserved(self) -> None:
+        """PR 2 R1 Blockers #2 & #3: Stage C read failure degrades to warning; concurrent void is not clobbered."""
+        from xxn_lite_loop.write_ops import create_demand_issue_with_intake, record_entry
+
+        forge = FakeForge(self.store_path)
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        log_path = self.home / "write-log.jsonl"
+        wl_store = JsonlWriteLogStore(log_path)
+
+        # (1) Inject PermissionError on load_all_entries AFTER append_entry during create_demand_issue_with_intake
+        orig_load = wl_store.load_all_entries
+        orig_append = wl_store.append_entry
+        appended = False
+
+        def _append_then_fail_load(entry):
+            nonlocal appended
+            res = orig_append(entry)
+            appended = True
+            return res
+
+        def _fail_after_append():
+            if appended:
+                raise PermissionError("simulated Stage C read failure")
+            return orig_load()
+
+        with (
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+            mock.patch.object(wl_store, "append_entry", side_effect=_append_then_fail_load),
+            mock.patch.object(wl_store, "load_all_entries", side_effect=_fail_after_append),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            out = create_demand_issue_with_intake(
+                forge, cfg, repo="o/r", title="StageCReadFail", raw_markdown="需求正文",
+                cwd=str(self.partner_dir), write_log=wl_store,
+            )
+        self.assertIn("issue", out)
+        self.assertIn("sync_warning", out)
+
+        # (2) Same nonfatal guarantee for record_entry
+        appended = False
+        with (
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+            mock.patch.object(wl_store, "append_entry", side_effect=_append_then_fail_load),
+            mock.patch.object(wl_store, "load_all_entries", side_effect=_fail_after_append),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            rec_out = record_entry(
+                forge, cfg, out["issue"], "run", {"key": "run:1", "state": "on"}, "开工",
+                cwd=str(self.partner_dir), write_log=wl_store,
+            )
+        self.assertEqual(rec_out["status"], "新记")
+        self.assertIn("sync_warning", rec_out)
+
+        # (3) Concurrent plan + void between Stage B lock release and Stage C sync must NOT write voided plan to ledger
+        injected_concurrent = False
+        orig_get_issue = forge.get_issue
+
+        def _inject_plan_and_void_before_stage_c(ref: str):
+            nonlocal injected_concurrent
+            iss_now = orig_get_issue(ref)
+            if not injected_concurrent and iss_now.get("title") == "ConcurrentVoid":
+                # Only trigger on Stage C's get_issue (after intake comment already landed)
+                if len(iss_now.get("comments", [])) == 1:
+                    injected_concurrent = True
+                    plan_rec = {
+                        "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                        "version": 1, "tier": "直行",
+                        "stages": [{"id": "1", "name": "需求分析", "kind": "需求"}],
+                        "gates": {}, "confirm": {}, "review_limit": 3, "retro": False,
+                        "at": "2026-01-01T00:01:00Z",
+                    }
+                    c_plan = forge.add_comment(ref, "alice", render_record_comment("ConcurrentVoid", plan_rec, "计划"))
+                    other_store = JsonlWriteLogStore(log_path)
+                    other_store.append(ref, c_plan, plan_rec)
+                    void_rec = {
+                        "v": 1, "kind": "void", "key": f"void:{c_plan['id']}", "by": "搭档", "stage": "", "refs": [],
+                        "comment": c_plan["id"], "reason": "撤回计划", "at": "2026-01-01T00:01:05Z",
+                    }
+                    c_void = forge.add_comment(ref, "alice", render_record_comment("ConcurrentVoid", void_rec, "作废"))
+                    other_store.append(ref, c_void, void_rec)
+                    return orig_get_issue(ref)
+            return iss_now
+
+        with (
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+            mock.patch.object(forge, "get_issue", side_effect=_inject_plan_and_void_before_stage_c),
+        ):
+            out2 = create_demand_issue_with_intake(
+                forge, cfg, repo="o/r", title="ConcurrentVoid", raw_markdown="正文",
+                cwd=str(self.partner_dir), write_log=JsonlWriteLogStore(log_path),
+            )
+        self.assertTrue(injected_concurrent)
+        final_iss = forge.get_issue(out2["issue"])
+        ledger_comments = [c for c in final_iss["comments"] if '"kind":"ledger"' in c.get("body", "")]
+        self.assertTrue(ledger_comments, "Expected ledger comment after Stage C sync")
+        self.assertIn("计划：无", ledger_comments[-1]["body"])
+        self.assertNotIn("计划：v1", ledger_comments[-1]["body"])
+
+    def test_r1_follow_win_home_fallback_and_help_skills_skipped_doctor(self) -> None:
+        """PR 2 R1 Blockers #3 (follow tempfile) & #4 (help --skills truthful skipped doctor)."""
+        from xxn_lite_loop.follow import _poll_cache_path
+        from xxn_lite_loop.loop_help import format_help_text, run_help
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": r"C:\Users\alice\.xxn-loop"}):
+            p = _poll_cache_path(fallback_dir=None)
+        self.assertIsNotNone(p)
+        assert p is not None
+        self.assertEqual(p.name, "follow-poll-cache.json")
+
+        args = loop_mod.build_parser().parse_args(["help", "--skills", "--json"])
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            rc, payload = run_help(args, cwd=self.root)
+        self.assertEqual(rc, 0)
+        doc = payload["doctor_summary"]
+        self.assertTrue(doc["skipped"])
+        self.assertIsNone(doc["ok"])
+        self.assertIsNone(doc["hooks_ready"])
+        self.assertIn("环境自检=未检查（仅查技能）", format_help_text(payload))
 
 
 if __name__ == "__main__":

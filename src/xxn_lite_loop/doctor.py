@@ -120,7 +120,7 @@ def _default_tool_probe(name: str) -> bool:
     if not exe:
         return False
     use_cache = subprocess.run is _REAL_SUBPROCESS_RUN
-    cache_key = (name, exe)
+    cache_key = (name, os.path.abspath(exe))
     if use_cache and cache_key in _TOOL_PROBE_CACHE:
         return _TOOL_PROBE_CACHE[cache_key]
     probe_env = os.environ.copy()
@@ -129,6 +129,7 @@ def _default_tool_probe(name: str) -> bool:
     probe_env["GH_PROMPT_DISABLED"] = "1"
     probe_env["GLAB_CHECK_UPDATE"] = "false"
     probe_env["GIT_TERMINAL_PROMPT"] = "0"
+    timed_out = False
     try:
         proc = subprocess.run(
             [exe, "--version"],
@@ -139,11 +140,14 @@ def _default_tool_probe(name: str) -> bool:
             timeout=10,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        ok = False
+    except OSError:
         ok = False
     else:
         ok = proc.returncode == 0
-    if use_cache:
+    if use_cache and not timed_out:
         _TOOL_PROBE_CACHE[cache_key] = ok
     return ok
 

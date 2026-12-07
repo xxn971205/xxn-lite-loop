@@ -169,6 +169,12 @@ class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
                 ceiling,
                 f"{py.relative_to(REPO_ROOT)} has {lines} lines (ratchet ceiling <= {ceiling})",
             )
+            if rel_pkg in LEGACY_MODULE_LINE_CEILINGS:
+                self.assertGreater(
+                    lines,
+                    DEFAULT_MODULE_MAX_LINES,
+                    f"{rel_pkg} is now <= {DEFAULT_MODULE_MAX_LINES} lines ({lines}); remove it from LEGACY_MODULE_LINE_CEILINGS to lock the ratchet",
+                )
 
             text = py.read_text(encoding="utf-8")
             self.assertIsNone(
