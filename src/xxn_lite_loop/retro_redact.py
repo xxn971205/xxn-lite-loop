@@ -98,13 +98,18 @@ _INLINE_CODE_EXPR_RE = re.compile(
     rf")",
     re.IGNORECASE,
 )
-# Atomic tokens keep escaped quotes inside literals. Consume unsuccessful SELECT
-# candidates through the statement boundary so later SELECTs do not rescan the same text.
-_BARE_SELECT_RE = re.compile(
-    rf"""\bSELECT\s++(?>'(?:''|[^'])*+'|"(?:""|[^"])*+"|[^;])+?"""
-    rf"""(?:(?P<table>\bFROM\s++{_SQL_ATOM})|;|\Z)""",
+_SQL_COMMENT = r"(?:--[^\r\n]*+|/\*(?:[^*]++|\*(?!/))*+(?:\*/|\Z))"
+_SQL_SELECT_TOKEN_RE = re.compile(
+    rf"""{_SQL_COMMENT}|(?P<select>\bSELECT\b)|(?P<from>\bFROM\b)|;|(?P<quote>(?<!\w)'|["`\[])""",
     re.IGNORECASE,
 )
+_SQL_TABLE_AFTER_FROM_RE = re.compile(rf"(?:\s++|{_SQL_COMMENT})++{_SQL_ATOM}")
+_SQL_QUOTED_TAIL_RE = {
+    "'": re.compile(r"(?:[^'\r\n]++|'')*+'?"),
+    '"': re.compile(r'(?:[^"\r\n]++|"")*+"?'),
+    "`": re.compile(r"(?:[^`\r\n]++|``)*+`?"),
+    "[": re.compile(r"(?:[^\]\r\n]++|\]\])*+\]?"),
+}
 _BARE_SQL_BLOCK_RE = re.compile(
     rf"\b(?:"
     rf"INSERT\s+INTO\s+{_SQL_IDENT}|"
@@ -579,6 +584,28 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
     )
 
 
+def _has_bare_select_sql(text: str) -> bool:
+    """Scan forward for a SELECT and a table-bearing FROM in the same statement."""
+    pos = 0
+    has_select = False
+    while token := _SQL_SELECT_TOKEN_RE.search(text, pos):
+        pos = token.end()
+        kind = token.lastgroup
+        if kind == "select":
+            has_select = True
+        elif token[0] == ";":
+            has_select = False
+        elif has_select and kind == "from":
+            if _SQL_TABLE_AFTER_FROM_RE.match(text, pos):
+                return True
+        elif has_select and kind == "quote":
+            # The token excludes apostrophes following a word character. A
+            # quoted tail consumes doubled escapes and ends by the line break,
+            # so an unfinished quote in prose cannot hide the next line's SQL.
+            pos = _SQL_QUOTED_TAIL_RE[token[0]].match(text, pos).end()
+    return False
+
+
 def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> OutboundCheckResult:
     """Independent fail-closed scan on final outbound payload (terms, secrets, fenced & inline code/SQL)."""
     violations: list[dict[str, str]] = []
@@ -619,7 +646,7 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         if _INLINE_CODE_EXPR_RE.search(snippet):
             _add("code_block_not_redacted", f"行内反引号包含未脱敏业务代码/表达式片段：{snippet[:48]!r}")
 
-    if _BARE_SQL_BLOCK_RE.search(text) or any(m["table"] for m in _BARE_SELECT_RE.finditer(text)):
+    if _BARE_SQL_BLOCK_RE.search(text) or _has_bare_select_sql(text):
         _add("code_block_not_redacted", "包含未脱敏裸 SQL 语句（支持多行与带引号表名）")
 
     for line in text.splitlines():

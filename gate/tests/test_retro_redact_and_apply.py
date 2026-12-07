@@ -174,6 +174,23 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 self.assertFalse(res.ok, f"expected block for {bad!r}")
                 self.assertTrue(any(v["rule"] == "code_block_not_redacted" for v in res.violations))
 
+    def test_outbound_select_survives_apostrophes_and_unfinished_quotes(self) -> None:
+        vocab = extract_sensitive_terms([], config=None)
+        for text in (
+            "-- select user's records\nSELECT id, amount FROM billing_orders WHERE status = 'paid'",
+            "We select the repo's branch.\n\nSELECT id, total FROM order_ledger WHERE state = 'open'",
+            "We select Bob's item; SELECT id FROM orders WHERE status = 'ok'",
+            "We select it's mode.\nSELECT 'a;b' FROM orders",
+            'select "foo\nSELECT id FROM orders WHERE name = "bar"',
+        ):
+            with self.subTest(text=text):
+                result = verify_redacted_for_outbound(text, vocab)
+                self.assertFalse(result.ok)
+                self.assertTrue(any(v["rule"] == "code_block_not_redacted" for v in result.violations))
+        for text in ("We select the repo's branch for review.", "已脱敏的复盘正文，建议补充验收说明。"):
+            with self.subTest(text=text):
+                self.assertTrue(verify_redacted_for_outbound(text, vocab).ok)
+
     def test_validate_redact_out_path_whitelist_and_symlink_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1048,7 +1065,11 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             long_cols = ",\n  ".join(f"col_{i:02d}" for i in range(40))
             for leaky in (
                 'SELECT id FROM "订单表"',
+                "Select id fRoM `订单表`",
+                "SELECT id FROM [订单表]",
+                "SELECT id FROM 订单表",
                 "SELECT 'a;b' FROM orders",
+                "SELECT 'it''s;ok' FROM orders",
                 'SELECT "a;b" FROM "订单表"',
                 "SELECT 'a'';b'\nFROM orders",
                 'SELECT "a"";b"\nFROM orders',
@@ -1194,7 +1215,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                             p_wl, a_wl, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
                             write_log=JsonlWriteLogStore(path=rel_log), dry_run=dry_run,
                         )
-                    self.assertEqual(Path.cwd(), outside.resolve())
+                    self.assertEqual(Path.cwd().resolve(), outside.resolve())
                 create_issue.assert_not_called()
             self.assertFalse((outside / rel_log).exists())
             self.assertFalse((home / "hints.md").exists())
@@ -1261,7 +1282,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                         p_main, a_main, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
                         write_log=JsonlWriteLogStore(path=rel_log), dry_run=dry_run,
                     )
-                    self.assertEqual(Path.cwd(), outside.resolve())
+                    self.assertEqual(Path.cwd().resolve(), outside.resolve())
             self.assertTrue((partner_root / rel_log).is_file())
             self.assertFalse((outside / rel_log).exists())
             created = forge.get_issue(res_main["results"][0]["issue"])
