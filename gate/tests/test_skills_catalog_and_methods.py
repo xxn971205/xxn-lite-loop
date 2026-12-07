@@ -352,6 +352,26 @@ class TestNegativeViolationDetection(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertTrue(any("missing-after-tab.md" in e for e in report.errors), report.errors)
 
+        # 5b. Multiline label and multiline title CommonMark reference definitions must also be caught.
+        for bad_ref_doc, bad_target in (
+            ("[multi\nline]: ./missing-multiline-label.md\n", "missing-multiline-label.md"),
+            ("[titled-ref]: ./missing-multiline-title.md\n  \"A title\n  across lines\"\n", "missing-multiline-title.md"),
+        ):
+            with self.subTest(bad_target=bad_target):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+                    shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+                    shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+                    (tmp_skills / "how" / "SKILL.md").write_text(
+                        f"---\nname: how\n---\n{bad_ref_doc}",
+                        encoding="utf-8",
+                    )
+                    report = validate_bundled_skills_and_methods(
+                        require_native=True, methods_dir=tmp_methods, skills_dir=tmp_skills
+                    )
+                    self.assertFalse(report.ok)
+                    self.assertTrue(any(bad_target in e for e in report.errors), report.errors)
+
         # 6. Positive cases: bracketed prose labels followed by fenced block or prose sentence must NOT false-positive.
         for label_text in (
             "[Example]:\n```bash\necho ok\n```\nUse the output above.\n",

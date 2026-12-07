@@ -124,15 +124,19 @@ def probe_origin_remote(cwd: str | Path | None = None, *, runner: SubprocessRunn
             return OriginProbeResult(status="no_remote")
         return OriginProbeResult(status="git_error", error=f"git remote get-url origin 执行失败: {stderr or f'exit code {proc.returncode}'}")
     remote = parse_git_remote_url(stdout)
-    return OriginProbeResult(status="ok", remote=remote) if remote is not None else OriginProbeResult(status="no_remote")
+    if remote is not None:
+        return OriginProbeResult(status="ok", remote=remote)
+    if stdout:
+        return OriginProbeResult(status="git_error", error=f"已检测到 git origin 远端，但无法解析其地址: {stdout!r}")
+    return OriginProbeResult(status="no_remote")
 
 
 def _has_explicit_target(args: argparse.Namespace, env: Mapping[str, str]) -> bool:
     return bool(
-        getattr(args, "issue", None)
+        getattr(args, "issue", None) is not None
         or getattr(args, "_store_explicit", False)
         or getattr(args, "_config_explicit", False)
-        or getattr(args, "forge", None)
+        or getattr(args, "forge", None) is not None
         or (env.get("LOOP_STORE") or "").strip()
         or (env.get("LOOP_CONFIG") or "").strip()
         or (env.get("LOOP_FORGE") or "").strip()
@@ -279,7 +283,7 @@ def _select_topic(
     if not status_available:
         return question_intent if question_intent in {"skills", "config"} else "setup"
     if requested_topic == "stuck" or (requested_topic == "auto" and question_intent == "stuck"):
-        return next((k for k in ("blocked", "waiting_user", "running") if buckets[k]), "idle")
+        return next((k for k in ("blocked", "waiting_user", "retro", "running") if buckets[k]), "idle")
     if requested_topic == "partner" or (requested_topic == "auto" and question_intent == "partner"):
         return next((k for k in ("waiting_user", "blocked", "retro", "running") if buckets[k]), "idle")
     if requested_topic == "auto" and question_intent in {"config", "skills"}:
@@ -308,7 +312,8 @@ def _resolve_recommended_skills(
 
 def _build_recommendations_and_summary(
     *, topic: str, buckets: Mapping[str, list[dict[str, Any]]], doctor_summary: Mapping[str, Any],
-    config_summary: Mapping[str, Any], explicit_skill: ResolvedSkill | None, skills_out: list[dict[str, Any]],
+    config_summary: Mapping[str, Any], explicit_skill: ResolvedSkill | None, list_all_skills: bool,
+    skills_out: list[dict[str, Any]],
 ) -> tuple[str, list[HelpRecommendation]]:
     recs: list[HelpRecommendation] = []
     if topic == "skills":
@@ -321,7 +326,10 @@ def _build_recommendations_and_summary(
                 f"loop help --skill {explicit_skill.name} --json",
             ))
         else:
-            summary = f"当前共找到 {len(skills_out)} 个可用辅助技能（含随包复刻与个人覆盖），均已解析为本机真实绝对路径，未做任何写入。"
+            if list_all_skills:
+                summary = f"当前共列出全部 {len(skills_out)} 个可用辅助技能（含随包复刻与个人覆盖），均已解析为本机真实绝对路径，未做任何写入。"
+            else:
+                summary = f"按当前场景为你推荐 {len(skills_out)} 个常用辅助技能（运行 loop help --skills 可查看完整目录），均已解析为本机真实绝对路径，未做任何写入。"
             recs.append(HelpRecommendation(
                 "medium", "想确认不同阶段该用哪一个辅助技能",
                 "按需使用 --skill <技能名> 查看单个技能文件路径，并在与搭档沟通时指名使用",
@@ -403,6 +411,24 @@ def _build_recommendations_and_summary(
                         f"请用大白话同步一下需求 {ref} 的最新进展，告诉我目前完成到哪、还有没有需要我拍板的事项。",
                         f"loop status --issue {ref} --json",
                     ))
+        if not recs and buckets["idle"]:
+            for item in buckets["idle"]:
+                ref = str(item.get("issue") or "")
+                lc = str(item.get("lifecycle") or "")
+                if lc == "已结束":
+                    recs.append(HelpRecommendation(
+                        "low", f"需求 {_issue_label(item)} 已结束（已完成收尾归档）",
+                        "如需回顾历史过程可只读查看需求状态，或向搭档发起新的后续需求",
+                        f"请帮我用大白话回顾一下已结束需求 {ref} 的最终结论和遗留事项，暂不新开任务。",
+                        f"loop status --issue {ref} --include-ended --json",
+                    ))
+                else:
+                    recs.append(HelpRecommendation(
+                        "medium", f"需求 {_issue_label(item)} 当前处于「{lc or '未开工/已停'}」状态",
+                        "如需启动或恢复推进，请先让搭档核对推进路线与卡点再确认开工",
+                        f"需求 {ref} 目前处于暂停或未开工状态，请先帮我核对当前进展和路线，确认后再决定是否继续推进。",
+                        f"loop status --issue {ref} --json",
+                    ))
         if not recs:
             recs.append(HelpRecommendation(
                 "low", "当前没有正在运行或等待拍板的活跃需求",
@@ -418,6 +444,13 @@ def _build_recommendations_and_summary(
             summary = f"目前有 {len(buckets['retro'])} 个需求处于复盘阶段（如 {_issue_label(buckets['retro'][0])}），可以查看复盘结论并确认后续改进项。"
         elif topic == "running":
             summary = f"目前有 {len(buckets['running'])} 个需求正在正常推进（如 {_issue_label(buckets['running'][0])}），暂无需要你立即处理的卡点。"
+        elif buckets["idle"]:
+            first_idle = buckets["idle"][0]
+            first_lc = str(first_idle.get("lifecycle") or "")
+            if first_lc == "已结束":
+                summary = f"查询到的需求 {_issue_label(first_idle)} 已结束归档，当前无待处理的活跃操作；如需回顾或立项后续需求，可将下方话术发给搭档。"
+            else:
+                summary = f"查询到的需求 {_issue_label(first_idle)} 当前处于「{first_lc or '未开工/已停'}」状态，暂未在推进；如需启动或恢复，请先与搭档确认路线。"
         else:
             summary = "当前没有进行中或待你拍板的活跃需求，环境状态清晰，随时可以向搭档发起新需求。"
 
@@ -475,16 +508,20 @@ def run_help(
     eff_env = os.environ if env is None else env
     eff_cwd = Path(cwd) if cwd is not None else Path.cwd()
 
+    raw_issue = getattr(args, "issue", None)
+    if raw_issue is not None and not str(raw_issue).strip():
+        raise ValidationError("显式指定的 --issue 不能为空")
+    issue_ref: str | None = str(raw_issue).strip() if raw_issue is not None else None
+
     env_cfg = (eff_env.get("LOOP_CONFIG") or "").strip()
     cfg_flag_explicit = bool(getattr(args, "_config_explicit", False))
     config_explicit = cfg_flag_explicit or bool(env_cfg)
     raw_cfg = getattr(args, "config", ".loop-config.json") if (cfg_flag_explicit or not env_cfg) else env_cfg
     cfg_path = Path(raw_cfg) if Path(raw_cfg).is_absolute() else (eff_cwd / raw_cfg)
-    if config_explicit and not cfg_path.is_file():
-        raise FileNotFoundError(f"显式指定的配置文件不存在: {cfg_path}")
 
     env_store = (eff_env.get("LOOP_STORE") or "").strip()
     store_flag_explicit = bool(getattr(args, "_store_explicit", False))
+    store_explicit = store_flag_explicit or bool(env_store)
     raw_store = getattr(args, "store", ".fake-forge.json") if (store_flag_explicit or not env_store) else env_store
     store_path = Path(raw_store) if Path(raw_store).is_absolute() else (eff_cwd / raw_store)
 
@@ -494,45 +531,58 @@ def run_help(
         resolved_home = None
 
     raw_repo_dir = getattr(args, "repo_dir", None)
+    explicit_repo_dir: Path | None = None
     if isinstance(raw_repo_dir, str) and raw_repo_dir.strip():
         rd = Path(raw_repo_dir.strip())
-        resolved_repo_dir: Path | None = rd if rd.is_absolute() else (eff_cwd / rd)
-    else:
-        resolved_repo_dir = resolve_repo_dir_for_issue(
-            None, getattr(args, "issue", None), cwd=eff_cwd, loop_home=resolved_home, discover_from_cwd=True,
-        )
+        explicit_repo_dir = rd if rd.is_absolute() else (eff_cwd / rd)
 
     skill_arg, list_all_skills = getattr(args, "skill", None), bool(getattr(args, "skills", False))
     explicit_skill = resolve_skill_path(skill_arg, loop_home=resolved_home, env=eff_env) if skill_arg is not None else None
-    doctor_summary = _collect_doctor_summary(cfg_path=cfg_path, config_explicit=config_explicit, cwd=eff_cwd, env=eff_env)
-    config_summary = _collect_config_summary(
-        resolved_home=resolved_home, resolved_repo_dir=resolved_repo_dir,
-        cfg_path=cfg_path, config_explicit=config_explicit, env=eff_env,
+
+    cli_explicit_status_target = bool(
+        issue_ref is not None
+        or store_flag_explicit
+        or cfg_flag_explicit
+        or getattr(args, "forge", None) is not None
+    )
+    skill_only_mode = bool((skill_arg is not None or list_all_skills) and not cli_explicit_status_target)
+
+    if not skill_only_mode:
+        if config_explicit and not cfg_path.is_file():
+            raise FileNotFoundError(f"显式指定的配置文件不存在: {cfg_path}")
+        if store_explicit and not store_path.is_file():
+            raise FileNotFoundError(f"显式指定的 store 文件不存在: {store_path}")
+
+    doctor_summary = _collect_doctor_summary(
+        cfg_path=cfg_path,
+        config_explicit=(cfg_flag_explicit if skill_only_mode else config_explicit),
+        cwd=eff_cwd,
+        env=eff_env,
     )
 
     explicit_target = _has_explicit_target(args, eff_env)
-    skill_only_mode = bool((skill_arg is not None or list_all_skills) and not explicit_target)
     status_available, status_payload = False, None
+    runtime_config: Mapping[str, Any] | None = None
 
     if not skill_only_mode:
         local_home = Path(resolved_home) if (resolved_home and not (os.name != "nt" and is_windows_style_path(resolved_home))) else None
         home_cfg_exists = bool(local_home is not None and (local_home / ".loop-config.json").is_file())
-        probe_cwd = resolved_repo_dir if (isinstance(raw_repo_dir, str) and raw_repo_dir.strip()) else eff_cwd
+        probe_cwd = explicit_repo_dir if explicit_repo_dir is not None else eff_cwd
 
         cold_start = False
         if not explicit_target and not home_cfg_exists and not store_path.is_file():
             probe = probe_origin_remote(probe_cwd, runner=runner)
             if probe.status == "git_error":
                 raise RuntimeError(probe.error or "无法检测当前目录的 git origin 远端，请检查 Git 环境")
-            if probe.status != "ok" or probe.remote is None or probe.remote.forge is None:
+            if probe.status == "no_remote":
                 cold_start = True
 
         if not cold_start:
             runtime_args = argparse.Namespace(
                 forge=getattr(args, "forge", None), store=str(store_path), config=str(cfg_path),
                 _store_explicit=store_flag_explicit, _config_explicit=config_explicit,
-                issue=getattr(args, "issue", None),
-                repo_dir=str(resolved_repo_dir) if resolved_repo_dir is not None else None,
+                issue=issue_ref,
+                repo_dir=str(explicit_repo_dir) if explicit_repo_dir is not None else None,
                 host_sessions=getattr(args, "host_sessions", None),
                 host_terminate_cmd=getattr(args, "host_terminate_cmd", None),
             )
@@ -540,18 +590,32 @@ def run_help(
                 runtime_args, env=eff_env, cwd=probe_cwd, runner=runner,
                 fake_forge_cls=lambda p: FakeForge(p, read_only=True), config_loader=load_config,
             )
+            runtime_config = runtime.config
             if runtime.mode == "fake" and not store_path.is_file():
                 if explicit_target:
                     raise FileNotFoundError(f"指定的 store 文件不存在: {store_path}")
             else:
                 status_payload = _load_status_readonly(
-                    runtime.forge, runtime.config, issue_ref=getattr(args, "issue", None),
+                    runtime.forge, runtime.config, issue_ref=issue_ref,
                     include_ended=bool(getattr(args, "include_ended", False)),
                     write_log=runtime.write_log, host_store=runtime.host_store,
                 )
-                if getattr(args, "issue", None) and not status_payload.get("issues"):
-                    raise ValidationError(f"未找到需求 {args.issue}（不存在、未分配给当前 owner 或缺少 loop 标签）")
+                if issue_ref and not status_payload.get("issues"):
+                    raise ValidationError(f"未找到需求 {issue_ref}（不存在、未分配给当前 owner 或缺少 loop 标签）")
                 status_available = True
+
+    if explicit_repo_dir is not None:
+        resolved_repo_dir: Path | None = explicit_repo_dir
+    else:
+        resolved_repo_dir = resolve_repo_dir_for_issue(
+            runtime_config, issue_ref, cwd=eff_cwd, loop_home=resolved_home, discover_from_cwd=True,
+        )
+    config_summary = _collect_config_summary(
+        resolved_home=resolved_home, resolved_repo_dir=resolved_repo_dir,
+        cfg_path=cfg_path,
+        config_explicit=(cfg_flag_explicit if skill_only_mode else config_explicit),
+        env=eff_env,
+    )
 
     buckets = _classify_issues(status_payload)
     topic = _select_topic(
@@ -564,7 +628,7 @@ def run_help(
     )
     plain_summary, recs = _build_recommendations_and_summary(
         topic=topic, buckets=buckets, doctor_summary=doctor_summary, config_summary=config_summary,
-        explicit_skill=explicit_skill, skills_out=skills_out,
+        explicit_skill=explicit_skill, list_all_skills=list_all_skills, skills_out=skills_out,
     )
     return 0, {
         "schema_version": HELP_SCHEMA_VERSION, "readonly": True, "status_available": status_available,

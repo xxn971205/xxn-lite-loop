@@ -438,6 +438,171 @@ class TestLoopHelpWizard(unittest.TestCase):
                     ok, _, _ = guard._evaluate_loop_cli(tokens, 0, role)
                     self.assertTrue(ok, f"loop guard unexpectedly blocked `loop {' '.join(tokens)}` for role={role!r}")
 
+    def test_r1_regressions_explicit_missing_unknown_origin_cross_repo_skill_env_and_status_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            home.mkdir()
+            env_base = {"XXN_LOOP_HOME": str(home)}
+
+            # B1a: --forge github --store /missing.json must fail closed (rc=1), never ignore explicit missing store.
+            work_empty = root / "empty"
+            work_empty.mkdir()
+            rc_ms, _, err_ms = _run_loop_cli(
+                ["--forge", "github", "--store", str(root / "nonexistent.json"), "help", "--json"],
+                cwd=work_empty,
+                env_overrides=env_base,
+            )
+            self.assertEqual(rc_ms, 1)
+            self.assertIn("store", err_ms)
+
+            # B1b: empty --issue= must fail closed (rc=1), never fall back to cold start.
+            rc_ei, _, err_ei = _run_loop_cli(
+                ["help", "--issue=", "--json"],
+                cwd=work_empty,
+                env_overrides=env_base,
+            )
+            self.assertEqual(rc_ei, 1)
+            self.assertIn("--issue", err_ei)
+
+            # B2: configured origin with unknown host domain must NOT be misclassified as cold start (rc=1).
+            def _unknown_host_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="git@code.example.com:team/app.git\n", stderr="")
+
+            with mock.patch("xxn_lite_loop.loop_help.subprocess.run", side_effect=_unknown_host_runner), mock.patch(
+                "xxn_lite_loop.forge_factory.subprocess.run", side_effect=_unknown_host_runner
+            ):
+                rc_unk, _, err_unk = _run_loop_cli(["help", "--json"], cwd=work_empty, env_overrides=env_base)
+            self.assertEqual(rc_unk, 1)
+            self.assertIn("平台", err_unk)
+
+            # B4: LOOP_FORGE=github in env must NOT block local --skill / --skills even when remote auth fails.
+            env_with_forge = {**env_base, "LOOP_FORGE": "github"}
+            with mock.patch(
+                "xxn_lite_loop.loop_help.build_cli_runtime",
+                side_effect=AssertionError("skill-only lookup must not initialize remote forge"),
+            ):
+                rc_sk1, out_sk1, err_sk1 = _run_loop_cli(
+                    ["help", "--skill", "loop-help", "--json"], cwd=work_empty, env_overrides=env_with_forge
+                )
+                self.assertEqual(rc_sk1, 0, err_sk1)
+                p_sk1 = json.loads(out_sk1)
+                self.assertEqual(p_sk1["topic"], "skills")
+                self.assertEqual(len(p_sk1["skills"]), 1)
+                self.assertTrue(Path(p_sk1["skills"][0]["path"]).is_file())
+
+                rc_sk2, out_sk2, err_sk2 = _run_loop_cli(
+                    ["help", "--skills", "--json"], cwd=work_empty, env_overrides=env_with_forge
+                )
+                self.assertEqual(rc_sk2, 0, err_sk2)
+                p_sk2 = json.loads(out_sk2)
+                self.assertEqual(len(p_sk2["skills"]), 22)
+                self.assertIn("全部 22 个", p_sk2["plain_summary"])
+
+            # N2: --topic skills (without --skills) reports recommended count, not total catalog size.
+            rc_ts, out_ts, err_ts = _run_loop_cli(
+                ["help", "--topic", "skills", "--json"], cwd=work_empty, env_overrides=env_base
+            )
+            self.assertEqual(rc_ts, 0, err_ts)
+            p_ts = json.loads(out_ts)
+            self.assertIn("推荐", p_ts["plain_summary"])
+            self.assertNotIn("共找到", p_ts["plain_summary"])
+
+            # B3: cross-repo --issue team/B#1 run from repo A must load repo B preferences via repo_dirs (limit 9, not A's 4).
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            (repo_a / ".xxn-loop").mkdir(parents=True)
+            (repo_b / ".xxn-loop").mkdir(parents=True)
+            (repo_a / ".xxn-loop" / "preferences.yaml").write_text("review_limit: 4\n", encoding="utf-8")
+            (repo_b / ".xxn-loop" / "preferences.yaml").write_text("review_limit: 9\n", encoding="utf-8")
+
+            store_path = root / "cross-store.json"
+            cfg_path = root / "cross-config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "owner": "alice",
+                        "repos": ["team/A", "team/B"],
+                        "repo_dirs": {"team/A": str(repo_a), "team/B": str(repo_b)},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            ff = FakeForge(store_path)
+            iss_b = ff.create_issue("team/B", "跨仓目标需求", "# 设计", "alice", labels=["loop"])
+            ref_b = iss_b["ref"]
+            _seed_record(ff, ref_b, "alice", {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:00:00+08:00", "source": "口头", "repos": ["team/B"], "title": "跨仓目标需求",
+            })
+            rc_cr, out_cr, err_cr = _run_loop_cli(
+                ["--store", str(store_path), "--config", str(cfg_path), "help", "--issue", ref_b, "--json"],
+                cwd=repo_a,
+                env_overrides=env_base,
+            )
+            self.assertEqual(rc_cr, 0, err_cr)
+            p_cr = json.loads(out_cr)
+            self.assertEqual(p_cr["config_summary"]["effective_summary"]["review_limit"], 9)
+            self.assertEqual(Path(p_cr["config_summary"]["repo_dir"]).resolve(), repo_b.resolve())
+
+            # B5a: single retro issue + --topic stuck keeps topic="retro" (never contradicts with idle summary).
+            retro_store = root / "retro-ended-store.json"
+            retro_cfg = root / "retro-ended-cfg.json"
+            retro_cfg.write_text(json.dumps({"owner": "alice", "repos": ["team/app"]}, ensure_ascii=False), encoding="utf-8")
+            ff2 = FakeForge(retro_store)
+            iss_r = ff2.create_issue("team/app", "复盘中任务", "# 设计", "alice", labels=["loop", "loop:待复盘"])
+            ref_r = iss_r["ref"]
+            _seed_record(ff2, ref_r, "alice", {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:00:00+08:00", "source": "口头", "repos": ["team/app"], "title": "复盘中任务",
+            })
+            _seed_record(ff2, ref_r, "alice", {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行", "retro": True,
+                "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}], "gates": {},
+            })
+            _seed_record(ff2, ref_r, "alice", {
+                "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:06:00+08:00", "result": "完成", "reason": "已交付", "at_stage": "1",
+            })
+            ff2.update_issue(ref_r, state="closed", labels=["loop", "loop:待复盘"])
+
+            rc_rs, out_rs, err_rs = _run_loop_cli(
+                ["--store", str(retro_store), "--config", str(retro_cfg), "help", "--issue", ref_r, "--topic", "stuck", "--json"],
+                cwd=work_empty,
+                env_overrides=env_base,
+            )
+            self.assertEqual(rc_rs, 0, err_rs)
+            p_rs = json.loads(out_rs)
+            self.assertEqual(p_rs["topic"], "retro")
+            self.assertIn(ref_r, p_rs["plain_summary"])
+            self.assertNotIn("没有进行中", p_rs["plain_summary"])
+
+            # B5b: explicit ended issue with --include-ended mentions issue ref and ended state in summary & recommendations.
+            iss_e = ff2.create_issue("team/app", "已结单老需求", "# 设计", "alice", labels=["loop", "loop:已结束"])
+            ref_e = iss_e["ref"]
+            _seed_record(ff2, ref_e, "alice", {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:00:00+08:00", "source": "口头", "repos": ["team/app"], "title": "已结单老需求",
+            })
+            _seed_record(ff2, ref_e, "alice", {
+                "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:06:00+08:00", "result": "完成", "reason": "已交付", "at_stage": "1",
+            })
+            ff2.update_issue(ref_e, state="closed", labels=["loop", "loop:已结束"])
+
+            rc_en, out_en, err_en = _run_loop_cli(
+                ["--store", str(retro_store), "--config", str(retro_cfg), "help", "--issue", ref_e, "--include-ended", "--json"],
+                cwd=work_empty,
+                env_overrides=env_base,
+            )
+            self.assertEqual(rc_en, 0, err_en)
+            p_en = json.loads(out_en)
+            self.assertIn(ref_e, p_en["plain_summary"])
+            self.assertIn("已结束", p_en["plain_summary"])
+            self.assertTrue(any(ref_e in r["situation"] for r in p_en["recommendations"]))
+
 
 if __name__ == "__main__":
     unittest.main()
