@@ -338,10 +338,21 @@ def _collect_management_context_reminders(
     host_sessions: Mapping[str, Any] | None,
     *,
     context_pct_threshold: int,
-) -> list[dict[str, Any]]:
+    rt_all: Mapping[str, Any] | None = None,
+    now_dt: datetime | None = None,
+    cooldown_seconds: int = 0,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
     if not isinstance(host_sessions, Mapping):
-        return []
+        return [], {}
+    prev_bells = (
+        rt_all.get("reminded_bells")
+        if isinstance(rt_all, Mapping) and isinstance(rt_all.get("reminded_bells"), Mapping)
+        else {}
+    )
+    eff_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    now_str = eff_now.isoformat()
     out: list[dict[str, Any]] = []
+    new_reminded: dict[str, str] = {}
     for skey, sess in sorted(host_sessions.items()):
         if not isinstance(skey, str) or not isinstance(sess, Mapping) or sess.get("state") != "running":
             continue
@@ -355,6 +366,10 @@ def _collect_management_context_reminders(
             continue
         pct = int(sess.get("context_pct") or 0)
         if pct >= context_pct_threshold:
+            sid = str(sess.get("session_id") or sess.get("started_at") or "").strip()
+            rkey = f"mgmt_context:{skey}:{sid}" if sid else f"mgmt_context:{skey}"
+            if cooldown_seconds > 0 and _elapsed_seconds_since(prev_bells.get(rkey), now_dt=eff_now) < cooldown_seconds:
+                continue
             out.append(
                 {
                     "type": "management_context_high",
@@ -365,7 +380,8 @@ def _collect_management_context_reminders(
                     "message": f"管理会话 {skey} 上下文已达 {pct}%（阈值 {context_pct_threshold}%），提醒搭档换新会话",
                 }
             )
-    return out
+            new_reminded[rkey] = now_str
+    return out, new_reminded
 
 
 def _record_timestamp_for_ref(folded: FoldedIssue, fq_or_local_ref: str) -> str | None:
