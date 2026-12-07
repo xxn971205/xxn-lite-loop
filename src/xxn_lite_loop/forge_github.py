@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 
 from .forge import (
-    AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
+    ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, pr_identity,
 )
@@ -299,7 +299,7 @@ def evaluate_github_ci(
     all_signals.extend((f"commit_status({ctx})", st, False) for ctx, (_, st) in latest_cs.items())
     if not all_signals:
         if allow_no_ci:
-            return True, None, f"{pr_id} 无 CI 检查（已显式允许 allow_no_ci）"
+            return True, None, f"{pr_id} 无 CI 检查（已显式允许 {ALLOW_NO_CI_DETAIL_MARKER}）"
         return False, "缺必需的 CI 结果", f"{pr_id} 未上报任何 CI 检查结果"
     if failed := [f"{lbl}=fail" for lbl, st, _ in all_signals if st == "fail"]:
         return False, "CI 不过", f"{pr_id} CI 检查未通过：{failed}"

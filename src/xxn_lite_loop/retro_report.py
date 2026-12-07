@@ -1,0 +1,378 @@
+"""5.11 deep retrospective 4-path root-cause diagnosis and repeated-noncompliance validator.
+
+Enforces structure-first remediation (code/check/CI -> hard config -> doc/prompt with
+mandatory `why_not_hardened`), strict destination/delivery-mode whitelists, and the
+2026-12-07 AI repeated-noncompliance loop (prefer hardening; otherwise route to
+`Loop 本身` `methods/*.md` with one redacted `counterexample_summary`).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+ROOT_CAUSE_CATEGORIES: tuple[str, ...] = (
+    "工程规范与基建",
+    "个人规范与偏好",
+    "Loop 本身",
+    "本次需求偶发因素",
+)
+ROOT_CAUSE_CATEGORY_SET: frozenset[str] = frozenset(ROOT_CAUSE_CATEGORIES)
+
+FIX_LAYERS: tuple[str, ...] = (
+    "工程结构/校验/CI",
+    "硬配置",
+    "文档/提示词",
+)
+FIX_LAYER_SET: frozenset[str] = frozenset(FIX_LAYERS)
+
+DESTINATIONS: tuple[str, ...] = (
+    "个人",
+    "工程",
+    "Loop",
+    "无需改动",
+)
+DESTINATION_SET: frozenset[str] = frozenset(DESTINATIONS)
+
+DELIVERY_MODES_BY_DEST: dict[str, frozenset[str]] = {
+    "个人": frozenset({"update_personal_config", "clean_config_conflict"}),
+    "工程": frozenset({"issue", "branch_pr", "new_loop_demand"}),
+    "Loop": frozenset({"issue", "fork_pr"}),
+    "无需改动": frozenset({"none"}),
+}
+
+ALLOWED_DEST_BY_ROOT_CAUSE: dict[str, frozenset[str]] = {
+    "工程规范与基建": frozenset({"工程", "无需改动"}),
+    "个人规范与偏好": frozenset({"个人", "无需改动"}),
+    "Loop 本身": frozenset({"Loop", "无需改动"}),
+    "本次需求偶发因素": frozenset({"无需改动"}),
+}
+
+BUNDLED_METHOD_FILES: frozenset[str] = frozenset(
+    {
+        "methods/通用.md",
+        "methods/需求承接.md",
+        "methods/需求规划.md",
+        "methods/阶段交付.md",
+        "methods/修复.md",
+        "methods/环境验证.md",
+        "methods/上线准备.md",
+        "methods/采集分析复盘.md",
+        "methods/裁决.md",
+        "methods/跟进.md",
+    }
+)
+
+ALLOWED_PERSONAL_TARGET_FILES: frozenset[str] = frozenset(
+    {"preferences.yaml", "hints.md", "redact.yaml"}
+)
+
+_ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+#[1-9]\d*$")
+_RETRO_HTML_BLOCK_RE = re.compile(r"<!--\s*retro:v1\s*(\{.*?\})\s*-->", re.DOTALL)
+_JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
+_RAW_CREDENTIAL_OR_PATH_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9]{16,}|"
+    r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"/Users/[^\s`\"']+/|/home/[^\s`\"']+/|[A-Za-z]:\\Users\\[^\s`\"']+\\|```)"
+)
+
+
+@dataclass(frozen=True)
+class ReportValidationResult:
+    ok: bool
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    summary: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
+            "summary": self.summary,
+        }
+
+
+def _is_nonempty_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def parse_retro_report_text(text: str, *, suffix: str = ".json") -> dict[str, Any]:
+    """Parse retrospective report from JSON text or Markdown containing `<!-- retro:v1 {...} -->` / json fence."""
+    raw = text.strip()
+    if not raw:
+        raise ValueError("复盘报告内容为空")
+    if suffix.lower() == ".json" or raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"复盘报告 JSON 解析失败：{exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("复盘报告顶层必须是 JSON 对象")
+        return parsed
+
+    m_html = _RETRO_HTML_BLOCK_RE.search(raw)
+    if m_html:
+        try:
+            parsed = json.loads(m_html.group(1))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Markdown 内嵌 retro:v1 JSON 解析失败：{exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("retro:v1 载荷必须是 JSON 对象")
+        return parsed
+
+    m_fence = _JSON_FENCE_RE.search(raw)
+    if m_fence:
+        try:
+            parsed = json.loads(m_fence.group(1))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Markdown ```json 块解析失败：{exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Markdown ```json 块顶层必须是 JSON 对象")
+        return parsed
+
+    raise ValueError("Markdown 复盘报告未找到合法的 `<!-- retro:v1 {...} -->` 或 ```json 块")
+
+
+def load_retro_report(path: str | Path) -> dict[str, Any]:
+    """Read and parse a retrospective report `.json` or `.md` file from disk."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"复盘报告文件不存在：{p}")
+    text = p.read_text(encoding="utf-8")
+    return parse_retro_report_text(text, suffix=p.suffix)
+
+
+def _validate_target(item_id: str, dest: str, mode: str, target: Any, errors: list[str]) -> None:
+    if not isinstance(target, Mapping):
+        errors.append(f"建议项 {item_id!r} 缺少合法对象字段 target")
+        return
+
+    if dest == "个人":
+        fname = target.get("file")
+        if fname not in ALLOWED_PERSONAL_TARGET_FILES:
+            errors.append(
+                f"建议项 {item_id!r}（个人去向）target.file 必须为 {sorted(ALLOWED_PERSONAL_TARGET_FILES)} 之一，收到 {fname!r}"
+            )
+    elif dest == "工程":
+        if not _is_nonempty_str(target.get("repo")):
+            errors.append(f"建议项 {item_id!r}（工程去向）target.repo 不能为空")
+        if mode == "branch_pr" and not _is_nonempty_str(target.get("target_branch")):
+            errors.append(f"建议项 {item_id!r}（工程 branch_pr）target.target_branch 不能为空")
+        if not _is_nonempty_str(target.get("forge_kind")):
+            errors.append(f"建议项 {item_id!r}（工程去向）target.forge_kind 不能为空")
+    elif dest == "Loop":
+        if not _is_nonempty_str(target.get("forge_kind")):
+            errors.append(f"建议项 {item_id!r}（Loop 去向）target.forge_kind 不能为空")
+        if not _is_nonempty_str(target.get("host")):
+            errors.append(f"建议项 {item_id!r}（Loop 去向）target.host 不能为空")
+        if not _is_nonempty_str(target.get("loop_repo")):
+            errors.append(f"建议项 {item_id!r}（Loop 去向）target.loop_repo 不能为空")
+        if mode == "fork_pr":
+            if not _is_nonempty_str(target.get("fork_repo")):
+                errors.append(f"建议项 {item_id!r}（Loop fork_pr）target.fork_repo 不能为空")
+            if not _is_nonempty_str(target.get("head_branch")):
+                errors.append(f"建议项 {item_id!r}（Loop fork_pr）target.head_branch 不能为空")
+
+
+def _validate_item(idx: int, item: Any, seen_ids: set[str], errors: list[str], warnings: list[str]) -> None:
+    prefix = f"items[{idx}]"
+    if not isinstance(item, Mapping):
+        errors.append(f"{prefix} 必须是对象")
+        return
+
+    item_id = item.get("id")
+    if not _is_nonempty_str(item_id):
+        errors.append(f"{prefix}.id 必须是非空字符串")
+        item_id_label = f"#{idx}"
+    else:
+        item_id_label = str(item_id).strip()
+        if item_id_label in seen_ids:
+            errors.append(f"建议项 id {item_id_label!r} 重复")
+        seen_ids.add(item_id_label)
+
+    evidence = item.get("metric_evidence")
+    evidence_ok = _is_nonempty_str(evidence) or (
+        isinstance(evidence, list) and bool(evidence) and all(_is_nonempty_str(e) for e in evidence)
+    )
+    if not evidence_ok:
+        errors.append(f"建议项 {item_id_label!r} 缺少非空 metric_evidence（不得凭印象空谈）")
+
+    root_cause = item.get("root_cause_category")
+    if root_cause not in ROOT_CAUSE_CATEGORY_SET:
+        errors.append(
+            f"建议项 {item_id_label!r} root_cause_category={root_cause!r} 非法，允许：{list(ROOT_CAUSE_CATEGORIES)}"
+        )
+
+    fix_layer = item.get("fix_layer")
+    if fix_layer not in FIX_LAYER_SET:
+        errors.append(
+            f"建议项 {item_id_label!r} fix_layer={fix_layer!r} 非法，允许：{list(FIX_LAYERS)}"
+        )
+
+    dest = item.get("destination")
+    if dest not in DESTINATION_SET:
+        errors.append(
+            f"建议项 {item_id_label!r} destination={dest!r} 非法，允许：{list(DESTINATIONS)}"
+        )
+
+    mode = item.get("delivery_mode")
+    if dest in DELIVERY_MODES_BY_DEST:
+        if mode not in DELIVERY_MODES_BY_DEST[dest]:
+            errors.append(
+                f"建议项 {item_id_label!r} destination={dest!r} 不允许 delivery_mode={mode!r}，"
+                f"允许：{sorted(DELIVERY_MODES_BY_DEST[dest])}"
+            )
+
+    if root_cause in ALLOWED_DEST_BY_ROOT_CAUSE and dest in DESTINATION_SET:
+        if dest not in ALLOWED_DEST_BY_ROOT_CAUSE[root_cause]:
+            errors.append(
+                f"建议项 {item_id_label!r} 根因 {root_cause!r} 与去向 {dest!r} 不一致，"
+                f"允许去向：{sorted(ALLOWED_DEST_BY_ROOT_CAUSE[root_cause])}"
+            )
+
+    if not _is_nonempty_str(item.get("proposal")):
+        errors.append(f"建议项 {item_id_label!r} 缺少非空 proposal")
+
+    # Structure-first hard gate: doc/prompt changes MUST justify why not hardened
+    if fix_layer == "文档/提示词" and dest != "无需改动":
+        if not _is_nonempty_str(item.get("why_not_hardened")):
+            errors.append(
+                f"建议项 {item_id_label!r} fix_layer='文档/提示词' 时必须填写非空 why_not_hardened（先结构/校验/CI → 再硬配置 → 最后改文档/提示词）"
+            )
+
+    if dest in DESTINATION_SET and mode in DELIVERY_MODES_BY_DEST.get(dest, frozenset()):
+        _validate_target(item_id_label, dest, mode, item.get("target"), errors)
+
+    if dest == "Loop" and not (
+        _is_nonempty_str(item.get("outbound_title")) and _is_nonempty_str(item.get("outbound_body"))
+    ):
+        warnings.append(
+            f"建议项 {item_id_label!r} 为 Loop 去向，落地前须补齐已脱敏的 outbound_title 与 outbound_body"
+        )
+
+
+def _validate_repeated_noncompliance(entries: Any, errors: list[str]) -> dict[str, int]:
+    counts = {"total": 0, "can_harden": 0, "route_to_loop_methods": 0}
+    if entries is None:
+        return counts
+    if not isinstance(entries, list):
+        errors.append("repeated_noncompliance 必须是列表")
+        return counts
+
+    for idx, entry in enumerate(entries):
+        prefix = f"repeated_noncompliance[{idx}]"
+        if not isinstance(entry, Mapping):
+            errors.append(f"{prefix} 必须是对象")
+            continue
+        counts["total"] += 1
+
+        if not _is_nonempty_str(entry.get("rule_name")):
+            errors.append(f"{prefix}.rule_name 必须是非空字符串")
+
+        occ = entry.get("occurrences")
+        if not _is_strict_int(occ) or occ < 1:
+            errors.append(f"{prefix}.occurrences 必须是 >= 1 的整数")
+
+        can_harden = entry.get("can_harden")
+        if not isinstance(can_harden, bool):
+            errors.append(f"{prefix}.can_harden 必须是布尔值 true/false")
+        elif can_harden is True:
+            counts["can_harden"] += 1
+            if not _is_nonempty_str(entry.get("harden_proposal")):
+                errors.append(f"{prefix} can_harden=true 时必须填写非空 harden_proposal（优先硬化为代码/校验/CI）")
+        else:
+            counts["route_to_loop_methods"] += 1
+            if not _is_nonempty_str(entry.get("reason_cannot_harden")):
+                errors.append(f"{prefix} can_harden=false 时必须填写非空 reason_cannot_harden")
+            tmf = entry.get("target_method_file")
+            if tmf not in BUNDLED_METHOD_FILES:
+                errors.append(
+                    f"{prefix}.target_method_file={tmf!r} 非法，必须指向内置 methods/*.md 之一"
+                )
+
+        summary = entry.get("counterexample_summary")
+        if not _is_nonempty_str(summary):
+            errors.append(f"{prefix}.counterexample_summary 必须填写 1 条脱敏后的触发反例摘要")
+        elif _RAW_CREDENTIAL_OR_PATH_RE.search(str(summary)):
+            errors.append(
+                f"{prefix}.counterexample_summary 疑似包含未脱敏凭据、本机绝对路径或代码块，请先脱敏"
+            )
+
+    return counts
+
+
+def validate_retro_report(report: Mapping[str, Any]) -> ReportValidationResult:
+    """Validate a 5.11 deep retrospective report structure and remediation discipline."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not isinstance(report, Mapping):
+        return ReportValidationResult(
+            ok=False,
+            errors=("复盘报告顶层必须是对象",),
+            warnings=(),
+            summary={},
+        )
+
+    if report.get("v") != 1 or isinstance(report.get("v"), bool):
+        errors.append(f"复盘报告顶层字段 v 必须为整数 1，收到 {report.get('v')!r}")
+
+    plan_id = report.get("plan_id")
+    if not _is_nonempty_str(plan_id):
+        errors.append("复盘报告顶层字段 plan_id 必须是非空字符串")
+
+    source_issues = report.get("source_issues")
+    if not isinstance(source_issues, list) or not source_issues:
+        errors.append("复盘报告顶层字段 source_issues 必须是非空需求引用列表")
+    else:
+        for idx, ref in enumerate(source_issues):
+            if not isinstance(ref, str) or not _ISSUE_REF_RE.match(ref):
+                errors.append(f"source_issues[{idx}]={ref!r} 不是合法的需求引用（格式：仓库#号）")
+
+    items = report.get("items")
+    seen_ids: set[str] = set()
+    by_root_cause: dict[str, int] = {}
+    by_destination: dict[str, int] = {}
+    by_fix_layer: dict[str, int] = {}
+
+    if not isinstance(items, list):
+        errors.append("复盘报告顶层字段 items 必须是列表")
+    else:
+        for idx, item in enumerate(items):
+            _validate_item(idx, item, seen_ids, errors, warnings)
+            if isinstance(item, Mapping):
+                rc = str(item.get("root_cause_category") or "")
+                dst = str(item.get("destination") or "")
+                fl = str(item.get("fix_layer") or "")
+                if rc in ROOT_CAUSE_CATEGORY_SET:
+                    by_root_cause[rc] = by_root_cause.get(rc, 0) + 1
+                if dst in DESTINATION_SET:
+                    by_destination[dst] = by_destination.get(dst, 0) + 1
+                if fl in FIX_LAYER_SET:
+                    by_fix_layer[fl] = by_fix_layer.get(fl, 0) + 1
+
+    rnc_counts = _validate_repeated_noncompliance(report.get("repeated_noncompliance"), errors)
+
+    summary = {
+        "plan_id": str(plan_id) if _is_nonempty_str(plan_id) else "",
+        "source_issue_count": len(source_issues) if isinstance(source_issues, list) else 0,
+        "item_count": len(items) if isinstance(items, list) else 0,
+        "by_root_cause": by_root_cause,
+        "by_destination": by_destination,
+        "by_fix_layer": by_fix_layer,
+        "repeated_noncompliance": rnc_counts,
+    }
+    return ReportValidationResult(
+        ok=not errors,
+        errors=tuple(errors),
+        warnings=tuple(warnings),
+        summary=summary,
+    )
