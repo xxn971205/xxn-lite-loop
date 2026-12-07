@@ -14,7 +14,7 @@ from . import forge_factory
 from .action_recheck import fold_issue_for_command
 from .engine import issue_lifecycle
 from .host_sessions import FileHostSessionStore
-from .retro_apply import apply_retro_plan
+from .retro_apply import _atomic_write_text, apply_retro_plan
 from .retro_metrics import _readonly_forge_guard, aggregate_retro_metrics, collect_issue_retro_metrics
 from .retro_redact import (
     RedactionBlockedError,
@@ -39,25 +39,6 @@ __all__ = [
 ]
 
 
-def _atomic_write_utf8(target: Path, content: str) -> None:
-    import tempfile
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, str(target))
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
 def _read_text_file(raw_path: str, *, label: str) -> str:
     p = Path(raw_path)
     if not p.is_file():
@@ -68,10 +49,18 @@ def _read_text_file(raw_path: str, *, label: str) -> str:
         raise ValidationError(f"读取 {label} 文件失败：{raw_path}（{exc}）") from exc
 
 
-def _split_repo_dir_arg(raw: str) -> tuple[str | None, str]:
+def _split_repo_dir_arg(raw: str, *, cwd: Path, allow_mapping: bool) -> tuple[str | None, Path]:
+    """Parse `--repo-dir` into `(explicit_repo_or_None, resolved_path)`.
+    An existing bare directory (even if its relative path contains `=`, e.g. `checkouts/team=work`)
+    is NEVER misread as a `<repo>=<path>` mapping.
+    """
     s = raw.strip()
     if not s:
         raise ValidationError("--repo-dir 参数不能为空")
+    raw_as_path = Path(s)
+    cand_bare = raw_as_path if raw_as_path.is_absolute() else (cwd / raw_as_path)
+    if cand_bare.is_dir():
+        return None, cand_bare
     if "=" in s:
         left, right = s.split("=", 1)
         left_clean = left.strip()
@@ -85,20 +74,30 @@ def _split_repo_dir_arg(raw: str) -> tuple[str | None, str]:
         ):
             if not right_clean:
                 raise ValidationError(f"--repo-dir 映射 {raw!r} 缺少本地目录路径")
-            return left_clean, right_clean
-    return None, s
+            rp = Path(right_clean)
+            abs_rp = rp if rp.is_absolute() else (cwd / rp)
+            if allow_mapping or abs_rp.is_dir():
+                return (left_clean if allow_mapping else None), abs_rp
+    return None, cand_bare
 
 
 def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
     if not repo_dir.is_dir():
         raise ValidationError(f"--repo-dir 目录不存在或不是目录：{repo_dir}")
-    proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "config", "--get-regexp", r"^remote\..*\.url$"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=5.0,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "--get-regexp", r"^remote\..*\.url$"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5.0,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise ValidationError(
+            f"读取 --repo-dir {repo_dir} 的 Git remote 失败：{exc}，请使用 --repo-dir <仓名>=<路径>"
+        ) from exc
     if proc.returncode != 0 or not proc.stdout.strip():
         raise ValidationError(
             f"无法从 --repo-dir {repo_dir} 推断仓库名（未检测到 Git remote），请使用 --repo-dir <仓名>=<路径>"
@@ -127,31 +126,31 @@ def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
     return slugs
 
 
-def _parse_repo_dirs_for_apply(raw_args: list[str], *, cwd: Path) -> dict[str, Path]:
+def _parse_repo_dirs_for_apply(
+    raw_args: list[str],
+    *,
+    cwd: Path,
+    expected_repos: list[str] | tuple[str, ...] = (),
+) -> dict[str, Path]:
+    expected_by_lower = {r.strip().lower(): r.strip() for r in expected_repos if isinstance(r, str) and r.strip()}
     mapping: dict[str, Path] = {}
     for raw in raw_args:
-        explicit_repo, raw_path = _split_repo_dir_arg(raw)
-        p = Path(raw_path)
-        abs_p = p if p.is_absolute() else (cwd / p)
+        explicit_repo, abs_p = _split_repo_dir_arg(raw, cwd=cwd, allow_mapping=True)
         if explicit_repo is not None:
             if explicit_repo in mapping and _canonical_fs_path(mapping[explicit_repo]) != _canonical_fs_path(abs_p):
                 raise ValidationError(f"--repo-dir 为仓库 {explicit_repo!r} 指定了冲突的目录路径")
             mapping[explicit_repo] = abs_p
         else:
             for slug in _infer_repo_slugs_from_git_dir(abs_p):
-                if slug in mapping and _canonical_fs_path(mapping[slug]) != _canonical_fs_path(abs_p):
-                    raise ValidationError(f"--repo-dir 为仓库 {slug!r} 推断出冲突的目录路径")
-                mapping[slug] = abs_p
+                canon_slug = expected_by_lower.get(slug.lower(), slug)
+                if canon_slug in mapping and _canonical_fs_path(mapping[canon_slug]) != _canonical_fs_path(abs_p):
+                    raise ValidationError(f"--repo-dir 为仓库 {canon_slug!r} 推断出冲突的目录路径")
+                mapping[canon_slug] = abs_p
     return mapping
 
 
 def _parse_repo_dirs_for_redact(raw_args: list[str], *, cwd: Path) -> list[Path]:
-    dirs: list[Path] = []
-    for raw in raw_args:
-        _, raw_path = _split_repo_dir_arg(raw)
-        p = Path(raw_path)
-        dirs.append(p if p.is_absolute() else (cwd / p))
-    return dirs
+    return [_split_repo_dir_arg(raw, cwd=cwd, allow_mapping=False)[1] for raw in raw_args]
 
 
 def _format_metrics_text(payload: dict[str, Any]) -> str:
@@ -161,6 +160,7 @@ def _format_metrics_text(payload: dict[str, Any]) -> str:
         lines.append(f"跨需求复盘汇总（共 {s['issue_count']} 条需求）")
         q = s["quality_defects"]
         r = s["rework_rejections"]
+        d = s["duration_bottlenecks"]
         c = s["cost_efficiency"]
         lines.append(
             f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，"
@@ -169,6 +169,10 @@ def _format_metrics_text(payload: dict[str, Any]) -> str:
         )
         lines.append(
             f"- 返工与打回：裁决={r['ruling_count']}，改设计重审={r['design_reconfirm_count']}"
+        )
+        lines.append(
+            f"- 耗时与瓶颈：端到端={d['e2e_duration_seconds']}s，人工等待={d['gate_wait_seconds']}s，"
+            f"超3天等待={d['long_waits_over_3d_count']}，巡检有效率={d['patrol_effectiveness']['rate']}"
         )
         lines.append(
             f"- 成本与效率：会话数={c['sessions_started']}，"
@@ -215,11 +219,17 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
     if not raw_issues and not all_ended:
         raise ValidationError("loop retro metrics 请至少指定一个 --issue <仓#号> 或传入 --all-ended")
     cwd = Path(os.getcwd())
-    for rd in _parse_repo_dirs_for_redact(list(getattr(args, "repo_dirs", None) or []), cwd=cwd):
+    validated_repo_dirs = _parse_repo_dirs_for_redact(list(getattr(args, "repo_dirs", None) or []), cwd=cwd)
+    for rd in validated_repo_dirs:
         if not rd.is_dir():
             raise ValidationError(f"--repo-dir 目录不存在或不是目录：{rd}")
 
-    rt = runtime_builder(args)
+    rt_args = (
+        argparse.Namespace(**vars(args), repo_dir=str(validated_repo_dirs[0]))
+        if len(validated_repo_dirs) == 1
+        else args
+    )
+    rt = runtime_builder(rt_args)
     forge, config, host_store, write_log = rt.forge, rt.config, rt.host_store, rt.write_log
     explicit_hs = getattr(args, "host_sessions", None)
     if isinstance(explicit_hs, str) and explicit_hs.strip():
@@ -336,7 +346,7 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
     red_res = redact_text(raw_text, vocab)
     post_check = verify_redacted_for_outbound(red_res.redacted_text, vocab)
     if out_target is not None:
-        _atomic_write_utf8(out_target, red_res.redacted_text)
+        _atomic_write_text(out_target, red_res.redacted_text)
 
     payload = {
         "ok": post_check.ok,
@@ -369,7 +379,17 @@ def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argp
     cwd = Path(os.getcwd())
     cli_issues = _clean_issue_args(getattr(args, "issue", None))
     raw_repo_dirs = list(getattr(args, "repo_dirs", None) or [])
-    repo_dirs = _parse_repo_dirs_for_apply(raw_repo_dirs, cwd=cwd)
+    expected_repos: list[str] = []
+    for r in rt.config.get("repos") or ():
+        if isinstance(r, str) and r.strip():
+            expected_repos.append(r.strip())
+    for src in (plan.get("source_issues") or ()) if isinstance(plan, dict) else ():
+        if isinstance(src, str) and "#" in src:
+            expected_repos.append(src.rsplit("#", 1)[0].strip())
+    for src in cli_issues:
+        if "#" in src:
+            expected_repos.append(src.rsplit("#", 1)[0].strip())
+    repo_dirs = _parse_repo_dirs_for_apply(raw_repo_dirs, cwd=cwd, expected_repos=expected_repos)
 
     res = apply_retro_plan(
         plan,

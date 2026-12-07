@@ -183,7 +183,7 @@ class TestRetroCliCommands(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             self.assertTrue(out_draft.is_file())
             self.assertNotIn("内部代号Alpha", out_draft.read_text(encoding="utf-8"))
-            self.assertEqual(json.loads(out_ok)["out_path"], str(out_draft.resolve()))
+            self.assertEqual(Path(json.loads(out_ok)["out_path"]).resolve(), out_draft.resolve())
 
             rc_esc, _, _ = _run_loop_inproc(
                 ["retro", "redact", "--file", str(safe_draft), "--out", str(home / "preferences.yaml")],
@@ -311,6 +311,31 @@ class TestRetroCliCommands(unittest.TestCase):
             )
             self.assertEqual(rc_ok, 0)
             self.assertEqual(json.loads(out_ok)["results"][0]["execution_status"], "applied")
+
+            # 4) R1 regressions: (a) relative `--repo-dir checkouts/team=work` with `=` NOT misread as mapping;
+            # (b) bare `--repo-dir` with uppercase git remote `Team/API` matches lowercase source issue `team/api`
+            eq_rel_dir = _init_git_repo(partner_root / "checkouts" / "team=work", "Team/API")
+            (eq_rel_dir / ".xxn-loop").mkdir()
+            (eq_rel_dir / ".xxn-loop" / "redact.yaml").write_text("v: 1\nterms:\n  - 路径含等号密词\n", encoding="utf-8")
+            eq_draft = partner_root / "eq_draft.md"
+            eq_draft.write_text("包含 路径含等号密词 的正文", encoding="utf-8")
+            rc_eq_chk, out_eq_chk, _ = _run_loop_inproc(
+                ["retro", "redact", "--file", str(eq_draft), "--repo-dir", "checkouts/team=work", "--check", "--json"],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_eq_chk, 2)
+            self.assertFalse(json.loads(out_eq_chk)["ok"])
+
+            rc_case_app, out_case_app, _ = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(plan_f), "--approval", str(app_f),
+                    "--issue", ref, "--repo-dir", "checkouts/team=work", "--dry-run", "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_case_app, 0)
+            self.assertTrue(json.loads(out_case_app)["preflight_ok"])
 
 
 if __name__ == "__main__":

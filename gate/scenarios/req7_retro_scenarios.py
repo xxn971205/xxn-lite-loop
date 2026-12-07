@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import subprocess
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -34,11 +36,13 @@ from gate.scenarios.run_scenarios import (
     _snapshot_prs,
     _snapshot_write_log,
 )
+from xxn_lite_loop import loop as loop_cli
 from xxn_lite_loop.forge import ForgeNetworkError
+from xxn_lite_loop.forge_factory import MultiRepoForge, RepoTargetConfig
+from xxn_lite_loop.forge_gitlab import GitLabForge
 from xxn_lite_loop.retro_apply import apply_retro_plan, compute_item_fingerprint, compute_outbound_envelope_sha256
-from xxn_lite_loop.schema import render_record_comment
+from xxn_lite_loop.schema import ValidationError, render_record_comment
 from xxn_lite_loop.store import FakeForge, now_iso
-from xxn_lite_loop.write_ops import CommitStageError
 
 
 def _init_git_repo(path: Path, slug: str, host: str = "fake.local") -> Path:
@@ -395,6 +399,25 @@ def scenario_req7_retro_1(h: Harness) -> None:
     )
     assert proc_txt.returncode == 0 and ref1 in proc_txt.stdout
 
+    # Also seed 2 non-ended issues (1 running, 1 externally closed without `close` record) to verify `--all-ended` filter
+    iss_open = forge.create_issue(repo=REPO, title="进行中需求", body="init", assignee=OWNER, labels=["loop"])
+    _add_rec(forge, iss_open["ref"], {
+        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+        "at": "2026-12-05T04:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+        "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+    })
+    _add_rec(forge, iss_open["ref"], {
+        "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": ["intake"],
+        "at": "2026-12-05T04:01:00Z", "state": "on",
+    })
+    iss_ext_closed = forge.create_issue(repo=REPO, title="外部误关需求", body="init", assignee=OWNER, labels=["loop"])
+    _add_rec(forge, iss_ext_closed["ref"], {
+        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+        "at": "2026-12-05T04:05:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+        "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+    })
+    forge.update_issue(iss_ext_closed["ref"], state="closed")
+
     # 2) Cross-issue `--all-ended` with HostSessionSnapshot (1 of 2 briefs on ref2 -> total denominator is 6!)
     hs_path = h.files / "host-sessions.json"
     hs_path.write_text(
@@ -419,12 +442,20 @@ def scenario_req7_retro_1(h: Harness) -> None:
     )
     assert proc_all.returncode == 0, f"all-ended metrics failed: {proc_all.stderr}"
     mall = json.loads(proc_all.stdout)
-    assert mall["summary"]["issue_count"] == 2
+    assert mall["summary"]["issue_count"] == 2, f"--all-ended must exclude open/externally-closed issues: {mall['summary']['issues']}"
+    assert mall["summary"]["issues"] == [ref1, ref2]
     assert mall["summary"]["cost_efficiency"]["turns"]["total"] == 12
     assert mall["summary"]["cost_efficiency"]["turns"]["covered_sessions"] == 1
     assert mall["summary"]["cost_efficiency"]["turns"]["total_sessions"] == 6, (
         f"host coverage denominator must be ALL valid briefs (6): {mall['summary']['cost_efficiency']['turns']}"
     )
+    proc_all_txt = _run_retro_cli(
+        h, ["--host-sessions", str(hs_path), "retro", "metrics", "--all-ended"],
+        cwd=h.outside_dir, expect_readonly=True, step="REQ7-RETRO-1:metrics-all-ended-text",
+    )
+    assert proc_all_txt.returncode == 0
+    for dim_lbl in ("质量与缺陷", "返工与打回", "耗时与瓶颈", "成本与效率"):
+        assert dim_lbl in proc_all_txt.stdout, f"cross-issue text missing {dim_lbl!r}: {proc_all_txt.stdout}"
 
     # 3) `loop retro validate` black-box check (valid vs missing why_not_hardened / missing counterexample_summary)
     good_rep = {
@@ -543,9 +574,9 @@ def scenario_req7_retro_2(h: Harness) -> None:
         af.write_text(json.dumps(app, ensure_ascii=False), encoding="utf-8")
         return pf, af
 
-    # 1) Plan tampering (modified content without recomputing expected_item_sha256) -> rc=1, 0 writes
-    p_tmp, a_tmp = _make_plan_and_approval("p2-tamper", [ref], [item_per], [{"id": "R-PER", "approved": True}])
-    p_tmp["items"][0]["content"] = "confirm:\n  合并进基线: 开\n"
+    # 1) Plan tampering (modified content copy without mutating shared `item_per`) -> rc=1, 0 writes
+    p_tmp, a_tmp = _make_plan_and_approval("p2-tamper", [ref], [dict(item_per)], [{"id": "R-PER", "approved": True}])
+    p_tmp["items"][0] = dict(item_per, content="confirm:\n  合并进基线: 开\n")
     pf, af = _write_pair("tamper", p_tmp, a_tmp)
     r_tmp = _run_retro_cli(
         h, ["retro", "apply", "--plan", str(pf), "--approval", str(af), "--json"],
@@ -579,31 +610,40 @@ def scenario_req7_retro_2(h: Harness) -> None:
 
     # 4) `new_loop_demand` outside 搭档 dir -> rc=1, 0 writes
     p_nd, a_nd = _make_plan_and_approval("p2-nd", [ref], [item_new], [{"id": "R-NEW", "approved": True}])
-    pf, af = _write_pair("nd_outside", p_nd, a_nd)
+    pf_nd, af_nd = _write_pair("nd_outside", p_nd, a_nd)
     rnd = _run_retro_cli(
-        h, ["retro", "apply", "--plan", str(pf), "--approval", str(af), "--json"],
+        h, ["retro", "apply", "--plan", str(pf_nd), "--approval", str(af_nd), "--json"],
         cwd=h.outside_dir, expect_readonly=True, step="REQ7-RETRO-2:new-demand-outside",
     )
     assert rnd.returncode == 1
 
-    # 5) `复盘` session even after `cd` to outside_dir: blocked by BOTH `loop guard` AND `retro apply` AND illegal `redact --out`
+    # 5) `复盘` session even after `cd` to outside_dir:
+    # First prove the personal plan passes `--dry-run` in a true outside terminal, then verify `复盘` session root blocks BOTH `guard` and `retro apply`,
+    # AND verify `redact --out <loop_home>/hints.md` (valid `.md` ext!) hits the `<loop_home>` directory whitelist!
+    p_per_only, a_per_only = _make_plan_and_approval("p2-per-only", [ref], [dict(item_per)], [{"id": "R-PER", "approved": True}])
+    pf_po, af_po = _write_pair("per_only", p_per_only, a_per_only)
+    r_out_dry = _run_retro_cli(
+        h, ["retro", "apply", "--plan", str(pf_po), "--approval", str(af_po), "--dry-run", "--json"],
+        cwd=h.outside_dir, expect_readonly=True, step="REQ7-RETRO-2:outside-dry-run-ok",
+    )
+    assert r_out_dry.returncode == 0, f"outside terminal must allow personal dry-run: {r_out_dry.stderr}"
     g_proc = _run_retro_cli(
-        h, ["guard", "--session-root", str(retro_dir), "--", "loop", "--forge", "fake", "retro", "apply", "--plan", str(pf), "--approval", str(af)],
+        h, ["guard", "--session-root", str(retro_dir), "--", "loop", "--forge", "fake", "retro", "apply", "--plan", str(pf_po), "--approval", str(af_po)],
         cwd=h.outside_dir, env_extra=env_retro, expect_readonly=True, step="REQ7-RETRO-2:guard-retro-apply",
     )
     assert g_proc.returncode != 0
     r_ret_app = _run_retro_cli(
-        h, ["retro", "apply", "--plan", str(pf), "--approval", str(af)],
+        h, ["retro", "apply", "--plan", str(pf_po), "--approval", str(af_po)],
         cwd=h.outside_dir, env_extra=env_retro, expect_readonly=True, step="REQ7-RETRO-2:cmd-retro-apply-blocked",
     )
-    assert r_ret_app.returncode == 1
+    assert r_ret_app.returncode == 1 and "复盘" in r_ret_app.stderr, f"expected role lock error: {r_ret_app.stderr}"
     draft_f = retro_dir / "src.md"
     draft_f.write_text("普通内容", encoding="utf-8")
     r_ret_out = _run_retro_cli(
-        h, ["retro", "redact", "--file", str(draft_f), "--out", str(h.loop_home / "preferences.yaml")],
-        cwd=h.outside_dir, env_extra=env_retro, expect_readonly=True, step="REQ7-RETRO-2:cmd-retro-out-blocked",
+        h, ["retro", "redact", "--file", str(draft_f), "--out", str(h.loop_home / "hints.md")],
+        cwd=h.outside_dir, env_extra=env_retro, expect_readonly=True, step="REQ7-RETRO-2:cmd-retro-out-whitelist-blocked",
     )
-    assert r_ret_out.returncode == 1
+    assert r_ret_out.returncode == 1 and "复盘会话" in r_ret_out.stderr, f"expected dir whitelist block: {r_ret_out.stderr}"
 
     # 6) Loop destination: missing user_reviewed_redacted / tampered envelope / mismatched --loop-repo -> rc=1, 0 writes
     for tag, l_app, extra_cli in (
@@ -619,10 +659,61 @@ def scenario_req7_retro_2(h: Harness) -> None:
         )
         assert rl.returncode == 1
 
-    # 7) Selective 3-destination compliant batch execution + `Harness.next` & `check_after_next` verification of `new_loop_demand`
+    # 6b) Cross-platform independent Loop GitHub routing: business GitLab MUST NEVER receive Loop issue; gitlab Loop target rejected
+    gl_biz = GitLabForge(host="gitlab.corp.local", pinned_token="tok", runner=mock.MagicMock(), base_env={})
+    gl_biz.create_issue = mock.MagicMock(side_effect=AssertionError("business GitLab must never receive Loop issue"))
+    gl_biz.get_issue = mock.MagicMock(return_value={
+        "repo": "corp/app", "number": 1, "ref": "corp/app#1", "title": "内部任务",
+        "assignee": OWNER, "assignees": [OWNER], "labels": ["loop"], "state": "open", "comments": [],
+    })
+    multi_biz = MultiRepoForge(
+        main_repo="corp/app", default_adapter=gl_biz, repo_adapters={"corp/app": gl_biz},
+        repo_targets={"corp/app": RepoTargetConfig("corp/app", "gitlab", "gitlab.corp.local", "https", OWNER, {})},
+    )
+    corp_dir = _init_git_repo(h.dir / "corp-app", "corp/app", host="gitlab.corp.local")
+    item_loop_gh = {
+        "id": "R-LOOP-GH", "metric_evidence": "noncompliance=2", "root_cause_category": "Loop 本身",
+        "fix_layer": "文档/提示词", "why_not_hardened": "语义", "destination": "Loop", "delivery_mode": "issue",
+        "proposal": "改进方法论",
+        "target": {"forge_kind": "github", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop"},
+        "outbound_title": "通用改进", "outbound_body": "干净正文",
+    }
+    gh_sha = compute_outbound_envelope_sha256(item_loop_gh, ["corp/app#1"])
+    p_gh, a_gh = _make_plan_and_approval(
+        "p2-gh", ["corp/app#1"], [item_loop_gh],
+        [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": gh_sha}],
+    )
+    dedicated_gh = mock.MagicMock()
+    dedicated_gh.create_issue.return_value = {"ref": "xxn971205/xxn-lite-loop#88", "url": "https://github.com/xxn971205/xxn-lite-loop/issues/88"}
+    res_gh = apply_retro_plan(
+        p_gh, a_gh, forge=multi_biz, config={"owner": OWNER, "repos": ["corp/app"]},
+        cwd=str(h.outside_dir), env={**os.environ, "XXN_LOOP_HOME": str(h.loop_home)},
+        cli_issues=["corp/app#1"], repo_dirs={"corp/app": corp_dir},
+        loop_forge_factory=lambda fk, host: dedicated_gh,
+    )
+    assert res_gh["results"][0]["execution_status"] == "applied"
+    dedicated_gh.create_issue.assert_called_once()
+    gl_biz.create_issue.assert_not_called()
+    bad_gl_loop = dict(item_loop_gh, target={**item_loop_gh["target"], "forge_kind": "gitlab", "host": "gitlab.corp.local"})
+    p_bgl, a_bgl = _make_plan_and_approval(
+        "p2-bgl", ["corp/app#1"], [bad_gl_loop],
+        [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": compute_outbound_envelope_sha256(bad_gl_loop, ["corp/app#1"])}],
+    )
+    try:
+        apply_retro_plan(
+            p_bgl, a_bgl, forge=multi_biz, config={"owner": OWNER, "repos": ["corp/app"]},
+            cwd=str(h.outside_dir), env={**os.environ, "XXN_LOOP_HOME": str(h.loop_home)},
+            cli_issues=["corp/app#1"], repo_dirs={"corp/app": corp_dir},
+        )
+        raise AssertionError("gitlab Loop destination must be rejected")
+    except ValidationError:
+        pass
+
+    # 7) Selective 3-destination compliant batch execution + exact value/zero-skip checks + `Harness.next` verification
+    pre_all_issue_refs = set((h.forge.data.get("repos") or {}).get(REPO, {}).get("issues", {}).keys())
     p_all, a_all = _make_plan_and_approval(
         "p2-all", [ref],
-        [item_per, item_eng, item_new, item_bpr, item_loop, item_skip],
+        [dict(item_per), item_eng, item_new, item_bpr, item_loop, item_skip],
         [
             {"id": "R-PER", "approved": True},
             {"id": "R-ENG", "approved": True},
@@ -643,12 +734,18 @@ def scenario_req7_retro_2(h: Harness) -> None:
     assert res_all["skipped_ids"] == ["R-SKIP"]
     by_id = {r["id"]: r for r in res_all["results"]}
     assert by_id["R-PER"]["execution_status"] == "applied"
-    assert (h.loop_home / "preferences.yaml").is_file()
+    pref_text = (h.loop_home / "preferences.yaml").read_text(encoding="utf-8")
+    assert "合并进基线: 关" in pref_text, f"preferences.yaml corrupted by tamper test: {pref_text!r}"
     assert by_id["R-ENG"]["execution_status"] == "applied"
     assert by_id["R-NEW"]["execution_status"] == "applied"
     assert by_id["R-BPR"]["execution_status"] == "prepared_bundle"
     assert by_id["R-LOOP"]["execution_status"] == "prepared_bundle"
     assert "audit_map" not in json.loads(Path(by_id["R-LOOP"]["bundle_path"]).read_text(encoding="utf-8"))
+    # Strict unchecked-item zero-write check across ALL issues in store
+    all_issues_map = (h.forge.data.get("repos") or {}).get(REPO, {}).get("issues", {})
+    created_nums = set(all_issues_map.keys()) - pre_all_issue_refs
+    assert len(created_nums) == 2, f"expected exactly 2 created issues (R-ENG + R-NEW), got {created_nums}"
+    assert all(iss_obj.get("title") != "绝对不应创建" for iss_obj in all_issues_map.values()), "unchecked R-SKIP leaked into store"
 
     # Verify the newly created `new_loop_demand` issue enters real `loop next` & passes `check_after_next` (invoked by Harness.next)
     new_issue_ref = by_id["R-NEW"]["issue"]
@@ -658,37 +755,80 @@ def scenario_req7_retro_2(h: Harness) -> None:
         for w in (nxt.get("waiting") or [])
     ), f"new_loop_demand intake not recognized by loop next: {nxt}"
 
-    # 8) Stage B rc=4 fault injection on `new_loop_demand` (Blueprint §6 Note #4: after create_issue, before add_comment, NO --issue)
-    class _StageBFailForge(FakeForge):
-        def add_comment(self, issue_ref: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            raise ForgeNetworkError("injected Stage B failure before intake comment")
-
-    fail_forge = _StageBFailForge(h.store)
+    # 8) Stage B rc=4 fault injection via REAL CLI entrypoint (`loop.main`) + `check_after_write`
+    # Blueprint §6 Note #4 & #5: inject failure after create_issue before add_comment, NO --issue, derive body_changed from existing_body_changed_issues
     p_sb, a_sb = _make_plan_and_approval(
         "p2-stageb", [ref], [item_new, item_eng],
         [{"id": "R-NEW", "approved": True}, {"id": "R-ENG", "approved": True}],
     )
-    pre_issues_count = len((h.forge.data.get("repos") or {}).get(REPO, {}).get("issues", {}))
-    caught: CommitStageError | None = None
-    try:
-        apply_retro_plan(
-            p_sb, a_sb, forge=fail_forge, config=h._load_config(),
-            cwd=str(partner_dir), env={**os.environ, "XXN_LOOP_HOME": str(h.loop_home), "XXN_LOOP_SESSION_ROOT": str(partner_dir)},
-        )
-    except CommitStageError as exc:
-        caught = exc
-    assert caught is not None and caught.exit_code == 4, f"expected CommitStageError rc=4, got {caught}"
-    assert caught.details.get("failed_item_id") == "R-NEW"
-    # Verify remaining batch item (R-ENG) was aborted (only 1 issue created, NOT 2)
+    pf_sb, af_sb = _write_pair("stageb", p_sb, a_sb)
+    pre_sb_comments = _snapshot_comments(h.store)
+    pre_sb_bodies = _snapshot_bodies(h.store)
+    pre_sb_prs = _snapshot_prs(h.store)
+    pre_sb_intents = _snapshot_intents(str(h.loop_home))
+    pre_sb_log = _snapshot_write_log(str(h.loop_home))
+    sb_argv = [
+        "--forge", "fake", "--store", str(h.store), "--config", str(h.config),
+        "retro", "apply", "--plan", str(pf_sb), "--approval", str(af_sb), "--json",
+    ]
+    sb_env = {
+        **os.environ,
+        "XXN_LOOP_HOME": str(h.loop_home),
+        "XXN_LOOP_SESSION_ROOT": str(partner_dir),
+    }
+    for k in ("LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE"):
+        sb_env.pop(k, None)
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    with (
+        mock.patch.dict(os.environ, sb_env, clear=True),
+        mock.patch.object(FakeForge, "add_comment", side_effect=ForgeNetworkError("injected Stage B failure before intake comment")),
+    ):
+        os.chdir(partner_dir)
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc_sb = loop_cli.main(sb_argv)
+        finally:
+            os.chdir(prev_cwd)
+    assert rc_sb == 4, f"expected CLI rc=4 on Stage B partial commit, got {rc_sb}: {err_buf.getvalue()}"
+    sb_payload = json.loads(out_buf.getvalue().strip())
+    assert sb_payload["exit_code"] == 4
+    assert sb_payload["failed_item_id"] == "R-NEW"
+    assert sb_payload.get("recovery"), f"missing recovery contract: {sb_payload}"
+    created_sb_ref = str(sb_payload["issue"])
     h.forge.reload()
-    post_issues_count = len((h.forge.data.get("repos") or {}).get(REPO, {}).get("issues", {}))
-    assert post_issues_count == pre_issues_count + 1, "remaining batch item must abort on Stage B rc=4"
+    post_sb_bodies = _snapshot_bodies(h.store)
+    newly_created_refs = sorted(set(post_sb_bodies.keys()) - set(pre_sb_bodies.keys()))
+    assert newly_created_refs == [created_sb_ref], f"expected only R-NEW created (R-ENG aborted), got {newly_created_refs}"
+    existing_body_changed = sorted(r for r in pre_sb_bodies if post_sb_bodies.get(r) != pre_sb_bodies[r])
+    assert existing_body_changed == [], f"existing issue bodies unexpectedly mutated: {existing_body_changed}"
+    check_after_write(
+        h.forge,
+        h.real_home,
+        OWNER,
+        ["loop", *sb_argv],
+        str(partner_dir),
+        {
+            "rc": rc_sb,
+            "stdout": out_buf.getvalue(),
+            "stderr": err_buf.getvalue(),
+            "written_records": _diff_written_records(pre_sb_comments, h.forge),
+            "body_changed": bool(existing_body_changed),
+            "body_changed_issues": existing_body_changed,
+            "pre_prs": pre_sb_prs,
+            "post_prs": _snapshot_prs(h.store),
+            "pre_intents": pre_sb_intents,
+            "log_delta": _diff_write_log(pre_sb_log, _snapshot_write_log(str(h.loop_home))),
+        },
+        "REQ7-RETRO-2:stage-b-rc4-cli",
+        config=h._load_config(),
+    )
 
 
 def scenario_req7_retro_3(h: Harness) -> None:
     """REQ7-RETRO-3: Multi-source outbound mandatory redaction hard blocker (rc=2) & invalid redact.yaml fail-closed."""
-    repo_a = "team/api"
-    repo_b = "team/web"
+    repo_a = "acme/billing-api"
+    repo_b = "acme/pos-web"
     h.update_config(repos=[repo_a, repo_b])
     forge = h.forge
     iss_a = forge.create_issue(repo=repo_a, title="门店账单核心导出", body="init", assignee=OWNER, labels=["loop"])
@@ -702,9 +842,12 @@ def scenario_req7_retro_3(h: Harness) -> None:
         })
         _add_rec(forge, ref, {
             "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": ["intake"],
-            "at": "2026-12-06T00:05:00Z", "version": 1, "follow_group": grp,
-            "stages": [{"id": "3.1", "title": "交付", "status": "待做", "repo": rp}],
+            "at": "2026-12-06T00:05:00Z", "version": 1, "tier": "定型", "follow_group": grp,
+            "stages": [{"id": "3.1", "name": "交付"}],
+            "gates": {"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            "confirm": {"承接": "关", "需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
         })
+    forge.add_comment(ref_a, "普通评论核对完毕", author="bob_reviewer")
 
     dir_a = _init_git_repo(h.dir / "repo-a", repo_a)
     dir_b = _init_git_repo(h.dir / "repo-b", repo_b)
@@ -717,10 +860,11 @@ def scenario_req7_retro_3(h: Harness) -> None:
     partner_dir = h._resolve_target_cwd(ROLE_PARTNER, None)
     env_partner = {"XXN_LOOP_SESSION_ROOT": str(partner_dir)}
 
-    # 1) Multi-source `loop retro redact` redacts 6 categories + multi-repo redact.yaml + secrets/paths/fenced code
+    # 1) Multi-source `loop retro redact` redacts ALL 6 categories (repo/org/title/group/person/domain) + redact.yaml + secrets/paths/fenced code
     raw_draft = h.files / "raw_outbound.md"
     raw_draft.write_text(
-        "来源 team/api 与 门店账单核心导出（账单告警群 / 收银值班群），涉及 核心密词A、前端密词B、pay.corp.local、\n"
+        f"组织 acme 下仓库 acme/billing-api 的 门店账单核心导出（账单告警群 / 收银值班群），负责人 {OWNER} 与评论人 bob_reviewer，\n"
+        "涉及 核心密词A、前端密词B、pay.corp.local、\n"
         "token ghp_1234567890abcdefghijklmnop1234567890 和 /Users/alice/work/secret.py\n"
         "```python\nsecret_biz_calc(42)\n```\n",
         encoding="utf-8",
@@ -736,8 +880,11 @@ def scenario_req7_retro_3(h: Harness) -> None:
     )
     assert p_red.returncode == 0, f"redact union failed: {p_red.stderr}"
     red_out = json.loads(p_red.stdout)
-    for secret in ("team/api", "门店账单核心导出", "账单告警群", "收银值班群", "核心密词A", "前端密词B", "pay.corp.local", "ghp_", "/Users/alice", "secret_biz_calc"):
-        assert secret not in red_out["redacted_text"], f"failed to redact {secret!r}"
+    for secret in (
+        "acme/billing-api", "acme", "门店账单核心导出", "账单告警群", "收银值班群",
+        OWNER, "bob_reviewer", "核心密词A", "前端密词B", "pay.corp.local", "ghp_", "/Users/alice", "secret_biz_calc",
+    ):
+        assert secret not in red_out["redacted_text"], f"failed to redact {secret!r}: {red_out['redacted_text']}"
     assert red_out["ok"] is True
 
     # 2) Residual leaks (`redact --check` -> rc=2): auto vocab, repo_b redact.yaml, bare SQL (incl. H1 apostrophe + ';'), inline code
@@ -804,17 +951,34 @@ def scenario_req7_retro_3(h: Harness) -> None:
     )
     assert p_miss_iss.returncode == 1
 
-    # (b) Complete bindings -> counterexample_summary leak hits repo_b redact.yaml -> rc=2 & 0 writes (hints.md NOT created!)
-    p_blk = _run_retro_cli(
-        h,
-        [
-            "retro", "apply", "--plan", str(pf_lk), "--approval", str(af_lk),
-            "--issue", ref_a, "--issue", ref_b, "--repo-dir", str(dir_a), "--repo-dir", str(dir_b), "--json",
-        ],
-        cwd=partner_dir, env_extra=env_partner, expect_readonly=True, step="REQ7-RETRO-3:apply-rc2-all-or-nothing",
-    )
-    assert p_blk.returncode == 2, f"expected rc=2 redaction block, got {p_blk.returncode}: {p_blk.stderr}"
-    assert not (h.loop_home / "hints.md").exists()
+    # (b) Complete bindings -> counterexample_summary leak, bare SQL leak, AND inline code leak ALL hit rc=2 & 0 writes!
+    for blk_tag, blk_item in (
+        ("counterexample", item_loop_leak),
+        ("sql_body", dict(item_loop_leak, outbound_body="We select the repo's branch.\nSELECT 'a;b' FROM \"订单表\"", counterexample_summary="干净反例")),
+        ("inline_code_body", dict(item_loop_leak, outbound_body="调用了 `orderSvc.calcTax(userId)`", counterexample_summary="干净反例")),
+    ):
+        blk_sha = compute_outbound_envelope_sha256(blk_item, [ref_a, ref_b])
+        p_b, a_b = _make_plan_and_approval(
+            f"p3-{blk_tag}", [ref_a, ref_b], [item_hints, blk_item],
+            [
+                {"id": "R-H", "approved": True},
+                {"id": "R-L", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": blk_sha},
+            ],
+        )
+        pf_b = h.files / f"p3_{blk_tag}_plan.json"
+        af_b = h.files / f"p3_{blk_tag}_app.json"
+        pf_b.write_text(json.dumps(p_b, ensure_ascii=False), encoding="utf-8")
+        af_b.write_text(json.dumps(a_b, ensure_ascii=False), encoding="utf-8")
+        p_blk = _run_retro_cli(
+            h,
+            [
+                "retro", "apply", "--plan", str(pf_b), "--approval", str(af_b),
+                "--issue", ref_a, "--issue", ref_b, "--repo-dir", str(dir_a), "--repo-dir", str(dir_b), "--json",
+            ],
+            cwd=partner_dir, env_extra=env_partner, expect_readonly=True, step=f"REQ7-RETRO-3:apply-rc2-{blk_tag}",
+        )
+        assert p_blk.returncode == 2, f"[{blk_tag}] expected rc=2 redaction block, got {p_blk.returncode}: {p_blk.stderr}"
+        assert not (h.loop_home / "hints.md").exists()
 
     # 4) Malformed redact.yaml (unknown key `allowlist`, duplicate key, zero-width regex `.*` / `(?=example)`) -> fail-closed rc=1
     clean_f = h.files / "clean.md"
