@@ -423,6 +423,19 @@ class MultiRepoForge:
             issue_ref, from_ua_key, to_ua_key, repo=repo, branch=branch
         )
 
+    def inspect_baseline_integrity(
+        self,
+        repo: str,
+        baseline_branch: str,
+        *,
+        anchor_sha: str | None = None,
+        expected_commits: Sequence[str] = (),
+        require_anchor: bool = True,
+    ) -> dict[str, Any]:
+        return self.adapter_for_repo(repo).inspect_baseline_integrity(
+            repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits, require_anchor=require_anchor
+        )
+
 
 def _normalize_host_key(raw_host: str) -> str:
     text = raw_host.strip().lower()
@@ -895,9 +908,9 @@ def build_cli_runtime(
         cwd=eff_cwd,
         env=eff_env,
     )
-    host_store: HostSessionStore = UnavailableHostSessionStore(
-        "真实 Forge 模式未配置本机宿主会话注册表（H6 不可验证，按 fail-closed 停机）"
-    )
+    from .host_sessions import resolve_host_session_store
+
+    host_store: HostSessionStore = resolve_host_session_store(args, config, env=eff_env)
     return CliRuntime(
         mode=mode,
         forge=router,

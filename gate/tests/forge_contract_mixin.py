@@ -419,6 +419,33 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         self.assertFalse(ok_missing)
         self.assertEqual(reason_missing, "找不到 PR")
 
+    def test_contract_inspect_baseline_integrity_shape_and_fail_closed(self) -> None:
+        forge = self._forge()
+        repo = self.default_repo()
+        base = "loop/team+api-1"
+        res = forge.inspect_baseline_integrity(repo, base, anchor_sha=None, expected_commits=())
+        self.assertIsInstance(res, dict)
+        for key in (
+            "repo",
+            "baseline_branch",
+            "anchor_sha",
+            "status",
+            "truncated",
+            "commits_checked",
+            "unlinked_commits",
+            "missing_expected_commits",
+            "pr_commits_verified",
+            "error",
+        ):
+            self.assertIn(key, res, f"inspect_baseline_integrity missing key {key!r}")
+        self.assertEqual(res["repo"], repo)
+        self.assertEqual(res["baseline_branch"], base)
+        if not forge.self_hydrated_prs:
+            self.assertEqual(res["status"], "unavailable")
+            self.assertTrue(bool(res["error"]))
+        else:
+            self.assertIn(res["status"], {"ok", "mismatch", "unavailable"})
+
     def test_contract_close_pr_carry_over_and_non_merge_is_pr_merged(self) -> None:
         forge = self._forge()
         repo = self.default_repo()

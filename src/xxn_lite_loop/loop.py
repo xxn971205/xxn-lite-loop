@@ -52,6 +52,18 @@ def build_parser() -> argparse.ArgumentParser:
         flag_attr="_config_explicit",
         default=os.environ.get("LOOP_CONFIG", ".loop-config.json"),
     )
+    p.add_argument(
+        "--host-sessions",
+        dest="host_sessions",
+        default=None,
+        help="Path to neutral H6 host sessions JSON snapshot (overrides XXN_LOOP_HOST_SESSIONS)",
+    )
+    p.add_argument(
+        "--host-terminate-cmd",
+        dest="host_terminate_cmd",
+        default=None,
+        help="Host-neutral H9 session termination command (overrides XXN_LOOP_HOST_TERMINATE_CMD)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_new = sub.add_parser("new")
@@ -331,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "reconcile":
             from .reconcile import cmd_reconcile
 
-            return cmd_reconcile(args, forge, config, write_log=write_log)
+            return cmd_reconcile(args, forge, config, write_log=write_log, host_store=host_store)
     except CommitStageError as exc:
         payload: dict[str, Any] = {
             "status": "待重试" if exc.exit_code == 3 else "部分提交失败",

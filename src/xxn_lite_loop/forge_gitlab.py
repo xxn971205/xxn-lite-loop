@@ -171,13 +171,17 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
     state = "merged" if raw_state == "merged" else ("closed" if raw_state == "closed" else "open")
     diff_refs = raw_mr.get("diff_refs")
     diff_head = str(diff_refs.get("head_sha") or "") if isinstance(diff_refs, Mapping) else ""
+    diff_start = str(diff_refs.get("start_sha") or "") if isinstance(diff_refs, Mapping) else ""
     dms = str(raw_mr.get("detailed_merge_status") or "")
     ms = str(raw_mr.get("merge_status") or "")
     merged_at = raw_mr.get("merged_at")
     return {
         "repo": repo, "pr": f"{repo}!{iid_int}", "head": str(raw_mr.get("sha") or "") or diff_head,
         "head_branch": str(raw_mr.get("source_branch") or ""), "base_branch": str(raw_mr.get("target_branch") or ""),
+        "base_sha": diff_start or None,
         "state": state, "merged": state == "merged", "merged_at": str(merged_at) if merged_at else None,
+        "merge_commit_sha": str(raw_mr.get("merge_commit_sha") or "") or None,
+        "squash_commit_sha": str(raw_mr.get("squash_commit_sha") or "") or None,
         "conflict": bool(raw_mr.get("has_conflicts") is True or dms == "conflict"),
         "draft": bool(raw_mr.get("draft") or raw_mr.get("work_in_progress")), "altered": False,
         "auto_merge": bool(
@@ -818,6 +822,16 @@ class GitLabForge:
             return None
         pr = self.get_pr(issue_ref, from_ua_key, repo=repo, branch=branch)
         return pr if (isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "open") else None
+
+    def inspect_baseline_integrity(
+        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
+        expected_commits: Sequence[str] = (), require_anchor: bool = True,
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_gitlab_baseline_integrity
+        return inspect_gitlab_baseline_integrity(
+            self._client, repo, baseline_branch, anchor_sha=anchor_sha,
+            expected_commits=expected_commits, max_pages=self._max_pages, require_anchor=require_anchor,
+        )
 
     def _probe_server_date_for_mr(self, repo: str, iid: int) -> tuple[int | None, bool]:
         enc = _encode_project(repo)
