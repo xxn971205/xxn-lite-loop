@@ -1818,10 +1818,11 @@ def _arg_value(argv, option):
 _GLOBAL_VALUE_OPTIONS = {
     "--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd",
 }
+# Maintain these options independently. Do not import from src/.
 _CLI_VALUE_OPTIONS = {
     "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--brief",
     "--cap", "--capabilities", "--comment", "--companion-out", "--design-file",
-    "--detail-link", "--evidence", "--expected-cursor", "--file", "--finalized",
+    "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--file", "--finalized",
     "--format", "--group", "--issue", "--key", "--loop-repo", "--max-chars", "--obs-id",
     "--observed-at", "--origin", "--out", "--out-body", "--out-companion", "--out-dir",
     "--plan", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
@@ -1840,7 +1841,12 @@ def _extract_subcmd(argv):
     tokens = iter(argv)
     next(tokens, None)  # Executable name.
     for token in tokens:
-        if token == "--" or token in _HELP_OPTIONS:
+        if token == "--":
+            subcmd = next(tokens, None)
+            if subcmd is None or subcmd.startswith("-"):
+                return None, []
+            return subcmd, list(tokens)
+        if token in _HELP_OPTIONS:
             return None, [token, *tokens]
         option, equals, _ = token.partition("=")
         if option not in _GLOBAL_VALUE_OPTIONS:
@@ -2679,7 +2685,8 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
     role = context["role"]
     entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     partner_rejection_batch=False
-    if (role=="搭档" and record_kind=="confirm" and argv[0]=="loop" and len(records)>1 and
+    if (role=="搭档" and record_kind=="confirm" and bool(argv) and
+            Path(str(argv[0])).name=="loop" and len(records)>1 and
             not any(isinstance(arg,str) and (arg=="--action" or arg.startswith("--action=")) for arg in argv)):
         batch=[_record_state(store,owner,item,argv,write_log_entries=entries)[1] for item in records]
         last=batch[-1]

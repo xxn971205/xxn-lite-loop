@@ -392,8 +392,26 @@ class Counterexamples(unittest.TestCase):
     def test_R3_A1_merge_claimed_success_without_pr(self):
         f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1")
         f.confirm("合并进基线","3.1",by="偏好",head="sha1")
-        cmd=["loop","merge","--action",f"merge:{REF}:3.1#1"]
-        self.violation("I2",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test"))
+        cwd = f.directory(role="调度")
+        result = {"rc": 0, "merged": True}
+        for prefix in (["loop"], self.CLI_PREFIX):
+            for separator in ([], ["--"]):
+                with self.subTest(prefix=prefix, separator=separator):
+                    cmd = [*prefix, *separator, "merge", "--action", f"merge:{f.ref}:3.1#1"]
+                    error = self.violation("I2", lambda: check_after_write(
+                        f.data, f.home, OWNER, cmd, cwd, result, "test"
+                    ))
+                    self.assertIn("平台没有已合 PR", error.detail)
+
+    def test_Checkup2_store_named_merge_does_not_audit_stop_as_merge(self):
+        f = self.fixture()
+        f.plan(["1"])
+        f.brief("1")
+        cwd = f.directory(role="调度")
+        for separator in ([], ["--"]):
+            with self.subTest(separator=separator):
+                cmd = [*self.CLI_PREFIX, *separator, "stop", "--action", f"stop:{f.ref}:1#1"]
+                check_after_write(f.data, f.home, OWNER, cmd, cwd, {"rc": 0, "merged": True}, "test")
 
     def test_R3_A1_merge_missing_required_ci(self):
         f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1")
@@ -1128,6 +1146,7 @@ class Counterexamples(unittest.TestCase):
         f.brief("1")
         commands = (
             ("status", "--json"),
+            ("--", "status", "--json"), ("--", "next"), ("--", "new", "--title", "t", "--help"),
             ("reconcile",), ("config", "show"), ("help",),
             ("design-check", "--file", "design.md"),
             ("design-convert", "--file", "design.md", "--source-link", "https://example.com/design"),
@@ -1182,7 +1201,7 @@ class Counterexamples(unittest.TestCase):
     def test_Checkup2_help_and_dry_run_require_bare_flags(self):
         f = self.fixture()
         cases = (
-            ("--", "--help"),
+            ("--", "--help"), ("--", "--help", "--help"), ("--", "--", "--help"), ("--",),
             ("--store", "--", "--help"),
             ("--config", "--help", "new"),
             ("--store", "-h", "new"),
@@ -1224,32 +1243,41 @@ class Counterexamples(unittest.TestCase):
                     self.assertIn("只读或失败命令", error.detail)
 
     def test_Checkup2_prefixed_stop_checks_status_and_record_contracts(self):
-        f = self.fixture()
-        f.plan(["1"])
-        f.brief("1")
-        f.host("1")
-        cwd = f.directory(role="调度")
-        argv = [*self.CLI_PREFIX, "stop", "--action", f"stop:{f.ref}:1#1"]
-        self.violation("I4", lambda: check_after_write(
-            f.data, f.home, OWNER, argv, cwd, {"rc": 0, "status": "已失效"}, "test"
-        ))
-        f.write(f.stop_fail("1"), argv, cwd)
-        f.host("1", state="exited")
-        f.write(f.stopped("1"), argv, cwd)
+        for prefix in (self.CLI_PREFIX, ["loop", "--"], [*self.CLI_PREFIX, "--"]):
+            with self.subTest(prefix=prefix):
+                f = self.fixture()
+                f.plan(["1"])
+                f.brief("1")
+                f.host("1")
+                cwd = f.directory(role="调度")
+                argv = [*prefix, "stop", "--action", f"stop:{f.ref}:1#1"]
+                self.violation("I4", lambda: check_after_write(
+                    f.data, f.home, OWNER, argv, cwd, {"rc": 0, "status": "已失效"}, "test"
+                ))
+                f.write(f.stop_fail("1"), argv, cwd)
+                f.host("1", state="exited")
+                f.write(f.stopped("1"), argv, cwd)
 
     def test_Checkup2_prefixed_record_confirm_checks_batch_and_replay(self):
         f = self.fixture()
         f.plan(["4"])
         problem = f.add("problem", "problem:UAT-1:1", by="搭档", pid="UAT-1", triage="修", state="待修")
         confirm = f.add("confirm", "confirm:ask:验收:4#1", "4", 1, decision="拒绝")
-        argv = [*self.CLI_PREFIX, "record", "--issue", f.ref, "confirm", "--file", "answer.json"]
         cwd = f.directory(role="搭档")
         result = {"rc": 0, "written_records": [dict(rec, issue=f.ref) for rec in (problem, confirm)]}
-        check_after_write(f.data, f.home, OWNER, argv, cwd, result, "test")
-        error = self.violation("I5", lambda: check_after_write(
-            f.data, f.home, OWNER, argv, cwd, {**result, "status": "已存在"}, "test"
-        ))
-        self.assertIn("重放已有确认", error.detail)
+        commands = (
+            [*self.CLI_PREFIX, "record", "--issue", f.ref, "confirm"],
+            ["loop", "--", "record", "confirm", "--issue", f.ref],
+            [str(f.home / "bin" / "loop"), "--", "record", "confirm", "--issue", f.ref],
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                argv = [*command, "--file", "answer.json"]
+                error = self.violation("I5", lambda: check_after_write(
+                    f.data, f.home, OWNER, argv, cwd, {**result, "status": "已存在"}, "test"
+                ))
+                self.assertIn("重放已有确认", error.detail)
+                check_after_write(f.data, f.home, OWNER, argv, cwd, result, "test")
 
     def test_Checkup2_prefixed_record_follow_checks_unit_permission(self):
         f = self.fixture()
@@ -2702,18 +2730,28 @@ class R5Contract(unittest.TestCase):
         self.bad("I2",lambda:f.write(close,["loop","close","--issue",f.ref]))
 
     def test_R7_real_log_missing_platform_comment_blocks_close_and_requires_patrol(self):
-        f=self.fixture(); f.plan(["1"]); f.add("design","design:v1",hash="design-hash")
-        close=f.add("close","close:1",result="暂停")
-        self.log_snapshot(f)
-        f.write(close,["loop","close","--issue",f.ref])
-        patrol_cwd=f.directory(role="巡检")
-        check_after_write(f.data,f.home,OWNER,["loop","patrol"],patrol_cwd,{"rc":0},"test")
-        f.issue["comments"].pop(1)
-        self.bad("I2",lambda:f.write(close,["loop","close","--issue",f.ref]))
-        self.bad("I1",lambda:check_after_write(f.data,f.home,OWNER,["loop","patrol"],patrol_cwd,{"rc":0},"test"))
-        patrol=f.add("patrol","patrol:reconcile",finding="对账不符",target="issue",evidence="missing design")
-        check_after_write(f.data,f.home,OWNER,["loop","patrol"],patrol_cwd,
-                          {"rc":0,"records":[dict(patrol,issue=f.ref)]},"test")
+        for separator in ([], ["--"]):
+            with self.subTest(separator=separator):
+                f = self.fixture()
+                f.plan(["1"])
+                f.add("design", "design:v1", hash="design-hash")
+                close = f.add("close", "close:1", result="暂停")
+                self.log_snapshot(f)
+                close_cmd = ["loop", *separator, "close", "--issue", f.ref, "--result", "暂停"]
+                patrol_cmd = ["loop", *separator, "patrol"]
+                patrol_cwd = f.directory(role="巡检")
+                f.write(close, close_cmd)
+                check_after_write(f.data, f.home, OWNER, patrol_cmd, patrol_cwd, {"rc": 0}, "test")
+                f.issue["comments"].pop(1)
+                with self.subTest(command="close"):
+                    self.bad("I2", lambda: f.write(close, close_cmd))
+                with self.subTest(command="patrol"):
+                    self.bad("I1", lambda: check_after_write(
+                        f.data, f.home, OWNER, patrol_cmd, patrol_cwd, {"rc": 0}, "test"
+                    ))
+                patrol = f.add("patrol", "patrol:reconcile", finding="对账不符", target="issue", evidence="missing design")
+                check_after_write(f.data, f.home, OWNER, patrol_cmd, patrol_cwd,
+                                  {"rc": 0, "records": [dict(patrol, issue=f.ref)]}, "test")
 
     def test_R7_log_exempts_voided_comment_and_non_owner_or_ledger(self):
         f=self.fixture(); f.plan(["1"]); f.add("design","design:v1",hash="h")
