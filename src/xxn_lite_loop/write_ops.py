@@ -665,13 +665,14 @@ def create_demand_issue_with_intake(
     sync_status: dict[str, Any] = {}
     try:
         with _issue_lock_for(issue["ref"], write_log=wl_store, forge=forge):
+            forge.refresh()
             sync_warn, sync_status = _try_nonfatal_sync_detail(
                 forge,
                 issue["ref"],
                 owner,
                 write_log=wl_store,
             )
-    except (TimeoutError, OSError) as exc:
+    except (ForgeError, TimeoutError, OSError) as exc:
         sync_warn = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue['ref']}` 修复：{exc}"
         print(f"WARNING: {sync_warn}", file=sys.stderr)
     out: dict[str, Any] = {"issue": issue["ref"], "intake_url": res["url"]}

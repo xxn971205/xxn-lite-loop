@@ -5,11 +5,13 @@ from __future__ import annotations
 import copy
 import io
 import json
+import multiprocessing
 import os
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -20,14 +22,41 @@ if str(SRC_DIR) not in sys.path:
 
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import write_log as wl  # noqa: E402
+from xxn_lite_loop import write_ops as wo_mod  # noqa: E402
+from xxn_lite_loop.commands_partner import cmd_new  # noqa: E402
 from xxn_lite_loop.engine import default_workdir  # noqa: E402
 from xxn_lite_loop.follow import _poll_cache_path  # noqa: E402
+from xxn_lite_loop.forge import ForgeError  # noqa: E402
 from xxn_lite_loop.loop_help import format_help_text, run_help  # noqa: E402
 from xxn_lite_loop.receipt import cmd_receipt  # noqa: E402
-from xxn_lite_loop.schema import render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore, reconcile_issue_write_log  # noqa: E402
 from xxn_lite_loop.write_ops import create_demand_issue_with_intake, record_entry  # noqa: E402
+
+
+def _write_plan_and_void(store_path: Path, log_path: Path, config: dict, issue_ref: str, cwd: str) -> None:
+    forge = FakeForge(store_path)
+    write_log = JsonlWriteLogStore(log_path, lock_timeout_seconds=2.0)
+    with wo_mod._issue_lock_for(issue_ref, write_log=write_log, forge=forge, timeout_seconds=2.0):
+        plan = record_entry(
+            forge, config, issue_ref, "plan",
+            {
+                "key": "plan:v1", "version": 1, "tier": "直行",
+                "stages": [
+                    {"id": "3.1", "name": "交付", "kind": "交付", "task": "完成交付", "done_when": ["C1"]},
+                ],
+                "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "review_limit": 3, "retro": False,
+            },
+            "规划", cwd=cwd, write_log=write_log,
+        )
+        void = record_entry(
+            forge, config, issue_ref, "void", {"comment": plan["comment_id"], "reason": "用户确认调整规划"},
+            "作废规划", cwd=cwd, write_log=write_log,
+        )
+    for result in (plan, void):
+        if result["status"] != "新记" or "sync_warning" in result or result.get("view_sync_skipped_due_to_anomaly"):
+            raise AssertionError(f"Concurrent write or ledger sync failed: {result}")
 
 
 class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
@@ -96,7 +125,7 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
         forge.register_session(f"{iss['ref']}:brief:3.1#1")
         return iss, brief_dir
 
-    def test_write_log_cache_eliminates_read_amplification_o1_append_and_b6_recovery(self) -> None:
+    def test_write_log_cache_eliminates_read_amplification_o1_deepcopy_append_and_b6_recovery(self) -> None:
         """Checkup 2 §2.4 + R2 #1: <=2 scans for record_entry & 3-comment receipt, O(1) deepcopy on append, B6 preserved."""
         forge = FakeForge(self.store_path)
         wl_store = JsonlWriteLogStore(self.log_path)
@@ -325,8 +354,6 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
         self.assertIn("sync_warning", rec_out)
 
         # (2) loop new Stage C acquires per-issue lock and degrades lock timeout to nonfatal sync_warning
-        from xxn_lite_loop import write_ops as wo_mod
-
         lock_refs: list[str] = []
         orig_issue_lock_for = wo_mod._issue_lock_for
 
@@ -355,6 +382,90 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
             )
         self.assertIn("issue", out3)
         self.assertIn("sync_warning", out3)
+
+    def test_new_stage_c_preserves_plan_and_void_from_another_process(self) -> None:
+        forge = FakeForge(self.store_path)
+        write_log = JsonlWriteLogStore(self.log_path)
+        issue_lock_for = wo_mod._issue_lock_for
+
+        def write_before_stage_c_lock(issue_ref, **kwargs):
+            # A has committed intake and released the write session. Let B finish before A acquires the issue lock.
+            writer = multiprocessing.get_context("spawn").Process(
+                target=_write_plan_and_void,
+                args=(self.store_path, self.log_path, self.cfg, issue_ref, str(self.partner_dir)),
+            )
+            writer.start()
+            try:
+                writer.join(timeout=15.0)
+                self.assertEqual(writer.exitcode, 0, "Concurrent plan and void writer failed or timed out")
+            finally:
+                if writer.is_alive():
+                    writer.kill()
+                    writer.join()
+                writer.close()
+            return issue_lock_for(issue_ref, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+            mock.patch.object(wo_mod, "_issue_lock_for", side_effect=write_before_stage_c_lock),
+        ):
+            out = create_demand_issue_with_intake(
+                forge, self.cfg, repo="o/r", title="ConcurrentPlanAndVoid", raw_markdown="正文",
+                cwd=str(self.partner_dir), write_log=write_log,
+            )
+
+        forge.refresh()
+        issue = forge.get_issue(out["issue"])
+        comments_by_kind = {}
+        for comment in issue["comments"]:
+            parsed = parse_comment_record(comment)
+            self.assertIsInstance(parsed, dict)
+            comments_by_kind[parsed["kind"]] = comment
+        self.assertEqual(set(comments_by_kind), {"intake", "plan", "void", "ledger"})
+        self.assertEqual(len(issue["comments"]), 4)
+        self.assertIn("计划：无", comments_by_kind["ledger"]["body"])
+        self.assertNotIn("计划：v1", comments_by_kind["ledger"]["body"])
+        self.assertEqual(reconcile_issue_write_log(issue, "alice", write_log=write_log), [])
+
+    def test_new_stage_c_refresh_forge_error_returns_issue_and_warning(self) -> None:
+        forge = FakeForge(self.store_path)
+        write_log = JsonlWriteLogStore(self.log_path)
+        issue_lock_for = wo_mod._issue_lock_for
+        demand = self.root / "demand.md"
+        demand.write_text("正文", encoding="utf-8")
+        args = loop_mod.build_parser().parse_args(
+            ["new", "--repo", "o/r", "--title", "StageCRefreshFailure", "--file", str(demand)],
+        )
+        error_message = "simulated Stage C refresh failure"
+
+        @contextmanager
+        def fail_refresh_while_locked(issue_ref, **kwargs):
+            with issue_lock_for(issue_ref, **kwargs), mock.patch.object(
+                forge, "refresh", side_effect=ForgeError(error_message),
+            ):
+                yield
+
+        with (
+            chdir(self.partner_dir),
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+            mock.patch.object(wo_mod, "_issue_lock_for", side_effect=fail_refresh_while_locked),
+            mock.patch("sys.stdout", io.StringIO()) as stdout,
+            mock.patch("sys.stderr", io.StringIO()) as stderr,
+        ):
+            rc = cmd_new(args, forge, self.cfg, write_log=write_log)
+
+        self.assertEqual(rc, 0)
+        out = json.loads(stdout.getvalue())
+        self.assertEqual(out["issue"], "o/r#1")
+        self.assertIn("sync_warning", out)
+        self.assertIn(error_message, out["sync_warning"])
+        self.assertIn(f"WARNING: {out['sync_warning']}", stderr.getvalue())
+        forge.refresh()
+        issue = forge.get_issue(out["issue"])
+        intake, = issue["comments"]
+        self.assertEqual(parse_comment_record(intake)["kind"], "intake")
+        self.assertEqual(intake["url"], out["intake_url"])
+        self.assertEqual(reconcile_issue_write_log(issue, "alice", write_log=write_log), [])
 
     def test_follow_win_home_fallback_and_help_skills_skipped_doctor(self) -> None:
         """PR 2 R1 Blockers #3 (follow tempfile) & #4 (help --skills truthful skipped doctor)."""
