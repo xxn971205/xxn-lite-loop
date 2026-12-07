@@ -10,68 +10,36 @@ from pathlib import Path
 from typing import Any
 
 from .action_recheck import (
-    _is_late_before_delivery,
-    _recheck_action,
-    _resolve_action_or_issue_ref,
-    _resolve_fq_record,
-    query_host_sessions_for_eval,
+    _is_late_before_delivery, _recheck_action, _resolve_action_or_issue_ref,
+    _resolve_fq_record, query_host_sessions_for_eval,
 )
 from .engine import (
-    _batch_problems_for_unit,
-    all_running_briefs,
-    check_d1_completion_conditions,
-    compute_branch_lineage,
-    current_stage_obj,
-    default_work_branch,
-    default_workdir,
-    fold_issue,
-    is_merge_unit,
-    render_brief_body,
+    _batch_problems_for_unit, all_running_briefs, check_d1_completion_conditions,
+    compute_branch_lineage, current_stage_obj, default_work_branch, default_workdir,
+    fold_issue, is_merge_unit, render_brief_body,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .paths import is_cwd_within_brief_workdir
 from .pr_hydration import (
-    cleanup_obsolete_prs_for_unit,
-    emit_obsolete_pr_warnings,
-    hydrate_issue_prs,
-    resolve_carry_over_pr,
+    cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
+    hydrate_issue_prs, resolve_carry_over_pr,
 )
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue, reconcile_issue_with_state
-from .schema import (
-    ValidationError,
-    is_fix_batch_unit,
-    parse_markdown_frontmatter,
-    unit_to_session_role,
-)
+from .schema import ValidationError, is_fix_batch_unit, parse_markdown_frontmatter, unit_to_session_role
 from .store import issue_visible_to_owner, parse_fq_key
 from .write_log import (
-    WriteLogCorruptedError,
-    WriteLogStore,
-    canonicalize_issue_ref,
-    find_verified_duplicate_cids,
+    WriteLogCorruptedError, WriteLogStore, canonicalize_issue_ref, find_verified_duplicate_cids,
 )
 from .write_ops import (
-    CommitStageError,
-    _issue_lock_for,
-    _record_reconcile_mismatch_bell,
-    _require_workdir_ctx,
-    _resolve_fallback_dir,
-    _resolve_write_log,
-    _try_nonfatal_sync,
-    fold_issue_for_command,
-    hydrate_and_fold_issue,
-    record_entry,
+    CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,
+    _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
+    _try_nonfatal_sync, fold_issue_for_command, hydrate_and_fold_issue, record_entry,
 )
 
 __all__ = [
-    "_elapsed_seconds_since",
-    "cmd_brief",
-    "cmd_close",
-    "cmd_forbidden_session_cmd",
-    "cmd_patrol",
-    "cmd_ruling",
-    "cmd_stop",
+    "_elapsed_seconds_since", "cmd_brief", "cmd_close",
+    "cmd_forbidden_session_cmd", "cmd_patrol", "cmd_ruling", "cmd_stop",
 ]
 
 
@@ -181,6 +149,24 @@ def cmd_brief(
         )
         if title_override:
             title = title_override
+
+        if is_merge_unit(unit_id):
+            from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore
+            from .engine import default_baseline_branch
+
+            bl_branch = default_baseline_branch(issue)
+            a_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+            cfg_anchors = config.get("baseline_anchors") if isinstance(config.get("baseline_anchors"), dict) else {}
+            for r_name in (repos or [issue["repo"]]):
+                if not isinstance(r_name, str) or not r_name.strip():
+                    continue
+                eff_anchor = a_store.get_anchor(issue_ref, r_name, baseline_branch=bl_branch)
+                if not eff_anchor and isinstance(cfg_anchors.get(r_name), str) and cfg_anchors[r_name].strip():
+                    eff_anchor, _ = a_store.record_anchor_immutable(issue_ref, r_name, bl_branch, cfg_anchors[r_name].strip())
+                if eff_anchor:
+                    ref_tok = f"{BASELINE_ANCHOR_REF_PREFIX}{r_name}:{eff_anchor}"
+                    if ref_tok not in refs:
+                        refs = list(refs) + [ref_tok]
 
         fields: dict[str, Any] = {
             "key": key,
@@ -406,7 +392,7 @@ def cmd_close(
 
             if act["type"] == "收尾步骤":
                 step = act["step"]
-                issue = forge.get_issue(issue_ref)
+                issue, _ = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
                 is_mark_ended = step == "label_done" or act.get("label_add") == "loop:已结束"
                 report_step = reconcile_issue(
                     issue,
@@ -727,6 +713,10 @@ def cmd_patrol(
         raise ValidationError(f"loop patrol 只能由巡检执行，当前目录角色为 {ctx.role!r}（I5）")
 
     hstore = host_store if host_store is not None else forge
+    if not bool(getattr(args, "dry_run", False)):
+        from .host_sessions import require_full_scheduling_host_store
+
+        require_full_scheduling_host_store(hstore, command="patrol")
     wl_store = _resolve_write_log(write_log, forge=forge)
 
     if args.issue:

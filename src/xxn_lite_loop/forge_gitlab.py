@@ -171,14 +171,14 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
     state = "merged" if raw_state == "merged" else ("closed" if raw_state == "closed" else "open")
     diff_refs = raw_mr.get("diff_refs")
     diff_head = str(diff_refs.get("head_sha") or "") if isinstance(diff_refs, Mapping) else ""
-    diff_base = str(diff_refs.get("base_sha") or "") if isinstance(diff_refs, Mapping) else ""
+    diff_start = str(diff_refs.get("start_sha") or "") if isinstance(diff_refs, Mapping) else ""
     dms = str(raw_mr.get("detailed_merge_status") or "")
     ms = str(raw_mr.get("merge_status") or "")
     merged_at = raw_mr.get("merged_at")
     return {
         "repo": repo, "pr": f"{repo}!{iid_int}", "head": str(raw_mr.get("sha") or "") or diff_head,
         "head_branch": str(raw_mr.get("source_branch") or ""), "base_branch": str(raw_mr.get("target_branch") or ""),
-        "base_sha": diff_base or None,
+        "base_sha": diff_start or None,
         "state": state, "merged": state == "merged", "merged_at": str(merged_at) if merged_at else None,
         "merge_commit_sha": str(raw_mr.get("merge_commit_sha") or "") or None,
         "squash_commit_sha": str(raw_mr.get("squash_commit_sha") or "") or None,

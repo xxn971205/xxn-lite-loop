@@ -25,6 +25,7 @@ from .engine import (
 )
 from .forge import is_owned_loop_issue
 from .paths import active_loop_home, encode_repo_path, encode_unit_dir_segment
+from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore, TrustedInflightInfo, evaluate_trusted_inflight
 from .write_log import (
     WriteLogStore,
@@ -69,6 +70,10 @@ def _extract_workdir_paths(raw_workdir: Any, *, base_home: Path) -> list[Path]:
         for val in raw_workdir.values():
             if isinstance(val, str) and val.strip():
                 paths.append(_resolve_brief_path(val, base_home=base_home))
+    elif isinstance(raw_workdir, Sequence) and not isinstance(raw_workdir, (bytes, bytearray)):
+        for val in raw_workdir:
+            if isinstance(val, str) and val.strip():
+                paths.append(_resolve_brief_path(val, base_home=base_home))
     return paths
 
 
@@ -96,16 +101,25 @@ def _attempt_worktree_should_be_cleaned(
     return False, ""
 
 
-def _iter_git_worktree_dirs_under(root_dir: Path) -> list[Path]:
+def _iter_git_worktree_dirs_under(root_dir: Path, *, max_depth: int = 6) -> list[Path]:
+    """Recursively find real `.git` worktree roots under `root_dir`, pruning once a `.git` repo is matched."""
     if is_real_git_worktree(root_dir):
         return [root_dir]
     if not root_dir.is_dir():
         return []
-    try:
-        children = sorted(root_dir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return []
-    return [child for child in children if is_real_git_worktree(child)]
+    found: list[Path] = []
+    root_depth = len(root_dir.parts)
+    for cur_str, dirnames, _ in os.walk(root_dir, topdown=True, followlinks=False):
+        cur_path = Path(cur_str)
+        if cur_path != root_dir and is_real_git_worktree(cur_path):
+            found.append(cur_path)
+            dirnames.clear()
+            continue
+        if len(cur_path.parts) - root_depth >= max_depth:
+            dirnames.clear()
+            continue
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+    return found
 
 
 def evaluate_issue_worktrees(
@@ -565,24 +579,29 @@ def cmd_reconcile(
         else:
             targets = list(forge.list_loop_issues(config.get("repos", []), owner))
 
-        reports = [
-            reconcile_issue(
-                iss,
-                owner,
-                write_log=wl_store,
-                forge=forge,
-                config=config,
-                intent_store=intent_store,
-                host_sessions=host_sessions,
-                host_store=hstore,
-                check_body=True,
-                check_host=True,
-                fail_on_host_unavailable=True,
-                check_baseline=True,
-                check_worktrees=True,
+        wl_entries = wl_store.load_all_entries()
+        reports = []
+        for iss in targets:
+            dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
+            hydrated = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
+            reports.append(
+                reconcile_issue(
+                    hydrated,
+                    owner,
+                    write_log=wl_store,
+                    forge=forge,
+                    config=config,
+                    intent_store=intent_store,
+                    host_sessions=host_sessions,
+                    host_store=hstore,
+                    check_body=True,
+                    check_host=True,
+                    fail_on_host_unavailable=True,
+                    check_baseline=True,
+                    check_worktrees=True,
+                    write_log_entries=wl_entries,
+                )
             )
-            for iss in targets
-        ]
     finally:
         if has_ro_flag:
             forge.read_only = prev_ro

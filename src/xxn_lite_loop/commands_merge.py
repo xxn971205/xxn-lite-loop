@@ -615,14 +615,30 @@ def cmd_merge(
                 issue_ref, unit_id, attempt, ua_key, pr_id, fail_reason, fail_detail
             )
 
-        # Record immutable baseline start anchor before first merge into this baseline (5.5 Check #2)
+        # Record immutable baseline start anchor ONLY before the first merge into `target_repo`
+        # (never overwrite an existing local/Git anchor or backfill legacy repos with prior merges).
         base_sha = str(pr_info.get("base_sha") or "").strip() if isinstance(pr_info, dict) else ""
         if base_sha:
-            from .baseline_integrity import BaselineAnchorStore
+            from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore
 
-            anchor_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
-            if anchor_store.get_anchor(issue_ref, target_repo, baseline_branch=expected_base) is None:
-                anchor_store.record_anchor_immutable(issue_ref, target_repo, expected_base, base_sha)
+            main_repo_name = str(issue.get("repo") or "")
+            repo_has_prior_merge = any(
+                isinstance(p, dict)
+                and not p.get("error")
+                and str(p.get("repo") or main_repo_name) == target_repo
+                and (map_key == "merged_prs" or p.get("state") == "merged" or p.get("merged") is True)
+                for map_key in ("merged_prs", "prs")
+                for p in (issue.get(map_key) or {}).values()
+            )
+            has_git_anchor = any(
+                isinstance(ref_item, str) and ref_item.startswith(f"{BASELINE_ANCHOR_REF_PREFIX}{target_repo}:")
+                for rec in folded.records
+                for ref_item in (rec.get("refs") or [])
+            )
+            if not repo_has_prior_merge and not has_git_anchor:
+                anchor_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+                if anchor_store.get_anchor(issue_ref, target_repo, baseline_branch=expected_base) is None:
+                    anchor_store.record_anchor_immutable(issue_ref, target_repo, expected_base, base_sha)
 
         # Step 3 (B2): Atomic merge_pr with locked repo, pr_id, full head SHA, loop/* base_branch, no auto/queue
         try:

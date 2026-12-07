@@ -63,6 +63,28 @@ def _make_integrity_result(
     }
 
 
+def _sha_matches(actual: str, expected: str) -> bool:
+    a, e = actual.strip().lower(), expected.strip().lower()
+    return bool(a and e and (a == e or (len(e) >= 7 and a.startswith(e))))
+
+
+def _is_same_github_repo_pr(pr: Mapping[str, Any], repo: str, baseline_branch: str) -> bool:
+    """Require merged PR targeting `baseline_branch` where BOTH base.repo and head.repo match `repo` (anti-fork)."""
+    if not pr.get("merged_at"):
+        return False
+    base_obj = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+    if str(base_obj.get("ref") or "") != baseline_branch:
+        return False
+    base_repo = base_obj.get("repo") if isinstance(base_obj.get("repo"), Mapping) else {}
+    base_full = str(base_repo.get("full_name") or "").strip()
+    if base_full and base_full.lower() != repo.lower():
+        return False
+    head_obj = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+    head_repo = head_obj.get("repo") if isinstance(head_obj.get("repo"), Mapping) else None
+    head_full = str(head_repo.get("full_name") or "").strip() if isinstance(head_repo, Mapping) else ""
+    return bool(head_full) and head_full.lower() == repo.lower()
+
+
 def _is_pagination_truncation_error(exc: ForgeError) -> bool:
     text = str(exc).lower()
     return "max_pages" in text or "exceeded" in text or "truncat" in text
@@ -172,32 +194,22 @@ def inspect_github_baseline_integrity(
                 pr_commits_verified=verified,
                 error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{exc}",
             )
-        matched = False
-        for pr in pulls:
-            if not isinstance(pr, Mapping) or not pr.get("merged_at"):
-                continue
-            base_obj = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
-            base_ref = str(base_obj.get("ref") or "")
-            base_repo = base_obj.get("repo") if isinstance(base_obj.get("repo"), Mapping) else {}
-            base_full = str(base_repo.get("full_name") or "").strip()
-            same_repo = (not base_full) or (base_full.lower() == repo.lower())
-            if same_repo and base_ref == baseline_branch:
-                matched = True
-                break
+        matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in pulls if isinstance(pr, Mapping))
         if matched:
             verified.append(sha)
         else:
-            unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推）"})
+            unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"})
 
     compare_sha_set = set(compare_shas)
     missing_expected: list[str] = []
     for raw_exp in expected_commits:
         exp_sha = _clean_sha(raw_exp)
-        if not exp_sha or exp_sha in compare_sha_set:
+        if not exp_sha or any(_sha_matches(s, exp_sha) for s in compare_sha_set):
             continue
         try:
             c_obj = client.get_json(f"repos/{repo}/commits/{_encode_ref(exp_sha)}")
-            if not isinstance(c_obj, Mapping) or not _clean_sha(c_obj.get("sha")):
+            actual_sha = _clean_sha(c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
+            if not _sha_matches(actual_sha, exp_sha):
                 missing_expected.append(exp_sha)
         except ForgeNotFoundError:
             missing_expected.append(exp_sha)
@@ -307,6 +319,46 @@ def inspect_gitlab_baseline_integrity(
                 compare_shas.append(sha)
 
     unlinked: list[dict[str, Any]] = []
+    # Verify ancestry: anchor_sha MUST still be an ancestor of baseline_branch (reverse compare must have 0 commits).
+    if compare_data.get("compare_same_ref") is not True:
+        rev_ep = f"projects/{enc}/repository/compare?from={_encode_ref(baseline_branch)}&to={_encode_ref(clean_anchor)}"
+        try:
+            rev_data = client.get_json(rev_ep)
+        except ForgeError as exc:
+            return _make_integrity_result(
+                repo=repo,
+                baseline_branch=baseline_branch,
+                anchor_sha=clean_anchor,
+                status="unavailable",
+                truncated=truncated,
+                error=f"GitLab 反向祖先校验失败（{repo} {baseline_branch}...{clean_anchor[:8]}）：{exc}",
+            )
+        if not isinstance(rev_data, Mapping) or not isinstance(rev_data.get("commits"), list):
+            return _make_integrity_result(
+                repo=repo,
+                baseline_branch=baseline_branch,
+                anchor_sha=clean_anchor,
+                status="unavailable",
+                truncated=truncated,
+                error=f"GitLab 反向祖先校验返回非法载荷（{repo}）",
+            )
+        if rev_data.get("compare_timeout") is True:
+            return _make_integrity_result(
+                repo=repo,
+                baseline_branch=baseline_branch,
+                anchor_sha=clean_anchor,
+                status="unavailable",
+                truncated=True,
+                error=f"GitLab 反向祖先校验超时截断（{repo} {baseline_branch}）",
+            )
+        if rev_data["commits"]:
+            unlinked.append(
+                {
+                    "sha": clean_anchor,
+                    "reason": f"GitLab 基线 {baseline_branch} 已回退到不可变锚点 {clean_anchor[:12]} 之前或发生强推分叉（反向多出 {len(rev_data['commits'])} 个提交）",
+                }
+            )
+
     verified: list[str] = []
     for sha in compare_shas:
         try:
@@ -353,11 +405,12 @@ def inspect_gitlab_baseline_integrity(
     missing_expected: list[str] = []
     for raw_exp in expected_commits:
         exp_sha = _clean_sha(raw_exp)
-        if not exp_sha or exp_sha in compare_sha_set:
+        if not exp_sha or any(_sha_matches(s, exp_sha) for s in compare_sha_set):
             continue
         try:
             c_obj = client.get_json(f"projects/{enc}/repository/commits/{_encode_ref(exp_sha)}")
-            if not isinstance(c_obj, Mapping) or not _clean_sha(c_obj.get("id") or c_obj.get("sha")):
+            actual_sha = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
+            if not _sha_matches(actual_sha, exp_sha):
                 missing_expected.append(exp_sha)
         except ForgeNotFoundError:
             missing_expected.append(exp_sha)
@@ -490,7 +543,10 @@ def inspect_fake_baseline_integrity(
                     unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"})
 
         all_known = known_pr_shas | extra_known | seen_commit_shas
-        missing_expected = [s for s in (_clean_sha(x) for x in expected_commits) if s and s not in all_known]
+        missing_expected = [
+            s for s in (_clean_sha(x) for x in expected_commits)
+            if s and not any(_sha_matches(k, s) for k in all_known)
+        ]
         status = "mismatch" if (truncated or unlinked or missing_expected) else "ok"
         return _make_integrity_result(
             repo=repo,
@@ -504,7 +560,10 @@ def inspect_fake_baseline_integrity(
             pr_commits_verified=verified,
         )
 
-    missing_expected = [s for s in (_clean_sha(x) for x in expected_commits) if s and s not in known_pr_shas]
+    missing_expected = [
+        s for s in (_clean_sha(x) for x in expected_commits)
+        if s and not any(_sha_matches(k, s) for k in known_pr_shas)
+    ]
     status = "mismatch" if missing_expected else "ok"
     return _make_integrity_result(
         repo=repo,

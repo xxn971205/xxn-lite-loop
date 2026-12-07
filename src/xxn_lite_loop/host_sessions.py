@@ -43,6 +43,7 @@ DEFAULT_MAX_AGE_SECONDS = 300.0
 MAX_FUTURE_SKEW_SECONDS = 60.0
 ENV_HOST_SESSIONS = "XXN_LOOP_HOST_SESSIONS"
 ENV_HOST_TERMINATE_CMD = "XXN_LOOP_HOST_TERMINATE_CMD"
+VALID_HOST_SESSION_STATES = frozenset({"running", "exited"})
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -60,7 +61,66 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _normalize_terminate_cmd(raw: Sequence[str] | str | None) -> tuple[str, ...] | None:
+def _split_windows_command_line(text: str) -> list[str]:
+    """Split a Windows command string per CommandLineToArgvW rules, stripping wrapping quotes cleanly."""
+    args: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    i = 0
+    n = len(text)
+    token_started = False
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n" and not in_quotes:
+            if token_started:
+                args.append("".join(buf))
+                buf.clear()
+                token_started = False
+            i += 1
+            continue
+        token_started = True
+        if ch == "\\":
+            bs_count = 0
+            while i < n and text[i] == "\\":
+                bs_count += 1
+                i += 1
+            if i < n and text[i] == '"':
+                buf.append("\\" * (bs_count // 2))
+                if bs_count % 2 == 1:
+                    buf.append('"')
+                else:
+                    in_quotes = not in_quotes
+                i += 1
+            else:
+                buf.append("\\" * bs_count)
+            continue
+        if ch == '"':
+            if in_quotes and i + 1 < n and text[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            else:
+                in_quotes = not in_quotes
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_quotes:
+        raise ValueError("unclosed double quote in Windows command string")
+    if token_started:
+        args.append("".join(buf))
+    return args
+
+
+def _split_command_string(text: str, *, is_windows: bool | None = None) -> list[str]:
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if win:
+        return _split_windows_command_line(text)
+    return shlex.split(text, posix=True)
+
+
+def _normalize_terminate_cmd(
+    raw: Sequence[str] | str | None, *, is_windows: bool | None = None
+) -> tuple[str, ...] | None:
     if raw is None:
         return None
     if isinstance(raw, str):
@@ -68,7 +128,7 @@ def _normalize_terminate_cmd(raw: Sequence[str] | str | None) -> tuple[str, ...]
         if not text:
             return None
         try:
-            parts = shlex.split(text, posix=(os.name != "nt"))
+            parts = _split_command_string(text, is_windows=is_windows)
         except ValueError as exc:
             raise ValidationError(f"宿主停机委托命令解析失败（H9）：{exc}") from exc
         cleaned = tuple(p for p in parts if p)
@@ -140,12 +200,12 @@ class FileHostSessionStore:
                 error=f"H6 宿主会话快照不存在：{path}",
             )
         try:
-            raw_text = path.read_text(encoding="utf-8")
-        except OSError as exc:
+            raw_text = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
             return HostSessionSnapshot(
                 trusted=False,
                 sessions={},
-                error=f"读取 H6 宿主会话快照失败：{exc}",
+                error=f"读取 H6 宿主会话快照失败（需 UTF-8 编码）：{exc}",
             )
         try:
             data = json.loads(raw_text)
@@ -221,6 +281,13 @@ class FileHostSessionStore:
                     sessions={},
                     error=f"H6 宿主会话快照包含非法会话项：{k!r}",
                 )
+            st = v.get("state")
+            if not isinstance(st, str) or st not in VALID_HOST_SESSION_STATES:
+                return HostSessionSnapshot(
+                    trusted=False,
+                    sessions={},
+                    error=f"H6 宿主会话快照项 {k!r} 缺少合法 state（要求 running 或 exited，收到 {st!r}）",
+                )
             sessions[k] = dict(v)
         return HostSessionSnapshot(trusted=True, sessions=sessions)
 
@@ -279,12 +346,15 @@ class FileHostSessionStore:
         if not dispatched_ok:
             return False
 
-        # Re-read H6 snapshot and verify target is no longer running in a trusted snapshot (5.4 H6/H9)
+        # Re-read H6 snapshot and verify target is absent or explicitly `exited` in a trusted snapshot (5.4 H6/H9)
         self.refresh()
         snap = self.query_sessions()
         if not snap.trusted:
             return False
-        return not self.is_session_running_on_host(fq_brief_key)
+        entry = snap.sessions.get(fq_brief_key)
+        if entry is None:
+            return True
+        return entry.get("state") == "exited"
 
 
 def is_readonly_h6_only(host_store: Any) -> bool:

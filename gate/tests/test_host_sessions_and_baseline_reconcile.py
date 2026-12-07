@@ -25,7 +25,7 @@ from xxn_lite_loop.baseline_integrity import (  # noqa: E402
     BaselineAnchorStore,
     evaluate_issue_baseline_integrity,
 )
-from xxn_lite_loop.reconcile import evaluate_issue_worktrees, is_real_git_worktree, reconcile_issue  # noqa: E402
+from xxn_lite_loop.reconcile import cmd_reconcile, evaluate_issue_worktrees, is_real_git_worktree, reconcile_issue  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, fold_issue  # noqa: E402
 from xxn_lite_loop.forge import HostSessionStore, UnavailableHostSessionStore  # noqa: E402
 from xxn_lite_loop.forge_factory import build_cli_runtime, create_multi_repo_forge  # noqa: E402
@@ -36,6 +36,7 @@ from xxn_lite_loop.host_sessions import (  # noqa: E402
     ENV_HOST_SESSIONS,
     ENV_HOST_TERMINATE_CMD,
     FileHostSessionStore,
+    _normalize_terminate_cmd,
     is_readonly_h6_only,
     require_full_scheduling_host_store,
     resolve_host_session_store,
@@ -295,7 +296,7 @@ class TestBaselineAnchorAndForgeIntegrity(unittest.TestCase):
         )
         self.assertEqual(norm["merge_commit_sha"], c_merge)
 
-        # 1) Clean merge + squash commits via merged PRs to baseline -> status="ok"
+        # 1) Clean merge + squash commits via merged same-repo PRs to baseline -> status="ok"
         routes_ok = {
             f"repos/{REPO}/compare/{anchor}...loop%2Forg%2Bapp-1": (
                 200,
@@ -304,12 +305,22 @@ class TestBaselineAnchorAndForgeIntegrity(unittest.TestCase):
             ),
             f"repos/{REPO}/commits/{c_merge}/pulls?per_page=100": (
                 200,
-                [{"number": 10, "merged_at": "2026-01-01T00:00:00Z", "base": {"ref": baseline, "repo": {"full_name": REPO}}}],
+                [{
+                    "number": 10,
+                    "merged_at": "2026-01-01T00:00:00Z",
+                    "head": {"repo": {"full_name": REPO}},
+                    "base": {"ref": baseline, "repo": {"full_name": REPO}},
+                }],
                 {},
             ),
             f"repos/{REPO}/commits/{c_squash}/pulls?per_page=100": (
                 200,
-                [{"number": 11, "merged_at": "2026-01-01T00:05:00Z", "base": {"ref": baseline, "repo": {"full_name": REPO}}}],
+                [{
+                    "number": 11,
+                    "merged_at": "2026-01-01T00:05:00Z",
+                    "head": {"repo": {"full_name": REPO}},
+                    "base": {"ref": baseline, "repo": {"full_name": REPO}},
+                }],
                 {},
             ),
         }
@@ -320,6 +331,48 @@ class TestBaselineAnchorAndForgeIntegrity(unittest.TestCase):
         self.assertFalse(res_ok["truncated"])
         self.assertEqual(res_ok["unlinked_commits"], [])
         self.assertEqual(res_ok["missing_expected_commits"], [])
+
+        # 1b) Cross-fork PR (head.repo != repo) MUST be rejected as unlinked (R1-B5)
+        routes_fork = {
+            f"repos/{REPO}/compare/{anchor}...loop%2Forg%2Bapp-1": (
+                200,
+                {"status": "ahead", "total_commits": 1, "commits": [{"sha": c_merge}]},
+                {},
+            ),
+            f"repos/{REPO}/commits/{c_merge}/pulls?per_page=100": (
+                200,
+                [{
+                    "number": 12,
+                    "merged_at": "2026-01-01T00:00:00Z",
+                    "head": {"repo": {"full_name": "evil-fork/app"}},
+                    "base": {"ref": baseline, "repo": {"full_name": REPO}},
+                }],
+                {},
+            ),
+        }
+        runner_fork, _ = _make_fake_http_runner(routes_fork)
+        res_fork = GitHubForge(owner=OWNER, pinned_token="tok", runner=runner_fork).inspect_baseline_integrity(
+            REPO, baseline, anchor_sha=anchor
+        )
+        self.assertEqual(res_fork["status"], "mismatch")
+        self.assertEqual([u["sha"] for u in res_fork["unlinked_commits"]], [c_merge])
+
+        # 1c) Commit lookup returning mismatched SHA MUST count as missing_expected (R1-B6)
+        c_wrong = "9" * 40
+        routes_wrong_sha = {
+            f"repos/{REPO}/compare/{anchor}...loop%2Forg%2Bapp-1": (
+                200,
+                {"status": "identical", "total_commits": 0, "commits": []},
+                {},
+            ),
+            f"repos/{REPO}/commits/{c_missing}": (200, {"sha": c_wrong}, {}),
+        }
+        runner_ws, _ = _make_fake_http_runner(routes_wrong_sha)
+        res_ws = GitHubForge(owner=OWNER, pinned_token="tok", runner=runner_ws).inspect_baseline_integrity(
+            REPO, baseline, anchor_sha=anchor, expected_commits=(c_missing,)
+        )
+        self.assertEqual(res_ws["status"], "mismatch")
+        self.assertEqual(res_ws["missing_expected_commits"], [c_missing])
 
         # 2) Missing anchor_sha -> unavailable (fail-closed, never uses default_branch)
         res_no_anchor = gh_ok.inspect_baseline_integrity(REPO, baseline, anchor_sha=None)
@@ -371,6 +424,7 @@ class TestBaselineAnchorAndForgeIntegrity(unittest.TestCase):
                 "sha": "1" * 40,
                 "merge_commit_sha": "2" * 40,
                 "squash_commit_sha": c_sq,
+                "diff_refs": {"base_sha": "0" * 40, "start_sha": "3" * 40, "head_sha": "1" * 40},
                 "source_branch": "loopwork/org+app-1-3.1-r1",
                 "target_branch": baseline,
                 "merged_at": "2026-01-01T00:00:00Z",
@@ -378,12 +432,18 @@ class TestBaselineAnchorAndForgeIntegrity(unittest.TestCase):
         )
         self.assertEqual(norm_mr["merge_commit_sha"], "2" * 40)
         self.assertEqual(norm_mr["squash_commit_sha"], c_sq)
+        self.assertEqual(norm_mr["base_sha"], "3" * 40, "GitLab base_sha must use diff_refs.start_sha, not merge-base")
 
         enc = "org%2Fapp"
         routes = {
             f"projects/{enc}/repository/compare?from={anchor}&to=loop%2Forg%2Bapp-1": (
                 200,
-                {"commits": [{"id": c_sq}, {"id": c_priv}], "compare_timeout": False},
+                {"commits": [{"id": c_sq}, {"id": c_priv}], "compare_timeout": False, "compare_same_ref": False},
+                {},
+            ),
+            f"projects/{enc}/repository/compare?from=loop%2Forg%2Bapp-1&to={anchor}": (
+                200,
+                {"commits": [], "compare_timeout": False, "compare_same_ref": False},
                 {},
             ),
             f"projects/{enc}/repository/commits/{c_sq}/merge_requests?per_page=100": (
@@ -399,6 +459,27 @@ class TestBaselineAnchorAndForgeIntegrity(unittest.TestCase):
         self.assertEqual(res["status"], "mismatch")
         self.assertEqual([u["sha"] for u in res["unlinked_commits"]], [c_priv])
         self.assertEqual(res["pr_commits_verified"], [c_sq])
+
+        # GitLab baseline rolled back before anchor (forward compare empty, reverse compare non-empty) -> mismatch (R1-B4)
+        routes_rollback = {
+            f"projects/{enc}/repository/compare?from={anchor}&to=loop%2Forg%2Bapp-1": (
+                200,
+                {"commits": [], "compare_timeout": False, "compare_same_ref": False},
+                {},
+            ),
+            f"projects/{enc}/repository/compare?from=loop%2Forg%2Bapp-1&to={anchor}": (
+                200,
+                {"commits": [{"id": anchor}], "compare_timeout": False, "compare_same_ref": False},
+                {},
+            ),
+            f"projects/{enc}/repository/commits/{c_sq}": (200, {"id": c_sq}, {}),
+        }
+        runner_rb, _ = _make_fake_http_runner(routes_rollback)
+        res_rb = GitLabForge(owner=OWNER, pinned_token="tok", runner=runner_rb).inspect_baseline_integrity(
+            REPO, baseline, anchor_sha=anchor, expected_commits=(c_sq,)
+        )
+        self.assertEqual(res_rb["status"], "mismatch")
+        self.assertTrue(any("回退" in u["reason"] for u in res_rb["unlinked_commits"]), res_rb)
 
         # MultiRepoForge routes inspect_baseline_integrity to matching repo adapter
         router, _ = create_multi_repo_forge(
@@ -690,6 +771,304 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         self.assertIsInstance(rt_full.host_store, FileHostSessionStore)
         assert isinstance(rt_full.host_store, FileHostSessionStore)
         self.assertTrue(rt_full.host_store.supports_termination)
+
+    def test_r1_regressions_h6_strict_state_utf16_windows_cmd_and_readonly_patrol_guard(self) -> None:
+        # R1-B7a: Missing or invalid `state` field -> untrusted fail-closed (never treated as exited!)
+        snap_missing_state = self.root / "bad-state.json"
+        fq = f"{REPO}#1:brief:3.1#1"
+        _write_snapshot(snap_missing_state, sessions={fq: {"turns": 12}})
+        st_bad = FileHostSessionStore(snap_missing_state, terminate_callback=lambda _k: True)
+        self.assertFalse(st_bad.query_sessions().trusted)
+        self.assertFalse(st_bad.terminate_session(fq))
+
+        # R1-B7b: UTF-16 encoded snapshot (e.g. Windows PowerShell Set-Content) -> structured untrusted, no UnicodeDecodeError
+        snap_utf16 = self.root / "utf16.json"
+        snap_utf16.write_bytes(json.dumps({"v": 1, "trusted": True, "sessions": {}}).encode("utf-16"))
+        st_u16 = FileHostSessionStore(snap_utf16)
+        snap_u16 = st_u16.query_sessions()
+        self.assertFalse(snap_u16.trusted)
+        self.assertIn("UTF-8", snap_u16.error)
+
+        # R1-B9: Windows H9 quoted command string with spaces strips wrapping quotes and round-trips cleanly
+        win_cmd = r'"C:\Program Files\Loop Bridge\host-ctl.exe" --mode "terminate now" --flag'
+        parsed = _normalize_terminate_cmd(win_cmd, is_windows=True)
+        self.assertEqual(parsed, (r"C:\Program Files\Loop Bridge\host-ctl.exe", "--mode", "terminate now", "--flag"))
+        rebuilt = subprocess.list2cmdline(list(parsed))
+        self.assertEqual(_normalize_terminate_cmd(rebuilt, is_windows=True), parsed)
+
+        # R1-B8: Read-only H6 refuses write-mode `loop patrol`
+        snap_ro = self.root / "ro-patrol.json"
+        _write_snapshot(snap_ro, sessions={})
+        ro_store = FileHostSessionStore(snap_ro)
+        from xxn_lite_loop.commands_session import cmd_patrol
+
+        pat_args = loop_cli.build_parser().parse_args(["patrol"])
+        prev_cwd = os.getcwd()
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+            os.chdir(self.home / "roles" / "巡检")
+            try:
+                with self.assertRaises(ValidationError) as ctx_p:
+                    cmd_patrol(pat_args, FakeForge(self.store_path), self.config, write_log=self.wl, host_store=ro_store)
+            finally:
+                os.chdir(prev_cwd)
+        self.assertIn("只读 H6", str(ctx_p.exception))
+
+    def test_r1_regressions_concurrent_anchor_lock_receipt_outputs_real_git_worktree_and_real_forge_reconcile(self) -> None:
+        # R1-B3: Concurrent writes from 2 issues to shared BaselineAnchorStore lose zero entries
+        import threading
+
+        anchor_store = BaselineAnchorStore(path=self.root / "state" / "concurrent-anchors.json")
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def _writer(iref: str, sha: str) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                anchor_store.record_anchor_immutable(iref, REPO, f"loop/org+app-{iref.split('#')[1]}", sha)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_writer, args=(f"{REPO}#10", "1" * 40))
+        t2 = threading.Thread(target=_writer, args=(f"{REPO}#11", "2" * 40))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(anchor_store.get_anchor(f"{REPO}#10", REPO), "1" * 40)
+        self.assertEqual(anchor_store.get_anchor(f"{REPO}#11", REPO), "2" * 40)
+
+        # R1-B10: Real `git worktree add` inside nested list-form `brief.workdir` is detected!
+        git_base = self.root / "real-repo"
+        git_base.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=git_base, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=git_base, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=git_base, check=True, capture_output=True)
+        (git_base / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=git_base, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=git_base, check=True, capture_output=True)
+        nested_parent = self.root / "list-workdirs" / "slot"
+        nested_wt = nested_parent / "deep" / "checkout"
+        nested_parent.mkdir(parents=True)
+        subprocess.run(
+            ["git", "worktree", "add", "-b", "loopwork/wt-test", str(nested_wt)],
+            cwd=git_base,
+            check=True,
+            capture_output=True,
+        )
+        list_issue = {
+            "repo": REPO,
+            "number": 55,
+            "ref": f"{REPO}#55",
+            "title": "ListWorkdir",
+            "body": "",
+            "state": "open",
+            "labels": ["loop"],
+            "assignees": [OWNER],
+            "comments": [
+                {
+                    "id": 1,
+                    "author": OWNER,
+                    "url": "u1",
+                    "body": render_record_comment(
+                        "ListWorkdir",
+                        {
+                            "v": 1,
+                            "kind": "brief",
+                            "key": "brief:3.1#1",
+                            "by": "调度",
+                            "stage": "3.1",
+                            "attempt": 1,
+                            "refs": [],
+                            "title": "t",
+                            "session": "阶段",
+                            "workdir": [str(nested_parent)],
+                            "done_when": ["C1"],
+                            "at": "2026-01-01T00:00:00Z",
+                        },
+                        "简报",
+                    ),
+                }
+            ],
+        }
+        folded_list = fold_issue(list_issue, OWNER)
+        wt_status, wt_mm = evaluate_issue_worktrees(
+            list_issue, folded_list, loop_home=self.home, require_all_cleaned=True
+        )
+        self.assertEqual(wt_status, "fail", wt_mm)
+        self.assertTrue(any(str(nested_wt) in m["reason"] or Path(m["path"]).resolve() == nested_wt.resolve() for m in wt_mm), wt_mm)
+
+        # R1-B6: Receipt `outputs` claiming a nonexistent PR or SHA MUST fail baseline_commits!
+        fake_f = FakeForge(self.root / "outputs-forge.json")
+        iss_out = fake_f.create_issue(REPO, "OutputsCheck", "body", OWNER, labels=["loop"])
+        rcpt_issue = {
+            **iss_out,
+            "comments": [
+                {
+                    "id": 1,
+                    "author": OWNER,
+                    "url": "u0",
+                    "body": render_record_comment(
+                        "OutputsCheck",
+                        {
+                            "v": 1,
+                            "kind": "plan",
+                            "key": "plan:v1",
+                            "by": "搭档",
+                            "stage": "",
+                            "refs": [],
+                            "version": 1,
+                            "tier": "直行",
+                            "stages": [{"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]}],
+                            "gates": {"进入阶段交付": "自动"},
+                            "confirm": {"确认开工": "关", "合并进基线": "关"},
+                            "retro": False,
+                            "at": "2026-01-01T00:00:00Z",
+                        },
+                        "路线",
+                    ),
+                },
+                {
+                    "id": 2,
+                    "author": OWNER,
+                    "url": "u1",
+                    "body": render_record_comment(
+                        "OutputsCheck",
+                        {
+                            "v": 1,
+                            "kind": "run",
+                            "key": "run:1",
+                            "by": "搭档",
+                            "stage": "",
+                            "refs": [],
+                            "state": "on",
+                            "at": "2026-01-01T00:00:01Z",
+                        },
+                        "开工",
+                    ),
+                },
+                {
+                    "id": 3,
+                    "author": OWNER,
+                    "url": "u2",
+                    "body": render_record_comment(
+                        "OutputsCheck",
+                        {
+                            "v": 1,
+                            "kind": "brief",
+                            "key": "brief:3.1#1",
+                            "by": "调度",
+                            "stage": "3.1",
+                            "attempt": 1,
+                            "refs": [],
+                            "title": "t",
+                            "session": "阶段",
+                            "done_when": ["C1"],
+                            "at": "2026-01-01T00:00:02Z",
+                        },
+                        "简报",
+                    ),
+                },
+                {
+                    "id": 4,
+                    "author": OWNER,
+                    "url": "u3",
+                    "body": render_record_comment(
+                        "OutputsCheck",
+                        {
+                            "v": 1,
+                            "kind": "receipt",
+                            "key": "receipt:3.1#1",
+                            "by": "阶段",
+                            "stage": "3.1",
+                            "attempt": 1,
+                            "refs": ["brief:3.1#1"],
+                            "status": "完成",
+                            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                            "outputs": [{"pr": f"{REPO}#999", "commit": "a" * 40}],
+                            "at": "2026-01-01T00:01:00Z",
+                        },
+                        "回执",
+                    ),
+                },
+            ],
+        }
+        bl_st, bl_mm = evaluate_issue_baseline_integrity(
+            rcpt_issue, fold_issue(rcpt_issue, OWNER), forge=fake_f, anchor_store=anchor_store
+        )
+        self.assertEqual(bl_st, "fail")
+        self.assertTrue(any(f"{REPO}#999" in m["reason"] for m in bl_mm), bl_mm)
+        self.assertTrue(any("aaaaaaaaaaaa" in m["reason"] for m in bl_mm), bl_mm)
+
+        # R1-B1: Real GitHubForge shape via `cmd_reconcile` hydrates merged PRs and catches missing anchor -> unavailable (rc=1)
+        baseline_77 = "loop/org+app-77-main"
+        brief_rec = {
+            "v": 1,
+            "kind": "brief",
+            "key": "brief:3.1#1",
+            "by": "调度",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": [],
+            "title": "Legacy",
+            "session": "阶段",
+            "branch": "loopwork/org+app-77-3.1-r1",
+            "done_when": ["C1"],
+            "at": "2026-01-01T00:00:00Z",
+        }
+        brief_body = render_record_comment("Legacy", brief_rec, "简报")
+        pr_88_payload = {
+            "number": 88,
+            "state": "closed",
+            "merged": True,
+            "merged_at": "2026-01-01T00:05:00Z",
+            "merge_commit_sha": "c" * 40,
+            "head": {"sha": "b" * 40, "ref": "loopwork/org+app-77-3.1-r1", "repo": {"full_name": REPO}},
+            "base": {"ref": baseline_77, "sha": "a" * 40, "repo": {"full_name": REPO}},
+            "html_url": "https://gh/pull/88",
+        }
+        gh_routes = {
+            f"repos/{REPO}/issues/77": (
+                200,
+                {
+                    "number": 77,
+                    "title": "Legacy",
+                    "body": "legacy body",
+                    "state": "open",
+                    "labels": [{"name": "loop"}],
+                    "assignees": [{"login": OWNER}],
+                },
+                {},
+            ),
+            f"repos/{REPO}/issues/77/comments?per_page=100": (
+                200,
+                [{"id": 101, "user": {"login": OWNER}, "body": brief_body, "created_at": "2026-01-01T00:00:00Z", "html_url": "https://gh/101"}],
+                {},
+            ),
+            f"repos/{REPO}/pulls?state=all&per_page=100&head=org%3Aloopwork%2Forg%2Bapp-77-3.1-r1&base=loop%2Forg%2Bapp-77-main": (
+                200,
+                [pr_88_payload],
+                {},
+            ),
+            f"repos/{REPO}/pulls/88": (200, pr_88_payload, {}),
+        }
+        gh_runner, _ = _make_fake_http_runner(gh_routes)
+        gh_forge = GitHubForge(owner=OWNER, pinned_token="tok", runner=gh_runner)
+        snap_ok = self.root / "legacy-h6.json"
+        _write_snapshot(snap_ok, sessions={})
+        h6_store = FileHostSessionStore(snap_ok)
+        out_rec = io.StringIO()
+        rec_args = loop_cli.build_parser().parse_args(["reconcile", "--issue", f"{REPO}#77"])
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.root / "legacy-home")}, clear=False):
+            wl_legacy = JsonlWriteLogStore(fallback_dir=self.root / "legacy-home")
+            wl_legacy.append(f"{REPO}#77", {"id": 101, "body": brief_body, "author": OWNER}, brief_rec)
+            with contextlib.redirect_stdout(out_rec):
+                rc_leg = cmd_reconcile(rec_args, gh_forge, {"owner": OWNER, "repos": [REPO]}, write_log=wl_legacy, host_store=h6_store)
+        self.assertEqual(rc_leg, 1, out_rec.getvalue())
+        leg_rep = json.loads(out_rec.getvalue())["issues"][0]
+        self.assertEqual(leg_rep["checks"]["write_log"], "pass", leg_rep)
+        self.assertEqual(leg_rep["checks"]["baseline_commits"], "unavailable", leg_rep)
+        self.assertFalse(leg_rep["ok"])
 
 
 if __name__ == "__main__":
