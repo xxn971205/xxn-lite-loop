@@ -12,6 +12,7 @@ from .engine import (
     has_stop_trigger_before_delivery,
     loop_next,
 )
+from .follow import deterministic_follow_key
 from .forge import is_owned_loop_issue
 from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
@@ -345,12 +346,7 @@ def _deterministic_key(kind: str, rec: dict[str, Any], folded: Any) -> str:
                 return f"confirm:{rk}"
         raise ValidationError("confirm 必须通过 refs 指向对应的 ask key 或显式提供 key")
     if kind == "follow":
-        action = rec.get("action") or ""
-        cursor = rec.get("cursor")
-        if cursor:
-            return f"follow:{action}:{cursor}"
-        existing = sum(1 for r in folded.records if r["kind"] == "follow")
-        return f"follow:{action}:{existing + 1}"
+        return deterministic_follow_key(rec, folded)
     if kind == "patrol":
         target = rec.get("target") or ""
         finding = rec.get("finding") or ""

@@ -25,6 +25,7 @@ from .engine import (
     review_limit_exceeded,
     ruling_policy_for_unit,
 )
+from .follow import find_voided_follow_commitment_dedup
 from .forge import (
     ForgeAuthorMismatchError,
     ForgeError,
@@ -889,6 +890,9 @@ def record_entry(
             "record": owner_folded.by_key[rec["key"]],
             "comment_id": owner_folded.comment_id_by_key.get(rec["key"]),
         }
+    voided_skip = find_voided_follow_commitment_dedup(issue, owner, owner_folded.voided_comment_ids, rec)
+    if voided_skip is not None:
+        return voided_skip
 
     with wl_store.write_session():
         forge.refresh()
@@ -904,6 +908,9 @@ def record_entry(
                 "record": fresh_folded.by_key[rec["key"]],
                 "comment_id": fresh_folded.comment_id_by_key.get(rec["key"]),
             }
+        fresh_voided = find_voided_follow_commitment_dedup(fresh_issue, owner, fresh_folded.voided_comment_ids, rec)
+        if fresh_voided is not None:
+            return fresh_voided
         rendered = render_record_comment(fresh_issue["title"], rec, body)
         try:
             comment = forge.add_comment(issue_ref, rendered, author=owner)

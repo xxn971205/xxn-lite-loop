@@ -347,6 +347,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "reconcile": (["reconcile"], "xxn_lite_loop.reconcile.cmd_reconcile"),
         "doctor": (["doctor"], "xxn_lite_loop.doctor.cmd_doctor"),
         "config": (["config", "show", "--json"], "xxn_lite_loop.config_layers.cmd_config"),
+        "follow": (["follow", "cursor", "--issue", "o/r#1", "--json"], "xxn_lite_loop.follow.cmd_follow"),
         "design-check": (["design-check", "--file", "f.md"], "xxn_lite_loop.commands_template.cmd_design_check"),
         "design-convert": (["design-convert", "--file", "f.md", "--source-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_convert"),
         "design-split": (["design-split", "--file", "f.md", "--max-chars", "1000", "--detail-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_split"),
@@ -355,7 +356,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
     def test_every_parser_subcommand_is_accounted_for_in_guard_matrix(self) -> None:
         parser_subcmds = _extract_parser_subcommands()
-        self.assertGreaterEqual(len(parser_subcmds), 26, "parser subcommand extraction unexpectedly shrank")
+        self.assertGreaterEqual(len(parser_subcmds), 28, "parser subcommand extraction unexpectedly shrank")
 
         readonly_subcmds = set(guard._LOOP_READONLY_CMDS) - self.HELP_TOKENS
         stale_readonly = readonly_subcmds - parser_subcmds
@@ -394,6 +395,15 @@ class TestCliSubcommandInventory(unittest.TestCase):
         for role in ALL_GUARD_ROLES:
             if role != "搭档":
                 self.assertFalse(guard._evaluate_loop_cli(["doctor", "--write-host-yaml"], 0, role)[0])
+
+        for role in ALL_GUARD_ROLES:
+            self.assertTrue(guard._evaluate_loop_cli(["follow", "cursor", "--issue", "o/r#1", "--json"], 0, role)[0])
+            expected_cache_ok = role in {"跟进", "搭档"}
+            self.assertEqual(
+                guard._evaluate_loop_cli(["follow", "cursor", "--issue", "o/r#1", "--save-poll-cursor", "c1"], 0, role)[0],
+                expected_cache_ok,
+                f"follow --save-poll-cursor unexpected decision for role={role}",
+            )
 
         for dcmd in ("design-convert", "design-split"):
             self.assertTrue(guard._evaluate_loop_cli([dcmd, "--file", "x.md"], 0, "跟进")[0])
