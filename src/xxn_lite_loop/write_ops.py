@@ -57,6 +57,7 @@ from .write_log import (
     canonicalize_issue_ref,
     index_issue_entries,
     issue_lock,
+    resolve_loop_storage_dir,
     resolve_write_log_store,
     write_log_path,
 )
@@ -64,6 +65,7 @@ from .write_log import (
 __all__ = [
     "CommitStageError",
     "MergePendingStore",
+    "build_expected_ledger_view",
     "canonical_ledger_view_digest",
     "fold_issue_for_command",
     "format_void_recovery",
@@ -87,6 +89,7 @@ __all__ = [
     "_resolve_write_log",
     "_sync_labels_and_ledger",
     "_try_nonfatal_sync",
+    "_try_nonfatal_sync_detail",
     "_write_log_path",
 ]
 
@@ -447,6 +450,73 @@ def issue_anomaly_view_freeze_reason(folded: Any) -> str | None:
     return None
 
 
+def build_expected_ledger_view(
+    issue: dict[str, Any],
+    folded: Any,
+    *,
+    fallback_dir: Path | None = None,
+    anchor_to_publish: tuple[str, str] | None = None,
+    include_at: bool = False,
+) -> tuple[list[str], dict[str, Any], str, str, bool]:
+    """Single source of truth for expected derived labels, ledger metadata, body, and canonical digest."""
+    from .baseline_integrity import (
+        BASELINE_ANCHOR_REF_PREFIX,
+        collect_issue_anchors,
+        extract_trusted_remote_anchors,
+    )
+
+    remote_anchors = extract_trusted_remote_anchors(issue, folded)
+    if anchor_to_publish is not None:
+        repo, sha = anchor_to_publish
+        if repo in remote_anchors:
+            return list(issue.get("labels") or []), {}, "", "", True
+        anchors_for_ledger = {**remote_anchors, repo: sha}
+        labels = list(issue.get("labels") or [])
+    else:
+        labels = compute_labels(folded)
+        anchors_for_ledger = collect_issue_anchors(issue, folded, fallback_dir=fallback_dir)
+        anchors_for_ledger.update(remote_anchors)
+
+    body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
+    ledger_refs = [f"{BASELINE_ANCHOR_REF_PREFIX}{r}:{sha}" for r, sha in sorted(anchors_for_ledger.items())]
+    ledger_record: dict[str, Any] = {
+        "v": 1,
+        "kind": "ledger",
+        "key": "ledger",
+        "by": "调度",
+        "stage": "",
+        "refs": ledger_refs,
+        "labels": labels,
+        "body_hash": body_hash,
+    }
+    if include_at:
+        ledger_record["at"] = now_iso()
+    ledger_body = render_ledger_body(folded)
+    view_digest = canonical_ledger_view_digest(labels, ledger_record, ledger_body)
+    return labels, ledger_record, ledger_body, view_digest, False
+
+
+def _persist_synced_view_digest(canonical_ref: str, view_digest: str, *, fallback_dir: Path | None = None) -> None:
+    """Best-effort record of the latest clean synced view digest for patrol tamper vs lag distinction."""
+    try:
+        path = resolve_loop_storage_dir(fallback_dir=fallback_dir) / "state" / "patrol-runtime.json"
+        data: dict[str, Any] = {"version": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
+        if path.is_file():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data.update({k: v for k, v in loaded.items() if k in data and isinstance(v, dict)})
+        issues = data.setdefault("issues", {})
+        cur = dict(issues.get(canonical_ref) or {}) if isinstance(issues.get(canonical_ref), dict) else {}
+        cur.update({"last_synced_view_digest": view_digest, "pending_view_lag_rounds": 0, "pending_view_lag_expected_digest": ""})
+        issues[canonical_ref] = cur
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def _sync_labels_and_ledger(
     forge: Any,
     issue_ref: str,
@@ -465,65 +535,25 @@ def _sync_labels_and_ledger(
         recovery = f"修复磁盘或权限后由搭档或调度重试 `loop sync --issue {canonical_ref}`"
         raise CommitStageError(
             f"阶段 B sync 读取本机 write-log.jsonl 失败，已跳过台账刷新以保护过程评论（{canonical_ref}）：{exc}。补救路径：{recovery}",
-            exit_code=4,
-            stage="B",
-            issue_ref=canonical_ref,
-            recovery=recovery,
-            cause=exc,
+            exit_code=4, stage="B", issue_ref=canonical_ref, recovery=recovery, cause=exc,
         ) from exc
     logged_issue = index_issue_entries(canonical_ref, all_entries)
-    issue, folded = hydrate_and_fold_issue(
-        forge,
-        raw_issue,
-        owner,
-        write_log=wl_store,
-        write_log_entries=all_entries,
-    )
+    issue, folded = hydrate_and_fold_issue(forge, raw_issue, owner, write_log=wl_store, write_log_entries=all_entries)
 
     if anchor_to_publish is None:
         freeze_reason = issue_anomaly_view_freeze_reason(folded)
         if freeze_reason is not None:
-            return {
-                "synced": False,
-                "view_sync_skipped_due_to_anomaly": True,
-                "reason": freeze_reason,
-            }
+            return {"synced": False, "view_sync_skipped_due_to_anomaly": True, "reason": freeze_reason}
 
-    from .baseline_integrity import (
-        BASELINE_ANCHOR_REF_PREFIX,
-        collect_issue_anchors,
-        extract_trusted_remote_anchors,
+    fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
+    labels, ledger_record, ledger_body, view_digest, noop_anchor = build_expected_ledger_view(
+        issue, folded, fallback_dir=fb_dir, anchor_to_publish=anchor_to_publish, include_at=True
     )
-
-    remote_anchors = extract_trusted_remote_anchors(issue, folded)
-    if anchor_to_publish is not None:
-        repo, sha = anchor_to_publish
-        if repo in remote_anchors:
-            return {"synced": False, "view_sync_skipped_due_to_anomaly": False}
-        anchors_for_ledger = {**remote_anchors, repo: sha}
-        labels = list(issue.get("labels") or [])
-    else:
-        labels = compute_labels(folded)
+    if noop_anchor:
+        return {"synced": False, "view_sync_skipped_due_to_anomaly": False}
+    if anchor_to_publish is None:
         forge.update_issue(canonical_ref, labels=labels)
-        anchors_for_ledger = collect_issue_anchors(
-            issue, folded, fallback_dir=_resolve_fallback_dir(wl_store, forge=forge)
-        )
-        anchors_for_ledger.update(remote_anchors)
 
-    body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
-    ledger_refs = [f"{BASELINE_ANCHOR_REF_PREFIX}{r}:{sha}" for r, sha in sorted(anchors_for_ledger.items())]
-    ledger_record = {
-        "v": 1,
-        "kind": "ledger",
-        "key": "ledger",
-        "by": "调度",
-        "stage": "",
-        "refs": ledger_refs,
-        "labels": labels,
-        "body_hash": body_hash,
-        "at": now_iso(),
-    }
-    ledger_body = render_ledger_body(folded)
     rendered = render_record_comment(issue["title"], ledger_record, ledger_body)
     target_ledger_cid = _resolve_safe_ledger_comment_id(issue, owner, folded, logged_issue)
     try:
@@ -541,18 +571,28 @@ def _sync_labels_and_ledger(
             details["ledger_updated"] = False
         raise CommitStageError(
             f"阶段 B sync 部分写入（{canonical_ref} 标签已更新，台账评论更新异常）：{exc}。补救路径：{recovery}",
-            exit_code=code,
-            stage="B",
-            issue_ref=canonical_ref,
-            recovery=recovery,
-            details=details,
-            cause=exc,
+            exit_code=code, stage="B", issue_ref=canonical_ref, recovery=recovery, details=details, cause=exc,
         ) from exc
-    return {
-        "synced": True,
-        "view_sync_skipped_due_to_anomaly": False,
-        "view_digest": canonical_ledger_view_digest(labels, ledger_record, ledger_body),
-    }
+    if anchor_to_publish is None:
+        _persist_synced_view_digest(canonical_ref, view_digest, fallback_dir=fb_dir)
+    return {"synced": True, "view_sync_skipped_due_to_anomaly": False, "view_digest": view_digest}
+
+
+def _try_nonfatal_sync_detail(
+    forge: Any,
+    issue_ref: str,
+    owner: str,
+    *,
+    write_log: WriteLogStore | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Stage C: Best-effort derived view refresh returning `(warning_or_none, sync_status)`."""
+    try:
+        res = _sync_labels_and_ledger(forge, issue_ref, owner, write_log=write_log)
+        return None, res if isinstance(res, dict) else {}
+    except (ForgeError, CommitStageError) as exc:
+        msg = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue_ref}` 修复：{exc}"
+        print(f"WARNING: {msg}", file=sys.stderr)
+        return msg, {}
 
 
 def _try_nonfatal_sync(
@@ -561,18 +601,9 @@ def _try_nonfatal_sync(
     owner: str,
     *,
     write_log: WriteLogStore | None = None,
-    sync_status_out: dict[str, Any] | None = None,
 ) -> str | None:
     """Stage C: Best-effort derived view refresh after committed write (never masks committed success)."""
-    try:
-        res = _sync_labels_and_ledger(forge, issue_ref, owner, write_log=write_log)
-        if sync_status_out is not None and isinstance(res, dict):
-            sync_status_out.update(res)
-        return None
-    except (ForgeError, CommitStageError) as exc:
-        msg = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue_ref}` 修复：{exc}"
-        print(f"WARNING: {msg}", file=sys.stderr)
-        return msg
+    return _try_nonfatal_sync_detail(forge, issue_ref, owner, write_log=write_log)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +929,7 @@ def record_entry(
     sync_warn: str | None = None
     sync_status: dict[str, Any] = {}
     if not skip_sync:
-        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store, sync_status_out=sync_status)
+        sync_warn, sync_status = _try_nonfatal_sync_detail(forge, issue_ref, owner, write_log=wl_store)
 
     result: dict[str, Any] = {
         "url": comment["url"],

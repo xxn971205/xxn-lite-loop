@@ -29,7 +29,7 @@ from xxn_lite_loop.patrol import PatrolRuntimeStore, cmd_patrol, read_host_h7_st
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
-from xxn_lite_loop.write_ops import canonical_ledger_view_digest, record_entry  # noqa: E402
+from xxn_lite_loop.write_ops import _sync_labels_and_ledger, canonical_ledger_view_digest, record_entry  # noqa: E402
 
 OWNER = "alice"
 REPO = "org/app"
@@ -175,9 +175,29 @@ class TestPatrolV3AndD2A(unittest.TestCase):
                         loop_cli.build_parser().parse_args(["design", "--issue", ref, "--file", str(d_file)]),
                         self.forge, self.config, write_log=self.wl,
                     )
+                self.assertTrue(json.loads(out_des.getvalue()).get("view_sync_skipped_due_to_anomaly"))
                 self.assertIn("loop:待复盘", self.forge.get_issue(ref)["labels"])
         finally:
             os.chdir(prev)
+
+    def test_first_patrol_detects_ledger_body_tamper_after_normal_sync(self) -> None:
+        """R1-2 / Q1-2: Normal `_sync_labels_and_ledger` persists `last_synced_view_digest` so manual ledger-body tampering
+        BEFORE the very first patrol is immediately caught as `tampered` and NEVER overwritten."""
+        ref, _ = self._seed_running_issue("FirstPatrolTamper")
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+            sync_res = _sync_labels_and_ledger(self.forge, ref, OWNER, write_log=self.wl)
+        self.assertTrue(sync_res.get("synced"))
+        # Manually tamper the ledger comment's human body BEFORE any patrol has ever run
+        iss = self.forge.get_issue(ref)
+        ledger_c = next(c for c in iss["comments"] if '"kind":"ledger"' in c["body"])
+        tampered_body = ledger_c["body"].replace("生命周期：", "人工私改生命周期：")
+        self.forge.update_comment(ref, int(ledger_c["id"]), tampered_body)
+
+        p1 = self._run_patrol(["--issue", ref])
+        self.assertTrue(any(f["finding"] == "对账不符" for f in p1["findings"]), p1)
+        self.assertTrue(any(v["status"] == "tampered" for v in p1["view_sync"]), p1)
+        cur_ledger = next(c for c in self.forge.get_issue(ref)["comments"] if c["id"] == ledger_c["id"])
+        self.assertIn("人工私改生命周期：", cur_ledger["body"])
 
     def test_d2a_late_delivery_stop_fail_wait_and_host_contradict_unchanged(self) -> None:
         """DaBiaoshi Condition 3 (host-contradict unchanged) + D2=A stop-fail wait & late-delivery trigger."""

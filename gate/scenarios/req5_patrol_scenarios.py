@@ -137,23 +137,23 @@ def scenario_req5_patrol_2_step1b_suspects_and_step2_watermark(h: Harness) -> No
     assert not any(s["kind"] == "silent_too_long" for s in p_unavail["suspects"]), p_unavail
     assert any(d.get("activity_unavailable") is True for d in p_unavail.get("session_diagnostics", [])), p_unavail
 
-    # Step 2: Record 1st 偏离 finding with obs_id -> succeeds; replay same obs_id -> 已存在
-    r1 = json.loads(
+    # R1-3: JSON list --evidence with same --obs-id MUST dedup as 已存在
+    r1_list = json.loads(
         h.cli(
             "patrol", "--issue", iss, "--record-finding", "偏离", "--target", "brief:3.1#1",
-            "--obs-id", "obs-drift-1", "--evidence", '{"note":"first drift"}',
+            "--obs-id", "obs-list-1", "--evidence", '["line1","line2"]',
             cwd_role=ROLE_PATROL,
         ).stdout
     )
-    assert r1["status"] == "新记" and r1["recorded"] is True, r1
-    r1_dup = json.loads(
+    assert r1_list["status"] == "新记" and r1_list["recorded"] is True, r1_list
+    r1_list_dup = json.loads(
         h.cli(
             "patrol", "--issue", iss, "--record-finding", "偏离", "--target", "brief:3.1#1",
-            "--obs-id", "obs-drift-1", "--evidence", '{"note":"first drift"}',
+            "--obs-id", "obs-list-1", "--evidence", '["line1","line2"]',
             cwd_role=ROLE_PATROL,
         ).stdout
     )
-    assert r1_dup["status"] == "已存在" and r1_dup["recorded"] is False, r1_dup
+    assert r1_list_dup["status"] == "已存在" and r1_list_dup["recorded"] is False, r1_list_dup
 
     # Anti-false-kill 1: BEFORE 1st patrol-warn bell is emitted, 2nd 偏离 MUST be rejected as 已失效!
     future_ts = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
@@ -170,6 +170,17 @@ def scenario_req5_patrol_2_step1b_suspects_and_step2_watermark(h: Harness) -> No
     out_warn = h.next(iss)
     assert len(out_warn["actions"]) == 1 and "patrol-warn:" in out_warn["actions"][0]["for"], out_warn
     h.execute_action(out_warn["actions"][0])
+
+    # Q1-1: Replaying the EXACT same evidence WITHOUT --obs-id after warn bell MUST dedup as 已存在 (NOT trigger stop!)
+    r_no_obs_dup = json.loads(
+        h.cli(
+            "patrol", "--issue", iss, "--record-finding", "偏离", "--target", "brief:3.1#1",
+            "--evidence", '["line1","line2"]',
+            cwd_role=ROLE_PATROL,
+        ).stdout
+    )
+    assert r_no_obs_dup["status"] == "已存在" and r_no_obs_dup["recorded"] is False, r_no_obs_dup
+    assert h.next(iss)["actions"] == [], "Duplicate replay without --obs-id must NOT trigger stop"
 
     # Anti-false-kill 2: observed_at <= warn_bell.at MUST be rejected as 已失效!
     past_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
@@ -196,31 +207,46 @@ def scenario_req5_patrol_2_step1b_suspects_and_step2_watermark(h: Harness) -> No
     assert len(out_stop["actions"]) == 1 and out_stop["actions"][0]["type"] == "结束会话", out_stop
 
 
-def scenario_req5_patrol_3_view_protection_lag_and_d2a_no_count_void_resume(h: Harness) -> None:
-    """REQ5-PATROL-3: 异常态视图写保护 + 大镖师条件 2(偶发滞后首轮刷新/二轮升级先于停机) + 大镖师条件 1(D2=A 停机不计失败且 void 沿原分支 -r1 接手)"""
-    # --- Part A (Condition 2): Occasional view lag Round 1 refreshes WITHOUT stopping running session ---
-    iss_lag, b_lag = _open_stage31(h, "REQ5-PATROL-3-视图滞后首轮刷新")
-    # Simulate stale labels (e.g. Stage C lag missed syncing labels) before runtime has synced digest
+def scenario_req5_patrol_3a_view_protection_tamper_lag_and_spoofed_ended(h: Harness) -> None:
+    """REQ5-PATROL-3A: 正常同步即落摘要首巡检识私改(R1-2/Q1-2) + 异常态视图写保护(sync/design Q1-4) + 偶发滞后首轮刷新不中停(条件2) + 伪造 loop:已结束拦截(R1-4)"""
+    # 1) R1-2 / Q1-2: Normal sync already persisted last_synced_view_digest -> tampering BEFORE first patrol
+    #    is IMMEDIATELY flagged as `tampered` without overwriting the scene!
+    iss_t, _ = _open_stage31(h, "REQ5-PATROL-3A-首次巡检识私改")
+    h.mutate_issue(iss_t, lambda d: d.__setitem__("labels", ["loop", "loop:暂停"]))
+    p_first = h.patrol(iss_t)
+    assert any(f["finding"] == "对账不符" for f in p_first["findings"]), p_first
+    assert any(v["status"] == "tampered" for v in p_first["view_sync"]), p_first
+    assert "loop:暂停" in h.issue_data(iss_t)["labels"], "Tampered label MUST NOT be overwritten on first patrol"
+    sync_out = json.loads(h.cli("sync", "--issue", iss_t, cwd_role=ROLE_PARTNER).stdout)
+    assert sync_out.get("view_sync_skipped_due_to_anomaly") is True, sync_out
+    assert "loop:暂停" in h.issue_data(iss_t)["labels"]
+
+    # 2) Condition 2: Real occasional Stage C lag (state moved forward while remote labels/ledger lagged behind
+    #    last_synced_view_digest) refreshes on Round 1 WITHOUT stopping the running session!
+    iss_lag, _ = _open_stage31(h, "REQ5-PATROL-3A-滞后首轮刷新不中停")
+    # Clear runtime last_synced_view_digest to simulate Stage C lag where remote view lagged behind current state
+    rt_file = h.loop_home / "state" / "patrol-runtime.json"
+    if rt_file.is_file():
+        rt_data = json.loads(rt_file.read_text(encoding="utf-8"))
+        rt_data.get("issues", {}).pop(iss_lag, None)
+        rt_file.write_text(json.dumps(rt_data, ensure_ascii=False), encoding="utf-8")
     h.mutate_issue(iss_lag, lambda d: d.__setitem__("labels", ["loop"]))
     p_r1 = h.patrol(iss_lag)
     assert p_r1["findings"] == [], p_r1
     assert any(v["status"] == "refreshed_round1" for v in p_r1["view_sync"]), p_r1
-    # Running session MUST still be running (NOT stopped on Round 1 lag!)
     assert h.next(iss_lag)["actions"] == [], "Round 1 view lag must NOT stop running session"
 
-    # Now simulate manual tampering of Loop-managed derived label while state machine unchanged after synced digest recorded
-    h.mutate_issue(iss_lag, lambda d: d.__setitem__("labels", ["loop", "loop:暂停"]))
-    p_tamper = h.patrol(iss_lag)
-    assert any(f["finding"] == "对账不符" for f in p_tamper["findings"]), p_tamper
-    assert any(v["status"] == "tampered" for v in p_tamper["view_sync"]), p_tamper
-    # Tampered loop:* label MUST NOT be overwritten by patrol or subsequent `loop sync`!
-    assert "loop:暂停" in h.issue_data(iss_lag)["labels"]
-    sync_out = json.loads(h.cli("sync", "--issue", iss_lag, cwd_role=ROLE_PARTNER).stdout)
-    assert sync_out.get("view_sync_skipped_due_to_anomaly") is True, sync_out
-    assert "loop:暂停" in h.issue_data(iss_lag)["labels"]
+    # 3) R1-4: Manually adding `loop:已结束` to an open running issue MUST NOT hide it from global patrol
+    iss_sp, _ = _open_stage31(h, "REQ5-PATROL-3A-伪造已结束标签拦截")
+    h.mutate_issue(iss_sp, lambda d: d.__setitem__("labels", ["loop", "loop:已结束"]))
+    p_glob = h.patrol()
+    assert any(f["issue"] == iss_sp and f["finding"] == "对账不符" for f in p_glob["findings"]), p_glob
+    assert any(v["issue"] == iss_sp and v["status"] == "tampered" for v in p_glob["view_sync"]), p_glob
+    assert p_glob["patrol_should_stop"] is False, p_glob
 
-    # --- Part B (Condition 1): D2=A stops running session first, NEVER counts toward lost/drift/handover/ruling,
-    # and partner void resumes on original `-r1` branch! ---
+
+def scenario_req5_patrol_3_d2a_stop_first_no_count_and_void_resume(h: Harness) -> None:
+    """REQ5-PATROL-3: D2=A 对账不符先停会话、停机回写失败不误记失联(R1-1)、不计失败且 void 沿原 -r1 接手(大镖师条件 1)"""
     iss_d2, b_d2 = _open_stage31(h, "REQ5-PATROL-3-D2A不计失败沿原分支接手")
     orig_branch = b_d2["branch"]
     assert orig_branch.endswith("-r1"), orig_branch
@@ -234,6 +260,15 @@ def scenario_req5_patrol_3_view_protection_lag_and_d2a_no_count_void_resume(h: H
     # D2=A Step 1: `loop next` MUST emit 结束会话 FIRST (before reconcile-mismatch bell!)
     out_stop = h.next(iss_d2)
     assert len(out_stop["actions"]) == 1 and out_stop["actions"][0]["type"] == "结束会话", out_stop
+
+    # R1-1: Simulate `loop stop` exiting the host session while writing `stopped` to Git failed transiently:
+    # patrol running in between MUST NOT record bogus `失联` on the session already pending reconcile stop!
+    h.forge.reload()
+    h.forge.set_session(b_d2["fq_key"], state="exited", exit_reason="stopped_by_scheduler")
+    p_mid_stop = h.patrol(iss_d2)
+    assert not any(f["finding"] == "失联" for f in p_mid_stop["findings"]), p_mid_stop
+
+    # Now `loop stop` retries and writes `stopped`
     h.execute_action(out_stop["actions"][0])
 
     # D2=A Step 2: After all sessions stopped, `loop next` emits reconcile-mismatch bell
@@ -283,32 +318,40 @@ def scenario_req5_patrol_4_reminders_and_global_stop_handoff(h: Harness) -> None
     assert len(out_ask["actions"]) == 1 and out_ask["actions"][0]["type"] == "记待您确认并敲搭档", out_ask
     h.execute_action(out_ask["actions"][0])
 
-    # Backdate the ask comment timestamp by 26 hours (both in issue comment & write-log so write_log stays valid!)
-    old_26h = (datetime.now(timezone.utc) - timedelta(hours=26)).isoformat()
-    def _backdate_ask(d: dict[str, Any]) -> None:
-        for c in d["comments"]:
-            if '"kind":"ask"' in c["body"]:
-                # Parse & re-render with older `at` while updating write-log digest
-                idx = c["body"].find("<!-- loop:v1\n")
-                end = c["body"].find("\n-->", idx)
-                rec = json.loads(c["body"][idx + len("<!-- loop:v1\n") : end])
-                rec["at"] = old_26h
-                new_json = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
-                c["body"] = c["body"][: idx + len("<!-- loop:v1\n")] + new_json + c["body"][end:]
-                return
-    h.mutate_issue(iss, _backdate_ask)
-    # Rebuild write-log hash for that backdated comment to keep reconcile clean
-    wl_path = h.loop_home / "write-log.jsonl"
-    if wl_path.is_file():
+    def _set_ask_timestamp(ts_iso: str) -> None:
         import hashlib
-        ask_c = next(c for c in h.issue_data(iss)["comments"] if '"kind":"ask"' in c["body"])
-        new_lines = []
-        for ln in wl_path.read_text(encoding="utf-8").splitlines():
-            row = json.loads(ln)
-            if row.get("comment_id") == ask_c["id"]:
-                row["digest"] = hashlib.sha256(ask_c["body"].encode("utf-8")).hexdigest()
-            new_lines.append(json.dumps(row, ensure_ascii=False))
-        wl_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        def _upd(d: dict[str, Any]) -> None:
+            for c in d["comments"]:
+                if '"kind":"ask"' in c["body"]:
+                    idx = c["body"].find("<!-- loop:v1\n")
+                    end = c["body"].find("\n-->", idx)
+                    rec = json.loads(c["body"][idx + len("<!-- loop:v1\n") : end])
+                    rec["at"] = ts_iso
+                    new_json = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+                    c["body"] = c["body"][: idx + len("<!-- loop:v1\n")] + new_json + c["body"][end:]
+                    return
+        h.mutate_issue(iss, _upd)
+        wl_path = h.loop_home / "write-log.jsonl"
+        if wl_path.is_file():
+            ask_c = next(c for c in h.issue_data(iss)["comments"] if '"kind":"ask"' in c["body"])
+            new_lines = []
+            for ln in wl_path.read_text(encoding="utf-8").splitlines():
+                row = json.loads(ln)
+                if row.get("comment_id") == ask_c["id"]:
+                    row["digest"] = hashlib.sha256(ask_c["body"].encode("utf-8")).hexdigest()
+                new_lines.append(json.dumps(row, ensure_ascii=False))
+            wl_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+    # R1-5: Unanswered ask at 1h -> MUST emit 15m bell_reminder (to=搭档) and dedup on immediate 2nd run
+    _set_ask_timestamp((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat())
+    p_1h = h.patrol(iss)
+    assert any(r["type"] == "bell_reminder" and r["to"] == "搭档" for r in p_1h["reminders"]), p_1h
+    p_1h_dup = h.patrol(iss)
+    assert not any(r["type"] == "bell_reminder" for r in p_1h_dup["reminders"]), p_1h_dup
+
+    # Backdate the ask comment timestamp by 26 hours
+    old_26h = (datetime.now(timezone.utc) - timedelta(hours=26)).isoformat()
+    _set_ask_timestamp(old_26h)
 
     # Add a management session at 75% context to test management_context_high reminder
     h.set_host_session("role:搭档", state="running", role="搭档", context_pct=75)
@@ -319,19 +362,28 @@ def scenario_req5_patrol_4_reminders_and_global_stop_handoff(h: Harness) -> None
     assert any(r["type"] == "management_context_high" and r["to"] == "搭档" for r in p_single["reminders"]), p_single
     assert any(r["type"] == "user_wait_24h_reminder" and r["to"] == "搭档" for r in p_single["reminders"]), p_single
 
-    # 2) Global patrol with explicit complete repos -> patrol_should_stop=True + partner_handoff_user_waits populated!
-    #    Also 24h reminder is deduped on immediate 2nd run!
+    # 2) Global patrol with explicit complete repos -> patrol_should_stop=True + partner_handoff_user_waits with
+    #    fq_key / at / next_remind_at (> now after this turn's 24h reminder) and deduped 24h reminder!
     p_global = h.patrol()
     assert p_global["scope"] == "global", p_global
     assert p_global["patrol_should_stop"] is True, p_global
     assert len(p_global["partner_handoff_user_waits"]) == 1, p_global
-    assert p_global["partner_handoff_user_waits"][0]["issue"] == iss, p_global
+    hw = p_global["partner_handoff_user_waits"][0]
+    assert hw["issue"] == iss and hw["fq_key"].startswith(f"{iss}:ask:") and hw["at"] == old_26h, hw
+    assert datetime.fromisoformat(hw["next_remind_at"]) > datetime.now(timezone.utc) + timedelta(hours=23), hw
     assert not any(r["type"] == "user_wait_24h_reminder" for r in p_global["reminders"]), "24h reminder should be deduped"
+
+    # 3) Q1-3 / R1-5: Pausing the issue (`run=off`) MUST STILL include the active unanswered ask in handoff!
+    h.record("run", iss, _run_md("off"), cwd_role=ROLE_PARTNER)
+    p_paused = h.patrol()
+    assert p_paused["patrol_should_stop"] is True, p_paused
+    assert len(p_paused["partner_handoff_user_waits"]) == 1 and p_paused["partner_handoff_user_waits"][0]["fq_key"] == hw["fq_key"], p_paused
 
 
 REQ5_PATROL_SCENARIOS = [
     ("REQ5-PATROL-1", "REQ5-PATROL-1: --dry-run 锁前零写盘、只读 H7 降级 C 与 D1=A 默认 120s 宽限期（仅 missing、exited 立即失联）", scenario_req5_patrol_1_dry_run_and_d1a_grace),
-    ("REQ5-PATROL-2", "REQ5-PATROL-2: Step 1B 轮数/静默筛查（含 activity_unavailable）与 Step 2 锁内复核及二次偏离防误杀水位", scenario_req5_patrol_2_step1b_suspects_and_step2_watermark),
-    ("REQ5-PATROL-3", "REQ5-PATROL-3: 异常态视图写保护、滞后首轮刷新/二轮升级与 D2=A 停机不计失败及 void 沿原 -r1 接手", scenario_req5_patrol_3_view_protection_lag_and_d2a_no_count_void_resume),
-    ("REQ5-PATROL-4", "REQ5-PATROL-4: 15m/24h/管理会话 70% 提醒防重与完整仓库清单全局停巡检交接 vs 单需求返回 None", scenario_req5_patrol_4_reminders_and_global_stop_handoff),
+    ("REQ5-PATROL-2", "REQ5-PATROL-2: Step 1B 轮数/静默筛查（含 activity_unavailable）与 Step 2 锁内复核及防重/防误杀水位", scenario_req5_patrol_2_step1b_suspects_and_step2_watermark),
+    ("REQ5-PATROL-3A", "REQ5-PATROL-3A: 正常同步落摘要首巡检识私改、异常态视图写保护、滞后首轮刷新不中停与伪造 loop:已结束拦截", scenario_req5_patrol_3a_view_protection_tamper_lag_and_spoofed_ended),
+    ("REQ5-PATROL-3", "REQ5-PATROL-3: D2=A 对账不符先停会话、停机回写失败不误记失联、不计失败及 void 沿原 -r1 接手", scenario_req5_patrol_3_d2a_stop_first_no_count_and_void_resume),
+    ("REQ5-PATROL-4", "REQ5-PATROL-4: 15m 提问补敲/24h/管理会话 70% 提醒防重与完整仓库清单全局停巡检交接（含暂停态与 next_remind_at）", scenario_req5_patrol_4_reminders_and_global_stop_handoff),
 ]

@@ -52,6 +52,7 @@ from .write_ops import (
     _resolve_write_log,
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
+    _try_nonfatal_sync_detail,
     fold_issue_for_command,
     hydrate_and_fold_issue,
     raise_stage_b_partial_remote_error,
@@ -140,8 +141,10 @@ def cmd_new(
         except ForgeError as exc:
             raise_stage_b_partial_remote_error(issue["ref"], [], exc, created_issue=True)
 
-    sync_warn = _try_nonfatal_sync(forge, issue["ref"], owner)
+    sync_warn, sync_status = _try_nonfatal_sync_detail(forge, issue["ref"], owner, write_log=wl_store)
     out: dict[str, Any] = {"issue": issue["ref"], "intake_url": res["url"]}
+    if sync_status.get("view_sync_skipped_due_to_anomaly"):
+        out["view_sync_skipped_due_to_anomaly"] = True
     if sync_warn:
         out["sync_warning"] = sync_warn
     print(json.dumps(out, ensure_ascii=False))
@@ -659,7 +662,7 @@ def cmd_design(
             except ForgeError as exc:
                 raise_stage_b_partial_remote_error(args.issue, [], exc, mutated_body=True)
 
-        sync_warn = _try_nonfatal_sync(forge, args.issue, owner)
+        sync_warn, sync_status = _try_nonfatal_sync_detail(forge, args.issue, owner, write_log=wl_store)
         out: dict[str, Any] = {
             "url": res["url"], "key": res["key"], "hash": full_hash,
             "design_hash": d_hash, "te_hash": t_hash, "missing": missing,
@@ -667,6 +670,8 @@ def cmd_design(
         }
         if prep.oversized_split is not None:
             out["oversized_split"] = {**prep.oversized_split, "companion_out": written_comp}
+        if sync_status.get("view_sync_skipped_due_to_anomaly"):
+            out["view_sync_skipped_due_to_anomaly"] = True
         if sync_warn:
             out["sync_warning"] = sync_warn
         print(json.dumps(out, ensure_ascii=False))
@@ -803,9 +808,8 @@ def cmd_sync(
                         if after_entries[cid].get("duplicate_delivery") is True:
                             issue_had_local_recovery = True
                             logged_duplicates.append({"issue": ref, "comment_id": cid})
-                    sync_status: dict[str, Any] = {}
                     if issue_had_local_recovery:
-                        warn_msg = _try_nonfatal_sync(forge, ref, owner, write_log=wl_store, sync_status_out=sync_status)
+                        warn_msg, sync_status = _try_nonfatal_sync_detail(forge, ref, owner, write_log=wl_store)
                         if warn_msg:
                             sync_warnings.append(warn_msg)
                     else:

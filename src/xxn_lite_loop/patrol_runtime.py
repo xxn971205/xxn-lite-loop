@@ -3,28 +3,27 @@ canonical view-sync lag/tamper evaluation, and 15m/24h reminders + global stop-p
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .baseline_integrity import (
-    BASELINE_ANCHOR_REF_PREFIX,
-    collect_issue_anchors,
-    extract_trusted_remote_anchors,
-)
 from .doctor import load_host_profile
-from .engine import FoldedIssue, compute_labels, fold_issue, loop_next, render_ledger_body
+from .engine import FoldedIssue, fold_issue, loop_next
 from .engine.state import _extract_comment_human_body
 from .forge import ForgeError
 from .pr_hydration import hydrate_issue_prs
 from .schema import ValidationError, parse_comment_record
 from .write_log import WriteLogStore, canonicalize_issue_ref, file_lock, resolve_loop_storage_dir
-from .write_ops import CommitStageError, _sync_labels_and_ledger, canonical_ledger_view_digest
+from .write_ops import (
+    CommitStageError,
+    _sync_labels_and_ledger,
+    build_expected_ledger_view,
+    canonical_ledger_view_digest,
+)
 
 __all__ = [
     "PATROL_RUNTIME_FILENAME",
@@ -206,25 +205,8 @@ def _compute_expected_and_actual_view_digests(
     *,
     fallback_dir: Path | None,
 ) -> tuple[str, str]:
-    """Return `(expected_digest, actual_digest)` for canonical labels + ledger view comparison."""
-    exp_labels = compute_labels(folded)
-    remote_anchors = extract_trusted_remote_anchors(issue, folded)
-    anchors_for_ledger = collect_issue_anchors(issue, folded, fallback_dir=fallback_dir)
-    anchors_for_ledger.update(remote_anchors)
-    exp_refs = [f"{BASELINE_ANCHOR_REF_PREFIX}{r}:{sha}" for r, sha in sorted(anchors_for_ledger.items())]
-    exp_body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
-    exp_meta = {
-        "v": 1,
-        "kind": "ledger",
-        "key": "ledger",
-        "by": "调度",
-        "stage": "",
-        "refs": exp_refs,
-        "labels": exp_labels,
-        "body_hash": exp_body_hash,
-    }
-    exp_body = render_ledger_body(folded)
-    expected_digest = canonical_ledger_view_digest(exp_labels, exp_meta, exp_body)
+    """Return `(expected_digest, actual_digest)` using the shared `write_ops.build_expected_ledger_view`."""
+    _, _, _, expected_digest, _ = build_expected_ledger_view(dict(issue), folded, fallback_dir=fallback_dir)
 
     actual_labels = list(issue.get("labels") or [])
     actual_meta: dict[str, Any] | None = None
@@ -262,6 +244,30 @@ def _evaluate_view_sync_for_issue(
     )
     extra_mismatches: list[dict[str, Any]] = []
     rt_patch: dict[str, Any] = {}
+
+    if "loop:已结束" in set(iss.get("labels") or []) and (iss.get("state") != "closed" or folded.close is None):
+        if has_existing_anomaly:
+            return (
+                {"issue": folded.ref, "status": "skipped_due_to_anomaly", "view_sync_skipped_due_to_anomaly": True},
+                extra_mismatches,
+                rt_patch,
+                iss,
+                folded,
+            )
+        extra_mismatches.append(
+            {
+                "category": "view_tamper",
+                "target": "view",
+                "reason": "需求未完成收尾却带有 loop:已结束 标签，判定派生标签被人工私改",
+            }
+        )
+        return (
+            {"issue": folded.ref, "status": "tampered", "expected": expected_digest, "actual": actual_digest},
+            extra_mismatches,
+            rt_patch,
+            iss,
+            folded,
+        )
 
     if actual_digest == expected_digest:
         rt_patch = {
@@ -485,64 +491,98 @@ def _collect_time_based_reminders_and_handoff(
         )
         new_reminded_bells[rkey] = now_str
 
-    user_waits_all: list[dict[str, Any]] = []
     for w in next_out.get("waiting") or []:
         iref = str(w.get("issue") or "")
         folded = folded_by_ref.get(iref)
         if folded is None:
             continue
-        on_who = str(w.get("on") or "")
+        if str(w.get("on") or "") != "搭档":
+            continue
         wref = str(w.get("ref") or "")
         since_ts = _record_timestamp_for_ref(folded, wref)
         elapsed = _elapsed_seconds_since(since_ts, now_dt=now_dt)
+        if elapsed < bell_sec:
+            continue
+        rkey = f"partner:{iref}:{wref}"
+        if _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < bell_sec:
+            continue
+        reminders.append(
+            {
+                "type": "bell_reminder",
+                "to": "搭档",
+                "issue": iref,
+                "ref": wref,
+                "why": str(w.get("why") or ""),
+                "elapsed_minutes": round(elapsed / 60.0, 1),
+                "message": f"待搭档处理项 {wref} 已等待 {round(elapsed / 60.0, 1)} 分钟无人接，补敲搭档",
+            }
+        )
+        new_reminded_bells[rkey] = now_str
 
-        if on_who == "搭档":
-            if elapsed < bell_sec:
+    # Drive 15m ask bell nudges, 24h user-wait reminders, and global handoff directly from folded.active_unanswered_asks
+    # so paused/anomaly branches never mask valid unanswered asks (R1-5 / Q1-3).
+    user_waits_all: list[dict[str, Any]] = []
+    for iref in sorted(folded_by_ref.keys()):
+        folded = folded_by_ref[iref]
+        for ask in folded.active_unanswered_asks:
+            ask_key = str(ask.get("key") or "")
+            if not ask_key:
                 continue
-            rkey = f"partner:{iref}:{wref}"
-            if _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < bell_sec:
-                continue
-            reminders.append(
-                {
-                    "type": "bell_reminder",
-                    "to": "搭档",
-                    "issue": iref,
-                    "ref": wref,
-                    "why": str(w.get("why") or ""),
-                    "elapsed_minutes": round(elapsed / 60.0, 1),
-                    "message": f"待搭档处理项 {wref} 已等待 {round(elapsed / 60.0, 1)} 分钟无人接，补敲搭档",
-                }
-            )
-            new_reminded_bells[rkey] = now_str
-        elif on_who == "用户":
+            fq_key = f"{iref}:{ask_key}"
+            asked_at = ask.get("at") if isinstance(ask.get("at"), str) else None
+            asked_dt = _parse_iso_dt(asked_at)
+            elapsed = _elapsed_seconds_since(asked_at, now_dt=now_dt)
             elapsed_hours = round(elapsed / 3600.0, 2) if elapsed != float("inf") else None
+
+            u_rkey = f"user-wait:{iref}:{fq_key}"
+            if elapsed >= user_wait_sec:
+                if _elapsed_seconds_since(prev_waits.get(u_rkey), now_dt=now_dt) >= user_wait_sec:
+                    reminders.append(
+                        {
+                            "type": "user_wait_24h_reminder",
+                            "to": "搭档",
+                            "issue": iref,
+                            "fq_key": fq_key,
+                            "ref": fq_key,
+                            "ask": ask_key,
+                            "elapsed_hours": elapsed_hours,
+                            "message": f"等用户答复 {fq_key} 已满 {elapsed_hours} 小时（阈值 {thresholds['user_wait_reminder_hours']}h），提醒搭档转告用户",
+                        }
+                    )
+                    new_reminded_waits[u_rkey] = now_str
+            elif elapsed >= bell_sec:
+                ask_bell_key = f"ask-bell:{iref}:{fq_key}"
+                if ask_bell_key not in prev_bells:
+                    reminders.append(
+                        {
+                            "type": "bell_reminder",
+                            "to": "搭档",
+                            "issue": iref,
+                            "fq_key": fq_key,
+                            "ref": fq_key,
+                            "ask": ask_key,
+                            "elapsed_minutes": round(elapsed / 60.0, 1),
+                            "message": f"待您确认 {fq_key} 已落账 {round(elapsed / 60.0, 1)} 分钟无人答复，补敲搭档提醒转告",
+                        }
+                    )
+                    new_reminded_bells[ask_bell_key] = now_str
+
+            eff_last_reminded = new_reminded_waits.get(u_rkey) or prev_waits.get(u_rkey)
+            anchor_dt = _parse_iso_dt(eff_last_reminded) or asked_dt or now_dt
+            next_remind_at = (anchor_dt + timedelta(seconds=user_wait_sec)).isoformat()
             user_waits_all.append(
                 {
                     "issue": iref,
-                    "ref": wref,
-                    "ask": str(w.get("ask") or ""),
-                    "asked_at": since_ts,
+                    "fq_key": fq_key,
+                    "ref": fq_key,
+                    "ask": ask_key,
+                    "at": asked_at,
+                    "asked_at": asked_at,
+                    "next_remind_at": next_remind_at,
                     "elapsed_hours": elapsed_hours,
                     "reminder_interval_hours": int(thresholds["user_wait_reminder_hours"]),
                 }
             )
-            if elapsed < user_wait_sec:
-                continue
-            rkey = f"user-wait:{iref}:{wref}"
-            if _elapsed_seconds_since(prev_waits.get(rkey), now_dt=now_dt) < user_wait_sec:
-                continue
-            reminders.append(
-                {
-                    "type": "user_wait_24h_reminder",
-                    "to": "搭档",
-                    "issue": iref,
-                    "ref": wref,
-                    "ask": str(w.get("ask") or ""),
-                    "elapsed_hours": elapsed_hours,
-                    "message": f"等用户答复 {wref} 已满 {elapsed_hours} 小时（阈值 {thresholds['user_wait_reminder_hours']}h），提醒搭档转告用户",
-                }
-            )
-            new_reminded_waits[rkey] = now_str
 
     if scope != "global":
         return reminders, new_reminded_bells, new_reminded_waits, None, []
