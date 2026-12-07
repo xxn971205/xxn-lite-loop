@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -660,12 +661,19 @@ def create_demand_issue_with_intake(
         except ForgeError as exc:
             raise_stage_b_partial_remote_error(issue["ref"], [], exc, created_issue=True)
 
-    sync_warn, sync_status = _try_nonfatal_sync_detail(
-        forge,
-        issue["ref"],
-        owner,
-        write_log=wl_store,
-    )
+    sync_warn: str | None = None
+    sync_status: dict[str, Any] = {}
+    try:
+        with _issue_lock_for(issue["ref"], write_log=wl_store, forge=forge):
+            sync_warn, sync_status = _try_nonfatal_sync_detail(
+                forge,
+                issue["ref"],
+                owner,
+                write_log=wl_store,
+            )
+    except (TimeoutError, OSError) as exc:
+        sync_warn = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue['ref']}` 修复：{exc}"
+        print(f"WARNING: {sync_warn}", file=sys.stderr)
     out: dict[str, Any] = {"issue": issue["ref"], "intake_url": res["url"]}
     if sync_status.get("view_sync_skipped_due_to_anomaly"):
         out["view_sync_skipped_due_to_anomaly"] = True

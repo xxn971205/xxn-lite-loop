@@ -316,12 +316,14 @@ class JsonlWriteLogStore:
         valid_prefix_len: int,
         raw_len: int,
         pending_warning: str | None,
+        *,
+        copy_entries: bool = True,
     ) -> None:
         cache = _WriteLogCache(
             target=_resolve_target_path(target),
             stat_sig=_stat_sig(st),
             tail_bytes=tail_bytes,
-            entries=copy.deepcopy(entries),
+            entries=copy.deepcopy(entries) if copy_entries else entries,
             valid_prefix_len=valid_prefix_len,
             raw_len=raw_len,
             pending_warning=pending_warning,
@@ -356,7 +358,14 @@ class JsonlWriteLogStore:
         if _stat_sig(st_before) == _stat_sig(st_after) and len(raw) == st_after.st_size:
             valid_prefix_len = truncate_offset if truncate_offset is not None else len(raw)
             self._store_cache(
-                target, st_after, raw[-_TAIL_FINGERPRINT_BYTES:], entries, valid_prefix_len, len(raw), warning
+                target,
+                st_after,
+                raw[-_TAIL_FINGERPRINT_BYTES:],
+                entries,
+                valid_prefix_len,
+                len(raw),
+                warning,
+                copy_entries=False,
             )
 
     @contextmanager
@@ -390,7 +399,7 @@ class JsonlWriteLogStore:
                         os.ftruncate(fd, cached.valid_prefix_len)
                         os.fsync(fd)
                     pre_append_offset = cached.valid_prefix_len
-                    entries_after = copy.deepcopy(cached.entries)
+                    entries_after = list(cached.entries)
                 else:
                     os.lseek(fd, 0, os.SEEK_SET)
                     chunks: list[bytes] = []
@@ -441,7 +450,14 @@ class JsonlWriteLogStore:
                     self._invalidate_cache(target)
                 else:
                     self._store_cache(
-                        target, post_st, post_tail, entries_after, post_st.st_size, post_st.st_size, None
+                        target,
+                        post_st,
+                        post_tail,
+                        entries_after,
+                        post_st.st_size,
+                        post_st.st_size,
+                        None,
+                        copy_entries=False,
                     )
             finally:
                 os.close(fd)
@@ -494,9 +510,17 @@ class JsonlWriteLogStore:
         if _stat_sig(st_before) == _stat_sig(st_after) and len(raw) == st_after.st_size:
             valid_prefix_len = truncate_offset if truncate_offset is not None else len(raw)
             self._store_cache(
-                target, st_after, raw[-_TAIL_FINGERPRINT_BYTES:], entries, valid_prefix_len, len(raw), warning
+                target,
+                st_after,
+                raw[-_TAIL_FINGERPRINT_BYTES:],
+                entries,
+                valid_prefix_len,
+                len(raw),
+                warning,
+                copy_entries=False,
             )
-        return copy.deepcopy(entries)
+            return copy.deepcopy(entries)
+        return entries
 
     def load_issue_entries(self, issue_ref: str) -> dict[int, dict[str, Any]]:
         return index_issue_entries(issue_ref, self.load_all_entries())
