@@ -4,25 +4,27 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..schema import FIX_BATCH_RE, is_fix_batch_unit
-from ..store import format_fq_key
+from ..forge import format_fq_key
+from ..paths import FIX_BATCH_RE, is_fix_batch_unit
 from .actions import _unit_task_and_done_when
 from .evaluate import evaluate_all_issues
 from .policies import (
     _completion_basis_info,
     _host_contradictions_for_issue,
     _host_running_briefs_for_issue,
-    _is_obsolete_ruling_unit,
     _merged_pr_order,
     _review_limit_trigger_key,
-    _unresolved_reconcile_bell,
     _valid_merge_confirm_for_attempt,
-    current_stage_obj,
     design_reconfirm_needed,
     is_attempt_invalidated_by_design,
     is_unit_done,
-    issue_lifecycle,
     review_limit_exceeded,
+)
+from .lifecycle import (
+    _is_obsolete_ruling_unit,
+    _unresolved_reconcile_bell,
+    current_stage_obj,
+    issue_lifecycle,
 )
 from .render import compute_labels
 from .state import (

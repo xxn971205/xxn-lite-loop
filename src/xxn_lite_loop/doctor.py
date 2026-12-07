@@ -22,6 +22,7 @@ from .config_schema import (
     validate_preferences_for_doctor,
 )
 from .engine import load_methods_for_unit, parse_session_limit
+from .file_locks import atomic_write_text
 from .guard import hook_script_paths
 from .paths import (
     _is_valid_abs_session_root_syntax,
@@ -34,7 +35,7 @@ from .paths import (
     to_windows_extended_path,
 )
 from .schema import ValidationError, parse_yaml_document
-from .store import now_iso
+from .forge import now_iso
 from .write_log import resolve_loop_storage_dir
 from .write_ops import load_config
 
@@ -110,10 +111,18 @@ def probe_windows_long_paths_enabled() -> bool | None:
         return None
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+_TOOL_PROBE_CACHE: dict[tuple[str, str], bool] = {}
+
+
 def _default_tool_probe(name: str) -> bool:
     exe = shutil.which(name)
     if not exe:
         return False
+    use_cache = subprocess.run is _REAL_SUBPROCESS_RUN
+    cache_key = (name, exe)
+    if use_cache and cache_key in _TOOL_PROBE_CACHE:
+        return _TOOL_PROBE_CACHE[cache_key]
     probe_env = os.environ.copy()
     probe_env["GH_NO_UPDATE_NOTIFIER"] = "1"
     probe_env["GH_NO_EXTENSION_UPDATE_NOTIFIER"] = "1"
@@ -131,8 +140,12 @@ def _default_tool_probe(name: str) -> bool:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0
+        ok = False
+    else:
+        ok = proc.returncode == 0
+    if use_cache:
+        _TOOL_PROBE_CACHE[cache_key] = ok
+    return ok
 
 
 def probe_cli_tools(tool_probe: Callable[[str], str | bool | None] | None = None) -> dict[str, bool]:
@@ -421,21 +434,7 @@ def dump_host_yaml(profile: Mapping[str, Any]) -> str:
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(target, content, newline="\n")
 
 
 def _validate_host_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:

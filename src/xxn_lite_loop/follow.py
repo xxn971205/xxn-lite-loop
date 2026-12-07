@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
@@ -22,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .design_validate import ValidationError
+from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .paths import (
     active_loop_home,
     classify_loop_workdir,
@@ -408,19 +408,13 @@ def save_follow_poll_cursor(
             "updated_at": _now_utc_iso(),
         }
         payload = {"v": 1, "entries": entries}
-        fd, tmp_name = tempfile.mkstemp(prefix=".follow-poll-cache-", suffix=".tmp", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(
+            path,
+            payload,
+            prefix=".follow-poll-cache-",
+            trailing_newline=True,
+            newline="\n",
+        )
     return path
 
 
@@ -804,15 +798,7 @@ def check_follow_reply(
 # ---------------------------------------------------------------------------
 
 def _resolve_fallback_dir_for_cmd(write_log: Any, forge: Any) -> Path | None:
-    fb = getattr(write_log, "fallback_dir", None)
-    if fb is not None:
-        return Path(fb)
-    getter = getattr(forge, "local_fallback_dir", None)
-    if callable(getter):
-        cand = getter()
-        if cand is not None:
-            return Path(cand)
-    return None
+    return resolve_compat_fallback_dir(forge=forge, write_log=write_log)
 
 
 def cmd_follow(

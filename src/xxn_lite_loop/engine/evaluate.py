@@ -6,7 +6,7 @@ import hashlib
 from typing import Any
 
 from ..schema import CorruptedRecord, is_fix_batch_unit
-from ..store import format_fq_key, issue_assignees
+from ..forge import format_fq_key, issue_assignees
 
 from .state import (
     FoldedIssue,
@@ -22,18 +22,20 @@ from .state import (
     collect_merge_evidence_errors,
 )
 from .policies import (
+    _host_contradictions_for_issue,
+    _host_running_briefs_for_issue,
+    design_reconfirm_needed,
+    is_unit_done,
+)
+from .lifecycle import (
     _follow_needs_stop_record,
     _follow_needs_stop_session,
     _has_active_stop_fail,
-    _host_contradictions_for_issue,
-    _host_running_briefs_for_issue,
     _is_obsolete_ruling_unit,
     _is_retro_ended,
     _non_current_running_stop_reason,
     _unresolved_reconcile_bell,
     current_stage_obj,
-    design_reconfirm_needed,
-    is_unit_done,
     issue_lifecycle,
 )
 from .actions import (
@@ -44,12 +46,12 @@ from .actions import (
     _close_step_action,
     _emit_or_wait_stop,
     _ensure_running_sessions_in_waiting,
-    _evaluate_mainline,
     _follow_stop_record_action,
     _open_action_readiness,
     _open_unit_action,
     parse_session_limit,
 )
+from .mainline import _evaluate_mainline
 from .unit_eval import _collect_ruling_units_for_stage, _evaluate_unit
 from .fold import fold_issue
 

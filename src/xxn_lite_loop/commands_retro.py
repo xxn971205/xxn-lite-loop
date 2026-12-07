@@ -17,7 +17,6 @@ from .host_sessions import FileHostSessionStore
 from .retro_apply import _atomic_write_text, apply_retro_plan
 from .retro_metrics import _readonly_forge_guard, aggregate_retro_metrics, collect_issue_retro_metrics
 from .retro_redact import (
-    RedactionBlockedError,
     _canonical_fs_path,
     extract_sensitive_terms,
     load_redact_yaml_union,
@@ -26,7 +25,8 @@ from .retro_redact import (
     verify_redacted_for_outbound,
 )
 from .retro_report import load_retro_report, validate_retro_report
-from .schema import ValidationError, active_loop_home
+from .paths import active_loop_home
+from .schema import ValidationError
 from .store import FakeForge
 from .write_ops import load_config
 

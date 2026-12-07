@@ -22,6 +22,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from xxn_lite_loop import file_locks as fl  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import write_log as wl  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
@@ -395,7 +396,7 @@ with issue_lock("o/r#88"):
         fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_fake_locking)
         fd = os.open(str(self.home / "win.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
-            with mock.patch.object(wl.os, "name", "nt"), mock.patch.object(wl, "msvcrt", fake_msvcrt, create=True):
+            with mock.patch.object(fl.os, "name", "nt"), mock.patch.object(fl, "msvcrt", fake_msvcrt, create=True):
                 wl._lock_fd(fd, deadline=time.monotonic() + 2.0)
                 wl._unlock_fd(fd)
         finally:
@@ -412,7 +413,7 @@ with issue_lock("o/r#88"):
         busy_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_always_busy)
         fd2 = os.open(str(self.home / "win-busy.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
-            with mock.patch.object(wl.os, "name", "nt"), mock.patch.object(wl, "msvcrt", busy_msvcrt, create=True):
+            with mock.patch.object(fl.os, "name", "nt"), mock.patch.object(fl, "msvcrt", busy_msvcrt, create=True):
                 with self.assertRaises(TimeoutError):
                     wl._lock_fd(fd2, deadline=time.monotonic() + 0.03)
         finally:
@@ -440,10 +441,10 @@ with issue_lock("o/r#88"):
         fd = os.open(str(self.home / "late-release.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             with (
-                mock.patch.object(wl.os, "name", "posix"),
-                mock.patch.object(wl.time, "monotonic", side_effect=_fake_monotonic),
-                mock.patch.object(wl.time, "sleep", side_effect=_fake_sleep),
-                mock.patch.object(wl, "fcntl", fake_fcntl, create=True),
+                mock.patch.object(fl.os, "name", "posix"),
+                mock.patch.object(fl.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(fl.time, "sleep", side_effect=_fake_sleep),
+                mock.patch.object(fl, "fcntl", fake_fcntl, create=True),
             ):
                 with self.assertRaises(TimeoutError):
                     wl._lock_fd(fd, deadline=100.05)
@@ -465,10 +466,10 @@ with issue_lock("o/r#88"):
         fd2 = os.open(str(self.home / "late-release-win.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             with (
-                mock.patch.object(wl.os, "name", "nt"),
-                mock.patch.object(wl.time, "monotonic", side_effect=_fake_monotonic),
-                mock.patch.object(wl.time, "sleep", side_effect=_fake_sleep),
-                mock.patch.object(wl, "msvcrt", fake_msvcrt, create=True),
+                mock.patch.object(fl.os, "name", "nt"),
+                mock.patch.object(fl.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(fl.time, "sleep", side_effect=_fake_sleep),
+                mock.patch.object(fl, "msvcrt", fake_msvcrt, create=True),
             ):
                 with self.assertRaises(TimeoutError):
                     wl._lock_fd(fd2, deadline=200.05)
@@ -733,6 +734,141 @@ with file_lock(Path({str(lock_path)!r})):
             )
         self.assertEqual(res["status"], "新记")
         self.assertEqual(reconcile_issue_write_log(forge.get_issue(iss["ref"]), "alice", write_log=JsonlWriteLogStore(log_path)), [])
+
+    def test_write_session_eliminates_read_amplification_and_preserves_b6_recovery(self) -> None:
+        """Checkup 2 §2.4 regression: record_entry <= 2 scans (was 6), 3-comment cmd_receipt <= 2 scans (was 12)."""
+        forge = FakeForge(self.store_path)
+        iss = forge.create_issue("o/r", "ReadAmpCheck", "body", "alice", labels=["loop"])
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        log_path = self.home / "write-log.jsonl"
+        wl_store = JsonlWriteLogStore(log_path)
+
+        from xxn_lite_loop.engine import default_workdir
+        from xxn_lite_loop.receipt import cmd_receipt
+        from xxn_lite_loop.write_ops import record_entry
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            brief_dir = Path(default_workdir(iss, "3.1", 1))
+        brief_dir.mkdir(parents=True, exist_ok=True)
+
+        # Seed realistic issue state + 250 historical write-log lines on unrelated issues
+        with log_path.open("wb") as fh:
+            for idx in range(1, 251):
+                line = json.dumps(
+                    {
+                        "issue": f"o/other#{idx}",
+                        "comment_id": idx,
+                        "key": f"patrol:hist-{idx}",
+                        "kind": "patrol",
+                        "digest": "0" * 64,
+                        "at": "2026-01-01T00:00:00Z",
+                    },
+                    ensure_ascii=False,
+                )
+                fh.write((line + "\n").encode("utf-8"))
+
+        intake_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": {"需求说明": "正文"},
+            "at": "2026-01-01T00:00:00Z",
+        }
+        c_in = forge.add_comment(iss["ref"], "alice", render_record_comment("ReadAmpCheck", intake_rec, "登记"))
+        wl_store.append(iss["ref"], c_in, intake_rec)
+
+        plan_rec = {
+            "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+            "version": 1, "tier": "直行",
+            "stages": [{"id": "3.1", "name": "交付1", "kind": "交付"}],
+            "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "review_limit": 3, "retro": False,
+            "at": "2026-01-01T00:00:10Z",
+        }
+        c_pl = forge.add_comment(iss["ref"], "alice", render_record_comment("ReadAmpCheck", plan_rec, "路线"))
+        wl_store.append(iss["ref"], c_pl, plan_rec)
+
+        # 1) Single record_entry() with B6 trailing half-line corruption present: must recover & scan <= 2 times
+        with log_path.open("ab") as fh:
+            fh.write(b'{"issue":"o/r#999","truncated":')
+
+        scan_calls = 0
+        orig_inspect = wl._inspect_jsonl_bytes
+
+        def _counting_inspect(*a, **kw):
+            nonlocal scan_calls
+            scan_calls += 1
+            return orig_inspect(*a, **kw)
+
+        with (
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+            mock.patch.object(wl, "_inspect_jsonl_bytes", side_effect=_counting_inspect),
+        ):
+            res = record_entry(
+                forge,
+                cfg,
+                iss["ref"],
+                "run",
+                {"key": "run:1", "state": "on"},
+                "开工",
+                cwd=str(self.partner_dir),
+                write_log=wl_store,
+            )
+        self.assertEqual(res["status"], "新记")
+        self.assertLessEqual(scan_calls, 2, f"record_entry triggered {scan_calls} full write-log scans (limit <= 2)")
+        self.assertEqual(reconcile_issue_write_log(forge.get_issue(iss["ref"]), "alice", write_log=wl_store), [])
+
+        # Seed active brief for 3-comment cmd_receipt() (2 reviews + 1 receipt)
+        brief_rec = {
+            "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+            "refs": [], "title": "t", "session": "阶段", "workdir": str(brief_dir), "done_when": ["C1"],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        c_br = forge.add_comment(iss["ref"], "alice", render_record_comment("ReadAmpCheck", brief_rec, "简报"))
+        wl_store.append(iss["ref"], c_br, brief_rec)
+        forge.register_session(f"{iss['ref']}:brief:3.1#1")
+
+        receipt_md = self.root / "receipt_read_amp.md"
+        receipt_md.write_text(
+            "---\n"
+            "status: 完成\n"
+            "checks:\n"
+            "  - id: C1\n"
+            "    ok: true\n"
+            "    evidence: ok\n"
+            "reviews:\n"
+            "  - round: 1\n"
+            "    pass: false\n"
+            "    blocking: 1\n"
+            "    summary: 首轮返修\n"
+            "  - round: 2\n"
+            "    pass: true\n"
+            "    blocking: 0\n"
+            "    summary: 二轮通过\n"
+            "---\n"
+            "三评论回执交付\n",
+            encoding="utf-8",
+        )
+        args = loop_mod.build_parser().parse_args(
+            [
+                "--store", str(self.store_path),
+                "--config", str(self.config_path),
+                "receipt", "--brief", f"{iss['ref']}:brief:3.1#1", "--file", str(receipt_md),
+            ]
+        )
+
+        scan_calls = 0
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(brief_dir)
+            with (
+                mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}),
+                mock.patch.object(wl, "_inspect_jsonl_bytes", side_effect=_counting_inspect),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc = cmd_receipt(args, forge, cfg, write_log=wl_store)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(scan_calls, 2, f"3-comment cmd_receipt triggered {scan_calls} full write-log scans (limit <= 2)")
+        self.assertEqual(reconcile_issue_write_log(forge.get_issue(iss["ref"]), "alice", write_log=wl_store), [])
 
 
 if __name__ == "__main__":

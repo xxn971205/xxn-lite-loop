@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Sequence
 
@@ -11,7 +10,8 @@ from .forge import (
     AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
-    extract_pr_repo, pr_identity,
+    extract_pr_repo, format_fq_key, format_issue_ref, issue_assignees,
+    issue_visible_to_owner, now_iso, parse_fq_key, parse_issue_ref, pr_identity,
 )
 from .forge_http import is_loop_label
 
@@ -26,60 +26,8 @@ _PR_DEFAULTS: tuple[tuple[str, Any], ...] = (
 )
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-
-
-def parse_issue_ref(issue_ref: str) -> tuple[str, int]:
-    if "#" not in issue_ref:
-        raise ValueError(f"invalid issue ref (expected <repo>#<number>): {issue_ref}")
-    repo, num_str = issue_ref.rsplit("#", 1)
-    if not repo or not num_str.isdecimal():
-        raise ValueError(f"invalid issue ref (expected <repo>#<number>): {issue_ref}")
-    return repo, int(num_str)
-
-
-def format_issue_ref(repo: str, number: int) -> str:
-    return f"{repo}#{number}"
-
-
-def parse_fq_key(fq_key: str) -> tuple[str, str]:
-    """5.1 & 5.2 I6: Parse fully-qualified key `<repo>#<num>:<local_key>`."""
-    if not isinstance(fq_key, str) or ":" not in fq_key:
-        raise ValueError(f"必须使用全限定 key（<仓>#<号>:<记录 key>），收到：{fq_key!r}")
-    issue_ref, local_key = fq_key.split(":", 1)
-    if not local_key or not local_key.strip():
-        raise ValueError(f"全限定 key 缺少记录 key 部分：{fq_key!r}")
-    try:
-        parse_issue_ref(issue_ref)
-    except ValueError as exc:
-        raise ValueError(f"必须使用全限定 key（<仓>#<号>:<记录 key>），收到：{fq_key!r}") from exc
-    return issue_ref, local_key
-
-
-def format_fq_key(issue_ref: str, local_key: str) -> str:
-    return f"{issue_ref}:{local_key}"
-
-
 def comment_url(repo: str, number: int, comment_id: int) -> str:
     return f"https://fake.git/{repo}/issues/{number}#issuecomment-{comment_id}"
-
-
-def issue_assignees(issue: dict[str, Any]) -> list[str]:
-    """Return normalized assignee list supporting both 'assignees' and legacy 'assignee'."""
-    raw = issue.get("assignees")
-    if isinstance(raw, list):
-        return [str(a) for a in raw if a]
-    single = issue.get("assignee")
-    return [single] if isinstance(single, str) and single else []
-
-
-def issue_visible_to_owner(issue: dict[str, Any], owner: str) -> bool:
-    """5.2 #6: 只看 assignee 包含本人、带 loop 标签、还没打 loop:已结束 的 issue。"""
-    if owner not in issue_assignees(issue):
-        return False
-    labels = set(issue.get("labels", []))
-    return "loop" in labels and "loop:已结束" not in labels
 
 
 def _default_session(*, state: str = "running", exit_reason: str | None = None) -> dict[str, Any]:

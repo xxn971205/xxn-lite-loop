@@ -802,8 +802,8 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
             allowed_fields = schema.KIND_SCHEMAS[kind_name]["required"] | schema.KIND_SCHEMAS[kind_name]["optional"]
             self.assertIn(field_name, allowed_fields, f"ENUM_RULES({kind_name}, {field_name}) not in KIND_SCHEMAS")
 
-        schema_tree = _parse_module("schema.py")
-        auth_fn = _find_func(schema_tree, "check_record_role_authorization")
+        validate_tree = _parse_module("record_validate.py")
+        auth_fn = _find_func(validate_tree, "check_record_role_authorization")
         auth_kinds = _extract_compared_str_literals(auth_fn, var_names={"kind"})
         self.assertEqual(
             auth_kinds,
@@ -871,8 +871,8 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
 
     def test_render_record_comment_coverage_and_runtime_rendering(self) -> None:
         all_kinds = set(schema.KIND_SCHEMAS.keys())
-        schema_tree = _parse_module("schema.py")
-        render_fn = _find_func(schema_tree, "render_record_comment")
+        schema_core_tree = _parse_module("schema_core.py")
+        render_fn = _find_func(schema_core_tree, "render_record_comment")
         custom_suffix_kinds = _extract_compared_str_literals(render_fn, var_names={"kind"})
 
         self.assertEqual(custom_suffix_kinds & self.RENDER_NO_CUSTOM_SUFFIX_KINDS, set())

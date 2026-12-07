@@ -30,7 +30,6 @@ from .config_schema import (
     extract_legacy_json_preferences,
     load_preferences_file,
     validate_loop_home_layout,
-    validate_preferences_for_doctor,
 )
 from .design_validate import ValidationError, check_no_host_call_table
 from .paths import active_loop_home, decode_repo_path, is_windows_style_path
@@ -52,7 +51,6 @@ __all__ = [
     "resolve_patrol_grace_seconds_for_issue",
     "resolve_patrol_grace_seconds_map",
     "resolve_repo_dir_for_issue",
-    "validate_preferences_for_doctor",
 ]
 
 HINTS_ADVISORY_NOTICE: str = "提示词（hints.md）仅作提醒，可能会漏；与 Loop 规范或工程规范冲突时一律让位。"

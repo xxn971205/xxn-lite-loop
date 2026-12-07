@@ -6,7 +6,7 @@ import hashlib
 from typing import Any
 
 from ..schema import is_fix_batch_unit, pr_token
-from ..store import format_fq_key
+from ..forge import format_fq_key
 
 from .state import (
     FoldedIssue,
@@ -32,21 +32,23 @@ from .policies import (
     _brief_checks_all_ok,
     _completion_basis_info,
     _consecutive_lost_streak,
-    _follow_needs_stop_session,
     _latest_review_has_blocking,
     _merge_failures_since_last_ruling,
     _merged_pr_order,
     _review_limit_trigger_key,
-    _running_follow_attempt,
     _session_waiting_item,
-    _stage4_needs_fix_or_retest,
-    _unresolved_reconcile_bell,
     _valid_merge_confirm_for_attempt,
     is_attempt_invalidated_by_design,
     is_unit_done,
-    is_unit_pending_open,
     review_limit_exceeded,
     ruling_policy_for_unit,
+)
+from .lifecycle import (
+    _follow_needs_stop_session,
+    _running_follow_attempt,
+    _stage4_needs_fix_or_retest,
+    _unresolved_reconcile_bell,
+    is_unit_pending_open,
 )
 from .actions import (
     _ask_action,

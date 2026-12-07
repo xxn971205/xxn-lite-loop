@@ -5,39 +5,26 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import ParseResult, urlparse
 
-from .baseline_probe import (
-    GITHUB_COMPARE_MAX_COMMITS,
-    GITLAB_COMPARE_MAX_COMMITS,
-    _clean_sha,
-    inspect_fake_baseline_integrity,
-    inspect_github_baseline_integrity,
-    inspect_gitlab_baseline_integrity,
-)
+from .baseline_probe import _clean_sha
 from .engine import FoldedIssue, is_merge_unit
-from .forge import ForgeError, extract_pr_repo
+from .file_locks import atomic_write_json
+from .forge import ForgeError, extract_pr_repo, now_iso
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
 from .schema import parse_comment_record
-from .store import now_iso
 from .write_log import canonicalize_issue_ref, file_lock, resolve_loop_storage_dir
 
 __all__ = [
     "BASELINE_ANCHORS_FILENAME",
     "BASELINE_ANCHOR_REF_PREFIX",
     "BaselineAnchorStore",
-    "GITHUB_COMPARE_MAX_COMMITS",
-    "GITLAB_COMPARE_MAX_COMMITS",
     "collect_issue_anchors",
     "evaluate_issue_baseline_integrity",
     "extract_trusted_remote_anchors",
-    "inspect_fake_baseline_integrity",
-    "inspect_github_baseline_integrity",
-    "inspect_gitlab_baseline_integrity",
 ]
 
 BASELINE_ANCHORS_FILENAME = "baseline-anchors.json"
@@ -166,19 +153,7 @@ class BaselineAnchorStore:
             }
             all_anchors[canon] = repo_map
             payload = {"v": 1, "anchors": all_anchors}
-            fd, tmp_name = tempfile.mkstemp(prefix=".baseline-anchors.", suffix=".tmp", dir=str(p.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, p)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
+            atomic_write_json(p, payload, prefix=".baseline-anchors.")
             return clean_sha, True
 
 

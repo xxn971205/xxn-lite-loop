@@ -17,13 +17,13 @@ from .forge import is_owned_loop_issue
 from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
 from .schema import ValidationError
-from .store import issue_visible_to_owner, parse_fq_key
+from .forge import issue_visible_to_owner, parse_fq_key
 from .write_log import (
-    JsonlWriteLogStore,
     WriteLogStore,
     find_verified_duplicate_cids,
     iter_issue_entries,
     load_write_log_entries,
+    resolve_compat_fallback_dir,
     resolve_trusted_voided_ids,
     resolve_write_log_store,
 )
@@ -181,13 +181,7 @@ def collect_eval_inputs(
     owner = config["owner"]
     hstore = host_store if host_store is not None else forge
     wl_store = resolve_write_log_store(write_log, forge=forge)
-    fb = wl_store.fallback_dir if isinstance(wl_store, JsonlWriteLogStore) else None
-    if fb is None:
-        getter = getattr(forge, "local_fallback_dir", None)
-        if callable(getter):
-            cand = getter()
-            if cand is not None:
-                fb = Path(cand)
+    fb = resolve_compat_fallback_dir(forge=forge, write_log=wl_store)
     intent_store = ReceiptIntentStore(fallback_dir=fb)
     wl_entries = (
         write_log_entries
@@ -376,6 +370,8 @@ def _resolve_fq_record(
     fq_key: str,
     *,
     write_log: WriteLogStore | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
+    pre_issue: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """5.1 & 5.2 I6: Strictly parse `<repo>#<num>:<local_key>` and look up ONLY on that issue.
     Never guesses issue from cwd or scans repositories."""
@@ -383,8 +379,14 @@ def _resolve_fq_record(
         issue_ref, local_key = parse_fq_key(fq_key)
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
-    iss = forge.get_issue(issue_ref)
-    folded = fold_issue_for_command(iss, config["owner"], write_log=write_log, forge=forge)
+    iss = pre_issue if pre_issue is not None else forge.get_issue(issue_ref)
+    folded = fold_issue_for_command(
+        iss,
+        config["owner"],
+        write_log=write_log,
+        forge=forge,
+        write_log_entries=write_log_entries,
+    )
     if local_key not in folded.by_key:
         raise KeyError(f"在 {issue_ref} 中未找到记录 {local_key}")
     return issue_ref, folded.by_key[local_key]
@@ -469,9 +471,7 @@ def _recheck_action(
     issue_ref = _resolve_action_or_issue_ref(action_key, issue_hint)
 
     wl_store = resolve_write_log_store(write_log, forge=forge)
-    fb = wl_store.fallback_dir if isinstance(wl_store, JsonlWriteLogStore) else None
-    if fb is None and hasattr(forge, "local_fallback_dir") and callable(forge.local_fallback_dir):
-        fb = forge.local_fallback_dir()
+    fb = resolve_compat_fallback_dir(forge=forge, write_log=wl_store)
     intent_store = ReceiptIntentStore(fallback_dir=fb)
 
     # Read write-log once at recheck boundary (fail-closed on interior corruption) so PR hydration,

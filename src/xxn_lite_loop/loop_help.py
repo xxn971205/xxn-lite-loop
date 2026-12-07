@@ -17,7 +17,7 @@ from .action_recheck import collect_eval_inputs
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .doctor import run_doctor
 from .engine import loop_status
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
+from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, readonly_forge_guard
 from .forge_factory import RemoteRepoInfo, build_cli_runtime, parse_git_remote_url
 from .forge_http import SubprocessRunner
 from .paths import active_loop_home, is_windows_style_path
@@ -231,11 +231,7 @@ def _load_status_readonly(
 ) -> dict[str, Any]:
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
-    has_ro = hasattr(forge, "read_only")
-    prev_ro = getattr(forge, "read_only", False) if has_ro else False
-    if has_ro:
-        forge.read_only = True
-    try:
+    with readonly_forge_guard(forge):
         issues, inflight_by_issue, host_sessions = collect_eval_inputs(
             forge, config, issue_ref=issue_ref, include_ended=include_ended, allow_ended_explicit=True,
             write_log=wl_store, write_log_entries=wl_entries, host_store=host_store, ignore_corrupt_log=True,
@@ -244,9 +240,6 @@ def _load_status_readonly(
             issues, config, issue_filter=issue_ref, host_sessions=host_sessions,
             inflight_by_issue=inflight_by_issue, include_ended=include_ended,
         )
-    finally:
-        if has_ro:
-            forge.read_only = prev_ro
 
 
 def _detect_question_intent(question: str | None) -> str | None:
@@ -577,12 +570,24 @@ def run_help(
         if store_explicit and not store_path.is_file():
             raise FileNotFoundError(f"显式指定的 store 文件不存在: {store_path}")
 
-    doctor_summary = _collect_doctor_summary(
-        cfg_path=cfg_path,
-        config_explicit=(cfg_flag_explicit if skill_only_mode else config_explicit),
-        cwd=eff_cwd,
-        env=eff_env,
-    )
+    if skill_only_mode:
+        doctor_summary = {
+            "ok": True,
+            "skipped": True,
+            "host_status": "skipped",
+            "cli_tools": {},
+            "hooks_ready": True,
+            "degradations": [],
+            "rejection_reasons": [],
+            "failed_checks": [],
+        }
+    else:
+        doctor_summary = _collect_doctor_summary(
+            cfg_path=cfg_path,
+            config_explicit=config_explicit,
+            cwd=eff_cwd,
+            env=eff_env,
+        )
 
     explicit_target = _has_explicit_target(args, eff_env)
     status_available, status_payload = False, None

@@ -7,17 +7,19 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar
 
-from ..schema import (
-    CorruptedRecord,
-    DOWNGRADE_ASK_KEY_RE,
+from ..paths import (
     FIX_BATCH_RE,
-    MERGE_ASK_KEY_RE,
-    TIER_ORDER,
     active_loop_home,
     encode_repo_path,
     encode_unit_dir_segment,
     is_delivery_substage,
     is_fix_batch_unit,
+)
+from ..schema import (
+    CorruptedRecord,
+    DOWNGRADE_ASK_KEY_RE,
+    MERGE_ASK_KEY_RE,
+    TIER_ORDER,
     pr_token,
 )
 

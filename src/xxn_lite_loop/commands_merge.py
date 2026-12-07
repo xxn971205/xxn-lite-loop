@@ -36,7 +36,7 @@ from .pr_hydration import (
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
-from .store import issue_visible_to_owner
+from .forge import issue_visible_to_owner
 from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
@@ -48,7 +48,6 @@ from .write_ops import (
     _resolve_write_log,
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
-    fold_issue_for_command,
     hydrate_and_fold_issue,
     record_entry,
 )

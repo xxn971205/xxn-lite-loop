@@ -8,12 +8,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .design_doc import (
+from .design_convert import load_design_template
+from .design_validate import (
     TEMPLATES_REPO_DIR,
     ValidationError,
     _is_placeholder,
     check_no_host_call_table,
-    load_design_template,
 )
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
 from .schema import (

@@ -652,14 +652,6 @@ def _extract_loop_rel_with_platform(
     return rel, False
 
 
-def extract_loop_rel_path(workdir: str | None, *, allow_tilde_logical: bool = False) -> str | None:
-    """Return normalized path relative to Loop root (`$XXN_LOOP_HOME` or default),
-    resolving realpath/Windows normalization BEFORE prefix comparison (5.1 I5 & 5.10 rev 1154).
-    Returns None if `workdir` is NOT inside the Loop root or contains illegal segments."""
-    res = _extract_loop_rel_with_platform(workdir, allow_tilde_logical=allow_tilde_logical)
-    return res[0] if res is not None else None
-
-
 def _parse_rel_to_workdir_ctx(rel: str, is_win: bool) -> WorkdirContext | None:
     if not rel:
         return None
@@ -731,11 +723,6 @@ def classify_loop_workdir(workdir: str | None) -> WorkdirClassification:
         if ctx is not None:
             return WorkdirClassification(state="valid_role", context=ctx, rel_path=rel, is_windows=is_win)
     return WorkdirClassification(state="in_loop_home_invalid_role", context=None, rel_path=rel, is_windows=is_win)
-
-
-def infer_role_from_workdir(workdir: str | None) -> str | None:
-    ctx = parse_loop_workdir(workdir)
-    return ctx.role if ctx else None
 
 
 def is_cwd_within_brief_workdir(

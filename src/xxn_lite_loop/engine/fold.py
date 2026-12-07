@@ -12,18 +12,26 @@ from ..schema import (
     DOWNGRADE_ASK_KEY_RE,
     MERGE_ASK_KEY_RE,
     MERGE_AUTO_CONFIRM_KEY_RE,
-    VALID_RULING_TRIAGE_VALUES,
     check_record_role_authorization,
     evaluate_void_chain,
-    is_fix_batch_unit,
     parse_comment_record,
 )
 
+from .fold_passes import (
+    _filter_orphan_unit_records,
+    _prevalidate_pass2_record,
+    _replay_pass4b_problems,
+    _validate_pass4a_rulings,
+)
+from .lifecycle import (
+    _is_retro_ended,
+    _non_current_running_stop_reason,
+    _unresolved_reconcile_bell,
+)
 from .state import (
     BRIEF_KEY_RE,
     ENTRY_ASK_RE,
     FoldedIssue,
-    FoldedProblem,
     RECEIPT_KEY_RE,
     REVIEW_KEY_RE,
     UnitAttempt,
@@ -43,14 +51,9 @@ from .state import (
     collect_merge_evidence_errors,
 )
 from .policies import (
-    _attempt_done_order,
-    _is_retro_ended,
-    _non_current_running_stop_reason,
     _review_limit_trigger_key,
-    _unresolved_reconcile_bell,
     evaluate_reviews_against_limit,
     review_limit_exceeded,
-    ruling_policy_for_unit,
 )
 from .unit_eval import _handover_trigger
 
@@ -234,74 +237,12 @@ def fold_issue(
             folded.ledger_comment_id = comment["id"]
             continue
 
-        # 5.1 剩余风险 & I5 & R5-S1: 折叠时校验种类×角色与简报归属，不符按坏记录（A1）处理
-        role_err = check_record_role_authorization(parsed, folded.by_key)
-        if role_err:
-            folded.corrupted.append(
-                CorruptedRecord(
-                    comment_id=comment.get("id", -1),
-                    url=comment.get("url", ""),
-                    error=f"权限校验失败（I5）：{role_err}",
-                )
-            )
+        corrupt_rec = _prevalidate_pass2_record(
+            parsed, comment, folded, stopped_briefs_seen, delivered_briefs_seen
+        )
+        if corrupt_rec is not None:
+            folded.corrupted.append(corrupt_rec)
             continue
-
-        # R5-S1 & R5-H1 & I4: 在 receipt / ruling / stopped 之后出现的同 <u#a> 单元记录一律按坏记录（A1）处理
-        # （跟进仅限 stopped 之后）
-        target_bkey = _unit_record_target_brief(parsed)
-        if target_bkey is not None:
-            is_follow_unit = parsed.get("by") == "跟进"
-            frozen_set = stopped_briefs_seen if is_follow_unit else (stopped_briefs_seen | delivered_briefs_seen)
-            hit_frozen = target_bkey in frozen_set or any(
-                isinstance(rk, str) and rk in frozen_set for rk in (parsed.get("refs") or [])
-            )
-            if hit_frozen:
-                reason_tag = "已记 stopped" if target_bkey in stopped_briefs_seen else "已交回执/裁决冻结写权限"
-                folded.corrupted.append(
-                    CorruptedRecord(
-                        comment_id=comment.get("id", -1),
-                        url=comment.get("url", ""),
-                        error=f"简报 {target_bkey} {reason_tag}，后续注入记录 {parsed.get('key')!r} 违反 R5-H1/I4",
-                    )
-                )
-                continue
-
-        # 5.1 & 5.3: 折叠时校验绕过脚本注入的非法完成回执（含待确认 after_confirm=完成），不符按坏记录（A1）处理
-        if parsed["kind"] == "receipt":
-            r_status = parsed.get("status")
-            is_comp = r_status == "完成" or (r_status == "待确认" and parsed.get("after_confirm") == "完成")
-            if is_comp:
-                r_checks = parsed.get("checks")
-                bad_receipt_err: str | None = None
-                if not isinstance(r_checks, list) or not r_checks:
-                    bad_receipt_err = "完成/待确认(完成)回执缺少 checks"
-                elif any(not isinstance(c, dict) or c.get("ok") is not True for c in r_checks):
-                    bad_receipt_err = "完成/待确认(完成)回执包含 ok=false 的检查项"
-                else:
-                    r_stage = parsed.get("stage") or ""
-                    r_att = parsed.get("attempt")
-                    if r_stage == "4" and parsed.get("result") not in {"通过", "有问题"}:
-                        bad_receipt_err = "阶段 4 完成/待确认(完成)回执缺少合法 result"
-                    elif r_stage and r_att is not None:
-                        b_rec = folded.by_key.get(f"brief:{r_stage}#{r_att}")
-                        if b_rec and b_rec.get("done_when"):
-                            dw = b_rec["done_when"]
-                            expected_ids = {
-                                (str(item["id"]) if isinstance(item, dict) and item.get("id") else f"C{i + 1}")
-                                for i, item in enumerate(dw)
-                            }
-                            present_ids = {c.get("id") for c in r_checks if isinstance(c, dict)}
-                            if not expected_ids.issubset(present_ids):
-                                bad_receipt_err = f"回执 checks 漏覆盖简报完成判定 {sorted(expected_ids - present_ids)}"
-                if bad_receipt_err:
-                    folded.corrupted.append(
-                        CorruptedRecord(
-                            comment_id=comment.get("id", -1),
-                            url=comment.get("url", ""),
-                            error=f"回执校验失败（5.3）：{bad_receipt_err}",
-                        )
-                    )
-                    continue
 
         key = parsed["key"]
         if key in folded.by_key:
@@ -320,28 +261,7 @@ def fold_issue(
         folded.comment_body_by_key[key] = _extract_comment_human_body(comment.get("body", ""))
         folded.records.append(parsed)
 
-    # Pass 2b (R5-S1): 任何 by in {"阶段", "修复"} 的 design/review/problem 若无排在其后的同 <u#a> receipt，按坏记录（A1）拦截
-    orphan_keys: set[str] = set()
-    for idx, rec in enumerate(folded.records):
-        if rec.get("by") in {"阶段", "修复"} and rec.get("kind") in {"design", "review", "problem"}:
-            st = rec.get("stage") or ""
-            att_n = rec.get("attempt")
-            rkey = f"receipt:{st}#{att_n}" if (st and att_n is not None) else ""
-            r_idx = folded.record_index.get(rkey, -1) if rkey else -1
-            if r_idx <= idx:
-                k = rec["key"]
-                orphan_keys.add(k)
-                folded.corrupted.append(
-                    CorruptedRecord(
-                        comment_id=folded.comment_id_by_key.get(k, -1),
-                        url=folded.comment_url_by_key.get(k, ""),
-                        error=f"孤立工作会话记录 {k!r}（缺少排在其后的同次尝试回执 {rkey!r}，违反 R5-S1）",
-                    )
-                )
-    if orphan_keys:
-        clean_records = [r for r in folded.records if r["key"] not in orphan_keys]
-    else:
-        clean_records = list(folded.records)
+    clean_records = _filter_orphan_unit_records(folded)
 
     return _fold_clean_records(
         issue=issue,
@@ -445,6 +365,34 @@ def _fold_clean_records(
             )
         ]
         folded.design = valid_designs[-1] if valid_designs else None
+
+    def _register_ruling_unit(u_id: str) -> None:
+        if not u_id.startswith("裁决:"):
+            return
+        trigger = u_id.split("裁决:", 1)[1]
+        if trigger.startswith("认不出:"):
+            if u_id not in folded.unrecognized_ruling_units:
+                folded.unrecognized_ruling_units.append(u_id)
+            return
+        prob_pid = _problem_pid_from_ruling_trigger(folded, trigger)
+        if prob_pid is not None:
+            lst = folded.ruling_units_by_problem.setdefault(prob_pid, [])
+            if u_id not in lst:
+                lst.append(u_id)
+        else:
+            parent = _ruling_unit_parent(folded, u_id)
+            if parent is not None:
+                lst = folded.ruling_units_by_parent.setdefault(parent, [])
+                if u_id not in lst:
+                    lst.append(u_id)
+
+    def _lock_confirmed_design(node_name: str, target_design: dict[str, Any], at_idx: int) -> None:
+        if node_name in {"需求设计", "both"}:
+            folded.confirmed_design_hash = _design_hash_of(target_design)
+        if node_name in {"测试期望", "both"}:
+            folded.confirmed_te_hash = _te_hash_of(target_design)
+        folded.design_baseline_established = True
+        folded.design_confirmed_at_idx = at_idx
 
     def _check_delivery_late(kind_name: str, delivery_idx: int, u_id: str, att_n: int) -> bool:
         if precomputed_late is not None:
@@ -587,23 +535,7 @@ def _fold_clean_records(
                 if folded.design is not None:
                     ua.brief_design_hash = _design_hash_of(folded.design)
                     ua.brief_te_hash = _te_hash_of(folded.design)
-                if u_id.startswith("裁决:"):
-                    trigger = u_id.split("裁决:", 1)[1]
-                    if trigger.startswith("认不出:"):
-                        if u_id not in folded.unrecognized_ruling_units:
-                            folded.unrecognized_ruling_units.append(u_id)
-                    else:
-                        prob_pid = _problem_pid_from_ruling_trigger(folded, trigger)
-                        if prob_pid is not None:
-                            lst = folded.ruling_units_by_problem.setdefault(prob_pid, [])
-                            if u_id not in lst:
-                                lst.append(u_id)
-                        else:
-                            parent = _ruling_unit_parent(folded, u_id)
-                            if parent is not None:
-                                lst = folded.ruling_units_by_parent.setdefault(parent, [])
-                                if u_id not in lst:
-                                    lst.append(u_id)
+                _register_ruling_unit(u_id)
         elif kind == "receipt":
             m_r = RECEIPT_KEY_RE.match(key)
             u_id = stage or (m_r.group(1) if m_r else "")
@@ -658,23 +590,7 @@ def _fold_clean_records(
                     ua.late_delivery = True
                     late_delivery_attempts.add((u_id, att_n))
                 ua.ruling = rec
-                if u_id.startswith("裁决:"):
-                    trigger = u_id.split("裁决:", 1)[1]
-                    if trigger.startswith("认不出:"):
-                        if u_id not in folded.unrecognized_ruling_units:
-                            folded.unrecognized_ruling_units.append(u_id)
-                    else:
-                        prob_pid = _problem_pid_from_ruling_trigger(folded, trigger)
-                        if prob_pid is not None:
-                            lst = folded.ruling_units_by_problem.setdefault(prob_pid, [])
-                            if u_id not in lst:
-                                lst.append(u_id)
-                        else:
-                            parent = _ruling_unit_parent(folded, u_id)
-                            if parent is not None:
-                                lst = folded.ruling_units_by_parent.setdefault(parent, [])
-                                if u_id not in lst:
-                                    lst.append(u_id)
+                _register_ruling_unit(u_id)
                 if not ua.late_delivery and rec.get("outcome") == "问题分诊" and isinstance(rec.get("triage"), dict):
                     problem_events.append(((cid, 0), "ruling_triage", (idx, rec)))
         elif kind == "patrol":
@@ -739,29 +655,17 @@ def _fold_clean_records(
                             node_n, dkey = m_dr.group(1), m_dr.group(2)
                             target_d = folded.by_key.get(dkey) or folded.design
                             if target_d is not None:
-                                if node_n == "需求设计":
-                                    folded.confirmed_design_hash = _design_hash_of(target_d)
-                                else:
-                                    folded.confirmed_te_hash = _te_hash_of(target_d)
-                                folded.design_baseline_established = True
-                                folded.design_confirmed_at_idx = idx
+                                _lock_confirmed_design(node_n, target_d, idx)
                         elif rkey.startswith("ask:需求设计:2#") and folded.design is not None:
-                            folded.confirmed_design_hash = _design_hash_of(folded.design)
-                            folded.design_baseline_established = True
-                            folded.design_confirmed_at_idx = idx
+                            _lock_confirmed_design("需求设计", folded.design, idx)
                         elif rkey.startswith("ask:测试期望:2#") and folded.design is not None:
-                            folded.confirmed_te_hash = _te_hash_of(folded.design)
-                            folded.design_baseline_established = True
-                            folded.design_confirmed_at_idx = idx
+                            _lock_confirmed_design("测试期望", folded.design, idx)
                         else:
                             m_ent = ENTRY_ASK_RE.match(rkey)
                             if m_ent and "2" not in plan_sids_now and first_deliv_now is not None:
                                 if m_ent.group(1) in _entry_stage_group(first_deliv_now, eff_plan_now):
                                     if not folded.design_baseline_established and folded.design is not None:
-                                        folded.confirmed_design_hash = _design_hash_of(folded.design)
-                                        folded.confirmed_te_hash = _te_hash_of(folded.design)
-                                        folded.design_baseline_established = True
-                                        folded.design_confirmed_at_idx = idx
+                                        _lock_confirmed_design("both", folded.design, idx)
 
             if rec.get("by") == "偏好" and key.startswith("confirm:自动:"):
                 m_mac = MERGE_AUTO_CONFIRM_KEY_RE.match(key)
@@ -775,12 +679,7 @@ def _fold_clean_records(
                     node_n, dkey = m_dra.group(1), m_dra.group(2)
                     target_d = folded.by_key.get(dkey) or folded.design
                     if target_d is not None and rec.get("decision") == "同意":
-                        if node_n == "需求设计":
-                            folded.confirmed_design_hash = _design_hash_of(target_d)
-                        else:
-                            folded.confirmed_te_hash = _te_hash_of(target_d)
-                        folded.design_baseline_established = True
-                        folded.design_confirmed_at_idx = idx
+                        _lock_confirmed_design(node_n, target_d, idx)
                 else:
                     rest = key.split("confirm:自动:", 1)[1]
                     if ":" in rest:
@@ -788,23 +687,14 @@ def _fold_clean_records(
                         if target_part.startswith("ask:入口:"):
                             if node_name == "确认开工" and "2" not in plan_sids_now and rec.get("decision") == "同意":
                                 if not folded.design_baseline_established and folded.design is not None:
-                                    folded.confirmed_design_hash = _design_hash_of(folded.design)
-                                    folded.confirmed_te_hash = _te_hash_of(folded.design)
-                                    folded.design_baseline_established = True
-                                    folded.design_confirmed_at_idx = idx
+                                    _lock_confirmed_design("both", folded.design, idx)
                         elif "#" in target_part:
                             u_part, a_part = target_part.rsplit("#", 1)
                             if a_part.isdigit():
                                 _ensure_attempt(u_part, int(a_part), idx).auto_confirms[node_name] = rec
                                 if u_part == "2" and rec.get("decision") == "同意" and folded.design is not None:
-                                    if node_name == "需求设计":
-                                        folded.confirmed_design_hash = _design_hash_of(folded.design)
-                                        folded.design_baseline_established = True
-                                        folded.design_confirmed_at_idx = idx
-                                    elif node_name == "测试期望":
-                                        folded.confirmed_te_hash = _te_hash_of(folded.design)
-                                        folded.design_baseline_established = True
-                                        folded.design_confirmed_at_idx = idx
+                                    if node_name in {"需求设计", "测试期望"}:
+                                        _lock_confirmed_design(node_name, folded.design, idx)
 
     # R5-H4: Ignore any bundled design/reviews/problems from late_delivery attempts
     if late_delivery_attempts:
@@ -823,170 +713,11 @@ def _fold_clean_records(
                 and (ev[2][1].get("stage") or "", ev[2][1].get("attempt")) in late_delivery_attempts
             )
         ]
-        valid_designs = [
-            drec
-            for _, drec in design_records_seen
-            if not (
-                drec.get("by") == "阶段"
-                and (drec.get("stage") or "", drec.get("attempt")) in late_delivery_attempts
-            )
-        ]
-        folded.design = valid_designs[-1] if valid_designs else None
+        _refresh_latest_valid_design()
 
-    # Pass 4a: I3 fold-time validation of ruling outcomes against "裁决能交什么"
     if as_of_max_cid is None:
-        for rec in folded.records:
-            if rec["kind"] != "ruling":
-                continue
-            ru_id = rec.get("stage") or ""
-            if not ru_id.startswith("裁决:"):
-                continue
-            policy = ruling_policy_for_unit(folded, ru_id)
-            outcome = rec.get("outcome")
-            r_cid = folded.comment_id_by_key.get(rec["key"], -1)
-            r_url = folded.comment_url_by_key.get(rec["key"], "")
-            if outcome not in policy["allowed_outcomes"]:
-                folded.corrupted.append(
-                    CorruptedRecord(
-                        comment_id=r_cid,
-                        url=r_url,
-                        error=f"裁决越权（I3）：{ru_id} 只允许 {sorted(policy['allowed_outcomes'])}，收到 {outcome!r}",
-                    )
-                )
-            elif outcome == "问题分诊":
-                triage = rec.get("triage") or {}
-                tpid = policy["target_pid"]
-                if not isinstance(triage, dict) or (tpid and tpid not in triage):
-                    folded.corrupted.append(
-                        CorruptedRecord(
-                            comment_id=r_cid,
-                            url=r_url,
-                            error=f"裁决问题分诊（I3）未覆盖触发问题 {tpid!r}",
-                        )
-                    )
-                elif any(v not in VALID_RULING_TRIAGE_VALUES for v in triage.values()):
-                    folded.corrupted.append(
-                        CorruptedRecord(
-                            comment_id=r_cid,
-                            url=r_url,
-                            error=f"裁决问题分诊（I3）包含非法分诊值：{triage}",
-                        )
-                    )
-
-    # Pass 4b: Chronological replay of problem events + done fix batches (3.修-B<k>, R4-S2 & I7)
-    for uid in sorted(folded.unit_attempts.keys()):
-        if not is_fix_batch_unit(uid):
-            continue
-        att = folded.effective_latest_attempt(uid)
-        if att is None:
-            continue
-        done_ord = _attempt_done_order(folded, uid, att)
-        if done_ord is None:
-            continue
-        fixes = (att.receipt or {}).get("fixes") or {}
-        receipt_key = att.receipt["key"] if att.receipt else ""
-        if fixes:
-            problem_events.append((done_ord, "batch_done", (uid, receipt_key, fixes)))
-
-    problem_events.sort(key=lambda item: item[0])
-    stage4_cutoff = folded.redo_cutoff.get("4", -1)
-    for ev_ord, ev_kind, payload in problem_events:
-        if ev_kind == "problem":
-            p_idx, rec = payload
-            if stage4_cutoff >= 0 and p_idx <= stage4_cutoff:
-                continue
-            pid = rec["pid"]
-            prev = folded.problems.get(pid)
-            marked_todo_idx = (
-                p_idx
-                if (rec["triage"] == "修" and rec["state"] == "待修")
-                else (prev.last_marked_todo_idx if prev else -1)
-            )
-            marked_todo_order = (
-                ev_ord
-                if (rec["triage"] == "修" and rec["state"] == "待修")
-                else (prev.last_marked_todo_order if prev else (-1, 0))
-            )
-            triage_change_idx = prev.last_triage_change_idx if prev else -1
-            triage_change_order = prev.last_triage_change_order if prev else (-1, 0)
-            streak = prev.unfixed_streak if prev else 0
-            streak_rec = prev.unfixed_trigger_receipt if prev else None
-            if prev is not None and prev.triage != rec["triage"]:
-                triage_change_idx = p_idx
-                triage_change_order = ev_ord
-                streak = 0
-                streak_rec = None
-            repro = rec.get("repro") or (prev.repro if prev else "")
-            folded.problems[pid] = FoldedProblem(
-                pid=pid,
-                latest_record=rec,
-                triage=rec["triage"],
-                state=rec["state"],
-                baseline=rec["baseline"],
-                repro=repro,
-                last_marked_todo_idx=marked_todo_idx,
-                last_marked_todo_order=marked_todo_order,
-                last_triage_change_idx=triage_change_idx,
-                last_triage_change_order=triage_change_order,
-                unfixed_streak=streak,
-                unfixed_trigger_receipt=streak_rec,
-            )
-        elif ev_kind == "ruling_triage":
-            r_idx, rec = payload
-            if stage4_cutoff >= 0 and r_idx <= stage4_cutoff:
-                continue
-            for pid, new_triage in (rec.get("triage") or {}).items():
-                if pid in folded.problems and new_triage in VALID_RULING_TRIAGE_VALUES:
-                    fp = folded.problems[pid]
-                    if fp.triage != new_triage or fp.unfixed_streak >= 2:
-                        fp.last_triage_change_idx = r_idx
-                        fp.last_triage_change_order = ev_ord
-                    fp.triage = new_triage
-                    fp.unfixed_streak = 0
-                    fp.unfixed_trigger_receipt = None
-                    if new_triage == "不修":
-                        fp.state = "关闭"
-                    elif new_triage == "修":
-                        fp.state = "待修"
-                        fp.last_marked_todo_idx = r_idx
-                        fp.last_marked_todo_order = ev_ord
-        elif ev_kind == "confirm_triage":
-            c_idx, pid, choice, rec = payload
-            if stage4_cutoff >= 0 and c_idx <= stage4_cutoff:
-                continue
-            if pid in folded.problems:
-                fp = folded.problems[pid]
-                if choice in {"改为修", "修"}:
-                    fp.triage = "修"
-                    fp.state = "待修"
-                    fp.unfixed_streak = 0
-                    fp.unfixed_trigger_receipt = None
-                    fp.last_marked_todo_idx = c_idx
-                    fp.last_marked_todo_order = ev_ord
-                    fp.last_triage_change_idx = c_idx
-                    fp.last_triage_change_order = ev_ord
-                elif choice == "不修":
-                    fp.triage = "不修"
-                    fp.state = "关闭"
-                    fp.unfixed_streak = 0
-                    fp.unfixed_trigger_receipt = None
-                    fp.last_triage_change_idx = c_idx
-                    fp.last_triage_change_order = ev_ord
-        elif ev_kind == "batch_done":
-            uid, receipt_key, fixes = payload
-            for pid, fix_val in fixes.items():
-                fp = folded.problems.get(pid)
-                if fp is None:
-                    continue
-                if fix_val == "修好":
-                    if fp.triage == "修" and fp.state == "待修":
-                        fp.state = "已修"
-                    fp.unfixed_streak = 0
-                    fp.unfixed_trigger_receipt = None
-                elif fix_val == "没修好":
-                    if fp.triage == "修" and fp.state == "待修":
-                        fp.unfixed_streak += 1
-                        fp.unfixed_trigger_receipt = receipt_key
+        _validate_pass4a_rulings(folded)
+    _replay_pass4b_problems(folded, problem_events)
 
     folded.merge_evidence_errors = collect_merge_evidence_errors(folded)
     return folded
