@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -19,6 +20,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 from xxn_lite_loop.action_recheck import fold_issue_for_command  # noqa: E402
 from xxn_lite_loop.forge import ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.forge_factory import MultiRepoForge, RepoTargetConfig  # noqa: E402
+from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.retro_apply import (  # noqa: E402
     apply_retro_plan,
@@ -37,6 +39,7 @@ from xxn_lite_loop.retro_redact import (  # noqa: E402
 )
 from xxn_lite_loop.schema import ValidationError, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore, WriteLogCorruptedError  # noqa: E402
 from xxn_lite_loop.write_ops import CommitStageError  # noqa: E402
 
 
@@ -368,7 +371,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "destination": "工程",
                 "delivery_mode": "branch_pr",
                 "proposal": "补充单测脚本",
-                "target": {"forge_kind": "fake", "host": "fake.local", "repo": "team/api", "target_branch": "feat/add-tests"},
+                "target": {"forge_kind": " FAKE ", "host": " FaKe.Local ", "repo": "team/api", "target_branch": "feat/add-tests"},
                 "title": "补单测",
                 "body": "详情",
             }
@@ -480,6 +483,28 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             bpr_doc = json.loads(Path(by_id["R-BPR"]["bundle_path"]).read_text(encoding="utf-8"))
             self.assertEqual(bpr_doc["forge_kind"], "fake")
             self.assertEqual(bpr_doc["host"], "fake.local")
+            for adapter, kind, supplied_host, expected_host in (
+                (GitHubForge(host="github.com", base_env={}), "github", " API.GitHub.COM ", "github.com"),
+                (GitLabForge(host="gitlab.corp.local", base_env={}), "gitlab", " GitLab.Corp.Local ", "gitlab.corp.local"),
+            ):
+                with self.subTest(kind=kind):
+                    item_real_bpr = dict(item_bpr, target={
+                        "forge_kind": kind.upper(), "host": supplied_host,
+                        "repo": " team/api ", "target_branch": " feat/add-tests ",
+                    })
+                    p_real, a_real = self._make_plan_and_approval(
+                        ref, [item_real_bpr], [{"id": "R-BPR", "approved": True, "explicit_direct_edit_approved": True}]
+                    )
+                    with mock.patch.object(adapter, "create_issue") as create_issue:
+                        real_res = apply_retro_plan(
+                            p_real, a_real, forge=adapter, config=cfg, cwd=str(partner_root), env=env_partner,
+                        )
+                    create_issue.assert_not_called()
+                    doc = json.loads(Path(real_res["results"][0]["bundle_path"]).read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        (doc["forge_kind"], doc["host"], doc["repo"], doc["target_branch"]),
+                        (kind, expected_host, "team/api", "feat/add-tests"),
+                    )
             self.assertEqual(by_id["R-LOOP"]["execution_status"], "prepared_bundle")
             fork_doc = json.loads(Path(by_id["R-LOOP"]["bundle_path"]).read_text(encoding="utf-8"))
             self.assertNotIn("audit_map", fork_doc)
@@ -582,6 +607,58 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             gl.create_issue.assert_not_called()
             self.assertEqual(res["results"][0]["execution_status"], "applied")
 
+    def test_loop_source_host_matches_direct_and_default_read_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = FakeForge(root / "source.json")
+            ref = _seed_source_issue(source, "corp/app", "内部改造", "业务群", "app.corp.local")
+            home = root / "loop-home"
+            env = {k: v for k, v in os.environ.items() if k != "XXN_LOOP_SESSION_ROOT"}
+            env["XXN_LOOP_HOME"] = str(home)
+            item = {
+                "id": "R-HOST",
+                "metric_evidence": "noncompliance=1",
+                "root_cause_category": "Loop 本身",
+                "fix_layer": "文档/提示词",
+                "why_not_hardened": "语义指引",
+                "destination": "Loop",
+                "delivery_mode": "issue",
+                "proposal": "补充说明",
+                "target": {"forge_kind": "github", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop"},
+                "outbound_title": "通用建议",
+                "outbound_body": "已脱敏的正文。",
+            }
+            plan, approval = self._make_plan_and_approval(ref, [item], [{
+                "id": "R-HOST", "approved": True, "user_reviewed_redacted": True,
+                "reviewed_redacted_sha256": compute_outbound_envelope_sha256(item, [ref]),
+            }])
+            wrong_dir = _init_git_repo(root / "wrong", "corp/app", host="unrelated.example.net")
+            for adapter, good_host in (
+                (GitHubForge(host="GitHub.COM", base_env={}), "API.GitHub.COM"),
+                (GitLabForge(host="GitLab.Corp.Local", base_env={}), "gitlab.corp.local"),
+            ):
+                good_dir = _init_git_repo(root / type(adapter).__name__, "corp/app", host=good_host)
+                fallback = MultiRepoForge(
+                    main_repo="corp/main", default_adapter=adapter, repo_adapters={}, repo_targets={},
+                )
+                for forge in (adapter, fallback):
+                    with self.subTest(adapter=type(adapter).__name__, routed=forge is fallback):
+                        loop_factory = mock.Mock()
+                        kwargs = {
+                            "forge": forge, "config": {"owner": "alice"}, "cwd": str(root), "env": env,
+                            "cli_issues": [ref],
+                            "loop_forge_factory": loop_factory, "dry_run": True,
+                        }
+                        with mock.patch.object(adapter, "get_issue", wraps=source.get_issue) as get_issue:
+                            with self.assertRaisesRegex(ValidationError, "仓名/主机不匹配"):
+                                apply_retro_plan(plan, approval, repo_dirs={"corp/app": wrong_dir}, **kwargs)
+                            get_issue.assert_called_once_with(ref)
+                            loop_factory.assert_not_called()
+                            result = apply_retro_plan(plan, approval, repo_dirs={"corp/app": good_dir}, **kwargs)
+                            self.assertTrue(result["preflight_ok"])
+                        loop_factory.assert_called_once_with("github", "github.com")
+                        loop_factory.return_value.create_issue.assert_not_called()
+
     def test_loop_five_locks_envelope_tamper_missing_repo_dir_counterexample_leak_and_symlink_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -656,7 +733,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     cli_issues=[ref], repo_dirs={"team/api": repo_a},
                 )
 
-            # 4) Missing source repo in repo_dirs mapping OR omitted cli_issues / list repo_dirs -> fail-closed
+            # 4) Directory coverage and input shapes are checked before outbound delivery.
             p4, a4 = self._make_plan_and_approval(
                 ref, [base_loop],
                 [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": orig_env_sha}],
@@ -666,16 +743,28 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     p4, a4, forge=forge, config=cfg, cwd=str(partner_root), env=env,
                     cli_issues=[ref], repo_dirs={"other/repo": repo_a},
                 )
-            with self.assertRaises(ValidationError):
-                apply_retro_plan(
-                    p4, a4, forge=forge, config=cfg, cwd=str(partner_root), env=env,
-                    cli_issues=[ref], repo_dirs=[repo_a],
-                )
-            with self.assertRaises(ValidationError):
-                apply_retro_plan(
-                    p4, a4, forge=forge, config=cfg, cwd=str(partner_root), env=env,
-                    cli_issues=None, repo_dirs={"team/api": repo_a},
-                )
+            valid_dirs = {"team/api": repo_a}
+            with mock.patch.object(forge, "get_issue", wraps=forge.get_issue) as get_issue:
+                for bad_issues in (None, [], ref, ref.encode(), {ref: True}, [[ref]], [42], [ref, " "], ["team/api#2"]):
+                    with self.subTest(cli_issues=bad_issues), self.assertRaisesRegex(ValidationError, "--issue"):
+                        apply_retro_plan(
+                            p4, a4, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                            cli_issues=bad_issues, repo_dirs=valid_dirs,
+                        )
+                for bad_dirs in (None, [repo_a], {**valid_dirs, 1: repo_a}, {" ": repo_a}, {"team/api": " "}, {"team/api": 42}):
+                    with self.subTest(repo_dirs=bad_dirs), self.assertRaisesRegex(ValidationError, "repo_dirs|本地目录映射"):
+                        apply_retro_plan(
+                            p4, a4, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                            cli_issues=[ref], repo_dirs=bad_dirs,
+                        )
+                get_issue.assert_not_called()
+            for issue_container in ([f" {ref} ", ref], (ref,), {ref}, frozenset({ref})):
+                with self.subTest(cli_issues=issue_container):
+                    result = apply_retro_plan(
+                        p4, a4, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                        cli_issues=issue_container, repo_dirs=valid_dirs, dry_run=True,
+                    )
+                    self.assertTrue(result["preflight_ok"])
 
             # 5) fork_repo == loop_repo, head_branch == main, OR gitlab forge_kind on fork_pr -> rejected
             for bad_tgt in (
@@ -834,12 +923,15 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "title": "新需求",
                 "body": "---\nrepos: []\n---\n正文内容",
             }
-            p_b5, a_b5 = self._make_plan_and_approval(
-                ref, [item_hints, item_bad_new], [{"id": "R-HINTS", "approved": True}, {"id": "R-BAD-NEW", "approved": True}]
-            )
-            with self.assertRaises(ValidationError):
-                apply_retro_plan(p_b5, a_b5, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner)
-            self.assertFalse((home / "hints.md").exists())
+            for newline in ("\n", "\r\n", "\r"):
+                with self.subTest(newline=newline):
+                    bad_new = dict(item_bad_new, body=item_bad_new["body"].replace("\n", newline))
+                    p_b5, a_b5 = self._make_plan_and_approval(
+                        ref, [item_hints, bad_new], [{"id": "R-HINTS", "approved": True}, {"id": "R-BAD-NEW", "approved": True}]
+                    )
+                    with self.assertRaises(ValidationError):
+                        apply_retro_plan(p_b5, a_b5, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner)
+                    self.assertFalse((home / "hints.md").exists())
 
             # Partner session cd'd outside cannot pass new_loop_demand preflight either
             item_ok_new = dict(item_bad_new, body="合法需求正文")
@@ -860,7 +952,6 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
 
             # R1-B1 (MultiRepoForge): unowned cross-repo MUST fail preflight with ForgeAuthError; owned cross-repo uses sub-repo owner
             from xxn_lite_loop.forge import ForgeAuthError
-            from xxn_lite_loop.forge_github import GitHubForge
             from xxn_lite_loop.retro_apply import _resolve_independent_loop_forge
 
             gl_main = GitLabForge(host="gitlab.corp.local", pinned_token="tok", runner=mock.MagicMock(), base_env={})
@@ -957,12 +1048,27 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             long_cols = ",\n  ".join(f"col_{i:02d}" for i in range(40))
             for leaky in (
                 'SELECT id FROM "订单表"',
+                "SELECT 'a;b' FROM orders",
+                'SELECT "a;b" FROM "订单表"',
+                "SELECT 'a'';b'\nFROM orders",
+                'SELECT "a"";b"\nFROM orders',
                 f"SELECT\n  {long_cols}\nFROM public.orders\nWHERE active = true",
             ):
                 with self.subTest(leaky=leaky[:28]):
                     res = verify_redacted_for_outbound(leaky, vocab_empty)
                     self.assertFalse(res.ok)
                     self.assertTrue(any(v["rule"] == "code_block_not_redacted" for v in res.violations))
+            for clean in (
+                "SELECT 'from example';",
+                "SELECT " + "sample, " * 6250,
+                "SELECT '" + "a;''b" * 10000,
+                "SELECT " * 7143,
+            ):
+                with self.subTest(clean_prefix=clean[:28], size=len(clean)):
+                    self.assertTrue(verify_redacted_for_outbound(clean, vocab_empty).ok)
+            self.assertFalse(verify_redacted_for_outbound(
+                "SELECT 'from example'; SELECT 'a;b' FROM orders", vocab_empty,
+            ).ok)
 
             # R2-Notes: `(?=example)` zero-width regex & dangling `.xxn-loop` dir symlink MUST fail closed
             with self.assertRaises(ValidationError):
@@ -1008,7 +1114,6 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 validate_out_dir_path(regular_file / "child", cwd=str(partner_root), env=env_partner)
 
             # R2-B7: `api.github.com` host alias MUST normalize to `github.com` & strip GH_ENTERPRISE_TOKEN
-            from xxn_lite_loop.forge_github import GitHubForge
             from xxn_lite_loop.retro_apply import _resolve_independent_loop_forge
 
             gl_main = GitLabForge(host="gitlab.corp.local", pinned_token="tok", runner=mock.MagicMock(), base_env={})
@@ -1024,9 +1129,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
 
             # R2-B1/B5 + Q1: (a) env-scoped corrupted write_log fails dry_run & before hints.md;
             # (b) mismatched XXN_LOOP_SESSION_ROOT fails dry_run & before hints.md;
-            # (c) cross-repo new_loop_demand with different sub-repo owner uses sub_owner for both issue & intake
-            from xxn_lite_loop.write_log import WriteLogCorruptedError
-
+            # (c) a different sub-repo owner is accepted only for ordinary engineering issues.
             item_hints = {
                 "id": "R-H",
                 "metric_evidence": "reopen=1",
@@ -1061,8 +1164,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             corrupt_partner.mkdir(parents=True)
             (home_corrupt / "write-log.jsonl").write_text("{corrupt json\n{\"v\": 1}\n", encoding="utf-8")
             env_corrupt = {**os.environ, "XXN_LOOP_HOME": str(home_corrupt), "XXN_LOOP_SESSION_ROOT": str(corrupt_partner)}
-            # Use a GitHubForge-like wrapper or non-FakeForge store? Wait: FakeForge write-log is next to store.json;
-            # verify using real-style forge without local_fallback_dir so resolve_write_log_store reads XXN_LOOP_HOME!
+            # A real adapter resolves the default log through XXN_LOOP_HOME.
             gh_fake = GitHubForge(host="github.com", pinned_token="tok", runner=mock.MagicMock(), base_env={})
             item_new_gh = dict(item_new, target={"forge_kind": "github", "host": "github.com", "repo": "team/api"})
             p_wlg, a_wlg = self._make_plan_and_approval(
@@ -1082,7 +1184,37 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 apply_retro_plan(p_wl, a_wl, forge=forge, config=cfg, cwd=str(partner_root), env=env_sr_mismatch)
             self.assertFalse((home / "hints.md").exists())
 
-            # (c) Cross-repo new_loop_demand with different sub-repo owner (`sub_owner` vs `alice`)
+            # Both preflight and cmd_new resolve relative paths from the explicit workdir.
+            rel_log = Path("relative-write.jsonl")
+            (partner_root / rel_log).write_text("{corrupt json\n{\"v\": 1}\n", encoding="utf-8")
+            with chdir(outside), mock.patch.object(forge, "create_issue", wraps=forge.create_issue) as create_issue:
+                for dry_run in (True, False):
+                    with self.subTest(dry_run=dry_run), self.assertRaises(WriteLogCorruptedError):
+                        apply_retro_plan(
+                            p_wl, a_wl, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                            write_log=JsonlWriteLogStore(path=rel_log), dry_run=dry_run,
+                        )
+                    self.assertEqual(Path.cwd(), outside.resolve())
+                create_issue.assert_not_called()
+            self.assertFalse((outside / rel_log).exists())
+            self.assertFalse((home / "hints.md").exists())
+            (partner_root / rel_log).unlink()
+
+            missing_dir = partner_root / "missing"
+            regular_path = partner_root / "regular-file"
+            regular_path.touch()
+            with mock.patch.object(forge, "create_issue") as create_issue:
+                for bad_cwd in (missing_dir, regular_path):
+                    for dry_run in (True, False):
+                        with self.subTest(cwd=bad_cwd, dry_run=dry_run):
+                            with self.assertRaisesRegex(ValidationError, "不存在或不是目录"):
+                                apply_retro_plan(
+                                    p_wl, a_wl, forge=forge, config=cfg, cwd=str(bad_cwd), env=env_partner, dry_run=dry_run,
+                                )
+                create_issue.assert_not_called()
+            self.assertFalse((home / "hints.md").exists())
+
+            # (c) Keep cross-owner sub-repos in a same-owner ledger item's intake repos.
             sub_store = FakeForge(root / "sub-store.json")
             gh_sub_new = GitHubForge(host="ghe.corp.local", pinned_token="tok2", runner=mock.MagicMock(), base_env={})
             gh_sub_new.create_issue = mock.MagicMock(side_effect=sub_store.create_issue)
@@ -1100,16 +1232,43 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 },
             )
             item_new_sub = dict(item_new, target={"forge_kind": "github", "host": "ghe.corp.local", "repo": " sub/svc "})
-            p_ns, a_ns = self._make_plan_and_approval("corp/app#1", [item_new_sub], [{"id": "R-N", "approved": True}])
+            p_ns, a_ns = self._make_plan_and_approval(
+                "corp/app#1", [item_hints, item_new_sub], [{"id": "R-H", "approved": True}, {"id": "R-N", "approved": True}],
+            )
             sub_cfg = {"owner": "alice", "repos": ["corp/app", "sub/svc"]}
-            res_ns = apply_retro_plan(p_ns, a_ns, forge=multi_sub, config=sub_cfg, cwd=str(partner_root), env=env_partner)
-            self.assertEqual(res_ns["results"][0]["execution_status"], "applied")
-            # Verify both create_issue assignee and intake author used sub_owner and stripped repo name
-            _, ci_kwargs = gh_sub_new.create_issue.call_args
-            self.assertEqual(gh_sub_new.create_issue.call_args[0][0], "sub/svc")
-            self.assertEqual(gh_sub_new.create_issue.call_args[0][3], "sub_owner")
-            _, ac_kwargs = gh_sub_new.add_comment.call_args
-            self.assertEqual(ac_kwargs["author"], "sub_owner")
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run), self.assertRaisesRegex(ValidationError, "owner=.*frontmatter.*repos"):
+                    apply_retro_plan(
+                        p_ns, a_ns, forge=multi_sub, config=sub_cfg, cwd=str(partner_root), env=env_partner, dry_run=dry_run,
+                    )
+            self.assertFalse((home / "hints.md").exists())
+            gh_sub_new.create_issue.assert_not_called()
+            gh_sub_new.add_comment.assert_not_called()
+            gh_sub_new.update_issue.assert_not_called()
+
+            ordinary_issue = dict(item_new_sub, delivery_mode="issue")
+            p_ord, a_ord = self._make_plan_and_approval("corp/app#1", [ordinary_issue], [{"id": "R-N", "approved": True}])
+            res_ord = apply_retro_plan(p_ord, a_ord, forge=multi_sub, config=sub_cfg, cwd=str(partner_root), env=env_partner)
+            self.assertEqual(res_ord["results"][0]["execution_status"], "applied")
+            gh_sub_new.create_issue.assert_called_once_with("sub/svc", "新需求", "需求正文", "sub_owner", labels=[])
+            gh_sub_new.add_comment.assert_not_called()
+
+            item_new_main = dict(item_new, body="---\nrepos: [team/api, sub/svc]\n---\n需求正文")
+            p_main, a_main = self._make_plan_and_approval(ref, [item_new_main], [{"id": "R-N", "approved": True}])
+            with chdir(outside):
+                for dry_run in (True, False):
+                    res_main = apply_retro_plan(
+                        p_main, a_main, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                        write_log=JsonlWriteLogStore(path=rel_log), dry_run=dry_run,
+                    )
+                    self.assertEqual(Path.cwd(), outside.resolve())
+            self.assertTrue((partner_root / rel_log).is_file())
+            self.assertFalse((outside / rel_log).exists())
+            created = forge.get_issue(res_main["results"][0]["issue"])
+            self.assertEqual(created["assignee"], "alice")
+            intake = fold_issue_for_command(created, "alice", forge=forge).intake
+            self.assertIsNotNone(intake)
+            self.assertEqual(intake["repos"], ["team/api", "sub/svc"])
 
             # R2-B2 + Q2 + Q5/Q6: wrong/non-git repo_dir rejected; relative repo_dir resolved against `cwd`;
             # padded fork_repo & head_branch normalized in written bundle

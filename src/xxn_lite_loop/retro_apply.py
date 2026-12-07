@@ -18,9 +18,9 @@ import os
 import re
 import subprocess
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .action_recheck import fold_issue_for_command
 from .commands_partner import cmd_new
@@ -214,16 +214,20 @@ def _allowed_business_repos(config: Mapping[str, Any], source_issues: Sequence[s
     return allowed
 
 
+def _normalized_forge_host(kind: str, host: str) -> str:
+    return (_normalize_github_cli_host(host) if kind == "github" else host.strip()).lower()
+
+
 def _verify_engineering_forge_routing(
     forge: Any,
     target: Mapping[str, Any],
     *,
     config: Mapping[str, Any],
     source_issues: Sequence[str],
-) -> None:
+) -> tuple[str, str, str]:
     """Bind engineering target strictly to configured business repos and router write guards (never bypass MultiRepoForge)."""
     fk = str(target.get("forge_kind") or "").strip().lower()
-    host = str(target.get("host") or "").strip().lower()
+    host = _normalized_forge_host(fk, str(target.get("host") or ""))
     repo = str(target.get("repo") or "").strip()
 
     allowed_repos = _allowed_business_repos(config, source_issues)
@@ -237,7 +241,7 @@ def _verify_engineering_forge_routing(
     if isinstance(forge, FakeForge):
         if fk != "fake":
             raise ValidationError(f"当前运行在 FakeForge，禁止对目标 forge_kind={fk!r} 写入")
-        return
+        return fk, host, repo
     if fk == "fake":
         raise ValidationError("审批目标为 fake 平台，但当前未运行在 FakeForge，拒绝写入")
 
@@ -261,9 +265,10 @@ def _verify_engineering_forge_routing(
         raise ValidationError(f"不支持的工程去向 forge_kind={fk!r}")
 
     client = getattr(adapter, "_client", None)
-    actual_host = str(getattr(client, "host", "") or "").strip().lower()
-    if actual_host and host and actual_host != host:
+    actual_host = _normalized_forge_host(fk, str(getattr(client, "host", "") or ""))
+    if actual_host != host:
         raise ValidationError(f"目标仓 {repo!r} 审批主机 {host!r} 与适配器主机 {actual_host!r} 不一致，拒绝写入")
+    return fk, host, repo
 
 
 def _resolve_repo_owner(forge: Any, repo: str, config: Mapping[str, Any]) -> str:
@@ -360,6 +365,38 @@ def _validate_engineering_issue_labels(raw_labels: Any, item_id: str) -> list[st
     return cleaned
 
 
+def _validate_new_loop_demand_intake(body: str, repo: str, owner: str) -> None:
+    # Match universal newline handling when cmd_new reads the temporary Markdown file.
+    meta, _ = parse_markdown_frontmatter(body.replace("\r\n", "\n").replace("\r", "\n"))
+    if "by" in meta:
+        raise ValidationError("工程 new_loop_demand 正文 frontmatter 不允许手动填写 by（I5）")
+    validate_record(
+        {
+            "v": 1, "kind": "intake", "key": meta.get("key") or "intake",
+            "by": "搭档", "stage": "", "refs": [], "at": now_iso(),
+            "owner": meta.get("owner", owner), "source": meta.get("source", "用户"),
+            "repos": meta.get("repos", [repo]),
+            "brought": meta.get(
+                "brought", {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            ),
+        },
+        f"新建需求 {repo}",
+    )
+
+
+@contextmanager
+def _new_loop_demand_workdir(cwd: str | None, env: Mapping[str, str] | None) -> Iterator[None]:
+    prev_cwd = os.getcwd()
+    with _patched_env(env):
+        try:
+            if cwd is not None:
+                os.chdir(cwd)
+            yield
+        finally:
+            if cwd is not None:
+                os.chdir(prev_cwd)
+
+
 def _preflight_engineering_item(
     item: Mapping[str, Any],
     approval_entry: Mapping[str, Any],
@@ -378,9 +415,6 @@ def _preflight_engineering_item(
     iid = str(item["id"])
     mode = str(item["delivery_mode"])
     target = item["target"]
-    repo = str(target.get("repo") or "").strip()
-    fk = str(target.get("forge_kind") or "").strip().lower()
-    host = str(target.get("host") or "").strip()
 
     if mode == "issue":
         title = str(item.get("title") or "").strip()
@@ -388,7 +422,7 @@ def _preflight_engineering_item(
         if not title or not body:
             raise ValidationError(f"工程 issue 项 {iid!r} 必须提供非空 title 与 body")
         labels = _validate_engineering_issue_labels(item.get("labels"), iid)
-        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
+        _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         return {
             "repo": repo,
             "owner": _resolve_repo_owner(forge, repo, config),
@@ -406,39 +440,26 @@ def _preflight_engineering_item(
         body = str(item.get("body") or "").strip()
         if not title or not body:
             raise ValidationError(f"工程 new_loop_demand 项 {iid!r} 必须提供非空 title 与 body")
-        meta, _ = parse_markdown_frontmatter(body)
-        if "by" in meta:
-            raise ValidationError("工程 new_loop_demand 正文 frontmatter 不允许手动填写 by（I5）")
-        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
-        effective_owner = _resolve_repo_owner(forge, repo, config)
-        effective_config = {**config, "owner": effective_owner}
-        intake_fields = {
-            "v": 1,
-            "kind": "intake",
-            "key": meta.get("key") or "intake",
-            "by": "搭档",
-            "stage": "",
-            "refs": [],
-            "at": now_iso(),
-            "owner": meta.get("owner", effective_owner),
-            "source": meta.get("source", "用户"),
-            "repos": meta.get("repos", [repo]),
-            "brought": meta.get(
-                "brought",
-                {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-            ),
-        }
-        validate_record(dict(intake_fields), f"新建需求 {repo}")
         eff_cwd = os.getcwd() if cwd is None else cwd
-        with _patched_env(env):
-            cwd_ctx = _require_workdir_ctx(eff_cwd)
+        if not Path(eff_cwd).is_dir():
+            raise ValidationError(f"工程 new_loop_demand 项 {iid!r} 的工作目录 {eff_cwd!r} 不存在或不是目录")
+        _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
+        effective_owner = _resolve_repo_owner(forge, repo, config)
+        main_owner = str(config.get("owner") or "").strip()
+        if effective_owner != main_owner:
+            raise ValidationError(
+                f"新 Loop 需求台账单须建在与主配置 owner={main_owner!r} 一致的仓库，"
+                f"请将跨 owner 子仓 {repo!r} 写入正文 frontmatter 的 repos 列表"
+            )
+        _validate_new_loop_demand_intake(body, repo, main_owner)
+        with _new_loop_demand_workdir(cwd, env):
+            cwd_ctx = _require_workdir_ctx(os.getcwd())
             if cwd_ctx.role != "搭档":
                 raise ValidationError(
                     f"工程 new_loop_demand 项 {iid!r} 要求当前工作目录位于搭档角色目录内（I5），收到：{cwd_ctx.role!r}"
                 )
-            wl_store = resolve_write_log_store(write_log, forge=forge)
-            wl_store.verify_writable()
-        return {"repo": repo, "title": title, "body": body, "effective_config": effective_config}
+            resolve_write_log_store(write_log, forge=forge).verify_writable()
+        return {"repo": repo, "title": title, "body": body, "effective_config": {**config, "owner": main_owner}}
 
     if mode == "branch_pr":
         stem = _safe_bundle_stem(iid)
@@ -446,12 +467,12 @@ def _preflight_engineering_item(
             raise ValidationError(
                 f"工程 branch_pr 项 {iid!r} 必须由用户在审批单显式设置 explicit_direct_edit_approved=true"
             )
+        fk, host, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         target_branch = str(target.get("target_branch") or "").strip()
         if _is_protected_branch(target_branch, config=config, repo=repo):
             raise ValidationError(
                 f"工程 branch_pr 项 {iid!r} 禁止指向受保护主分支 {target_branch!r}"
             )
-        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         bundle_dir = validate_out_dir_path(
             out_dir if out_dir is not None else (home_canon / "handoff" / f"retro-{plan_id}"),
             cwd=cwd,
@@ -485,7 +506,6 @@ def _preflight_loop_item(
     approval_entry: Mapping[str, Any],
     *,
     plan_source_issues: Sequence[str],
-    cli_issues: Sequence[str] | None,
     cli_loop_repo: str | None,
     vocab: Any,
     business_forge: Any,
@@ -507,11 +527,6 @@ def _preflight_loop_item(
     if cli_loop_repo is not None and cli_loop_repo.strip() != loop_repo:
         raise ValidationError(
             f"CLI --loop-repo={cli_loop_repo!r} 与审批绑定目标 {loop_repo!r} 不一致，fail-closed 拒绝执行"
-        )
-    if cli_issues is None or not list(cli_issues) or set(cli_issues) != set(plan_source_issues):
-        raise ValidationError(
-            f"Loop 去向必须显式传入与计划 source_issues {sorted(set(plan_source_issues))} 一致的 --issue 列表，"
-            f"收到：{sorted(set(cli_issues)) if cli_issues is not None else None}，fail-closed 拒绝执行"
         )
 
     fork_repo = ""
@@ -626,11 +641,19 @@ def _verify_repo_dir_matches_slug(repo_dir: Path, expected_repo: str, *, forge: 
             f"来源仓 {expected_repo!r} 目录 {repo_dir} 未配置任何 Git remote，无法校验仓库归属，fail-closed 阻断"
         )
     exp_low = expected_repo.strip().lower()
-    exp_host = ""
-    if isinstance(forge, MultiRepoForge):
-        rt = forge._repo_targets.get(expected_repo)
-        if rt is not None and rt.host:
-            exp_host = _normalize_github_cli_host(rt.host).lower() if rt.forge == "github" else rt.host.strip().lower()
+    exp_kind, exp_host = "", ""
+    if not isinstance(forge, FakeForge):
+        router = forge if isinstance(forge, MultiRepoForge) else None
+        rt = router._repo_targets.get(expected_repo) if router else None
+        if rt is not None:
+            exp_kind, exp_host = rt.forge, _normalized_forge_host(rt.forge, rt.host)
+        else:
+            adapter = router.adapter_for_repo(expected_repo) if router else forge
+            client = getattr(adapter, "_client", None)
+            exp_kind = "github" if isinstance(adapter, GitHubForge) else "gitlab"
+            exp_host = _normalized_forge_host(exp_kind, str(getattr(client, "host", "") or ""))
+        if not exp_host:
+            raise ValidationError(f"来源仓 {expected_repo!r} 缺少适配器主机，无法校验 Git remote")
     found_slugs: list[str] = []
     for line in rem_proc.stdout.splitlines():
         parts = line.strip().split(None, 1)
@@ -641,11 +664,8 @@ def _verify_repo_dir_matches_slug(repo_dir: Path, expected_repo: str, *, forge: 
         if parsed is not None and parsed.repo:
             found_slugs.append(parsed.repo)
             if parsed.repo.lower() == exp_low:
-                if exp_host and parsed.host:
-                    p_host = _normalize_github_cli_host(parsed.host).lower() if parsed.forge == "github" else parsed.host.strip().lower()
-                    if p_host != exp_host:
-                        continue
-                return
+                if not exp_host or _normalized_forge_host(exp_kind, parsed.host) == exp_host:
+                    return
         elif not exp_host:
             norm_u = url.replace("\\", "/").rstrip("/")
             if norm_u.lower().endswith(f"/{exp_low}.git") or norm_u.lower().endswith(f"/{exp_low}"):
@@ -658,7 +678,7 @@ def _verify_repo_dir_matches_slug(repo_dir: Path, expected_repo: str, *, forge: 
 def _load_loop_vocab_for_sources(
     source_issues: Sequence[str],
     *,
-    cli_issues: Sequence[str] | None,
+    cli_issues: Sequence[str] | set[str] | frozenset[str] | None,
     forge: Any,
     config: Mapping[str, Any],
     home_canon: Path,
@@ -668,15 +688,23 @@ def _load_loop_vocab_for_sources(
 ) -> Any:
     if not source_issues:
         raise ValidationError("Loop 去向必须绑定非空 source_issues")
-    if cli_issues is None or not list(cli_issues) or set(cli_issues) != set(source_issues):
+    if (
+        not isinstance(cli_issues, (list, tuple, set, frozenset))
+        or any(not isinstance(ref, str) or not ref.strip() for ref in cli_issues)
+        or {ref.strip() for ref in cli_issues} != set(source_issues)
+    ):
         raise ValidationError(
-            f"Loop 去向必须显式传入与计划 source_issues {sorted(set(source_issues))} 一致的 --issue 列表，"
-            f"收到：{sorted(set(cli_issues)) if cli_issues is not None else None}，fail-closed 拒绝执行"
+            f"Loop 去向的 --issue 必须为非空字符串集合，并与计划 source_issues {sorted(set(source_issues))} 一致"
         )
     if not isinstance(repo_dirs, Mapping):
         raise ValidationError(
             "Loop 去向必须提供覆盖全部来源仓的 repo_dirs 映射（dict[repo, path]）以加载全部 .xxn-loop/redact.yaml，fail-closed 阻断出仓"
         )
+    for repo, path in repo_dirs.items():
+        if not isinstance(repo, str) or not repo.strip():
+            raise ValidationError("Loop 去向的 repo_dirs 仓名必须为非空字符串")
+        if not isinstance(path, (str, Path)) or not str(path).strip():
+            raise ValidationError(f"来源仓 {repo!r} 的本地目录映射必须为非空字符串或 Path")
     owner = str(config.get("owner") or "")
     folded_issues = []
     involved_repos: set[str] = set()
@@ -709,11 +737,8 @@ def _load_loop_vocab_for_sources(
         )
     eff_cwd = Path(os.getcwd() if cwd is None else cwd)
     resolved_repo_dirs: list[Path] = []
-    for r in sorted(repo_dirs.keys()):
-        raw_val = repo_dirs[r]
-        if not isinstance(raw_val, (str, Path)) or not str(raw_val).strip():
-            raise ValidationError(f"来源仓 {r!r} 的本地目录映射不能为空，fail-closed 阻断出仓")
-        raw_rp = Path(raw_val)
+    for r in sorted(repo_dirs):
+        raw_rp = Path(repo_dirs[r])
         abs_rp = raw_rp if raw_rp.is_absolute() else (eff_cwd / raw_rp)
         _verify_repo_dir_matches_slug(abs_rp, r, forge=forge)
         resolved_repo_dirs.append(abs_rp)
@@ -735,7 +760,7 @@ def apply_retro_plan(
     write_log: WriteLogStore | None = None,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
-    cli_issues: Sequence[str] | None = None,
+    cli_issues: Sequence[str] | set[str] | frozenset[str] | None = None,
     repo_dirs: Mapping[str, str | Path] | Sequence[str | Path] = (),
     redact_configs: Sequence[str | Path] = (),
     cli_loop_repo: str | None = None,
@@ -835,7 +860,7 @@ def apply_retro_plan(
                 (
                     p_it,
                     _preflight_loop_item(
-                        p_it, a_it, plan_source_issues=source_issues, cli_issues=cli_issues,
+                        p_it, a_it, plan_source_issues=source_issues,
                         cli_loop_repo=cli_loop_repo, vocab=loop_vocab, business_forge=forge,
                         env=env, cwd=cwd, loop_forge_factory=loop_forge_factory,
                         home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
@@ -894,11 +919,8 @@ def apply_retro_plan(
             with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False) as tf:
                 tf.write(ctx["body"])
                 tmp_md = tf.name
-            prev_cwd = os.getcwd()
             try:
-                with _patched_env(env):
-                    if cwd is not None:
-                        os.chdir(cwd)
+                with _new_loop_demand_workdir(cwd, env):
                     ns = argparse.Namespace(repo=ctx["repo"], title=ctx["title"], file=tmp_md)
                     buf = io.StringIO()
                     with redirect_stdout(buf):
@@ -909,8 +931,6 @@ def apply_retro_plan(
                 exc.details = {**exc.details, "failed_item_id": iid, "completed_results": list(results)}
                 raise
             finally:
-                if cwd is not None:
-                    os.chdir(prev_cwd)
                 try:
                     os.unlink(tmp_md)
                 except OSError:

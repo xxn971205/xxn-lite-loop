@@ -98,9 +98,15 @@ _INLINE_CODE_EXPR_RE = re.compile(
     rf")",
     re.IGNORECASE,
 )
+# Atomic tokens keep escaped quotes inside literals. Consume unsuccessful SELECT
+# candidates through the statement boundary so later SELECTs do not rescan the same text.
+_BARE_SELECT_RE = re.compile(
+    rf"""\bSELECT\s++(?>'(?:''|[^'])*+'|"(?:""|[^"])*+"|[^;])+?"""
+    rf"""(?:(?P<table>\bFROM\s++{_SQL_ATOM})|;|\Z)""",
+    re.IGNORECASE,
+)
 _BARE_SQL_BLOCK_RE = re.compile(
     rf"\b(?:"
-    rf"SELECT\s+[^;]+?\bFROM\s+{_SQL_IDENT}|"
     rf"INSERT\s+INTO\s+{_SQL_IDENT}|"
     rf"UPDATE\s+{_SQL_IDENT}\s+SET\s+|"
     rf"DELETE\s+FROM\s+{_SQL_IDENT}|"
@@ -613,7 +619,7 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         if _INLINE_CODE_EXPR_RE.search(snippet):
             _add("code_block_not_redacted", f"行内反引号包含未脱敏业务代码/表达式片段：{snippet[:48]!r}")
 
-    if _BARE_SQL_BLOCK_RE.search(text):
+    if _BARE_SQL_BLOCK_RE.search(text) or any(m["table"] for m in _BARE_SELECT_RE.finditer(text)):
         _add("code_block_not_redacted", "包含未脱敏裸 SQL 语句（支持多行与带引号表名）")
 
     for line in text.splitlines():
