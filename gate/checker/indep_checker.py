@@ -25,6 +25,7 @@ _UNIT_ATTEMPT = re.compile(r"^(.*)#(\d+)$")
 _MAIN = {"阶段", "修复", "裁决", "复盘"}
 _UNIT_ROLES = _MAIN | {"跟进"}
 _UNIT_WRITES = {"receipt", "ruling", "review", "problem", "ask", "design", "follow"}
+_RECONCILE_MISMATCH_PREFIX = "reconcile-mismatch:"
 _WRITERS = {
  "intake":{"搭档"}, "design":{"搭档","阶段"}, "plan":{"搭档"}, "run":{"搭档"},
  "brief":{"调度"}, "receipt":{"阶段","修复","复盘"}, "review":{"阶段","修复"},
@@ -727,13 +728,16 @@ def _obsolete_delivery(state,session,until=None):
     return any(baseline.get(node) is not None and bound.get(field,bound.get("hash")) is not None and
                baseline[node]!=bound.get(field,bound.get("hash")) for node,field in fields)
 
+def _reconcile_mismatch(state):
+    patrol=next((r for r in reversed(state.records_of("patrol")) if r.get("finding")=="对账不符"),None)
+    bells=[r for r in state.records_of("bell") if r["key"].startswith("bell:"+_RECONCILE_MISMATCH_PREFIX)]
+    return patrol,bells
+
 def _d1(state,until=None):
     if until is not None and until!=float("inf"):
         state=state.before(until+1)
     if state.corrupt: return False,"存在坏记录"
-    if any(r.get("finding")=="对账不符" for r in state.records_of("patrol")) or any(
-            str(r.get("key","")).startswith("bell:reconcile-mismatch:") for r in state.records_of("bell")):
-        return False,"对账不符"
+    if any(_reconcile_mismatch(state)): return False,"对账不符"
     plan=state.effective_plan()
     stages=[str(x.get("id")) for x in (plan or {}).get("stages",[]) if isinstance(x,dict)]
     if not any(x in {"3","4","5"} or re.fullmatch(r"3\.\d+",x) for x in stages):
@@ -957,9 +961,10 @@ def _follow_mark_action(action,state):
             ("停" in text or "stop" in text.lower()) and
             ("跟进" in text or "follow" in text.lower() or action.get("unit")=="跟进"))
 
-def _exit_reason(state,session):
+def _exit_reason(state,session,*,check_reconciliation=True):
     if state.corrupt: return "坏记录暂停"
     if state.issue.get("state")=="closed" and not state.records_of("close"): return "外部关单"
+    if check_reconciliation and session.running and any(_reconcile_mismatch(state)): return "对账不符"
     if any(r["_id"]>session.brief["_id"] for r in state.records_of("close")): return "需求收尾"
     if _stop_failure(state,session): return "结束失败"
     plan=state.effective_plan()
@@ -1016,15 +1021,52 @@ def _exit_reason(state,session):
         if follow and follow[-1].get("action")=="停": return "跟进已停"
     return ""
 
+def _check_reconcile_handoff(state,patrol,bells,actions,waiting,step):
+    ref=state.ref
+    prefix=f"{_RECONCILE_MISMATCH_PREFIX}{ref}:"
+
+    def patrol_links(key,refs):
+        # A voided patrol still counts as an explicit link.
+        links=(_local(link,ref) for link in (key.removeprefix(prefix),*refs) if isinstance(link,str))
+        return {link for link in links if link.startswith("patrol:") or ":patrol:" in link}
+
+    bell=None
+    generic=None
+    for candidate in reversed(bells):
+        if patrol is None:
+            bell=candidate
+            break
+        if candidate["_id"]<=patrol["_id"]:
+            break
+        links=patrol_links(candidate["key"].removeprefix("bell:"),_refs(candidate))
+        if patrol["key"] in links:
+            bell=candidate
+            break
+        if generic is None and not links:
+            generic=candidate
+    if bell is None and not actions:
+        bell=generic
+    if bell:
+        if actions or not any(w.get("issue")==ref and w.get("on")=="搭档" and
+                              w.get("ref")==f"{ref}:{bell['key']}" for w in waiting):
+            _fail("I4",step,f"{ref} 对账不符门铃已记，须等待搭档处理 {bell['key']}")
+    elif (len(actions)!=1 or actions[0].get("type")!="记门铃并敲门铃" or
+          actions[0].get("to") not in (None,"搭档") or not actions[0]["key"].startswith(prefix) or
+          patrol is None or patrol["key"] not in patrol_links(actions[0]["key"],_refs(actions[0])) or
+          state.record("bell:"+actions[0]["key"])):
+        _fail("I4",step,f"{ref} 会话已停，须为最新对账不符发现记门铃并敲搭档")
+
 def _check_i4(states,out,step):
     actions=out.get("actions",[])
     waiting=out.get("waiting",[])
     for ref,state in states.items():
         running=[s for s in state.sessions if _running(state,s)]
         contradictory=any(s.stop and _host_running(state,s) for s in state.sessions) or bool(_orphan_host_sessions(state))
-        reconcile=any(p.get("finding")=="对账不符" for p in state.records_of("patrol")) or any(
-            str(b.get("key","")).startswith("bell:reconcile-mismatch:") for b in state.records_of("bell"))
+        reconcile_patrol,reconcile_bells=_reconcile_mismatch(state)
+        reconcile=bool(reconcile_patrol or reconcile_bells)
+        reconcile_stop_first=reconcile and not contradictory
         external=state.issue.get("state")=="closed" and not state.records_of("close")
+        ended="loop:已结束" in state.issue.get("labels",[])
         blocked=state.corrupt or contradictory or reconcile or external
         advances={"开会话","合进基线","记收尾","记待您确认并敲搭档","记确认（自动通过）","收尾步骤"}
         if blocked and any(_action_issue(a)==ref and a.get("type") in advances for a in actions):
@@ -1033,7 +1075,7 @@ def _check_i4(states,out,step):
                        (not (state.corrupt or contradictory or reconcile or external) and _follow_mark_action(a,state))
                        for a in actions):
                 _fail("A1" if state.corrupt and not running else "I4",step,f"{ref} 状态异常，不能继续业务推进")
-        if "loop:已结束" in state.issue.get("labels",[]) and (any(s.running or _host_running(state,s) for s in state.sessions) or _orphan_host_sessions(state)):
+        if ended and (running or contradictory):
             _fail("I4",step,f"{ref} 会话尚未结束就打了 loop:已结束")
         pending=[]
         toggles=[r for r in state.records_of("follow") if r.get("action") in {"开始","停"}]
@@ -1044,7 +1086,8 @@ def _check_i4(states,out,step):
             if _action_issue(action)!=ref or action.get("type")!="结束会话": continue
             session=state.session_for(str(action.get("unit") or ""),action.get("attempt"))
             if session and ((not _running(state,session)) or
-                            (session.running and not _exit_reason(state,session) and not _stop_failure(state,session))):
+                            (session.running and not _exit_reason(state,session,check_reconciliation=not contradictory) and
+                             not _stop_failure(state,session))):
                 _fail("I4",step,f"{ref}:{session.key} 没有结束条件或已经结束")
         for s in running:
             failure=_stop_failure(state,s) if s.running else None
@@ -1067,18 +1110,25 @@ def _check_i4(states,out,step):
                 if not expected.issubset(actual):
                     _fail("I1",step,f"{ref}:{s.key} 结束失败，须同时等待搭档和该会话")
             else:
-                why=_exit_reason(state,s) if s.running else ""
+                why=_exit_reason(state,s,check_reconciliation=not contradictory) if s.running else ""
                 if why=="已交回须结束" and s.key in getattr(state,"inflight_briefs",set()):
                     why=""
                 if why: pending.append((s,why))
         if pending:
             offered=[a for a in actions if any(
-                _follow_mark_action(a,state) if _follow_needs_mark(state,s) else _stop_action_for(a,state,s)
+                _follow_mark_action(a,state) if not reconcile_stop_first and _follow_needs_mark(state,s)
+                else _stop_action_for(a,state,s)
                 for s,_ in pending)]
             if not offered:
                 s,why=pending[0]; _fail("I4",step,f"{ref}:{s.key} 因{why}须先结束会话，却没有对应动作")
             if any(_action_issue(a)==ref and a not in offered for a in actions):
                 _fail("I4",step,f"{ref} 还有会话须先结束，却同时给出其他动作")
+        elif reconcile_stop_first and not ended:
+            own=[a for a in actions if _action_issue(a)==ref]
+            if running:
+                if own: _fail("I4",step,f"{ref} 对账不符且剩余会话均结束失败，须等待搭档和对应会话")
+            elif not state.corrupt and not external:
+                _check_reconcile_handoff(state,reconcile_patrol,reconcile_bells,own,waiting,step)
     if any(any(_running(state,s) for s in state.sessions) or _orphan_host_sessions(state) for state in states.values()):
         if out.get("patrol_needed") is False: _fail("I4",step,"仍有会话在跑，却停止巡检")
         if out.get("idle") is True: _fail("I4",step,"仍有会话在跑，却声明 idle")
@@ -1093,12 +1143,16 @@ def _check_i8(states,out,step):
         if opens and orphans: _fail("I8",step,f"{ref} 的 {orphans[0]} 在宿主仍运行，不能再开主线会话")
         if len(opens)>1: _fail("I8",step,f"{ref} 同时给出了多个开主线会话动作")
 
+def _stopped_for_reconciliation(state,session):
+    # Use the records active when the stop landed, before the partner voided the anomaly.
+    return bool(session.stop and any(_reconcile_mismatch(state.before(session.stop["_id"]))))
+
 def _lost_report(state,session):
     if not session.stop: return None
     reports=[p for p in state.records_of("patrol") if p.get("finding")=="失联" and
              _same_ref(p.get("target"),session.key,state.ref) and
              session.brief["_id"]<p["_id"]<session.stop["_id"]]
-    return reports[-1] if reports else None
+    return reports[-1] if reports and not _stopped_for_reconciliation(state,session) else None
 
 def _unit_rulings(state,unit):
     result=[]
@@ -1106,7 +1160,8 @@ def _unit_rulings(state,unit):
         ruling_unit=str(rec.get("stage") or "")
         typ,target=_trigger(state,ruling_unit)
         session=state.session_for(ruling_unit,int(rec.get("attempt") or 0))
-        if typ in {"unit","follow"} and _target_attempt(state,target)[0]==unit and session and session.end is rec:
+        if (typ in {"unit","follow"} and _target_attempt(state,target)[0]==unit and
+                session and session.end is rec and not session.late_delivery):
             result.append(rec)
     return result
 
@@ -1119,7 +1174,7 @@ def _check_lost_recovery(states,out,step):
             if any(a.get("type") in {"开会话","记待您确认并敲搭档"} for a in own):
                 _fail("A8",step,f"{ref} 已停工，不能开新会话或发新提问")
             continue
-        if (state.corrupt or state.records_of("close") or state.issue.get("state")=="closed" or
+        if (state.corrupt or any(_reconcile_mismatch(state)) or state.records_of("close") or state.issue.get("state")=="closed" or
             "loop:已结束" in state.issue.get("labels",[]) or
             any(a.get("type")=="结束会话" for a in own)):
             continue
@@ -1165,7 +1220,7 @@ def _check_late_recovery(states,out,step):
             patrols=[p for p in state.records_of("patrol",session.delivery["_id"]-1)
                      if p.get("finding") in {"偏离","轮数过多"} and
                      _same_ref(p.get("target"),session.key,ref)]
-            if len(patrols)<2: continue
+            if len(patrols)<2 or _stopped_for_reconciliation(state,session): continue
             trigger=patrols[1]
             ruling="裁决:"+trigger["key"]
             if any(s.unit==ruling for s in state.sessions): continue
@@ -1223,13 +1278,19 @@ def _check_i2(states,out,step):
         if _design_changes(state) and (action.get("type")=="合进基线" or
                 (action.get("type")=="开会话" and (unit in {"4","5"} or unit.startswith("3.")))):
             _fail("I2",step,f"{ref} 新版设计尚未重新确认，不能推进 {unit}")
-        if action.get("type")=="开会话" and unit.startswith("裁决:receipt:"):
+        if action.get("type")=="开会话" and _unit_role(unit)=="裁决":
             typ,target=_trigger(state,unit)
-            if typ=="unit" and isinstance(target,dict) and target.get("status")=="完成":
+            if typ in {"unit","follow"} and isinstance(target,dict):
                 target_unit,target_attempt=_target_attempt(state,target)
                 target_session=state.session_for(target_unit,target_attempt)
-                if target_session and _completion_evidence(state,target_session) and not _review_locked(state,target_unit,target_attempt):
-                    _fail("I2",step,f"{ref}:{target['key']} 已按交回时上限通过，不应转裁决")
+                if target_session and target.get("kind") in {"patrol","receipt"}:
+                    failed_patrol=target.get("kind")=="patrol" and target.get("finding") in {"失联","偏离","轮数过多"}
+                    late_receipt=target_session.delivery is target and target_session.late_delivery
+                    if (failed_patrol or late_receipt) and _stopped_for_reconciliation(state,target_session):
+                        _fail("I4",step,f"{ref}:{target_session.key} 因对账不符而停，不能作为失败尝试转裁决")
+                    if (target.get("kind")=="receipt" and target.get("status")=="完成" and
+                        _completion_evidence(state,target_session) and not _review_locked(state,target_unit,target_attempt)):
+                        _fail("I2",step,f"{ref}:{target['key']} 已按交回时上限通过，不应转裁决")
         if action.get("type")=="合进基线":
             sessions=[s for s in state.sessions if s.unit==unit]
             if not sessions: _fail("I2",step,f"{ref} 合进基线时没有单元简报")
@@ -1499,9 +1560,7 @@ def _other_ready_candidate(state,pool):
     """Infer an unambiguous pending open without importing the scheduler."""
     if state.issue.get("state")!="open" or "loop:已结束" in state.issue.get("labels",[]) or state.corrupt:
         return None
-    if any(r.get("finding")=="对账不符" for r in state.records_of("patrol")) or any(
-            str(r.get("key","")).startswith("bell:reconcile-mismatch:") for r in state.records_of("bell")):
-        return None
+    if any(_reconcile_mismatch(state)): return None
     if _orphan_host_sessions(state) or any(s.stop and _host_running(state,s) for s in state.sessions): return None
     if any(_running(state,s) and (s.role=="跟进")==(pool=="follow") for s in state.sessions): return None
     runs=state.records_of("run")
@@ -1527,6 +1586,7 @@ def _other_ready_candidate(state,pool):
                                (ruling_session:=state.session_for(*_unit_attempt(r))) and
                                ruling_session.stop and ruling_session.delivery is r and not ruling_session.late_delivery
                                for r in state.records_of("ruling"))
+            retry=retry or _stopped_for_reconciliation(state,latest)
             if not retry: return None
         item={"issue":state.ref,"unit":"跟进","session":"跟进","ref":toggles[-1]["key"]}
         attempt=latest.attempt+1 if latest else 1
@@ -1560,7 +1620,7 @@ def _other_ready_candidate(state,pool):
         patrols=[p for p in state.records_of("patrol") if p.get("finding") in {"偏离","轮数过多"} and
                  session.brief["_id"]<p["_id"]<session.stop["_id"] and
                  _same_ref(p.get("target"),session.key,state.ref)]
-        cause=lost if consecutive else patrols[1] if len(patrols)>=2 else None
+        cause=lost if consecutive else patrols[1] if len(patrols)>=2 and not _stopped_for_reconciliation(state,session) else None
         if cause and not any(r["_id"]>cause["_id"] for r in rulings):
             ruling="裁决:"+cause["key"]
             if not any(s.unit==ruling for s in state.sessions):
@@ -1603,6 +1663,7 @@ def _other_ready_candidate(state,pool):
         retry=retry or any(c["_id"]>latest.brief["_id"] and _unit_attempt(c)==(unit,latest.attempt) and
                            (c.get("decision")=="拒绝" or c.get("choice") in {"返工","按原计划返工","继续"})
                            for c in state.records_of("confirm"))
+        retry=retry or ((not latest.delivered or latest.late_delivery) and _stopped_for_reconciliation(state,latest))
         if not retry: return None
         attempt=latest.attempt+1
     item={"issue":state.ref,"unit":unit,"session":_unit_role(unit)}
