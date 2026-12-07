@@ -354,6 +354,56 @@ class TestRetroCliCommands(unittest.TestCase):
             self.assertEqual(rc_bad_src, 1)
             self.assertIn("source_issues", err_bad_src)
 
+    def test_apply_dry_run_rejects_non_list_config_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = "team/api"
+            source_issues = [f"{repo}#1"]
+            item = {
+                "id": "R-ENG",
+                "metric_evidence": "ci=0",
+                "root_cause_category": "工程规范与基建",
+                "fix_layer": "工程结构/校验/CI",
+                "destination": "工程",
+                "delivery_mode": "issue",
+                "proposal": "补契约测试",
+                "target": {"forge_kind": "fake", "host": "fake.local", "repo": repo},
+                "title": "补齐契约测试",
+                "body": "为接口增加契约测试",
+            }
+            plan = {
+                "v": 1, "plan_id": "p-bad-repos", "source_issues": source_issues,
+                "summary": "总结", "repeated_noncompliance": [], "items": [item],
+            }
+            approval = {
+                "v": 1, "plan_id": plan["plan_id"],
+                "items": [{
+                    "id": item["id"],
+                    "approved": True,
+                    "expected_item_sha256": compute_item_fingerprint(plan["plan_id"], item, source_issues=source_issues),
+                }],
+            }
+            plan_path = root / "plan.json"
+            approval_path = root / "approval.json"
+            config_path = root / ".loop-config.json"
+            plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+            approval_path.write_text(json.dumps(approval), encoding="utf-8")
+            env = {**os.environ, "XXN_LOOP_HOME": str(root / "loop-home")}
+            env.pop("XXN_LOOP_SESSION_ROOT", None)
+            args = [
+                "--forge", "fake", "--store", str(root / ".fake-forge.json"), "--config", str(config_path),
+                "retro", "apply", "--plan", str(plan_path), "--approval", str(approval_path), "--dry-run", "--json",
+            ]
+
+            config_path.write_text(json.dumps({"owner": "alice", "repos": [repo]}), encoding="utf-8")
+            rc, _, err = _run_loop_inproc(args, cwd=root, env=env)
+            self.assertEqual(rc, 0, err)
+
+            config_path.write_text(json.dumps({"owner": "alice", "repos": 1}), encoding="utf-8")
+            rc, _, err = _run_loop_inproc(args, cwd=root, env=env)
+            self.assertEqual(rc, 1, err)
+            self.assertIn("配置字段 repos 必须为列表", err)
+
 
 if __name__ == "__main__":
     unittest.main()

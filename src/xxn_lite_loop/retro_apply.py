@@ -198,9 +198,18 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
         raise
 
 
+def _config_repos(config: Mapping[str, Any]) -> list[Any]:
+    repos = config.get("repos")
+    if repos is None:
+        return []
+    if not isinstance(repos, list):
+        raise ValidationError("配置字段 repos 必须为列表")
+    return repos
+
+
 def _allowed_business_repos(config: Mapping[str, Any], source_issues: Sequence[str]) -> set[str]:
     allowed: set[str] = set()
-    for r in config.get("repos") or []:
+    for r in _config_repos(config):
         if isinstance(r, str) and r.strip():
             allowed.add(r.strip())
     rcfg = config.get("repos_config")
@@ -770,6 +779,7 @@ def apply_retro_plan(
 ) -> dict[str, Any]:
     """Validate and apply user-approved retrospective recommendations with All-or-Nothing preflight."""
     caller_role = check_retro_apply_permission(cwd=cwd, env=env)
+    _config_repos(config)
     with _patched_env(env):
         home_canon = _canonical_fs_path(active_loop_home())
 

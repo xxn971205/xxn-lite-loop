@@ -757,6 +757,8 @@ def scenario_req7_retro_2(h: Harness) -> None:
     # Strict unchecked-item zero-write check across ALL repos in store
     post_all_issues = _all_store_issues(h.forge)
     created_refs = set(post_all_issues.keys()) - set(pre_all_issues.keys())
+    assert by_id["R-ENG"]["issue"] != by_id["R-NEW"]["issue"], "R-ENG and R-NEW returned the same issue ref"
+    assert len(created_refs) == 2, f"expected two created issues, got {created_refs}"
     assert created_refs == {by_id["R-ENG"]["issue"], by_id["R-NEW"]["issue"]}, (
         f"expected exact created issue refs {{R-ENG, R-NEW}}, got {created_refs}"
     )
