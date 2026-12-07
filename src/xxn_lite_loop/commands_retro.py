@@ -1,0 +1,412 @@
+"""Thin CLI handlers for `loop retro` (5.11 deep retrospective: metrics, validate, redact, apply)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from . import forge_factory
+from .action_recheck import fold_issue_for_command
+from .engine import issue_lifecycle
+from .host_sessions import FileHostSessionStore
+from .retro_apply import apply_retro_plan
+from .retro_metrics import _readonly_forge_guard, aggregate_retro_metrics, collect_issue_retro_metrics
+from .retro_redact import (
+    RedactionBlockedError,
+    _canonical_fs_path,
+    extract_sensitive_terms,
+    load_redact_yaml_union,
+    redact_text,
+    validate_redact_out_path,
+    verify_redacted_for_outbound,
+)
+from .retro_report import load_retro_report, validate_retro_report
+from .schema import ValidationError, active_loop_home
+from .store import FakeForge
+from .write_ops import load_config
+
+__all__ = [
+    "cmd_retro",
+    "cmd_retro_metrics",
+    "cmd_retro_validate",
+    "cmd_retro_redact",
+    "cmd_retro_apply",
+]
+
+
+def _atomic_write_utf8(target: Path, content: str) -> None:
+    import tempfile
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(target))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_text_file(raw_path: str, *, label: str) -> str:
+    p = Path(raw_path)
+    if not p.is_file():
+        raise ValidationError(f"{label} 文件不存在或不是普通文件：{raw_path}")
+    try:
+        return p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValidationError(f"读取 {label} 文件失败：{raw_path}（{exc}）") from exc
+
+
+def _split_repo_dir_arg(raw: str) -> tuple[str | None, str]:
+    s = raw.strip()
+    if not s:
+        raise ValidationError("--repo-dir 参数不能为空")
+    if "=" in s:
+        left, right = s.split("=", 1)
+        left_clean = left.strip()
+        right_clean = right.strip()
+        if (
+            left_clean
+            and "/" in left_clean
+            and "\\" not in left_clean
+            and not left_clean.startswith(("/", "."))
+            and ":" not in left_clean
+        ):
+            if not right_clean:
+                raise ValidationError(f"--repo-dir 映射 {raw!r} 缺少本地目录路径")
+            return left_clean, right_clean
+    return None, s
+
+
+def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
+    if not repo_dir.is_dir():
+        raise ValidationError(f"--repo-dir 目录不存在或不是目录：{repo_dir}")
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "--get-regexp", r"^remote\..*\.url$"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5.0,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ValidationError(
+            f"无法从 --repo-dir {repo_dir} 推断仓库名（未检测到 Git remote），请使用 --repo-dir <仓名>=<路径>"
+        )
+    slugs: list[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        url = parts[1].strip()
+        parsed = forge_factory.parse_git_remote_url(url)
+        if parsed is not None and parsed.repo:
+            if parsed.repo not in slugs:
+                slugs.append(parsed.repo)
+            continue
+        norm_u = url.replace("\\", "/").rstrip("/")
+        if norm_u.endswith(".git"):
+            norm_u = norm_u[:-4]
+        segs = [seg for seg in norm_u.split("/") if seg]
+        if len(segs) >= 2:
+            cand = f"{segs[-2]}/{segs[-1]}"
+            if cand not in slugs:
+                slugs.append(cand)
+    if not slugs:
+        raise ValidationError(f"无法从 --repo-dir {repo_dir} 的 Git remote 解析仓库名，请显式传 --repo-dir <仓名>=<路径>")
+    return slugs
+
+
+def _parse_repo_dirs_for_apply(raw_args: list[str], *, cwd: Path) -> dict[str, Path]:
+    mapping: dict[str, Path] = {}
+    for raw in raw_args:
+        explicit_repo, raw_path = _split_repo_dir_arg(raw)
+        p = Path(raw_path)
+        abs_p = p if p.is_absolute() else (cwd / p)
+        if explicit_repo is not None:
+            if explicit_repo in mapping and _canonical_fs_path(mapping[explicit_repo]) != _canonical_fs_path(abs_p):
+                raise ValidationError(f"--repo-dir 为仓库 {explicit_repo!r} 指定了冲突的目录路径")
+            mapping[explicit_repo] = abs_p
+        else:
+            for slug in _infer_repo_slugs_from_git_dir(abs_p):
+                if slug in mapping and _canonical_fs_path(mapping[slug]) != _canonical_fs_path(abs_p):
+                    raise ValidationError(f"--repo-dir 为仓库 {slug!r} 推断出冲突的目录路径")
+                mapping[slug] = abs_p
+    return mapping
+
+
+def _parse_repo_dirs_for_redact(raw_args: list[str], *, cwd: Path) -> list[Path]:
+    dirs: list[Path] = []
+    for raw in raw_args:
+        _, raw_path = _split_repo_dir_arg(raw)
+        p = Path(raw_path)
+        dirs.append(p if p.is_absolute() else (cwd / p))
+    return dirs
+
+
+def _format_metrics_text(payload: dict[str, Any]) -> str:
+    lines: list[str] = []
+    if "summary" in payload:
+        s = payload["summary"]
+        lines.append(f"跨需求复盘汇总（共 {s['issue_count']} 条需求）")
+        q = s["quality_defects"]
+        r = s["rework_rejections"]
+        c = s["cost_efficiency"]
+        lines.append(
+            f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，"
+            f"CI首过={q['ci_first_pass']['rate']}，阶段5逃逸={q['stage5_escape_count']}，"
+            f"评审阻断={q['total_review_blocking']}"
+        )
+        lines.append(
+            f"- 返工与打回：裁决={r['ruling_count']}，改设计重审={r['design_reconfirm_count']}"
+        )
+        lines.append(
+            f"- 成本与效率：会话数={c['sessions_started']}，"
+            f"无效尝试比={c['wasted_attempt_ratio']['rate']}，"
+            f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}"
+        )
+        return "\n".join(lines)
+    lines.append(f"单需求复盘指标：{payload.get('issue')}")
+    q = payload["quality_defects"]
+    r = payload["rework_rejections"]
+    d = payload["duration_bottlenecks"]
+    c = payload["cost_efficiency"]
+    lines.append(
+        f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，"
+        f"CI首过={q['ci_first_pass']['rate']}，阶段5逃逸={q['stage5_escape_count']}，"
+        f"评审阻断={q['total_review_blocking']}"
+    )
+    lines.append(
+        f"- 返工与打回：重开>=2单元={len(r['reopen_ge_2_units'])}，"
+        f"改设计重审={r['design_reconfirm_count']}，排除作废={payload['excluded_void_count']}"
+    )
+    lines.append(
+        f"- 耗时与瓶颈：端到端={d['e2e_duration_seconds']}s，人工等待={d['gate_wait_seconds']}s"
+    )
+    lines.append(
+        f"- 成本与效率：会话数={c['sessions_started']}，"
+        f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}"
+    )
+    return "\n".join(lines)
+
+
+def _clean_issue_args(raw_values: Any) -> list[str]:
+    out: list[str] = []
+    for raw in raw_values or ():
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValidationError("--issue 参数不能为空")
+        out.append(raw.strip())
+    return out
+
+
+def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[argparse.Namespace], Any]) -> int:
+    raw_issues = _clean_issue_args(getattr(args, "issue", None))
+    all_ended = bool(getattr(args, "all_ended", False))
+    if not raw_issues and not all_ended:
+        raise ValidationError("loop retro metrics 请至少指定一个 --issue <仓#号> 或传入 --all-ended")
+    cwd = Path(os.getcwd())
+    for rd in _parse_repo_dirs_for_redact(list(getattr(args, "repo_dirs", None) or []), cwd=cwd):
+        if not rd.is_dir():
+            raise ValidationError(f"--repo-dir 目录不存在或不是目录：{rd}")
+
+    rt = runtime_builder(args)
+    forge, config, host_store, write_log = rt.forge, rt.config, rt.host_store, rt.write_log
+    explicit_hs = getattr(args, "host_sessions", None)
+    if isinstance(explicit_hs, str) and explicit_hs.strip():
+        host_store = FileHostSessionStore(explicit_hs.strip())
+    owner = str(config["owner"])
+
+    target_refs: list[str] = list(dict.fromkeys(raw_issues))
+    with _readonly_forge_guard(forge):
+        if all_ended:
+            for iss in forge.list_loop_issues(config.get("repos", []), owner, include_ended=True):
+                folded = fold_issue_for_command(iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
+                if issue_lifecycle(folded) == "已结束":
+                    ref = str(iss.get("ref") or folded.ref)
+                    if ref not in target_refs:
+                        target_refs.append(ref)
+
+        collected = [
+            collect_issue_retro_metrics(forge, config, ref, host_store=host_store, write_log=write_log)
+            for ref in target_refs
+        ]
+
+    if len(collected) == 1 and not all_ended:
+        payload: dict[str, Any] = collected[0]
+    else:
+        payload = {
+            "schema_version": 1,
+            "issues": collected,
+            "summary": aggregate_retro_metrics(collected),
+        }
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(_format_metrics_text(payload))
+    return 0
+
+
+def cmd_retro_validate(args: argparse.Namespace) -> int:
+    report = load_retro_report(args.file)
+    res = validate_retro_report(report)
+    payload = {
+        "ok": res.ok,
+        "errors": list(res.errors),
+        "warnings": list(res.warnings),
+        "plan_id": report.get("plan_id"),
+        "items_count": len(report.get("items") or []) if isinstance(report.get("items"), list) else 0,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if res.ok:
+            print(f"OK: 复盘报告校验通过（plan_id={payload['plan_id']}，建议 {payload['items_count']} 条）")
+        else:
+            print("FAILED: 复盘报告校验未通过：", file=sys.stderr)
+            for err in res.errors:
+                print(f"  - {err}", file=sys.stderr)
+    return 0 if res.ok else 1
+
+
+def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[argparse.Namespace], Any]) -> int:
+    check_only = bool(getattr(args, "check", False))
+    raw_out = getattr(args, "out", None)
+    if check_only and raw_out is not None:
+        raise ValidationError("--check 只读复检模式不允许同时指定 --out，请分开执行")
+
+    out_target: Path | None = None
+    if raw_out is not None:
+        out_target = validate_redact_out_path(raw_out)
+
+    raw_text = _read_text_file(args.file, label="待脱敏")
+    raw_issues = _clean_issue_args(getattr(args, "issue", None))
+    cwd = Path(os.getcwd())
+    repo_dirs = _parse_repo_dirs_for_redact(list(getattr(args, "repo_dirs", None) or []), cwd=cwd)
+    redact_configs = list(getattr(args, "redact_config", None) or [])
+
+    folded_issues = []
+    config: dict[str, Any] | None = None
+    if raw_issues:
+        rt = runtime_builder(args)
+        forge, config, write_log = rt.forge, rt.config, rt.write_log
+        owner = str(config["owner"])
+        with _readonly_forge_guard(forge):
+            for ref in dict.fromkeys(raw_issues):
+                raw_iss = forge.get_issue(ref)
+                folded_issues.append(
+                    fold_issue_for_command(raw_iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
+                )
+
+    redact_union = load_redact_yaml_union(
+        loop_home=active_loop_home(),
+        repo_dirs=repo_dirs,
+        extra_paths=redact_configs,
+    )
+    vocab = extract_sensitive_terms(folded_issues, config=config, redact_cfg=redact_union)
+
+    if check_only:
+        check_res = verify_redacted_for_outbound(raw_text, vocab)
+        payload = {
+            "ok": check_res.ok,
+            "mode": "check",
+            "violations": list(check_res.violations),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            if check_res.ok:
+                print("OK: 出仓脱敏硬复检通过（0 命中）")
+            else:
+                print(f"BLOCKED: 出仓脱敏硬复检拦截（命中 {len(check_res.violations)} 项）", file=sys.stderr)
+                for v in check_res.violations:
+                    print(f"  - [{v.get('rule')}] {v.get('detail')}", file=sys.stderr)
+        return 0 if check_res.ok else 2
+
+    red_res = redact_text(raw_text, vocab)
+    post_check = verify_redacted_for_outbound(red_res.redacted_text, vocab)
+    if out_target is not None:
+        _atomic_write_utf8(out_target, red_res.redacted_text)
+
+    payload = {
+        "ok": post_check.ok,
+        "mode": "redact",
+        "sha256": red_res.sha256,
+        "replacements_count": red_res.replacements_count,
+        "out_path": str(out_target) if out_target is not None else None,
+        "redacted_text": red_res.redacted_text,
+        "audit_map": list(red_res.audit_map),
+        "residual_violations": list(post_check.violations),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif out_target is not None:
+        print(f"已写出脱敏草案：{out_target}（替换 {red_res.replacements_count} 处，sha256={red_res.sha256[:12]}）")
+    else:
+        print(red_res.redacted_text)
+    return 0
+
+
+def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argparse.Namespace], Any]) -> int:
+    plan = load_retro_report(args.plan)
+    raw_app = _read_text_file(args.approval, label="审批单")
+    try:
+        approval = json.loads(raw_app)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"审批单 JSON 解析失败：{args.approval}（{exc}）") from exc
+
+    rt = runtime_builder(args)
+    cwd = Path(os.getcwd())
+    cli_issues = _clean_issue_args(getattr(args, "issue", None))
+    raw_repo_dirs = list(getattr(args, "repo_dirs", None) or [])
+    repo_dirs = _parse_repo_dirs_for_apply(raw_repo_dirs, cwd=cwd)
+
+    res = apply_retro_plan(
+        plan,
+        approval,
+        forge=rt.forge,
+        config=rt.config,
+        write_log=rt.write_log,
+        cwd=str(cwd),
+        env=os.environ,
+        cli_issues=cli_issues if cli_issues else None,
+        repo_dirs=repo_dirs,
+        redact_configs=list(getattr(args, "redact_config", None) or []),
+        cli_loop_repo=getattr(args, "loop_repo", None),
+        out_dir=getattr(args, "out_dir", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        mode_lbl = "预演通过" if res.get("dry_run") else "执行完成"
+        print(f"OK: 复盘建议{mode_lbl}（plan_id={res['plan_id']}，处理 {len(res['results'])} 项，跳过 {len(res['skipped_ids'])} 项）")
+    return 0
+
+
+def cmd_retro(args: argparse.Namespace) -> int:
+    """Top-level `loop retro` dispatcher (builds runtime lazily so offline `validate`/`redact` need no config)."""
+    action = getattr(args, "retro_action", None)
+
+    def _build_runtime(ns: argparse.Namespace) -> Any:
+        return forge_factory.build_cli_runtime(ns, fake_forge_cls=FakeForge, config_loader=load_config)
+
+    if action == "metrics":
+        return cmd_retro_metrics(args, runtime_builder=_build_runtime)
+    if action == "validate":
+        return cmd_retro_validate(args)
+    if action == "redact":
+        return cmd_retro_redact(args, runtime_builder=_build_runtime)
+    if action == "apply":
+        return cmd_retro_apply(args, runtime_builder=_build_runtime)
+    raise ValidationError(f"未知的 loop retro 子命令：{action!r}")

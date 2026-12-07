@@ -96,11 +96,16 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     re.search(r"\bloop\s+help\b", text, re.IGNORECASE),
                     f"{fname} must not reference `loop help`",
                 )
-            # Phase 1 hard redline: no unregistered `loop retro` command references in any method file.
-            self.assertIsNone(
-                re.search(r"\bloop\s+retro\b", text, re.IGNORECASE),
-                f"{fname} must not reference unregistered `loop retro` in Phase 1",
-            )
+            # Phase 2 PR 2C: `loop retro` is registered and wired exclusively into 采集分析复盘.md.
+            if fname == "采集分析复盘.md":
+                self.assertIn("loop retro metrics", text)
+                self.assertIn("loop retro validate", text)
+                self.assertIn("loop retro redact", text)
+            else:
+                self.assertIsNone(
+                    re.search(r"\bloop\s+retro\b", text, re.IGNORECASE),
+                    f"{fname} must not reference `loop retro`",
+                )
 
         # Verify expected 5.9 auxiliary skills are wired across the stage methods.
         expected_refs = {

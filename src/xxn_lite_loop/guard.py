@@ -86,10 +86,13 @@ _ENV_CLEAR_PRESERVE_KEYS = frozenset(
 _UNSET = object()
 
 _LOOP_READONLY_CMDS = {
-    "next", "status", "where", "reconcile", "doctor", "guard", "config", "follow",
+    "next", "status", "where", "reconcile", "doctor", "guard", "config", "follow", "retro",
     "design-check", "design-convert", "design-split", "template",
     "--help", "-h", "help",
 }
+_LOOP_GLOBAL_VALUE_FLAGS = frozenset(
+    {"--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd"}
+)
 _DESIGN_WRITE_FLAGS = ("--out", "--out-body", "--out-companion", "--companion-out")
 
 
@@ -247,12 +250,17 @@ def _has_follow_poll_cache_write_flag(cmd_tokens: Sequence[str]) -> bool:
     return any(tok == "--save-poll-cursor" or tok.startswith("--save-poll-cursor=") for tok in cmd_tokens)
 
 
+def _has_retro_redact_write_flag(cmd_tokens: Sequence[str]) -> bool:
+    return any(tok == "--out" or tok.startswith("--out=") for tok in cmd_tokens)
+
+
 def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | None) -> tuple[bool, str, str]:
     j = sub_start_idx
     while j < len(tokens):
-        if tokens[j] in {"--store", "--config"}:
+        tok = tokens[j]
+        if tok in _LOOP_GLOBAL_VALUE_FLAGS:
             j += 2
-        elif tokens[j].startswith("--store=") or tokens[j].startswith("--config="):
+        elif any(tok.startswith(f"{flag}=") for flag in _LOOP_GLOBAL_VALUE_FLAGS):
             j += 1
         else:
             break
@@ -272,6 +280,29 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
         if _has_follow_poll_cache_write_flag(rest) and role not in {"跟进", "搭档"}:
             return False, f"{role or '未识别角色'}会话禁止执行 loop follow --save-poll-cursor", "仅跟进会话或搭档会话允许更新本地拉取水位缓存"
         return True, "放行", ""
+
+    if subcmd == "retro":
+        if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
+            return True, "放行", ""
+        if subarg in {"metrics", "validate"}:
+            return True, "放行", ""
+        if subarg == "redact":
+            if _has_retro_redact_write_flag(rest[1:]) and role not in {"复盘", "搭档"}:
+                return (
+                    False,
+                    f"{role or '未识别角色'}会话禁止执行 loop retro redact --out",
+                    "仅复盘会话（本会话目录内）、搭档会话（handoff 内）或根目录外终端允许写出脱敏草案",
+                )
+            return True, "放行", ""
+        if subarg == "apply":
+            if role != "搭档":
+                return (
+                    False,
+                    f"{role or '未识别角色'}会话禁止执行 loop retro apply",
+                    "复盘建议落地仅允许由搭档会话或 Loop 根目录外终端经用户确认审批单执行",
+                )
+            return True, "放行", ""
+        return False, f"禁止执行未知的 loop retro 子命令 {subarg!r}", "仅允许 metrics / validate / redact / apply"
 
     if subcmd in {"design-convert", "design-split"} and _has_design_write_flag(rest) and role == "跟进":
         return False, f"跟进会话禁止执行带写文件参数的 loop {subcmd}", f"跟进会话只允许只读预览 `loop {subcmd}` 或调用 `loop record follow --issue <仓#号>`"

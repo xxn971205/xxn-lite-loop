@@ -1,0 +1,317 @@
+"""Unit tests for PR 2C: `guard.py` global flag + `retro` 4-subaction matrix and `commands_retro.py` CLI wiring."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from xxn_lite_loop import guard, loop  # noqa: E402
+from xxn_lite_loop.retro_apply import compute_item_fingerprint, compute_outbound_envelope_sha256  # noqa: E402
+from xxn_lite_loop.schema import render_record_comment  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
+
+
+def _init_git_repo(path: Path, slug: str, host: str = "fake.local") -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin", f"https://{host}/{slug}.git"], check=True)
+    return path
+
+
+def _run_loop_inproc(argv: list[str], *, cwd: Path, env: dict[str, str]) -> tuple[int, str, str]:
+    prev_cwd = os.getcwd()
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with mock.patch.dict(os.environ, env, clear=True):
+        os.chdir(cwd)
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                try:
+                    rc = loop.main(argv)
+                except SystemExit as exc:
+                    rc = int(exc.code) if isinstance(exc.code, int) else 2
+        finally:
+            os.chdir(prev_cwd)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+class TestRetroGuardHighRiskScope1(unittest.TestCase):
+    def test_wrapper_and_global_flags_cannot_bypass_retro_guard(self) -> None:
+        # Global flags (`--forge`, `--host-sessions`, `--host-terminate-cmd`) & wrappers (`python -m`, `sh -c`, `uv run`)
+        blocked_for_retro_role = [
+            "loop --forge fake retro apply --plan p.json --approval a.json",
+            "loop --forge=fake retro apply --plan p.json --approval a.json",
+            "loop --host-sessions /tmp/h.json retro apply --plan p.json --approval a.json",
+            "loop --host-terminate-cmd 'echo ok' retro apply --plan p.json --approval a.json",
+            "python -m xxn_lite_loop.loop --forge fake retro apply --plan p.json --approval a.json",
+            "uv run loop --forge=fake retro apply --plan p.json --approval a.json",
+            "sh -c 'loop --forge fake retro apply --plan p.json --approval a.json'",
+            "loop retro app --plan p.json --approval a.json",
+        ]
+        for cmd in blocked_for_retro_role:
+            with self.subTest(cmd=cmd):
+                ok, reason, _ = guard.evaluate_guard_command(cmd, "复盘", "6#1")
+                self.assertFalse(ok, f"expected blocked for 复盘: {cmd} ({reason})")
+
+        # 复盘 IS allowed to run read-only retro commands & `retro redact --out` (further locked by path whitelist in cmd)
+        for cmd in (
+            "loop --forge fake retro metrics --issue team/api#1 --json",
+            "loop retro validate --file r.json --json",
+            "loop retro redact --file d.md --check --json",
+            "loop --forge fake retro redact --file d.md --out draft.md",
+        ):
+            ok, reason, _ = guard.evaluate_guard_command(cmd, "复盘", "6#1")
+            self.assertTrue(ok, f"expected allowed for 复盘: {cmd} ({reason})")
+
+        # 跟进 / 阶段 / 修复 / 裁决 / 巡检 / 调度 / None MUST be blocked on `redact --out` even via global flags
+        for role in ("跟进", "阶段", "修复", "裁决", "巡检", "调度", None):
+            for cmd in (
+                "loop --forge fake retro redact --file d.md --out draft.md",
+                "loop --host-sessions hs.json retro redact --file d.md --out=draft.md",
+                "loop --forge fake retro apply --plan p.json --approval a.json",
+            ):
+                ok, _, _ = guard.evaluate_guard_command(cmd, role)
+                self.assertFalse(ok, f"expected blocked for role={role!r}: {cmd}")
+
+        # 搭档 IS allowed to run `retro apply` & `retro redact --out`
+        ok_p1, _, _ = guard.evaluate_guard_command("loop --forge fake retro apply --plan p.json --approval a.json", "搭档")
+        ok_p2, _, _ = guard.evaluate_guard_command("loop --forge fake retro redact --file d.md --out draft.md", "搭档")
+        self.assertTrue(ok_p1)
+        self.assertTrue(ok_p2)
+
+    def test_abbreviated_cli_flags_rejected_by_parser(self) -> None:
+        parser = loop.build_parser()
+        for bad_argv in (
+            ["--fo", "fake", "retro", "metrics", "--issue", "o/r#1"],
+            ["retro", "redact", "--file", "a.md", "--ou", "evil.md"],
+            ["retro", "apply", "--plan", "p.json", "--approval", "a.json", "--dry"],
+        ):
+            with self.subTest(argv=bad_argv), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    parser.parse_args(bad_argv)
+                self.assertEqual(cm.exception.code, 2)
+
+
+class TestRetroCliCommands(unittest.TestCase):
+    def test_validate_and_redact_work_offline_and_enforce_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            retro_root = home / "work" / "team+api-1" / "6#1" / "team+api"
+            outside = root / "outside"
+            for d in (retro_root, outside):
+                d.mkdir(parents=True)
+            env_out = {k: v for k, v in os.environ.items() if k not in ("XXN_LOOP_SESSION_ROOT", "LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE")}
+            env_out["XXN_LOOP_HOME"] = str(home)
+            env_retro = {**env_out, "XXN_LOOP_SESSION_ROOT": str(retro_root)}
+
+            # 1) Offline `loop retro validate` works with NO .loop-config.json / .fake-forge.json
+            good_report = {
+                "v": 1,
+                "plan_id": "retro-2026-12-07-cli",
+                "source_issues": ["team/api#1"],
+                "summary": "复盘总结",
+                "repeated_noncompliance": [],
+                "items": [
+                    {
+                        "id": "R-1",
+                        "metric_evidence": "reopen=1",
+                        "root_cause_category": "个人规范与偏好",
+                        "fix_layer": "硬配置",
+                        "destination": "个人",
+                        "delivery_mode": "update_personal_config",
+                        "proposal": "关闭合并基线确认",
+                        "target": {"file": "preferences.yaml"},
+                        "content": "confirm:\n  合并进基线: 关\n",
+                    }
+                ],
+            }
+            rep_path = outside / "report.json"
+            rep_path.write_text(json.dumps(good_report, ensure_ascii=False), encoding="utf-8")
+            rc, out, _ = _run_loop_inproc(["retro", "validate", "--file", str(rep_path), "--json"], cwd=outside, env=env_out)
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out)["ok"])
+
+            bad_report = dict(good_report, items=[{**good_report["items"][0], "fix_layer": "文档/提示词"}])
+            bad_path = outside / "bad.json"
+            bad_path.write_text(json.dumps(bad_report, ensure_ascii=False), encoding="utf-8")
+            rc_bad, out_bad, _ = _run_loop_inproc(["retro", "validate", "--file", str(bad_path), "--json"], cwd=outside, env=env_out)
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(json.loads(out_bad)["ok"])
+
+            # 2) Offline `loop retro redact --check` returns rc=2 on unredacted SQL / custom redact.yaml term
+            r_cfg = outside / "custom-redact.yaml"
+            r_cfg.write_text("v: 1\nterms:\n  - 内部代号Alpha\n", encoding="utf-8")
+            draft = outside / "draft.md"
+            draft.write_text("讨论 内部代号Alpha 和 SELECT id FROM orders", encoding="utf-8")
+            rc_chk, out_chk, _ = _run_loop_inproc(
+                ["retro", "redact", "--file", str(draft), "--redact-config", str(r_cfg), "--check", "--json"],
+                cwd=outside, env=env_out,
+            )
+            self.assertEqual(rc_chk, 2)
+            self.assertFalse(json.loads(out_chk)["ok"])
+
+            # 3) `--check` + `--out` mutually exclusive -> rc=1 and 0 file created
+            rc_mut, _, _ = _run_loop_inproc(
+                ["retro", "redact", "--file", str(draft), "--check", "--out", str(outside / "nope.md")],
+                cwd=outside, env=env_out,
+            )
+            self.assertEqual(rc_mut, 1)
+            self.assertFalse((outside / "nope.md").exists())
+
+            # 4) `复盘` session writing `--out` inside its own session dir succeeds, writing to `<loop_home>/preferences.yaml` fails
+            safe_draft = retro_root / "clean.md"
+            safe_draft.write_text("通用建议，涉及 内部代号Alpha 的流程改进", encoding="utf-8")
+            out_draft = retro_root / "redacted.md"
+            rc_ok, out_ok, _ = _run_loop_inproc(
+                ["retro", "redact", "--file", str(safe_draft), "--redact-config", str(r_cfg), "--out", str(out_draft), "--json"],
+                cwd=retro_root, env=env_retro,
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(out_draft.is_file())
+            self.assertNotIn("内部代号Alpha", out_draft.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(out_ok)["out_path"], str(out_draft.resolve()))
+
+            rc_esc, _, _ = _run_loop_inproc(
+                ["retro", "redact", "--file", str(safe_draft), "--out", str(home / "preferences.yaml")],
+                cwd=retro_root, env=env_retro,
+            )
+            self.assertEqual(rc_esc, 1)
+            self.assertFalse((home / "preferences.yaml").exists())
+
+    def test_metrics_and_apply_cli_end_to_end_with_bare_repo_dir_and_rc2_redaction_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            partner_root = home / "roles" / "搭档"
+            partner_root.mkdir(parents=True)
+            repo_dir = _init_git_repo(root / "api-repo", "team/api")
+            (repo_dir / ".xxn-loop").mkdir()
+            (repo_dir / ".xxn-loop" / "redact.yaml").write_text("v: 1\nterms:\n  - 门店绝密算法\n", encoding="utf-8")
+
+            store_path = root / ".fake-forge.json"
+            cfg_path = root / ".loop-config.json"
+            cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}, ensure_ascii=False), encoding="utf-8")
+            forge = FakeForge(store_path)
+            iss = forge.create_issue(repo="team/api", title="结账优化", body="init", assignee="alice", labels=["loop"])
+            ref = iss["ref"]
+            forge.add_comment(
+                ref,
+                render_record_comment(
+                    "结账优化",
+                    {
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "",
+                        "refs": [], "at": "2026-12-07T00:00:00Z", "owner": "alice",
+                        "source": "用户", "repos": ["team/api"],
+                        "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                    "入口",
+                ),
+                author="alice",
+                created_at="2026-12-07T00:00:00Z",
+            )
+
+            env_partner = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(home),
+                "XXN_LOOP_SESSION_ROOT": str(partner_root),
+            }
+            for k in ("LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE"):
+                env_partner.pop(k, None)
+
+            # 1) `loop retro metrics --issue team/api#1 --json`
+            rc_m, out_m, _ = _run_loop_inproc(
+                ["--forge", "fake", "--store", str(store_path), "--config", str(cfg_path), "retro", "metrics", "--issue", ref, "--json"],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_m, 0)
+            m_data = json.loads(out_m)
+            self.assertEqual(m_data["issue"], ref)
+            self.assertEqual(m_data["cost_efficiency"]["turns"]["total"], "未提供")
+
+            # 2) `loop retro apply` with bare `--repo-dir <git_path>` triggers repo redact.yaml and returns rc=2 on leak
+            leak_item = {
+                "id": "R-L1",
+                "metric_evidence": "noncompliance=2",
+                "root_cause_category": "Loop 本身",
+                "fix_layer": "文档/提示词",
+                "why_not_hardened": "提示词",
+                "destination": "Loop",
+                "delivery_mode": "issue",
+                "proposal": "补充方法论",
+                "target": {"forge_kind": "fake", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop"},
+                "outbound_title": "通用标题",
+                "outbound_body": "这里泄露了 门店绝密算法",
+            }
+            plan = {"v": 1, "plan_id": "p-cli-1", "source_issues": [ref], "summary": "总结", "repeated_noncompliance": [], "items": [leak_item]}
+            approval = {
+                "v": 1,
+                "plan_id": "p-cli-1",
+                "items": [{
+                    "id": "R-L1",
+                    "approved": True,
+                    "expected_item_sha256": compute_item_fingerprint("p-cli-1", leak_item, source_issues=[ref]),
+                    "user_reviewed_redacted": True,
+                    "reviewed_redacted_sha256": compute_outbound_envelope_sha256(leak_item, [ref]),
+                }],
+            }
+            plan_f = root / "plan.json"
+            app_f = root / "approval.json"
+            plan_f.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+            app_f.write_text(json.dumps(approval, ensure_ascii=False), encoding="utf-8")
+
+            rc_leak, out_leak, _ = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(plan_f), "--approval", str(app_f),
+                    "--issue", ref, "--repo-dir", str(repo_dir), "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_leak, 2)
+            self.assertEqual(json.loads(out_leak)["exit_code"], 2)
+
+            # 3) Clean outbound payload with bare `--repo-dir <git_path>` succeeds cleanly
+            clean_item = dict(leak_item, outbound_body="已脱敏的通用流程改进建议")
+            plan_ok = dict(plan, items=[clean_item])
+            app_ok = {
+                "v": 1,
+                "plan_id": "p-cli-1",
+                "items": [{
+                    "id": "R-L1",
+                    "approved": True,
+                    "expected_item_sha256": compute_item_fingerprint("p-cli-1", clean_item, source_issues=[ref]),
+                    "user_reviewed_redacted": True,
+                    "reviewed_redacted_sha256": compute_outbound_envelope_sha256(clean_item, [ref]),
+                }],
+            }
+            plan_f.write_text(json.dumps(plan_ok, ensure_ascii=False), encoding="utf-8")
+            app_f.write_text(json.dumps(app_ok, ensure_ascii=False), encoding="utf-8")
+
+            rc_ok, out_ok, _ = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(plan_f), "--approval", str(app_f),
+                    "--issue", ref, "--repo-dir", str(repo_dir), "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(json.loads(out_ok)["results"][0]["execution_status"], "applied")
+
+
+if __name__ == "__main__":
+    unittest.main()

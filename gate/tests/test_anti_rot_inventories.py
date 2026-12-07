@@ -353,6 +353,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "design-split": (["design-split", "--file", "f.md", "--max-chars", "1000", "--detail-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_split"),
         "template": (["template", "design"], "xxn_lite_loop.commands_template.cmd_template"),
         "help": (["help", "--json"], "xxn_lite_loop.loop_help.cmd_help"),
+        "retro": (["retro", "validate", "--file", "r.json"], "xxn_lite_loop.commands_retro.cmd_retro"),
     }
 
     def test_every_parser_subcommand_is_accounted_for_in_guard_matrix(self) -> None:
@@ -413,6 +414,84 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
         self.assertTrue(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "调度")[0])
         self.assertFalse(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "搭档")[0])
+
+    def test_retro_four_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
+        parser = loop.build_parser()
+        self.assertFalse(parser.allow_abbrev, "top-level loop parser must disable flag abbreviation")
+        top_sub_action = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict) and "retro" in a.choices)
+        retro_parser = top_sub_action.choices["retro"]
+        self.assertFalse(retro_parser.allow_abbrev, "`loop retro` parser must disable flag abbreviation")
+        retro_sub_action = next(a for a in retro_parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
+        expected_actions = {"metrics", "validate", "redact", "apply"}
+        self.assertEqual(set(retro_sub_action.choices.keys()), expected_actions)
+        for act_name, sub_p in retro_sub_action.choices.items():
+            self.assertFalse(sub_p.allow_abbrev, f"`loop retro {act_name}` parser must disable flag abbreviation")
+
+        # Dispatch parity: every retro subaction dispatches via loop.main -> commands_retro.cmd_retro -> dedicated handler
+        retro_dispatch_cases = {
+            "metrics": (["retro", "metrics", "--issue", "o/r#1", "--json"], "xxn_lite_loop.commands_retro.cmd_retro_metrics"),
+            "validate": (["retro", "validate", "--file", "r.json", "--json"], "xxn_lite_loop.commands_retro.cmd_retro_validate"),
+            "redact": (["retro", "redact", "--file", "d.md", "--check", "--json"], "xxn_lite_loop.commands_retro.cmd_retro_redact"),
+            "apply": (["retro", "apply", "--plan", "p.json", "--approval", "a.json", "--dry-run"], "xxn_lite_loop.commands_retro.cmd_retro_apply"),
+        }
+        self.assertEqual(set(retro_dispatch_cases.keys()), expected_actions)
+        for idx, (act_name, (argv, target)) in enumerate(sorted(retro_dispatch_cases.items()), start=200):
+            with self.subTest(retro_action=act_name):
+                with mock.patch(target, return_value=idx) as patched:
+                    rc = loop.main(argv)
+                self.assertEqual(rc, idx)
+                patched.assert_called_once()
+
+        # Guard matrix across all 8 roles + None (in-loop-home invalid role)
+        all_roles: tuple[str | None, ...] = (*ALL_GUARD_ROLES, None)
+        global_prefixes: tuple[list[str], ...] = (
+            [],
+            ["--forge", "fake"],
+            ["--forge=fake"],
+            ["--host-sessions", "hs.json"],
+            ["--host-terminate-cmd", "echo ok"],
+            ["--store", "s.json", "--config", "c.json"],
+        )
+        for role in all_roles:
+            for prefix in global_prefixes:
+                # Read-only retro subactions: allowed for every role + None
+                for ro_cmd in (
+                    ["retro"],
+                    ["retro", "--help"],
+                    ["retro", "-h"],
+                    ["retro", "metrics", "--issue", "o/r#1"],
+                    ["retro", "validate", "--file", "r.json"],
+                    ["retro", "redact", "--file", "d.md", "--check"],
+                ):
+                    ok, reason, _ = guard._evaluate_loop_cli([*prefix, *ro_cmd], 0, role)
+                    self.assertTrue(ok, f"expected allow for role={role!r} cmd={prefix + ro_cmd}: {reason}")
+
+                # `retro redact --out` / `--out=`: ONLY 复盘 & 搭档
+                for out_cmd in (
+                    ["retro", "redact", "--file", "d.md", "--out", "draft.md"],
+                    ["retro", "redact", "--file", "d.md", "--out=draft.md"],
+                ):
+                    ok, reason, _ = guard._evaluate_loop_cli([*prefix, *out_cmd], 0, role)
+                    self.assertEqual(
+                        ok,
+                        role in {"复盘", "搭档"},
+                        f"unexpected guard decision for role={role!r} cmd={prefix + out_cmd}: {reason}",
+                    )
+
+                # `retro apply`: ONLY 搭档
+                ok_app, reason_app, _ = guard._evaluate_loop_cli(
+                    [*prefix, "retro", "apply", "--plan", "p.json", "--approval", "a.json"], 0, role
+                )
+                self.assertEqual(
+                    ok_app,
+                    role == "搭档",
+                    f"unexpected guard decision for role={role!r} retro apply (prefix={prefix}): {reason_app}",
+                )
+
+                # Unknown or abbreviated retro subactions: fail-closed for ALL roles + None
+                for bad_sub in ("unknown", "app", "--out"):
+                    ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "retro", bad_sub], 0, role)
+                    self.assertFalse(ok_bad, f"unknown retro subcommand {bad_sub!r} must be denied for role={role!r}")
 
     def test_every_parser_subcommand_dispatches_to_its_own_handler(self) -> None:
         parser_subcmds = _extract_parser_subcommands()
