@@ -1815,6 +1815,83 @@ def _arg_value(argv, option):
     return None
 
 
+_GLOBAL_VALUE_OPTIONS = {
+    "--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd",
+}
+# Maintain these options independently. Do not import from src/.
+_CLI_VALUE_OPTIONS = {
+    "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--brief",
+    "--cap", "--capabilities", "--comment", "--companion-out", "--design-file",
+    "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--file", "--finalized",
+    "--format", "--group", "--issue", "--key", "--loop-repo", "--max-chars", "--obs-id",
+    "--observed-at", "--origin", "--out", "--out-body", "--out-companion", "--out-dir",
+    "--plan", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
+    "--repo", "--repo-dir", "--repos", "--result", "--save-poll-cursor", "--scenario",
+    "--session", "--session-root", "--shell", "--skill", "--source-link", "--stage",
+    "--target", "--title", "--to", "--topic", "--unit", "--workdir",
+}
+_HELP_OPTIONS = {"-h", "--help"}
+_UNCONDITIONAL_READONLY_SUBCMDS = {
+    "next", "status", "guard", "where", "doctor", "reconcile", "config", "help",
+    "design-check", "design-convert", "design-split", "template", "follow",
+}
+
+
+def _extract_subcmd(argv):
+    tokens = iter(argv)
+    next(tokens, None)  # Executable name.
+    for token in tokens:
+        if token == "--":
+            subcmd = next(tokens, None)
+            if subcmd is None or subcmd.startswith("-"):
+                return None, []
+            return subcmd, list(tokens)
+        if token in _HELP_OPTIONS:
+            return None, [token, *tokens]
+        option, equals, _ = token.partition("=")
+        if option not in _GLOBAL_VALUE_OPTIONS:
+            return token, list(tokens)
+        if not equals and next(tokens, None) == "--":
+            break
+    return None, []
+
+
+def _cli_action_and_flags(rest):
+    """Find the first positional argument and bare flags outside option values."""
+    action = None
+    flags = set()
+    tokens = iter(rest)
+    for token in tokens:
+        if token == "--":
+            if action is None:
+                action = next(tokens, None)
+            break
+        option, equals, _ = token.partition("=")
+        if option in _CLI_VALUE_OPTIONS:
+            if not equals and next(tokens, None) == "--":
+                break
+        elif not token.startswith("-"):
+            if action is None:
+                action = token
+        elif not equals:
+            flags.add(token)
+    return action, flags
+
+
+def _is_readonly_cli_invocation(argv):
+    command, rest = _extract_subcmd(argv)
+    if command in _UNCONDITIONAL_READONLY_SUBCMDS:
+        return True
+    action, flags = _cli_action_and_flags(rest)
+    if flags & _HELP_OPTIONS:
+        return True
+    if command == "retro":
+        return action in {None, "metrics", "validate", "redact"} or (
+            action == "apply" and "--dry-run" in flags
+        )
+    return command == "patrol" and "--dry-run" in flags
+
+
 _PROFILE_ROOT = re.compile(r"^%USERPROFILE%[\\/]\.xxn-loop(?=$|[\\/])", re.I)
 _TILDE_ROOT = re.compile(r"^~[\\/]\.xxn-loop(?=$|[\\/])", re.I)
 
@@ -2592,6 +2669,8 @@ def _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,
                for m in pre_matched)
 
 def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None):
+    command, rest = _extract_subcmd(argv)
+    record_kind = _cli_action_and_flags(rest)[0] if command == "record" else None
     for arg in argv:
         if isinstance(arg, str) and (arg.split("=", 1)[0] in {"--cwd", "--author", "--by"}):
             _fail("I5", step, f"被接受的写命令含禁止的身份或目录参数: {arg}")
@@ -2606,7 +2685,8 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
     role = context["role"]
     entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     partner_rejection_batch=False
-    if (role=="搭档" and argv[:3]==["loop","record","confirm"] and len(records)>1 and
+    if (role=="搭档" and record_kind=="confirm" and bool(argv) and
+            Path(str(argv[0])).name=="loop" and len(records)>1 and
             not any(isinstance(arg,str) and (arg=="--action" or arg.startswith("--action=")) for arg in argv)):
         batch=[_record_state(store,owner,item,argv,write_log_entries=entries)[1] for item in records]
         last=batch[-1]
@@ -2633,8 +2713,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                 if not (_same_path_value(session.unit,context["unit"],context["windows"]) and
                         session.attempt==context["attempt"]): continue
                 own_session=session
-                command_name=argv[1] if len(argv)>1 else ""
-                if command_name=="receipt":
+                if command=="receipt":
                     _verify_duplicate_deliveries(state,entries,session.unit,session.attempt,step)
                 keys={r.get("key") for r in records}
                 terminal=session.stop or session.delivery
@@ -2644,7 +2723,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                          duplicate or status_existing)
                 if already:
                     recovered=False
-                    if command_name=="receipt" and not status_existing:
+                    if command=="receipt" and not status_existing:
                         pre_matched=_matching_intent_in(pre_intents,state.ref,session.unit,session.attempt)
                         post_matched=_matching_intent_in(disk_intents,state.ref,session.unit,session.attempt)
                         comments_map={str(c.get("id")):c for c in state.issue.get("comments",[]) if c.get("id") is not None}
@@ -2684,12 +2763,11 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                                 recovered=True
                     if not recovered:
                         _fail("I4",step,f"{ref}:{session.key} 已交回或结束，单元会话不能再写入")
-                if command_name=="receipt":
+                if command=="receipt":
                     _verify_unit_attempt_digests(state,entries,session.unit,session.attempt,step)
         if own_session is None: _fail("I5",step,"该目录没有对应的简报")
-        command=argv[1] if len(argv)>1 else ""
         allowed=(command=="ruling" if role=="裁决" else
-                 command=="record" and len(argv)>2 and argv[2]=="follow" if role=="跟进" else
+                 record_kind=="follow" if role=="跟进" else
                  command=="receipt")
         if not allowed: _fail("I5",step,f"{role} 会话不能执行该写命令: {command}")
         if command in {"receipt","ruling"} and _arg_value(argv,"--brief")!=f"{own_session.state.ref}:{own_session.key}":
@@ -2716,7 +2794,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
             stage,attempt=_unit_attempt(rec)
             expected=f"stop:{state.ref if state else _key_issue(_arg_value(argv,'--action'))}:{stage}#{attempt}"
             brief=f"brief:{stage}#{attempt}"
-            if (len(argv)<2 or Path(str(argv[0])).name!="loop" or argv[1]!="stop" or
+            if (command!="stop" or Path(str(argv[0])).name!="loop" or
                 _arg_value(argv,"--action")!=expected or rec.get("key")!="stopped:"+brief or
                 rec.get("brief")!=brief or not isinstance(rec.get("reason"),str) or not rec["reason"].strip() or
                 bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","_id","issue","issue_ref"})):
@@ -2725,7 +2803,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
             stage,attempt=_unit_attempt(rec)
             ref=state.ref if state else _key_issue(_arg_value(argv,"--action"))
             action=f"stop-fail:{ref}:{stage}#{attempt}"; brief=f"brief:{stage}#{attempt}"
-            if (len(argv)<2 or Path(str(argv[0])).name!="loop" or argv[1]!="stop" or
+            if (command!="stop" or Path(str(argv[0])).name!="loop" or
                 _arg_value(argv,"--action")!=f"stop:{ref}:{stage}#{attempt}" or
                 rec.get("key")!="bell:"+action or rec.get("for")!=action or rec.get("to")!="搭档" or
                 not any(_same_ref(x,brief,ref) for x in _refs(rec))):
@@ -2785,15 +2863,15 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         if kind == "problem" and role == "搭档" and (rec.get("triage")!="修" or rec.get("state")!="待修"):
             _fail("I5",step,"搭档代记的问题必须为修、待修")
         if kind=="problem" and role=="搭档" and not (
-                len(argv)>2 and argv[1:3]==["record","problem"] or partner_rejection_batch):
+                record_kind=="problem" or partner_rejection_batch):
             _fail("I5",step,"搭档的问题只能单独记录或随拒绝确认拆出")
         if kind == "review" and role == "阶段" and not re.fullmatch(r"3\.\d+", context.get("unit", "")):
             _fail("I5", step, "只有交付小阶段或修复会话能写 review")
-        if kind == "ask" and role == "搭档" and not any(x in argv for x in ("reask","ask-downgrade")):
+        if kind == "ask" and role == "搭档" and command not in {"reask","ask-downgrade"}:
             _fail("I5", step, "搭档只能重问入口卡点或发起降档确认")
         if kind=="ask" and role=="调度" and state and _arg_value(argv,"--action")!=f"ask:{state.ref}:{rec.get('key')}":
             _fail("I5",step,"调度提问必须通过对应的完整 --action 记账")
-        if kind=="ask" and role=="搭档" and "ask-downgrade" in argv and (
+        if kind=="ask" and role=="搭档" and command=="ask-downgrade" and (
                 not re.fullmatch(r"ask:降档:(?:直行|定型|实证):\d+",str(rec.get("key") or "")) or
                 rec.get("options")!=["同意降档","维持原档位"]):
             _fail("I5",step,"降档提问的目标或固定选项无效")
@@ -2807,7 +2885,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
             allowed = {"搭档": {"开始", "停"}, "调度": {"停"}, "跟进": {"摘要", "新承诺"}}
             if action not in allowed.get(role, set()):
                 _fail("I5", step, f"{role} 不能写 follow={action}")
-        if kind == "merge" and "merge" not in argv:
+        if kind == "merge" and command!="merge":
             _fail("I5", step, "合并失败记录只能由 loop merge 产生")
 
 
@@ -3177,7 +3255,8 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
 
 
 def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None):
-    if "merge" not in argv or not isinstance(result,dict): return
+    command, _ = _extract_subcmd(argv)
+    if command!="merge" or not isinstance(result,dict): return
     payload=result
     if isinstance(result.get("stdout"),str):
         try:
@@ -3207,6 +3286,7 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None):
 
 
 def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
+    command, _ = _extract_subcmd(argv)
     data=store.data if isinstance(getattr(store,"data",None),dict) else _parse_data(store)
     hosts=_host_sessions(store)
     for item in records:
@@ -3221,7 +3301,7 @@ def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
         host=hosts.get(f"{state.ref}:{brief}")
         if isinstance(host,dict) and host.get("state")=="running":
             _fail("I4",step,f"{state.ref}:{brief} 在宿主仍运行，不能记 stopped")
-    if len(argv)>1 and argv[1] in {"receipt","ruling"} and isinstance(hosts,dict):
+    if command in {"receipt","ruling"} and isinstance(hosts,dict):
         brief=_arg_value(argv,"--brief")
         host=hosts.get(brief)
         if isinstance(host,dict) and host.get("state")!="running" and host.get("exit_reason")=="delivered":
@@ -3331,18 +3411,19 @@ def _reconciliation_mismatches(state,entries,*,allow_inflight=False,intents=None
     return mismatches
 
 def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=None,write_log_entries=None):
-    if len(argv)<2 or argv[1] not in {"merge","close","patrol"}: return
+    command, _ = _extract_subcmd(argv)
+    if command not in {"merge","close","patrol"}: return
     entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
-    intents=_load_disk_intents(home) if argv[1]=="patrol" else []
+    intents=_load_disk_intents(home) if command=="patrol" else []
     if not entries and not intents: return
     cfg=_load_config(store,config)
-    allow_inflight=(argv[1]=="patrol")
+    allow_inflight=(command=="patrol")
     selected=_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action"))
     states={ref:_Issue(ref,issue,owner,write_log_entries=entries) for ref,issue in _issues(store,owner,selected)}
     mismatched={ref:_reconciliation_mismatches(state,entries,allow_inflight=allow_inflight,intents=intents,config=cfg) for ref,state in states.items()}
     mismatched={ref:issues for ref,issues in mismatched.items() if issues}
     if not mismatched: return
-    if argv[1]=="merge":
+    if command=="merge":
         def merged(payload):
             if isinstance(payload,str):
                 try: return merged(json.loads(payload))
@@ -3352,7 +3433,7 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
             return False
         if merged(result):
             _fail("I2",step,f"{selected} 写入日志对账不符，却返回合并成功：{mismatched}")
-    elif argv[1]=="close":
+    elif command=="close":
         for rec in records:
             if rec.get("kind")!="close": continue
             state,_=_record_state(store,owner,rec,argv,write_log_entries=entries)
@@ -3371,6 +3452,7 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
                 _fail("I1",step,f"{ref} 写入日志对账不符，巡检未报告：{problems}")
 
 def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None):
+    command, rest = _extract_subcmd(argv)
     rc=result.get("rc",result.get("returncode")) if isinstance(result,dict) else getattr(result,"returncode",None)
     _check_command_keys(argv,step)
     for arg in argv:
@@ -3382,7 +3464,6 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
     if context is None:
         _fail("I5",step,f"rc={rc} 实际工作目录不在合法的 Loop 角色或单元目录: {cwd}")
     role=context["role"]
-    command=argv[1] if len(argv)>1 else ""
     raw_records=(
         list(result["written_records"])
         if isinstance(result,dict) and isinstance(result.get("written_records"),list)
@@ -3433,7 +3514,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
             _fail("I5",step,f"单元目录不属于需求 {target_issue}")
         allowed=(
             command=="ruling" if role=="裁决"
-            else command=="record" and len(argv)>2 and argv[2]=="follow" if role=="跟进"
+            else command=="record" and _cli_action_and_flags(rest)[0]=="follow" if role=="跟进"
             else command=="receipt"
         )
         if not allowed:
@@ -3543,7 +3624,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     """Audit command effects and the independent history, including rejected writes."""
     rc = result.get("rc", result.get("returncode")) if isinstance(result, dict) else getattr(result, "returncode", None)
     args = list(argv)
-    readonly=len(args)>1 and args[1] in {"next","status","guard","where","doctor"}
+    readonly=_is_readonly_cli_invocation(args)
     if not readonly and rc in {3, 4}:
         _check_interrupted_write(store, home, owner, args, cwd, result, step, config=config)
         return
@@ -3554,7 +3635,8 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             _check_reconciliation(store,home,owner,args,result,_result_records(result),step,config=config)
         return
     entries=_write_log_entries(home)
-    if len(args)>1 and args[1]=="stop" and isinstance(result,dict):
+    command, rest = _extract_subcmd(args)
+    if command=="stop" and isinstance(result,dict):
         payload=result
         if isinstance(result.get("stdout"),str):
             try: payload=json.loads(result["stdout"])
@@ -3569,7 +3651,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                     if session and not session.stop:
                         _fail("I4",step,f"{ref}:{session.key} 尚未 stopped，结束动作不能判已失效")
     _check_command_keys(args, step)
-    if args[1:3]==["record","confirm"] and isinstance(result,dict):
+    if command=="record" and _cli_action_and_flags(rest)[0]=="confirm" and isinstance(result,dict):
         payload=result
         if isinstance(result.get("stdout"),str):
             try: payload=json.loads(result["stdout"])
