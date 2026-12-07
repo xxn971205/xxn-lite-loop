@@ -27,7 +27,7 @@ from .forge_merge import (
     run_stage1_read,
     validate_merge_local_invariants,
 )
-from .store import format_issue_ref, issue_visible_to_owner, parse_issue_ref
+from .forge import format_issue_ref, issue_visible_to_owner, parse_issue_ref
 
 _CHECKING_MERGE_STATUSES: frozenset[str] = frozenset({"checking", "unchecked", "cannot_be_merged_recheck"})
 _CHECKING_DETAILED_STATUSES: frozenset[str] = frozenset({"checking", "unchecked"})

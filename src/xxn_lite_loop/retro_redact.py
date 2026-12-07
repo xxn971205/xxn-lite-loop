@@ -19,7 +19,8 @@ from .paths import (
     classify_loop_workdir,
     is_path_within_session_root,
 )
-from .schema import ValidationError, active_loop_home, parse_yaml_document
+from .paths import active_loop_home
+from .schema import ValidationError, parse_yaml_document
 
 ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset(
     {"v", "terms", "regex", "domains", "people", "replacements"}

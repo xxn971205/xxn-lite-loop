@@ -897,7 +897,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
         error="network",
         sent=None,
         match_issue=iss2,
-        after_calls=4,
+        after_calls=2,
         message="read-back timeout after review r2",
     )
     p2 = h.cli(
@@ -1145,7 +1145,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
         error="network",
         sent=None,
         match_issue=iss5,
-        after_calls=4,
+        after_calls=2,
         message="read-back timeout after review r2 for closeout",
     )
     p5_drop = h.cli(

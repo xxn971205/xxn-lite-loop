@@ -14,15 +14,12 @@ from typing import Any, Literal
 
 from .guard_git import GitContext, evaluate_git_command, resolve_git_context
 from .guard_http import (
-    _GH_WRITE_SUBCMDS,
-    _GLAB_WRITE_SUBCMDS,
     _HTTP_CLIENT_EXES,
     collect_forge_hosts,
     evaluate_forge_cli,
     extract_host_from_url,
     is_loopback_host,
     is_platform_http_url,
-    parse_http_client_command,
     parse_http_client_requests,
 )
 from .guard_follow import (
@@ -63,8 +60,6 @@ __all__ = [
     "GuardDecision",
     "GuardScope",
     "_DESIGN_WRITE_FLAGS",
-    "_GH_WRITE_SUBCMDS",
-    "_GLAB_WRITE_SUBCMDS",
     "_LOOP_READONLY_CMDS",
     "_deescape_shell_text",
     "_normalize_exe_name",

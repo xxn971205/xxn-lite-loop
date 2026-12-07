@@ -61,6 +61,7 @@ from .state import (
     all_unstopped_briefs,
     _latest_ruling_for_parent,
     _pending_ruling_unit_for_parent,
+    collect_merge_evidence_errors,
 )
 from .policies import (
     design_reconfirm_needed,
@@ -87,8 +88,9 @@ from .policies import (
     _merged_pr_order,
     _attempt_done_order,
     is_unit_done,
+)
+from .lifecycle import (
     check_d1_completion_conditions,
-    collect_merge_evidence_errors,
     is_unit_pending_open,
     _unresolved_reconcile_bell,
     current_stage_obj,
@@ -119,12 +121,14 @@ from .actions import (
     _close_step_action,
     _follow_stop_record_action,
     _format_bell_text,
-    _dispatch_pending_problems_d6,
-    _evaluate_mainline,
     _ensure_running_sessions_in_waiting,
     _apply_i8_mainline_gate,
     parse_session_limit,
     _open_action_readiness,
+)
+from .mainline import (
+    _dispatch_pending_problems_d6,
+    _evaluate_mainline,
 )
 from .unit_eval import (
     _handover_trigger,

@@ -24,7 +24,7 @@ from .engine import (
     is_unit_done,
     issue_lifecycle,
 )
-from .forge import is_owned_loop_issue
+from .forge import is_owned_loop_issue, readonly_forge_guard
 from .paths import active_loop_home, encode_repo_path, encode_unit_dir_segment
 from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore, TrustedInflightInfo, evaluate_trusted_inflight
@@ -600,11 +600,7 @@ def cmd_reconcile(
         hstore.refresh()
     host_sessions = query_host_sessions_for_eval(hstore)
 
-    has_ro_flag = hasattr(forge, "read_only")
-    prev_ro = getattr(forge, "read_only", False) if has_ro_flag else False
-    if has_ro_flag:
-        forge.read_only = True
-    try:
+    with readonly_forge_guard(forge):
         explicit_issue = getattr(args, "issue", None)
         if explicit_issue:
             iss = forge.get_issue(explicit_issue)
@@ -645,9 +641,6 @@ def cmd_reconcile(
                     write_log_entries=wl_entries,
                 )
             )
-    finally:
-        if has_ro_flag:
-            forge.read_only = prev_ro
 
     all_ok = all(r.ok for r in reports)
     print(

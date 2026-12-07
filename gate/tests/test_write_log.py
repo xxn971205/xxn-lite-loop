@@ -22,6 +22,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from xxn_lite_loop import file_locks as fl  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import write_log as wl  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
@@ -395,7 +396,7 @@ with issue_lock("o/r#88"):
         fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_fake_locking)
         fd = os.open(str(self.home / "win.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
-            with mock.patch.object(wl.os, "name", "nt"), mock.patch.object(wl, "msvcrt", fake_msvcrt, create=True):
+            with mock.patch.object(fl.os, "name", "nt"), mock.patch.object(fl, "msvcrt", fake_msvcrt, create=True):
                 wl._lock_fd(fd, deadline=time.monotonic() + 2.0)
                 wl._unlock_fd(fd)
         finally:
@@ -412,7 +413,7 @@ with issue_lock("o/r#88"):
         busy_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_always_busy)
         fd2 = os.open(str(self.home / "win-busy.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
-            with mock.patch.object(wl.os, "name", "nt"), mock.patch.object(wl, "msvcrt", busy_msvcrt, create=True):
+            with mock.patch.object(fl.os, "name", "nt"), mock.patch.object(fl, "msvcrt", busy_msvcrt, create=True):
                 with self.assertRaises(TimeoutError):
                     wl._lock_fd(fd2, deadline=time.monotonic() + 0.03)
         finally:
@@ -440,10 +441,10 @@ with issue_lock("o/r#88"):
         fd = os.open(str(self.home / "late-release.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             with (
-                mock.patch.object(wl.os, "name", "posix"),
-                mock.patch.object(wl.time, "monotonic", side_effect=_fake_monotonic),
-                mock.patch.object(wl.time, "sleep", side_effect=_fake_sleep),
-                mock.patch.object(wl, "fcntl", fake_fcntl, create=True),
+                mock.patch.object(fl.os, "name", "posix"),
+                mock.patch.object(fl.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(fl.time, "sleep", side_effect=_fake_sleep),
+                mock.patch.object(fl, "fcntl", fake_fcntl, create=True),
             ):
                 with self.assertRaises(TimeoutError):
                     wl._lock_fd(fd, deadline=100.05)
@@ -465,10 +466,10 @@ with issue_lock("o/r#88"):
         fd2 = os.open(str(self.home / "late-release-win.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             with (
-                mock.patch.object(wl.os, "name", "nt"),
-                mock.patch.object(wl.time, "monotonic", side_effect=_fake_monotonic),
-                mock.patch.object(wl.time, "sleep", side_effect=_fake_sleep),
-                mock.patch.object(wl, "msvcrt", fake_msvcrt, create=True),
+                mock.patch.object(fl.os, "name", "nt"),
+                mock.patch.object(fl.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(fl.time, "sleep", side_effect=_fake_sleep),
+                mock.patch.object(fl, "msvcrt", fake_msvcrt, create=True),
             ):
                 with self.assertRaises(TimeoutError):
                     wl._lock_fd(fd2, deadline=200.05)

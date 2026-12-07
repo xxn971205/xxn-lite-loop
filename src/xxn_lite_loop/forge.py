@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, Sequence, runtime_checkable
+from datetime import datetime, timezone
+from typing import Any, Iterator, Literal, Protocol, Sequence, runtime_checkable
 
 AMBIGUOUS_PR_ERROR = "找到多个匹配 PR，无法唯一确定"
 ALLOW_NO_CI_DETAIL_MARKER = "allow_no_ci"
@@ -13,15 +15,75 @@ _GITHUB_PR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+$")
 _GITLAB_MR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+!\d+$")
 
 
-def is_owned_loop_issue(issue: dict[str, Any], owner: str) -> bool:
-    """Return True if `issue` has label 'loop' and lists `owner` among its assignees."""
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def parse_issue_ref(issue_ref: str) -> tuple[str, int]:
+    if "#" not in issue_ref:
+        raise ValueError(f"invalid issue ref (expected <repo>#<number>): {issue_ref}")
+    repo, num_str = issue_ref.rsplit("#", 1)
+    if not repo or not num_str.isdecimal():
+        raise ValueError(f"invalid issue ref (expected <repo>#<number>): {issue_ref}")
+    return repo, int(num_str)
+
+
+def format_issue_ref(repo: str, number: int) -> str:
+    return f"{repo}#{number}"
+
+
+def parse_fq_key(fq_key: str) -> tuple[str, str]:
+    """5.1 & 5.2 I6: Parse fully-qualified key `<repo>#<num>:<local_key>`."""
+    if not isinstance(fq_key, str) or ":" not in fq_key:
+        raise ValueError(f"必须使用全限定 key（<仓>#<号>:<记录 key>），收到：{fq_key!r}")
+    issue_ref, local_key = fq_key.split(":", 1)
+    if not local_key or not local_key.strip():
+        raise ValueError(f"全限定 key 缺少记录 key 部分：{fq_key!r}")
+    try:
+        parse_issue_ref(issue_ref)
+    except ValueError as exc:
+        raise ValueError(f"必须使用全限定 key（<仓>#<号>:<记录 key>），收到：{fq_key!r}") from exc
+    return issue_ref, local_key
+
+
+def format_fq_key(issue_ref: str, local_key: str) -> str:
+    return f"{issue_ref}:{local_key}"
+
+
+def issue_assignees(issue: dict[str, Any]) -> list[str]:
+    """Return normalized assignee list supporting both 'assignees' and legacy 'assignee'."""
     raw = issue.get("assignees")
     if isinstance(raw, list):
-        assignees = [str(a) for a in raw if a]
-    else:
-        single = issue.get("assignee")
-        assignees = [single] if isinstance(single, str) and single else []
-    return owner in assignees and "loop" in set(issue.get("labels", []))
+        return [str(a) for a in raw if a]
+    single = issue.get("assignee")
+    return [single] if isinstance(single, str) and single else []
+
+
+def issue_visible_to_owner(issue: dict[str, Any], owner: str) -> bool:
+    """5.2 #6: 只看 assignee 包含本人、带 loop 标签、还没打 loop:已结束 的 issue。"""
+    if owner not in issue_assignees(issue):
+        return False
+    labels = set(issue.get("labels", []))
+    return "loop" in labels and "loop:已结束" not in labels
+
+
+def is_owned_loop_issue(issue: dict[str, Any], owner: str) -> bool:
+    """Return True if `issue` has label 'loop' and lists `owner` among its assignees."""
+    return owner in issue_assignees(issue) and "loop" in set(issue.get("labels", []))
+
+
+@contextmanager
+def readonly_forge_guard(forge: Any) -> Iterator[None]:
+    """Temporarily enable `forge.read_only = True` if supported, restoring previous value on exit."""
+    has_flag = hasattr(forge, "read_only")
+    prev = getattr(forge, "read_only", False)
+    if has_flag:
+        setattr(forge, "read_only", True)
+    try:
+        yield
+    finally:
+        if has_flag:
+            setattr(forge, "read_only", prev)
 
 
 def extract_pr_repo(pr_id: str) -> str:

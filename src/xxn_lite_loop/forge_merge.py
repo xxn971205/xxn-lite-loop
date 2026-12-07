@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from .forge import (
-    ForgeError,
     ForgeNetworkError,
     ForgeRateLimitError,
     MergeResult,

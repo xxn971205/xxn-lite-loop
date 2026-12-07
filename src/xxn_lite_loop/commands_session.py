@@ -26,7 +26,7 @@ from .pr_hydration import (
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError, is_fix_batch_unit, parse_markdown_frontmatter, unit_to_session_role
-from .store import parse_fq_key
+from .forge import parse_fq_key
 from .write_log import WriteLogStore, canonicalize_issue_ref
 from .write_ops import (
     CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,

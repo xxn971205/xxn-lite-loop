@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,9 +20,9 @@ from .engine import (
     is_merge_unit,
     is_valid_issue_baseline_branch,
 )
-from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, pr_identity
+from .file_locks import atomic_write_json, resolve_compat_fallback_dir
+from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, now_iso, pr_identity
 from .schema import ValidationError, parse_comment_record
-from .store import now_iso
 from .write_log import (
     WriteLogStore,
     canonical_issue_lock_key,
@@ -260,13 +259,7 @@ def _apply_pending_merge_guards(
     """Ensure unresolved local pending merge drift blocks next/close identically to cmd_merge (B2)."""
     store = pending_store
     if store is None:
-        fallback_dir: Path | None = None
-        getter = getattr(forge, "local_fallback_dir", None)
-        if callable(getter):
-            cand = getter()
-            if cand is not None:
-                fallback_dir = Path(cand)
-        store = MergePendingStore(fallback_dir=fallback_dir)
+        store = MergePendingStore(fallback_dir=resolve_compat_fallback_dir(forge=forge))
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     if base_folded is None:
@@ -521,28 +514,13 @@ class MergePendingStore:
             "detail": detail,
             "recorded_at": now_iso(),
         }
-        data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(prefix=".merge-pending-", suffix=".tmp", dir=str(target.parent))
-        try:
-            view = memoryview(data)
-            written = 0
-            while written < len(data):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write while persisting merge-pending record")
-                written += n
-            os.fsync(fd)
-            os.close(fd)
-            fd = -1
-            os.replace(tmp_name, str(target))
-        except Exception:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(
+            target,
+            payload,
+            prefix=".merge-pending-",
+            sort_keys=False,
+            trailing_newline=True,
+        )
         return payload
 
     def clear(self, issue_ref: str, ua_key: str) -> bool:

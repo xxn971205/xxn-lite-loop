@@ -29,7 +29,7 @@ from .forge_merge import (
     run_stage1_read,
     validate_merge_local_invariants,
 )
-from .store import format_issue_ref, issue_visible_to_owner, parse_issue_ref
+from .forge import format_issue_ref, issue_visible_to_owner, parse_issue_ref
 
 _CHECK_RUN_PASS = frozenset({"success", "neutral", "skipped"})
 _CHECK_RUN_FAIL = frozenset({"failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure"})

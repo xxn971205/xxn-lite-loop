@@ -122,16 +122,59 @@ with file_lock(target, timeout_seconds=5.0):
     return proc
 
 
+DEFAULT_MODULE_MAX_LINES = 800
+# Frozen legacy ceilings (< 1,000, zero exemptions to the 1,000-line ceiling) for existing
+# cohesive modules that were already > 800 lines before the Checkup 2 split. Any newly added
+# module or any module already split below 800 lines MUST stay <= DEFAULT_MODULE_MAX_LINES.
+LEGACY_MODULE_LINE_CEILINGS: dict[str, int] = {
+    "forge_github.py": 985,
+    "config_layers.py": 980,
+    "forge_gitlab.py": 980,
+    "engine/unit_eval.py": 970,
+    "retro_metrics.py": 965,
+    "engine/evaluate.py": 960,
+    "store.py": 955,
+    "guard_follow.py": 950,
+    "retro_redact.py": 960,
+    "forge_factory.py": 955,
+    "engine/state.py": 940,
+    "follow.py": 950,
+    "paths.py": 925,
+    "receipt_intent.py": 900,
+    "guard.py": 895,
+    "guard_shell.py": 885,
+    "config_schema.py": 880,
+    "pr_hydration.py": 835,
+    "engine/status.py": 835,
+    "design_validate.py": 850,
+    "guard_git.py": 825,
+}
+
+
 class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
     def test_module_line_counts_ast_zero_cycles_no_reverse_loop_imports_and_zero_forge_internals(self) -> None:
         pkg_root = SRC_DIR / "xxn_lite_loop"
-        mods: dict[str, list[str]] = {}
+        py_files = sorted(pkg_root.rglob("*.py"))
+        modules_by_name: dict[str, Path] = {}
         reverse_to_loop: list[str] = []
 
-        for py in sorted(pkg_root.rglob("*.py")):
+        for py in py_files:
+            rel_pkg = py.relative_to(pkg_root).as_posix()
             lines = len(py.read_text(encoding="utf-8").splitlines())
-            if py.name != "schema.py":
-                self.assertLess(lines, 1000, f"{py.relative_to(REPO_ROOT)} has {lines} lines (must be < 1000)")
+            self.assertLess(lines, 1000, f"{py.relative_to(REPO_ROOT)} has {lines} lines (must be < 1000)")
+            ceiling = LEGACY_MODULE_LINE_CEILINGS.get(rel_pkg, DEFAULT_MODULE_MAX_LINES)
+            self.assertLess(ceiling, 1000, f"Legacy ceiling for {rel_pkg} must stay < 1000")
+            self.assertLessEqual(
+                lines,
+                ceiling,
+                f"{py.relative_to(REPO_ROOT)} has {lines} lines (ratchet ceiling <= {ceiling})",
+            )
+            if rel_pkg in LEGACY_MODULE_LINE_CEILINGS:
+                self.assertGreater(
+                    lines,
+                    DEFAULT_MODULE_MAX_LINES,
+                    f"{rel_pkg} is now <= {DEFAULT_MODULE_MAX_LINES} lines ({lines}); remove it from LEGACY_MODULE_LINE_CEILINGS to lock the ratchet",
+                )
 
             text = py.read_text(encoding="utf-8")
             self.assertIsNone(
@@ -143,26 +186,39 @@ class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
             mod_name = ".".join(rel.parts)
             if mod_name.endswith(".__init__"):
                 mod_name = mod_name[:-9]
+            modules_by_name[mod_name] = py
 
-            tree = ast.parse(text)
+        # Verify no stale entries in LEGACY_MODULE_LINE_CEILINGS
+        existing_rel = {py.relative_to(pkg_root).as_posix() for py in py_files}
+        self.assertEqual(
+            sorted(set(LEGACY_MODULE_LINE_CEILINGS) - existing_rel),
+            [],
+            "LEGACY_MODULE_LINE_CEILINGS contains deleted or renamed modules",
+        )
+
+        mods: dict[str, list[str]] = {}
+        for mod_name, py in sorted(modules_by_name.items()):
+            text = py.read_text(encoding="utf-8")
+            pkg_parts = mod_name.split(".") if py.name == "__init__.py" else mod_name.split(".")[:-1]
+            tree = ast.parse(text, filename=str(py))
             deps: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name.startswith("xxn_lite_loop"):
+                        if alias.name in modules_by_name and alias.name != mod_name:
                             deps.add(alias.name)
                 elif isinstance(node, ast.ImportFrom):
                     if node.level > 0:
-                        parts = mod_name.split(".")
-                        if py.name != "__init__.py":
-                            parts = parts[:-1]
-                        if node.level > 1:
-                            parts = parts[: -(node.level - 1)]
-                        target_mod = ".".join(parts + ([node.module] if node.module else []))
+                        base_parts = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                        target_base = ".".join(base_parts + ([node.module] if node.module else []))
                     else:
-                        target_mod = node.module or ""
-                    if target_mod.startswith("xxn_lite_loop"):
-                        deps.add(target_mod)
+                        target_base = node.module or ""
+                    if target_base in modules_by_name and target_base != mod_name:
+                        deps.add(target_base)
+                    for alias in node.names:
+                        cand = f"{target_base}.{alias.name}" if target_base else alias.name
+                        if cand in modules_by_name and cand != mod_name:
+                            deps.add(cand)
             mods[mod_name] = sorted(deps)
             if mod_name not in {"xxn_lite_loop.cli", "xxn_lite_loop.__main__", "xxn_lite_loop.loop"}:
                 if "xxn_lite_loop.loop" in deps:
@@ -170,25 +226,25 @@ class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
 
         self.assertEqual(reverse_to_loop, [], f"Reverse imports to loop.py detected: {reverse_to_loop}")
 
+        visiting: set[str] = set()
         visited: set[str] = set()
-        stack: list[str] = []
         cycles: list[list[str]] = []
 
-        def dfs(node_name: str) -> None:
-            visited.add(node_name)
+        def dfs(node_name: str, stack: list[str]) -> None:
+            visiting.add(node_name)
             stack.append(node_name)
             for dep in mods.get(node_name, []):
-                if dep not in mods:
-                    continue
-                if dep in stack:
+                if dep in visiting:
                     cycles.append(stack[stack.index(dep) :] + [dep])
                 elif dep not in visited:
-                    dfs(dep)
+                    dfs(dep, stack)
             stack.pop()
+            visiting.remove(node_name)
+            visited.add(node_name)
 
-        for m in mods:
+        for m in sorted(mods):
             if m not in visited:
-                dfs(m)
+                dfs(m, [])
         self.assertEqual(cycles, [], f"Circular imports detected: {cycles}")
 
         # Verify thin entrypoint on loop.py & canonical exports on defining modules

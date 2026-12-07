@@ -9,18 +9,20 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .design_doc import (
-    ValidationError,
-    build_missing_design_prompt,
-    check_no_host_call_table,
-    compute_design_hashes,
+from .design_convert import (
     convert_existing_design_doc,
     prepare_design_submission,
     split_oversized_design_doc,
     validate_converted_design,
-    validate_design_doc,
     write_companion_file,
     write_text_file_atomic,
+)
+from .design_validate import (
+    ValidationError,
+    build_missing_design_prompt,
+    check_no_host_call_table,
+    compute_design_hashes,
+    validate_design_doc,
 )
 from .messages import (
     load_template,

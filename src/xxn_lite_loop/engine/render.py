@@ -6,17 +6,16 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..design_doc import compute_design_hashes
+from ..design_validate import compute_design_hashes, extract_test_expectations
 from ..follow import resolve_follow_brief_context
+from ..forge import format_fq_key
 from ..messages import COMPACTION_REREAD_CLAUSE, load_hints
-from ..schema import (
+from ..paths import (
     active_loop_home,
-    extract_test_expectations,
     is_delivery_substage,
     is_fix_batch_unit,
     is_windows_style_path,
 )
-from ..store import format_fq_key
 
 from .state import (
     FoldedIssue,
@@ -27,10 +26,12 @@ from .state import (
     stage_to_label,
 )
 from .policies import (
-    current_stage_obj,
     is_unit_done,
-    issue_lifecycle,
     ruling_policy_for_unit,
+)
+from .lifecycle import (
+    current_stage_obj,
+    issue_lifecycle,
 )
 from .actions import _batch_problems_for_unit, _format_bell_text, _unit_task_and_done_when
 

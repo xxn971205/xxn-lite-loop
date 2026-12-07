@@ -14,18 +14,17 @@ from urllib.parse import urlparse
 from .forge import (
     ClosePrResult,
     ForgeAuthError,
-    ForgeError,
     HostSessionStore,
     MergeResult,
-    UnavailableHostSessionStore,
     extract_pr_repo,
+    parse_issue_ref,
 )
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import DEFAULT_HTTP_TIMEOUT_SECONDS, SubprocessRunner, validate_repo_slug
 from .paths import active_loop_home
 from .schema import ValidationError
-from .store import FakeForge, parse_issue_ref
+from .store import FakeForge
 from .write_log import JsonlWriteLogStore, WriteLogStore, resolve_loop_storage_dir
 from .write_ops import load_config
 

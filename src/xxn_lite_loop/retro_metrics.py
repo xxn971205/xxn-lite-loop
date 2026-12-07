@@ -8,17 +8,22 @@ comments are excluded identically to `loop status` / `loop next` / `loop patrol`
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .action_recheck import fold_issue_for_command, hydrate_and_fold_issue
 from .engine import (
     BRIEF_KEY_RE, FoldedIssue, UnitAttempt, _valid_patrols_for_attempt,
     default_work_branch, is_merge_unit, is_valid_issue_baseline_branch,
 )
-from .forge import ALLOW_NO_CI_DETAIL_MARKER, ForgeError, HostSessionSnapshot, extract_pr_repo
+from .forge import (
+    ALLOW_NO_CI_DETAIL_MARKER,
+    ForgeError,
+    HostSessionSnapshot,
+    extract_pr_repo,
+    readonly_forge_guard as _readonly_forge_guard,
+)
 from .pr_hydration import _latest_bound_merge_confirm, resolve_expected_base_branch, resolve_target_repo
 from .schema import (
     DESIGN_RECONFIRM_ASK_KEY_RE, DESIGN_RECONFIRM_AUTO_KEY_RE, VALID_MERGE_REASONS,
@@ -39,20 +44,6 @@ _PATROL_EFFECT_REF_KINDS = frozenset({"stopped", "ruling", "ask", "confirm", "be
 _PATROL_ABNORMAL_STOP_KEYWORDS = ("失联", "上下文过长", "偏离", "轮数过多", "对账不符")
 _NORMAL_DELIVERY_STOP_KEYWORDS = ("已交回", "已交回执", "已交裁决", "正常交回")
 _REJECTION_RULING_OUTCOMES = frozenset({"返工", "改计划"})
-
-
-@contextmanager
-def _readonly_forge_guard(forge: Any) -> Iterator[None]:
-    """Ensure read-only collection never mutates FakeForge fault-injection state on disk."""
-    if forge is None or not hasattr(forge, "read_only"):
-        yield
-        return
-    prev = getattr(forge, "read_only", False)
-    forge.read_only = True
-    try:
-        yield
-    finally:
-        forge.read_only = prev
 
 
 def _parse_iso_dt(value: Any) -> datetime | None:

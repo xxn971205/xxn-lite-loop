@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import ntpath
 import os
-import re
 import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from .guard_git_config import (
     _is_git_follow_conditional_readonly,
-    _is_readonly_git_config,
     _split_git_config_key,
     evaluate_working_git_config_write,
     extract_env_git_configs,

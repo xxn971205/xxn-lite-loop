@@ -28,7 +28,6 @@ from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .host_sessions import require_full_scheduling_host_store
 from .paths import active_loop_home
 from .patrol_runtime import (
-    PATROL_RUNTIME_FILENAME,
     PatrolRuntimeStore,
     _collect_management_context_reminders,
     _collect_time_based_reminders_and_handoff,
@@ -43,7 +42,7 @@ from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
 from .schema import ValidationError
-from .store import issue_assignees, issue_visible_to_owner
+from .forge import issue_assignees, issue_visible_to_owner
 from .write_log import (
     WriteLogCorruptedError,
     WriteLogStore,
@@ -61,7 +60,6 @@ from .write_ops import (
 )
 
 __all__ = [
-    "PATROL_RUNTIME_FILENAME",
     "PatrolRuntimeStore",
     "cmd_patrol",
     "read_host_h7_status",

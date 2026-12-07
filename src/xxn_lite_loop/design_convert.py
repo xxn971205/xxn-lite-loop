@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .file_locks import atomic_write_text
 
 from .design_validate import (
     REQUIRED_DESIGN_SECTIONS,
@@ -344,26 +345,12 @@ def write_text_file_atomic(
     """Atomically write UTF-8 text to `raw_path` (temp file + fsync + os.replace); map dir/OSError to ValidationError."""
     out_p = resolve_companion_path(str(raw_path), cwd=cwd)
     assert out_p is not None
-    tmp_path: str | None = None
     try:
         if out_p.exists() and out_p.is_dir():
             raise ValidationError(f"{label}输出路径指向已有目录，无法写入：{out_p}")
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, out_p)
-        tmp_path = None
+        atomic_write_text(out_p, content)
     except OSError as exc:
         raise ValidationError(f"写入{label}失败（{out_p}）：{exc}") from exc
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
     return str(out_p)
 
 
