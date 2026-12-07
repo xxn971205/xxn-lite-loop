@@ -71,6 +71,25 @@ def _append_inflight_delivered_wait(
     )
 
 
+def _stop_all_unstopped_first(
+    folded: FoldedIssue, reason: str, trigger_refs: list[str],
+    actions: list[dict[str, Any]], waiting: list[dict[str, Any]], host_sessions: dict[str, Any] | None,
+) -> bool:
+    """I4 & D2=A: Stop all unstopped sessions one by one (or wait if all remaining have stop-fail)."""
+    unstopped = all_unstopped_briefs(folded)
+    if not unstopped:
+        return False
+    for unit_id, att in unstopped:
+        if att.stop_fail_bell is None:
+            _emit_or_wait_stop(
+                folded, unit_id, att, reason=reason, trigger_refs=trigger_refs, actions=actions, waiting=waiting
+            )
+            _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
+            return True
+    _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
+    return True
+
+
 def evaluate_issue(
     folded: FoldedIssue,
     config: dict[str, Any],
@@ -81,48 +100,24 @@ def evaluate_issue(
     actions: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []
 
-    # A1: 有没被作废的坏记录（数据块解析失败，或种类和角色对不上，或冻结后注入写入，或孤立子记录）
-    # I4: 先由调度逐个结束所有未 stopped 会话并确认已结束（记 stopped）；全部结束后再记门铃敲搭档
+    # A1: 有没被作废的坏记录；I4 先逐个结束所有未 stopped 会话，全部结束后再记门铃敲搭档
     if folded.corrupted:
         first_bad = folded.corrupted[0]
-        unstopped = all_unstopped_briefs(folded)
-        if unstopped:
-            for unit_id, att in unstopped:
-                if att.stop_fail_bell is None:
-                    _emit_or_wait_stop(
-                        folded,
-                        unit_id,
-                        att,
-                        reason=f"发现坏记录（评论 #{first_bad.comment_id}），需求暂停，结束会话",
-                        trigger_refs=[],
-                        actions=actions,
-                        waiting=waiting,
-                    )
-                    _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
-                    return actions, waiting
-            _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
+        if _stop_all_unstopped_first(
+            folded, f"发现坏记录（评论 #{first_bad.comment_id}），需求暂停，结束会话", [], actions, waiting, host_sessions
+        ):
             return actions, waiting
         act_key = f"corrupt:{ref}:{first_bad.comment_id}"
         if folded.has_bell_for(act_key):
-            waiting.append(
-                {
-                    "issue": ref,
-                    "on": "搭档",
-                    "ref": format_fq_key(ref, f"bell:{act_key}"),
-                    "why": f"评论 #{first_bad.comment_id} 损坏，等搭档经用户确认后作废",
-                }
-            )
+            waiting.append({
+                "issue": ref, "on": "搭档", "ref": format_fq_key(ref, f"bell:{act_key}"),
+                "why": f"评论 #{first_bad.comment_id} 损坏，等搭档经用户确认后作废",
+            })
         else:
-            actions.append(
-                _bell_action(
-                    folded,
-                    action_key=act_key,
-                    to="搭档",
-                    unit_id="",
-                    refs=[],
-                    message=f"评论 #{first_bad.comment_id} 坏记录（{first_bad.error}），请经用户确认后用 loop void 作废",
-                )
-            )
+            actions.append(_bell_action(
+                folded, action_key=act_key, to="搭档", unit_id="", refs=[],
+                message=f"评论 #{first_bad.comment_id} 坏记录（{first_bad.error}），请经用户确认后用 loop void 作废",
+            ))
         _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
         return actions, waiting
 
@@ -132,26 +127,12 @@ def evaluate_issue(
     if lifecycle == "已结束":
         return actions, waiting
 
-    # A2: 被外部关闭
-    # I4: 先由调度逐个结束所有未 stopped 会话并确认已结束（记 stopped）；全部结束后再记“对账不符”门铃敲搭档
+    # A2: 被外部关闭；I4 先逐个结束所有未 stopped 会话，全部结束后再记“对账不符”门铃敲搭档
     if lifecycle == "被外部关闭":
         closed_at = folded.issue.get("closed_at") or "unknown"
-        unstopped = all_unstopped_briefs(folded)
-        if unstopped:
-            for unit_id, att in unstopped:
-                if att.stop_fail_bell is None:
-                    _emit_or_wait_stop(
-                        folded,
-                        unit_id,
-                        att,
-                        reason="需求已被外部关闭（对账不符），结束会话",
-                        trigger_refs=[],
-                        actions=actions,
-                        waiting=waiting,
-                    )
-                    _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
-                    return actions, waiting
-            _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
+        if _stop_all_unstopped_first(
+            folded, "需求已被外部关闭（对账不符），结束会话", [], actions, waiting, host_sessions
+        ):
             return actions, waiting
         act_key = f"external-close:{ref}:{closed_at}"
         if folded.has_bell_for(act_key):
@@ -208,43 +189,31 @@ def evaluate_issue(
             )
         return actions, waiting
 
-    # R5-S2 & R5-R7: 未作废的对账不符巡检发现或对账不符门铃 -> 立即暂停推进敲搭档
+    # R5-S2, R5-R7 & D2=A: 未作废的对账不符巡检发现或对账不符门铃 -> 先结束全部可停运行中会话，停妥后再敲/等搭档
     if folded.reconcile_patrols:
         latest_rp = folded.reconcile_patrols[-1]
+        if _stop_all_unstopped_first(
+            folded, f"对账不符（{latest_rp['key']}），需求暂停，结束会话", [latest_rp["key"]], actions, waiting, host_sessions
+        ):
+            return actions, waiting
         act_key = f"reconcile-mismatch:{ref}:{latest_rp['key']}"
         if folded.has_bell_for(act_key):
-            waiting.append(
-                {
-                    "issue": ref,
-                    "on": "搭档",
-                    "ref": format_fq_key(ref, f"bell:{act_key}"),
-                    "why": "巡检发现对账不符，已敲搭档",
-                }
-            )
+            waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, f"bell:{act_key}"), "why": "巡检发现对账不符，已敲搭档"})
         else:
-            actions.append(
-                _bell_action(
-                    folded,
-                    action_key=act_key,
-                    to="搭档",
-                    unit_id="",
-                    refs=[latest_rp["key"]],
-                    message=f"对账不符（{latest_rp['key']}）：{latest_rp.get('evidence')}，已暂停推进，请搭档核查并在用户确认后作废异常记录",
-                )
-            )
+            actions.append(_bell_action(
+                folded, action_key=act_key, to="搭档", unit_id="", refs=[latest_rp["key"]],
+                message=f"对账不符（{latest_rp['key']}）：{latest_rp.get('evidence')}，已暂停推进，请搭档核查并在用户确认后作废异常记录",
+            ))
         _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
         return actions, waiting
 
     rec_bell_top = _unresolved_reconcile_bell(folded)
     if rec_bell_top is not None:
-        waiting.append(
-            {
-                "issue": ref,
-                "on": "搭档",
-                "ref": format_fq_key(ref, rec_bell_top["key"]),
-                "why": "本机写入日志对账不符，已敲搭档",
-            }
-        )
+        if _stop_all_unstopped_first(
+            folded, f"对账不符（{rec_bell_top['key']}），需求暂停，结束会话", [rec_bell_top["key"]], actions, waiting, host_sessions
+        ):
+            return actions, waiting
+        waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, rec_bell_top["key"]), "why": "本机写入日志对账不符，已敲搭档"})
         _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
         return actions, waiting
 

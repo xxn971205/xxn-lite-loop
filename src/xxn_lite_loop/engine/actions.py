@@ -310,7 +310,7 @@ def _stop_session_action(
         "brief_key": fq_brief,
         "local_brief_key": bkey,
         "fq_brief_key": fq_brief,
-        "title": att.brief["title"],
+        "title": att.brief.get("title") or session_title(folded.issue.get("title", ""), unit_id, att.attempt),
         "refs": refs,
         "reason": reason or "调度结束会话",
         "record": f"loop stop --action {action_key}",

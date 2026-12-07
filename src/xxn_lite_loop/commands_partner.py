@@ -718,6 +718,7 @@ def cmd_sync(
         ]
 
     synced: list[str] = []
+    skipped_anomaly: list[dict[str, Any]] = []
     recovered_intents: list[str] = []
     logged_duplicates: list[dict[str, Any]] = []
     sync_warnings: list[str] = []
@@ -738,6 +739,7 @@ def cmd_sync(
                     closed_obsolete_prs.extend(c_prs)
                     obsolete_pr_close_warnings.extend(c_warns)
                     emit_obsolete_pr_warnings(c_warns, label="补偿清理废弃旧 PR 告警")
+                    synced.append(ref)
                 else:
                     wl_store = _resolve_write_log(write_log, forge=forge)
                     intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
@@ -801,13 +803,17 @@ def cmd_sync(
                         if after_entries[cid].get("duplicate_delivery") is True:
                             issue_had_local_recovery = True
                             logged_duplicates.append({"issue": ref, "comment_id": cid})
+                    sync_status: dict[str, Any] = {}
                     if issue_had_local_recovery:
-                        warn_msg = _try_nonfatal_sync(forge, ref, owner, write_log=wl_store)
+                        warn_msg = _try_nonfatal_sync(forge, ref, owner, write_log=wl_store, sync_status_out=sync_status)
                         if warn_msg:
                             sync_warnings.append(warn_msg)
                     else:
-                        _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
-                synced.append(ref)
+                        sync_status = _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
+                    if sync_status.get("view_sync_skipped_due_to_anomaly"):
+                        skipped_anomaly.append({"issue": ref, "reason": str(sync_status.get("reason") or "")})
+                    else:
+                        synced.append(ref)
         except (TimeoutError, ForgeNetworkError, ForgeRateLimitError, ForgeError) as exc:
             if not (synced or recovered_intents or logged_duplicates):
                 raise
@@ -844,6 +850,9 @@ def cmd_sync(
             ) from exc
 
     out_sync: dict[str, Any] = {"synced": synced}
+    if skipped_anomaly:
+        out_sync["view_sync_skipped_due_to_anomaly"] = True
+        out_sync["skipped_due_to_anomaly"] = skipped_anomaly
     if recovered_intents:
         out_sync["recovered_intents"] = recovered_intents
     if logged_duplicates:

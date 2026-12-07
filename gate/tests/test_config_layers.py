@@ -1551,9 +1551,11 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         self.assertEqual([ff.get_issue(ref)["comments"] for ref in refs], initial_comments)
                         self.assertEqual(wl_store.load_all_entries(), initial_wl_entries)
 
+            import xxn_lite_loop.patrol as patrol_mod
+
             # 2) If a ValidationError happens mid-loop AFTER repo A committed a finding, partial-commit contract (rc=4) fires.
             (repo_b / ".xxn-loop" / "preferences.yaml").write_text("patrol:\n  grace_seconds: 300\n", encoding="utf-8")
-            orig_reconcile = cs_mod.reconcile_issue_with_state
+            orig_reconcile = patrol_mod.reconcile_issue_with_state
 
             def _boom_on_b(iss_obj: Any, *args: Any, **kwargs: Any) -> Any:
                 if iss_obj.get("ref") == iss_b["ref"]:
@@ -1564,7 +1566,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
             with (
                 chdir(patrol_dir),
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cs_mod, "reconcile_issue_with_state", side_effect=_boom_on_b),
+                mock.patch.object(patrol_mod, "reconcile_issue_with_state", side_effect=_boom_on_b),
                 redirect_stdout(out_part),
                 redirect_stderr(err_part),
             ):
@@ -1613,10 +1615,10 @@ class TestR1BlockerRegressions(unittest.TestCase):
             with (
                 chdir(patrol_dir),
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cs_mod, "reconcile_issue_with_state", side_effect=_boom_on_b2),
+                mock.patch.object(patrol_mod, "reconcile_issue_with_state", side_effect=_boom_on_b2),
             ):
                 with self.assertRaises(CommitStageError) as cm:
-                    cs_mod.cmd_patrol(args_p, rt.forge, rt.config)
+                    patrol_mod.cmd_patrol(args_p, rt.forge, rt.config)
             self.assertEqual(cm.exception.exit_code, 4)
             self.assertTrue(cm.exception.recovery)
             direct_committed = cm.exception.details["committed_entries"]

@@ -935,7 +935,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         snap_ro = self.root / "ro-patrol.json"
         _write_snapshot(snap_ro, sessions={})
         ro_store = FileHostSessionStore(snap_ro)
-        from xxn_lite_loop.commands_session import cmd_patrol
+        from xxn_lite_loop.patrol import cmd_patrol
 
         pat_args = loop_cli.build_parser().parse_args(["patrol"])
         prev_cwd = os.getcwd()

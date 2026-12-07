@@ -860,15 +860,20 @@ def build_cli_runtime(
     if origin_remote is None and (not config.get("repos") or not config.get("host")):
         origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
 
-    # Cold-start repo inference when config omits `repos`
-    if not config.get("repos"):
+    # Cold-start repo inference when config omits `repos` (track provenance for patrol global stop-check completeness)
+    if config.get("repos"):
+        config.setdefault("_repos_source", "explicit")
+    else:
         hint_repo = _extract_repo_hint_from_args(args)
         if hint_repo:
             config["repos"] = [hint_repo]
+            config["_repos_source"] = "inferred_arg"
         elif origin_remote is not None and origin_remote.repo:
             config["repos"] = [origin_remote.repo]
+            config["_repos_source"] = "inferred_cwd"
         else:
             config["repos"] = []
+            config["_repos_source"] = "empty"
 
     # Only the main repo's origin can provide defaults for other repos on the same platform.
     raw_repos = config.get("repos")

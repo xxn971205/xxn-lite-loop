@@ -18,6 +18,7 @@ from .action_recheck import (
     hydrate_and_fold_issue,
 )
 from .engine import (
+    _unresolved_reconcile_bell,
     compute_labels,
     plan_supports_back_to_planning,
     render_ledger_body,
@@ -63,9 +64,11 @@ from .write_log import (
 __all__ = [
     "CommitStageError",
     "MergePendingStore",
+    "canonical_ledger_view_digest",
     "fold_issue_for_command",
     "format_void_recovery",
     "hydrate_and_fold_issue",
+    "issue_anomaly_view_freeze_reason",
     "load_config",
     "raise_stage_b_author_mismatch_error",
     "raise_stage_b_partial_remote_error",
@@ -407,6 +410,43 @@ def _resolve_safe_ledger_comment_id(
     return None
 
 
+def canonical_ledger_view_digest(
+    labels: Sequence[str],
+    ledger_meta: dict[str, Any] | None,
+    ledger_body: str,
+) -> str:
+    """Deterministic SHA-256 view digest over sorted labels, ledger metadata (excluding dynamic `at`), and body."""
+    norm_labels = sorted({str(lb) for lb in (labels or []) if isinstance(lb, str) and lb})
+    norm_meta: dict[str, Any] | None = None
+    if isinstance(ledger_meta, dict):
+        norm_meta = {k: v for k, v in ledger_meta.items() if k != "at"}
+        if isinstance(norm_meta.get("labels"), list):
+            norm_meta["labels"] = sorted({str(lb) for lb in norm_meta["labels"] if isinstance(lb, str) and lb})
+        if isinstance(norm_meta.get("refs"), list):
+            norm_meta["refs"] = sorted({str(r) for r in norm_meta["refs"] if isinstance(r, str) and r})
+    payload = {
+        "labels": norm_labels,
+        "meta": norm_meta,
+        "body": str(ledger_body or "").strip(),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def issue_anomaly_view_freeze_reason(folded: Any) -> str | None:
+    """Return non-empty reason when derived label/ledger writes MUST be frozen to preserve anomaly evidence."""
+    if getattr(folded, "corrupted", None):
+        first_bad = folded.corrupted[0]
+        return f"存在未作废坏记录（评论 #{first_bad.comment_id}），冻结派生标签与台账覆盖写入"
+    if getattr(folded, "reconcile_patrols", None):
+        latest_rp = folded.reconcile_patrols[-1]
+        return f"存在未作废对账不符巡检发现（{latest_rp['key']}），冻结派生标签与台账覆盖写入"
+    rec_bell = _unresolved_reconcile_bell(folded)
+    if rec_bell is not None:
+        return f"存在未处理对账不符门铃（{rec_bell['key']}），冻结派生标签与台账覆盖写入"
+    return None
+
+
 def _sync_labels_and_ledger(
     forge: Any,
     issue_ref: str,
@@ -414,8 +454,8 @@ def _sync_labels_and_ledger(
     *,
     write_log: WriteLogStore | None = None,
     anchor_to_publish: tuple[str, str] | None = None,
-) -> None:
-    """Refresh derived views, or publish one pre-merge anchor without changing issue labels."""
+) -> dict[str, Any]:
+    """Refresh derived views (frozen on active anomaly), or publish one pre-merge anchor without changing labels."""
     wl_store = _resolve_write_log(write_log, forge=forge)
     raw_issue = forge.get_issue(issue_ref)
     canonical_ref = canonicalize_issue_ref(str(raw_issue.get("ref") or f"{raw_issue['repo']}#{raw_issue['number']}"))
@@ -440,6 +480,15 @@ def _sync_labels_and_ledger(
         write_log_entries=all_entries,
     )
 
+    if anchor_to_publish is None:
+        freeze_reason = issue_anomaly_view_freeze_reason(folded)
+        if freeze_reason is not None:
+            return {
+                "synced": False,
+                "view_sync_skipped_due_to_anomaly": True,
+                "reason": freeze_reason,
+            }
+
     from .baseline_integrity import (
         BASELINE_ANCHOR_REF_PREFIX,
         collect_issue_anchors,
@@ -450,7 +499,7 @@ def _sync_labels_and_ledger(
     if anchor_to_publish is not None:
         repo, sha = anchor_to_publish
         if repo in remote_anchors:
-            return
+            return {"synced": False, "view_sync_skipped_due_to_anomaly": False}
         anchors_for_ledger = {**remote_anchors, repo: sha}
         labels = list(issue.get("labels") or [])
     else:
@@ -499,6 +548,11 @@ def _sync_labels_and_ledger(
             details=details,
             cause=exc,
         ) from exc
+    return {
+        "synced": True,
+        "view_sync_skipped_due_to_anomaly": False,
+        "view_digest": canonical_ledger_view_digest(labels, ledger_record, ledger_body),
+    }
 
 
 def _try_nonfatal_sync(
@@ -507,10 +561,13 @@ def _try_nonfatal_sync(
     owner: str,
     *,
     write_log: WriteLogStore | None = None,
+    sync_status_out: dict[str, Any] | None = None,
 ) -> str | None:
     """Stage C: Best-effort derived view refresh after committed write (never masks committed success)."""
     try:
-        _sync_labels_and_ledger(forge, issue_ref, owner, write_log=write_log)
+        res = _sync_labels_and_ledger(forge, issue_ref, owner, write_log=write_log)
+        if sync_status_out is not None and isinstance(res, dict):
+            sync_status_out.update(res)
         return None
     except (ForgeError, CommitStageError) as exc:
         msg = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue_ref}` 修复：{exc}"
@@ -839,8 +896,9 @@ def record_entry(
 
     # Stage C: Non-fatal derived view refresh after primary comment + write-log committed
     sync_warn: str | None = None
+    sync_status: dict[str, Any] = {}
     if not skip_sync:
-        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store, sync_status_out=sync_status)
 
     result: dict[str, Any] = {
         "url": comment["url"],
@@ -850,6 +908,8 @@ def record_entry(
         "record": rec,
         "comment_id": comment["id"],
     }
+    if sync_status.get("view_sync_skipped_due_to_anomaly"):
+        result["view_sync_skipped_due_to_anomaly"] = True
     if sync_warn:
         result["sync_warning"] = sync_warn
     return result

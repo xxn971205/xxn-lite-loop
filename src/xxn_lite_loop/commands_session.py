@@ -1,36 +1,33 @@
-"""Session, scheduler & patrol CLI subcommands: brief, ruling, forbidden session cmds, close, stop, patrol."""
+"""Session & scheduler CLI subcommands: brief, ruling, forbidden session cmds, close, stop."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .action_recheck import (
     _is_late_before_delivery, _recheck_action, _resolve_action_or_issue_ref,
-    _resolve_fq_record, query_host_sessions_for_eval,
+    _resolve_fq_record,
 )
 from .engine import (
-    _batch_problems_for_unit, all_running_briefs, check_d1_completion_conditions,
+    _batch_problems_for_unit, check_d1_completion_conditions,
     compute_branch_lineage, current_stage_obj, default_work_branch, default_workdir,
-    fold_issue, is_merge_unit, render_brief_body,
+    is_merge_unit, render_brief_body,
 )
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
+from .forge import ForgeError
 from .paths import is_cwd_within_brief_workdir
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
-    hydrate_issue_prs, resolve_carry_over_pr,
+    resolve_carry_over_pr,
 )
 from .receipt_intent import ReceiptIntentStore
-from .reconcile import commit_pending_duplicates, reconcile_issue, reconcile_issue_with_state
+from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError, is_fix_batch_unit, parse_markdown_frontmatter, unit_to_session_role
-from .store import issue_visible_to_owner, parse_fq_key
-from .write_log import (
-    WriteLogCorruptedError, WriteLogStore, canonicalize_issue_ref, find_verified_duplicate_cids,
-)
+from .store import parse_fq_key
+from .write_log import WriteLogStore, canonicalize_issue_ref
 from .write_ops import (
     CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,
     _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
@@ -38,8 +35,8 @@ from .write_ops import (
 )
 
 __all__ = [
-    "_elapsed_seconds_since", "cmd_brief", "cmd_close",
-    "cmd_forbidden_session_cmd", "cmd_patrol", "cmd_ruling", "cmd_stop",
+    "cmd_brief", "cmd_close",
+    "cmd_forbidden_session_cmd", "cmd_ruling", "cmd_stop",
 ]
 
 
@@ -674,313 +671,3 @@ def cmd_stop(
             out_ok["sync_warning"] = res["sync_warning"]
         print(json.dumps(out_ok, ensure_ascii=False))
         return 0
-
-
-def _canonical_reconcile_evidence_sig(evidence: Any) -> str:
-    if isinstance(evidence, list):
-        normalized = [
-            {k: v for k, v in item.items() if k != "category"} if isinstance(item, dict) else item
-            for item in evidence
-        ]
-        return json.dumps(normalized, ensure_ascii=False, sort_keys=True)
-    return json.dumps(evidence, ensure_ascii=False, sort_keys=True)
-
-
-def _elapsed_seconds_since(iso_ts: str | None) -> float:
-    if not iso_ts:
-        return float("inf")
-    try:
-        dt = datetime.fromisoformat(iso_ts)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
-    except ValueError:
-        return float("inf")
-
-
-def cmd_patrol(
-    args: argparse.Namespace,
-    forge: Any,
-    config: dict[str, Any],
-    *,
-    write_log: WriteLogStore | None = None,
-    host_store: Any | None = None,
-) -> int:
-    """5.4 H6, 5.5, B4 & PR 2A Qual R3-B2: loop patrol [--issue <仓#号>] [--ignore-grace] (只有巡检能跑)."""
-    owner = config["owner"]
-    cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
-    if ctx.role != "巡检":
-        raise ValidationError(f"loop patrol 只能由巡检执行，当前目录角色为 {ctx.role!r}（I5）")
-
-    hstore = host_store if host_store is not None else forge
-    if not bool(getattr(args, "dry_run", False)):
-        from .host_sessions import require_full_scheduling_host_store
-
-        require_full_scheduling_host_store(hstore, command="patrol")
-    wl_store = _resolve_write_log(write_log, forge=forge)
-
-    if args.issue:
-        iss = forge.get_issue(args.issue)
-        target_refs = (
-            [str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")] if issue_visible_to_owner(iss, owner) else []
-        )
-    else:
-        target_refs = [
-            str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
-            for iss in forge.list_loop_issues(config.get("repos", []), owner)
-        ]
-
-    from .config_layers import resolve_patrol_grace_seconds_map
-    grace_by_issue = resolve_patrol_grace_seconds_map(config, target_refs, ignore_grace=bool(getattr(args, "ignore_grace", False)))
-
-    findings: list[dict[str, Any]] = []
-    committed_entries: list[dict[str, Any]] = []
-    sync_warnings: list[str] = []
-
-    def _format_committed_summary() -> str:
-        return "、".join(f"{e['issue']}#{e['comment_id']}({e['key']})" for e in committed_entries)
-
-    def _raise_patrol_partial(target_ref: str, exc: BaseException, *, exit_code: int) -> None:
-        summary = _format_committed_summary() or f"{len(findings)} 条发现"
-        recovery = (
-            f"已落盘并入账的巡检发现（{summary}）保持有效无需作废；"
-            f"请排查 {target_ref} 后执行 `loop patrol --issue {target_ref}` 继续巡检"
-        )
-        details: dict[str, Any] = {"committed_entries": list(committed_entries), "findings": list(findings)}
-        if sync_warnings:
-            details["sync_warning"] = "；".join(sync_warnings)
-            details["sync_warnings"] = list(sync_warnings)
-        raise CommitStageError(
-            f"巡检已提交 {len(findings)} 条发现（{summary}）后在需求 {target_ref} 失败：{exc}。补救路径：{recovery}",
-            exit_code=exit_code,
-            stage="B",
-            issue_ref=target_ref,
-            recovery=recovery,
-            details=details,
-            cause=exc,
-        ) from exc
-
-    def _record_patrol(target_ref: str, fields: dict[str, Any], body_msg: str) -> dict[str, Any]:
-        try:
-            res = record_entry(
-                forge,
-                config,
-                target_ref,
-                "patrol",
-                fields,
-                body_msg,
-                cwd=cwd,
-                write_log=wl_store,
-            )
-        except CommitStageError:
-            raise
-        except TimeoutError as exc:
-            if committed_entries or findings:
-                _raise_patrol_partial(target_ref, exc, exit_code=3)
-            raise
-        except ForgeError as exc:
-            if committed_entries or findings:
-                code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
-                _raise_patrol_partial(target_ref, exc, exit_code=code)
-            raise
-        if res.get("sync_warning"):
-            sync_warnings.append(str(res["sync_warning"]))
-        if res.get("comment_id") is not None and not res.get("dedup"):
-            committed_entries.append(
-                {"issue": target_ref, "comment_id": int(res["comment_id"]), "key": res["key"], "logged": True}
-            )
-        return res
-
-    for issue_ref in target_refs:
-        try:
-            lock_cm = _issue_lock_for(issue_ref, write_log=wl_store, forge=forge)
-            lock_cm.__enter__()
-        except TimeoutError as exc:
-            if committed_entries or findings:
-                _raise_patrol_partial(issue_ref, exc, exit_code=3)
-            raise
-
-        try:
-            forge.refresh()
-            if hstore is not forge and hasattr(hstore, "refresh"):
-                hstore.refresh()
-
-            iss = forge.get_issue(issue_ref)
-            if not issue_visible_to_owner(iss, owner):
-                continue
-            wl_entries = wl_store.load_all_entries()
-            dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
-            iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
-            intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
-            host_sessions = query_host_sessions_for_eval(hstore)
-            report, folded, exclude_cids = reconcile_issue_with_state(
-                iss,
-                owner,
-                write_log=wl_store,
-                forge=forge,
-                config=config,
-                intent_store=intent_store,
-                host_sessions=host_sessions,
-                check_body=True,
-                check_host=True,
-                write_log_entries=wl_entries,
-                verified_dup_cids=dup_cids,
-            )
-            if report.ok and report.pending_duplicates:
-                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
-
-            reconcile_issues = report.mismatches
-
-            if reconcile_issues:
-                ev_sig = _canonical_reconcile_evidence_sig(reconcile_issues)
-                already_reported = any(
-                    _canonical_reconcile_evidence_sig(p.get("evidence")) == ev_sig
-                    for p in folded.reconcile_patrols
-                )
-                if not already_reported:
-                    fields = {
-                        "stage": "",
-                        "refs": [],
-                        "finding": "对账不符",
-                        "target": "issue",
-                        "evidence": reconcile_issues,
-                    }
-                    res = _record_patrol(
-                        folded.ref,
-                        fields,
-                        f"巡检对账发现异常：{reconcile_issues}",
-                    )
-                    findings.append(
-                        {
-                            "issue": folded.ref,
-                            "finding": "对账不符",
-                            "target": "issue",
-                            "evidence": reconcile_issues,
-                            "key": res["key"],
-                            "url": res["url"],
-                        }
-                    )
-                    iss = forge.get_issue(folded.ref)
-                    folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
-
-            grace_sec = grace_by_issue.get(folded.ref, grace_by_issue.get(issue_ref, 0))
-            for unit_id, att in all_running_briefs(folded):
-                assert att.brief is not None
-                bkey = att.brief["key"]
-                fq_brief = f"{folded.ref}:{bkey}"
-                sess = hstore.get_session(fq_brief) if hasattr(hstore, "get_session") else None
-                existing_findings = {
-                    p.get("finding") for p in att.patrols if p.get("target") == bkey
-                }
-                if sess is None:
-                    if host_sessions is None:
-                        continue
-                    elapsed = _elapsed_seconds_since(att.brief.get("at"))
-                    if elapsed >= grace_sec and "失联" not in existing_findings:
-                        evidence = {
-                            "host_state": "missing",
-                            "exit_reason": "not_registered_on_host",
-                        }
-                        fields = {
-                            "stage": unit_id,
-                            "attempt": att.attempt,
-                            "refs": [bkey],
-                            "finding": "失联",
-                            "target": bkey,
-                            "evidence": evidence,
-                        }
-                        res = _record_patrol(
-                            folded.ref,
-                            fields,
-                            f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（已超宽限期 {grace_sec}s），判定失联",
-                        )
-                        findings.append(
-                            {
-                                "issue": folded.ref,
-                                "unit": unit_id,
-                                "attempt": att.attempt,
-                                "finding": "失联",
-                                "target": bkey,
-                                "key": res["key"],
-                                "url": res["url"],
-                            }
-                        )
-                elif sess.get("state") != "running":
-                    if "失联" not in existing_findings:
-                        evidence = {
-                            "host_state": sess.get("state"),
-                            "exit_reason": sess.get("exit_reason") or "exited",
-                        }
-                        fields = {
-                            "stage": unit_id,
-                            "attempt": att.attempt,
-                            "refs": [bkey],
-                            "finding": "失联",
-                            "target": bkey,
-                            "evidence": evidence,
-                        }
-                        res = _record_patrol(
-                            folded.ref,
-                            fields,
-                            f"查宿主状态发现会话 {fq_brief} 已不在运行（state={sess.get('state')}, exit_reason={evidence['exit_reason']}）",
-                        )
-                        findings.append(
-                            {
-                                "issue": folded.ref,
-                                "unit": unit_id,
-                                "attempt": att.attempt,
-                                "finding": "失联",
-                                "target": bkey,
-                                "key": res["key"],
-                                "url": res["url"],
-                            }
-                        )
-                elif int(sess.get("context_pct") or 0) >= 70:
-                    if "上下文过长" not in existing_findings:
-                        ctx_pct = int(sess.get("context_pct") or 0)
-                        turns = int(sess.get("turns") or 0)
-                        evidence = {"context_pct": ctx_pct, "turns": turns}
-                        fields = {
-                            "stage": unit_id,
-                            "attempt": att.attempt,
-                            "refs": [bkey],
-                            "finding": "上下文过长",
-                            "target": bkey,
-                            "evidence": evidence,
-                        }
-                        res = _record_patrol(
-                            folded.ref,
-                            fields,
-                            f"查宿主状态发现会话 {fq_brief} 上下文占用 {ctx_pct}%（阈值 70%），已跑 {turns} 轮",
-                        )
-                        findings.append(
-                            {
-                                "issue": folded.ref,
-                                "unit": unit_id,
-                                "attempt": att.attempt,
-                                "finding": "上下文过长",
-                                "target": bkey,
-                                "key": res["key"],
-                                "url": res["url"],
-                            }
-                        )
-        except CommitStageError:
-            raise
-        except (TimeoutError, ForgeNetworkError, ForgeRateLimitError) as exc:
-            if committed_entries or findings:
-                _raise_patrol_partial(issue_ref, exc, exit_code=3)
-            raise
-        except (ForgeError, ValidationError, WriteLogCorruptedError, OSError) as exc:
-            if committed_entries or findings:
-                _raise_patrol_partial(issue_ref, exc, exit_code=4)
-            raise
-        finally:
-            lock_cm.__exit__(None, None, None)
-
-    out_patrol: dict[str, Any] = {"findings": findings}
-    if sync_warnings:
-        out_patrol["sync_warning"] = "；".join(sync_warnings)
-        out_patrol["sync_warnings"] = sync_warnings
-    print(json.dumps(out_patrol, ensure_ascii=False))
-    return 0
