@@ -16,8 +16,10 @@ from .config_layers import resolve_patrol_grace_seconds_map
 from .engine import (
     BRIEF_KEY_RE,
     FoldedIssue,
+    _follow_needs_stop_session,
     _unit_has_delivery,
     _unresolved_reconcile_bell,
+    _valid_patrols_for_attempt,
     all_running_briefs,
     fold_issue,
     running_session_stop_reason,
@@ -32,6 +34,7 @@ from .patrol_runtime import (
     _collect_time_based_reminders_and_handoff,
     _elapsed_seconds_since,
     _evaluate_view_sync_for_issue,
+    _is_ended_label_legitimate,
     _parse_iso_dt,
     _patrol_thresholds,
     read_host_h7_status,
@@ -75,23 +78,20 @@ def _canonical_reconcile_evidence_sig(evidence: Any) -> str:
     return json.dumps(evidence, ensure_ascii=False, sort_keys=True)
 
 
-def _canonical_step2_sig(payload: Any) -> str:
+def _canonical_step2_payload(payload: Any) -> dict[str, Any]:
     if isinstance(payload, Mapping):
-        if isinstance(payload.get("evidence_sig"), str) and payload["evidence_sig"]:
-            return str(payload["evidence_sig"])
-        cleaned = {k: v for k, v in payload.items() if k not in {"obs_id", "observed_at", "evidence_sig"}}
-        if set(cleaned.keys()) == {"items"}:
-            sig_obj: Any = cleaned["items"]
-        else:
-            sig_obj = cleaned
-    else:
-        sig_obj = payload
-    raw = json.dumps(sig_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return {k: v for k, v in payload.items() if k not in {"obs_id", "observed_at", "evidence_sig"}}
+    return {"items": payload}
+
+
+def _canonical_step2_sig(payload: Any) -> str:
+    norm = _canonical_step2_payload(payload)
+    raw = json.dumps(norm, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _normalize_step2_evidence(raw_ev: Any, obs_id: str, observed_at_raw: Any) -> tuple[dict[str, Any], str]:
-    """Normalize any Step 2 `--evidence` payload (dict/list/str/empty) into a dict carrying `evidence_sig` and `obs_id`."""
+    """Normalize any Step 2 `--evidence` payload (dict/list/str/empty) using the single `_canonical_step2_sig` rule."""
     if isinstance(raw_ev, str) and raw_ev.strip():
         try:
             parsed: Any = json.loads(raw_ev)
@@ -99,15 +99,8 @@ def _normalize_step2_evidence(raw_ev: Any, obs_id: str, observed_at_raw: Any) ->
             parsed = {"detail": raw_ev.strip()}
     else:
         parsed = {}
-    if isinstance(parsed, dict):
-        sig_payload: Any = {k: v for k, v in parsed.items() if k not in {"obs_id", "observed_at", "evidence_sig"}}
-        ev_dict: dict[str, Any] = dict(parsed)
-    else:
-        sig_payload = parsed
-        ev_dict = {"items": parsed}
-    ev_sig = hashlib.sha256(
-        json.dumps(sig_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:16]
+    ev_dict = dict(_canonical_step2_payload(parsed))
+    ev_sig = _canonical_step2_sig(ev_dict)
     ev_dict["evidence_sig"] = ev_sig
     if obs_id:
         ev_dict["obs_id"] = obs_id
@@ -120,22 +113,23 @@ def _session_already_pending_stop(
     folded: FoldedIssue,
     unit_id: str,
     att: Any,
-    *,
-    extra_reconcile_pending: bool = False,
 ) -> bool:
-    """Return True when this unstopped session already has a stop trigger (e.g. D2=A reconcile-mismatch),
-    so patrol must not emit bogus `失联` / drift findings if `loop stop` writeback transiently fails (R1-1)."""
-    if extra_reconcile_pending:
-        return True
+    """Return True iff this unstopped session ALREADY had a stop trigger before this patrol pass
+    (e.g. D2=A reconcile-mismatch or follow 停 whose `loop stop` writeback transiently failed)."""
     if unit_id == "跟进":
+        valid_patrols = _valid_patrols_for_attempt(unit_id, att)
+        has_patrol_stop = (
+            any(p.get("finding") in {"失联", "上下文过长"} for p in valid_patrols)
+            or sum(1 for p in valid_patrols if p.get("finding") in {"偏离", "轮数过多"}) >= 2
+        )
         return bool(
             folded.corrupted
             or (folded.close is None and folded.issue.get("state") == "closed")
             or folded.reconcile_patrols
             or _unresolved_reconcile_bell(folded) is not None
-            or folded.close is not None
+            or _follow_needs_stop_session(folded)
             or getattr(att, "stop_fail_bell", None) is not None
-            or getattr(att, "follow_stop", None) is not None
+            or has_patrol_stop
         )
     return running_session_stop_reason(folded, unit_id, att) is not None
 
@@ -149,17 +143,8 @@ def _is_genuinely_ended_issue(
     folded: FoldedIssue,
     host_sessions: Mapping[str, Any] | None,
 ) -> bool:
-    """Only skip an issue as ended when `loop:已结束` is backed by `closed` state, valid `close` record, and 0 running sessions."""
-    if "loop:已结束" not in set(issue.get("labels") or []):
-        return False
-    if issue.get("state") != "closed" or folded.close is None:
-        return False
-    if isinstance(host_sessions, Mapping):
-        prefix = f"{folded.ref}:"
-        for skey, sess in host_sessions.items():
-            if isinstance(skey, str) and skey.startswith(prefix) and isinstance(sess, Mapping) and sess.get("state") == "running":
-                return False
-    return True
+    """Only skip an issue as ended when `loop:已结束` satisfies full A4 Step ⑤ completion."""
+    return "loop:已结束" in set(issue.get("labels") or []) and _is_ended_label_legitimate(issue, folded, host_sessions)
 
 
 def _run_step2_record_finding(
@@ -462,6 +447,7 @@ def cmd_patrol(
         reconcile_issues = list(report.mismatches)
         rt_issue = rt_all["issues"].get(canonicalize_issue_ref(folded.ref)) or {}
         has_existing_anomaly = bool(reconcile_issues) or issue_anomaly_view_freeze_reason(folded) is not None
+        folded_before_patrol_write = folded
         vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
             forge=forge,
             owner=owner,
@@ -474,6 +460,7 @@ def cmd_patrol(
             rt_issue=rt_issue,
             dry_run=dry_run,
             fallback_dir=fb_dir,
+            host_sessions=host_sessions,
         )
         view_sync_results.append(vs_entry)
         if rt_patch:
@@ -544,7 +531,8 @@ def cmd_patrol(
 
         for unit_id, att in all_running_briefs(folded):
             assert att.brief is not None
-            if _session_already_pending_stop(folded, unit_id, att, extra_reconcile_pending=bool(reconcile_issues)):
+            pre_att = (folded_before_patrol_write.unit_attempts.get(unit_id) or {}).get(att.attempt)
+            if pre_att is not None and _session_already_pending_stop(folded_before_patrol_write, unit_id, pre_att):
                 continue
             bkey = att.brief["key"]
             fq_brief = f"{folded.ref}:{bkey}"
@@ -697,7 +685,8 @@ def cmd_patrol(
                 has_running_patrolled_session = True
                 break
     has_spoofed_ended = any(
-        "loop:已结束" in set(f.issue.get("labels") or []) and (f.issue.get("state") != "closed" or f.close is None)
+        "loop:已结束" in set(f.issue.get("labels") or [])
+        and not _is_ended_label_legitimate(f.issue, f, latest_host_sessions)
         for f in folded_by_ref.values()
     )
     has_active_work = bool(findings or would_record or suspects) or has_running_patrolled_session or has_spoofed_ended

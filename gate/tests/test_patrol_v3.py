@@ -288,6 +288,102 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         d2 = canonical_ledger_view_digest(["a", "b"], {"kind": "ledger", "at": "2026-12-31T23:59:59Z"}, "body  \n")
         self.assertEqual(d1, d2)
 
+    def test_r2_regressions_follow_stop_legacy_items_sig_locked_runtime_and_retro_ended_tamper(self) -> None:
+        """Direct regression coverage for R2-1 (follow 停), R2-2/Q2-2 (shared locked PatrolRuntimeStore),
+        R2-3/Q2-1 (legacy `{"items": [...]}` replay without --obs-id), and R2-4 (closed awaiting-retro spoofed loop:已结束)."""
+        # 1) R2-1: follow(停) with host exited & stopped writeback pending -> regular patrol emits NO 失联 & Step 2 -> 已失效
+        ref1, _ = self._seed_running_issue("FollowStopR21")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for r in (
+            {"v": 1, "kind": "follow", "key": "follow:开始:1", "by": "搭档", "stage": "", "refs": [], "action": "开始", "group": "g1", "at": now_iso},
+            {"v": 1, "kind": "brief", "key": "brief:跟进#1", "by": "调度", "stage": "跟进", "attempt": 1, "refs": ["follow:开始:1"], "session": "跟进", "workdir": str(self.home / "roles" / "跟进"), "done_when": ["done"], "at": now_iso},
+            {"v": 1, "kind": "follow", "key": "follow:停:2", "by": "搭档", "stage": "", "refs": [], "action": "停", "group": "g1", "at": now_iso},
+        ):
+            c = self.forge.add_comment(ref1, render_record_comment("FollowStopR21", r, r["kind"]), author=OWNER)
+            self.wl.append(ref1, c, r)
+        self.forge.set_session(f"{ref1}:brief:跟进#1", state="exited", exit_reason="stopped_by_scheduler")
+        p_fol = self._run_patrol(["--issue", ref1])
+        self.assertFalse(any(f.get("target") == "brief:跟进#1" and f.get("finding") == "失联" for f in p_fol["findings"]), p_fol)
+        r_fol_s2 = self._run_patrol(
+            ["--issue", ref1, "--record-finding", "偏离", "--target", "brief:跟进#1", "--evidence", '{"note":"late"}']
+        )
+        self.assertEqual(r_fol_s2["status"], "已失效", r_fol_s2)
+        self.assertFalse(r_fol_s2["recorded"])
+
+        # 2) R2-3 / Q2-1: Legacy R1 stored `{"items": ["same", "evidence"]}` (no evidence_sig) replayed WITHOUT --obs-id -> 已存在
+        legacy_pat = {
+            "v": 1, "kind": "patrol", "key": "patrol:brief:3.1#1:偏离:1", "by": "巡检",
+            "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"],
+            "finding": "偏离", "target": "brief:3.1#1",
+            "evidence": {"items": ["same", "evidence"]}, "at": now_iso,
+        }
+        warn_at = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+        warn_bell = {
+            "v": 1, "kind": "bell", "key": f"bell:patrol-warn:{ref1}:{legacy_pat['key']}", "by": "调度",
+            "stage": "3.1", "attempt": 1, "refs": [legacy_pat["key"]],
+            "to": "搭档", "for": f"patrol-warn:{ref1}:{legacy_pat['key']}", "at": warn_at,
+        }
+        for r in (legacy_pat, warn_bell):
+            c = self.forge.add_comment(ref1, render_record_comment("FollowStopR21", r, r["kind"]), author=OWNER)
+            self.wl.append(ref1, c, r)
+        later_ts = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        r_rep = self._run_patrol(
+            [
+                "--issue", ref1, "--record-finding", "偏离", "--target", "brief:3.1#1",
+                "--observed-at", later_ts, "--evidence", '{"items":["same","evidence"]}',
+            ]
+        )
+        self.assertEqual(r_rep["status"], "已存在", r_rep)
+        self.assertFalse(r_rep["recorded"])
+
+        # 3) R2-2 / Q2-2: Concurrent sync + PatrolRuntimeStore update share the exact same file lock (zero lost updates)
+        import threading
+        ref2, _ = self._seed_running_issue("ConcurrentSyncB")
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+            rt_store = PatrolRuntimeStore(fallback_dir=self.home)
+            rt_store.update(reminded_bells={"bell:k1": now_iso}, issue_updates={ref2: {"last_synced_view_digest": "seed-b"}})
+            errors: list[BaseException] = []
+            def _sync_a() -> None:
+                try:
+                    for _ in range(5):
+                        _sync_labels_and_ledger(self.forge, ref1, OWNER, write_log=self.wl)
+                except BaseException as exc:
+                    errors.append(exc)
+            def _upd_b() -> None:
+                try:
+                    for i in range(5):
+                        rt_store.update(issue_updates={ref2: {"last_synced_view_digest": f"dig-b-{i}"}}, reminded_bells={f"bell:b:{i}": now_iso})
+                except BaseException as exc:
+                    errors.append(exc)
+            t1, t2 = threading.Thread(target=_sync_a), threading.Thread(target=_upd_b)
+            t1.start(); t2.start(); t1.join(); t2.join()
+            self.assertEqual(errors, [])
+            rt_final = rt_store.load_all()
+        self.assertIn(ref1, rt_final["issues"])
+        self.assertEqual(rt_final["issues"][ref2]["last_synced_view_digest"], "dig-b-4")
+        self.assertIn("bell:k1", rt_final["reminded_bells"])
+        self.assertIn("bell:b:4", rt_final["reminded_bells"])
+
+        # 4) R2-4: Closed issue awaiting retro (retro=True, retro not ended) with spoofed `loop:已结束` caught by global patrol!
+        iss_r = self.forge.create_issue(REPO, "RetroTamperR24", VALID_DESIGN, OWNER, labels=["loop", "loop:已结束"])
+        ref_r = iss_r["ref"]
+        import hashlib
+        bhash = hashlib.sha256(VALID_DESIGN.encode("utf-8")).hexdigest()[:12]
+        for r in (
+            {"v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文"}, "at": now_iso},
+            {"v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "origin": "用户", "hash": bhash, "at": now_iso},
+            {"v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]}], "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关"}, "retro": True, "at": now_iso},
+            {"v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "", "refs": [], "result": "暂停", "summary": "done", "at": now_iso},
+        ):
+            c = self.forge.add_comment(ref_r, render_record_comment("RetroTamperR24", r, r["kind"]), author=OWNER)
+            self.wl.append(ref_r, c, r)
+        self.forge.update_issue(ref_r, state="closed")
+        self.forge.update_issue(ref1, labels=["loop", "loop:已结束"], state="closed")
+        p_r24 = self._run_patrol([])
+        self.assertTrue(any(f["issue"] == ref_r and f["finding"] == "对账不符" for f in p_r24["findings"]), p_r24)
+        self.assertTrue(any(v["issue"] == ref_r and v["status"] == "tampered" for v in p_r24["view_sync"]), p_r24)
+        self.assertIs(p_r24["patrol_should_stop"], False, p_r24)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,21 +3,29 @@ canonical view-sync lag/tamper evaluation, and 15m/24h reminders + global stop-p
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .doctor import load_host_profile
-from .engine import FoldedIssue, fold_issue, loop_next
+from .engine import (
+    FoldedIssue,
+    _is_retro_ended,
+    all_unstopped_briefs,
+    fold_issue,
+    is_retro_on,
+    loop_next,
+)
 from .engine.state import _extract_comment_human_body
 from .forge import ForgeError
 from .pr_hydration import hydrate_issue_prs
 from .schema import ValidationError, parse_comment_record
-from .write_log import WriteLogStore, canonicalize_issue_ref, file_lock, resolve_loop_storage_dir
+from .write_log import (
+    PATROL_RUNTIME_FILENAME,
+    PatrolRuntimeStore,
+    WriteLogStore,
+)
 from .write_ops import (
     CommitStageError,
     _sync_labels_and_ledger,
@@ -32,12 +40,12 @@ __all__ = [
     "_collect_time_based_reminders_and_handoff",
     "_elapsed_seconds_since",
     "_evaluate_view_sync_for_issue",
+    "_is_ended_label_legitimate",
     "_parse_iso_dt",
     "_patrol_thresholds",
     "read_host_h7_status",
 ]
 
-PATROL_RUNTIME_FILENAME = "patrol-runtime.json"
 _MANAGEMENT_ROLE_TOKENS = frozenset({"搭档", "调度", "巡检", "partner", "scheduler", "patrol"})
 
 
@@ -122,81 +130,24 @@ def read_host_h7_status(loop_home: str | Path | None = None) -> dict[str, Any]:
     }
 
 
-class PatrolRuntimeStore:
-    """Locked atomic JSON state for view-sync digests & reminder dedup (`<loop_home>/state/patrol-runtime.json`)."""
-
-    def __init__(self, *, fallback_dir: Path | None = None, path: Path | None = None) -> None:
-        self._fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
-        self._explicit_path = Path(path) if path is not None else None
-
-    @property
-    def path(self) -> Path:
-        if self._explicit_path is not None:
-            return self._explicit_path
-        base = resolve_loop_storage_dir(fallback_dir=self._fallback_dir)
-        return base / "state" / PATROL_RUNTIME_FILENAME
-
-    @property
-    def lock_path(self) -> Path:
-        p = self.path
-        return p.parent / f".{p.name}.lock"
-
-    def load_all(self) -> dict[str, Any]:
-        p = self.path
-        if not p.is_file():
-            return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
-        if not isinstance(raw, dict):
-            return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
-        return {
-            "v": 1,
-            "issues": dict(raw.get("issues") or {}) if isinstance(raw.get("issues"), dict) else {},
-            "reminded_bells": dict(raw.get("reminded_bells") or {}) if isinstance(raw.get("reminded_bells"), dict) else {},
-            "reminded_user_waits": dict(raw.get("reminded_user_waits") or {}) if isinstance(raw.get("reminded_user_waits"), dict) else {},
-        }
-
-    def get_issue(self, issue_ref: str) -> dict[str, Any]:
-        canon = canonicalize_issue_ref(issue_ref)
-        entry = self.load_all()["issues"].get(canon)
-        return dict(entry) if isinstance(entry, dict) else {}
-
-    def update(
-        self,
-        *,
-        issue_updates: Mapping[str, Mapping[str, Any]] | None = None,
-        reminded_bells: Mapping[str, str] | None = None,
-        reminded_user_waits: Mapping[str, str] | None = None,
-    ) -> None:
-        p = self.path
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with file_lock(self.lock_path):
-            state = self.load_all()
-            if issue_updates:
-                for ref, patch in issue_updates.items():
-                    canon = canonicalize_issue_ref(ref)
-                    cur = dict(state["issues"].get(canon) or {})
-                    cur.update(dict(patch))
-                    state["issues"][canon] = cur
-            if reminded_bells:
-                state["reminded_bells"].update(dict(reminded_bells))
-            if reminded_user_waits:
-                state["reminded_user_waits"].update(dict(reminded_user_waits))
-            fd, tmp_name = tempfile.mkstemp(prefix=".patrol-runtime.", suffix=".tmp", dir=str(p.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=True)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, p)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
+def _is_ended_label_legitimate(
+    issue: Mapping[str, Any],
+    folded: FoldedIssue,
+    host_sessions: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True iff `loop:已结束` satisfies A4 Step ⑤: closed + close record + retro complete + 0 unstopped/running sessions."""
+    if issue.get("state") != "closed" or folded.close is None:
+        return False
+    if is_retro_on(folded.plan) and not _is_retro_ended(folded):
+        return False
+    if all_unstopped_briefs(folded):
+        return False
+    if isinstance(host_sessions, Mapping):
+        prefix = f"{folded.ref}:"
+        for skey, sess in host_sessions.items():
+            if isinstance(skey, str) and skey.startswith(prefix) and isinstance(sess, Mapping) and sess.get("state") == "running":
+                return False
+    return True
 
 
 def _compute_expected_and_actual_view_digests(
@@ -237,6 +188,7 @@ def _evaluate_view_sync_for_issue(
     rt_issue: Mapping[str, Any],
     dry_run: bool,
     fallback_dir: Path | None,
+    host_sessions: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any], FoldedIssue]:
     """Compare expected vs actual labels/ledger view (tampering -> immediate mismatch; lag -> Round 1 refresh, Round 2 mismatch)."""
     expected_digest, actual_digest = _compute_expected_and_actual_view_digests(
@@ -245,7 +197,7 @@ def _evaluate_view_sync_for_issue(
     extra_mismatches: list[dict[str, Any]] = []
     rt_patch: dict[str, Any] = {}
 
-    if "loop:已结束" in set(iss.get("labels") or []) and (iss.get("state") != "closed" or folded.close is None):
+    if "loop:已结束" in set(iss.get("labels") or []) and not _is_ended_label_legitimate(iss, folded, host_sessions):
         if has_existing_anomaly:
             return (
                 {"issue": folded.ref, "status": "skipped_due_to_anomaly", "view_sync_skipped_due_to_anomaly": True},
@@ -258,7 +210,7 @@ def _evaluate_view_sync_for_issue(
             {
                 "category": "view_tamper",
                 "target": "view",
-                "reason": "需求未完成收尾却带有 loop:已结束 标签，判定派生标签被人工私改",
+                "reason": "需求未满足收尾与复盘完结条件却带有 loop:已结束 标签，判定派生标签被人工私改",
             }
         )
         return (

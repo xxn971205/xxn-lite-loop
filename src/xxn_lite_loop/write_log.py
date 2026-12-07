@@ -890,3 +890,82 @@ def reconcile_issue_write_log(
         for dup_entry in analysis.pending_duplicates:
             store.append_entry(dup_entry)
     return analysis.mismatches
+
+
+PATROL_RUNTIME_FILENAME = "patrol-runtime.json"
+
+
+class PatrolRuntimeStore:
+    """Locked atomic JSON state for view-sync digests & reminder dedup (`<loop_home>/state/patrol-runtime.json`)."""
+
+    def __init__(self, *, fallback_dir: Path | None = None, path: Path | None = None) -> None:
+        self._fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
+        self._explicit_path = Path(path) if path is not None else None
+
+    @property
+    def path(self) -> Path:
+        if self._explicit_path is not None:
+            return self._explicit_path
+        return resolve_loop_storage_dir(fallback_dir=self._fallback_dir) / "state" / PATROL_RUNTIME_FILENAME
+
+    @property
+    def lock_path(self) -> Path:
+        p = self.path
+        return p.parent / f".{p.name}.lock"
+
+    def load_all(self) -> dict[str, Any]:
+        p = self.path
+        if not p.is_file():
+            return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
+        if not isinstance(raw, dict):
+            return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
+        return {
+            "v": 1,
+            "issues": dict(raw.get("issues") or {}) if isinstance(raw.get("issues"), dict) else {},
+            "reminded_bells": dict(raw.get("reminded_bells") or {}) if isinstance(raw.get("reminded_bells"), dict) else {},
+            "reminded_user_waits": dict(raw.get("reminded_user_waits") or {}) if isinstance(raw.get("reminded_user_waits"), dict) else {},
+        }
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        canon = canonicalize_issue_ref(issue_ref)
+        entry = self.load_all()["issues"].get(canon)
+        return dict(entry) if isinstance(entry, dict) else {}
+
+    def update(
+        self,
+        *,
+        issue_updates: Mapping[str, Mapping[str, Any]] | None = None,
+        reminded_bells: Mapping[str, str] | None = None,
+        reminded_user_waits: Mapping[str, str] | None = None,
+    ) -> None:
+        p = self.path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(self.lock_path):
+            state = self.load_all()
+            if issue_updates:
+                for ref, patch in issue_updates.items():
+                    canon = canonicalize_issue_ref(ref)
+                    cur = dict(state["issues"].get(canon) or {})
+                    cur.update(dict(patch))
+                    state["issues"][canon] = cur
+            if reminded_bells:
+                state["reminded_bells"].update(dict(reminded_bells))
+            if reminded_user_waits:
+                state["reminded_user_waits"].update(dict(reminded_user_waits))
+            fd, tmp_name = tempfile.mkstemp(prefix=".patrol-runtime.", suffix=".tmp", dir=str(p.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=True)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, p)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise

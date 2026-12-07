@@ -53,11 +53,11 @@ from .schema import (
 from .store import now_iso
 from .write_log import (
     JsonlWriteLogStore,
+    PatrolRuntimeStore,
     WriteLogStore,
     canonicalize_issue_ref,
     index_issue_entries,
     issue_lock,
-    resolve_loop_storage_dir,
     resolve_write_log_store,
     write_log_path,
 )
@@ -497,23 +497,18 @@ def build_expected_ledger_view(
 
 
 def _persist_synced_view_digest(canonical_ref: str, view_digest: str, *, fallback_dir: Path | None = None) -> None:
-    """Best-effort record of the latest clean synced view digest for patrol tamper vs lag distinction."""
+    """Best-effort locked record of the latest clean synced view digest via shared `PatrolRuntimeStore`."""
     try:
-        path = resolve_loop_storage_dir(fallback_dir=fallback_dir) / "state" / "patrol-runtime.json"
-        data: dict[str, Any] = {"version": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
-        if path.is_file():
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data.update({k: v for k, v in loaded.items() if k in data and isinstance(v, dict)})
-        issues = data.setdefault("issues", {})
-        cur = dict(issues.get(canonical_ref) or {}) if isinstance(issues.get(canonical_ref), dict) else {}
-        cur.update({"last_synced_view_digest": view_digest, "pending_view_lag_rounds": 0, "pending_view_lag_expected_digest": ""})
-        issues[canonical_ref] = cur
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    except (OSError, ValueError, TypeError):
+        PatrolRuntimeStore(fallback_dir=fallback_dir).update(
+            issue_updates={
+                canonical_ref: {
+                    "last_synced_view_digest": view_digest,
+                    "pending_view_lag_rounds": 0,
+                    "pending_view_lag_expected_digest": "",
+                }
+            }
+        )
+    except (OSError, TimeoutError, ValueError, TypeError):
         pass
 
 
