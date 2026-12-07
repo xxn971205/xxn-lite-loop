@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -17,10 +21,12 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from xxn_lite_loop import follow as follow_mod  # noqa: E402
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import schema as schema_mod  # noqa: E402
 from xxn_lite_loop.design_validate import ValidationError, check_no_host_call_table  # noqa: E402
 from xxn_lite_loop.engine import METHODS_REPO_DIR, fold_issue, render_brief_body  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.write_log import file_lock  # noqa: E402
 
 
 class TestFollowValidationAndKeys(unittest.TestCase):
@@ -134,9 +140,11 @@ class TestFollowPollCacheAndCursorState(unittest.TestCase):
             self.assertFalse((home / "state").exists())
 
             # Save chatter cursor for (o/r#1, 群A) and (o/r#2, 群A)
-            follow_mod.save_follow_poll_cursor("o/r#1", "群A", "cur_chatter_1", base_git_cursor="cur_git_1", loop_home=home)
-            follow_mod.save_follow_poll_cursor("o/r#2", "群A", "cur_other_9", base_git_cursor=None, loop_home=home)
-            follow_mod.save_follow_poll_cursor("o/r#1", "群B", "cur_group_b", base_git_cursor=None, loop_home=home)
+            follow_mod.save_follow_poll_cursor(
+                "o/r#1", "群A", "cur_chatter_1", lock_fn=file_lock, base_git_cursor="cur_git_1", loop_home=home,
+            )
+            follow_mod.save_follow_poll_cursor("o/r#2", "群A", "cur_other_9", lock_fn=file_lock, loop_home=home)
+            follow_mod.save_follow_poll_cursor("o/r#1", "群B", "cur_group_b", lock_fn=file_lock, loop_home=home)
 
             # Construct folded issue for o/r#1 at git_cursor="cur_git_1"
             issue = {
@@ -194,6 +202,18 @@ class TestFollowPollCacheAndCursorState(unittest.TestCase):
             st2 = follow_mod.compute_follow_cursor_state(folded2, loop_home=home)
             self.assertEqual(st2["git_cursor"], "cur_git_2")
             self.assertEqual(st2["effective_cursor"], "cur_git_2")
+            with self.assertRaisesRegex(ValidationError, "生效游标已推进为 'cur_git_2'"):
+                follow_mod.save_follow_poll_cursor(
+                    "o/r#1", "群A", "cur_chatter_2", lock_fn=file_lock, base_git_cursor="cur_git_2",
+                    expected_effective_cursor="cur_chatter_1", loop_home=home,
+                )
+            follow_mod.save_follow_poll_cursor(
+                "o/r#1", "群A", "cur_chatter_2", lock_fn=file_lock, base_git_cursor="cur_git_2",
+                expected_effective_cursor=st2["effective_cursor"], loop_home=home,
+            )
+            self.assertEqual(
+                follow_mod.compute_follow_cursor_state(folded2, loop_home=home)["effective_cursor"], "cur_chatter_2",
+            )
 
             # Corrupt cache file degrades gracefully without raising
             (home / "state" / follow_mod.FOLLOW_POLL_CACHE_FILENAME).write_text("{corrupt", encoding="utf-8")
@@ -318,6 +338,165 @@ class TestFollowPollCacheAndCursorState(unittest.TestCase):
             self.assertEqual([x["key"] for x in st["pending_high_priority_commitments"]], [k4])
             closed_map = {x["key"]: x["closed_by"] for x in st["closed_high_priority_commitments"]}
             self.assertEqual(closed_map, {k1: "design:v2", k2: "confirm:ask:1"})
+
+
+class TestFollowCLIRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = self.root / "loop-home"
+        store_path = self.root / "forge.json"
+        cfg_path = self.root / "cfg.json"
+        FakeForge(store_path).create_issue("o/r", "门店盘点导出", "body", "alice", labels=["loop"])
+        cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
+        self.options = ["--store", str(store_path), "--config", str(cfg_path), "follow"]
+        self.env = {
+            **os.environ,
+            "XXN_LOOP_HOME": str(self.home),
+            "PYTHONPATH": str(SRC_DIR),
+            "PYTHONUTF8": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+    def _run_follow(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "xxn_lite_loop", *self.options, *args],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+
+    def _wait_for_marker(self, path: Path, proc: subprocess.Popen[str]) -> None:
+        deadline = time.monotonic() + 10
+        while not path.exists() and proc.poll() is None:
+            self.assertLess(time.monotonic(), deadline, f"timed out waiting for {path.name}")
+            time.sleep(0.01)
+
+    def test_concurrent_cursor_save_rechecks_under_cache_lock(self) -> None:
+        # Pause the stale CLI just before it saves, after any outside-lock precheck.
+        # Probe the injected lock from that separate process while the winner holds it.
+        stale_cli = """
+import sys
+from pathlib import Path
+from xxn_lite_loop import follow
+from xxn_lite_loop.loop import main
+
+ready, contended = map(Path, sys.argv[1:3])
+save_cursor = follow.save_follow_poll_cursor
+
+def delayed_save(*args, **kwargs):
+    ready.touch()
+    sys.stdin.readline()
+    if "lock_fn" in kwargs:
+        lock_fn = kwargs["lock_fn"]
+
+        def observe_lock(path):
+            try:
+                with lock_fn(path, timeout_seconds=0):
+                    raise AssertionError(f"expected contention on {path}")
+            except TimeoutError:
+                contended.touch()
+            return lock_fn(path)
+
+        kwargs["lock_fn"] = observe_lock
+    return save_cursor(*args, **kwargs)
+
+follow.save_follow_poll_cursor = delayed_save
+raise SystemExit(main(sys.argv[3:]))
+"""
+        lock_path = self.home / "state" / ".follow-poll-cache.lock"
+        for expected in ("", "chatter-1"):
+            with self.subTest(expected=expected):
+                group = f"group-{expected or 'initial'}"
+                base = ["cursor", "--issue", "o/r#1", "--group", group, "--json"]
+                ready = self.root / f"{group}.ready"
+                contended = self.root / f"{group}.contended"
+                page1 = [*base, "--expected-git-cursor", "", "--save-poll-cursor", "chatter-1"]
+                page2 = [*base, "--expected-cursor", "chatter-1", "--save-poll-cursor", "chatter-2"]
+                if expected:
+                    seeded = self._run_follow(*page1)
+                    self.assertEqual(seeded.returncode, 0, seeded.stderr)
+
+                argv = [
+                    sys.executable, "-c", stale_cli, str(ready), str(contended), *self.options, *base,
+                    "--expected-cursor", expected, "--save-poll-cursor", "chatter-1",
+                ]
+                with subprocess.Popen(
+                    argv, cwd=self.root, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, encoding="utf-8",
+                ) as stale:
+                    try:
+                        with file_lock(lock_path):
+                            self._wait_for_marker(ready, stale)
+                            self.assertTrue(ready.exists(), "stale CLI exited before attempting to save")
+                            with patch.dict(os.environ, self.env), redirect_stdout(io.StringIO()):
+                                if not expected:
+                                    self.assertEqual(loop_mod.main([*self.options, *page1]), 0)
+                                self.assertEqual(loop_mod.main([*self.options, *page2]), 0)
+                            assert stale.stdin is not None
+                            stale.stdin.write("\n")
+                            stale.stdin.flush()
+                            self._wait_for_marker(contended, stale)
+                        out, err = stale.communicate(timeout=10)
+                    finally:
+                        if stale.poll() is None:
+                            stale.kill()
+
+                current = self._run_follow(*base)
+                self.assertEqual(current.returncode, 0, current.stderr)
+                cursor = json.loads(current.stdout)["effective_cursor"]
+                self.assertEqual((stale.returncode, cursor), (1, "chatter-2"), (out, err))
+                self.assertIn("生效游标已推进为 'chatter-2'", err)
+                self.assertTrue(contended.exists(), "stale CLI did not contend for the real cache lock")
+
+    def test_check_reply_detects_multiline_definition_bodies(self) -> None:
+        prefix = "【门店盘点导出】12月7日下午核对结果：\n"
+        reply_path = self.root / "reply.txt"
+        py_body = (
+            '    return [\n        "store_code",\n        "store_name",\n        "sku_code",\n'
+            '        "inventory_date",\n        "qty",\n        "unit",\n    ]\n'
+        )
+        cases = (
+            (
+                "Python 多行签名",
+                "def export_columns(tenant_id: str,\n    include_deleted: bool = False,\n) -> list[str]:\n" + py_body,
+            ),
+            (
+                "Python 异步签名",
+                'async def export_columns(\n    labels: list[str] = [")"],  # ]\n) -> list[str]:\n' + py_body,
+            ),
+            ("Python 单行签名", "def export_columns(tenant_id: str) -> list[str]:\n" + py_body),
+            (
+                "Python 多行类签名",
+                "class ColumnExporter(BaseExporter,\n    FieldMixin,\n):\n"
+                + py_body.replace("return [", "fields: list[str] = ["),
+            ),
+            (
+                "JavaScript 多行签名",
+                "function exportColumns(tenantId,\n    includeDeleted,\n) {\n" + py_body + "}\n",
+            ),
+        )
+        for label, source in cases:
+            with self.subTest(label=label):
+                reply_path.write_text(prefix + source, encoding="utf-8")
+                result = self._run_follow("check-reply", "--issue", "o/r#1", "--file", str(reply_path), "--json")
+                self.assertEqual(result.returncode, 1, result.stdout or result.stderr)
+                self.assertFalse(json.loads(result.stdout)["checks"]["no_large_source_code"])
+
+        ok_body = (
+            "门店尚未开通盘点权限（含历史单据），开通后重新导出即可。单号和报错如下。\n"
+            "```log\nORD-20261207-001\nreason=STORE_PERM_DISABLED\nstatus=403\n```\n"
+        )
+        for scenario in ("normal", "need-confirm", "defect-triage"):
+            with self.subTest(scenario=scenario):
+                fallback = follow_mod.SCENARIO_FALLBACK_PHRASES.get(scenario, "")
+                reply_path.write_text(prefix + ok_body + fallback, encoding="utf-8")
+                result = self._run_follow(
+                    "check-reply", "--issue", "o/r#1", "--file", str(reply_path), "--scenario", scenario, "--json",
+                )
+                self.assertEqual(result.returncode, 0, result.stdout or result.stderr)
+                self.assertTrue(json.loads(result.stdout)["checks"]["no_large_source_code"])
 
 
 class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):

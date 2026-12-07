@@ -16,6 +16,7 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,7 @@ _CODE_DEF_LINE_RE = re.compile(
     r"^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[\s(:]|function\s+\w+\s*\(|func\s+\w+\s*\(|"
     r"(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|enum|void|int|long|double|boolean|String|final)\s+\w+)"
 )
+_SIGNATURE_TOKEN_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()[\]]|#|//""")
 _UNFENCED_CODE_LINE_RE = re.compile(
     r"^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[\s(:]|function\s+\w+\s*\(|"
     r"(?:const|let|var)\s+\w+\s*=|(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|enum|void|int|long|double|boolean|String|final)\b|"
@@ -338,7 +340,11 @@ def load_follow_poll_cache(
 ) -> dict[str, dict[str, dict[str, Any]]]:
     """Read disposable local poll cache (pure read-only; returns `{}` if missing or corrupt)."""
     path = _poll_cache_path(loop_home=loop_home, fallback_dir=fallback_dir)
-    if path is None or not path.is_file():
+    return _read_follow_poll_cache(path) if path is not None else {}
+
+
+def _read_follow_poll_cache(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -365,11 +371,13 @@ def save_follow_poll_cursor(
     group: str,
     cursor: str,
     *,
+    lock_fn: Callable[[Path], AbstractContextManager[Path]],
     base_git_cursor: str | None = None,
+    expected_effective_cursor: str | None = None,
     loop_home: str | Path | None = None,
     fallback_dir: Path | None = None,
 ) -> Path:
-    """Atomically save a pure-chatter poll watermark to `<loop_home>/state/follow-poll-cache.json`."""
+    """Save a pure-chatter watermark under the cache lock, comparing the effective cursor if supplied."""
     grp = group.strip()
     cur = cursor.strip()
     if not grp:
@@ -381,31 +389,38 @@ def save_follow_poll_cursor(
     if path is None:
         raise ValidationError("无法解析本地 Loop 存储目录以写入 follow-poll-cache.json")
 
-    entries = load_follow_poll_cache(loop_home=loop_home, fallback_dir=fallback_dir)
     ikey = _canonical_issue_key(issue_ref)
-    issue_bucket = dict(entries.get(ikey) or {})
-    issue_bucket[grp] = {
-        "cursor": cur,
-        "base_git_cursor": base_git_cursor,
-        "updated_at": _now_utc_iso(),
-    }
-    entries[ikey] = issue_bucket
+    with lock_fn(path.parent / ".follow-poll-cache.lock"):
+        entries = _read_follow_poll_cache(path)
+        issue_bucket = entries.setdefault(ikey, {})
+        if expected_effective_cursor is not None:
+            effective_cursor, _ = _effective_cursor(base_git_cursor, issue_bucket.get(grp))
+            actual = effective_cursor or ""
+            expected = expected_effective_cursor.strip()
+            if expected != actual:
+                raise ValidationError(
+                    f"群 {grp!r} 的生效游标已推进为 {actual!r}（预期 {expected!r}），拒绝写入过期本地拉取水位缓存"
+                )
 
-    payload = {"v": 1, "entries": entries}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".follow-poll-cache-", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
+        issue_bucket[grp] = {
+            "cursor": cur,
+            "base_git_cursor": base_git_cursor,
+            "updated_at": _now_utc_iso(),
+        }
+        payload = {"v": 1, "entries": entries}
+        fd, tmp_name = tempfile.mkstemp(prefix=".follow-poll-cache-", suffix=".tmp", dir=str(path.parent))
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     return path
 
 
@@ -641,6 +656,27 @@ def resolve_follow_brief_context(
 # Outbound reply format & scenario fallback pre-check (`loop follow check-reply`)
 # ---------------------------------------------------------------------------
 
+def _definition_body_start(lines: Sequence[str], start: int) -> int | None:
+    """Find the first line after a definition, skipping any open signature brackets."""
+    keyword = lines[start].lstrip().split(maxsplit=1)[0]
+    comment = "#" if keyword in {"def", "async", "class"} else "//"
+    closers: list[str] = []
+    for idx in range(start, len(lines)):
+        line = lines[idx]
+        for match in _SIGNATURE_TOKEN_RE.finditer(line):
+            token = match.group()
+            if token == comment:
+                line = line[:match.start()]
+                break
+            if token in {"(", "["}:
+                closers.append(")" if token == "(" else "]")
+            elif token in {")", "]"} and (not closers or closers.pop() != token):
+                return None
+        if not closers:
+            return idx + 1 if idx == start or line.rstrip().endswith((":", "{")) else None
+    return None
+
+
 def _check_large_source_code(reply_text: str) -> list[str]:
     errors: list[str] = []
     fenced_spans: list[tuple[int, int]] = []
@@ -677,20 +713,27 @@ def _check_large_source_code(reply_text: str) -> list[str]:
     unfenced_hits = sum(1 for ln in outside_lines if _UNFENCED_CODE_LINE_RE.search(ln))
     has_unfenced_def_block = False
     for idx, ln in enumerate(outside_lines):
-        if _CODE_DEF_LINE_RE.search(ln):
-            body_indented = 0
-            for follow_ln in outside_lines[idx + 1 :]:
-                if not follow_ln.strip():
-                    continue
-                if follow_ln.startswith((" ", "\t")) or follow_ln.strip() in {"}", "]", ");", "};"}:
-                    body_indented += 1
-                    if body_indented >= 2:
-                        has_unfenced_def_block = True
-                        break
-                else:
-                    break
-            if has_unfenced_def_block:
+        if not _CODE_DEF_LINE_RE.search(ln):
+            continue
+        body_start = _definition_body_start(outside_lines, idx)
+        if body_start is None:
+            continue
+        header_indent = len(ln) - len(ln.lstrip(" \t"))
+        body_lines = 0
+        for follow_idx in range(body_start, len(outside_lines)):
+            follow_ln = outside_lines[follow_idx]
+            stripped = follow_ln.strip()
+            if not stripped:
+                continue
+            indent = len(follow_ln) - len(follow_ln.lstrip(" \t"))
+            if indent <= header_indent and stripped not in {"}", "]", ")", ");", "};"}:
                 break
+            body_lines += 1
+            if body_lines >= 2:
+                has_unfenced_def_block = True
+                break
+        if has_unfenced_def_block:
+            break
     if unfenced_hits >= 3 or has_unfenced_def_block:
         errors.append("正文包含大段未围栏源码，请改用业务大白话")
     if not errors:
@@ -777,6 +820,7 @@ def cmd_follow(
     forge: Any,
     config: Mapping[str, Any],
     *,
+    file_lock_fn: Callable[[Path], AbstractContextManager[Path]],
     write_log: Any | None = None,
     fold_issue_fn: Callable[..., Any] | None = None,
 ) -> int:
@@ -860,17 +904,13 @@ def cmd_follow(
                             f"当前活跃跟进群为 {active_group!r}，禁止由旧群 {target_group!r} 会话写入本地拉取水位缓存"
                         )
             grp_state = state["groups"].get(target_group) or {}
-            actual_git = grp_state.get("git_cursor") or ""
-            actual_effective = grp_state.get("effective_cursor") or ""
-            if expected_cursor.strip() != actual_effective:
-                raise ValidationError(
-                    f"群 {target_group!r} 的生效游标已推进为 {actual_effective!r}（预期 {expected_cursor.strip()!r}），拒绝写入过期本地拉取水位缓存"
-                )
             save_follow_poll_cursor(
                 canonical_ref,
                 target_group,
                 save_cursor,
-                base_git_cursor=actual_git or None,
+                lock_fn=file_lock_fn,
+                base_git_cursor=grp_state.get("git_cursor"),
+                expected_effective_cursor=expected_cursor,
                 fallback_dir=fb_dir,
             )
             state = compute_follow_cursor_state(folded, group=explicit_group, fallback_dir=fb_dir)

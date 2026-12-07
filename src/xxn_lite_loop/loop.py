@@ -370,8 +370,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "follow":
             from .action_recheck import fold_issue_for_command
             from .follow import cmd_follow
+            from .write_log import file_lock
 
-            return cmd_follow(args, forge, config, write_log=write_log, fold_issue_fn=fold_issue_for_command)
+            return cmd_follow(
+                args, forge, config, write_log=write_log, fold_issue_fn=fold_issue_for_command, file_lock_fn=file_lock,
+            )
     except CommitStageError as exc:
         payload: dict[str, Any] = {
             "status": "待重试" if exc.exit_code == 3 else "部分提交失败",
