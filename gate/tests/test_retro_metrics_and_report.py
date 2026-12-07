@@ -44,7 +44,10 @@ def _add_rec(
     return forge.add_comment(issue_ref, body, author=author, created_at=record.get("at"))
 
 
-def _base_issue_with_intake_and_plan(forge: FakeForge, repo: str = "team/api", title: str = "订单导出") -> str:
+def _base_issue_with_intake_and_plan(
+    forge: FakeForge, repo: str = "team/api", title: str = "订单导出", *,
+    delivery_stages: list[dict[str, str]] | None = None,
+) -> str:
     created = forge.create_issue(repo=repo, title=title, body="init", assignee="alice", labels=["loop"])
     ref = created["ref"]
     _add_rec(
@@ -91,7 +94,7 @@ def _base_issue_with_intake_and_plan(forge: FakeForge, repo: str = "team/api", t
             "version": 1,
             "tier": "定型",
             "stages": [
-                {"id": "3.1", "name": "核心接口"},
+                *(delivery_stages or [{"id": "3.1", "name": "核心接口"}]),
                 {"id": "4", "name": "环境验证"},
                 {"id": "5", "name": "上线准备"},
             ],
@@ -1749,6 +1752,126 @@ class TestRetroMetricsCollection(unittest.TestCase):
             self.assertEqual(ci["units"]["3.1"]["status"], "passed")
             self.assertIn("3.2", ci["unevidenced_units"])
             self.assertIn("3.2#1", ci.get("hydration_unit_errors", {}))
+
+
+    def test_r3_b2_foreign_baseline_with_same_prefix_does_not_count_as_merged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = FakeForge(Path(tmp) / "store.json")
+            config = {"owner": "alice", "repos": ["team/api"]}
+            ref = _base_issue_with_intake_and_plan(forge)
+            self.assertEqual(ref, "team/api#1")
+            for attempt, base_branch in (
+                (1, "loop/team+api-1-42-main"),  # team/api-1#42
+                (2, "loop/team+api-1-main"),
+            ):
+                if attempt == 2:
+                    _add_rec(forge, ref, {
+                        "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "at": "2026-12-01T02:00:00+00:00",
+                        "version": 2, "tier": "定型", "stages": [{"id": "3.1", "name": "核心接口"}],
+                        "gates": {"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                        "redo": ["3.1"], "retro": True,
+                    })
+                ua_key = f"3.1#{attempt}"
+                branch = f"loopwork/team+api-1-3.1-r{attempt}"
+                _add_rec(forge, ref, {
+                    "v": 1, "kind": "brief", "key": f"brief:{ua_key}", "by": "调度", "stage": "3.1", "attempt": attempt,
+                    "at": f"2026-12-01T0{attempt}:10:00+00:00", "title": ua_key, "session": "阶段",
+                    "done_when": ["done"], "branch": branch,
+                })
+                _add_rec(forge, ref, {
+                    "v": 1, "kind": "receipt", "key": f"receipt:{ua_key}", "by": "阶段", "stage": "3.1", "attempt": attempt,
+                    "at": f"2026-12-01T0{attempt}:20:00+00:00", "status": "完成",
+                    "checks": [{"id": "C1", "ok": True, "evidence": "pytest ok"}],
+                })
+                forge.set_pr(
+                    ref, ua_key, pr_id=f"team/api#{900 + attempt}", branch=branch, base_branch=base_branch,
+                    head=f"aaaabbbbcccc000{attempt}", state="merged", required_ci={"pytest": "pass"},
+                )
+
+            metrics = collect_issue_retro_metrics(forge, config, ref)
+            self.assertEqual(metrics["cost_efficiency"]["wasted_attempt_ratio"], {"wasted": 1, "total": 2, "rate": 0.5})
+            self.assertEqual(metrics["quality_defects"]["ci_first_pass"]["rate"], NOT_PROVIDED)
+
+    def test_r3_b3_sibling_503_keeps_latest_approved_pr_for_ci(self) -> None:
+        class _Partial503Forge(FakeForge):
+            self_hydrated_prs = False
+            sibling_unavailable = False
+            reported_head: str | None = None
+
+            def __init__(self, path: Path) -> None:
+                super().__init__(path)
+                self.healthy_lookups: list[dict[str, Any]] = []
+
+            def get_pr(self, issue_ref: str, ua_key: str, **kwargs: Any) -> dict[str, Any] | None:
+                if ua_key == "3.2#1" and self.sibling_unavailable:
+                    raise ForgeNetworkError("HTTP 503 on 3.2")
+                pr = super().get_pr(issue_ref, ua_key, **kwargs)
+                if ua_key == "3.1#1":
+                    self.healthy_lookups.append(kwargs)
+                    if pr and self.reported_head:
+                        return {**pr, "head": self.reported_head}
+                return pr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = _Partial503Forge(Path(tmp) / "store.json")
+            config = {"owner": "alice", "repos": ["team/api"]}
+            ref = _base_issue_with_intake_and_plan(forge, delivery_stages=[
+                {"id": "3.1", "name": "核心接口"}, {"id": "3.2", "name": "并行接口"},
+            ])
+            branch = "loopwork/team+api-1-3.1-r1"
+            old_pr, new_pr = "team/api#911", "team/api#912"
+            old_head, new_head = "9110aaaa1111", "9120bbbb2222"
+            for unit, work_branch in (("3.1", branch), ("3.2", "loopwork/team+api-1-3.2-r1")):
+                _add_rec(forge, ref, {
+                    "v": 1, "kind": "brief", "key": f"brief:{unit}#1", "by": "调度", "stage": unit, "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00", "title": unit, "session": "阶段",
+                    "done_when": ["done"], "branch": work_branch,
+                })
+            _add_rec(forge, ref, {
+                "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                "at": "2026-12-01T01:10:00+00:00", "status": "完成",
+                "checks": [{"id": "C1", "ok": True, "evidence": "pytest ok"}],
+            })
+            old_ask = f"ask:合并进基线:3.1#1:{pr_token(old_pr)}:{old_head[:8]}"
+            new_ask = f"ask:合并进基线:3.1#1:{pr_token(new_pr)}:{new_head[:8]}"
+            for ask_key, pr_id, head, minute in ((old_ask, old_pr, old_head, 20), (new_ask, new_pr, new_head, 30)):
+                _add_rec(forge, ref, {
+                    "v": 1, "kind": "ask", "key": ask_key, "by": "调度", "stage": "3.1", "attempt": 1,
+                    "at": f"2026-12-01T01:{minute}:00+00:00", "topic": "合并进基线", "recommendation": "同意",
+                    "refs": ["receipt:3.1#1"], "pr": pr_id, "head": head,
+                })
+            _add_rec(forge, ref, {
+                "v": 1, "kind": "confirm", "key": f"confirm:{new_ask}", "by": "用户", "stage": "3.1", "attempt": 1,
+                "at": "2026-12-01T01:40:00+00:00", "decision": "同意", "answer": "同意合并", "refs": [new_ask],
+                "pr": new_pr, "head": new_head,
+            })
+            forge.add_repo_pr(
+                "team/api", pr_id=old_pr, head=old_head, head_branch=branch, base_branch="main",
+                state="closed", required_ci={"pytest": "fail"},
+            )
+            forge.add_repo_pr(
+                "team/api", pr_id=new_pr, head=new_head, head_branch=branch, base_branch="loop/team+api-1-main",
+                required_ci={"pytest": "pass"},
+            )
+
+            for sibling_unavailable in (False, True):
+                with self.subTest(sibling_unavailable=sibling_unavailable):
+                    forge.sibling_unavailable = sibling_unavailable
+                    forge.healthy_lookups.clear()
+                    ci = collect_issue_retro_metrics(forge, config, ref)["quality_defects"]["ci_first_pass"]
+                    self.assertEqual(ci["units"]["3.1"]["status"], "passed")
+                    self.assertEqual((ci["passed"], ci["total"], ci["rate"]), (1, 1, 1.0))
+                    self.assertTrue(forge.healthy_lookups)
+                    self.assertEqual({lookup.get("pr_id") for lookup in forge.healthy_lookups}, {new_pr})
+                    if sibling_unavailable:
+                        self.assertIn("503", ci["hydration_unit_errors"]["3.2#1"])
+                        self.assertEqual(forge.healthy_lookups[:2], [{"repo": "team/api", "pr_id": new_pr}] * 2)
+                    else:
+                        self.assertNotIn("hydration_error", ci)
+
+            forge.reported_head = old_head
+            ci = collect_issue_retro_metrics(forge, config, ref)["quality_defects"]["ci_first_pass"]
+            self.assertEqual(ci["units"]["3.1"], {"status": NOT_PROVIDED, "reason": "head_mismatch_from_attempt_1"})
 
 
 class TestRetroReportValidation(unittest.TestCase):
