@@ -1,0 +1,352 @@
+"""Req 7 / 5.9 (Issue #10 Phase 1 PR 1B) black-box scenario for read-only `loop help` wizard (`REQ7-HELP-1`)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from gate.cli_worker import RotatingCliWorker, get_shared_worker
+from gate.scenarios.run_scenarios import (
+    REPO,
+    ROLE_PARTNER,
+    Harness,
+    _diff_write_log,
+    _diff_written_records,
+    _plan_md,
+    _receipt_done_md,
+    _receipt_stuck_md,
+    _run_md,
+    _snapshot_bodies,
+    _snapshot_comments,
+    _snapshot_intents,
+    _snapshot_prs,
+    _snapshot_write_log,
+)
+from xxn_lite_loop.loop_help import HELP_GUARDRAIL, HELP_SCHEMA_VERSION
+from xxn_lite_loop.messages import check_no_host_call_table
+from xxn_lite_loop.skills_catalog import ALL_BUNDLED_SKILLS, SKILLS_REPO_DIR, check_no_host_or_model_binding
+from xxn_lite_loop.store import FakeForge
+
+_INTERNAL_CODE_LEAK_RE = re.compile(
+    r"(?:brief|ask|bell|confirm|ruling|patrol|receipt|stopped|void|plan|design):[^\s]+|loopwork/[^\s]+|\brun=(?:on|off)\b",
+    re.IGNORECASE,
+)
+
+
+def _snapshot_tree(root: Path) -> list[tuple[str, str, str]]:
+    if not root.exists():
+        return []
+    entries: list[tuple[str, str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        for d in dirnames:
+            entries.append(("D", d if rel_dir == "." else f"{rel_dir}/{d}", ""))
+        for f in filenames:
+            fp = Path(dirpath) / f
+            digest = hashlib.sha256(fp.read_bytes()).hexdigest() if fp.is_file() else ""
+            entries.append(("F", f if rel_dir == "." else f"{rel_dir}/{f}", digest))
+    return entries
+
+
+def _snapshot_store_file(sp: Path) -> tuple[bool, str | None, list[tuple[str, str]]]:
+    exists = sp.exists()
+    sha = hashlib.sha256(sp.read_bytes()).hexdigest() if sp.is_file() else None
+    siblings: list[tuple[str, str]] = []
+    if sp.parent.is_dir():
+        stem = sp.name
+        for child in sorted(sp.parent.iterdir(), key=lambda p: p.name):
+            if child.name == stem or child.name.startswith(stem + "."):
+                c_sha = hashlib.sha256(child.read_bytes()).hexdigest() if child.is_file() else ""
+                siblings.append((child.name, c_sha))
+    return exists, sha, siblings
+
+
+def _run_help_cli_readonly_audited(
+    args: list[str],
+    *,
+    cwd: Path,
+    loop_home: Path,
+    cli_worker: RotatingCliWorker | None = None,
+    store_path: Path | None = None,
+    watch_dirs: Sequence[Path] = (),
+    step: str = "",
+) -> subprocess.CompletedProcess[str]:
+    """Run real `loop help` via RotatingCliWorker with strict byte-level zero-side-effect snapshots."""
+    step_label = step or f"help:{' '.join(args[:4])}"
+    env = {
+        **os.environ,
+        "XXN_LOOP_HOME": str(loop_home),
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for key in ("LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "XXN_LOOP_SESSION_ROOT"):
+        env.pop(key, None)
+
+    eff_store = store_path if store_path is not None else (cwd / ".fake-forge.json")
+    pre_store = _snapshot_store_file(eff_store)
+    pre_comments = _snapshot_comments(eff_store)
+    pre_bodies = _snapshot_bodies(eff_store)
+    pre_prs = _snapshot_prs(eff_store)
+    pre_intents = _snapshot_intents(str(loop_home))
+    pre_log = _snapshot_write_log(str(loop_home))
+
+    pre_home_exists = loop_home.exists()
+    pre_home_tree = _snapshot_tree(loop_home) if pre_home_exists else []
+
+    audit_dirs: list[Path] = []
+    seen: set[str] = set()
+    for d in (cwd, *watch_dirs):
+        key = os.path.normcase(os.path.realpath(str(d)))
+        if key not in seen:
+            seen.add(key)
+            audit_dirs.append(d)
+    pre_dir_snaps = [(d, d.exists(), _snapshot_tree(d) if d.exists() else []) for d in audit_dirs]
+
+    worker = cli_worker or get_shared_worker()
+    proc = worker.run(args, cwd=cwd, env=env)
+
+    # Byte-level store + sibling snapshot check
+    post_store = _snapshot_store_file(eff_store)
+    assert post_store == pre_store, f"[{step_label}] store mutated during loop help: {pre_store} -> {post_store}"
+
+    # Semantic forge & log zero-write check
+    ro_forge = FakeForge(eff_store, read_only=True)
+    ro_forge.reload()
+    written = _diff_written_records(pre_comments, ro_forge)
+    assert written == [], f"[{step_label}] loop help wrote comments: {written}"
+    post_bodies = _snapshot_bodies(eff_store)
+    assert post_bodies == pre_bodies, f"[{step_label}] loop help mutated issue bodies"
+    post_prs = _snapshot_prs(eff_store)
+    assert post_prs == pre_prs, f"[{step_label}] loop help mutated PRs"
+    assert _snapshot_intents(str(loop_home)) == pre_intents, f"[{step_label}] loop help mutated receipt-intents"
+    log_delta = _diff_write_log(pre_log, _snapshot_write_log(str(loop_home)))
+    assert log_delta == [], f"[{step_label}] loop help mutated write-log: {log_delta}"
+
+    # Complete loop_home and watched directory trees byte-for-byte unchanged
+    post_home_exists = loop_home.exists()
+    assert post_home_exists == pre_home_exists, f"[{step_label}] loop_home existence changed: {pre_home_exists} -> {post_home_exists}"
+    post_home_tree = _snapshot_tree(loop_home) if post_home_exists else []
+    assert post_home_tree == pre_home_tree, f"[{step_label}] loop_home tree mutated: {pre_home_tree} -> {post_home_tree}"
+
+    for d, pre_ex, pre_tree in pre_dir_snaps:
+        post_ex = d.exists()
+        assert post_ex == pre_ex, f"[{step_label}] watched dir existence changed: {d}"
+        post_tree = _snapshot_tree(d) if post_ex else []
+        assert post_tree == pre_tree, f"[{step_label}] watched dir mutated: {d}\nBEFORE: {pre_tree}\nAFTER: {post_tree}"
+
+    return proc
+
+
+def _redact_paths(text: str, paths: Sequence[Path]) -> str:
+    variants: set[str] = set()
+    for p in paths:
+        for cand in (str(p), os.path.abspath(str(p)), os.path.realpath(str(p))):
+            if cand:
+                variants.add(cand)
+                variants.add(cand.replace("\\", "/"))
+    out = text
+    for v in sorted(variants, key=len, reverse=True):
+        out = out.replace(v, "<TEST_PATH>")
+    return out
+
+
+def _assert_help_contract(payload: dict[str, Any], redact_paths: Sequence[Path], step: str) -> None:
+    assert payload.get("schema_version") == HELP_SCHEMA_VERSION, f"[{step}] bad schema_version: {payload}"
+    assert payload.get("readonly") is True, f"[{step}] readonly must be True"
+    assert payload.get("guardrail") == HELP_GUARDRAIL, f"[{step}] guardrail mismatch: {payload.get('guardrail')!r}"
+    recs = payload.get("recommendations")
+    assert isinstance(recs, list) and recs, f"[{step}] expected non-empty recommendations"
+    for rec in recs:
+        assert str(rec.get("partner_prompt") or "").strip(), f"[{step}] missing partner_prompt: {rec}"
+
+    texts = [str(payload.get("plain_summary") or ""), str(payload.get("guardrail") or "")]
+    for rec in recs:
+        texts.extend(str(rec.get(k) or "") for k in ("situation", "action", "partner_prompt", "readonly_cmd_hint"))
+    for txt in texts:
+        assert _INTERNAL_CODE_LEAK_RE.search(txt) is None, f"[{step}] internal code leaked: {txt!r}"
+        scrubbed = _redact_paths(txt, redact_paths)
+        assert check_no_host_call_table(scrubbed) == [], f"[{step}] host call table leaked: {scrubbed!r}"
+        assert check_no_host_or_model_binding(scrubbed) == [], f"[{step}] host/model binding leaked: {scrubbed!r}"
+
+
+def scenario_req7_help_1(h: Harness) -> None:
+    """REQ7-HELP-1: Cold-start zero-config + fault-injected multi-state store + skill path resolution with 0 writes."""
+    # ------------------------------------------------------------------
+    # Path 1: Truly zero-config non-Git cold start (missing loop_home, no store, no .loop-config.json)
+    # ------------------------------------------------------------------
+    cold_root = h.dir / "cold_start"
+    cold_cwd = cold_root / "empty_dir"
+    cold_cwd.mkdir(parents=True)
+    cold_home = cold_root / "missing_home"
+    assert not cold_home.exists()
+
+    p_cold_json = _run_help_cli_readonly_audited(
+        ["help", "--json"], cwd=cold_cwd, loop_home=cold_home,
+        cli_worker=h.cli_worker, watch_dirs=(cold_root,), step="REQ7-HELP-1:cold-json",
+    )
+    assert p_cold_json.returncode == 0, f"cold start --json failed: {p_cold_json.stderr}"
+    cold_payload = json.loads(p_cold_json.stdout)
+    assert cold_payload["status_available"] is False
+    assert cold_payload["topic"] == "setup"
+    _assert_help_contract(cold_payload, (h.dir, cold_root), "REQ7-HELP-1:cold-json")
+    assert not cold_home.exists(), "Cold start created missing loop_home!"
+
+    p_cold_txt = _run_help_cli_readonly_audited(
+        ["help"], cwd=cold_cwd, loop_home=cold_home,
+        cli_worker=h.cli_worker, watch_dirs=(cold_root,), step="REQ7-HELP-1:cold-text",
+    )
+    assert p_cold_txt.returncode == 0, f"cold start text failed: {p_cold_txt.stderr}"
+    assert HELP_GUARDRAIL in p_cold_txt.stdout
+    assert "发给搭档：" in p_cold_txt.stdout
+    assert _INTERNAL_CODE_LEAK_RE.search(p_cold_txt.stdout) is None
+
+    # ------------------------------------------------------------------
+    # Path 2: Real multi-state store (waiting_user, blocked, retro) via Harness + indep_checker
+    # ------------------------------------------------------------------
+    # 2a. Issue 1 -> waiting_user (unanswered ask on gate)
+    iss_wait = h.new_issue("导出报表审批")
+    h.record(
+        "plan", iss_wait,
+        _plan_md(1, [("1", "需求承接"), ("2", "需求规划")], gates={"进入需求规划": "停"}, retro=False, tier="定型"),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_wait, _run_md("on"), key="run:1", cwd_role=ROLE_PARTNER)
+    out_w1 = h.next(iss_wait)
+    b1 = h.execute_action(out_w1["actions"][0])
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
+    # Next asks for 承接 confirmation -> real unanswered user ask!
+    out_w2 = h.next(iss_wait)
+    ask_acts = [a for a in out_w2["actions"] if a["type"] == "记待您确认并敲搭档"]
+    assert ask_acts, f"Expected user ask action for {iss_wait}, got: {out_w2}"
+    h.execute_action(ask_acts[0])
+
+    # 2b. Issue 2 -> blocked (unit_stuck receipt)
+    iss_blk = h.new_issue("库存同步卡住")
+    h.record(
+        "plan", iss_blk,
+        _plan_md(1, [("1", "需求承接")], gates={"进入需求规划": "自动"}, retro=False, tier="直行"),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_blk, _run_md("on"), key="run:1", cwd_role=ROLE_PARTNER)
+    out_b1 = h.next(iss_blk)
+    bb1 = h.execute_action(out_b1["actions"][0])
+    h.submit_receipt(bb1["fq_key"], _receipt_stuck_md(reason="卡住"), workdir=bb1["workdir"])
+
+    # 2c. Issue 3 -> retro (closed with retro=true -> lifecycle 复盘中)
+    iss_retro = h.new_issue("盘点优化复盘")
+    h.record(
+        "plan", iss_retro,
+        _plan_md(1, [("1", "需求承接")], gates={"进入需求规划": "自动"}, retro=True, tier="直行"),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss_retro, _run_md("on"), key="run:1", cwd_role=ROLE_PARTNER)
+    h.cli(
+        "close", "--issue", iss_retro, "--result", "暂停", "--reason", "阶段暂缓先复盘", "--at-stage", "1",
+        cwd_role=ROLE_PARTNER,
+    )
+    h.drain_actions(iss_retro)
+    # Confirm issue 3 entered 复盘中 via status
+    st_retro = json.loads(h.cli("status", "--issue", iss_retro, "--json").stdout)
+    assert st_retro["issues"][0]["lifecycle"] == "复盘中", f"Expected 复盘中 for {iss_retro}, got: {st_retro}"
+
+    # Inject real fault_rules into h.store: if loop help forgets read_only=True, reading decrements after_calls & mutates store!
+    mut_forge = FakeForge(h.store)
+    mut_forge.inject_fault("list_loop_issues", error="network", after_calls=3, remaining=1)
+    mut_forge.inject_fault("get_issue", error="network", after_calls=3, remaining=1)
+
+    base_flags = ["--store", str(h.store), "--config", str(h.config)]
+    watch = (h.outside_dir, h.store.parent)
+
+    # All-issues overview
+    p_all = _run_help_cli_readonly_audited(
+        [*base_flags, "help", "--json"], cwd=h.outside_dir, loop_home=h.loop_home,
+        cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step="REQ7-HELP-1:all-issues",
+    )
+    assert p_all.returncode == 0, p_all.stderr
+    all_payload = json.loads(p_all.stdout)
+    assert all_payload["status_available"] is True
+    assert all_payload["topic"] == "waiting_user"
+    _assert_help_contract(all_payload, (h.dir,), "REQ7-HELP-1:all-issues")
+
+    # Targeted queries for waiting_user, blocked, retro
+    for ref, extra_args, exp_topic, label in (
+        (iss_wait, [], "waiting_user", "wait-issue"),
+        (iss_blk, ["--topic", "stuck"], "blocked", "blocked-issue"),
+        (iss_retro, [], "retro", "retro-issue"),
+    ):
+        proc = _run_help_cli_readonly_audited(
+            [*base_flags, "help", "--issue", ref, *extra_args, "--json"],
+            cwd=h.outside_dir, loop_home=h.loop_home,
+            cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step=f"REQ7-HELP-1:{label}",
+        )
+        assert proc.returncode == 0, f"{label} failed: {proc.stderr}"
+        pl = json.loads(proc.stdout)
+        assert pl["status_available"] is True
+        assert pl["topic"] == exp_topic, f"{label}: expected topic={exp_topic}, got {pl['topic']}"
+        _assert_help_contract(pl, (h.dir,), f"REQ7-HELP-1:{label}")
+
+    # Text mode on waiting_user issue
+    p_txt = _run_help_cli_readonly_audited(
+        [*base_flags, "help", "--issue", iss_wait], cwd=h.outside_dir, loop_home=h.loop_home,
+        cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step="REQ7-HELP-1:text-mode",
+    )
+    assert p_txt.returncode == 0, p_txt.stderr
+    assert HELP_GUARDRAIL in p_txt.stdout
+    assert "发给搭档：" in p_txt.stdout
+    assert _INTERNAL_CODE_LEAK_RE.search(p_txt.stdout) is None
+
+    # Skill lookups (--skill how, --skill loop-help, --skills)
+    for sk_name in ("how", "loop-help"):
+        p_sk = _run_help_cli_readonly_audited(
+            ["help", "--skill", sk_name, "--json"], cwd=cold_cwd, loop_home=cold_home,
+            cli_worker=h.cli_worker, store_path=h.store, watch_dirs=(cold_root,), step=f"REQ7-HELP-1:skill-{sk_name}",
+        )
+        assert p_sk.returncode == 0, p_sk.stderr
+        sk_pl = json.loads(p_sk.stdout)
+        assert sk_pl["topic"] == "skills"
+        assert sk_pl["status_available"] is False
+        assert len(sk_pl["skills"]) == 1
+        resolved_p = Path(sk_pl["skills"][0]["path"])
+        assert resolved_p.is_absolute() and resolved_p.is_file()
+        assert resolved_p == (SKILLS_REPO_DIR / sk_name / "SKILL.md").resolve()
+        _assert_help_contract(sk_pl, (h.dir, cold_root), f"REQ7-HELP-1:skill-{sk_name}")
+
+    p_skills = _run_help_cli_readonly_audited(
+        ["help", "--skills", "--json"], cwd=cold_cwd, loop_home=cold_home,
+        cli_worker=h.cli_worker, store_path=h.store, watch_dirs=(cold_root,), step="REQ7-HELP-1:skills-all",
+    )
+    assert p_skills.returncode == 0, p_skills.stderr
+    skills_pl = json.loads(p_skills.stdout)
+    assert skills_pl["topic"] == "skills"
+    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 22
+    _assert_help_contract(skills_pl, (h.dir, cold_root), "REQ7-HELP-1:skills-all")
+
+    # Missing explicit issue fails closed (rc=1) with 0 writes
+    p_miss = _run_help_cli_readonly_audited(
+        [*base_flags, "help", "--issue", f"{REPO}#999", "--json"], cwd=h.outside_dir, loop_home=h.loop_home,
+        cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step="REQ7-HELP-1:missing-issue",
+    )
+    assert p_miss.returncode == 1, f"Expected rc=1 for missing issue, got {p_miss.returncode}"
+
+    # Verify fault_rules in h.store stayed completely unconsumed (after_calls still 3)
+    raw_store = json.loads(h.store.read_text(encoding="utf-8"))
+    faults = raw_store.get("faults") or []
+    assert len(faults) == 2 and all(f.get("after_calls") == 3 for f in faults), f"fault_rules mutated: {faults}"
+
+
+REQ7_HELP_SCENARIOS: list[tuple[str, str, Any]] = [
+    (
+        "REQ7-HELP-1",
+        "loop help 零配置冷启动 + 含故障注入规则多态台账 + --skill/--skills 绝对路径解析，字节级 0 写入零副作用",
+        scenario_req7_help_1,
+    ),
+]

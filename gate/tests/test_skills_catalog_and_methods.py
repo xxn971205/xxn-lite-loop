@@ -44,22 +44,27 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
 
 class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
     def test_validate_bundled_skills_and_methods_passes_cleanly(self) -> None:
-        report = validate_bundled_skills_and_methods()
+        report = validate_bundled_skills_and_methods(require_native=True)
         self.assertTrue(report.ok, f"Unexpected validation errors: {report.errors}")
         self.assertEqual(report.errors, ())
         self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
-        self.assertEqual(len(report.checked_skills), 21)
-        self.assertEqual(report.checked_skills, BUNDLED_MIT_SKILLS)
+        self.assertEqual(len(report.checked_skills), 22)
+        self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
         self.assertEqual(len(ALL_BUNDLED_SKILLS), 22)
         self.assertEqual(NATIVE_SKILLS, ("loop-help",))
         self.assertEqual(set(SKILL_REGISTRY.keys()), set(ALL_BUNDLED_SKILLS))
 
-    def test_require_native_flags_missing_loop_help_in_pr1a(self) -> None:
-        if (SKILLS_REPO_DIR / "loop-help" / "SKILL.md").is_file():
-            self.skipTest("loop-help is already bundled (PR 1B+)")
-        report = validate_bundled_skills_and_methods(require_native=True)
-        self.assertFalse(report.ok)
-        self.assertTrue(any("skills/loop-help/SKILL.md" in e for e in report.errors), report.errors)
+    def test_require_native_flags_missing_loop_help(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+            shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+            shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+            (tmp_skills / "loop-help" / "SKILL.md").unlink()
+            report = validate_bundled_skills_and_methods(
+                require_native=True, methods_dir=tmp_methods, skills_dir=tmp_skills
+            )
+            self.assertFalse(report.ok)
+            self.assertTrue(any("skills/loop-help/SKILL.md" in e for e in report.errors), report.errors)
 
     def test_methods_line_limits_follow_intact_and_no_unregistered_cli_commands(self) -> None:
         self.assertEqual(len(EXPECTED_METHOD_FILES), 10)
@@ -84,10 +89,17 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             else:
                 self.assertLessEqual(len(lines), 30, f"{fname} has {len(lines)} lines")
 
-            # PR 1A hard redline: no unregistered `loop help` or `loop retro` command references.
+            if fname == "通用.md":
+                self.assertIn("loop help --skill", text)
+            else:
+                self.assertIsNone(
+                    re.search(r"\bloop\s+help\b", text, re.IGNORECASE),
+                    f"{fname} must not reference `loop help`",
+                )
+            # Phase 1 hard redline: no unregistered `loop retro` command references in any method file.
             self.assertIsNone(
-                re.search(r"\bloop\s+(?:help|retro)\b", text, re.IGNORECASE),
-                f"{fname} must not reference unregistered `loop help` or `loop retro` in PR 1A",
+                re.search(r"\bloop\s+retro\b", text, re.IGNORECASE),
+                f"{fname} must not reference unregistered `loop retro` in Phase 1",
             )
 
         # Verify expected 5.9 auxiliary skills are wired across the stage methods.
@@ -150,12 +162,13 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
             self.assertEqual(via_env.source, "个人")
             self.assertEqual(via_env.path, override_file.resolve())
 
-            # list_available_skills returns all 21 bundled skills and marks override source accurately.
+            # list_available_skills returns all 22 bundled skills and marks override source accurately.
             available = list_available_skills(loop_home=missing_home)
-            self.assertEqual(len(available), 21)
+            self.assertEqual(len(available), 22)
             by_name = {item.name: item for item in available}
             self.assertEqual(by_name["how"].source, "个人")
             self.assertEqual(by_name["why"].source, "默认")
+            self.assertEqual(by_name["loop-help"].source, "默认")
 
             # Simulated Windows-style loop_home on POSIX skips local stat and falls back cleanly.
             if os.name != "nt":
@@ -339,6 +352,45 @@ class TestNegativeViolationDetection(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertTrue(any("missing-after-tab.md" in e for e in report.errors), report.errors)
 
+        # 5b. Multiline label and multiline title CommonMark reference definitions must also be caught.
+        for bad_ref_doc, bad_target in (
+            ("[multi\nline]: ./missing-multiline-label.md\n", "missing-multiline-label.md"),
+            ("[titled-ref]: ./missing-multiline-title.md\n  \"A title\n  across lines\"\n", "missing-multiline-title.md"),
+        ):
+            with self.subTest(bad_target=bad_target):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+                    shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+                    shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+                    (tmp_skills / "how" / "SKILL.md").write_text(
+                        f"---\nname: how\n---\n{bad_ref_doc}",
+                        encoding="utf-8",
+                    )
+                    report = validate_bundled_skills_and_methods(
+                        require_native=True, methods_dir=tmp_methods, skills_dir=tmp_skills
+                    )
+                    self.assertFalse(report.ok)
+                    self.assertTrue(any(bad_target in e for e in report.errors), report.errors)
+
+        # 6. Positive cases: bracketed prose labels followed by fenced block or prose sentence must NOT false-positive.
+        for label_text in (
+            "[Example]:\n```bash\necho ok\n```\nUse the output above.\n",
+            "[Expected result]:\nA short response is printed.\n",
+        ):
+            with self.subTest(label_text=label_text):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+                    shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+                    shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+                    (tmp_skills / "how" / "SKILL.md").write_text(
+                        f"---\nname: how\n---\n{label_text}",
+                        encoding="utf-8",
+                    )
+                    report = validate_bundled_skills_and_methods(
+                        require_native=True, methods_dir=tmp_methods, skills_dir=tmp_skills
+                    )
+                    self.assertTrue(report.ok, f"Unexpected false positive for {label_text!r}: {report.errors}")
+
     def test_make_pr_easy_to_review_respects_loop_guard_boundaries(self) -> None:
         text = (SKILLS_REPO_DIR / "make-pr-easy-to-review" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("loop guard", text)
@@ -364,6 +416,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
             )
             (tmp_skills / "reflect" / "bad.mjs").write_text("console.log(1)\n", encoding="utf-8")
             (tmp_methods / "裁决.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(35)), encoding="utf-8")
+            (tmp_skills / "loop-help" / "SKILL.md").unlink()
             (tmp_methods / "需求承接.md").write_text("# 需求承接\n- 用 `loop-help` 和 `how`\n", encoding="utf-8")
 
             report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
@@ -406,8 +459,9 @@ class TestWheelPackagingIncludesSkillsAndMethods(unittest.TestCase):
             self.assertIn(f"xxn_lite_loop/methods/{fname}", names)
         for fname in LICENSE_ATTRIBUTION_FILES:
             self.assertIn(f"xxn_lite_loop/skills/{fname}", names)
-        for skill in BUNDLED_MIT_SKILLS:
+        for skill in ALL_BUNDLED_SKILLS:
             self.assertIn(f"xxn_lite_loop/skills/{skill}/SKILL.md", names)
+        self.assertIn("xxn_lite_loop/skills/loop-help/SKILL.md", names)
         for sample_doc in ("README.md", "create-note.md", "search.md"):
             self.assertIn(
                 f"xxn_lite_loop/skills/create-verification-skill/references/feature-map-example/{sample_doc}",
