@@ -357,6 +357,42 @@ class TestGuardFollowDualPlatformShellsAndRoles(unittest.TestCase):
                 ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=shell)
                 self.assertFalse(ok, f"shell={shell} cmd={cmd!r} unexpectedly allowed")
 
+    def test_single_ampersand_command_separator_blocked_across_shells(self) -> None:
+        blocked = (
+            ("cmd", "git status & git push"),
+            ("cmd", "git status&git push"),
+            ("cmd", "git status 2>&1 & git push"),
+            ("cmd", "git status ^^& git push"),
+            ("auto", 'cmd /c "git status & git push"'),
+            ("powershell", 'cmd /c "kubectl get pods & kubectl delete pod p"'),
+            ("cmd", 'cmd /c "docker ps & docker rm api"'),
+            ("posix", "git status & git push"),
+            ("posix", 'bash -lc "kubectl get pods & kubectl apply -f x.yaml"'),
+            ("auto", "git show HEAD^& git push"),
+            ("powershell", "git status & git push"),
+            ("powershell", "& $cmd pr merge 1"),
+            ("auto", "& $cmd pr merge 1"),
+            ("posix", "git status &>/tmp/out.txt"),
+            ("posix", "git status &>>/tmp/out.txt"),
+        )
+        allowed = (
+            ("cmd", "git status 2>&1"),
+            ("cmd", "echo foo^&bar"),
+            ("cmd", 'curl "https://example.invalid/?a=1&b=2"'),
+            ("posix", "git status 2>&1"),
+            ("posix", "git status &>/dev/null"),
+            ("posix", 'curl "https://example.invalid/?a=1&b=2"'),
+            ("powershell", "git status 2>&1"),
+        )
+        for shell, cmd in blocked:
+            with self.subTest(blocked=(shell, cmd)):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=shell)
+                self.assertFalse(ok, f"shell={shell} cmd={cmd!r} unexpectedly allowed")
+        for shell, cmd in allowed:
+            with self.subTest(allowed=(shell, cmd)):
+                ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=shell)
+                self.assertTrue(ok, f"shell={shell} cmd={cmd!r} blocked: {reason}")
+
     def test_non_follow_stage_role_unaffected_by_follow_restrictions(self) -> None:
         stage_allowed = (
             "kubectl apply -f deploy.yaml",

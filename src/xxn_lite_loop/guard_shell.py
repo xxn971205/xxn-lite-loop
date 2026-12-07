@@ -218,7 +218,7 @@ def _scan_backtick_body(text: str, start: int, *, in_double_quotes: bool) -> tup
 
 
 def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
-    """Split a command string on unquoted `;`, `&&`, `||`, `|`, and newlines (preserving `$(...)`, `>|`, line continuations, and here-docs)."""
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, `&`, and newlines (preserving `$(...)`, redirections `>&`/`<&`/`&>`/`>|`, line continuations, and here-docs)."""
     d = get_shell_dialect(shell)
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
     segments: list[str] = []
@@ -268,6 +268,10 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
                 raise ShellSyntaxAmbiguousError("未闭合的反引号命令替换")
             buf.append(normalized[i : parsed[1] + 1])
             i = parsed[1] + 1
+            continue
+        if in_quote is None and d.name == "cmd" and ch == "^" and i + 1 < n and normalized[i + 1] != "\n":
+            buf.append(normalized[i : i + 2])
+            i += 2
             continue
         stepped = step_shell_atom(normalized, i, in_quote, d, word_start=word_start)
         if stepped is not None:
@@ -323,9 +327,30 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
                 pending_heredocs.clear()
             word_start = i
             continue
-        if ch == "&" and i + 1 < n and normalized[i + 1] == "&":
+        if ch == "&":
+            if i + 1 < n and normalized[i + 1] == "&":
+                _flush()
+                i += 2
+                word_start = i
+                continue
+            if i + 1 < n and normalized[i + 1] == ">":
+                step = 3 if (i + 2 < n and normalized[i + 2] == ">") else 2
+                buf.append(normalized[i : i + step])
+                i += step
+                word_start = i
+                continue
+            prev_ch = buf[-1][-1] if buf and buf[-1] else ""
+            if prev_ch in (">", "<"):
+                buf.append(ch)
+                i += 1
+                continue
+            if d.name in {"powershell", "auto"} and not "".join(buf).strip():
+                buf.append(ch)
+                i += 1
+                word_start = i
+                continue
             _flush()
-            i += 2
+            i += 1
             word_start = i
             continue
         if ch == "|":
