@@ -1356,12 +1356,17 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             ref = _seed_source_issue(forge, "team/alpha", "来源工单", "测试群", "alpha.corp.local")
             cfg = {"owner": "alice", "repos": ["team/alpha"]}
 
-            def _home_tree_snapshot() -> list[tuple[str, bytes]]:
-                return sorted(
-                    (p.relative_to(home).as_posix(), p.read_bytes())
-                    for p in home.rglob("*")
-                    if p.is_file()
-                )
+            def _home_tree_snapshot() -> list[tuple[str, str, bytes]]:
+                entries: list[tuple[str, str, bytes]] = []
+                for p in home.rglob("*"):
+                    rel = p.relative_to(home).as_posix()
+                    if p.is_symlink():
+                        entries.append(("L", rel, os.readlink(p).encode("utf-8")))
+                    elif p.is_dir():
+                        entries.append(("D", rel, b""))
+                    else:
+                        entries.append(("F", rel, p.read_bytes()))
+                return sorted(entries)
 
             initial_home_tree = _home_tree_snapshot()
 
