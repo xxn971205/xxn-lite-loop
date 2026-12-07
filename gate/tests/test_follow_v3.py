@@ -378,6 +378,23 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
         self.assertFalse(rep_py["ok"])
         self.assertFalse(rep_py["checks"]["no_large_source_code"])
 
+        # 4c) Unfenced 10-line Python function returning a multi-line list blocked (R2-B5)
+        unfenced_list_fn = (
+            "【门店盘点导出】12月7日下午导出列清单：\n"
+            "def export_columns():\n"
+            "    return [\n"
+            '        "store_code",\n'
+            '        "store_name",\n'
+            '        "inventory_date",\n'
+            '        "sku_code",\n'
+            '        "qty",\n'
+            '        "operator_phone",\n'
+            "    ]\n"
+        )
+        rep_list_fn = follow_mod.check_follow_reply(unfenced_list_fn, issue_title="门店盘点导出")
+        self.assertFalse(rep_list_fn["ok"])
+        self.assertFalse(rep_list_fn["checks"]["no_large_source_code"])
+
         # 5) need-confirm & defect-triage fallback phrases enforced
         nc_bad = follow_mod.check_follow_reply(
             "【门店盘点导出】12月7日下午：没问题我马上给你改。",
@@ -512,7 +529,45 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p_nocas.returncode, 1)
-            self.assertIn("--expected-git-cursor", p_nocas.stderr)
+            self.assertIn("--expected-cursor", p_nocas.stderr)
+
+    def test_voided_opaque_msg_id_cross_key_hash_dedup_and_v2_ignore(self) -> None:
+        # R2-B3 + Note: voided historical 12-char hash key still blocks replay of same (group, msg_id) with 8-char key,
+        # while corrupted v=2 comment is ignored.
+        issue = {
+            "comments": [
+                {
+                    "id": 10,
+                    "author": "u",
+                    "url": "https://ex/10",
+                    "body": '<!-- loop:v1\n{"v":1,"kind":"follow","key":"follow:新承诺:11111111:123456789abc","by":"跟进","action":"新承诺","group":"G","msg_id":"feishu:chat:1/2","priority":"high"}\n-->',
+                },
+                {
+                    "id": 11,
+                    "author": "u",
+                    "url": "https://ex/11",
+                    "body": '<!-- loop:v1\n{"v":2,"kind":"follow","key":"follow:新承诺:11111111:badv2","by":"跟进","action":"新承诺","group":"G","msg_id":"bad_v2","priority":"high"}\n-->',
+                },
+            ]
+        }
+        hit = follow_mod.find_voided_follow_commitment_dedup(
+            issue,
+            "u",
+            {10, 11},
+            {"kind": "follow", "action": "新承诺", "group": "G", "msg_id": "feishu:chat:1/2", "key": "follow:新承诺:11111111:12345678"},
+        )
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit["status"], "已作废")
+        self.assertEqual(hit["comment_id"], 10)
+
+        miss_v2 = follow_mod.find_voided_follow_commitment_dedup(
+            issue,
+            "u",
+            {10, 11},
+            {"kind": "follow", "action": "新承诺", "group": "G", "msg_id": "bad_v2", "key": "follow:新承诺:11111111:badv2"},
+        )
+        self.assertIsNone(miss_v2)
 
 
 if __name__ == "__main__":

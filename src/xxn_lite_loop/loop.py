@@ -208,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fcur = fol_sub.add_parser("cursor", allow_abbrev=False)
     p_fcur.add_argument("--issue", required=True)
     p_fcur.add_argument("--group")
-    p_fcur.add_argument("--expected-git-cursor", dest="expected_git_cursor")
+    p_fcur.add_argument("--expected-cursor", "--expected-git-cursor", dest="expected_cursor")
     p_fcur.add_argument("--save-poll-cursor", dest="save_poll_cursor")
     p_fcur.add_argument("--json", action="store_true")
     p_fchk = fol_sub.add_parser("check-reply", allow_abbrev=False)

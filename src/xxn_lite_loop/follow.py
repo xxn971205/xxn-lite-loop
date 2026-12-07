@@ -62,6 +62,10 @@ _SOURCE_CODE_LANGS: frozenset[str] = frozenset({
     "php", "ruby", "rb", "kotlin", "kt", "swift", "scala", "sql",
     "bash", "sh", "shell", "zsh", "powershell", "ps1", "bat", "cmd",
 })
+_CODE_DEF_LINE_RE = re.compile(
+    r"^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[\s(:]|function\s+\w+\s*\(|func\s+\w+\s*\(|"
+    r"(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|enum|void|int|long|double|boolean|String|final)\s+\w+)"
+)
 _UNFENCED_CODE_LINE_RE = re.compile(
     r"^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[\s(:]|function\s+\w+\s*\(|"
     r"(?:const|let|var)\s+\w+\s*=|(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|enum|void|int|long|double|boolean|String|final)\b|"
@@ -195,6 +199,16 @@ def deterministic_follow_key(rec: Mapping[str, Any], folded: Any) -> str:
     if action == "新承诺":
         mid = _normalize_scalar_loose(rec.get("msg_id"))
         if mid is not None:
+            existing_follows = getattr(folded, "follows", None)
+            if existing_follows is None:
+                existing_follows = [r for r in getattr(folded, "records", ()) if r.get("kind") == "follow"]
+            for prev in existing_follows:
+                if prev.get("action") != "新承诺":
+                    continue
+                if str(prev.get("group") or "").strip() != group:
+                    continue
+                if _normalize_scalar_loose(prev.get("msg_id")) == mid and isinstance(prev.get("key"), str) and prev["key"]:
+                    return prev["key"]
             token = mid if _SAFE_MSG_ID_RE.match(mid) else _sig(mid, 8)
         else:
             payload = json.dumps(
@@ -236,11 +250,14 @@ def find_voided_follow_commitment_dedup(
     voided_comment_ids: Any,
     rec: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """If an automatic replay targets a `follow(新承诺)` key whose prior comment was voided,
-    return an idempotent skip payload (`status='已作废'`) so re-polling the same page never resurrects it."""
+    """If an automatic replay targets a `follow(新承诺)` key (or `(group, msg_id)`) whose prior valid
+    `v=1` comment was voided, return an idempotent skip payload (`status='已作废'`) so re-polling
+    the same page never resurrects it (including across historical key-hash upgrades)."""
     if rec.get("kind") != "follow" or rec.get("action") != "新承诺":
         return None
     target_key = rec.get("key")
+    target_group = str(rec.get("group") or "").strip()
+    target_msg_id = _normalize_scalar_loose(rec.get("msg_id"))
     if not isinstance(target_key, str) or not target_key or not voided_comment_ids:
         return None
     for comment in reversed(issue.get("comments", ()) or ()):
@@ -257,14 +274,24 @@ def find_voided_follow_commitment_dedup(
         except ValueError:
             continue
         if (
-            isinstance(parsed, dict)
-            and parsed.get("kind") == "follow"
-            and parsed.get("action") == "新承诺"
-            and parsed.get("key") == target_key
+            not isinstance(parsed, dict)
+            or parsed.get("v") != 1
+            or parsed.get("kind") != "follow"
+            or parsed.get("action") != "新承诺"
+            or not isinstance(parsed.get("key"), str)
+            or not parsed.get("key")
         ):
+            continue
+        same_key = parsed.get("key") == target_key
+        same_group_msg = (
+            target_msg_id is not None
+            and str(parsed.get("group") or "").strip() == target_group
+            and _normalize_scalar_loose(parsed.get("msg_id")) == target_msg_id
+        )
+        if same_key or same_group_msg:
             return {
                 "url": str(comment.get("url") or ""),
-                "key": target_key,
+                "key": str(parsed["key"]),
                 "status": "已作废",
                 "dedup": True,
                 "record": parsed,
@@ -646,8 +673,25 @@ def _check_large_source_code(reply_text: str) -> list[str]:
     else:
         outside_text = reply_text
 
-    unfenced_hits = sum(1 for ln in outside_text.splitlines() if _UNFENCED_CODE_LINE_RE.search(ln))
-    if unfenced_hits >= 3:
+    outside_lines = outside_text.splitlines()
+    unfenced_hits = sum(1 for ln in outside_lines if _UNFENCED_CODE_LINE_RE.search(ln))
+    has_unfenced_def_block = False
+    for idx, ln in enumerate(outside_lines):
+        if _CODE_DEF_LINE_RE.search(ln):
+            body_indented = 0
+            for follow_ln in outside_lines[idx + 1 :]:
+                if not follow_ln.strip():
+                    continue
+                if follow_ln.startswith((" ", "\t")) or follow_ln.strip() in {"}", "]", ");", "};"}:
+                    body_indented += 1
+                    if body_indented >= 2:
+                        has_unfenced_def_block = True
+                        break
+                else:
+                    break
+            if has_unfenced_def_block:
+                break
+    if unfenced_hits >= 3 or has_unfenced_def_block:
         errors.append("正文包含大段未围栏源码，请改用业务大白话")
     if not errors:
         for ln in outside_text.splitlines():
@@ -782,10 +826,12 @@ def cmd_follow(
             if not isinstance(explicit_group, str) or not explicit_group.strip():
                 raise ValidationError("更新本地拉取水位缓存必须显式传入 --group <群名>，禁止隐式切换目标群")
             target_group = explicit_group.strip()
-            expected_git = getattr(args, "expected_git_cursor", None)
-            if expected_git is None:
+            expected_cursor = getattr(args, "expected_cursor", None)
+            if expected_cursor is None:
+                expected_cursor = getattr(args, "expected_git_cursor", None)
+            if expected_cursor is None:
                 raise ValidationError(
-                    "更新本地拉取水位缓存必须显式传入 --expected-git-cursor <拉取时的git_cursor或空串>，防止过期拉取回退游标"
+                    "更新本地拉取水位缓存必须显式传入 --expected-cursor <拉取时的effective_cursor或空串>，防止过期拉取回退游标"
                 )
             cls = classify_loop_workdir(os.getcwd())
             if cls.state == "in_loop_home_invalid_role":
@@ -813,10 +859,12 @@ def cmd_follow(
                         raise ValidationError(
                             f"当前活跃跟进群为 {active_group!r}，禁止由旧群 {target_group!r} 会话写入本地拉取水位缓存"
                         )
-            actual_git = (state["groups"].get(target_group) or {}).get("git_cursor") or ""
-            if expected_git.strip() != actual_git:
+            grp_state = state["groups"].get(target_group) or {}
+            actual_git = grp_state.get("git_cursor") or ""
+            actual_effective = grp_state.get("effective_cursor") or ""
+            if expected_cursor.strip() != actual_effective:
                 raise ValidationError(
-                    f"群 {target_group!r} 的 Git 游标已推进为 {actual_git!r}（预期 {expected_git.strip()!r}），拒绝写入过期本地拉取水位缓存"
+                    f"群 {target_group!r} 的生效游标已推进为 {actual_effective!r}（预期 {expected_cursor.strip()!r}），拒绝写入过期本地拉取水位缓存"
                 )
             save_follow_poll_cursor(
                 canonical_ref,

@@ -145,7 +145,8 @@ def scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache(h: Harness) 
     assert cur_iss1["effective_cursor"] == "feishu:page:2026-12-07T10:15:00Z", cur_iss1
     assert cur_iss2["git_cursor"] is None, f"(issue, group) isolation broken: iss2 leaked iss1 cursor: {cur_iss2}"
 
-    # 4) Pure-chatter page from inside real follow workdir: ZERO Git comments added; only local follow-poll-cache.json updated
+    # 4) Pure-chatter page 1 & page 2 from inside real follow workdir: ZERO Git comments added;
+    #    retrying page 1 under same git_cursor MUST NOT rewind effective_cursor from chatter-2 back to chatter-1 (R2-B1)!
     pre_comments = len(h.issue_data(iss1)["comments"])
     p_chatter = _run_loop_in_workdir(
         h,
@@ -156,7 +157,7 @@ def scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache(h: Harness) 
         iss1,
         "--group",
         "项目沟通群A",
-        "--expected-git-cursor",
+        "--expected-cursor",
         "feishu:page:2026-12-07T10:15:00Z",
         "--save-poll-cursor",
         "feishu:page:2026-12-07T10:30:00Z",
@@ -172,8 +173,8 @@ def scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache(h: Harness) 
     assert chatter_out["effective_cursor"] == "feishu:page:2026-12-07T10:30:00Z", chatter_out
     assert (h.loop_home / "state" / FOLLOW_POLL_CACHE_FILENAME).is_file()
 
-    # B1 regression: stale --expected-git-cursor (rewinding behind current git_cursor) MUST be rejected!
-    p_stale_cas = _run_loop_in_workdir(
+    # Consecutive chatter page 2 advances effective_cursor from 10:30 -> 10:45 under same git_cursor
+    p_chatter2 = _run_loop_in_workdir(
         h,
         b1["workdir"],
         "follow",
@@ -182,15 +183,34 @@ def scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache(h: Harness) 
         iss1,
         "--group",
         "项目沟通群A",
-        "--expected-git-cursor",
-        "feishu:page:old-stale",
+        "--expected-cursor",
+        "feishu:page:2026-12-07T10:30:00Z",
         "--save-poll-cursor",
-        "feishu:page:rewind",
+        "feishu:page:2026-12-07T10:45:00Z",
         "--json",
     )
-    assert p_stale_cas.returncode == 1, f"Stale expected_git_cursor must fail: {p_stale_cas.stdout}"
+    assert p_chatter2.returncode == 0, p_chatter2.stderr
+    assert json.loads(p_chatter2.stdout)["effective_cursor"] == "feishu:page:2026-12-07T10:45:00Z"
+
+    # Retrying chatter page 1 (same git_cursor 10:15!) MUST be rejected and NOT rewind 10:45 -> 10:30!
+    p_chatter1_retry = _run_loop_in_workdir(
+        h,
+        b1["workdir"],
+        "follow",
+        "cursor",
+        "--issue",
+        iss1,
+        "--group",
+        "项目沟通群A",
+        "--expected-cursor",
+        "feishu:page:2026-12-07T10:15:00Z",
+        "--save-poll-cursor",
+        "feishu:page:2026-12-07T10:30:00Z",
+        "--json",
+    )
+    assert p_chatter1_retry.returncode == 1, f"Stale chatter retry must fail: {p_chatter1_retry.stdout}"
     cur_after_stale = json.loads(h.cli("follow", "cursor", "--issue", iss1, "--json", cwd_role=ROLE_PARTNER).stdout)
-    assert cur_after_stale["effective_cursor"] == "feishu:page:2026-12-07T10:30:00Z", cur_after_stale
+    assert cur_after_stale["effective_cursor"] == "feishu:page:2026-12-07T10:45:00Z", cur_after_stale
 
     # B2 regression: numeric cursor & legacy summary key replay must not duplicate or rewind
     sum_num = h.record(
