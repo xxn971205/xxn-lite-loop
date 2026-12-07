@@ -1707,14 +1707,64 @@ class R5Contract(unittest.TestCase):
         self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(stale_bell["key"])])))
         f.next(f.out([f.reconcile_action(latest["key"])]))
 
+    def test_D2_R2_generic_bell_allows_waiting_or_ringing_for_latest_patrol(self):
+        for suffix in ("merge:5","close:5","legacy"):
+            with self.subTest(suffix=suffix):
+                f=self.fixture(); f.plan(["1"]); patrol=f.reconcile_patrol()
+                bell=f.reconcile_bell(suffix)
+                f.next(f.out(waiting=[f.wait(bell["key"])]))
+                f.next(f.out([f.reconcile_action(patrol["key"])]))
+
+    def test_D2_R2_explicit_bell_takes_priority_over_newer_generic_bell(self):
+        f=self.fixture(); f.plan(["1"]); patrol=f.reconcile_patrol()
+        action=f.reconcile_action("merge:5")
+        bell=f.add("bell","bell:"+action["key"],to="搭档",refs=[f"{f.ref}:{patrol['key']}"],
+                   **{"for":action["key"]})
+        generic=f.reconcile_bell("close:5")
+        f.next(f.out(waiting=[f.wait(bell["key"])]))
+        self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(generic["key"])])))
+        self.bad("I4",lambda:f.next(f.out([f.reconcile_action(patrol["key"])])))
+
+    def test_D2_R2_bell_for_voided_patrol_does_not_block_older_active_patrol(self):
+        for reference in ("key","refs"):
+            with self.subTest(reference=reference):
+                f=self.fixture(); f.plan(["1"]); active=f.reconcile_patrol()
+                voided=f.reconcile_patrol(2); voided_id=f.i
+                if reference=="key":
+                    bell=f.reconcile_bell(voided["key"])
+                else:
+                    action=f.reconcile_action("legacy")
+                    bell=f.add("bell","bell:"+action["key"],to="搭档",refs=[voided["key"]],
+                               **{"for":action["key"]})
+                f.add("void","void:patrol",comment=voided_id,reason="已修复")
+                f.next(f.out([f.reconcile_action(active["key"])]))
+                self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(bell["key"])])))
+
+    def test_D2_R2_new_bell_must_point_to_active_patrol_and_partner(self):
+        f=self.fixture(); f.plan(["1"]); voided=f.reconcile_patrol(); voided_id=f.i
+        f.add("void","void:patrol",comment=voided_id,reason="已修复")
+        active=f.reconcile_patrol(2)
+        for suffix in (voided["key"],"patrol:reconcile:999","merge:5"):
+            with self.subTest(suffix=suffix):
+                self.bad("I4",lambda:f.next(f.out([f.reconcile_action(suffix)])))
+        action=f.reconcile_action("legacy")
+        self.bad("I4",lambda:f.next(f.out([dict(action,refs=[voided["key"]])])))
+        self.bad("I4",lambda:f.next(f.out([dict(f.reconcile_action(active["key"]),to="调度")])))
+        f.next(f.out([dict(action,refs=[f"{f.ref}:{active['key']}"],to="搭档")]))
+        f.next(f.out([f.reconcile_action(active["key"])]))
+
     def test_D2_reconciliation_requires_stop_for_running_and_delivered_sessions(self):
         for source in ("patrol","bell"):
             for delivered in (False,True):
                 with self.subTest(source=source,delivered=delivered):
                     f=self.fixture(); f.plan(["1"]); f.brief("1"); f.host("1")
                     if delivered: f.receipt("1")
-                    trigger=f.reconcile_patrol() if source=="patrol" else f.reconcile_bell("older-patrol")
-                    bell_action=f.reconcile_action(trigger["key"])
+                    if source=="patrol":
+                        trigger=f.reconcile_patrol()
+                        bell_action=f.reconcile_action(trigger["key"])
+                    else:
+                        trigger=f.reconcile_bell("merge:5")
+                        bell_action=f.reconcile_action("close:5")
                     stop=f.stop_action("1")
                     self.bad("I4",lambda:f.next(f.out([bell_action])))
                     self.bad("I4",lambda:f.next(f.out(waiting=[f.wait(trigger["key"])])))
@@ -1746,9 +1796,37 @@ class R5Contract(unittest.TestCase):
                 f=self.fixture(); f.plan(["1"])
                 if known: f.brief("1"); f.stopped("1")
                 f.host("1")
+                f.brief("跟进"); f.host("跟进")
                 f.reconcile_patrol()
                 action=f.action("","记门铃并敲门铃",{"key":f"host-contradict:{f.ref}:brief:1#1"})
                 f.next(f.out([action]))
+
+    def test_D2_R2_corrupt_record_takes_priority_after_reconciliation_stop(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.reconcile_patrol()
+        f.next(f.out([f.stop_action("1")]))
+        f.receipt("1",late="true"); broken_id=f.i
+        f.stopped("1")
+        self.assertIn(broken_id,_Issue(f.ref,f.issue,OWNER).corrupt)
+        action=f.action("","记门铃并敲门铃",{"key":f"corrupt:{f.ref}:{broken_id}","to":"搭档"})
+        f.next(f.out([action]))
+
+    def test_D2_R2_external_close_takes_priority_after_reconciliation_stop(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1"); f.reconcile_patrol()
+        f.next(f.out([f.stop_action("1")]))
+        f.issue["state"]="closed"
+        action=f.action("","记门铃并敲门铃",{"key":f"external-close:{f.ref}:today","to":"搭档"})
+        self.bad("I4",lambda:f.next(f.out([action])))
+        f.next(f.out([f.stop_action("1")]))
+        f.stopped("1")
+        f.next(f.out([action]))
+
+    def test_D2_R2_run_off_still_requires_reconciliation_stop(self):
+        f=self.fixture(); f.plan(["1"]); f.brief("1")
+        f.add("run","run:off",state="off")
+        patrol=f.reconcile_patrol()
+        self.bad("I4",lambda:f.next(f.out(waiting=[f.wait("run:off")])))
+        self.bad("I4",lambda:f.next(f.out([f.reconcile_action(patrol["key"])])))
+        f.next(f.out([f.stop_action("1")]))
 
     def test_D2_reconciliation_does_not_reschedule_ended_issue(self):
         f=self.fixture(); f.plan(["1"]); f.brief("1"); f.stopped("1")
@@ -2335,6 +2413,37 @@ class R5Contract(unittest.TestCase):
         early.add("run","run:off",state="off")
         self.bad("I1",lambda:late.next(late.out(waiting=[wait]),config={"max_mainline_sessions":1}))
 
+    def test_D2_R2_mainline_slot_counts_reconciliation_retry(self):
+        for delivery in ("none","late","normal"):
+            with self.subTest(delivery=delivery):
+                early,late=self.queue_pair()
+                early.brief("1")
+                if delivery=="normal": early.receipt("1")
+                early.reconcile_patrol(); patrol_id=early.i
+                if delivery=="late": early.receipt("1",late=True)
+                early.stopped("1")
+                out=late.out(waiting=[self.waiting_for_slot(late)])
+                config={"max_mainline_sessions":1}
+                self.bad("I1",lambda:late.next(out,config=config))
+                early.add("void","void:patrol",comment=patrol_id,reason="已修复")
+                if delivery=="normal":
+                    self.bad("I1",lambda:late.next(out,config=config))
+                else:
+                    late.next(out,config=config)
+
+    def test_D2_R2_follow_slot_counts_reconciliation_retry(self):
+        early,late=self.queue_pair()
+        early.add("follow","follow:start",action="开始"); early.brief("跟进")
+        early.reconcile_patrol(); patrol_id=early.i
+        early.stopped("跟进")
+        late.add("follow","follow:start",action="开始")
+        wait=late.wait("follow:start","会话",unit="跟进"); wait.update(why="等名额",session="跟进")
+        out=late.out(waiting=[wait])
+        config={"max_follow_sessions":1}
+        self.bad("I1",lambda:late.next(out,config=config))
+        early.add("void","void:patrol",comment=patrol_id,reason="已修复")
+        late.next(out,config=config)
+
     def test_R10_single_issue_counts_earlier_ruling_and_repair(self):
         for kind in ("ruling","repair"):
             with self.subTest(kind=kind):
@@ -2654,8 +2763,12 @@ class R5PatchContract(unittest.TestCase):
                 f.patrol(unit,finding="失联"); f.stopped(unit)
                 f.brief(unit,2)
                 patrol=f.reconcile_patrol(); patrol_id=f.i
-                patrol_failure=f.patrol(unit,2,finding=finding) if finding else None
-                if finding=="偏离": patrol_failure=f.patrol(unit,2,finding="轮数过多",n=2)
+                patrol_failure=None
+                if finding=="偏离":
+                    f.patrol(unit,2,finding="偏离")
+                    patrol_failure=f.patrol(unit,2,finding="轮数过多",n=2)
+                elif finding:
+                    patrol_failure=f.patrol(unit,2,finding=finding)
                 receipt=f.receipt(unit,2,status="卡住",late=True)
                 f.stopped(unit,2)
                 f.next(f.out([f.reconcile_action(patrol["key"])]))

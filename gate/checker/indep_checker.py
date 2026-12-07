@@ -1025,19 +1025,34 @@ def _check_reconcile_handoff(state,patrol,bells,actions,waiting,step):
     ref=state.ref
     prefix=f"{_RECONCILE_MISMATCH_PREFIX}{ref}:"
 
-    def refers_to_latest(key,refs=()):
-        targets=[r for link in [key.removeprefix(prefix),*refs]
-                 if (r:=state.record(link)) and r.get("kind")=="patrol" and r.get("finding")=="对账不符"]
-        return not targets or patrol in targets
+    def patrol_links(key,refs):
+        # A voided patrol still counts as an explicit link.
+        links=(_local(link,ref) for link in (key.removeprefix(prefix),*refs) if isinstance(link,str))
+        return {link for link in links if link.startswith("patrol:") or ":patrol:" in link}
 
-    bell=next((b for b in reversed(bells) if not patrol or
-               (b["_id"]>patrol["_id"] and refers_to_latest(b["key"].removeprefix("bell:"),_refs(b)))),None)
+    bell=None
+    generic=None
+    for candidate in reversed(bells):
+        if patrol is None:
+            bell=candidate
+            break
+        if candidate["_id"]<=patrol["_id"]:
+            break
+        links=patrol_links(candidate["key"].removeprefix("bell:"),_refs(candidate))
+        if patrol["key"] in links:
+            bell=candidate
+            break
+        if generic is None and not links:
+            generic=candidate
+    if bell is None and not actions:
+        bell=generic
     if bell:
         if actions or not any(w.get("issue")==ref and w.get("on")=="搭档" and
                               w.get("ref")==f"{ref}:{bell['key']}" for w in waiting):
             _fail("I4",step,f"{ref} 对账不符门铃已记，须等待搭档处理 {bell['key']}")
     elif (len(actions)!=1 or actions[0].get("type")!="记门铃并敲门铃" or
-          not actions[0]["key"].startswith(prefix) or not refers_to_latest(actions[0]["key"],_refs(actions[0])) or
+          actions[0].get("to") not in (None,"搭档") or not actions[0]["key"].startswith(prefix) or
+          patrol is None or patrol["key"] not in patrol_links(actions[0]["key"],_refs(actions[0])) or
           state.record("bell:"+actions[0]["key"])):
         _fail("I4",step,f"{ref} 会话已停，须为最新对账不符发现记门铃并敲搭档")
 
@@ -1112,7 +1127,7 @@ def _check_i4(states,out,step):
             own=[a for a in actions if _action_issue(a)==ref]
             if running:
                 if own: _fail("I4",step,f"{ref} 对账不符且剩余会话均结束失败，须等待搭档和对应会话")
-            else:
+            elif not state.corrupt and not external:
                 _check_reconcile_handoff(state,reconcile_patrol,reconcile_bells,own,waiting,step)
     if any(any(_running(state,s) for s in state.sessions) or _orphan_host_sessions(state) for state in states.values()):
         if out.get("patrol_needed") is False: _fail("I4",step,"仍有会话在跑，却停止巡检")
@@ -1571,6 +1586,7 @@ def _other_ready_candidate(state,pool):
                                (ruling_session:=state.session_for(*_unit_attempt(r))) and
                                ruling_session.stop and ruling_session.delivery is r and not ruling_session.late_delivery
                                for r in state.records_of("ruling"))
+            retry=retry or _stopped_for_reconciliation(state,latest)
             if not retry: return None
         item={"issue":state.ref,"unit":"跟进","session":"跟进","ref":toggles[-1]["key"]}
         attempt=latest.attempt+1 if latest else 1
@@ -1647,6 +1663,7 @@ def _other_ready_candidate(state,pool):
         retry=retry or any(c["_id"]>latest.brief["_id"] and _unit_attempt(c)==(unit,latest.attempt) and
                            (c.get("decision")=="拒绝" or c.get("choice") in {"返工","按原计划返工","继续"})
                            for c in state.records_of("confirm"))
+        retry=retry or ((not latest.delivered or latest.late_delivery) and _stopped_for_reconciliation(state,latest))
         if not retry: return None
         attempt=latest.attempt+1
     item={"issue":state.ref,"unit":unit,"session":_unit_role(unit)}
