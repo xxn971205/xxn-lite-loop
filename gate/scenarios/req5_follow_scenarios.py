@@ -1,0 +1,442 @@
+"""5.6 Follow-session black-box scenarios (`REQ5-FOLLOW-1` through `REQ5-FOLLOW-3`):
+- REQ5-FOLLOW-1: `(issue, group)` cursor isolation, multi-high-priority same-page `msg_id` dedup without
+  advancing page-tail cursor, summary tail cursor advance, pure-chatter zero-Git-write local poll cache,
+  and follow brief header `group`/`cursor` injection.
+- REQ5-FOLLOW-2: `follow(停)` NEVER closes pending high-priority commitments, `loop record follow` preserves
+  `<url>\t<status>` output, `loop follow cursor --json` provides partner bell text (zero real Feishu sends),
+  explicit `refs` closure via `plan`/`design`/`confirm`, `void` removal, and `close` closure.
+- REQ5-FOLLOW-3: Three-scenario reply pre-check (`normal`/`need-confirm`/`defect-triage`), real `loop guard`
+  five-nos read-only allow vs mutation/DB-write block in follow workdir, and zero-personal-config execution.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from gate.scenarios.run_scenarios import (
+    FULL_DESIGN_MD,
+    REPO,
+    ROLE_PARTNER,
+    ROLE_SCHED,
+    Harness,
+    _plan_md,
+    _run_md,
+)
+from xxn_lite_loop.follow import FOLLOW_POLL_CACHE_FILENAME
+from xxn_lite_loop.store import FakeForge
+
+
+def _run_loop_in_workdir(h: Harness, workdir: str, *args: str) -> subprocess.CompletedProcess[str]:
+    target = h._resolve_target_cwd(workdir, None)
+    env = {
+        **os.environ,
+        "XXN_LOOP_HOME": str(h.loop_home),
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-m", "xxn_lite_loop", "--store", str(h.store), "--config", str(h.config), *args],
+        cwd=str(target),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+def _open_follow_session(h: Harness, title: str, group: str) -> tuple[str, dict[str, Any]]:
+    iss = h.new_issue(title, with_design_record=True)
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            1,
+            [("3.1", "实现导出")],
+            gates={"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            confirm={"确认开工": "关"},
+            follow_group=group,
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+    h.record("follow", iss, f'---\naction: 开始\ngroup: "{group}"\n---\n开启跟进', cwd_role=ROLE_PARTNER)
+    out = h.next(iss)
+    open_fol = [a for a in out["actions"] if a["type"] == "开会话" and a["unit"] == "跟进"]
+    assert len(open_fol) == 1, f"Expected 1 follow open action, got: {out}"
+    b_fol = h.execute_action(open_fol[0])
+    return iss, b_fol
+
+
+def scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache(h: Harness) -> None:
+    """REQ5-FOLLOW-1: (issue, group) 游标隔离、同页多高优 msg_id 防重不推游标、摘要推页尾游标、纯闲聊零写 Git 与简报头注入"""
+    iss1, b1 = _open_follow_session(h, "REQ5-FOLLOW-1-需求A", "项目沟通群A")
+    iss2, b2 = _open_follow_session(h, "REQ5-FOLLOW-1-需求B", "项目沟通群A")
+
+    # 1) Initial brief header contains group & initial cursor status
+    body1 = h.issue_data(iss1)["comments"][-1]["body"]
+    first_line = next(ln for ln in body1.splitlines() if ln.startswith("1. 头："))
+    assert "群：项目沟通群A" in first_line, first_line
+    assert "当前游标：无（首次拉取）" in first_line, first_line
+
+    # 2) Same page has TWO high-priority commitments (same cursor, different msg_id):
+    #    both land independently without collision, replay deduplicates, and NEITHER advances git_cursor!
+    hp1 = h.record(
+        "follow",
+        iss1,
+        '---\naction: 新承诺\ngroup: "项目沟通群A"\npriority: high\nmsg_id: "om_msg_001"\ncursor: "page_tail_10"\ncommitment: "客户要求增加门店编码列"\n---\n群内 @ 跟进要求新增门店编码列',
+        cwd_role=b1["workdir"],
+    )
+    parts1 = hp1.stdout.strip().split("\t")
+    assert len(parts1) == 2 and parts1[1] == "新记", f"Unexpected loop record follow output: {hp1.stdout!r}"
+
+    hp2 = h.record(
+        "follow",
+        iss1,
+        '---\naction: 新承诺\ngroup: "项目沟通群A"\npriority: high\nmsg_id: "om_msg_002"\ncursor: "page_tail_10"\ncommitment: "测试报单据 ORD-88 导出失败待定位"\n---\n单据 ORD-88 排查待负责人拍板',
+        cwd_role=b1["workdir"],
+    )
+    parts2 = hp2.stdout.strip().split("\t")
+    assert len(parts2) == 2 and parts2[1] == "新记", f"Unexpected loop record follow output: {hp2.stdout!r}"
+    assert parts1[0] != parts2[0], "Two distinct msg_id commitments on same page must create separate comments"
+
+    # Replay msg_id=om_msg_001 -> idempotent 已存在, zero new comment
+    hp1_dup = h.record(
+        "follow",
+        iss1,
+        '---\naction: 新承诺\ngroup: "项目沟通群A"\npriority: high\nmsg_id: "om_msg_001"\ncursor: "page_tail_10"\ncommitment: "客户要求增加门店编码列"\n---\n重复投递',
+        cwd_role=b1["workdir"],
+    )
+    assert hp1_dup.stdout.strip().endswith("\t已存在"), hp1_dup.stdout
+
+    # Before summary, git_cursor MUST still be None (single 新承诺 never advances tail cursor!)
+    cur_before_sum = json.loads(
+        h.cli("follow", "cursor", "--issue", iss1, "--json", cwd_role=ROLE_PARTNER).stdout
+    )
+    assert cur_before_sum["git_cursor"] is None, cur_before_sum
+    assert len(cur_before_sum["pending_high_priority_commitments"]) == 2, cur_before_sum
+    assert not (h.loop_home / "state" / FOLLOW_POLL_CACHE_FILENAME).exists(), "read-only cursor query must not write cache"
+
+    # Also verify read-only `loop follow cursor` works directly from inside the real follow workdir
+    p_wd_cur = _run_loop_in_workdir(h, b1["workdir"], "follow", "cursor", "--issue", iss1, "--json")
+    assert p_wd_cur.returncode == 0, p_wd_cur.stderr
+    assert len(json.loads(p_wd_cur.stdout)["pending_high_priority_commitments"]) == 2
+
+    # 3) Whole page completes via `摘要` with opaque tail cursor -> advances git_cursor on iss1 ONLY
+    sum1 = h.record(
+        "follow",
+        iss1,
+        '---\naction: 摘要\ngroup: "项目沟通群A"\ncursor: "feishu:page:2026-12-07T10:15:00Z"\nitems:\n  - "已答复历史逻辑差异"\n---\n第 10 页增量摘要',
+        cwd_role=b1["workdir"],
+    )
+    assert sum1.stdout.strip().endswith("\t新记"), sum1.stdout
+
+    cur_iss1 = json.loads(h.cli("follow", "cursor", "--issue", iss1, "--json", cwd_role=ROLE_PARTNER).stdout)
+    cur_iss2 = json.loads(h.cli("follow", "cursor", "--issue", iss2, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_iss1["git_cursor"] == "feishu:page:2026-12-07T10:15:00Z", cur_iss1
+    assert cur_iss1["effective_cursor"] == "feishu:page:2026-12-07T10:15:00Z", cur_iss1
+    assert cur_iss2["git_cursor"] is None, f"(issue, group) isolation broken: iss2 leaked iss1 cursor: {cur_iss2}"
+
+    # 4) Pure-chatter page from inside real follow workdir: ZERO Git comments added; only local follow-poll-cache.json updated
+    pre_comments = len(h.issue_data(iss1)["comments"])
+    p_chatter = _run_loop_in_workdir(
+        h,
+        b1["workdir"],
+        "follow",
+        "cursor",
+        "--issue",
+        iss1,
+        "--save-poll-cursor",
+        "feishu:page:2026-12-07T10:30:00Z",
+        "--json",
+    )
+    assert p_chatter.returncode == 0, p_chatter.stderr
+    chatter_out = json.loads(p_chatter.stdout)
+    post_comments = len(h.issue_data(iss1)["comments"])
+    assert pre_comments == post_comments, "Pure-chatter page must NOT write any Git comment"
+    assert chatter_out["poll_cache_updated"] is True, chatter_out
+    assert chatter_out["git_cursor"] == "feishu:page:2026-12-07T10:15:00Z", chatter_out
+    assert chatter_out["local_poll_cursor"] == "feishu:page:2026-12-07T10:30:00Z", chatter_out
+    assert chatter_out["effective_cursor"] == "feishu:page:2026-12-07T10:30:00Z", chatter_out
+    assert (h.loop_home / "state" / FOLLOW_POLL_CACHE_FILENAME).is_file()
+
+    # Confirm iss2 (same group name!) is untouched by iss1 local poll cache
+    cur_iss2_after = json.loads(h.cli("follow", "cursor", "--issue", iss2, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_iss2_after["effective_cursor"] is None, cur_iss2_after
+
+    # 5) Stop & restart follow on iss1 -> brief#2 header injects group & current effective cursor!
+    h.record("follow", iss1, '---\naction: 停\ngroup: "项目沟通群A"\n---\n暂停跟进', cwd_role=ROLE_PARTNER)
+    h.drain_actions(iss1)
+    h.record("follow", iss1, '---\naction: 开始\ngroup: "项目沟通群A"\n---\n重启跟进', cwd_role=ROLE_PARTNER)
+    out_re = h.next(iss1)
+    open_fol2 = [a for a in out_re["actions"] if a["type"] == "开会话" and a["unit"] == "跟进"]
+    assert len(open_fol2) == 1, out_re
+    h.execute_action(open_fol2[0])
+    reopen_body = h.issue_data(iss1)["comments"][-1]["body"]
+    reopen_head = next(ln for ln in reopen_body.splitlines() if ln.startswith("1. 头："))
+    assert "群：项目沟通群A" in reopen_head, reopen_head
+    assert "当前游标：feishu:page:2026-12-07T10:30:00Z" in reopen_head, reopen_head
+
+
+def scenario_req5_follow_2_high_priority_closure_rules(h: Harness) -> None:
+    """REQ5-FOLLOW-2: follow(停) 绝不闭合高优待办，仅正式 plan/design/confirm(refs 引用) 或 void 或 close 闭合"""
+    iss, b_fol = _open_follow_session(h, "REQ5-FOLLOW-2-高优待办闭合", "产品验收群")
+
+    # Record 3 high-priority commitments on same page
+    for idx, mid in enumerate(("hp_001", "hp_002", "hp_003"), start=1):
+        res = h.record(
+            "follow",
+            iss,
+            f'---\naction: 新承诺\ngroup: "产品验收群"\npriority: high\nmsg_id: "{mid}"\ncommitment: "高优事项{idx}"\n---\n高优事项 {idx}',
+            cwd_role=b_fol["workdir"],
+        )
+        assert res.stdout.strip().endswith("\t新记"), res.stdout
+
+    # Record a normal-priority commitment (must NOT appear in pending_high_priority_commitments)
+    h.record(
+        "follow",
+        iss,
+        '---\naction: 新承诺\ngroup: "产品验收群"\npriority: normal\nmsg_id: "np_001"\ncommitment: "普通同步"\n---\n普通承诺',
+        cwd_role=b_fol["workdir"],
+    )
+
+    cur0 = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    hp_items = cur0["pending_high_priority_commitments"]
+    assert len(hp_items) == 3, cur0
+    assert cur0["high_priority_bell_text"] and "3 条待负责人拍板的高优新承诺" in cur0["high_priority_bell_text"]
+    key1, key2, key3 = hp_items[0]["key"], hp_items[1]["key"], hp_items[2]["key"]
+    cid2 = hp_items[1]["comment_id"]
+    assert isinstance(cid2, int) and cid2 > 0
+
+    # 1) Partner stops follow (`follow(停)`) and scheduler ends follow session -> ALL 3 high-priority items MUST stay open!
+    h.record("follow", iss, '---\naction: 停\ngroup: "产品验收群"\n---\n先停跟', cwd_role=ROLE_PARTNER)
+    h.drain_actions(iss)
+    cur_after_stop = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_after_stop["active"] is False, cur_after_stop
+    assert [x["key"] for x in cur_after_stop["pending_high_priority_commitments"]] == [key1, key2, key3], (
+        f"follow(停) MUST NEVER close pending high-priority commitments: {cur_after_stop}"
+    )
+
+    # 2) Partner writes formal `plan` v2 WITHOUT referencing key1 -> still 3 pending
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            2,
+            [("3.1", "实现导出")],
+            gates={"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            confirm={"确认开工": "关"},
+            follow_group="产品验收群",
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    cur_no_ref = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert len(cur_no_ref["pending_high_priority_commitments"]) == 3, cur_no_ref
+
+    # 3) Partner writes formal `plan` v3 WITH explicit `refs=[key1]` -> closes key1 ONLY!
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            3,
+            [("3.1", "实现导出并吸纳高优事项1")],
+            gates={"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            confirm={"确认开工": "关"},
+            follow_group="产品验收群",
+            retro=False,
+        ),
+        refs=[key1],
+        cwd_role=ROLE_PARTNER,
+    )
+    cur_after_plan = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert [x["key"] for x in cur_after_plan["pending_high_priority_commitments"]] == [key2, key3], cur_after_plan
+
+    # 4) Partner voids original comment of key2 via `loop void --comment <cid2>` -> removes key2
+    h.cli("void", "--issue", iss, "--comment", str(cid2), "--reason", "群内误记作废", cwd_role=ROLE_PARTNER)
+    cur_after_void = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert [x["key"] for x in cur_after_void["pending_high_priority_commitments"]] == [key3], cur_after_void
+    assert cur_after_void["high_priority_bell_text"] and key3 in cur_after_void["high_priority_bell_text"]
+
+    # 5) Formal `close` (暂停) closes remaining pending high-priority commitment key3
+    h.cli("close", "--issue", iss, "--result", "暂停", "--reason", "暂缓推进", cwd_role=ROLE_PARTNER)
+    cur_after_close = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_after_close["pending_high_priority_commitments"] == [], cur_after_close
+    assert cur_after_close["high_priority_bell_text"] is None, cur_after_close
+
+
+def scenario_req5_follow_3_reply_check_five_nos_and_zero_config(h: Harness) -> None:
+    """REQ5-FOLLOW-3: 三场景回复预检、五不红线真拦截与只读放行、零个人配置可跑"""
+    iss, b_fol = _open_follow_session(h, "门店盘点导出", "店务测试群")
+
+    # 1) Three-scenario `loop follow check-reply` (both via Harness partner & directly inside real follow workdir)
+    f_normal_ok = h.write_md(
+        "reply_normal_ok",
+        "【门店盘点导出】12月7日上午排查说明：历史版本仅按总部维度导出，本次需求按门店维度增加盘点导出。"
+        "测试单号参考：\n```log\nORD-20261207-99\nstatus=OK\n```",
+    )
+    p_norm_ok = h.cli(
+        "follow", "check-reply", "--issue", iss, "--file", str(f_normal_ok), "--scenario", "normal", "--json",
+        cwd_role=ROLE_PARTNER,
+    )
+    assert json.loads(p_norm_ok.stdout)["ok"] is True
+    p_norm_wd = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "check-reply", "--issue", iss, "--file", str(f_normal_ok), "--scenario", "normal", "--json"
+    )
+    assert p_norm_wd.returncode == 0 and json.loads(p_norm_wd.stdout)["ok"] is True
+
+    f_code_bad = h.write_md(
+        "reply_code_bad",
+        "【门店盘点导出】12月7日上午：详见源码：\n```python\ndef export_inventory(store_id):\n    return store_id\n```",
+    )
+    p_code_bad = h.cli(
+        "follow", "check-reply", "--issue", iss, "--file", str(f_code_bad), "--scenario", "normal", "--json",
+        cwd_role=ROLE_PARTNER,
+        expect_ok=False,
+    )
+    assert json.loads(p_code_bad.stdout)["checks"]["no_large_source_code"] is False
+
+    f_jargon_bad = h.write_md(
+        "reply_jargon_bad",
+        "【门店盘点导出】12月7日下午：阶段 3.1 已提交，见 brief:3.1#1。",
+    )
+    p_jargon_bad = h.cli(
+        "follow", "check-reply", "--issue", iss, "--file", str(f_jargon_bad), "--scenario", "normal", "--json",
+        cwd_role=ROLE_PARTNER,
+        expect_ok=False,
+    )
+    assert json.loads(p_jargon_bad.stdout)["checks"]["no_internal_jargon"] is False
+
+    f_nc_bad = h.write_md("reply_nc_bad", "【门店盘点导出】12月7日下午：好的我直接按新口径改。")
+    p_nc_bad = h.cli(
+        "follow", "check-reply", "--issue", iss, "--file", str(f_nc_bad), "--scenario", "need-confirm", "--json",
+        cwd_role=ROLE_PARTNER,
+        expect_ok=False,
+    )
+    assert json.loads(p_nc_bad.stdout)["checks"]["scenario_fallback"] is False
+
+    f_nc_ok = h.write_md("reply_nc_ok", "【门店盘点导出】12月7日下午：收到，这件事需要负责人确认，确认后在群里回复。")
+    p_nc_ok = h.cli(
+        "follow", "check-reply", "--issue", iss, "--file", str(f_nc_ok), "--scenario", "need-confirm", "--json",
+        cwd_role=ROLE_PARTNER,
+    )
+    assert json.loads(p_nc_ok.stdout)["ok"] is True
+
+    f_dt_bad = h.write_md("reply_dt_bad", "【门店盘点导出】12月7日下午：发现代码 bug 我这就修。")
+    p_dt_bad = h.cli(
+        "follow", "check-reply", "--issue", iss, "--file", str(f_dt_bad), "--scenario", "defect-triage", "--json",
+        cwd_role=ROLE_PARTNER,
+        expect_ok=False,
+    )
+    assert json.loads(p_dt_bad.stdout)["checks"]["scenario_fallback"] is False
+
+    f_dt_ok = h.write_md("reply_dt_ok", "【门店盘点导出】12月7日下午：已初步定位原因，待负责人确认处理方式后回复。")
+    p_dt_ok = h.cli(
+        "follow", "check-reply", "--issue", iss, "--file", str(f_dt_ok), "--scenario", "defect-triage", "--json",
+        cwd_role=ROLE_PARTNER,
+    )
+    assert json.loads(p_dt_ok.stdout)["ok"] is True
+
+    # 2) Real `loop guard` five-nos enforcement inside the follow workdir
+    for allow_cmd in (
+        "git log -n 5",
+        "kubectl -n staging rollout status deploy/api",
+        "kubectl config current-context",
+        "kubectl auth can-i get pods -n staging",
+        "helm get values api -n staging",
+        "docker compose ps",
+        'psql -d app -c "SELECT id, updated_at FROM orders LIMIT 5"',
+        'psql -d app -c "COPY (SELECT 1) TO STDOUT WITH (FORMAT CSV)"',
+        "redis-cli GET order:1",
+        f"loop follow cursor --issue {iss} --json",
+    ):
+        g_ok = h.guard(allow_cmd, cwd_role=b_fol["workdir"])
+        assert g_ok.returncode == 0, f"Follow guard unexpectedly blocked {allow_cmd!r}: {g_ok.stderr}"
+
+    for block_cmd in (
+        "kubectl -n prod delete pod api-1",
+        "kubectl rollout restart deploy/api",
+        "kubectl --profile=cpu get pods",
+        "helm upgrade api ./chart -n prod",
+        "helm --dependency-update=true template api ./chart",
+        "docker exec -it api sh",
+        'mysql -u ro -e "DELETE FROM orders WHERE id = 1"',
+        "redis-cli FLUSHDB",
+        "touch hacked.txt",
+        f"loop record plan --issue {iss}",
+    ):
+        g_blk = h.guard(block_cmd, cwd_role=b_fol["workdir"])
+        assert g_blk.returncode == 2, f"Follow guard failed to block {block_cmd!r}: rc={g_blk.returncode} out={g_blk.stdout}"
+
+    # 3) Zero-personal-config isolated execution of `loop follow cursor` & `loop follow check-reply`
+    with tempfile.TemporaryDirectory(prefix="loop_follow_zerocfg_") as ztmp:
+        zpath = Path(ztmp)
+        z_home = zpath / "empty-loop-home"
+        z_home.mkdir()
+        z_store = zpath / "forge.json"
+        z_forge = FakeForge(z_store)
+        z_forge.create_issue(repo=REPO, title="零配置跟进验证", body=FULL_DESIGN_MD, assignee="alice", labels=["loop"])
+        z_cfg = zpath / "min-cfg.json"
+        z_cfg.write_text(json.dumps({"owner": "alice", "repos": [REPO]}), encoding="utf-8")
+        z_reply = zpath / "reply.md"
+        z_reply.write_text("【零配置跟进验证】12月7日上午：收到，这件事需要负责人确认，确认后在群里回复。\n", encoding="utf-8")
+        z_env = {
+            **os.environ,
+            "XXN_LOOP_HOME": str(z_home),
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        z_env.pop("LOOP_CONFIG", None)
+        z_env.pop("LOOP_STORE", None)
+
+        p_zcur = subprocess.run(
+            [sys.executable, "-m", "xxn_lite_loop", "--store", str(z_store), "--config", str(z_cfg), "follow", "cursor", "--issue", f"{REPO}#1", "--json"],
+            cwd=str(zpath),
+            env=z_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert p_zcur.returncode == 0, p_zcur.stderr
+        assert json.loads(p_zcur.stdout)["pending_high_priority_commitments"] == []
+
+        p_zchk = subprocess.run(
+            [sys.executable, "-m", "xxn_lite_loop", "--store", str(z_store), "--config", str(z_cfg), "follow", "check-reply", "--issue", f"{REPO}#1", "--file", str(z_reply), "--scenario", "need-confirm", "--json"],
+            cwd=str(zpath),
+            env=z_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert p_zchk.returncode == 0, p_zchk.stderr
+        assert json.loads(p_zchk.stdout)["ok"] is True
+
+
+REQ5_FOLLOW_SCENARIOS: list[tuple[str, str, Any]] = [
+    (
+        "REQ5-FOLLOW-1",
+        "REQ5-FOLLOW-1: (issue, group) 游标隔离、同页多高优 msg_id 防重不推游标、摘要推页尾游标、纯闲聊零写 Git 与简报头注入",
+        scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache,
+    ),
+    (
+        "REQ5-FOLLOW-2",
+        "REQ5-FOLLOW-2: follow(停) 绝不闭合高优待办、原样 <url>\\t<status> 输出、门铃文本与 refs/void/close 闭合",
+        scenario_req5_follow_2_high_priority_closure_rules,
+    ),
+    (
+        "REQ5-FOLLOW-3",
+        "REQ5-FOLLOW-3: 三场景回复格式预检、五不红线真拦截与只读放行及零个人配置可跑",
+        scenario_req5_follow_3_reply_check_five_nos_and_zero_config,
+    ),
+]

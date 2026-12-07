@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..design_doc import compute_design_hashes
+from ..follow import resolve_follow_brief_context
 from ..messages import COMPACTION_REREAD_CLAUSE, load_hints
 from ..schema import (
     active_loop_home,
@@ -277,9 +278,12 @@ def render_brief_body(
 
     if session == "跟进":
         design_part = f"；设计版本 {design_info}" if folded.design else ""
+        f_group, f_cursor = resolve_follow_brief_context(folded, loop_home=loop_home)
+        group_part = f" | 群：{f_group}" if f_group else ""
+        cursor_part = f" | 当前游标：{f_cursor}" if f_cursor else " | 当前游标：无（首次拉取）"
         body = "\n".join(
             [
-                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}",
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}{group_part}{cursor_part}",
                 f"2. 任务：{task}",
                 f"3. 依据：refs={refs}{design_part}",
                 f"4. 方法论与规则：\n{methods_block}",

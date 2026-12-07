@@ -81,6 +81,9 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ5-PATROL-2",
         "REQ5-PATROL-3A",
         "REQ5-PATROL-4",
+        "REQ5-FOLLOW-1",
+        "REQ5-FOLLOW-2",
+        "REQ5-FOLLOW-3",
     }
 )
 
@@ -3211,6 +3214,7 @@ def main(argv: list[str] | None = None) -> int:
     from gate.scenarios.r4_scenarios import R4_SCENARIOS
     from gate.scenarios.r5_scenarios import R5_SCENARIOS
     from gate.scenarios.req5_config_scenarios import REQ5_CONFIG_SCENARIOS
+    from gate.scenarios.req5_follow_scenarios import REQ5_FOLLOW_SCENARIOS
     from gate.scenarios.req5_patrol_scenarios import REQ5_PATROL_SCENARIOS
     from gate.scenarios.req6_scenarios import REQ6_SCENARIOS
     from gate.scenarios.status_scenarios import STATUS_SCENARIOS
@@ -3227,6 +3231,7 @@ def main(argv: list[str] | None = None) -> int:
         + list(REQ6_SCENARIOS)
         + list(REQ5_CONFIG_SCENARIOS)
         + list(REQ5_PATROL_SCENARIOS)
+        + list(REQ5_FOLLOW_SCENARIOS)
     )
     if args.core:
         all_scenarios = [s for s in all_scenarios if s[0] in CORE_SCENARIO_IDS]
@@ -3271,7 +3276,8 @@ def main(argv: list[str] | None = None) -> int:
     req6_n = len(REQ6_SCENARIOS)
     req5_cfg_n = len(REQ5_CONFIG_SCENARIOS)
     req5_pat_n = len(REQ5_PATROL_SCENARIOS)
-    print(f"\nSummary: {passed}/{len(all_scenarios)} PASS (原有 {orig_n} + R2 {r2_n} + R4 {r4_n} + R5 {r5_n} + V3 {v3_n} + REQ6 {req6_n} + REQ5-CFG {req5_cfg_n} + REQ5-PATROL {req5_pat_n}), {blocked} BLOCKED-DOC, {failed} FAIL")
+    req5_fol_n = len(REQ5_FOLLOW_SCENARIOS)
+    print(f"\nSummary: {passed}/{len(all_scenarios)} PASS (原有 {orig_n} + R2 {r2_n} + R4 {r4_n} + R5 {r5_n} + V3 {v3_n} + REQ6 {req6_n} + REQ5-CFG {req5_cfg_n} + REQ5-PATROL {req5_pat_n} + REQ5-FOLLOW {req5_fol_n}), {blocked} BLOCKED-DOC, {failed} FAIL")
     if inv_violations:
         print(f"Invariant violations: {len(inv_violations)}")
     return 0 if failed == 0 else 1

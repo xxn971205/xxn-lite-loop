@@ -84,7 +84,7 @@ _ENV_CLEAR_PRESERVE_KEYS = frozenset(
 _UNSET = object()
 
 _LOOP_READONLY_CMDS = {
-    "next", "status", "where", "reconcile", "doctor", "guard", "config",
+    "next", "status", "where", "reconcile", "doctor", "guard", "config", "follow",
     "design-check", "design-convert", "design-split", "template",
     "--help", "-h", "help",
 }
@@ -241,6 +241,10 @@ def _has_doctor_write_flag(cmd_tokens: Sequence[str]) -> bool:
     return any(tok == "--write-host-yaml" or tok.startswith("--write-host-yaml=") for tok in cmd_tokens)
 
 
+def _has_follow_poll_cache_write_flag(cmd_tokens: Sequence[str]) -> bool:
+    return any(tok == "--save-poll-cursor" or tok.startswith("--save-poll-cursor=") for tok in cmd_tokens)
+
+
 def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | None) -> tuple[bool, str, str]:
     j = sub_start_idx
     while j < len(tokens):
@@ -260,6 +264,11 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
     if subcmd == "doctor":
         if _has_doctor_write_flag(rest) and role != "搭档":
             return False, f"{role or '未识别角色'}会话禁止执行 loop doctor --write-host-yaml", "仅搭档会话或 Loop 根目录外终端允许写入 host.yaml"
+        return True, "放行", ""
+
+    if subcmd == "follow":
+        if _has_follow_poll_cache_write_flag(rest) and role not in {"跟进", "搭档"}:
+            return False, f"{role or '未识别角色'}会话禁止执行 loop follow --save-poll-cursor", "仅跟进会话或搭档会话允许更新本地拉取水位缓存"
         return True, "放行", ""
 
     if subcmd in {"design-convert", "design-split"} and _has_design_write_flag(rest) and role == "跟进":

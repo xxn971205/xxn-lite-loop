@@ -202,6 +202,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--repo-dir", dest="repo_dir")
     p_cfg.add_argument("--json", action="store_true")
 
+    p_fol = sub.add_parser("follow", allow_abbrev=False)
+    fol_sub = p_fol.add_subparsers(dest="follow_action", required=True)
+    p_fcur = fol_sub.add_parser("cursor", allow_abbrev=False)
+    p_fcur.add_argument("--issue", required=True)
+    p_fcur.add_argument("--group")
+    p_fcur.add_argument("--save-poll-cursor", dest="save_poll_cursor")
+    p_fcur.add_argument("--json", action="store_true")
+    p_fchk = fol_sub.add_parser("check-reply", allow_abbrev=False)
+    p_fchk.add_argument("--issue", required=True)
+    p_fchk.add_argument("--file", required=True)
+    p_fchk.add_argument("--scenario", choices=["normal", "need-confirm", "defect-triage"], default="normal")
+    p_fchk.add_argument("--json", action="store_true")
+
     p_dc = sub.add_parser("design-check")
     p_dc.add_argument("--file", required=True)
     p_dc.add_argument("--repos")
@@ -352,6 +365,11 @@ def main(argv: list[str] | None = None) -> int:
             from .reconcile import cmd_reconcile
 
             return cmd_reconcile(args, forge, config, write_log=write_log, host_store=host_store)
+        if args.cmd == "follow":
+            from .action_recheck import fold_issue_for_command
+            from .follow import cmd_follow
+
+            return cmd_follow(args, forge, config, write_log=write_log, fold_issue_fn=fold_issue_for_command)
     except CommitStageError as exc:
         payload: dict[str, Any] = {
             "status": "待重试" if exc.exit_code == 3 else "部分提交失败",
