@@ -121,7 +121,7 @@ REPO_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
 
 PERSONAL_TOP_LEVEL_KEYS: frozenset[str] = REPO_TOP_LEVEL_KEYS | frozenset({"concurrency", "models"})
 
-ASSET_SUBDIRS: tuple[str, ...] = ("methods", "templates", "handoff")
+ASSET_SUBDIRS: tuple[str, ...] = ("methods", "templates", "handoff", "skills")
 
 UNCLOSABLE_BASELINES: tuple[dict[str, str], ...] = (
     {

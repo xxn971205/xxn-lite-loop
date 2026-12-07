@@ -1,0 +1,307 @@
+"""PR 1A contract tests: 5.9 default methods, 21 MIT skills, licenses, skills_catalog, and wheel manifest."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop.config_schema import (  # noqa: E402
+    ASSET_SUBDIRS,
+    validate_asset_rel_paths,
+    validate_loop_home_layout,
+)
+from xxn_lite_loop.design_validate import ValidationError  # noqa: E402
+from xxn_lite_loop.skills_catalog import (  # noqa: E402
+    ALL_BUNDLED_SKILLS,
+    BUNDLED_MIT_SKILLS,
+    EXPECTED_METHOD_FILES,
+    LICENSE_ATTRIBUTION_FILES,
+    METHODS_REPO_DIR,
+    NATIVE_SKILLS,
+    SKILLS_REPO_DIR,
+    SKILL_REGISTRY,
+    check_no_host_or_model_binding,
+    extract_method_skill_refs,
+    list_available_skills,
+    resolve_skill_path,
+    validate_bundled_skills_and_methods,
+)
+
+
+class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
+    def test_validate_bundled_skills_and_methods_passes_cleanly(self) -> None:
+        report = validate_bundled_skills_and_methods()
+        self.assertTrue(report.ok, f"Unexpected validation errors: {report.errors}")
+        self.assertEqual(report.errors, ())
+        self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
+        self.assertEqual(len(report.checked_skills), 21)
+        self.assertEqual(report.checked_skills, BUNDLED_MIT_SKILLS)
+        self.assertEqual(len(ALL_BUNDLED_SKILLS), 22)
+        self.assertEqual(NATIVE_SKILLS, ("loop-help",))
+        self.assertEqual(set(SKILL_REGISTRY.keys()), set(ALL_BUNDLED_SKILLS))
+
+    def test_require_native_flags_missing_loop_help_in_pr1a(self) -> None:
+        if (SKILLS_REPO_DIR / "loop-help" / "SKILL.md").is_file():
+            self.skipTest("loop-help is already bundled (PR 1B+)")
+        report = validate_bundled_skills_and_methods(require_native=True)
+        self.assertFalse(report.ok)
+        self.assertTrue(any("skills/loop-help/SKILL.md" in e for e in report.errors), report.errors)
+
+    def test_methods_line_limits_follow_intact_and_no_unregistered_cli_commands(self) -> None:
+        self.assertEqual(len(EXPECTED_METHOD_FILES), 10)
+        for fname in EXPECTED_METHOD_FILES:
+            path = METHODS_REPO_DIR / fname
+            self.assertTrue(path.is_file(), f"Missing {path}")
+            text = path.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            if fname == "通用.md":
+                self.assertLessEqual(len(lines), 35, f"{fname} has {len(lines)} lines")
+                self.assertIn("独立审稿", text)
+                self.assertIn("真跑实证", text)
+                self.assertIn("直行", text)
+                self.assertIn("定型", text)
+                self.assertIn("实证", text)
+            elif fname == "跟进.md":
+                # #8 accepted follow method must not regress.
+                self.assertIn("loop follow check-reply", text)
+                self.assertIn("五不红线", text)
+                self.assertIn("pending_high_priority_commitments", text)
+                self.assertIn("收到，这件事需要负责人确认，确认后在群里回复。", text)
+            else:
+                self.assertLessEqual(len(lines), 30, f"{fname} has {len(lines)} lines")
+
+            # PR 1A hard redline: no unregistered `loop help` or `loop retro` command references.
+            self.assertIsNone(
+                re.search(r"\bloop\s+(?:help|retro)\b", text, re.IGNORECASE),
+                f"{fname} must not reference unregistered `loop help` or `loop retro` in PR 1A",
+            )
+
+        # Verify expected 5.9 auxiliary skills are wired across the stage methods.
+        expected_refs = {
+            "需求承接.md": {"how", "reframe", "why", "blast-radius", "sharpen", "figure-it-out"},
+            "需求规划.md": {"architect", "interrogate", "arena"},
+            "阶段交付.md": {"tdd", "deslop", "no-comments", "thermo-nuclear-review", "thermos", "interrogate"},
+            "修复.md": {"how", "why", "blast-radius", "thermo-nuclear-review", "thermos"},
+            "环境验证.md": {"create-verification-skill"},
+            "上线准备.md": {"make-pr-easy-to-review", "blast-radius"},
+            "采集分析复盘.md": {"recall", "reflect"},
+            "裁决.md": {"why", "blast-radius"},
+        }
+        for fname, must_have in expected_refs.items():
+            refs = set(extract_method_skill_refs((METHODS_REPO_DIR / fname).read_text(encoding="utf-8")))
+            self.assertTrue(must_have.issubset(refs), f"{fname} missing skill refs: {must_have - refs}")
+
+    def test_licenses_and_third_party_notices_complete(self) -> None:
+        self.assertEqual(len(BUNDLED_MIT_SKILLS), 21)
+        for fname in LICENSE_ATTRIBUTION_FILES:
+            self.assertTrue((SKILLS_REPO_DIR / fname).is_file(), f"Missing {fname}")
+
+        lic_pstack = (SKILLS_REPO_DIR / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("Copyright (c) 2026 Lauren Tan", lic_pstack)
+        self.assertIn("Copyright (c) 2026 Michael Denyer", lic_pstack)
+
+        lic_kit = (SKILLS_REPO_DIR / "LICENSE-cursor-team-kit").read_text(encoding="utf-8")
+        self.assertIn("Copyright (c) 2026 Cursor", lic_kit)
+
+        lic_thermos = (SKILLS_REPO_DIR / "LICENSE-thermos").read_text(encoding="utf-8")
+        self.assertIn("Copyright (c) 2026 Cursor", lic_thermos)
+
+        notices = (SKILLS_REPO_DIR / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        for skill in BUNDLED_MIT_SKILLS:
+            self.assertIn(f"`{skill}`", notices)
+            self.assertTrue((SKILLS_REPO_DIR / skill / "SKILL.md").is_file())
+
+
+class TestResolveSkillPathAndLayout(unittest.TestCase):
+    def test_resolve_skill_path_fallback_override_readonly_and_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_home = Path(tmp) / "nonexistent-loop-home"
+            resolved = resolve_skill_path("how", loop_home=missing_home)
+            self.assertEqual(resolved.name, "how")
+            self.assertEqual(resolved.source, "默认")
+            self.assertEqual(resolved.path, (SKILLS_REPO_DIR / "how" / "SKILL.md").resolve())
+            # Strictly read-only: must never create missing loop_home or skills dir.
+            self.assertFalse(missing_home.exists())
+
+            # Personal override takes priority over bundled copy.
+            override_file = missing_home / "skills" / "how" / "SKILL.md"
+            override_file.parent.mkdir(parents=True)
+            override_file.write_text("---\nname: how\n---\nPersonal override\n", encoding="utf-8")
+            overridden = resolve_skill_path("how", loop_home=missing_home)
+            self.assertEqual(overridden.source, "个人")
+            self.assertEqual(overridden.path, override_file.resolve())
+
+            # Env resolution honors XXN_LOOP_HOME when loop_home is omitted.
+            via_env = resolve_skill_path("how", env={"XXN_LOOP_HOME": str(missing_home)})
+            self.assertEqual(via_env.source, "个人")
+            self.assertEqual(via_env.path, override_file.resolve())
+
+            # list_available_skills returns all 21 bundled skills and marks override source accurately.
+            available = list_available_skills(loop_home=missing_home)
+            self.assertEqual(len(available), 21)
+            by_name = {item.name: item for item in available}
+            self.assertEqual(by_name["how"].source, "个人")
+            self.assertEqual(by_name["why"].source, "默认")
+
+            # Simulated Windows-style loop_home on POSIX skips local stat and falls back cleanly.
+            if os.name != "nt":
+                win_resolved = resolve_skill_path("why", loop_home=r"C:\Users\demo\.xxn-loop")
+                self.assertEqual(win_resolved.source, "默认")
+
+        for bad_name in ("", "../how", "..\\how", "how/SKILL.md", "CON", "NUL", "bad:skill", "nonexistent-skill"):
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(ValidationError):
+                    resolve_skill_path(bad_name)
+
+    def test_resolve_skill_path_rejects_symlink_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            outside = root / "outside-secret.md"
+            outside.write_text("secret\n", encoding="utf-8")
+            target_dir = home / "skills" / "how"
+            target_dir.mkdir(parents=True)
+            link_path = target_dir / "SKILL.md"
+            try:
+                os.symlink(outside, link_path)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink creation not supported in this environment")
+            with self.assertRaises(ValidationError):
+                resolve_skill_path("how", loop_home=home)
+
+    def test_config_schema_layout_checks_skills_subdir(self) -> None:
+        self.assertIn("skills", ASSET_SUBDIRS)
+        self.assertEqual(validate_asset_rel_paths(["skills/how/SKILL.md"]), [])
+        self.assertTrue(validate_asset_rel_paths(["skills/CON/SKILL.md"]))
+        self.assertTrue(validate_asset_rel_paths(["skills/bad:name/SKILL.md"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "loop-home"
+            (home / "skills" / "how").mkdir(parents=True)
+            (home / "skills" / "how" / "SKILL.md").write_text("ok\n", encoding="utf-8")
+            self.assertEqual(validate_loop_home_layout(home), [])
+
+            if os.name != "nt":
+                (home / "skills" / "CON.md").write_text("bad\n", encoding="utf-8")
+                (home / "skills" / "bad:name.md").write_text("bad\n", encoding="utf-8")
+                errs = validate_loop_home_layout(home)
+                self.assertEqual(len(errs), 2, errs)
+                joined = "\n".join(errs)
+                self.assertIn("CON.md", joined)
+                self.assertIn("bad:name.md", joined)
+            else:
+                fake_walk = [(str(home / "skills"), ["NUL"], ["bad:name.md"])]
+                with mock.patch("xxn_lite_loop.config_schema.os.walk", return_value=fake_walk):
+                    errs = validate_loop_home_layout(home)
+                self.assertEqual(len(errs), 2, errs)
+
+
+class TestNegativeViolationDetection(unittest.TestCase):
+    def test_host_model_and_tool_bindings_are_rejected_while_follow_cursor_is_allowed(self) -> None:
+        # Legitimate pagination cursor wording from `methods/跟进.md` must pass.
+        self.assertEqual(
+            check_no_host_or_model_binding("run `loop follow cursor --expected-cursor abc` and read `git_cursor`"),
+            [],
+        )
+
+        bad_samples = (
+            "## Platform Adaptation\nRead references/codex-tools.md",
+            "## Models\n- reviewer: `opus`",
+            "## Reasoning effort\nUse `gpt-5` or `gemini-2.5-pro` or `deepseek-r1`",
+            "Run `delegate_task` or `spawn_agent` or `Agent tool` with `subagent_type`",
+            "Edit `pstack-models.md` or run `setup-pstack` in Claude Code",
+            "On Cursor IDE or Codex or Antigravity or OpenCode or T3 Code",
+            "Run `node skills/reflect/scripts/find-transcript.mjs`",
+            "Call `AskUserQuestion` or `TodoWrite` or `TaskCreate`",
+            "Use `sonnet`, `haiku`, `fable`, or `o3`",
+        )
+        for sample in bad_samples:
+            with self.subTest(sample=sample):
+                errs = check_no_host_or_model_binding(sample, label="sample")
+                self.assertTrue(errs, f"Expected violation for: {sample!r}")
+
+    def test_validator_catches_dangling_links_mjs_missing_license_and_line_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            tmp_methods = tmp_root / "methods"
+            tmp_skills = tmp_root / "skills"
+            shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+            shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+
+            # Baseline copied tree is valid.
+            self.assertTrue(validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills).ok)
+
+            # Inject real violations across each category and prove every single one fails.
+            (tmp_skills / "LICENSE-thermos").write_text("MIT License\nNo copyright line\n", encoding="utf-8")
+            (tmp_skills / "how" / "SKILL.md").write_text(
+                "---\nname: how\n---\nSee [broken](../missing/SKILL.md) and scripts/find-transcript.mjs and `unslop`.\n",
+                encoding="utf-8",
+            )
+            (tmp_skills / "reflect" / "bad.mjs").write_text("console.log(1)\n", encoding="utf-8")
+            (tmp_methods / "裁决.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(35)), encoding="utf-8")
+            (tmp_methods / "需求承接.md").write_text("# 需求承接\n- 用 `loop-help` 和 `how`\n", encoding="utf-8")
+
+            report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
+            self.assertFalse(report.ok)
+            joined = "\n".join(report.errors)
+            self.assertIn("LICENSE-thermos", joined)
+            self.assertIn("悬空相对链接", joined)
+            self.assertIn(".mjs", joined)
+            self.assertIn("unslop", joined)
+            self.assertIn("methods/裁决.md 超出行数上限", joined)
+            self.assertIn("skills/loop-help/SKILL.md", joined)
+
+
+class TestWheelPackagingIncludesSkillsAndMethods(unittest.TestCase):
+    def test_pyproject_and_wheel_manifest_include_all_methods_skills_and_licenses(self) -> None:
+        data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        packages = data["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
+        self.assertIn("src/xxn_lite_loop", packages)
+
+        uv_bin = shutil.which("uv")
+        if uv_bin is None:
+            self.skipTest("uv binary not on PATH")
+
+        with tempfile.TemporaryDirectory() as out_dir:
+            proc = subprocess.run(
+                [uv_bin, "build", "--wheel", "--offline", "--out-dir", out_dir],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                self.fail(f"uv build --wheel --offline failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
+            wheels = list(Path(out_dir).glob("*.whl"))
+            self.assertEqual(len(wheels), 1, f"Expected 1 wheel in {out_dir}, got {wheels}")
+            with zipfile.ZipFile(wheels[0]) as zf:
+                names = set(zf.namelist())
+
+        for fname in EXPECTED_METHOD_FILES:
+            self.assertIn(f"xxn_lite_loop/methods/{fname}", names)
+        for fname in LICENSE_ATTRIBUTION_FILES:
+            self.assertIn(f"xxn_lite_loop/skills/{fname}", names)
+        for skill in BUNDLED_MIT_SKILLS:
+            self.assertIn(f"xxn_lite_loop/skills/{skill}/SKILL.md", names)
+        self.assertIn(
+            "xxn_lite_loop/skills/create-verification-skill/references/feature-map-example/README.md",
+            names,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
