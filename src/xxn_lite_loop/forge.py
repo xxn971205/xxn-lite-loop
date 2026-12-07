@@ -299,6 +299,17 @@ class Forge(Protocol):
         branch: str | None = None,
     ) -> dict[str, Any] | None: ...
 
+    def inspect_baseline_integrity(
+        self,
+        repo: str,
+        baseline_branch: str,
+        *,
+        anchor_sha: str | None = None,
+        expected_commits: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Read-only baseline integrity check from immutable `anchor_sha...baseline_branch`."""
+        ...
+
 
 @dataclass(frozen=True)
 class HostSessionSnapshot:

@@ -146,8 +146,9 @@ def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "repo": repo, "pr": format_issue_ref(repo, number),
         "head": str(head_obj.get("sha") or ""), "head_branch": str(head_obj.get("ref") or ""),
-        "base_branch": str(base_obj.get("ref") or ""),
+        "base_branch": str(base_obj.get("ref") or ""), "base_sha": str(base_obj.get("sha") or "") or None,
         "state": state, "merged": merged, "merged_at": raw.get("merged_at") if merged else None,
+        "merge_commit_sha": str(raw.get("merge_commit_sha") or "") or None,
         "conflict": conflict, "draft": bool(raw.get("draft")), "altered": False,
         "auto_merge": raw.get("auto_merge") is not None, "queued": False,
         "url": str(raw.get("html_url") or raw.get("url") or ""),
@@ -958,3 +959,12 @@ class GitHubForge:
             return None
         pr = self.get_pr(issue_ref, from_ua_key, repo=repo, branch=branch)
         return pr if (isinstance(pr, dict) and not pr.get("error") and pr.get("state") == "open") else None
+
+    def inspect_baseline_integrity(
+        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None, expected_commits: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_github_baseline_integrity
+        return inspect_github_baseline_integrity(
+            self._client, repo, baseline_branch, anchor_sha=anchor_sha,
+            expected_commits=expected_commits, max_pages=self._max_pages,
+        )

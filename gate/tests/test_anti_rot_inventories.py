@@ -37,6 +37,7 @@ from xxn_lite_loop import (  # noqa: E402
     forge_github,
     forge_gitlab,
     guard,
+    host_sessions,
     loop,
     schema,
     store,
@@ -857,7 +858,7 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
 
 
 class TestForgeProtocolSignatureInventory(unittest.TestCase):
-    """Inventory 4: `Forge` (14 methods + attr) & `HostSessionStore` (5 methods) signature parity."""
+    """Inventory 4: `Forge` (15 methods + attr) & `HostSessionStore` (5 methods) signature parity."""
 
     EXPECTED_FORGE_IMPLEMENTATIONS: tuple[type[Any], ...] = (
         store.FakeForge,
@@ -868,6 +869,7 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
     EXPECTED_HOST_SESSION_STORE_IMPLEMENTATIONS: tuple[type[Any], ...] = (
         store.FakeForge,
         forge.UnavailableHostSessionStore,
+        host_sessions.FileHostSessionStore,
     )
 
     # Sole compatibility signature whitelist: FakeForge.add_comment keeps optional positional
@@ -935,7 +937,7 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
 
     def test_forge_protocol_methods_and_attributes_parity(self) -> None:
         proto_methods = self._protocol_methods(forge.Forge)
-        self.assertGreaterEqual(len(proto_methods), 14, "Forge Protocol method inventory unexpectedly shrank")
+        self.assertGreaterEqual(len(proto_methods), 15, "Forge Protocol method inventory unexpectedly shrank")
         proto_attrs = sorted(name for name in forge.Forge.__annotations__ if not name.startswith("_"))
         self.assertEqual(proto_attrs, ["self_hydrated_prs"])
 

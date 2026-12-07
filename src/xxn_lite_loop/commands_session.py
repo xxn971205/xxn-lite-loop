@@ -92,6 +92,9 @@ def cmd_brief(
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
+    from .host_sessions import require_full_scheduling_host_store
+
+    require_full_scheduling_host_store(hstore, command="brief")
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
@@ -404,6 +407,7 @@ def cmd_close(
             if act["type"] == "收尾步骤":
                 step = act["step"]
                 issue = forge.get_issue(issue_ref)
+                is_mark_ended = step == "label_done" or act.get("label_add") == "loop:已结束"
                 report_step = reconcile_issue(
                     issue,
                     owner,
@@ -411,8 +415,13 @@ def cmd_close(
                     forge=forge,
                     config=config,
                     intent_store=intent_store,
+                    host_store=hstore,
                     check_body=True,
-                    check_host=False,
+                    check_host=is_mark_ended,
+                    fail_on_host_unavailable=is_mark_ended,
+                    check_baseline=True,
+                    check_worktrees=True,
+                    require_all_worktrees_cleaned=is_mark_ended,
                 )
                 if not report_step.ok:
                     bell_res = _record_reconcile_mismatch_bell(
@@ -573,6 +582,9 @@ def cmd_stop(
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
+    from .host_sessions import require_full_scheduling_host_store
+
+    require_full_scheduling_host_store(hstore, command="brief")
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()

@@ -3,19 +3,28 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from collections.abc import Sequence
+import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .action_recheck import query_host_sessions_for_eval
+from .baseline_integrity import (
+    BaselineAnchorStore,
+    evaluate_issue_baseline_integrity,
+)
 from .engine import (
     FoldedIssue,
     _host_contradictions_for_issue,
     _host_running_briefs_for_issue,
     fold_issue,
     is_mainline_unit,
+    is_unit_done,
+    issue_lifecycle,
 )
 from .forge import is_owned_loop_issue
+from .paths import active_loop_home, encode_repo_path, encode_unit_dir_segment
 from .receipt_intent import ReceiptIntentStore, TrustedInflightInfo, evaluate_trusted_inflight
 from .write_log import (
     WriteLogStore,
@@ -30,8 +39,150 @@ __all__ = [
     "ReconcileReport",
     "cmd_reconcile",
     "commit_pending_duplicates",
+    "evaluate_issue_worktrees",
+    "is_real_git_worktree",
     "reconcile_issue",
 ]
+
+
+def is_real_git_worktree(path: Path) -> bool:
+    """Return True ONLY when `path` is an existing directory containing a real `.git` file or directory."""
+    try:
+        return path.is_dir() and (path / ".git").exists()
+    except OSError:
+        return False
+
+
+def _resolve_brief_path(raw: str, *, base_home: Path) -> Path:
+    text = raw.strip()
+    if text == "~/.xxn-loop" or text.startswith("~/.xxn-loop/") or text.startswith("~/.xxn-loop\\"):
+        rel = text[len("~/.xxn-loop") :].lstrip("/\\")
+        return base_home / rel if rel else base_home
+    return Path(os.path.expanduser(text))
+
+
+def _extract_workdir_paths(raw_workdir: Any, *, base_home: Path) -> list[Path]:
+    paths: list[Path] = []
+    if isinstance(raw_workdir, str) and raw_workdir.strip():
+        paths.append(_resolve_brief_path(raw_workdir, base_home=base_home))
+    elif isinstance(raw_workdir, Mapping):
+        for val in raw_workdir.values():
+            if isinstance(val, str) and val.strip():
+                paths.append(_resolve_brief_path(val, base_home=base_home))
+    return paths
+
+
+def _attempt_worktree_should_be_cleaned(
+    folded: FoldedIssue, unit_id: str, att_num: int, *, require_all_cleaned: bool
+) -> tuple[bool, str]:
+    """Protect handover transition (stopped latest attempt of unfinished unit) while flagging stale worktrees."""
+    if require_all_cleaned:
+        return True, f"收尾打 loop:已结束前所有单元 worktree 必须清理（残留 {unit_id}#{att_num}）"
+    lifecycle = issue_lifecycle(folded)
+    if lifecycle == "已结束":
+        return True, f"需求已结束，单元 {unit_id}#{att_num} 临时 worktree 未清理"
+    attempts_map = folded.unit_attempts.get(unit_id) or {}
+    att = attempts_map.get(att_num)
+    if att is None:
+        return True, f"未知或已失效单元尝试 {unit_id}#{att_num} 存在残留 worktree"
+    if att.first_idx <= folded.cutoff_for(unit_id):
+        return True, f"单元 {unit_id}#{att_num} 已被 redo 作废，残留 worktree 未清理"
+    if any(other_n > att_num for other_n in attempts_map):
+        return True, f"单元 {unit_id} 已开启更新尝试，旧尝试 #{att_num} 残留 worktree 未清理"
+    if is_unit_done(folded, unit_id):
+        return True, f"单元 {unit_id} 已完成，尝试 #{att_num} 残留 worktree 未清理"
+    if lifecycle in {"收尾中", "复盘中"} and unit_id != "6":
+        return True, f"需求已进入{lifecycle}，单元 {unit_id}#{att_num} 残留 worktree 未清理"
+    return False, ""
+
+
+def _iter_git_worktree_dirs_under(root_dir: Path) -> list[Path]:
+    if is_real_git_worktree(root_dir):
+        return [root_dir]
+    if not root_dir.is_dir():
+        return []
+    try:
+        children = sorted(root_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    return [child for child in children if is_real_git_worktree(child)]
+
+
+def evaluate_issue_worktrees(
+    issue: Mapping[str, Any],
+    folded: FoldedIssue,
+    *,
+    loop_home: Path | None = None,
+    require_all_cleaned: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Pure read-only Check #5: detect leftover real `.git` worktrees across brief.workdir and `<loop_home>/work/`."""
+    mismatches: list[dict[str, Any]] = []
+    checked_paths: set[str] = set()
+    base_home = Path(loop_home) if loop_home is not None else Path(active_loop_home())
+    allowed_active_paths: set[str] = set()
+    candidates: list[tuple[str, int, Path, str]] = []
+
+    for unit_id, attempts_map in sorted(folded.unit_attempts.items()):
+        for att_num, att in sorted(attempts_map.items()):
+            if att.brief is None:
+                continue
+            must_clean, reason = _attempt_worktree_should_be_cleaned(
+                folded, unit_id, att_num, require_all_cleaned=require_all_cleaned
+            )
+            for raw_p in _extract_workdir_paths(att.brief.get("workdir"), base_home=base_home):
+                for wt_dir in _iter_git_worktree_dirs_under(raw_p):
+                    norm = os.path.normcase(os.path.realpath(str(wt_dir)))
+                    if not must_clean:
+                        allowed_active_paths.add(norm)
+                    else:
+                        candidates.append((unit_id, att_num, wt_dir, reason))
+
+    for unit_id, att_num, wt_dir, reason in candidates:
+        norm = os.path.normcase(os.path.realpath(str(wt_dir)))
+        if norm in allowed_active_paths or norm in checked_paths:
+            continue
+        checked_paths.add(norm)
+        mismatches.append(
+            {"category": "worktrees", "target": f"brief:{unit_id}#{att_num}", "path": str(wt_dir), "reason": f"{reason}（路径：{wt_dir}）"}
+        )
+
+    issue_work_dir = base_home / "work" / f"{encode_repo_path(str(issue.get('repo') or ''))}-{issue.get('number')}"
+    encoded_unit_map = {encode_unit_dir_segment(u): u for u in folded.unit_attempts}
+    if issue_work_dir.is_dir():
+        try:
+            entries = sorted(issue_work_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            dir_name = entry.name
+            if "#" in dir_name:
+                u_raw, a_part = dir_name.rsplit("#", 1)
+                att_int = int(a_part) if a_part.isdigit() else None
+                u_part = encoded_unit_map.get(u_raw, u_raw)
+            else:
+                u_part, att_int = encoded_unit_map.get(dir_name, dir_name), None
+            if att_int is not None and u_part in folded.unit_attempts and att_int in folded.unit_attempts[u_part]:
+                must_clean, reason = _attempt_worktree_should_be_cleaned(
+                    folded, u_part, att_int, require_all_cleaned=require_all_cleaned
+                )
+            else:
+                must_clean, reason = True, f"存在孤立或未登记的临时 worktree 目录 {dir_name}"
+            if not must_clean:
+                for wt_dir in _iter_git_worktree_dirs_under(entry):
+                    allowed_active_paths.add(os.path.normcase(os.path.realpath(str(wt_dir))))
+                continue
+            for wt_dir in _iter_git_worktree_dirs_under(entry):
+                norm = os.path.normcase(os.path.realpath(str(wt_dir)))
+                if norm in allowed_active_paths or norm in checked_paths:
+                    continue
+                checked_paths.add(norm)
+                mismatches.append(
+                    {"category": "worktrees", "target": f"worktree:{dir_name}", "path": str(wt_dir), "reason": f"{reason}（路径：{wt_dir}）"}
+                )
+
+    return ("fail" if mismatches else "pass"), mismatches
 
 
 @dataclass(frozen=True)
@@ -65,9 +216,16 @@ def reconcile_issue_with_state(
     config: dict[str, Any] | None = None,
     intent_store: ReceiptIntentStore | None = None,
     host_sessions: dict[str, Any] | None = None,
+    host_store: Any | None = None,
     check_body: bool = True,
     check_host: bool = False,
+    fail_on_host_unavailable: bool = False,
+    check_baseline: bool | None = None,
+    check_worktrees: bool = True,
+    require_all_worktrees_cleaned: bool = False,
     fallback_dir: Path | None = None,
+    loop_home: Path | None = None,
+    anchor_store: BaselineAnchorStore | None = None,
     write_log_entries: list[dict[str, Any]] | None = None,
     verified_dup_cids: set[int] | None = None,
 ) -> tuple[ReconcileReport, FoldedIssue, set[int]]:
@@ -157,28 +315,74 @@ def reconcile_issue_with_state(
                 )
 
     host_check = "skipped"
-    if check_host and host_sessions is not None:
-        host_check = "pass"
-        host_running = _host_running_briefs_for_issue(folded, host_sessions)
-        running_mainline = [fq for fq, h_u, _ in host_running if is_mainline_unit(h_u)]
-        if len(running_mainline) > 1:
-            host_check = "fail"
-            mismatches.append(
-                {
-                    "category": "host_contradiction",
-                    "target": "host",
-                    "reason": f"宿主同时运行多条主线会话：{running_mainline}",
-                }
-            )
-        for c_u, c_a, c_msg in _host_contradictions_for_issue(folded, host_sessions):
-            host_check = "fail"
-            mismatches.append(
-                {
-                    "category": "host_contradiction",
-                    "target": f"brief:{c_u}#{c_a}",
-                    "reason": c_msg,
-                }
-            )
+    if check_host:
+        eff_host_sessions = host_sessions
+        host_unavail_error = ""
+        if eff_host_sessions is None:
+            resolved_hstore = host_store if host_store is not None else forge
+            if resolved_hstore is not None and hasattr(resolved_hstore, "query_sessions"):
+                snap = resolved_hstore.query_sessions()
+                if snap.trusted:
+                    eff_host_sessions = dict(snap.sessions)
+                else:
+                    host_unavail_error = str(snap.error or "宿主会话快照不可信或不可用（H6 fail-closed）")
+            else:
+                host_unavail_error = "未提供可信宿主会话快照（H6 fail-closed）"
+        if eff_host_sessions is None:
+            host_check = "unavailable"
+            if fail_on_host_unavailable:
+                mismatches.append(
+                    {
+                        "category": "host_contradiction",
+                        "target": "host",
+                        "reason": host_unavail_error or "宿主会话快照不可用（H6 fail-closed）",
+                    }
+                )
+        else:
+            host_check = "pass"
+            host_running = _host_running_briefs_for_issue(folded, eff_host_sessions)
+            running_mainline = [fq for fq, h_u, _ in host_running if is_mainline_unit(h_u)]
+            if len(running_mainline) > 1:
+                host_check = "fail"
+                mismatches.append(
+                    {
+                        "category": "host_contradiction",
+                        "target": "host",
+                        "reason": f"宿主同时运行多条主线会话：{running_mainline}",
+                    }
+                )
+            for c_u, c_a, c_msg in _host_contradictions_for_issue(folded, eff_host_sessions):
+                host_check = "fail"
+                mismatches.append(
+                    {
+                        "category": "host_contradiction",
+                        "target": f"brief:{c_u}#{c_a}",
+                        "reason": c_msg,
+                    }
+                )
+
+    resolved_fb = _resolve_fallback_dir(wl_store, forge=forge, fallback_dir=fallback_dir)
+    baseline_check = "skipped"
+    run_baseline = (forge is not None) if check_baseline is None else bool(check_baseline)
+    if run_baseline:
+        baseline_check, bl_mismatches = evaluate_issue_baseline_integrity(
+            issue,
+            folded,
+            forge=forge,
+            fallback_dir=resolved_fb,
+            anchor_store=anchor_store,
+        )
+        mismatches.extend(bl_mismatches)
+
+    worktrees_check = "skipped"
+    if check_worktrees:
+        worktrees_check, wt_mismatches = evaluate_issue_worktrees(
+            issue,
+            folded,
+            loop_home=loop_home,
+            require_all_cleaned=require_all_worktrees_cleaned,
+        )
+        mismatches.extend(wt_mismatches)
 
     snapshot_max_comment_id = max(
         (
@@ -192,8 +396,8 @@ def reconcile_issue_with_state(
         "write_log": "fail" if write_log_failed else "pass",
         "body_hash": body_check,
         "host_contradiction": host_check,
-        "baseline_commits": "skipped",
-        "worktrees": "skipped",
+        "baseline_commits": baseline_check,
+        "worktrees": worktrees_check,
     }
     report = ReconcileReport(
         issue=issue_ref,
@@ -215,9 +419,16 @@ def reconcile_issue(
     config: dict[str, Any] | None = None,
     intent_store: ReceiptIntentStore | None = None,
     host_sessions: dict[str, Any] | None = None,
+    host_store: Any | None = None,
     check_body: bool = True,
     check_host: bool = False,
+    fail_on_host_unavailable: bool = False,
+    check_baseline: bool | None = None,
+    check_worktrees: bool = True,
+    require_all_worktrees_cleaned: bool = False,
     fallback_dir: Path | None = None,
+    loop_home: Path | None = None,
+    anchor_store: BaselineAnchorStore | None = None,
     write_log_entries: list[dict[str, Any]] | None = None,
 ) -> ReconcileReport:
     """Pure read-only reconciliation for a single issue (NEVER writes to disk or Git)."""
@@ -229,9 +440,16 @@ def reconcile_issue(
         config=config,
         intent_store=intent_store,
         host_sessions=host_sessions,
+        host_store=host_store,
         check_body=check_body,
         check_host=check_host,
+        fail_on_host_unavailable=fail_on_host_unavailable,
+        check_baseline=check_baseline,
+        check_worktrees=check_worktrees,
+        require_all_worktrees_cleaned=require_all_worktrees_cleaned,
         fallback_dir=fallback_dir,
+        loop_home=loop_home,
+        anchor_store=anchor_store,
         write_log_entries=write_log_entries,
     )
     return report
@@ -313,12 +531,17 @@ def cmd_reconcile(
     config: dict[str, Any],
     *,
     write_log: WriteLogStore | None = None,
+    host_store: Any | None = None,
 ) -> int:
     """Pure read-only diagnostic CLI `loop reconcile [--issue <repo>#<number>]` (zero disk/Git writes)."""
     owner = config["owner"]
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_store.verify_writable()
     intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+    hstore = host_store if host_store is not None else forge
+    if hstore is not forge and hasattr(hstore, "refresh"):
+        hstore.refresh()
+    host_sessions = query_host_sessions_for_eval(hstore)
 
     has_ro_flag = hasattr(forge, "read_only")
     prev_ro = getattr(forge, "read_only", False) if has_ro_flag else False
@@ -350,8 +573,13 @@ def cmd_reconcile(
                 forge=forge,
                 config=config,
                 intent_store=intent_store,
+                host_sessions=host_sessions,
+                host_store=hstore,
                 check_body=True,
-                check_host=False,
+                check_host=True,
+                fail_on_host_unavailable=True,
+                check_baseline=True,
+                check_worktrees=True,
             )
             for iss in targets
         ]

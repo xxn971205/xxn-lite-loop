@@ -8,20 +8,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Sequence
 
 from .forge import (
-    AMBIGUOUS_PR_ERROR,
-    ClosePrResult,
-    ForgeAuthError,
-    ForgeAuthorMismatchError,
-    ForgeConflictError,
-    ForgeError,
-    ForgeNetworkError,
-    ForgeNotFoundError,
-    ForgeRateLimitError,
-    HostSessionSnapshot,
-    MergeResult,
-    MergeStatus,
-    extract_pr_repo,
-    pr_identity,
+    AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
+    ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
+    ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
+    extract_pr_repo, pr_identity,
 )
 from .forge_http import is_loop_label
 
@@ -128,6 +118,8 @@ def _build_pr_entry(
     error: str | None = None,
     detail: str | None = None,
     merge_base_override: str | None = None,
+    merge_commit_sha: str | None = None,
+    squash_commit_sha: str | None = None,
     flags: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
@@ -141,7 +133,10 @@ def _build_pr_entry(
     }
     if required_ci is not None:
         entry["required_ci"] = dict(required_ci)
-    for opt_k, opt_v in (("ci", ci), ("error", error), ("detail", detail), ("merge_base_override", merge_base_override)):
+    for opt_k, opt_v in (
+        ("ci", ci), ("error", error), ("detail", detail), ("merge_base_override", merge_base_override),
+        ("merge_commit_sha", merge_commit_sha), ("squash_commit_sha", squash_commit_sha),
+    ):
         if opt_v is not None:
             entry[opt_k] = opt_v
     for flag_name in _OPTIONAL_PR_FLAGS:
@@ -897,6 +892,14 @@ class FakeForge:
                 return False, "CI 不过", f"{resolved_pr_id} CI 检查未通过（ci={ci_val!r}）"
             return True, None, ""
         return False, "缺必需的 CI 结果", f"{resolved_pr_id} 未上报任何必需的 CI 检查结果"
+
+    def inspect_baseline_integrity(
+        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None, expected_commits: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_fake_baseline_integrity
+        return inspect_fake_baseline_integrity(
+            self.data, repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits
+        )
 
     # ------------------------------------------------------------------
     # Host Session State (HostSessionStore Protocol: H6 & H9)
