@@ -14,14 +14,7 @@ class ValidationError(ValueError):
     """Raised when a record, template, or design document violates 5.1/5.3/5.8 constraints."""
 
 
-REQUIRED_DESIGN_SECTIONS: tuple[str, ...] = (
-    "需求目标",
-    "范围",
-    "验收标准",
-    "测试期望",
-    "阶段拆分",
-    "涉及仓库",
-)
+REQUIRED_DESIGN_SECTIONS: tuple[str, ...] = ("需求目标", "范围", "验收标准", "测试期望", "阶段拆分", "涉及仓库")
 
 TEMPLATES_REPO_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -73,9 +66,10 @@ _PLACEHOLDER_RE = re.compile(
 _TEMPLATE_PLACEHOLDER_SENTENCES: frozenset[str] = frozenset({
     "一句话说明本需求要解决什么问题、面向谁使用以及核心价值。", "明确列出本次纳入交付的核心改动与能力",
     "明确列出本次不包含的范围与边界，防止蔓延", "写出可客观验证的第一条业务或技术验收标准",
-    "核心主路径", "执行关键操作或输入典型数据", "输出符合预期且无报错",
-    "完成核心实现与自测", "单测通过、独立评审无阻塞",
+    "执行关键操作或输入典型数据", "输出符合预期且无报错",
 })
+_TEMPLATE_TE_EXAMPLE = ("核心主路径", "执行关键操作或输入典型数据", "输出符合预期且无报错")
+_TEMPLATE_STAGE_EXAMPLE = ("完成核心实现与自测", "单测通过、独立评审无阻塞")
 _TE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "编号": ("编号", "id", "te"), "场景": ("场景", "测试场景", "scenario"),
     "输入或步骤": ("输入或步骤", "输入", "步骤", "前置条件", "input", "steps"),
@@ -99,13 +93,7 @@ _FORBIDDEN_HOST_TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("invoke_subagent", re.compile(r"\binvoke_subagent\b", re.IGNORECASE)),
     ("pstack-t3", re.compile(r"\bpstack-t3\b", re.IGNORECASE)),
     ("acp-mcp-call", re.compile(r"\bacp-mcp-call\b", re.IGNORECASE)),
-    (
-        "宿主调用对照表",
-        re.compile(
-            r"宿主调用对照表|(?:claude\s+code|codex|t3(?:\s+code)?|antigravity)\s*(?:调用对照|工具对照|api\s*对照)",
-            re.IGNORECASE,
-        ),
-    ),
+    ("宿主调用对照表", re.compile(r"宿主调用对照表|(?:claude\s+code|codex|t3(?:\s+code)?|antigravity)\s*(?:调用对照|工具对照|api\s*对照)", re.IGNORECASE)),
 )
 
 _TE_LABELS: tuple[str, ...] = (
@@ -301,23 +289,27 @@ def _is_placeholder(text: str, *, allow_template_placeholders: bool = False) -> 
     return not allow_template_placeholders and cleaned in _TEMPLATE_PLACEHOLDER_SENTENCES
 
 
-def _map_pipe_columns(cells: list[str], aliases: dict[str, tuple[str, ...]], default_order: tuple[str, ...]) -> dict[str, int]:
+def _map_pipe_columns(
+    cells: list[str], aliases: dict[str, tuple[str, ...]], default_order: tuple[str, ...], section_name: str
+) -> tuple[dict[str, int], str | None]:
     default_map = {name: i for i, name in enumerate(default_order)}
     if len(cells) != len(default_order):
-        return default_map
+        return default_map, f"「{section_name}」表头必须为 {len(default_order)} 列（{'/'.join(default_order)}），收到 {len(cells)} 列"
     matched: dict[str, int] = {}
-    used: set[int] = set()
     for idx, raw in enumerate(cells):
         norm = re.sub(r"[\s*_`~：:]+", "", raw).lower()
-        for role, keys in aliases.items():
-            if role not in matched and norm in keys:
-                matched[role], _ = idx, used.add(idx)
-                break
+        role = next((r for r, keys in aliases.items() if norm in keys), None)
+        if role is None:
+            continue
+        if role in matched:
+            return default_map, f"「{section_name}」表头存在重复语义列「{role}」（{raw}）"
+        matched[role] = idx
     if not matched:
-        return default_map
-    for r, i in zip((r for r in default_order if r not in matched), (i for i in range(len(default_order)) if i not in used)):
-        matched[r] = i
-    return matched
+        return default_map, None
+    if len(matched) < len(default_order):
+        miss = [r for r in default_order if r not in matched]
+        return default_map, f"「{section_name}」表头缺少或无法识别必需列：{miss}"
+    return matched, None
 
 
 def _is_pipe_table_line(raw_line: str) -> bool:
@@ -574,7 +566,10 @@ def validate_design_doc(
                 first_has_te = bool(_TE_ID_RE.search(cells[0])) if cells else False
                 if not first_has_te and not seen_pipe_header:
                     seen_pipe_header = True
-                    te_col_map = _map_pipe_columns(cells, _TE_HEADER_ALIASES, te_default_cols)
+                    te_col_map, hdr_err = _map_pipe_columns(cells, _TE_HEADER_ALIASES, te_default_cols, "测试期望")
+                    if hdr_err:
+                        te_ok = False
+                        errors.append(hdr_err)
                     continue
                 if len(cells) != 6:
                     te_ok = False
@@ -590,6 +585,9 @@ def validate_design_doc(
                     continue
                 te_id = f"TE-{m_te.group(1)}"
                 te_ids_all.append(te_id)
+                if not allow_template_placeholders and (cells[te_col_map["场景"]], cells[te_col_map["输入或步骤"]], cells[te_col_map["期望结果"]]) == _TEMPLATE_TE_EXAMPLE:
+                    te_ok = False
+                    errors.append(f"测试期望 {te_id} 仍为模板示例占位内容，请替换为具体测试期望")
                 for col_name in te_default_cols:
                     idx_c = te_col_map[col_name]
                     if not cells[idx_c] or _is_ph(cells[idx_c]):
@@ -696,7 +694,10 @@ def validate_design_doc(
                 first_has_s = bool(_STAGE_ID_RE.search(cells[0])) if cells else False
                 if not first_has_s and not seen_s_header:
                     seen_s_header = True
-                    s_col_map = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_default_cols)
+                    s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_default_cols, "阶段拆分")
+                    if hdr_err:
+                        stage_ok = False
+                        errors.append(hdr_err)
                     continue
                 if len(cells) != 4:
                     stage_ok = False
@@ -712,6 +713,9 @@ def validate_design_doc(
                     continue
                 sid = f"S-{m_s.group(1)}"
                 stage_ids_all.append(sid)
+                if not allow_template_placeholders and (cells[s_col_map["任务"]], cells[s_col_map["完成判定"]]) == _TEMPLATE_STAGE_EXAMPLE:
+                    stage_ok = False
+                    errors.append(f"阶段拆分 {sid} 仍为模板示例占位内容，请替换为具体任务与完成判定")
                 for col_name in s_default_cols:
                     idx_c = s_col_map[col_name]
                     if not cells[idx_c] or _is_ph(cells[idx_c]):
@@ -800,16 +804,10 @@ def validate_design_doc(
         missing.append("涉及仓库")
 
     return DesignValidationReport(
-        ok=len(missing) == 0 and len(errors) == 0,
-        missing=missing,
-        errors=errors,
-        ac_ids=unique_ac_ids,
-        te_ids=list(dict.fromkeys(te_ids_all)),
-        uncovered_acs=uncovered_acs,
-        unknown_ac_refs=unknown_ac_refs,
-        stage_ids=list(dict.fromkeys(stage_ids_all)),
-        repos=extracted_repos,
-        missing_repos=missing_repos,
+        ok=not missing and not errors, missing=missing, errors=errors,
+        ac_ids=unique_ac_ids, te_ids=list(dict.fromkeys(te_ids_all)),
+        uncovered_acs=uncovered_acs, unknown_ac_refs=unknown_ac_refs,
+        stage_ids=list(dict.fromkeys(stage_ids_all)), repos=extracted_repos, missing_repos=missing_repos,
     )
 
 

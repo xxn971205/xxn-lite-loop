@@ -185,15 +185,21 @@ def scenario_r2_a8_premerge_confirm(h: Harness) -> None:
     )
 
     fb = h.execute_action(h.next(iss)["actions"][0])
+    assert fb["key"] == "brief:3.修-B1#1", fb
     assert "PR 可合" in fb["done_when"] and "已合进基线" not in fb["done_when"], fb["done_when"]
 
     # Repair session submits ONLY receipt(完成) with fixes (no problem record, no self-merge!)
     h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
     h.ensure_pr(iss, "3.修-B1#1")
 
-    # B9 asks 合并进基线:<head8> BEFORE merge
+    # B9 asks 合并进基线:<head8> BEFORE merge (covers A8 single-action + B1b topic check)
     out_ask = h.next(iss)
-    assert out_ask["actions"][0]["ask_key"].startswith(f"{iss}:ask:合并进基线:3.修-B1#1:"), out_ask
+    assert (
+        len(out_ask["actions"]) == 1
+        and out_ask["actions"][0]["type"] == "记待您确认并敲搭档"
+        and out_ask["actions"][0]["topic"] == "合并进基线"
+        and out_ask["actions"][0]["ask_key"].startswith(f"{iss}:ask:合并进基线:3.修-B1#1:")
+    ), out_ask
     ak = h.execute_action(out_ask["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
 

@@ -95,7 +95,7 @@ class TestMigratedMicroScenarios(unittest.TestCase):
         )
         self.assertIsNotNone(err)
 
-        # End-to-end record_entry check from stage 4 workdir
+        # End-to-end record_entry check from stage 4 workdir with a valid brief:4#1 in the ledger
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "loop-home"
@@ -107,13 +107,21 @@ class TestMigratedMicroScenarios(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
                 b4_dir = Path(default_workdir(iss, "4", 1))
                 b4_dir.mkdir(parents=True, exist_ok=True)
+                brief4 = {
+                    "v": 1, "kind": "brief", "key": "brief:4#1", "by": "调度", "stage": "4", "attempt": 1,
+                    "refs": [], "title": "环境验证", "session": "阶段", "done_when": ["验证通过"],
+                    "workdir": str(b4_dir), "at": "2026-01-01T00:00:00Z",
+                }
+                c_b4 = forge.add_comment(iss["ref"], "alice", render_record_comment("Probe1b", brief4, "阶段4简报"))
+                wl.append(iss["ref"], c_b4, brief4)
                 for bad_stage in ("2", "1"):
-                    with self.assertRaises(ValidationError):
+                    with self.assertRaises(ValidationError) as ctx:
                         record_entry(
                             forge, cfg, iss["ref"], "design",
                             {"key": "design:v1", "stage": bad_stage, "version": 1, "hash": "a" * 8, "origin": "x", "missing": []},
                             "非法跨单元设计", cwd=str(b4_dir), write_log=wl,
                         )
+                    self.assertIn("必须等于工作目录所属单元（I5 R4-N10）", str(ctx.exception))
 
 
 class TestPr3CliAndAiFrictionFixes(unittest.TestCase):
@@ -245,6 +253,66 @@ class TestPr3CliAndAiFrictionFixes(unittest.TestCase):
         self.assertEqual(rep.ac_ids, ["AC-1"])
         self.assertEqual(rep.te_ids, ["TE-1"])
 
+        # Real design using generic phrases ("核心主路径", "单测通过、独立评审无阻塞") with concrete steps MUST pass
+        real_with_generic_phrases = """# CSV 导出
+
+## 需求目标
+支持门店按日期导出 UTF-8 CSV 账单。
+
+## 范围
+### 做
+- 新增 CSV 导出接口与脱敏列过滤
+
+### 不做
+- 本期不支持异步邮件推送
+
+## 验收标准
+- AC-1 导出接口返回带 UTF-8 BOM 的合法 CSV 文件
+
+## 测试期望
+| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 AC |
+| --- | --- | --- | --- | --- | --- |
+| TE-1 | 核心主路径 | 选择门店 A 与 12-01 点击导出 | 返回 200 且首字节为 UTF-8 BOM | 集成测试 | AC-1 |
+
+## 阶段拆分
+| 编号 | 任务 | 完成判定 | 仓库 |
+| --- | --- | --- | --- |
+| S-1 | 实现 CSV 导出接口与流式编码 | 单测通过、独立评审无阻塞 | acme/app |
+
+## 涉及仓库
+- 主仓：acme/app
+"""
+        rep_real = validate_design_doc(real_with_generic_phrases, expected_repos=["acme/app"])
+        self.assertTrue(rep_real.ok, rep_real.errors)
+
+        # Duplicate alias headers & wrong-width headers MUST be rejected
+        dup_te_hdr = real_with_generic_phrases.replace(
+            "| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 AC |",
+            "| 编号 | 场景 | 输入或步骤 | 期望结果 | 对应 AC | 覆盖验收 |",
+        ).replace(
+            "| TE-1 | 核心主路径 | 选择门店 A 与 12-01 点击导出 | 返回 200 且首字节为 UTF-8 BOM | 集成测试 | AC-1 |",
+            "| TE-1 | 核心主路径 | 选择门店 A 与 12-01 点击导出 | 返回 200 且首字节为 UTF-8 BOM | AC-1 | 集成测试 |",
+        )
+        rep_dup_te = validate_design_doc(dup_te_hdr, expected_repos=["acme/app"])
+        self.assertFalse(rep_dup_te.ok)
+        self.assertIn("测试期望", rep_dup_te.missing)
+
+        short_te_hdr = real_with_generic_phrases.replace(
+            "| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 AC |",
+            "| 编号 | 场景 | 输入或步骤 | 期望结果 | 对应 AC |",
+        )
+        rep_short_te = validate_design_doc(short_te_hdr, expected_repos=["acme/app"])
+        self.assertFalse(rep_short_te.ok)
+        self.assertIn("测试期望", rep_short_te.missing)
+
+        dup_stage_hdr = real_with_generic_phrases.replace(
+            "| 编号 | 任务 | 完成判定 | 仓库 |",
+            "| 编号 | 任务 | 完成判定 | 判定 |",
+        )
+        rep_dup_stage = validate_design_doc(dup_stage_hdr, expected_repos=["acme/app"])
+        self.assertFalse(rep_dup_stage.ok)
+        self.assertIn("阶段拆分", rep_dup_stage.missing)
+
         # Untouched builtin template must fail default validation across multiple sections, but pass template mode
         tpl = load_template("design")
         rep_untouched = validate_design_doc(tpl["content"])
@@ -334,6 +402,17 @@ class TestPr3CliAndAiFrictionFixes(unittest.TestCase):
         for v in res.violations:
             self.assertIsInstance(v.get("line"), int)
             self.assertGreaterEqual(v["line"], 1)
+
+        # Text-mode `retro redact --check` also displays `L<line>` in stderr output
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sample_file = root / "draft.md"
+            sample_file.write_text(sample, encoding="utf-8")
+            err_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(root / "home")}), redirect_stderr(err_buf):
+                rc = loop_mod.main(["retro", "redact", "--file", str(sample_file), "--check"])
+            self.assertEqual(rc, 2)
+            self.assertIn("L2 [email]", err_buf.getvalue())
 
     def test_missing_config_error_includes_actionable_chinese_guidance(self) -> None:
         """Friction #6: missing config file error keeps legacy prefix and adds actionable Chinese guidance."""

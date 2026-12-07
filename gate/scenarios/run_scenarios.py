@@ -19,9 +19,11 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ from gate.checker.indep_checker import (
     check_after_write,
 )
 from gate.cli_worker import (
+    CliBudgetExceededError,
     RotatingCliWorker,
     get_shared_worker,
     is_cold_spawn_enabled,
@@ -95,27 +98,41 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
 
 DEFAULT_MAX_CLI_CALLS_PER_SCENARIO = 90
 LEGACY_CLI_CALL_CEILINGS: dict[str, int] = {
-    "R5-Patch-P1": 195,
-    "V3-STATUS-1": 130,
-    "V3-B3-1": 120,
+    "R5-Patch-P1": 189,
+    "V3-STATUS-1": 124,
+    "V3-B3-1": 112,
 }
 DEFAULT_SOFT_WARN_MS = 1500.0
 DEFAULT_HARD_FUSE_MS = 8000.0
 LEGACY_HARD_FUSE_MS = 12000.0
+COLD_SPAWN_BUDGET_MULTIPLIER = 3.0
+
+ScenarioBudgetError = CliBudgetExceededError
 
 
-class ScenarioBudgetError(AssertionError):
-    """Raised when a scenario exceeds its deterministic CLI-call or adaptive wall-clock budget."""
-
-
-def resolve_budget_scale() -> float:
+def resolve_budget_scale(*, cold_spawn: bool = False) -> float:
     raw = os.environ.get("LOOP_SCENARIO_BUDGET_SCALE")
-    if raw is None or not raw.strip():
-        return 3.0 if os.name == "nt" else 1.0
-    scale = float(raw)
-    if scale <= 0:
-        raise ValueError(f"LOOP_SCENARIO_BUDGET_SCALE must be > 0, got {raw!r}")
-    return scale
+    if raw is not None and raw.strip():
+        scale = float(raw)
+        if scale <= 0:
+            raise ValueError(f"LOOP_SCENARIO_BUDGET_SCALE must be > 0, got {raw!r}")
+        return scale
+    base = 3.0 if os.name == "nt" else 1.0
+    return base * COLD_SPAWN_BUDGET_MULTIPLIER if cold_spawn else base
+
+
+def resolve_scenario_limits(
+    sid: str,
+    *,
+    budget_scale: float | None = None,
+    cold_spawn: bool = False,
+) -> tuple[int, float, float, float]:
+    """Return `(cli_limit, soft_ms, hard_ms, scale)` for a scenario."""
+    scale = resolve_budget_scale(cold_spawn=cold_spawn) if budget_scale is None else budget_scale
+    cli_limit = LEGACY_CLI_CALL_CEILINGS.get(sid, DEFAULT_MAX_CLI_CALLS_PER_SCENARIO)
+    hard_ms = (LEGACY_HARD_FUSE_MS if sid in LEGACY_CLI_CALL_CEILINGS else DEFAULT_HARD_FUSE_MS) * scale
+    soft_ms = DEFAULT_SOFT_WARN_MS * scale
+    return cli_limit, soft_ms, hard_ms, scale
 
 
 def check_scenario_runtime_budget(
@@ -124,28 +141,103 @@ def check_scenario_runtime_budget(
     cli_calls: int,
     elapsed_ms: float,
     budget_scale: float | None = None,
+    cold_spawn: bool = False,
 ) -> str | None:
     """Enforce Track A (deterministic CLI call hard limit) and Track B (adaptive soft warn / hard fuse)."""
-    scale = resolve_budget_scale() if budget_scale is None else budget_scale
-    cli_limit = LEGACY_CLI_CALL_CEILINGS.get(sid, DEFAULT_MAX_CLI_CALLS_PER_SCENARIO)
+    cli_limit, soft_ms, hard_ms, scale = resolve_scenario_limits(
+        sid, budget_scale=budget_scale, cold_spawn=cold_spawn
+    )
     if cli_calls > cli_limit:
         raise ScenarioBudgetError(
             f"Scenario {sid} exceeded CLI call budget: {cli_calls} > {cli_limit} "
             "(split matrix or push single-rule checks to gate/tests/ unit tests)"
         )
-    hard_ms = (LEGACY_HARD_FUSE_MS if sid in LEGACY_CLI_CALL_CEILINGS else DEFAULT_HARD_FUSE_MS) * scale
     if elapsed_ms > hard_ms:
         raise ScenarioBudgetError(
             f"Scenario {sid} exceeded adaptive wall-clock hard fuse: {elapsed_ms:.1f}ms > {hard_ms:.0f}ms "
             f"(scale={scale:g}, cli_calls={cli_calls})"
         )
-    soft_ms = DEFAULT_SOFT_WARN_MS * scale
     if elapsed_ms > soft_ms:
         return (
             f"[PERF-WARN] {sid}: {elapsed_ms:.1f}ms > soft limit {soft_ms:.0f}ms "
             f"(scale={scale:g}, cli_calls={cli_calls})"
         )
     return None
+
+
+def run_scenario_with_budget(
+    sid: str,
+    fn: Any,
+    h: Harness,
+    *,
+    worker: RotatingCliWorker,
+    budget_scale: float | None = None,
+    cold_spawn: bool = False,
+    max_cli_calls: int | None = None,
+    hard_fuse_ms: float | None = None,
+) -> tuple[float, int, str | None]:
+    """Execute one scenario with live CLI-call enforcement, remaining deadline propagation, and outer interruption."""
+    cli_limit, soft_ms, resolved_hard_ms, scale = resolve_scenario_limits(
+        sid, budget_scale=budget_scale, cold_spawn=cold_spawn
+    )
+    if max_cli_calls is not None:
+        cli_limit = max_cli_calls
+    hard_ms = resolved_hard_ms if hard_fuse_ms is None else hard_fuse_ms
+    hard_s = max(hard_ms / 1000.0, 0.001)
+    deadline = time.monotonic() + hard_s
+
+    use_posix_timer = (
+        hasattr(signal, "SIGALRM")
+        and hasattr(signal, "setitimer")
+        and threading.current_thread() is threading.main_thread()
+    )
+    prev_handler: Any = None
+    watchdog: threading.Timer | None = None
+    t0 = time.perf_counter()
+
+    def _on_alarm(_signum: int, _frame: Any) -> None:
+        raise ScenarioBudgetError(
+            f"Scenario {sid} interrupted by wall-clock hard fuse ({hard_ms:.0f}ms, scale={scale:g})"
+        )
+
+    try:
+        if use_posix_timer:
+            prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+            signal.setitimer(signal.ITIMER_REAL, hard_s)
+        else:
+            watchdog = threading.Timer(hard_s, worker.abort_active)
+            watchdog.daemon = True
+            watchdog.start()
+
+        with worker.budget_scope(sid, max_calls=cli_limit, deadline_monotonic=deadline):
+            fn(h)
+    finally:
+        if use_posix_timer:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_handler)
+        if watchdog is not None:
+            watchdog.cancel()
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    cli_calls = max(worker.last_scope_calls, h.cli_call_count)
+    h.cli_call_count = cli_calls
+    if cli_calls > cli_limit:
+        raise ScenarioBudgetError(
+            f"Scenario {sid} exceeded CLI call budget: {cli_calls} > {cli_limit} "
+            "(split matrix or push single-rule checks to gate/tests/ unit tests)"
+        )
+    if elapsed_ms > hard_ms:
+        raise ScenarioBudgetError(
+            f"Scenario {sid} exceeded adaptive wall-clock hard fuse: {elapsed_ms:.1f}ms > {hard_ms:.0f}ms "
+            f"(scale={scale:g}, cli_calls={cli_calls})"
+        )
+    warn = (
+        f"[PERF-WARN] {sid}: {elapsed_ms:.1f}ms > soft limit {soft_ms:.0f}ms "
+        f"(scale={scale:g}, cli_calls={cli_calls})"
+        if elapsed_ms > soft_ms
+        else None
+    )
+    return elapsed_ms, cli_calls, warn
 
 
 def _configure_utf8_stdio() -> None:
@@ -3170,7 +3262,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
 
     try:
-        budget_scale = resolve_budget_scale()
+        budget_scale = resolve_budget_scale(cold_spawn=cold_spawn)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -3202,14 +3294,11 @@ def main(argv: list[str] | None = None) -> int:
         for sid, desc, fn in all_scenarios:
             with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_") as td:
                 h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
-                t0 = time.perf_counter()
                 try:
-                    fn(h)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    timings.append((elapsed_ms, sid, h.cli_call_count))
-                    warn = check_scenario_runtime_budget(
-                        sid, cli_calls=h.cli_call_count, elapsed_ms=elapsed_ms, budget_scale=budget_scale
+                    elapsed_ms, cli_calls, warn = run_scenario_with_budget(
+                        sid, fn, h, worker=worker, budget_scale=budget_scale, cold_spawn=cold_spawn
                     )
+                    timings.append((elapsed_ms, sid, cli_calls))
                     print(f"[PASS] {sid}: {desc}")
                     if warn:
                         print(warn)
