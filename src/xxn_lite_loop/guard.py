@@ -654,6 +654,13 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
     cur_ctx = ctx
     try:
         for raw_seg, trailing_sep in _split_shell_segments_with_seps(cmd_text, shell=cur_ctx.shell):
+            stripped_raw = raw_seg.strip()
+            if is_balanced_outer_parens(stripped_raw, cur_ctx.shell):
+                ok, reason, hint = _evaluate_command(stripped_raw[1:-1].strip(), cur_ctx.next())
+                if not ok:
+                    return False, reason, hint
+                continue
+
             for inner in extract_command_substitutions(raw_seg, cur_ctx.shell):
                 ok, reason, hint = _evaluate_command(inner, cur_ctx.next())
                 if not ok:

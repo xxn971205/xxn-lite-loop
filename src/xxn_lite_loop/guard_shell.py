@@ -129,25 +129,61 @@ def _scan_paren_body(text: str, start: int, shell: str | ShellDialect = "auto", 
     d = get_shell_dialect(shell)
     depth = 1
     quote: str | None = None
+    pending_heredocs: list[tuple[str, bool]] = []
     i, n = start, len(text)
+    word_start = start
     while i < n:
-        if quote == '"' and text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+        ch = text[i]
+        if quote == '"' and ch == "$" and i + 1 < n and text[i + 1] == "(":
             nested_end = _scan_paren_body(text, i + 2, d, _depth=_depth + 1)
             if nested_end is None:
                 return None
             i = nested_end + 1
             continue
-        if quote == '"' and d.backtick_subst and text[i] == "`":
+        if quote == '"' and d.backtick_subst and ch == "`":
             parsed = _scan_backtick_body(text, i + 1, in_double_quotes=True)
             if parsed is None:
                 return None
             i = parsed[1] + 1
             continue
-        stepped = step_shell_atom(text, i, quote, d)
+        stepped = step_shell_atom(text, i, quote, d, word_start=word_start)
         if stepped is not None:
             i, quote, _ = stepped
             continue
-        ch = text[i]
+        if ch == "#" and d.hash_comment and i == word_start:
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if d.heredoc and ch == "<" and i + 1 < n and text[i + 1] == "<":
+            if i + 2 < n and text[i + 2] == "<":
+                i += 3
+                continue
+            strip_tabs = i + 2 < n and text[i + 2] == "-"
+            parsed_hd = _parse_heredoc_delim(text, i + (3 if strip_tabs else 2))
+            if parsed_hd is not None:
+                delim, _is_quoted, end_pos = parsed_hd
+                pending_heredocs.append((delim, strip_tabs))
+                i = end_pos
+                word_start = i
+                continue
+        if ch == "\n":
+            i += 1
+            if pending_heredocs:
+                for delim, strip_tabs in pending_heredocs:
+                    closed_hd = False
+                    while i < n:
+                        nl = text.find("\n", i)
+                        raw_line = text[i:] if nl < 0 else text[i:nl]
+                        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                        i = n if nl < 0 else nl + 1
+                        if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            closed_hd = True
+                            break
+                    if not closed_hd:
+                        return None
+                pending_heredocs.clear()
+            word_start = i
+            continue
         if ch == "(":
             depth += 1
         elif ch == ")":
@@ -155,6 +191,8 @@ def _scan_paren_body(text: str, start: int, shell: str | ShellDialect = "auto", 
             if depth == 0:
                 return i
         i += 1
+        if ch in _SHELL_WORD_BREAKS:
+            word_start = i
     return None
 
 
