@@ -502,6 +502,11 @@ def _term_pattern(term: str) -> re.Pattern[str]:
     return re.compile(escaped, re.IGNORECASE if term.isascii() else 0)
 
 
+def _vocab_dedup_key(term: str) -> str:
+    """Match `_term_pattern` case sensitivity: ASCII terms are case-insensitive; non-ASCII terms are case-sensitive."""
+    return term.lower() if term.isascii() else term
+
+
 def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, str]]:
     """Return deterministic `(term, category, replacement)` sorted by length descending, then lexicographically."""
     cat_labels = {
@@ -513,20 +518,20 @@ def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, s
         "title": "业务词",
         "custom": "敏感词",
     }
-    seen_lower: set[str] = set()
+    seen_keys: set[str] = set()
     raw_entries: list[tuple[str, str]] = []
     for k in sorted(vocab.replacements.keys(), key=lambda s: (-len(s), s)):
-        lk = k.lower()
-        if lk not in seen_lower:
-            seen_lower.add(lk)
+        dk = _vocab_dedup_key(k)
+        if dk not in seen_keys:
+            seen_keys.add(dk)
             raw_entries.append((k, "custom"))
     for cat in ("repo", "domain", "org", "group", "person", "title", "custom"):
         for term in vocab.terms_by_category.get(cat, ()):
-            lt = term.lower()
-            if lt not in seen_lower:
-                seen_lower.add(lt)
+            dk = _vocab_dedup_key(term)
+            if dk not in seen_keys:
+                seen_keys.add(dk)
                 raw_entries.append((term, cat))
-    raw_entries.sort(key=lambda item: (-len(item[0]), item[0].lower(), item[1]))
+    raw_entries.sort(key=lambda item: (-len(item[0]), item[0].lower(), item[0], item[1]))
 
     counters: dict[str, int] = {}
     out: list[tuple[str, str, str]] = []

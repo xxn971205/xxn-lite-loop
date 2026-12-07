@@ -834,14 +834,19 @@ def apply_retro_plan(
         approved_pairs.append((plan_item, app_it))
 
     # Phase 1: All-or-Nothing Preflight (STRICTLY 0 local file writes & 0 Forge writes)
-    # Preflight personal items first so approved in-batch `redact.yaml` updates join the tighten-only Loop union.
-    personal_pre = {
-        idx: _preflight_personal_item(p_it, home_canon)
-        for idx, (p_it, _) in enumerate(approved_pairs)
-        if p_it["destination"] == "个人"
-    }
-    in_batch_redacts = [pre["redact_cfg"] for pre in personal_pre.values() if pre["redact_cfg"] is not None]
+    # When any Loop item is present, pre-validate approved `redact.yaml` items so they join the tighten-only
+    # Loop union without preempting earlier Loop redaction errors (rc=2) with unrelated personal config errors (rc=1).
     has_loop_item = any(p_it["destination"] == "Loop" for p_it, _ in approved_pairs)
+    redact_pre = (
+        {
+            idx: _preflight_personal_item(p_it, home_canon)
+            for idx, (p_it, _) in enumerate(approved_pairs)
+            if p_it["destination"] == "个人" and str((p_it.get("target") or {}).get("file") or "") == "redact.yaml"
+        }
+        if has_loop_item
+        else {}
+    )
+    in_batch_redacts = [pre["redact_cfg"] for pre in redact_pre.values() if pre["redact_cfg"] is not None]
     loop_vocab = (
         _load_loop_vocab_for_sources(
             source_issues, cli_issues=cli_issues, forge=forge, config=config, home_canon=home_canon,
@@ -857,7 +862,7 @@ def apply_retro_plan(
         if dest == "无需改动":
             prepared.append((p_it, {"noop": True}))
         elif dest == "个人":
-            prepared.append((p_it, personal_pre[idx]))
+            prepared.append((p_it, redact_pre[idx] if idx in redact_pre else _preflight_personal_item(p_it, home_canon)))
         elif dest == "工程":
             prepared.append((p_it, _preflight_engineering_item(
                 p_it, a_it, forge=forge, config=config, write_log=write_log, source_issues=source_issues,

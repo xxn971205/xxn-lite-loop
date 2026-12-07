@@ -1356,6 +1356,15 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             ref = _seed_source_issue(forge, "team/alpha", "来源工单", "测试群", "alpha.corp.local")
             cfg = {"owner": "alice", "repos": ["team/alpha"]}
 
+            def _home_tree_snapshot() -> list[tuple[str, bytes]]:
+                return sorted(
+                    (p.relative_to(home).as_posix(), p.read_bytes())
+                    for p in home.rglob("*")
+                    if p.is_file()
+                )
+
+            initial_home_tree = _home_tree_snapshot()
+
             # 1) Same-batch personal `redact.yaml` adds `FRESHGARNET` + Loop issue/fork_pr leaks it -> rc=2 & 0 writes
             personal_add = {
                 "id": "P-ADD",
@@ -1416,8 +1425,8 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                                 p_blk, a_blk, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
                                 cli_issues=[ref], repo_dirs={"team/alpha": repo_dir}, dry_run=is_dry,
                             )
-                    self.assertEqual((home / "redact.yaml").read_text(encoding="utf-8"), initial_redact)
-                    self.assertEqual((forge.data.get("repos") or {}).get("public/loop", {}).get("issues", {}), {})
+                        self.assertEqual(_home_tree_snapshot(), initial_home_tree)
+                        self.assertEqual((forge.data.get("repos") or {}).get("public/loop", {}).get("issues", {}), {})
 
             # 2) Tighten-only: same-batch personal `redact.yaml` removes `OLDSENSITIVE`, Loop still leaks `OLDSENSITIVE` -> rc=2 & 0 writes
             personal_drop = dict(personal_add, id="P-DROP", content="v: 1\nterms:\n  - ONLYOTHER\n")
@@ -1438,8 +1447,67 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     p_drop, a_drop, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
                     cli_issues=[ref], repo_dirs={"team/alpha": repo_dir},
                 )
-            self.assertEqual((home / "redact.yaml").read_text(encoding="utf-8"), initial_redact)
+            self.assertEqual(_home_tree_snapshot(), initial_home_tree)
             self.assertEqual((forge.data.get("repos") or {}).get("public/loop", {}).get("issues", {}), {})
+
+            # 2b) R1 Security P1: non-ASCII mixed-case `replacements` in-batch must NOT shadow distinct-case disk non-ASCII term
+            (home / "redact.yaml").write_text("v: 1\nterms:\n  - OLDSENSITIVE\n  - 门店Alpha\n", encoding="utf-8")
+            tree_nonascii = _home_tree_snapshot()
+            personal_nonascii_repl = dict(
+                personal_add,
+                id="P-NONASCII",
+                content="v: 1\nreplacements:\n  门店alpha: '[已替换]'\n",
+            )
+            loop_nonascii_leak = dict(loop_leak_new, id="L-NA", outbound_body="提及了 门店Alpha 规则。")
+            p_na, a_na = self._make_plan_and_approval(
+                ref,
+                [personal_nonascii_repl, loop_nonascii_leak],
+                [
+                    {"id": "P-NONASCII", "approved": True},
+                    {
+                        "id": "L-NA", "approved": True, "user_reviewed_redacted": True,
+                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_nonascii_leak, [ref]),
+                    },
+                ],
+            )
+            with self.assertRaises(RedactionBlockedError):
+                apply_retro_plan(
+                    p_na, a_na, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                    cli_issues=[ref], repo_dirs={"team/alpha": repo_dir},
+                )
+            self.assertEqual(_home_tree_snapshot(), tree_nonascii)
+            (home / "redact.yaml").write_text(initial_redact, encoding="utf-8")
+
+            # 2c) R1 Security P2: earlier leaking Loop item must still raise RedactionBlockedError (rc=2) before later invalid preferences.yaml
+            personal_bad_pref = {
+                "id": "P-BADPREF",
+                "metric_evidence": "events=1",
+                "root_cause_category": "个人规范与偏好",
+                "fix_layer": "硬配置",
+                "destination": "个人",
+                "delivery_mode": "update_personal_config",
+                "proposal": "坏配置",
+                "target": {"file": "preferences.yaml"},
+                "content": "confirm:\n  合并主分支: 关\n",
+            }
+            p_ord, a_ord = self._make_plan_and_approval(
+                ref,
+                [loop_leak_old, personal_bad_pref],
+                [
+                    {
+                        "id": "L-OLD", "approved": True, "user_reviewed_redacted": True,
+                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_leak_old, [ref]),
+                    },
+                    {"id": "P-BADPREF", "approved": True},
+                ],
+            )
+            for is_dry in (True, False):
+                with self.assertRaises(RedactionBlockedError):
+                    apply_retro_plan(
+                        p_ord, a_ord, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                        cli_issues=[ref], repo_dirs={"team/alpha": repo_dir}, dry_run=is_dry,
+                    )
+                self.assertEqual(_home_tree_snapshot(), initial_home_tree)
 
             # 3) Clean Loop item + in-batch `redact.yaml` update (plus skipped unapproved redact.yaml) succeeds cleanly
             personal_skip = dict(personal_add, id="P-SKIP", content="v: 1\nterms:\n  - SKIPPEDWORD\n")
