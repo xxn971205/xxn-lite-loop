@@ -411,6 +411,29 @@ class RotatingCliWorker:
             except OSError:
                 pass
 
+    def charge_cli_call(self) -> tuple[str, float | None]:
+        """Account one CLI invocation (worker or in-process) against active budget scope; return `(label, remaining_s)`."""
+        self.total_runs += 1
+        scope_label = self._scope_label
+        scope_max = self._scope_max_calls
+        scope_deadline = self._scope_deadline
+        if scope_label or scope_max is not None or scope_deadline is not None:
+            self._scope_calls += 1
+            self.last_scope_calls = self._scope_calls
+            if scope_max is not None and self._scope_calls > scope_max:
+                raise CliBudgetExceededError(
+                    f"Scenario {scope_label} exceeded CLI call budget: {self._scope_calls} > {scope_max} "
+                    "(split matrix or push single-rule checks to gate/tests/ unit tests)"
+                )
+        if scope_deadline is not None:
+            remaining = scope_deadline - time.monotonic()
+            if remaining <= 0:
+                raise CliBudgetExceededError(
+                    f"Scenario {scope_label} exceeded wall-clock hard fuse before CLI call #{self._scope_calls}"
+                )
+            return scope_label, remaining
+        return scope_label, None
+
     def _detach_inherited_state(self) -> None:
         self._proc = None
         self._resp_queue = None
@@ -596,27 +619,10 @@ class RotatingCliWorker:
         stdin: str = "",
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        self.total_runs += 1
-        scope_label = self._scope_label
-        scope_max = self._scope_max_calls
-        scope_deadline = self._scope_deadline
-        if scope_label or scope_max is not None or scope_deadline is not None:
-            self._scope_calls += 1
-            self.last_scope_calls = self._scope_calls
-            if scope_max is not None and self._scope_calls > scope_max:
-                raise CliBudgetExceededError(
-                    f"Scenario {scope_label} exceeded CLI call budget: {self._scope_calls} > {scope_max} "
-                    "(split matrix or push single-rule checks to gate/tests/ unit tests)"
-                )
-
+        scope_label, remaining = self.charge_cli_call()
         eff_timeout = timeout
         budget_clamped = False
-        if scope_deadline is not None:
-            remaining = scope_deadline - time.monotonic()
-            if remaining <= 0:
-                raise CliBudgetExceededError(
-                    f"Scenario {scope_label} exceeded wall-clock hard fuse before CLI call #{self._scope_calls}"
-                )
+        if remaining is not None:
             if eff_timeout is None or remaining < eff_timeout:
                 eff_timeout = remaining
                 budget_clamped = True

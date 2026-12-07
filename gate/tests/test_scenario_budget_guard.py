@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import io
 import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -38,6 +41,42 @@ LEGACY_SCENARIO_LINE_CEILINGS: dict[str, int] = {
 }
 
 
+_ALLOWED_RAW_SUBPROCESS_BINS: frozenset[str] = frozenset({"git", "cmd"})
+_SUBPROCESS_EXEC_FUNCS: frozenset[str] = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+
+
+def find_untracked_cli_subprocesses(source: str, filename: str) -> list[str]:
+    """AST guard: forbid scenario modules from bypassing RotatingCliWorker or in-process CLI call tracking."""
+    tree = ast.parse(source, filename=filename)
+    bad: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            names = {alias.name for alias in node.names}
+            if mod == "subprocess" and (names & _SUBPROCESS_EXEC_FUNCS):
+                bad.append(f"{filename}:{node.lineno} from subprocess import {sorted(names & _SUBPROCESS_EXEC_FUNCS)}")
+            if mod in {"xxn_lite_loop.loop", "xxn_lite_loop.cli"} and "main" in names:
+                bad.append(f"{filename}:{node.lineno} direct import of {mod}.main bypasses module-level CLI call tracking")
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_subproc = (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "subprocess"
+            and func.attr in _SUBPROCESS_EXEC_FUNCS
+        )
+        if not is_subproc:
+            continue
+        first_arg = node.args[0] if node.args else None
+        bin_name: str | None = None
+        if isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
+            head = first_arg.elts[0]
+            if isinstance(head, ast.Constant) and isinstance(head.value, str):
+                bin_name = head.value
+        if bin_name not in _ALLOWED_RAW_SUBPROCESS_BINS:
+            bad.append(f"{filename}:{node.lineno} subprocess.{func.attr}({bin_name!r})")
+    return bad
 def find_alias_shell_scenarios(source: str, filename: str) -> list[str]:
     """Detect 1-line alias shell `def scenario_*` functions that merely forward to another `scenario_*`."""
     tree = ast.parse(source, filename=filename)
@@ -195,17 +234,18 @@ class TestScenarioBudgetGuard(unittest.TestCase):
             self.assertEqual(run_scenarios.resolve_budget_scale(cold_spawn=True), 2.5)
 
     def test_live_runner_enforces_worker_cli_call_ceiling_and_real_hard_fuse_interruption(self) -> None:
-        """Self-proof on the real runner: direct worker.run() calls count toward budget and hung scenarios abort promptly."""
-        # No scenario module may bypass RotatingCliWorker by invoking `xxn_lite_loop` via subprocess.run
+        """Self-proof on the real runner: worker + in-process CLI calls count toward budget and hung scenarios abort promptly on POSIX & Windows."""
+        # AST audit: no scenario module may spawn non-allowlisted raw subprocesses bypassing RotatingCliWorker
+        untracked: list[str] = []
         for py in sorted(SCENARIOS_DIR.glob("*_scenarios.py")):
-            src = py.read_text(encoding="utf-8")
-            self.assertNotIn(
-                '"-m", "xxn_lite_loop"',
-                src,
-                f"{py.name} must execute CLI via RotatingCliWorker instead of raw subprocess.run",
-            )
+            untracked.extend(find_untracked_cli_subprocesses(py.read_text(encoding="utf-8"), py.name))
+        self.assertEqual(untracked, [], f"Untracked subprocess CLI calls detected: {untracked}")
+        self.assertEqual(
+            len(find_untracked_cli_subprocesses('subprocess.run([sys.executable, "-m", "xxn_lite_loop"])', "bad.py")),
+            1,
+        )
 
-        with tempfile.TemporaryDirectory() as td, RotatingCliWorker() as worker:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, RotatingCliWorker() as worker:
             h = run_scenarios.Harness(Path(td), scenario_id="FORGED-BUDGET", cli_worker=worker)
 
             # 1) Direct worker.run() calls (bypassing h.cli) MUST be counted and rejected on call #91
@@ -220,20 +260,75 @@ class TestScenarioBudgetGuard(unittest.TestCase):
             self.assertIn("91 > 90", str(ctx_calls.exception))
             self.assertEqual(worker.last_scope_calls, 91)
 
-            # 2) Outer interruption: a hung scenario with 80ms hard fuse MUST be interrupted well before sleeping 2s
-            if os.name != "nt":
-                t0 = time.perf_counter()
-                with self.assertRaises(run_scenarios.ScenarioBudgetError):
+            # 2) Direct in-process loop.main() / cli.main() calls MUST ALSO be counted & enforced
+            from xxn_lite_loop import cli as cli_mod
+            from xxn_lite_loop import loop as loop_mod
+
+            def _inprocess_cli_calls(_h: run_scenarios.Harness) -> None:
+                with redirect_stdout(io.StringIO()):
+                    try:
+                        loop_mod.main(["--help"])
+                    except SystemExit:
+                        pass
+                    try:
+                        cli_mod.main(["--help"])
+                    except SystemExit:
+                        pass
+
+            with self.assertRaises(run_scenarios.ScenarioBudgetError) as ctx_inproc:
+                run_scenarios.run_scenario_with_budget(
+                    "FORGED-INPROC", _inprocess_cli_calls, h, worker=worker, budget_scale=1.0, max_cli_calls=1
+                )
+            self.assertIn("2 > 1", str(ctx_inproc.exception))
+
+            # 3) Real REQ7-RETRO-2 (14 worker calls + 1 in-process loop_cli.main) MUST count 15 and fail at cap=14
+            from gate.scenarios.req7_retro_scenarios import scenario_req7_retro_2
+
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td_r2:
+                h_r2 = run_scenarios.Harness(Path(td_r2), scenario_id="REQ7-RETRO-2", cli_worker=worker)
+                _, r2_calls, _ = run_scenarios.run_scenario_with_budget(
+                    "REQ7-RETRO-2", scenario_req7_retro_2, h_r2, worker=worker, budget_scale=1.0
+                )
+                self.assertEqual(r2_calls, 15, f"REQ7-RETRO-2 must count all 15 CLI calls (incl. in-process main), got {r2_calls}")
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td_r2_cap:
+                h_r2_cap = run_scenarios.Harness(Path(td_r2_cap), scenario_id="REQ7-RETRO-2", cli_worker=worker)
+                with self.assertRaises(run_scenarios.ScenarioBudgetError) as ctx_r2:
                     run_scenarios.run_scenario_with_budget(
-                        "FORGED-HANG",
-                        lambda _h: time.sleep(2.0),
-                        h,
-                        worker=worker,
-                        budget_scale=1.0,
-                        hard_fuse_ms=80.0,
+                        "REQ7-RETRO-2", scenario_req7_retro_2, h_r2_cap, worker=worker, budget_scale=1.0, max_cli_calls=14
                     )
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertLess(elapsed_ms, 800.0, f"Hung scenario was not interrupted promptly ({elapsed_ms:.1f}ms)")
+                self.assertIn("15 > 14", str(ctx_r2.exception))
+
+            # 4) Outer hard-fuse interruption on BOTH default path AND non-POSIX (Windows) thread-fallback path
+            # Covers BOTH pure-Python sleep AND independent subprocess.run blocking — NO platform skip!
+            modes = [False, True] if os.name != "nt" else [False]
+            for force_thread in modes:
+                for label, blocker_fn in (
+                    ("sleep", lambda _h: time.sleep(1.5)),
+                    (
+                        "subproc",
+                        lambda _h: subprocess.run(
+                            [sys.executable, "-c", "import time; time.sleep(1.5)"],
+                            check=False,
+                        ),
+                    ),
+                ):
+                    t0 = time.perf_counter()
+                    with self.assertRaises(run_scenarios.ScenarioBudgetError):
+                        run_scenarios.run_scenario_with_budget(
+                            f"FORGED-HANG-{label}",
+                            blocker_fn,
+                            h,
+                            worker=worker,
+                            budget_scale=1.0,
+                            hard_fuse_ms=80.0,
+                            _force_thread_interrupt=force_thread,
+                        )
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertLess(
+                        elapsed_ms,
+                        700.0,
+                        f"Hung scenario ({label}, force_thread={force_thread}) was not interrupted promptly ({elapsed_ms:.1f}ms)",
+                    )
 
 
 if __name__ == "__main__":

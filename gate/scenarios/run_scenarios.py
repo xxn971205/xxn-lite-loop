@@ -13,7 +13,9 @@ Covers:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import ctypes
 import hashlib
 import json
 import os
@@ -165,6 +167,58 @@ def check_scenario_runtime_budget(
     return None
 
 
+@contextlib.contextmanager
+def _track_inprocess_cli_calls(worker: RotatingCliWorker) -> Any:
+    """Count direct in-process `loop.main` / `cli.main` invocations against the active worker budget."""
+    from xxn_lite_loop import cli as cli_mod
+    from xxn_lite_loop import loop as loop_mod
+
+    orig_loop_main = loop_mod.main
+    orig_cli_main = cli_mod.main
+    orig_cli_loop_main = cli_mod.loop_main
+    depth = 0
+
+    def _wrap(orig_fn: Any) -> Any:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            nonlocal depth
+            if depth == 0:
+                worker.charge_cli_call()
+            depth += 1
+            try:
+                return orig_fn(*args, **kwargs)
+            finally:
+                depth -= 1
+
+        return _wrapped
+
+    wrapped_loop = _wrap(orig_loop_main)
+    wrapped_cli = _wrap(orig_cli_main)
+    loop_mod.main = wrapped_loop  # type: ignore[assignment]
+    cli_mod.main = wrapped_cli  # type: ignore[assignment]
+    cli_mod.loop_main = wrapped_loop  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        loop_mod.main = orig_loop_main  # type: ignore[assignment]
+        cli_mod.main = orig_cli_main  # type: ignore[assignment]
+        cli_mod.loop_main = orig_cli_loop_main  # type: ignore[assignment]
+
+
+def _inject_thread_exception(thread_id: int | None, exc_type: type[BaseException]) -> None:
+    """Best-effort async exception injection for timed-out fallback worker thread."""
+    if thread_id is None:
+        return
+    try:
+        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(thread_id),
+            ctypes.py_object(exc_type),
+        )
+        if res > 1:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), None)
+    except Exception:
+        pass
+
+
 def run_scenario_with_budget(
     sid: str,
     fn: Any,
@@ -175,6 +229,7 @@ def run_scenario_with_budget(
     cold_spawn: bool = False,
     max_cli_calls: int | None = None,
     hard_fuse_ms: float | None = None,
+    _force_thread_interrupt: bool = False,
 ) -> tuple[float, int, str | None]:
     """Execute one scenario with live CLI-call enforcement, remaining deadline propagation, and outer interruption."""
     cli_limit, soft_ms, resolved_hard_ms, scale = resolve_scenario_limits(
@@ -187,12 +242,12 @@ def run_scenario_with_budget(
     deadline = time.monotonic() + hard_s
 
     use_posix_timer = (
-        hasattr(signal, "SIGALRM")
+        not _force_thread_interrupt
+        and hasattr(signal, "SIGALRM")
         and hasattr(signal, "setitimer")
         and threading.current_thread() is threading.main_thread()
     )
     prev_handler: Any = None
-    watchdog: threading.Timer | None = None
     t0 = time.perf_counter()
 
     def _on_alarm(_signum: int, _frame: Any) -> None:
@@ -200,23 +255,35 @@ def run_scenario_with_budget(
             f"Scenario {sid} interrupted by wall-clock hard fuse ({hard_ms:.0f}ms, scale={scale:g})"
         )
 
-    try:
+    with worker.budget_scope(sid, max_calls=cli_limit, deadline_monotonic=deadline), _track_inprocess_cli_calls(worker):
         if use_posix_timer:
-            prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
-            signal.setitimer(signal.ITIMER_REAL, hard_s)
+            try:
+                prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+                signal.setitimer(signal.ITIMER_REAL, hard_s)
+                fn(h)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+                signal.signal(signal.SIGALRM, prev_handler)
         else:
-            watchdog = threading.Timer(hard_s, worker.abort_active)
-            watchdog.daemon = True
-            watchdog.start()
+            err_box: list[BaseException] = []
 
-        with worker.budget_scope(sid, max_calls=cli_limit, deadline_monotonic=deadline):
-            fn(h)
-    finally:
-        if use_posix_timer:
-            signal.setitimer(signal.ITIMER_REAL, 0.0)
-            signal.signal(signal.SIGALRM, prev_handler)
-        if watchdog is not None:
-            watchdog.cancel()
+            def _run_target() -> None:
+                try:
+                    fn(h)
+                except BaseException as exc:
+                    err_box.append(exc)
+
+            runner = threading.Thread(target=_run_target, name=f"scenario-{sid}", daemon=True)
+            runner.start()
+            runner.join(timeout=hard_s)
+            if runner.is_alive():
+                worker.abort_active()
+                _inject_thread_exception(runner.ident, ScenarioBudgetError)
+                raise ScenarioBudgetError(
+                    f"Scenario {sid} interrupted by wall-clock hard fuse ({hard_ms:.0f}ms, scale={scale:g})"
+                )
+            if err_box:
+                raise err_box[0]
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     cli_calls = max(worker.last_scope_calls, h.cli_call_count)
@@ -3292,7 +3359,7 @@ def main(argv: list[str] | None = None) -> int:
     timings: list[tuple[float, str, int]] = []
     with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
         for sid, desc, fn in all_scenarios:
-            with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_") as td:
+            with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
                 h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
                 try:
                     elapsed_ms, cli_calls, warn = run_scenario_with_budget(
