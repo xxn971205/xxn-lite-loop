@@ -154,6 +154,11 @@ class Fixture:
 
 
 class Counterexamples(unittest.TestCase):
+    CLI_PREFIX = [
+        "loop", "--store", "merge", "--config=config.json", "--forge", "fake",
+        "--host-sessions", "sessions.json", "--host-terminate-cmd", "host-stop",
+    ]
+
     def fixture(self): return Fixture(self)
     def violation(self,code,func):
         with self.assertRaises(CheckerViolation) as caught: func()
@@ -1116,6 +1121,150 @@ class Counterexamples(unittest.TestCase):
         with mock.patch.object(checker,"_normalized_path",side_effect=lambda path,logical=False:("posix",os.fspath(path))):
             check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],good_cwd,{"rc":0,"record":dict(rec,issue=REF)},"test")
             self.violation("I5",lambda:check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],bad_cwd,{"rc":0,"record":dict(rec,issue=REF)},"test"))
+
+    def test_Checkup2_readonly_commands_bypass_write_checks(self):
+        f = self.fixture()
+        f.plan(["1"])
+        f.brief("1")
+        commands = (
+            ("status", "--json"),
+            ("reconcile",), ("config", "show"), ("help",),
+            ("design-check", "--file", "design.md"),
+            ("design-convert", "--file", "design.md", "--source-link", "https://example.com/design"),
+            ("design-split", "--file", "design.md", "--max-chars", "8000",
+             "--detail-link", "https://example.com/design"),
+            ("template", "design"), ("follow", "cursor", "--issue", f.ref),
+            ("--help",), ("-h",), ("new", "--title", "title", "--help"),
+            ("retro", "apply", "-h"),
+            ("retro",), ("retro", "metrics"), ("retro", "validate", "--file", "retro.md"),
+            ("retro", "redact", "--file", "retro.md"),
+            ("retro", "apply", "--plan", "plan.json", "--approval=approval.json", "--dry-run"),
+            ("patrol", "--issue", f.ref, "--dry-run"),
+        )
+        for command in commands:
+            for prefix in (["loop"], self.CLI_PREFIX):
+                for cwd in (f.home.parent, f.directory("1")):
+                    for rc in (0, 3, 4):
+                        with self.subTest(command=command, prefix=prefix, cwd=cwd, rc=rc):
+                            check_after_write(f.data, f.home, OWNER, [*prefix, *command], cwd, {"rc": rc}, "test")
+
+    def test_Checkup2_write_commands_still_require_an_authorized_cwd(self):
+        f = self.fixture()
+        commands = (
+            ("new",), ("record", "run"), ("brief",), ("design",), ("receipt",),
+            ("ruling",), ("reask",), ("ask-downgrade",), ("void",), ("stop",),
+            ("merge",), ("close",), ("sync",), ("retro", "apply"), ("patrol",),
+        )
+        for command in commands:
+            for rc in (0, 3, 4):
+                with self.subTest(command=command, rc=rc):
+                    argv = [*self.CLI_PREFIX, *command]
+                    error = self.violation("I5", lambda: check_after_write(
+                        f.data, f.home, OWNER, argv, f.home.parent, {"rc": rc}, "test"
+                    ))
+                    self.assertIn("实际工作目录", error.detail)
+
+    def test_Checkup2_real_retro_apply_and_patrol_still_check_written_records(self):
+        f = self.fixture()
+        f.plan(["1"])
+        f.brief("1")
+        stopped = f.stopped("1")
+        for command, role in ((("retro", "apply"), "搭档"), (("patrol",), "巡检")):
+            for rc in (0, 3, 4):
+                with self.subTest(command=command, rc=rc):
+                    result = {"rc": rc, "written_records": [dict(stopped, issue=f.ref)]}
+                    error = self.violation("I5", lambda: check_after_write(
+                        f.data, f.home, OWNER, [*self.CLI_PREFIX, *command],
+                        f.directory(role=role), result, "test"
+                    ))
+                    self.assertIn("不能写 stopped", error.detail)
+
+    def test_Checkup2_help_and_dry_run_require_bare_flags(self):
+        f = self.fixture()
+        cases = (
+            ("--", "--help"),
+            ("--store", "--", "--help"),
+            ("--config", "--help", "new"),
+            ("--store", "-h", "new"),
+            ("--host-terminate-cmd=--help", "sync"),
+            ("new", "--title", "--help"),
+            ("new", "--title", "-h"),
+            ("design", "--file=--help"),
+            ("sync", "--", "-h"),
+            ("retro", "apply", "--plan", "--dry-run"),
+            ("retro", "apply", "--out-dir=--dry-run"),
+            ("retro", "apply", "--", "--dry-run"),
+            ("patrol", "--evidence", "--dry-run"),
+            ("patrol", "--evidence", "--", "--dry-run"),
+            ("patrol", "--", "--dry-run"),
+            ("patrol", "--dry-run=true"),
+        )
+        for args in cases:
+            with self.subTest(args=args):
+                error = self.violation("I5", lambda: check_after_write(
+                    f.data, f.home, OWNER, ["loop", *args], f.home.parent, {"rc": 0}, "test"
+                ))
+                self.assertIn("实际工作目录", error.detail)
+
+    def test_Checkup2_readonly_commands_still_reject_mutations(self):
+        f = self.fixture()
+        run = f.add("run", "run:1", state="on")
+        cases = (
+            (("config", "show"), {"written_records": [dict(run, issue=f.ref)]}),
+            (("stop", "--help"), {"body_changed": True}),
+            (("patrol", "--dry-run"), {"log_delta": [{"key": run["key"]}]}),
+        )
+        for command, mutation in cases:
+            for rc in (0, 3, 4):
+                with self.subTest(command=command, rc=rc):
+                    error = self.violation("I5", lambda: check_after_write(
+                        f.data, f.home, OWNER, [*self.CLI_PREFIX, *command], f.home.parent,
+                        {"rc": rc, **mutation}, "test"
+                    ))
+                    self.assertIn("只读或失败命令", error.detail)
+
+    def test_Checkup2_prefixed_stop_checks_status_and_record_contracts(self):
+        f = self.fixture()
+        f.plan(["1"])
+        f.brief("1")
+        f.host("1")
+        cwd = f.directory(role="调度")
+        argv = [*self.CLI_PREFIX, "stop", "--action", f"stop:{f.ref}:1#1"]
+        self.violation("I4", lambda: check_after_write(
+            f.data, f.home, OWNER, argv, cwd, {"rc": 0, "status": "已失效"}, "test"
+        ))
+        f.write(f.stop_fail("1"), argv, cwd)
+        f.host("1", state="exited")
+        f.write(f.stopped("1"), argv, cwd)
+
+    def test_Checkup2_prefixed_record_confirm_checks_batch_and_replay(self):
+        f = self.fixture()
+        f.plan(["4"])
+        problem = f.add("problem", "problem:UAT-1:1", by="搭档", pid="UAT-1", triage="修", state="待修")
+        confirm = f.add("confirm", "confirm:ask:验收:4#1", "4", 1, decision="拒绝")
+        argv = [*self.CLI_PREFIX, "record", "--issue", f.ref, "confirm", "--file", "answer.json"]
+        cwd = f.directory(role="搭档")
+        result = {"rc": 0, "written_records": [dict(rec, issue=f.ref) for rec in (problem, confirm)]}
+        check_after_write(f.data, f.home, OWNER, argv, cwd, result, "test")
+        error = self.violation("I5", lambda: check_after_write(
+            f.data, f.home, OWNER, argv, cwd, {**result, "status": "已存在"}, "test"
+        ))
+        self.assertIn("重放已有确认", error.detail)
+
+    def test_Checkup2_prefixed_record_follow_checks_unit_permission(self):
+        f = self.fixture()
+        f.plan(["1"])
+        f.brief("跟进")
+        cwd = f.directory("跟进")
+        for rc in (0, 3, 4):
+            with self.subTest(rc=rc):
+                argv = [*self.CLI_PREFIX, "record", "follow", "--issue", f.ref]
+                check_after_write(f.data, f.home, OWNER, argv, cwd, {"rc": rc}, "test")
+                argv = [*self.CLI_PREFIX, "record", "problem", "--issue", f.ref]
+                error = self.violation("I5", lambda: check_after_write(
+                    f.data, f.home, OWNER, argv, cwd, {"rc": rc}, "test"
+                ))
+                self.assertIn("跟进 会话不能执行该写命令: record", error.detail)
 
 
 class LegalTrajectories(unittest.TestCase):
