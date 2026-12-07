@@ -8,9 +8,9 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 
 from .forge import (
-    AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError, ForgeAuthorMismatchError,
-    ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError, MergeResult, MergeStatus,
-    extract_pr_repo, is_owned_loop_issue,
+    ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError,
+    ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
+    MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue,
 )
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
@@ -250,7 +250,7 @@ def evaluate_gitlab_ci(
     # Layer 1A: No pipeline -> D1=A opt-in only when allow_no_ci=True, unprotected, and no required_ci
     if head_pipeline is None:
         if allow_no_ci is True and not req_names and base_branch_protected is False:
-            return True, None, ""
+            return True, None, f"{pr_id} 无 CI 流水线（已显式允许 {ALLOW_NO_CI_DETAIL_MARKER}）"
         return False, "缺必需的 CI 结果", f"{pr_id} 缺少关联流水线且不满足无 CI 放行条件"
 
     # Layer 1B & 1C: Pipeline SHA association and overall pipeline status (never bypassed by required_ci)
