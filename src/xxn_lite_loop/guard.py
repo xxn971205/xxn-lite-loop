@@ -26,10 +26,8 @@ from .guard_http import (
     parse_http_client_requests,
 )
 from .guard_follow import (
-    FOLLOW_FS_WRITE_EXES as _FOLLOW_FS_WRITE_EXES,
+    evaluate_follow_command,
     find_write_redirection,
-    is_inplace_sed_or_perl,
-    is_readonly_patch as _is_readonly_patch,
 )
 from .guard_shell import (
     ShellSyntaxAmbiguousError,
@@ -631,24 +629,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return _evaluate_loop_cli(tokens, 1, ctx.role)
 
     if ctx.role == "跟进":
-        if exe in _FOLLOW_FS_WRITE_EXES:
-            return (
-                False,
-                f"跟进会话禁止执行写文件系统命令（{exe}）",
-                "跟进会话严格只读，只允许只读排查命令与 loop record follow",
-            )
-        if exe == "patch" and not _is_readonly_patch(tokens[1:]):
-            return (
-                False,
-                "跟进会话禁止执行写文件系统命令（patch）",
-                "跟进会话严格只读，patch 仅允许带 --dry-run/--check/-C 的只读预检且不得写输出文件",
-            )
-        if exe in {"sed", "perl"} and is_inplace_sed_or_perl(exe, tokens[1:]):
-            return (
-                False,
-                f"跟进会话禁止执行原地修改文件命令（{exe} -i/--in-place）",
-                "跟进会话严格只读，禁止使用 -i/--in-place 修改文件",
-            )
+        return evaluate_follow_command(exe, tokens[1:])
 
     return True, "放行", ""
 
