@@ -3423,9 +3423,9 @@ def main(argv: list[str] | None = None) -> int:
     inv_violations: list[tuple[str, str, str, str]] = []
     timings: list[tuple[float, str, int]] = []
     with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
-        # Pre-warm persistent worker once outside scenario timers so S1 never absorbs cold Python/Defender startup tax.
+        # Pre-warm persistent worker once outside scenario timers & rotation quota so S1 never absorbs cold startup tax.
         if not cold_spawn and all_scenarios:
-            worker.run(["--help"])
+            worker.warmup(timeout=30.0)
         for sid, desc, fn in all_scenarios:
             with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
                 h = Harness(Path(td), scenario_id=sid, cli_worker=worker)

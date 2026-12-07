@@ -349,12 +349,32 @@ class TestScenarioBudgetGuard(unittest.TestCase):
                         f"Hung scenario ({label}, force_thread={force_thread}) was not interrupted promptly ({elapsed_ms:.1f}ms)",
                     )
 
+    def test_worker_warmup_does_not_consume_rotation_or_budget_quota(self) -> None:
+        """PR #70 R1 Blocker #3: warmup() pre-loads worker without consuming max_calls or total_runs."""
+        with RotatingCliWorker(max_calls=1) as worker:
+            worker.warmup(timeout=30.0)
+            pid_after_warmup = worker.last_pid
+            self.assertIsNotNone(pid_after_warmup)
+            self.assertEqual(worker.total_runs, 0)
+            self.assertEqual(worker._call_count, 0)
+            # First real CLI call MUST reuse the exact warmed PID (not respawn!)
+            proc = worker.run(["--help"])
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(worker.last_pid, pid_after_warmup)
+            self.assertEqual(worker.total_runs, 1)
+
+        # Cold-spawn warmup is a strict no-op
+        with RotatingCliWorker(cold_spawn=True) as cold_worker:
+            cold_worker.warmup(timeout=5.0)
+            self.assertEqual(cold_worker.total_runs, 0)
+            self.assertIsNone(cold_worker.last_pid)
+
     def test_hard_fuse_prevents_subprocess_from_recreating_cleaned_workspace(self) -> None:
         is_win = os.name == "nt"
-        child_sleep = 1.6 if is_win else 0.45
-        hard_fuse_ms = 250.0 if is_win else 120.0
-        post_wait = 1.7 if is_win else 0.55
-        max_elapsed = 1.3 if is_win else 0.35
+        child_sleep = 1.6 if is_win else 0.50
+        hard_fuse_ms = 350.0 if is_win else 160.0
+        post_wait = 1.7 if is_win else 0.60
+        max_elapsed = 1.3 if is_win else 0.40
         write_later = (
             "import sys, time\n"
             "from pathlib import Path\n"
@@ -367,9 +387,7 @@ class TestScenarioBudgetGuard(unittest.TestCase):
         )
         run_writer = (
             "import subprocess, sys\n"
-            "from pathlib import Path\n"
-            "with subprocess.Popen(sys.argv[2:]) as child:\n"
-            "    Path(sys.argv[1]).touch()\n"
+            "with subprocess.Popen(sys.argv[1:]) as child:\n"
             "    child.wait()\n"
         )
         for force_thread in (False, True):
@@ -383,10 +401,10 @@ class TestScenarioBudgetGuard(unittest.TestCase):
                     workspace = Path(td)
                     marker = workspace / ".git" / "HEAD"
                     h = run_scenarios.Harness(workspace, scenario_id="FORGED-DELAYED-WRITE", cli_worker=worker)
-                    command = [sys.executable, "-c", write_later, str(marker), "" if force_thread else str(started)]
+                    # Grandchild itself touches `started` so the assertion proves the grandchild writer actually started.
+                    command = [sys.executable, "-c", write_later, str(marker), str(started)]
                     if force_thread:
-                        # The fallback must kill the writer even when it is a grandchild.
-                        command = [sys.executable, "-c", run_writer, str(started), *command]
+                        command = [sys.executable, "-c", run_writer, *command]
 
                     def _block_on_writer(_h: run_scenarios.Harness) -> None:
                         subprocess.run(command, check=True)

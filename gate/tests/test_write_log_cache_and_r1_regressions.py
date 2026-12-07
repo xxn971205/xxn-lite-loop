@@ -191,38 +191,73 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
             )
         self.assertEqual(deepcopy_list_calls, 0, "append_entry must NOT deepcopy historical entry lists under global lock")
 
-        # (2b) Verify strict O(1) memory allocation on cache-hit append_entry (no O(N) list(cached.entries) copy)
+        # (2b) Verify strict worst-case O(1) memory allocation on cache-hit append_entry
+        # Test at 55,540 (CPython list resize boundary) AND after concurrent verify_writable() cache replacement!
         import tracemalloc
 
         big_log = self.root / "big-write-log.jsonl"
+        n_big = 55540
         big_lines = [
             json.dumps(
                 {"issue": "o/other#1", "comment_id": i, "key": f"k:{i}", "kind": "patrol", "digest": "2" * 64, "at": "2026-01-01T00:00:00Z"},
                 ensure_ascii=False,
             )
-            for i in range(1, 50001)
+            for i in range(1, n_big + 1)
         ]
         big_log.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
         big_store = JsonlWriteLogStore(big_log)
         big_store.verify_writable()
         old_cache = big_store._cache
-        assert old_cache is not None and old_cache.entry_count == 50000
+        assert old_cache is not None and len(old_cache.base_entries) == n_big and old_cache.delta_count == 0
 
         tracemalloc.start()
         try:
             tracemalloc.reset_peak()
             big_store.append_entry(
-                {"issue": "o/other#1", "comment_id": 50001, "key": "k:50001", "kind": "patrol", "digest": "3" * 64, "at": "2026-01-01T00:00:01Z"}
+                {"issue": "o/other#1", "comment_id": n_big + 1, "key": f"k:{n_big + 1}", "kind": "patrol", "digest": "3" * 64, "at": "2026-01-01T00:00:01Z"}
             )
-            _, peak_bytes = tracemalloc.get_traced_memory()
+            _, peak_bytes_1 = tracemalloc.get_traced_memory()
+            # Simulate concurrent cache replacement by verify_writable() and append again
+            big_store.verify_writable()
+            tracemalloc.reset_peak()
+            big_store.append_entry(
+                {"issue": "o/other#1", "comment_id": n_big + 2, "key": f"k:{n_big + 2}", "kind": "patrol", "digest": "4" * 64, "at": "2026-01-01T00:00:02Z"}
+            )
+            _, peak_bytes_2 = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
-        # A 50,000-item shallow list copy alone would allocate > 400 KB; strict O(1) append stays well under 64 KB.
-        self.assertLess(peak_bytes, 65536, f"Cache-hit append_entry allocated {peak_bytes} B (expected O(1) < 64 KB)")
-        # Older cache view remains prefix-immutable at 50000 while new cache sees 50001
-        self.assertEqual(old_cache.entry_count, 50000)
-        assert big_store._cache is not None and big_store._cache.entry_count == 50001
-        self.assertEqual(len(big_store.load_all_entries()), 50001)
+        # Any O(N) list copy or resize at 55,540 entries would allocate > 400 KiB; immutable delta append stays < 64 KiB.
+        self.assertLess(peak_bytes_1, 65536, f"Cache-hit append_entry allocated {peak_bytes_1} B (expected O(1) < 64 KB)")
+        self.assertLess(peak_bytes_2, 65536, f"Second cache-hit append_entry allocated {peak_bytes_2} B (expected O(1) < 64 KB)")
+        # Older immutable cache snapshot stays strictly at n_big while new cache sees n_big + 2
+        self.assertEqual(len(old_cache.materialize_copies()), n_big)
+        assert big_store._cache is not None and big_store._cache.delta_count == 2
+        self.assertEqual(len(big_store.load_all_entries()), n_big + 2)
+
+        # (2c) Verify first-read (cache miss) snapshot isolation against concurrent append_entry (PR #70 R1 Blocker #1)
+        iso_log = self.root / "iso-write-log.jsonl"
+        iso_store = JsonlWriteLogStore(iso_log)
+        iso_store.append_entry(
+            {"issue": "o/iso#1", "comment_id": 1, "key": "k:1", "kind": "patrol", "digest": "a" * 64, "at": "2026-01-01T00:00:00Z"}
+        )
+        iso_store._invalidate_cache()
+        orig_store_cache = iso_store._store_cache
+        injected = False
+
+        def _store_then_concurrent_append(*a, **kw):
+            nonlocal injected
+            res_cache = orig_store_cache(*a, **kw)
+            if not injected:
+                injected = True
+                iso_store.append_entry(
+                    {"issue": "o/iso#1", "comment_id": 2, "key": "k:2", "kind": "patrol", "digest": "b" * 64, "at": "2026-01-01T00:00:01Z"}
+                )
+            return res_cache
+
+        with mock.patch.object(iso_store, "_store_cache", side_effect=_store_then_concurrent_append):
+            first_read = iso_store.load_all_entries()
+        self.assertEqual([e["comment_id"] for e in first_read], [1])
+        self.assertEqual([e["comment_id"] for e in iso_store.load_all_entries()], [1, 2])
 
         # (3) Verify true nested-object isolation on load_all_entries() snapshots (R2 Quality Note #4)
         snap1 = wl_store.load_all_entries()
