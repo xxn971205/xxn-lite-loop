@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from xxn_lite_loop.forge import ALLOW_NO_CI_DETAIL_MARKER, HostSessionSnapshot  # noqa: E402
+from xxn_lite_loop.forge import ALLOW_NO_CI_DETAIL_MARKER, ForgeNetworkError, HostSessionSnapshot  # noqa: E402
 from xxn_lite_loop.forge_github import evaluate_github_ci  # noqa: E402
 from xxn_lite_loop.forge_gitlab import evaluate_gitlab_ci  # noqa: E402
 from xxn_lite_loop.retro_metrics import (  # noqa: E402
@@ -1116,6 +1116,379 @@ class TestRetroMetricsCollection(unittest.TestCase):
             self.assertEqual(m["excluded_duplicate_count"], 1)
             self.assertEqual(m["quality_defects"]["total_review_rounds"], 1)
 
+    def test_r1_b1_auto_confirm_head_drift_between_hydration_and_ci_query(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            forge = FakeForge(store_path)
+            cfg = {"owner": "alice", "repos": ["team/api"]}
+            ref = _base_issue_with_intake_and_plan(forge, title="自动确认head漂移拦截")
+            head_a = "aaaa1111aaaa1111"
+            head_b = "bbbb2222bbbb2222"
+            pr_id = "team/api#501"
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "brief",
+                    "key": "brief:3.1#1",
+                    "by": "调度",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00",
+                    "title": "3.1",
+                    "session": "阶段",
+                    "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r1",
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "confirm",
+                    "key": f"confirm:自动:合并进基线:3.1#1:{pr_token(pr_id)}:{head_a[:8]}",
+                    "by": "偏好",
+                    "at": "2026-12-01T01:30:00+00:00",
+                    "decision": "同意",
+                    "pr": pr_id,
+                    "head": head_a,
+                },
+            )
+            forge.set_pr(
+                ref,
+                "3.1#1",
+                pr_id=pr_id,
+                repo="team/api",
+                branch="loopwork/team+api-1-3.1-r1",
+                base_branch="loop/team+api-1-main",
+                head=head_a,
+                state="open",
+                required_ci={"pytest": "fail"},
+            )
+
+            class _DriftingCommitForge:
+                """Simulates a new commit B landing with green CI right as check_pr_required_ci runs."""
+
+                def __init__(self, inner: FakeForge) -> None:
+                    self._inner = inner
+                    self.read_only = False
+                    self._drifted = False
+
+                def get_issue(self, issue_ref: str) -> dict[str, Any]:
+                    return self._inner.get_issue(issue_ref)
+
+                def find_prs(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+                    return self._inner.find_prs(repo, **kwargs)
+
+                def get_pr(self, issue_ref: str, ua_key: str, **kwargs: Any) -> dict[str, Any] | None:
+                    pr = self._inner.get_pr(issue_ref, ua_key, **kwargs)
+                    if pr is None:
+                        return None
+                    out = dict(pr)
+                    if self._drifted:
+                        out["head"] = head_b
+                        out["required_ci"] = {"pytest": "pass"}
+                    return out
+
+                def check_pr_required_ci(self, issue_ref: str, ua_key: str, **kwargs: Any) -> tuple[bool, str | None, str]:
+                    # Commit B arrives during CI query and passes CI
+                    self._drifted = True
+                    return True, None, ""
+
+                def query_sessions(self) -> HostSessionSnapshot:
+                    return self._inner.query_sessions()
+
+            m = collect_issue_retro_metrics(_DriftingCommitForge(forge), cfg, ref)
+            ci = m["quality_defects"]["ci_first_pass"]
+            self.assertEqual(ci["passed"], 0)
+            self.assertEqual(ci["total"], 0)
+            self.assertEqual(ci["rate"], NOT_PROVIDED)
+            self.assertIn("3.1", ci["unevidenced_units"])
+
+    def test_r1_b2_redo_preserves_merged_attempt1_ci_and_not_wasted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            forge = FakeForge(store_path)
+            cfg = {"owner": "alice", "repos": ["team/api"]}
+            ref = _base_issue_with_intake_and_plan(forge, title="重做后历史已合并首轮不误算浪费")
+
+            # Attempt 1 delivers, passes review/CI, and merges PR #601 to baseline
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "brief",
+                    "key": "brief:3.1#1",
+                    "by": "调度",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00",
+                    "title": "3.1#1",
+                    "session": "阶段",
+                    "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r1",
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "review",
+                    "key": "review:3.1#1-r1",
+                    "by": "阶段",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T01:20:00+00:00",
+                    "round": 1,
+                    "pass": True,
+                    "blocking": 0,
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "receipt",
+                    "key": "receipt:3.1#1",
+                    "by": "阶段",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T01:30:00+00:00",
+                    "status": "完成",
+                    "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "stopped",
+                    "key": "stopped:brief:3.1#1",
+                    "by": "调度",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T01:35:00+00:00",
+                    "brief": "brief:3.1#1",
+                    "reason": "会话已交回",
+                    "refs": ["brief:3.1#1", "receipt:3.1#1"],
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "confirm",
+                    "key": f"confirm:自动:合并进基线:3.1#1:{pr_token('team/api#601')}:6010aaaa",
+                    "by": "偏好",
+                    "at": "2026-12-01T01:40:00+00:00",
+                    "decision": "同意",
+                    "pr": "team/api#601",
+                    "head": "6010aaaa1111",
+                },
+            )
+            forge.set_pr(
+                ref,
+                "3.1#1",
+                pr_id="team/api#601",
+                repo="team/api",
+                branch="loopwork/team+api-1-3.1-r1",
+                base_branch="loop/team+api-1-main",
+                head="6010aaaa1111",
+                state="open",
+                required_ci={"pytest": "pass"},
+            )
+            forge.merge_pr(
+                ref,
+                "3.1#1",
+                repo="team/api",
+                pr_id="team/api#601",
+                expected_head="6010aaaa1111",
+                expected_base_branch="loop/team+api-1-main",
+            )
+
+            # Partner issues plan:v2 with redo=["3.1"]
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "plan",
+                    "key": "plan:v2",
+                    "by": "搭档",
+                    "at": "2026-12-01T02:00:00+00:00",
+                    "version": 2,
+                    "tier": "定型",
+                    "stages": [{"id": "3.1", "name": "核心接口"}, {"id": "4", "name": "环境验证"}],
+                    "gates": {"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                    "confirm": {"承接": "关", "需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+                    "redo": ["3.1"],
+                    "retro": True,
+                },
+            )
+
+            # Attempt 2 delivers via distinct PR #602 and merges
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "brief",
+                    "key": "brief:3.1#2",
+                    "by": "调度",
+                    "stage": "3.1",
+                    "attempt": 2,
+                    "at": "2026-12-01T03:00:00+00:00",
+                    "title": "3.1#2",
+                    "session": "阶段",
+                    "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r2",
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "review",
+                    "key": "review:3.1#2-r1",
+                    "by": "阶段",
+                    "stage": "3.1",
+                    "attempt": 2,
+                    "at": "2026-12-01T03:20:00+00:00",
+                    "round": 1,
+                    "pass": True,
+                    "blocking": 0,
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "receipt",
+                    "key": "receipt:3.1#2",
+                    "by": "阶段",
+                    "stage": "3.1",
+                    "attempt": 2,
+                    "at": "2026-12-01T03:30:00+00:00",
+                    "status": "完成",
+                    "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "confirm",
+                    "key": f"confirm:自动:合并进基线:3.1#2:{pr_token('team/api#602')}:6020bbbb",
+                    "by": "偏好",
+                    "at": "2026-12-01T03:40:00+00:00",
+                    "decision": "同意",
+                    "pr": "team/api#602",
+                    "head": "6020bbbb2222",
+                },
+            )
+            forge.set_pr(
+                ref,
+                "3.1#2",
+                pr_id="team/api#602",
+                repo="team/api",
+                branch="loopwork/team+api-1-3.1-r2",
+                base_branch="loop/team+api-1-main",
+                head="6020bbbb2222",
+                state="open",
+                required_ci={"pytest": "pass"},
+            )
+            forge.merge_pr(
+                ref,
+                "3.1#2",
+                repo="team/api",
+                pr_id="team/api#602",
+                expected_head="6020bbbb2222",
+                expected_base_branch="loop/team+api-1-main",
+            )
+
+            m = collect_issue_retro_metrics(forge, cfg, ref)
+            self.assertEqual(m["quality_defects"]["ci_first_pass"]["passed"], 1)
+            self.assertEqual(m["quality_defects"]["ci_first_pass"]["total"], 1)
+            self.assertEqual(m["quality_defects"]["ci_first_pass"]["rate"], 1.0)
+            self.assertEqual(m["cost_efficiency"]["wasted_attempt_ratio"]["wasted"], 0)
+            self.assertEqual(m["cost_efficiency"]["wasted_attempt_ratio"]["total"], 2)
+
+    def test_r1_b3_single_pr_503_degrades_gracefully_preserving_ledger_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            forge = FakeForge(store_path)
+            cfg = {"owner": "alice", "repos": ["team/api"]}
+            ref = _base_issue_with_intake_and_plan(forge, title="单PR503不中断整份复盘")
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "brief",
+                    "key": "brief:3.1#1",
+                    "by": "调度",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00",
+                    "title": "3.1",
+                    "session": "阶段",
+                    "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r1",
+                },
+            )
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "receipt",
+                    "key": "receipt:3.1#1",
+                    "by": "阶段",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T02:00:00+00:00",
+                    "status": "完成",
+                    "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                },
+            )
+
+            class _Flaky503PrForge:
+                def __init__(self, inner: FakeForge) -> None:
+                    self._inner = inner
+                    self.read_only = False
+
+                def get_issue(self, issue_ref: str) -> dict[str, Any]:
+                    return self._inner.get_issue(issue_ref)
+
+                def get_pr(self, issue_ref: str, ua_key: str, **kwargs: Any) -> dict[str, Any] | None:
+                    raise ForgeNetworkError("HTTP 503 Service Unavailable")
+
+                def find_prs(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+                    raise ForgeNetworkError("HTTP 503 Service Unavailable")
+
+                def check_pr_required_ci(self, issue_ref: str, ua_key: str, **kwargs: Any) -> tuple[bool, str | None, str]:
+                    raise ForgeNetworkError("HTTP 503 Service Unavailable")
+
+                def query_sessions(self) -> HostSessionSnapshot:
+                    return self._inner.query_sessions()
+
+            m = collect_issue_retro_metrics(_Flaky503PrForge(forge), cfg, ref)
+            self.assertEqual(m["quality_defects"]["ci_first_pass"]["rate"], NOT_PROVIDED)
+            self.assertIn("503", m["quality_defects"]["ci_first_pass"].get("hydration_error", ""))
+            self.assertEqual(m["quality_defects"]["checks_first_pass"]["rate"], 1.0)
+            self.assertEqual(m["cost_efficiency"]["sessions_started"], 1)
+            self.assertEqual(m["duration_bottlenecks"]["stage_exec_duration_seconds"]["3"], 3600.0)
+
 
 class TestRetroReportValidation(unittest.TestCase):
     def _valid_report(self) -> dict[str, Any]:
@@ -1147,8 +1520,10 @@ class TestRetroReportValidation(unittest.TestCase):
                         "forge_kind": "github",
                         "host": "github.com",
                         "loop_repo": "xxn971205/xxn-lite-loop",
+                        "method_file": "methods/通用.md",
                     },
-                    "outbound_title": "阶段交付方法论补充反例",
+                    "counterexample_summary": "连续两次收到简短需求时未复述目标即直接改代码",
+                    "outbound_title": "通用方法论补充反例",
                     "outbound_body": "脱敏后的建议正文",
                 },
             ],
@@ -1157,6 +1532,7 @@ class TestRetroReportValidation(unittest.TestCase):
                     "rule_name": "先校验再写盘",
                     "occurrences": 3,
                     "can_harden": True,
+                    "item_id": "R-1",
                     "harden_proposal": "在 CLI 入口新增预检校验器阻断不合规写盘",
                     "counterexample_summary": "某次交付未跑预检直接尝试写盘，导致半写状态",
                 },
@@ -1164,6 +1540,7 @@ class TestRetroReportValidation(unittest.TestCase):
                     "rule_name": "先复述目标再动代码",
                     "occurrences": 2,
                     "can_harden": False,
+                    "item_id": "R-2",
                     "reason_cannot_harden": "语义复述质量无法用正则或 AST 确定性检查",
                     "target_method_file": "methods/通用.md",
                     "counterexample_summary": "连续两次收到简短需求时未复述目标即直接改代码",
@@ -1214,6 +1591,59 @@ class TestRetroReportValidation(unittest.TestCase):
         self.assertTrue(any("counterexample_summary" in e for e in res3.errors))
         self.assertTrue(any("未脱敏" in e for e in res3.errors))
         self.assertTrue(any("target_method_file" in e for e in res3.errors))
+
+    def test_r1_b4_b5_n1_report_contract_and_unhashable_inputs(self) -> None:
+        # B4: repeated_noncompliance with empty items MUST fail
+        rep_b4 = self._valid_report()
+        rep_b4["items"] = []
+        res_b4 = validate_retro_report(rep_b4)
+        self.assertFalse(res_b4.ok)
+        self.assertTrue(any("item_id" in e for e in res_b4.errors))
+
+        # B4: can_harden=True bound to doc/prompt item MUST fail; can_harden=False mismatch method_file MUST fail
+        rep_b4_bad = self._valid_report()
+        rep_b4_bad["repeated_noncompliance"][0]["item_id"] = "R-2"
+        rep_b4_bad["items"][1]["target"]["method_file"] = "methods/修复.md"
+        res_b4_bad = validate_retro_report(rep_b4_bad)
+        self.assertFalse(res_b4_bad.ok)
+        self.assertTrue(any("fix_layer" in e for e in res_b4_bad.errors))
+        self.assertTrue(any("target.method_file" in e for e in res_b4_bad.errors))
+
+        # B5a: fix_layer="文档/提示词" with destination="无需改动" missing why_not_hardened MUST fail
+        rep_b5a = self._valid_report()
+        rep_b5a["items"].append(
+            {
+                "id": "R-3",
+                "metric_evidence": "reopen=1",
+                "root_cause_category": "本次需求偶发因素",
+                "fix_layer": "文档/提示词",
+                "destination": "无需改动",
+                "delivery_mode": "none",
+                "proposal": "暂不改方法文档",
+                "target": {},
+            }
+        )
+        res_b5a = validate_retro_report(rep_b5a)
+        self.assertFalse(res_b5a.ok)
+        self.assertTrue(any("why_not_hardened" in e for e in res_b5a.errors))
+
+        # B5b: engineering destination missing target.host MUST fail
+        rep_b5b = self._valid_report()
+        rep_b5b["items"][0]["target"].pop("host")
+        res_b5b = validate_retro_report(rep_b5b)
+        self.assertFalse(res_b5b.ok)
+        self.assertTrue(any("target.host" in e for e in res_b5b.errors))
+
+        # N1: unhashable enum inputs (list/dict) MUST return validation error without raising TypeError
+        rep_n1 = self._valid_report()
+        rep_n1["items"][0]["root_cause_category"] = ["工程规范与基建"]
+        rep_n1["items"][0]["fix_layer"] = {"bad": True}
+        rep_n1["items"][0]["destination"] = ["工程"]
+        res_n1 = validate_retro_report(rep_n1)
+        self.assertFalse(res_n1.ok)
+        self.assertTrue(any("root_cause_category" in e for e in res_n1.errors))
+        self.assertTrue(any("fix_layer" in e for e in res_n1.errors))
+        self.assertTrue(any("destination" in e for e in res_n1.errors))
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from .action_recheck import fold_issue_for_command, hydrate_and_fold_issue
 from .engine import BRIEF_KEY_RE, FoldedIssue, UnitAttempt, _valid_patrols_for_attempt, is_merge_unit
-from .forge import ALLOW_NO_CI_DETAIL_MARKER, HostSessionSnapshot
+from .forge import ALLOW_NO_CI_DETAIL_MARKER, ForgeError, HostSessionSnapshot
 from .schema import (
     DESIGN_RECONFIRM_ASK_KEY_RE, DESIGN_RECONFIRM_AUTO_KEY_RE, VALID_MERGE_REASONS,
     is_delivery_substage, is_fix_batch_unit,
@@ -120,24 +120,113 @@ def _extract_attempt_pr_meta(
             if isinstance(conf_rec, Mapping):
                 pr_id = pr_id or str(conf_rec.get("pr") or "")
                 head = head or str(conf_rec.get("head") or "")
+        for auto_rec in att.merge_auto_confirms.values():
+            pr_id = pr_id or str(auto_rec.get("pr") or "")
+            head = head or str(auto_rec.get("head") or "")
         if att.merge_failure and not pr_id:
             pr_id = str(att.merge_failure.get("pr") or "")
 
     return {"pr_id": pr_id, "repo": repo or str(folded.issue.get("repo") or ""), "branch": branch, "head": head}
 
 
-def _recorded_att1_heads(folded: FoldedIssue, ua1_key: str, att1: UnitAttempt) -> set[str]:
+def _recorded_att_heads(folded: FoldedIssue, ua_key: str, att: UnitAttempt) -> set[str]:
     heads: set[str] = set()
-    merged_entry = folded.merged_prs.get(ua1_key)
+    merged_entry = folded.merged_prs.get(ua_key)
     if isinstance(merged_entry, Mapping) and merged_entry.get("head"):
         heads.add(str(merged_entry["head"]))
-    for ask_rec in att1.merge_asks.values():
+    for ask_rec in att.merge_asks.values():
         if ask_rec.get("head"):
             heads.add(str(ask_rec["head"]))
         conf_rec = folded.confirms_by_ask.get(ask_rec.get("key", ""))
         if isinstance(conf_rec, Mapping) and conf_rec.get("head"):
             heads.add(str(conf_rec["head"]))
+    for auto_rec in att.merge_auto_confirms.values():
+        if auto_rec.get("head"):
+            heads.add(str(auto_rec["head"]))
     return heads
+
+
+def _safe_get_pr(
+    forge: Any | None,
+    issue_ref: str,
+    ua_key: str,
+    meta: Mapping[str, str],
+) -> Mapping[str, Any] | None:
+    if forge is None or not hasattr(forge, "get_pr"):
+        return None
+    try:
+        res = forge.get_pr(
+            issue_ref,
+            ua_key,
+            repo=meta.get("repo") or None,
+            branch=meta.get("branch") or None,
+            pr_id=meta.get("pr_id") or None,
+        )
+    except Exception:
+        return None
+    return res if isinstance(res, Mapping) and not res.get("error") else None
+
+
+def _is_attempt_merged_on_platform(
+    folded: FoldedIssue,
+    forge: Any | None,
+    unit_id: str,
+    att_num: int,
+    att: UnitAttempt | None,
+) -> tuple[bool, str]:
+    """Confirm whether `(unit_id, att_num)` was genuinely merged to a baseline branch,
+    covering historical pre-redo attempts omitted from `folded.merged_prs`.
+    Returns `(is_merged, confirmed_pr_id)`.
+    """
+    ua_key = f"{unit_id}#{att_num}"
+    if ua_key in folded.merged_prs:
+        me = folded.merged_prs[ua_key]
+        return True, str(me.get("pr") or "") if isinstance(me, Mapping) else ""
+
+    meta = _extract_attempt_pr_meta(folded, unit_id, att_num, att)
+    prs_map = folded.issue.get("prs") if isinstance(folded.issue.get("prs"), Mapping) else {}
+    pr_entry = prs_map.get(ua_key) if isinstance(prs_map, Mapping) else None
+    if not isinstance(pr_entry, Mapping) or pr_entry.get("error"):
+        if not (meta["pr_id"] or meta["branch"]):
+            return False, ""
+        pr_entry = _safe_get_pr(forge, folded.ref, ua_key, meta)
+    if not isinstance(pr_entry, Mapping) or pr_entry.get("error"):
+        return False, ""
+
+    is_merged = pr_entry.get("state") == "merged" or pr_entry.get("merged") is True
+    if not is_merged:
+        return False, ""
+
+    base_branch = str(pr_entry.get("base_branch") or "")
+    if base_branch and not base_branch.startswith("loop/"):
+        return False, ""
+
+    pr_id = str(pr_entry.get("pr") or meta["pr_id"] or "")
+    if meta["pr_id"] and pr_id and pr_id != meta["pr_id"]:
+        return False, ""
+
+    recorded_heads = _recorded_att_heads(folded, ua_key, att) if att is not None else set()
+    pr_head = str(pr_entry.get("head") or "")
+    if recorded_heads and (not pr_head or pr_head not in recorded_heads):
+        return False, ""
+
+    # Preserve conservative guard when a later attempt shares the same PR or its PR identity is unknown
+    by_att = folded.unit_attempts.get(unit_id) or {}
+    later_nums = sorted(a for a in by_att if a > att_num)
+    if later_nums:
+        if not pr_id:
+            return False, ""
+        for ln in later_nums:
+            l_meta = _extract_attempt_pr_meta(folded, unit_id, ln, by_att.get(ln))
+            l_pr_id = l_meta["pr_id"]
+            if not l_pr_id:
+                l_live = _safe_get_pr(forge, folded.ref, f"{unit_id}#{ln}", l_meta)
+                if isinstance(l_live, Mapping):
+                    l_pr_id = str(l_live.get("pr") or "")
+            if not l_pr_id or l_pr_id == pr_id:
+                return False, ""
+
+    return True, pr_id
 
 
 def _evaluate_ci_first_pass(folded: FoldedIssue, forge: Any | None) -> dict[str, Any]:
@@ -170,14 +259,24 @@ def _evaluate_ci_first_pass(folded: FoldedIssue, forge: Any | None) -> dict[str,
         att1_meta = _extract_attempt_pr_meta(folded, unit_id, 1, att1)
         later_nums = sorted(a for a in by_att if a >= 2)
         if later_nums:
-            # Conservative attempt>=2 rule (R4 Note #2): never borrow CI from later commits
-            if ua1_key not in folded.merged_prs or not att1_meta["pr_id"]:
+            # Conservative attempt>=2 rule (R4 Note #2): only allow when attempt==1 genuinely merged via distinct PR
+            att1_merged, att1_pr_id = _is_attempt_merged_on_platform(folded, forge, unit_id, 1, att1)
+            if not att1_merged or not att1_pr_id:
                 _mark_unevidenced(unit_id, "conservative_attempt_ge_2_unmerged_or_unknown_pr")
                 continue
-            if any(
-                not (lm := _extract_attempt_pr_meta(folded, unit_id, n, by_att.get(n))["pr_id"]) or lm == att1_meta["pr_id"]
-                for n in later_nums
-            ):
+            att1_meta = {**att1_meta, "pr_id": att1_pr_id}
+            shared_or_unknown = False
+            for n in later_nums:
+                l_meta = _extract_attempt_pr_meta(folded, unit_id, n, by_att.get(n))
+                l_pr_id = l_meta["pr_id"]
+                if not l_pr_id:
+                    l_live = _safe_get_pr(forge, folded.ref, f"{unit_id}#{n}", l_meta)
+                    if isinstance(l_live, Mapping):
+                        l_pr_id = str(l_live.get("pr") or "")
+                if not l_pr_id or l_pr_id == att1_pr_id:
+                    shared_or_unknown = True
+                    break
+            if shared_or_unknown:
                 _mark_unevidenced(unit_id, "conservative_attempt_ge_2_shared_or_unknown_pr")
                 continue
 
@@ -186,24 +285,19 @@ def _evaluate_ci_first_pass(folded: FoldedIssue, forge: Any | None) -> dict[str,
             continue
 
         cur_pr = prs_map.get(ua1_key) if isinstance(prs_map, Mapping) else None
-        recorded_heads = _recorded_att1_heads(folded, ua1_key, att1)
-        live_head = str(cur_pr.get("head") or "") if isinstance(cur_pr, Mapping) else ""
-        if not live_head and hasattr(forge, "get_pr"):
-            try:
-                live_pr = forge.get_pr(
-                    folded.ref, ua1_key,
-                    repo=att1_meta["repo"] or None, branch=att1_meta["branch"] or None, pr_id=att1_meta["pr_id"] or None,
-                )
-                if isinstance(live_pr, Mapping) and live_pr.get("head"):
-                    live_head = str(live_pr["head"])
-            except Exception:
-                live_head = ""
-
-        if recorded_heads and live_head and live_head not in recorded_heads:
-            _mark_unevidenced(unit_id, "head_mismatch_from_attempt_1")
-            continue
+        recorded_heads = _recorded_att_heads(folded, ua1_key, att1)
         if not (att1_meta["pr_id"] or att1_meta["branch"] or isinstance(cur_pr, Mapping)):
             _mark_unevidenced(unit_id, "no_attempt_1_pr_locator")
+            continue
+
+        hydrated_head = str(cur_pr.get("head") or "") if isinstance(cur_pr, Mapping) else ""
+        pre_pr = _safe_get_pr(forge, folded.ref, ua1_key, att1_meta)
+        pre_head = str(pre_pr.get("head") or "") if isinstance(pre_pr, Mapping) else hydrated_head
+        if recorded_heads and (not pre_head or pre_head not in recorded_heads) and hasattr(forge, "get_pr"):
+            _mark_unevidenced(unit_id, "head_mismatch_from_attempt_1")
+            continue
+        if hydrated_head and pre_head and pre_head != hydrated_head:
+            _mark_unevidenced(unit_id, "head_mismatch_from_attempt_1")
             continue
 
         try:
@@ -214,6 +308,19 @@ def _evaluate_ci_first_pass(folded: FoldedIssue, forge: Any | None) -> dict[str,
         except Exception:
             _mark_unevidenced(unit_id, "forge_ci_query_error")
             continue
+
+        # Post-query head re-check guards against a new commit landing between hydration and check_pr_required_ci
+        if hasattr(forge, "get_pr"):
+            post_pr = _safe_get_pr(forge, folded.ref, ua1_key, att1_meta)
+            post_head = str(post_pr.get("head") or "") if isinstance(post_pr, Mapping) else ""
+            if recorded_heads and (not post_head or post_head not in recorded_heads):
+                _mark_unevidenced(unit_id, "head_changed_during_ci_query")
+                continue
+            if (pre_head and post_head and post_head != pre_head) or (
+                hydrated_head and post_head and post_head != hydrated_head
+            ):
+                _mark_unevidenced(unit_id, "head_changed_during_ci_query")
+                continue
 
         if reason == _CI_FAIL_REASON:
             total += 1
@@ -531,7 +638,9 @@ def _extract_host_metric_value(sess: Mapping[str, Any], field_name: str) -> floa
     return None
 
 
-def _collect_cost_efficiency(folded: FoldedIssue, host_snapshot: HostSessionSnapshot | None) -> dict[str, Any]:
+def _collect_cost_efficiency(
+    folded: FoldedIssue, host_snapshot: HostSessionSnapshot | None, forge: Any | None = None
+) -> dict[str, Any]:
     sessions_by_role: Counter[str] = Counter()
     valid_brief_fq_keys: list[str] = []
     for rec in folded.records:
@@ -581,6 +690,8 @@ def _collect_cost_efficiency(folded: FoldedIssue, host_snapshot: HostSessionSnap
             if att.brief is None:
                 continue
             is_merged = f"{unit_id}#{att_n}" in folded.merged_prs
+            if not is_merged and is_merge_unit(unit_id):
+                is_merged, _ = _is_attempt_merged_on_platform(folded, forge, unit_id, att_n, att)
             if (
                 att.late_delivery
                 or (is_merge_unit(unit_id) and not is_merged and att.first_idx <= cutoff)
@@ -652,11 +763,19 @@ def collect_issue_retro_metrics(
             else load_write_log_entries(write_log=wl_store, forge=forge, fallback_dir=fallback_dir, ignore_corrupt_log=True)
         )
         dup_cids = find_verified_duplicate_cids(raw_issue, owner, entries)
+        hydration_error: str | None = None
         if forge is not None and hydrate:
-            _, folded = hydrate_and_fold_issue(
-                forge, raw_issue, owner, write_log=wl_store, fallback_dir=fallback_dir,
-                write_log_entries=entries, verified_dup_cids=dup_cids, ignore_corrupt_log=True,
-            )
+            try:
+                _, folded = hydrate_and_fold_issue(
+                    forge, raw_issue, owner, write_log=wl_store, fallback_dir=fallback_dir,
+                    write_log_entries=entries, verified_dup_cids=dup_cids, ignore_corrupt_log=True,
+                )
+            except ForgeError as exc:
+                hydration_error = str(exc)
+                folded = fold_issue_for_command(
+                    raw_issue, owner, write_log=wl_store, forge=forge, fallback_dir=fallback_dir,
+                    write_log_entries=entries, verified_dup_cids=dup_cids, ignore_corrupt_log=True,
+                )
         else:
             folded = fold_issue_for_command(
                 raw_issue, owner, write_log=wl_store, forge=forge, fallback_dir=fallback_dir,
@@ -665,9 +784,11 @@ def collect_issue_retro_metrics(
 
         host_snapshot = _resolve_host_snapshot(forge, host_store, host_sessions)
         quality_defects = _collect_quality_defects(folded, forge)
+        if hydration_error is not None:
+            quality_defects["ci_first_pass"]["hydration_error"] = hydration_error
         rework_rejections = _collect_rework_rejections(folded)
         duration_bottlenecks = _collect_duration_bottlenecks(folded)
-        cost_efficiency = _collect_cost_efficiency(folded, host_snapshot)
+        cost_efficiency = _collect_cost_efficiency(folded, host_snapshot, forge=forge)
 
     return {
         "schema_version": 1,

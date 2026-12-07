@@ -104,6 +104,10 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _in_str_set(val: Any, allowed: frozenset[str]) -> bool:
+    return isinstance(val, str) and val in allowed
+
+
 def parse_retro_report_text(text: str, *, suffix: str = ".json") -> dict[str, Any]:
     """Parse retrospective report from JSON text or Markdown containing `<!-- retro:v1 {...} -->` / json fence."""
     raw = text.strip()
@@ -157,17 +161,19 @@ def _validate_target(item_id: str, dest: str, mode: str, target: Any, errors: li
 
     if dest == "个人":
         fname = target.get("file")
-        if fname not in ALLOWED_PERSONAL_TARGET_FILES:
+        if not _in_str_set(fname, ALLOWED_PERSONAL_TARGET_FILES):
             errors.append(
                 f"建议项 {item_id!r}（个人去向）target.file 必须为 {sorted(ALLOWED_PERSONAL_TARGET_FILES)} 之一，收到 {fname!r}"
             )
     elif dest == "工程":
+        if not _is_nonempty_str(target.get("forge_kind")):
+            errors.append(f"建议项 {item_id!r}（工程去向）target.forge_kind 不能为空")
+        if not _is_nonempty_str(target.get("host")):
+            errors.append(f"建议项 {item_id!r}（工程去向）target.host 不能为空")
         if not _is_nonempty_str(target.get("repo")):
             errors.append(f"建议项 {item_id!r}（工程去向）target.repo 不能为空")
         if mode == "branch_pr" and not _is_nonempty_str(target.get("target_branch")):
             errors.append(f"建议项 {item_id!r}（工程 branch_pr）target.target_branch 不能为空")
-        if not _is_nonempty_str(target.get("forge_kind")):
-            errors.append(f"建议项 {item_id!r}（工程去向）target.forge_kind 不能为空")
     elif dest == "Loop":
         if not _is_nonempty_str(target.get("forge_kind")):
             errors.append(f"建议项 {item_id!r}（Loop 去向）target.forge_kind 不能为空")
@@ -206,32 +212,36 @@ def _validate_item(idx: int, item: Any, seen_ids: set[str], errors: list[str], w
         errors.append(f"建议项 {item_id_label!r} 缺少非空 metric_evidence（不得凭印象空谈）")
 
     root_cause = item.get("root_cause_category")
-    if root_cause not in ROOT_CAUSE_CATEGORY_SET:
+    root_cause_valid = _in_str_set(root_cause, ROOT_CAUSE_CATEGORY_SET)
+    if not root_cause_valid:
         errors.append(
             f"建议项 {item_id_label!r} root_cause_category={root_cause!r} 非法，允许：{list(ROOT_CAUSE_CATEGORIES)}"
         )
 
     fix_layer = item.get("fix_layer")
-    if fix_layer not in FIX_LAYER_SET:
+    if not _in_str_set(fix_layer, FIX_LAYER_SET):
         errors.append(
             f"建议项 {item_id_label!r} fix_layer={fix_layer!r} 非法，允许：{list(FIX_LAYERS)}"
         )
 
     dest = item.get("destination")
-    if dest not in DESTINATION_SET:
+    dest_valid = _in_str_set(dest, DESTINATION_SET)
+    if not dest_valid:
         errors.append(
             f"建议项 {item_id_label!r} destination={dest!r} 非法，允许：{list(DESTINATIONS)}"
         )
 
     mode = item.get("delivery_mode")
-    if dest in DELIVERY_MODES_BY_DEST:
-        if mode not in DELIVERY_MODES_BY_DEST[dest]:
+    mode_valid = False
+    if dest_valid and dest in DELIVERY_MODES_BY_DEST:
+        mode_valid = _in_str_set(mode, DELIVERY_MODES_BY_DEST[dest])
+        if not mode_valid:
             errors.append(
                 f"建议项 {item_id_label!r} destination={dest!r} 不允许 delivery_mode={mode!r}，"
                 f"允许：{sorted(DELIVERY_MODES_BY_DEST[dest])}"
             )
 
-    if root_cause in ALLOWED_DEST_BY_ROOT_CAUSE and dest in DESTINATION_SET:
+    if root_cause_valid and dest_valid and root_cause in ALLOWED_DEST_BY_ROOT_CAUSE:
         if dest not in ALLOWED_DEST_BY_ROOT_CAUSE[root_cause]:
             errors.append(
                 f"建议项 {item_id_label!r} 根因 {root_cause!r} 与去向 {dest!r} 不一致，"
@@ -241,14 +251,14 @@ def _validate_item(idx: int, item: Any, seen_ids: set[str], errors: list[str], w
     if not _is_nonempty_str(item.get("proposal")):
         errors.append(f"建议项 {item_id_label!r} 缺少非空 proposal")
 
-    # Structure-first hard gate: doc/prompt changes MUST justify why not hardened
-    if fix_layer == "文档/提示词" and dest != "无需改动":
+    # Structure-first hard gate: ALL doc/prompt items MUST justify why not hardened
+    if fix_layer == "文档/提示词":
         if not _is_nonempty_str(item.get("why_not_hardened")):
             errors.append(
                 f"建议项 {item_id_label!r} fix_layer='文档/提示词' 时必须填写非空 why_not_hardened（先结构/校验/CI → 再硬配置 → 最后改文档/提示词）"
             )
 
-    if dest in DESTINATION_SET and mode in DELIVERY_MODES_BY_DEST.get(dest, frozenset()):
+    if dest_valid and mode_valid:
         _validate_target(item_id_label, dest, mode, item.get("target"), errors)
 
     if dest == "Loop" and not (
@@ -259,7 +269,9 @@ def _validate_item(idx: int, item: Any, seen_ids: set[str], errors: list[str], w
         )
 
 
-def _validate_repeated_noncompliance(entries: Any, errors: list[str]) -> dict[str, int]:
+def _validate_repeated_noncompliance(
+    entries: Any, items_by_id: Mapping[str, Mapping[str, Any]], errors: list[str]
+) -> dict[str, int]:
     counts = {"total": 0, "can_harden": 0, "route_to_loop_methods": 0}
     if entries is None:
         return counts
@@ -281,23 +293,6 @@ def _validate_repeated_noncompliance(entries: Any, errors: list[str]) -> dict[st
         if not _is_strict_int(occ) or occ < 1:
             errors.append(f"{prefix}.occurrences 必须是 >= 1 的整数")
 
-        can_harden = entry.get("can_harden")
-        if not isinstance(can_harden, bool):
-            errors.append(f"{prefix}.can_harden 必须是布尔值 true/false")
-        elif can_harden is True:
-            counts["can_harden"] += 1
-            if not _is_nonempty_str(entry.get("harden_proposal")):
-                errors.append(f"{prefix} can_harden=true 时必须填写非空 harden_proposal（优先硬化为代码/校验/CI）")
-        else:
-            counts["route_to_loop_methods"] += 1
-            if not _is_nonempty_str(entry.get("reason_cannot_harden")):
-                errors.append(f"{prefix} can_harden=false 时必须填写非空 reason_cannot_harden")
-            tmf = entry.get("target_method_file")
-            if tmf not in BUNDLED_METHOD_FILES:
-                errors.append(
-                    f"{prefix}.target_method_file={tmf!r} 非法，必须指向内置 methods/*.md 之一"
-                )
-
         summary = entry.get("counterexample_summary")
         if not _is_nonempty_str(summary):
             errors.append(f"{prefix}.counterexample_summary 必须填写 1 条脱敏后的触发反例摘要")
@@ -305,6 +300,57 @@ def _validate_repeated_noncompliance(entries: Any, errors: list[str]) -> dict[st
             errors.append(
                 f"{prefix}.counterexample_summary 疑似包含未脱敏凭据、本机绝对路径或代码块，请先脱敏"
             )
+
+        linked_id = entry.get("item_id")
+        linked_item: Mapping[str, Any] | None = None
+        if not _is_nonempty_str(linked_id):
+            errors.append(f"{prefix}.item_id 必须绑定 items 中可逐项审批的建议项 id")
+        else:
+            linked_item = items_by_id.get(str(linked_id).strip())
+            if linked_item is None:
+                errors.append(f"{prefix}.item_id={linked_id!r} 未在 items 中找到对应可审批建议项")
+            elif linked_item.get("destination") == "无需改动":
+                errors.append(f"{prefix}.item_id={linked_id!r} 绑定建议项不能为 '无需改动'")
+
+        can_harden = entry.get("can_harden")
+        if not isinstance(can_harden, bool):
+            errors.append(f"{prefix}.can_harden 必须是布尔值 true/false")
+        elif can_harden is True:
+            counts["can_harden"] += 1
+            if not _is_nonempty_str(entry.get("harden_proposal")):
+                errors.append(f"{prefix} can_harden=true 时必须填写非空 harden_proposal（优先硬化为代码/校验/CI）")
+            if linked_item is not None and not _in_str_set(
+                linked_item.get("fix_layer"), frozenset({"工程结构/校验/CI", "硬配置"})
+            ):
+                errors.append(
+                    f"{prefix} can_harden=true 时绑定建议项 {linked_id!r} 的 fix_layer 必须为 '工程结构/校验/CI' 或 '硬配置'"
+                )
+        else:
+            counts["route_to_loop_methods"] += 1
+            if not _is_nonempty_str(entry.get("reason_cannot_harden")):
+                errors.append(f"{prefix} can_harden=false 时必须填写非空 reason_cannot_harden")
+            tmf = entry.get("target_method_file")
+            if not _in_str_set(tmf, BUNDLED_METHOD_FILES):
+                errors.append(
+                    f"{prefix}.target_method_file={tmf!r} 非法，必须指向内置 methods/*.md 之一"
+                )
+            if linked_item is not None:
+                if linked_item.get("root_cause_category") != "Loop 本身" or linked_item.get("destination") != "Loop":
+                    errors.append(
+                        f"{prefix} can_harden=false 时绑定建议项 {linked_id!r} 必须归属 'Loop 本身' 且 destination='Loop'"
+                    )
+                tgt = linked_item.get("target")
+                if not isinstance(tgt, Mapping) or tgt.get("method_file") != tmf:
+                    errors.append(
+                        f"{prefix} can_harden=false 时绑定建议项 {linked_id!r} target.method_file 必须与 {tmf!r} 一致"
+                    )
+                item_ce = linked_item.get("counterexample_summary")
+                if not _is_nonempty_str(item_ce) or (
+                    _is_nonempty_str(summary) and str(item_ce).strip() != str(summary).strip()
+                ):
+                    errors.append(
+                        f"{prefix} can_harden=false 时绑定建议项 {linked_id!r} 必须携带一致的脱敏 counterexample_summary"
+                    )
 
     return counts
 
@@ -339,6 +385,7 @@ def validate_retro_report(report: Mapping[str, Any]) -> ReportValidationResult:
 
     items = report.get("items")
     seen_ids: set[str] = set()
+    items_by_id: dict[str, Mapping[str, Any]] = {}
     by_root_cause: dict[str, int] = {}
     by_destination: dict[str, int] = {}
     by_fix_layer: dict[str, int] = {}
@@ -349,17 +396,20 @@ def validate_retro_report(report: Mapping[str, Any]) -> ReportValidationResult:
         for idx, item in enumerate(items):
             _validate_item(idx, item, seen_ids, errors, warnings)
             if isinstance(item, Mapping):
-                rc = str(item.get("root_cause_category") or "")
-                dst = str(item.get("destination") or "")
-                fl = str(item.get("fix_layer") or "")
-                if rc in ROOT_CAUSE_CATEGORY_SET:
+                iid = item.get("id")
+                if _is_nonempty_str(iid) and str(iid).strip() not in items_by_id:
+                    items_by_id[str(iid).strip()] = item
+                rc = item.get("root_cause_category")
+                dst = item.get("destination")
+                fl = item.get("fix_layer")
+                if _in_str_set(rc, ROOT_CAUSE_CATEGORY_SET):
                     by_root_cause[rc] = by_root_cause.get(rc, 0) + 1
-                if dst in DESTINATION_SET:
+                if _in_str_set(dst, DESTINATION_SET):
                     by_destination[dst] = by_destination.get(dst, 0) + 1
-                if fl in FIX_LAYER_SET:
+                if _in_str_set(fl, FIX_LAYER_SET):
                     by_fix_layer[fl] = by_fix_layer.get(fl, 0) + 1
 
-    rnc_counts = _validate_repeated_noncompliance(report.get("repeated_noncompliance"), errors)
+    rnc_counts = _validate_repeated_noncompliance(report.get("repeated_noncompliance"), items_by_id, errors)
 
     summary = {
         "plan_id": str(plan_id) if _is_nonempty_str(plan_id) else "",
