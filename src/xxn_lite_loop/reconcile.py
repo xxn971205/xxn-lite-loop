@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,9 +50,12 @@ __all__ = [
 def is_real_git_worktree(path: Path) -> bool:
     """Return True ONLY when `path` is an existing directory containing a real `.git` file or directory."""
     try:
-        return path.is_dir() and (path / ".git").exists()
-    except OSError:
+        if stat.S_ISDIR(path.stat().st_mode):
+            (path / ".git").stat()
+            return True
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    return False
 
 
 def _resolve_brief_path(raw: str, *, base_home: Path) -> Path:
@@ -103,20 +107,30 @@ def _attempt_worktree_should_be_cleaned(
 
 def _iter_git_worktree_dirs_under(root_dir: Path) -> tuple[list[Path], list[str]]:
     """Recursively find real `.git` worktree roots at arbitrary depth, pruning at `.git` repos and reporting walk errors."""
-    if is_real_git_worktree(root_dir):
-        return [root_dir], []
-    if not root_dir.is_dir():
-        return [], []
     found: list[Path] = []
     errors: list[str] = []
 
     def _on_walk_error(exc: OSError) -> None:
         errors.append(f"{exc.filename or root_dir}: {exc.strerror or exc}")
 
+    try:
+        if is_real_git_worktree(root_dir):
+            return [root_dir], []
+        if not root_dir.is_dir():
+            return [], []
+    except OSError as exc:
+        _on_walk_error(exc)
+        return found, errors
+
     for cur_str, dirnames, _ in os.walk(root_dir, topdown=True, followlinks=False, onerror=_on_walk_error):
         cur_path = Path(cur_str)
-        if cur_path != root_dir and is_real_git_worktree(cur_path):
-            found.append(cur_path)
+        try:
+            if cur_path != root_dir and is_real_git_worktree(cur_path):
+                found.append(cur_path)
+                dirnames.clear()
+                continue
+        except OSError as exc:
+            _on_walk_error(exc)
             dirnames.clear()
             continue
         dirnames[:] = sorted(d for d in dirnames if d != ".git")
@@ -173,22 +187,22 @@ def evaluate_issue_worktrees(
 
     issue_work_dir = base_home / "work" / f"{encode_repo_path(str(issue.get('repo') or ''))}-{issue.get('number')}"
     encoded_unit_map = {encode_unit_dir_segment(u): u for u in folded.unit_attempts}
-    if issue_work_dir.is_dir():
-        try:
-            entries = sorted(issue_work_dir.iterdir(), key=lambda p: p.name)
-        except OSError as exc:
-            entries = []
-            mismatches.append(
-                {
-                    "category": "worktrees",
-                    "target": f"worktree:{issue_work_dir.name}",
-                    "path": str(issue_work_dir),
-                    "reason": f"扫描需求 worktree 根目录失败（fail-closed）：{exc}",
-                }
-            )
+    try:
+        entries = sorted(issue_work_dir.iterdir(), key=lambda p: p.name)
+    except (FileNotFoundError, NotADirectoryError):
+        entries = []
+    except OSError as exc:
+        entries = []
+        mismatches.append(
+            {
+                "category": "worktrees",
+                "target": f"worktree:{issue_work_dir.name}",
+                "path": str(issue_work_dir),
+                "reason": f"扫描需求 worktree 根目录失败（fail-closed）：{exc}",
+            }
+        )
+    if entries:
         for entry in entries:
-            if not entry.is_dir():
-                continue
             dir_name = entry.name
             if "#" in dir_name:
                 u_raw, a_part = dir_name.rsplit("#", 1)

@@ -31,7 +31,7 @@ from xxn_lite_loop.baseline_integrity import (  # noqa: E402
 from xxn_lite_loop.reconcile import cmd_reconcile, evaluate_issue_worktrees, is_real_git_worktree, reconcile_issue  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, fold_issue  # noqa: E402
 from xxn_lite_loop.forge import HostSessionStore, UnavailableHostSessionStore  # noqa: E402
-from xxn_lite_loop.forge_factory import build_cli_runtime, create_multi_repo_forge  # noqa: E402
+from xxn_lite_loop.forge_factory import MultiRepoForge, build_cli_runtime, create_multi_repo_forge  # noqa: E402
 from xxn_lite_loop.forge_github import GitHubForge, _normalize_pr  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge, normalize_gitlab_mr  # noqa: E402
 from xxn_lite_loop.forge_http import HttpApiResponse  # noqa: E402
@@ -496,6 +496,115 @@ class TestBaselineAnchorAndForgeIntegrity(unittest.TestCase):
         self.assertEqual([u["sha"] for u in routed["unlinked_commits"]], [c_priv])
 
 
+class TestReceiptOutputLinks(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.fake = FakeForge(self.root / "forge.json")
+        self.issue_ref = self.fake.create_issue(REPO, "ReceiptLinks", "body", OWNER, labels=["loop"])["ref"]
+        self.anchor_store = BaselineAnchorStore(path=self.root / "baseline-anchors.json")
+
+    def _evaluate(self, outputs: list[Any], forge: Any) -> tuple[str, list[dict[str, Any]]]:
+        issue = self.fake.get_issue(self.issue_ref)
+        records = [
+            {
+                "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "kind": "交付"}],
+                "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "开"}, "review_limit": 3, "retro": False,
+            },
+            {"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "state": "on", "refs": []},
+            {
+                "kind": "brief", "key": "brief:3.1#1", "by": "调度", "refs": [],
+                "title": "t", "session": "阶段", "done_when": ["C1"],
+            },
+            {
+                "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "refs": ["brief:3.1#1"],
+                "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}], "outputs": outputs,
+            },
+        ]
+        issue["comments"] = [
+            {
+                "id": i, "author": OWNER, "url": f"u{i}",
+                "body": render_record_comment(issue["title"], {
+                    "v": 1, "stage": "3.1", "attempt": 1, "at": f"2026-01-01T00:00:0{i}Z", **record,
+                }, record["kind"]),
+            }
+            for i, record in enumerate(records, 1)
+        ]
+        folded = fold_issue(issue, OWNER)
+        self.assertFalse(folded.unit_attempts["3.1"][1].late_delivery)
+        return evaluate_issue_baseline_integrity(
+            issue, folded, forge=forge, anchor_store=self.anchor_store,
+        )
+
+    def test_wrapped_pr_and_mr_urls_reach_hostless_forge(self) -> None:
+        gl_repo = "org/group/subgroup/service"
+        missing = [
+            f"<https://github.com/{REPO}/pull/10>",
+            f"[PR](https://github.com/{REPO}/pull/11/files?tab=overview)",
+            f"（‘https://gitlab.example.com/{gl_repo}/-/merge_requests/12’）。",
+            f"(https://gitlab.example.com/{gl_repo}/merge_requests/13)",
+            f"https://github.com/{REPO}/pull/14",
+        ]
+        self.fake.set_pr(self.issue_ref, "3.1#1", pr_id=f"{REPO}#15", head="a" * 40)
+        good = f"<https://example.invalid/{REPO}/pull/15>"
+        self.assertEqual(self._evaluate([good], self.fake), ("pass", []))
+        status, mismatches = self._evaluate([good, *missing], self.fake)
+        self.assertEqual(status, "fail")
+        self.assertEqual(
+            {m["target"] for m in mismatches},
+            {f"{REPO}:{REPO}#{i}" for i in (10, 11, 14)} | {f"{gl_repo}:{gl_repo}!{i}" for i in (12, 13)},
+        )
+
+    def test_commit_url_fields_use_url_repo_and_sha(self) -> None:
+        gl_repo = "org/group/subgroup/service"
+        shas = [digit * 40 for digit in "abcdef1"]
+        outputs = [{
+            "commit": f"<https://github.com/{SEC_REPO}/commit/{shas[0]}>",
+            "sha": f"[提交](https://gitlab.example.com/{gl_repo}/-/commit/{shas[1]})",
+            "head": f"（https://gitlab.example.com/{gl_repo}/-/commit/{shas[2]}）。",
+            "merge_commit_sha": f"https://github.com/{SEC_REPO}/commit/{shas[3]}",
+            "squash_commit_sha": f"https://gitlab.example.com/{gl_repo}/-/commit/{shas[4]}",
+            "commits": [f"'https://github.com/{SEC_REPO}/commit/{shas[5]}'"],
+        }, f"<https://gitlab.example.com/{gl_repo}/-/commit/{shas[6]}>"]
+        expected = {shas[i]: SEC_REPO if i in (0, 3, 5) else gl_repo for i in range(len(shas))}
+        status, mismatches = self._evaluate(outputs, self.fake)
+        self.assertEqual(status, "fail")
+        self.assertEqual({m["commit"]: m["target"].split(":")[0] for m in mismatches}, expected)
+        for i, (sha, repo) in enumerate(expected.items(), 1):
+            self.fake.add_repo_pr(repo, pr_id=f"{repo}{'#' if repo == SEC_REPO else '!'}{i}", head=sha)
+        self.assertEqual(self._evaluate(outputs, self.fake), ("pass", []))
+
+    def test_cross_host_and_port_claims_fail_without_adapter_lookup(self) -> None:
+        gl_repo = "org/group/subgroup/service"
+        runner, calls = _make_fake_http_runner({})
+        ghe = GitHubForge(host="ghe.example.com", pinned_token="tok", runner=runner)
+        gl = GitLabForge(host="gitlab.example.com:8443", pinned_token="tok", runner=runner)
+        router = MultiRepoForge(
+            main_repo=REPO, default_adapter=ghe, repo_adapters={gl_repo: gl}, repo_targets={},
+        )
+        sha = "a" * 40
+        status, mismatches = self._evaluate([
+            f"<https://github.com/{REPO}/pull/999>",
+            {"commit": f"https://github.com/{REPO}/commit/{sha}"},
+            {"mr": f"https://gitlab.example.com/{gl_repo}/-/merge_requests/12"},
+            {"commits": [f"https://gitlab.example.com:9443/{gl_repo}/-/commit/{sha}"]},
+        ], router)
+        self.assertEqual(status, "fail")
+        self.assertEqual(len(mismatches), 4, mismatches)
+        self.assertTrue(all("主机不匹配" in m["reason"] for m in mismatches), mismatches)
+        self.assertEqual(calls, [])
+
+    def test_matching_host_normalizes_case_and_default_port(self) -> None:
+        sha = "a" * 40
+        endpoint = f"repos/{REPO}/commits/{sha}"
+        runner, calls = _make_fake_http_runner({endpoint: (200, {"sha": sha}, {})})
+        ghe = GitHubForge(host="ghe.example.com", pinned_token="tok", runner=runner)
+        self.assertEqual(self._evaluate([{"commit": f"<HTTPS://GHE.EXAMPLE.COM:443/{REPO}/commit/{sha}>"}], ghe), ("pass", []))
+        self.assertEqual([call[-1] for call in calls], [endpoint])
+
+
 class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -564,6 +673,29 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             self.assertEqual(rc, 0, err_b)
             return issue_ref, json.loads(out_b)
         raise AssertionError("failed to reach open brief action")
+
+    def test_reconcile_reports_permission_error_on_worktree_entry(self) -> None:
+        issue_ref, brief = self._create_issue_with_stage31("ProtectedWorktree")
+        raw_workdir = brief["workdir"]
+        workdir = self.home.parent / raw_workdir.removeprefix("~/") if raw_workdir.startswith("~/") else Path(raw_workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        original_stat = Path.stat
+        for inaccessible in (workdir, workdir / ".git"):
+            with self.subTest(path=inaccessible):
+                def guarded_stat(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+                    if path == inaccessible:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return original_stat(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "stat", guarded_stat):
+                    rc, out, _ = self._run_cli(["reconcile", "--issue", issue_ref], cwd=self.home / "roles" / "跟进")
+                self.assertEqual(rc, 1, out)
+                report = json.loads(out)["issues"][0]
+                self.assertEqual(report["checks"]["worktrees"], "fail")
+                self.assertTrue(
+                    any(m["category"] == "worktrees" and "Permission denied" in m["reason"] for m in report["mismatches"]),
+                    report,
+                )
 
     def test_cmd_reconcile_enables_host_baseline_and_worktree_checks(self) -> None:
         issue_ref, b1 = self._create_issue_with_stage31("AllFiveChecks")

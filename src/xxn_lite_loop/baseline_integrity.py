@@ -6,9 +6,10 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import ParseResult, urlparse
 
 from .baseline_probe import (
     GITHUB_COMPARE_MAX_COMMITS,
@@ -42,18 +43,15 @@ __all__ = [
 BASELINE_ANCHORS_FILENAME = "baseline-anchors.json"
 BASELINE_ANCHOR_REF_PREFIX = "baseline-anchor:"
 _TRUSTED_ANCHOR_RECORD_KINDS = frozenset({"intake", "plan", "brief"})
-_GITHUB_PR_URL_RE = re.compile(
-    r"https?://[^/\s]+/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/(\d+)(?=[/#?\s,;)\]\"'”’。，]|$)"
+_URL_RE = re.compile(
+    r"""https?://(?:\[[a-f0-9:.]+\]|[^\s<>()\[\]{}"'“”‘’`，。；：！？、（）【】《》〈〉「」『』,;])+""",
+    re.IGNORECASE,
 )
-_GITLAB_MR_URL_RE = re.compile(
-    r"https?://[^/\s]+/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+?)(?:/-)?/merge_requests/(\d+)(?=[/#?\s,;)\]\"'”’。，]|$)"
+_FORGE_LINK_PATH_RE = re.compile(
+    r"^/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+?)(?:/-)?/"
+    r"(?:(pull|merge_requests)/([0-9]+)|commit/([0-9a-fA-F]{7,64}))(?=/|$)"
 )
-_GITLAB_COMMIT_URL_RE = re.compile(
-    r"https?://[^/\s]+/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+?)/-/commit/([0-9a-fA-F]{7,64})(?=[/#?\s,;)\]\"'”’。，]|$)"
-)
-_GITHUB_COMMIT_URL_RE = re.compile(
-    r"https?://[^/\s]+/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/commit/([0-9a-fA-F]{7,64})(?=[/#?\s,;)\]\"'”’。，]|$)"
-)
+_DEFAULT_URL_PORTS = {"http": 80, "https": 443}
 _PR_REF_IN_TEXT_RE = re.compile(r"\b([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+(?:#|!)\d+)\b")
 _BARE_PR_NUM_RE = re.compile(r"^(?:(?:PR|MR)\s*)?(#|!)?(\d+)$", re.IGNORECASE)
 _LABELED_SHA_RE = re.compile(r"(?i)\b(?:commit|sha|head)\s*[:=]\s*([0-9a-f]{7,64})\b")
@@ -258,25 +256,59 @@ def collect_issue_anchors(
     return anchors
 
 
-def _parse_pr_field_value(raw_val: str, *, default_repo: str, is_mr: bool = False) -> tuple[str, str] | None:
+class _ReceiptLink(NamedTuple):
+    repo: str
+    claim: str
+    host: str
+    is_pr: bool
+
+
+def _url_host(parsed: ParseResult) -> str:
+    host = parsed.hostname or ""
+    port = parsed.port
+    if host and port is not None and port != _DEFAULT_URL_PORTS.get(parsed.scheme):
+        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return host
+
+
+def _receipt_links(text: str) -> Iterator[_ReceiptLink]:
+    for match in _URL_RE.finditer(text):
+        try:
+            parsed = urlparse(match.group().rstrip(".:!?"))
+            host = _url_host(parsed)
+        except ValueError:
+            continue
+        path = _FORGE_LINK_PATH_RE.match(parsed.path)
+        if not host or path is None:
+            continue
+        repo, request_kind, number, sha = path.groups()
+        if request_kind == "pull" and repo.count("/") == 1:
+            yield _ReceiptLink(repo, f"{repo}#{number}", host, True)
+        elif request_kind == "merge_requests":
+            yield _ReceiptLink(repo, f"{repo}!{number}", host, True)
+        elif sha:
+            yield _ReceiptLink(repo, sha, host, False)
+
+
+def _parse_pr_field_value(raw_val: str, *, default_repo: str, is_mr: bool = False) -> tuple[str, str, str]:
     text = raw_val.strip()
-    if not text:
-        return None
-    m_gh = _GITHUB_PR_URL_RE.search(text)
-    if m_gh:
-        repo, num = m_gh.group(1), m_gh.group(2)
-        return repo, f"{repo}#{num}"
-    m_gl = _GITLAB_MR_URL_RE.search(text)
-    if m_gl:
-        repo, num = m_gl.group(1), m_gl.group(2)
-        return repo, f"{repo}!{num}"
+    for link in _receipt_links(text):
+        if link.is_pr:
+            return link.repo, link.claim, link.host
     if repo := extract_pr_repo(text):
-        return repo, text
+        return repo, text, ""
     m_bare = _BARE_PR_NUM_RE.match(text)
     if m_bare and default_repo:
         sep = m_bare.group(1) or ("!" if is_mr else "#")
-        return default_repo, f"{default_repo}{sep}{m_bare.group(2)}"
-    return default_repo, text
+        return default_repo, f"{default_repo}{sep}{m_bare.group(2)}", ""
+    return default_repo, text, ""
+
+
+def _parse_commit_field_value(value: str, default_repo: str) -> tuple[str, str, str]:
+    for link in _receipt_links(value):
+        if not link.is_pr:
+            return link.repo, link.claim, link.host
+    return default_repo, value, ""
 
 
 def _collect_claims_from_output_item(
@@ -288,21 +320,10 @@ def _collect_claims_from_output_item(
 ) -> None:
     """Extract PR/MR identifiers (including GitHub/GitLab URLs) and commit SHAs claimed in `receipt.outputs`."""
     if isinstance(item, str):
-        remaining = item
-        for m_gh in _GITHUB_PR_URL_RE.finditer(item):
-            repo, num = m_gh.group(1), m_gh.group(2)
-            add_pr(repo, f"{repo}#{num}")
-        remaining = _GITHUB_PR_URL_RE.sub(" ", remaining)
-        for m_gl in _GITLAB_MR_URL_RE.finditer(remaining):
-            repo, num = m_gl.group(1), m_gl.group(2)
-            add_pr(repo, f"{repo}!{num}")
-        remaining = _GITLAB_MR_URL_RE.sub(" ", remaining)
-        for m_glc in _GITLAB_COMMIT_URL_RE.finditer(remaining):
-            add_commit(m_glc.group(1), m_glc.group(2))
-        remaining = _GITLAB_COMMIT_URL_RE.sub(" ", remaining)
-        for m_ghc in _GITHUB_COMMIT_URL_RE.finditer(remaining):
-            add_commit(m_ghc.group(1), m_ghc.group(2))
-        remaining = _GITHUB_COMMIT_URL_RE.sub(" ", remaining)
+        for link in _receipt_links(item):
+            add_claim = add_pr if link.is_pr else add_commit
+            add_claim(link.repo, link.claim, link.host)
+        remaining = _URL_RE.sub(" ", item)
         for m_pr in _PR_REF_IN_TEXT_RE.finditer(remaining):
             pr_tok = m_pr.group(1)
             add_pr(extract_pr_repo(pr_tok) or default_repo, pr_tok)
@@ -319,17 +340,15 @@ def _collect_claims_from_output_item(
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                 val = str(val)
             if isinstance(val, str) and val.strip():
-                parsed_pr = _parse_pr_field_value(val, default_repo=item_repo, is_mr=pr_fld.startswith("mr"))
-                if parsed_pr is not None:
-                    add_pr(parsed_pr[0], parsed_pr[1])
+                add_pr(*_parse_pr_field_value(val, default_repo=item_repo, is_mr=pr_fld.startswith("mr")))
         for sha_fld in ("commit", "sha", "head", "merge_commit_sha", "squash_commit_sha"):
             if sha := _clean_sha(item.get(sha_fld)):
-                add_commit(item_repo, sha)
+                add_commit(*_parse_commit_field_value(sha, item_repo))
         raw_commits = item.get("commits")
         if isinstance(raw_commits, Sequence) and not isinstance(raw_commits, (str, bytes)):
             for c in raw_commits:
                 if sha := _clean_sha(c):
-                    add_commit(item_repo, sha)
+                    add_commit(*_parse_commit_field_value(sha, item_repo))
         for txt_fld in ("ref", "url", "value", "desc", "summary"):
             if isinstance(item.get(txt_fld), str):
                 _collect_claims_from_output_item(
@@ -360,6 +379,8 @@ def _collect_issue_baseline_inputs(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
     anchor_store: BaselineAnchorStore,
+    *,
+    accept_claim_host: Callable[[str, str, str], bool],
 ) -> tuple[list[str], dict[str, str], dict[str, list[str]], dict[str, list[str]], set[str]]:
     """Single-pass extraction returning `(repos, anchors, expected_commits, claimed_prs, merged_repos)`."""
     main_repo = str(issue.get("repo") or "")
@@ -380,18 +401,18 @@ def _collect_issue_baseline_inputs(
             claimed_prs_by_repo[resolved] = []
         return resolved
 
-    def _add_expected(target_repo: str, sha: Any) -> None:
+    def _add_expected(target_repo: str, sha: Any, url_host: str = "") -> None:
         s = _clean_sha(sha)
-        if not s:
+        if not s or (url_host and not accept_claim_host(target_repo, s, url_host)):
             return
         r = _ensure_repo(target_repo)
         bucket = expected_by_repo.setdefault(r, [])
         if s not in bucket:
             bucket.append(s)
 
-    def _add_claimed_pr(target_repo: str, pr_id: str) -> None:
+    def _add_claimed_pr(target_repo: str, pr_id: str, url_host: str = "") -> None:
         p = pr_id.strip()
-        if not p:
+        if not p or (url_host and not accept_claim_host(target_repo, p, url_host)):
             return
         r = _ensure_repo(target_repo)
         bucket = claimed_prs_by_repo.setdefault(r, [])
@@ -457,15 +478,35 @@ def evaluate_issue_baseline_integrity(
             }
         ]
 
+    mismatches: list[dict[str, Any]] = []
+    repo_statuses: list[str] = []
+    adapter_for_repo = getattr(forge, "adapter_for_repo", None)
+
+    def _accept_claim_host(repo: str, claim: str, url_host: str) -> bool:
+        adapter = adapter_for_repo(repo) if callable(adapter_for_repo) else forge
+        configured_host = getattr(adapter, "host", None)
+        if not isinstance(configured_host, str) or not configured_host:
+            return True
+        scheme = getattr(adapter, "scheme", "https")
+        expected_host = _url_host(urlparse(f"{scheme}://{configured_host}"))
+        if url_host == expected_host:
+            return True
+        repo_statuses.append("fail")
+        mismatch = {
+            "category": "baseline_commits",
+            "target": f"{repo}:{claim}",
+            "reason": f"回执 URL 主机不匹配（{url_host}），仓库 {repo} 配置主机为 {expected_host}",
+        }
+        if mismatch not in mismatches:
+            mismatches.append(mismatch)
+        return False
+
     baseline_branch = resolve_expected_base_branch(dict(issue))
     store = anchor_store or BaselineAnchorStore(fallback_dir=fallback_dir)
     repos, anchors, expected_by_repo, claimed_prs_by_repo, merged_repos = _collect_issue_baseline_inputs(
-        issue, folded, store
+        issue, folded, store, accept_claim_host=_accept_claim_host
     )
     is_fake = bool(getattr(forge, "self_hydrated_prs", False))
-
-    mismatches: list[dict[str, Any]] = []
-    repo_statuses: list[str] = []
 
     for repo in repos:
         exp_commits = expected_by_repo.get(repo, [])

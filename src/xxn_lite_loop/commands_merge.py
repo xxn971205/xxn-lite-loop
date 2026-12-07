@@ -46,6 +46,7 @@ from .write_ops import (
     _resolve_fallback_dir,
     _resolve_pending_store,
     _resolve_write_log,
+    _sync_labels_and_ledger,
     _try_nonfatal_sync,
     fold_issue_for_command,
     hydrate_and_fold_issue,
@@ -632,8 +633,26 @@ def cmd_merge(
             trusted_remote_anchors = extract_trusted_remote_anchors(issue, folded)
             if not repo_has_prior_merge and target_repo not in trusted_remote_anchors:
                 anchor_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
-                if anchor_store.get_anchor(issue_ref, target_repo, baseline_branch=expected_base) is None:
-                    anchor_store.record_anchor_immutable(issue_ref, target_repo, expected_base, base_sha)
+                try:
+                    anchor_sha = anchor_store.get_anchor(issue_ref, target_repo, baseline_branch=expected_base)
+                    if anchor_sha is None:
+                        anchor_sha, _ = anchor_store.record_anchor_immutable(issue_ref, target_repo, expected_base, base_sha)
+                    _sync_labels_and_ledger(
+                        forge, issue_ref, owner, write_log=wl_store, anchor_to_publish=(target_repo, anchor_sha)
+                    )
+                except (ForgeError, CommitStageError, OSError) as exc:
+                    print(json.dumps(
+                        {
+                            "status": "待重试",
+                            "merged": False,
+                            "unit": unit_id,
+                            "attempt": attempt,
+                            "pr": pr_id,
+                            "detail": f"首合前持久化基线锚点失败（未发送合并请求）：{exc}",
+                        },
+                        ensure_ascii=False,
+                    ))
+                    return 3
 
         # Step 3 (B2): Atomic merge_pr with locked repo, pr_id, full head SHA, loop/* base_branch, no auto/queue
         try:

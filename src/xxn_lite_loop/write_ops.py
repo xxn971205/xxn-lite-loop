@@ -413,7 +413,9 @@ def _sync_labels_and_ledger(
     owner: str,
     *,
     write_log: WriteLogStore | None = None,
+    anchor_to_publish: tuple[str, str] | None = None,
 ) -> None:
+    """Refresh derived views, or publish one pre-merge anchor without changing issue labels."""
     wl_store = _resolve_write_log(write_log, forge=forge)
     raw_issue = forge.get_issue(issue_ref)
     canonical_ref = canonicalize_issue_ref(str(raw_issue.get("ref") or f"{raw_issue['repo']}#{raw_issue['number']}"))
@@ -438,15 +440,28 @@ def _sync_labels_and_ledger(
         write_log_entries=all_entries,
     )
 
-    new_labels = compute_labels(folded)
-    forge.update_issue(canonical_ref, labels=new_labels)
+    from .baseline_integrity import (
+        BASELINE_ANCHOR_REF_PREFIX,
+        collect_issue_anchors,
+        extract_trusted_remote_anchors,
+    )
+
+    remote_anchors = extract_trusted_remote_anchors(issue, folded)
+    if anchor_to_publish is not None:
+        repo, sha = anchor_to_publish
+        if repo in remote_anchors:
+            return
+        anchors_for_ledger = {**remote_anchors, repo: sha}
+        labels = list(issue.get("labels") or [])
+    else:
+        labels = compute_labels(folded)
+        forge.update_issue(canonical_ref, labels=labels)
+        anchors_for_ledger = collect_issue_anchors(
+            issue, folded, fallback_dir=_resolve_fallback_dir(wl_store, forge=forge)
+        )
+        anchors_for_ledger.update(remote_anchors)
 
     body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
-    from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, collect_issue_anchors
-
-    anchors_for_ledger = collect_issue_anchors(
-        issue, folded, fallback_dir=_resolve_fallback_dir(wl_store, forge=forge)
-    )
     ledger_refs = [f"{BASELINE_ANCHOR_REF_PREFIX}{r}:{sha}" for r, sha in sorted(anchors_for_ledger.items())]
     ledger_record = {
         "v": 1,
@@ -455,7 +470,7 @@ def _sync_labels_and_ledger(
         "by": "调度",
         "stage": "",
         "refs": ledger_refs,
-        "labels": new_labels,
+        "labels": labels,
         "body_hash": body_hash,
         "at": now_iso(),
     }
@@ -468,6 +483,8 @@ def _sync_labels_and_ledger(
         else:
             forge.add_comment(canonical_ref, rendered, author=owner)
     except ForgeError as exc:
+        if anchor_to_publish is not None:
+            raise
         code = 3 if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)) else 4
         recovery = f"需求 {canonical_ref} 标签已更新但台账评论刷新状态未确认或失败，请核对权限或状态后由搭档或调度重试 `loop sync --issue {canonical_ref}`"
         details: dict[str, Any] = {"labels_updated": True, "ledger_status": "unknown" if code == 3 else "failed"}

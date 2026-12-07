@@ -9,12 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence, get_args
 from unittest import mock
+from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -26,6 +27,7 @@ for _p in (str(SRC_DIR), str(TESTS_DIR)):
 from test_forge_github import MockGitHubServer, _http_bytes as _gh_http, _proc  # noqa: E402
 from test_forge_gitlab import _OfflineGitLabServer, _http_bytes as _gl_http, _parse_glab_cmd  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.baseline_integrity import BASELINE_ANCHORS_FILENAME, BaselineAnchorStore  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, default_work_branch  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
     ForgeAuthError,
@@ -36,8 +38,10 @@ from xxn_lite_loop.forge import (  # noqa: E402
 )
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
+from xxn_lite_loop.host_sessions import FileHostSessionStore  # noqa: E402
 from xxn_lite_loop.pr_hydration import MergePendingStore, hydrate_issue_prs  # noqa: E402
-from xxn_lite_loop.schema import pr_token, render_record_comment  # noqa: E402
+from xxn_lite_loop.reconcile import cmd_reconcile  # noqa: E402
+from xxn_lite_loop.schema import parse_comment_record, pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore, comment_semantic_hash  # noqa: E402
 
 
@@ -156,6 +160,111 @@ def _run_cmd_merge(
         os.chdir(prev_cwd)
     payload = json.loads(out_buf.getvalue()) if out_buf.getvalue().strip() else {}
     return rc, payload, err_buf.getvalue()
+
+
+class TestFirstMergeAnchorDurability(unittest.TestCase):
+    repo = "team/api"
+    head = "b" * 40
+    anchor = "a" * 40
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "machine-a"
+        self.config = {"owner": "alice", "repos": [self.repo]}
+        self.server = MockGitHubServer()
+        self.forge = GitHubForge(owner="alice", runner=self.server, base_env={}, retry_sleep=lambda _: None)
+
+        def seed_pr(base: str, branch: str) -> None:
+            self.server.seed_pr(
+                self.repo, number=31, head=self.head, head_branch=branch, base_branch=base, required_ci={"ci": "pass"},
+            )
+            self.server.prs[self.repo][31]["base"]["sha"] = self.anchor
+
+        self.issue_ref, self.base, _, self.action = _seed_merge_ready_on_real_forge(
+            self.forge, self.home, repo=self.repo, pr_id=f"{self.repo}#31", head=self.head,
+            confirm_at="2026-12-06T11:59:45Z", server_seed_pr=seed_pr,
+        )
+        self.ledger_writes: list[tuple[str, bool]] = []
+        self.fail_ledger_while_merged: bool | None = None
+        self.server.custom_handler = self._respond
+
+    def _respond(self, method: str, endpoint: str, body: Any, _env: Any) -> subprocess.CompletedProcess[bytes] | None:
+        pr = self.server.prs[self.repo][31]
+        merged = pr["merged"]
+        response = None
+        status = 200
+        if method in {"POST", "PATCH"} and "/comments" in endpoint:
+            record = parse_comment_record({"body": body["body"]})
+            if not isinstance(record, dict) or record["kind"] != "ledger":
+                return None
+            self.ledger_writes.append((method, merged))
+            if merged == self.fail_ledger_while_merged:
+                status, response = 503, {"message": "Service Unavailable"}
+        elif endpoint == f"repos/{self.repo}/compare/{self.anchor}...{quote(self.base, safe='')}":
+            commits = [{"sha": self.head}] if merged else []
+            response = {"status": "ahead" if merged else "identical", "total_commits": len(commits), "commits": commits}
+        elif endpoint == f"repos/{self.repo}/commits/{self.head}/pulls?per_page=100":
+            response = [pr] if merged else []
+        if response is None:
+            return None
+        return _proc(["gh"], stdout=_gh_http(status, "Status", response), rc=int(status != 200))
+
+    def test_pre_merge_ledger_503_blocks_merge_request_and_allows_retry(self) -> None:
+        self.fail_ledger_while_merged = False
+        with mock.patch.object(self.forge, "merge_pr", wraps=self.forge.merge_pr) as merge:
+            rc, out, _ = _run_cmd_merge(self.forge, self.home, self.config, self.action)
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(out["status"], "待重试")
+        self.assertFalse(out["merged"])
+        self.assertIn("503", out["detail"])
+        merge.assert_not_called()
+        self.assertEqual(self.ledger_writes, [("POST", False)])
+        self.assertFalse(any(c.get("method") == "PUT" for c in self.server.calls))
+        self.assertEqual(self.forge.get_issue(self.issue_ref)["labels"], ["loop"])
+        store = BaselineAnchorStore(path=self.home / "state" / BASELINE_ANCHORS_FILENAME)
+        self.assertEqual(store.get_anchor(self.issue_ref, self.repo), self.anchor)
+
+        self.fail_ledger_while_merged = None
+        rc, out, _ = _run_cmd_merge(self.forge, self.home, self.config, self.action)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out["merged"])
+        self.assertEqual(self.ledger_writes, [("POST", False), ("POST", False), ("PATCH", True)])
+        comments = self.forge.get_issue(self.issue_ref)["comments"]
+        ledgers = [
+            rec for comment in comments
+            if isinstance(rec := parse_comment_record(comment), dict) and rec["kind"] == "ledger"
+        ]
+        self.assertEqual([rec["refs"] for rec in ledgers], [[f"baseline-anchor:{self.repo}:{self.anchor}"]])
+
+    def test_post_merge_ledger_503_preserves_anchor_for_other_machine_reconcile(self) -> None:
+        self.fail_ledger_while_merged = True
+        rc, out, _ = _run_cmd_merge(self.forge, self.home, self.config, self.action)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out["merged"])
+        self.assertIn("503", out["sync_warning"])
+        self.assertEqual(self.ledger_writes, [("POST", False), ("PATCH", True)])
+
+        home_b = self.root / "machine-b"
+        home_b.mkdir()
+        log_b = home_b / "write-log.jsonl"
+        log_b.write_bytes((self.home / "write-log.jsonl").read_bytes())
+        self.assertFalse((home_b / "state" / BASELINE_ANCHORS_FILENAME).exists())
+        snapshot = home_b / "sessions.json"
+        snapshot.write_text(json.dumps({
+            "v": 1, "trusted": True, "updated_at": datetime.now(timezone.utc).isoformat(), "sessions": {},
+        }), encoding="utf-8")
+        forge_b = GitHubForge(owner="alice", runner=self.server, base_env={})
+        args = loop_mod.build_parser().parse_args(["reconcile", "--issue", self.issue_ref])
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home_b)}), redirect_stdout(buf):
+            rc = cmd_reconcile(
+                args, forge_b, self.config, write_log=JsonlWriteLogStore(path=log_b),
+                host_store=FileHostSessionStore(snapshot),
+            )
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["issues"][0]["checks"]["baseline_commits"], "pass")
 
 
 class TestDualPlatformMergeProtocolAnd11Statuses(unittest.TestCase):
