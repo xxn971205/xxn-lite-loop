@@ -320,7 +320,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
     # R5-S1: kept in build_parser() only so direct calls produce a clear rc=1 ValidationError.
     FORBIDDEN_SUBCOMMANDS: frozenset[str] = frozenset({"problem", "ask"})
-    HELP_TOKENS: frozenset[str] = frozenset({"--help", "-h", "help"})
+    HELP_TOKENS: frozenset[str] = frozenset({"--help", "-h"})
 
     # Every parser subcommand mapped to `(minimal valid argv, patch target path)` for real `loop.main` dispatch verification.
     CLI_DISPATCH_CASES: dict[str, tuple[list[str], str]] = {
@@ -352,6 +352,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "design-convert": (["design-convert", "--file", "f.md", "--source-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_convert"),
         "design-split": (["design-split", "--file", "f.md", "--max-chars", "1000", "--detail-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_split"),
         "template": (["template", "design"], "xxn_lite_loop.commands_template.cmd_template"),
+        "help": (["help", "--json"], "xxn_lite_loop.loop_help.cmd_help"),
     }
 
     def test_every_parser_subcommand_is_accounted_for_in_guard_matrix(self) -> None:

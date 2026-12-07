@@ -252,6 +252,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_tpl.add_argument("--unit")
     p_tpl.add_argument("--json", action="store_true")
 
+    p_hlp = sub.add_parser("help", allow_abbrev=False)
+    p_hlp.add_argument("--issue")
+    p_hlp.add_argument("--include-ended", action="store_true")
+    p_hlp.add_argument(
+        "--topic",
+        choices=["auto", "next", "stuck", "config", "partner", "skills"],
+        default="auto",
+    )
+    p_hlp.add_argument("--question")
+    p_hlp.add_argument("--skill")
+    p_hlp.add_argument("--skills", action="store_true")
+    p_hlp.add_argument("--repo-dir", dest="repo_dir")
+    p_hlp.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -284,6 +298,10 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
         from .commands_template import cmd_template
 
         return cmd_template(args)
+    if args.cmd == "help":
+        from .loop_help import cmd_help
+
+        return cmd_help(args)
     if args.cmd in {"problem", "ask"}:
         from .commands_session import cmd_forbidden_session_cmd
 

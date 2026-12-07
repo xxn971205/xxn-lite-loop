@@ -1,0 +1,443 @@
+"""PR 1B unit & contract tests for read-only `loop help` wizard (`loop_help.py`)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop import guard  # noqa: E402
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.forge import ForgeAuthError, ForgeNetworkError, ForgeRateLimitError  # noqa: E402
+from xxn_lite_loop.loop_help import HELP_GUARDRAIL, HELP_SCHEMA_VERSION, probe_origin_remote  # noqa: E402
+from xxn_lite_loop.schema import render_record_comment  # noqa: E402
+from xxn_lite_loop.skills_catalog import ALL_BUNDLED_SKILLS, SKILLS_REPO_DIR, check_no_host_or_model_binding  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
+
+_INTERNAL_CODE_LEAK_RE = re.compile(
+    r"(?:brief|ask|bell|confirm|ruling|patrol|receipt|stopped|void|plan|design):[^\s]+|loopwork/[^\s]+|\brun=(?:on|off)\b",
+    re.IGNORECASE,
+)
+_ALL_ROLES: tuple[str | None, ...] = ("搭档", "调度", "巡检", "阶段", "修复", "裁决", "跟进", "复盘", None)
+
+
+def _run_loop_cli(argv: list[str], *, cwd: Path, env_overrides: dict[str, str]) -> tuple[int, str, str]:
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "XXN_LOOP_SESSION_ROOT"}}
+    clean_env.update(env_overrides)
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with mock.patch.dict(os.environ, clean_env, clear=True), redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = loop_mod.main(argv)
+    finally:
+        os.chdir(prev_cwd)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+def _seed_record(forge: FakeForge, issue_ref: str, owner: str, rec: dict[str, Any], human: str = "说明") -> None:
+    forge.add_comment(issue_ref, owner, render_record_comment(human, rec, rec["kind"]))
+
+
+def _assert_no_internal_leaks_or_host_bindings(tc: unittest.TestCase, payload: dict[str, Any], redact_root: Path) -> None:
+    texts = [str(payload.get("plain_summary") or ""), str(payload.get("guardrail") or "")]
+    for rec in payload.get("recommendations") or []:
+        texts.extend(str(rec.get(k) or "") for k in ("situation", "action", "partner_prompt", "readonly_cmd_hint"))
+    for txt in texts:
+        tc.assertIsNone(_INTERNAL_CODE_LEAK_RE.search(txt), f"Internal code leaked into plain text: {txt!r}")
+        scrubbed = txt.replace(str(redact_root), "<TMP>").replace(str(redact_root.resolve()), "<TMP>")
+        tc.assertEqual(check_no_host_or_model_binding(scrubbed), [], f"Host/model binding leaked: {scrubbed!r}")
+
+
+class TestLoopHelpWizard(unittest.TestCase):
+    def test_zero_config_no_origin_cold_start_creates_zero_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "missing-loop-home"
+            work = root / "non-git-dir"
+            work.mkdir()
+            rc, out, err = _run_loop_cli(["help", "--json"], cwd=work, env_overrides={"XXN_LOOP_HOME": str(home)})
+            self.assertEqual(rc, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["schema_version"], HELP_SCHEMA_VERSION)
+            self.assertTrue(payload["readonly"])
+            self.assertFalse(payload["status_available"])
+            self.assertEqual(payload["topic"], "setup")
+            self.assertEqual(payload["guardrail"], HELP_GUARDRAIL)
+            self.assertTrue(payload["recommendations"])
+            self.assertTrue(all(r["partner_prompt"].strip() for r in payload["recommendations"]))
+            _assert_no_internal_leaks_or_host_bindings(self, payload, root)
+            self.assertFalse(home.exists(), "Cold start must not create loop_home")
+            self.assertEqual(list(work.iterdir()), [], "Cold start must not create any files in cwd")
+
+            rc_txt, out_txt, err_txt = _run_loop_cli(["help"], cwd=work, env_overrides={"XXN_LOOP_HOME": str(home)})
+            self.assertEqual(rc_txt, 0, err_txt)
+            self.assertIn("初次上手", out_txt)
+            self.assertIn(HELP_GUARDRAIL, out_txt)
+            self.assertFalse(home.exists())
+            self.assertEqual(list(work.iterdir()), [])
+
+    def test_real_github_and_gitlab_origin_without_fake_store_uses_real_backend(self) -> None:
+        cases = (
+            ("github", "https://github.com/acme/demo.git", "acme/demo"),
+            ("gitlab", "git@gitlab.example.com:team/demo.git", "team/demo"),
+        )
+        for kind, remote_url, repo_slug in cases:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "empty-home"
+                work = root / "repo-work"
+                work.mkdir()
+
+                backing = FakeForge(root / f"backing-{kind}.json")
+                iss = backing.create_issue(repo_slug, "真实后端需求", "正文", "alice", labels=["loop"])
+                ref = iss["ref"]
+                _seed_record(backing, ref, "alice", {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                    "at": "2026-12-01T10:00:00+08:00", "owner": "alice", "source": "用户", "repos": [repo_slug],
+                    "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                })
+                _seed_record(backing, ref, "alice", {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行",
+                    "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
+                    "gates": {"进入需求规划": "自动"},
+                })
+                _seed_record(backing, ref, "alice", {
+                    "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+                    "at": "2026-12-01T10:02:00+08:00", "state": "on",
+                })
+                _seed_record(backing, ref, "alice", {
+                    "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1,
+                    "refs": [], "at": "2026-12-01T10:03:00+08:00", "title": "承接", "session": "阶段",
+                    "done_when": ["完成"],
+                })
+                backing.set_session(f"{ref}:brief:1#1", state="running")
+                backing.read_only = False
+
+                orig_run = subprocess.run
+
+                def _fake_git_run(cmd: Any, *a: Any, **kw: Any) -> Any:
+                    if isinstance(cmd, (list, tuple)) and "remote" in cmd and "get-url" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=remote_url + "\n", stderr="")
+                    return orig_run(cmd, *a, **kw)
+
+                with (
+                    mock.patch("xxn_lite_loop.loop_help.subprocess.run", side_effect=_fake_git_run),
+                    mock.patch("xxn_lite_loop.forge_factory.subprocess.run", side_effect=_fake_git_run),
+                    mock.patch("xxn_lite_loop.forge_factory.create_multi_repo_forge", return_value=(backing, "alice")) as mock_create,
+                ):
+                    rc, out, err = _run_loop_cli(["help", "--json"], cwd=work, env_overrides={"XXN_LOOP_HOME": str(home)})
+
+                self.assertEqual(rc, 0, err)
+                mock_create.assert_called_once()
+                self.assertEqual(mock_create.call_args.kwargs["default_forge"], kind)
+                payload = json.loads(out)
+                self.assertTrue(payload["status_available"])
+                self.assertEqual(payload["topic"], "running")
+                self.assertIn("真实后端需求", payload["plain_summary"])
+                self.assertFalse(backing.read_only, "read_only flag should be restored in finally")
+                self.assertFalse((work / ".fake-forge.json").exists())
+
+    def test_git_probe_timeout_and_execution_errors_fail_closed_rc1(self) -> None:
+        def _timeout_runner(*_a: Any, **_kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd=["git"], timeout=5.0)
+
+        def _missing_git(*_a: Any, **_kw: Any) -> Any:
+            raise FileNotFoundError("git not found")
+
+        def _dubious_git(cmd: Any, *_a: Any, **_kw: Any) -> Any:
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: detected dubious ownership in repository")
+
+        for label, runner in (("timeout", _timeout_runner), ("missing", _missing_git), ("dubious", _dubious_git)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                res = probe_origin_remote(tmp, runner=runner)
+                self.assertEqual(res.status, "git_error")
+                self.assertTrue(res.error)
+
+                home = Path(tmp) / "home"
+                work = Path(tmp) / "work"
+                work.mkdir()
+                with mock.patch("xxn_lite_loop.loop_help.subprocess.run", side_effect=runner):
+                    rc, out, err = _run_loop_cli(["help", "--json"], cwd=work, env_overrides={"XXN_LOOP_HOME": str(home)})
+                self.assertEqual(rc, 1)
+                self.assertEqual(out.strip(), "")
+                self.assertIn("ERROR:", err)
+                self.assertFalse(home.exists())
+
+    def test_explicit_missing_target_or_auth_or_network_errors_never_fake_cold_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            work = root / "work"
+            work.mkdir()
+            env = {"XXN_LOOP_HOME": str(home)}
+
+            # 1. Explicit missing --store
+            missing_store = root / "nope.json"
+            cfg_file = root / "cfg.json"
+            cfg_file.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
+            rc, _, err = _run_loop_cli(
+                ["--store", str(missing_store), "--config", str(cfg_file), "help", "--json"], cwd=work, env_overrides=env
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR:", err)
+            self.assertFalse(missing_store.exists())
+
+            # 2. Explicit missing --config
+            rc, _, err = _run_loop_cli(["--config", str(root / "missing-cfg.json"), "help", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR:", err)
+
+            # 3. Explicit broken JSON --config
+            bad_cfg = root / "bad.json"
+            bad_cfg.write_text("{not-json", encoding="utf-8")
+            rc, _, err = _run_loop_cli(["--config", str(bad_cfg), "help", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR:", err)
+
+            # 4. Explicit missing --issue & unowned --issue
+            store_path = root / "store.json"
+            ff = FakeForge(store_path)
+            other_iss = ff.create_issue("o/r", "他人需求", "正文", "bob", labels=["loop"])
+            for bad_ref in ("o/r#999", other_iss["ref"]):
+                rc, _, err = _run_loop_cli(
+                    ["--store", str(store_path), "--config", str(cfg_file), "help", "--issue", bad_ref, "--json"],
+                    cwd=work, env_overrides=env,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("ERROR:", err)
+
+            # 5. Real backend auth error -> rc=1; network/rate-limit -> rc=3
+            for exc_obj, expected_rc in (
+                (ForgeAuthError("401 unauthorized"), 1),
+                (ForgeNetworkError("timeout"), 3),
+                (ForgeRateLimitError("429 rate limited"), 3),
+            ):
+                with mock.patch("xxn_lite_loop.loop_help.build_cli_runtime", side_effect=exc_obj):
+                    rc, _, err = _run_loop_cli(
+                        ["--forge", "github", "help", "--json"], cwd=work, env_overrides=env
+                    )
+                self.assertEqual(rc, expected_rc)
+                self.assertIn("ERROR:", err)
+
+    def test_skill_and_skills_resolution_personal_override_no_network_and_bad_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            work = root / "work"
+            work.mkdir()
+            env = {"XXN_LOOP_HOME": str(home)}
+
+            with mock.patch("xxn_lite_loop.loop_help.build_cli_runtime") as mock_rt:
+                rc, out, err = _run_loop_cli(["help", "--skill", "how", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc, 0, err)
+            mock_rt.assert_not_called()
+            payload = json.loads(out)
+            self.assertEqual(payload["topic"], "skills")
+            self.assertFalse(payload["status_available"])
+            self.assertEqual(len(payload["skills"]), 1)
+            self.assertEqual(payload["skills"][0]["source"], "默认")
+            self.assertEqual(Path(payload["skills"][0]["path"]), (SKILLS_REPO_DIR / "how" / "SKILL.md").resolve())
+
+            rc_lh, out_lh, err_lh = _run_loop_cli(["help", "--skill", "loop-help", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_lh, 0, err_lh)
+            self.assertEqual(
+                Path(json.loads(out_lh)["skills"][0]["path"]),
+                (SKILLS_REPO_DIR / "loop-help" / "SKILL.md").resolve(),
+            )
+
+            # Personal override wins over bundled copy.
+            override = home / "skills" / "how" / "SKILL.md"
+            override.parent.mkdir(parents=True)
+            override.write_text("---\nname: how\n---\n个人覆盖版本\n", encoding="utf-8")
+            rc_ov, out_ov, err_ov = _run_loop_cli(["help", "--skill", "how", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_ov, 0, err_ov)
+            ov_skill = json.loads(out_ov)["skills"][0]
+            self.assertEqual(ov_skill["source"], "个人")
+            self.assertEqual(Path(ov_skill["path"]), override.resolve())
+
+            # --skills returns all 22 skills.
+            rc_all, out_all, err_all = _run_loop_cli(["help", "--skills", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_all, 0, err_all)
+            all_skills = json.loads(out_all)["skills"]
+            self.assertEqual(len(all_skills), len(ALL_BUNDLED_SKILLS))
+            self.assertEqual(len(all_skills), 22)
+
+            # Invalid/unknown skill returns rc=1.
+            for bad in ("../how", "unknown-skill-xyz"):
+                rc_b, _, err_b = _run_loop_cli(["help", "--skill", bad, "--json"], cwd=work, env_overrides=env)
+                self.assertEqual(rc_b, 1)
+                self.assertIn("ERROR:", err_b)
+
+    def test_multi_state_issues_topics_questions_sanitization_corrupt_prefs_and_text_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            home.mkdir()
+            work = root / "work"
+            work.mkdir()
+            store_path = root / "store.json"
+            cfg_path = root / "cfg.json"
+            cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
+            ff = FakeForge(store_path)
+
+            def _base_issue(title: str) -> str:
+                iss = ff.create_issue("o/r", title, "正文", "alice", labels=["loop"])
+                _seed_record(ff, iss["ref"], "alice", {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                    "at": "2026-12-01T10:00:00+08:00", "owner": "alice", "source": "用户", "repos": ["o/r"],
+                    "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                })
+                return iss["ref"]
+
+            # 1. waiting_user (with deliberate internal codes in ask body/topic to verify sanitization)
+            ref_wait = _base_issue("等确认需求")
+            _seed_record(ff, ref_wait, "alice", {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "定型",
+                "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
+                "gates": {"进入需求规划": "确认"},
+            })
+            _seed_record(ff, ref_wait, "alice", {
+                "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:02:00+08:00", "state": "on",
+            })
+            _seed_record(ff, ref_wait, "alice", {
+                "v": 1, "kind": "ask", "key": "ask:入口:1:p1:r1", "by": "调度", "stage": "1", "refs": [],
+                "at": "2026-12-01T10:03:00+08:00", "topic": "确认进入需求规划 brief:1#1",
+                "options": ["通过", "拒绝"],
+            }, human="请确认 ask:入口:1:p1:r1")
+
+            # 2. blocked (unit stuck)
+            ref_blk = _base_issue("卡住需求")
+            _seed_record(ff, ref_blk, "alice", {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行",
+                "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
+                "gates": {},
+            })
+            _seed_record(ff, ref_blk, "alice", {
+                "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:02:00+08:00", "state": "on",
+            })
+            _seed_record(ff, ref_blk, "alice", {
+                "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1,
+                "refs": [], "at": "2026-12-01T10:03:00+08:00", "title": "承接", "session": "阶段", "done_when": ["完成"],
+            })
+            _seed_record(ff, ref_blk, "alice", {
+                "v": 1, "kind": "receipt", "key": "receipt:1#1", "by": "阶段", "stage": "1", "attempt": 1,
+                "refs": ["brief:1#1"], "at": "2026-12-01T10:04:00+08:00", "status": "卡住",
+                "reason": "依赖接口不通 loopwork/demo",
+            })
+            _seed_record(ff, ref_blk, "alice", {
+                "v": 1, "kind": "stopped", "key": "stopped:1#1", "by": "调度", "stage": "1", "attempt": 1,
+                "brief": "brief:1#1", "refs": ["brief:1#1", "receipt:1#1"],
+                "at": "2026-12-01T10:05:00+08:00", "reason": "已交回执",
+            })
+
+            # 3. retro (close with retro=true -> lifecycle 复盘中)
+            ref_retro = _base_issue("复盘需求")
+            _seed_record(ff, ref_retro, "alice", {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行", "retro": True,
+                "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
+                "gates": {},
+            })
+            _seed_record(ff, ref_retro, "alice", {
+                "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:06:00+08:00", "result": "完成", "reason": "已交付", "at_stage": "1",
+            })
+            ff.update_issue(ref_retro, state="closed", labels=["loop", "loop:待复盘"])
+
+            # 4. running
+            ref_run = _base_issue("在跑需求")
+            _seed_record(ff, ref_run, "alice", {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行",
+                "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
+                "gates": {},
+            })
+            _seed_record(ff, ref_run, "alice", {
+                "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:02:00+08:00", "state": "on",
+            })
+            _seed_record(ff, ref_run, "alice", {
+                "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1,
+                "refs": [], "at": "2026-12-01T10:03:00+08:00", "title": "承接", "session": "阶段", "done_when": ["完成"],
+            })
+            ff.set_session(f"{ref_run}:brief:1#1", state="running")
+
+            # 5. idle (未开工/已停)
+            ref_idle = _base_issue("待启动需求")
+
+            base_argv = ["--store", str(store_path), "--config", str(cfg_path), "help"]
+            env = {"XXN_LOOP_HOME": str(home)}
+            for ref, expected_topic in (
+                (ref_wait, "waiting_user"),
+                (ref_blk, "blocked"),
+                (ref_retro, "retro"),
+                (ref_run, "running"),
+                (ref_idle, "idle"),
+            ):
+                with self.subTest(ref=ref, expected_topic=expected_topic):
+                    rc, out, err = _run_loop_cli([*base_argv, "--issue", ref, "--json"], cwd=work, env_overrides=env)
+                    self.assertEqual(rc, 0, err)
+                    payload = json.loads(out)
+                    self.assertEqual(payload["topic"], expected_topic)
+                    self.assertTrue(payload["status_available"])
+                    self.assertEqual(payload["guardrail"], HELP_GUARDRAIL)
+                    _assert_no_internal_leaks_or_host_bindings(self, payload, root)
+
+            # --topic stuck & --question matching
+            rc_st, out_st, _ = _run_loop_cli([*base_argv, "--topic", "stuck", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(json.loads(out_st)["topic"], "blocked")
+
+            rc_q1, out_q1, _ = _run_loop_cli([*base_argv, "--question", "现在卡在哪了？", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_q1, 0)
+            self.assertEqual(json.loads(out_q1)["topic"], "blocked")
+
+            rc_q2, out_q2, _ = _run_loop_cli([*base_argv, "--question", "怎么配个人习惯？", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_q2, 0)
+            self.assertEqual(json.loads(out_q2)["topic"], "config")
+
+            # Text output mode
+            rc_t, out_t, err_t = _run_loop_cli([*base_argv, "--issue", ref_wait], cwd=work, env_overrides=env)
+            self.assertEqual(rc_t, 0, err_t)
+            self.assertIn("发给搭档：", out_t)
+            self.assertIn(HELP_GUARDRAIL, out_t)
+            self.assertIsNone(_INTERNAL_CODE_LEAK_RE.search(out_t))
+
+            # Corrupt non-explicit personal preferences.yaml degrades gracefully in config_summary
+            (home / "preferences.yaml").write_text("v: 999\nunknown_bad_key: true\n", encoding="utf-8")
+            rc_badp, out_badp, err_badp = _run_loop_cli(["help", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_badp, 0, err_badp)
+            badp = json.loads(out_badp)
+            self.assertFalse(badp["config_summary"]["ok"])
+            self.assertTrue(any("配置" in r["situation"] for r in badp["recommendations"]))
+
+    def test_guard_allows_loop_help_for_all_roles_and_none(self) -> None:
+        for role in _ALL_ROLES:
+            for tokens in (["help"], ["help", "--json"], ["help", "--skill", "how"], ["help", "--skills"]):
+                with self.subTest(role=role, tokens=tokens):
+                    ok, _, _ = guard._evaluate_loop_cli(tokens, 0, role)
+                    self.assertTrue(ok, f"loop guard unexpectedly blocked `loop {' '.join(tokens)}` for role={role!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()
