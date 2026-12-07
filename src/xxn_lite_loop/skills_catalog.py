@@ -125,7 +125,9 @@ _METHOD_NON_SKILL_TOKENS: frozenset[str] = frozenset({
     "recommendation", "refs", "reviews", "stopped", "void",
 })
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
-_MD_REF_LINK_DEF_RE = re.compile(r"(?m)^ {0,3}\[[^\]]+\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s<>]+))")
+_MD_REF_LINK_DEF_RE = re.compile(
+    r"""(?m)^ {0,3}\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s<>]+))(?:[ \t]+(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\)))?[ \t]*$"""
+)
 _REL_PATH_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])((?:\.\./|references/|scripts/|agents/)[A-Za-z0-9_./-]+)")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---", re.DOTALL)
 
@@ -240,9 +242,11 @@ def _iter_non_fenced_lines(text: str) -> list[str]:
                 marker, info = m.group(1), m.group(2)
                 if not (marker[0] == "`" and "`" in info):
                     fence_char, fence_len = marker[0], len(marker)
+                    lines.append("")
                     continue
             lines.append(line)
         else:
+            lines.append("")
             stripped = line.lstrip(" ")
             tail = stripped.rstrip(" \t")
             if len(line) - len(stripped) <= 3 and tail.startswith(fence_char * fence_len) and tail == fence_char * len(tail):
