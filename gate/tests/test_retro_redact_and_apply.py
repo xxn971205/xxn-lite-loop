@@ -1341,6 +1341,202 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             self.assertEqual(res_lp["results"][0]["fork_repo"], "alice-fork/xxn-lite-loop")
             self.assertEqual(res_lp["results"][0]["head_branch"], "docs/padded")
 
+    def test_in_batch_redact_yaml_union_blocks_new_and_removed_terms_zero_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            partner_root = home / "roles" / "搭档"
+            partner_root.mkdir(parents=True)
+            repo_dir = _init_git_repo(root / "repo-alpha", "team/alpha")
+            (home / "redact.yaml").write_text("v: 1\nterms:\n  - OLDSENSITIVE\n", encoding="utf-8")
+            initial_redact = (home / "redact.yaml").read_text(encoding="utf-8")
+            env_partner = {**os.environ, "XXN_LOOP_HOME": str(home), "XXN_LOOP_SESSION_ROOT": str(partner_root)}
+
+            forge = FakeForge(root / "store.json")
+            ref = _seed_source_issue(forge, "team/alpha", "来源工单", "测试群", "alpha.corp.local")
+            cfg = {"owner": "alice", "repos": ["team/alpha"]}
+
+            def _home_tree_snapshot() -> list[tuple[str, str, bytes]]:
+                entries: list[tuple[str, str, bytes]] = []
+                for p in home.rglob("*"):
+                    rel = p.relative_to(home).as_posix()
+                    if p.is_symlink():
+                        entries.append(("L", rel, os.readlink(p).encode("utf-8")))
+                    elif p.is_dir():
+                        entries.append(("D", rel, b""))
+                    else:
+                        entries.append(("F", rel, p.read_bytes()))
+                return sorted(entries)
+
+            initial_home_tree = _home_tree_snapshot()
+
+            # 1) Same-batch personal `redact.yaml` adds `FRESHGARNET` + Loop issue/fork_pr leaks it -> rc=2 & 0 writes
+            personal_add = {
+                "id": "P-ADD",
+                "metric_evidence": "events=2",
+                "root_cause_category": "个人规范与偏好",
+                "fix_layer": "硬配置",
+                "destination": "个人",
+                "delivery_mode": "update_personal_config",
+                "proposal": "补充新增敏感词",
+                "target": {"file": "redact.yaml"},
+                "content": "v: 1\nterms:\n  - OLDSENSITIVE\n  - FRESHGARNET\nregex:\n  - 'PROJ-[0-9]{4}'\n",
+            }
+            loop_leak_new = {
+                "id": "L-NEW",
+                "metric_evidence": "events=2",
+                "root_cause_category": "Loop 本身",
+                "fix_layer": "文档/提示词",
+                "why_not_hardened": "语义指引",
+                "destination": "Loop",
+                "delivery_mode": "issue",
+                "proposal": "改进方法论",
+                "target": {"forge_kind": "fake", "host": "github.com", "loop_repo": "public/loop"},
+                "outbound_title": "Improve guidance",
+                "outbound_body": "The incident involved FRESHGARNET and an omitted check.",
+                "counterexample_summary": "One review skipped the check.",
+            }
+            loop_leak_regex_fork = dict(
+                loop_leak_new,
+                id="L-RGX",
+                delivery_mode="fork_pr",
+                target={
+                    "forge_kind": "fake",
+                    "host": "github.com",
+                    "loop_repo": "public/loop",
+                    "fork_repo": "alice/loop",
+                    "head_branch": "docs/fix",
+                },
+                outbound_body="Clean body text.",
+                counterexample_summary="Matched PROJ-9021 during review.",
+            )
+            for tag, items_pair in (
+                ("personal_then_loop_issue", [personal_add, loop_leak_new]),
+                ("loop_then_personal_reversed", [loop_leak_new, personal_add]),
+                ("in_batch_regex_fork_pr", [personal_add, loop_leak_regex_fork]),
+            ):
+                with self.subTest(case=tag):
+                    app_specs = []
+                    for it in items_pair:
+                        entry: dict[str, Any] = {"id": it["id"], "approved": True}
+                        if it["destination"] == "Loop":
+                            entry["user_reviewed_redacted"] = True
+                            entry["reviewed_redacted_sha256"] = compute_outbound_envelope_sha256(it, [ref])
+                        app_specs.append(entry)
+                    p_blk, a_blk = self._make_plan_and_approval(ref, items_pair, app_specs)
+                    for is_dry in (True, False):
+                        with self.assertRaises(RedactionBlockedError):
+                            apply_retro_plan(
+                                p_blk, a_blk, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                                cli_issues=[ref], repo_dirs={"team/alpha": repo_dir}, dry_run=is_dry,
+                            )
+                        self.assertEqual(_home_tree_snapshot(), initial_home_tree)
+                        self.assertEqual((forge.data.get("repos") or {}).get("public/loop", {}).get("issues", {}), {})
+
+            # 2) Tighten-only: same-batch personal `redact.yaml` removes `OLDSENSITIVE`, Loop still leaks `OLDSENSITIVE` -> rc=2 & 0 writes
+            personal_drop = dict(personal_add, id="P-DROP", content="v: 1\nterms:\n  - ONLYOTHER\n")
+            loop_leak_old = dict(loop_leak_new, id="L-OLD", outbound_body="Mentions OLDSENSITIVE in outbound text.")
+            p_drop, a_drop = self._make_plan_and_approval(
+                ref,
+                [personal_drop, loop_leak_old],
+                [
+                    {"id": "P-DROP", "approved": True},
+                    {
+                        "id": "L-OLD", "approved": True, "user_reviewed_redacted": True,
+                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_leak_old, [ref]),
+                    },
+                ],
+            )
+            with self.assertRaises(RedactionBlockedError):
+                apply_retro_plan(
+                    p_drop, a_drop, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                    cli_issues=[ref], repo_dirs={"team/alpha": repo_dir},
+                )
+            self.assertEqual(_home_tree_snapshot(), initial_home_tree)
+            self.assertEqual((forge.data.get("repos") or {}).get("public/loop", {}).get("issues", {}), {})
+
+            # 2b) R1 Security P1: non-ASCII mixed-case `replacements` in-batch must NOT shadow distinct-case disk non-ASCII term
+            (home / "redact.yaml").write_text("v: 1\nterms:\n  - OLDSENSITIVE\n  - 门店Alpha\n", encoding="utf-8")
+            tree_nonascii = _home_tree_snapshot()
+            personal_nonascii_repl = dict(
+                personal_add,
+                id="P-NONASCII",
+                content="v: 1\nreplacements:\n  门店alpha: '[已替换]'\n",
+            )
+            loop_nonascii_leak = dict(loop_leak_new, id="L-NA", outbound_body="提及了 门店Alpha 规则。")
+            p_na, a_na = self._make_plan_and_approval(
+                ref,
+                [personal_nonascii_repl, loop_nonascii_leak],
+                [
+                    {"id": "P-NONASCII", "approved": True},
+                    {
+                        "id": "L-NA", "approved": True, "user_reviewed_redacted": True,
+                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_nonascii_leak, [ref]),
+                    },
+                ],
+            )
+            with self.assertRaises(RedactionBlockedError):
+                apply_retro_plan(
+                    p_na, a_na, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                    cli_issues=[ref], repo_dirs={"team/alpha": repo_dir},
+                )
+            self.assertEqual(_home_tree_snapshot(), tree_nonascii)
+            (home / "redact.yaml").write_text(initial_redact, encoding="utf-8")
+
+            # 2c) R1 Security P2: earlier leaking Loop item must still raise RedactionBlockedError (rc=2) before later invalid preferences.yaml
+            personal_bad_pref = {
+                "id": "P-BADPREF",
+                "metric_evidence": "events=1",
+                "root_cause_category": "个人规范与偏好",
+                "fix_layer": "硬配置",
+                "destination": "个人",
+                "delivery_mode": "update_personal_config",
+                "proposal": "坏配置",
+                "target": {"file": "preferences.yaml"},
+                "content": "confirm:\n  合并主分支: 关\n",
+            }
+            p_ord, a_ord = self._make_plan_and_approval(
+                ref,
+                [loop_leak_old, personal_bad_pref],
+                [
+                    {
+                        "id": "L-OLD", "approved": True, "user_reviewed_redacted": True,
+                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_leak_old, [ref]),
+                    },
+                    {"id": "P-BADPREF", "approved": True},
+                ],
+            )
+            for is_dry in (True, False):
+                with self.assertRaises(RedactionBlockedError):
+                    apply_retro_plan(
+                        p_ord, a_ord, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                        cli_issues=[ref], repo_dirs={"team/alpha": repo_dir}, dry_run=is_dry,
+                    )
+                self.assertEqual(_home_tree_snapshot(), initial_home_tree)
+
+            # 3) Clean Loop item + in-batch `redact.yaml` update (plus skipped unapproved redact.yaml) succeeds cleanly
+            personal_skip = dict(personal_add, id="P-SKIP", content="v: 1\nterms:\n  - SKIPPEDWORD\n")
+            loop_clean = dict(loop_leak_new, id="L-OK", outbound_body="Mentions SKIPPEDWORD only, no approved secret.")
+            p_ok, a_ok = self._make_plan_and_approval(
+                ref,
+                [personal_add, personal_skip, loop_clean],
+                [
+                    {"id": "P-ADD", "approved": True},
+                    {"id": "P-SKIP", "approved": False},
+                    {
+                        "id": "L-OK", "approved": True, "user_reviewed_redacted": True,
+                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_clean, [ref]),
+                    },
+                ],
+            )
+            res_ok = apply_retro_plan(
+                p_ok, a_ok, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
+                cli_issues=[ref], repo_dirs={"team/alpha": repo_dir},
+            )
+            self.assertEqual(res_ok["skipped_ids"], ["P-SKIP"])
+            self.assertIn("FRESHGARNET", (home / "redact.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(len((forge.data.get("repos") or {}).get("public/loop", {}).get("issues", {})), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

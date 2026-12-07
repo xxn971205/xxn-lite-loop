@@ -308,8 +308,9 @@ def load_redact_yaml_union(
     loop_home: str | Path | None = None,
     repo_dirs: Sequence[str | Path] = (),
     extra_paths: Sequence[str | Path] = (),
+    extra_configs: Sequence[RedactConfig] = (),
 ) -> RedactConfig:
-    """Load and union `<loop_home>/redact.yaml`, all `<repo_dir>/.xxn-loop/redact.yaml`, and explicit configs.
+    """Load and union `<loop_home>/redact.yaml`, all `<repo_dir>/.xxn-loop/redact.yaml`, explicit files, and in-memory configs.
     Strict union only (tighten-only). Any existing corrupt/invalid file fails closed.
     """
     candidates: list[tuple[Path, bool]] = []
@@ -336,6 +337,16 @@ def load_redact_yaml_union(
     replacements: dict[str, str] = {}
     sources: list[str] = []
 
+    def _merge(cfg: RedactConfig) -> None:
+        terms.extend(cfg.terms)
+        domains.extend(cfg.domains)
+        people.extend(cfg.people)
+        for pat, comp in cfg.regexes:
+            regex_map.setdefault(pat, comp)
+        for k, v in cfg.replacements.items():
+            replacements[k] = v
+        sources.extend(cfg.sources)
+
     for path, required in candidates:
         if path.parent.is_symlink() and not path.parent.exists():
             raise ValidationError(f"redact.yaml 父目录为悬空符号链接，fail-closed 阻断：{path.parent}")
@@ -349,15 +360,12 @@ def load_redact_yaml_union(
         if real_key in seen_real:
             continue
         seen_real.add(real_key)
-        cfg = load_redact_yaml(path)
-        terms.extend(cfg.terms)
-        domains.extend(cfg.domains)
-        people.extend(cfg.people)
-        for pat, comp in cfg.regexes:
-            regex_map.setdefault(pat, comp)
-        for k, v in cfg.replacements.items():
-            replacements[k] = v
-        sources.extend(cfg.sources)
+        _merge(load_redact_yaml(path))
+
+    for extra_cfg in extra_configs:
+        if not isinstance(extra_cfg, RedactConfig):
+            raise ValidationError(f"extra_configs 项必须为 RedactConfig，收到 {type(extra_cfg).__name__}")
+        _merge(extra_cfg)
 
     return RedactConfig(
         terms=tuple(dict.fromkeys(terms)),
@@ -494,6 +502,11 @@ def _term_pattern(term: str) -> re.Pattern[str]:
     return re.compile(escaped, re.IGNORECASE if term.isascii() else 0)
 
 
+def _vocab_dedup_key(term: str) -> str:
+    """Match `_term_pattern` case sensitivity: ASCII terms are case-insensitive; non-ASCII terms are case-sensitive."""
+    return term.lower() if term.isascii() else term
+
+
 def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, str]]:
     """Return deterministic `(term, category, replacement)` sorted by length descending, then lexicographically."""
     cat_labels = {
@@ -505,20 +518,20 @@ def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, s
         "title": "业务词",
         "custom": "敏感词",
     }
-    seen_lower: set[str] = set()
+    seen_keys: set[str] = set()
     raw_entries: list[tuple[str, str]] = []
     for k in sorted(vocab.replacements.keys(), key=lambda s: (-len(s), s)):
-        lk = k.lower()
-        if lk not in seen_lower:
-            seen_lower.add(lk)
+        dk = _vocab_dedup_key(k)
+        if dk not in seen_keys:
+            seen_keys.add(dk)
             raw_entries.append((k, "custom"))
     for cat in ("repo", "domain", "org", "group", "person", "title", "custom"):
         for term in vocab.terms_by_category.get(cat, ()):
-            lt = term.lower()
-            if lt not in seen_lower:
-                seen_lower.add(lt)
+            dk = _vocab_dedup_key(term)
+            if dk not in seen_keys:
+                seen_keys.add(dk)
                 raw_entries.append((term, cat))
-    raw_entries.sort(key=lambda item: (-len(item[0]), item[0].lower(), item[1]))
+    raw_entries.sort(key=lambda item: (-len(item[0]), item[0].lower(), item[0], item[1]))
 
     counters: dict[str, int] = {}
     out: list[tuple[str, str, str]] = []

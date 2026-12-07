@@ -36,6 +36,7 @@ from .paths import (
     is_path_within_session_root,
 )
 from .retro_redact import (
+    RedactConfig,
     RedactionBlockedError,
     _canonical_fs_path,
     _is_subpath,
@@ -341,6 +342,7 @@ def _preflight_personal_item(item: Mapping[str, Any], home_canon: Path) -> dict[
     content = item.get("content")
     if not isinstance(content, str) or not content.strip():
         raise ValidationError(f"个人去向建议项 {item['id']!r} 缺少非空 content")
+    parsed_redact: RedactConfig | None = None
     if fname == "preferences.yaml":
         parse_preferences_yaml(content, scope="personal", source_label=f"retro:{item['id']}:preferences.yaml")
     elif fname == "hints.md":
@@ -348,9 +350,9 @@ def _preflight_personal_item(item: Mapping[str, Any], home_canon: Path) -> dict[
         if violations:
             raise ValidationError(f"个人 hints.md 校验失败：{'; '.join(violations)}")
     elif fname == "redact.yaml":
-        parse_redact_yaml_text(content, source_label=f"retro:{item['id']}:redact.yaml")
+        parsed_redact = parse_redact_yaml_text(content, source_label=f"retro:{item['id']}:redact.yaml")
 
-    return {"dest_path": resolved_dest, "content": content}
+    return {"dest_path": resolved_dest, "content": content, "redact_cfg": parsed_redact}
 
 
 def _validate_engineering_issue_labels(raw_labels: Any, item_id: str) -> list[str]:
@@ -694,6 +696,7 @@ def _load_loop_vocab_for_sources(
     cwd: str | None,
     repo_dirs: Mapping[str, str | Path] | Sequence[str | Path] | None,
     redact_configs: Sequence[str | Path],
+    extra_redact_configs: Sequence[RedactConfig] = (),
 ) -> Any:
     if not source_issues:
         raise ValidationError("Loop 去向必须绑定非空 source_issues")
@@ -756,6 +759,7 @@ def _load_loop_vocab_for_sources(
         loop_home=home_canon,
         repo_dirs=resolved_repo_dirs,
         extra_paths=redact_configs,
+        extra_configs=extra_redact_configs,
     )
     return extract_sensitive_terms(folded_issues, config=config, redact_cfg=redact_union)
 
@@ -829,54 +833,47 @@ def apply_retro_plan(
             )
         approved_pairs.append((plan_item, app_it))
 
-    # Build Loop redaction vocabulary once during preflight if any approved item targets Loop
+    # Phase 1: All-or-Nothing Preflight (STRICTLY 0 local file writes & 0 Forge writes)
+    # When any Loop item is present, pre-validate approved `redact.yaml` items so they join the tighten-only
+    # Loop union without preempting earlier Loop redaction errors (rc=2) with unrelated personal config errors (rc=1).
     has_loop_item = any(p_it["destination"] == "Loop" for p_it, _ in approved_pairs)
+    redact_pre = (
+        {
+            idx: _preflight_personal_item(p_it, home_canon)
+            for idx, (p_it, _) in enumerate(approved_pairs)
+            if p_it["destination"] == "个人" and str((p_it.get("target") or {}).get("file") or "") == "redact.yaml"
+        }
+        if has_loop_item
+        else {}
+    )
+    in_batch_redacts = [pre["redact_cfg"] for pre in redact_pre.values() if pre["redact_cfg"] is not None]
     loop_vocab = (
         _load_loop_vocab_for_sources(
-            source_issues,
-            cli_issues=cli_issues,
-            forge=forge,
-            config=config,
-            home_canon=home_canon,
-            cwd=cwd,
-            repo_dirs=repo_dirs,
-            redact_configs=redact_configs,
+            source_issues, cli_issues=cli_issues, forge=forge, config=config, home_canon=home_canon,
+            cwd=cwd, repo_dirs=repo_dirs, redact_configs=redact_configs, extra_redact_configs=in_batch_redacts,
         )
         if has_loop_item
         else None
     )
 
-    # Phase 1: All-or-Nothing Preflight (STRICTLY 0 local file writes & 0 Forge writes)
     prepared: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
-    for p_it, a_it in approved_pairs:
+    for idx, (p_it, a_it) in enumerate(approved_pairs):
         dest = str(p_it["destination"])
         if dest == "无需改动":
             prepared.append((p_it, {"noop": True}))
         elif dest == "个人":
-            prepared.append((p_it, _preflight_personal_item(p_it, home_canon)))
+            prepared.append((p_it, redact_pre[idx] if idx in redact_pre else _preflight_personal_item(p_it, home_canon)))
         elif dest == "工程":
-            prepared.append(
-                (
-                    p_it,
-                    _preflight_engineering_item(
-                        p_it, a_it, forge=forge, config=config, write_log=write_log,
-                        source_issues=source_issues, caller_role=caller_role, cwd=cwd, env=env,
-                        home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
-                    ),
-                )
-            )
+            prepared.append((p_it, _preflight_engineering_item(
+                p_it, a_it, forge=forge, config=config, write_log=write_log, source_issues=source_issues,
+                caller_role=caller_role, cwd=cwd, env=env, home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
+            )))
         elif dest == "Loop":
-            prepared.append(
-                (
-                    p_it,
-                    _preflight_loop_item(
-                        p_it, a_it, plan_source_issues=source_issues,
-                        cli_loop_repo=cli_loop_repo, vocab=loop_vocab, business_forge=forge,
-                        env=env, cwd=cwd, loop_forge_factory=loop_forge_factory,
-                        home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
-                    ),
-                )
-            )
+            prepared.append((p_it, _preflight_loop_item(
+                p_it, a_it, plan_source_issues=source_issues, cli_loop_repo=cli_loop_repo, vocab=loop_vocab,
+                business_forge=forge, env=env, cwd=cwd, loop_forge_factory=loop_forge_factory,
+                home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
+            )))
 
     if dry_run:
         return {
