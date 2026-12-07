@@ -308,8 +308,9 @@ def load_redact_yaml_union(
     loop_home: str | Path | None = None,
     repo_dirs: Sequence[str | Path] = (),
     extra_paths: Sequence[str | Path] = (),
+    extra_configs: Sequence[RedactConfig] = (),
 ) -> RedactConfig:
-    """Load and union `<loop_home>/redact.yaml`, all `<repo_dir>/.xxn-loop/redact.yaml`, and explicit configs.
+    """Load and union `<loop_home>/redact.yaml`, all `<repo_dir>/.xxn-loop/redact.yaml`, explicit files, and in-memory configs.
     Strict union only (tighten-only). Any existing corrupt/invalid file fails closed.
     """
     candidates: list[tuple[Path, bool]] = []
@@ -336,6 +337,16 @@ def load_redact_yaml_union(
     replacements: dict[str, str] = {}
     sources: list[str] = []
 
+    def _merge(cfg: RedactConfig) -> None:
+        terms.extend(cfg.terms)
+        domains.extend(cfg.domains)
+        people.extend(cfg.people)
+        for pat, comp in cfg.regexes:
+            regex_map.setdefault(pat, comp)
+        for k, v in cfg.replacements.items():
+            replacements[k] = v
+        sources.extend(cfg.sources)
+
     for path, required in candidates:
         if path.parent.is_symlink() and not path.parent.exists():
             raise ValidationError(f"redact.yaml 父目录为悬空符号链接，fail-closed 阻断：{path.parent}")
@@ -349,15 +360,12 @@ def load_redact_yaml_union(
         if real_key in seen_real:
             continue
         seen_real.add(real_key)
-        cfg = load_redact_yaml(path)
-        terms.extend(cfg.terms)
-        domains.extend(cfg.domains)
-        people.extend(cfg.people)
-        for pat, comp in cfg.regexes:
-            regex_map.setdefault(pat, comp)
-        for k, v in cfg.replacements.items():
-            replacements[k] = v
-        sources.extend(cfg.sources)
+        _merge(load_redact_yaml(path))
+
+    for extra_cfg in extra_configs:
+        if not isinstance(extra_cfg, RedactConfig):
+            raise ValidationError(f"extra_configs 项必须为 RedactConfig，收到 {type(extra_cfg).__name__}")
+        _merge(extra_cfg)
 
     return RedactConfig(
         terms=tuple(dict.fromkeys(terms)),

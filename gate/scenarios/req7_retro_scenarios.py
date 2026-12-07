@@ -1016,6 +1016,45 @@ def scenario_req7_retro_3(h: Harness) -> None:
         )
         assert pb.returncode == 1, f"[{tag}] invalid redact.yaml must fail closed with rc=1, got {pb.returncode}"
 
+    # 5) PR 2D P1 regression: same-batch personal `redact.yaml` update + Loop outbound item must use tighten-only union
+    #    (both newly added terms AND terms removed from disk redact.yaml block outbound with rc=2 & 0 writes!)
+    pre_home_redact = (h.loop_home / "redact.yaml").read_text(encoding="utf-8")
+    p_redact_add = {
+        "id": "R-P-ADD", "metric_evidence": "events=2", "root_cause_category": "个人规范与偏好",
+        "fix_layer": "硬配置", "destination": "个人", "delivery_mode": "update_personal_config",
+        "proposal": "新增本批脱敏词", "target": {"file": "redact.yaml"},
+        "content": "v: 1\ndomains:\n  - pay.corp.local\nterms:\n  - FRESHGARNET\n",
+    }
+    p_redact_drop = dict(p_redact_add, id="R-P-DROP", content="v: 1\nterms:\n  - UNRELATEDTERM\n")
+    l_new_term = dict(item_loop_leak, id="R-L-NEW", outbound_body="Body leaks FRESHGARNET token.", counterexample_summary="干净反例")
+    l_old_term = dict(item_loop_leak, id="R-L-OLD", outbound_body="Body leaks pay.corp.local domain.", counterexample_summary="干净反例")
+    for ib_tag, p_item, l_item in (
+        ("inbatch_add_blocks_new_term", p_redact_add, l_new_term),
+        ("inbatch_drop_keeps_disk_term", p_redact_drop, l_old_term),
+    ):
+        l_sha = compute_outbound_envelope_sha256(l_item, [ref_a, ref_b])
+        p_ib, a_ib = _make_plan_and_approval(
+            f"p3-{ib_tag}", [ref_a, ref_b], [p_item, l_item],
+            [
+                {"id": p_item["id"], "approved": True},
+                {"id": l_item["id"], "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": l_sha},
+            ],
+        )
+        pf_ib = h.files / f"p3_{ib_tag}_plan.json"
+        af_ib = h.files / f"p3_{ib_tag}_app.json"
+        pf_ib.write_text(json.dumps(p_ib, ensure_ascii=False), encoding="utf-8")
+        af_ib.write_text(json.dumps(a_ib, ensure_ascii=False), encoding="utf-8")
+        r_ib = _run_retro_cli(
+            h,
+            [
+                "retro", "apply", "--plan", str(pf_ib), "--approval", str(af_ib),
+                "--issue", ref_a, "--issue", ref_b, "--repo-dir", str(dir_a), "--repo-dir", str(dir_b), "--json",
+            ],
+            cwd=partner_dir, env_extra=env_partner, expect_readonly=True, step=f"REQ7-RETRO-3:{ib_tag}",
+        )
+        assert r_ib.returncode == 2, f"[{ib_tag}] expected rc=2 tighten-only union block, got {r_ib.returncode}: {r_ib.stderr}"
+        assert (h.loop_home / "redact.yaml").read_text(encoding="utf-8") == pre_home_redact
+
 
 REQ7_RETRO_SCENARIOS = [
     (
