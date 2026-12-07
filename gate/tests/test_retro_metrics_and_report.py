@@ -1489,6 +1489,267 @@ class TestRetroMetricsCollection(unittest.TestCase):
             self.assertEqual(m["cost_efficiency"]["sessions_started"], 1)
             self.assertEqual(m["duration_bottlenecks"]["stage_exec_duration_seconds"]["3"], 3600.0)
 
+    def test_r2_b1_post_ci_get_pr_503_without_recorded_heads_returns_not_provided(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            forge = FakeForge(store_path)
+            cfg = {"owner": "alice", "repos": ["team/api"]}
+            ref = _base_issue_with_intake_and_plan(forge, title="无确认后读503拦截")
+            _add_rec(
+                forge,
+                ref,
+                {
+                    "v": 1,
+                    "kind": "brief",
+                    "key": "brief:3.1#1",
+                    "by": "调度",
+                    "stage": "3.1",
+                    "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00",
+                    "title": "3.1",
+                    "session": "阶段",
+                    "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r1",
+                },
+            )
+            forge.set_pr(
+                ref,
+                "3.1#1",
+                pr_id="team/api#701",
+                repo="team/api",
+                branch="loopwork/team+api-1-3.1-r1",
+                base_branch="loop/team+api-1-main",
+                head="aaaa1111aaaa1111",
+                state="open",
+                required_ci={"pytest": "fail"},
+            )
+
+            class _Post503Forge:
+                def __init__(self, inner: FakeForge) -> None:
+                    self._inner = inner
+                    self.read_only = False
+                    self._after_ci = False
+
+                def get_issue(self, issue_ref: str) -> dict[str, Any]:
+                    return self._inner.get_issue(issue_ref)
+
+                def find_prs(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+                    return self._inner.find_prs(repo, **kwargs)
+
+                def get_pr(self, issue_ref: str, ua_key: str, **kwargs: Any) -> dict[str, Any] | None:
+                    if self._after_ci:
+                        raise ForgeNetworkError("HTTP 503 after CI query")
+                    return self._inner.get_pr(issue_ref, ua_key, **kwargs)
+
+                def check_pr_required_ci(self, issue_ref: str, ua_key: str, **kwargs: Any) -> tuple[bool, str | None, str]:
+                    self._after_ci = True
+                    return True, None, ""
+
+                def query_sessions(self) -> HostSessionSnapshot:
+                    return self._inner.query_sessions()
+
+            m = collect_issue_retro_metrics(_Post503Forge(forge), cfg, ref)
+            ci = m["quality_defects"]["ci_first_pass"]
+            self.assertEqual(ci["passed"], 0)
+            self.assertEqual(ci["total"], 0)
+            self.assertEqual(ci["rate"], NOT_PROVIDED)
+            self.assertIn("3.1", ci["unevidenced_units"])
+
+    def test_r2_b2_redo_open_attempt2_not_wasting_merged_attempt1_and_foreign_baseline_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            forge = FakeForge(store_path)
+            cfg = {"owner": "alice", "repos": ["team/api"]}
+
+            # Case A: attempt 1 merged to THIS issue's baseline, redo started attempt 2 with NO PR yet
+            # -> CI must stay conservative NOT_PROVIDED, but attempt 1 is genuinely merged so wasted == 0/2!
+            ref_a = _base_issue_with_intake_and_plan(forge, title="重做未开PR首轮不浪费")
+            _add_rec(
+                forge,
+                ref_a,
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00", "title": "3.1#1", "session": "阶段", "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r1",
+                },
+            )
+            _add_rec(
+                forge,
+                ref_a,
+                {
+                    "v": 1, "kind": "confirm",
+                    "key": f"confirm:自动:合并进基线:3.1#1:{pr_token('team/api#801')}:8010aaaa",
+                    "by": "偏好", "at": "2026-12-01T01:20:00+00:00", "decision": "同意",
+                    "pr": "team/api#801", "head": "8010aaaa1111",
+                },
+            )
+            forge.set_pr(
+                ref_a, "3.1#1", pr_id="team/api#801", repo="team/api",
+                branch="loopwork/team+api-1-3.1-r1", base_branch="loop/team+api-1-main",
+                head="8010aaaa1111", state="open", required_ci={"pytest": "pass"},
+            )
+            forge.merge_pr(
+                ref_a, "3.1#1", repo="team/api", pr_id="team/api#801",
+                expected_head="8010aaaa1111", expected_base_branch="loop/team+api-1-main",
+            )
+            _add_rec(
+                forge,
+                ref_a,
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "at": "2026-12-01T02:00:00+00:00",
+                    "version": 2, "tier": "定型", "stages": [{"id": "3.1", "name": "核心接口"}],
+                    "gates": {"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                    "redo": ["3.1"], "retro": True,
+                },
+            )
+            _add_rec(
+                forge,
+                ref_a,
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2,
+                    "at": "2026-12-01T03:00:00+00:00", "title": "3.1#2", "session": "阶段", "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r2",
+                },
+            )
+            m_a = collect_issue_retro_metrics(forge, cfg, ref_a)
+            self.assertEqual(m_a["quality_defects"]["ci_first_pass"]["rate"], NOT_PROVIDED)
+            self.assertEqual(m_a["cost_efficiency"]["wasted_attempt_ratio"]["wasted"], 0)
+            self.assertEqual(m_a["cost_efficiency"]["wasted_attempt_ratio"]["total"], 2)
+
+            # Case B: attempt 1 PR was retargeted & merged into ANOTHER issue's loop/ baseline
+            # -> MUST NOT count as merged for this issue (CI stays NOT_PROVIDED, wasted == 1/2)
+            ref_b = _base_issue_with_intake_and_plan(forge, title="合入他单基线不认账")
+            _add_rec(
+                forge,
+                ref_b,
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00", "title": "3.1#1", "session": "阶段", "done_when": ["done"],
+                    "branch": "loopwork/team+api-2-3.1-r1",
+                },
+            )
+            forge.set_pr(
+                ref_b, "3.1#1", pr_id="team/api#802", repo="team/api",
+                branch="loopwork/team+api-2-3.1-r1", base_branch="loop/team+api-999-other",
+                head="8020aaaa1111", state="merged", required_ci={"pytest": "pass"},
+            )
+            _add_rec(
+                forge,
+                ref_b,
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v2", "by": "搭档", "at": "2026-12-01T02:00:00+00:00",
+                    "version": 2, "tier": "定型", "stages": [{"id": "3.1", "name": "核心接口"}],
+                    "gates": {"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                    "redo": ["3.1"], "retro": True,
+                },
+            )
+            _add_rec(
+                forge,
+                ref_b,
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2,
+                    "at": "2026-12-01T03:00:00+00:00", "title": "3.1#2", "session": "阶段", "done_when": ["done"],
+                    "branch": "loopwork/team+api-2-3.1-r2",
+                },
+            )
+            forge.set_pr(
+                ref_b, "3.1#2", pr_id="team/api#803", repo="team/api",
+                branch="loopwork/team+api-2-3.1-r2", base_branch="loop/team+api-2-main",
+                head="8030bbbb2222", state="merged", required_ci={"pytest": "pass"},
+            )
+            m_b = collect_issue_retro_metrics(forge, cfg, ref_b)
+            self.assertEqual(m_b["quality_defects"]["ci_first_pass"]["rate"], NOT_PROVIDED)
+            self.assertEqual(m_b["cost_efficiency"]["wasted_attempt_ratio"]["wasted"], 1)
+
+    def test_r2_b3_cross_repo_healthy_unit_preserved_when_sibling_unit_returns_503(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            forge = FakeForge(store_path)
+            cfg = {"owner": "alice", "repos": ["team/api", "team/web"]}
+            created = forge.create_issue(repo="team/api", title="跨仓单单元503隔离", body="init", assignee="alice", labels=["loop"])
+            ref = created["ref"]
+            _add_rec(
+                forge, ref,
+                {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "at": "2026-12-01T00:00:00+00:00",
+                    "owner": "alice", "source": "用户", "repos": ["team/api", "team/web"], "brought": ["一句话"],
+                },
+            )
+            _add_rec(
+                forge, ref,
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "at": "2026-12-01T00:05:00+00:00",
+                    "version": 1, "tier": "定型",
+                    "stages": [
+                        {"id": "3.1", "name": "前端", "repo": "team/web"},
+                        {"id": "3.2", "name": "后端", "repo": "team/api"},
+                    ],
+                    "gates": {"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                    "retro": True,
+                },
+            )
+            _add_rec(
+                forge, ref,
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                    "at": "2026-12-01T01:00:00+00:00", "title": "3.1", "session": "阶段", "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.1-r1",
+                    "workdir": {"team/web": "~/.xxn-loop/work/team+api-1/3.1#1/team+web/"},
+                },
+            )
+            _add_rec(
+                forge, ref,
+                {
+                    "v": 1, "kind": "brief", "key": "brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
+                    "at": "2026-12-01T02:00:00+00:00", "title": "3.2", "session": "阶段", "done_when": ["done"],
+                    "branch": "loopwork/team+api-1-3.2-r1",
+                },
+            )
+            forge.set_pr(
+                ref, "3.1#1", pr_id="team/web#101", repo="team/web",
+                branch="loopwork/team+api-1-3.1-r1", base_branch="loop/team+api-1-main",
+                head="9010aaaa1111", state="merged", required_ci={"npm_test": "pass"},
+            )
+
+            class _PartialCrossRepo503Forge:
+                """3.1 (team/web) works strictly on repo='team/web'; 3.2 (team/api) throws 503."""
+
+                def __init__(self, inner: FakeForge) -> None:
+                    self._inner = inner
+                    self.read_only = False
+
+                def get_issue(self, issue_ref: str) -> dict[str, Any]:
+                    return self._inner.get_issue(issue_ref)
+
+                def get_pr(self, issue_ref: str, ua_key: str, *, repo: str | None = None, **kwargs: Any) -> dict[str, Any] | None:
+                    if ua_key == "3.2#1":
+                        raise ForgeNetworkError("HTTP 503 on 3.2")
+                    if ua_key == "3.1#1":
+                        assert repo == "team/web", f"expected repo='team/web', got {repo!r}"
+                    return self._inner.get_pr(issue_ref, ua_key, repo=repo, **kwargs)
+
+                def find_prs(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+                    return self._inner.find_prs(repo, **kwargs)
+
+                def check_pr_required_ci(self, issue_ref: str, ua_key: str, *, repo: str | None = None, **kwargs: Any) -> tuple[bool, str | None, str]:
+                    if ua_key == "3.2#1":
+                        raise ForgeNetworkError("HTTP 503 on 3.2")
+                    if ua_key == "3.1#1":
+                        assert repo == "team/web", f"expected repo='team/web', got {repo!r}"
+                    return self._inner.check_pr_required_ci(issue_ref, ua_key, repo=repo, **kwargs)
+
+                def query_sessions(self) -> HostSessionSnapshot:
+                    return self._inner.query_sessions()
+
+            m = collect_issue_retro_metrics(_PartialCrossRepo503Forge(forge), cfg, ref)
+            ci = m["quality_defects"]["ci_first_pass"]
+            self.assertEqual(ci["passed"], 1)
+            self.assertEqual(ci["total"], 1)
+            self.assertEqual(ci["rate"], 1.0)
+            self.assertEqual(ci["units"]["3.1"]["status"], "passed")
+            self.assertIn("3.2", ci["unevidenced_units"])
+            self.assertIn("3.2#1", ci.get("hydration_unit_errors", {}))
+
 
 class TestRetroReportValidation(unittest.TestCase):
     def _valid_report(self) -> dict[str, Any]:
