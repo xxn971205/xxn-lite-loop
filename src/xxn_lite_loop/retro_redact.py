@@ -15,6 +15,7 @@ from typing import Any, Iterator, Mapping, Sequence
 from .engine import FoldedIssue
 from .paths import (
     _is_valid_abs_session_root_syntax,
+    canonicalize_posix_path,
     classify_loop_workdir,
     is_path_within_session_root,
 )
@@ -66,14 +67,11 @@ _DOMAIN_IN_TEXT_RE = re.compile(
     r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+(?:local|internal|corp|lan|intra|intranet|office|dmall-os\.cn|dmall\.com|company|private)\b",
     re.IGNORECASE,
 )
-_GENERIC_HOST_RE = re.compile(
-    r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}\b"
-)
 
-# Fenced code blocks & unredacted business code / SQL detectors
-_FENCED_BACKTICK_RE = re.compile(r"```[^\n]*\n[\s\S]*?```", re.MULTILINE)
-_FENCED_TILDE_RE = re.compile(r"~~~[^\n]*\n[\s\S]*?~~~", re.MULTILINE)
-_ANY_FENCE_MARKER_RE = re.compile(r"(?:^|\n)\s*(?:```|~~~)")
+# Fenced code blocks (including inside Markdown blockquotes `> ```...`) & unredacted business code / SQL detectors
+_FENCED_BACKTICK_RE = re.compile(r"(?:^|\n)[ \t>]*```[^\n]*\n[\s\S]*?\n[ \t>]*```", re.MULTILINE)
+_FENCED_TILDE_RE = re.compile(r"(?:^|\n)[ \t>]*~~~[^\n]*\n[\s\S]*?\n[ \t>]*~~~", re.MULTILINE)
+_ANY_FENCE_MARKER_RE = re.compile(r"(?:^|\n)[ \t>]*(?:```|~~~)")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
 # Whitelisted Loop protocol / CLI / doc tokens allowed in inline backticks (provided no sensitive terms)
@@ -87,19 +85,26 @@ _SAFE_INLINE_TOKEN_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_.\-/]{0,48}"
     r")$"
 )
+_SQL_IDENT = r"(?:[\"`\[]?[A-Za-z_][\w$.-]*[\"`\]]?(?:\s*\.\s*[\"`\[]?[A-Za-z_][\w$-]*[\"`\]]?)*)"
 _INLINE_CODE_EXPR_RE = re.compile(
-    r"(?:"
-    r"[A-Za-z_]\w*\s*\([^)]*\)|"  # function/method call foo(x, y)
-    r"[A-Za-z_]\w*\.[A-Za-z_]\w*\s*\(|"  # chained call a.b(
-    r"(?:==|!=|>=|<=|&&|\|\||->|=>)|"  # operators
-    r"\b[A-Za-z_]\w*\s*=\s*[^=\s]|"  # assignment x = ...
-    r";\s*\S|"  # statement separator ;
-    r"\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE)\b"
-    r")",
+    rf"(?:"
+    rf"[A-Za-z_]\w*\s*\([^)]*\)|"  # function/method call foo(x, y)
+    rf"[A-Za-z_]\w*\.[A-Za-z_]\w*\s*\(|"  # chained call a.b(
+    rf"(?:==|!=|>=|<=|&&|\|\||->|=>)|"  # operators
+    rf"\b[A-Za-z_]\w*\s*=\s*[^=\s]|"  # assignment x = ...
+    rf";\s*\S|"  # statement separator ;
+    rf"\b(?:SELECT|INSERT\s+INTO|UPDATE\s+{_SQL_IDENT}\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE)\b"
+    rf")",
     re.IGNORECASE,
 )
-_BARE_SQL_LINE_RE = re.compile(
-    r"\b(?:SELECT\s+.+\s+FROM\s+\w+|INSERT\s+INTO\s+\w+|UPDATE\s+\w+\s+SET\s+|DELETE\s+FROM\s+\w+|CREATE\s+TABLE\s+\w+)\b",
+_BARE_SQL_BLOCK_RE = re.compile(
+    rf"\b(?:"
+    rf"SELECT\s+[\s\S]{{1,200}}?\bFROM\s+{_SQL_IDENT}|"
+    rf"INSERT\s+INTO\s+{_SQL_IDENT}|"
+    rf"UPDATE\s+{_SQL_IDENT}\s+SET\s+|"
+    rf"DELETE\s+FROM\s+{_SQL_IDENT}|"
+    rf"CREATE\s+TABLE\s+{_SQL_IDENT}"
+    rf")\b",
     re.IGNORECASE,
 )
 _BARE_CODE_LINE_RE = re.compile(
@@ -199,8 +204,13 @@ def _compile_safe_regex(raw_pattern: str, source_label: str) -> re.Pattern[str]:
         compiled = re.compile(raw_pattern)
     except re.error as exc:
         raise ValidationError(f"{source_label} 包含非法正则表达式 {raw_pattern!r}：{exc}") from exc
+    # Reject empty-matching and zero-width assertion regexes (e.g. `.*`, `^`, `a*`, `(?=a)`, `\b`)
     if compiled.search("") is not None:
         raise ValidationError(f"{source_label} 禁止空匹配正则表达式 {raw_pattern!r}（fail-closed）")
+    for probe in ("a", "0", "测试", "foo bar\nbaz"):
+        m = compiled.search(probe)
+        if m is not None and m.group(0) == "":
+            raise ValidationError(f"{source_label} 禁止零宽匹配正则表达式 {raw_pattern!r}（fail-closed）")
     return compiled
 
 
@@ -309,6 +319,8 @@ def load_redact_yaml_union(
     sources: list[str] = []
 
     for path, required in candidates:
+        if path.is_symlink() and not path.exists():
+            raise ValidationError(f"redact.yaml 为悬空符号链接，fail-closed 阻断：{path}")
         if not path.exists():
             if required:
                 raise ValidationError(f"指定的 redact.yaml 不存在：{path}")
@@ -402,10 +414,9 @@ def extract_sensitive_terms(
                 if isinstance(a, str) and a.strip():
                     people.append(a.strip())
 
-        # Only include authors from non-voided comments represented in folded records
-        valid_cids = set(folded.comment_id_by_key.values())
+        # Include authors from ALL non-voided issue comments (including ordinary human discussion comments)
         for c in iss.get("comments") or []:
-            if isinstance(c, Mapping) and c.get("id") in valid_cids:
+            if isinstance(c, Mapping) and c.get("id") not in folded.voided_comment_ids:
                 auth = c.get("author")
                 if isinstance(auth, str) and auth.strip():
                     people.append(auth.strip())
@@ -430,17 +441,19 @@ def extract_sensitive_terms(
             if isinstance(body_text, str):
                 _scan_domains(body_text)
 
+    explicit_people: list[str] = []
     if redact_cfg is not None:
         extra_terms.extend(redact_cfg.terms)
         domains.extend(redact_cfg.domains)
-        people.extend(redact_cfg.people)
+        explicit_people.extend(redact_cfg.people)
 
+    auto_people = [x for x in people if _is_valid_term(x, min_ascii_len=2)]
     terms_by_category = {
         "repo": tuple(dict.fromkeys(x for x in repos if x)),
         "org": tuple(dict.fromkeys(x for x in orgs if _is_valid_term(x, min_ascii_len=2))),
         "title": tuple(dict.fromkeys(x for x in titles if x)),
         "group": tuple(dict.fromkeys(x for x in groups if x)),
-        "person": tuple(dict.fromkeys(x for x in people if _is_valid_term(x, min_ascii_len=2))),
+        "person": tuple(dict.fromkeys([*auto_people, *(x for x in explicit_people if x)])),
         "domain": tuple(dict.fromkeys(x for x in domains if x)),
         "custom": tuple(dict.fromkeys(x for x in extra_terms if x)),
     }
@@ -591,12 +604,12 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         if _INLINE_CODE_EXPR_RE.search(snippet):
             _add("code_block_not_redacted", f"行内反引号包含未脱敏业务代码/表达式片段：{snippet[:48]!r}")
 
+    if _BARE_SQL_BLOCK_RE.search(text):
+        _add("code_block_not_redacted", "包含未脱敏裸 SQL 语句（支持多行与带引号表名）")
+
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("[已脱敏"):
-            continue
-        if _BARE_SQL_LINE_RE.search(stripped):
-            _add("code_block_not_redacted", f"包含未脱敏裸 SQL 语句：{stripped[:48]!r}")
             continue
         if _BARE_CODE_LINE_RE.search(line):
             _add("code_block_not_redacted", f"包含未脱敏裸业务代码行：{stripped[:48]!r}")
@@ -606,17 +619,78 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
 
 @contextmanager
 def _patched_env(env: Mapping[str, str] | None) -> Iterator[None]:
-    if env is None:
+    if env is None or env is os.environ:
         yield
         return
+    snapshot = dict(env)
     prev = os.environ.copy()
-    os.environ.clear()
-    os.environ.update(env)
     try:
+        os.environ.clear()
+        os.environ.update(snapshot)
         yield
     finally:
         os.environ.clear()
         os.environ.update(prev)
+
+
+def _canonical_fs_path(raw: str | Path) -> Path:
+    """Canonicalize path using `paths.canonicalize_posix_path` so macOS case-insensitive aliases unify."""
+    return Path(canonicalize_posix_path(str(raw)))
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    c_str = canonicalize_posix_path(str(child))
+    p_str = canonicalize_posix_path(str(parent))
+    if os.name == "nt":
+        c_str = c_str.lower()
+        p_str = p_str.lower()
+    try:
+        Path(c_str).relative_to(Path(p_str))
+        return True
+    except ValueError:
+        return False
+
+
+def _reject_loop_home_symlinks(abs_raw: Path, home_canon: Path, *, label: str) -> None:
+    cur = Path(os.path.normpath(str(abs_raw)))
+    while cur.parent != cur:
+        if cur.is_symlink() and _is_subpath(_canonical_fs_path(cur.parent), home_canon):
+            raise ValidationError(f"{label} 路径在 Loop 根目录内包含符号链接组件 {cur}，拒绝写入")
+        cur = cur.parent
+
+
+def validate_out_dir_path(
+    out_dir: str | Path,
+    *,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Shared whitelist validator for controlled bundle `--out-dir` (safe on macOS case aliases & symlinks)."""
+    if not str(out_dir).strip():
+        raise ValidationError("--out-dir 不能为空")
+    eff_cwd = Path(os.getcwd() if cwd is None else cwd)
+    raw_p = Path(out_dir)
+    abs_raw = raw_p if raw_p.is_absolute() else (eff_cwd / raw_p)
+    if abs_raw.is_symlink():
+        raise ValidationError(f"--out-dir 禁止指向符号链接：{out_dir}")
+
+    with _patched_env(env):
+        home_canon = _canonical_fs_path(active_loop_home())
+
+    _reject_loop_home_symlinks(abs_raw, home_canon, label="--out-dir")
+    resolved = _canonical_fs_path(abs_raw) if abs_raw.exists() else (_canonical_fs_path(abs_raw.parent) / abs_raw.name)
+    if any(part.lower() == ".git" for part in resolved.parts):
+        raise ValidationError(f"--out-dir 禁止指向 .git：{out_dir}")
+    if _is_subpath(resolved, home_canon):
+        handoff_dir = home_canon / "handoff"
+        if handoff_dir.is_symlink():
+            raise ValidationError("<loop_home>/handoff 禁止为符号链接，拒绝写入 --out-dir")
+        handoff_canon = _canonical_fs_path(handoff_dir)
+        if not _is_subpath(handoff_canon, home_canon) or not _is_subpath(resolved, handoff_canon):
+            raise ValidationError(
+                f"<loop_home> 内的 --out-dir 仅允许位于 <loop_home>/handoff/ 下，收到：{out_dir}"
+            )
+    return resolved
 
 
 def _resolve_caller_role_and_root(
@@ -660,14 +734,6 @@ def _resolve_caller_role_and_root(
         raise ValidationError("当前目录位于 Loop 根目录内但非合法角色目录，拒绝操作")
 
 
-def _is_subpath(child: Path, parent: Path) -> bool:
-    try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
-        return False
-
-
 def _has_git_or_hidden_component(rel_parts: Sequence[str], *, check_all_hidden: bool = False) -> bool:
     for idx, part in enumerate(rel_parts):
         if part.lower() == ".git":
@@ -685,7 +751,7 @@ def validate_redact_out_path(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Whitelist-based validation for `loop retro redact --out` draft path (fail-closed against symlink/.git/loop_home writes)."""
+    """Whitelist-based validation for `loop retro redact --out` draft path (fail-closed against symlink/.git/case-alias/loop_home writes)."""
     caller_role, session_root_real = _resolve_caller_role_and_root(cwd=cwd, env=env)
     if caller_role not in {"复盘", "搭档", "outside_loop_home"}:
         raise ValidationError(f"受管角色 {caller_role!r} 禁止执行 loop retro redact --out")
@@ -701,16 +767,11 @@ def validate_redact_out_path(
         raise ValidationError(f"--out 禁止指向符号链接：{out_path}")
 
     with _patched_env(env):
-        home_real = Path(os.path.realpath(active_loop_home()))
+        home_canon = _canonical_fs_path(active_loop_home())
 
-    # Reject any symlink component whose parent resides inside <loop_home> (safe under macOS /var -> /private/var)
-    cur = Path(os.path.normpath(str(abs_raw)))
-    while cur.parent != cur:
-        if cur.is_symlink() and _is_subpath(Path(os.path.realpath(str(cur.parent))), home_real):
-            raise ValidationError(f"--out 路径在 Loop 根目录内包含符号链接组件 {cur}，拒绝写入")
-        cur = cur.parent
+    _reject_loop_home_symlinks(abs_raw, home_canon, label="--out")
 
-    real_parent = Path(os.path.realpath(str(abs_raw.parent)))
+    real_parent = _canonical_fs_path(abs_raw.parent)
     real_target = real_parent / abs_raw.name
     if real_target.exists() and real_target.is_dir():
         raise ValidationError(f"--out 目标不能是目录：{out_path}")
@@ -726,27 +787,28 @@ def validate_redact_out_path(
     if any(part.lower() == ".git" for part in real_target.parts):
         raise ValidationError(f"--out 严禁写入 .git 目录或文件：{out_path}")
 
-    in_loop_home = _is_subpath(real_target, home_real)
+    in_loop_home = _is_subpath(real_target, home_canon)
 
     if caller_role == "复盘":
-        if session_root_real is None or not _is_subpath(real_target, session_root_real):
+        session_canon = _canonical_fs_path(session_root_real) if session_root_real is not None else None
+        if session_canon is None or not _is_subpath(real_target, session_canon):
             raise ValidationError("复盘会话 --out 仅允许写入本复盘会话启动根工作目录内子路径")
-        rel_parts = real_target.relative_to(session_root_real).parts
+        rel_parts = Path(canonicalize_posix_path(str(real_target))).relative_to(session_canon).parts
         if _has_git_or_hidden_component(rel_parts, check_all_hidden=True):
             raise ValidationError("复盘会话 --out 禁止写入隐藏目录/隐藏文件或 .git")
         return real_target
 
     # 搭档 or outside_loop_home: strict whitelist inside <loop_home> -> ONLY <loop_home>/handoff/
     if in_loop_home:
-        handoff_dir = home_real / "handoff"
+        handoff_dir = home_canon / "handoff"
         if handoff_dir.is_symlink():
             raise ValidationError("<loop_home>/handoff 禁止为符号链接，拒绝写入 --out")
-        handoff_real = Path(os.path.realpath(str(handoff_dir)))
-        if not _is_subpath(handoff_real, home_real) or not _is_subpath(real_target, handoff_real) or real_target == handoff_real:
+        handoff_canon = _canonical_fs_path(handoff_dir)
+        if not _is_subpath(handoff_canon, home_canon) or not _is_subpath(real_target, handoff_canon) or real_target == handoff_canon:
             raise ValidationError(
                 "向 <loop_home> 内写脱敏草案仅允许写入 <loop_home>/handoff/ 子路径，禁止覆盖配置或运行态文件"
             )
-        rel_parts = real_target.relative_to(handoff_real).parts
+        rel_parts = Path(canonicalize_posix_path(str(real_target))).relative_to(handoff_canon).parts
         if _has_git_or_hidden_component(rel_parts, check_all_hidden=True):
             raise ValidationError("--out 禁止写入 handoff 内的隐藏文件或 .git")
         return real_target

@@ -17,33 +17,38 @@ import json
 import os
 import re
 import tempfile
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .action_recheck import fold_issue_for_command
 from .commands_partner import cmd_new
 from .config_schema import parse_preferences_yaml
 from .design_validate import check_no_host_call_table
-from .forge_factory import MultiRepoForge
+from .forge_factory import MultiRepoForge, _scope_env_for_host
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .paths import (
     _is_valid_abs_session_root_syntax,
     classify_loop_workdir,
     is_path_within_session_root,
+    parse_loop_workdir,
 )
 from .retro_redact import (
     RedactionBlockedError,
+    _canonical_fs_path,
+    _is_subpath,
+    _patched_env,
     extract_sensitive_terms,
     load_redact_yaml_union,
     parse_redact_yaml_text,
+    validate_out_dir_path,
     verify_redacted_for_outbound,
 )
 from .retro_report import ALLOWED_PERSONAL_TARGET_FILES, validate_retro_report
-from .schema import ValidationError, active_loop_home, parse_markdown_frontmatter
-from .store import FakeForge
-from .write_log import WriteLogStore
+from .schema import ValidationError, active_loop_home, parse_markdown_frontmatter, validate_record
+from .store import FakeForge, now_iso
+from .write_log import WriteLogStore, resolve_write_log_store
 from .write_ops import CommitStageError
 
 PROTECTED_BRANCH_NAMES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
@@ -55,21 +60,6 @@ def _safe_bundle_stem(item_id: str) -> str:
     if not _SAFE_ITEM_ID_RE.match(item_id) or ".." in item_id:
         raise ValidationError(f"建议项 id {item_id!r} 包含非法路径字符，禁止用于生成准备包文件名")
     return item_id
-
-
-@contextmanager
-def _patched_env(env: Mapping[str, str] | None) -> Iterator[None]:
-    if env is None:
-        yield
-        return
-    prev = os.environ.copy()
-    os.environ.clear()
-    os.environ.update(env)
-    try:
-        yield
-    finally:
-        os.environ.clear()
-        os.environ.update(prev)
 
 
 def _canonical_sha256(payload: Any) -> str:
@@ -190,46 +180,6 @@ def _is_protected_branch(branch: str, config: Mapping[str, Any] | None = None, r
     return False
 
 
-def _validate_out_dir(out_dir: str | Path, *, home_real: Path) -> Path:
-    raw_p = Path(out_dir)
-    if not str(out_dir).strip():
-        raise ValidationError("--out-dir 不能为空")
-    if raw_p.is_symlink():
-        raise ValidationError(f"--out-dir 禁止指向符号链接：{out_dir}")
-    cur = Path(os.path.normpath(os.path.abspath(str(raw_p))))
-    while cur.parent != cur:
-        if cur.is_symlink():
-            try:
-                Path(os.path.realpath(str(cur.parent))).relative_to(home_real)
-                in_home_parent = True
-            except ValueError:
-                in_home_parent = False
-            if in_home_parent:
-                raise ValidationError(f"--out-dir 路径在 Loop 根目录内包含符号链接组件 {cur}，拒绝写入")
-        cur = cur.parent
-    resolved = Path(os.path.realpath(str(raw_p))) if raw_p.exists() else (Path(os.path.realpath(str(raw_p.parent))) / raw_p.name)
-    if any(part.lower() == ".git" for part in resolved.parts):
-        raise ValidationError(f"--out-dir 禁止指向 .git：{out_dir}")
-    try:
-        resolved.relative_to(home_real)
-        in_home = True
-    except ValueError:
-        in_home = False
-    if in_home:
-        handoff_dir = home_real / "handoff"
-        if handoff_dir.is_symlink():
-            raise ValidationError("<loop_home>/handoff 禁止为符号链接，拒绝写入 --out-dir")
-        handoff_real = Path(os.path.realpath(str(handoff_dir)))
-        try:
-            handoff_real.relative_to(home_real)
-            resolved.relative_to(handoff_real)
-        except ValueError as exc:
-            raise ValidationError(
-                f"<loop_home> 内的 --out-dir 仅允许位于 <loop_home>/handoff/ 下，收到：{out_dir}"
-            ) from exc
-    return resolved
-
-
 def _atomic_write_text(target_path: Path, content: str) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent))
@@ -247,20 +197,59 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
         raise
 
 
-def _verify_engineering_forge_routing(forge: Any, target: Mapping[str, Any]) -> Any:
-    """Ensure engineering destination target (forge_kind, host, repo) matches the bound Forge adapter."""
+def _allowed_business_repos(config: Mapping[str, Any], source_issues: Sequence[str]) -> set[str]:
+    allowed: set[str] = set()
+    for r in config.get("repos") or []:
+        if isinstance(r, str) and r.strip():
+            allowed.add(r.strip())
+    rcfg = config.get("repos_config")
+    if isinstance(rcfg, Mapping):
+        for r in rcfg.keys():
+            if isinstance(r, str) and r.strip():
+                allowed.add(r.strip())
+    for ref in source_issues:
+        if "#" in ref:
+            allowed.add(ref.rsplit("#", 1)[0].strip())
+    return allowed
+
+
+def _verify_engineering_forge_routing(
+    forge: Any,
+    target: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any],
+    source_issues: Sequence[str],
+) -> None:
+    """Bind engineering target strictly to configured business repos and router write guards (never bypass MultiRepoForge)."""
     fk = str(target.get("forge_kind") or "").strip().lower()
     host = str(target.get("host") or "").strip().lower()
     repo = str(target.get("repo") or "").strip()
 
+    allowed_repos = _allowed_business_repos(config, source_issues)
+    if not allowed_repos or repo not in allowed_repos:
+        raise ValidationError(
+            f"工程去向目标仓 {repo!r} 不在已绑定的业务仓库集合 {sorted(allowed_repos)} 内，禁止越权写入其他仓（如公开 Loop 仓）"
+        )
+    if not host:
+        raise ValidationError(f"工程去向目标仓 {repo!r} 缺少 target.host")
+
     if isinstance(forge, FakeForge):
         if fk != "fake":
             raise ValidationError(f"当前运行在 FakeForge，禁止对目标 forge_kind={fk!r} 写入")
-        return forge
+        return
     if fk == "fake":
         raise ValidationError("审批目标为 fake 平台，但当前未运行在 FakeForge，拒绝写入")
 
-    adapter = forge.adapter_for_repo(repo) if isinstance(forge, MultiRepoForge) else forge
+    if isinstance(forge, MultiRepoForge):
+        if repo not in forge._repo_adapters:
+            raise ValidationError(
+                f"工程去向目标仓 {repo!r} 未在 MultiRepoForge 业务仓路由表中注册，拒绝回退到默认适配器"
+            )
+        forge._assert_write_owner_configured(repo, "create_issue")
+        adapter = forge.adapter_for_repo(repo)
+    else:
+        adapter = forge
+
     if fk == "github":
         if not isinstance(adapter, GitHubForge):
             raise ValidationError(f"目标仓 {repo!r} 审批为 github，但当前适配器为 {type(adapter).__name__}，拒绝错发")
@@ -274,43 +263,56 @@ def _verify_engineering_forge_routing(forge: Any, target: Mapping[str, Any]) -> 
     actual_host = str(getattr(client, "host", "") or "").strip().lower()
     if actual_host and host and actual_host != host:
         raise ValidationError(f"目标仓 {repo!r} 审批主机 {host!r} 与适配器主机 {actual_host!r} 不一致，拒绝写入")
-    return adapter
+
+
+def _validate_loop_platform_target(target: Mapping[str, Any], *, business_forge: Any) -> tuple[str, str]:
+    """Shared platform/host guard for BOTH Loop `issue` and Loop `fork_pr` modes."""
+    fk = str(target.get("forge_kind") or "").strip().lower()
+    host = str(target.get("host") or "").strip()
+    if not host:
+        raise ValidationError("Loop 去向 target.host 不能为空")
+    if fk == "fake":
+        if isinstance(business_forge, FakeForge):
+            return fk, host
+        raise ValidationError("Loop 去向 target.forge_kind='fake' 仅允许在 FakeForge 测试态下使用")
+    if fk != "github":
+        raise ValidationError(f"Loop 去向仅支持公开 GitHub（或测试态 fake），拒绝 forge_kind={fk!r}")
+    return fk, host
 
 
 def _resolve_independent_loop_forge(
     target: Mapping[str, Any],
     *,
     business_forge: Any,
+    env: Mapping[str, str] | None = None,
     loop_forge_factory: Callable[[str, str], Any] | None = None,
 ) -> Any:
-    """Resolve dedicated Loop-repo Forge adapter; NEVER fall back to business MultiRepoForge._default_adapter."""
-    fk = str(target.get("forge_kind") or "").strip().lower()
-    host = str(target.get("host") or "").strip()
+    """Resolve dedicated host-scoped Loop-repo Forge adapter; NEVER fall back to business MultiRepoForge._default_adapter."""
+    fk, host = _validate_loop_platform_target(target, business_forge=business_forge)
     if fk == "fake":
-        if isinstance(business_forge, FakeForge):
-            return business_forge
-        raise ValidationError("Loop 去向 target.forge_kind='fake' 仅允许在 FakeForge 测试态下使用")
-    if fk != "github":
-        raise ValidationError(f"Loop 去向仅支持公开 GitHub（或测试态 fake），拒绝 forge_kind={fk!r}")
+        return business_forge
     if loop_forge_factory is not None:
         return loop_forge_factory(fk, host)
-    # Construct a brand-new standalone GitHubForge bound strictly to target host (never reusing business GitLab adapter)
-    return GitHubForge(host=host)
+    scoped_env = _scope_env_for_host(env, kind="github", host=host)
+    for k in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GITLAB_HOST"):
+        scoped_env.pop(k, None)
+    if host.strip().lower() == "github.com":
+        for k in ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST"):
+            scoped_env.pop(k, None)
+    return GitHubForge(host=host, base_env=scoped_env)
 
 
-def _preflight_personal_item(item: Mapping[str, Any], home_real: Path) -> dict[str, Any]:
+def _preflight_personal_item(item: Mapping[str, Any], home_canon: Path) -> dict[str, Any]:
     target = item["target"]
     fname = str(target["file"])
     if fname not in ALLOWED_PERSONAL_TARGET_FILES:
         raise ValidationError(f"个人去向禁止写入 {fname!r}")
-    raw_dest = home_real / fname
+    raw_dest = home_canon / fname
     if raw_dest.is_symlink():
         raise ValidationError(f"个人配置文件禁止为符号链接：{raw_dest}")
-    resolved_dest = Path(os.path.realpath(str(raw_dest.parent))) / raw_dest.name
-    try:
-        resolved_dest.relative_to(home_real)
-    except ValueError as exc:
-        raise ValidationError(f"个人配置路径发生符号链接逃逸：{raw_dest}") from exc
+    resolved_dest = _canonical_fs_path(raw_dest.parent) / raw_dest.name
+    if not _is_subpath(resolved_dest, home_canon):
+        raise ValidationError(f"个人配置路径发生符号链接逃逸：{raw_dest}")
 
     content = item.get("content")
     if not isinstance(content, str) or not content.strip():
@@ -327,17 +329,43 @@ def _preflight_personal_item(item: Mapping[str, Any], home_real: Path) -> dict[s
     return {"dest_path": resolved_dest, "content": content}
 
 
+def _validate_engineering_issue_labels(raw_labels: Any, item_id: str) -> list[str]:
+    if raw_labels is None:
+        return []
+    if not isinstance(raw_labels, list):
+        raise ValidationError(f"工程 issue 项 {item_id!r} 的 labels 必须为字符串列表")
+    cleaned: list[str] = []
+    for raw in raw_labels:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValidationError(f"工程 issue 项 {item_id!r} 包含空标签：{raw!r}")
+        if "," in raw or "\n" in raw or "\r" in raw:
+            raise ValidationError(
+                f"工程 issue 项 {item_id!r} 的标签 {raw!r} 禁止包含逗号或换行（防 GitLab 逗号拆分绕过 loop 标签禁令）"
+            )
+        lbl = raw.strip()
+        low = lbl.lower()
+        if low == "loop" or low.startswith("loop:"):
+            raise ValidationError(f"工程普通 issue 项 {item_id!r} 禁止添加 loop 标签（发起新需求请走 new_loop_demand）")
+        cleaned.append(lbl)
+    return cleaned
+
+
 def _preflight_engineering_item(
     item: Mapping[str, Any],
     approval_entry: Mapping[str, Any],
     *,
     forge: Any,
     config: Mapping[str, Any],
+    write_log: WriteLogStore | None,
+    source_issues: Sequence[str],
     caller_role: str,
-    home_real: Path,
+    cwd: str | None,
+    env: Mapping[str, str] | None,
+    home_canon: Path,
     out_dir: str | Path | None,
     plan_id: str,
 ) -> dict[str, Any]:
+    iid = str(item["id"])
     mode = str(item["delivery_mode"])
     target = item["target"]
     repo = str(target["repo"])
@@ -346,44 +374,88 @@ def _preflight_engineering_item(
         title = str(item.get("title") or "").strip()
         body = str(item.get("body") or "").strip()
         if not title or not body:
-            raise ValidationError(f"工程 issue 项 {item['id']!r} 必须提供非空 title 与 body")
-        labels = [str(x) for x in (item.get("labels") or [])] if isinstance(item.get("labels"), list) else []
-        if any(lbl == "loop" or lbl.startswith("loop:") for lbl in labels):
-            raise ValidationError(f"工程普通 issue 项 {item['id']!r} 禁止添加 loop 标签（发起新需求请走 new_loop_demand）")
-        adapter = _verify_engineering_forge_routing(forge, target)
-        return {"adapter": adapter, "repo": repo, "title": title, "body": body, "labels": labels}
+            raise ValidationError(f"工程 issue 项 {iid!r} 必须提供非空 title 与 body")
+        labels = _validate_engineering_issue_labels(item.get("labels"), iid)
+        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
+        return {"repo": repo, "title": title, "body": body, "labels": labels}
 
     if mode == "new_loop_demand":
         if caller_role != "搭档":
             raise ValidationError(
-                f"工程 new_loop_demand 项 {item['id']!r} 需写 intake，强制要求在搭档角色目录下执行，当前角色为 {caller_role!r}（I5）"
+                f"工程 new_loop_demand 项 {iid!r} 需写 intake，强制要求在搭档角色目录下执行，当前角色为 {caller_role!r}（I5）"
+            )
+        eff_cwd = os.getcwd() if cwd is None else cwd
+        with _patched_env(env):
+            cwd_ctx = parse_loop_workdir(eff_cwd)
+        if cwd_ctx is None or cwd_ctx.role != "搭档":
+            raise ValidationError(
+                f"工程 new_loop_demand 项 {iid!r} 要求当前工作目录位于搭档角色目录内（I5），收到：{eff_cwd!r}"
             )
         title = str(item.get("title") or "").strip()
         body = str(item.get("body") or "").strip()
         if not title or not body:
-            raise ValidationError(f"工程 new_loop_demand 项 {item['id']!r} 必须提供非空 title 与 body")
+            raise ValidationError(f"工程 new_loop_demand 项 {iid!r} 必须提供非空 title 与 body")
         meta, _ = parse_markdown_frontmatter(body)
         if "by" in meta:
             raise ValidationError("工程 new_loop_demand 正文 frontmatter 不允许手动填写 by（I5）")
-        _verify_engineering_forge_routing(forge, target)
+        intake_fields = {
+            "v": 1,
+            "kind": "intake",
+            "key": meta.get("key") or "intake",
+            "by": "搭档",
+            "stage": "",
+            "refs": [],
+            "at": now_iso(),
+            "owner": meta.get("owner", config.get("owner", "")),
+            "source": meta.get("source", "用户"),
+            "repos": meta.get("repos", [repo]),
+            "brought": meta.get(
+                "brought",
+                {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            ),
+        }
+        validate_record(dict(intake_fields), f"新建需求 {repo}")
+        wl_store = resolve_write_log_store(write_log, forge=forge)
+        wl_store.verify_writable()
+        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         return {"repo": repo, "title": title, "body": body}
 
     if mode == "branch_pr":
-        _safe_bundle_stem(str(item["id"]))
+        stem = _safe_bundle_stem(iid)
         if approval_entry.get("explicit_direct_edit_approved") is not True:
             raise ValidationError(
-                f"工程 branch_pr 项 {item['id']!r} 必须由用户在审批单显式设置 explicit_direct_edit_approved=true"
+                f"工程 branch_pr 项 {iid!r} 必须由用户在审批单显式设置 explicit_direct_edit_approved=true"
             )
         target_branch = str(target.get("target_branch") or "").strip()
         if _is_protected_branch(target_branch, config=config, repo=repo):
             raise ValidationError(
-                f"工程 branch_pr 项 {item['id']!r} 禁止指向受保护主分支 {target_branch!r}"
+                f"工程 branch_pr 项 {iid!r} 禁止指向受保护主分支 {target_branch!r}"
             )
-        bundle_dir = _validate_out_dir(
-            out_dir if out_dir is not None else (home_real / "handoff" / f"retro-{plan_id}"),
-            home_real=home_real,
+        _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
+        bundle_dir = validate_out_dir_path(
+            out_dir if out_dir is not None else (home_canon / "handoff" / f"retro-{plan_id}"),
+            cwd=cwd,
+            env=env,
         )
-        return {"bundle_dir": bundle_dir, "repo": repo, "target_branch": target_branch}
+        bundle_doc = {
+            "schema_version": 1,
+            "plan_id": plan_id,
+            "item_id": iid,
+            "forge_kind": str(target.get("forge_kind") or ""),
+            "host": str(target.get("host") or ""),
+            "repo": repo,
+            "target_branch": target_branch,
+            "proposal": item.get("proposal"),
+            "patch": item.get("patch"),
+            "title": item.get("title"),
+            "body": item.get("body"),
+            "instructions": "请由获授权开发会话在非主分支提交改动并发起标准 PR 审稿合入，严禁直推主分支。",
+        }
+        return {
+            "bundle_path": bundle_dir / f"{stem}-branch-pr-bundle.json",
+            "bundle_doc": bundle_doc,
+            "target_branch": target_branch,
+        }
 
     raise ValidationError(f"不支持的工程去向 delivery_mode={mode!r}")
 
@@ -397,40 +469,46 @@ def _preflight_loop_item(
     cli_loop_repo: str | None,
     vocab: Any,
     business_forge: Any,
+    env: Mapping[str, str] | None,
+    cwd: str | None,
     loop_forge_factory: Callable[[str, str], Any] | None,
-    home_real: Path,
+    home_canon: Path,
     out_dir: str | Path | None,
     plan_id: str,
 ) -> dict[str, Any]:
+    iid = str(item["id"])
     mode = str(item["delivery_mode"])
     target = item["target"]
     loop_repo = str(target.get("loop_repo") or "").strip()
+
+    # Shared platform & host lock for BOTH `issue` and `fork_pr`
+    fk, host = _validate_loop_platform_target(target, business_forge=business_forge)
 
     if cli_loop_repo is not None and cli_loop_repo.strip() != loop_repo:
         raise ValidationError(
             f"CLI --loop-repo={cli_loop_repo!r} 与审批绑定目标 {loop_repo!r} 不一致，fail-closed 拒绝执行"
         )
-    if cli_issues is not None:
-        if set(cli_issues) != set(plan_source_issues):
-            raise ValidationError(
-                f"CLI --issue 列表 {sorted(set(cli_issues))} 与计划 source_issues {sorted(set(plan_source_issues))} 不一致，fail-closed 拒绝执行"
-            )
+    if cli_issues is None or not list(cli_issues) or set(cli_issues) != set(plan_source_issues):
+        raise ValidationError(
+            f"Loop 去向必须显式传入与计划 source_issues {sorted(set(plan_source_issues))} 一致的 --issue 列表，"
+            f"收到：{sorted(set(cli_issues)) if cli_issues is not None else None}，fail-closed 拒绝执行"
+        )
 
     if mode == "fork_pr":
         fork_repo = str(target.get("fork_repo") or "").strip()
         head_branch = str(target.get("head_branch") or "").strip()
         if not fork_repo or fork_repo.lower() == loop_repo.lower():
             raise ValidationError(
-                f"Loop fork_pr 项 {item['id']!r} 的 fork_repo ({fork_repo!r}) 必须非空且不得等于上游 loop_repo ({loop_repo!r})"
+                f"Loop fork_pr 项 {iid!r} 的 fork_repo ({fork_repo!r}) 必须非空且不得等于上游 loop_repo ({loop_repo!r})"
             )
         if _is_protected_branch(head_branch):
-            raise ValidationError(f"Loop fork_pr 项 {item['id']!r} 的 head_branch 禁止使用受保护主分支 {head_branch!r}")
+            raise ValidationError(f"Loop fork_pr 项 {iid!r} 的 head_branch 禁止使用受保护主分支 {head_branch!r}")
 
     out_title = str(item.get("outbound_title") or "").strip()
     out_body = str(item.get("outbound_body") or "").strip()
     counterexample = str(item.get("counterexample_summary") or "").strip()
     if not out_title or not out_body:
-        raise ValidationError(f"Loop 去向项 {item['id']!r} 必须提供非空 outbound_title 与 outbound_body")
+        raise ValidationError(f"Loop 去向项 {iid!r} 必须提供非空 outbound_title 与 outbound_body")
 
     # Lock 3: Independent outbound redaction scan over full outbound payload (incl. counterexample_summary)
     combined = f"{out_title}\n\n{out_body}"
@@ -439,24 +517,24 @@ def _preflight_loop_item(
     check = verify_redacted_for_outbound(combined, vocab)
     if not check.ok:
         raise RedactionBlockedError(
-            f"Loop 去向项 {item['id']!r} 出仓脱敏硬复检拦截（命中 {len(check.violations)} 项未脱敏内容）",
+            f"Loop 去向项 {iid!r} 出仓脱敏硬复检拦截（命中 {len(check.violations)} 项未脱敏内容）",
             violations=check.violations,
         )
 
     # Lock 4: Human review full-envelope SHA-256 lock
     if approval_entry.get("user_reviewed_redacted") is not True:
-        raise ValidationError(f"Loop 去向项 {item['id']!r} 必须经用户过目脱敏全文并设置 user_reviewed_redacted=true")
+        raise ValidationError(f"Loop 去向项 {iid!r} 必须经用户过目脱敏全文并设置 user_reviewed_redacted=true")
     expected_env_sha = compute_outbound_envelope_sha256(item, plan_source_issues)
     actual_env_sha = str(approval_entry.get("reviewed_redacted_sha256") or "")
     if actual_env_sha != expected_env_sha:
         raise ValidationError(
-            f"Loop 去向项 {item['id']!r} reviewed_redacted_sha256 失配（出仓目标/来源/正文任一变更须重新过目确认）"
+            f"Loop 去向项 {iid!r} reviewed_redacted_sha256 失配（出仓目标/来源/正文任一变更须重新过目确认）"
         )
 
-    # Lock 5: Independent platform routing
+    # Lock 5: Independent platform routing & final prebuilt payload
     if mode == "issue":
         loop_adapter = _resolve_independent_loop_forge(
-            target, business_forge=business_forge, loop_forge_factory=loop_forge_factory
+            target, business_forge=business_forge, env=env, loop_forge_factory=loop_forge_factory
         )
         final_body = out_body
         if counterexample and counterexample not in final_body:
@@ -470,20 +548,32 @@ def _preflight_loop_item(
         }
 
     if mode == "fork_pr":
-        _safe_bundle_stem(str(item["id"]))
-        bundle_dir = _validate_out_dir(
-            out_dir if out_dir is not None else (home_real / "handoff" / f"retro-loop-{plan_id}"),
-            home_real=home_real,
+        stem = _safe_bundle_stem(iid)
+        bundle_dir = validate_out_dir_path(
+            out_dir if out_dir is not None else (home_canon / "handoff" / f"retro-loop-{plan_id}"),
+            cwd=cwd,
+            env=env,
         )
-        return {
-            "bundle_dir": bundle_dir,
+        bundle_doc = {
+            "schema_version": 1,
+            "plan_id": plan_id,
+            "item_id": iid,
+            "forge_kind": fk,
+            "host": host,
             "loop_repo": loop_repo,
             "fork_repo": str(target.get("fork_repo") or ""),
             "head_branch": str(target.get("head_branch") or ""),
-            "title": out_title,
-            "body": out_body,
+            "outbound_title": out_title,
+            "outbound_body": out_body,
             "counterexample_summary": counterexample,
-            "envelope_sha256": expected_env_sha,
+            "reviewed_redacted_sha256": expected_env_sha,
+            "instructions": "请核对脱敏内容与已审批的平台/主机后，向个人 fork 非主分支提交并向 Loop 上游 main 提 PR，严禁直推上游 main。",
+        }
+        return {
+            "bundle_path": bundle_dir / f"{stem}-fork-pr-bundle.json",
+            "bundle_doc": bundle_doc,
+            "fork_repo": str(target.get("fork_repo") or ""),
+            "head_branch": str(target.get("head_branch") or ""),
         }
 
     raise ValidationError(f"Loop 去向不支持 delivery_mode={mode!r}")
@@ -494,8 +584,8 @@ def _load_loop_vocab_for_sources(
     *,
     forge: Any,
     config: Mapping[str, Any],
-    home_real: Path,
-    repo_dirs: Mapping[str, str | Path] | Sequence[str | Path],
+    home_canon: Path,
+    repo_dirs: Mapping[str, str | Path] | Sequence[str | Path] | None,
     redact_configs: Sequence[str | Path],
 ) -> Any:
     if not source_issues:
@@ -525,19 +615,19 @@ def _load_loop_vocab_for_sources(
         if has_ro:
             forge.read_only = prev_ro
 
-    resolved_repo_dirs: list[str | Path] = []
-    if isinstance(repo_dirs, Mapping):
-        missing_repos = sorted(r for r in involved_repos if r not in repo_dirs)
-        if missing_repos:
-            raise ValidationError(
-                f"缺少来源仓本地目录映射 {missing_repos}，无法加载全部来源仓 .xxn-loop/redact.yaml，fail-closed 阻断出仓"
-            )
-        resolved_repo_dirs.extend(repo_dirs[r] for r in sorted(repo_dirs.keys()))
-    else:
-        resolved_repo_dirs.extend(repo_dirs)
+    if not isinstance(repo_dirs, Mapping):
+        raise ValidationError(
+            f"Loop 去向必须提供覆盖全部来源仓 {sorted(involved_repos)} 的 repo_dirs 映射以加载全部 .xxn-loop/redact.yaml，fail-closed 阻断出仓"
+        )
+    missing_repos = sorted(r for r in involved_repos if r not in repo_dirs)
+    if missing_repos:
+        raise ValidationError(
+            f"缺少来源仓本地目录映射 {missing_repos}，无法加载全部来源仓 .xxn-loop/redact.yaml，fail-closed 阻断出仓"
+        )
+    resolved_repo_dirs = [repo_dirs[r] for r in sorted(repo_dirs.keys())]
 
     redact_union = load_redact_yaml_union(
-        loop_home=home_real,
+        loop_home=home_canon,
         repo_dirs=resolved_repo_dirs,
         extra_paths=redact_configs,
     )
@@ -564,7 +654,7 @@ def apply_retro_plan(
     """Validate and apply user-approved retrospective recommendations with All-or-Nothing preflight."""
     caller_role = check_retro_apply_permission(cwd=cwd, env=env)
     with _patched_env(env):
-        home_real = Path(os.path.realpath(active_loop_home()))
+        home_canon = _canonical_fs_path(active_loop_home())
 
     rep_res = validate_retro_report(plan)
     if not rep_res.ok:
@@ -596,7 +686,8 @@ def apply_retro_plan(
         if iid in seen_app_ids:
             raise ValidationError(f"审批单中存在重复项 id={iid!r}")
         seen_app_ids.add(iid)
-        approved_flag = app_it.get("approved")
+        # Blueprint §2B: omitted `approved` or `approved: false` both skip cleanly; non-bool fails closed
+        approved_flag = app_it.get("approved", False)
         if not isinstance(approved_flag, bool):
             raise ValidationError(f"审批项 {iid!r} 的 approved 必须是布尔值 true/false")
         if not approved_flag:
@@ -618,7 +709,7 @@ def apply_retro_plan(
             source_issues,
             forge=forge,
             config=config,
-            home_real=home_real,
+            home_canon=home_canon,
             repo_dirs=repo_dirs,
             redact_configs=redact_configs,
         )
@@ -633,14 +724,15 @@ def apply_retro_plan(
         if dest == "无需改动":
             prepared.append((p_it, {"noop": True}))
         elif dest == "个人":
-            prepared.append((p_it, _preflight_personal_item(p_it, home_real)))
+            prepared.append((p_it, _preflight_personal_item(p_it, home_canon)))
         elif dest == "工程":
             prepared.append(
                 (
                     p_it,
                     _preflight_engineering_item(
-                        p_it, a_it, forge=forge, config=config, caller_role=caller_role,
-                        home_real=home_real, out_dir=out_dir, plan_id=plan_id,
+                        p_it, a_it, forge=forge, config=config, write_log=write_log,
+                        source_issues=source_issues, caller_role=caller_role, cwd=cwd, env=env,
+                        home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
                     ),
                 )
             )
@@ -651,8 +743,8 @@ def apply_retro_plan(
                     _preflight_loop_item(
                         p_it, a_it, plan_source_issues=source_issues, cli_issues=cli_issues,
                         cli_loop_repo=cli_loop_repo, vocab=loop_vocab, business_forge=forge,
-                        loop_forge_factory=loop_forge_factory, home_real=home_real,
-                        out_dir=out_dir, plan_id=plan_id,
+                        env=env, cwd=cwd, loop_forge_factory=loop_forge_factory,
+                        home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
                     ),
                 )
             )
@@ -678,7 +770,7 @@ def apply_retro_plan(
 
     # Phase 2: Execute only after 100% preflight passed
     results: list[dict[str, Any]] = []
-    owner = str(config["owner"])
+    owner = str(config.get("owner") or "")
     for p_it, ctx in prepared:
         iid = str(p_it["id"])
         dest = str(p_it["destination"])
@@ -695,8 +787,14 @@ def apply_retro_plan(
                 }
             )
         elif dest == "工程" and mode == "issue":
-            created = ctx["adapter"].create_issue(
-                repo=ctx["repo"], title=ctx["title"], body=ctx["body"], assignee=owner, labels=ctx["labels"],
+            # Keep `forge` router as sole write entrypoint so MultiRepoForge owner guards are never bypassed
+            repo_owner = owner
+            if isinstance(forge, MultiRepoForge):
+                rt = forge._repo_targets.get(ctx["repo"])
+                if rt is not None and rt.owner:
+                    repo_owner = rt.owner
+            created = forge.create_issue(
+                repo=ctx["repo"], title=ctx["title"], body=ctx["body"], assignee=repo_owner, labels=ctx["labels"],
             )
             results.append(
                 {
@@ -737,24 +835,11 @@ def apply_retro_plan(
                 }
             )
         elif dest == "工程" and mode == "branch_pr":
-            bundle_path = ctx["bundle_dir"] / f"{_safe_bundle_stem(iid)}-branch-pr-bundle.json"
-            bundle_doc = {
-                "schema_version": 1,
-                "plan_id": plan_id,
-                "item_id": iid,
-                "repo": ctx["repo"],
-                "target_branch": ctx["target_branch"],
-                "proposal": p_it.get("proposal"),
-                "patch": p_it.get("patch"),
-                "title": p_it.get("title"),
-                "body": p_it.get("body"),
-                "instructions": "请由获授权开发会话在非主分支提交改动并发起标准 PR 审稿合入，严禁直推主分支。",
-            }
-            _atomic_write_text(bundle_path, json.dumps(bundle_doc, ensure_ascii=False, indent=2) + "\n")
+            _atomic_write_text(ctx["bundle_path"], json.dumps(ctx["bundle_doc"], ensure_ascii=False, indent=2) + "\n")
             results.append(
                 {
                     "id": iid, "destination": dest, "delivery_mode": mode,
-                    "execution_status": "prepared_bundle", "bundle_path": str(bundle_path),
+                    "execution_status": "prepared_bundle", "bundle_path": str(ctx["bundle_path"]),
                     "target_branch": ctx["target_branch"],
                 }
             )
@@ -770,25 +855,11 @@ def apply_retro_plan(
                 }
             )
         elif dest == "Loop" and mode == "fork_pr":
-            bundle_path = ctx["bundle_dir"] / f"{_safe_bundle_stem(iid)}-fork-pr-bundle.json"
-            bundle_doc = {
-                "schema_version": 1,
-                "plan_id": plan_id,
-                "item_id": iid,
-                "loop_repo": ctx["loop_repo"],
-                "fork_repo": ctx["fork_repo"],
-                "head_branch": ctx["head_branch"],
-                "outbound_title": ctx["title"],
-                "outbound_body": ctx["body"],
-                "counterexample_summary": ctx["counterexample_summary"],
-                "reviewed_redacted_sha256": ctx["envelope_sha256"],
-                "instructions": "请核对脱敏内容后向个人 fork 非主分支提交并向 Loop 上游 main 提 PR，严禁直推上游 main。",
-            }
-            _atomic_write_text(bundle_path, json.dumps(bundle_doc, ensure_ascii=False, indent=2) + "\n")
+            _atomic_write_text(ctx["bundle_path"], json.dumps(ctx["bundle_doc"], ensure_ascii=False, indent=2) + "\n")
             results.append(
                 {
                     "id": iid, "destination": dest, "delivery_mode": mode,
-                    "execution_status": "prepared_bundle", "bundle_path": str(bundle_path),
+                    "execution_status": "prepared_bundle", "bundle_path": str(ctx["bundle_path"]),
                     "fork_repo": ctx["fork_repo"], "head_branch": ctx["head_branch"],
                 }
             )
