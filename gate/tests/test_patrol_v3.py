@@ -384,6 +384,41 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.assertTrue(any(v["issue"] == ref_r and v["status"] == "tampered" for v in p_r24["view_sync"]), p_r24)
         self.assertIs(p_r24["patrol_should_stop"], False, p_r24)
 
+    def test_management_context_high_reminder_dedup_cooldown_dry_run_and_new_session(self) -> None:
+        ref, _ = self._seed_running_issue("MgmtContextDedup")
+        self.forge.set_session("role:搭档", state="running", role="搭档", context_pct=75, session_id="partner-s1")
+
+        # 1) --dry-run emits management_context_high without writing patrol-runtime.json
+        p_dry = self._run_patrol(["--issue", ref, "--dry-run"])
+        self.assertTrue(any(r["type"] == "management_context_high" for r in p_dry["reminders"]), p_dry)
+        rt_path = self.home / "state" / "patrol-runtime.json"
+        self.assertFalse(rt_path.exists(), "dry-run must not write patrol-runtime.json")
+
+        # 2) Live run 1 emits reminder and persists dedup key in reminded_bells
+        p1 = self._run_patrol(["--issue", ref])
+        self.assertTrue(any(r["type"] == "management_context_high" and r["session_key"] == "role:搭档" for r in p1["reminders"]), p1)
+        rt_after_1 = PatrolRuntimeStore(path=rt_path).load_all()
+        self.assertIn("mgmt_context:role:搭档:partner-s1", rt_after_1["reminded_bells"])
+
+        # 3) Immediate live run 2 & dry-run deduplicate the same management session
+        p2 = self._run_patrol(["--issue", ref])
+        self.assertFalse(any(r["type"] == "management_context_high" for r in p2["reminders"]), p2)
+        p2_dry = self._run_patrol(["--issue", ref, "--dry-run"])
+        self.assertFalse(any(r["type"] == "management_context_high" for r in p2_dry["reminders"]), p2_dry)
+
+        # 4) After bell_reminder_minutes (15m) elapses, same session reminds again
+        old_ts = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+        PatrolRuntimeStore(path=rt_path).update(
+            reminded_bells={"mgmt_context:role:搭档:partner-s1": old_ts}
+        )
+        p3 = self._run_patrol(["--issue", ref])
+        self.assertTrue(any(r["type"] == "management_context_high" for r in p3["reminders"]), p3)
+
+        # 5) Immediate replacement session with a new session_id reminds immediately
+        self.forge.set_session("role:搭档", state="running", role="搭档", context_pct=78, session_id="partner-s2")
+        p4 = self._run_patrol(["--issue", ref])
+        self.assertTrue(any(r["type"] == "management_context_high" and r["context_pct"] == 78 for r in p4["reminders"]), p4)
+
 
 if __name__ == "__main__":
     unittest.main()

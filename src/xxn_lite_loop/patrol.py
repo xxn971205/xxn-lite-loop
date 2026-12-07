@@ -671,8 +671,12 @@ def cmd_patrol(
     if latest_host_sessions is None:
         latest_host_sessions = query_host_sessions_for_eval(hstore)
 
-    reminders = _collect_management_context_reminders(
-        latest_host_sessions, context_pct_threshold=thresholds["context_pct"]
+    reminders, new_mgmt_bells = _collect_management_context_reminders(
+        latest_host_sessions,
+        context_pct_threshold=thresholds["context_pct"],
+        rt_all=rt_all,
+        now_dt=now_dt,
+        cooldown_seconds=int(thresholds["bell_reminder_minutes"]) * 60,
     )
     has_running_patrolled_session = False
     if isinstance(latest_host_sessions, Mapping):
@@ -704,11 +708,12 @@ def cmd_patrol(
         )
     )
     reminders.extend(time_reminders)
+    all_new_bells = {**new_mgmt_bells, **new_bells}
 
-    if not dry_run and (rt_issue_updates or new_bells or new_waits):
+    if not dry_run and (rt_issue_updates or all_new_bells or new_waits):
         runtime_store.update(
             issue_updates=rt_issue_updates or None,
-            reminded_bells=new_bells or None,
+            reminded_bells=all_new_bells or None,
             reminded_user_waits=new_waits or None,
         )
 

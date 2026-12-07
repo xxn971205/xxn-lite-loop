@@ -372,6 +372,7 @@ def scenario_req5_patrol_4_reminders_and_global_stop_handoff(h: Harness) -> None
     assert hw["issue"] == iss and hw["fq_key"].startswith(f"{iss}:ask:") and hw["at"] == old_26h, hw
     assert datetime.fromisoformat(hw["next_remind_at"]) > datetime.now(timezone.utc) + timedelta(hours=23), hw
     assert not any(r["type"] == "user_wait_24h_reminder" for r in p_global["reminders"]), "24h reminder should be deduped"
+    assert not any(r["type"] == "management_context_high" for r in p_global["reminders"]), "management_context_high should be deduped"
 
     # 3) Q1-3 / R1-5: Pausing the issue (`run=off`) MUST STILL include the active unanswered ask in handoff!
     h.record("run", iss, _run_md("off"), cwd_role=ROLE_PARTNER)
