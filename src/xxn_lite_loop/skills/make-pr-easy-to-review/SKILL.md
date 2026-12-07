@@ -9,41 +9,30 @@ Prepare a PR/MR so a human reviewer can grasp intent, critical files, blast radi
 
 ## Workflow
 
-1. Resolve the target PR/MR from the provided URL or current branch.
-2. Inspect commit history, diff size, changed paths, generated/mechanical files, and the current PR description.
+1. Inspect the target PR/MR read-only from the provided URL or current branch (`git log`, `git diff`, PR metadata).
+2. Measure diff size, changed paths, generated/mechanical files, commit noise, and current PR description quality.
 3. Identify reviewability friction: noisy WIP commits, stale descriptions, unrelated edits, mixed mechanical and logic diffs, missing verification notes, or unclear entry points.
-4. Propose a concrete cleanup plan before any history rewrite (never force-push a shared branch without explicit user approval).
-5. Apply approved improvements and verify the final tree matches the intended code identically.
+4. Draft review-ready artifacts: concise PR/MR description, reading order, blast-radius & rollout checklist, and (when commit history is noisy) a concrete history-cleanup proposal for human execution.
+5. Verify no behavioral changes were introduced and attach all prepared materials to the handoff/receipt.
 
-## Safe History Organization
+## History Organization & Loop Guard Boundaries
 
-Only rewrite local history when explicitly requested or approved. Before rewriting, record the exact tree hash:
+In a Loop managed session (especially Stage 5 Release Preparation), `loop guard` strictly blocks force-push (`git push --force` / `--force-with-lease`) and direct forge PR/MR edit commands (`gh pr edit` / `glab mr update`):
+
+- **Never rewrite already-pushed history, never force-push, and never edit or merge the PR/MR directly from a Loop session.**
+- Instead, deliver the PR/MR description draft, rollout/rollback checklist, and commit-reorganization plan in the session receipt so the human can review and execute any history rewrite, PR update, or main-branch merge themselves.
+- When a human (or an unpushed local draft outside Loop history-push constraints) chooses to reorganize local unpushed commits, record the exact tree hash first and verify tree identity afterward:
 
 ```bash
-git fetch origin <headRefName> <baseRefName>
 ORIGINAL_TREE=$(git rev-parse HEAD^{tree})
+# ... human reorganizes commits in dependency order:
+# 1. Schema/contract -> 2. Core logic -> 3. Wiring -> 4. Surface -> 5. Tests ...
+git diff --stat "$ORIGINAL_TREE" HEAD   # must be empty; abort on any diff
 ```
-
-Group commits in dependency order so each layer proves the next:
-1. Schema, storage, or contract definitions.
-2. Core logic.
-3. Wiring and integration.
-4. User-facing surface or UI changes.
-5. Tests and verification artifacts.
-
-After rewriting, verify tree identity before pushing:
-
-```bash
-echo "Original tree: $ORIGINAL_TREE"
-echo "Current tree:  $(git rev-parse HEAD^{tree})"
-git diff --stat "$ORIGINAL_TREE" HEAD
-```
-
-Abort if the final tree differs unexpectedly from `ORIGINAL_TREE`.
 
 ## Reviewer Guidance Checklist
 
-When code stays untouched, elevate reviewability through the PR/MR description and rollout notes:
+Elevate reviewability without touching shipped code:
 
 - **TL;DR** matching the real diff.
 - **Reading order:** Separate core logic files from mechanical/generated/test files.
@@ -52,8 +41,8 @@ When code stays untouched, elevate reviewability through the PR/MR description a
 
 ## Guardrails
 
-- Never hide behavioral changes inside a "cleanup" commit.
-- Never bypass Git hooks unless explicitly instructed.
+- Never hide behavioral changes inside a "cleanup" commit or release-prep step.
+- Never bypass Git hooks, never force-push, and never merge main branches on a human's behalf.
 - If a PR is too large to review safely even with notes, recommend splitting it instead of polishing around the problem.
 
 ## Loop Session Guardrail

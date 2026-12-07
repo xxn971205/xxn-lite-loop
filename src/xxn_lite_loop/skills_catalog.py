@@ -108,6 +108,8 @@ _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (".mjs reference", re.compile(r"(?<![A-Za-z0-9_])[^\s`'\"()<>]+\.mjs\b", re.IGNORECASE)),
     ("Host name", re.compile(r"\b(?:claude(?:\s+code)?|codex|antigravity|opencode|t3\s+code|github\s+copilot)\b", re.IGNORECASE)),
     ("Cursor host", re.compile(r"\bCursor\b|(?i:\bcursor\s+(?:ide|editor|agent|plugin|plugins|team-kit|tools|rules)\b)")),
+    (".cursor directory", re.compile(r"(?<![A-Za-z0-9_])\.cursor/")),
+    ("t3_thread_*", re.compile(r"\bt3_thread_[a-z0-9_]+\b", re.IGNORECASE)),
     ("Runtime host name", re.compile(r"\b(?:Pi|Muse|OMP|DSH|Grok|Vibe)\b")),
     ("Host tool identifier", re.compile(r"\b(?:Agent\s+tool|Skill\s+tool|subagent_type|AskUserQuestion|TodoWrite|TaskCreate|TaskUpdate|run_in_background|CLAUDE_CONFIG_DIR|CLAUDE\.md)\b")),
     (".claude directory", re.compile(r"(?<![A-Za-z0-9_])\.claude/")),
@@ -117,7 +119,13 @@ _UNBUNDLED_UPSTREAM_SKILL_RE = re.compile(
     r"(?:`|\B/)(maintain-verification-skill|unslop|show-me-your-work|session-pickup|automate-me|in-your-own-words|comment-sicko|principle-[a-z0-9-]+)(?:`|\b)"
 )
 _BACKTICK_SLUG_RE = re.compile(r"`([a-z][a-z0-9-]*)`")
+_METHOD_NON_SKILL_TOKENS: frozenset[str] = frozenset({
+    "close", "confirm", "defect-triage", "design", "docker", "fixes", "follow",
+    "group", "loop", "need-confirm", "normal", "plan", "podman", "problems",
+    "recommendation", "refs", "reviews", "stopped", "void",
+})
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+_MD_REF_LINK_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?")
 _REL_PATH_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])((?:\.\./|references/|scripts/|agents/)[A-Za-z0-9_./-]+)")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---", re.DOTALL)
 
@@ -153,7 +161,10 @@ def resolve_skill_path(
 
     repo_file = SKILLS_REPO_DIR / name / "SKILL.md"
     if repo_file.is_file():
-        return ResolvedSkill(name=name, source="默认", path=repo_file.resolve(), spec=spec)
+        resolved_repo = repo_file.resolve()
+        if not resolved_repo.is_relative_to(SKILLS_REPO_DIR.resolve()):
+            raise ValidationError(f"随包 skill 符号链接越界: {repo_file}")
+        return ResolvedSkill(name=name, source="默认", path=resolved_repo, spec=spec)
     raise FileNotFoundError(f"随包未找到辅助 skill 文件: {repo_file}")
 
 
@@ -182,8 +193,12 @@ def check_no_host_or_model_binding(text: str, *, label: str = "") -> list[str]:
 
 
 def extract_method_skill_refs(text: str) -> tuple[str, ...]:
-    """Extract bundled skill slugs referenced in backticks from a method markdown file."""
-    return tuple(dict.fromkeys(slug for slug in _BACKTICK_SLUG_RE.findall(text) if slug in SKILL_REGISTRY))
+    """Extract candidate skill slugs referenced in backticks from a method markdown file.
+
+    Excludes known non-skill Loop protocol/field tokens so typos or unregistered skills surface
+    directly to the bidirectional closure validator instead of being silently dropped.
+    """
+    return tuple(dict.fromkeys(slug for slug in _BACKTICK_SLUG_RE.findall(text) if slug not in _METHOD_NON_SKILL_TOKENS))
 
 
 def _check_doc_hygiene(text: str, label: str, errors: list[str]) -> None:
@@ -214,13 +229,39 @@ def _validate_licenses(skills_dir: Path, errors: list[str]) -> None:
     errors.extend(f"THIRD_PARTY_NOTICES.md 未覆盖复刻 skill: {s}" for s in BUNDLED_MIT_SKILLS if f"`{s}`" not in ntext)
 
 
+def _iter_non_fenced_lines(text: str) -> list[str]:
+    lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.replace("\r\n", "\n").splitlines():
+        if fence_char is None:
+            m = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+            if m:
+                fence_char, fence_len = m.group(1)[0], len(m.group(1))
+                continue
+            lines.append(line)
+        else:
+            stripped = line.lstrip(" ")
+            if len(line) - len(stripped) <= 3 and stripped.startswith(fence_char * fence_len) and stripped.rstrip() == fence_char * len(stripped.rstrip()):
+                fence_char, fence_len = None, 0
+    return lines
+
+
 def _validate_skill_links(md_path: Path, skills_root: Path, text: str, label: str, errors: list[str]) -> None:
     targets: list[str] = []
-    for raw in _MD_LINK_RE.findall(text):
+    non_fenced_lines = _iter_non_fenced_lines(text)
+    non_fenced_text = "\n".join(non_fenced_lines)
+    for raw in _MD_LINK_RE.findall(non_fenced_text):
         cleaned = raw.strip().strip("<>").split("#", 1)[0]
-        if cleaned and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned):
+        if cleaned and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned) and cleaned not in targets:
             targets.append(cleaned)
-    for raw in _REL_PATH_REF_RE.findall(text):
+    for line in non_fenced_lines:
+        ref_m = _MD_REF_LINK_DEF_RE.match(line)
+        if ref_m:
+            cleaned = ref_m.group(1).strip().strip("<>").split("#", 1)[0]
+            if cleaned and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned) and cleaned not in targets:
+                targets.append(cleaned)
+    for raw in _REL_PATH_REF_RE.findall(non_fenced_text):
         cleaned = raw.rstrip(".,;:)`'\"").split("#", 1)[0]
         if cleaned and cleaned not in targets:
             targets.append(cleaned)
@@ -267,8 +308,15 @@ def validate_bundled_skills_and_methods(
             errors.append(f"{label} 超出行数上限（{nlines} > 30）")
         _check_doc_hygiene(text, label, errors)
         for skill_ref in extract_method_skill_refs(text):
-            if not (sdir / skill_ref / "SKILL.md").is_file():
+            if skill_ref not in SKILL_REGISTRY:
+                errors.append(f"[{label}] 引用了未登记或拼写错误的辅助 skill: {skill_ref!r}")
+            elif not (sdir / skill_ref / "SKILL.md").is_file():
                 errors.append(f"[{label}] 引用的辅助 skill 缺失随包文件: skills/{skill_ref}/SKILL.md")
+
+    if sdir.is_dir():
+        for child in sorted(sdir.iterdir()):
+            if child.is_dir() and child.name not in SKILL_REGISTRY:
+                errors.append(f"发现未在 SKILL_REGISTRY 登记的技能目录: skills/{child.name}")
 
     for skill in expected_skills:
         spath, label = sdir / skill / "SKILL.md", f"skills/{skill}/SKILL.md"

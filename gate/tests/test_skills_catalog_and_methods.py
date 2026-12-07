@@ -183,6 +183,22 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 resolve_skill_path("how", loop_home=home)
 
+    def test_resolve_skill_path_rejects_bundled_symlink_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_skills_dir = root / "skills"
+            (fake_skills_dir / "how").mkdir(parents=True)
+            outside = root / "outside.md"
+            outside.write_text("outside\n", encoding="utf-8")
+            link_path = fake_skills_dir / "how" / "SKILL.md"
+            try:
+                os.symlink(outside, link_path)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink creation not supported in this environment")
+            with mock.patch("xxn_lite_loop.skills_catalog.SKILLS_REPO_DIR", fake_skills_dir):
+                with self.assertRaises(ValidationError):
+                    resolve_skill_path("how", loop_home=root / "missing-home")
+
     def test_config_schema_layout_checks_skills_subdir(self) -> None:
         self.assertIn("skills", ASSET_SUBDIRS)
         self.assertEqual(validate_asset_rel_paths(["skills/how/SKILL.md"]), [])
@@ -218,21 +234,89 @@ class TestNegativeViolationDetection(unittest.TestCase):
             [],
         )
 
+        # Each negative sample tests a single forbidden pattern in isolation so no sibling token masks a miss.
         bad_samples = (
-            "## Platform Adaptation\nRead references/codex-tools.md",
-            "## Models\n- reviewer: `opus`",
-            "## Reasoning effort\nUse `gpt-5` or `gemini-2.5-pro` or `deepseek-r1`",
-            "Run `delegate_task` or `spawn_agent` or `Agent tool` with `subagent_type`",
-            "Edit `pstack-models.md` or run `setup-pstack` in Claude Code",
-            "On Cursor IDE or Codex or Antigravity or OpenCode or T3 Code",
+            "## Platform Adaptation",
+            "Read references/codex-tools.md",
+            "## Models\n- reviewer: fast",
+            "Configure reasoning effort here",
+            "Use `opus` for this review",
+            "Use `sonnet` for this task",
+            "Use `haiku` for quick checks",
+            "Use `fable` for judgment",
+            "Use `gpt-5` here",
+            "Use `gemini-2.5-pro` here",
+            "Use `deepseek-r1` here",
+            "Use `o3` here",
+            "Run `delegate_task` directly",
+            "Run `spawn_agent` directly",
+            "Use the `Agent tool`",
+            "Pass `subagent_type`",
+            "Call `t3_thread_wait` to poll",
+            "Edit `~/.cursor/rules/style.mdc`",
+            "Edit `pstack-models.md`",
+            "Run `setup-pstack` first",
+            "Works in Claude Code",
+            "Works in Cursor IDE",
+            "Works in Codex",
+            "Works in Antigravity",
+            "Works in OpenCode",
+            "Works in T3 Code",
             "Run `node skills/reflect/scripts/find-transcript.mjs`",
-            "Call `AskUserQuestion` or `TodoWrite` or `TaskCreate`",
-            "Use `sonnet`, `haiku`, `fable`, or `o3`",
+            "Call `AskUserQuestion`",
+            "Call `TodoWrite`",
+            "Call `TaskCreate`",
         )
         for sample in bad_samples:
             with self.subTest(sample=sample):
                 errs = check_no_host_or_model_binding(sample, label="sample")
                 self.assertTrue(errs, f"Expected violation for: {sample!r}")
+
+    def test_validator_catches_typos_unregistered_skills_and_reference_links(self) -> None:
+        # 1. Typo in method skill reference (`blast-raduis`) must fail closure.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+            shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+            shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+            (tmp_methods / "裁决.md").write_text("# 裁决\n- 先用 `blast-raduis` 排查\n", encoding="utf-8")
+            report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
+            self.assertFalse(report.ok)
+            self.assertTrue(any("blast-raduis" in e for e in report.errors), report.errors)
+
+        # 2. Unregistered skill directory + method ref must fail closure.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+            shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+            shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+            (tmp_skills / "new-unregistered").mkdir()
+            (tmp_skills / "new-unregistered" / "SKILL.md").write_text(
+                "---\nname: new-unregistered\n---\nBody\n", encoding="utf-8"
+            )
+            (tmp_methods / "裁决.md").write_text("# 裁决\n- 先用 `new-unregistered` 排查\n", encoding="utf-8")
+            report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
+            self.assertFalse(report.ok)
+            joined = "\n".join(report.errors)
+            self.assertIn("new-unregistered", joined)
+            self.assertIn("未在 SKILL_REGISTRY 登记", joined)
+
+        # 3. Standard Markdown reference-style link to a missing file must fail closure.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
+            shutil.copytree(METHODS_REPO_DIR, tmp_methods)
+            shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
+            (tmp_skills / "how" / "SKILL.md").write_text(
+                "---\nname: how\n---\nSee [guide][missing-ref].\n\n[missing-ref]: ./does-not-exist.md\n",
+                encoding="utf-8",
+            )
+            report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
+            self.assertFalse(report.ok)
+            self.assertTrue(any("does-not-exist.md" in e for e in report.errors), report.errors)
+
+    def test_make_pr_easy_to_review_respects_loop_guard_boundaries(self) -> None:
+        text = (SKILLS_REPO_DIR / "make-pr-easy-to-review" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("loop guard", text)
+        self.assertNotIn("without explicit user approval", text)
+        self.assertIn("Never rewrite already-pushed history", text)
 
     def test_validator_catches_dangling_links_mjs_missing_license_and_line_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -297,10 +381,11 @@ class TestWheelPackagingIncludesSkillsAndMethods(unittest.TestCase):
             self.assertIn(f"xxn_lite_loop/skills/{fname}", names)
         for skill in BUNDLED_MIT_SKILLS:
             self.assertIn(f"xxn_lite_loop/skills/{skill}/SKILL.md", names)
-        self.assertIn(
-            "xxn_lite_loop/skills/create-verification-skill/references/feature-map-example/README.md",
-            names,
-        )
+        for sample_doc in ("README.md", "create-note.md", "search.md"):
+            self.assertIn(
+                f"xxn_lite_loop/skills/create-verification-skill/references/feature-map-example/{sample_doc}",
+                names,
+            )
 
 
 if __name__ == "__main__":
