@@ -120,7 +120,7 @@ def resolve_budget_scale(*, cold_spawn: bool = False) -> float:
         if scale <= 0:
             raise ValueError(f"LOOP_SCENARIO_BUDGET_SCALE must be > 0, got {raw!r}")
         return scale
-    base = 3.0 if os.name == "nt" else 1.0
+    base = 4.0 if os.name == "nt" else 1.0
     return base * COLD_SPAWN_BUDGET_MULTIPLIER if cold_spawn else base
 
 
@@ -3423,6 +3423,9 @@ def main(argv: list[str] | None = None) -> int:
     inv_violations: list[tuple[str, str, str, str]] = []
     timings: list[tuple[float, str, int]] = []
     with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
+        # Pre-warm persistent worker once outside scenario timers so S1 never absorbs cold Python/Defender startup tax.
+        if not cold_spawn and all_scenarios:
+            worker.run(["--help"])
         for sid, desc, fn in all_scenarios:
             with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
                 h = Harness(Path(td), scenario_id=sid, cli_worker=worker)

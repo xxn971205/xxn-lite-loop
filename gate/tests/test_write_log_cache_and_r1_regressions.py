@@ -191,6 +191,39 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
             )
         self.assertEqual(deepcopy_list_calls, 0, "append_entry must NOT deepcopy historical entry lists under global lock")
 
+        # (2b) Verify strict O(1) memory allocation on cache-hit append_entry (no O(N) list(cached.entries) copy)
+        import tracemalloc
+
+        big_log = self.root / "big-write-log.jsonl"
+        big_lines = [
+            json.dumps(
+                {"issue": "o/other#1", "comment_id": i, "key": f"k:{i}", "kind": "patrol", "digest": "2" * 64, "at": "2026-01-01T00:00:00Z"},
+                ensure_ascii=False,
+            )
+            for i in range(1, 50001)
+        ]
+        big_log.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+        big_store = JsonlWriteLogStore(big_log)
+        big_store.verify_writable()
+        old_cache = big_store._cache
+        assert old_cache is not None and old_cache.entry_count == 50000
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            big_store.append_entry(
+                {"issue": "o/other#1", "comment_id": 50001, "key": "k:50001", "kind": "patrol", "digest": "3" * 64, "at": "2026-01-01T00:00:01Z"}
+            )
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # A 50,000-item shallow list copy alone would allocate > 400 KB; strict O(1) append stays well under 64 KB.
+        self.assertLess(peak_bytes, 65536, f"Cache-hit append_entry allocated {peak_bytes} B (expected O(1) < 64 KB)")
+        # Older cache view remains prefix-immutable at 50000 while new cache sees 50001
+        self.assertEqual(old_cache.entry_count, 50000)
+        assert big_store._cache is not None and big_store._cache.entry_count == 50001
+        self.assertEqual(len(big_store.load_all_entries()), 50001)
+
         # (3) Verify true nested-object isolation on load_all_entries() snapshots (R2 Quality Note #4)
         snap1 = wl_store.load_all_entries()
         snap1[0]["meta"]["tags"].append("mutated")

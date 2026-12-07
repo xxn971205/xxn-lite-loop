@@ -259,6 +259,7 @@ class _WriteLogCache:
     stat_sig: tuple[int, int, int, int, int]
     tail_bytes: bytes
     entries: list[dict[str, Any]]
+    entry_count: int
     valid_prefix_len: int
     raw_len: int
     pending_warning: str | None = None
@@ -318,12 +319,15 @@ class JsonlWriteLogStore:
         pending_warning: str | None,
         *,
         copy_entries: bool = True,
+        entry_count: int | None = None,
     ) -> None:
+        stored = copy.deepcopy(entries) if copy_entries else entries
         cache = _WriteLogCache(
             target=_resolve_target_path(target),
             stat_sig=_stat_sig(st),
             tail_bytes=tail_bytes,
-            entries=copy.deepcopy(entries) if copy_entries else entries,
+            entries=stored,
+            entry_count=len(stored) if entry_count is None else entry_count,
             valid_prefix_len=valid_prefix_len,
             raw_len=raw_len,
             pending_warning=pending_warning,
@@ -391,6 +395,7 @@ class JsonlWriteLogStore:
             fd = os.open(str(target), open_flags, 0o666)
             try:
                 cached = self._match_cache_fd(target, fd)
+                entries_from_scan: list[dict[str, Any]] | None = None
                 if cached is not None:
                     if cached.pending_warning:
                         self.last_warnings.append(cached.pending_warning)
@@ -399,7 +404,6 @@ class JsonlWriteLogStore:
                         os.ftruncate(fd, cached.valid_prefix_len)
                         os.fsync(fd)
                     pre_append_offset = cached.valid_prefix_len
-                    entries_after = list(cached.entries)
                 else:
                     os.lseek(fd, 0, os.SEEK_SET)
                     chunks: list[bytes] = []
@@ -409,7 +413,7 @@ class JsonlWriteLogStore:
                             break
                         chunks.append(chunk)
                     raw = b"".join(chunks)
-                    entries_after, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=True)
+                    entries_from_scan, truncate_offset, warning = _inspect_jsonl_bytes(raw, collect_entries=True)
                     if warning:
                         self.last_warnings.append(warning)
                         print(f"WARNING: {warning}", file=sys.stderr)
@@ -442,23 +446,48 @@ class JsonlWriteLogStore:
                         f"incomplete single write to write-log.jsonl: wrote {written} of {len(payload)} bytes"
                     )
                 os.fsync(fd)
-                entries_after.append(copy.deepcopy(entry))
+                entry_copy = copy.deepcopy(entry)
                 try:
                     post_st = os.fstat(fd)
                     post_tail = _read_tail_fd(fd, post_st.st_size)
                 except OSError:
                     self._invalidate_cache(target)
                 else:
-                    self._store_cache(
-                        target,
-                        post_st,
-                        post_tail,
-                        entries_after,
-                        post_st.st_size,
-                        post_st.st_size,
-                        None,
-                        copy_entries=False,
-                    )
+                    if cached is not None:
+                        resolved_target = _resolve_target_path(target)
+                        with self._cache_lock:
+                            if self._cache is cached and len(cached.entries) == cached.entry_count:
+                                # O(1) amortized append to append-only backing list; older cache views
+                                # stay immutable because readers only inspect `entries[:entry_count]`.
+                                cached.entries.append(entry_copy)
+                                entries_after = cached.entries
+                                count_after = cached.entry_count + 1
+                            else:
+                                entries_after = [*cached.entries[: cached.entry_count], entry_copy]
+                                count_after = len(entries_after)
+                            self._cache = _WriteLogCache(
+                                target=resolved_target,
+                                stat_sig=_stat_sig(post_st),
+                                tail_bytes=post_tail,
+                                entries=entries_after,
+                                entry_count=count_after,
+                                valid_prefix_len=post_st.st_size,
+                                raw_len=post_st.st_size,
+                                pending_warning=None,
+                            )
+                    else:
+                        assert entries_from_scan is not None
+                        entries_from_scan.append(entry_copy)
+                        self._store_cache(
+                            target,
+                            post_st,
+                            post_tail,
+                            entries_from_scan,
+                            post_st.st_size,
+                            post_st.st_size,
+                            None,
+                            copy_entries=False,
+                        )
             finally:
                 os.close(fd)
         return entry
@@ -495,7 +524,7 @@ class JsonlWriteLogStore:
                     if cached.pending_warning:
                         self.last_warnings.append(cached.pending_warning)
                         print(f"WARNING: {cached.pending_warning}", file=sys.stderr)
-                    return copy.deepcopy(cached.entries)
+                    return [copy.deepcopy(cached.entries[i]) for i in range(cached.entry_count)]
                 st_before = os.fstat(fh.fileno())
                 fh.seek(0)
                 raw = fh.read()
