@@ -646,6 +646,7 @@ def cmd_design(
             "key": f"design:v{next_ver}", "stage": args.stage or "", "version": next_ver,
             "hash": full_hash, "design_hash": d_hash, "te_hash": t_hash,
             "origin": args.origin or args.file, "missing": missing,
+            "refs": [r.strip() for r in str(getattr(args, "refs", "") or "").split(",") if r.strip()],
         }
         body_msg = f"更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
 

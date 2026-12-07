@@ -154,6 +154,10 @@ def scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache(h: Harness) 
         "cursor",
         "--issue",
         iss1,
+        "--group",
+        "项目沟通群A",
+        "--expected-git-cursor",
+        "feishu:page:2026-12-07T10:15:00Z",
         "--save-poll-cursor",
         "feishu:page:2026-12-07T10:30:00Z",
         "--json",
@@ -168,30 +172,100 @@ def scenario_req5_follow_1_cursor_isolation_dedup_and_chatter_cache(h: Harness) 
     assert chatter_out["effective_cursor"] == "feishu:page:2026-12-07T10:30:00Z", chatter_out
     assert (h.loop_home / "state" / FOLLOW_POLL_CACHE_FILENAME).is_file()
 
+    # B1 regression: stale --expected-git-cursor (rewinding behind current git_cursor) MUST be rejected!
+    p_stale_cas = _run_loop_in_workdir(
+        h,
+        b1["workdir"],
+        "follow",
+        "cursor",
+        "--issue",
+        iss1,
+        "--group",
+        "项目沟通群A",
+        "--expected-git-cursor",
+        "feishu:page:old-stale",
+        "--save-poll-cursor",
+        "feishu:page:rewind",
+        "--json",
+    )
+    assert p_stale_cas.returncode == 1, f"Stale expected_git_cursor must fail: {p_stale_cas.stdout}"
+    cur_after_stale = json.loads(h.cli("follow", "cursor", "--issue", iss1, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_after_stale["effective_cursor"] == "feishu:page:2026-12-07T10:30:00Z", cur_after_stale
+
+    # B2 regression: numeric cursor & legacy summary key replay must not duplicate or rewind
+    sum_num = h.record(
+        "follow",
+        iss1,
+        '---\naction: 摘要\ngroup: "项目沟通群A"\ncursor: 10042\n---\n数字游标摘要',
+        cwd_role=b1["workdir"],
+    )
+    assert sum_num.stdout.strip().endswith("\t新记"), sum_num.stdout
+    cur_num = json.loads(h.cli("follow", "cursor", "--issue", iss1, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_num["git_cursor"] == "10042", cur_num
+    # Retry earlier summary feishu:page:2026-12-07T10:15:00Z -> idempotent 已存在, git_cursor stays 10042!
+    sum1_retry = h.record(
+        "follow",
+        iss1,
+        '---\naction: 摘要\ngroup: "项目沟通群A"\ncursor: "feishu:page:2026-12-07T10:15:00Z"\n---\n重试旧页摘要',
+        cwd_role=b1["workdir"],
+    )
+    assert sum1_retry.stdout.strip().endswith("\t已存在"), sum1_retry.stdout
+    cur_no_rewind = json.loads(h.cli("follow", "cursor", "--issue", iss1, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_no_rewind["git_cursor"] == "10042", cur_no_rewind
+
     # Confirm iss2 (same group name!) is untouched by iss1 local poll cache
     cur_iss2_after = json.loads(h.cli("follow", "cursor", "--issue", iss2, "--json", cwd_role=ROLE_PARTNER).stdout)
     assert cur_iss2_after["effective_cursor"] is None, cur_iss2_after
 
-    # 5) Stop & restart follow on iss1 -> brief#2 header injects group & current effective cursor!
+    # 5) Stop & switch group A -> group B: old stopped session MUST NOT write poll cache for group B!
     h.record("follow", iss1, '---\naction: 停\ngroup: "项目沟通群A"\n---\n暂停跟进', cwd_role=ROLE_PARTNER)
     h.drain_actions(iss1)
-    h.record("follow", iss1, '---\naction: 开始\ngroup: "项目沟通群A"\n---\n重启跟进', cwd_role=ROLE_PARTNER)
+    h.record("follow", iss1, '---\naction: 开始\ngroup: "项目沟通群B"\n---\n切换群B跟进', cwd_role=ROLE_PARTNER)
     out_re = h.next(iss1)
     open_fol2 = [a for a in out_re["actions"] if a["type"] == "开会话" and a["unit"] == "跟进"]
     assert len(open_fol2) == 1, out_re
     h.execute_action(open_fol2[0])
+
+    # Old stopped session b1 attempting late poll cache save MUST be rejected (B1)!
+    p_late_old = _run_loop_in_workdir(
+        h,
+        b1["workdir"],
+        "follow",
+        "cursor",
+        "--issue",
+        iss1,
+        "--group",
+        "项目沟通群B",
+        "--expected-git-cursor",
+        "",
+        "--save-poll-cursor",
+        "polluted-from-A",
+        "--json",
+    )
+    assert p_late_old.returncode == 1, f"Stopped follow#1 must not write poll cache: {p_late_old.stdout}"
+    cur_b = json.loads(h.cli("follow", "cursor", "--issue", iss1, "--group", "项目沟通群B", "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert cur_b["effective_cursor"] is None, cur_b
+
+    # Stop group B and reopen group A -> brief#3 header injects group A & current cursor 10042!
+    h.record("follow", iss1, '---\naction: 停\ngroup: "项目沟通群B"\n---\n停群B', cwd_role=ROLE_PARTNER)
+    h.drain_actions(iss1)
+    h.record("follow", iss1, '---\naction: 开始\ngroup: "项目沟通群A"\n---\n重开群A', cwd_role=ROLE_PARTNER)
+    out_re_a = h.next(iss1)
+    open_fol3 = [a for a in out_re_a["actions"] if a["type"] == "开会话" and a["unit"] == "跟进"]
+    assert len(open_fol3) == 1, out_re_a
+    h.execute_action(open_fol3[0])
     reopen_body = h.issue_data(iss1)["comments"][-1]["body"]
     reopen_head = next(ln for ln in reopen_body.splitlines() if ln.startswith("1. 头："))
     assert "群：项目沟通群A" in reopen_head, reopen_head
-    assert "当前游标：feishu:page:2026-12-07T10:30:00Z" in reopen_head, reopen_head
+    assert "当前游标：10042" in reopen_head, reopen_head
 
 
 def scenario_req5_follow_2_high_priority_closure_rules(h: Harness) -> None:
     """REQ5-FOLLOW-2: follow(停) 绝不闭合高优待办，仅正式 plan/design/confirm(refs 引用) 或 void 或 close 闭合"""
     iss, b_fol = _open_follow_session(h, "REQ5-FOLLOW-2-高优待办闭合", "产品验收群")
 
-    # Record 3 high-priority commitments on same page
-    for idx, mid in enumerate(("hp_001", "hp_002", "hp_003"), start=1):
+    # Record 4 high-priority commitments on same page (testing plan, design --refs, void+replay, close)
+    for idx, mid in enumerate(("hp_001", "hp_002", "hp_003", "hp_004"), start=1):
         res = h.record(
             "follow",
             iss,
@@ -210,18 +284,32 @@ def scenario_req5_follow_2_high_priority_closure_rules(h: Harness) -> None:
 
     cur0 = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
     hp_items = cur0["pending_high_priority_commitments"]
-    assert len(hp_items) == 3, cur0
-    assert cur0["high_priority_bell_text"] and "3 条待负责人拍板的高优新承诺" in cur0["high_priority_bell_text"]
-    key1, key2, key3 = hp_items[0]["key"], hp_items[1]["key"], hp_items[2]["key"]
+    assert len(hp_items) == 4, cur0
+    assert cur0["high_priority_bell_text"] and "4 条待负责人拍板的高优新承诺" in cur0["high_priority_bell_text"]
+    key1, key2, key3, key4 = hp_items[0]["key"], hp_items[1]["key"], hp_items[2]["key"], hp_items[3]["key"]
     cid2 = hp_items[1]["comment_id"]
     assert isinstance(cid2, int) and cid2 > 0
 
-    # 1) Partner stops follow (`follow(停)`) and scheduler ends follow session -> ALL 3 high-priority items MUST stay open!
+    # B3 regression: void hp_002 while follow session is still active, then replay hp_002 from same page!
+    h.cli("void", "--issue", iss, "--comment", str(cid2), "--reason", "群内误记作废", cwd_role=ROLE_PARTNER)
+    pre_c_cnt = len(h.issue_data(iss)["comments"])
+    replay_voided = h.record(
+        "follow",
+        iss,
+        '---\naction: 新承诺\ngroup: "产品验收群"\npriority: high\nmsg_id: "hp_002"\ncommitment: "高优事项2"\n---\n同页重拉重放',
+        cwd_role=b_fol["workdir"],
+    )
+    assert replay_voided.stdout.strip().endswith("\t已作废"), replay_voided.stdout
+    assert len(h.issue_data(iss)["comments"]) == pre_c_cnt, "Replaying voided msg_id must NOT write a new comment"
+    cur_after_void_replay = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert [x["key"] for x in cur_after_void_replay["pending_high_priority_commitments"]] == [key1, key3, key4], cur_after_void_replay
+
+    # 1) Partner stops follow (`follow(停)`) and scheduler ends follow session -> ALL 3 remaining high-priority items MUST stay open!
     h.record("follow", iss, '---\naction: 停\ngroup: "产品验收群"\n---\n先停跟', cwd_role=ROLE_PARTNER)
     h.drain_actions(iss)
     cur_after_stop = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
     assert cur_after_stop["active"] is False, cur_after_stop
-    assert [x["key"] for x in cur_after_stop["pending_high_priority_commitments"]] == [key1, key2, key3], (
+    assert [x["key"] for x in cur_after_stop["pending_high_priority_commitments"]] == [key1, key3, key4], (
         f"follow(停) MUST NEVER close pending high-priority commitments: {cur_after_stop}"
     )
 
@@ -258,13 +346,15 @@ def scenario_req5_follow_2_high_priority_closure_rules(h: Harness) -> None:
         cwd_role=ROLE_PARTNER,
     )
     cur_after_plan = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
-    assert [x["key"] for x in cur_after_plan["pending_high_priority_commitments"]] == [key2, key3], cur_after_plan
+    assert [x["key"] for x in cur_after_plan["pending_high_priority_commitments"]] == [key3, key4], cur_after_plan
 
-    # 4) Partner voids original comment of key2 via `loop void --comment <cid2>` -> removes key2
-    h.cli("void", "--issue", iss, "--comment", str(cid2), "--reason", "群内误记作废", cwd_role=ROLE_PARTNER)
-    cur_after_void = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
-    assert [x["key"] for x in cur_after_void["pending_high_priority_commitments"]] == [key3], cur_after_void
-    assert cur_after_void["high_priority_bell_text"] and key3 in cur_after_void["high_priority_bell_text"]
+    # 4) B4 regression: Partner updates design via normal `loop design --issue ... --file ... --refs key4` -> closes key4 in ONE design version!
+    f_des_v2 = h.write_md("design_v2", FULL_DESIGN_MD + "\n<!-- absorb hp_004 -->\n")
+    p_des_v2 = h.cli("design", "--issue", iss, "--file", str(f_des_v2), "--refs", key4, cwd_role=ROLE_PARTNER)
+    assert json.loads(p_des_v2.stdout)["key"] == "design:v2"
+    cur_after_design = json.loads(h.cli("follow", "cursor", "--issue", iss, "--json", cwd_role=ROLE_PARTNER).stdout)
+    assert [x["key"] for x in cur_after_design["pending_high_priority_commitments"]] == [key3], cur_after_design
+    assert cur_after_design["high_priority_bell_text"] and key3 in cur_after_design["high_priority_bell_text"]
 
     # 5) Formal `close` (暂停) closes remaining pending high-priority commitment key3
     h.cli("close", "--issue", iss, "--result", "暂停", "--reason", "暂缓推进", cwd_role=ROLE_PARTNER)

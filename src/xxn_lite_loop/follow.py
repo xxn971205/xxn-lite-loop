@@ -34,6 +34,7 @@ __all__ = [
     "cmd_follow",
     "compute_follow_cursor_state",
     "deterministic_follow_key",
+    "find_voided_follow_commitment_dedup",
     "format_high_priority_bell_text",
     "load_follow_poll_cache",
     "resolve_follow_brief_context",
@@ -63,15 +64,18 @@ _SOURCE_CODE_LANGS: frozenset[str] = frozenset({
 })
 _UNFENCED_CODE_LINE_RE = re.compile(
     r"^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[\s(:]|function\s+\w+\s*\(|"
-    r"(?:const|let|var)\s+\w+\s*=|(?:public|private|protected)\s+(?:static\s+)?(?:class|void|int|String|boolean|final)\b|"
+    r"(?:const|let|var)\s+\w+\s*=|(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|enum|void|int|long|double|boolean|String|final)\b|"
     r"import\s+[A-Za-z0-9_.*]+|from\s+[A-Za-z0-9_.]+\s+import\s+|package\s+[A-Za-z0-9_.]+|"
-    r"func\s+\w+\s*\(|return\s+.+;|(?:if|for|while)\s*\([^)]+\)\s*\{)"
+    r"func\s+\w+\s*\(|return\b(?:\s+\S|$)|(?:if|elif|for|while)\s+[^:\n]+:\s*$|(?:else|try|finally):\s*$|"
+    r"except\b[^:\n]*:\s*$|(?:if|for|while|switch)\s*\([^)]+\)\s*\{|"
+    r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*=\s*(?:\[|\{|\w+\s*\())|"
+    r"^\s{2,}[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*(?:=\s*\S|\([^)]*\)\s*;?$)"
 )
 _INTERNAL_PROTOCOL_RE = re.compile(
     r"(?:<!--\s*loop:v1\b|"
     r"\bloop:v1\b|"
     r"loop:(?:需求承接|需求规划|阶段交付|环境验证|上线准备|采集分析复盘|等您|卡住|已停|待复盘|已结束)|"
-    r"\b(?:brief|receipt|ruling|ask|confirm|follow|patrol|bell|merge|stopped|void|close):[^\s，。；、）】]+|"
+    r"\b(?:brief|receipt|review|problem|ruling|ask|confirm|follow|patrol|bell|merge|stopped|void|close|intake):[^\s，。；、）】]+|"
     r"\b(?:plan|design):v\d+\b|"
     r"(?<![A-Za-z0-9_/-])loopwork/[^\s，。；、）】]+|"
     r"(?<![A-Za-z0-9_/-])loop/[^\s，。；、）】]+|"
@@ -83,6 +87,7 @@ _INTERNAL_PROTOCOL_RE = re.compile(
     r"\bloop\s+(?:record|next|status|brief|receipt|ruling|patrol|follow|merge|stop|close|void|sync|guard)\b)",
     re.IGNORECASE,
 )
+_LOOP_V1_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
 
 _MAX_SHORT_FENCE_NONEMPTY_LINES = 6
 _MAX_SHORT_FENCE_CHARS = 400
@@ -102,6 +107,44 @@ def _canonical_issue_key(issue_ref: str) -> str:
         return raw
     repo, num = raw.rsplit("#", 1)
     return f"{repo.strip().strip('/').lower()}#{num.strip()}"
+
+
+def _normalize_scalar_token(val: Any, field_name: str) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValidationError(f"{field_name} 必须为非空字符串或整数，不能为布尔值")
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned:
+            raise ValidationError(f"{field_name} 必须为非空字符串")
+        return cleaned
+    raise ValidationError(f"{field_name} 必须为非空字符串或整数，收到 {type(val).__name__}")
+
+
+def _normalize_scalar_loose(val: Any) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return cleaned or None
+    return None
+
+
+def _extract_summary_cursor(rec: Mapping[str, Any]) -> str | None:
+    cur = _normalize_scalar_loose(rec.get("cursor"))
+    if cur is not None:
+        return cur
+    fkey = str(rec.get("key") or "")
+    if fkey.startswith("follow:摘要:"):
+        tail = fkey[len("follow:摘要:") :]
+        if tail and ":" not in tail and not tail.isdigit():
+            return tail
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -124,15 +167,8 @@ def validate_follow_record(record: Mapping[str, Any]) -> None:
         if action != "新承诺":
             raise ValidationError(f"follow.priority 仅允许用于 action='新承诺'，收到 action={action!r}")
 
-    msg_id = record.get("msg_id")
-    if msg_id is not None:
-        if not isinstance(msg_id, str) or not msg_id.strip():
-            raise ValidationError("follow.msg_id 必须为非空字符串")
-
-    cursor = record.get("cursor")
-    if cursor is not None:
-        if not isinstance(cursor, str) or not cursor.strip():
-            raise ValidationError("follow.cursor 必须为非空字符串")
+    _normalize_scalar_token(record.get("msg_id"), "follow.msg_id")
+    _normalize_scalar_token(record.get("cursor"), "follow.cursor")
 
     items = record.get("items")
     if items is not None:
@@ -148,7 +184,8 @@ def deterministic_follow_key(rec: Mapping[str, Any], folded: Any) -> str:
     """Generate `(issue, group)`-isolated deterministic key for `kind == 'follow'`.
 
     - `新承诺`: `follow:新承诺:{group_sig8}:{msg_id_or_sig8}` (independent per message on same page)
-    - `摘要`: `follow:摘要:{group_sig8}:{cursor_sig12}` when `cursor` is provided
+    - `摘要`: reuses existing matching `(group, cursor)` key (including legacy `follow:摘要:{cursor}`)
+      for idempotent replay without cursor rewind; otherwise `follow:摘要:{group_sig8}:{cursor_sig12}`.
     - `开始` / `停` (or `摘要` without cursor): sequential `follow:{action}:{n}` (backward compatible)
     """
     action = str(rec.get("action") or "").strip()
@@ -156,16 +193,15 @@ def deterministic_follow_key(rec: Mapping[str, Any], folded: Any) -> str:
     group_sig8 = _sig(group, 8)
 
     if action == "新承诺":
-        raw_msg_id = rec.get("msg_id")
-        if isinstance(raw_msg_id, str) and raw_msg_id.strip():
-            mid = raw_msg_id.strip()
-            token = mid if _SAFE_MSG_ID_RE.match(mid) else _sig(mid, 12)
+        mid = _normalize_scalar_loose(rec.get("msg_id"))
+        if mid is not None:
+            token = mid if _SAFE_MSG_ID_RE.match(mid) else _sig(mid, 8)
         else:
             payload = json.dumps(
                 {
                     "commitment": rec.get("commitment") or "",
                     "items": rec.get("items") or [],
-                    "cursor": rec.get("cursor") or "",
+                    "cursor": _normalize_scalar_loose(rec.get("cursor")) or "",
                     "priority": rec.get("priority") or "",
                 },
                 ensure_ascii=False,
@@ -176,12 +212,65 @@ def deterministic_follow_key(rec: Mapping[str, Any], folded: Any) -> str:
         return f"follow:新承诺:{group_sig8}:{token}"
 
     if action == "摘要":
-        raw_cursor = rec.get("cursor")
-        if isinstance(raw_cursor, str) and raw_cursor.strip():
-            return f"follow:摘要:{group_sig8}:{_sig(raw_cursor.strip(), 12)}"
+        cur_str = _normalize_scalar_loose(rec.get("cursor"))
+        if cur_str is not None:
+            existing_follows = getattr(folded, "follows", None)
+            if existing_follows is None:
+                existing_follows = [r for r in getattr(folded, "records", ()) if r.get("kind") == "follow"]
+            for prev in existing_follows:
+                if prev.get("action") != "摘要":
+                    continue
+                if str(prev.get("group") or "").strip() != group:
+                    continue
+                if _extract_summary_cursor(prev) == cur_str and isinstance(prev.get("key"), str) and prev["key"]:
+                    return prev["key"]
+            return f"follow:摘要:{group_sig8}:{_sig(cur_str, 12)}"
 
     existing = sum(1 for r in getattr(folded, "records", ()) if r.get("kind") == "follow")
     return f"follow:{action}:{existing + 1}"
+
+
+def find_voided_follow_commitment_dedup(
+    issue: Mapping[str, Any],
+    owner: str,
+    voided_comment_ids: Any,
+    rec: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """If an automatic replay targets a `follow(新承诺)` key whose prior comment was voided,
+    return an idempotent skip payload (`status='已作废'`) so re-polling the same page never resurrects it."""
+    if rec.get("kind") != "follow" or rec.get("action") != "新承诺":
+        return None
+    target_key = rec.get("key")
+    if not isinstance(target_key, str) or not target_key or not voided_comment_ids:
+        return None
+    for comment in reversed(issue.get("comments", ()) or ()):
+        if comment.get("author") != owner:
+            continue
+        cid = comment.get("id")
+        if cid not in voided_comment_ids:
+            continue
+        m = _LOOP_V1_BLOCK_RE.search(str(comment.get("body") or ""))
+        if not m:
+            continue
+        try:
+            parsed = json.loads(m.group(1).strip())
+        except ValueError:
+            continue
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("kind") == "follow"
+            and parsed.get("action") == "新承诺"
+            and parsed.get("key") == target_key
+        ):
+            return {
+                "url": str(comment.get("url") or ""),
+                "key": target_key,
+                "status": "已作废",
+                "dedup": True,
+                "record": parsed,
+                "comment_id": cid,
+            }
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -407,15 +496,9 @@ def compute_follow_cursor_state(
         act = rec.get("action")
         if act == "摘要":
             summary_count_by_group[g] = summary_count_by_group.get(g, 0) + 1
-            cur = rec.get("cursor")
-            if isinstance(cur, str) and cur.strip():
-                git_cursor_by_group[g] = cur.strip()
-            else:
-                fkey = str(rec.get("key") or "")
-                if fkey.startswith("follow:摘要:"):
-                    tail = fkey[len("follow:摘要:") :]
-                    if tail and ":" not in tail and not tail.isdigit():
-                        git_cursor_by_group[g] = tail
+            cur = _extract_summary_cursor(rec)
+            if cur is not None:
+                git_cursor_by_group[g] = cur
         elif act == "新承诺":
             commitment_count_by_group[g] = commitment_count_by_group.get(g, 0) + 1
 
@@ -481,8 +564,8 @@ def compute_follow_cursor_state(
             "key": fkey,
             "fq_key": f"{issue_ref}:{fkey}",
             "group": rec_group,
-            "msg_id": rec.get("msg_id"),
-            "cursor": rec.get("cursor"),
+            "msg_id": _normalize_scalar_loose(rec.get("msg_id")),
+            "cursor": _normalize_scalar_loose(rec.get("cursor")),
             "priority": "high",
             "commitment": commitment_text,
             "comment_id": comment_id_by_key.get(fkey),
@@ -696,6 +779,14 @@ def cmd_follow(
         save_cursor = getattr(args, "save_poll_cursor", None)
         poll_cache_updated = False
         if save_cursor is not None:
+            if not isinstance(explicit_group, str) or not explicit_group.strip():
+                raise ValidationError("更新本地拉取水位缓存必须显式传入 --group <群名>，禁止隐式切换目标群")
+            target_group = explicit_group.strip()
+            expected_git = getattr(args, "expected_git_cursor", None)
+            if expected_git is None:
+                raise ValidationError(
+                    "更新本地拉取水位缓存必须显式传入 --expected-git-cursor <拉取时的git_cursor或空串>，防止过期拉取回退游标"
+                )
             cls = classify_loop_workdir(os.getcwd())
             if cls.state == "in_loop_home_invalid_role":
                 raise ValidationError("当前目录位于 Loop 根目录内但非合法角色目录，禁止写入 follow-poll-cache.json（I5）")
@@ -704,19 +795,34 @@ def cmd_follow(
                     raise ValidationError(
                         f"{cls.context.role}会话禁止执行 loop follow cursor --save-poll-cursor（仅跟进或搭档允许更新拉取水位缓存）"
                     )
-                if cls.context.role == "跟进" and cls.context.issue_ref:
-                    if _canonical_issue_key(cls.context.issue_ref) != _canonical_issue_key(canonical_ref):
+                if cls.context.role == "跟进":
+                    if cls.context.issue_ref and _canonical_issue_key(cls.context.issue_ref) != _canonical_issue_key(canonical_ref):
                         raise ValidationError(
                             f"跟进会话工作目录所属需求为 {cls.context.issue_ref!r}，禁止更新 {canonical_ref!r} 的拉取水位缓存（I5）"
                         )
-            target_group = state.get("group")
-            if not target_group:
-                raise ValidationError("无法确定目标群，请显式传入 --group <群名> 以更新本地拉取水位缓存")
+                    by_key = getattr(folded, "by_key", {}) or {}
+                    own_brief_key = f"brief:跟进#{cls.context.attempt}"
+                    if own_brief_key not in by_key:
+                        raise ValidationError(f"在 {canonical_ref} 中未找到当前跟进简报 {own_brief_key}，禁止更新拉取水位缓存（I5）")
+                    if f"stopped:{own_brief_key}" in by_key:
+                        raise ValidationError(f"简报 {own_brief_key} 已记 stopped，禁止更新本地拉取水位缓存（I4/I5）")
+                    if not state.get("active"):
+                        raise ValidationError("当前需求群跟进已停止，禁止写入新的本地拉取水位缓存")
+                    active_group = _resolve_active_group(folded)
+                    if active_group != target_group:
+                        raise ValidationError(
+                            f"当前活跃跟进群为 {active_group!r}，禁止由旧群 {target_group!r} 会话写入本地拉取水位缓存"
+                        )
+            actual_git = (state["groups"].get(target_group) or {}).get("git_cursor") or ""
+            if expected_git.strip() != actual_git:
+                raise ValidationError(
+                    f"群 {target_group!r} 的 Git 游标已推进为 {actual_git!r}（预期 {expected_git.strip()!r}），拒绝写入过期本地拉取水位缓存"
+                )
             save_follow_poll_cursor(
                 canonical_ref,
                 target_group,
                 save_cursor,
-                base_git_cursor=state.get("git_cursor"),
+                base_git_cursor=actual_git or None,
                 fallback_dir=fb_dir,
             )
             state = compute_follow_cursor_state(folded, group=explicit_group, fallback_dir=fb_dir)

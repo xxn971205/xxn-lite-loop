@@ -48,9 +48,20 @@ class TestFollowValidationAndKeys(unittest.TestCase):
         with self.assertRaises(ValidationError):
             schema_mod.validate_record(bad_priority_val, "bad")
 
+        bad_priority_list = dict(base, priority=["high"])
+        with self.assertRaises(ValidationError):
+            schema_mod.validate_record(bad_priority_list, "bad list")
+
         bad_msg_id = dict(base, msg_id="   ")
         with self.assertRaises(ValidationError):
             schema_mod.validate_record(bad_msg_id, "bad")
+
+        # Numeric YAML cursor / msg_id accepted for backward compatibility (B2)
+        num_summary = {
+            "v": 1, "kind": "follow", "key": "follow:摘要:10042", "by": "跟进",
+            "stage": "跟进", "attempt": 1, "action": "摘要", "group": "店务研发群", "cursor": 10042,
+        }
+        schema_mod.validate_record(num_summary, "数字游标兼容")
 
     def test_deterministic_follow_key_isolation_and_dedup(self) -> None:
         folded = SimpleNamespace(records=[])
@@ -70,12 +81,30 @@ class TestFollowValidationAndKeys(unittest.TestCase):
         self.assertNotEqual(k_a1, k_b1)
         self.assertTrue(k_a1.endswith(":om_001"))
 
-        # Opaque colon-containing msg_id hashes cleanly without breaking key segments
+        # Opaque colon-containing msg_id hashes to sig8 without breaking key segments
         k_opaque = follow_mod.deterministic_follow_key(
             {"action": "新承诺", "group": "群A", "msg_id": "feishu:chat:123/456"},
             folded,
         )
         self.assertEqual(len(k_opaque.split(":")), 4)
+        self.assertEqual(len(k_opaque.split(":")[-1]), 8)
+
+        # Legacy summary key & numeric cursor replay reuse existing key (B2)
+        folded_legacy = SimpleNamespace(
+            records=[],
+            follows=[
+                {"kind": "follow", "action": "摘要", "group": "群A", "cursor": "page-1", "key": "follow:摘要:page-1"},
+                {"kind": "follow", "action": "摘要", "group": "群A", "cursor": 10042, "key": "follow:摘要:10042"},
+            ],
+        )
+        self.assertEqual(
+            follow_mod.deterministic_follow_key({"action": "摘要", "group": "群A", "cursor": "page-1"}, folded_legacy),
+            "follow:摘要:page-1",
+        )
+        self.assertEqual(
+            follow_mod.deterministic_follow_key({"action": "摘要", "group": "群A", "cursor": 10042}, folded_legacy),
+            "follow:摘要:10042",
+        )
 
         # Summary key isolates by group and hashes opaque cursor
         s_a = follow_mod.deterministic_follow_key(
@@ -323,11 +352,31 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
         self.assertFalse(rep_long["ok"])
         self.assertFalse(rep_long["checks"]["no_large_source_code"])
 
-        # 4) Internal stage numbers / protocol keys blocked
+        # 4) Internal stage numbers / protocol keys (incl. problem:P1:1 & review) blocked (B5)
         bad_jargon = "【门店盘点导出】2026-12-07 上午已在 阶段 3.1 完成，见 brief:3.1#1 与 loopwork/demo-1-3.1-r1。"
         rep_jargon = follow_mod.check_follow_reply(bad_jargon, issue_title="门店盘点导出")
         self.assertFalse(rep_jargon["ok"])
         self.assertFalse(rep_jargon["checks"]["no_internal_jargon"])
+
+        bad_problem_key = "【门店盘点导出】12月7日下午：请核对 problem:P1:1 与 review:3.1#1-r1。"
+        rep_prob = follow_mod.check_follow_reply(bad_problem_key, issue_title="门店盘点导出")
+        self.assertFalse(rep_prob["ok"])
+        self.assertFalse(rep_prob["checks"]["no_internal_jargon"])
+
+        # 4b) Unfenced normal 10-line Python export function blocked (B5)
+        unfenced_py = (
+            "【门店盘点导出】12月7日下午参考实现：\n"
+            "def export_orders(store_id, start_date):\n"
+            "    rows = query_orders(store_id, start_date)\n"
+            "    result = []\n"
+            "    for row in rows:\n"
+            "        if row.status == 'DONE':\n"
+            "            result.append(row.id)\n"
+            "    return result\n"
+        )
+        rep_py = follow_mod.check_follow_reply(unfenced_py, issue_title="门店盘点导出")
+        self.assertFalse(rep_py["ok"])
+        self.assertFalse(rep_py["checks"]["no_large_source_code"])
 
         # 5) need-confirm & defect-triage fallback phrases enforced
         nc_bad = follow_mod.check_follow_reply(
@@ -368,6 +417,8 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
             "只读代码仓",
             "只读测试环境",
             "历史逻辑",
+            "严禁直接向真实群发送消息",
+            "待确认回复稿",
             "收到，这件事需要负责人确认，确认后在群里回复。",
             "已初步定位原因，待负责人确认处理方式后回复。",
             "loop follow cursor",
@@ -396,7 +447,8 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
                 [
                     sys.executable, "-m", "xxn_lite_loop",
                     "--store", str(store_path), "--config", str(cfg_path),
-                    "follow", "cursor", "--issue", "team/api#1", "--group", "G1", "--save-poll-cursor", "c1", "--json",
+                    "follow", "cursor", "--issue", "team/api#1", "--group", "G1",
+                    "--expected-git-cursor", "", "--save-poll-cursor", "c1", "--json",
                 ],
                 cwd=str(stage_dir),
                 env=env,
@@ -413,7 +465,8 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
                 [
                     sys.executable, "-m", "xxn_lite_loop",
                     "--store", str(store_path), "--config", str(cfg_path),
-                    "follow", "cursor", "--issue", "team/api#1", "--group", "G1", "--save-poll-cursor", "c1", "--json",
+                    "follow", "cursor", "--issue", "team/api#1", "--group", "G1",
+                    "--expected-git-cursor", "", "--save-poll-cursor", "c1", "--json",
                 ],
                 cwd=str(other_follow_dir),
                 env=env,
@@ -425,6 +478,41 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
             self.assertEqual(p_cross.returncode, 1)
             self.assertIn("所属需求", p_cross.stderr)
             self.assertFalse((home / "state" / follow_mod.FOLLOW_POLL_CACHE_FILENAME).exists())
+
+            # Missing --group or --expected-git-cursor with --save-poll-cursor rejected (B1)
+            p_nogrp = subprocess.run(
+                [
+                    sys.executable, "-m", "xxn_lite_loop",
+                    "--store", str(store_path), "--config", str(cfg_path),
+                    "follow", "cursor", "--issue", "team/api#1",
+                    "--expected-git-cursor", "", "--save-poll-cursor", "c1", "--json",
+                ],
+                cwd=str(tmp_path),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p_nogrp.returncode, 1)
+            self.assertIn("--group", p_nogrp.stderr)
+
+            p_nocas = subprocess.run(
+                [
+                    sys.executable, "-m", "xxn_lite_loop",
+                    "--store", str(store_path), "--config", str(cfg_path),
+                    "follow", "cursor", "--issue", "team/api#1", "--group", "G1",
+                    "--save-poll-cursor", "c1", "--json",
+                ],
+                cwd=str(tmp_path),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p_nocas.returncode, 1)
+            self.assertIn("--expected-git-cursor", p_nocas.stderr)
 
 
 if __name__ == "__main__":

@@ -735,7 +735,7 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
     # Enum checks
     for (ekind, efield), valid_vals in ENUM_RULES.items():
         if kind == ekind and efield in record and record[efield] is not None:
-            if record[efield] not in valid_vals:
+            if not isinstance(record[efield], str) or record[efield] not in valid_vals:
                 raise ValidationError(
                     f"kind={kind} 字段 {efield}={record[efield]!r} 非法，允许值：{sorted(valid_vals)}"
                 )
