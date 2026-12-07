@@ -363,10 +363,17 @@ class TestGuardFollowDualPlatformShellsAndRoles(unittest.TestCase):
             ("cmd", "git status&git push"),
             ("cmd", "git status 2>&1 & git push"),
             ("cmd", "git status ^^& git push"),
+            ("cmd", 'echo ^" & git push'),
+            ("cmd", "echo ^>& git push"),
+            ("cmd", "(git push & echo ok)"),
             ("auto", 'cmd /c "git status & git push"'),
             ("powershell", 'cmd /c "kubectl get pods & kubectl delete pod p"'),
             ("cmd", 'cmd /c "docker ps & docker rm api"'),
             ("posix", "git status & git push"),
+            ("posix", "(git push & wait)"),
+            ("auto", "(git push & wait)"),
+            ("posix", "(wait & git push)"),
+            ("posix", r"echo \>& git push"),
             ("posix", 'bash -lc "kubectl get pods & kubectl apply -f x.yaml"'),
             ("auto", "git show HEAD^& git push"),
             ("powershell", "git status & git push"),
@@ -377,9 +384,13 @@ class TestGuardFollowDualPlatformShellsAndRoles(unittest.TestCase):
         )
         allowed = (
             ("cmd", "git status 2>&1"),
-            ("cmd", "echo foo^&bar"),
+            ("cmd", "echo ^& git push"),
+            ("cmd", 'echo ^" & echo ^"'),
             ("cmd", 'curl "https://example.invalid/?a=1&b=2"'),
             ("posix", "git status 2>&1"),
+            ("posix", "(git status & wait)"),
+            ("auto", "(git status & wait)"),
+            ("posix", "(wait & git status)"),
             ("posix", "git status &>/dev/null"),
             ("posix", 'curl "https://example.invalid/?a=1&b=2"'),
             ("powershell", "git status 2>&1"),
@@ -392,6 +403,42 @@ class TestGuardFollowDualPlatformShellsAndRoles(unittest.TestCase):
             with self.subTest(allowed=(shell, cmd)):
                 ok, reason, _ = evaluate_guard_command(cmd, role="跟进", shell=shell)
                 self.assertTrue(ok, f"shell={shell} cmd={cmd!r} blocked: {reason}")
+
+    def test_posix_background_cd_does_not_change_following_command_cwd(self) -> None:
+        from xxn_lite_loop.guard_git import GitContext
+
+        seen_cwds: list[str | None] = []
+
+        def _resolver(cwd: str | None, _git_dir: str | None, _remote_hint: str | None) -> GitContext:
+            seen_cwds.append(cwd)
+            return GitContext(
+                is_git_repo=True,
+                current_branch="main",
+                default_branch="main",
+            )
+
+        ok, _reason, _hint = evaluate_guard_command(
+            "cd /tmp & git push origin main",
+            role="阶段",
+            shell="posix",
+            cwd="/repo/worktree",
+            session_root="/repo/worktree",
+            git_context_resolver=_resolver,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(seen_cwds, ["/repo/worktree"])
+
+        seen_cwds.clear()
+        ok_cmd, _r2, _h2 = evaluate_guard_command(
+            "cd /tmp & git push origin main",
+            role="阶段",
+            shell="cmd",
+            cwd="/repo/worktree",
+            session_root="/repo/worktree",
+            git_context_resolver=_resolver,
+        )
+        self.assertFalse(ok_cmd)
+        self.assertEqual(seen_cwds, ["/tmp"])
 
     def test_non_follow_stage_role_unaffected_by_follow_restrictions(self) -> None:
         stage_allowed = (

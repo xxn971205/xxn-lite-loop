@@ -115,6 +115,8 @@ def step_shell_atom(
         return i + 2, None, text[i + 1]
     if dialect.backtick_escape and ch == "`" and i + 1 < n:
         return i + 2, None, text[i + 1]
+    if dialect.name == "cmd" and ch == "^" and i + 1 < n and text[i + 1] != "\n":
+        return i + 2, None, text[i + 1]
     if allow_quote_open and ch in dialect.quote_chars:
         return i + 1, ch, ""
     return None
@@ -217,17 +219,17 @@ def _scan_backtick_body(text: str, start: int, *, in_double_quotes: bool) -> tup
     return None
 
 
-def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
-    """Split a command string on unquoted `;`, `&&`, `||`, `|`, `&`, and newlines (preserving `$(...)`, redirections `>&`/`<&`/`&>`/`>|`, line continuations, and here-docs)."""
+def _split_shell_segments_with_seps(cmd_text: str, shell: str = "auto") -> list[tuple[str, str]]:
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, `&`, and newlines, returning `(segment, trailing_sep)` pairs."""
     d = get_shell_dialect(shell)
     normalized = cmd_text.replace("\r\n", "\n").replace("\r", "\n")
-    segments: list[str] = []
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
 
-    def _flush() -> None:
+    def _flush(sep: str = "") -> None:
         seg = "".join(buf).strip()
         if seg:
-            segments.append(seg)
+            segments.append((seg, sep))
         buf.clear()
 
     in_quote: str | None = None
@@ -269,9 +271,13 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             buf.append(normalized[i : parsed[1] + 1])
             i = parsed[1] + 1
             continue
-        if in_quote is None and d.name == "cmd" and ch == "^" and i + 1 < n and normalized[i + 1] != "\n":
-            buf.append(normalized[i : i + 2])
-            i += 2
+        if in_quote is None and ch == "(" and not "".join(buf).strip():
+            end = _scan_paren_body(normalized, i + 1, d)
+            if end is None:
+                raise ShellSyntaxAmbiguousError("未闭合的括号命令组")
+            buf.append(normalized[i : end + 1])
+            i = end + 1
+            word_start = i
             continue
         stepped = step_shell_atom(normalized, i, in_quote, d, word_start=word_start)
         if stepped is not None:
@@ -302,7 +308,7 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
             word_start = i
             continue
         if ch in (";", "\n"):
-            _flush()
+            _flush(ch)
             i += 1
             if ch == "\n" and pending_heredocs:
                 for delim, strip_tabs, is_quoted in pending_heredocs:
@@ -323,24 +329,23 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
                             "\n".join(body_lines), "posix", ignore_outer_quotes=True
                         ):
                             if inner.strip():
-                                segments.append(inner.strip())
+                                segments.append((inner.strip(), ""))
                 pending_heredocs.clear()
             word_start = i
             continue
         if ch == "&":
             if i + 1 < n and normalized[i + 1] == "&":
-                _flush()
+                _flush("&&")
                 i += 2
                 word_start = i
                 continue
-            if i + 1 < n and normalized[i + 1] == ">":
+            if d.name in {"posix", "auto"} and i + 1 < n and normalized[i + 1] == ">":
                 step = 3 if (i + 2 < n and normalized[i + 2] == ">") else 2
                 buf.append(normalized[i : i + step])
                 i += step
                 word_start = i
                 continue
-            prev_ch = buf[-1][-1] if buf and buf[-1] else ""
-            if prev_ch in (">", "<"):
+            if buf and buf[-1] in (">", "<"):
                 buf.append(ch)
                 i += 1
                 continue
@@ -349,13 +354,14 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
                 i += 1
                 word_start = i
                 continue
-            _flush()
+            _flush("&")
             i += 1
             word_start = i
             continue
         if ch == "|":
-            _flush()
-            i += 2 if (i + 1 < n and normalized[i + 1] == "|") else 1
+            is_or = i + 1 < n and normalized[i + 1] == "|"
+            _flush("||" if is_or else "|")
+            i += 2 if is_or else 1
             word_start = i
             continue
         buf.append(ch)
@@ -366,8 +372,13 @@ def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
         raise ShellSyntaxAmbiguousError("命令包含未闭合引号")
     if pending_heredocs:
         raise ShellSyntaxAmbiguousError(f"未闭合的 heredoc（缺少结束标记 {pending_heredocs[0][0]}）")
-    _flush()
+    _flush("")
     return segments
+
+
+def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
+    """Split a command string on unquoted `;`, `&&`, `||`, `|`, `&`, and newlines."""
+    return [seg for seg, _sep in _split_shell_segments_with_seps(cmd_text, shell=shell)]
 
 
 def extract_command_substitutions(
