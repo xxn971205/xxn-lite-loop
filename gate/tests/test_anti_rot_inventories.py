@@ -331,7 +331,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "problem": (["problem"], "xxn_lite_loop.commands_session.cmd_forbidden_session_cmd"),
         "ask": (["ask"], "xxn_lite_loop.commands_session.cmd_forbidden_session_cmd"),
         "stop": (["stop", "--action", "stop:o/r#1:1#1"], "xxn_lite_loop.commands_session.cmd_stop"),
-        "patrol": (["patrol"], "xxn_lite_loop.commands_session.cmd_patrol"),
+        "patrol": (["patrol"], "xxn_lite_loop.patrol.cmd_patrol"),
         "reask": (["reask", "--ask", "o/r#1:ask:入口:1:p1:r1"], "xxn_lite_loop.commands_partner.cmd_reask"),
         "ask-downgrade": (["ask-downgrade", "--issue", "o/r#1", "--to", "直行"], "xxn_lite_loop.commands_partner.cmd_ask_downgrade"),
         "void": (["void", "--issue", "o/r#1", "--comment", "1", "--reason", "r"], "xxn_lite_loop.commands_partner.cmd_void"),

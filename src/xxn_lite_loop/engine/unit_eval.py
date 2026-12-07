@@ -556,7 +556,7 @@ def _evaluate_unit(
         if total_drift == 1:
             warn_key = f"patrol-warn:{ref}:{latest_p['key']}"
             if not folded.has_bell_for(warn_key):
-                target_title = att.brief["title"] if att.brief else session_title(folded.issue["title"], unit_id, att.attempt)
+                target_title = (att.brief.get("title") if att.brief else None) or session_title(folded.issue.get("title", ""), unit_id, att.attempt)
                 actions.append(
                     _bell_action(
                         folded,

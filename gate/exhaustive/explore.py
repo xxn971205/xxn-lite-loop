@@ -1036,7 +1036,7 @@ class Position:
     def crash_patrol(self):
         for key, row in self.waiting("巡检"):
             if row.get("kind") == "brief":
-                return Event("巡检/查宿主", ("patrol", "--issue", self.ref), cwd="roles/巡检",
+                return Event("巡检/查宿主", ("patrol", "--issue", self.ref, "--ignore-grace"), cwd="roles/巡检",
                              issue=self.ref)
         return None
 

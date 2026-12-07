@@ -976,10 +976,15 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
             rc_void, out_v, err_v = self._run_loop(partner_dir, ["void", "--issue", ref, "--comment", str(vcid), "--reason", "作者不符"])
             self.assertEqual(rc_void, 0, err_v or out_v)
 
-        # Re-run `loop receipt` in original stage dir -> rc=0, review NOT duplicated, receipt posted as owner, intent deleted
+        # While review:3.1#1-r1 awaits its retried receipt, folded.corrupted is non-empty so B5 freezes ledger writes
+        self.forge.refresh()
+        self.assertFalse(any('"kind":"ledger"' in c.get("body", "") for c in self.forge.get_issue(ref)["comments"]))
+
+        # Re-run `loop receipt` in original stage dir -> rc=0, review NOT duplicated, receipt posted as owner,
+        # anomaly clears and Stage C creates the initial ledger comment (total add_comment: 2 + 1 receipt + 1 ledger = 4)
         rc_ok, out_ok, err_ok = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
         self.assertEqual(rc_ok, 0, err_ok or out_ok)
-        self.assertEqual(post_count["n"], 3)
+        self.assertEqual(post_count["n"], 4)
         self.assertIsNone(self._load_intent(fq_brief))
 
         self.forge.refresh()

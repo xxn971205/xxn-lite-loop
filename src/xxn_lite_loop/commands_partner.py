@@ -52,6 +52,7 @@ from .write_ops import (
     _resolve_write_log,
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
+    _try_nonfatal_sync_detail,
     fold_issue_for_command,
     hydrate_and_fold_issue,
     raise_stage_b_partial_remote_error,
@@ -140,8 +141,10 @@ def cmd_new(
         except ForgeError as exc:
             raise_stage_b_partial_remote_error(issue["ref"], [], exc, created_issue=True)
 
-    sync_warn = _try_nonfatal_sync(forge, issue["ref"], owner)
+    sync_warn, sync_status = _try_nonfatal_sync_detail(forge, issue["ref"], owner, write_log=wl_store)
     out: dict[str, Any] = {"issue": issue["ref"], "intake_url": res["url"]}
+    if sync_status.get("view_sync_skipped_due_to_anomaly"):
+        out["view_sync_skipped_due_to_anomaly"] = True
     if sync_warn:
         out["sync_warning"] = sync_warn
     print(json.dumps(out, ensure_ascii=False))
@@ -659,7 +662,7 @@ def cmd_design(
             except ForgeError as exc:
                 raise_stage_b_partial_remote_error(args.issue, [], exc, mutated_body=True)
 
-        sync_warn = _try_nonfatal_sync(forge, args.issue, owner)
+        sync_warn, sync_status = _try_nonfatal_sync_detail(forge, args.issue, owner, write_log=wl_store)
         out: dict[str, Any] = {
             "url": res["url"], "key": res["key"], "hash": full_hash,
             "design_hash": d_hash, "te_hash": t_hash, "missing": missing,
@@ -667,6 +670,8 @@ def cmd_design(
         }
         if prep.oversized_split is not None:
             out["oversized_split"] = {**prep.oversized_split, "companion_out": written_comp}
+        if sync_status.get("view_sync_skipped_due_to_anomaly"):
+            out["view_sync_skipped_due_to_anomaly"] = True
         if sync_warn:
             out["sync_warning"] = sync_warn
         print(json.dumps(out, ensure_ascii=False))
@@ -718,6 +723,7 @@ def cmd_sync(
         ]
 
     synced: list[str] = []
+    skipped_anomaly: list[dict[str, Any]] = []
     recovered_intents: list[str] = []
     logged_duplicates: list[dict[str, Any]] = []
     sync_warnings: list[str] = []
@@ -738,6 +744,7 @@ def cmd_sync(
                     closed_obsolete_prs.extend(c_prs)
                     obsolete_pr_close_warnings.extend(c_warns)
                     emit_obsolete_pr_warnings(c_warns, label="补偿清理废弃旧 PR 告警")
+                    synced.append(ref)
                 else:
                     wl_store = _resolve_write_log(write_log, forge=forge)
                     intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
@@ -802,12 +809,15 @@ def cmd_sync(
                             issue_had_local_recovery = True
                             logged_duplicates.append({"issue": ref, "comment_id": cid})
                     if issue_had_local_recovery:
-                        warn_msg = _try_nonfatal_sync(forge, ref, owner, write_log=wl_store)
+                        warn_msg, sync_status = _try_nonfatal_sync_detail(forge, ref, owner, write_log=wl_store)
                         if warn_msg:
                             sync_warnings.append(warn_msg)
                     else:
-                        _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
-                synced.append(ref)
+                        sync_status = _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
+                    if sync_status.get("view_sync_skipped_due_to_anomaly"):
+                        skipped_anomaly.append({"issue": ref, "reason": str(sync_status.get("reason") or "")})
+                    else:
+                        synced.append(ref)
         except (TimeoutError, ForgeNetworkError, ForgeRateLimitError, ForgeError) as exc:
             if not (synced or recovered_intents or logged_duplicates):
                 raise
@@ -844,6 +854,9 @@ def cmd_sync(
             ) from exc
 
     out_sync: dict[str, Any] = {"synced": synced}
+    if skipped_anomaly:
+        out_sync["view_sync_skipped_due_to_anomaly"] = True
+        out_sync["skipped_due_to_anomaly"] = skipped_anomaly
     if recovered_intents:
         out_sync["recovered_intents"] = recovered_intents
     if logged_duplicates:

@@ -112,6 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pat = sub.add_parser("patrol")
     p_pat.add_argument("--issue")
     p_pat.add_argument("--ignore-grace", action="store_true")
+    p_pat.add_argument("--dry-run", dest="dry_run", action="store_true")
+    p_pat.add_argument("--record-finding", dest="record_finding", choices=["失联", "偏离", "轮数过多"])
+    p_pat.add_argument("--target")
+    p_pat.add_argument("--obs-id", dest="obs_id")
+    p_pat.add_argument("--observed-at", dest="observed_at")
+    p_pat.add_argument("--evidence")
 
     p_reask = sub.add_parser("reask")
     p_reask.add_argument("--ask", required=True, help="Fully-qualified ask key <repo>#<num>:ask:入口:...")
@@ -316,18 +322,20 @@ def main(argv: list[str] | None = None) -> int:
             if args.cmd == "status":
                 return commands_partner.cmd_status(args, forge, config, write_log=write_log, host_store=host_store)
             return commands_partner.cmd_next(args, forge, config, write_log=write_log, host_store=host_store)
-        if args.cmd in {"ruling", "stop", "patrol", "brief", "close"}:
+        if args.cmd in {"ruling", "stop", "brief", "close"}:
             from . import commands_session
 
             if args.cmd == "ruling":
                 return commands_session.cmd_ruling(args, forge, config, write_log=write_log, host_store=host_store)
             if args.cmd == "stop":
                 return commands_session.cmd_stop(args, forge, config, write_log=write_log, host_store=host_store)
-            if args.cmd == "patrol":
-                return commands_session.cmd_patrol(args, forge, config, write_log=write_log, host_store=host_store)
             if args.cmd == "brief":
                 return commands_session.cmd_brief(args, forge, config, write_log=write_log, host_store=host_store)
             return commands_session.cmd_close(args, forge, config, write_log=write_log, host_store=host_store)
+        if args.cmd == "patrol":
+            from .patrol import cmd_patrol
+
+            return cmd_patrol(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "receipt":
             from .receipt import cmd_receipt
 

@@ -562,7 +562,12 @@ def resolve_patrol_grace_seconds_for_issue(
     """Resolve effective `patrol.grace_seconds` for a specific issue's repository without cross-repo leakage."""
     if ignore_grace:
         return 0
-    fallback = int(config.get("patrol_grace_seconds", 0) or 0)
+    if "patrol_grace_seconds" in config and config["patrol_grace_seconds"] is not None:
+        fallback = int(config["patrol_grace_seconds"])
+    else:
+        patrol_cfg = config.get("patrol") if isinstance(config.get("patrol"), Mapping) else {}
+        raw_grace = patrol_cfg.get("grace_seconds")
+        fallback = int(raw_grace) if isinstance(raw_grace, int) and not isinstance(raw_grace, bool) else 120
     resolved_home = str(loop_home) if loop_home is not None else active_loop_home(env=env)
     resolved_repo = resolve_repo_dir_for_issue(config, issue_ref, loop_home=resolved_home, discover_from_cwd=False)
     cfg_sources = config.get("config_sources") if isinstance(config.get("config_sources"), Mapping) else None

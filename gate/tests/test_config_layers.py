@@ -891,9 +891,18 @@ class TestR1BlockerRegressions(unittest.TestCase):
     """PR #52 R1 regression tests for all 6 blockers + Windows reserved-device edge hardening."""
 
     @staticmethod
-    def _seed_comment(ff: FakeForge, ref: str, rec: dict[str, Any], *, author: str = "alice") -> None:
+    def _seed_comment(
+        ff: FakeForge,
+        ref: str,
+        rec: dict[str, Any],
+        *,
+        author: str = "alice",
+        wl: Any | None = None,
+    ) -> None:
         full = {"v": 1, "at": now_iso(), "stage": "", "refs": [], **rec}
-        ff.add_comment(ref, render_record_comment(full["key"], full, full["kind"]), author=author)
+        c = ff.add_comment(ref, render_record_comment(full["key"], full, full["kind"]), author=author)
+        if wl is not None:
+            wl.append(ref, c, full)
 
     def test_blocker1_explicit_confirm_null_preserved_in_apply_plan_defaults_and_record_plan(self) -> None:
         eff = EffectivePreferences(
@@ -1001,7 +1010,10 @@ class TestR1BlockerRegressions(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            from xxn_lite_loop.write_log import JsonlWriteLogStore
+
             ff = FakeForge(store_path)
+            wl_seed = JsonlWriteLogStore(path=home / "write-log.jsonl")
             iss_a = ff.create_issue("team/A", "RepoA", "body", "alice", labels=["loop"])
             iss_b = ff.create_issue("team/B", "RepoB", "body", "alice", labels=["loop"])
             for iss in (iss_a, iss_b):
@@ -1016,8 +1028,9 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "stages": [{"id": "1", "name": "承接", "task": "承接", "done_when": ["C1"]}],
                         "gates": {"进入需求规划": "自动"},
                     },
+                    wl=wl_seed,
                 )
-                self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"}, wl=wl_seed)
                 self._seed_comment(
                     ff,
                     iss["ref"],
@@ -1030,6 +1043,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "session": "阶段",
                         "done_when": ["C1"],
                     },
+                    wl=wl_seed,
                 )
 
             env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
@@ -1551,9 +1565,11 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         self.assertEqual([ff.get_issue(ref)["comments"] for ref in refs], initial_comments)
                         self.assertEqual(wl_store.load_all_entries(), initial_wl_entries)
 
+            import xxn_lite_loop.patrol as patrol_mod
+
             # 2) If a ValidationError happens mid-loop AFTER repo A committed a finding, partial-commit contract (rc=4) fires.
             (repo_b / ".xxn-loop" / "preferences.yaml").write_text("patrol:\n  grace_seconds: 300\n", encoding="utf-8")
-            orig_reconcile = cs_mod.reconcile_issue_with_state
+            orig_reconcile = patrol_mod.reconcile_issue_with_state
 
             def _boom_on_b(iss_obj: Any, *args: Any, **kwargs: Any) -> Any:
                 if iss_obj.get("ref") == iss_b["ref"]:
@@ -1564,7 +1580,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
             with (
                 chdir(patrol_dir),
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cs_mod, "reconcile_issue_with_state", side_effect=_boom_on_b),
+                mock.patch.object(patrol_mod, "reconcile_issue_with_state", side_effect=_boom_on_b),
                 redirect_stdout(out_part),
                 redirect_stderr(err_part),
             ):
@@ -1613,10 +1629,10 @@ class TestR1BlockerRegressions(unittest.TestCase):
             with (
                 chdir(patrol_dir),
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cs_mod, "reconcile_issue_with_state", side_effect=_boom_on_b2),
+                mock.patch.object(patrol_mod, "reconcile_issue_with_state", side_effect=_boom_on_b2),
             ):
                 with self.assertRaises(CommitStageError) as cm:
-                    cs_mod.cmd_patrol(args_p, rt.forge, rt.config)
+                    patrol_mod.cmd_patrol(args_p, rt.forge, rt.config)
             self.assertEqual(cm.exception.exit_code, 4)
             self.assertTrue(cm.exception.recovery)
             direct_committed = cm.exception.details["committed_entries"]

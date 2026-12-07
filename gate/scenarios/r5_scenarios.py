@@ -732,12 +732,16 @@ def scenario_r5_r7_bidirectional_reconcile_and_patrol(h: Harness) -> None:
     h.drain_merge_auto_confirm(iss, "3.1", 1)
 
     # 2) Tamper issue["body"] directly on platform -> patrol detects body hash mismatch!
+    # D2=A: running session `b2` must be stopped FIRST before reconcile-mismatch bell is emitted.
     iss2, b2 = _open_stage31(h, "R5-R7-正文篡改巡检检出", retro=False)
     h.mutate_issue(iss2, lambda d: d.__setitem__("body", d["body"] + "\n私自篡改正文\n"))
     p2 = h.patrol(iss2)
     assert any(r["finding"] == "对账不符" for r in p2["findings"]), p2
-    out2 = h.next(iss2)
-    assert len(out2["actions"]) == 1 and out2["actions"][0]["type"] == "记门铃并敲门铃" and "reconcile-mismatch" in out2["actions"][0]["for"], out2
+    out2_stop = h.next(iss2)
+    assert len(out2_stop["actions"]) == 1 and out2_stop["actions"][0]["type"] == "结束会话", out2_stop
+    h.execute_action(out2_stop["actions"][0])
+    out2_bell = h.next(iss2)
+    assert len(out2_bell["actions"]) == 1 and out2_bell["actions"][0]["type"] == "记门铃并敲门铃" and "reconcile-mismatch" in out2_bell["actions"][0]["for"], out2_bell
 
 
 # ===========================================================================

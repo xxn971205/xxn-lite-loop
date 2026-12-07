@@ -502,7 +502,7 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
             ["--store", str(self.store_path), "--config", str(self.config_path), "next", "--issue", issue_ref]
         )
         from xxn_lite_loop.commands_partner import cmd_next
-        from xxn_lite_loop.commands_session import cmd_patrol
+        from xxn_lite_loop.patrol import cmd_patrol
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_next):
             rc_n = cmd_next(next_args, wrapped, self.config, host_store=wrapped)
         self.assertEqual(rc_n, 0)
@@ -735,15 +735,21 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         )
         self.assertEqual(rc_r0, 0, err_r0)
 
-        # 4. Sec-B3 / Qual-B2 / R2-B3: Patrol commits iss1 (with Stage C sync 403), then hits 403 reading iss2
+        # 4. Sec-B3 / Qual-B2 / R2-B3: Patrol commits iss1 (non-anomaly 失联 finding with Stage C sync 403), then hits 403 reading iss2
         # -> rc=4, preserves BOTH `committed_entries` (for iss1) AND `sync_warning` in stdout + stderr JSON!
+        from xxn_lite_loop.schema import render_record_comment
+
         f = FakeForge(self.store_path)
         for ref in (iss1, iss2):
-            f.add_comment(
-                ref,
-                "alice",
-                '手动未入账\n\n<!-- loop:v1\n{"v":1,"kind":"run","key":"run:88","by":"搭档","stage":"","refs":[],"state":"on","at":"2026-04-20T00:00:00Z"}\n-->',
-            )
+            iss_obj = f.get_issue(ref)
+            for rec_body in (
+                {"v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "stages": [{"id": "1", "name": "承接", "task": "承接", "done_when": ["C1"]}], "gates": {"进入需求规划": "自动"}, "at": "2026-04-20T00:00:00Z"},
+                {"v": 1, "kind": "run", "key": "run:88", "by": "搭档", "stage": "", "refs": [], "state": "on", "at": "2026-04-20T00:00:01Z"},
+                {"v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1, "refs": [], "title": "StageC", "session": "阶段", "done_when": ["C1"], "at": "2026-04-20T00:00:02Z"},
+            ):
+                c = f.add_comment(ref, render_record_comment(iss_obj["title"], rec_body, rec_body["kind"]), author="alice")
+                self.wl.append(ref, c, rec_body)
+            f.set_session(f"{ref}:brief:1#1", state="exited", exit_reason="crashed")
 
         def _patrol_sync403_then_second403(path: str) -> FakeForge:
             live = FakeForge(path)

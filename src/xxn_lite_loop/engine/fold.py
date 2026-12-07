@@ -47,6 +47,7 @@ from .policies import (
     _is_retro_ended,
     _non_current_running_stop_reason,
     _review_limit_trigger_key,
+    _unresolved_reconcile_bell,
     evaluate_reviews_against_limit,
     review_limit_exceeded,
     ruling_policy_for_unit,
@@ -85,6 +86,22 @@ def running_session_stop_reason(
             f"external-close:{closed_at}",
             "需求已被外部关闭（对账不符），结束会话",
             [],
+        )
+
+    # 0c. D2=A: Unvoided reconcile-mismatch patrol or bell -> all running sessions must stop first
+    if folded.reconcile_patrols:
+        latest_rp = folded.reconcile_patrols[-1]
+        return (
+            f"reconcile-mismatch:{latest_rp['key']}",
+            f"对账不符（{latest_rp['key']}），需求暂停，结束会话",
+            [latest_rp["key"]],
+        )
+    rec_bell = _unresolved_reconcile_bell(folded)
+    if rec_bell is not None:
+        return (
+            f"reconcile-mismatch:{rec_bell['key']}",
+            f"对账不符（{rec_bell['key']}），需求暂停，结束会话",
+            [rec_bell["key"]],
         )
 
     # 1. Close recorded (A4 / A5)
