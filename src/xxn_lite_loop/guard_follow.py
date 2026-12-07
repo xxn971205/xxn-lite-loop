@@ -418,8 +418,65 @@ def _is_bare_or_help(args: Sequence[str]) -> bool:
     return all(tok in {"-h", "--help", "-v", "--version"} for tok in args)
 
 
+def _find_kubectl_profile_flag(args: Sequence[str]) -> str | None:
+    """Return `--profile` if kubectl profiling is enabled (any value other than `none`)."""
+    i, n = 0, len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok == "--profile":
+            val = args[i + 1].strip().lower() if i + 1 < n else ""
+            if val != "none":
+                return "--profile"
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            val = tok.partition("=")[2].strip().lower()
+            if val != "none":
+                return "--profile"
+        i += 1
+    return None
+
+
+def _is_bool_flag_enabled(args: Sequence[str], flag_name: str) -> bool:
+    """Return True if a long boolean flag appears before `--` with truthy (or bare) value."""
+    prefix = f"{flag_name}="
+    for tok in args:
+        if tok == "--":
+            break
+        if tok == flag_name:
+            return True
+        if tok.startswith(prefix):
+            val = tok[len(prefix) :].strip().lower()
+            if val not in {"false", "0", "no", "off"}:
+                return True
+    return False
+
+
+def _evaluate_two_word_subcommand(
+    exe_label: str,
+    sub1: str,
+    args: Sequence[str],
+    idx1: int,
+    *,
+    allowed_subs: frozenset[str],
+    value_long: frozenset[str],
+    value_short: frozenset[str],
+) -> tuple[bool, str, str]:
+    sub2, _ = _next_positional(args, idx1, value_long=value_long, value_short=value_short)
+    if sub2 is None and _is_bare_or_help(args[idx1:]):
+        return True, "放行", ""
+    if sub2 in allowed_subs:
+        return True, "放行", ""
+    shown = f"{sub1} {sub2}".strip() if sub2 else sub1
+    return False, f"跟进会话禁止执行变更或非只读 {exe_label} 子命令（{exe_label} {shown}）", _FOLLOW_ENV_HINT
+
+
 def _evaluate_kubectl(args: Sequence[str]) -> tuple[bool, str, str]:
     bad_flag = _find_flag_before_ddash(args, long_flags=_KUBECTL_FILE_WRITE_FLAGS)
+    if bad_flag is None:
+        bad_flag = _find_kubectl_profile_flag(args)
     if bad_flag is not None:
         return False, f"跟进会话禁止 kubectl 写文件参数（{bad_flag}）", _FOLLOW_ENV_HINT
 
@@ -437,13 +494,15 @@ def _evaluate_kubectl(args: Sequence[str]) -> tuple[bool, str, str]:
             return True, "放行", ""
         return False, f"跟进会话禁止执行变更或未知 kubectl 子命令（kubectl cluster-info {sub2}）", _FOLLOW_ENV_HINT
     if sub1 in _KUBECTL_READONLY_TWO_WORD:
-        sub2, _ = _next_positional(args, idx1, value_long=_KUBECTL_VALUE_LONG, value_short=_KUBECTL_VALUE_SHORT)
-        if sub2 is None and _is_bare_or_help(args[idx1:]):
-            return True, "放行", ""
-        if sub2 in _KUBECTL_READONLY_TWO_WORD[sub1]:
-            return True, "放行", ""
-        shown = f"{sub1} {sub2}".strip() if sub2 else sub1
-        return False, f"跟进会话禁止执行变更或非只读 kubectl 子命令（kubectl {shown}）", _FOLLOW_ENV_HINT
+        return _evaluate_two_word_subcommand(
+            "kubectl",
+            sub1,
+            args,
+            idx1,
+            allowed_subs=_KUBECTL_READONLY_TWO_WORD[sub1],
+            value_long=_KUBECTL_VALUE_LONG,
+            value_short=_KUBECTL_VALUE_SHORT,
+        )
     return False, f"跟进会话禁止执行变更或非只读 kubectl 子命令（kubectl {sub1}）", _FOLLOW_ENV_HINT
 
 
@@ -452,17 +511,23 @@ def _evaluate_helm(args: Sequence[str]) -> tuple[bool, str, str]:
     if sub1 is None:
         return True, "放行", ""
     if sub1 in _HELM_READONLY_SINGLE:
-        if sub1 == "template" and _find_flag_before_ddash(args[idx1:], long_flags=frozenset({"--output-dir"})) is not None:
-            return False, "跟进会话禁止 helm template --output-dir 写本地文件", _FOLLOW_ENV_HINT
+        if sub1 == "template":
+            rest = args[idx1:]
+            if _find_flag_before_ddash(rest, long_flags=frozenset({"--output-dir"})) is not None:
+                return False, "跟进会话禁止 helm template --output-dir 写本地文件", _FOLLOW_ENV_HINT
+            if _is_bool_flag_enabled(rest, "--dependency-update"):
+                return False, "跟进会话禁止 helm template --dependency-update 写入本地 charts/ 或 Chart.lock", _FOLLOW_ENV_HINT
         return True, "放行", ""
     if sub1 in _HELM_READONLY_TWO_WORD:
-        sub2, _ = _next_positional(args, idx1, value_long=_HELM_VALUE_LONG, value_short=_HELM_VALUE_SHORT)
-        if sub2 is None and _is_bare_or_help(args[idx1:]):
-            return True, "放行", ""
-        if sub2 in _HELM_READONLY_TWO_WORD[sub1]:
-            return True, "放行", ""
-        shown = f"{sub1} {sub2}".strip() if sub2 else sub1
-        return False, f"跟进会话禁止执行变更或非只读 helm 子命令（helm {shown}）", _FOLLOW_ENV_HINT
+        return _evaluate_two_word_subcommand(
+            "helm",
+            sub1,
+            args,
+            idx1,
+            allowed_subs=_HELM_READONLY_TWO_WORD[sub1],
+            value_long=_HELM_VALUE_LONG,
+            value_short=_HELM_VALUE_SHORT,
+        )
     return False, f"跟进会话禁止执行变更或非只读 helm 子命令（helm {sub1}）", _FOLLOW_ENV_HINT
 
 
@@ -494,13 +559,15 @@ def _evaluate_container_cli(exe: str, args: Sequence[str]) -> tuple[bool, str, s
     if sub1 == "compose":
         return _evaluate_compose_cli(f"{exe} compose", args, start=idx1)
     if sub1 in _CONTAINER_READONLY_TWO_WORD:
-        sub2, _ = _next_positional(args, idx1, value_long=_CONTAINER_VALUE_LONG, value_short=_CONTAINER_VALUE_SHORT)
-        if sub2 is None and _is_bare_or_help(args[idx1:]):
-            return True, "放行", ""
-        if sub2 in _CONTAINER_READONLY_TWO_WORD[sub1]:
-            return True, "放行", ""
-        shown = f"{sub1} {sub2}".strip() if sub2 else sub1
-        return False, f"跟进会话禁止执行变更或非只读 {exe} 子命令（{exe} {shown}）", _FOLLOW_ENV_HINT
+        return _evaluate_two_word_subcommand(
+            exe,
+            sub1,
+            args,
+            idx1,
+            allowed_subs=_CONTAINER_READONLY_TWO_WORD[sub1],
+            value_long=_CONTAINER_VALUE_LONG,
+            value_short=_CONTAINER_VALUE_SHORT,
+        )
     return False, f"跟进会话禁止执行变更或非只读 {exe} 子命令（{exe} {sub1}）", _FOLLOW_ENV_HINT
 
 
@@ -563,7 +630,6 @@ _SQL_WRITE_VERB_RE = re.compile(
     r"VACUUM|"
     r"ATTACH|"
     r"DETACH|"
-    r"COPY|"
     r"LOAD\s+(?:DATA|XML)|"
     r"LOCK\s+TABLES|"
     r"UNLOCK\s+TABLES|"
@@ -628,15 +694,48 @@ _REDIS_ADMIN_READONLY_SUBS: Mapping[str, frozenset[str]] = {
     "LATENCY": frozenset({"LATEST", "HISTORY", "GRAPH", "DOCTOR", "HELP"}),
 }
 
-_MONGO_WRITE_RE = re.compile(
-    r"(?:\.\s*(?:"
+_MONGO_STRING_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`", re.DOTALL)
+_MONGO_METHOD_WRITE_RE = re.compile(
+    r"\.\s*(?:"
     r"insert(?:One|Many)?|update(?:One|Many)?|replaceOne|delete(?:One|Many)|remove|"
     r"findOneAnd(?:Update|Replace|Delete)|findAndModify|bulkWrite|"
     r"drop(?:Database|Index|Indexes)?|create(?:Collection|Index|Indexes|User)|"
     r"renameCollection|save|updateUser|dropUser|grantRolesToUser|revokeRolesFromUser"
-    r")\s*\(|\$(?:out|merge)\b)",
+    r")\s*\(",
     re.IGNORECASE,
 )
+_MONGO_STAGE_WRITE_RE = re.compile(r"[{,]\s*(?:[\"']?\$(?:out|merge)[\"']?)\s*:", re.IGNORECASE)
+
+
+def _strip_parenthesized_text(stmt: str) -> str:
+    """Return top-level text of a SQL statement with balanced `(...)` regions collapsed to spaces."""
+    out: list[str] = []
+    depth = 0
+    for ch in stmt:
+        if ch == "(":
+            depth += 1
+            out.append(" ")
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _has_mutating_sql_copy(cleaned_sql: str) -> bool:
+    """Allow read-only `COPY ... TO STDOUT`; block `COPY ... FROM` and `COPY ... TO <file/PROGRAM>`."""
+    for stmt in cleaned_sql.split(";"):
+        stripped = stmt.strip()
+        if not re.match(r"^COPY\b", stripped, re.IGNORECASE):
+            continue
+        top_level = _strip_parenthesized_text(stripped)
+        if re.search(r"\bFROM\b", top_level, re.IGNORECASE):
+            return True
+        if not re.search(r"\bTO\s+STDOUT\b", top_level, re.IGNORECASE):
+            return True
+    return False
 
 
 def _detect_sql_write_verb(sql_text: str) -> str | None:
@@ -646,6 +745,8 @@ def _detect_sql_write_verb(sql_text: str) -> str | None:
     m = _SQL_WRITE_VERB_RE.search(cleaned)
     if m is not None:
         return " ".join(m.group("verb").upper().split())
+    if _has_mutating_sql_copy(cleaned):
+        return "COPY"
     m2 = _SQL_WRITE_CLAUSE_RE.search(cleaned)
     if m2 is not None:
         return " ".join(m2.group("clause").upper().split())
@@ -784,9 +885,13 @@ def _evaluate_mongo_cli(exe: str, args: Sequence[str]) -> tuple[bool, str, str]:
             scripts.append(tok[len("--eval=") :])
         i += 1
     for script in scripts:
-        m = _MONGO_WRITE_RE.search(script)
+        cleaned = _MONGO_STRING_LITERAL_RE.sub("''", script)
+        m = _MONGO_METHOD_WRITE_RE.search(cleaned)
         if m is not None:
             return False, f"跟进会话禁止 {exe} 显式写操作（{m.group(0).strip()}）", _DB_GUARD_HINT
+        m_stage = _MONGO_STAGE_WRITE_RE.search(script)
+        if m_stage is not None:
+            return False, f"跟进会话禁止 {exe} 显式写聚合阶段（{m_stage.group(0).strip()}）", _DB_GUARD_HINT
     return True, "放行", ""
 
 

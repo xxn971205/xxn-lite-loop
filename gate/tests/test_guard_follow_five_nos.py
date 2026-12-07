@@ -67,6 +67,8 @@ class TestGuardFollowKubectlHelmContainer(unittest.TestCase):
             "kubectl --help",
             "kubectl help logs",
             "kubectl.exe -n app get pods",
+            "kubectl --profile=none get pods -n app",
+            "kubectl --profile none get pods -n app",
         )
         blocked = (
             ("kubectl apply -f deploy.yaml", "apply"),
@@ -89,6 +91,9 @@ class TestGuardFollowKubectlHelmContainer(unittest.TestCase):
             ("kubectl auth reconcile -f rbac.yaml", "auth reconcile"),
             ("kubectl -n get delete pod/api", "delete"),
             ("kubectl get pods --profile-output=/tmp/cpu.pprof", "--profile-output"),
+            ("kubectl --profile=cpu get pods -n app", "--profile"),
+            ("kubectl --profile cpu get pods -n app", "--profile"),
+            ("kubectl get pods --profile=heap", "--profile"),
             ("kubectl get pods --log-file /tmp/k.log", "--log-file"),
             ("kubectl cluster-info dump --output-directory /tmp/dump", "--output-directory"),
             ("kubectl --unknown-flag val get pods", "val"),
@@ -115,6 +120,7 @@ class TestGuardFollowKubectlHelmContainer(unittest.TestCase):
             "helm plugin list",
             "helm dependency list ./chart",
             "helm template api ./chart -f values.yaml",
+            "helm template api ./chart --dependency-update=false",
             "helm lint ./chart",
             "helm version",
         )
@@ -130,6 +136,8 @@ class TestGuardFollowKubectlHelmContainer(unittest.TestCase):
             ("helm plugin install https://example.com/plugin", "plugin install"),
             ("helm dependency update ./chart", "dependency update"),
             ("helm template api ./chart --output-dir /tmp/rendered", "--output-dir"),
+            ("helm template api ./chart --dependency-update", "--dependency-update"),
+            ("helm template api ./chart --dependency-update=true", "--dependency-update"),
             ("helm push api-0.1.0.tgz oci://registry.example.com", "push"),
             ("helm pull bitnami/nginx", "pull"),
         )
@@ -223,6 +231,9 @@ class TestGuardFollowDatabaseStaticGuard(unittest.TestCase):
             'mysql -u ro_user -e "SELECT (replace(name, \'a\', \'b\')) FROM users LIMIT 5"',
             'psql -h 10.0.0.1 -U ro_user -d app -c "EXPLAIN SELECT * FROM orders WHERE id = 1"',
             'psql -d app -c "WITH s AS (SELECT id FROM orders LIMIT 5) SELECT * FROM s"',
+            'psql -d app -c "COPY (SELECT 1) TO STDOUT WITH (FORMAT CSV)"',
+            'psql -d app -c "COPY (SELECT id, status FROM orders LIMIT 5) TO STDOUT WITH (FORMAT csv, HEADER)"',
+            'psql -d app -c "COPY orders (id, name) TO STDOUT CSV HEADER"',
             'sqlite3 -readonly app.db "SELECT id, status FROM orders WHERE status = \'update\'"',
             'duckdb -csv app.duckdb "SELECT count(*) FROM events"',
             'clickhouse-client -h 10.0.0.2 --query="SELECT count() FROM logs WHERE level = \'ERROR\'"',
@@ -243,6 +254,11 @@ class TestGuardFollowDatabaseStaticGuard(unittest.TestCase):
             ('mysql -u ro_user --tee=/tmp/mysql.log -e "SELECT 1"', "--tee"),
             ('mysql -u ro_user -e"DELETE FROM orders"', "DELETE"),
             ('psql -d app -c "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d"', "DELETE"),
+            ('psql -d app -c "COPY (DELETE FROM orders RETURNING *) TO STDOUT"', "DELETE"),
+            ('psql -d app -c "COPY orders FROM STDIN"', "COPY"),
+            ('psql -d app -c "COPY orders FROM \'/tmp/in.csv\'"', "COPY"),
+            ('psql -d app -c "COPY orders TO \'/tmp/out.csv\'"', "COPY"),
+            ('psql -d app -c "COPY orders TO PROGRAM \'cat > /tmp/x\'"', "COPY"),
             ('psql -d app -c "\\copy orders TO \'/tmp/out.csv\'"', "\\copy"),
             ('psql -d app -o /tmp/out.txt -c "SELECT 1"', "-o"),
             ('sqlite3 app.db "DELETE FROM orders WHERE id = 1"', "DELETE"),
@@ -269,6 +285,7 @@ class TestGuardFollowDatabaseStaticGuard(unittest.TestCase):
             "redis-cli --scan --pattern order:*",
             "redis-cli --cluster check 10.0.0.1:6379",
             'mongosh "mongodb://ro@10.0.0.1/app" --eval "db.orders.findOne({orderNo: \'ORD123\'})"',
+            'mongosh app --eval "db.logs.findOne({msg: \'.drop(table)\'})"',
             'mongo app --eval "db.orders.countDocuments({status: \'delete\'})"',
         )
         blocked = (
@@ -286,6 +303,8 @@ class TestGuardFollowDatabaseStaticGuard(unittest.TestCase):
             ('mongosh app --eval "db.orders.deleteMany({})"', "deleteMany"),
             ('mongosh app --eval "db.orders.drop()"', "drop"),
             ('mongo app --eval "db.orders.aggregate([{$out: \'tmp\'}])"', "$out"),
+            ('mongo app --eval \'db.orders.aggregate([{"$out": "tmp"}])\'', "$out"),
+            ('mongo app --eval \'db.orders.aggregate([{"$merge": {"into": "dst"}}])\'', "$merge"),
         )
         for cmd in allowed:
             with self.subTest(allowed=cmd):
