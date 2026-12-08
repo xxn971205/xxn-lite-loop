@@ -33,6 +33,7 @@ from .forge import format_issue_ref, issue_visible_to_owner, parse_issue_ref
 
 _CHECK_RUN_PASS = frozenset({"success", "neutral", "skipped"})
 _CHECK_RUN_FAIL = frozenset({"failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure"})
+_FREE_PRIVATE_RULES_403_MSG = "upgrade to github pro or make this repository public to enable this feature"
 
 
 @dataclass(frozen=True)
@@ -636,14 +637,14 @@ class GitHubForge:
 
     def _paginate_pages(
         self, endpoint: str, extract_items: Callable[[Any], list[Any] | None], desc: str, *, optional_first_page: bool = False,
-    ) -> tuple[list[Any] | None, bool]:
+    ) -> tuple[list[Any] | None, HttpApiResponse | None]:
         seen, collected, current, secrets = {endpoint.strip("/")}, [], endpoint, self._client._secrets()
         for page_idx in range(1, self._max_pages + 1):
             resp = self._client.request("GET", current)
             if resp.status is None or not (200 <= resp.status < 300):
                 err = classify_http_error("github", resp, secrets=secrets)
                 if optional_first_page and page_idx == 1 and resp.status in (403, 404) and isinstance(err, (ForgeAuthError, ForgeNotFoundError)):
-                    return None, True
+                    return None, resp
                 raise err
             if resp.returncode != 0:
                 raise ForgeNetworkError(redact_secrets(f"github {desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
@@ -656,11 +657,20 @@ class GitHubForge:
                 expected_scheme=self._client.scheme, seen_endpoints=seen,
             )
             if next_ep is None:
-                return collected, False
+                return collected, None
             if page_idx >= self._max_pages:
                 raise ForgeError(f"github {desc} pagination exceeded max_pages={self._max_pages} at {redact_secrets(next_ep, secrets)!r}", code="pagination_limit", retryable=False)
             current = next_ep
-        return collected, False
+        return collected, None
+
+    def _is_free_private_rules_403(self, repo: str, resp: HttpApiResponse | None) -> bool:
+        if resp is None or resp.status != 403 or not isinstance(resp.body_json, Mapping):
+            return False
+        msg = resp.body_json.get("message")
+        if not isinstance(msg, str) or msg.strip().lower().removesuffix(".") != _FREE_PRIVATE_RULES_403_MSG:
+            return False
+        repo_obj, repo_unreadable = self._optional_get_dict(f"repos/{repo}", "repo metadata")
+        return not repo_unreadable and isinstance(repo_obj, Mapping) and repo_obj.get("private") is True
 
     def _optional_get_dict(self, endpoint: str, desc: str) -> tuple[Mapping[str, Any] | None, bool]:
         resp = self._client.request("GET", endpoint)
@@ -697,12 +707,15 @@ class GitHubForge:
                         required_specs.extend(_parse_required_specs_from_protection(emb_prot))
                     else:
                         protection_unverifiable = True
-            rules_list, rules_unreadable = self._paginate_pages(
+            rules_list, rules_err = self._paginate_pages(
                 f"repos/{repo}/rules/branches/{enc_base}",
                 lambda body: body if isinstance(body, list) else None, "branch rules", optional_first_page=True,
             )
-            if rules_unreadable or rules_list is None:
-                protection_unverifiable = True
+            if rules_err is not None or rules_list is None:
+                if branch_protected is False and self._is_free_private_rules_403(repo, rules_err):
+                    rules_empty = True
+                else:
+                    protection_unverifiable = True
             else:
                 rules_empty = len(rules_list) == 0
                 required_specs.extend(_parse_required_specs_from_rules(rules_list))
