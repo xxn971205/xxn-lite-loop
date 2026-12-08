@@ -1714,14 +1714,15 @@ def _check_capacity(states,out,config,step,issue_filter=None):
         if opens[name] and counts[name]+len(opens[name])>limit:
             _fail("I1",step,f"开会话动作将超过 {key}={limit}")
 
-def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None):
+def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None,
+                     write_log_entries=None,disk_intents=None,now=None):
     cfg=_load_config(store,config)
-    intents=_load_disk_intents(home)
-    entries=_write_log_entries(home)
+    intents=_load_disk_intents(home) if disk_intents is None else disk_intents
+    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     all_states={}
     for ref,issue in _issues(store,owner):
         inflight_cids,inflight_briefs,_,tampered_cids=_evaluate_trusted_inflight_with_tamper(
-            ref,issue,owner,intents,cfg,write_log_entries=entries,allow_unlogged_duplicates=True,
+            ref,issue,owner,intents,cfg,now,write_log_entries=entries,allow_unlogged_duplicates=True,
         )
         st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries,allow_unlogged_duplicates=True)
         st.inflight_briefs=inflight_briefs
@@ -1821,8 +1822,8 @@ _GLOBAL_VALUE_OPTIONS = {
 # Maintain these options independently. Do not import from src/.
 _CLI_VALUE_OPTIONS = {
     "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--brief",
-    "--cap", "--capabilities", "--comment", "--companion-out", "--design-file",
-    "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--file", "--finalized",
+    "--cap", "--capabilities", "--chat-id", "--comment", "--companion-out", "--design-file",
+    "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--expected-sha256", "--file", "--finalized",
     "--format", "--group", "--issue", "--key", "--loop-repo", "--max-chars", "--obs-id",
     "--observed-at", "--origin", "--out", "--out-body", "--out-companion", "--out-dir",
     "--plan", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
@@ -1833,7 +1834,7 @@ _CLI_VALUE_OPTIONS = {
 _HELP_OPTIONS = {"-h", "--help"}
 _UNCONDITIONAL_READONLY_SUBCMDS = {
     "next", "status", "guard", "where", "doctor", "reconcile", "config", "help",
-    "design-check", "design-convert", "design-split", "template", "follow",
+    "design-check", "design-convert", "design-split", "template",
 }
 
 
@@ -1885,6 +1886,8 @@ def _is_readonly_cli_invocation(argv):
     action, flags = _cli_action_and_flags(rest)
     if flags & _HELP_OPTIONS:
         return True
+    if command == "follow":
+        return action != "send"
     if command == "retro":
         return action in {None, "metrics", "validate", "redact"} or (
             action == "apply" and "--dry-run" in flags
@@ -2085,6 +2088,8 @@ def _comment_semantic_hash(comment):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 def _parse_iso_datetime(value):
+    if isinstance(value,datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
     if not isinstance(value,str) or not value.strip():
         return None
     raw=value.strip()
@@ -2169,7 +2174,9 @@ def _is_valid_inflight_intent(intent,issue_ref,issue_dict,owner,config=None,now=
     created_dt=_parse_iso_datetime(intent.get("created_at"))
     if created_dt is None:
         return False
-    now_dt=now or datetime.now(timezone.utc)
+    now_dt=datetime.now(timezone.utc) if now is None else _parse_iso_datetime(now)
+    if now_dt is None:
+        raise ValueError("now must be an ISO 8601 timestamp or datetime")
     ttl=(config or {}).get("receipt_resume_grace_seconds",300)
     try:
         ttl_s=float(ttl)
@@ -2668,7 +2675,7 @@ def _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,
     return any(isinstance(m.get("planned_keys"),list) and all(key in m["planned_keys"] for key in keys)
                for m in pre_matched)
 
-def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None):
+def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None,disk_intents=None):
     command, rest = _extract_subcmd(argv)
     record_kind = _cli_action_and_flags(rest)[0] if command == "record" else None
     for arg in argv:
@@ -2705,7 +2712,8 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         written_keys={r.get("key") for r in written_list if isinstance(r,dict)}
         payload_i5=_parse_stdout_json(result)
         pre_intents=_normalize_intents(result.get("pre_intents")) if isinstance(result,dict) else []
-        disk_intents=_load_disk_intents(home)
+        if disk_intents is None:
+            disk_intents=_load_disk_intents(home)
         for ref,issue in _issues(store,owner):
             if not _same_path_value(ref,context["issue_ref"],context["windows"]): continue
             state=_Issue(ref,issue,owner,write_log_entries=entries)
@@ -3410,17 +3418,18 @@ def _reconciliation_mismatches(state,entries,*,allow_inflight=False,intents=None
                 mismatches.append((cid,"平台评论缺少合法 loop:v1 载荷或作者不符"))
     return mismatches
 
-def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=None,write_log_entries=None):
+def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=None,
+                          write_log_entries=None,disk_intents=None,now=None):
     command, _ = _extract_subcmd(argv)
     if command not in {"merge","close","patrol"}: return
     entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
-    intents=_load_disk_intents(home) if command=="patrol" else []
+    intents=(_load_disk_intents(home) if disk_intents is None else disk_intents) if command=="patrol" else []
     if not entries and not intents: return
     cfg=_load_config(store,config)
     allow_inflight=(command=="patrol")
     selected=_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action"))
     states={ref:_Issue(ref,issue,owner,write_log_entries=entries) for ref,issue in _issues(store,owner,selected)}
-    mismatched={ref:_reconciliation_mismatches(state,entries,allow_inflight=allow_inflight,intents=intents,config=cfg) for ref,state in states.items()}
+    mismatched={ref:_reconciliation_mismatches(state,entries,allow_inflight=allow_inflight,intents=intents,config=cfg,now=now) for ref,state in states.items()}
     mismatched={ref:issues for ref,issues in mismatched.items() if issues}
     if not mismatched: return
     if command=="merge":
@@ -3451,7 +3460,8 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
             if not existing and not reported:
                 _fail("I1",step,f"{ref} 写入日志对账不符，巡检未报告：{problems}")
 
-def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None):
+def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None,
+                             write_log_entries=None):
     command, rest = _extract_subcmd(argv)
     rc=result.get("rc",result.get("returncode")) if isinstance(result,dict) else getattr(result,"returncode",None)
     _check_command_keys(argv,step)
@@ -3494,7 +3504,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
             if command in {"receipt","ruling"} and context.get("unit") not in {"1","2"}:
                 _fail("I5",step,"只有阶段 1、2 的回执可修改需求正文")
 
-    entries=_write_log_entries(home)
+    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     resolved_items=[]
     written_cids=set()
     for item in records:
@@ -3620,22 +3630,65 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                 else:
                     _fail("I5",step,f"rc={rc} 裁决不允许写出记录类型 {kind}")
 
-def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=None):
+def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entries):
+    git_delta=isinstance(result,dict) and (result.get("git_changed") or (
+        "pre_prs" in result and "post_prs" in result and result["pre_prs"]!=result["post_prs"]
+    ))
+    if _reported_mutations(result) or git_delta or (isinstance(result,dict) and result.get("log_delta")):
+        _fail("I5",step,"群发送命令产生了 Git 或写入日志变更")
+    if rc!=0:
+        return
+    context=_path_context(home,cwd)
+    if not context or context["role"] not in {"跟进","搭档"}:
+        _fail("I5",step,"群发送必须从跟进或搭档目录执行")
+    if context["role"]=="搭档":
+        return
+    ref=_arg_value(argv,"--issue")
+    windows=context["windows"]
+    if not _same_path_value(context["issue_ref"],ref,windows):
+        _fail("I5",step,"群发送的需求与跟进单元目录不符")
+    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+    for issue_ref,issue in _issues(store,owner):
+        if not _same_path_value(issue_ref,ref,windows):
+            continue
+        state=_Issue(issue_ref,issue,owner,write_log_entries=entries)
+        session=state.session_for("跟进",context["attempt"])
+        if session is None:
+            break
+        if session.stop:
+            _fail("I4",step,f"{issue_ref}:{session.key} 已停止，不能发送群消息")
+        workdir=session.brief.get("workdir")
+        _check_workdirs(home,workdir,issue_ref,session.unit,session.attempt,step)
+        if not any((repo is None or _same_path_value(repo,context["repo"],windows)) and
+                   _relative_path(root,cwd) is not None for repo,root in _workdir_candidates(workdir)):
+            _fail("I5",step,"实际工作目录不在跟进简报的 workdir 中")
+        return
+    _fail("I5",step,"该跟进目录没有对应的简报")
+
+
+def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=None,
+                      write_log_entries=None,disk_intents=None,now=None):
     """Audit command effects and the independent history, including rejected writes."""
     rc = result.get("rc", result.get("returncode")) if isinstance(result, dict) else getattr(result, "returncode", None)
     args = list(argv)
+    command, rest = _extract_subcmd(args)
     readonly=_is_readonly_cli_invocation(args)
+    if not readonly and command=="follow" and _cli_action_and_flags(rest)[0]=="send":
+        _check_follow_send(store,home,owner,args,cwd,result,rc,step,write_log_entries)
+        return
     if not readonly and rc in {3, 4}:
-        _check_interrupted_write(store, home, owner, args, cwd, result, step, config=config)
+        _check_interrupted_write(store,home,owner,args,cwd,result,step,config=config,
+                                 write_log_entries=write_log_entries)
         return
     if rc != 0 or readonly:
-        if _reported_mutations(result) or (isinstance(result,dict) and bool(result.get("log_delta"))):
+        if _reported_mutations(result) or (isinstance(result,dict) and
+                (result.get("log_delta") or readonly and result.get("git_changed"))):
             _fail("I5",step,"只读或失败命令产生了记录、正文或写入日志变更")
         if not readonly:
-            _check_reconciliation(store,home,owner,args,result,_result_records(result),step,config=config)
+            _check_reconciliation(store,home,owner,args,result,_result_records(result),step,config=config,
+                                  write_log_entries=write_log_entries,disk_intents=disk_intents,now=now)
         return
-    entries=_write_log_entries(home)
-    command, rest = _extract_subcmd(args)
+    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     if command=="stop" and isinstance(result,dict):
         payload=result
         if isinstance(result.get("stdout"),str):
@@ -3663,7 +3716,8 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                         (isinstance(part.get("record"),dict) and part["record"].get("kind")=="problem")):
                     _fail("I5",step,"重放已有确认不得新增问题或其他记录")
     records = _result_records(result)
-    _check_reconciliation(store,home,owner,args,result,records,step,config=config,write_log_entries=entries)
+    _check_reconciliation(store,home,owner,args,result,records,step,config=config,
+                          write_log_entries=entries,disk_intents=disk_intents,now=now)
     for item in records:
         state, rec = _record_state(store, owner, item, args, write_log_entries=entries)
         if not state or rec.get("kind") != "brief" or "_id" not in rec:
@@ -3677,7 +3731,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                 _check_command_keys(shlex.split(command), step)
             except ValueError:
                 _fail("I6", step, f"简报里的命令无法解析: {command!r}")
-    _check_i5(store, home, owner, args, cwd, result, records, step, write_log_entries=entries)
+    _check_i5(store,home,owner,args,cwd,result,records,step,write_log_entries=entries,disk_intents=disk_intents)
     _check_stopped_host(store, owner, args, records, step, write_log_entries=entries)
     _check_i3(store, owner, args, records, step, write_log_entries=entries)
     _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries)
