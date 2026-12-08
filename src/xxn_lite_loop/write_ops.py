@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from .forge import (
     ForgeAuthorMismatchError,
     ForgeError,
     now_iso,
+    parse_issue_ref,
 )
 from .ledger_sync import (
     _persist_synced_view_digest,
@@ -48,6 +50,7 @@ from .pr_hydration import MergePendingStore
 from .paths import (
     WorkdirContext,
     is_cwd_within_brief_workdir,
+    is_cwd_within_exact_loop_home,
     is_path_within_session_root,
     parse_loop_workdir,
     resolve_ctx_unit_against_briefs,
@@ -94,6 +97,7 @@ __all__ = [
     "_require_workdir_ctx",
     "_resolve_fallback_dir",
     "_resolve_fq_record",
+    "_resolve_partner_confirm_by",
     "_resolve_pending_store",
     "_resolve_write_log",
     "_sync_labels_and_ledger",
@@ -132,6 +136,51 @@ def _require_workdir_ctx(cwd: str) -> WorkdirContext:
         if not ok:
             raise ValidationError(reason)
     return ctx
+
+
+def _normalize_drill_repo(raw: str) -> str | None:
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or "#" in raw or "\\" in raw or "/" not in raw:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    segs = raw.split("/")
+    return raw if len(segs) >= 2 and all(seg and seg not in {".", ".."} for seg in segs) else None
+
+
+def _resolve_partner_confirm_by(
+    cwd: str,
+    issue_ref: str,
+    *,
+    issue: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve partner confirm `by` via two-factor `XXN_LOOP_DRILL_SCOPE` (`<canonical_loop_home>|<repo>`)."""
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    raw_scope = env_map.get("XXN_LOOP_DRILL_SCOPE")
+    if not isinstance(raw_scope, str) or raw_scope.count("|") != 1:
+        return "用户"
+    scope_home_raw, scope_repo_raw = raw_scope.split("|")
+
+    scope_repo = _normalize_drill_repo(scope_repo_raw)
+    if scope_repo is None or not isinstance(issue_ref, str) or not issue_ref or issue_ref != issue_ref.strip():
+        return "用户"
+    try:
+        issue_repo_raw, issue_num = parse_issue_ref(canonicalize_issue_ref(issue_ref))
+    except ValueError:
+        return "用户"
+    if issue_num < 1 or _normalize_drill_repo(issue_repo_raw) != scope_repo:
+        return "用户"
+    if isinstance(issue, Mapping):
+        resolved_repo = issue.get("repo")
+        if resolved_repo is not None and (
+            not isinstance(resolved_repo, str) or _normalize_drill_repo(resolved_repo) != scope_repo
+        ):
+            return "用户"
+    return (
+        "模拟用户"
+        if is_cwd_within_exact_loop_home(cwd, scope_home_raw, env=env_map, required_role="搭档")
+        else "用户"
+    )
 
 
 def _resolve_fallback_dir(
@@ -246,7 +295,7 @@ def record_entry(
     # Resolve `by` strictly from workdir role (5.1 I5)
     if kind == "confirm":
         if ctx.role == "搭档":
-            rec["by"] = "模拟用户" if config.get("drill") else "用户"
+            rec["by"] = _resolve_partner_confirm_by(cwd, issue_ref, issue=issue)
         elif ctx.role == "调度" and allow_auto_pref:
             rec["by"] = "偏好"
         else:
