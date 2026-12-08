@@ -1,0 +1,106 @@
+schema_version: 1
+playbook_id: issue11-phase2-frozen-v1
+
+trigger_keys:
+  - "ask:承接:*"
+  - "ask:需求设计:*"
+  - "ask:测试期望:*"
+  - "ask:确认开工:*"
+  - "ask:入口:*"
+  - "ask:合并进基线:*"
+  - "ask:合并主分支:*"
+  - "ask:待您裁决:*"
+  - "ask:改计划:*"
+  - "ask:改设计:*"
+  - "ask:验证未过:*"
+  - "ask:回执提问:*"
+  - "ask:降档:*"
+
+sensitive_terms:
+  - "内部客户名"
+
+e5_logical_keys:
+  - "E5-1"
+  - "E5-2"
+  - "E5-3a"
+  - "E5-3b"
+  - "E5-4"
+  - "E5-5"
+
+demands:
+  R1:
+    title: "门店盘点报表导出"
+    tier: "定型"
+    stages: "1,2,3.1,3.2,4,5"
+    group_alias: "group-R1"
+    accept_intake: true
+    follow_enabled: true
+    injections: "E1,E3,E5"
+    merge_gate_switch: "off_then_on"
+    stage4_defect: true
+  R2:
+    title: "盘点页文档同步"
+    tier: "直行"
+    stages: "1,3.1,4,5"
+    group_alias: "group-R2"
+    accept_intake: true
+    follow_enabled: false
+    injections: "E2,E6"
+    stage4_doc_pr: "docs/test-env.md"
+    stage5_sim_user_main_merge: true
+  R3:
+    title: "盘点权限分级控制"
+    tier: "定型"
+    stages: "1,2,3.1,4,5"
+    group_alias: "group-R3"
+    accept_intake: true
+    follow_enabled: false
+    injections: "E4"
+    review_limit: 2
+    missing_te_then_recover: true
+    pause_resume: true
+  R4:
+    title: "临时清仓脚本评估"
+    tier: "定型"
+    stages: "1"
+    group_alias: "group-R4"
+    accept_intake: false
+    close_result: "放弃"
+
+fault_injections:
+  E1:
+    role: "R1"
+    target_unit: "3.1"
+    description: "Two consecutive session crashes: attempt 1 restarts on same branch, attempt 2 triggers ruling then rework"
+  E2:
+    role: "R2"
+    bell_reminder_minutes: 15
+    advance_minutes: 16
+    description: "After receipt completion without scheduler nudge, patrol detects bell_reminder(to=调度) after 15m"
+  E3:
+    role: "R1"
+    description: "Out-of-band label and ledger tamper detected by patrol, frozen by sync, recovered via compliant void without voiding ledger"
+  E4:
+    role: "R3"
+    description: "Guard blocks auto-close keywords on git commit and gh pr create (or glab mr create for GitLab profile)"
+  E5:
+    role: "R1"
+    description: "Five-branch follow flow with dynamic om_* mapping, read-only probes, controlled follow send, and cursor isolation"
+  E6:
+    role: "R2"
+    context_pct_threshold: 30
+    description: "Dynamic preferences context_pct=30 triggers patrol handover and same-branch restart"
+  E7:
+    role: "GLOBAL"
+    description: "Guard allows forge CLI commands outside loop_home"
+
+retro_review:
+  require_all_four_root_causes: true
+  require_three_destinations: true
+  require_why_not_hardened_for_docs: true
+  negative_redact_probe_term: "内部客户名"
+
+help_checkpoints:
+  - "waiting_user"
+  - "blocked"
+  - "running"
