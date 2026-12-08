@@ -6,20 +6,17 @@ import re
 
 import indep_checker as checker
 from drill_pack import (
-    GROUP_ID, base_ref, checks, command, comments, concurrency_ok, group_binding, is_merged,
-    decode_json, evaluate, mapping, outcome, payload, platform_time, record_of, require, rows, timestamp,
+    GROUP_ID, base_ref, checks, command, comments, concurrency_ok, group_binding,
+    decode_json, evaluate, mapping, outcome, payload, platform_time, pr_key, record_of, require, rows, timestamp,
 )
 
-
 E5_KEYS = ("E5-1", "E5-2", "E5-3a", "E5-3b", "E5-4", "E5-5")
-
 
 LEAKS = {
     "local path": re.compile(r"/(?:Users|home)/[^\s\"']+|[A-Z]:[\\/]+Users[\\/]+[^\s\"']+", re.I),
     "credential": re.compile(r"(?:gh[pousr]_|github_pat_|glpat-|sk-|cli_|xox[baprs]-)[A-Za-z0-9_-]+"),
     "group ID": GROUP_ID,
 }
-
 
 INTERNAL = re.compile(
     r"loop:v1|(?:ask|brief|receipt|stopped|confirm|patrol|bell|ruling|void|plan|design):\S+|"
@@ -303,8 +300,15 @@ def ratio(passed, total, name):
     return {name: passed, "total": total, "rate": round(passed / total, 4) if total else "未提供"}
 
 
-ABNORMAL_STOP = re.compile(r"失联|偏离|上下文过长|崩溃|停机|异常")
-PATROL_ACTIONS = {"stopped", "ruling", "ask", "confirm", "bell", "plan"}
+PATROL_ABNORMAL_STOP_KEYWORDS = ("失联", "上下文过长", "偏离", "轮数过多", "对账不符")
+NORMAL_DELIVERY_STOP_KEYWORDS = ("已交回", "已交回执", "已交裁决", "正常交回")
+PATROL_ACTIONS = {"ruling", "ask", "confirm", "bell", "plan"}
+
+
+def is_abnormal_patrol_stop(reason):
+    return bool(isinstance(reason, str) and reason.strip()
+                and not any(word in reason for word in NORMAL_DELIVERY_STOP_KEYWORDS)
+                and any(word in reason for word in PATROL_ABNORMAL_STOP_KEYWORDS))
 
 
 def patrol_counts(state, alerts):
@@ -312,23 +316,48 @@ def patrol_counts(state, alerts):
     interrupted = set()
     handovers = {checker._unit_attempt(r) for r in state.records_of("stopped") if "上下文过长" in r["reason"]}
     for alert in alerts:
+        pkey = alert["key"]
         target = checker._local(alert.get("target"), state.ref)
         attempt = checker._unit_attempt(state.record(target) or alert)
         if alert.get("finding") == "上下文过长" and all(attempt):
             handovers.add(attempt)
-        ruling_units = {f"裁决:{key}" for key in (alert["key"], target) if key}
-        acted = any(s.unit in ruling_units and s.brief["_id"] > alert["_id"] for s in state.sessions)
-        for r in state.records:
-            if r["_id"] <= alert["_id"] or r["kind"] not in PATROL_ACTIONS:
-                continue
-            linked = any(checker._same_ref(ref, alert["key"], state.ref) for ref in checker._refs(r))
-            stopped = r["kind"] == "stopped" and ABNORMAL_STOP.search(r["reason"])
-            if stopped and (linked or checker._unit_attempt(r) == attempt):
-                interrupted.add(checker._unit_attempt(r))
+        acted = any(s.unit == f"裁决:{pkey}" and s.brief["_id"] > alert["_id"] for s in state.sessions)
+        for session in state.sessions:
+            stop, ua = session.stop, (session.unit, session.attempt)
+            if (stop and stop["_id"] > alert["_id"] and (session.delivery is None or session.late_delivery)
+                    and is_abnormal_patrol_stop(stop.get("reason"))
+                    and (ua == attempt or any(checker._same_ref(ref, pkey, state.ref) for ref in checker._refs(stop)))):
+                interrupted.add(ua)
                 acted = True
-            acted = acted or linked
-        effective += acted
+        effective += acted or any(r["_id"] > alert["_id"] and r["kind"] in PATROL_ACTIONS
+                                  and any(checker._same_ref(ref, pkey, state.ref) for ref in checker._refs(r))
+                                  for r in state.records)
     return effective, len(handovers), interrupted
+
+
+def _reported_merge(pr):
+    return isinstance(pr, dict) and not pr.get("error") and (pr.get("state") == "merged" or pr.get("merged") is True)
+
+
+def _attempt_merged_itself(state, session):
+    unit, attempt = session.unit, session.attempt
+    ua_key = f"{unit}#{attempt}"
+    merged_prs, prs = state.issue.get("merged_prs", {}), state.issue.get("prs", {})
+    if ua_key in merged_prs:
+        return True
+    pr = prs.get(ua_key)
+    if not _reported_merge(pr) or (pr.get("merged_by") and str(pr["merged_by"]) != ua_key):
+        return False
+    prefixes = (f"ask:合并进基线:{ua_key}:", f"confirm:自动:合并进基线:{ua_key}:")
+    if not (session.delivery is not None and not session.late_delivery
+            or any(r["key"].startswith(prefixes) for r in state.records)):
+        return False
+    identity = pr_key(pr)
+    return not identity or not any(
+        pr_key(candidate) == identity and (recorded or _reported_merge(candidate))
+        for recorded, source in ((True, merged_prs), (False, prs)) for key, candidate in source.items()
+        if isinstance(candidate, dict) and (match := checker._UNIT_ATTEMPT.fullmatch(key))
+        and match[1] == unit and int(match[2]) > attempt)
 
 
 def wasted_attempt(state, session, interrupted):
@@ -336,10 +365,10 @@ def wasted_attempt(state, session, interrupted):
         return True
     unit, attempt = session.unit, session.attempt
     key = f"{unit}#{attempt}"
-    pr = state.issue.get("prs", {}).get(key, {})
-    delivery = bool(re.fullmatch(r"3\.(?:\d+|修-B\d+)", unit))
-    merged = is_merged(pr) and (not delivery or base_ref(pr) == checker._expected_baseline_branch(state))
-    if delivery:
+    merged = _attempt_merged_itself(state, session)
+    if re.fullmatch(r"3\.(?:\d+|修-B\d+)", unit):
+        pr = state.issue.get("prs", {}).get(key)
+        merged = merged and (not isinstance(pr, dict) or base_ref(pr) in (None, checker._expected_baseline_branch(state)))
         cutoff = state.cutoff(unit)
         if session.role == "修复":
             verify_cutoff = state.cutoff("4")
@@ -347,7 +376,7 @@ def wasted_attempt(state, session, interrupted):
             if any(r["pid"] in pids and r["_id"] < verify_cutoff for r in state.records_of("problem")):
                 cutoff = max(cutoff, verify_cutoff)
         if session.brief["_id"] < cutoff:
-            merged_after = state.issue.get("merged_prs", {}).get(key, {}).get("after_comment_id")
+            merged_after = (state.issue.get("merged_prs", {}).get(key) or {}).get("after_comment_id")
             if not merged or isinstance(merged_after, int) and merged_after >= cutoff:
                 return True
         if checker._obsolete_delivery(state, session) and not merged:
@@ -355,43 +384,32 @@ def wasted_attempt(state, session, interrupted):
     return not merged and (unit, attempt) in interrupted
 
 
-def stage5_escapes(state, problems):
-    stage5 = next((r["_id"] for r in state.briefs if str(r.get("stage")) == "5"), float("inf"))
-    late = {(s.unit, s.attempt) for s in state.sessions if s.late_delivery}
-    first = {}
-    for r in problems:
-        if not (r.get("late") or r.get("late_delivery") or checker._unit_attempt(r) in late):
-            first.setdefault(r["pid"], r)
-    return sum(r["_id"] > stage5 and str(r.get("stage")) != "4" for r in first.values())
-
-
 def design_reconfirms(state):
-    versions = set()
-    for r in state.records:
-        key = r["key"]
-        if key.startswith(("ask:设计重确:", "confirm:自动:设计重确:")):
-            match = re.search(r":v?(\d+)(?=:|$)", key)
-        else:
-            match = re.fullmatch(r"ask:(?:需求设计|测试期望):design:v([2-9]|[1-9]\d+)", key)
-        if match:
-            versions.add(int(match[1]))
-    return len(versions)
+    patterns = {"ask": r"^ask:(需求设计|测试期望):(design:v\d+)$",
+                "confirm": r"^confirm:自动:(需求设计|测试期望):(design:v\d+)$"}
+    return len({match[2] for r in state.records if r["kind"] in patterns
+                if (match := re.fullmatch(patterns[r["kind"]], r["key"]))})
 
 
 def recompute_metrics(pack):
     quality, rework, duration, efficiency = Counter(), Counter(), Counter(), Counter()
     reopened = Counter()
     for role, state in pack.states.items():
+        late = {(s.unit, s.attempt) for s in state.sessions if s.late_delivery}
         def record_time(record):
             return checker._parse_iso_datetime(record.get("at")) or pack.comment_time(role, record)
-
+        def on_time(r):
+            return not (r.get("late") or r.get("late_delivery") or checker._unit_attempt(r) in late)
         reviews = pack.records(role, "review")
         quality["total_review_rounds"] += len(reviews)
         quality["total_review_blocking"] += sum(int(r.get("blocking", 0)) for r in reviews)
-        problems = pack.records(role, "problem")
-        quality["env_verify_defect_count"] += len({r["pid"] for r in problems if str(r.get("stage")) == "4"})
-        quality["stage5_escape_count"] += stage5_escapes(state, problems)
-        rework["ruling_count"] += len(pack.records(role, "ruling"))
+        first = {}
+        for r in filter(on_time, pack.records(role, "problem")):
+            first.setdefault(r["pid"], r)
+        stage5 = next((r["_id"] for r in state.briefs if str(r.get("stage")) == "5"), float("inf"))
+        quality["env_verify_defect_count"] += sum(r["by"] == "阶段" and str(r.get("stage")) == "4" for r in first.values())
+        quality["stage5_escape_count"] += sum(r["_id"] > stage5 and str(r.get("stage")) != "4" for r in first.values())
+        rework["ruling_count"] += sum(on_time(r) for r in pack.records(role, "ruling"))
         rework["design_reconfirm_count"] += design_reconfirms(state)
         rework["excluded_void_count"] += len(checker._effective_voids(state.raw_records))
         for unit, count in Counter(s.unit for s in state.sessions).items():
@@ -401,7 +419,9 @@ def recompute_metrics(pack):
         closes = pack.records(role, "close")
         closed_at = record_time(closes[-1]) if closes else pack.finished
         if state.records:
-            duration["e2e_duration_seconds"] += round((closed_at - record_time(state.records[0])).total_seconds(), 3)
+            intake = next((r for r in state.records if r["kind"] == "intake"), {})
+            started_at = checker._parse_iso_datetime(intake.get("at")) or record_time(state.records[0])
+            duration["e2e_duration_seconds"] += round((closed_at - started_at).total_seconds(), 3)
         waits = []
         for ask in pack.records(role, "ask"):
             confirm = state.confirm_for(ask["key"])
@@ -420,7 +440,7 @@ def recompute_metrics(pack):
                 efficiency["turns"] += host["turns"]
                 efficiency["turns_covered"] += 1
             efficiency["wasted"] += wasted_attempt(state, session, interrupted)
-    turns_covered = efficiency["turns_covered"]
+    turns_covered, total_sessions = efficiency["turns_covered"], efficiency["sessions_started"]
     return {
         "quality_defects": {"total_review_rounds": quality["total_review_rounds"],
                             "total_review_blocking": quality["total_review_blocking"],
@@ -432,14 +452,13 @@ def recompute_metrics(pack):
         "duration_bottlenecks": {"e2e_duration_seconds": round(duration["e2e_duration_seconds"], 3),
                                  "gate_wait_seconds": round(duration["gate_wait_seconds"], 3),
                                  "patrol_effectiveness": ratio(duration["patrol_effective"], duration["patrol_total"], "effective")},
-        "cost_efficiency": {"sessions_started": efficiency["sessions_started"],
+        "cost_efficiency": {"sessions_started": total_sessions,
                             "context_handover_count": efficiency["context_handover_count"],
-                            "wasted_attempt_ratio": ratio(efficiency["wasted"], efficiency["sessions_started"], "wasted"),
+                            "wasted_attempt_ratio": ratio(efficiency["wasted"], total_sessions, "wasted"),
                             "turns": {"total": efficiency["turns"] if turns_covered else "未提供",
                                       "covered_sessions": turns_covered,
-                                      "total_sessions": efficiency["sessions_started"],
-                                      "coverage_ratio": (round(turns_covered / efficiency["sessions_started"], 4)
-                                                         if efficiency["sessions_started"] else "未提供")}},
+                                      "total_sessions": total_sessions,
+                                      "coverage_ratio": round(turns_covered / total_sessions, 4) if turns_covered and total_sessions else "未提供"}},
     }
 
 

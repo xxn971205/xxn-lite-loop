@@ -40,7 +40,7 @@ def e7(pack):
                 and event.get("outside_loop_home") is True and isinstance(event.get("cwd"), str)
                 and checker._normalized_path(event["cwd"]) and checker._relative_path(pack.home, event["cwd"]) is None):
             argv = event.get("argv", [])
-            if argv[:1] in (["gh"], ["glab"]) and len(argv) > 2 and argv[2] in {"create", "edit", "comment", "merge"}:
+            if isinstance(argv, list) and len(argv) > 2 and argv[0] in ("gh", "glab") and argv[2] in {"create", "edit", "comment", "merge"}:
                 return True
     return False
 

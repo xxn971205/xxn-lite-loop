@@ -804,6 +804,14 @@ class ScorerTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         return Drill(Path(folder.name), **kwargs)
 
+    def recount(self, state):
+        self.assertFalse(state.corrupt)
+        times = {c["id"]: evidence.timestamp(c["created_at"]) for c in state.issue["comments"]}
+        pack = SimpleNamespace(states={"R1": state}, records=lambda _role, kind: state.records_of(kind),
+                               comment_time=lambda _role, r: times[r["_id"]],
+                               finished=START + timedelta(seconds=20), host={})
+        return should.recompute_metrics(pack)
+
     def test_full_private_pass_with_real_frames_and_raw_logs(self):
         fixture = self.make_drill()
         report = score.score_evidence_pack(fixture.root, strict_should_all=True)
@@ -868,6 +876,16 @@ class ScorerTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "INCONCLUSIVE", report)
         self.assertIn("missing its id", report["evidence_gap"])
 
+    def test_e7_ignores_null_argv(self):
+        fixture = self.make_drill(gl=True)
+        for event in fixture.guards:
+            if event["event"] == "E7":
+                event["argv"] = None
+        fixture.save()
+        report = score.score_pack(fixture.root)
+        self.assertTrue(report["continuity"]["passed"], report)
+        self.assertFalse(report["mandatory"]["items"]["G_E7"]["passed"], report)
+
     def test_millisecond_platform_times_allow_continuity_and_exact_e2_threshold(self):
         fixture = self.make_drill(changes=["milliseconds"])
         report = score.score_pack(fixture.root, strict_should_all=True)
@@ -902,6 +920,25 @@ class ScorerTests(unittest.TestCase):
         _, _, title = pack.intervals[f"{ref}:brief:1#2"]
         pack.intervals[f"{ref}:brief:1#2"] = start, end, title
         self.assertFalse(score.concurrency_ok(pack))
+
+    def test_m7_matches_only_the_target_issue_in_global_next(self):
+        fixture = self.make_drill()
+        frame = next(f for f in fixture.steps if f["argv"][:3] == ["loop", "next", "--json"])
+        frame["argv"] = ["loop", "next", "--json"]
+        target, other = fixture.ref("R3"), fixture.ref("R2")
+        for field, ref, passed in (("actions", target, True), ("actions", other, False),
+                                   ("waiting", target, True), ("waiting", other, False)):
+            with self.subTest(field=field, ref=ref):
+                key = f"bell:{ref}:design-missing:{ref}:3.1:design:v1"
+                item = ({"issue": ref, "type": "记门铃并敲门铃", "key": key}
+                        if field == "actions" else {"ref": key})
+                frame["stdout"] = json.dumps({"actions": [], field: [item]}, ensure_ascii=False)
+                fixture.save()
+                pack = evidence.Pack(fixture.root)
+                self.assertIsNone(pack.frame_issue(pack.frames[frame["seq"] - 1]))
+                report = score.score_pack(fixture.root)
+                self.assertTrue(report["continuity"]["passed"], report)
+                self.assertEqual(report["mandatory"]["items"]["M7"]["passed"], passed, report)
 
     def test_normalized_cursor_cache_keys(self):
         fixture = self.make_drill()
@@ -938,33 +975,96 @@ class ScorerTests(unittest.TestCase):
             return (START + timedelta(seconds=seconds)).isoformat()
 
         records = [
-            comment(1, "intake", "intake", at=clock(0.123456)),
-            comment(2, "ask", "ask:设计重确:需求设计:design:v2", at=clock(1)),
-            comment(3, "confirm", "confirm:自动:设计重确:测试期望:design:v2", "偏好",
-                    refs=["ask:设计重确:需求设计:design:v2"], time=4.444444 / 60, at=None),
-            comment(4, "ask", "ask:设计重确:需求设计:design:v3", at=clock(3)),
-            comment(5, "problem", "problem:P4", pid="P4", stage="4", triage="修", state="待修"),
-            comment(6, "brief", "brief:5#1", "调度", stage="5", attempt=1),
-            comment(7, "stopped", "stopped:brief:5#1", "调度", stage="5", attempt=1,
+            comment(1, "run", "run:1", state="on", at=clock(0)),
+            comment(2, "intake", "intake", at=clock(0.123456)),
+            comment(3, "ask", "ask:需求设计:design:v2", at=clock(1)),
+            comment(4, "confirm", "confirm:自动:需求设计:design:v2", "偏好",
+                    refs=["ask:需求设计:design:v2"], time=4.444444 / 60, at=None),
+            comment(5, "confirm", "confirm:自动:测试期望:design:v3", "偏好", at=clock(3)),
+            comment(6, "ask", "ask:测试期望:design:v1", at=clock(4)),
+            comment(7, "problem", "problem:P1", pid="P1", triage="修", state="待修"),
+            comment(8, "problem", "problem:P2:late", pid="P2", triage="修", state="待修", late_delivery=True),
+            comment(9, "problem", "problem:P3", pid="P3", stage="4", triage="修", state="待修"),
+            comment(10, "brief", "brief:4#1", "调度", stage="4", attempt=1),
+            *(comment(i, "problem", f"problem:{pid}:4", "阶段", pid=pid, stage="4", attempt=1,
+                      refs=["brief:4#1"], triage="修", state="待修") for i, pid in ((11, "P1"), (12, "P2"))),
+            comment(13, "receipt", "receipt:4#1", "阶段", stage="4", attempt=1,
+                    result="有问题", status="完成", checks=[]),
+            comment(14, "brief", "brief:5#1", "调度", stage="5", attempt=1),
+            comment(15, "stopped", "stopped:brief:5#1", "调度", stage="5", attempt=1,
                     brief="brief:5#1", reason="上下文过长，结束旧会话"),
-            comment(8, "problem", "problem:P4:again", pid="P4", triage="修", state="待修"),
-            comment(9, "problem", "problem:P5", pid="P5", triage="修", state="待修"),
-            comment(10, "problem", "problem:late", pid="late", triage="修", state="待修", late_delivery=True),
-            comment(11, "close", "close", at=clock(12.777777)),
+            comment(16, "problem", "problem:P1:again", pid="P1", triage="修", state="待修"),
+            comment(17, "problem", "problem:P5", pid="P5", triage="修", state="待修"),
+            comment(18, "problem", "problem:late", pid="late", triage="修", state="待修", late_delivery=True),
+            comment(19, "brief", "brief:裁决:problem:P5#1", "调度", stage="裁决:problem:P5", attempt=1),
+            comment(20, "ruling", "ruling:裁决:problem:P5#1", "裁决", stage="裁决:problem:P5", attempt=1,
+                    outcome="放行", late=True),
+            comment(21, "close", "close", at=clock(12.777777)),
         ]
         data = issue(1, records)
-        state = checker._Issue(data["ref"], data, OWNER)
-        self.assertFalse(state.corrupt)
-        pack = SimpleNamespace(states={"R1": state}, records=lambda _role, kind: state.records_of(kind),
-                               comment_time=lambda _role, r: evidence.timestamp(records[r["_id"] - 1]["created_at"]),
-                               finished=START + timedelta(seconds=20), host={})
-        result = should.recompute_metrics(pack)
+        result = self.recount(checker._Issue(data["ref"], data, OWNER))
         self.assertEqual(result["duration_bottlenecks"]["e2e_duration_seconds"], 12.654)
         self.assertEqual(result["duration_bottlenecks"]["gate_wait_seconds"], 3.444)
-        self.assertEqual(result["rework_rejections"]["design_reconfirm_count"], 2)
+        self.assertEqual(result["rework_rejections"]["design_reconfirm_count"], 3)
+        self.assertEqual(result["rework_rejections"]["ruling_count"], 0)
+        self.assertEqual(result["quality_defects"]["env_verify_defect_count"], 1)
         self.assertEqual(result["quality_defects"]["stage5_escape_count"], 1)
         self.assertEqual(result["cost_efficiency"]["context_handover_count"], 1)
-        self.assertEqual(result["cost_efficiency"]["wasted_attempt_ratio"]["wasted"], 0)
+        self.assertEqual(result["cost_efficiency"]["wasted_attempt_ratio"]["wasted"], 1)
+
+    def test_crashed_attempt_does_not_claim_successor_merge_on_same_branch(self):
+        branch = "loopwork/team+drill-1-3.1-r1"
+        pkey = "patrol:失联:3.1#1"
+        records = [
+            comment(1, "brief", "brief:3.1#1", "调度", stage="3.1", attempt=1, branch=branch),
+            comment(3, "patrol", pkey, "巡检", finding="失联", target="brief:3.1#1"),
+            comment(4, "stopped", "stopped:brief:3.1#1", "调度", stage="3.1", attempt=1,
+                    brief="brief:3.1#1", refs=[pkey], reason="会话崩溃失联，结束旧会话"),
+            comment(5, "brief", "brief:3.1#2", "调度", stage="3.1", attempt=2, branch=branch),
+            comment(6, "receipt", "receipt:3.1#2", "阶段", stage="3.1", attempt=2, status="完成", checks=[]),
+        ]
+        data = issue(1, records)
+        merged = {"pr": "team/drill#71", "state": "merged", "merged": True,
+                  "base_branch": "loop/team+drill-1-main", "merge_commit_sha": A}
+        data["prs"] = {"3.1#1": dict(merged), "3.1#2": dict(merged)}
+        data["merged_prs"] = {"3.1#2": {"pr": "71", "after_comment_id": 6}}
+        for had_ask in (False, True):
+            with self.subTest(had_ask=had_ask):
+                if had_ask:
+                    records.insert(1, comment(2, "ask", "ask:合并进基线:3.1#1:71:head", "调度",
+                                              stage="3.1", attempt=1, topic="合并进基线"))
+                result = self.recount(checker._Issue(data["ref"], data, OWNER))
+                self.assertEqual(result["cost_efficiency"]["wasted_attempt_ratio"],
+                                 {"wasted": 1, "total": 2, "rate": 0.5})
+
+    def test_patrol_stop_requires_abnormal_reason_and_no_on_time_delivery(self):
+        abnormal = "轮数过多第 2 次，需转裁决，先结束会话"
+        pkey = "patrol:轮数过多:3.1#1"
+        for reason, delivered, ruling, effective, wasted in (
+            (abnormal, False, None, 1, 1),
+            (abnormal, True, None, 0, 0),
+            ("已交回执，异常告警忽略", False, None, 0, 0),
+            ("已交回执，轮数过多告警忽略", False, "brief:3.1#1", 0, 0),
+            ("正常交回，轮数过多告警忽略", False, pkey, 1, 0),
+        ):
+            with self.subTest(reason=reason, delivered=delivered, ruling=ruling):
+                records = [
+                    comment(1, "brief", "brief:3.1#1", "调度", stage="3.1", attempt=1),
+                    comment(2, "patrol", pkey, "巡检", finding="轮数过多", target="brief:3.1#1"),
+                ]
+                if delivered:
+                    records.append(comment(3, "receipt", "receipt:3.1#1", "阶段", stage="3.1", attempt=1,
+                                           status="完成", checks=[]))
+                records.append(comment(4, "stopped", "stopped:brief:3.1#1", "调度", stage="3.1", attempt=1,
+                                       brief="brief:3.1#1", refs=[pkey], reason=reason))
+                if ruling:
+                    records.append(comment(5, "brief", f"brief:裁决:{ruling}#1", "调度",
+                                           stage=f"裁决:{ruling}", attempt=1))
+                data = issue(1, records)
+                result = self.recount(checker._Issue(data["ref"], data, OWNER))
+                self.assertEqual(result["duration_bottlenecks"]["patrol_effectiveness"]["effective"], effective)
+                self.assertEqual(result["cost_efficiency"]["wasted_attempt_ratio"]["wasted"], wasted)
+                self.assertEqual(result["cost_efficiency"]["turns"]["coverage_ratio"], "未提供")
 
     def test_wasted_delivery_attempts_use_redo_and_design_invalidation(self):
         records = [

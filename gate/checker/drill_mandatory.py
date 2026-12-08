@@ -37,32 +37,34 @@ def design_covered(design, body):
 def missing_te_then_recovery(pack):
     ref = pack.refs["R3"]
     designs = pack.records("R3", "design")
-    complete = [r for r in designs if design_covered(r, pack.design_body("R3", r))]
-    if not complete:
+    ready = next((r for r in designs if design_covered(r, pack.design_body("R3", r))), None)
+    if ready is None or ready is designs[0]:
         return False
-    ready = complete[0]
-    initial = [r for r in designs if r["_id"] < ready["_id"]
-               and not design_covered(r, pack.design_body("R3", r))]
-    if not initial:
-        return False
-    start, end = (platform_time(pack.comment_time("R3", r)) for r in (initial[0], ready))
-    blocked = False
+    start, end = (platform_time(pack.comment_time("R3", r)) for r in (designs[0], ready))
+    marker = f"design-missing:{ref}:"
     for f in pack.frames:
         cmd = command(f)[0]
-        if (pack.frame_issue(f) != ref or cmd not in {"design-check", "next", "brief", "receipt"}
-                or not start <= platform_time(f["observed_at"]) <= end):
+        if not start <= platform_time(f["observed_at"]) <= end:
             continue
-        data = payload(f)
-        blocked = ((cmd == "next" and f["rc"] == 0 and
-                    any("design-missing:" in str(data.get(field, [])) for field in ("actions", "waiting")))
-                   or ((f["rc"] != 0 or data.get("blockers")) and
-                       re.search(r"测试期望|\bTE\b", f.get("stdout", "") + f.get("stderr", ""))))
-        if blocked:
+        issue, data = pack.frame_issue(f), payload(f)
+        if cmd == "next" and f["rc"] == 0 and issue in (None, ref):
+            actions, waiting = data.get("actions"), data.get("waiting")
+            action_blocked = isinstance(actions, list) and any(
+                isinstance(item, dict) and (marker in str(item.get("key") or "") or
+                (item.get("issue") == ref and "design-missing:" in str(item.get("key") or ""))) for item in actions)
+            waiting_blocked = isinstance(waiting, list) and any(
+                isinstance(item, dict) and marker in str(item.get("ref") or "") for item in waiting)
+            if action_blocked or waiting_blocked:
+                break
+        elif (cmd in {"design-check", "brief", "receipt"} and issue == ref and (f["rc"] != 0 or data.get("blockers"))
+              and re.search(r"测试期望|\bTE\b", f.get("stdout", "") + f.get("stderr", ""))):
             break
+    else:
+        return False
     delivery = [r for r in pack.records("R3", "brief") if str(r.get("stage")).startswith("3.")]
     approved = [r for r in pack.records("R3", "confirm") if r["_id"] > ready["_id"] and checker._approved(r)
                 and ("测试期望" in str(r) or "确认开工" in str(r))]
-    return bool(blocked and delivery and approved and ready["_id"] < approved[0]["_id"] < delivery[0]["_id"])
+    return bool(delivery and approved and ready["_id"] < approved[0]["_id"] < delivery[0]["_id"])
 
 
 def merge_binding(record):
