@@ -1,23 +1,34 @@
-﻿[CmdletBinding()]
-param(
-    [string]$Target = "",
-    [string]$Wheel = "",
-    [switch]$WithHelperSkills,
-    [switch]$SkipToolInstall,
-    [switch]$DryRun,
-    [switch]$Help
-)
-
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if ($PSBoundParameters.ContainsKey("Target") -and ([string]::IsNullOrWhiteSpace($Target) -or $Target.StartsWith("-"))) {
-    [Console]::Error.WriteLine("ERROR: -Target 缺少参数值")
-    exit 2
-}
-if ($PSBoundParameters.ContainsKey("Wheel") -and ([string]::IsNullOrWhiteSpace($Wheel) -or $Wheel.StartsWith("-"))) {
-    [Console]::Error.WriteLine("ERROR: -Wheel 缺少参数值")
-    exit 2
+$Target = ""
+$Wheel = ""
+$WithHelperSkills = $false
+$SkipToolInstall = $false
+$DryRun = $false
+$Help = $false
+
+for ($Index = 0; $Index -lt $args.Count; $Index++) {
+    $Flag = $args[$Index]
+    switch ($Flag) {
+        { $_ -in "-Target", "-Wheel" } {
+            $Index++
+            $Value = if ($Index -lt $args.Count) { [string]$args[$Index] } else { "" }
+            if ([string]::IsNullOrWhiteSpace($Value) -or $Value.StartsWith("-")) {
+                [Console]::Error.WriteLine("ERROR: $Flag 缺少参数值")
+                exit 2
+            }
+            if ($Flag -eq "-Target") { $Target = $Value } else { $Wheel = $Value }
+        }
+        "-WithHelperSkills" { $WithHelperSkills = $true }
+        "-SkipToolInstall"  { $SkipToolInstall = $true }
+        "-DryRun"           { $DryRun = $true }
+        "-Help"             { $Help = $true }
+        default {
+            [Console]::Error.WriteLine("ERROR: 未知参数: $Flag")
+            exit 2
+        }
+    }
 }
 
 if ($Help) {
@@ -179,10 +190,10 @@ function Test-LegacyGuardHookConflicts {
     }
     $AgyBase = Join-Path $HomeDir ".t3\userdata\providers\antigravity"
     if (Test-Path -LiteralPath $AgyBase -PathType Container) {
-        foreach ($Inst in Get-ChildItem -LiteralPath $AgyBase -Directory -Force -ErrorAction SilentlyContinue) {
-            $CfgDir = Join-Path $Inst.FullName "config"
-            if (Test-Path -LiteralPath $CfgDir -PathType Container) {
-                $Candidates.Add((Join-Path $CfgDir "hooks.json"))
+        foreach ($Inst in Get-ChildItem -LiteralPath $AgyBase -Force -ErrorAction SilentlyContinue) {
+            $Hooks = Join-Path $Inst.FullName "config\hooks.json"
+            if (Test-Path -LiteralPath $Hooks -PathType Leaf) {
+                $Candidates.Add($Hooks)
             }
         }
     }

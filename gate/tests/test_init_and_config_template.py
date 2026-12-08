@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -30,12 +31,17 @@ from xxn_lite_loop.config_schema import (
 )
 from xxn_lite_loop.config_template import render_config_template
 from xxn_lite_loop.design_validate import check_no_host_call_table
+from xxn_lite_loop.file_locks import file_lock
+from xxn_lite_loop.forge_factory import build_cli_runtime
+from xxn_lite_loop.forge_github import GitHubForge
 from xxn_lite_loop.init_wizard import (
     parse_git_remote_url,
     run_init,
     sanitize_remote_url,
     scan_repo_context,
 )
+from xxn_lite_loop.loop import build_parser
+from xxn_lite_loop.schema import ValidationError
 
 
 def _resolve_loop_exe() -> str:
@@ -158,6 +164,170 @@ class TestLoopInitWizard(unittest.TestCase):
             sanitize_remote_url("alice@github.com:team/demo.git"),
             "github.com:team/demo.git",
         )
+        remote = "dev@example.test@github.com:team/app.git"
+        self.assertEqual(sanitize_remote_url(remote), "github.com:team/app.git")
+        self.assertEqual(
+            parse_git_remote_url(remote),
+            {"forge": "github", "host": "github.com", "scheme": "https", "repo": "team/app"},
+        )
+
+    def test_repo_override_keeps_host_from_origin_without_slug(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root, remote_url="ssh://git@code.example.test:2222/app.git")
+            env = {**os.environ, "XXN_LOOP_HOME": str(root / "loop-home"), "PYTHONUTF8": "1"}
+            env.pop("LOOP_CONFIG", None)
+            cmd = [_resolve_loop_exe(), "init", "--repo", "team/app", "--confirm", "--json"]
+            proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("code.example.test", proc.stderr)
+            self.assertIn("--forge", proc.stderr)
+            self.assertFalse((root / "loop-home").exists())
+
+            proc = subprocess.run(
+                [*cmd, "--forge", "gitlab"], cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            target = json.loads(proc.stdout)["planned_config"]["repos_config"]["team/app"]
+            self.assertEqual((target["forge"], target["host"]), ("gitlab", "code.example.test"))
+
+    def test_existing_repo_conflicts_fail_before_creating_home_roles_or_lock(self) -> None:
+        cases = (
+            ({"forge": "auto", "host": "gitlab.corp.test", "repos": ["team/app"]}, "https://github.com/team/app.git"),
+            ({"host": "gitlab.corp.test", "repos": ["team/app"]}, "https://gitlab.com/team/app.git"),
+            ({"forge": "github", "host": "github.com", "repos": [" team/app "]}, "https://corp.ghe.com/team/app.git"),
+            ({"repos_config": {" team/app ": {"forge": "gitlab"}}}, "https://github.com/team/app.git"),
+        )
+        for existing, remote in cases:
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                _init_git_repo(repo, remote_url=remote)
+                config = root / "config.json"
+                old_json = json.dumps(existing)
+                config.write_text(old_json, encoding="utf-8")
+                loop_home = root / "loop-home"
+                env = {**os.environ, "XXN_LOOP_HOME": str(loop_home), "PYTHONUTF8": "1"}
+                cmd = [_resolve_loop_exe(), "--config", str(config), "init", "--confirm", "--json"]
+                proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn("拒绝跨平台/跨主机覆盖", proc.stderr)
+                self.assertEqual(config.read_text(encoding="utf-8"), old_json)
+                self.assertEqual(set(root.iterdir()), {config, repo})
+
+    def test_onboarding_preserves_all_existing_runtime_targets(self) -> None:
+        cases = (
+            (
+                {"forge": "github", "repos": [" team/main "], "repos_config": {"team/lib": {}}},
+                "https://corp.ghe.com/team/new.git",
+                ("github", "github.com", "https", "original-login"),
+            ),
+            (
+                {"host": "gitlab.corp.test", "owner": "alice", "scheme": "http",
+                 "repos_config": {" team/main ": {}, "team/lib": {}}},
+                "https://gitlab.com/team/new.git",
+                ("gitlab", "gitlab.corp.test", "http", "alice"),
+            ),
+            (
+                {"forge": "github", "host": "github.com", "repos": ["team/main", "team/lib"]},
+                "https://github.com/team/new.git",
+                ("github", "github.com", "https", "original-login"),
+            ),
+        )
+        for existing, remote, expected in cases:
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                _init_git_repo(repo, remote_url=remote)
+                config = root / "config.json"
+                config.write_text(json.dumps(existing), encoding="utf-8")
+                env = {"XXN_LOOP_HOME": str(root / "loop-home")}
+                args = build_parser().parse_args(["--config", str(config), "status", "--json"])
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(GitHubForge, "authenticated_user", return_value="original-login"),
+                    mock.patch("xxn_lite_loop.forge_http.CliHttpClient.resolve_pinned_token", return_value=None),
+                ):
+                    before = build_cli_runtime(args, env=env, cwd=repo).forge
+                    rc, payload = run_init(
+                        repo_dir=repo, config_path=config, config_explicit=True,
+                        owner_override="bob", confirm=True, interactive=False,
+                    )
+                    self.assertEqual(rc, 0, payload)
+                    after = build_cli_runtime(args, env=env, cwd=repo).forge
+                saved = json.loads(config.read_text(encoding="utf-8"))
+                self.assertEqual(saved["repos"], ["team/main", "team/lib", "team/new"])
+                self.assertEqual(saved["repos_config"]["team/new"]["owner"], "bob")
+                for router in (before, after):
+                    self.assertEqual(router.main_repo, "team/main")
+                    for name in ("team/main", "team/lib"):
+                        adapter = router.adapter_for_repo(name)
+                        platform = "github" if isinstance(adapter, GitHubForge) else "gitlab"
+                        self.assertEqual((platform, adapter.host, adapter._client.scheme, adapter._owner), expected)
+
+    def test_reonboarding_main_updates_only_its_scheme_and_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root, remote_url="https://gitlab.corp.test/team/main.git")
+            config = root / "config.json"
+            config.write_text(json.dumps({
+                "forge": "auto", "host": "gitlab.corp.test", "scheme": "http", "owner": "alice",
+                "repos": ["team/main", "team/lib"],
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(root / "loop-home")}):
+                rc, report = run_init(
+                    repo_dir=root, config_path=config, config_explicit=True,
+                    owner_override="bob", confirm=True, interactive=False,
+                )
+            self.assertEqual(rc, 0, report)
+            saved = json.loads(config.read_text(encoding="utf-8"))
+            self.assertEqual(saved["owner"], "alice")
+            self.assertEqual(
+                {name: (entry["scheme"], entry["owner"]) for name, entry in saved["repos_config"].items()},
+                {"team/main": ("https", "bob"), "team/lib": ("http", "alice")},
+            )
+
+    def test_real_config_lock_timeout_leaves_roles_uncreated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            lock_path = loop_home / "..loop-config.json.lock"
+            env = {**os.environ, "XXN_LOOP_HOME": str(loop_home), "PYTHONUTF8": "1"}
+            env.pop("LOOP_CONFIG", None)
+            with file_lock(lock_path):
+                proc = subprocess.run(
+                    [_resolve_loop_exe(), "init", "--repo", "team/app", "--confirm", "--json"],
+                    cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=25,
+                )
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["wrote_files"], [])
+            self.assertEqual(set(loop_home.iterdir()), {lock_path})
+
+    def test_conflict_committed_after_preflight_is_rejected_under_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            config = root / "config.json"
+            competing_config = json.dumps({"forge": "gitlab", "repos": ["team/app"]})
+
+            @contextmanager
+            def lock_after_competing_init(path, *, timeout_seconds):
+                with file_lock(path, timeout_seconds=timeout_seconds):
+                    config.write_text(competing_config, encoding="utf-8")
+                with file_lock(path, timeout_seconds=timeout_seconds):
+                    yield
+
+            with (
+                mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(loop_home)}),
+                mock.patch("xxn_lite_loop.init_wizard.file_lock", side_effect=lock_after_competing_init),
+                self.assertRaisesRegex(ValidationError, "拒绝跨平台/跨主机覆盖"),
+            ):
+                run_init(
+                    repo_dir=root, repo_override="team/app", confirm=True, interactive=False,
+                    config_path=config, config_explicit=True,
+                )
+            self.assertEqual(config.read_text(encoding="utf-8"), competing_config)
+            self.assertFalse(loop_home.exists())
 
     def test_init_never_registers_silently_and_dry_run_writes_nothing(self) -> None:
         loop_exe = _resolve_loop_exe()
@@ -603,6 +773,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertEqual(json.loads(r_bad_pref.stdout)["wrote_files"], [])
             self.assertFalse((loop_home / ".loop-config.json").exists())
             self.assertFalse((loop_home / "host.yaml").exists())
+            self.assertEqual({p.name for p in loop_home.iterdir()}, {"preferences.yaml"})
             (loop_home / "preferences.yaml").unlink()
 
             prev_home = os.environ.get("XXN_LOOP_HOME")

@@ -13,8 +13,18 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from .doctor import check_write_host_yaml_permission, run_doctor
-from .forge_factory import _infer_forge_from_host, parse_git_remote_url as _parse_factory_remote_url
+from .forge_factory import (
+    _default_host_for,
+    _normalize_host_key,
+    _normalize_real_forge_kind,
+    bind_repo_owners,
+    configured_main_owner,
+    infer_config_forge,
+    origin_target_defaults,
+    resolve_repo_targets,
+)
 from .forge_http import validate_repo_slug
+from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
 from .write_log import file_lock
@@ -47,14 +57,13 @@ def sanitize_remote_url(raw_url: str | None) -> str | None:
         netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
         return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
     if "@" in text and ":" in text:
-        _, rest = text.split("@", 1)
-        return rest
+        return text.rsplit("@", 1)[-1]
     return text
 
 
 def parse_git_remote_url(raw_url: str) -> dict[str, str | None] | None:
-    """Parse HTTPS/HTTP/SSH/SCP git remote URL via forge_factory without leaking SSH ports into HTTP hosts."""
-    info = _parse_factory_remote_url(raw_url)
+    """Keep origin coordinates for onboarding and strip SSH ports from HTTP hosts."""
+    info = _parse_remote_url(raw_url, require_repo=False)
     if info is None:
         return None
     host = info.host
@@ -192,106 +201,86 @@ def _load_existing_config(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def _normalize_host(host: str | None) -> str:
-    return (host or "").strip().lower()
-
-
-def _default_host_for(forge: str) -> str:
-    return "github.com" if forge == "github" else "gitlab.com"
-
-
-def _effective_existing_target(
-    repo_name: str,
-    repos_cfg: Mapping[str, Mapping[str, Any]],
-    top_forge: str,
-    top_host: str,
-) -> tuple[str, str]:
-    rc = repos_cfg.get(repo_name, {})
-    eff_forge = str(rc.get("forge") or top_forge or "").strip().lower()
-    same_forge = bool(eff_forge and top_forge and eff_forge == top_forge)
-    eff_host = str(rc.get("host") or (top_host if same_forge else "") or (_default_host_for(eff_forge) if eff_forge else "")).strip()
-    return eff_forge, eff_host
-
-
 def _merge_loop_config(
     existing: Mapping[str, Any],
     *,
     repo: str,
     extra_repos: Sequence[str],
-    forge: str,
+    forge: RealForgeKind,
     host: str,
     scheme: str,
     explicit_owner: str | None,
     allow_no_ci: bool,
     repo_root: str | None,
+    origin_remote: RemoteRepoInfo | None,
 ) -> dict[str, Any]:
-    merged: dict[str, Any] = dict(existing)
-    raw_rcfg = merged.get("repos_config")
-    repos_cfg: dict[str, dict[str, Any]] = (
-        {str(k): dict(v) for k, v in raw_rcfg.items() if isinstance(v, Mapping)}
-        if isinstance(raw_rcfg, Mapping)
-        else {}
+    top_forge = str(existing.get("forge") or "").strip().lower()
+    default_forge = (
+        _normalize_real_forge_kind(top_forge, field_desc="config.forge")
+        if top_forge not in ("", "auto")
+        else infer_config_forge(existing) or (origin_remote.forge if origin_remote else None) or "github"
     )
-    existing_repos_list = [str(r) for r in merged.get("repos", []) if isinstance(r, str) and r.strip()]
-    prior_known_repos = list(dict.fromkeys([*existing_repos_list, *repos_cfg.keys()]))
-    had_top_config = bool(prior_known_repos or merged.get("owner") or merged.get("forge") or merged.get("host"))
+    origin_host, origin_scheme = origin_target_defaults(existing, default_forge, origin_remote)
+    targets = resolve_repo_targets(
+        existing, default_forge=default_forge, default_host=origin_host, default_scheme=origin_scheme,
+    )
+    main_target = next(iter(targets.values()), None)
+    prior = bind_repo_owners(targets, configured_main_owner(existing, main_target))
+    requested = tuple(dict.fromkeys((repo, *extra_repos)))
+    for name in requested:
+        target = prior.get(name)
+        if target and (target.forge != forge or _normalize_host_key(target.host) != _normalize_host_key(host)):
+            raise ValidationError(
+                f"仓库 {name!r} 已在配置中绑定到 {target.forge} ({target.host})，"
+                f"拒绝跨平台/跨主机覆盖为 {forge} ({host})"
+            )
 
-    top_forge = str(merged.get("forge") or "").strip().lower()
-    top_host = str(merged.get("host") or "").strip()
-    top_scheme = str(merged.get("scheme") or "").strip().lower()
+    merged = dict(existing)
+    if not top_forge:
+        merged["forge"] = default_forge if prior else forge
+    if not str(merged.get("host") or "").strip():
+        merged["host"] = main_target.host if main_target else host
+    merged["repos"] = list(dict.fromkeys([*prior, *requested]))
+    if explicit_owner and (not prior or merged["repos"] == [repo]):
+        merged["owner"] = explicit_owner
 
-    for candidate in (repo, *[r.strip() for r in extra_repos if r.strip()]):
-        if candidate in prior_known_repos:
-            prev_forge, prev_host = _effective_existing_target(candidate, repos_cfg, top_forge, top_host)
-            if (prev_forge and prev_forge != forge) or (prev_host and _normalize_host(prev_host) != _normalize_host(host)):
-                raise ValidationError(
-                    f"仓库 {candidate!r} 已在配置中绑定到 {prev_forge or '(未知平台)'} ({prev_host or '(默认主机)'})，"
-                    f"拒绝跨平台/跨主机覆盖为 {forge} ({host})"
-                )
+    repos_cfg = {}
+    for name, target in prior.items():
+        entry = dict(target.repo_config, forge=target.forge, host=target.host, scheme=target.scheme)
+        if target.owner:
+            entry["owner"] = target.owner
+        repos_cfg[name] = entry
 
-    merged.setdefault("forge", forge)
-    merged.setdefault("host", host)
-    eff_top_forge = str(merged.get("forge") or "").strip().lower()
-    eff_top_host = str(merged.get("host") or "").strip()
-
-    all_repos = list(dict.fromkeys([*prior_known_repos, repo, *[r.strip() for r in extra_repos if r.strip()]]))
-    merged["repos"] = all_repos
-
-    is_sole_main_repo = len(all_repos) == 1 and all_repos[0] == repo
-    same_top_platform_host = eff_top_forge == forge and _normalize_host(eff_top_host) == _normalize_host(host)
-    if explicit_owner:
-        if (not had_top_config) or (not merged.get("owner") and same_top_platform_host) or (is_sole_main_repo and same_top_platform_host):
-            merged["owner"] = explicit_owner
-
-    entry = dict(repos_cfg.get(repo, {}))
-    entry["forge"] = forge
-    entry["host"] = host
-    if scheme == "http":
-        entry["scheme"] = "http"
-    elif top_scheme == "http" and eff_top_forge == forge:
-        entry["scheme"] = "https"
+    if top_forge == "auto":
+        merged_forge = main_target.forge if main_target else forge
     else:
-        entry.pop("scheme", None)
-    if explicit_owner:
-        entry["owner"] = explicit_owner
-    entry["allow_no_ci"] = bool(allow_no_ci)
-    if repo_root:
-        entry["local_path"] = repo_root
-    repos_cfg[repo] = entry
-
-    for extra in extra_repos:
-        extra_clean = extra.strip()
-        if extra_clean and extra_clean not in repos_cfg:
-            extra_entry: dict[str, Any] = {"forge": forge, "host": host, "allow_no_ci": False}
-            if scheme == "http":
-                extra_entry["scheme"] = "http"
-            elif top_scheme == "http" and eff_top_forge == forge:
-                extra_entry["scheme"] = "https"
-            if explicit_owner:
-                extra_entry["owner"] = explicit_owner
-            repos_cfg[extra_clean] = extra_entry
-
+        merged_forge = default_forge if prior or top_forge else forge
+    top_scheme = str(merged.get("scheme") or "").strip().lower()
+    for name in requested:
+        if name != repo and name in prior:
+            continue
+        entry = repos_cfg.setdefault(name, {"forge": forge, "host": host})
+        if scheme == "http" or (merged_forge == forge and top_scheme == "http"):
+            entry["scheme"] = scheme
+        else:
+            entry.pop("scheme", None)
+        if explicit_owner:
+            entry["owner"] = explicit_owner
+        entry["allow_no_ci"] = allow_no_ci if name == repo else False
+        if name == repo and repo_root:
+            entry["local_path"] = repo_root
     merged["repos_config"] = repos_cfg
+
+    merged_targets = resolve_repo_targets(merged, default_forge=merged_forge)
+    after = bind_repo_owners(merged_targets, configured_main_owner(merged, next(iter(merged_targets.values()))))
+    for name, target in prior.items():
+        expected = (
+            target.forge, target.host, scheme if name == repo else target.scheme,
+            (explicit_owner or target.owner) if name == repo else target.owner,
+        )
+        actual = after[name]
+        if (actual.forge, actual.host, actual.scheme, actual.owner) != expected:
+            raise ValidationError(f"接入将改变仓库 {name!r} 的既有绑定，请先明确配置该仓库的 owner")
     return merged
 
 
@@ -377,12 +366,10 @@ def _resolve_forge_and_host(
     host_override: str | None,
     scan: Mapping[str, Any] | None,
     will_write_repo: bool,
-) -> tuple[str, str]:
+) -> tuple[RealForgeKind, str]:
     raw_host = (host_override or (scan["host"] if scan else None) or "").strip()
     if forge_override:
-        forge_kind = forge_override.strip().lower()
-        if forge_kind not in {"github", "gitlab"}:
-            raise ValidationError(f"--forge 仅支持 github 或 gitlab，收到: {forge_kind!r}")
+        forge_kind = _normalize_real_forge_kind(forge_override, field_desc="--forge")
     else:
         inferred = _infer_forge_from_host(raw_host) if raw_host else (scan["forge"] if scan else None)
         if inferred is None:
@@ -428,6 +415,8 @@ def run_init(
     is_tty = sys.stdin.isatty() if interactive is None else interactive
     target_repo_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
     scan = None if env_only else scan_repo_context(target_repo_dir)
+    origin_url = scan["origin_url"] if scan else None
+    origin_remote = _parse_remote_url(origin_url) if origin_url else None
 
     repo_slug = (repo_override or (scan["repo"] if scan else None) or "").strip() or None
     will_write_repo = bool((not env_only) and repo_slug)
@@ -490,6 +479,7 @@ def run_init(
             explicit_owner=explicit_owner,
             allow_no_ci=resolved_allow_no_ci,
             repo_root=scan["repo_root"] if (scan and scan["is_git_repo"]) else None,
+            origin_remote=origin_remote,
         )
 
     if dry_run:
@@ -538,6 +528,8 @@ def run_init(
         }
 
     check_write_host_yaml_permission(cwd=os.getcwd())
+    if will_write_repo:
+        _build_planned(_load_existing_config(target_cfg_path))
 
     if hints_target is not None:
         dot_loop_dir = hints_target.parent
@@ -568,10 +560,6 @@ def run_init(
         }
 
     wrote_files: list[str] = []
-    home_path.mkdir(parents=True, exist_ok=True)
-    for role_dir in _ROLE_SUBDIRS:
-        (home_path / "roles" / role_dir).mkdir(parents=True, exist_ok=True)
-
     lock_path = target_cfg_path.parent / f".{target_cfg_path.name}.lock"
     planned_config: dict[str, Any] | None = None
     try:
@@ -583,6 +571,9 @@ def run_init(
                     rendered_json = json.dumps(planned_config, ensure_ascii=False, indent=2) + "\n"
                     if _write_text_atomically_if_changed(target_cfg_path, rendered_json):
                         wrote_files.append(str(target_cfg_path))
+
+        for role_dir in _ROLE_SUBDIRS:
+            (home_path / "roles" / role_dir).mkdir(parents=True, exist_ok=True)
 
         if hints_target is not None and resolved_verify:
             if _upsert_verify_hint(hints_target, resolved_verify):

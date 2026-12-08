@@ -167,7 +167,7 @@ install_helper_skills() {
   done
 }
 
-check_legacy_guard_hook_conflicts() {
+check_legacy_guard_hook_conflicts() (
   local loop_home="${XXN_LOOP_HOME:-$HOME/.xxn-loop}"
   local candidates=(
     "$HOME/.claude/settings.json"
@@ -181,12 +181,11 @@ check_legacy_guard_hook_conflicts() {
     "$PWD/.agents/hooks.json"
   )
   local agy_base="$HOME/.t3/userdata/providers/antigravity"
-  if [ -d "$agy_base" ]; then
-    while IFS= read -r inst; do
-      [ -d "$inst/config" ] || continue
-      candidates+=("$inst/config/hooks.json")
-    done < <(find "$agy_base" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)
-  fi
+  shopt -s nullglob dotglob
+  for inst in "$agy_base"/*; do
+    [ -d "$inst/config" ] || continue
+    candidates+=("$inst/config/hooks.json")
+  done
   local found=0
   local seen=""
   for cfg in "${candidates[@]}"; do
@@ -203,7 +202,7 @@ check_legacy_guard_hook_conflicts() {
   if [ "$found" -eq 1 ]; then
     echo "WARNING: 请将上述旧版 guard-command.mjs 配置替换为 v3 守门脚本（运行 \`loop guard --print-hook-paths\` 获取 loop-guard.sh 路径）。" >&2
   fi
-}
+)
 
 for root_dir in "${SKILL_ROOTS[@]}"; do
   install_main_skill "$root_dir"
