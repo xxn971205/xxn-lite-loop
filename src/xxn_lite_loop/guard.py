@@ -26,6 +26,7 @@ from .guard_follow import (
     evaluate_follow_command,
     find_write_redirection,
 )
+from .guard_lark import evaluate_lark_cli
 from .guard_shell import (
     ShellSyntaxAmbiguousError,
     _deescape_shell_text,
@@ -272,9 +273,19 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
         return True, "放行", ""
 
     if subcmd == "follow":
-        if _has_follow_poll_cache_write_flag(rest) and role not in {"跟进", "搭档"}:
-            return False, f"{role or '未识别角色'}会话禁止执行 loop follow --save-poll-cursor", "仅跟进会话或搭档会话允许更新本地拉取水位缓存"
-        return True, "放行", ""
+        if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
+            return True, "放行", ""
+        if subarg == "cursor":
+            if _has_follow_poll_cache_write_flag(rest[1:]) and role not in {"跟进", "搭档"}:
+                return False, f"{role or '未识别角色'}会话禁止执行 loop follow --save-poll-cursor", "仅跟进会话或搭档会话允许更新本地拉取水位缓存"
+            return True, "放行", ""
+        if subarg == "check-reply":
+            return True, "放行", ""
+        if subarg == "send":
+            if role not in {"跟进", "搭档"}:
+                return False, f"{role or '未识别角色'}会话禁止执行 loop follow send", "仅跟进会话或搭档会话允许经受控通道发送群回复"
+            return True, "放行", ""
+        return False, f"禁止执行未知的 loop follow 子命令 {subarg!r}", "仅允许 cursor / check-reply / send"
 
     if subcmd == "retro":
         if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
@@ -664,6 +675,9 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
 
     if exe == "loop":
         return _evaluate_loop_cli(tokens, 1, ctx.role)
+
+    if exe == "lark-cli":
+        return evaluate_lark_cli(tokens[1:], role=ctx.role)
 
     if ctx.role == "跟进":
         return evaluate_follow_command(exe, tokens[1:])

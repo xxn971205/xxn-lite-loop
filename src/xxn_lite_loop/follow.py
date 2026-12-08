@@ -23,6 +23,14 @@ from typing import Any
 
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
+from .follow_send import (
+    FOLLOW_PRECHECK_CACHE_FILENAME,
+    FOLLOW_SEND_LOG_FILENAME,
+    GROUP_ALIASES_FILENAME,
+    cmd_follow_send,
+    handle_follow_check_reply,
+    resolve_group_chat_id,
+)
 from .paths import (
     active_loop_home,
     classify_loop_workdir,
@@ -31,15 +39,20 @@ from .paths import (
 
 __all__ = [
     "FOLLOW_POLL_CACHE_FILENAME",
+    "FOLLOW_PRECHECK_CACHE_FILENAME",
+    "FOLLOW_SEND_LOG_FILENAME",
+    "GROUP_ALIASES_FILENAME",
     "SCENARIO_FALLBACK_PHRASES",
     "check_follow_reply",
     "cmd_follow",
+    "cmd_follow_send",
     "compute_follow_cursor_state",
     "deterministic_follow_key",
     "find_voided_follow_commitment_dedup",
     "format_high_priority_bell_text",
     "load_follow_poll_cache",
     "resolve_follow_brief_context",
+    "resolve_group_chat_id",
     "save_follow_poll_cursor",
     "validate_follow_record",
 ]
@@ -819,8 +832,9 @@ def cmd_follow(
     file_lock_fn: Callable[[Path], AbstractContextManager[Path]],
     write_log: Any | None = None,
     fold_issue_fn: Callable[..., Any] | None = None,
+    transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> int:
-    """5.6 `loop follow` CLI handler (`cursor` and `check-reply`)."""
+    """5.6 `loop follow` CLI handler (`cursor`, `check-reply`, `send`)."""
     action = getattr(args, "follow_action", None)
     issue_ref = str(getattr(args, "issue", "") or "").strip()
     if not issue_ref:
@@ -831,25 +845,31 @@ def cmd_follow(
     canonical_ref = str(issue.get("ref") or issue_ref)
 
     if action == "check-reply":
-        reply_path = Path(args.file)
-        reply_text = reply_path.read_text(encoding="utf-8")
-        scenario = str(getattr(args, "scenario", "normal") or "normal")
-        report = check_follow_reply(
-            reply_text,
-            issue_title=str(issue.get("title") or ""),
-            issue_ref=canonical_ref,
-            scenario=scenario,
+        return handle_follow_check_reply(
+            args,
+            forge,
+            config,
+            issue=issue,
+            canonical_ref=canonical_ref,
+            file_lock_fn=file_lock_fn,
+            check_reply_fn=check_follow_reply,
+            write_log=write_log,
+            fold_issue_fn=fold_issue_fn,
         )
-        if getattr(args, "json", False):
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-        else:
-            if report["ok"]:
-                print(f"OK: {canonical_ref} 回复格式预检通过（scenario={scenario}）")
-            else:
-                print(f"FAIL: {canonical_ref} 回复格式预检未通过（scenario={scenario}）：")
-                for err in report["errors"]:
-                    print(f"  - {err}")
-        return 0 if report["ok"] else 1
+
+    if action == "send":
+        return cmd_follow_send(
+            args,
+            forge,
+            config,
+            issue=issue,
+            canonical_ref=canonical_ref,
+            file_lock_fn=file_lock_fn,
+            fold_issue_fn=fold_issue_fn,
+            check_reply_fn=check_follow_reply,
+            write_log=write_log,
+            transport_fn=transport_fn,
+        )
 
     if action == "cursor":
         if fold_issue_fn is None:
