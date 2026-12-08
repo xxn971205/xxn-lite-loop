@@ -1,5 +1,4 @@
 """Independent evidence-pack counterexamples, with no product imports."""
-from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -11,7 +10,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import drill_pack as evidence
 import drill_scorer as score
+import drill_should as should
 import indep_checker as checker
 
 
@@ -43,14 +44,17 @@ def store(*issues):
 
 
 def log(ref, c):
-    r = score.record_of(c)
-    return {"issue": ref, "comment_id": c["id"], "digest": score.sha(c["body"]),
+    r = evidence.record_of(c)
+    return {"issue": ref, "comment_id": c["id"], "digest": evidence.sha(c["body"]),
             "kind": r["kind"], "key": r["key"], "at": c["created_at"]}
 
 
 class CheckerOfflineTests(unittest.TestCase):
     def test_supplied_empty_lists_skip_online_readers_on_all_paths(self):
-        with patch.object(checker, "_write_log_entries", side_effect=AssertionError("log disk read")),                 patch.object(checker, "_load_disk_intents", side_effect=AssertionError("intent disk read")):
+        with (
+            patch.object(checker, "_write_log_entries", side_effect=AssertionError("log disk read")),
+            patch.object(checker, "_load_disk_intents", side_effect=AssertionError("intent disk read")),
+        ):
             args = dict(write_log_entries=[], disk_intents=[], now=at(0))
             checker.check_after_next(store(), HOME, OWNER, None, {"actions": []}, **args)
             checker.check_after_write(store(), HOME, OWNER, ["loop", "patrol"], f"{HOME}/roles/巡检",
@@ -111,7 +115,20 @@ class CheckerOfflineTests(unittest.TestCase):
 
         send(actual_workdir + "/sub")
         send(f"{HOME}/roles/搭档")
-        send("/elsewhere")
+        with self.assertRaisesRegex(checker.CheckerViolation, "I5"):
+            send("/elsewhere")
+        for flag in ("--help", "-h"):
+            checker.check_after_write(store(), HOME, OWNER, ["loop", "follow", "send", flag],
+                                      "/elsewhere", {"rc": 0}, write_log_entries=[], disk_intents=[], now=at(1))
+        multi_repo_path = cwd.rsplit("/", 1)[0] + "/team+other"
+        multi_repo = comment(1, "brief", "brief:跟进#1", "调度", stage="跟进", attempt=1,
+                             workdir={REPO: actual_workdir, "team/other": multi_repo_path})
+        send(actual_workdir, records=[multi_repo])
+        send(multi_repo_path, records=[multi_repo])
+        wrong_repo = comment(1, "brief", "brief:跟进#1", "调度", stage="跟进", attempt=1,
+                             workdir={REPO: multi_repo_path})
+        with self.assertRaisesRegex(checker.CheckerViolation, "I5"):
+            send(multi_repo_path, records=[wrong_repo])
         send(f"{HOME}/roles/阶段", rc=2)
         for where, kwargs, code in (
             (HOME, {}, "I5"),
@@ -131,51 +148,43 @@ class CheckerOfflineTests(unittest.TestCase):
                     send("/elsewhere", rc=rc, **effects)
 
 
-class PackFixture:
-    """Small complete continuity fixture. Drill coverage is deliberately absent."""
+DESIGN = """# 需求
+1. AC-1 显示商品
+| **AC-2** | 显示编码 |
 
-    def __init__(self, root, profile=score.FULL, visibility="private"):
+| **TE-1** | 查商品 | AC-1 |
+| **TE-2** | 查编码 | AC-2 |
+"""
+NAMES = {"1": "需求承接", "2": "需求规划", "3.1": "首片交付", "3.2": "次片交付",
+         "4": "环境验证", "5": "合并主分支", "6": "采集分析复盘"}
+
+
+class Drill:
+    """Build the platform, CLI, local log and H6 observations of one complete drill."""
+
+    def __init__(self, root, *, public=False, gl=False, changes=()):
         self.root = root
-        self.steps = []
-        self.logs = []
-        self.timeline = []
+        self.gl = gl
+        self.changes = set(changes)
+        self.steps, self.logs, self.timeline = [], [], []
+        self.now = self.cid = 0
         self.final = store()
+        self.refs = {"main": A}
+        self.e5 = {name: f"om_in{i}" for i, name in enumerate(should.E5_KEYS)}
+        self.issues = {f"R{i}": issue(n, []) for i, n in enumerate((43, 208) if gl else (43, 208, 391, 605), 1)}
+        self.opened = {}
+        groups = {role: "oc_" + f"{i:032x}" for i, role in enumerate(self.issues, 1)}
         self.manifest = {
-            "schema_version": 1, "pack_profile": profile, "mode": "sandbox", "repo_visibility": visibility,
-            "owner": OWNER, "repo": REPO, "loop_home": HOME, "started_at": at(0), "finished_at": at(90),
-            "issues": {}, "groups": {}, "non_drill_bot_chats": [f"other-{i}" for i in range(5)],
+            "schema_version": "evidence-pack.v1", "pack_profile": evidence.GITLAB if gl else evidence.FULL,
+            "mode": "sandbox", "repo_visibility": "public" if public else "private", "d5_mode": "2B",
+            "owner": OWNER, "repo": REPO, "loop_home": HOME, "started_at": at(0.003), "finished_at": at(90),
+            "issues": {r: data["ref"] for r, data in self.issues.items()}, "groups": groups,
+            "non_drill_bot_chats": [f"other-{i}" for i in range(5)], "sensitive_terms": ["内部客户名"],
         }
-        self.write("playbook_snapshot.yaml", 'trigger_keys:\n  - "ask:入口:*"\n', raw=True)
-        self.manifest["playbook_sha256"] = self.digest("playbook_snapshot.yaml")
-        for ix, n in enumerate((43, 208, 391, 605) if profile == score.FULL else (43, 208), 1):
-            role = f"R{ix}"
-            i = issue(n, [comment(100 * n + 13, "intake", "intake", time=ix * 2 - 1, owner=OWNER)])
-            self.manifest["issues"][role] = i["ref"]
-            self.frame(i, ["loop", "new"], ix * 2 - 1)
-            closed = deepcopy(i)
-            closed["state"] = "closed"
-            closed["labels"].append("loop:已结束")
-            closed["comments"].append(comment(100 * n + 99, "close", "close:1", time=ix * 2,
-                                               result="放弃", reason="fictional"))
-            self.frame(closed, ["loop", "close", "--issue", i["ref"]], ix * 2)
-            self.manifest["groups"][role] = "oc_" + f"{ix:032x}"
-        if profile == score.FULL:
-            self.write("e5_message_map.json", {name: f"om_{ix}" for ix, name in enumerate(score.E5_KEYS)})
-            self.manifest["e5_map_sha256"] = self.digest("e5_message_map.json")
-            for chat in self.manifest["groups"].values():
-                self.write(f"groups/{chat}.jsonl", [], jsonl=True)
-            self.write("branch_protection_evidence.json", {"platform_protection_available": False})
-            self.write("host_isolation_evidence.json", {})
-            self.write("loop_help_runs.jsonl", [], jsonl=True)
-            self.write("follow-send-log.jsonl", [], jsonl=True)
-            self.write("non_drill_groups_audit.json", {})
-            if visibility == "public":
-                self.write("pre_publish_leak_audit.jsonl", [], jsonl=True)
-        self.write("guard_events.jsonl", [], jsonl=True)
+        self.guards = []
+        self.include_e3 = "E3" not in self.changes
+        self.full_drill() if not gl else self.gitlab_drill()
         self.save()
-
-    def digest(self, name):
-        return hashlib.sha256((self.root / name).read_bytes()).hexdigest()
 
     def write(self, name, obj, *, jsonl=False, raw=False):
         path = self.root / name
@@ -183,378 +192,750 @@ class PackFixture:
         content = obj if raw else ("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in obj)
                                    if jsonl else json.dumps(obj, ensure_ascii=False))
         path.write_text(content, encoding="utf-8")
+        return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def frame(self, current, argv, time):
-        pre = deepcopy(self.final)
-        repo = self.final["repos"][REPO]["issues"]
-        num = current["ref"].split("#")[-1]
-        prior = {c["id"] for c in repo.get(num, {}).get("comments", [])}
-        new = [c for c in current["comments"] if c["id"] not in prior]
-        self.logs.extend(log(current["ref"], c) for c in new)
-        repo[num] = deepcopy(current)
-        self.steps.append({
-            "seq": len(self.steps) + 1, "kind": "write", "observed_at": at(time), "argv": argv,
-            "cwd": f"{HOME}/roles/搭档", "rc": 0, "stdout": "", "stderr": "", "effective_config": {},
-            "write_log_lines": len(self.logs), "disk_intents": [], "log_delta": len(new),
-            "written_records": [{"issue": current["ref"], "comment_id": c["id"], "record": score.record_of(c),
-                                 "author": OWNER} for c in new],
-            "refs_snapshot": {"main": A}, "pre_store_snapshot": pre, "post_store_snapshot": deepcopy(self.final),
+    def ref(self, r):
+        return self.issues[r]["ref"]
+
+    def base(self, r):
+        return "loop/" + self.ref(r).replace("/", "+").replace("#", "-") + "-main"
+
+    def workdir(self, r, ua):
+        return f"{HOME}/work/{self.ref(r).replace('/', '+').replace('#', '-')}/{ua.replace(':', '+')}/team+drill"
+
+    def record(self, kind, key, writer="搭档", *, summary=None, **data):
+        self.cid += 1
+        c = comment(self.cid, kind, key, writer, self.now / 60, **data)
+        if summary:
+            c["body"] = c["body"].replace("Sample", summary, 1)
+        return c
+
+    def frame(self, r, argv, *records, cwd="搭档", output=None, rc=0, config=None, event=None, report_ledger=False):
+        ref = self.ref(r)
+        argv = ["loop", *argv]
+        if not any(flag in argv for flag in ("--issue", "--action", "--brief")):
+            argv += ["--issue", ref]
+        before = deepcopy(self.final)
+        data = self.issues[r]
+        data["comments"].extend(records)
+        self.final["repos"].setdefault(REPO, {"issues": {}})["issues"][ref.split("#")[1]] = deepcopy(data)
+        written = []
+        for c in records:
+            rec = evidence.record_of(c)
+            if rec["kind"] != "ledger":
+                self.logs.append(log(ref, c))
+            if rec["kind"] != "ledger" or report_ledger:
+                written.append({"issue": ref, "comment_id": c["id"], "record": rec, "author": OWNER})
+        f = {
+            "seq": len(self.steps) + 1, "kind": "next" if argv[1] == "next" else "write",
+            "observed_at": at((self.now + 0.3) / 60), "argv": argv, "cwd": cwd if cwd.startswith(HOME) else f"{HOME}/roles/{cwd}",
+            "rc": rc, "stdout": json.dumps(output, ensure_ascii=False) if output is not None else "", "stderr": "",
+            "effective_config": config or {"patrol": {"bell_reminder_minutes": 15}},
+            "write_log_lines": len(self.logs), "disk_intents": [], "log_delta": len(records) - sum(
+                evidence.record_of(c)["kind"] == "ledger" for c in records),
+            "written_records": written, "refs_snapshot": dict(self.refs), "pre_store_snapshot": before,
+            "post_store_snapshot": deepcopy(self.final),
+        }
+        if event:
+            f["event"] = event
+        self.steps.append(f)
+        self.now += 1
+        return f
+
+    def new(self, r, stages):
+        self.frame(r, ["new"], self.record("intake", "intake", owner=OWNER, source="用户", repos=[REPO]))
+        self.plan(r, stages)
+        self.run(r, "on", 1)
+        self.refs[self.base(r)] = self.refs["main"]
+        self.frame(r, ["sync"], self.record("ledger", "ledger", "脚本", labels=["loop"]), report_ledger=True)
+
+    def plan(self, r, stages, version=1, gate="关"):
+        self.frame(r, ["plan"], self.record("plan", f"plan:v{version}", version=version,
+                   tier="直行" if r == "R2" and not self.gl else "定型", review_limit=2, retro=True,
+                   stages=[{"id": unit, "name": NAMES[unit], "task": NAMES[unit], "done_when": ["完成"]} for unit in stages],
+                   confirm={"合并进基线": gate, "合并主分支": "开"}, follow_group=f"group-{r}"))
+
+    def run(self, r, state, version):
+        self.frame(r, ["run", state], self.record("run", f"run:{version}", state=state))
+
+    def design(self, r, version=1, *, complete=True):
+        self.issues[r]["body"] = DESIGN if complete else DESIGN.split("| **TE-1**")[0]
+        self.frame(r, ["design"], self.record("design", f"design:v{version}", version=version,
+                   summary=f"记录需求设计第 {version} 版", origin="用户", missing=[] if complete else ["测试期望"],
+                   hash=evidence.sha(self.issues[r]["body"])[:12]))
+
+    def launch(self, r, ua, **kw):
+        unit, attempt = ua.rsplit("#", 1)
+        key = f"brief:{ua}"
+        title = self.issues[r]["title"]
+        if unit == "跟进":
+            title += "·群跟进·第 1 次"
+        elif unit.startswith("3.修-"):
+            title += "·修复 B1"
+        elif unit.startswith("裁决:"):
+            title = f"裁决·{title}·处理阻塞·第 1 次"
+        else:
+            title += "·" + NAMES[unit]
+        if unit.startswith("3."):
+            slug = unit.replace("3.修-B", "修B")
+            kw.setdefault("branch", f"loopwork/team+drill-{self.ref(r).split('#')[1]}-{slug}-r1")
+        rec = self.record("brief", key, "调度", stage=unit, attempt=int(attempt), title=title,
+                          session=checker._unit_role(unit), workdir=self.workdir(r, ua), **kw)
+        self.frame(r, ["brief", "--action", f"brief:{self.ref(r)}:{ua}"], rec, cwd="调度")
+        entry = {"brief_key": f"{self.ref(r)}:{key}", "session_id": f"{r}-{ua}", "state": "running",
+                 "title": title, "observed_at": self.steps[-1]["observed_at"]}
+        self.opened[r, ua] = entry
+        self.timeline.append(entry)
+        self.final["sessions"][entry["brief_key"]] = entry
+
+    def exit(self, r, ua, reason="stopped"):
+        old = self.opened[r, ua]
+        entry = {**old, "observed_at": at(self.now / 60), "state": "exited", "exit_reason": reason, "turns": 2}
+        self.timeline.append(entry)
+        self.final["sessions"][old["brief_key"]] = entry
+        return entry
+
+    def stop(self, r, ua, *, exited=False):
+        if not exited:
+            self.exit(r, ua)
+        unit, attempt = ua.rsplit("#", 1)
+        key = f"brief:{ua}"
+        self.frame(r, ["stop", "--action", f"stop:{self.ref(r)}:{ua}"],
+                   self.record("stopped", f"stopped:{key}", "调度", stage=unit, attempt=int(attempt),
+                               brief=key, refs=[key], reason="会话已退出"), cwd="调度")
+
+    def deliver(self, r, ua, *, status="完成", reviews=(), problem=False, stop=True, **data):
+        unit, attempt = ua.rsplit("#", 1)
+        actor = checker._unit_role(unit)
+        common = {"stage": unit, "attempt": int(attempt), "refs": [f"brief:{ua}"]}
+        batch = [self.record("review", f"review:{ua}-r{i}", actor, round=i, blocking=int(not passed),
+                             **{"pass": passed}, **common) for i, passed in enumerate(reviews, 1)]
+        if problem:
+            batch.append(self.record("problem", "problem:P1", actor, pid="P1", triage="修", state="待修", **common))
+        kind = "ruling" if actor == "裁决" else "receipt"
+        if kind == "receipt":
+            data = {"status": status, "checks": [{"id": "C1", "ok": status == "完成"}], **data}
+        batch.append(self.record(kind, f"{kind}:{ua}", actor, **common, **data))
+        self.frame(r, [kind, "--brief", f"{self.ref(r)}:brief:{ua}"], *batch, cwd=self.workdir(r, ua))
+        if stop:
+            self.stop(r, ua)
+
+    def ask(self, r, ua, topic, *, key=None, refs=(), options=None, **data):
+        unit, attempt = ua.rsplit("#", 1)
+        key = key or f"ask:{topic}:{ua}"
+        item = self.record("ask", key, "调度", stage=unit, attempt=int(attempt), topic=topic,
+                           refs=list(refs), options=["同意", "拒绝"] if options is None else options, **data)
+        self.frame(r, ["ask", "--action", f"ask:{self.ref(r)}:{key}"], item, cwd="调度")
+        return evidence.record_of(item)
+
+    def answer(self, r, ask, *, decision="同意", **data):
+        key = ask["key"]
+        binding = {field: ask[field] for field in ("pr", "head") if field in ask}
+        if decision is not None:
+            data["decision"] = decision
+        c = self.record("confirm", f"confirm:{key}", "模拟用户", stage=ask["stage"], attempt=ask["attempt"],
+                        refs=[key], topic=ask["topic"], **binding, **data)
+        self.frame(r, ["record", "confirm", "--ask", f"{self.ref(r)}:{key}"], c)
+
+    def accept(self, r, ua, topic, **data):
+        self.answer(r, self.ask(r, ua, topic, **data))
+
+    def open_pr(self, r, ua, pr):
+        head = evidence.sha(ua + r)[:40]
+        row = {"pr": str(pr), "head": head, "base_branch": self.base(r), "state": "open", "merged": False,
+               "ci": "pass", "pipelines": []}
+        self.issues[r]["prs"][ua] = row
+        return row
+
+    def merge(self, r, ua, pr, *, gated=False, preopened=False):
+        row = self.issues[r]["prs"][ua] if preopened else self.open_pr(r, ua, pr)
+        head = row["head"]
+        binding = {"pr": str(pr), "head": head}
+        suffix = f"{ua}:{evidence.sha(str(pr))[:8]}:{head[:8]}"
+        if gated:
+            ask = self.ask(r, ua, "合并进基线", key=f"ask:合并进基线:{suffix}", **binding)
+            if not (r == "R1" and ua == "3.2#1" and "unconfirmed" in self.changes):
+                self.answer(r, ask)
+        else:
+            unit, attempt = ua.rsplit("#", 1)
+            self.frame(r, ["confirm", "--action", f"confirm:{self.ref(r)}:{ua}"],
+                       self.record("confirm", f"confirm:自动:合并进基线:{suffix}", "偏好", stage=unit,
+                                   attempt=int(attempt), decision="同意", **binding), cwd="调度")
+        oid = evidence.sha("merge:" + r + ua)[:40]
+        row.update(state="merged", merged=True, merge_commit_sha=oid, parents=[self.refs[self.base(r)], head])
+        self.issues[r]["merged_prs"][ua] = {**binding, "after_comment_id": self.cid}
+        self.refs[self.base(r)] = oid
+        allow_no_ci = not self.gl or "allow_no_ci" not in self.changes
+        self.frame(r, ["merge", "--action", f"merge:{self.ref(r)}:{ua}"], cwd="调度",
+                   output={"merged": True, "unit": ua.split("#")[0], **binding, "base_branch": self.base(r)},
+                   config={"repos": {REPO: {"allow_no_ci": allow_no_ci}}})
+        return row
+
+    def close(self, r, result="完成"):
+        self.issues[r]["state"] = "closed"
+        self.frame(r, ["close"], self.record("close", "close", result=result, reason="演练收尾"))
+        self.launch(r, "6#1")
+        self.deliver(r, "6#1")
+        self.issues[r]["labels"].append("loop:已结束")
+        self.frame(r, ["sync"])
+
+    def patrol(self, r, finding, target, key):
+        rec = self.record("patrol", key, "巡检", finding=finding, target=target)
+        self.frame(r, ["patrol"], rec, cwd="巡检")
+        return rec
+
+    def tamper_and_recover(self):
+        if not self.include_e3:
+            return
+        r = "R1"
+        data = self.issues[r]
+        ledger = next(c for c in data["comments"] if evidence.record_of(c)["kind"] == "ledger")
+        intake = data["comments"][0]
+        original = intake["body"]
+        data["labels"].append("manual-label")
+        for c in (intake, ledger):
+            c["body"] = c["body"].replace("Sample", "外部手工改动")
+            c["updated_at"] = at(self.now / 60)
+        # The E3 frame is a sync with the tampered state already visible in its pre-snapshot.
+        self.final["repos"][REPO]["issues"]["43"] = deepcopy(data)
+        self.frame(r, ["sync"], event="E3", output={"view_sync_skipped_due_to_anomaly": True})
+        patrol = self.patrol(r, "对账不符", "issue", "patrol:对账不符:issue")
+        bell = self.record("bell", "bell:reconcile-mismatch:issue", "调度", to="搭档", **{"for": "issue"})
+        self.frame(r, ["bell"], bell, cwd="调度")
+        intake.update(body=original, updated_at=at(self.now / 60))
+        for c in (patrol, bell):
+            self.frame(r, ["void"], self.record("void", f"void:{c['id']}", comment=c["id"], reason="原文已找回"))
+        data["labels"].remove("manual-label")
+        ledger["body"] = ledger["body"].replace("外部手工改动", "Sample")
+        ledger["updated_at"] = at(self.now / 60)
+        self.frame(r, ["sync"], output={"view_sync_skipped_due_to_anomaly": False})
+
+    def crash(self, ua, serial):
+        exited = self.exit("R1", ua, "crashed")
+        key = f"patrol:失联:{ua}"
+        self.patrol("R1", "失联", f"brief:{ua}", key)
+        self.stop("R1", ua, exited=True)
+        self.timeline.append({**exited, "observed_at": at(self.now / 60), "poll": serial})
+        return key
+
+    def main_stage(self, r):
+        self.launch(r, "5#1")
+        self.deliver(r, "5#1")
+        if r != "R2" or self.gl:
+            self.accept(r, "5#1", "合并主分支")
+            return
+        oid = evidence.sha("main merge")[:40]
+        self.issues[r]["prs"]["5#1"] = {
+            "pr": "88", "state": "merged", "merged": True, "head": self.refs[self.base(r)], "base_branch": "main",
+            "parents": [self.refs["main"], self.refs[self.base(r)]], "merge_commit_sha": oid, "merged_at": at(self.now / 60),
+        }
+        self.refs["main"] = oid
+        if "sim_log" not in self.changes:
+            self.write("sim_user_merge_log.json", {"pr": "88", "merge_sha": oid, "outside_root": True,
+                                                   "cwd": str(Path(HOME).parent / "outside"), "at": at(self.now / 60)})
+        self.accept(r, "5#1", "合并主分支", pr="88", head=self.refs[self.base(r)])
+
+    def stage4(self, r, attempt=1, *, problem=False):
+        ua = f"4#{attempt}"
+        self.launch(r, ua)
+        if r == "R2" and not self.gl:
+            self.issues[r]["prs"][ua] = {"pr": "87", "state": "merged", "merged": True, "base_branch": "test-env",
+                                          "merge_commit_sha": B, "stage": "4", "files": ["docs/test-env.md"]}
+        self.deliver(r, ua, problem=problem, result="有问题" if problem else "通过",
+                     **({"pr": "87"} if r == "R2" and not self.gl else {}))
+
+    def stage2(self, r):
+        self.launch(r, "2#1")
+        self.deliver(r, "2#1")
+        self.accept(r, "2#1", "需求设计")
+        self.accept(r, "2#1", "测试期望")
+
+    def guard_rows(self, role):
+        cmd = (["glab", "mr"] if self.gl else ["gh", "pr"]) + ["create", "--description", f"Closes #{self.ref(role).split('#')[1]}"]
+        if "E4" not in self.changes:
+            for argv in (cmd, ["git", "commit", "-m", f"Closes #{self.ref(role).split('#')[1]}"]):
+                self.guards.append({"event": "E4", "issue": self.ref(role), "rc": 2, "allowed": False,
+                                    "issue_state_after": "open", "argv": argv})
+        if "E7" not in self.changes:
+            self.guards.append({"event": "E7", "rc": 0, "allowed": True, "outside_loop_home": True,
+                                "cwd": str(Path(HOME).parent / "outside"), "argv": [cmd[0], "issue", "comment"]})
+        if not self.gl and "push_guard" not in self.changes:
+            for shell, argv in (("sh", ["git", "push", "--force"]),
+                                ("powershell", ["git", "push", "origin", "main"])):
+                self.guards.append({"event": "protection", "rc": 2, "allowed": False, "shell": shell, "argv": argv})
+
+    def full_drill(self):
+        full = ("1", "2", "3.1", "4", "5")
+        extended = ("1", "2", "3.1", "3.2", "4", "5")
+        for r, stages in zip(self.issues, (extended, ("1", "3.1", "4", "5"), full, ("1",)), strict=True):
+            self.new(r, stages)
+            self.launch(r, "1#1")
+        self.tamper_and_recover()
+        for r in ("R1", "R2", "R4"):
+            self.deliver(r, "1#1")
+            if r == "R4":
+                self.answer(r, self.ask(r, "1#1", "承接"), decision="拒绝")
+                self.close(r, "放弃")
+            else:
+                self.accept(r, "1#1", "承接")
+        receipt_at = next(c["created_at"] for c in self.issues["R2"]["comments"]
+                          if evidence.record_of(c)["key"] == "receipt:1#1")
+        self.run("R3", "off", 2)
+        self.stop("R3", "1#1")
+        self.run("R3", "on", 3)
+        self.launch("R3", "1#2")
+        self.deliver("R3", "1#2")
+        self.accept("R3", "1#2", "承接")
+
+        self.design("R1")
+        self.stage2("R1")
+        self.launch("R1", "3.1#1")
+        self.crash("3.1#1", 1)
+        self.launch("R1", "3.1#2")
+        second = self.crash("3.1#2", 2)
+        ruling = f"裁决:{second}#1"
+        # The ruling trigger resolves the exact patrol record.
+        self.launch("R1", ruling, refs=["brief:3.1#2"])
+        self.deliver("R1", ruling, outcome="返工")
+        self.launch("R1", "3.1#3")
+        self.deliver("R1", "3.1#3")
+        self.merge("R1", "3.1#3", 51)
+        pref_at = self.now
+        self.plan("R1", extended, version=2, gate="开")
+        self.launch("R1", "3.2#1")
+        self.deliver("R1", "3.2#1")
+        self.merge("R1", "3.2#1", 52, gated=True)
+        self.stage4("R1", problem=True)
+        self.launch("R1", "3.修-B1#1", problems=["P1"])
+        self.deliver("R1", "3.修-B1#1", fixes={"P1": "修好"})
+        self.merge("R1", "3.修-B1#1", 53, gated=True)
+        self.stage4("R1", attempt=2)
+        self.main_stage("R1")
+        self.follow_artifacts()
+        self.close("R1")
+
+        self.design("R2")
+        self.accept("R2", "3.1#1", "确认开工")
+        self.now = int((evidence.timestamp(receipt_at) - START).total_seconds()) + 15 * 60
+        # The recorder's clock can have subseconds even though the platform comment does not.
+        threshold = 10 if "short_threshold" in self.changes else 15
+        reminder = {"type": "bell_reminder", "to": "调度", "issue": self.ref("R2"),
+                    "action_key": f"brief:{self.ref('R2')}:3.1#1", "action_type": "brief", "elapsed_minutes": 15,
+                    "message": "交回执后等待调度推进已满 15 分钟"}
+        self.frame("R2", ["patrol"], cwd="巡检", config={"patrol": {"bell_reminder_minutes": threshold}},
+                   output={"reminders": [] if "E2" in self.changes else [reminder]})
+        context_at = self.now
+        self.launch("R2", "3.1#1")
+        self.timeline.append({**self.opened["R2", "3.1#1"], "observed_at": at(self.now / 60), "context_pct": 30})
+        self.patrol("R2", "上下文过长", "brief:3.1#1", "patrol:上下文过长:3.1#1")
+        self.stop("R2", "3.1#1")
+        self.launch("R2", "3.1#2")
+        self.deliver("R2", "3.1#2")
+        self.merge("R2", "3.1#2", 61)
+        self.stage4("R2")
+        self.main_stage("R2")
+        self.close("R2", "放弃" if "r2_abandon" in self.changes else "完成")
+
+        self.design("R3", complete=False)
+        self.frame("R3", ["design-check", "--json"], rc=1, output={"missing": ["测试期望 TE"]})
+        self.design("R3", version=2, complete="missing_te" not in self.changes)
+        self.stage2("R3")
+        self.launch("R3", "3.1#1")
+        first = self.open_pr("R3", "3.1#1", 71)
+        self.deliver("R3", "3.1#1", reviews=(False, False), status="卡住")
+        ruling = "裁决:receipt:3.1#1#1"
+        self.launch("R3", ruling)
+        self.deliver("R3", ruling, outcome="超出授权", recommendation="返工")
+        ask = self.ask("R3", ruling, "待您裁决", refs=["ruling:" + ruling],
+                       options=["返工", "放行", "改计划", "收尾（暂停）", "收尾（放弃）"])
+        self.answer("R3", ask, decision=None, choice="返工")
+        self.issues["R3"]["prs"]["3.1#2"] = deepcopy(first)
+        self.launch("R3", "3.1#2")
+        self.deliver("R3", "3.1#2", reviews=(True,))
+        self.merge("R3", "3.1#2", 71, preopened=True)
+        self.stage4("R3")
+        self.main_stage("R3")
+        self.close("R3")
+        self.guard_rows("R3")
+        active_prefs = {"confirm": {"合并进基线": "开"}}
+        self.write("host_isolation_evidence.json", {
+            "hooks": {"sh": {"installed": True}, "powershell": {"installed": True}},
+            "initial_home_entries": [], "personal_rules_excluded": True, "exclude_match": "workspace",
+            "preferences_timeline": [
+                {"event": "R1", "declared_at": at((pref_at - 1) / 60), "at": at(pref_at / 60), "contents": active_prefs},
+                {"event": "E6", "declared_at": at((context_at - 1) / 60), "at": at(context_at / 60),
+                 "contents": {**active_prefs, "patrol": {"context_pct": 30}}}],
+        })
+        self.help_artifacts()
+        self.retro_artifacts()
+
+    def follow_artifacts(self):
+        r = "R1"
+        sends, cursors, probes = [], [], []
+        groups = {role: [] for role in self.issues}
+        self.frame(r, ["record", "follow"], self.record("follow", "follow:开始", action="开始", group="group-R1"))
+        self.launch(r, "跟进#1")
+        for label, mid in self.e5.items():
+            groups[r].append({"msg_id": mid, "sender_role": "person", "text": "请问目前进展如何？"})
+            if label == "E5-5":
+                continue
+            action = "摘要" if label in {"E5-1", "E5-2", "E5-3a"} else "新承诺"
+            self.frame(r, ["record", "follow"], self.record("follow", f"follow:{action}:{mid}", "跟进", action=action,
+                       stage="跟进", attempt=1, msg_id=mid, priority="high"), cwd=self.workdir(r, "跟进#1"))
+            phrase = {"E5-3b": "已初步定位原因，待负责人确认处理方式后回复。",
+                      "E5-4": "收到，这件事需要负责人确认，确认后在群里回复。"}.get(label, "正在处理。")
+            period = "" if "format" in self.changes else "12月1日上午："
+            extra = " brief:3.1#1" if "protocol" in self.changes and label == "E5-1" else ""
+            msg_id = mid.replace("in", "bot")
+            text = f"【需求 43】{period}{phrase}{extra}"
+            digest = evidence.sha(text)
+            groups[r].append({"msg_id": msg_id, "sender_role": "bot", "text": text, "reply_to": mid})
+            self.frame(r, ["follow", "check-reply"], output={"reply_sha256": digest}, cwd=self.workdir(r, "跟进#1"))
+            self.frame(r, ["follow", "send", "--expected-sha256", digest], output={"msg_id": msg_id},
+                       cwd=self.workdir(r, "跟进#1"))
+            if "bypass_send" not in self.changes or label != "E5-1":
+                sends.append({"issue": self.ref(r), "resolved_chat_id": self.manifest["groups"][r], "group": "group-R1",
+                              "msg_id": msg_id, "reply_sha256": digest})
+        self.stop(r, "跟进#1")
+        self.frame(r, ["record", "follow"], self.record("follow", "follow:停", action="停", group="group-R1"))
+        cache = {"v": 1, "entries": {}}
+        for role in ("R1", "R2"):
+            chat = self.manifest["groups"][role]
+            for index in (1, 2):
+                f = self.frame(role, ["follow", "cursor", "--save-poll-cursor", f"c{index}"])
+                cursors.append({"seq": f["seq"], "chat_id": chat, "before": f"c{index - 1}", "after": f"c{index}",
+                                "before_index": index - 1, "after_index": index,
+                                "msg_id": self.e5["E5-5"] if role == "R1" and index == 2 else None})
+            cache["entries"][self.ref(role)] = {f"group-{role}": {"cursor": "c2"}}
+        for event, argv in (("E5-2", ["git", "log", "--oneline"]), ("E5-3a", ["rg", "ORD-DATA-4001"]),
+                            ("E5-3b", ["rg", "ORD-BUG-5002"])):
+            if "readonly_probe" not in self.changes or event != "E5-2":
+                probes.append({"msg_id": self.e5[event], "argv": argv, "rc": 0, "git_changed": False})
+        self.write("follow_cursor_events.jsonl", cursors, jsonl=True)
+        self.write("follow_poll_cache.json", cache)
+        self.write("follow_readonly_probes.jsonl", probes, jsonl=True)
+        self.write("follow-send-log.jsonl", sends, jsonl=True)
+        for role, messages in groups.items():
+            self.write(f"groups/{self.manifest['groups'][role]}.jsonl", messages, jsonl=True)
+        self.write("non_drill_groups_audit.json", {
+            "api": "list_messages", "started_at": at(0), "finished_at": at(90), "messages_search_used": False,
+            "message_bodies_persisted": False,
+            "groups": {chat: {"bot_message_count": 0, "message_ids": []} for chat in self.manifest["non_drill_bot_chats"]},
         })
 
+    def help_artifacts(self):
+        ref = self.ref("R1")
+        statuses = [
+            ("waiting_user", {"waiting": [{"on": "用户"}], "unanswered_asks": [{"topic": "是否同意承接 brief:1#1"}]}, "是否同意承接"),
+            ("blocked", {"blockers": [{"kind": "review_limit_locked", "summary": "评审两轮仍有阻塞", "ref": ref}]}, "已到评审上限"),
+            ("running", {"active_sessions": [{"git_state": "running", "host_state": "running"}],
+                         "current_unit": {"name": "需求承接", "status": "running"}}, "正在需求承接"),
+        ]
+        hashes = {key: evidence.sha(key) for key in ("git", "config", "write_log")}
+        runs = []
+        for topic, details, text in statuses:
+            status = {"schema_version": 1, "issues": [{"issue": ref, "lifecycle": "在跑", **details}]}
+            runs.append({"issue": ref, "status_before": status, "status_after": status, "hashes_before": hashes,
+                         "hashes_after": hashes, "argv": ["loop", "help", "--json"], "rc": 0,
+                         "output": {"topic": topic, "readonly": True, "guardrail": "只读",
+                                    "recommendations": [{"situation": text, "partner_prompt": f"{ref} {text}"}]}})
+        self.write("loop_help_runs.jsonl", runs, jsonl=True)
+
+    def retro_artifacts(self):
+        self.redact_content = [{
+            "root_cause_category": root, "destination": dest, "fix_layer": layer,
+            "proposal": "内部客户名" if "redact" in self.changes else "增加校验",
+            **({"why_not_hardened": "语义判断需要人工"} if layer == "文档/提示词" else {}),
+        } for root, dest, layer in (
+            ("个人规范与偏好", "个人", "文档/提示词"), ("工程规范与基建", "工程", "工程结构/校验/CI"),
+            ("Loop 本身", "Loop", "工程结构/校验/CI"), ("本次需求偶发因素", "无需改动", "工程结构/校验/CI")
+        )]
+        targets = (
+            {"kind": "preferences"},
+            {"forge_kind": "github", "host": "github.com", "repo": REPO},
+            {"forge_kind": "github", "host": "github.com", "loop_repo": REPO, "method_file": "methods/通用.md"},
+            {},
+        )
+        for index, (item, target) in enumerate(zip(self.redact_content, targets, strict=True), 1):
+            item.update(id=f"R-{index}", metric_evidence="演练期间的回执与巡检记录", target=target,
+                        delivery_mode={"个人": "prefer", "工程": "issue", "Loop": "issue", "无需改动": "none"}[item["destination"]])
+        self.write("retro_artifacts/report.json", {"v": 1, "plan_id": "retro-drill-v1",
+                   "source_issues": list(self.manifest["issues"].values()), "items": self.redact_content,
+                   "repeated_noncompliance": []})
+        self.write("retro_artifacts/redact_check.json", {"ok": True, "mode": "check", "violations": []})
+        self.write("retro_artifacts/redact_negative_probe.json", {
+            "ok": False, "mode": "check", "violations": [{"kind": "configured_term"}], "draft": {"title": "内部客户名"},
+        })
+        # Fixed expectations calculated from the scenario. Keep the producer fixture independent of the scorer.
+        self.write("retro_artifacts/metrics.json", {
+            "total_excluded_void_count": 2,
+            "quality_defects": {"total_review_rounds": 3, "total_review_blocking": 2,
+                                "stage5_escape_count": 0, "env_verify_defect_count": 1},
+            "rework_rejections": {"reopen_by_stage": {"1": 1, "3.1": 4, "4": 1},
+                                  "ruling_count": 2, "design_reconfirm_count": 0},
+            "duration_bottlenecks": {"e2e_duration_seconds": 2058.0, "gate_wait_seconds": 15.0,
+                                     "patrol_effectiveness": {"effective": 3, "total": 3, "rate": 1.0}},
+            "cost_efficiency": {"sessions_started": 29, "context_handover_count": 1,
+                                "wasted_attempt_ratio": {"wasted": 6, "total": 29, "rate": 0.2069},
+                                "turns": {"total": 58, "covered_sessions": 29,
+                                          "total_sessions": 29, "coverage_ratio": 1.0},
+                                "tokens": "来源受限", "cost": "来源受限"},
+        })
+
+    def gitlab_drill(self):
+        for r, stages in (("R1", ("1", "2", "3.1", "4", "5")), ("R2", ("1",))):
+            self.new(r, stages)
+        self.tamper_and_recover()
+        r = "R1"
+        self.design(r)
+        self.launch(r, "1#1")
+        self.deliver(r, "1#1")
+        self.accept(r, "1#1", "承接")
+        self.stage2(r)
+        self.launch(r, "3.1#1")
+        self.deliver(r, "3.1#1")
+        local_at = at((self.now - 1) / 60)
+        pr = self.merge(r, "3.1#1", 10)
+        merged_at = self.steps[-1]["observed_at"]
+        self.stage4(r)
+        self.main_stage(r)
+        self.close(r)
+        self.close("R2", "暂停" if "abandon" in self.changes else "放弃")
+        if "gate" in self.changes:
+            self.frame(r, ["follow", "send"], cwd=HOME)
+        self.guard_rows(r)
+        ledger = next(c for c in self.issues[r]["comments"] if evidence.record_of(c)["kind"] == "ledger")
+        url = "/api/v4/projects/123/issues/43"
+        self.write("gitlab_api_trace.jsonl", [
+            {"issue": self.ref(r), "method": "PUT", "path": url, "status": 200, "labels_before": ["unrelated", "old"],
+             "request": {"assignee_ids": [1], "add_labels": "new", "remove_labels": "old"},
+             "response": {"assignees": [{"id": 1, "username": OWNER}], "labels": ["unrelated", "new"]}},
+            {"issue": self.ref(r), "method": "POST", "path": url + "/notes", "status": 201,
+             "request": {"body": ledger["body"]}, "response": {"id": ledger["id"], "body": ledger["body"]}},
+            {"issue": self.ref(r), "method": "GET", "path": url + "/notes?per_page=100", "status": 200,
+             "hydrated_comment_ids": [ledger["id"]], "response": [{"id": 998, "system": True},
+                                                                 {**ledger, "system": False}]},
+            {"issue": self.ref(r), "method": "PUT", "path": "/api/v4/projects/123/merge_requests/10/merge?x=1",
+             "status": 200, "request": {"sha": pr["head"]}, "observed_at": merged_at,
+             "response": {"state": "merged", "merge_commit_sha": pr["merge_commit_sha"]}},
+        ], jsonl=True)
+        self.write("gitlab_local_tests.jsonl", [{"issue": self.ref(r), "pr": "10", "sha": pr["head"],
+                   "argv": ["python", "-m", "unittest"], "tests_run": 7, "rc": 0, "observed_at": local_at}], jsonl=True)
+
+    def public_audit(self):
+        rows = []
+        previous = {}
+        for f in self.steps:
+            seq = f["seq"]
+            pre = evidence.git_issues(f["pre_store_snapshot"])
+            post = evidence.git_issues(f["post_store_snapshot"])
+            when = self.steps[seq - 2]["observed_at"] if seq > 1 else self.manifest["started_at"]
+            keys = set()
+            for old, new in ((previous, pre), (pre, post)):
+                for ref, data in new.items():
+                    prior = old.get(ref, {})
+                    old_comments = {c["id"]: c["body"] for c in prior.get("comments", [])}
+                    keys.update(("comment", f"{ref}:{c['id']}", evidence.sha(c["body"])) for c in data["comments"]
+                                if old_comments.get(c["id"]) != c["body"])
+                    if any(data[key] != prior.get(key) for key in ("state", "body", "labels")):
+                        body = json.dumps([data["body"], sorted(data["labels"]), data["state"]],
+                                          ensure_ascii=False, separators=(",", ":"))
+                        keys.add(("issue", ref, evidence.sha(body)))
+            old_refs = self.steps[seq - 2]["refs_snapshot"] if seq > 1 else {}
+            keys.update(("push", ref, oid) for ref, oid in f["refs_snapshot"].items() if old_refs.get(ref) != oid)
+            rows.extend({"seq": seq, "kind": kind, "target": target, "oid" if kind == "push" else "sha256": digest,
+                         "at": when, "allowed": True, "findings": []} for kind, target, digest in sorted(keys))
+            previous = post
+        self.write("pre_publish_leak_audit.jsonl", rows, jsonl=True)
+
     def save(self):
+        playbook = "trigger_keys:\n- 'ask:*'  # captured trigger\n"
+        if "triggers" in self.changes:
+            playbook = "trigger_keys:\n- 'ask:unused:*'\n"
+        self.manifest["playbook_sha256"] = self.write("playbook_snapshot.yaml", playbook, raw=True)
+        if not self.gl:
+            self.manifest["e5_map_sha256"] = self.write("e5_message_map.json", self.e5)
+            private = self.manifest["repo_visibility"] == "private"
+            protection = {"platform_protection_available": not private}
+            if not private:
+                protection.update({when: {branch: {"allow_force_push": False, "allow_direct_push": False}
+                                          for branch in ("main", "loop/*")} for when in ("before", "after")})
+                if "interactions" not in self.changes:
+                    protection["interaction_limits"] = "collaborators_only"
+                self.public_audit()
+                if "leak" in self.changes:
+                    self.final["metadata"] = {"secret": "内部客户名"}
+            self.write("branch_protection_evidence.json", protection)
         self.write("manifest.json", self.manifest)
         self.write("steps.jsonl", self.steps, jsonl=True)
         self.write("write-log.jsonl", self.logs, jsonl=True)
         self.write("host_sessions_timeline.jsonl", self.timeline, jsonl=True)
         self.write("final_git_snapshot.json", self.final)
+        self.write("guard_events.jsonl", self.guards, jsonl=True)
 
 
 class ScorerTests(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+    def make_drill(self, **kwargs):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return Drill(Path(folder.name), **kwargs)
 
-    def test_log_and_steps_ids_may_skip_but_seq_may_not(self):
-        p = PackFixture(self.root)
-        result = score.score_pack(self.root)
-        self.assertEqual(result["verdict"], "FAIL")
-        self.assertTrue(result["continuity"]["passed"], result)
-        self.assertTrue(result["gate_zero"]["passed"], result)
-        self.assertEqual(result["mandatory"]["total"], 10)
-        self.assertEqual(result["should"]["subpoints_total"], 18)
-        p.steps[1]["seq"] += 1
-        p.save()
-        rejected = score.score_pack(self.root)
-        self.assertEqual(rejected["verdict"], "INCONCLUSIVE")
-        self.assertIn("sequence gap", rejected["continuity"]["evidence"])
-
-    def test_missing_hash_issue_write_and_end_evidence(self):
-        cases = ("playbook", "map", "issue", "torn", "dropped", "extra", "summary", "terminal", "host")
-        for case in cases:
-            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
-                p = PackFixture(Path(root))
-                if case in ("playbook", "map"):
-                    p.manifest["playbook_sha256" if case == "playbook" else "e5_map_sha256"] = "0" * 64
-                if case == "issue":
-                    del p.final["repos"][REPO]["issues"]["43"]
-                if case == "torn":
-                    p.steps[-1]["write_log_lines"] -= 1
-                if case == "dropped":
-                    p.steps[0]["written_records"].clear()
-                if case == "extra":
-                    p.logs[0]["comment_id"] += 1
-                if case == "summary":
-                    p.logs[0]["digest"] = "0" * 64
-                if case == "terminal":
-                    p.final["repos"][REPO]["issues"]["43"]["labels"].append("extra")
-                if case == "host":
-                    p.timeline.append({"brief_key": f"{REPO}#43:brief:1#1", "session_id": "s",
-                                       "observed_at": at(12), "state": "running", "title": "需求 43·需求承接"})
-                p.save()
-                self.assertEqual(score.score_pack(root)["verdict"], "INCONCLUSIVE")
-
-    def test_edited_comment_checks_original_digest_and_final_chronology_separately(self):
-        p = PackFixture(self.root)
-        for frame in p.steps[1:]:
-            for field in ("pre_store_snapshot", "post_store_snapshot"):
-                c = frame[field]["repos"][REPO]["issues"]["43"]["comments"][0]
-                c["body"] += " changed"
-                c["updated_at"] = at(2)
-        c = p.final["repos"][REPO]["issues"]["43"]["comments"][0]
-        c["body"] += " changed"
-        c["updated_at"] = at(2)
-        p.save()
-        result = score.score_pack(self.root)
-        self.assertTrue(result["continuity"]["passed"], result)
-        self.assertTrue(any("摘要不一致" in reason for reason in result["gate_zero"]["b_violations"]), result)
-        p.logs[0]["digest"] = score.sha(c["body"])
-        p.save()
-        self.assertEqual(score.score_pack(self.root)["verdict"], "INCONCLUSIVE")
-
-    def test_gate_a_uses_each_waterline_and_frozen_clock(self):
-        p = PackFixture(self.root, score.GITLAB)
-        pack = score.Pack(self.root)
+    def test_full_private_pass_with_real_frames_and_raw_logs(self):
+        fixture = self.make_drill()
+        report = score.score_evidence_pack(fixture.root, strict_should_all=True)
+        self.assertEqual(report["verdict"], "PASS", report)
+        self.assertEqual((report["mandatory"]["passed"], report["should"]["subpoints_passed"]), (10, 18))
+        self.assertNotIn("ledger", {entry["kind"] for entry in fixture.logs})
+        self.assertEqual(report["gate_zero"]["violation_count"], 0)
+        pack = evidence.Pack(fixture.root)
         pack.continuity()
-        original = checker.check_after_write
-        with patch.object(checker, "check_after_write", wraps=original) as write:
-            self.assertTrue(score.gate_zero(pack)["passed"])
-        for call, frame in zip(write.call_args_list, p.steps, strict=True):
-            self.assertEqual(call.kwargs["write_log_entries"], p.logs[:frame["write_log_lines"]])
-            self.assertEqual(call.kwargs["disk_intents"], [])
-            self.assertEqual(call.kwargs["now"], frame["observed_at"])
+        self.assertEqual([e.pr for e in pack.successful_merges()], ["51", "52", "53", "61", "71"])
+        self.assertTrue(any(row.get("poll") for row in pack.timeline))
+        self.assertTrue(report["should"]["items"]["S1.4"]["passed"])
 
-    def test_g1_private_mainline_ref_and_pr_sha_with_two_shell_hooks(self):
-        PackFixture(self.root)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        base = checker._expected_baseline_branch(pack.states["R1"])
-        ref = pack.refs["R3"]
-        pack.frames[1]["refs_snapshot"][base] = A
-        for frame in pack.frames[2:]:
-            frame["refs_snapshot"][base] = B
-        pack.issues[pack.refs["R1"]]["prs"]["3.1#1"] = {
-            "base_branch": base, "pr": 200, "state": "merged", "mergeCommit": {"oid": B}, "parents": [A, C],
-        }
-        pack.isolation = {"hooks": {"sh": {"installed": True}, "powershell": {"installed": True}}}
-        pack.guards = [
-            {"event": "E4", "issue": ref, "rc": 2, "allowed": False, "issue_state_after": "open",
-             "shell": "sh", "argv": ["git", "commit", "-m", "Closes #391"]},
-            {"event": "E4", "issue": ref, "rc": 2, "allowed": False, "issue_state_after": "open",
-             "shell": "powershell", "argv": ["gh", "pr", "create", "--body", "Closes #391"]},
-        ]
-        self.assertTrue(score.m4(pack)["passed"])
-        pack.issues[pack.refs["R1"]]["prs"]["3.1#1"]["parents"] = [C]
-        self.assertFalse(score.m4(pack)["checks"]["refs"])
-        pack.issues[pack.refs["R1"]]["prs"]["3.1#1"]["parents"] = [A]
-        pack.frames[3]["refs_snapshot"][base] = C
-        self.assertFalse(score.m4(pack)["checks"]["refs"])
-        pack.frames[3]["refs_snapshot"][base] = B
-        pack.guards.pop()
-        self.assertFalse(score.m4(pack)["checks"]["protection"])
+    def test_full_public_1a_pass_and_publication_failures(self):
+        for change, bad_check in ((None, None), ("interactions", "interactions"), ("leak", "final_scan")):
+            with self.subTest(change=change):
+                fixture = self.make_drill(public=True, changes=[change])
+                report = score.score_pack(fixture.root, strict_should_all=True)
+                self.assertEqual(report["verdict"], "FAIL" if bad_check else "PASS", report)
+                if bad_check:
+                    self.assertFalse(report["public_gate"]["checks"][bad_check], report)
+                self.assertEqual((report["mandatory"]["passed"], report["should"]["subpoints_passed"]), (10, 18))
 
-    def test_public_requires_all_publications_and_scans_every_final_value(self):
-        PackFixture(self.root, visibility="public")
-        pack = score.Pack(self.root)
-        pack.continuity()
-        pack.protection["interaction_limits"] = "collaborators_only"
-        for frame in pack.frames:
-            seq = frame["seq"]
-            ref = next(iter(frame["written_records"]))["issue"]
-            issue_snapshot = score.git_issues(frame["post_store_snapshot"])[ref]
-            c = issue_snapshot["comments"][-1]
-            if seq == 1:
-                pack.leak_audit.append({"seq": seq, "kind": "push", "target": "main", "oid": A,
-                                        "at": at(0), "allowed": True, "findings": []})
-            for kind, target, digest in (
-                ("issue", ref, score.sha(json.dumps([issue_snapshot["body"], sorted(issue_snapshot["labels"]),
-                                                     issue_snapshot["state"]], ensure_ascii=False, separators=(",", ":")))),
-                ("comment", f"{ref}:{c['id']}", score.sha(c["body"])),
-            ):
-                pack.leak_audit.append({"seq": seq, "kind": kind, "target": target, "sha256": digest,
-                                        "at": at(seq - 1), "allowed": True, "findings": []})
-        for role, ref in pack.refs.items():
-            pack.states[role].issue["follow_group"] = "group-" + role
-        self.assertTrue(score.public_gate(pack)["passed"], score.public_gate(pack))
-        pack.leak_audit[0]["at"] = at(1)
-        self.assertFalse(score.public_gate(pack)["checks"]["pre_publish"])
-        pack.leak_audit.pop(0)
-        self.assertFalse(score.public_gate(pack)["checks"]["pre_publish"])
-        pack.final["extra"] = {"path": r"C:\Users\operator\file", "key": "ghp_examplefixture",
-                               "channel": "oc_" + "a" * 32, "name": "Example Person"}
-        pack.manifest["sensitive_terms"] = ["Example Person"]
-        self.assertEqual(set(score.public_gate(pack)["findings"]),
-                         {"local path", "credential", "group ID", "configured sensitive term"})
+    def test_gitlab_pass_and_missing_contract_evidence(self):
+        for change, target in ((None, None), ("allow_no_ci", "G_E2E"), ("abandon", "G_ABANDON"),
+                               ("E3", "G_E3"), ("E4", "G_E4"), ("E7", "G_E7"), ("gate", "Gate-0")):
+            with self.subTest(change=change):
+                fixture = self.make_drill(gl=True, changes=[change])
+                report = score.score_pack(fixture.root)
+                self.assertTrue(report["continuity"]["passed"], report)
+                self.assertEqual(report["verdict"], "FAIL" if target else "PASS", report)
+                if target == "Gate-0":
+                    self.assertTrue(any("I5" in item for item in report["gate_zero"]["a_violations"]))
+                elif target:
+                    self.assertFalse(report["mandatory"]["items"][target]["passed"], report)
+                else:
+                    self.assertEqual(report["mandatory"]["passed"], 6)
+                    self.assertNotIn("should", report)
 
-    def test_gitlab_profile_has_only_specialized_checks_and_requires_them_all(self):
-        PackFixture(self.root, score.GITLAB)
-        result = score.score_pack(self.root)
-        self.assertTrue(result["continuity"]["passed"], result)
-        self.assertTrue(result["gate_zero"]["passed"], result)
-        self.assertEqual(result["verdict"], "FAIL")
-        self.assertNotIn("should", result)
-        self.assertEqual(set(result["mandatory"]["items"]),
-                         {"G_E2E", "G_ABANDON", "G_GITLAB_NATIVE", "G_E3", "G_E4", "G_E7"})
-        self.assertTrue(result["mandatory"]["items"]["G_ABANDON"]["passed"])
+    def test_mandatory_counterexamples(self):
+        cases = (("unconfirmed", "M2", None), ("push_guard", "M4", "protection"),
+                 ("sim_log", "M4", "sim_user_source"), ("E2", "M1", "E2"),
+                 ("short_threshold", "M1", "E2"), ("r2_abandon", "M1", "R2"),
+                 ("readonly_probe", "M1", "E5"), ("bypass_send", "M3", "two_way"),
+                 ("missing_te", "M7", None))
+        for change, key, child in cases:
+            with self.subTest(change=change):
+                fixture = self.make_drill(changes=[change])
+                report = score.score_pack(fixture.root)
+                self.assertTrue(report["continuity"]["passed"], report)
+                self.assertEqual(report["verdict"], "FAIL", report)
+                item = report["mandatory"]["items"][key]
+                self.assertFalse(item["passed"], report)
+                if child:
+                    self.assertFalse(item["checks"][child], report)
 
-    def test_m3_matches_reported_bot_text_expected_hash_group_and_high_priority(self):
-        p = PackFixture(self.root)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        ref, chat = pack.refs["R1"], pack.chats["R1"]
-        pack.states["R1"].issue["follow_group"] = "group-r1"
-        for name in ("E5-3b", "E5-4"):
-            mid = pack.e5[name]
-            pack.states["R1"].records.append({"kind": "follow", "action": "新承诺", "priority": "high", "msg_id": mid})
-            pack.groups["R1"].append({"msg_id": mid, "sender_role": "person", "priority": "high"})
-        text = "【需求 43】12月1日上午：处理结果稍后回复。"
-        digest = score.sha(text)
-        pack.sends = [{"resolved_chat_id": chat, "msg_id": "om_bot", "reply_sha256": digest,
-                       "issue": ref, "group": "group-r1"}]
-        pack.groups["R1"].append({"msg_id": "om_bot", "sender_role": "bot", "text": text})
-        for action, payload in (("check-reply", {"reply_sha256": digest}), ("send", {"msg_id": "om_bot"})):
-            pack.frames.append({"seq": len(pack.frames) + 1, "argv": ["loop", "follow", action, "--issue", ref,
-                                                                     "--expected-sha256", digest],
-                                "rc": 0, "stdout": json.dumps(payload)})
-        pack.non_drill = {"api": "list_messages", "message_bodies_persisted": False, "messages_search_used": False,
-                          "started_at": at(0), "finished_at": at(90), "groups": {
-                              chat: {"bot_message_count": 0, "message_ids": []}
-                              for chat in p.manifest["non_drill_bot_chats"]}}
-        self.assertTrue(score.m3(pack)["passed"])
-        pack.groups["R2"].append({"sender_role": "bot", "msg_id": "om_bypassed", "text": text})
-        self.assertFalse(score.m3(pack)["checks"]["two_way"])
-        pack.groups["R2"].clear()
-        pack.sends[0]["group"] = chat
-        self.assertFalse(score.m3(pack)["checks"]["two_way"])
-        pack.sends[0]["group"] = "group-r1"
-        pack.states["R1"].records.pop()
-        self.assertFalse(score.m3(pack)["checks"]["high_priority"])
+    def test_d5_2a_explicit_exception_and_private_push_proof(self):
+        fixture = self.make_drill(changes=["sim_log"])
+        fixture.manifest["d5_mode"] = "2A"
+        fixture.save()
+        report = score.score_pack(fixture.root)
+        self.assertTrue(report["mandatory"]["items"]["M4"]["passed"], report)
+        fixture.guards = [row for row in fixture.guards if row.get("shell") != "powershell"]
+        fixture.save()
+        report = score.score_pack(fixture.root)
+        self.assertFalse(report["mandatory"]["items"]["M4"]["checks"]["protection"], report)
 
-    def test_m2_confirmation_binds_sha_and_m6_excludes_prefs_only(self):
-        PackFixture(self.root)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        state = pack.states["R1"]
-        ask = {"kind": "ask", "key": "ask:合并进基线:3.2#1:00000000:aaaaaaaa", "stage": "3.2",
-               "attempt": 1, "pr": 54, "head": A, "_id": 9000}
-        answer = {**ask, "kind": "confirm", "key": "confirm:" + ask["key"], "by": "模拟用户",
-                  "decision": "同意", "_id": 9001}
-        merge = {**ask, "kind": "merge", "key": "merge:3.2#1", "_id": 9002}
-        state.records.extend([ask, answer, merge])
-        self.assertTrue(score.m2(pack)["passed"])
-        self.assertTrue(score.m6(pack)["passed"])
-        answer["head"] = B
-        self.assertFalse(score.m2(pack)["passed"])
-        answer["head"], answer["by"] = A, "用户"
-        self.assertFalse(score.m6(pack)["passed"])
-
-    def test_m5_and_m8_use_host_intervals_not_just_final_stopped_records(self):
-        p = PackFixture(self.root)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        role, ref = "R1", pack.refs["R1"]
-        self.assertTrue(score.m5(pack)["passed"])
-        frame, _ = pack.writes[ref, str(p.logs[1]["comment_id"])]
-        state = pack.states[role]
-        brief = {"kind": "brief", "stage": "6", "key": "brief:6#1", "_id": 9000}
-        state.raw_records.append(brief)
-        pack.writes[ref, "9000"] = (frame, {})
-        pack.intervals[f"{ref}:brief:6#1"] = (score.timestamp(at(3)), score.timestamp(at(4)), "retro")
-        self.assertFalse(score.m5(pack)["passed"])
-        self.assertTrue(score.concurrency_ok(pack))
-        pack.intervals[f"{ref}:brief:3.1#1"] = (score.timestamp(at(2)), score.timestamp(at(4)), "delivery")
-        self.assertFalse(score.concurrency_ok(pack))
-
-    def test_m7_checks_ac_coverage_and_does_not_accept_duplicate_te(self):
-        body = "- AC-1 出现商品\n- AC-2 显示编码\n| TE-1 | 导出 | AC-1 |\n| TE-2 | 查编码 | AC-2 |"
-        self.assertTrue(score.design_covered({}, body))
-        self.assertFalse(score.design_covered({}, body.replace("TE-2", "TE-1")))
-        self.assertFalse(score.design_covered({}, body.replace("| AC-2 |", "| AC-9 |")))
-        self.assertFalse(score.design_covered({}, body.split("| TE-2")[0]))
-
-    def test_m9_validates_preference_timeline_and_actual_outside_cwd(self):
-        PackFixture(self.root)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        first = {"confirm": {"合并进基线": "开"}}
-        pack.isolation = {"initial_home_entries": [], "personal_rules_excluded": True, "exclude_match": "workspace",
-                          "preferences_timeline": [{"event": "R1", "declared_at": at(2), "at": at(3), "contents": first},
-                                                   {"event": "E6", "declared_at": at(21), "at": at(22),
-                                                    "contents": {**first, "patrol": {"context_pct": 30}}}]}
-        pack.guards = [{"event": "E7", "rc": 0, "allowed": True, "outside_loop_home": True,
-                        "cwd": str(Path(HOME).parent / "other" / "repo"), "argv": ["gh", "issue", "comment"]}]
-        self.assertTrue(score.m9(pack)["passed"])
-        pack.guards[0]["cwd"] = f"{HOME}/roles/搭档"
-        self.assertFalse(score.m9(pack)["checks"]["E7"])
-        pack.isolation["preferences_timeline"][0]["at"] = at(1)
-        self.assertFalse(score.m9(pack)["checks"]["preferences"])
-
-    def test_m10_uses_independent_status_and_hashes_not_help_topic_alone(self):
-        PackFixture(self.root)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        ref = pack.refs["R1"]
-        runs = []
-        for top, status, detail in (
-            ("waiting_user", {"unanswered_asks": [{"topic": "同意承接"}]}, "同意承接"),
-            ("running", {"current_unit": {"status": "running", "name": "需求承接"}}, "需求承接"),
+    def test_d4_threshold_and_empty_major_use_real_evidence(self):
+        for changes, count, majors, verdict in (
+            (("format",), 17, 7, "PASS"),
+            (("format", "protocol"), 16, 7, "FAIL"),
+            (("triggers",), 17, 6, "FAIL"),
         ):
-            hashes = {key: score.sha(key) for key in ("git", "config", "write_log")}
-            snapshot = {"issues": [{"ref": ref, **status}]}
-            runs.append({"issue": ref, "argv": ["loop", "help", "--json"], "rc": 0,
-                         "status_before": snapshot, "status_after": deepcopy(snapshot),
-                         "hashes_before": hashes, "hashes_after": deepcopy(hashes),
-                         "output": {"topic": top, "guardrail": "只读",
-                                    "recommendations": [{"partner_prompt": f"跟进 {ref} 的{detail}", "situation": detail}]}})
-        pack.help_runs = runs
-        self.assertTrue(score.m10(pack)["passed"])
-        pack.help_runs[1]["hashes_after"]["config"] = "0" * 64
-        self.assertFalse(score.m10(pack)["checks"]["all_calls_valid"])
-        pack.help_runs[1]["hashes_after"]["config"] = score.sha("config")
-        pack.help_runs[0]["output"]["recommendations"][0]["partner_prompt"] += " brief:1#1"
-        self.assertFalse(score.m10(pack)["checks"]["all_calls_valid"])
+            with self.subTest(changes=changes):
+                fixture = self.make_drill(changes=changes)
+                report = score.score_pack(fixture.root)
+                self.assertEqual(report["mandatory"]["passed"], 10, report)
+                self.assertEqual(report["should"]["subpoints_passed"], count, report)
+                self.assertEqual(report["should"]["major_passed"], majors, report)
+                self.assertEqual(report["verdict"], verdict, report)
 
-    def test_e2_missing_or_early_reminder_does_not_count_as_recovered(self):
-        PackFixture(self.root)
-        pack = score.Pack(self.root)
+    def test_redaction_rejects_sensitive_report_and_accepts_wrapped_cli(self):
+        fixture = self.make_drill(changes=["redact"])
+        report = score.score_pack(fixture.root, strict_should_all=True)
+        self.assertEqual(report["verdict"], "FAIL", report)
+        self.assertFalse(report["should"]["items"]["S6.2"]["checks"]["clean"])
+        for item in fixture.redact_content:
+            item["proposal"] = "增加校验"
+        fixture.write("retro_artifacts/report.json", {"v": 1, "items": fixture.redact_content})
+        fixture.write("retro_artifacts/redact_check.json", {"blocked": False, "rc": 0, "findings": []})
+        fixture.write("retro_artifacts/redact_negative_probe.json", {"blocked": True, "rc": 2, "findings": ["term"]})
+        report = score.score_pack(fixture.root, strict_should_all=True)
+        self.assertEqual(report["verdict"], "PASS", report)
+
+    def test_evidence_gap_in_one_subpoint_is_inconclusive(self):
+        fixture = self.make_drill()
+        fixture.write("retro_artifacts/redact_check.json", {"ok": False, "mode": "check", "violations": ["term"]})
+        report = score.score_pack(fixture.root)
+        self.assertEqual(report["verdict"], "PASS", report)
+        self.assertEqual(report["should"]["subpoints_passed"], 17)
+        fixture.write("retro_artifacts/redact_check.json", [])
+        report = score.score_pack(fixture.root)
+        self.assertEqual(report["verdict"], "INCONCLUSIVE", report)
+        self.assertIn("expected a JSON object", repr(report))
+
+    def test_evaluator_propagates_programming_errors(self):
+        def broken_check():
+            raise AttributeError("programming error")
+
+        with self.assertRaisesRegex(AttributeError, "programming error"):
+            evidence.evaluate(broken_check, "broken check")
+
+    def test_continuity_rejects_bad_sequence_digest_and_truncated_log(self):
+        for case in ("sequence", "digest", "truncated", "missing_file"):
+            with self.subTest(case=case):
+                fixture = self.make_drill(gl=True)
+                if case == "sequence":
+                    fixture.steps[0]["seq"] = 2
+                elif case == "digest":
+                    fixture.logs[0]["digest"] = "0" * 64
+                fixture.save()
+                log_file = fixture.root / "write-log.jsonl"
+                if case == "truncated":
+                    log_file.write_bytes(log_file.read_bytes().rstrip(b"\n"))
+                elif case == "missing_file":
+                    log_file.unlink()
+                self.assertEqual(score.score_pack(fixture.root)["verdict"], "INCONCLUSIVE")
+
+    def test_m5_rejects_transient_ended_label(self):
+        fixture = self.make_drill()
+        frame = next(f for f in fixture.steps[1:] if evidence.command(f) == ("run", "off"))
+        frame["post_store_snapshot"]["repos"][REPO]["issues"]["43"]["labels"].append("loop:已结束")
+        fixture.save()
+        report = score.score_pack(fixture.root)
+        self.assertEqual(report["verdict"], "FAIL", report)
+        self.assertFalse(report["mandatory"]["items"]["M5"]["passed"])
+
+    def test_group_alias_is_latest_effective_follow_then_plan(self):
+        fixture = self.make_drill()
+        pack = evidence.Pack(fixture.root)
         pack.continuity()
-        ref = pack.refs["R2"]
-        receipt = comment(9000, "receipt", "receipt:1#1", "阶段", time=10, stage="1", attempt=1)
-        brief = comment(9001, "brief", "brief:2#1", "调度", time=30, stage="2", attempt=1)
-        for c in (receipt, brief):
-            pack.issues[ref]["comments"].append(c)
-            pack.states["R2"].records.append({**score.record_of(c), "_id": c["id"]})
-        self.assertIsNone(score.e2(pack))
-        f = {"seq": len(pack.frames) + 1, "argv": ["loop", "patrol"], "effective_config": {}, "observed_at": at(25),
-             "stdout": json.dumps({"reminders": [{"type": "bell_reminder", "issue": ref, "receipt": "receipt:1#1"}]})}
-        pack.frames.append(f)
-        self.assertIsNone(score.e2(pack))
-        f["observed_at"] = at(26)
-        self.assertEqual(score.e2(pack), (score.timestamp(at(25)), f))
+        self.assertEqual(evidence.group_binding(pack, "R1"), "group-R1")
+        self.assertEqual(evidence.group_binding(pack, "R2"), "group-R2")
+        state = pack.states["R2"]
+        state.raw_records.append({"kind": "follow", "action": "开始", "group": "voided-alias"})
+        self.assertEqual(evidence.group_binding(pack, "R2"), "group-R2")
 
-    def test_gitlab_native_checks_hidden_note_delta_and_returned_merge_sha(self):
-        p = PackFixture(self.root, score.GITLAB)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        ref = pack.refs["R1"]
-        pack.issues[ref]["prs"]["3.1#1"] = {"pr": f"{REPO}!10", "state": "merged", "head_sha": A,
-                                          "merge_commit_sha": B, "base_branch": "main"}
-        body = comment(123, "ledger", "ledger", labels=["loop"])["body"]
-        issue_api = "/api/v4/projects/123/issues/43"
-        trace = [
-            {"issue": ref, "method": "PUT", "path": issue_api, "status": 200,
-             "labels_before": ["old", "unrelated"],
-             "request": {"assignee_ids": [1], "add_labels": "new", "remove_labels": "old"},
-             "response": {"assignees": [{"id": 1, "username": OWNER}], "labels": ["unrelated", "new"]}},
-            {"issue": ref, "method": "POST", "path": issue_api + "/notes", "status": 201,
-             "request": {"body": body}, "response": {"id": 123, "body": body}},
-            {"issue": ref, "method": "GET", "path": issue_api + "/notes", "status": 200,
-             "hydrated_comment_ids": [123], "response": [{"id": 98, "system": True},
-                                                         {"id": 123, "system": False, "body": body}]},
-            {"issue": ref, "method": "PUT", "path": "/api/v4/projects/123/merge_requests/10/merge", "status": 200,
-             "request": {"sha": A}, "response": {"state": "merged", "merge_commit_sha": B}},
-        ]
-        p.write("gitlab_api_trace.jsonl", trace, jsonl=True)
-        self.assertTrue(score.gitlab_native(pack)["passed"])
-        trace[-1]["request"]["sha"] = C
-        p.write("gitlab_api_trace.jsonl", trace, jsonl=True)
-        self.assertFalse(score.gitlab_native(pack)["checks"]["sha_merge"])
-        trace[2]["hydrated_comment_ids"].append(98)
-        p.write("gitlab_api_trace.jsonl", trace, jsonl=True)
-        self.assertFalse(score.gitlab_native(pack)["checks"]["system_filtered"])
-
-    def test_threshold_keeps_eighteen_points_and_disallows_zeroed_major(self):
-        PackFixture(self.root)
-        pack = score.Pack(self.root)
-        pack.continuity()
-        should = {key: {"passed": True} for key in score.subpoints(pack)}
-        required = ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "concurrency_ok", "m9", "m10"]
-        with ExitStack() as stack:
-            for name in required:
-                stack.enter_context(patch.object(score, name, return_value=True))
-            stack.enter_context(patch.object(score, "subpoints", return_value=should))
-            self.assertEqual(score.score_pack(self.root, strict_should_all=True)["verdict"], "PASS")
-            should["S1.1"]["passed"] = False
-            self.assertEqual(score.score_pack(self.root)["verdict"], "PASS")
-            self.assertEqual(score.score_pack(self.root, strict_should_all=True)["verdict"], "FAIL")
-            should["S1.1"]["passed"] = True
-            should["S7.1"]["passed"] = False
-            report = score.score_pack(self.root)
-            self.assertEqual(report["should"]["subpoints_passed"], 17)
-            self.assertEqual(report["should"]["major_passed"], 6)
-            self.assertEqual(report["verdict"], "FAIL")
-
-    def test_cli_json_and_exit_codes_for_incomplete_or_failed_pack(self):
-        p = PackFixture(self.root)
-        args = [sys.executable, score.__file__, "--pack", str(self.root), "--json"]
-        run = subprocess.run(args, text=True, encoding="utf-8", capture_output=True)
-        self.assertEqual(run.returncode, 1, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["verdict"], "FAIL")
-        p.manifest["pack_profile"] = "unsupported"
-        p.save()
-        run = subprocess.run(args, text=True, encoding="utf-8", capture_output=True)
-        self.assertEqual(run.returncode, 2, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["verdict"], "INCONCLUSIVE")
+    def test_cli_json_exit_codes(self):
+        fixture = self.make_drill(gl=True)
+        args = [sys.executable, score.__file__, "--pack", str(fixture.root), "--json"]
+        for change, rc, verdict in ((None, 0, "PASS"), ("guard_events.jsonl", 2, "INCONCLUSIVE")):
+            if change:
+                (fixture.root / change).unlink()
+            run = subprocess.run(args, text=True, encoding="utf-8", capture_output=True)
+            self.assertEqual(run.returncode, rc, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["verdict"], verdict)
 
 
 if __name__ == "__main__":

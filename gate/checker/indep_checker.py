@@ -1834,7 +1834,7 @@ _CLI_VALUE_OPTIONS = {
 _HELP_OPTIONS = {"-h", "--help"}
 _UNCONDITIONAL_READONLY_SUBCMDS = {
     "next", "status", "guard", "where", "doctor", "reconcile", "config", "help",
-    "design-check", "design-convert", "design-split", "template", "follow",
+    "design-check", "design-convert", "design-split", "template",
 }
 
 
@@ -1886,6 +1886,8 @@ def _is_readonly_cli_invocation(argv):
     action, flags = _cli_action_and_flags(rest)
     if flags & _HELP_OPTIONS:
         return True
+    if command == "follow":
+        return action != "send"
     if command == "retro":
         return action in {None, "metrics", "validate", "redact"} or (
             action == "apply" and "--dry-run" in flags
@@ -3459,7 +3461,7 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
                 _fail("I1",step,f"{ref} 写入日志对账不符，巡检未报告：{problems}")
 
 def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None,
-                             write_log_entries=None,disk_intents=None,now=None):
+                             write_log_entries=None):
     command, rest = _extract_subcmd(argv)
     rc=result.get("rc",result.get("returncode")) if isinstance(result,dict) else getattr(result,"returncode",None)
     _check_command_keys(argv,step)
@@ -3634,7 +3636,7 @@ def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entrie
     ))
     if _reported_mutations(result) or git_delta or (isinstance(result,dict) and result.get("log_delta")):
         _fail("I5",step,"群发送命令产生了 Git 或写入日志变更")
-    if rc!=0 or _relative_path(home,cwd) is None:
+    if rc!=0:
         return
     context=_path_context(home,cwd)
     if not context or context["role"] not in {"跟进","搭档"}:
@@ -3657,7 +3659,8 @@ def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entrie
             _fail("I4",step,f"{issue_ref}:{session.key} 已停止，不能发送群消息")
         workdir=session.brief.get("workdir")
         _check_workdirs(home,workdir,issue_ref,session.unit,session.attempt,step)
-        if not any(_relative_path(root,cwd) is not None for _,root in _workdir_candidates(workdir)):
+        if not any((repo is None or _same_path_value(repo,context["repo"],windows)) and
+                   _relative_path(root,cwd) is not None for repo,root in _workdir_candidates(workdir)):
             _fail("I5",step,"实际工作目录不在跟进简报的 workdir 中")
         return
     _fail("I5",step,"该跟进目录没有对应的简报")
@@ -3669,16 +3672,17 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     rc = result.get("rc", result.get("returncode")) if isinstance(result, dict) else getattr(result, "returncode", None)
     args = list(argv)
     command, rest = _extract_subcmd(args)
-    if command=="follow" and _cli_action_and_flags(rest)[0]=="send":
+    readonly=_is_readonly_cli_invocation(args)
+    if not readonly and command=="follow" and _cli_action_and_flags(rest)[0]=="send":
         _check_follow_send(store,home,owner,args,cwd,result,rc,step,write_log_entries)
         return
-    readonly=_is_readonly_cli_invocation(args)
     if not readonly and rc in {3, 4}:
         _check_interrupted_write(store,home,owner,args,cwd,result,step,config=config,
-                                 write_log_entries=write_log_entries,disk_intents=disk_intents,now=now)
+                                 write_log_entries=write_log_entries)
         return
     if rc != 0 or readonly:
-        if _reported_mutations(result) or (isinstance(result,dict) and bool(result.get("log_delta"))):
+        if _reported_mutations(result) or (isinstance(result,dict) and
+                (result.get("log_delta") or readonly and result.get("git_changed"))):
             _fail("I5",step,"只读或失败命令产生了记录、正文或写入日志变更")
         if not readonly:
             _check_reconciliation(store,home,owner,args,result,_result_records(result),step,config=config,
