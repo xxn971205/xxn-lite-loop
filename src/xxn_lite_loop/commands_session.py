@@ -315,8 +315,8 @@ def cmd_ruling(
         meta["refs"] = base_refs
 
         # P-1: Pre-write late-delivery check shares the same single predicate as cmd_receipt / fold_issue / evaluate_issue
-        pre_folded = fold_issue_for_command(
-            forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge
+        hydrated_issue, pre_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
         )
         pre_att = (pre_folded.unit_attempts.get(unit_id) or {}).get(attempt)
         if _is_late_before_delivery(forge, config, pre_folded, unit_id, attempt, pre_att, host_store=hstore):
@@ -332,6 +332,7 @@ def cmd_ruling(
             cwd=cwd,
             verified_brief_rec=brief_rec,
             write_log=wl_store,
+            pre_folded=(hydrated_issue, pre_folded),
         )
         print(f"{res['url']}\t{res['status']}")
         return 0

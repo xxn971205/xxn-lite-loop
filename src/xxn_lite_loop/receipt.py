@@ -13,6 +13,7 @@ from .design_convert import write_companion_file
 from .engine import fold_issue
 from .forge import ForgeAuthorMismatchError, ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso, parse_fq_key
 from .paths import is_cwd_within_brief_workdir
+from .pr_hydration import hydrate_issue_prs
 from .receipt_bundle import (
     _PlannedBundle,
     _build_new_intent,
@@ -124,7 +125,11 @@ def cmd_receipt(
             if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
                 raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
 
-            owner, issue = config["owner"], forge.get_issue(issue_ref)
+            owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
+            logged = index_issue_entries(issue_ref, all_entries)
+            voided_ids, untrusted_voids = resolve_trusted_voided_ids(raw_issue, owner, logged, require_logged=True)
+            verified_dups = find_verified_duplicate_cids(raw_issue, owner, all_entries, voided_ids=voided_ids)
+            issue = hydrate_issue_prs(forge, raw_issue, owner, write_log=wl_store, verified_dup_cids=verified_dups)
         except ForgeError as exc:
             if pre_intent_has_remote and not isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
                 entry_recovery = (
@@ -138,9 +143,6 @@ def cmd_receipt(
         unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
         fq_brief, receipt_key = f"{issue_ref}:{bkey}", f"receipt:{unit_id}#{attempt}"
 
-        logged = index_issue_entries(issue_ref, all_entries)
-        voided_ids, untrusted_voids = resolve_trusted_voided_ids(issue, owner, logged, require_logged=True)
-        verified_dups = find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=voided_ids)
         existing_intent = intent_store.load(fq_brief)
 
         if existing_intent is not None and existing_intent.get("aborted_by_stop_trigger") is not True:
@@ -381,6 +383,12 @@ def cmd_receipt(
                     _abort_with_stop_trigger(f"在途回执封口前检测到已绑定评论被外部修改或作废（{exc}），已中止封口")
                 raise
             cur_dups = find_verified_duplicate_cids(issue, owner, cur_all_entries, voided_ids=fresh_voided)
+            try:
+                issue = hydrate_issue_prs(forge, issue, owner, write_log=wl_store, verified_dup_cids=cur_dups)
+            except ForgeError as exc:
+                if _has_any_side_effect_or_inflight():
+                    _raise_stage_b_forge_error(exc, context_msg="封口前复核")
+                raise
             p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=fresh_voided, verified_dups=cur_dups)
             own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
             fresh_base = fold_issue(issue, owner, exclude_comment_ids=(own_cids | cur_dups | fresh_untrusted_voids) or None)
