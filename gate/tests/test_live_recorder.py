@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,15 +15,18 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+CHECKER_DIR = REPO_ROOT / "gate" / "checker"
+for _p in (REPO_ROOT, SRC_DIR, CHECKER_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
+import drill_mandatory  # noqa: E402
+import drill_pack  # noqa: E402
+import indep_checker  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 
 from drill.live_lark_audit import audit_non_drill_groups, collect_drill_group_timeline  # noqa: E402
-from drill.live_recorder import LiveRecorder  # noqa: E402
+from drill.live_recorder import LiveRecorder, _subcmd_name  # noqa: E402
 from drill.live_snapshots import (  # noqa: E402
     GitHubSnapshotProvider,
     GitLabSnapshotProvider,
@@ -154,7 +156,15 @@ class LiveRecorderTests(unittest.TestCase):
             self.assertEqual(help_entry["hashes_before"], help_entry["hashes_after"])
             self.assertEqual(help_entry["status_before"], help_entry["status_after"])
 
-            manifest = recorder.export_pack()
+            real_non_drill_audit = {
+                "api": "list_messages",
+                "messages_search_used": False,
+                "message_bodies_persisted": False,
+                "started_at": "2026-12-08T08:59:58Z",
+                "finished_at": "2026-12-08T09:10:00Z",
+                "groups": {cid: {"bot_message_count": 0, "message_ids": []} for cid in recorder.non_drill_bot_chats},
+            }
+            manifest = recorder.export_pack(non_drill_audit=real_non_drill_audit)
             self.assertEqual(manifest["schema_version"], "evidence-pack.v1")
             self.assertEqual(manifest["pack_profile"], "full_5_12")
             self.assertLess(manifest["started_at"], manifest["finished_at"])
@@ -186,6 +196,8 @@ class LiveRecorderTests(unittest.TestCase):
         for cmd in seen_cmds:
             self.assertNotIn("+messages-search", " ".join(cmd))
             self.assertEqual(cmd[:6], ["lark-cli", "api", "GET", "/open-apis/im/v1/messages", "--as", "bot"])
+            idx_pa = cmd.index("--page-all")
+            self.assertEqual(cmd[idx_pa : idx_pa + 3], ["--page-all", "--page-limit", "0"])
 
         self.assertEqual(result["api"], "list_messages")
         self.assertIs(result["messages_search_used"], False)
@@ -306,19 +318,37 @@ class LiveRecorderTests(unittest.TestCase):
                 "sys.stdout.write('HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n' + json.dumps(out, ensure_ascii=False))\n",
             )
             with GlabTraceShim(trace_file, real_glab=str(fake_glab)) as shim:
-                env = {**os.environ, **shim.env_overlay()}
-                glab_cmd = shutil.which("glab", path=env["PATH"])
-                self.assertIsNotNone(glab_cmd)
-                assert glab_cmd is not None
-                self.assertEqual(Path(glab_cmd).parent.resolve(), shim.shim_dir)
-                p1 = subprocess.run([glab_cmd, "api", "-i", "--hostname", "gitlab.example", "-X", "PUT", "--input", "-", "projects/grp%2Frepo/issues/43"], input=json.dumps({"assignee_ids": [101], "add_labels": "loop:进行中", "remove_labels": "loop:待开始"}, ensure_ascii=False).encode("utf-8"), capture_output=True, env=env, check=True)
-                self.assertIn("loop:进行中", p1.stdout.decode("utf-8"))
-                subprocess.run([glab_cmd, "api", "-i", "--hostname", "gitlab.example", "-X", "POST", "--input", "-", "projects/grp%2Frepo/issues/43/notes"], input=json.dumps({"body": "ledger"}).encode("utf-8"), capture_output=True, env=env, check=True)
-                subprocess.run([glab_cmd, "api", "-i", "--hostname", "gitlab.example", "-X", "GET", "projects/grp%2Frepo/issues/43/notes"], capture_output=True, env=env, check=True)
-                subprocess.run([glab_cmd, "api", "-i", "--hostname", "gitlab.example", "-X", "PUT", "--input", "-", "projects/grp%2Frepo/merge_requests/10/merge"], input=json.dumps({"sha": _HEAD_SHA}).encode("utf-8"), capture_output=True, env=env, check=True)
+                assert shim.shim_dir is not None
+                self.assertTrue((shim.shim_dir / "sitecustomize.py").is_file())
+                if os.name == "nt":
+                    self.assertFalse((shim.shim_dir / "glab.cmd").exists())
+                base_env = dict(os.environ)
+                base_pp = base_env.get("PYTHONPATH", "")
+                base_env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{base_pp}" if base_pp else str(SRC_DIR)
+                env = {**base_env, **shim.env_overlay(base_env)}
+                child_code = (
+                    "import json, subprocess\n"
+                    "from xxn_lite_loop.forge_http import CliHttpClient\n"
+                    "p1 = subprocess.run(\n"
+                    "    ['glab', 'api', '-i', '--hostname', 'gitlab.example', '-X', 'PUT', '--input', '-', 'projects/grp%2Frepo/issues/43'],\n"
+                    "    input=json.dumps({'assignee_ids': [101], 'add_labels': 'loop:进行中', 'remove_labels': 'loop:待开始'}, ensure_ascii=False).encode('utf-8'),\n"
+                    "    capture_output=True, check=True,\n"
+                    ")\n"
+                    "assert 'loop:进行中' in p1.stdout.decode('utf-8')\n"
+                    "client = CliHttpClient('gitlab', 'gitlab.example')\n"
+                    "r2 = client.request('POST', 'projects/grp%2Frepo/issues/43/notes', json_body={'body': 'ledger'})\n"
+                    "assert r2.status == 200 and r2.body_json['id'] == 1001\n"
+                    "r3 = client.request('GET', 'projects/grp%2Frepo/issues/43/notes')\n"
+                    "assert r3.status == 200 and len(r3.body_json) == 2\n"
+                    "r4 = client.request('PUT', 'projects/grp%2Frepo/merge_requests/10/merge', json_body={'sha': '" + _HEAD_SHA + "'})\n"
+                    "assert r4.status == 200 and r4.body_json['merge_commit_sha'] == '" + _MERGE_SHA + "'\n"
+                )
+                child = subprocess.run([sys.executable, "-c", child_code], env=env, capture_output=True, check=False)
+                self.assertEqual(child.returncode, 0, msg=f"STDOUT={child.stdout.decode('utf-8', 'replace')}\nSTDERR={child.stderr.decode('utf-8', 'replace')}")
                 raw_trace = shim.read_trace()
 
         self.assertEqual(len(raw_trace), 4)
+        self.assertEqual(raw_trace[2]["path"], "/api/v4/projects/grp%2Frepo/issues/43/notes")
         enriched = enrich_gitlab_api_trace(raw_trace, tracked_issues={"R1": "grp/repo#43"}, before_labels_by_issue={"grp/repo#43": ["loop", "loop:待开始", "team:store"]})
         self.assertEqual(enriched[0]["issue"], "grp/repo#43")
         self.assertEqual(enriched[0]["labels_before"], ["loop", "loop:待开始", "team:store"])
@@ -355,7 +385,7 @@ class LiveRecorderTests(unittest.TestCase):
         for path in py_files:
             line_count = len(path.read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(line_count, 800, msg=f"{path.relative_to(REPO_ROOT)} has {line_count} lines (> 800)")
-        for name, limit in (("live_snapshots.py", 550), ("live_lark_audit.py", 300), ("live_recorder.py", 600)):
+        for name, limit in (("live_glab_shim.py", 350), ("live_snapshots.py", 500), ("live_lark_audit.py", 300), ("live_recorder.py", 700)):
             line_count = len((drill_dir / name).read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(line_count, limit, msg=f"drill/{name} has {line_count} lines (> {limit})")
         audit_src = (drill_dir / "live_lark_audit.py").read_text(encoding="utf-8")
@@ -390,6 +420,328 @@ class LiveRecorderTests(unittest.TestCase):
         self.assertEqual((pr_entry["files"], pr_entry["parents"]), (["docs/test-env.md"], [_BASE_SHA, _HEAD_SHA]))
         self.assertEqual(pr_entry["mergeCommit"], {"oid": _MERGE_SHA})
         self.assertIn("acme/demo#12", snap["prs"])
+
+    def test_default_cli_runner_executes_real_xxn_lite_loop(self) -> None:
+        """Blocker 1: default cli_runner invokes `python -m xxn_lite_loop` and returns real CLI output."""
+        with tempfile.TemporaryDirectory(prefix="xxn-real-cli-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir, work_cwd = root / "loop-home", root / "pack", root / "work"
+            work_cwd.mkdir(parents=True)
+            cfg_path, store_path = root / "loop-config.json", root / "fake-forge.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+            intake_body = _rec_body({"kind": "intake", "key": "intake", "by": "搭档", "at": "2026-12-08T09:00:00Z", "refs": [], "owner": "alice"}, "建单")
+            write_json(store_path, {
+                "repos": {"acme/demo": {"issues": {"43": {
+                    "ref": "acme/demo#43", "repo": "acme/demo", "number": 43, "title": "演示需求", "body": "正文",
+                    "assignee": "alice", "assignees": ["alice"], "labels": ["loop", "loop:待开始"], "state": "open",
+                    "comments": [{"id": 1, "author": "alice", "body": intake_body, "created_at": "2026-12-08T09:00:00Z", "updated_at": "2026-12-08T09:00:00Z"}],
+                    "prs": {}, "merged_prs": {},
+                }}}},
+                "prs": {}, "sessions": {},
+            })
+
+            class _StoreProvider:
+                def snapshot(self, tracked_issues: Any, *, host_sessions: Any = None, pr_unit_bindings: Any = None) -> dict[str, Any]:
+                    data = json.loads(store_path.read_text(encoding="utf-8"))
+                    data["sessions"] = dict(host_sessions or {})
+                    return data
+
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="full_5_12", repo="acme/demo", owner="alice", forge="fake",
+                loop_home=loop_home, config_path=cfg_path, tracked_issues={"R1": "acme/demo#43"},
+                snapshot_provider=_StoreProvider(), refs_collector=lambda: {"refs/heads/main": _BASE_SHA},
+            )
+            f_help = recorder.record_command(["--help"], cwd=work_cwd, expect_rc=0)
+            self.assertIn("xxn-lite-loop CLI", f_help["stdout"])
+            help_run = recorder.record_help_run("acme/demo#43", cwd=work_cwd, extra_env={"LOOP_STORE": str(store_path)})
+            self.assertEqual(help_run["rc"], 0)
+            self.assertIs(help_run["output"]["readonly"], True)
+            self.assertEqual(help_run["status_before"], help_run["status_after"])
+
+    def test_d5_2b_external_main_merge_passes_m4_ref_history(self) -> None:
+        """Blocker 2: D5=2B external main merge before confirm passes gate/checker/drill_mandatory.ref_history."""
+        with tempfile.TemporaryDirectory(prefix="xxn-m4-refhist-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir, work_cwd, outside_dir = root / "loop-home", root / "pack", root / "work", root / "outside-user"
+            work_cwd.mkdir(parents=True)
+            outside_dir.mkdir(parents=True)
+            cfg_path = root / "loop-config.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+
+            clock_now = [datetime(2026, 12, 8, 9, 0, 0, tzinfo=timezone.utc)]
+            state: dict[str, Any] = {
+                "refs": {"refs/heads/main": _BASE_SHA},
+                "comments": [],
+                "prs": {},
+            }
+
+            class _FakeProvider:
+                def snapshot(self, tracked_issues: Any, *, host_sessions: Any = None, pr_unit_bindings: Any = None) -> dict[str, Any]:
+                    return {
+                        "repos": {"acme/demo": {"issues": {"43": {
+                            "ref": "acme/demo#43", "repo": "acme/demo", "number": 43, "title": "R2", "body": "B",
+                            "assignee": "alice", "assignees": ["alice"], "labels": ["loop"], "state": "open",
+                            "comments": list(state["comments"]), "prs": dict(state["prs"]), "merged_prs": {},
+                        }}}},
+                        "prs": dict(state["prs"]),
+                        "sessions": dict(host_sessions or {}),
+                    }
+
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="full_5_12", repo="acme/demo", owner="alice",
+                loop_home=loop_home, config_path=cfg_path, tracked_issues={"R2": "acme/demo#43"},
+                snapshot_provider=_FakeProvider(),
+                refs_collector=lambda: dict(state["refs"]),
+                parents_collector=lambda oids: {oid: [_BASE_SHA, _HEAD_SHA] for oid in oids},
+                clock_fn=lambda: clock_now[0],
+                started_at="2026-12-08T09:00:00Z",
+            )
+
+            # Frame 1: creates baseline loop/acme+demo-43-main at _BASE_SHA.
+            def _cli_create_baseline(argv: list[str], *, cwd: Path, env: Any) -> tuple[int, str, str]:
+                state["refs"]["refs/heads/loop/acme+demo-43-main"] = _BASE_SHA
+                return 0, json.dumps({"issue": "acme/demo#43"}), ""
+
+            f1 = recorder.record_command(["new", "--repo", "acme/demo"], cwd=work_cwd, cli_runner=_cli_create_baseline)
+            self.assertEqual(f1["pre_refs_snapshot"], {"refs/heads/main": _BASE_SHA})
+
+            # External D5=2B simulated user merges PR #10 into main BEFORE frame 2 (confirm).
+            clock_now[0] = datetime(2026, 12, 8, 9, 0, 5, tzinfo=timezone.utc)
+            recorder.record_sim_user_merge(pr="acme/demo#10", merge_sha=_MERGE_SHA, cwd=outside_dir)
+            state["refs"]["refs/heads/main"] = _MERGE_SHA
+            state["prs"]["acme/demo#10"] = {
+                "repo": "acme/demo", "pr": "acme/demo#10", "number": 10, "issue": "acme/demo#43",
+                "branch": "loop/acme+demo-43-main", "base_branch": "main", "state": "merged", "merged": True,
+                "merged_at": "2026-12-08T09:00:05Z", "merge_commit_sha": _MERGE_SHA, "parents": [_BASE_SHA, _HEAD_SHA],
+            }
+
+            clock_now[0] = datetime(2026, 12, 8, 9, 0, 6, tzinfo=timezone.utc)
+            confirm_body = _rec_body({"kind": "confirm", "key": "confirm:ask:合并主分支", "by": "模拟用户", "at": "2026-12-08T09:00:06Z", "refs": []}, "已合并主分支")
+
+            def _cli_confirm(argv: list[str], *, cwd: Path, env: Any) -> tuple[int, str, str]:
+                state["comments"].append({"id": 201, "author": "alice", "body": confirm_body, "created_at": "2026-12-08T09:00:06Z", "updated_at": "2026-12-08T09:00:06Z"})
+                return 0, json.dumps({"ok": True}), ""
+
+            f2 = recorder.record_command(["record", "confirm", "--issue", "acme/demo#43"], cwd=work_cwd, cli_runner=_cli_confirm)
+            self.assertNotIn("pre_refs_snapshot", f2)
+            self.assertEqual(f2["commit_parents"], {_MERGE_SHA: [_BASE_SHA, _HEAD_SHA]})
+
+            # Frame 3: readonly next after confirm sees steady refs.
+            f3 = recorder.record_command(["next", "--json"], cwd=work_cwd, cli_runner=lambda argv, **kw: (0, json.dumps({"actions": []}), ""))
+            self.assertEqual(f3["pre_refs_snapshot"], f3["refs_snapshot"])
+
+            class _DummyState:
+                issue = {"baseline_branch": "loop/acme+demo-43-main"}
+
+            class _DummyPack:
+                frames = list(recorder.steps)
+                started = datetime(2026, 12, 8, 9, 0, 0, tzinfo=timezone.utc)
+                finished = datetime(2026, 12, 8, 9, 1, 0, tzinfo=timezone.utc)
+                states = {"R2": _DummyState()}
+
+                def prs(self) -> list[dict[str, Any]]:
+                    return list(state["prs"].values())
+
+            self.assertTrue(drill_mandatory.ref_history(_DummyPack()))
+            # Confirm the old behavior (writing mutated live_pre_refs into pre_refs_snapshot) would have failed.
+            buggy_f2 = {**f2, "pre_refs_snapshot": dict(state["refs"])}
+            _DummyPack.frames = [f1, buggy_f2, f3]
+            self.assertFalse(drill_mandatory.ref_history(_DummyPack()))
+
+    def test_export_pack_full_5_12_fails_closed_without_non_drill_audit(self) -> None:
+        """Blocker 3: omitting non_drill_audit on full_5_12 raises ValueError instead of fabricating zero counts."""
+        with tempfile.TemporaryDirectory(prefix="xxn-no-audit-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir = root / "loop-home", root / "pack"
+            loop_home.mkdir()
+            cfg_path = root / "loop-config.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+            chats = [f"oc_bbbb000000000000000000000000000{i}" for i in range(1, 6)]
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="full_5_12", repo="acme/demo", owner="alice",
+                loop_home=loop_home, config_path=cfg_path, non_drill_bot_chats=chats,
+                started_at="2026-12-08T09:00:00Z",
+            )
+            with self.assertRaises(ValueError):
+                recorder.export_pack()
+            self.assertFalse((pack_dir / "non_drill_groups_audit.json").exists())
+
+            real_audit = {
+                "api": "list_messages", "messages_search_used": False, "message_bodies_persisted": False,
+                "started_at": "2026-12-08T09:00:00Z", "finished_at": "2026-12-08T09:05:00Z",
+                "groups": {cid: {"bot_message_count": 0, "message_ids": []} for cid in chats},
+            }
+            recorder.set_non_drill_audit(real_audit)
+            manifest = recorder.export_pack()
+            self.assertEqual(manifest["pack_profile"], "full_5_12")
+            self.assertEqual(json.loads((pack_dir / "non_drill_groups_audit.json").read_text(encoding="utf-8")), real_audit)
+
+    def test_lark_audit_and_timeline_fail_closed_on_truncated_pagination(self) -> None:
+        """Blocker 4: lark-cli passes --page-limit 0 and fails closed on has_more=true / complete=false without leaking bodies."""
+        secret = "绝密群聊内容-不可进入异常"
+        seen_timeline_cmds: list[list[str]] = []
+
+        def _trunc_has_more(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+            seen_timeline_cmds.append(list(cmd))
+            payload = {"code": 0, "data": {"has_more": True, "items": [{"message_id": "om_1", "body": {"content": json.dumps({"text": secret}, ensure_ascii=False)}}]}}
+            return _completed(cmd, rc=0, stdout=json.dumps(payload, ensure_ascii=False))
+
+        with self.assertRaises(RuntimeError) as ctx1:
+            audit_non_drill_groups(["oc_11110000000000000000000000000001"], started_at="2026-12-08T09:00:00Z", finished_at="2026-12-08T10:00:00Z", runner=_trunc_has_more)
+        self.assertNotIn(secret, str(ctx1.exception))
+
+        def _trunc_meta(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+            payload = {"code": 0, "data": {"has_more": False, "items": []}, "meta": {"pagination": {"complete": False}}}
+            return _completed(cmd, rc=0, stdout=json.dumps(payload))
+
+        with self.assertRaises(RuntimeError):
+            audit_non_drill_groups(["oc_11110000000000000000000000000001"], started_at="2026-12-08T09:00:00Z", finished_at="2026-12-08T10:00:00Z", runner=_trunc_meta)
+        with self.assertRaises(RuntimeError):
+            collect_drill_group_timeline("oc_11110000000000000000000000000001", started_at="2026-12-08T09:00:00Z", finished_at="2026-12-08T10:00:00Z", runner=_trunc_has_more)
+        with self.assertRaises(RuntimeError):
+            collect_drill_group_timeline("oc_11110000000000000000000000000001", started_at="2026-12-08T09:00:00Z", finished_at="2026-12-08T10:00:00Z", runner=_trunc_meta)
+        for cmd in seen_timeline_cmds:
+            idx_pa = cmd.index("--page-all")
+            self.assertEqual(cmd[idx_pa : idx_pa + 3], ["--page-all", "--page-limit", "0"])
+
+        # Complete multi-page NDJSON (page 1 has_more=True, final page has_more=False) succeeds.
+        t_in = str(int(datetime(2026, 12, 8, 9, 10, 0, tzinfo=timezone.utc).timestamp() * 1000))
+        ndjson_ok = (
+            json.dumps({"code": 0, "data": {"has_more": True, "items": [{"message_id": "om_p1", "msg_type": "text", "create_time": t_in, "sender": {"sender_type": "user"}, "body": {"content": '{"text":"p1"}'}}]}})
+            + "\n"
+            + json.dumps({"code": 0, "data": {"has_more": False, "items": [{"message_id": "om_p2", "msg_type": "text", "create_time": t_in, "sender": {"sender_type": "user"}, "body": {"content": '{"text":"p2"}'}}]}})
+        )
+        rows = collect_drill_group_timeline("oc_11110000000000000000000000000001", started_at="2026-12-08T09:00:00Z", finished_at="2026-12-08T10:00:00Z", runner=lambda cmd, **kw: _completed(cmd, stdout=ndjson_ok))
+        self.assertEqual([r["msg_id"] for r in rows], ["om_p1", "om_p2"])
+
+    def test_merged_pr_after_comment_id_frozen_and_does_not_drift(self) -> None:
+        """Blocker 5: merged_prs[ua]['after_comment_id'] stays anchored at merge time and never drifts with later comments."""
+        brief_31 = _rec_body({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "at": "2026-12-08T09:05:00Z", "refs": [], "stage": "3.1", "attempt": 1, "branch": "loopwork/r1-3-1"}, "派发 3.1")
+        brief_4 = _rec_body({"kind": "brief", "key": "brief:4#1", "by": "调度", "at": "2026-12-08T09:07:00Z", "refs": [], "stage": "4", "attempt": 1}, "派发复测")
+        brief_6 = _rec_body({"kind": "brief", "key": "brief:6#1", "by": "调度", "at": "2026-12-08T09:08:00Z", "refs": [], "stage": "6", "attempt": 1}, "派发复盘")
+
+        comments_state: list[dict[str, Any]] = [
+            {"id": 10, "user": {"login": "alice"}, "body": brief_31, "created_at": "2026-12-08T09:05:00Z", "updated_at": "2026-12-08T09:05:00Z", "html_url": ""},
+        ]
+
+        def _gh_runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+            ep = cmd[-1]
+            if ep == "repos/acme/demo/issues/43":
+                return _completed(cmd, stdout=json.dumps({"number": 43, "title": "R1", "body": "B", "state": "open", "assignees": [{"login": "alice"}], "labels": [{"name": "loop"}]}))
+            if ep.startswith("repos/acme/demo/issues/43/comments"):
+                return _completed(cmd, stdout=json.dumps(comments_state))
+            if ep.startswith("repos/acme/demo/pulls?state=all"):
+                return _completed(cmd, stdout=json.dumps([{"number": 12, "state": "closed", "merged_at": "2026-12-08T09:06:00Z", "merge_commit_sha": _MERGE_SHA, "head": {"ref": "loopwork/r1-3-1", "sha": _HEAD_SHA}, "base": {"ref": "loop/acme+demo-43-main"}}]))
+            if ep.startswith("repos/acme/demo/pulls/12/files"):
+                return _completed(cmd, stdout="[]")
+            if ep == f"repos/acme/demo/commits/{_MERGE_SHA}":
+                return _completed(cmd, stdout=json.dumps({"sha": _MERGE_SHA, "parents": [{"sha": _BASE_SHA}, {"sha": _HEAD_SHA}]}))
+            raise AssertionError(f"unexpected gh endpoint: {ep}")
+
+        provider = GitHubSnapshotProvider("acme/demo", "alice", runner=_gh_runner)
+        snap1 = provider.snapshot({"R1": "acme/demo#43"})
+        self.assertEqual(snap1["repos"]["acme/demo"]["issues"]["43"]["merged_prs"]["3.1#1"]["after_comment_id"], 10)
+
+        # Append comment #11 (retest brief) and #12 (stage 6) after PR merge.
+        comments_state.extend([
+            {"id": 11, "user": {"login": "alice"}, "body": brief_4, "created_at": "2026-12-08T09:07:00Z", "updated_at": "2026-12-08T09:07:00Z", "html_url": ""},
+            {"id": 12, "user": {"login": "alice"}, "body": brief_6, "created_at": "2026-12-08T09:08:00Z", "updated_at": "2026-12-08T09:08:00Z", "html_url": ""},
+        ])
+        snap2 = provider.snapshot({"R1": "acme/demo#43"})
+        self.assertEqual(snap2["repos"]["acme/demo"]["issues"]["43"]["merged_prs"]["3.1#1"]["after_comment_id"], 10)
+
+        # Even a cold provider seeing #10, #11, #12 together resolves after_comment_id=10 via merged_at timestamp.
+        cold_snap = GitHubSnapshotProvider("acme/demo", "alice", runner=_gh_runner).snapshot({"R1": "acme/demo#43"})
+        self.assertEqual(cold_snap["repos"]["acme/demo"]["issues"]["43"]["merged_prs"]["3.1#1"]["after_comment_id"], 10)
+
+        # Without merged_at, first observed comment watermark (#10) is still permanently frozen across later snapshots.
+        no_ts_comments = [comments_state[0]]
+
+        def _gh_no_ts(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+            ep = cmd[-1]
+            if ep.startswith("repos/acme/demo/issues/43/comments"):
+                return _completed(cmd, stdout=json.dumps(no_ts_comments))
+            if ep.startswith("repos/acme/demo/pulls?state=all"):
+                return _completed(cmd, stdout=json.dumps([{"number": 12, "state": "closed", "merged": True, "merged_at": None, "merge_commit_sha": _MERGE_SHA, "head": {"ref": "loopwork/r1-3-1", "sha": _HEAD_SHA}, "base": {"ref": "loop/acme+demo-43-main"}}]))
+            return _gh_runner(cmd, **kw)
+
+        no_ts_provider = GitHubSnapshotProvider("acme/demo", "alice", runner=_gh_no_ts)
+        self.assertEqual(no_ts_provider.snapshot({"R1": "acme/demo#43"})["repos"]["acme/demo"]["issues"]["43"]["merged_prs"]["3.1#1"]["after_comment_id"], 10)
+        no_ts_comments.extend(comments_state[1:])
+        self.assertEqual(no_ts_provider.snapshot({"R1": "acme/demo#43"})["repos"]["acme/demo"]["issues"]["43"]["merged_prs"]["3.1#1"]["after_comment_id"], 10)
+
+    def test_export_pack_aligns_manifest_started_at_when_platform_clock_lags(self) -> None:
+        """Blocker 6: manifest.started_at shifts back to cover earlier platform comment created_at."""
+        with tempfile.TemporaryDirectory(prefix="xxn-clock-lag-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir, work_cwd = root / "loop-home", root / "pack", root / "work"
+            work_cwd.mkdir(parents=True)
+            cfg_path = root / "loop-config.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+
+            # Local clock starts at 09:00:00Z, while platform intake comment created_at lags 2s behind (08:59:58Z).
+            local_now = datetime(2026, 12, 8, 9, 0, 0, tzinfo=timezone.utc)
+            intake_body = _rec_body({"kind": "intake", "key": "intake", "by": "搭档", "at": "2026-12-08T08:59:58Z", "refs": [], "owner": "alice"}, "建单")
+            comments_state: list[dict[str, Any]] = []
+
+            class _FakeProvider:
+                def snapshot(self, tracked_issues: Any, *, host_sessions: Any = None, pr_unit_bindings: Any = None) -> dict[str, Any]:
+                    return {
+                        "repos": {"acme/demo": {"issues": {"43": {
+                            "ref": "acme/demo#43", "repo": "acme/demo", "number": 43, "title": "R1", "body": "B",
+                            "assignee": "alice", "assignees": ["alice"], "labels": ["loop"], "state": "open",
+                            "comments": list(comments_state), "prs": {}, "merged_prs": {},
+                        }}}},
+                        "prs": {}, "sessions": dict(host_sessions or {}),
+                    }
+
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="gitlab_diff_pack", repo="acme/demo", owner="alice",
+                loop_home=loop_home, config_path=cfg_path, tracked_issues={"R1": "acme/demo#43"},
+                snapshot_provider=_FakeProvider(), refs_collector=lambda: {"refs/heads/main": _BASE_SHA},
+                clock_fn=lambda: local_now,
+            )
+
+            def _cli_intake(argv: list[str], *, cwd: Path, env: Any) -> tuple[int, str, str]:
+                comments_state.append({"id": 101, "author": "alice", "body": intake_body, "created_at": "2026-12-08T08:59:58Z", "updated_at": "2026-12-08T08:59:58Z"})
+                return 0, json.dumps({"issue": "acme/demo#43"}), ""
+
+            f1 = recorder.record_command(["new", "--repo", "acme/demo"], cwd=work_cwd, cli_runner=_cli_intake)
+            manifest = recorder.export_pack()
+            self.assertLessEqual(drill_pack.platform_time(manifest["started_at"]), drill_pack.platform_time("2026-12-08T08:59:58Z"))
+            self.assertLessEqual(drill_pack.platform_time("2026-12-08T08:59:58Z"), drill_pack.platform_time(f1["observed_at"]))
+            self.assertGreaterEqual(drill_pack.platform_time(manifest["finished_at"]), drill_pack.platform_time(f1["observed_at"]))
+
+    def test_record_command_identifies_next_with_global_value_options(self) -> None:
+        """Blocker 8: global value options (--host-sessions, --host-terminate-cmd, --forge, --config, etc.) identify `next`."""
+        next_cases = [
+            ["--host-sessions", "/tmp/h.json", "next", "--json"],
+            ["--host-sessions=/tmp/h.json", "next", "--json"],
+            ["--forge", "gitlab", "--config", "cfg.json", "next", "--json"],
+            ["--host-terminate-cmd", "echo stop", "--store", "s.json", "next", "--json"],
+            ["--host-terminate-cmd=--help", "next", "--json"],
+            ["--repo", "acme/demo", "--owner", "alice", "next", "--json"],
+        ]
+        for argv in next_cases:
+            self.assertEqual(_subcmd_name(argv), "next", msg=f"failed to detect next for {argv}")
+        for argv in next_cases[:5]:
+            self.assertEqual(indep_checker._extract_subcmd(["loop", *argv])[0], "next")
+
+        with tempfile.TemporaryDirectory(prefix="xxn-subcmd-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir, work_cwd = root / "loop-home", root / "pack", root / "work"
+            work_cwd.mkdir(parents=True)
+            cfg_path = root / "loop-config.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="gitlab_diff_pack", repo="acme/demo", owner="alice",
+                loop_home=loop_home, config_path=cfg_path, refs_collector=lambda: {"refs/heads/main": _BASE_SHA},
+            )
+            for argv in next_cases:
+                frame = recorder.record_command(argv, cwd=work_cwd, cli_runner=lambda a, **kw: (0, json.dumps({"actions": []}), ""))
+                self.assertEqual(frame["kind"], "next", msg=f"expected kind=='next' for {argv}")
+            w_frame = recorder.record_command(["--host-sessions", "/tmp/h.json", "record", "confirm"], cwd=work_cwd, cli_runner=lambda a, **kw: (0, json.dumps({"ok": True}), ""))
+            self.assertEqual(w_frame["kind"], "write")
 
 
 if __name__ == "__main__":

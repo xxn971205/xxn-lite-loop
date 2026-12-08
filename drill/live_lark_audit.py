@@ -79,6 +79,8 @@ def _build_list_messages_cmd(chat_id: str, *, start_sec: str, end_sec: str, page
         "--params",
         params,
         "--page-all",
+        "--page-limit",
+        "0",
         "--format",
         "json",
     ]
@@ -103,25 +105,53 @@ def _extract_items_from_obj(obj: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _check_page_truncation(obj: Any, *, is_last: bool, leak_safe_label: str) -> None:
+    if not isinstance(obj, Mapping):
+        return
+    if "code" in obj and obj["code"] not in (None, 0):
+        raise RuntimeError(f"lark-cli list_messages returned non-zero code for chat {leak_safe_label}")
+    meta = obj.get("meta")
+    pagination = meta.get("pagination") if isinstance(meta, Mapping) else None
+    if isinstance(pagination, Mapping) and pagination.get("complete") is False:
+        raise RuntimeError(f"lark-cli list_messages pagination truncated for chat {leak_safe_label} (complete=false)")
+    pages = obj.get("pages")
+    if isinstance(pages, list) and pages:
+        for idx, page in enumerate(pages):
+            _check_page_truncation(page, is_last=(idx == len(pages) - 1), leak_safe_label=leak_safe_label)
+    if is_last:
+        data = obj.get("data")
+        if obj.get("has_more") is True or (isinstance(data, Mapping) and data.get("has_more") is True):
+            raise RuntimeError(f"lark-cli list_messages pagination truncated for chat {leak_safe_label} (has_more=true)")
+
+
 def _parse_lark_list_output(stdout_text: str, *, leak_safe_label: str) -> list[dict[str, Any]]:
     text = stdout_text.strip()
     if not text:
         return []
     try:
         parsed = json.loads(text)
-        return _extract_items_from_obj(parsed)
     except ValueError:
-        pass
+        parsed = None
+    if parsed is not None:
+        if isinstance(parsed, list):
+            for idx, elem in enumerate(parsed):
+                _check_page_truncation(elem, is_last=(idx == len(parsed) - 1), leak_safe_label=leak_safe_label)
+        else:
+            _check_page_truncation(parsed, is_last=True, leak_safe_label=leak_safe_label)
+        return _extract_items_from_obj(parsed)
     # Fallback for NDJSON multi-page output from `--page-all`.
-    items: list[dict[str, Any]] = []
+    page_objs: list[Any] = []
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         try:
-            page_obj = json.loads(stripped)
+            page_objs.append(json.loads(stripped))
         except ValueError as exc:
             raise RuntimeError(f"invalid JSON from lark-cli list_messages for {leak_safe_label}") from exc
+    items: list[dict[str, Any]] = []
+    for idx, page_obj in enumerate(page_objs):
+        _check_page_truncation(page_obj, is_last=(idx == len(page_objs) - 1), leak_safe_label=leak_safe_label)
         items.extend(_extract_items_from_obj(page_obj))
     return items
 

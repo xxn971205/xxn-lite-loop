@@ -37,6 +37,8 @@ from drill.sandbox_io import build_public_leak_audit, write_json, write_jsonl, w
 CliRunnerFn = Callable[..., Any]
 _PROFILES = ("full_5_12", "gitlab_diff_pack")
 _WIN_ABS_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_GLOBAL_VALUE_OPTIONS = frozenset({"--store", "--config", "--forge", "--host", "--host-sessions", "--host-terminate-cmd", "--repo", "--owner"})
+_HELP_OPTIONS = frozenset({"-h", "--help"})
 
 
 def _parse_iso_utc(value: str) -> datetime:
@@ -45,6 +47,16 @@ def _parse_iso_utc(value: str) -> datetime:
         raw = raw[:-1] + "+00:00"
     dt = datetime.fromisoformat(raw)
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def _parse_iso_opt(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return _parse_iso_utc(raw)
+    except ValueError:
+        return None
 
 
 def _format_iso_utc(dt: datetime) -> str:
@@ -90,17 +102,26 @@ def _comments_by_ref(snapshot: Mapping[str, Any], *, owner: str | None = None) -
 
 
 def _subcmd_name(sub_argv: Sequence[str]) -> str:
-    idx = 0
-    while idx < len(sub_argv):
-        tok = str(sub_argv[idx])
-        if tok in {"--forge", "--config", "--store", "--host"}:
-            idx += 2
+    tokens = iter(str(tok) for tok in sub_argv)
+    for token in tokens:
+        if token == "--":
+            subcmd = next(tokens, None)
+            return "" if (subcmd is None or subcmd.startswith("-")) else subcmd
+        if token in _HELP_OPTIONS:
+            return ""
+        option, equals, _ = token.partition("=")
+        if option in _GLOBAL_VALUE_OPTIONS:
+            if not equals and next(tokens, None) == "--":
+                break
             continue
-        if tok.startswith("-"):
-            idx += 1
+        if token.startswith("-"):
             continue
-        return tok
+        return token
     return ""
+
+
+def _protected_refs(refs: Mapping[str, str]) -> dict[str, str]:
+    return {br: oid for ref, oid in refs.items() if (br := ref.removeprefix("refs/heads/")) == "main" or br.startswith("loop/")}
 
 
 def _protected_ref_changes(pre_refs: Mapping[str, str], post_refs: Mapping[str, str]) -> list[str]:
@@ -111,6 +132,28 @@ def _protected_ref_changes(pre_refs: Mapping[str, str], post_refs: Mapping[str, 
         and pre_refs.get(ref) is not None
         and pre_refs.get(ref) != oid
     ]
+
+
+def _collect_snapshot_times(snapshot: Mapping[str, Any], *, include_comments: bool = True) -> tuple[list[datetime], list[datetime]]:
+    starts, ends = [], []
+    for repo_obj in (snapshot.get("repos") or {}).values():
+        for iss in (repo_obj.get("issues") or {}).values():
+            if include_comments:
+                for c in iss.get("comments") or []:
+                    if dt := _parse_iso_opt(c.get("created_at")):
+                        starts.append(dt.replace(microsecond=0))
+                    if dt := _parse_iso_opt(c.get("updated_at") or c.get("created_at")):
+                        ends.append(dt.replace(microsecond=0))
+            for pr_map in (iss.get("prs"), iss.get("merged_prs")):
+                for pr in (pr_map or {}).values():
+                    if isinstance(pr, Mapping) and (dt := _parse_iso_opt(pr.get("merged_at"))):
+                        dt_s = dt.replace(microsecond=0)
+                        starts.append(dt_s); ends.append(dt_s)
+    for pr in (snapshot.get("prs") or {}).values():
+        if isinstance(pr, Mapping) and (dt := _parse_iso_opt(pr.get("merged_at"))):
+            dt_s = dt.replace(microsecond=0)
+            starts.append(dt_s); ends.append(dt_s)
+    return starts, ends
 
 
 class LiveRecorder:
@@ -168,6 +211,9 @@ class LiveRecorder:
         self.follow_readonly_probes: list[dict[str, Any]] = []
         self.gitlab_local_tests: list[dict[str, Any]] = []
         self._bp_before = self._bp_after = None
+        self._last_refs: dict[str, str] | None = None
+        self._non_drill_audit: dict[str, Any] | None = None
+        self._frozen_merge_after_cid: dict[tuple[str, str], int] = {}
 
     def _now_utc(self) -> datetime:
         dt = self._clock_fn()
@@ -184,6 +230,9 @@ class LiveRecorder:
 
     def set_e5_message_map(self, mapping: Mapping[str, str]) -> None:
         self.e5_message_map = {str(k): str(v) for k, v in mapping.items()}
+
+    def set_non_drill_audit(self, audit: Mapping[str, Any]) -> None:
+        self._non_drill_audit = deepcopy(dict(audit))
 
     def record_host_session_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
         row = deepcopy(dict(event))
@@ -225,7 +274,15 @@ class LiveRecorder:
         tracked, sessions = self._effective_tracked_issues(), self._read_host_sessions()
         if not tracked:
             return {"repos": {self.repo: {"issues": {}}}, "prs": {}, "sessions": sessions}
-        return self.snapshot_provider.snapshot(tracked, host_sessions=sessions, pr_unit_bindings=self.pr_unit_bindings)
+        snap = self.snapshot_provider.snapshot(tracked, host_sessions=sessions, pr_unit_bindings=self.pr_unit_bindings)
+        for repo_name, repo_obj in (snap.get("repos") or {}).items():
+            for num_str, iss in (repo_obj.get("issues") or {}).items():
+                ref = str(iss.get("ref") or f"{repo_name}#{num_str}")
+                for ua, info in (iss.get("merged_prs") or {}).items():
+                    if isinstance(info, dict) and isinstance(info.get("after_comment_id"), int):
+                        key = (ref, str(ua))
+                        info["after_comment_id"] = self._frozen_merge_after_cid.setdefault(key, info["after_comment_id"])
+        return snap
 
     def _collect_refs(self) -> dict[str, str]:
         return dict(self._refs_collector()) if self._refs_collector is not None else collect_git_ls_remote(self.remote, cwd=self.local_repo_dir)
@@ -261,10 +318,11 @@ class LiveRecorder:
 
     def _build_cli_argv(self, sub_argv: Sequence[str]) -> list[str]:
         tokens = [str(x) for x in sub_argv]
+        opts = {tok.partition("=")[0] for tok in tokens}
         prefix: list[str] = []
-        if "--forge" not in tokens and "--store" not in tokens:
+        if "--forge" not in opts and "--store" not in opts:
             prefix.extend(["--forge", self.forge])
-        if "--config" not in tokens:
+        if "--config" not in opts:
             prefix.extend(["--config", str(self.config_path)])
         return [*prefix, *tokens]
 
@@ -281,7 +339,7 @@ class LiveRecorder:
         if cli_runner is not None:
             res = cli_runner(cli_argv, cwd=cwd, env=env)
             return (int(res[0]), _decode(res[1]), _decode(res[2])) if isinstance(res, tuple) and len(res) == 3 else (int(res.returncode), _decode(res.stdout), _decode(res.stderr))
-        proc = subprocess.run([sys.executable, "-m", "xxn_lite_loop.cli", *cli_argv], cwd=str(cwd), env=dict(env), capture_output=True, check=False)
+        proc = subprocess.run([sys.executable, "-m", "xxn_lite_loop", *cli_argv], cwd=str(cwd), env=dict(env), capture_output=True, check=False)
         return int(proc.returncode), _decode(proc.stdout), _decode(proc.stderr)
 
     def record_command(self, sub_argv: Sequence[str], *, cwd: Path | str, extra_env: Mapping[str, str] | None = None, event: str | None = None, pre_tamper_snapshot: dict[str, Any] | None = None, expect_rc: int | None = None, step_label: str | None = None, cli_runner: CliRunnerFn | None = None) -> dict[str, Any]:
@@ -289,7 +347,7 @@ class LiveRecorder:
         cwd_path, env = Path(cwd), self._build_cli_env(extra_env)
         started_dt = max(self._now_utc().replace(microsecond=0), self._prev_observed_dt)
         started_at = _format_iso_utc(started_dt)
-        pre_store, pre_refs, pre_wl = self._collect_snapshot(), self._collect_refs(), self._write_log_line_count()
+        pre_store, live_pre_refs, pre_wl = self._collect_snapshot(), self._collect_refs(), self._write_log_line_count()
         eff_cfg = self._effective_config(cwd_path, env)
 
         rc, stdout, stderr = self._run_loop_cli(sub_argv, cwd=cwd_path, env=env, cli_runner=cli_runner)
@@ -306,13 +364,15 @@ class LiveRecorder:
                 pass
 
         post_store, post_refs = self._collect_snapshot(), self._collect_refs()
-        changed_oids = _protected_ref_changes(pre_refs, post_refs)
+        base_refs = live_pre_refs if self._last_refs is None else self._last_refs
+        changed_oids = _protected_ref_changes(base_refs, post_refs)
         commit_parents = self._collect_parents(changed_oids) if changed_oids else {}
         post_wl, disk_intents = self._write_log_line_count(), self._load_disk_intents()
 
-        # Clock-skew anti-drift alignment: observed_at >= max(now_utc, max new/edited comment ts, prev_observed_at).
+        # Clock-skew anti-drift alignment: observed_at >= max(now_utc, new/edited comment ts, merged_at, prev_observed_at).
         pre_all, post_all = _comments_by_ref(pre_store), _comments_by_ref(post_store)
-        candidates = [self._now_utc().replace(microsecond=0), started_dt, self._prev_observed_dt]
+        _, merged_dts = _collect_snapshot_times(post_store, include_comments=False)
+        candidates = [self._now_utc().replace(microsecond=0), started_dt, self._prev_observed_dt, *merged_dts]
         for ref, after_map in post_all.items():
             before_map = pre_all.get(ref, {})
             for cid, comment in after_map.items():
@@ -355,11 +415,13 @@ class LiveRecorder:
             "log_delta": post_wl - pre_wl,
             "disk_intents": disk_intents,
             "written_records": written_records,
-            "pre_refs_snapshot": pre_refs,
             "refs_snapshot": post_refs,
             "pre_store_snapshot": pre_store,
             "post_store_snapshot": post_store,
         }
+        if self._last_refs is None or _protected_refs(live_pre_refs) == _protected_refs(self._last_refs) or (subcmd == "next" and live_pre_refs != post_refs):
+            frame["pre_refs_snapshot"] = live_pre_refs
+        self._last_refs = dict(post_refs)
         if step_label:
             frame["step"] = step_label
         if event:
@@ -458,9 +520,28 @@ class LiveRecorder:
 
     def export_pack(self, *, finished_at: str | None = None, final_snapshot: Mapping[str, Any] | None = None, branch_protection: Mapping[str, Any] | None = None, repo_events: Sequence[Mapping[str, Any]] | None = None, host_isolation: Mapping[str, Any] | None = None, group_timelines: Mapping[str, Sequence[Mapping[str, Any]]] | None = None, non_drill_audit: Mapping[str, Any] | None = None, retro_artifacts_dir: Path | str | None = None, gitlab_api_trace: Sequence[Mapping[str, Any]] | None = None, before_labels_by_issue: Mapping[str, Sequence[str]] | None = None, mr_issue_map: Mapping[str, str] | None = None, pre_publish_leak_audit: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
         """Persist all evidence-pack.v1 artifacts and manifest.json with monotonic time & hash bindings."""
-        last_ts = [self.started_dt + timedelta(seconds=1), self._prev_observed_dt] + [
-            _parse_iso_utc(str(r["observed_at"])).replace(microsecond=0) for r in self.host_timeline if r.get("observed_at")
-        ]
+        effective_audit = non_drill_audit if non_drill_audit is not None else self._non_drill_audit
+        if self.profile == "full_5_12" and effective_audit is None:
+            raise ValueError("full_5_12 export_pack requires real non_drill_audit (pass non_drill_audit or call set_non_drill_audit first)")
+
+        final_snap = deepcopy(dict(final_snapshot)) if final_snapshot is not None else (deepcopy(self.steps[-1]["post_store_snapshot"]) if self.steps else self._collect_snapshot())
+        start_cands, end_cands = [self.started_dt], [self._prev_observed_dt]
+        if self.steps:
+            for key in ("started_at", "observed_at"):
+                if dt := _parse_iso_opt(self.steps[0].get(key)):
+                    start_cands.append(dt.replace(microsecond=0))
+            if dt := _parse_iso_opt(self.steps[-1].get("observed_at")):
+                end_cands.append(dt.replace(microsecond=0))
+        for r in self.host_timeline:
+            if dt := _parse_iso_opt(r.get("observed_at")):
+                dt_s = dt.replace(microsecond=0)
+                start_cands.append(dt_s); end_cands.append(dt_s)
+        for snap in [*(f["post_store_snapshot"] for f in self.steps), final_snap]:
+            s_dts, e_dts = _collect_snapshot_times(snap)
+            start_cands.extend(s_dts); end_cands.extend(e_dts)
+        self.started_dt = min(start_cands)
+        self.started_at = _format_iso_utc(self.started_dt)
+        end_cands.append(self.started_dt + timedelta(seconds=1))
         if finished_at is not None:
             fdt = _parse_iso_utc(finished_at)
             if fdt <= self.started_dt:
@@ -469,7 +550,7 @@ class LiveRecorder:
                 raise ValueError(f"finished_at ({finished_at}) precedes last observed frame ({_format_iso_utc(self._prev_observed_dt)})")
             finished_iso = finished_at
         else:
-            finished_iso = _format_iso_utc(max(self._now_utc().replace(microsecond=0), *last_ts))
+            finished_iso = _format_iso_utc(max(self._now_utc().replace(microsecond=0), *end_cands))
 
         raw_pb, pb_sha = load_frozen_playbook_bytes()
         (self.pack_dir / "playbook_snapshot.yaml").write_bytes(raw_pb)
@@ -477,7 +558,6 @@ class LiveRecorder:
         write_jsonl(self.pack_dir / "steps.jsonl", self.steps)
         write_jsonl(self.pack_dir / "host_sessions_timeline.jsonl", self.host_timeline)
         write_jsonl(self.pack_dir / "guard_events.jsonl", self.guard_events)
-        final_snap = deepcopy(dict(final_snapshot)) if final_snapshot is not None else (deepcopy(self.steps[-1]["post_store_snapshot"]) if self.steps else self._collect_snapshot())
         write_json(self.pack_dir / "final_git_snapshot.json", final_snap)
         write_json(self.pack_dir / "repo_events.json", [dict(e) for e in repo_events] if repo_events is not None else [])
 
@@ -516,8 +596,7 @@ class LiveRecorder:
                     write_jsonl(groups_out / f"{chat_id}.jsonl", rows_for_chat)
                 elif not (groups_out / f"{chat_id}.jsonl").is_file():
                     write_utf8_lf(groups_out / f"{chat_id}.jsonl", "")
-            audit_payload = dict(non_drill_audit) if non_drill_audit is not None else {"api": "list_messages", "messages_search_used": False, "message_bodies_persisted": False, "started_at": self.started_at, "finished_at": finished_iso, "groups": {cid: {"bot_message_count": 0, "message_ids": []} for cid in self.non_drill_bot_chats}}
-            write_json(self.pack_dir / "non_drill_groups_audit.json", audit_payload)
+            write_json(self.pack_dir / "non_drill_groups_audit.json", dict(effective_audit))
             if self.sim_user_merges:
                 write_json(self.pack_dir / "sim_user_merge_log.json", self.sim_user_merges)
             retro_dst = self.pack_dir / "retro_artifacts"

@@ -5,95 +5,32 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import stat
 import subprocess
-import sys
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 
 from xxn_lite_loop.forge_http import parse_include_stdout
 from xxn_lite_loop.schema import parse_comment_record
 
-from drill.sandbox_io import format_cmd_arg, write_utf8_lf
+from drill.live_glab_shim import GlabTraceShim, enrich_gitlab_api_trace
+
+__all__ = [
+    "GitHubSnapshotProvider",
+    "GitLabSnapshotProvider",
+    "GlabTraceShim",
+    "collect_branch_protection",
+    "collect_commit_parents",
+    "collect_git_ls_remote",
+    "collect_repo_events",
+    "enrich_gitlab_api_trace",
+]
 
 RunnerFn = Callable[..., Any]
 _FREE_PRIVATE_403_NEEDLE = "Upgrade to GitHub Pro or make this repository public"
-
-_GLAB_PROXY_SCRIPT = r'''import json, os, re, subprocess, sys
-from datetime import datetime, timezone
-from pathlib import Path
-
-def _parse_api_args(argv):
-    method, endpoint, input_src, include_headers, i = "GET", "", None, False, 2
-    while i < len(argv):
-        tok = argv[i]
-        if tok in {"-X", "--method"} and i + 1 < len(argv):
-            method, i = argv[i + 1].upper(), i + 2
-        elif tok in {"--input", "-F", "-f"} and i + 1 < len(argv):
-            if tok == "--input": input_src = argv[i + 1]
-            i += 2
-        elif tok in {"--hostname", "-H", "--header"} and i + 1 < len(argv):
-            i += 2
-        elif tok in {"-i", "--include"}:
-            include_headers, i = True, i + 1
-        elif tok.startswith("-"):
-            i += 1
-        else:
-            endpoint, i = tok, i + 1
-    return method, endpoint, input_src, include_headers
-
-def _parse_resp(raw_bytes, include_headers, rc):
-    text = raw_bytes.decode("utf-8", errors="replace")
-    status, body = (200 if rc == 0 else 500), text
-    if include_headers:
-        blocks = re.split(r"\r?\n\r?\n", text)
-        idx = 0
-        while idx < len(blocks) - 1 and blocks[idx].startswith("HTTP/"):
-            m = re.match(r"^HTTP/\S+\s+(\d{3})", blocks[idx].splitlines()[0])
-            if m: status = int(m.group(1))
-            idx += 1
-        body = "\n\n".join(blocks[idx:]) if idx > 0 else text
-    try:
-        return status, (json.loads(body) if body.strip() else {})
-    except ValueError:
-        return status, {"raw": body}
-
-def main():
-    real_bin, trace_file, shim_dir = os.environ["XXN_GLAB_REAL_BIN"], os.environ.get("XXN_GLAB_TRACE_FILE", ""), os.environ.get("XXN_GLAB_SHIM_DIR", "")
-    argv = sys.argv
-    reads_stdin = any(argv[i] in {"--input", "-F", "-f"} and i + 1 < len(argv) and argv[i + 1] == "-" for i in range(1, len(argv)))
-    stdin_bytes = sys.stdin.buffer.read() if reads_stdin else None
-    env = os.environ.copy()
-    if shim_dir and "PATH" in env:
-        norm = os.path.normcase(os.path.abspath(shim_dir))
-        env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if os.path.normcase(os.path.abspath(p)) != norm)
-    real_cmd = [sys.executable, real_bin, *argv[1:]] if real_bin.lower().endswith(".py") else [real_bin, *argv[1:]]
-    proc = subprocess.run(real_cmd, input=stdin_bytes, capture_output=True, env=env, check=False)
-    sys.stdout.buffer.write(proc.stdout); sys.stdout.buffer.flush()
-    sys.stderr.buffer.write(proc.stderr); sys.stderr.buffer.flush()
-    if trace_file and len(argv) >= 2 and argv[1] == "api":
-        method, endpoint, input_src, include_headers = _parse_api_args(argv)
-        req_obj = {}
-        try:
-            if input_src == "-" and stdin_bytes: req_obj = json.loads(stdin_bytes.decode("utf-8", errors="replace"))
-            elif input_src and Path(input_src).is_file(): req_obj = json.loads(Path(input_src).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            req_obj = {}
-        status, resp_obj = _parse_resp(proc.stdout, include_headers, proc.returncode)
-        entry = {"method": method, "path": "/api/v4/" + endpoint.lstrip("/"), "request": req_obj if isinstance(req_obj, dict) else {}, "status": status, "response": resp_obj, "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}
-        p = Path(trace_file); p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    return int(proc.returncode)
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
 
 
 def _decode(data: Any) -> str:
@@ -130,11 +67,6 @@ def _pr_num_token(value: Any) -> str:
     text = str(value or "").strip()
     m = re.fullmatch(r".*[#!](\d+)", text)
     return m.group(1) if m else (text if text.isdigit() else "")
-
-
-def _issue_ref_from_baseline(branch: str) -> str | None:
-    m = re.fullmatch(r"loop/(.+)-([1-9]\d*)-main", str(branch or "").strip())
-    return f"{m.group(1).replace('+', '/')}#{m.group(2)}" if m else None
 
 
 def collect_git_ls_remote(remote: str, *, cwd: Path | None = None, env: Mapping[str, str] | None = None, runner: RunnerFn | None = None) -> dict[str, str]:
@@ -179,7 +111,42 @@ def collect_commit_parents(repo: str, oids: Sequence[str], *, forge: str, gitlab
     return result
 
 
-def _hydrate_issue_prs(issues_by_ref: dict[str, dict[str, Any]], prs_list: list[dict[str, Any]], *, pr_unit_bindings: Mapping[str, Mapping[str, str]] | None = None) -> dict[str, dict[str, Any]]:
+def _parse_iso_opt(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def _resolve_merge_after_cid(issue: Mapping[str, Any], pr: Mapping[str, Any], mcid: int | None) -> int:
+    comments = list(issue.get("comments") or [])
+    all_cids = sorted(int(c["id"]) for c in comments)
+    merged_dt = _parse_iso_opt(pr.get("merged_at"))
+    if merged_dt is not None:
+        dated = [(int(c["id"]), cdt) for c in comments if (cdt := _parse_iso_opt(c.get("created_at"))) is not None]
+        if dated:
+            by_ts = [cid for cid, cdt in dated if cdt <= merged_dt and (mcid is None or cid < mcid)]
+            if by_ts:
+                return max(by_ts)
+            return max((cid for cid in all_cids if cid < mcid), default=0) if mcid is not None else 0
+    if mcid is not None:
+        return max((cid for cid in all_cids if cid < mcid), default=0)
+    return all_cids[-1] if all_cids else 0
+
+
+def _hydrate_issue_prs(
+    issues_by_ref: dict[str, dict[str, Any]],
+    prs_list: list[dict[str, Any]],
+    *,
+    pr_unit_bindings: Mapping[str, Mapping[str, str]] | None = None,
+    frozen_merge_after_cid: dict[tuple[str, str], int] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Bind PR/MR objects into `issue['prs']`, `issue['merged_prs']`, and top-level `snapshot['prs']`."""
     pr_by_num: dict[str, dict[str, Any]] = {}
     prs_by_branch: dict[str, list[dict[str, Any]]] = {}
@@ -196,7 +163,6 @@ def _hydrate_issue_prs(issues_by_ref: dict[str, dict[str, Any]], prs_list: list[
     for ref, issue in issues_by_ref.items():
         ua_to_pr: dict[str, dict[str, Any]] = {}
         merge_cid_by_ua: dict[str, int] = {}
-        all_cids = sorted(int(c["id"]) for c in issue.get("comments", []))
         for comment in issue.get("comments", []):
             raw_rec = parse_comment_record(comment)
             rec = raw_rec if isinstance(raw_rec, dict) else {}
@@ -233,8 +199,13 @@ def _hydrate_issue_prs(issues_by_ref: dict[str, dict[str, Any]], prs_list: list[
                 owner_ua = next((p for p in peers if p in merge_cid_by_ua), None) or max(peers, key=lambda x: int(x.split("#")[1]) if "#" in x and x.split("#")[1].isdigit() else 0)
                 entry["merged_by"] = owner_ua
                 if ua == owner_ua:
-                    mcid = merge_cid_by_ua.get(ua)
-                    after_cid = max((cid for cid in all_cids if cid < mcid), default=0) if mcid is not None else (all_cids[-1] if all_cids else 0)
+                    cache_key = (ref, ua)
+                    if frozen_merge_after_cid is not None and cache_key in frozen_merge_after_cid:
+                        after_cid = frozen_merge_after_cid[cache_key]
+                    else:
+                        after_cid = _resolve_merge_after_cid(issue, pr, merge_cid_by_ua.get(ua))
+                        if frozen_merge_after_cid is not None:
+                            frozen_merge_after_cid[cache_key] = after_cid
                     merged_prs[ua] = {"pr": pr["pr"], "repo": pr["repo"], "merged_at": pr.get("merged_at"), "after_comment_id": after_cid, "head": pr.get("head"), "base_branch": pr.get("base_branch"), "merge_commit_sha": pr.get("merge_commit_sha")}
         issue["prs"], issue["merged_prs"] = issue_prs, merged_prs
 
@@ -336,6 +307,7 @@ class _BaseApiProvider:
         self.local_repo_dir = Path(local_repo_dir) if local_repo_dir is not None else None
         self.runner = runner
         self._parents_cache: dict[str, list[str]] = {}
+        self._frozen_merge_after_cid: dict[tuple[str, str], int] = {}
 
     def _api_get(self, endpoint: str) -> Any:
         cmd = [self._cli_exe, "api"] + (["--hostname", self.host] if (self._forge == "gitlab" or (self.host and self.host != "github.com")) else []) + [endpoint]
@@ -402,7 +374,7 @@ class GitHubSnapshotProvider(_BaseApiProvider):
             parents = list(raw_pr.get("parents") or []) or (self._parents_for(merge_sha_val) if (merged and merge_sha_val) else [])
             norm_prs.append({"repo": self.repo, "pr": f"{self.repo}#{num}", "number": num, "head": head_sha_val, "head_sha": head_sha_val, "branch": str(head_obj.get("ref") or raw_pr.get("branch") or ""), "base_branch": str(base_obj.get("ref") or raw_pr.get("base_branch") or ""), "state": state, "merged": merged, "merged_at": raw_pr.get("merged_at") if merged else None, "merge_commit_sha": merge_sha_val, "mergeCommit": {"oid": merge_sha_val} if merge_sha_val else None, "parents": parents, "files": files})
 
-        root_prs = _hydrate_issue_prs(issues_by_ref, norm_prs, pr_unit_bindings=pr_unit_bindings)
+        root_prs = _hydrate_issue_prs(issues_by_ref, norm_prs, pr_unit_bindings=pr_unit_bindings, frozen_merge_after_cid=self._frozen_merge_after_cid)
         return {"repos": {self.repo: {"issues": issues_by_num}}, "prs": root_prs, "sessions": deepcopy(dict(host_sessions or {}))}
 
     def collect_branch_protection(self, *, when: str = "before") -> dict[str, Any]:
@@ -449,93 +421,5 @@ class GitLabSnapshotProvider(_BaseApiProvider):
             parents = list(raw_mr.get("parents") or []) or (self._parents_for(merge_sha_val) if (merged and merge_sha_val) else [])
             norm_mrs.append({"repo": self.repo, "pr": f"{self.repo}!{iid}", "iid": iid, "head": head_sha_val, "head_sha": head_sha_val, "branch": str(raw_mr.get("source_branch") or ""), "base_branch": str(raw_mr.get("target_branch") or ""), "state": state, "merged": merged, "merged_at": raw_mr.get("merged_at") if merged else None, "merge_commit_sha": merge_sha_val, "parents": parents, "pipelines": pipes})
 
-        root_prs = _hydrate_issue_prs(issues_by_ref, norm_mrs, pr_unit_bindings=pr_unit_bindings)
+        root_prs = _hydrate_issue_prs(issues_by_ref, norm_mrs, pr_unit_bindings=pr_unit_bindings, frozen_merge_after_cid=self._frozen_merge_after_cid)
         return {"repos": {self.repo: {"issues": issues_by_num}}, "prs": root_prs, "sessions": deepcopy(dict(host_sessions or {}))}
-
-
-class GlabTraceShim:
-    """Cross-platform PATH shim that transparently wraps real `glab` and logs `glab api` calls to JSONL."""
-
-    def __init__(self, trace_file: Path | str, *, real_glab: str | None = None, python_exe: str | None = None) -> None:
-        self.trace_file = Path(trace_file).resolve()
-        resolved = real_glab or shutil.which("glab")
-        if not resolved:
-            raise FileNotFoundError("glab executable not found on PATH and real_glab was not provided")
-        self.real_glab, self.python_exe = str(resolved), python_exe or sys.executable
-        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
-        self.shim_dir: Path | None = None
-
-    def start(self) -> Path:
-        if self.shim_dir is not None:
-            return self.shim_dir
-        self._tmpdir = tempfile.TemporaryDirectory(prefix="xxn-glab-shim-")
-        self.shim_dir = Path(self._tmpdir.name).resolve()
-        proxy_py = self.shim_dir / "_glab_trace_proxy.py"
-        write_utf8_lf(proxy_py, _GLAB_PROXY_SCRIPT)
-        if os.name == "nt":
-            write_utf8_lf(self.shim_dir / "glab.cmd", f'@echo off\n"{self.python_exe}" "{proxy_py}" %*\n')
-        else:
-            sh_path = self.shim_dir / "glab"
-            write_utf8_lf(sh_path, f'#!/bin/sh\nexec {format_cmd_arg(self.python_exe, is_windows=False)} {format_cmd_arg(str(proxy_py), is_windows=False)} "$@"\n')
-            sh_path.chmod(sh_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        return self.shim_dir
-
-    def env_overlay(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-        shim_dir = self.start()
-        old_path = (os.environ if base_env is None else base_env).get("PATH", "")
-        return {"PATH": f"{shim_dir}{os.pathsep}{old_path}" if old_path else str(shim_dir), "XXN_GLAB_REAL_BIN": self.real_glab, "XXN_GLAB_TRACE_FILE": str(self.trace_file), "XXN_GLAB_SHIM_DIR": str(shim_dir), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-
-    def read_trace(self) -> list[dict[str, Any]]:
-        if not self.trace_file.is_file():
-            return []
-        return [json.loads(ln) for ln in self.trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-
-    def close(self) -> None:
-        if self._tmpdir is not None:
-            self._tmpdir.cleanup()
-            self._tmpdir = self.shim_dir = None
-
-    def __enter__(self) -> GlabTraceShim:
-        self.start()
-        return self
-
-    def __exit__(self, *exc_info: Any) -> None:
-        self.close()
-
-
-def enrich_gitlab_api_trace(raw_trace: Sequence[Mapping[str, Any]], *, tracked_issues: Mapping[str, str], before_labels_by_issue: Mapping[str, Sequence[str]] | None = None, mr_issue_map: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
-    """Populate `issue`, `labels_before`, and `hydrated_comment_ids` on raw `GlabTraceShim` entries."""
-    tracked_set = set(tracked_issues.values())
-    running_labels = {ref: list(labels) for ref, labels in (before_labels_by_issue or {}).items()}
-    mr_map = {str(k): str(v) for k, v in (mr_issue_map or {}).items()}
-    enriched: list[dict[str, Any]] = []
-    for raw in raw_trace:
-        entry = deepcopy(dict(raw))
-        method = str(entry.get("method") or "").upper()
-        path = urlsplit(str(entry.get("path") or "")).path.strip("/").removeprefix("api/v4/")
-        resp = entry.get("response")
-        if m_proj := re.match(r"^projects/([^/]+)/(.*)$", path):
-            repo, rest = unquote(m_proj.group(1)), m_proj.group(2)
-            if rest == "issues" and method == "POST" and isinstance(resp, Mapping) and resp.get("iid") is not None:
-                ref = f"{repo}#{resp['iid']}"
-                if ref in tracked_set: entry["issue"] = ref
-                if isinstance(resp.get("labels"), list): running_labels[ref] = [str(lb) for lb in resp["labels"]]
-            elif m_iss := re.fullmatch(r"issues/(\d+)", rest):
-                ref = f"{repo}#{m_iss.group(1)}"
-                if ref in tracked_set: entry.setdefault("issue", ref)
-                if method == "PUT" and "labels_before" not in entry: entry["labels_before"] = list(running_labels.get(ref, []))
-                if method in {"GET", "PUT"} and isinstance(resp, Mapping) and isinstance(resp.get("labels"), list):
-                    running_labels[ref] = [str(lb) for lb in resp["labels"]]
-            elif m_notes := re.fullmatch(r"issues/(\d+)/notes(?:/(\d+))?", rest):
-                ref = f"{repo}#{m_notes.group(1)}"
-                if ref in tracked_set: entry.setdefault("issue", ref)
-                if method == "GET" and m_notes.group(2) is None and isinstance(resp, list):
-                    entry["hydrated_comment_ids"] = [int(n["id"]) for n in resp if isinstance(n, Mapping) and n.get("system") is False and n.get("id") is not None]
-            elif m_mr := re.fullmatch(r"merge_requests/(\d+)(?:/.*)?", rest):
-                iid_str = m_mr.group(1)
-                resolved = entry.get("issue") or mr_map.get(f"{repo}!{iid_str}") or mr_map.get(iid_str)
-                if not resolved and isinstance(resp, Mapping):
-                    resolved = next((cand for bk in ("target_branch", "source_branch") if (cand := _issue_ref_from_baseline(str(resp.get(bk) or ""))) and cand in tracked_set), None)
-                if resolved and resolved in tracked_set: entry["issue"] = resolved
-        enriched.append(entry)
-    return enriched
