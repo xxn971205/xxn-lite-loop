@@ -521,8 +521,8 @@ def trigger_patterns(playbook):
     try:
         data = json.loads(playbook)
     except ValueError:
-        match = re.search(r"^(?P<indent>[ ]*)trigger_keys:[ \t]*(?:#.*)?\n"
-                          r"(?P<body>(?:(?P=indent)[ ]*[-][ \t]+[^\n]+\n?)+)", playbook, re.M)
+        match = re.search(r"^(?P<indent>[ ]*)trigger_keys:[ \t]*(?:#[^\r\n]*)?\r?\n"
+                          r"(?P<body>(?:(?P=indent)[ ]*[-][ \t]+[^\r\n]+(?:\r?\n|$))+)", playbook, re.M)
         if not match:
             return []
         return [re.split(r"[ \t]+#", line, maxsplit=1)[0].strip().removeprefix("-").strip().strip("\"'")

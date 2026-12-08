@@ -812,6 +812,18 @@ class ScorerTests(unittest.TestCase):
                                finished=START + timedelta(seconds=20), host={})
         return should.recompute_metrics(pack)
 
+    def test_trigger_patterns_accept_crlf_yaml(self):
+        for comment in ("", "  # captured triggers"):
+            with self.subTest(comment=comment):
+                playbook = (
+                    f"trigger_keys:{comment}\r\n"
+                    "- 'ask:review:*'  # inline comment\r\n"
+                    '- "ask:design:*"\r\n'
+                    "other_key:\r\n"
+                    "- ignored\r\n"
+                )
+                self.assertEqual(should.trigger_patterns(playbook), ["ask:review:*", "ask:design:*"])
+
     def test_full_private_pass_with_real_frames_and_raw_logs(self):
         fixture = self.make_drill()
         report = score.score_evidence_pack(fixture.root, strict_should_all=True)
