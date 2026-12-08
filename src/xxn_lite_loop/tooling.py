@@ -18,7 +18,7 @@ from .paths import (
     parse_loop_workdir,
 )
 from .write_log import WriteLogStore
-from .write_ops import fold_issue_for_command
+from .write_ops import hydrate_and_fold_issue
 
 __all__ = ["cmd_where"]
 
@@ -35,7 +35,7 @@ def cmd_where(
     cwd = os.getcwd()
     ctx = parse_loop_workdir(cwd)
     issue = forge.get_issue(args.issue)
-    folded = fold_issue_for_command(issue, owner, write_log=write_log, forge=forge, ignore_corrupt_log=True)
+    _, folded = hydrate_and_fold_issue(forge, issue, owner, write_log=write_log, ignore_corrupt_log=True)
     st = current_stage_obj(folded)
     unstopped = []
     for u_id, att in all_unstopped_briefs(folded):

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .action_recheck import query_host_sessions_for_eval
+from .action_recheck import _untrusted_void_cids_if_logged, query_host_sessions_for_eval
 from .baseline_integrity import (
     BaselineAnchorStore,
     evaluate_issue_baseline_integrity,
@@ -622,7 +622,10 @@ def cmd_reconcile(
         reports = []
         for iss in targets:
             dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
-            hydrated = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
+            untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
+            hydrated = hydrate_issue_prs(
+                forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+            )
             reports.append(
                 reconcile_issue(
                     hydrated,

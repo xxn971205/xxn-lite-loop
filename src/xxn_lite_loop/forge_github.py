@@ -315,6 +315,7 @@ class GitHubForge:
     """Real GitHub Forge adapter via `gh api -i` (full 14-member Forge contract including atomic merge_pr)."""
 
     self_hydrated_prs: bool = False
+    _get_pr_checks_ambiguity: bool = True
 
     def __init__(
         self, host: str = "github.com", owner: str | None = None,

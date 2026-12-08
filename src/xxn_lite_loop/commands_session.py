@@ -31,7 +31,7 @@ from .write_log import WriteLogStore, canonicalize_issue_ref
 from .write_ops import (
     CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,
     _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
-    _try_nonfatal_sync, fold_issue_for_command, hydrate_and_fold_issue, record_entry,
+    _try_nonfatal_sync, hydrate_and_fold_issue, record_entry,
 )
 
 __all__ = [
@@ -117,8 +117,7 @@ def cmd_brief(
             key = args.key or f"brief:{unit_id}#{attempt}"
             title_override = args.title
 
-        issue = forge.get_issue(issue_ref)
-        folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
+        issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         repos = (folded.intake or {}).get("repos")
         if not workdir:
             workdir = default_workdir(issue, unit_id, attempt, repos=repos)
@@ -195,8 +194,9 @@ def cmd_brief(
                 )
             elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None:
                 try:
-                    fresh_issue = forge.get_issue(issue_ref)
-                    fresh_folded = fold_issue_for_command(fresh_issue, owner, write_log=wl_store, forge=forge)
+                    fresh_issue, fresh_folded = hydrate_and_fold_issue(
+                        forge, forge.get_issue(issue_ref), owner, write_log=wl_store
+                    )
                 except ForgeError as exc:
                     obsolete_pr_close_warnings = [
                         {
@@ -315,8 +315,8 @@ def cmd_ruling(
         meta["refs"] = base_refs
 
         # P-1: Pre-write late-delivery check shares the same single predicate as cmd_receipt / fold_issue / evaluate_issue
-        pre_folded = fold_issue_for_command(
-            forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge
+        _, pre_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
         )
         pre_att = (pre_folded.unit_attempts.get(unit_id) or {}).get(attempt)
         if _is_late_before_delivery(forge, config, pre_folded, unit_id, attempt, pre_att, host_store=hstore):
