@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import stat
@@ -14,6 +13,11 @@ from .action_recheck import _untrusted_void_cids_if_logged, query_host_sessions_
 from .baseline_integrity import (
     BaselineAnchorStore,
     evaluate_issue_baseline_integrity,
+)
+from .body_hash import (
+    issue_body_matches_hash,
+    issue_body_matches_sha256,
+    issue_body_sha256,
 )
 from .engine import (
     FoldedIssue,
@@ -359,9 +363,13 @@ def reconcile_issue_with_state(
     if check_body:
         body_check = "pass"
         if folded.design is not None:
-            actual_body_full = hashlib.sha256(str(issue.get("body") or "").encode("utf-8")).hexdigest()
-            actual_body_hash = actual_body_full[:12]
-            if actual_body_hash != folded.design.get("hash") and actual_body_full not in inf_info.inflight_body_hashes:
+            raw_body = str(issue.get("body") or "")
+            actual_body_hash = issue_body_sha256(raw_body)[:12]
+            matches_design = issue_body_matches_hash(raw_body, folded.design.get("hash"))
+            matches_inflight = any(
+                issue_body_matches_sha256(raw_body, h) for h in inf_info.inflight_body_hashes
+            )
+            if not matches_design and not matches_inflight:
                 body_check = "fail"
                 mismatches.append(
                     {

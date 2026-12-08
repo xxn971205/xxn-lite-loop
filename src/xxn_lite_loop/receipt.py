@@ -9,6 +9,7 @@ import os
 import shlex
 from typing import Any, NoReturn
 
+from .body_hash import issue_body_sha256
 from .design_convert import write_companion_file
 from .engine import fold_issue
 from .forge import ForgeAuthorMismatchError, ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso, parse_fq_key
@@ -20,7 +21,6 @@ from .receipt_bundle import (
     _build_planned_bundle,
     _collect_unit_attempt_comments,
     _compute_bundle_digest,
-    _sha256_text,
     _validate_existing_intent_and_partials,
 )
 from .receipt_intent import (
@@ -512,7 +512,12 @@ def cmd_receipt(
             _recheck_stop_trigger_before_commit(sealing_terminal=False)
 
         if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
-            if _sha256_text(str(issue.get("body") or "")) != planned.target_body_sha256:
+            already_on_platform = (
+                bool(intent.get("body_updated"))
+                or (was_resumed and issue_body_sha256(issue.get("body")) == planned.target_body_sha256)
+                or str(issue.get("body") or "") == planned.design_content
+            )
+            if not already_on_platform:
                 try:
                     forge.update_issue(issue_ref, body=planned.design_content)
                 except (ForgeNetworkError, ForgeRateLimitError) as exc:

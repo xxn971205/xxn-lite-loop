@@ -9,6 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .body_hash import (
+    canonicalize_issue_body,
+    issue_body_matches_hash,
+    issue_body_matches_sha256,
+    issue_body_sha256,
+)
+
 
 class ValidationError(ValueError):
     """Raised when a record, template, or design document violates 5.1/5.3/5.8 constraints."""
@@ -169,7 +176,7 @@ def _iter_fenced_lines(content: str) -> Iterator[tuple[str, bool]]:
     """Yield `(line, is_inside_fence)` for each line, honoring CommonMark ``` and ~~~ fences."""
     fence_char: str | None = None
     fence_len = 0
-    for line in content.replace("\r\n", "\n").split("\n"):
+    for line in content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if fence_char is None:
             m = _FENCE_OPEN_RE.match(line)
             if m:
@@ -258,10 +265,11 @@ def _strip_test_expectations_section(content: str) -> str:
 
 def compute_design_hashes(content: str) -> tuple[str, str, str]:
     """R5-R11 / 5.8: Return `(full_hash, design_hash, te_hash)`, each 12-char SHA-256 hex."""
-    full_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
-    non_te = _strip_test_expectations_section(content)
+    canonical = canonicalize_issue_body(content)
+    full_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    non_te = _strip_test_expectations_section(canonical)
     design_hash = hashlib.sha256(non_te.encode("utf-8")).hexdigest()[:12]
-    te_sec = extract_test_expectations(content)
+    te_sec = extract_test_expectations(canonical)
     te_hash = hashlib.sha256(te_sec.encode("utf-8")).hexdigest()[:12]
     return full_hash, design_hash, te_hash
 
@@ -271,9 +279,9 @@ def resolve_design_hashes(
     prev_design: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     """Return `(full_hash, design_hash, te_hash)`, preserving `prev_design`'s split hashes when
-    raw `full_hash` matches so byte-identical re-records after upgrade never trigger spurious re-reviews."""
+    canonical or legacy `full_hash` matches so identical re-records after upgrade never trigger spurious re-reviews."""
     full_hash, d_hash, t_hash = compute_design_hashes(content)
-    if prev_design is not None and full_hash == prev_design.get("hash"):
+    if prev_design is not None and issue_body_matches_hash(content, prev_design.get("hash")):
         return (
             full_hash,
             str(prev_design.get("design_hash") or d_hash),

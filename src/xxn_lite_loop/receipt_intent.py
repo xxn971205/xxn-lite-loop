@@ -14,7 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .design_validate import compute_design_hashes
+from .body_hash import (
+    issue_body_matches_hash,
+    issue_body_matches_sha256,
+    issue_body_sha256,
+)
 from .engine import fold_issue, running_session_stop_reason
 from .forge import ForgeNetworkError, ForgeRateLimitError
 from .schema import ValidationError, parse_comment_record
@@ -221,11 +225,15 @@ def intent_body_mutated(intent: dict[str, Any] | None, issue: dict[str, Any]) ->
         return True
     target_sha = intent.get("target_body_sha256")
     old_sha = intent.get("expected_old_body_sha256")
+    body = issue.get("body")
     return bool(
-        target_sha
+        isinstance(target_sha, str)
+        and target_sha
+        and isinstance(old_sha, str)
         and old_sha
         and target_sha != old_sha
-        and content_digest(str(issue.get("body") or "")) == target_sha
+        and not issue_body_matches_sha256(body, old_sha)
+        and issue_body_matches_sha256(body, target_sha)
     )
 
 
@@ -240,18 +248,20 @@ def verify_intent_body_integrity(
     if not isinstance(target_sha, str) or not target_sha:
         return True, ""
     actual_body = str(issue.get("body") or "")
-    actual_sha = hashlib.sha256(actual_body.encode("utf-8")).hexdigest()
+    actual_sha = issue_body_sha256(actual_body)
     design_short_hash = intent.get("design_short_hash")
+    matches_target = issue_body_matches_sha256(actual_body, target_sha)
     if require_target:
-        if actual_sha != target_sha:
+        if not matches_target:
             return False, f"需求正文 64 位摘要与在途意图目标摘要不符（expected={target_sha[:12]}..., actual={actual_sha[:12]}...）"
-        if design_short_hash and compute_design_hashes(actual_body)[0] != design_short_hash:
+        if design_short_hash and not issue_body_matches_hash(actual_body, design_short_hash):
             return False, f"需求正文 12 位设计摘要与在途意图不符（expected={design_short_hash}）"
         return True, ""
     old_sha = intent.get("expected_old_body_sha256")
-    if actual_sha not in {old_sha, target_sha}:
+    matches_old = issue_body_matches_sha256(actual_body, old_sha)
+    if not (matches_old or matches_target):
         return False, f"中断期间需求正文被外部修改，与在途意图 64 位摘要不符（actual={actual_sha[:12]}...）"
-    if actual_sha == target_sha and design_short_hash and compute_design_hashes(actual_body)[0] != design_short_hash:
+    if matches_target and design_short_hash and not issue_body_matches_hash(actual_body, design_short_hash):
         return False, f"需求正文 12 位设计摘要与在途意图不符（expected={design_short_hash}）"
     return True, ""
 

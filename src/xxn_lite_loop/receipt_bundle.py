@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .body_hash import issue_body_sha256
 from .design_convert import expected_repos_for_issue, prepare_design_submission
 from .engine import evaluate_reviews_against_limit, is_merge_unit, review_limit_exceeded
 from .forge import now_iso
@@ -279,8 +280,8 @@ def _build_planned_bundle(
             raise ValidationError(f"无法计算记录 {rec_obj['key']!r} 的语义哈希")
         planned_sem_hashes[rec_obj["key"]] = sh
 
-    expected_old_body_sha256 = _sha256_text(str(issue.get("body") or ""))
-    target_body_sha256 = _sha256_text(design_content) if (design_content is not None and not is_late) else None
+    expected_old_body_sha256 = issue_body_sha256(issue.get("body"))
+    target_body_sha256 = issue_body_sha256(design_content) if (design_content is not None and not is_late) else None
     bundle_digest = _compute_bundle_digest(comments=comments, target_body_sha256=target_body_sha256, extra_refs=extra_refs, is_late=is_late)
     raw_input_sha256 = _sha256_text(
         json.dumps(
