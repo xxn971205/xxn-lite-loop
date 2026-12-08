@@ -73,7 +73,7 @@
 
 - **前置检查（缺一不可）**：
   1. PR B（`loop init`、`3.0.0` 双平台纯 `uv` 安装脚本 `install.sh`/`install.ps1` 及脱离源码树 wheel 洁净舱冷装 CI）已合入 `main` 且双平台 CI 全绿；
-  2. 已在预埋旧 v2 安装目录的实测环境中验证：v3.0.0 安装器可彻底清理目标技能目录中的旧 `references/`、`scripts/`、`hooks/` 副本，并对残留 `guard-command.mjs` 给出迁移提示；
+  2. 已在 **macOS（执行 `install.sh`）与 Windows（执行 `install.ps1`）双平台分别**预埋旧 v2 安装目录的实测环境中验证：两套 v3.0.0 安装器均能彻底清理目标技能目录中的旧 `references/`、`scripts/`、`hooks/` 副本，并对残留 `guard-command.mjs` 给出迁移提示；
   3. 维护者真机试手放行，确认本机不再依赖 `scripts/loopctl.mjs`、`hooks/guard-command.mjs` 或旧版 `~/.config/dev-loop`。
 - **回滚方式**：
   1. 执行删除前先打保护标签（如 `git tag archive/v2-before-retirement <pre-delete-sha>`）；
@@ -120,5 +120,5 @@ uv run --locked python gate/run.py local
 | `methods/裁决.md` | `methods/ruling.md` |
 | `methods/跟进.md` | `methods/follow.md` |
 
-- **本机个人方法论覆盖**：将 `~/.xxn-loop/methods/` 下对应的旧中文文件名重命名为右列英文文件名，并运行 `loop doctor` 确认 `methods.common_source` 符合预期。
+- **本机个人方法论覆盖**：在当前生效的 Loop 根目录（默认 `~/.xxn-loop`，若设置了 `XXN_LOOP_HOME` 则以该目录为准）的 `<loop_home>/methods/` 下，将对应的旧中文文件名重命名为右列英文文件名；其中 `common.md` 可通过 `loop doctor` 的 `methods.common_source` 与 `methods.common_path` 核对，其余阶段方法论（如 `delivery.md`、`retro.md`）可在对应阶段简报中核对「方法论来源与路径」。
 - **未提交的复盘报告草稿**：将报告中的 `repeated_noncompliance[].target_method_file` 与 `items[].target.method_file` 替换为右列英文路径，再重新运行 `loop retro validate --file <报告> --json`。
