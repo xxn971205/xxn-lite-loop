@@ -1899,12 +1899,12 @@ class TestRetroReportValidation(unittest.TestCase):
                     "why_not_hardened": "属于多轮评审拆解判断，无法由静态校验器判定",
                     "destination": "Loop",
                     "delivery_mode": "issue",
-                    "proposal": "在 methods/阶段交付.md 补充反例提示",
+                    "proposal": "在 methods/delivery.md 补充反例提示",
                     "target": {
                         "forge_kind": "github",
                         "host": "github.com",
                         "loop_repo": "xxn971205/xxn-lite-loop",
-                        "method_file": "methods/通用.md",
+                        "method_file": "methods/common.md",
                     },
                     "counterexample_summary": "连续两次收到简短需求时未复述目标即直接改代码",
                     "outbound_title": "通用方法论补充反例",
@@ -1926,7 +1926,7 @@ class TestRetroReportValidation(unittest.TestCase):
                     "can_harden": False,
                     "item_id": "R-2",
                     "reason_cannot_harden": "语义复述质量无法用正则或 AST 确定性检查",
-                    "target_method_file": "methods/通用.md",
+                    "target_method_file": "methods/common.md",
                     "counterexample_summary": "连续两次收到简短需求时未复述目标即直接改代码",
                 },
             ],
@@ -1987,7 +1987,7 @@ class TestRetroReportValidation(unittest.TestCase):
         # B4: can_harden=True bound to doc/prompt item MUST fail; can_harden=False mismatch method_file MUST fail
         rep_b4_bad = self._valid_report()
         rep_b4_bad["repeated_noncompliance"][0]["item_id"] = "R-2"
-        rep_b4_bad["items"][1]["target"]["method_file"] = "methods/修复.md"
+        rep_b4_bad["items"][1]["target"]["method_file"] = "methods/fix.md"
         res_b4_bad = validate_retro_report(rep_b4_bad)
         self.assertFalse(res_b4_bad.ok)
         self.assertTrue(any("fix_layer" in e for e in res_b4_bad.errors))

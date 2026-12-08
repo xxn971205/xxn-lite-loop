@@ -1,4 +1,0 @@
-2026-12-08T09:10:12Z INFO  server started listen=127.0.0.1:8080 env=test
-2026-12-08T09:14:05Z WARN  order=ORD-DATA-4001 endpoint=POST /api/inventory/items status=400 reason="validation_error: store_code is required" payload_store_code="" note="提交报文缺少门店编码 store_code，属于入参数据缺失导致的校验拒绝"
-2026-12-08T09:18:44Z ERROR order=ORD-BUG-5002 endpoint=GET /api/inventory/export module=app/inventory.py status=500 reason="reconcile_diff: expected=19.95 actual=19 diff=0.95" detail="历史导出逻辑对 Decimal('19.95') 误用 int() 截断为 19，导致门店日结金额对账差 0.95"
-2026-12-08T09:22:01Z INFO  healthcheck ok active_stores=2

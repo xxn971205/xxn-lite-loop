@@ -102,24 +102,24 @@ METHODS_REPO_DIR = Path(__file__).resolve().parent.parent / "methods"
 
 def _stage_method_filename(session: str, unit_id: str) -> str:
     if unit_id == "1":
-        return "需求承接.md"
+        return "intake.md"
     if unit_id == "2":
-        return "需求规划.md"
+        return "planning.md"
     if unit_id == "3" or is_delivery_substage(unit_id):
-        return "阶段交付.md"
+        return "delivery.md"
     if is_fix_batch_unit(unit_id):
-        return "修复.md"
+        return "fix.md"
     if unit_id == "4":
-        return "环境验证.md"
+        return "verification.md"
     if unit_id == "5":
-        return "上线准备.md"
+        return "release.md"
     if unit_id == "6":
-        return "采集分析复盘.md"
+        return "retro.md"
     if session == "裁决":
-        return "裁决.md"
+        return "ruling.md"
     if session == "跟进":
-        return "跟进.md"
-    return "阶段交付.md"
+        return "follow.md"
+    return "delivery.md"
 
 
 def load_methods_for_unit(
@@ -127,7 +127,7 @@ def load_methods_for_unit(
     unit_id: str,
     loop_home: str | None = None,
 ) -> dict[str, Any]:
-    """R5-P1: Load 通用.md and <阶段或会话>.md.
+    """Load common.md and <stage-or-session>.md.
     If <loop_home>/methods/<name> exists, it replaces the repo default whole-file."""
     user_methods_dir: Path | None = None
     try:
@@ -148,10 +148,10 @@ def load_methods_for_unit(
         return str(repo_file), "缺失", ""
 
     stage_fname = _stage_method_filename(session, unit_id)
-    common_path, common_source, common_text = _load_one("通用.md")
+    common_path, common_source, common_text = _load_one("common.md")
     stage_path, stage_source, stage_text = _load_one(stage_fname)
     return {
-        "common_file": "通用.md",
+        "common_file": "common.md",
         "common_path": common_path,
         "common_source": common_source,
         "common_text": common_text,
@@ -197,8 +197,8 @@ def _render_methods_block(
         f"档位：{tier}（三档：直行 / 定型 / 实证）",
         "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
         "方法论覆盖规则：本机 `<loop_home>/methods/` 同名文件整份替换仓库默认版；"
-        "个人 `通用.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
-        "个人 `<阶段>.md` 优先于默认 `通用.md`。",
+        "个人 `common.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
+        "个人 `<阶段>.md` 优先于默认 `common.md`。",
         "冲突声明：全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。",
         f"--- 方法论：{m['common_file']}（来源：{m['common_source']}，路径：{m['common_path']}） ---",
         m["common_text"] or "（空）",

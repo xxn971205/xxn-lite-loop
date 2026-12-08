@@ -86,7 +86,7 @@ class TestCliScaffold(unittest.TestCase):
         loop_exe = _resolve_loop_exe()
         md_files = sorted(p.name for p in METHODS_REPO_DIR.glob("*.md"))
         self.assertEqual(len(md_files), 10)
-        self.assertIn("通用.md", md_files)
+        self.assertIn("common.md", md_files)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -114,7 +114,7 @@ class TestCliScaffold(unittest.TestCase):
             self.assertTrue(checks_by_name["methods"]["ok"])
             self.assertEqual(checks_by_name["methods"]["common_source"], "默认")
             common_path = Path(checks_by_name["methods"]["common_path"])
-            self.assertEqual(common_path.name, "通用.md")
+            self.assertEqual(common_path.name, "common.md")
             self.assertTrue(common_path.is_file())
             self.assertTrue(checks_by_name["windows_long_path_helper"]["ok"])
 
@@ -378,12 +378,6 @@ class TestCheckerBoundary(unittest.TestCase):
     def _write_checker_pair(self, root: Path, indep_src: str, test_src: str) -> None:
         (root / "indep_checker.py").write_text(indep_src, encoding="utf-8")
         (root / "test_counterexamples.py").write_text(test_src, encoding="utf-8")
-        (root / "drill_pack.py").write_text("import indep_checker\n", encoding="utf-8")
-        (root / "drill_mandatory.py").write_text("import drill_pack\n", encoding="utf-8")
-        (root / "drill_should.py").write_text("import drill_pack\n", encoding="utf-8")
-        (root / "drill_gitlab.py").write_text("import drill_pack\n", encoding="utf-8")
-        (root / "drill_scorer.py").write_text("import drill_mandatory\n", encoding="utf-8")
-        (root / "test_drill_scorer.py").write_text("import drill_scorer\n", encoding="utf-8")
 
     def test_valid_stdlib_checker_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -416,13 +410,10 @@ class TestCheckerBoundary(unittest.TestCase):
             empty_dir = Path(tmp) / "empty-checker"
             empty_dir.mkdir()
             errs_empty = check_checker_boundary(empty_dir)
-            self.assertEqual(len(errs_empty), 8)
+            self.assertEqual(len(errs_empty), 2)
             joined = "\n".join(errs_empty)
             self.assertIn("indep_checker.py", joined)
             self.assertIn("test_counterexamples.py", joined)
-            for name in ("pack", "mandatory", "should", "gitlab", "scorer"):
-                self.assertIn(f"drill_{name}.py", joined)
-            self.assertIn("test_drill_scorer.py", joined)
 
     def test_forbidden_and_third_party_imports_rejected(self) -> None:
         cases = [

@@ -24,23 +24,11 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
 REQUIRED_CHECKER_FILES: tuple[str, ...] = (
     "indep_checker.py",
     "test_counterexamples.py",
-    "drill_pack.py",
-    "drill_mandatory.py",
-    "drill_should.py",
-    "drill_gitlab.py",
-    "drill_scorer.py",
-    "test_drill_scorer.py",
 )
 STDLIB_ALLOWED: frozenset[str] = frozenset(sys.stdlib_module_names) | {"__future__"}
 CHECKER_ALLOWED_BY_RELPATH: dict[str, frozenset[str]] = {
     "indep_checker.py": STDLIB_ALLOWED,
     "test_counterexamples.py": STDLIB_ALLOWED | {"indep_checker"},
-    "drill_pack.py": STDLIB_ALLOWED | {"indep_checker"},
-    "drill_mandatory.py": STDLIB_ALLOWED | {"indep_checker", "drill_pack", "drill_gitlab", "drill_should"},
-    "drill_should.py": STDLIB_ALLOWED | {"indep_checker", "drill_pack"},
-    "drill_gitlab.py": STDLIB_ALLOWED | {"indep_checker", "drill_pack"},
-    "drill_scorer.py": STDLIB_ALLOWED | {"drill_pack", "drill_mandatory", "drill_should", "drill_gitlab"},
-    "test_drill_scorer.py": STDLIB_ALLOWED | {"indep_checker", "drill_pack", "drill_should", "drill_scorer"},
 }
 
 LANES: tuple[str, ...] = (
@@ -313,7 +301,7 @@ def _run_lane(
 
     if lane == "checker":
         failures = []
-        for name in ("test_counterexamples.py", "test_drill_scorer.py"):
+        for name in ("test_counterexamples.py",):
             script = CHECKER_DIR / name
             if not script.is_file():
                 failures.append(f"missing {name}")

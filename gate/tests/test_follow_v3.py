@@ -617,7 +617,7 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
         self.assertTrue(dt_ok["ok"], dt_ok)
 
     def test_methods_follow_md_has_five_nos_scenarios_and_zero_host_call_tables(self) -> None:
-        text = (METHODS_REPO_DIR / "跟进.md").read_text(encoding="utf-8")
+        text = (METHODS_REPO_DIR / "follow.md").read_text(encoding="utf-8")
         self.assertEqual(check_no_host_call_table(text), [])
         for phrase in (
             "五不红线",

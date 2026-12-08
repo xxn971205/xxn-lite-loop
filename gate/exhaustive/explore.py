@@ -746,7 +746,7 @@ class World:
                 continue
             body = comment["body"]
             if METHOD_PRIORITY not in body or GLOBAL_RULES not in body or not all(
-                phrase in body for phrase in ("通用.md", "本阶段例外：")
+                phrase in body for phrase in ("common.md", "本阶段例外：")
             ):
                 self.flag("P-7", step, f"{brief['key']} 简报缺少四层规则、内部覆盖顺序或全局规则让位声明")
             else:

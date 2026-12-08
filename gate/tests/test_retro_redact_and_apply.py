@@ -154,7 +154,7 @@ class TestRetroRedactSecurity(unittest.TestCase):
     def test_outbound_code_and_sql_hard_blocker_with_safe_loop_tokens_allowed(self) -> None:
         vocab = extract_sensitive_terms([], config=None)
         safe_md = (
-            "建议在 `methods/阶段交付.md` 中补充说明，运行 `loop retro redact --check` 后再提交。\n"
+            "建议在 `methods/delivery.md` 中补充说明，运行 `loop retro redact --check` 后再提交。\n"
             "涉及验收点 `AC-1` 与 `TE-2`，参考 `preferences.yaml` 和 `redact.yaml`。\n"
             "[已脱敏代码块-1]\n"
         )

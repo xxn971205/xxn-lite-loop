@@ -219,7 +219,7 @@ class TestDualPlatformLayoutValidation(unittest.TestCase):
     def test_validate_asset_rel_paths_catches_all_reserved_names_and_chars(self) -> None:
         self.assertEqual(
             validate_asset_rel_paths(
-                ["preferences.yaml", "hints.md", "methods/通用.md", "templates/design.md", "handoff/notes-1.md"]
+                ["preferences.yaml", "hints.md", "methods/common.md", "templates/design.md", "handoff/notes-1.md"]
             ),
             [],
         )
@@ -266,7 +266,7 @@ class TestDualPlatformLayoutValidation(unittest.TestCase):
             (home / "state").mkdir(parents=True)
             (home / ".git").mkdir(parents=True)
             (home / "preferences.yaml").write_text("retro: true\n", encoding="utf-8")
-            (home / "methods" / "通用.md").write_text("ok\n", encoding="utf-8")
+            (home / "methods" / "common.md").write_text("ok\n", encoding="utf-8")
             (home / "templates" / "design.md").write_text("ok\n", encoding="utf-8")
             # Runtime directories must NOT be traversed even if they contain Windows device names on POSIX.
             if os.name != "nt":

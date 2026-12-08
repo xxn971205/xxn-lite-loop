@@ -197,7 +197,7 @@ def validate_brief_text(text: str, *, session: str, unit_id: str) -> list[str]:
         ("档位：", "当前路线档位"),
         (PRIORITY_DECLARATION, "四层规则优先级声明"),
         (GLOBAL_YIELD_DECLARATION, "宿主全局个人规则让位声明"),
-        ("通用.md", "通用方法论"),
+        ("common.md", "通用方法论"),
         (COMPACTION_REREAD_CLAUSE, "上下文压缩重读条款"),
     ):
         if token not in text:
