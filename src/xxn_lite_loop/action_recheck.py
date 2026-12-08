@@ -139,6 +139,7 @@ def hydrate_and_fold_issue(
         pending_store=pending_store,
         write_log=write_log,
         verified_dup_cids=dup_cids,
+        untrusted_void_cids=untrusted_voids,
         ignore_corrupt_log=ignore_corrupt_log,
     )
     folded = fold_issue_for_command(
@@ -480,7 +481,14 @@ def _recheck_action(
     raw_issue = forge.get_issue(issue_ref)
     dup_cids = find_verified_duplicate_cids(raw_issue, owner, wl_entries)
     untrusted_voids = _untrusted_void_cids_if_logged(raw_issue, owner, wl_entries)
-    issue = hydrate_issue_prs(forge, raw_issue, owner, write_log=wl_store, verified_dup_cids=dup_cids)
+    issue = hydrate_issue_prs(
+        forge,
+        raw_issue,
+        owner,
+        write_log=wl_store,
+        verified_dup_cids=dup_cids,
+        untrusted_void_cids=untrusted_voids,
+    )
     try:
         iss_inf = evaluate_trusted_inflight(
             issue_ref,

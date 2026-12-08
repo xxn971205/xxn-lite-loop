@@ -27,9 +27,34 @@ from .write_log import (
     WriteLogStore,
     canonical_issue_lock_key,
     find_verified_duplicate_cids,
+    iter_issue_entries,
     load_write_log_entries,
     resolve_loop_storage_dir,
+    resolve_trusted_voided_ids,
 )
+
+
+def _issue_has_owner_void_comment(issue: dict[str, Any], owner: str) -> bool:
+    for c in issue.get("comments", []):
+        if c.get("author") != owner:
+            continue
+        rec = parse_comment_record(c)
+        if isinstance(rec, dict) and rec.get("kind") == "void":
+            return True
+    return False
+
+
+def _untrusted_voids_from_entries(
+    issue: dict[str, Any],
+    owner: str,
+    entries: Iterable[dict[str, Any]],
+) -> set[int]:
+    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+    issue_entries = list(iter_issue_entries(issue_ref, entries))
+    if not issue_entries:
+        return set()
+    _, untrusted = resolve_trusted_voided_ids(issue, owner, issue_entries, require_logged=True)
+    return untrusted
 
 
 def _resolve_hydration_fold(
@@ -39,14 +64,27 @@ def _resolve_hydration_fold(
     forge: Any | None = None,
     write_log: WriteLogStore | None = None,
     verified_dup_cids: Iterable[int] | None = None,
+    untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> tuple[FoldedIssue, set[int]]:
+    entries: list[dict[str, Any]] | None = None
     if verified_dup_cids is None:
         entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
         dup_cids = find_verified_duplicate_cids(issue, owner, entries)
     else:
         dup_cids = set(verified_dup_cids)
-    return fold_issue(issue, owner, exclude_comment_ids=dup_cids or None), dup_cids
+
+    if untrusted_void_cids is not None:
+        untrusted_voids = set(untrusted_void_cids)
+    elif _issue_has_owner_void_comment(issue, owner):
+        if entries is None and (write_log is not None or forge is not None):
+            entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
+        untrusted_voids = _untrusted_voids_from_entries(issue, owner, entries or [])
+    else:
+        untrusted_voids = set()
+
+    exclude_ids = dup_cids | untrusted_voids
+    return fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None), exclude_ids
 
 
 def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
@@ -254,6 +292,7 @@ def _apply_pending_merge_guards(
     write_log: WriteLogStore | None = None,
     base_folded: FoldedIssue | None = None,
     verified_dup_cids: Iterable[int] | None = None,
+    untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> dict[str, Any]:
     """Ensure unresolved local pending merge drift blocks next/close identically to cmd_merge (B2)."""
@@ -269,6 +308,7 @@ def _apply_pending_merge_guards(
             forge=forge,
             write_log=write_log,
             verified_dup_cids=verified_dup_cids,
+            untrusted_void_cids=untrusted_void_cids,
             ignore_corrupt_log=ignore_corrupt_log,
         )
     mutated_prs: dict[str, dict[str, Any]] | None = None
@@ -333,6 +373,7 @@ def hydrate_issue_prs(
     pending_store: MergePendingStore | None = None,
     write_log: WriteLogStore | None = None,
     verified_dup_cids: Iterable[int] | None = None,
+    untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
 ) -> dict[str, Any]:
     """B1/B2: Assemble `prs` and `merged_prs` snapshot at command boundary and apply pending-merge drift guards.
@@ -343,12 +384,13 @@ def hydrate_issue_prs(
       checking merge attribution, refuse to guess on unbound multi-candidates or same-second timestamps, and
       never fabricate `(0, 1)` fallback ordering.
     """
-    base_folded, dup_cids = _resolve_hydration_fold(
+    base_folded, excluded_cids = _resolve_hydration_fold(
         issue,
         owner,
         forge=forge,
         write_log=write_log,
         verified_dup_cids=verified_dup_cids,
+        untrusted_void_cids=untrusted_void_cids,
         ignore_corrupt_log=ignore_corrupt_log,
     )
     if getattr(forge, "self_hydrated_prs", False) is True:
@@ -389,15 +431,29 @@ def hydrate_issue_prs(
                         issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
                     )
             else:
-                pr_entry = forge.get_pr(
-                    issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
-                )
-                if isinstance(pr_entry, dict) and not pr_entry.get("error") and work_branch and hasattr(forge, "find_prs"):
+                if work_branch and hasattr(forge, "find_prs"):
                     all_cands = forge.find_prs(
                         target_repo, head_branch=work_branch, base_branch=expected_base, state="all"
                     )
-                    if len(all_cands) > 1:
+                    if not all_cands:
+                        pr_entry = None
+                    elif len(all_cands) > 1:
                         pr_entry = {"error": AMBIGUOUS_PR_ERROR, "candidates": list(all_cands)}
+                    else:
+                        cand_pr_id = str(all_cands[0].get("pr") or "") or None
+                        cand_repo = (extract_pr_repo(cand_pr_id) if cand_pr_id else "") or target_repo
+                        pr_entry = forge.get_pr(
+                            issue_ref,
+                            ua_key,
+                            repo=cand_repo,
+                            pr_id=cand_pr_id,
+                            branch=work_branch,
+                            base_branch=expected_base,
+                        )
+                else:
+                    pr_entry = forge.get_pr(
+                        issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
+                    )
 
             if not isinstance(pr_entry, dict):
                 continue
@@ -427,7 +483,7 @@ def hydrate_issue_prs(
                         ua_key,
                         entry_copy,
                         expected_base,
-                        voided_ids=base_folded.voided_comment_ids | dup_cids,
+                        voided_ids=base_folded.voided_comment_ids | excluded_cids,
                     )
                     if unknown_reason is not None or after_cid is None:
                         entry_copy["merge_order_unknown"] = True

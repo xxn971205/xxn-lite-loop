@@ -129,7 +129,31 @@ def cmd_receipt(
             logged = index_issue_entries(issue_ref, all_entries)
             voided_ids, untrusted_voids = resolve_trusted_voided_ids(raw_issue, owner, logged, require_logged=True)
             verified_dups = find_verified_duplicate_cids(raw_issue, owner, all_entries, voided_ids=voided_ids)
-            issue = hydrate_issue_prs(forge, raw_issue, owner, write_log=wl_store, verified_dup_cids=verified_dups)
+            try:
+                issue = hydrate_issue_prs(
+                    forge,
+                    raw_issue,
+                    owner,
+                    write_log=wl_store,
+                    verified_dup_cids=verified_dups,
+                    untrusted_void_cids=untrusted_voids,
+                )
+            except (ValidationError, OSError) as exc:
+                if pre_intent_has_remote:
+                    raise CommitStageError(
+                        f"阶段 B 恢复在途回执前读取本地待决合并状态失败：{exc}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=lock_issue_ref,
+                        landed_comment_ids=pre_intent_landed,
+                        recovery=(
+                            f"修复本地待决合并或磁盘权限状态后请在原工作目录重跑 `{retry_cmd}` "
+                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(lock_issue_ref)}`"
+                        ),
+                        details={"mutated_body": True} if pre_intent_body_mutated else None,
+                        cause=exc,
+                    ) from exc
+                raise
         except ForgeError as exc:
             if pre_intent_has_remote and not isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
                 entry_recovery = (
@@ -204,9 +228,6 @@ def cmd_receipt(
                 intent=existing_intent, planned=planned, issue=issue, owner=owner, brief_rec=brief_rec,
                 partials=existing_partials, receipts=existing_receipts, logged=logged, voided_ids=voided_ids,
             )
-            # Settlement can write both the log and the intent.
-            if not planned.is_late and planned.oversized_split is not None:
-                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
             pre_body_mutated = intent_body_mutated(existing_intent, issue)
             pre_landed = [
                 int(it["comment_id"]) for k in planned.planned_keys
@@ -215,12 +236,44 @@ def cmd_receipt(
             pre_has_remote = bool(
                 pre_body_mutated
                 or pre_landed
+                or existing_partials
+                or existing_receipts
                 or any(
                     isinstance(it := (existing_intent.get("items") or {}).get(k), dict)
                     and (it.get("state") in {"committed", "landed_unlogged", "delivery_unknown"} or bool(it.get("resend_of")))
                     for k in planned.planned_keys
                 )
             )
+            if planned.is_late and not pre_has_remote:
+                base_att = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
+                if not _is_late_before_delivery(forge, config, base_folded, unit_id, attempt, base_att, host_store=hstore):
+                    planned = _build_planned_bundle(
+                        args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
+                        brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=False,
+                        validate_live=True, render_title=frozen_title,
+                    )
+                    existing_intent.update({
+                        "bundle_digest": planned.bundle_digest,
+                        "target_body_sha256": planned.target_body_sha256,
+                        "design_short_hash": planned.design_short_hash,
+                        "planned_keys": list(planned.planned_keys),
+                        "planned_semantic_hashes": dict(planned.planned_semantic_hashes),
+                        "items": {
+                            k: {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None}
+                            for k in planned.planned_keys
+                        },
+                        "is_late": False,
+                    })
+                    try:
+                        intent_store.save(existing_intent)
+                    except OSError as exc:
+                        raise CommitStageError(
+                            f"阶段 B 重算在途回执意图后持久化失败：{exc}", exit_code=4, stage="B", issue_ref=issue_ref,
+                            recovery=f"请修复本机磁盘权限或空间后在原工作目录重试 `{retry_cmd}`", cause=exc,
+                        ) from exc
+            # Settlement can write both the log and the intent.
+            if not planned.is_late and planned.oversized_split is not None:
+                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
             try:
                 settle_res = settle_pending_intent(forge, wl_store, intent_store, existing_intent, issue, owner, config, allow_resend=True)
             except OSError as exc:
@@ -384,10 +437,33 @@ def cmd_receipt(
                 raise
             cur_dups = find_verified_duplicate_cids(issue, owner, cur_all_entries, voided_ids=fresh_voided)
             try:
-                issue = hydrate_issue_prs(forge, issue, owner, write_log=wl_store, verified_dup_cids=cur_dups)
+                issue = hydrate_issue_prs(
+                    forge,
+                    issue,
+                    owner,
+                    write_log=wl_store,
+                    verified_dup_cids=cur_dups,
+                    untrusted_void_cids=fresh_untrusted_voids,
+                )
             except ForgeError as exc:
                 if _has_any_side_effect_or_inflight():
                     _raise_stage_b_forge_error(exc, context_msg="封口前复核")
+                raise
+            except (ValidationError, OSError) as exc:
+                if _has_any_side_effect_or_inflight():
+                    raise CommitStageError(
+                        f"阶段 B 封口前复核读取本地待决合并状态失败：{exc}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=(
+                            f"请修复本地待决合并或磁盘权限状态后在原工作目录重跑 `{retry_cmd}` "
+                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
+                        ),
+                        details={"mutated_body": mutated_body} if mutated_body else None,
+                        cause=exc,
+                    ) from exc
                 raise
             p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=fresh_voided, verified_dups=cur_dups)
             own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
