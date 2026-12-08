@@ -23,6 +23,7 @@ if str(SRC_DIR) not in sys.path:
 from xxn_lite_loop import receipt as receipt_mod  # noqa: E402
 from xxn_lite_loop.engine import default_workdir  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
+    ALLOW_NO_CI_DETAIL_MARKER,
     ClosePrResult,
     ForgeAuthError,
     ForgeAuthorMismatchError,
@@ -1100,6 +1101,192 @@ class TestGitHubForgeCiIsolationAndD1(unittest.TestCase):
         ok4, reason4, _ = forge.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pr_id)
         self.assertFalse(ok4)
         self.assertEqual(reason4, "缺必需的 CI 结果")
+
+    def test_github_free_private_repo_rules_plan_403_positive_and_negative_matrix(self) -> None:
+        plan_403_body = {
+            "message": "Upgrade to GitHub Pro or make this repository public to enable this feature.",
+            "documentation_url": "https://docs.github.com/rest/repos/rules#get-rules-for-a-branch",
+            "status": "403",
+        }
+        sha = "f" * 40
+        pass_run = [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+        fail_run = [{"id": 2, "name": "ci", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}]
+        pending_run = [{"id": 3, "name": "ci", "status": "in_progress", "conclusion": None, "app": {"id": 15368}}]
+
+        def _make_env(
+            *,
+            private: Any = True,
+            protected: bool = False,
+            rules_resp: subprocess.CompletedProcess[bytes] | None = None,
+            repo_resp: subprocess.CompletedProcess[bytes] | None = None,
+            check_runs: list[dict[str, Any]] | None = None,
+            repos_config: Mapping[str, Mapping[str, Any]] | None = None,
+        ) -> tuple[MockGitHubServer, GitHubForge, str]:
+            srv = MockGitHubServer()
+            pid = srv.seed_pr("o/r", number=71, head=sha, head_branch="feat-71", base_branch="main", state="open")
+            srv.branches[("o/r", "main")] = {"name": "main", "protected": protected}
+            if protected:
+                srv.branch_protections[("o/r", "main")] = {"required_status_checks": {"contexts": []}}
+            srv.repo_settings["o/r"] = {"full_name": "o/r", "private": private} if private is not None else {"full_name": "o/r"}
+            srv.check_runs[("o/r", sha)] = list(check_runs or [])
+            srv.commit_statuses[("o/r", sha)] = []
+
+            def handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+                del b, env
+                if m == "GET" and ep == "repos/o/r/rules/branches/main" and rules_resp is not None:
+                    return rules_resp
+                if m == "GET" and ep == "repos/o/r" and repo_resp is not None:
+                    return repo_resp
+                return None
+
+            srv.custom_handler = handler
+            fg = GitHubForge(
+                owner="alice",
+                repos_config=repos_config,
+                runner=srv,
+                base_env={},
+                retry_sleep=lambda _: None,
+            )
+            return srv, fg, pid
+
+        def _repo_get_count(srv: MockGitHubServer) -> int:
+            return sum(1 for c in srv.calls if c.get("method") == "GET" and c.get("endpoint") == "repos/o/r")
+
+        # Baseline zero-overhead: normal repo with 200 [] rules never calls GET repos/{repo}
+        srv_ok, fg_ok, pid_ok = _make_env(private=False, check_runs=pass_run)
+        ok, reason, _ = fg_ok.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid_ok)
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+        self.assertEqual(_repo_get_count(srv_ok), 0)
+
+        # (1) GitHub Free private repo + official plan 403 (with/without trailing dot, mixed case) + green CI -> pass
+        for msg in (
+            plan_403_body["message"],
+            "Upgrade to GitHub Pro or make this repository public to enable this feature",
+            "  UPGRADE TO GITHUB PRO OR MAKE THIS REPOSITORY PUBLIC TO ENABLE THIS FEATURE.  ",
+        ):
+            with self.subTest(plan_msg=msg):
+                resp = _proc(["gh"], stdout=_http_bytes(403, "Forbidden", {**plan_403_body, "message": msg}), rc=1)
+                srv, fg, pid = _make_env(private=True, rules_resp=resp, check_runs=pass_run)
+                ok, reason, detail = fg.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid)
+                self.assertTrue(ok, detail)
+                self.assertIsNone(reason)
+                self.assertEqual(_repo_get_count(srv), 1)
+
+        # (2) GitHub Free private repo + official plan 403 + failing/missing/pending CI (allow_no_ci=False) -> reject
+        plan_resp = _proc(["gh"], stdout=_http_bytes(403, "Forbidden", plan_403_body), rc=1)
+        for case, runs, exp_reason in (
+            ("ci_fail", fail_run, "CI 不过"),
+            ("ci_missing", [], "缺必需的 CI 结果"),
+            ("ci_pending", pending_run, "缺必需的 CI 结果"),
+        ):
+            with self.subTest(case=case):
+                srv, fg, pid = _make_env(private=True, rules_resp=plan_resp, check_runs=runs)
+                ok, reason, detail = fg.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid)
+                self.assertFalse(ok)
+                self.assertEqual(reason, exp_reason)
+                self.assertNotIn("不可验证", detail)
+                self.assertEqual(_repo_get_count(srv), 1)
+
+        # (3) GitHub Free private repo + official plan 403 + allow_no_ci=True (xxnBot-v2 mode)
+        srv3a, fg3a, pid3a = _make_env(
+            private=True, rules_resp=plan_resp, check_runs=[], repos_config={"o/r": {"allow_no_ci": True}},
+        )
+        ok3a, reason3a, detail3a = fg3a.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid3a)
+        self.assertTrue(ok3a, detail3a)
+        self.assertIsNone(reason3a)
+        self.assertIn(ALLOW_NO_CI_DETAIL_MARKER, detail3a)
+        self.assertEqual(_repo_get_count(srv3a), 1)
+
+        # (3b) allow_no_ci=True but remote CI exists and fails -> still rejected
+        _, fg3b, pid3b = _make_env(
+            private=True, rules_resp=plan_resp, check_runs=fail_run, repos_config={"o/r": {"allow_no_ci": True}},
+        )
+        ok3b, reason3b, _ = fg3b.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid3b)
+        self.assertFalse(ok3b)
+        self.assertEqual(reason3b, "CI 不过")
+
+        # (3c) allow_no_ci=True with explicit required_ci -> still enforced
+        _, fg3c, pid3c = _make_env(
+            private=True, rules_resp=plan_resp, check_runs=[],
+            repos_config={"o/r": {"allow_no_ci": True, "required_ci": ["unit"]}},
+        )
+        ok3c, reason3c, detail3c = fg3c.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid3c)
+        self.assertFalse(ok3c)
+        self.assertEqual(reason3c, "缺必需的 CI 结果")
+        self.assertIn("unit=missing", detail3c)
+
+        # (4a) Non-plan 403 / loose substring / double dot / empty or non-JSON body / 404 -> strict fail-closed, 0 repo GETs
+        bad_rules_resps = [
+            ("integration_403", _proc(["gh"], stdout=_http_bytes(403, "Forbidden", {"message": "Resource not accessible by integration"}), rc=1)),
+            ("extra_suffix_403", _proc(["gh"], stdout=_http_bytes(403, "Forbidden", {"message": plan_403_body["message"] + " extra"}), rc=1)),
+            ("double_dot_403", _proc(["gh"], stdout=_http_bytes(403, "Forbidden", {"message": plan_403_body["message"] + "."}), rc=1)),
+            ("empty_body_403", _proc(["gh"], stdout=_http_bytes(403, "Forbidden", ""), rc=1)),
+            ("plain_text_403", _proc(["gh"], stdout=_http_bytes(403, "Forbidden", plan_403_body["message"]), rc=1)),
+            ("non_string_msg_403", _proc(["gh"], stdout=_http_bytes(403, "Forbidden", {"message": ["Upgrade"]}), rc=1)),
+            ("status_404_same_msg", _proc(["gh"], stdout=_http_bytes(404, "Not Found", plan_403_body), rc=1)),
+        ]
+        for label, bad_resp in bad_rules_resps:
+            with self.subTest(bad_rules=label):
+                srv, fg, pid = _make_env(
+                    private=True, rules_resp=bad_resp, check_runs=pass_run, repos_config={"o/r": {"allow_no_ci": True}},
+                )
+                ok, reason, detail = fg.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid)
+                self.assertFalse(ok)
+                self.assertEqual(reason, "缺必需的 CI 结果")
+                self.assertIn("不可验证", detail)
+                self.assertEqual(_repo_get_count(srv), 0)
+
+        # (4b) Public repo (private=False) or non-bool/missing private -> strict fail-closed
+        for priv_val in (False, None, "true", 1):
+            with self.subTest(private=priv_val):
+                srv, fg, pid = _make_env(
+                    private=priv_val, rules_resp=plan_resp, check_runs=pass_run, repos_config={"o/r": {"allow_no_ci": True}},
+                )
+                ok, reason, detail = fg.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid)
+                self.assertFalse(ok)
+                self.assertEqual(reason, "缺必需的 CI 结果")
+                self.assertIn("不可验证", detail)
+                self.assertEqual(_repo_get_count(srv), 1)
+
+        # (4c) Protected branch (protected=True) + plan 403 -> strict fail-closed, 0 repo GETs
+        srv4c, fg4c, pid4c = _make_env(
+            private=True, protected=True, rules_resp=plan_resp, check_runs=pass_run,
+        )
+        ok4c, reason4c, detail4c = fg4c.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid4c)
+        self.assertFalse(ok4c)
+        self.assertEqual(reason4c, "缺必需的 CI 结果")
+        self.assertIn("不可验证", detail4c)
+        self.assertEqual(_repo_get_count(srv4c), 0)
+
+        # (4d) GET repos/{repo} fails (403 / 404 -> protection_unverifiable; 500 -> ForgeNetworkError)
+        for status_code in (403, 404):
+            with self.subTest(repo_meta_status=status_code):
+                repo_err = _proc(["gh"], stdout=_http_bytes(status_code, "Error", {"message": "denied"}), rc=1)
+                srv, fg, pid = _make_env(
+                    private=True, rules_resp=plan_resp, repo_resp=repo_err, check_runs=pass_run,
+                    repos_config={"o/r": {"allow_no_ci": True}},
+                )
+                ok, reason, detail = fg.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid)
+                self.assertFalse(ok)
+                self.assertEqual(reason, "缺必需的 CI 结果")
+                self.assertIn("不可验证", detail)
+                self.assertEqual(_repo_get_count(srv), 1)
+
+        repo_500 = _proc(["gh"], stdout=_http_bytes(500, "Internal Server Error", {"message": "boom"}), rc=1)
+        _, fg4e, pid4e = _make_env(private=True, rules_resp=plan_resp, repo_resp=repo_500, check_runs=pass_run)
+        with self.assertRaises(ForgeNetworkError):
+            fg4e.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid4e)
+
+        # (4e) Rate-limit 403 still raises ForgeRateLimitError even if message matches
+        rl_resp = _proc(
+            ["gh"],
+            stdout=_http_bytes(403, "Forbidden", plan_403_body, headers={"X-RateLimit-Remaining": "0"}),
+            rc=1,
+        )
+        _, fg4f, pid4f = _make_env(private=True, rules_resp=rl_resp, check_runs=pass_run)
+        with self.assertRaises(ForgeRateLimitError):
+            fg4f.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pid4f)
 
 
 # ---------------------------------------------------------------------------
