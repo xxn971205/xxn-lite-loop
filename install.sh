@@ -182,10 +182,10 @@ check_legacy_guard_hook_conflicts() {
   )
   local agy_base="$HOME/.t3/userdata/providers/antigravity"
   if [ -d "$agy_base" ]; then
-    for inst in "$agy_base"/*; do
+    while IFS= read -r inst; do
       [ -d "$inst/config" ] || continue
       candidates+=("$inst/config/hooks.json")
-    done
+    done < <(find "$agy_base" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)
   fi
   local found=0
   local seen=""

@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from .doctor import check_write_host_yaml_permission, run_doctor
-from .forge_factory import parse_git_remote_url as _parse_factory_remote_url
+from .forge_factory import _infer_forge_from_host, parse_git_remote_url as _parse_factory_remote_url
 from .forge_http import validate_repo_slug
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
@@ -33,7 +33,7 @@ _VERIFY_END = "<!-- loop-init:verify-end -->"
 
 
 def sanitize_remote_url(raw_url: str | None) -> str | None:
-    """Strip any embedded credentials from a git remote URL before display or JSON output."""
+    """Strip any embedded userinfo, query parameters, and fragments from a git remote URL."""
     if not raw_url:
         return None
     text = raw_url.strip()
@@ -41,28 +41,31 @@ def sanitize_remote_url(raw_url: str | None) -> str | None:
         return None
     if "://" in text:
         parsed = urlparse(text)
-        if parsed.username is None and parsed.password is None:
-            return text
         host = parsed.hostname or ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
-        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+        return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
     if "@" in text and ":" in text:
-        user_part, rest = text.split("@", 1)
-        if ":" in user_part:
-            return rest
+        _, rest = text.split("@", 1)
+        return rest
     return text
 
 
 def parse_git_remote_url(raw_url: str) -> dict[str, str | None] | None:
-    """Parse HTTPS/HTTP/SSH/SCP git remote URL via forge_factory's canonical parser."""
+    """Parse HTTPS/HTTP/SSH/SCP git remote URL via forge_factory without leaking SSH ports into HTTP hosts."""
     info = _parse_factory_remote_url(raw_url)
     if info is None:
         return None
+    host = info.host
+    stripped = raw_url.strip()
+    if stripped.lower().startswith("ssh://"):
+        parsed = urlparse(stripped)
+        if parsed.hostname:
+            host = parsed.hostname
     return {
         "forge": info.forge,
-        "host": info.host,
+        "host": host,
         "scheme": info.scheme,
         "repo": info.repo,
     }
@@ -193,6 +196,23 @@ def _normalize_host(host: str | None) -> str:
     return (host or "").strip().lower()
 
 
+def _default_host_for(forge: str) -> str:
+    return "github.com" if forge == "github" else "gitlab.com"
+
+
+def _effective_existing_target(
+    repo_name: str,
+    repos_cfg: Mapping[str, Mapping[str, Any]],
+    top_forge: str,
+    top_host: str,
+) -> tuple[str, str]:
+    rc = repos_cfg.get(repo_name, {})
+    eff_forge = str(rc.get("forge") or top_forge or "").strip().lower()
+    same_forge = bool(eff_forge and top_forge and eff_forge == top_forge)
+    eff_host = str(rc.get("host") or (top_host if same_forge else "") or (_default_host_for(eff_forge) if eff_forge else "")).strip()
+    return eff_forge, eff_host
+
+
 def _merge_loop_config(
     existing: Mapping[str, Any],
     *,
@@ -206,28 +226,41 @@ def _merge_loop_config(
     repo_root: str | None,
 ) -> dict[str, Any]:
     merged: dict[str, Any] = dict(existing)
-    had_top_config = bool(merged.get("repos") or merged.get("repos_config") or merged.get("owner"))
-    merged.setdefault("forge", forge)
-    merged.setdefault("host", host)
-
-    existing_repos = [str(r) for r in merged.get("repos", []) if isinstance(r, str) and r.strip()]
-    all_repos = list(dict.fromkeys([*existing_repos, repo, *[r for r in extra_repos if r.strip()]]))
-    merged["repos"] = all_repos
-
     raw_rcfg = merged.get("repos_config")
     repos_cfg: dict[str, dict[str, Any]] = (
         {str(k): dict(v) for k, v in raw_rcfg.items() if isinstance(v, Mapping)}
         if isinstance(raw_rcfg, Mapping)
         else {}
     )
+    existing_repos_list = [str(r) for r in merged.get("repos", []) if isinstance(r, str) and r.strip()]
+    prior_known_repos = list(dict.fromkeys([*existing_repos_list, *repos_cfg.keys()]))
+    had_top_config = bool(prior_known_repos or merged.get("owner") or merged.get("forge") or merged.get("host"))
 
-    is_main_repo = bool(all_repos and all_repos[0] == repo)
-    same_top_platform_host = (
-        str(merged.get("forge") or "").strip().lower() == forge
-        and _normalize_host(str(merged.get("host") or "")) == _normalize_host(host)
-    )
+    top_forge = str(merged.get("forge") or "").strip().lower()
+    top_host = str(merged.get("host") or "").strip()
+    top_scheme = str(merged.get("scheme") or "").strip().lower()
+
+    for candidate in (repo, *[r.strip() for r in extra_repos if r.strip()]):
+        if candidate in prior_known_repos:
+            prev_forge, prev_host = _effective_existing_target(candidate, repos_cfg, top_forge, top_host)
+            if (prev_forge and prev_forge != forge) or (prev_host and _normalize_host(prev_host) != _normalize_host(host)):
+                raise ValidationError(
+                    f"仓库 {candidate!r} 已在配置中绑定到 {prev_forge or '(未知平台)'} ({prev_host or '(默认主机)'})，"
+                    f"拒绝跨平台/跨主机覆盖为 {forge} ({host})"
+                )
+
+    merged.setdefault("forge", forge)
+    merged.setdefault("host", host)
+    eff_top_forge = str(merged.get("forge") or "").strip().lower()
+    eff_top_host = str(merged.get("host") or "").strip()
+
+    all_repos = list(dict.fromkeys([*prior_known_repos, repo, *[r.strip() for r in extra_repos if r.strip()]]))
+    merged["repos"] = all_repos
+
+    is_sole_main_repo = len(all_repos) == 1 and all_repos[0] == repo
+    same_top_platform_host = eff_top_forge == forge and _normalize_host(eff_top_host) == _normalize_host(host)
     if explicit_owner:
-        if (not had_top_config) or (not merged.get("owner") and same_top_platform_host) or (is_main_repo and len(all_repos) == 1):
+        if (not had_top_config) or (not merged.get("owner") and same_top_platform_host) or (is_sole_main_repo and same_top_platform_host):
             merged["owner"] = explicit_owner
 
     entry = dict(repos_cfg.get(repo, {}))
@@ -235,6 +268,8 @@ def _merge_loop_config(
     entry["host"] = host
     if scheme == "http":
         entry["scheme"] = "http"
+    elif top_scheme == "http" and eff_top_forge == forge:
+        entry["scheme"] = "https"
     else:
         entry.pop("scheme", None)
     if explicit_owner:
@@ -250,6 +285,8 @@ def _merge_loop_config(
             extra_entry: dict[str, Any] = {"forge": forge, "host": host, "allow_no_ci": False}
             if scheme == "http":
                 extra_entry["scheme"] = "http"
+            elif top_scheme == "http" and eff_top_forge == forge:
+                extra_entry["scheme"] = "https"
             if explicit_owner:
                 extra_entry["owner"] = explicit_owner
             repos_cfg[extra_clean] = extra_entry
@@ -319,7 +356,7 @@ def _partial_failure_payload(
     config_path: str,
 ) -> dict[str, Any]:
     recovery = (
-        f"请先检查已写入文件 ({', '.join(wrote_files)}) 并修复异常路径后，重新执行 `loop init --confirm` 或 `loop config check` 完成收敛。"
+        f"请先检查已写入文件 ({', '.join(wrote_files)}) 并修复异常路径或配置后，重新执行 `loop init --confirm` 或 `loop config check` 完成收敛。"
     )
     return {
         "ok": False,
@@ -332,6 +369,32 @@ def _partial_failure_payload(
         "config_path": config_path,
         "wrote_files": list(wrote_files),
     }
+
+
+def _resolve_forge_and_host(
+    *,
+    forge_override: str | None,
+    host_override: str | None,
+    scan: Mapping[str, Any] | None,
+    will_write_repo: bool,
+) -> tuple[str, str]:
+    raw_host = (host_override or (scan["host"] if scan else None) or "").strip()
+    if forge_override:
+        forge_kind = forge_override.strip().lower()
+        if forge_kind not in {"github", "gitlab"}:
+            raise ValidationError(f"--forge 仅支持 github 或 gitlab，收到: {forge_kind!r}")
+    else:
+        inferred = _infer_forge_from_host(raw_host) if raw_host else (scan["forge"] if scan else None)
+        if inferred is None:
+            if will_write_repo and raw_host:
+                raise ValidationError(
+                    f"无法从主机名 {raw_host!r} 自动识别平台类型，请显式传入 --forge github 或 --forge gitlab"
+                )
+            forge_kind = "github"
+        else:
+            forge_kind = inferred
+    host_name = raw_host or _default_host_for(forge_kind)
+    return forge_kind, host_name
 
 
 def run_init(
@@ -367,26 +430,17 @@ def run_init(
     scan = None if env_only else scan_repo_context(target_repo_dir)
 
     repo_slug = (repo_override or (scan["repo"] if scan else None) or "").strip() or None
-    raw_forge = forge_override or (scan["forge"] if scan else None)
-    if not raw_forge:
-        if host_override and "github" in host_override.lower():
-            raw_forge = "github"
-        elif host_override:
-            raw_forge = "gitlab"
-        else:
-            raw_forge = "github"
-    forge_kind = raw_forge.strip().lower()
-    if forge_kind not in {"github", "gitlab"}:
-        raise ValidationError(f"--forge 仅支持 github 或 gitlab，收到: {forge_kind!r}")
-    host_name = (
-        host_override
-        or (scan["host"] if scan else None)
-        or ("github.com" if forge_kind == "github" else "gitlab.com")
-    ).strip()
+    will_write_repo = bool((not env_only) and repo_slug)
+    forge_kind, host_name = _resolve_forge_and_host(
+        forge_override=forge_override,
+        host_override=host_override,
+        scan=scan,
+        will_write_repo=will_write_repo,
+    )
     scheme = (scan["scheme"] if scan else "https") or "https"
     explicit_owner = owner_override.strip() if isinstance(owner_override, str) and owner_override.strip() else None
 
-    if not env_only and repo_slug:
+    if will_write_repo and repo_slug:
         validate_repo_slug(forge_kind, repo_slug)
 
     resolved_mode = mode or "single"
@@ -417,7 +471,6 @@ def run_init(
     for extra in resolved_extras:
         validate_repo_slug(forge_kind, extra)
 
-    will_write_repo = bool((not env_only) and repo_slug)
     hints_target = (
         (Path(scan["repo_root"]) / ".xxn-loop" / "hints.md")
         if (will_write_repo and scan and scan["is_git_repo"] and resolved_verify)
@@ -493,6 +546,27 @@ def run_init(
         if hints_target.exists() and hints_target.is_dir():
             raise ValidationError(f"提示文件路径是目录，无法写入: {hints_target}")
 
+    pre_doc_rc, pre_doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
+    if pre_doc_rc != 0:
+        failed_names = [
+            f"{c.get('name')}: {c.get('error', '未通过')}"
+            for c in pre_doc_report.get("checks", [])
+            if isinstance(c, Mapping) and not c.get("ok")
+        ]
+        detail = "；".join(failed_names) or "环境体检未通过"
+        return 1, {
+            "ok": False,
+            "dry_run": False,
+            "confirmed": True,
+            "error": f"写盘前环境体检未通过，已拒绝写入（零落盘）：{detail}",
+            "loop_home": str(home_path),
+            "config_path": str(target_cfg_path),
+            "scan": scan,
+            "doctor_ok": False,
+            "doctor": pre_doc_report,
+            "wrote_files": [],
+        }
+
     wrote_files: list[str] = []
     home_path.mkdir(parents=True, exist_ok=True)
     for role_dir in _ROLE_SUBDIRS:
@@ -517,7 +591,25 @@ def run_init(
         doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=True)
         if doc_report.get("host_yaml_written") and doc_report.get("host_yaml_path"):
             wrote_files.append(str(doc_report["host_yaml_path"]))
-    except (OSError, ValidationError, ValueError, TimeoutError) as exc:
+    except TimeoutError as exc:
+        if wrote_files:
+            return 4, _partial_failure_payload(
+                error=str(exc),
+                wrote_files=wrote_files,
+                loop_home=str(home_path),
+                config_path=str(target_cfg_path),
+            )
+        return 3, {
+            "ok": False,
+            "status": "待重试",
+            "exit_code": 3,
+            "stage": "B",
+            "error": str(exc),
+            "loop_home": str(home_path),
+            "config_path": str(target_cfg_path),
+            "wrote_files": [],
+        }
+    except (OSError, ValidationError, ValueError) as exc:
         if wrote_files:
             return 4, _partial_failure_payload(
                 error=str(exc),
@@ -527,8 +619,34 @@ def run_init(
             )
         raise
 
-    return (0 if doc_rc == 0 else 1), {
-        "ok": doc_rc == 0,
+    if doc_rc != 0:
+        failed_names = [
+            f"{c.get('name')}: {c.get('error', '未通过')}"
+            for c in doc_report.get("checks", [])
+            if isinstance(c, Mapping) and not c.get("ok")
+        ]
+        detail = "；".join(failed_names) or "写盘后环境体检未通过"
+        if wrote_files:
+            return 4, _partial_failure_payload(
+                error=detail,
+                wrote_files=wrote_files,
+                loop_home=str(home_path),
+                config_path=str(target_cfg_path),
+            )
+        return 1, {
+            "ok": False,
+            "dry_run": False,
+            "confirmed": True,
+            "error": detail,
+            "loop_home": str(home_path),
+            "config_path": str(target_cfg_path),
+            "doctor_ok": False,
+            "doctor": doc_report,
+            "wrote_files": [],
+        }
+
+    return 0, {
+        "ok": True,
         "dry_run": False,
         "confirmed": True,
         "loop_home": str(home_path),
@@ -542,7 +660,7 @@ def run_init(
         },
         "planned_config": planned_config,
         "hints_target": str(hints_target) if hints_target else None,
-        "doctor_ok": doc_rc == 0,
+        "doctor_ok": True,
         "doctor": doc_report,
         "wrote_files": wrote_files,
     }
@@ -551,6 +669,8 @@ def run_init(
 def _format_init_text(payload: Mapping[str, Any]) -> str:
     if payload.get("exit_code") == 4:
         return f"Loop 初始化部分失败 (rc=4)：{payload.get('error')}\n恢复建议：{payload.get('recovery')}"
+    if payload.get("exit_code") == 3:
+        return f"Loop 初始化暂不可用，请重试 (rc=3)：{payload.get('error')}"
     lines: list[str] = [
         f"Loop 初始化{'预览（--dry-run）' if payload.get('dry_run') else '结果'}：{'通过' if payload.get('ok') else '未写入/待处理'}",
         f"Loop 根目录：{payload.get('loop_home')}",
@@ -603,6 +723,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(payload_json, file=sys.stderr)
         print(payload_json)
         return 4
+    if rc == 3:
+        print(f"ERROR: {payload['error']}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 3
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:

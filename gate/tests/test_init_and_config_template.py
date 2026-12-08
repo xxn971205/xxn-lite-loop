@@ -147,12 +147,16 @@ class TestLoopInitWizard(unittest.TestCase):
         )
         self.assertEqual(
             parse_git_remote_url("ssh://git@gitlab.corp.internal:2222/org/api"),
-            {"forge": "gitlab", "host": "gitlab.corp.internal:2222", "scheme": "https", "repo": "org/api"},
+            {"forge": "gitlab", "host": "gitlab.corp.internal", "scheme": "https", "repo": "org/api"},
         )
         self.assertIsNone(parse_git_remote_url("not-a-valid-remote"))
         self.assertEqual(
-            sanitize_remote_url("https://user:ghp_secret123@github.com/team/demo.git"),
+            sanitize_remote_url("https://user:ghp_secret123@github.com/team/demo.git?access_token=abc#frag"),
             "https://github.com/team/demo.git",
+        )
+        self.assertEqual(
+            sanitize_remote_url("alice@github.com:team/demo.git"),
+            "github.com:team/demo.git",
         )
 
     def test_init_never_registers_silently_and_dry_run_writes_nothing(self) -> None:
@@ -561,6 +565,148 @@ class TestLoopInitWizard(unittest.TestCase):
                 self.assertEqual(payload["exit_code"], 4)
                 self.assertIn("recovery", payload)
                 self.assertIn(str((loop_home / ".loop-config.json").resolve()), [str(Path(p).resolve()) for p in payload["wrote_files"]])
+            finally:
+                if prev_home is None:
+                    os.environ.pop("XXN_LOOP_HOME", None)
+                else:
+                    os.environ["XXN_LOOP_HOME"] = prev_home
+
+    def test_r2_prewrite_doctor_lock_timeout_collision_scheme_and_forge_inference(self) -> None:
+        loop_exe = _resolve_loop_exe()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            loop_home.mkdir()
+            (loop_home / "preferences.yaml").write_text("unknown_bad_field: 1\n", encoding="utf-8")
+            repo = root / "repo"
+            _init_git_repo(repo, remote_url="https://github.com/team/app.git")
+
+            env = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(loop_home),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop("LOOP_CONFIG", None)
+
+            r_bad_pref = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo), "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
+                cwd=str(repo),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_bad_pref.returncode, 1)
+            self.assertEqual(json.loads(r_bad_pref.stdout)["wrote_files"], [])
+            self.assertFalse((loop_home / ".loop-config.json").exists())
+            self.assertFalse((loop_home / "host.yaml").exists())
+            (loop_home / "preferences.yaml").unlink()
+
+            prev_home = os.environ.get("XXN_LOOP_HOME")
+            os.environ["XXN_LOOP_HOME"] = str(loop_home)
+            try:
+                with mock.patch("xxn_lite_loop.init_wizard.file_lock", side_effect=TimeoutError("lock busy")):
+                    rc_lock, p_lock = run_init(
+                        repo_dir=repo,
+                        mode="single",
+                        allow_no_ci="no",
+                        verify_cmd="",
+                        confirm=True,
+                        interactive=False,
+                    )
+                self.assertEqual(rc_lock, 3)
+                self.assertEqual(p_lock["exit_code"], 3)
+
+                repo_unk = root / "repo-unk"
+                _init_git_repo(repo_unk, remote_url="https://code.example.test:8443/group/sub/repo.git")
+                with self.assertRaises(Exception) as ctx_unk:
+                    run_init(repo_dir=repo_unk, dry_run=True, interactive=False)
+                self.assertIn("--forge", str(ctx_unk.exception))
+
+                rc_ghe, p_ghe = run_init(
+                    repo_dir=root,
+                    repo_override="team/svc",
+                    host_override="corp.ghe.com",
+                    dry_run=True,
+                    interactive=False,
+                )
+                self.assertEqual(rc_ghe, 0)
+                self.assertEqual(p_ghe["planned_config"]["repos_config"]["team/svc"]["forge"], "github")
+
+                cfg_path = loop_home / ".loop-config.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "forge": "github",
+                            "host": "github.com",
+                            "owner": "alice",
+                            "repos_config": {"team/shared": {"forge": "github", "host": "github.com", "owner": "alice"}},
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                repo_gl_same = root / "repo-gl-same"
+                _init_git_repo(repo_gl_same, remote_url="https://gitlab.example.local/team/shared.git")
+                with self.assertRaises(Exception) as ctx_col:
+                    run_init(
+                        repo_dir=repo_gl_same,
+                        mode="single",
+                        allow_no_ci="no",
+                        verify_cmd="",
+                        confirm=True,
+                        interactive=False,
+                    )
+                self.assertIn("拒绝跨平台/跨主机覆盖", str(ctx_col.exception))
+
+                repo_gl_other = root / "repo-gl-other"
+                _init_git_repo(repo_gl_other, remote_url="https://gitlab.example.local/team/other.git")
+                rc_other, _ = run_init(
+                    repo_dir=repo_gl_other,
+                    mode="single",
+                    allow_no_ci="no",
+                    verify_cmd="",
+                    confirm=True,
+                    interactive=False,
+                )
+                self.assertEqual(rc_other, 0)
+                cfg_other = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_other["repos"][0], "team/shared")
+                self.assertNotIn("owner", cfg_other["repos_config"]["team/other"])
+
+                cfg_http_top = root / "top-http.json"
+                cfg_http_top.write_text(
+                    json.dumps(
+                        {
+                            "forge": "gitlab",
+                            "host": "gitlab.local",
+                            "scheme": "http",
+                            "owner": "alice",
+                            "repos": ["grp/app"],
+                            "repos_config": {"grp/app": {"forge": "gitlab", "host": "gitlab.local", "scheme": "http"}},
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                repo_https = root / "repo-https"
+                _init_git_repo(repo_https, remote_url="https://gitlab.local/grp/app.git")
+                rc_https, _ = run_init(
+                    repo_dir=repo_https,
+                    mode="single",
+                    allow_no_ci="no",
+                    verify_cmd="",
+                    confirm=True,
+                    config_path=cfg_http_top,
+                    config_explicit=True,
+                    interactive=False,
+                )
+                self.assertEqual(rc_https, 0)
+                cfg_https = json.loads(cfg_http_top.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_https["repos_config"]["grp/app"]["scheme"], "https")
             finally:
                 if prev_home is None:
                     os.environ.pop("XXN_LOOP_HOME", None)

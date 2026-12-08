@@ -175,7 +175,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             gemini_hooks = fake_home / ".gemini" / "config" / "hooks.json"
             gemini_hooks.parent.mkdir(parents=True)
             gemini_hooks.write_text('{"cmd":"guard-command.mjs"}\n', encoding="utf-8")
-            t3_hooks = fake_home / ".t3" / "userdata" / "providers" / "antigravity" / "inst1" / "config" / "hooks.json"
+            t3_hooks = fake_home / ".t3" / "userdata" / "providers" / "antigravity" / ".hidden-inst" / "config" / "hooks.json"
             t3_hooks.parent.mkdir(parents=True)
             t3_hooks.write_text('{"cmd":"guard-command.mjs"}\n', encoding="utf-8")
 
@@ -311,6 +311,69 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertTrue((REPO_ROOT / "hooks" / "guard-command.mjs").is_file())
             self.assertTrue((REPO_ROOT / "scripts" / "loopctl.mjs").is_file())
             self.assertTrue((REPO_ROOT / "references" / "lifecycle.md").is_file())
+
+            other_skills_root = Path(tmp) / "other-skills"
+            other_checkout = other_skills_root / "xxn-lite-loop"
+            (other_checkout / ".git").mkdir(parents=True)
+            (other_checkout / "scripts").mkdir(parents=True)
+            preserved = other_checkout / "scripts" / "preserved.mjs"
+            preserved.write_text("// must survive\n", encoding="utf-8")
+
+            custom_help_dir = other_skills_root / "loop-help"
+            custom_help_dir.mkdir(parents=True)
+            custom_note = custom_help_dir / "custom-user-note.md"
+            custom_note.write_text("KEEP_ME\n", encoding="utf-8")
+
+            t3_hidden = fake_home / ".t3" / "userdata" / "providers" / "antigravity" / ".hidden-inst" / "config" / "hooks.json"
+            t3_hidden.parent.mkdir(parents=True)
+            t3_hidden.write_text('{"cmd":"guard-command.mjs"}\n', encoding="utf-8")
+
+            bad_target = subprocess.run(
+                [shell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(REPO_ROOT / "install.ps1"), "-Target", ""],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(bad_target.returncode, 2)
+
+            bad_wheel = subprocess.run(
+                [shell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(REPO_ROOT / "install.ps1"), "-Wheel", ""],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(bad_wheel.returncode, 2)
+
+            safe_run = subprocess.run(
+                [
+                    shell_exe,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(REPO_ROOT / "install.ps1"),
+                    "-SkipToolInstall",
+                    "-Target",
+                    str(other_skills_root),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(safe_run.returncode, 0, safe_run.stderr)
+            self.assertTrue(preserved.is_file())
+            self.assertTrue(custom_note.is_file())
+            self.assertTrue((custom_help_dir / "SKILL.md").is_file())
+            self.assertIn(str(t3_hidden), safe_run.stderr)
 
     def test_formal_docs_zero_v2_residue_and_ci_wheel_cleanroom_wired(self) -> None:
         formal_docs = (
