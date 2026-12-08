@@ -378,6 +378,8 @@ class TestCheckerBoundary(unittest.TestCase):
     def _write_checker_pair(self, root: Path, indep_src: str, test_src: str) -> None:
         (root / "indep_checker.py").write_text(indep_src, encoding="utf-8")
         (root / "test_counterexamples.py").write_text(test_src, encoding="utf-8")
+        (root / "drill_scorer.py").write_text("import indep_checker\n", encoding="utf-8")
+        (root / "test_drill_scorer.py").write_text("import drill_scorer\n", encoding="utf-8")
 
     def test_valid_stdlib_checker_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -410,10 +412,12 @@ class TestCheckerBoundary(unittest.TestCase):
             empty_dir = Path(tmp) / "empty-checker"
             empty_dir.mkdir()
             errs_empty = check_checker_boundary(empty_dir)
-            self.assertEqual(len(errs_empty), 2)
+            self.assertEqual(len(errs_empty), 4)
             joined = "\n".join(errs_empty)
             self.assertIn("indep_checker.py", joined)
             self.assertIn("test_counterexamples.py", joined)
+            self.assertIn("drill_scorer.py", joined)
+            self.assertIn("test_drill_scorer.py", joined)
 
     def test_forbidden_and_third_party_imports_rejected(self) -> None:
         cases = [

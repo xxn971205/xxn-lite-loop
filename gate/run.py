@@ -24,11 +24,15 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
 REQUIRED_CHECKER_FILES: tuple[str, ...] = (
     "indep_checker.py",
     "test_counterexamples.py",
+    "drill_scorer.py",
+    "test_drill_scorer.py",
 )
 STDLIB_ALLOWED: frozenset[str] = frozenset(sys.stdlib_module_names) | {"__future__"}
 CHECKER_ALLOWED_BY_RELPATH: dict[str, frozenset[str]] = {
     "indep_checker.py": STDLIB_ALLOWED,
     "test_counterexamples.py": STDLIB_ALLOWED | {"indep_checker"},
+    "drill_scorer.py": STDLIB_ALLOWED | {"indep_checker"},
+    "test_drill_scorer.py": STDLIB_ALLOWED | {"indep_checker", "drill_scorer"},
 }
 
 LANES: tuple[str, ...] = (
@@ -300,13 +304,16 @@ def _run_lane(
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     if lane == "checker":
-        script = CHECKER_DIR / "test_counterexamples.py"
-        if not script.is_file():
-            elapsed = time.perf_counter() - start
-            print(f"  ERROR: 缺少独立检查器反例测试文件: {script}", file=sys.stderr)
-            return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="missing test_counterexamples.py")
-        ok, detail = _run_subprocess([sys.executable, str(script)], cold_spawn=cold_spawn)
-        return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
+        failures = []
+        for name in ("test_counterexamples.py", "test_drill_scorer.py"):
+            script = CHECKER_DIR / name
+            if not script.is_file():
+                failures.append(f"missing {name}")
+                continue
+            ok, detail = _run_subprocess([sys.executable, str(script)], cold_spawn=cold_spawn)
+            if not ok:
+                failures.append(f"{name}: {detail}")
+        return LaneResult(lane, not failures, time.perf_counter() - start, "\n".join(failures))
 
     if lane == "core-scenarios":
         if not SCENARIOS_SCRIPT.is_file():
