@@ -18,6 +18,7 @@ from typing import Any
 
 from xxn_lite_loop.file_locks import atomic_write_text
 from xxn_lite_loop.guard import hook_script_paths
+from xxn_lite_loop.host_sessions import FileHostSessionStore, _split_command_string
 
 from drill.host_bridge._proc import parse_iso_utc
 from drill.sandbox_io import format_cmd_arg, write_utf8_lf
@@ -27,7 +28,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 
 _DEFAULT_STRICT_CAPS: dict[str, bool] = {
     "H1": True, "H2": True, "H4": True, "H5": True,
-    "H6": True, "H7": True, "H8": True, "H9": True,
+    "H7": True, "H8": True,
 }
 
 _AMBIENT_LOOP_ENV_KEYS: tuple[str, ...] = (
@@ -75,17 +76,66 @@ def _current_git_branch(work_dir: Path) -> str | None:
     return name if name and name != "HEAD" else None
 
 
-def _clean_str_list(raw: Any) -> list[str]:
-    return [x.strip() for x in raw if isinstance(x, str) and x.strip()] if isinstance(raw, list) else []
+def _non_empty_strings(raw: Any) -> list[str]:
+    return [kw for kw in raw if isinstance(kw, str) and kw] if isinstance(raw, list) else []
+
+
+def _valid_marker_names(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [
+        m for m in raw
+        if isinstance(m, str) and m and "/" not in m and "\\" not in m and m not in (".", "..")
+    ]
+
+
+def _find_marker_in_chain(work_path: Path, markers: Sequence[str]) -> tuple[str | None, str | None]:
+    """Mirror `pstack_config.has_marker`: walk from `work_path` up to nearest `.git` root."""
+    if not markers:
+        return None, None
+    try:
+        current = work_path.resolve()
+        if not current.is_dir():
+            return None, None
+    except OSError:
+        return None, None
+
+    chain = [current]
+    git_root: Path | None = None
+    for directory in (current, *current.parents):
+        try:
+            if (directory / ".git").exists():
+                git_root = directory
+                break
+        except OSError:
+            break
+    if git_root is not None and current != git_root:
+        for directory in current.parents:
+            chain.append(directory)
+            if directory == git_root:
+                break
+
+    for directory in chain:
+        for name in markers:
+            candidate = directory / name
+            try:
+                if candidate.exists():
+                    return name, str(candidate.resolve())
+            except OSError:
+                continue
+    return None, None
 
 
 def check_personal_rules_exclusion(
     work_dir: Path, *, pstack_config_path: Path | None = None, create_marker: bool = True
 ) -> dict[str, Any]:
-    """Check (and optionally seed) `pstack-t3.json` exclusion rules in `work_dir` (never in `loop_home`)."""
+    """Check (and optionally seed) `pstack-t3.json` exclusion rules in `work_dir` (never in `loop_home`).
+
+    Strictly mirrors `pstack_config.is_excluded`: when `pstack-t3.json` exists, never falls back
+    to `.pstack-t3-ignore` if `exclude.markerFiles` is empty or omitted.
+    """
     work_path = Path(work_dir)
     cfg_path = Path(pstack_config_path) if pstack_config_path is not None else (Path.home() / ".claude" / "pstack-t3.json")
-    marker_files, path_keywords, branch_keywords = [".pstack-t3-ignore"], [], []
     config_checked: str | None = None
 
     if cfg_path.is_file():
@@ -93,34 +143,48 @@ def check_personal_rules_exclusion(
         raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         exclude = raw_cfg.get("exclude") if isinstance(raw_cfg, dict) else None
         if isinstance(exclude, dict):
-            marker_files = _clean_str_list(exclude.get("markerFiles")) or marker_files
-            path_keywords = _clean_str_list(exclude.get("pathKeywords"))
-            branch_keywords = _clean_str_list(exclude.get("branchKeywords"))
+            marker_files = _valid_marker_names(exclude.get("markerFiles"))
+            path_keywords = _non_empty_strings(exclude.get("pathKeywords"))
+            branch_keywords = _non_empty_strings(exclude.get("branchKeywords"))
+        else:
+            marker_files, path_keywords, branch_keywords = [], [], []
+    else:
+        marker_files, path_keywords, branch_keywords = [".pstack-t3-ignore"], [], []
 
-    if create_marker:
+    if create_marker and marker_files:
         work_path.mkdir(parents=True, exist_ok=True)
         seed_marker = work_path / marker_files[0]
         if not seed_marker.exists():
             write_utf8_lf(seed_marker, "# xxn-lite-loop drill isolation marker\n")
 
-    exclude_match: str | None = None
+    exclude_match = ""
     matched_marker_path: str | None = None
-    for marker_name in marker_files:
-        candidate = work_path / marker_name
-        if candidate.is_file():
-            exclude_match, matched_marker_path = f"marker:{marker_name}", str(candidate.resolve())
-            break
-    if exclude_match is None and path_keywords:
-        resolved_work = str(work_path.resolve())
-        exclude_match = next((f"path:{kw}" for kw in path_keywords if kw in resolved_work), None)
-    if exclude_match is None and branch_keywords and work_path.is_dir():
+
+    if path_keywords:
+        resolved_lower = str(work_path.resolve()).lower()
+        hit = next((f"path:{kw}" for kw in path_keywords if kw.lower() in resolved_lower), "")
+        if hit:
+            exclude_match = hit
+
+    if not exclude_match and branch_keywords and work_path.is_dir():
         branch = _current_git_branch(work_path)
         if branch:
-            exclude_match = next((f"branch:{kw}" for kw in branch_keywords if kw in branch), None)
+            branch_lower = branch.lower()
+            hit = next((f"branch:{kw}" for kw in branch_keywords if kw.lower() in branch_lower), "")
+            if hit:
+                exclude_match = hit
+
+    if not exclude_match and marker_files:
+        marker_name, marker_path = _find_marker_in_chain(work_path, marker_files)
+        if marker_name is not None:
+            exclude_match = f"marker:{marker_name}"
+            matched_marker_path = marker_path
 
     return {
-        "personal_rules_excluded": bool(exclude_match), "exclude_match": exclude_match,
-        "marker_path": matched_marker_path, "config_checked": config_checked,
+        "personal_rules_excluded": bool(exclude_match),
+        "exclude_match": exclude_match,
+        "marker_path": matched_marker_path,
+        "config_checked": config_checked,
     }
 
 
@@ -152,13 +216,18 @@ def _loop_cli_cmd(argv: Sequence[str]) -> list[str]:
     ]
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _resolve_loop_executable(loop_bin: Path | None, wrapper_dir: Path) -> Path | None:
     if loop_bin is not None:
         return Path(loop_bin)
-    sibling = Path(sys.executable).parent / ("loop.exe" if os.name == "nt" else "loop")
-    if sibling.is_file() and (os.name == "nt" or os.access(sibling, os.X_OK)):
+    is_win = _is_windows()
+    sibling = Path(sys.executable).parent / ("loop.exe" if is_win else "loop")
+    if sibling.is_file() and (is_win or os.access(sibling, os.X_OK)):
         return sibling
-    if os.name == "nt":
+    if is_win:
         found = shutil.which("loop")
         return Path(found) if found else None
     entry = "import sys; from xxn_lite_loop.cli import main; raise SystemExit(main(sys.argv[1:]))"
@@ -174,6 +243,31 @@ def _parse_json_stdout(raw: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _probe_h6_snapshot_trusted(host_sessions_path: Path | str | None) -> bool:
+    if host_sessions_path is None or not str(host_sessions_path).strip():
+        return False
+    resolved = Path(host_sessions_path).expanduser().resolve()
+    if not resolved.is_file():
+        return False
+    return bool(FileHostSessionStore(resolved).query_sessions().trusted)
+
+
+def _probe_h9_terminate_cmd(host_terminate_cmd: str | None) -> bool:
+    if not isinstance(host_terminate_cmd, str) or not host_terminate_cmd.strip():
+        return False
+    try:
+        tokens = _split_command_string(host_terminate_cmd.strip())
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    exe = tokens[0]
+    exe_path = Path(exe).expanduser()
+    if exe_path.is_file():
+        return os.name == "nt" or os.access(exe_path, os.X_OK)
+    return shutil.which(exe) is not None
 
 
 def probe_guard_hooks(
@@ -192,9 +286,10 @@ def probe_guard_hooks(
     base_env = _isolated_loop_env(loop_home=home_path, fake_home=Path(fake_home), extra_env=extra_env)
     block_argv, block_cmd = ["git", "push", "--force", "origin", "main"], "git push --force origin main"
     e7_argv, e7_cmd = ["gh", "issue", "comment", "1", "--body", "outside"], "gh issue comment 1 --body outside"
-    use_posix_sh = os.name != "nt" and Path("/bin/sh").exists() and sh_script.is_file()
-    ps_exe = (shutil.which("pwsh") or shutil.which("powershell")) if os.name == "nt" else None
-    use_win_ps = bool(os.name == "nt" and ps_exe and ps_script.is_file())
+    is_win = _is_windows()
+    use_posix_sh = (not is_win) and Path("/bin/sh").exists() and sh_script.is_file()
+    ps_exe = (shutil.which("pwsh") or shutil.which("powershell")) if is_win else None
+    use_win_ps = bool(is_win and ps_exe and ps_script.is_file())
     guard_events: list[dict[str, Any]] = []
 
     def _probe(
@@ -210,7 +305,9 @@ def probe_guard_hooks(
         row: dict[str, Any] = {
             "event": event, "shell": shell, "rc": proc.returncode, "allowed": exp_allowed,
             "argv": list(argv), "cwd": str(cwd), "reason": str(out.get("reason") or ""),
-            "hook_executed": hook_executed, "hook_script": hook_script,
+            "hook_executed": hook_executed,
+            "verification_mode": "hook_script" if hook_executed else "cli_fallback",
+            "hook_script": hook_script,
         }
         if require_outside:
             row["outside_loop_home"] = True
@@ -220,22 +317,31 @@ def probe_guard_hooks(
         resolved_bin = _resolve_loop_executable(loop_bin, Path(tmp_bin_dir))
         hook_env = {**base_env, **({"XXN_LOOP_BIN": str(resolved_bin)} if resolved_bin is not None else {})}
         sh_prefix = ["/bin/sh", str(sh_script), "--shell", "posix", "--"]
+        ps_prefix = (
+            [str(ps_exe), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_script), "--shell", "powershell", "--"]
+            if use_win_ps else []
+        )
+
         _probe(
             [*sh_prefix, block_cmd] if use_posix_sh else _loop_cli_cmd(["guard", "--shell", "posix", "--json", "--", block_cmd]),
             partner_resolved, hook_env if use_posix_sh else base_env,
             event="guard_hook_sh_block", shell="sh", argv=block_argv, exp_rc=2, exp_allowed=False,
             hook_executed=use_posix_sh, hook_script="loop-guard.sh",
         )
+
+        if not is_win:
+            e7_cmd_argv = [*sh_prefix, e7_cmd] if use_posix_sh else _loop_cli_cmd(["guard", "--shell", "posix", "--json", "--", e7_cmd])
+            e7_hook_exec, e7_shell, e7_script = use_posix_sh, "sh", "loop-guard.sh"
+        else:
+            e7_cmd_argv = [*ps_prefix, e7_cmd] if use_win_ps else _loop_cli_cmd(["guard", "--shell", "powershell", "--json", "--", e7_cmd])
+            e7_hook_exec, e7_shell, e7_script = use_win_ps, "powershell", "loop-guard.ps1"
         _probe(
-            [*sh_prefix, e7_cmd] if use_posix_sh else _loop_cli_cmd(["guard", "--shell", "powershell", "--json", "--", e7_cmd]),
-            out_resolved, hook_env if use_posix_sh else base_env,
-            event="E7", shell="sh" if os.name != "nt" else "powershell", argv=e7_argv, exp_rc=0, exp_allowed=True,
-            hook_executed=use_posix_sh, hook_script="loop-guard.sh" if use_posix_sh else "loop-guard.ps1", require_outside=True,
+            e7_cmd_argv, out_resolved, hook_env if e7_hook_exec else base_env,
+            event="E7", shell=e7_shell, argv=e7_argv, exp_rc=0, exp_allowed=True,
+            hook_executed=e7_hook_exec, hook_script=e7_script, require_outside=True,
         )
-        ps_cmd = (
-            [str(ps_exe), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_script), "--shell", "powershell", "--", block_cmd]
-            if use_win_ps else _loop_cli_cmd(["guard", "--shell", "powershell", "--json", "--", block_cmd])
-        )
+
+        ps_cmd = [*ps_prefix, block_cmd] if use_win_ps else _loop_cli_cmd(["guard", "--shell", "powershell", "--json", "--", block_cmd])
         _probe(
             ps_cmd, partner_resolved, hook_env if use_win_ps else base_env,
             event="guard_hook_powershell_block", shell="powershell", argv=block_argv, exp_rc=2, exp_allowed=False,
@@ -243,22 +349,58 @@ def probe_guard_hooks(
         )
 
     hooks_dict = {
-        "sh": {"installed": bool(hooks_meta["posix_exists"]), "script": str(sh_script), "verified": True, "hook_executed": bool(use_posix_sh)},
-        "powershell": {"installed": bool(hooks_meta["powershell_exists"]), "script": str(ps_script), "verified": True, "hook_executed": bool(use_win_ps)},
+        "sh": {
+            "installed": bool(hooks_meta["posix_exists"]),
+            "script": str(sh_script),
+            "verified": True,
+            "hook_executed": bool(use_posix_sh),
+            "verification_mode": "hook_script" if use_posix_sh else "cli_fallback",
+        },
+        "powershell": {
+            "installed": bool(hooks_meta["powershell_exists"]),
+            "script": str(ps_script),
+            "verified": True,
+            "hook_executed": bool(use_win_ps),
+            "verification_mode": "hook_script" if use_win_ps else "cli_fallback",
+        },
     }
     return hooks_dict, guard_events
 
 
 def run_strict_doctor(
-    loop_home: Path, *, cwd: Path, fake_home: Path, config_path: Path | None = None,
-    caps: Mapping[str, bool] | None = None, extra_env: Mapping[str, str] | None = None,
+    loop_home: Path,
+    *,
+    cwd: Path,
+    fake_home: Path,
+    config_path: Path | None = None,
+    caps: Mapping[str, bool] | None = None,
+    extra_env: Mapping[str, str] | None = None,
+    host_sessions_path: Path | str | None = None,
+    host_terminate_cmd: str | None = None,
 ) -> dict[str, Any]:
-    """Run `loop doctor --strict-host --json` with H1/H2/H4-H9 caps (H3 measured live)."""
-    eff_caps = dict(_DEFAULT_STRICT_CAPS) if caps is None else dict(caps)
+    """Run `loop doctor --strict-host --json`; declare H6/H9 only when genuinely verified."""
+    eff_caps: dict[str, bool] = dict(_DEFAULT_STRICT_CAPS)
+    if _probe_h6_snapshot_trusted(host_sessions_path):
+        eff_caps["H6"] = True
+    if _probe_h9_terminate_cmd(host_terminate_cmd):
+        eff_caps["H9"] = True
+    if caps is not None:
+        for cap_name, cap_val in caps.items():
+            if cap_val is None:
+                eff_caps.pop(cap_name, None)
+            else:
+                eff_caps[cap_name] = bool(cap_val)
+
+    merged_extra_env = dict(extra_env) if extra_env else {}
+    if host_sessions_path is not None and str(host_sessions_path).strip():
+        merged_extra_env["XXN_LOOP_HOST_SESSIONS"] = str(Path(host_sessions_path).expanduser().resolve())
+    if isinstance(host_terminate_cmd, str) and host_terminate_cmd.strip():
+        merged_extra_env["XXN_LOOP_HOST_TERMINATE_CMD"] = host_terminate_cmd.strip()
+
     argv: list[str] = (["--config", str(config_path)] if config_path is not None else []) + ["doctor", "--strict-host", "--json"]
     for cap_name in sorted(eff_caps):
         argv.extend(["--cap", f"{cap_name}={'true' if eff_caps[cap_name] else 'false'}"])
-    env = _isolated_loop_env(loop_home=Path(loop_home), fake_home=Path(fake_home), extra_env=extra_env)
+    env = _isolated_loop_env(loop_home=Path(loop_home), fake_home=Path(fake_home), extra_env=merged_extra_env)
     proc = _run_subprocess(_loop_cli_cmd(argv), cwd=Path(cwd), env=env)
     report = _parse_json_stdout(proc.stdout) or {"ok": False, "stdout": proc.stdout, "stderr": proc.stderr}
     return {"rc": proc.returncode, "report": report}

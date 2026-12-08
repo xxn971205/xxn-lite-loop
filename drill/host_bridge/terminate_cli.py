@@ -30,6 +30,7 @@ from drill.host_bridge._proc import (  # noqa: E402
     make_timeline_event,
     next_monotonic_iso,
     probe_process_state,
+    resolve_state_max_age_seconds,
     save_bridge_state,
     terminate_pid,
     write_h6_snapshot,
@@ -61,18 +62,37 @@ def run_terminate(
     timeline_path: Path,
     brief_key: str,
     lock_file: Path | None = None,
-    max_age_seconds: int = 3600,
+    max_age_seconds: int | None = None,
     timeout: float = 2.0,
 ) -> int:
-    effective_lock = lock_file or state_file.with_suffix(".lock")
+    resolved_state = Path(state_file).expanduser().resolve()
+    resolved_snapshot = Path(snapshot_path).expanduser().resolve()
+    resolved_timeline = Path(timeline_path).expanduser().resolve()
+    effective_lock = (
+        Path(lock_file).expanduser().resolve()
+        if lock_file is not None
+        else resolved_state.with_suffix(".lock")
+    )
     with file_lock(effective_lock):
-        state = load_bridge_state(state_file)
+        state = load_bridge_state(resolved_state)
+        effective_max_age = resolve_state_max_age_seconds(state, explicit=max_age_seconds)
         entry = state["sessions"].get(brief_key)
+        snapshot_loop_home = (
+            entry.get("loop_home")
+            if isinstance(entry, dict) and isinstance(entry.get("loop_home"), str) and entry.get("loop_home")
+            else (state.get("loop_home") if isinstance(state.get("loop_home"), str) and state.get("loop_home") else None)
+        )
 
         if entry is None or entry.get("state") == "exited":
             # Idempotent: preserve prior exit_reason (e.g. E1 `crashed`) without duplicate timeline lines.
             now_ts = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-            write_h6_snapshot(snapshot_path, state, updated_at=now_ts, max_age_seconds=max_age_seconds)
+            write_h6_snapshot(
+                resolved_snapshot,
+                state,
+                updated_at=now_ts,
+                max_age_seconds=effective_max_age,
+                loop_home=snapshot_loop_home,
+            )
             return 0
 
         pid = int(entry.get("pid", 0))
@@ -84,9 +104,15 @@ def run_terminate(
                 "exited_normally" if exit_code_before == 0 else "crashed"
             )
             entry.update(state="exited", exit_reason=reason, exit_code=exit_code_before, observed_at=ts, pending_exit_reason=None)
-            append_timeline_event(timeline_path, make_timeline_event(entry, state_override="exited"))
-            save_bridge_state(state_file, state)
-            write_h6_snapshot(snapshot_path, state, updated_at=ts, max_age_seconds=max_age_seconds)
+            save_bridge_state(resolved_state, state)
+            write_h6_snapshot(
+                resolved_snapshot,
+                state,
+                updated_at=ts,
+                max_age_seconds=effective_max_age,
+                loop_home=snapshot_loop_home,
+            )
+            append_timeline_event(resolved_timeline, make_timeline_event(entry, state_override="exited"))
             return 0
 
         terminated, exit_code = terminate_pid(pid, timeout=timeout, force=False)
@@ -101,9 +127,15 @@ def run_terminate(
             observed_at=ts,
             pending_exit_reason=None,
         )
-        append_timeline_event(timeline_path, make_timeline_event(entry, state_override="exited"))
-        save_bridge_state(state_file, state)
-        write_h6_snapshot(snapshot_path, state, updated_at=ts, max_age_seconds=max_age_seconds)
+        save_bridge_state(resolved_state, state)
+        write_h6_snapshot(
+            resolved_snapshot,
+            state,
+            updated_at=ts,
+            max_age_seconds=effective_max_age,
+            loop_home=snapshot_loop_home,
+        )
+        append_timeline_event(resolved_timeline, make_timeline_event(entry, state_override="exited"))
         return 0
 
 
@@ -113,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--snapshot", required=True)
     parser.add_argument("--timeline", required=True)
     parser.add_argument("--lock-file", default=None)
-    parser.add_argument("--max-age-seconds", type=int, default=3600)
+    parser.add_argument("--max-age-seconds", type=int, default=None)
     parser.add_argument("--timeout", type=float, default=2.0)
     args = parser.parse_args(argv)
 

@@ -162,13 +162,35 @@ def terminate_pid(pid: int, *, timeout: float = 2.0, force: bool = False) -> tup
 
 def load_bridge_state(state_file: Path) -> dict[str, Any]:
     if not state_file.is_file():
-        return {"v": 1, "last_observed_at": None, "support_sessions": {}, "sessions": {}}
+        return {
+            "v": 1,
+            "loop_home": None,
+            "max_age_seconds": None,
+            "last_observed_at": None,
+            "support_sessions": {},
+            "sessions": {},
+        }
     data = json.loads(state_file.read_text(encoding="utf-8"))
     data.setdefault("v", 1)
+    data.setdefault("loop_home", None)
+    data.setdefault("max_age_seconds", None)
     data.setdefault("last_observed_at", None)
     data.setdefault("support_sessions", {})
     data.setdefault("sessions", {})
     return data
+
+
+def resolve_state_max_age_seconds(
+    state: Mapping[str, Any], *, explicit: int | None = None, default: int = 3600
+) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool) or int(explicit) <= 0:
+            raise ValueError(f"max_age_seconds must be a positive integer, got {explicit!r}")
+        return int(explicit)
+    saved = state.get("max_age_seconds")
+    if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0:
+        return saved
+    return int(default)
 
 
 def save_bridge_state(state_file: Path, state: Mapping[str, Any]) -> None:
@@ -208,9 +230,15 @@ def write_h6_snapshot(
     *,
     updated_at: str,
     max_age_seconds: int = 3600,
+    loop_home: str | None = None,
 ) -> dict[str, Any]:
     sessions: dict[str, dict[str, Any]] = {}
+    state_home = state.get("loop_home")
     for fq_key, raw in sorted(dict(state.get("sessions") or {}).items()):
+        entry_home = raw.get("loop_home")
+        effective_home = entry_home if (isinstance(entry_home, str) and entry_home) else state_home
+        if loop_home is not None and isinstance(effective_home, str) and effective_home and effective_home != loop_home:
+            continue
         sessions[fq_key] = {
             "session_id": str(raw["session_id"]),
             "brief_key": str(raw["brief_key"]),
