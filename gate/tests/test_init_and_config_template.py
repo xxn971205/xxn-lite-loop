@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -29,7 +30,12 @@ from xxn_lite_loop.config_schema import (
 )
 from xxn_lite_loop.config_template import render_config_template
 from xxn_lite_loop.design_validate import check_no_host_call_table
-from xxn_lite_loop.init_wizard import parse_git_remote_url, run_init, scan_repo_context
+from xxn_lite_loop.init_wizard import (
+    parse_git_remote_url,
+    run_init,
+    sanitize_remote_url,
+    scan_repo_context,
+)
 
 
 def _resolve_loop_exe() -> str:
@@ -124,6 +130,10 @@ class TestLoopInitWizard(unittest.TestCase):
             {"forge": "github", "host": "github.com", "scheme": "https", "repo": "xxn971205/xxn-lite-loop"},
         )
         self.assertEqual(
+            parse_git_remote_url("https://corp.ghe.com/team/service.git"),
+            {"forge": "github", "host": "corp.ghe.com", "scheme": "https", "repo": "team/service"},
+        )
+        self.assertEqual(
             parse_git_remote_url("git@github.com:team/service.git"),
             {"forge": "github", "host": "github.com", "scheme": "https", "repo": "team/service"},
         )
@@ -132,10 +142,18 @@ class TestLoopInitWizard(unittest.TestCase):
             {"forge": "gitlab", "host": "gitlab.example.local", "scheme": "http", "repo": "group/sub/svc"},
         )
         self.assertEqual(
+            parse_git_remote_url("https://gitlab.corp.internal:8443/org/api.git"),
+            {"forge": "gitlab", "host": "gitlab.corp.internal:8443", "scheme": "https", "repo": "org/api"},
+        )
+        self.assertEqual(
             parse_git_remote_url("ssh://git@gitlab.corp.internal:2222/org/api"),
-            {"forge": "gitlab", "host": "gitlab.corp.internal", "scheme": "https", "repo": "org/api"},
+            {"forge": "gitlab", "host": "gitlab.corp.internal:2222", "scheme": "https", "repo": "org/api"},
         )
         self.assertIsNone(parse_git_remote_url("not-a-valid-remote"))
+        self.assertEqual(
+            sanitize_remote_url("https://user:ghp_secret123@github.com/team/demo.git"),
+            "https://github.com/team/demo.git",
+        )
 
     def test_init_never_registers_silently_and_dry_run_writes_nothing(self) -> None:
         loop_exe = _resolve_loop_exe()
@@ -329,6 +347,220 @@ class TestLoopInitWizard(unittest.TestCase):
                 cfg = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
                 self.assertEqual(cfg["repos"], ["team/interactive", "team/web"])
                 self.assertTrue(cfg["repos_config"]["team/interactive"]["allow_no_ci"])
+            finally:
+                if prev_home is None:
+                    os.environ.pop("XXN_LOOP_HOME", None)
+                else:
+                    os.environ["XXN_LOOP_HOME"] = prev_home
+
+    def test_r1_security_and_correctness_regressions(self) -> None:
+        loop_exe = _resolve_loop_exe()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            sched_dir = loop_home / "roles" / "调度"
+            sched_dir.mkdir(parents=True)
+            repo_cred = root / "repo-cred"
+            _init_git_repo(repo_cred, remote_url="https://alice:tok_super_secret@github.com/team/sec.git")
+
+            env = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(loop_home),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop("LOOP_CONFIG", None)
+
+            res_sched = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo_cred), "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
+                cwd=str(sched_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res_sched.returncode, 1)
+            self.assertFalse((loop_home / ".loop-config.json").exists())
+
+            res_dry = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo_cred), "--dry-run", "--json"],
+                cwd=str(repo_cred),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            self.assertNotIn("tok_super_secret", res_dry.stdout)
+            self.assertEqual(json.loads(res_dry.stdout)["scan"]["origin_url"], "https://github.com/team/sec.git")
+
+            res_bad_gh = subprocess.run(
+                [loop_exe, "init", "--forge", "github", "--repo", "team/group/project", "--confirm", "--json"],
+                cwd=str(root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res_bad_gh.returncode, 1)
+            self.assertFalse((loop_home / ".loop-config.json").exists())
+
+            repo_gh = root / "repo-gh"
+            repo_gl = root / "repo-gl"
+            _init_git_repo(repo_gh, remote_url="https://github.com/team/gh-app.git")
+            _init_git_repo(repo_gl, remote_url="http://gitlab.corp.local:8443/grp/gl-app.git")
+
+            r1 = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo_gh), "--owner", "alice", "--mode", "single", "--allow-no-ci", "no", "--verify-cmd", r"pytest tests\test_demo.py", "--confirm", "--json"],
+                cwd=str(repo_gh),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r1_repeat = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo_gh), "--owner", "alice", "--mode", "single", "--allow-no-ci", "no", "--verify-cmd", r".\scripts\verify.ps1", "--confirm", "--json"],
+                cwd=str(repo_gh),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r1_repeat.returncode, 0, r1_repeat.stderr)
+            self.assertIn(r".\scripts\verify.ps1", (repo_gh / ".xxn-loop" / "hints.md").read_text(encoding="utf-8"))
+
+            r2_no_owner = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo_gl), "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
+                cwd=str(repo_gl),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r2_no_owner.returncode, 0, r2_no_owner.stderr)
+            cfg2 = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg2["owner"], "alice")
+            self.assertNotIn("owner", cfg2["repos_config"]["grp/gl-app"])
+            self.assertEqual(cfg2["repos_config"]["grp/gl-app"]["host"], "gitlab.corp.local:8443")
+            self.assertEqual(cfg2["repos_config"]["grp/gl-app"]["scheme"], "http")
+
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", "https://gitlab.corp.local:8443/grp/gl-app.git"],
+                cwd=str(repo_gl),
+                check=True,
+            )
+            r2_bob = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo_gl), "--owner", "bob", "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
+                cwd=str(repo_gl),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r2_bob.returncode, 0, r2_bob.stderr)
+            cfg3 = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg3["owner"], "alice")
+            self.assertEqual(cfg3["repos_config"]["grp/gl-app"]["owner"], "bob")
+            self.assertNotIn("scheme", cfg3["repos_config"]["grp/gl-app"])
+
+            repo_bad_hints = root / "repo-bad-hints"
+            _init_git_repo(repo_bad_hints, remote_url="https://github.com/team/bad-hints.git")
+            (repo_bad_hints / ".xxn-loop").write_text("file-blocking-dir\n", encoding="utf-8")
+            r_pre = subprocess.run(
+                [loop_exe, "init", "--repo-dir", str(repo_bad_hints), "--mode", "single", "--allow-no-ci", "no", "--verify-cmd", "pytest", "--confirm", "--json"],
+                cwd=str(repo_bad_hints),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_pre.returncode, 1)
+            cfg_after_pre = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("team/bad-hints", cfg_after_pre["repos"])
+
+    def test_concurrent_interactive_init_rereads_config_under_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            _init_git_repo(repo_a, remote_url="https://github.com/team/a.git")
+            _init_git_repo(repo_b, remote_url="https://github.com/team/b.git")
+
+            prev_home = os.environ.get("XXN_LOOP_HOME")
+            os.environ["XXN_LOOP_HOME"] = str(loop_home)
+            try:
+                step = {"n": 0}
+
+                def _interleaved_input(_prompt: str) -> str:
+                    step["n"] += 1
+                    if step["n"] == 1:
+                        return "single"
+                    if step["n"] == 2:
+                        return "n"
+                    if step["n"] == 3:
+                        rc_b, _ = run_init(
+                            repo_dir=repo_b,
+                            mode="single",
+                            allow_no_ci="no",
+                            verify_cmd="",
+                            confirm=True,
+                            interactive=False,
+                        )
+                        self.assertEqual(rc_b, 0)
+                        return ""
+                    return "y"
+
+                rc_a, _ = run_init(repo_dir=repo_a, interactive=True, input_fn=_interleaved_input)
+                self.assertEqual(rc_a, 0)
+                cfg = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg["repos"], ["team/b", "team/a"])
+            finally:
+                if prev_home is None:
+                    os.environ.pop("XXN_LOOP_HOME", None)
+                else:
+                    os.environ["XXN_LOOP_HOME"] = prev_home
+
+    def test_stage_b_partial_write_failure_returns_rc4_with_recovery_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            repo_dir = root / "repo-partial"
+            _init_git_repo(repo_dir, remote_url="https://github.com/team/partial.git")
+
+            prev_home = os.environ.get("XXN_LOOP_HOME")
+            os.environ["XXN_LOOP_HOME"] = str(loop_home)
+            try:
+                with mock.patch("xxn_lite_loop.init_wizard._upsert_verify_hint", side_effect=OSError("No space left")):
+                    rc, payload = run_init(
+                        repo_dir=repo_dir,
+                        mode="single",
+                        allow_no_ci="no",
+                        verify_cmd="pytest",
+                        confirm=True,
+                        interactive=False,
+                    )
+                self.assertEqual(rc, 4)
+                self.assertEqual(payload["exit_code"], 4)
+                self.assertIn("recovery", payload)
+                self.assertIn(str((loop_home / ".loop-config.json").resolve()), [str(Path(p).resolve()) for p in payload["wrote_files"]])
             finally:
                 if prev_home is None:
                     os.environ.pop("XXN_LOOP_HOME", None)

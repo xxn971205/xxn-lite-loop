@@ -6,11 +6,15 @@
 
 前置条件：Git、已登录的 `gh`（或 `glab`），以及 `uv`（不依赖系统 `python3`）。
 
-```bash
-# macOS
-bash install.sh
+macOS：
 
-# Windows (PowerShell)
+```bash
+bash install.sh
+```
+
+Windows（PowerShell）：
+
+```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
@@ -21,17 +25,21 @@ loop --help
 loop doctor
 ```
 
-预期结果：`loop doctor` 返回 `"ok": true`，显示 `methods.common_source` 为 `"默认"`（指向随包 `methods/common.md`），并输出打包的 `loop-guard.sh` / `loop-guard.ps1` 路径。
+预期结果：`loop doctor` 返回 `"ok": true`，其 `checks` 数组中 `name == "methods"` 的检查项显示 `common_source` 为 `"默认"`（指向随包 `methods/common.md`），并输出打包的 `loop-guard.sh` / `loop-guard.ps1` 路径。
 
 ## 2. 使用隔离目录安全体验（可选）
 
 如果希望体验过程与日常目录完全隔离，可设置 `XXN_LOOP_HOME`：
 
-```bash
-# macOS / Linux
-export XXN_LOOP_HOME="$(mktemp -d /tmp/xxn-loop-try.XXXXXX)"
+macOS / Linux：
 
-# Windows (PowerShell)
+```bash
+export XXN_LOOP_HOME="$(mktemp -d /tmp/xxn-loop-try.XXXXXX)"
+```
+
+Windows（PowerShell）：
+
+```powershell
 $env:XXN_LOOP_HOME = Join-Path $env:TEMP "xxn-loop-try"
 ```
 

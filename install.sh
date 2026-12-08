@@ -23,16 +23,26 @@ usage() {
 EOF
 }
 
+require_value() {
+  local flag="$1"
+  local val="${2:-}"
+  if [ -z "$val" ] || [[ "$val" == -* ]]; then
+    echo "ERROR: ${flag} 缺少参数值" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
     --with-helper-skills) WITH_HELPER_SKILLS=1; shift ;;
     --skip-tool-install) SKIP_TOOL_INSTALL=1; shift ;;
     --target)
-      if [ $# -lt 2 ]; then echo "ERROR: --target 缺少参数" >&2; exit 2; fi
+      require_value "--target" "${2:-}"
       CUSTOM_TARGET="$2"; shift 2 ;;
     --wheel)
-      if [ $# -lt 2 ]; then echo "ERROR: --wheel 缺少参数" >&2; exit 2; fi
+      require_value "--wheel" "${2:-}"
       WHEEL_PATH="$2"; shift 2 ;;
     -h|--help)
       usage
@@ -79,8 +89,8 @@ install_main_skill() {
   local root_dir="$1"
   local dest="$root_dir/$SKILL_NAME"
 
-  if [ -e "$dest" ] && [ "$SCRIPT_DIR" -ef "$dest" ]; then
-    echo "[skip] 目标目录与源码仓库相同，跳过写操作: $dest"
+  if ([ -e "$dest" ] && [ "$SCRIPT_DIR" -ef "$dest" ]) || [ -e "$dest/.git" ]; then
+    echo "[skip] 目标目录与源码仓库相同或为 Git 检出，跳过写操作: $dest"
     return 0
   fi
 
@@ -116,13 +126,16 @@ install_loop_help_skill() {
   if [ ! -f "$src/SKILL.md" ]; then
     return 0
   fi
+  if [ -e "$dest/.git" ]; then
+    echo "[skip] 目标目录为 Git 检出，跳过写操作: $dest"
+    return 0
+  fi
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] 将注册默认向导技能 loop-help -> $dest"
     return 0
   fi
-  rm -rf "$dest"
-  mkdir -p "$root_dir"
-  cp -R "$src" "$dest"
+  mkdir -p "$dest"
+  cp "$src/SKILL.md" "$dest/SKILL.md"
   echo "✅ 已注册 loop-help -> $dest"
 }
 
@@ -160,12 +173,29 @@ check_legacy_guard_hook_conflicts() {
     "$HOME/.claude/settings.json"
     "$HOME/.claude/settings.local.json"
     "$HOME/.codex/hooks.json"
+    "$HOME/.gemini/config/hooks.json"
     "$HOME/.agents/hooks.json"
     "$loop_home/hooks.json"
+    "$PWD/.claude/settings.json"
+    "$PWD/.codex/hooks.json"
+    "$PWD/.agents/hooks.json"
   )
+  local agy_base="$HOME/.t3/userdata/providers/antigravity"
+  if [ -d "$agy_base" ]; then
+    for inst in "$agy_base"/*; do
+      [ -d "$inst/config" ] || continue
+      candidates+=("$inst/config/hooks.json")
+    done
+  fi
   local found=0
+  local seen=""
   for cfg in "${candidates[@]}"; do
-    if [ -f "$cfg" ] && grep -Fq "guard-command.mjs" "$cfg" 2>/dev/null; then
+    [ -f "$cfg" ] || continue
+    case "$seen" in
+      *"|$cfg|"*) continue ;;
+    esac
+    seen="${seen}|${cfg}|"
+    if grep -Fq "guard-command.mjs" "$cfg" 2>/dev/null; then
       echo "WARNING: 检测到旧版 v2 守门 Hook 引用 (guard-command.mjs): $cfg" >&2
       found=1
     fi

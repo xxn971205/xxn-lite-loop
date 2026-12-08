@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import re
 from typing import Any
@@ -20,7 +21,7 @@ from .config_schema import (
 )
 from .schema import ValidationError
 
-__all__ = ["render_config_template"]
+__all__ = ["cmd_config_template", "render_config_template"]
 
 
 def _yaml_scalar(value: Any) -> str:
@@ -139,3 +140,14 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_config_template(args: argparse.Namespace) -> int:
+    scope = str(getattr(args, "scope", "personal"))
+    as_json = bool(getattr(args, "json", False))
+    content = render_config_template(scope)
+    if as_json:
+        print(json.dumps({"ok": True, "action": "template", "scope": scope, "content": content}, ensure_ascii=False, indent=2))
+    else:
+        print(content, end="")
+    return 0

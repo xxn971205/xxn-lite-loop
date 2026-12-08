@@ -154,6 +154,73 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertTrue((REPO_ROOT / "scripts" / "loopctl.mjs").is_file())
             self.assertTrue((REPO_ROOT / "references" / "lifecycle.md").is_file())
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh safety regressions run on macOS/Linux")
+    def test_install_sh_guards_other_git_checkouts_missing_flag_values_custom_loop_help_and_all_hook_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            other_skills_root = root / "other-skills"
+            other_checkout = other_skills_root / "xxn-lite-loop"
+            (other_checkout / ".git").mkdir(parents=True)
+            (other_checkout / "scripts").mkdir(parents=True)
+            preserved = other_checkout / "scripts" / "preserved.mjs"
+            preserved.write_text("// must survive\n", encoding="utf-8")
+
+            custom_help_dir = other_skills_root / "loop-help"
+            custom_help_dir.mkdir(parents=True)
+            custom_note = custom_help_dir / "custom-user-note.md"
+            custom_note.write_text("KEEP_ME\n", encoding="utf-8")
+
+            gemini_hooks = fake_home / ".gemini" / "config" / "hooks.json"
+            gemini_hooks.parent.mkdir(parents=True)
+            gemini_hooks.write_text('{"cmd":"guard-command.mjs"}\n', encoding="utf-8")
+            t3_hooks = fake_home / ".t3" / "userdata" / "providers" / "antigravity" / "inst1" / "config" / "hooks.json"
+            t3_hooks.parent.mkdir(parents=True)
+            t3_hooks.write_text('{"cmd":"guard-command.mjs"}\n', encoding="utf-8")
+
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            uv_marker = root / "uv-called"
+            fake_uv = fake_bin / "uv"
+            fake_uv.write_text(f"#!/usr/bin/env bash\ntouch {str(uv_marker)!r}\nexit 0\n", encoding="utf-8")
+            fake_uv.chmod(0o755)
+
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            }
+
+            bad_flag = subprocess.run(
+                ["bash", str(REPO_ROOT / "install.sh"), "--target", "--dry-run"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(bad_flag.returncode, 2)
+            self.assertFalse(uv_marker.exists(), "Missing --target value must fail before invoking uv")
+
+            res = subprocess.run(
+                ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install", "--target", str(other_skills_root)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(preserved.is_file(), "Other git checkout v2 file must NOT be deleted")
+            self.assertTrue(custom_note.is_file(), "Custom user file inside loop-help must survive upgrade")
+            self.assertTrue((custom_help_dir / "SKILL.md").is_file())
+            self.assertIn(str(gemini_hooks), res.stderr)
+            self.assertIn(str(t3_hooks), res.stderr)
+
     @unittest.skipUnless(os.name == "nt", "Windows install.ps1 end-to-end test runs on Windows")
     def test_install_ps1_dry_run_upgrade_cleanup_helper_skills_and_hook_warning(self) -> None:
         shell_exe = shutil.which("pwsh") or shutil.which("powershell")

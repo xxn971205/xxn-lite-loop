@@ -10,55 +10,62 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
-from .doctor import run_doctor
+from .doctor import check_write_host_yaml_permission, run_doctor
+from .forge_factory import parse_git_remote_url as _parse_factory_remote_url
+from .forge_http import validate_repo_slug
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
+from .write_log import file_lock
 
 __all__ = [
     "cmd_init",
     "parse_git_remote_url",
     "run_init",
+    "sanitize_remote_url",
     "scan_repo_context",
 ]
 
-_SCP_REMOTE_RE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[A-Za-z0-9._-]+):(?P<path>[^\s]+)$")
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+$")
 _ROLE_SUBDIRS: tuple[str, ...] = ("搭档", "调度", "巡检")
 _VERIFY_BEGIN = "<!-- loop-init:verify-begin -->"
 _VERIFY_END = "<!-- loop-init:verify-end -->"
 
 
-def parse_git_remote_url(raw_url: str) -> dict[str, str] | None:
-    """Parse HTTPS/HTTP/SSH git remote URL into forge kind, host, scheme, and repo slug."""
-    url = raw_url.strip()
-    if not url:
+def sanitize_remote_url(raw_url: str | None) -> str | None:
+    """Strip any embedded credentials from a git remote URL before display or JSON output."""
+    if not raw_url:
         return None
-    host = ""
-    path = ""
-    scheme = "https"
-
-    if "://" in url:
-        parsed = urlparse(url)
+    text = raw_url.strip()
+    if not text:
+        return None
+    if "://" in text:
+        parsed = urlparse(text)
+        if parsed.username is None and parsed.password is None:
+            return text
         host = parsed.hostname or ""
-        path = parsed.path or ""
-        if parsed.scheme in {"http", "https"}:
-            scheme = parsed.scheme
-    else:
-        m = _SCP_REMOTE_RE.match(url)
-        if not m:
-            return None
-        host = m.group("host")
-        path = m.group("path")
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+    if "@" in text and ":" in text:
+        user_part, rest = text.split("@", 1)
+        if ":" in user_part:
+            return rest
+    return text
 
-    repo = path.strip().lstrip("/").rstrip("/")
-    if repo.endswith(".git"):
-        repo = repo[:-4]
-    if not host or not _REPO_SLUG_RE.fullmatch(repo):
+
+def parse_git_remote_url(raw_url: str) -> dict[str, str | None] | None:
+    """Parse HTTPS/HTTP/SSH/SCP git remote URL via forge_factory's canonical parser."""
+    info = _parse_factory_remote_url(raw_url)
+    if info is None:
         return None
-    forge = "github" if "github" in host.lower() else "gitlab"
-    return {"forge": forge, "host": host, "scheme": scheme, "repo": repo}
+    return {
+        "forge": info.forge,
+        "host": info.host,
+        "scheme": info.scheme,
+        "repo": info.repo,
+    }
 
 
 def _run_git(repo_dir: Path, args: Sequence[str]) -> str | None:
@@ -99,8 +106,8 @@ def scan_repo_context(repo_dir: Path) -> dict[str, Any]:
         }
 
     root = Path(top).resolve()
-    origin_url = _run_git(root, ["remote", "get-url", "origin"])
-    parsed = parse_git_remote_url(origin_url) if origin_url else None
+    origin_raw = _run_git(root, ["remote", "get-url", "origin"])
+    parsed = parse_git_remote_url(origin_raw) if origin_raw else None
 
     default_branch = None
     sym = _run_git(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
@@ -124,7 +131,7 @@ def scan_repo_context(repo_dir: Path) -> dict[str, Any]:
     return {
         "is_git_repo": True,
         "repo_root": str(root),
-        "origin_url": origin_url,
+        "origin_url": sanitize_remote_url(origin_raw),
         "forge": parsed["forge"] if parsed else None,
         "host": parsed["host"] if parsed else None,
         "scheme": parsed["scheme"] if parsed else "https",
@@ -165,12 +172,25 @@ def _upsert_verify_hint(hints_path: Path, verify_cmd: str) -> bool:
     existing = hints_path.read_text(encoding="utf-8") if hints_path.is_file() else ""
     pattern = re.compile(rf"{re.escape(_VERIFY_BEGIN)}.*?{re.escape(_VERIFY_END)}", re.DOTALL)
     if pattern.search(existing):
-        updated = pattern.sub(block, existing, count=1)
+        updated = pattern.sub(lambda _m: block, existing, count=1)
     elif existing.strip():
         updated = existing.rstrip() + "\n\n" + block + "\n"
     else:
         updated = "# 仓库提示词（hints.md）\n\n" + block + "\n"
     return _write_text_atomically_if_changed(hints_path, updated)
+
+
+def _load_existing_config(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValidationError(f"配置文件 {path} 根节点必须是 JSON 对象")
+    return loaded
+
+
+def _normalize_host(host: str | None) -> str:
+    return (host or "").strip().lower()
 
 
 def _merge_loop_config(
@@ -181,13 +201,12 @@ def _merge_loop_config(
     forge: str,
     host: str,
     scheme: str,
-    owner: str | None,
+    explicit_owner: str | None,
     allow_no_ci: bool,
     repo_root: str | None,
 ) -> dict[str, Any]:
     merged: dict[str, Any] = dict(existing)
-    if owner:
-        merged["owner"] = owner
+    had_top_config = bool(merged.get("repos") or merged.get("repos_config") or merged.get("owner"))
     merged.setdefault("forge", forge)
     merged.setdefault("host", host)
 
@@ -201,15 +220,25 @@ def _merge_loop_config(
         if isinstance(raw_rcfg, Mapping)
         else {}
     )
+
+    is_main_repo = bool(all_repos and all_repos[0] == repo)
+    same_top_platform_host = (
+        str(merged.get("forge") or "").strip().lower() == forge
+        and _normalize_host(str(merged.get("host") or "")) == _normalize_host(host)
+    )
+    if explicit_owner:
+        if (not had_top_config) or (not merged.get("owner") and same_top_platform_host) or (is_main_repo and len(all_repos) == 1):
+            merged["owner"] = explicit_owner
+
     entry = dict(repos_cfg.get(repo, {}))
     entry["forge"] = forge
     entry["host"] = host
     if scheme == "http":
         entry["scheme"] = "http"
-    elif "scheme" in entry and entry["scheme"] == "https":
+    else:
         entry.pop("scheme", None)
-    if owner:
-        entry.setdefault("owner", owner)
+    if explicit_owner:
+        entry["owner"] = explicit_owner
     entry["allow_no_ci"] = bool(allow_no_ci)
     if repo_root:
         entry["local_path"] = repo_root
@@ -218,7 +247,12 @@ def _merge_loop_config(
     for extra in extra_repos:
         extra_clean = extra.strip()
         if extra_clean and extra_clean not in repos_cfg:
-            repos_cfg[extra_clean] = {"forge": forge, "host": host, "allow_no_ci": False}
+            extra_entry: dict[str, Any] = {"forge": forge, "host": host, "allow_no_ci": False}
+            if scheme == "http":
+                extra_entry["scheme"] = "http"
+            if explicit_owner:
+                extra_entry["owner"] = explicit_owner
+            repos_cfg[extra_clean] = extra_entry
 
     merged["repos_config"] = repos_cfg
     return merged
@@ -277,6 +311,29 @@ def _prompt_three_questions(
     return resolved_mode, resolved_extras, resolved_allow_no_ci, resolved_verify
 
 
+def _partial_failure_payload(
+    *,
+    error: str,
+    wrote_files: Sequence[str],
+    loop_home: str,
+    config_path: str,
+) -> dict[str, Any]:
+    recovery = (
+        f"请先检查已写入文件 ({', '.join(wrote_files)}) 并修复异常路径后，重新执行 `loop init --confirm` 或 `loop config check` 完成收敛。"
+    )
+    return {
+        "ok": False,
+        "status": "部分提交失败",
+        "exit_code": 4,
+        "stage": "B",
+        "error": error,
+        "recovery": recovery,
+        "loop_home": loop_home,
+        "config_path": config_path,
+        "wrote_files": list(wrote_files),
+    }
+
+
 def run_init(
     *,
     repo_dir: Path | None = None,
@@ -310,22 +367,27 @@ def run_init(
     scan = None if env_only else scan_repo_context(target_repo_dir)
 
     repo_slug = (repo_override or (scan["repo"] if scan else None) or "").strip() or None
-    forge_kind = (forge_override or (scan["forge"] if scan else None) or "github").strip().lower()
+    raw_forge = forge_override or (scan["forge"] if scan else None)
+    if not raw_forge:
+        if host_override and "github" in host_override.lower():
+            raw_forge = "github"
+        elif host_override:
+            raw_forge = "gitlab"
+        else:
+            raw_forge = "github"
+    forge_kind = raw_forge.strip().lower()
     if forge_kind not in {"github", "gitlab"}:
         raise ValidationError(f"--forge 仅支持 github 或 gitlab，收到: {forge_kind!r}")
-    host_name = (host_override or (scan["host"] if scan else None) or ("github.com" if forge_kind == "github" else "gitlab.com")).strip()
-    scheme = scan["scheme"] if scan else "https"
-
-    existing_cfg: dict[str, Any] = {}
-    if target_cfg_path.is_file():
-        loaded = json.loads(target_cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(loaded, dict):
-            raise ValidationError(f"配置文件 {target_cfg_path} 根节点必须是 JSON 对象")
-        existing_cfg = loaded
+    host_name = (
+        host_override
+        or (scan["host"] if scan else None)
+        or ("github.com" if forge_kind == "github" else "gitlab.com")
+    ).strip()
+    scheme = (scan["scheme"] if scan else "https") or "https"
+    explicit_owner = owner_override.strip() if isinstance(owner_override, str) and owner_override.strip() else None
 
     if not env_only and repo_slug:
-        if not _REPO_SLUG_RE.fullmatch(repo_slug):
-            raise ValidationError(f"仓库名格式非法: {repo_slug!r}（应为 owner/repo 或 group/sub/repo）")
+        validate_repo_slug(forge_kind, repo_slug)
 
     resolved_mode = mode or "single"
     resolved_extras = [r.strip() for r in extra_repos if r.strip()]
@@ -353,29 +415,32 @@ def run_init(
                 confirm = _parse_yes_no(input_fn("确认写入以上配置？[y/N]: "), default=False)
 
     for extra in resolved_extras:
-        if not _REPO_SLUG_RE.fullmatch(extra):
-            raise ValidationError(f"附加仓库名格式非法: {extra!r}")
+        validate_repo_slug(forge_kind, extra)
 
     will_write_repo = bool((not env_only) and repo_slug)
-    planned_config = (
-        _merge_loop_config(
-            existing_cfg,
+    hints_target = (
+        (Path(scan["repo_root"]) / ".xxn-loop" / "hints.md")
+        if (will_write_repo and scan and scan["is_git_repo"] and resolved_verify)
+        else None
+    )
+
+    def _build_planned(current_cfg: Mapping[str, Any]) -> dict[str, Any] | None:
+        if not (will_write_repo and repo_slug is not None):
+            return None
+        return _merge_loop_config(
+            current_cfg,
             repo=repo_slug,
             extra_repos=resolved_extras if resolved_mode == "multi" else (),
             forge=forge_kind,
             host=host_name,
             scheme=scheme,
-            owner=owner_override.strip() if isinstance(owner_override, str) and owner_override.strip() else existing_cfg.get("owner"),
+            explicit_owner=explicit_owner,
             allow_no_ci=resolved_allow_no_ci,
             repo_root=scan["repo_root"] if (scan and scan["is_git_repo"]) else None,
         )
-        if will_write_repo and repo_slug is not None
-        else None
-    )
-
-    hints_target = (Path(scan["repo_root"]) / ".xxn-loop" / "hints.md") if (will_write_repo and scan and scan["is_git_repo"] and resolved_verify) else None
 
     if dry_run:
+        preview_cfg = _build_planned(_load_existing_config(target_cfg_path))
         doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
         return 0, {
             "ok": True,
@@ -390,7 +455,7 @@ def run_init(
                 "allow_no_ci": resolved_allow_no_ci,
                 "verify_cmd": resolved_verify,
             },
-            "planned_config": planned_config,
+            "planned_config": preview_cfg,
             "hints_target": str(hints_target) if hints_target else None,
             "doctor_ok": doc_rc == 0,
             "doctor": doc_report,
@@ -398,6 +463,7 @@ def run_init(
         }
 
     if not confirm:
+        preview_cfg = _build_planned(_load_existing_config(target_cfg_path))
         doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
         return 1, {
             "ok": False,
@@ -413,28 +479,53 @@ def run_init(
                 "allow_no_ci": resolved_allow_no_ci,
                 "verify_cmd": resolved_verify,
             },
-            "planned_config": planned_config,
+            "planned_config": preview_cfg,
             "doctor_ok": doc_rc == 0,
             "wrote_files": [],
         }
+
+    check_write_host_yaml_permission(cwd=os.getcwd())
+
+    if hints_target is not None:
+        dot_loop_dir = hints_target.parent
+        if dot_loop_dir.exists() and not dot_loop_dir.is_dir():
+            raise ValidationError(f"仓库提示目录路径不是目录，无法写入 hints.md: {dot_loop_dir}")
+        if hints_target.exists() and hints_target.is_dir():
+            raise ValidationError(f"提示文件路径是目录，无法写入: {hints_target}")
 
     wrote_files: list[str] = []
     home_path.mkdir(parents=True, exist_ok=True)
     for role_dir in _ROLE_SUBDIRS:
         (home_path / "roles" / role_dir).mkdir(parents=True, exist_ok=True)
 
-    if planned_config is not None:
-        rendered_json = json.dumps(planned_config, ensure_ascii=False, indent=2) + "\n"
-        if _write_text_atomically_if_changed(target_cfg_path, rendered_json):
-            wrote_files.append(str(target_cfg_path))
+    lock_path = target_cfg_path.parent / f".{target_cfg_path.name}.lock"
+    planned_config: dict[str, Any] | None = None
+    try:
+        if will_write_repo:
+            with file_lock(lock_path, timeout_seconds=10.0):
+                fresh_cfg = _load_existing_config(target_cfg_path)
+                planned_config = _build_planned(fresh_cfg)
+                if planned_config is not None:
+                    rendered_json = json.dumps(planned_config, ensure_ascii=False, indent=2) + "\n"
+                    if _write_text_atomically_if_changed(target_cfg_path, rendered_json):
+                        wrote_files.append(str(target_cfg_path))
 
-    if hints_target is not None and resolved_verify:
-        if _upsert_verify_hint(hints_target, resolved_verify):
-            wrote_files.append(str(hints_target))
+        if hints_target is not None and resolved_verify:
+            if _upsert_verify_hint(hints_target, resolved_verify):
+                wrote_files.append(str(hints_target))
 
-    doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=True)
-    if doc_report.get("host_yaml_written") and doc_report.get("host_yaml_path"):
-        wrote_files.append(str(doc_report["host_yaml_path"]))
+        doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=True)
+        if doc_report.get("host_yaml_written") and doc_report.get("host_yaml_path"):
+            wrote_files.append(str(doc_report["host_yaml_path"]))
+    except (OSError, ValidationError, ValueError, TimeoutError) as exc:
+        if wrote_files:
+            return 4, _partial_failure_payload(
+                error=str(exc),
+                wrote_files=wrote_files,
+                loop_home=str(home_path),
+                config_path=str(target_cfg_path),
+            )
+        raise
 
     return (0 if doc_rc == 0 else 1), {
         "ok": doc_rc == 0,
@@ -458,6 +549,8 @@ def run_init(
 
 
 def _format_init_text(payload: Mapping[str, Any]) -> str:
+    if payload.get("exit_code") == 4:
+        return f"Loop 初始化部分失败 (rc=4)：{payload.get('error')}\n恢复建议：{payload.get('recovery')}"
     lines: list[str] = [
         f"Loop 初始化{'预览（--dry-run）' if payload.get('dry_run') else '结果'}：{'通过' if payload.get('ok') else '未写入/待处理'}",
         f"Loop 根目录：{payload.get('loop_home')}",
@@ -504,6 +597,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         config_explicit=config_explicit,
         interactive=(False if getattr(args, "json", False) else None),
     )
+    if rc == 4:
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        print(f"ERROR: {payload['error']}", file=sys.stderr)
+        print(payload_json, file=sys.stderr)
+        print(payload_json)
+        return 4
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:

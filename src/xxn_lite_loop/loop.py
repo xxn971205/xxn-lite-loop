@@ -349,6 +349,10 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
 
         return cmd_doctor(args)
     if args.cmd == "config":
+        if getattr(args, "action", None) == "template":
+            from .config_template import cmd_config_template
+
+            return cmd_config_template(args)
         from .config_layers import cmd_config
 
         return cmd_config(args)

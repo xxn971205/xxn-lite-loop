@@ -73,7 +73,7 @@ function Test-SamePath([string]$PathA, [string]$PathB) {
 function Install-MainSkill([string]$RootDir) {
     $Dest = Join-Path $RootDir $SkillName
     if ((Test-SamePath $ResolvedScriptDir $Dest) -or (Test-Path -LiteralPath (Join-Path $Dest ".git"))) {
-        Write-Output "[skip] 目标目录与源码仓库相同或为 Git 仓，跳过写操作: $Dest"
+        Write-Output "[skip] 目标目录与源码仓库相同或为 Git 检出，跳过写操作: $Dest"
         return
     }
 
@@ -112,15 +112,16 @@ function Install-LoopHelpSkill([string]$RootDir) {
         return
     }
     $Dest = Join-Path $RootDir "loop-help"
+    if (Test-Path -LiteralPath (Join-Path $Dest ".git")) {
+        Write-Output "[skip] 目标目录为 Git 检出，跳过写操作: $Dest"
+        return
+    }
     if ($DryRun) {
         Write-Output "[dry-run] 将注册默认向导技能 loop-help -> $Dest"
         return
     }
-    New-Item -ItemType Directory -Path $RootDir -Force | Out-Null
-    if (Test-Path -LiteralPath $Dest) {
-        Remove-Item -LiteralPath $Dest -Recurse -Force
-    }
-    Copy-Item -LiteralPath $Src -Destination $Dest -Recurse -Force
+    New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+    Copy-Item -LiteralPath $SrcSkill -Destination (Join-Path $Dest "SKILL.md") -Force
     Write-Output "已注册 loop-help -> $Dest"
 }
 
@@ -152,21 +153,45 @@ function Install-HelperSkills([string]$RootDir) {
 
 function Test-LegacyGuardHookConflicts {
     $LoopHome = if ($env:XXN_LOOP_HOME) { $env:XXN_LOOP_HOME } else { Join-Path $HomeDir ".xxn-loop" }
-    $Candidates = @(
+    $CwdDir = (Get-Location).Path
+    $Candidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($P in @(
         (Join-Path $HomeDir ".claude\settings.json"),
         (Join-Path $HomeDir ".claude\settings.local.json"),
         (Join-Path $HomeDir ".codex\hooks.json"),
+        (Join-Path $HomeDir ".gemini\config\hooks.json"),
         (Join-Path $HomeDir ".agents\hooks.json"),
-        (Join-Path $LoopHome "hooks.json")
-    )
+        (Join-Path $LoopHome "hooks.json"),
+        (Join-Path $CwdDir ".claude\settings.json"),
+        (Join-Path $CwdDir ".codex\hooks.json"),
+        (Join-Path $CwdDir ".agents\hooks.json")
+    )) {
+        $Candidates.Add($P)
+    }
+    $AgyBase = Join-Path $HomeDir ".t3\userdata\providers\antigravity"
+    if (Test-Path -LiteralPath $AgyBase -PathType Container) {
+        foreach ($Inst in Get-ChildItem -LiteralPath $AgyBase -Directory -ErrorAction SilentlyContinue) {
+            $CfgDir = Join-Path $Inst.FullName "config"
+            if (Test-Path -LiteralPath $CfgDir -PathType Container) {
+                $Candidates.Add((Join-Path $CfgDir "hooks.json"))
+            }
+        }
+    }
+    $Seen = @{}
     $Found = $false
     foreach ($Cfg in $Candidates) {
-        if (Test-Path -LiteralPath $Cfg -PathType Leaf) {
-            $Text = Get-Content -LiteralPath $Cfg -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-            if ($Text -and $Text.Contains("guard-command.mjs")) {
-                [Console]::Error.WriteLine("WARNING: 检测到旧版 v2 守门 Hook 引用 (guard-command.mjs): $Cfg")
-                $Found = $true
-            }
+        if (-not (Test-Path -LiteralPath $Cfg -PathType Leaf)) {
+            continue
+        }
+        $Key = (Resolve-Path -LiteralPath $Cfg).Path.ToLowerInvariant()
+        if ($Seen.ContainsKey($Key)) {
+            continue
+        }
+        $Seen[$Key] = $true
+        $Text = Get-Content -LiteralPath $Cfg -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($Text -and $Text.Contains("guard-command.mjs")) {
+            [Console]::Error.WriteLine("WARNING: 检测到旧版 v2 守门 Hook 引用 (guard-command.mjs): $Cfg")
+            $Found = $true
         }
     }
     if ($Found) {
