@@ -815,7 +815,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         from .config_template import render_config_template
 
         scope = str(getattr(args, "scope", "personal"))
-        content = render_config_template(scope)  # type: ignore[arg-type]
+        content = render_config_template(scope)
         if as_json:
             print(json.dumps({"ok": True, "action": "template", "scope": scope, "content": content}, ensure_ascii=False, indent=2))
         else:

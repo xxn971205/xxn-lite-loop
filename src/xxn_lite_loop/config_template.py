@@ -1,10 +1,8 @@
-"""Schema-derived Chinese-commented configuration template generator."""
-
 from __future__ import annotations
 
 import json
 import re
-from typing import Any, Literal
+from typing import Any
 
 from .config_schema import (
     CONCURRENCY_FIELDS,
@@ -39,7 +37,7 @@ def _yaml_scalar(value: Any) -> str:
     return text
 
 
-def render_config_template(scope: Literal["personal", "repo", "json"] = "personal") -> str:
+def render_config_template(scope: str = "personal") -> str:
     """Render a Chinese-commented config template derived directly from `config_schema.py`."""
     if scope not in {"personal", "repo", "json"}:
         raise ValidationError(f"不支持的模板范围: {scope!r}（可选 personal | repo | json）")

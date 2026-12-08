@@ -112,7 +112,6 @@ jobs:
             chmod +x "${BLOCK_BIN}/${pycmd}"
           done
 
-          # Pre-seed legacy v2 installed skill copies + guard-command.mjs hook ref to test upgrade cleanup
           for sroot in "${FAKE_HOME}/.agents/skills" "${FAKE_HOME}/.claude/skills"; do
             for sub in references scripts hooks; do
               mkdir -p "${sroot}/xxn-lite-loop/${sub}"

@@ -1,5 +1,3 @@
-"""Interactive and non-interactive `loop init` wizard."""
-
 from __future__ import annotations
 
 import argparse
@@ -137,8 +135,7 @@ def scan_repo_context(repo_dir: Path) -> dict[str, Any]:
     }
 
 
-def _atomic_write_text(path: Path, text: str) -> bool:
-    """Write UTF-8 text atomically if content changed. Returns True when disk content changed."""
+def _write_text_atomically_if_changed(path: Path, text: str) -> bool:
     if path.is_file():
         try:
             if path.read_text(encoding="utf-8") == text:
@@ -173,7 +170,7 @@ def _upsert_verify_hint(hints_path: Path, verify_cmd: str) -> bool:
         updated = existing.rstrip() + "\n\n" + block + "\n"
     else:
         updated = "# 仓库提示词（hints.md）\n\n" + block + "\n"
-    return _atomic_write_text(hints_path, updated)
+    return _write_text_atomically_if_changed(hints_path, updated)
 
 
 def _merge_loop_config(
@@ -428,7 +425,7 @@ def run_init(
 
     if planned_config is not None:
         rendered_json = json.dumps(planned_config, ensure_ascii=False, indent=2) + "\n"
-        if _atomic_write_text(target_cfg_path, rendered_json):
+        if _write_text_atomically_if_changed(target_cfg_path, rendered_json):
             wrote_files.append(str(target_cfg_path))
 
     if hints_target is not None and resolved_verify:
@@ -485,7 +482,6 @@ def _format_init_text(payload: Mapping[str, Any]) -> str:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    """CLI handler for `loop init`."""
     env_cfg = (os.environ.get("LOOP_CONFIG") or "").strip()
     explicit_flag = bool(getattr(args, "_config_explicit", False))
     config_explicit = explicit_flag or bool(env_cfg)
