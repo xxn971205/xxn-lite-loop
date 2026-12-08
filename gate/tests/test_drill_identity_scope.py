@@ -16,6 +16,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from xxn_lite_loop import paths as paths_mod  # noqa: E402
+from xxn_lite_loop.forge_factory import MultiRepoForge  # noqa: E402
 from xxn_lite_loop.schema import ValidationError, parse_comment_record  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -103,6 +104,7 @@ class TestDrillIdentityScope(unittest.TestCase):
         loop_home: Path,
         wl: JsonlWriteLogStore,
         drill_scope: str | None = None,
+        session_root: str | None = None,
         config: dict[str, object] | None = None,
         allow_auto_pref: bool = False,
         confirm_key: str = "confirm:开干:1",
@@ -110,8 +112,11 @@ class TestDrillIdentityScope(unittest.TestCase):
         env_updates = {"XXN_LOOP_HOME": str(loop_home)}
         if drill_scope is not None:
             env_updates["XXN_LOOP_DRILL_SCOPE"] = drill_scope
+        if session_root is not None:
+            env_updates["XXN_LOOP_SESSION_ROOT"] = session_root
         with mock.patch.dict(os.environ, env_updates, clear=False):
-            os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+            if session_root is None:
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
             if drill_scope is None:
                 os.environ.pop("XXN_LOOP_DRILL_SCOPE", None)
             return record_entry(
@@ -150,14 +155,22 @@ class TestDrillIdentityScope(unittest.TestCase):
         assert persisted is not None
         self.assertEqual(persisted["by"], "模拟用户")
 
-        # Case-insensitive repo normalization and leading-zero issue number match
-        env = {
+        # Exact-case repo matching with leading-zero issue number normalization; different repo casing fails closed
+        env_exact = {
+            "XXN_LOOP_HOME": str(self.drill_home),
+            "XXN_LOOP_DRILL_SCOPE": f"{self.drill_home}|owner/drill-repo",
+        }
+        self.assertEqual(
+            _resolve_partner_confirm_by(str(self.drill_dirs["partner"]), "owner/drill-repo#01", env=env_exact),
+            "模拟用户",
+        )
+        env_wrong_case = {
             "XXN_LOOP_HOME": str(self.drill_home),
             "XXN_LOOP_DRILL_SCOPE": f"{self.drill_home}|Owner/Drill-Repo",
         }
         self.assertEqual(
-            _resolve_partner_confirm_by(str(self.drill_dirs["partner"]), "owner/drill-repo#01", env=env),
-            "模拟用户",
+            _resolve_partner_confirm_by(str(self.drill_dirs["partner"]), "owner/drill-repo#01", env=env_wrong_case),
+            "用户",
         )
 
         # macOS APFS case-insensitive path casing alignment
@@ -190,7 +203,7 @@ class TestDrillIdentityScope(unittest.TestCase):
             cwd=self.drill_dirs["partner"],
             loop_home=self.drill_home,
             wl=self.drill_wl,
-            drill_scope=f"{self.drill_home}|Group/Sub/Drill",
+            drill_scope=f"{self.drill_home}|group/sub/drill",
             confirm_key="confirm:开干:gl",
         )
         self.assertEqual(gl_res["record"]["by"], "模拟用户")
@@ -432,10 +445,15 @@ class TestDrillIdentityScope(unittest.TestCase):
             if os.name == "nt"
             else nullcontext()
         )
-        with realpath_ctx:
+        phys_ctx = (
+            mock.patch.object(paths_mod, "_windows_is_physical_subtree", return_value=True)
+            if os.name == "nt"
+            else nullcontext()
+        )
+        with realpath_ctx, phys_ctx:
             env_win = {
                 "XXN_LOOP_HOME": r"c:\DrillLoop",
-                "XXN_LOOP_DRILL_SCOPE": r"\\?\C:\DRILLLOOP|Owner/Drill-Repo",
+                "XXN_LOOP_DRILL_SCOPE": r"\\?\C:\DRILLLOOP|owner/drill-repo",
             }
             self.assertEqual(
                 _resolve_partner_confirm_by(r"C:\drillloop\ROLES\搭档", "owner/drill-repo#7", env=env_win),
@@ -471,6 +489,325 @@ class TestDrillIdentityScope(unittest.TestCase):
                         _resolve_partner_confirm_by(r"C:\DrillLoop\roles\搭档", "owner/drill-repo#7", env=bad_env),
                         "用户",
                     )
+
+    def test_r1_b1_windows_case_sensitive_ntfs_physical_directory_via_record_entry(self) -> None:
+        issue_ref, ask_key = _seed_issue_with_ask(
+            self.forge,
+            self.drill_wl,
+            self.config,
+            "owner/drill-repo",
+            dispatch_dir=self.drill_dirs["dispatch"],
+            loop_home=self.drill_home,
+        )
+
+        class _NtPathProxy:
+            def __getattr__(self, name: str) -> object:
+                if name == "realpath":
+                    return lambda p: p
+                return getattr(os.path, name)
+
+        class _NtOsProxy:
+            name = "nt"
+            path = _NtPathProxy()
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(os, name)
+
+        def _case_sensitive_ntfs_subtree(cwd_norm: str, root_norm: str) -> bool:
+            return cwd_norm == root_norm or cwd_norm.startswith(root_norm + "/")
+
+        def _case_insensitive_ntfs_subtree(cwd_norm: str, root_norm: str) -> bool:
+            c, r = cwd_norm.lower(), root_norm.lower()
+            return c == r or c.startswith(r + "/")
+
+        # Distinct physical directories on case-sensitive NTFS: C:\Loop != C:\loop -> must write by="用户"
+        with (
+            mock.patch.object(paths_mod, "os", _NtOsProxy()),
+            mock.patch.object(paths_mod, "_windows_is_physical_subtree", side_effect=_case_sensitive_ntfs_subtree),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XXN_LOOP_HOME": r"C:\loop",
+                    "XXN_LOOP_DRILL_SCOPE": r"C:\Loop|owner/drill-repo",
+                },
+                clear=False,
+            ),
+        ):
+            os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+            res_diff = record_entry(
+                self.forge,
+                dict(self.config),
+                issue_ref,
+                "confirm",
+                {"key": "confirm:开干:b1-diff", "refs": [ask_key], "decision": "同意"},
+                "大小写敏感NTFS不同物理目录",
+                cwd=r"C:\loop\roles\搭档",
+                skip_sync=True,
+                write_log=self.drill_wl,
+            )
+        self.assertEqual(res_diff["record"]["by"], "用户")
+        persisted_diff = parse_comment_record(self.forge.get_issue(issue_ref)["comments"][-1])
+        self.assertIsNotNone(persisted_diff)
+        assert persisted_diff is not None
+        self.assertEqual(persisted_diff["by"], "用户")
+
+        # Same active_home & scope_home (C:\Loop), but cwd is in distinct physical dir C:\loop -> must write by="用户"
+        with (
+            mock.patch.object(paths_mod, "os", _NtOsProxy()),
+            mock.patch.object(paths_mod, "_windows_is_physical_subtree", side_effect=_case_sensitive_ntfs_subtree),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XXN_LOOP_HOME": r"C:\Loop",
+                    "XXN_LOOP_DRILL_SCOPE": r"C:\Loop|owner/drill-repo",
+                },
+                clear=False,
+            ),
+        ):
+            os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+            res_cwd_diff = record_entry(
+                self.forge,
+                dict(self.config),
+                issue_ref,
+                "confirm",
+                {"key": "confirm:开干:b1-cwd-diff", "refs": [ask_key], "decision": "同意"},
+                "cwd位于不同物理目录",
+                cwd=r"C:\loop\roles\搭档",
+                skip_sync=True,
+                write_log=self.drill_wl,
+            )
+        self.assertEqual(res_cwd_diff["record"]["by"], "用户")
+        persisted_cwd_diff = parse_comment_record(self.forge.get_issue(issue_ref)["comments"][-1])
+        self.assertIsNotNone(persisted_cwd_diff)
+        assert persisted_cwd_diff is not None
+        self.assertEqual(persisted_cwd_diff["by"], "用户")
+
+        # Same physical directory on case-insensitive NTFS: C:\Loop == C:\loop -> writes by="模拟用户"
+        with (
+            mock.patch.object(paths_mod, "os", _NtOsProxy()),
+            mock.patch.object(paths_mod, "_windows_is_physical_subtree", side_effect=_case_insensitive_ntfs_subtree),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XXN_LOOP_HOME": r"C:\loop",
+                    "XXN_LOOP_DRILL_SCOPE": r"\\?\C:\Loop|owner/drill-repo",
+                },
+                clear=False,
+            ),
+        ):
+            os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+            res_same = record_entry(
+                self.forge,
+                dict(self.config),
+                issue_ref,
+                "confirm",
+                {"key": "confirm:开干:b1-same", "refs": [ask_key], "decision": "同意"},
+                "同一物理目录确认",
+                cwd=r"C:\loop\ROLES\搭档",
+                skip_sync=True,
+                write_log=self.drill_wl,
+            )
+        self.assertEqual(res_same["record"]["by"], "模拟用户")
+        persisted_same = parse_comment_record(self.forge.get_issue(issue_ref)["comments"][-1])
+        self.assertIsNotNone(persisted_same)
+        assert persisted_same is not None
+        self.assertEqual(persisted_same["by"], "模拟用户")
+
+    def test_r1_b2_exact_case_multirepo_forge_routing_via_record_entry(self) -> None:
+        drill_adapter = FakeForge(self.root / "drill-adapter.json")
+        daily_adapter = FakeForge(self.root / "daily-adapter.json")
+        multi_forge = MultiRepoForge(
+            main_repo="owner/drill",
+            default_adapter=drill_adapter,  # type: ignore[arg-type]
+            repo_adapters={
+                "owner/drill": drill_adapter,  # type: ignore[dict-item]
+                "owner/Drill": daily_adapter,  # type: ignore[dict-item]
+            },
+            repo_targets={},
+        )
+        multi_cfg: dict[str, object] = {"owner": "alice", "repos": ["owner/drill", "owner/Drill"]}
+
+        drill_ref, drill_ask = _seed_issue_with_ask(
+            multi_forge,  # type: ignore[arg-type]
+            self.drill_wl,
+            multi_cfg,
+            "owner/drill",
+            dispatch_dir=self.drill_dirs["dispatch"],
+            loop_home=self.drill_home,
+        )
+        daily_ref, daily_ask = _seed_issue_with_ask(
+            multi_forge,  # type: ignore[arg-type]
+            self.drill_wl,
+            multi_cfg,
+            "owner/Drill",
+            dispatch_dir=self.drill_dirs["dispatch"],
+            loop_home=self.drill_home,
+        )
+        self.assertEqual(multi_forge.get_issue(daily_ref)["repo"], "owner/Drill")
+        self.assertEqual(multi_forge.get_issue(drill_ref)["repo"], "owner/drill")
+
+        scope_val = f"{self.drill_home}|owner/drill"
+        with mock.patch.dict(
+            os.environ,
+            {"XXN_LOOP_HOME": str(self.drill_home), "XXN_LOOP_DRILL_SCOPE": scope_val},
+            clear=False,
+        ):
+            os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+            res_daily = record_entry(
+                multi_forge,
+                dict(multi_cfg),
+                daily_ref,
+                "confirm",
+                {"key": "confirm:开干:daily", "refs": [daily_ask], "decision": "同意"},
+                "确认日常仓",
+                cwd=str(self.drill_dirs["partner"]),
+                skip_sync=True,
+                write_log=self.drill_wl,
+            )
+            res_drill = record_entry(
+                multi_forge,
+                dict(multi_cfg),
+                drill_ref,
+                "confirm",
+                {"key": "confirm:开干:drill", "refs": [drill_ask], "decision": "同意"},
+                "确认演练仓",
+                cwd=str(self.drill_dirs["partner"]),
+                skip_sync=True,
+                write_log=self.drill_wl,
+            )
+
+        self.assertEqual(res_daily["record"]["by"], "用户")
+        persisted_daily = parse_comment_record(multi_forge.get_issue(daily_ref)["comments"][-1])
+        self.assertIsNotNone(persisted_daily)
+        assert persisted_daily is not None
+        self.assertEqual(persisted_daily["by"], "用户")
+
+        self.assertEqual(res_drill["record"]["by"], "模拟用户")
+        persisted_drill = parse_comment_record(multi_forge.get_issue(drill_ref)["comments"][-1])
+        self.assertIsNotNone(persisted_drill)
+        assert persisted_drill is not None
+        self.assertEqual(persisted_drill["by"], "模拟用户")
+
+        # Even if caller passes lowercase issue_ref, Forge-resolved issue["repo"] with different case must fail closed to "用户"
+        class _CanonicalCaseMismatchForge(FakeForge):
+            def get_issue(self, issue_ref: str) -> dict[str, object]:
+                data = dict(super().get_issue(issue_ref))
+                data["repo"] = "owner/Drill"
+                return data
+
+        mismatch_forge = _CanonicalCaseMismatchForge(self.root / "mismatch-forge.json")
+        m_ref, m_ask = _seed_issue_with_ask(
+            mismatch_forge,
+            self.drill_wl,
+            multi_cfg,
+            "owner/drill",
+            dispatch_dir=self.drill_dirs["dispatch"],
+            loop_home=self.drill_home,
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"XXN_LOOP_HOME": str(self.drill_home), "XXN_LOOP_DRILL_SCOPE": scope_val},
+            clear=False,
+        ):
+            os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+            res_mismatch = record_entry(
+                mismatch_forge,
+                dict(multi_cfg),
+                m_ref,
+                "confirm",
+                {"key": "confirm:开干:mismatch", "refs": [m_ask], "decision": "同意"},
+                "远端解析repo大小写不符",
+                cwd=str(self.drill_dirs["partner"]),
+                skip_sync=True,
+                write_log=self.drill_wl,
+            )
+        self.assertEqual(res_mismatch["record"]["by"], "用户")
+        persisted_mismatch = parse_comment_record(mismatch_forge.get_issue(m_ref)["comments"][-1])
+        self.assertIsNotNone(persisted_mismatch)
+        assert persisted_mismatch is not None
+        self.assertEqual(persisted_mismatch["by"], "用户")
+
+    def test_r1_b3_fullwidth_space_partner_subdir_via_record_entry(self) -> None:
+        fullwidth_subdir = self.drill_dirs["partner"] / "资料\u3000"
+        fullwidth_subdir.mkdir(parents=True, exist_ok=True)
+        issue_ref, ask_key = _seed_issue_with_ask(
+            self.forge,
+            self.drill_wl,
+            self.config,
+            "owner/drill-repo",
+            dispatch_dir=self.drill_dirs["dispatch"],
+            loop_home=self.drill_home,
+        )
+        res = self._confirm(
+            issue_ref,
+            ask_key,
+            cwd=fullwidth_subdir,
+            loop_home=self.drill_home,
+            wl=self.drill_wl,
+            drill_scope=f"{self.drill_home}|owner/drill-repo",
+            session_root=str(self.drill_dirs["partner"]),
+            confirm_key="confirm:开干:fullwidth",
+        )
+        self.assertEqual(res["record"]["by"], "模拟用户")
+        persisted = parse_comment_record(self.forge.get_issue(issue_ref)["comments"][-1])
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(persisted["by"], "模拟用户")
+
+    def test_r1_n1_session_root_positive_and_escape_reject_zero_write(self) -> None:
+        session_a = self.drill_dirs["partner"] / "session-a"
+        session_a_child = session_a / "nested"
+        session_b = self.drill_dirs["partner"] / "session-b"
+        for d in (session_a_child, session_b):
+            d.mkdir(parents=True, exist_ok=True)
+
+        issue_ref, ask_key = _seed_issue_with_ask(
+            self.forge,
+            self.drill_wl,
+            self.config,
+            "owner/drill-repo",
+            dispatch_dir=self.drill_dirs["dispatch"],
+            loop_home=self.drill_home,
+        )
+        scope_val = f"{self.drill_home}|owner/drill-repo"
+
+        # Escape outside XXN_LOOP_SESSION_ROOT (sibling & parent) -> I5 ValidationError and 0 writes
+        comments_before = len(self.forge.get_issue(issue_ref)["comments"])
+        wl_file = self.drill_home / "write-log.jsonl"
+        wl_text_before = wl_file.read_text(encoding="utf-8")
+        for label, bad_cwd in (("sibling", session_b), ("parent", self.drill_dirs["partner"])):
+            with self.subTest(escape=label):
+                with self.assertRaises(ValidationError) as ctx:
+                    self._confirm(
+                        issue_ref,
+                        ask_key,
+                        cwd=bad_cwd,
+                        loop_home=self.drill_home,
+                        wl=self.drill_wl,
+                        drill_scope=scope_val,
+                        session_root=str(session_a),
+                        confirm_key=f"confirm:开干:escape-{label}",
+                    )
+                self.assertIn("I5", str(ctx.exception))
+        self.assertEqual(len(self.forge.get_issue(issue_ref)["comments"]), comments_before)
+        self.assertEqual(wl_file.read_text(encoding="utf-8"), wl_text_before)
+
+        # Positive within XXN_LOOP_SESSION_ROOT subtree -> writes by="模拟用户"
+        res_ok = self._confirm(
+            issue_ref,
+            ask_key,
+            cwd=session_a_child,
+            loop_home=self.drill_home,
+            wl=self.drill_wl,
+            drill_scope=scope_val,
+            session_root=str(session_a),
+            confirm_key="confirm:开干:session-ok",
+        )
+        self.assertEqual(res_ok["record"]["by"], "模拟用户")
+        persisted_ok = parse_comment_record(self.forge.get_issue(issue_ref)["comments"][-1])
+        self.assertIsNotNone(persisted_ok)
+        assert persisted_ok is not None
+        self.assertEqual(persisted_ok["by"], "模拟用户")
 
 
 if __name__ == "__main__":

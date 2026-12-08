@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import posixpath
 import sys
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
@@ -50,17 +49,9 @@ from .ledger_sync import (
 from .pr_hydration import MergePendingStore
 from .paths import (
     WorkdirContext,
-    _is_bare_root_path,
-    _is_valid_abs_session_root_syntax,
-    _is_valid_fs_segment,
-    _parse_rel_to_workdir_ctx,
-    _relative_path_segments,
-    active_loop_home,
-    canonicalize_posix_path,
     is_cwd_within_brief_workdir,
+    is_cwd_within_exact_loop_home,
     is_path_within_session_root,
-    is_windows_style_path,
-    normalize_windows_abs_path,
     parse_loop_workdir,
     resolve_ctx_unit_against_briefs,
 )
@@ -153,25 +144,14 @@ def _normalize_drill_repo(raw: str) -> str | None:
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         return None
     segs = raw.split("/")
-    return raw.lower() if len(segs) >= 2 and all(seg and seg not in {".", ".."} for seg in segs) else None
-
-
-def _normalize_abs_scope_path(raw: str) -> tuple[str, bool] | None:
-    if not _is_valid_abs_session_root_syntax(raw):
-        return None
-    if is_windows_style_path(raw):
-        norm_win = normalize_windows_abs_path(raw)
-        return (norm_win, True) if norm_win and not _is_bare_root_path(norm_win, is_windows=True) else None
-    if posixpath.normpath(raw) in {"/", "//"}:
-        return None
-    norm_posix = canonicalize_posix_path(raw).rstrip("/")
-    return (norm_posix, False) if not _is_bare_root_path(norm_posix, is_windows=False) else None
+    return raw if len(segs) >= 2 and all(seg and seg not in {".", ".."} for seg in segs) else None
 
 
 def _resolve_partner_confirm_by(
     cwd: str,
     issue_ref: str,
     *,
+    issue: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Resolve partner confirm `by` via two-factor `XXN_LOOP_DRILL_SCOPE` (`<canonical_loop_home>|<repo>`)."""
@@ -190,30 +170,17 @@ def _resolve_partner_confirm_by(
         return "用户"
     if issue_num < 1 or _normalize_drill_repo(issue_repo_raw) != scope_repo:
         return "用户"
-
-    parsed_scope_home = _normalize_abs_scope_path(scope_home_raw)
-    try:
-        active_home_raw = active_loop_home(env=env_map)
-    except ValueError:
-        return "用户"
-    parsed_active_home = _normalize_abs_scope_path(active_home_raw)
-    parsed_cwd = _normalize_abs_scope_path(cwd)
-    if parsed_scope_home is None or parsed_active_home is None or parsed_cwd is None:
-        return "用户"
-
-    scope_home, scope_is_win = parsed_scope_home
-    active_home, active_is_win = parsed_active_home
-    norm_cwd, cwd_is_win = parsed_cwd
-    if scope_is_win != active_is_win or cwd_is_win != scope_is_win:
-        return "用户"
-    if (scope_home.lower() != active_home.lower()) if scope_is_win else (scope_home != active_home):
-        return "用户"
-
-    rel = _relative_path_segments(norm_cwd, scope_home, case_insensitive=scope_is_win)
-    if not rel or not all(_is_valid_fs_segment(seg) for seg in rel.split("/")):
-        return "用户"
-    cwd_ctx = _parse_rel_to_workdir_ctx(rel, scope_is_win)
-    return "模拟用户" if (cwd_ctx is not None and cwd_ctx.role == "搭档") else "用户"
+    if isinstance(issue, Mapping):
+        resolved_repo = issue.get("repo")
+        if resolved_repo is not None and (
+            not isinstance(resolved_repo, str) or _normalize_drill_repo(resolved_repo) != scope_repo
+        ):
+            return "用户"
+    return (
+        "模拟用户"
+        if is_cwd_within_exact_loop_home(cwd, scope_home_raw, env=env_map, required_role="搭档")
+        else "用户"
+    )
 
 
 def _resolve_fallback_dir(
@@ -328,7 +295,7 @@ def record_entry(
     # Resolve `by` strictly from workdir role (5.1 I5)
     if kind == "confirm":
         if ctx.role == "搭档":
-            rec["by"] = _resolve_partner_confirm_by(cwd, issue_ref)
+            rec["by"] = _resolve_partner_confirm_by(cwd, issue_ref, issue=issue)
         elif ctx.role == "调度" and allow_auto_pref:
             rec["by"] = "偏好"
         else:

@@ -774,53 +774,23 @@ def is_path_within_session_root(
     Tightens I5 boundaries only; never loosens when `cwd` is outside Loop home."""
     resolved_cwd_ctx = cwd_ctx if cwd_ctx is not None else parse_loop_workdir(cwd)
     if resolved_cwd_ctx is None:
-        return (
-            False,
-            None,
-            None,
-            f"工作目录 {cwd!r} 不在 ~/.xxn-loop/ 合法角色（roles/搭档、roles/调度、roles/巡检）或单元（work/...）目录下，拒绝写入（I5）",
-        )
+        return (False, None, None, f"工作目录 {cwd!r} 不在 ~/.xxn-loop/ 合法角色（roles/搭档、roles/调度、roles/巡检）或单元（work/...）目录下，拒绝写入（I5）")
     if not _is_valid_abs_session_root_syntax(session_root):
-        return (
-            False,
-            resolved_cwd_ctx,
-            None,
-            f"XXN_LOOP_SESSION_ROOT 必须为合法规范绝对路径且不能留空或含首尾空白，收到: {session_root!r}（I5）",
-        )
+        return (False, resolved_cwd_ctx, None, f"XXN_LOOP_SESSION_ROOT 必须为合法规范绝对路径且不能留空或含首尾空白，收到: {session_root!r}（I5）")
     root_ctx = parse_loop_workdir(session_root)
     if root_ctx is None:
-        return (
-            False,
-            resolved_cwd_ctx,
-            None,
-            f"XXN_LOOP_SESSION_ROOT={session_root!r} 不在合法 Loop 角色或单元目录下，拒绝写入（I5）",
-        )
+        return (False, resolved_cwd_ctx, None, f"XXN_LOOP_SESSION_ROOT={session_root!r} 不在合法 Loop 角色或单元目录下，拒绝写入（I5）")
 
     ci = bool(resolved_cwd_ctx.is_windows or root_ctx.is_windows)
     if _relative_path_segments(resolved_cwd_ctx.rel_path, root_ctx.rel_path, case_insensitive=ci) is None:
-        return (
-            False,
-            resolved_cwd_ctx,
-            root_ctx,
-            f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 超出会话启动根目录 {root_ctx.rel_path!r} 子树范围，拒绝写入（I5）",
-        )
+        return (False, resolved_cwd_ctx, root_ctx, f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 超出会话启动根目录 {root_ctx.rel_path!r} 子树范围，拒绝写入（I5）")
     if os.name == "nt" and resolved_cwd_ctx.is_windows and root_ctx.is_windows:
         cwd_norm = normalize_windows_abs_path(cwd)
         root_norm = normalize_windows_abs_path(session_root)
         if cwd_norm is None or root_norm is None or not _windows_is_physical_subtree(cwd_norm, root_norm):
-            return (
-                False,
-                resolved_cwd_ctx,
-                root_ctx,
-                f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 在物理文件系统上无法确认位于会话启动根目录 {root_ctx.rel_path!r} 子树内，拒绝写入（I5）",
-            )
+            return (False, resolved_cwd_ctx, root_ctx, f"当前工作目录 {resolved_cwd_ctx.rel_path!r} 在物理文件系统上无法确认位于会话启动根目录 {root_ctx.rel_path!r} 子树内，拒绝写入（I5）")
     if resolved_cwd_ctx.role != root_ctx.role or resolved_cwd_ctx.attempt != root_ctx.attempt:
-        return (
-            False,
-            resolved_cwd_ctx,
-            root_ctx,
-            f"当前工作目录角色/轮次（role={resolved_cwd_ctx.role!r}, attempt={resolved_cwd_ctx.attempt!r}）与会话启动根目录（role={root_ctx.role!r}, attempt={root_ctx.attempt!r}）不一致，拒绝写入（I5）",
-        )
+        return (False, resolved_cwd_ctx, root_ctx, f"当前工作目录角色/轮次（role={resolved_cwd_ctx.role!r}, attempt={resolved_cwd_ctx.attempt!r}）与会话启动根目录（role={root_ctx.role!r}, attempt={root_ctx.attempt!r}）不一致，拒绝写入（I5）")
 
     def _eq_opt(a: str | None, b: str | None) -> bool:
         if a is None and b is None:
@@ -842,6 +812,45 @@ def is_path_within_session_root(
             f"与会话启动根目录（unit={root_ctx.unit_id!r}, issue={root_ctx.issue_ref!r}, repo={root_ctx.part_repo!r}）不一致，拒绝写入（I5）",
         )
     return True, resolved_cwd_ctx, root_ctx, ""
+
+
+def is_cwd_within_exact_loop_home(
+    cwd: str,
+    scope_home: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    required_role: str | None = None,
+) -> bool:
+    """Verify `cwd` is inside exact `scope_home == active_loop_home(env)` (with NTFS physical check on Windows)."""
+    if not isinstance(cwd, str) or not cwd or not _is_valid_abs_session_root_syntax(scope_home):
+        return False
+    if WIN_USERPROFILE_RE.match(cwd) or cwd == "~" or cwd.startswith("~/"):
+        return False
+    active = _resolve_loop_home(env=env)
+    scope = _resolve_loop_home(env={"XXN_LOOP_HOME": scope_home})
+    if active is None or scope is None or active[1] != scope[1]:
+        return False
+    active_norm, is_win = active
+    scope_norm = scope[0]
+    if (scope_norm.lower() != active_norm.lower()) if is_win else (scope_norm != active_norm):
+        return False
+    extracted = _extract_loop_rel_with_platform(
+        cwd, allow_tilde_logical=False, validate_segments=True, resolved_root=scope
+    )
+    if extracted is None or not extracted[0]:
+        return False
+    if os.name == "nt" and is_win:
+        cwd_norm = normalize_windows_abs_path(cwd)
+        if not cwd_norm or not (
+            _windows_is_physical_subtree(active_norm, scope_norm)
+            and _windows_is_physical_subtree(scope_norm, active_norm)
+            and _windows_is_physical_subtree(cwd_norm, scope_norm)
+        ):
+            return False
+    if required_role is not None:
+        ctx = _parse_rel_to_workdir_ctx(extracted[0], is_win)
+        return ctx is not None and ctx.role == required_role
+    return True
 
 
 def _probe_segment_in_parent(parent: Path, name: str) -> bool | None:
