@@ -4,63 +4,191 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_NAME="xxn-lite-loop"
 DRY_RUN=0
-WITH_HOOKS=0
-HOOK_TARGET=""
+WITH_HELPER_SKILLS=0
+SKIP_TOOL_INSTALL=0
 CUSTOM_TARGET=""
+WHEEL_PATH=""
+
+usage() {
+  cat <<'EOF'
+用法: bash install.sh [选项]
+
+选项:
+  --target <目录>          指定技能安装根目录（默认 ~/.agents/skills，若 ~/.claude 存在则同步 ~/.claude/skills）
+  --wheel <路径>           指定本地 .whl 文件供 uv tool install 安装（默认安装当前仓库目录）
+  --with-helper-skills     额外注册随包辅助技能（绝不覆盖目标目录中已存在的同名技能）
+  --skip-tool-install      跳过 uv tool install，仅注册技能与执行升级检查
+  --dry-run                仅预览计划动作，不写入或删除任何文件
+  -h, --help               显示本帮助
+EOF
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
-    --with-hooks) WITH_HOOKS=1; shift ;;
-    --hook-target) HOOK_TARGET="${2:-}"; shift 2 ;;
-    --target) CUSTOM_TARGET="${2:-}"; shift 2 ;;
+    --with-helper-skills) WITH_HELPER_SKILLS=1; shift ;;
+    --skip-tool-install) SKIP_TOOL_INSTALL=1; shift ;;
+    --target)
+      if [ $# -lt 2 ]; then echo "ERROR: --target 缺少参数" >&2; exit 2; fi
+      CUSTOM_TARGET="$2"; shift 2 ;;
+    --wheel)
+      if [ $# -lt 2 ]; then echo "ERROR: --wheel 缺少参数" >&2; exit 2; fi
+      WHEEL_PATH="$2"; shift 2 ;;
     -h|--help)
-      echo "用法: bash install.sh [--target <目录>] [--with-hooks [--hook-target claude|codex|antigravity]] [--dry-run]"
+      usage
       exit 0
       ;;
-    *) echo "未知参数: $1" >&2; exit 2 ;;
+    *)
+      echo "ERROR: 未知参数: $1" >&2
+      usage >&2
+      exit 2
+      ;;
   esac
 done
 
-TARGETS=()
-if [ -n "$CUSTOM_TARGET" ]; then
-  TARGETS+=("$CUSTOM_TARGET")
-else
-  TARGETS+=("$HOME/.agents/skills/$SKILL_NAME")
-  if [ -d "$HOME/.claude" ]; then
-    TARGETS+=("$HOME/.claude/skills/$SKILL_NAME")
+if [ "$SKIP_TOOL_INSTALL" -eq 0 ]; then
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "ERROR: 未找到 uv。请先安装 uv（无需系统 python3）：" >&2
+    echo "  curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
+    exit 1
+  fi
+  INSTALL_SRC="$SCRIPT_DIR"
+  if [ -n "$WHEEL_PATH" ]; then
+    INSTALL_SRC="$WHEEL_PATH"
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] 将执行: uv tool install --force --reinstall \"$INSTALL_SRC\""
+  else
+    uv tool install --force --reinstall "$INSTALL_SRC"
   fi
 fi
 
-COPY_ITEMS=(SKILL.md README.md references scripts hooks)
+SKILL_ROOTS=()
+if [ -n "$CUSTOM_TARGET" ]; then
+  SKILL_ROOTS+=("$CUSTOM_TARGET")
+else
+  SKILL_ROOTS+=("$HOME/.agents/skills")
+  if [ -d "$HOME/.claude" ]; then
+    SKILL_ROOTS+=("$HOME/.claude/skills")
+  fi
+fi
 
-for dest in "${TARGETS[@]}"; do
+BUNDLED_SKILLS_DIR="$SCRIPT_DIR/src/xxn_lite_loop/skills"
+
+install_main_skill() {
+  local root_dir="$1"
+  local dest="$root_dir/$SKILL_NAME"
+
+  if [ -e "$dest" ] && [ "$SCRIPT_DIR" -ef "$dest" ]; then
+    echo "[skip] 目标目录与源码仓库相同，跳过写操作: $dest"
+    return 0
+  fi
+
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] 将安装 $SKILL_NAME -> $dest"
-    continue
+    echo "[dry-run] 将注册主技能 $SKILL_NAME -> $dest"
+    for legacy in references scripts hooks; do
+      if [ -e "$dest/$legacy" ]; then
+        echo "[dry-run] 将清理目标安装目录旧 v2 副本: $dest/$legacy"
+      fi
+    done
+    return 0
   fi
+
   mkdir -p "$dest"
-  if [ "$SCRIPT_DIR" -ef "$dest" ]; then
-    continue
-  fi
-  for item in "${COPY_ITEMS[@]}"; do
-    if [ -e "$SCRIPT_DIR/$item" ]; then
-      rm -rf "$dest/$item"
-      cp -R "$SCRIPT_DIR/$item" "$dest/$item"
+  for legacy in references scripts hooks; do
+    if [ -e "$dest/$legacy" ]; then
+      rm -rf "$dest/$legacy"
+      echo "🧹 已清理目标安装目录旧 v2 副本: $dest/$legacy"
     fi
   done
-  echo "✅ 已安装 $SKILL_NAME -> $dest"
+
+  cp "$SCRIPT_DIR/SKILL.md" "$dest/SKILL.md"
+  if [ -f "$SCRIPT_DIR/README.md" ]; then
+    cp "$SCRIPT_DIR/README.md" "$dest/README.md"
+  fi
+  echo "✅ 已注册 $SKILL_NAME -> $dest"
+}
+
+install_loop_help_skill() {
+  local root_dir="$1"
+  local src="$BUNDLED_SKILLS_DIR/loop-help"
+  local dest="$root_dir/loop-help"
+  if [ ! -f "$src/SKILL.md" ]; then
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] 将注册默认向导技能 loop-help -> $dest"
+    return 0
+  fi
+  rm -rf "$dest"
+  mkdir -p "$root_dir"
+  cp -R "$src" "$dest"
+  echo "✅ 已注册 loop-help -> $dest"
+}
+
+install_helper_skills() {
+  local root_dir="$1"
+  if [ ! -d "$BUNDLED_SKILLS_DIR" ]; then
+    return 0
+  fi
+  for src in "$BUNDLED_SKILLS_DIR"/*; do
+    [ -d "$src" ] || continue
+    [ -f "$src/SKILL.md" ] || continue
+    local name
+    name="$(basename "$src")"
+    if [ "$name" = "loop-help" ]; then
+      continue
+    fi
+    local dest="$root_dir/$name"
+    if [ -e "$dest" ]; then
+      echo "⏭️  辅助技能已存在，跳过不覆盖: $dest"
+      continue
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] 将注册辅助技能 $name -> $dest"
+    else
+      mkdir -p "$root_dir"
+      cp -R "$src" "$dest"
+      echo "✅ 已注册辅助技能 $name -> $dest"
+    fi
+  done
+}
+
+check_legacy_guard_hook_conflicts() {
+  local loop_home="${XXN_LOOP_HOME:-$HOME/.xxn-loop}"
+  local candidates=(
+    "$HOME/.claude/settings.json"
+    "$HOME/.claude/settings.local.json"
+    "$HOME/.codex/hooks.json"
+    "$HOME/.agents/hooks.json"
+    "$loop_home/hooks.json"
+  )
+  local found=0
+  for cfg in "${candidates[@]}"; do
+    if [ -f "$cfg" ] && grep -Fq "guard-command.mjs" "$cfg" 2>/dev/null; then
+      echo "WARNING: 检测到旧版 v2 守门 Hook 引用 (guard-command.mjs): $cfg" >&2
+      found=1
+    fi
+  done
+  if [ "$found" -eq 1 ]; then
+    echo "WARNING: 请将上述旧版 guard-command.mjs 配置替换为 v3 守门脚本（运行 \`loop guard --print-hook-paths\` 获取 loop-guard.sh 路径）。" >&2
+  fi
+}
+
+for root_dir in "${SKILL_ROOTS[@]}"; do
+  install_main_skill "$root_dir"
+  install_loop_help_skill "$root_dir"
+  if [ "$WITH_HELPER_SKILLS" -eq 1 ]; then
+    install_helper_skills "$root_dir"
+  fi
 done
 
-if [ "$WITH_HOOKS" -eq 1 ] && [ -f "$SCRIPT_DIR/hooks/install-hooks.mjs" ]; then
-  ARGS=()
-  [ -n "$HOOK_TARGET" ] && ARGS+=(--target "$HOOK_TARGET")
-  [ "$DRY_RUN" -eq 1 ] && ARGS+=(--dry-run)
-  HOOK_INSTALLER="${TARGETS[0]}/hooks/install-hooks.mjs"
-  if [ "$DRY_RUN" -eq 1 ]; then
-    HOOK_INSTALLER="$SCRIPT_DIR/hooks/install-hooks.mjs"
-  fi
-  node "$HOOK_INSTALLER" "${ARGS[@]}"
-fi
+check_legacy_guard_hook_conflicts
 
-echo "🎉 完成。重启 AI 客户端或新开会话后，输入：\$xxn-lite-loop <一句话描述你的需求>"
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "🎉 预览完成（--dry-run 未做任何磁盘改动）。"
+else
+  echo "🎉 安装完成。下一步可运行："
+  echo "  loop doctor"
+  echo "  loop init --dry-run"
+fi
