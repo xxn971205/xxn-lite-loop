@@ -81,7 +81,7 @@ Routing rules:
 
 ### Required CI Evaluation (D1=A)
 - **Fail-closed by default**: repositories reporting zero CI checks or pipelines return `"缺必需的 CI 结果"`.
-- `repos_config.<repo>.allow_no_ci: true` takes effect **only** when the target branch is confirmed unprotected (GitHub `branch["protected"] is False` and `GET /rules/branches/{base}` returns `200 []`; GitLab `protected_branches` has no matching pattern) **and** `required_ci` is empty.
+- `repos_config.<repo>.allow_no_ci: true` takes effect **only** when the target branch is confirmed unprotected (GitHub: `branch["protected"] is False` and either `GET /rules/branches/{base}` returns `200 []`, or on a confirmed private repository where `GET /repos/{repo}` has `private: true`, `GET /rules/branches/{base}` returns HTTP `403` with GitHub Free's exact message `"Upgrade to GitHub Pro or make this repository public to enable this feature"`; GitLab: `protected_branches` has no matching pattern) **and** `required_ci` is empty.
 - GitHub evaluates `check-runs` and paginated `commit statuses` independently with App ID isolation.
 - GitLab enforces a 3-layer evaluator (pipeline SHA / merged-results parent SHA association and overall pipeline status, explicit `required_ci` jobs, and remaining jobs with at least one `status == "success"` job).
 

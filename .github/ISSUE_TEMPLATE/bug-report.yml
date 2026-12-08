@@ -6,13 +6,13 @@ body:
     id: env
     attributes:
       label: 运行环境
-      placeholder: "例如：macOS / Node 22 / GitLab(glab) 或 GitHub(gh) / T3 Code 或 Codex"
+      placeholder: "例如：macOS 或 Windows / uv + Python 3.12 / GitHub(gh) 或 GitLab(glab)"
     validations:
       required: true
   - type: textarea
     id: repro
     attributes:
       label: 复现命令与现象（请脱敏业务信息）
-      placeholder: "贴出触发的命令、实际输出与预期行为"
+      placeholder: "贴出触发的 `loop` 命令、退出码、实际输出与预期行为"
     validations:
       required: true
