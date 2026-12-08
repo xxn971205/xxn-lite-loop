@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .action_recheck import hydrate_and_fold_issue
+from .body_hash import issue_body_sha256
 from .commit_errors import CommitStageError
 from .engine import _unresolved_reconcile_bell, compute_labels, render_ledger_body
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso
@@ -110,7 +111,7 @@ def build_expected_ledger_view(
         anchors_for_ledger = collect_issue_anchors(issue, folded, fallback_dir=fallback_dir)
         anchors_for_ledger.update(remote_anchors)
 
-    body_hash = hashlib.sha256((issue.get("body") or "").encode("utf-8")).hexdigest()[:12]
+    body_hash = issue_body_sha256(issue.get("body"))[:12]
     ledger_refs = [f"{BASELINE_ANCHOR_REF_PREFIX}{r}:{sha}" for r, sha in sorted(anchors_for_ledger.items())]
     ledger_record: dict[str, Any] = {
         "v": 1,

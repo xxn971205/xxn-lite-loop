@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from .body_hash import (
+    canonicalize_issue_body,
+    issue_body_matches_hash,
+    issue_body_matches_sha256,
+    issue_body_sha256,
+)
 from .design_convert import (
     DesignConversionResult,
     OversizedDesignSplit,
@@ -66,12 +72,16 @@ __all__ = [
     "_strip_test_expectations_section",
     "build_design_cli_summary",
     "build_missing_design_prompt",
+    "canonicalize_issue_body",
     "check_design_sections",
     "check_no_host_call_table",
     "compute_design_hashes",
     "convert_existing_design_doc",
     "expected_repos_for_issue",
     "extract_test_expectations",
+    "issue_body_matches_hash",
+    "issue_body_matches_sha256",
+    "issue_body_sha256",
     "load_design_template",
     "parse_markdown_sections",
     "parse_markdown_sections_ordered",

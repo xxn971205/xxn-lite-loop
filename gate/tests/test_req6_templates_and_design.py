@@ -919,8 +919,8 @@ S-1 | 实现导出与脱敏 | 单测通过、评审无阻塞 | org/demo
         self.assertIsNotNone(p1.oversized_split)
         self.assertIsNotNone(p2.oversized_split)
         assert p1.oversized_split is not None and p2.oversized_split is not None
-        self.assertEqual(p1.full_hash, hashlib.sha256(p1.content.encode("utf-8")).hexdigest()[:12])
-        self.assertEqual(p2.full_hash, hashlib.sha256(p2.content.encode("utf-8")).hexdigest()[:12])
+        self.assertEqual(p1.full_hash, design_doc.issue_body_sha256(p1.content)[:12])
+        self.assertEqual(p2.full_hash, design_doc.issue_body_sha256(p2.content)[:12])
         # Identical resubmit keeps hashes completely stable
         self.assertEqual((p1_repeat.full_hash, p1_repeat.design_hash, p1_repeat.te_hash), (p1.full_hash, p1.design_hash, p1.te_hash))
         # Modifying only moved companion section changes companion_sha256, full_hash, and design_hash, while preserving te_hash
