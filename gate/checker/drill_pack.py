@@ -144,8 +144,8 @@ def head_sha(pr):
 
 
 def pr_key(pr):
-    value = str(pr.get("pr", pr.get("number", pr.get("iid", ""))))
-    match = re.fullmatch(r".+[#!](\d+)", value)
+    value = str(pr.get("pr") or pr.get("number") or pr.get("iid") or "")
+    match = re.fullmatch(r".*[#!](\d+)", value)
     return match[1] if match else value
 
 
@@ -290,8 +290,10 @@ class Pack:
         return next((role for role, issue in self.refs.items() if issue == ref), None)
 
     def frame_issue(self, frame):
-        return (checker._arg_value(frame["argv"], "--issue")
-                or checker._key_issue(checker._arg_value(frame["argv"], "--action"))
+        argv = frame["argv"]
+        brief = checker._arg_value(argv, "--brief") or ""
+        return (checker._arg_value(argv, "--issue") or checker._key_issue(checker._arg_value(argv, "--action"))
+                or (brief.split(":", 1)[0] if checker._FQ.fullmatch(brief) and ":brief:" in brief else None)
                 or frame.get("issue"))
 
     def write_frame(self, role, record):
@@ -384,9 +386,10 @@ class Pack:
                     for cid, c in current.items():
                         if cid in last and c != last[cid]:
                             old = last[cid]
+                            updated = timestamp(c.get("updated_at") or c["created_at"])
                             require(c["created_at"] == old["created_at"] and
-                                    timestamp(old.get("updated_at") or old["created_at"]) <=
-                                    timestamp(c.get("updated_at") or c["created_at"]) <= platform_time(frame["observed_at"]),
+                                    timestamp(old.get("updated_at") or old["created_at"]) <= updated and
+                                    platform_time(updated) <= platform_time(observed),
                                     f"frame {seq}: comment edit timestamp regressed")
                     previous_comments[ref] = current
             recorded = set()
@@ -427,9 +430,9 @@ class Pack:
             entry = logs[key]
             created = timestamp(comment["created_at"])
             updated = timestamp(comment.get("updated_at") or comment["created_at"])
-            observation = timestamp(frame.get("observed_at"))
-            require(self.started.replace(microsecond=0) <= created <= observation.replace(microsecond=0)
-                    and created <= updated <= self.finished.replace(microsecond=0)
+            observation = platform_time(frame["observed_at"])
+            require(platform_time(self.started) <= platform_time(created) <= observation
+                    and created <= updated and platform_time(updated) <= platform_time(self.finished)
                     and timestamp(original["created_at"]) == created,
                     f"{key}: invalid creation or edit chronology")
             data = record_of(original)
@@ -440,7 +443,8 @@ class Pack:
             if updated == created and key[1] not in voided:
                 require(digest == sha(comment["body"]), f"{key}: unchanged final comment digest mismatch")
             elif comment["body"] != original["body"]:
-                require(updated >= observation.replace(microsecond=0) and updated > created, f"{key}: edit lacks a later platform timestamp")
+                require(platform_time(updated) >= observation and updated > created,
+                        f"{key}: edit lacks a later platform timestamp")
         self.bind_sessions()
 
     def bind_sessions(self):
@@ -486,12 +490,12 @@ class Pack:
             start, end = history[0], history[-1]
             require(start["state"] == "running", f"{key}: missing running observation")
             if key in briefs:
-                require(timestamp(briefs[key]["created_at"]) <= platform_time(start["observed_at"]),
+                require(platform_time(briefs[key]["created_at"]) <= platform_time(start["observed_at"]),
                         f"{key}: host session predates brief")
                 require((end["state"] == "exited") == (key in stops), f"{key}: missing exited or stopped evidence")
                 if key in stops:
                     require(platform_time(self.first_exits[start["session_id"]]["observed_at"]) <=
-                            timestamp(stops[key]["created_at"]),
+                            platform_time(stops[key]["created_at"]),
                             f"{key}: stopped predates observed exit")
             self.intervals[key] = (timestamp(start["observed_at"]),
                                    timestamp(self.first_exits[start["session_id"]]["observed_at"])

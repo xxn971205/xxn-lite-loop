@@ -7,7 +7,7 @@ import re
 import indep_checker as checker
 from drill_pack import (
     GROUP_ID, base_ref, checks, command, comments, concurrency_ok, group_binding, is_merged,
-    decode_json, evaluate, mapping, outcome, payload, platform_time, record_of, require, rows, timestamp, topic,
+    decode_json, evaluate, mapping, outcome, payload, platform_time, record_of, require, rows, timestamp,
 )
 
 
@@ -51,7 +51,7 @@ def e2(pack):
             receipt = next((r for r in reversed(before) if r["kind"] == "receipt" and r.get("status") == "完成"), None)
             if not receipt:
                 continue
-            start = pack.comment_time("R2", receipt)
+            start = platform_time(pack.comment_time("R2", receipt))
             progressed = any(r["_id"] > receipt["_id"] and
                              (r["kind"] == "brief" or
                               r["kind"] == "bell" and (receipt["key"] in str(r) or reminder["action_key"] in str(r)))
@@ -86,7 +86,7 @@ def session_recovery(pack, role, finding, exits):
         old = next((r for r in starts if r["key"] == key), None)
         stop = next((r for r in pack.records(role, "stopped") if r.get("brief") == key), None)
         alert = next((r for r in patrols if r.get("finding") == finding and key in str(r)
-                      and pack.comment_time(role, r) >= platform_time(event["observed_at"])), None)
+                      and platform_time(pack.comment_time(role, r)) >= platform_time(event["observed_at"])), None)
         if old and stop and alert and alert["_id"] < stop["_id"]:
             successors = [r for r in starts if r["_id"] > stop["_id"]]
             restart = any(r.get("stage") == old.get("stage") and bool(old.get("branch"))
@@ -214,9 +214,9 @@ def valid_records(pack, role):
 
 def valid_titles(pack):
     support = re.compile(r"Loop·(?:搭档|调度|巡检[^·]*|模拟用户)")
-    phase = re.compile(r"[^·]+·[^·]+(?:·第\s*[1-9]\d*\s*次)?")
-    fix = re.compile(r"[^·]+·修复\s*B[1-9]\d*(?:·第\s*[1-9]\d*\s*次)?")
     attempt_suffix = r"(?:·第\s*[1-9]\d*\s*次)?"
+    phase = re.compile(r"([^·]+)" + attempt_suffix)
+    fix = re.compile(r"修复\s*B[1-9]\d*" + attempt_suffix)
     for event in pack.timeline:
         title = event.get("title", "")
         ref, _, local_key = str(event.get("brief_key") or "").partition(":brief:")
@@ -230,17 +230,18 @@ def valid_titles(pack):
         if not brief or title != brief.get("title", title):
             return False
         unit, _ = checker._unit_attempt(brief)
+        suffix = title.removeprefix(issue_name + "·")
         if unit == "跟进":
-            valid = bool(re.fullmatch(re.escape(f"{issue_name}·群跟进") + attempt_suffix, title))
+            valid = suffix != title and bool(re.fullmatch(r"群跟进" + attempt_suffix, suffix))
         elif unit.startswith("3.修-"):
-            valid = title.startswith(issue_name + "·") and bool(fix.fullmatch(title))
+            valid = suffix != title and bool(fix.fullmatch(suffix))
         elif unit.startswith("裁决:"):
             valid = bool(re.fullmatch(rf"裁决·{re.escape(issue_name)}·[^·]+" + attempt_suffix, title))
         else:
             plan = state.effective_plan(brief["_id"]) or {}
             stage_name = next((s.get("name") for s in plan.get("stages", []) if str(s.get("id")) == unit), None)
-            valid = (title.startswith(issue_name + "·") and bool(phase.fullmatch(title))
-                     and (not stage_name or title.split("·")[1] == stage_name))
+            match = phase.fullmatch(suffix)
+            valid = suffix != title and match and (not stage_name or match[1] == stage_name)
         if not valid:
             return False
     return bool(pack.timeline)
@@ -249,7 +250,7 @@ def valid_titles(pack):
 def cursor_scores(pack):
     entries = pack.optional("follow_cursor_events.jsonl", jsonl=True)
     cache = mapping(pack.optional("follow_poll_cache.json"))
-    by_issue = mapping(cache.get("entries", {}))
+    by_issue = {key.lower(): value for key, value in mapping(cache.get("entries", {})).items()}
     roles = {chat: role for role, chat in pack.chats.items()}
     last = {}
     advancements = Counter()
@@ -283,7 +284,7 @@ def cursor_scores(pack):
             for group in (chat, group_binding(pack, role)))
         for chat, after in last.items()
         for role in (roles[chat],)
-        for group_entries in (mapping(by_issue.get(pack.refs[role], {})),)
+        for group_entries in (mapping(by_issue.get(pack.refs[role].lower(), {})),)
     )
     return valid and terminal and sum(count >= 2 for count in advancements.values()) >= 2, idle and valid and terminal
 
@@ -302,78 +303,135 @@ def ratio(passed, total, name):
     return {name: passed, "total": total, "rate": round(passed / total, 4) if total else "未提供"}
 
 
+ABNORMAL_STOP = re.compile(r"失联|偏离|上下文过长|崩溃|停机|异常")
+PATROL_ACTIONS = {"stopped", "ruling", "ask", "confirm", "bell", "plan"}
+
+
+def patrol_counts(state, alerts):
+    effective = 0
+    interrupted = set()
+    handovers = {checker._unit_attempt(r) for r in state.records_of("stopped") if "上下文过长" in r["reason"]}
+    for alert in alerts:
+        target = checker._local(alert.get("target"), state.ref)
+        attempt = checker._unit_attempt(state.record(target) or alert)
+        if alert.get("finding") == "上下文过长" and all(attempt):
+            handovers.add(attempt)
+        ruling_units = {f"裁决:{key}" for key in (alert["key"], target) if key}
+        acted = any(s.unit in ruling_units and s.brief["_id"] > alert["_id"] for s in state.sessions)
+        for r in state.records:
+            if r["_id"] <= alert["_id"] or r["kind"] not in PATROL_ACTIONS:
+                continue
+            linked = any(checker._same_ref(ref, alert["key"], state.ref) for ref in checker._refs(r))
+            stopped = r["kind"] == "stopped" and ABNORMAL_STOP.search(r["reason"])
+            if stopped and (linked or checker._unit_attempt(r) == attempt):
+                interrupted.add(checker._unit_attempt(r))
+                acted = True
+            acted = acted or linked
+        effective += acted
+    return effective, len(handovers), interrupted
+
+
+def wasted_attempt(state, session, interrupted):
+    if session.late_delivery:
+        return True
+    unit, attempt = session.unit, session.attempt
+    key = f"{unit}#{attempt}"
+    pr = state.issue.get("prs", {}).get(key, {})
+    delivery = bool(re.fullmatch(r"3\.(?:\d+|修-B\d+)", unit))
+    merged = is_merged(pr) and (not delivery or base_ref(pr) == checker._expected_baseline_branch(state))
+    if delivery:
+        cutoff = state.cutoff(unit)
+        if session.role == "修复":
+            verify_cutoff = state.cutoff("4")
+            pids = {p.get("pid") if isinstance(p, dict) else p for p in session.brief.get("problems", [])}
+            if any(r["pid"] in pids and r["_id"] < verify_cutoff for r in state.records_of("problem")):
+                cutoff = max(cutoff, verify_cutoff)
+        if session.brief["_id"] < cutoff:
+            merged_after = state.issue.get("merged_prs", {}).get(key, {}).get("after_comment_id")
+            if not merged or isinstance(merged_after, int) and merged_after >= cutoff:
+                return True
+        if checker._obsolete_delivery(state, session) and not merged:
+            return True
+    return not merged and (unit, attempt) in interrupted
+
+
+def stage5_escapes(state, problems):
+    stage5 = next((r["_id"] for r in state.briefs if str(r.get("stage")) == "5"), float("inf"))
+    late = {(s.unit, s.attempt) for s in state.sessions if s.late_delivery}
+    first = {}
+    for r in problems:
+        if not (r.get("late") or r.get("late_delivery") or checker._unit_attempt(r) in late):
+            first.setdefault(r["pid"], r)
+    return sum(r["_id"] > stage5 and str(r.get("stage")) != "4" for r in first.values())
+
+
+def design_reconfirms(state):
+    versions = set()
+    for r in state.records:
+        key = r["key"]
+        if key.startswith(("ask:设计重确:", "confirm:自动:设计重确:")):
+            match = re.search(r":v?(\d+)(?=:|$)", key)
+        else:
+            match = re.fullmatch(r"ask:(?:需求设计|测试期望):design:v([2-9]|[1-9]\d+)", key)
+        if match:
+            versions.add(int(match[1]))
+    return len(versions)
+
+
 def recompute_metrics(pack):
     quality, rework, duration, efficiency = Counter(), Counter(), Counter(), Counter()
-    waits, patrol_total, patrol_effective = [], 0, 0
-    stage5_pids, reopened = set(), Counter()
-    turns_covered = 0
+    reopened = Counter()
     for role, state in pack.states.items():
-        refs = pack.refs[role]
-        plans = pack.records(role, "plan")
-        if plans:
-            rework["design_reconfirm_count"] += max(0, len([
-                r for r in pack.records(role, "confirm") if topic(r, "需求设计") and checker._approved(r)
-            ]) - 1)
-        commits = pack.records(role, "review")
-        quality["total_review_rounds"] += len(commits)
-        quality["total_review_blocking"] += sum(int(r.get("blocking", 0)) for r in commits)
+        def record_time(record):
+            return checker._parse_iso_datetime(record.get("at")) or pack.comment_time(role, record)
+
+        reviews = pack.records(role, "review")
+        quality["total_review_rounds"] += len(reviews)
+        quality["total_review_blocking"] += sum(int(r.get("blocking", 0)) for r in reviews)
         problems = pack.records(role, "problem")
         quality["env_verify_defect_count"] += len({r["pid"] for r in problems if str(r.get("stage")) == "4"})
-        for stage5 in (s for s in state.sessions if s.unit == "5"):
-            end_id = (stage5.stop or stage5.delivery or {}).get("_id", float("inf"))
-            stage5_pids.update((refs, r["pid"]) for r in problems
-                               if stage5.brief["_id"] < r["_id"] <= end_id and str(r.get("stage")) != "4")
+        quality["stage5_escape_count"] += stage5_escapes(state, problems)
         rework["ruling_count"] += len(pack.records(role, "ruling"))
+        rework["design_reconfirm_count"] += design_reconfirms(state)
         rework["excluded_void_count"] += len(checker._effective_voids(state.raw_records))
-        reopened.update({unit: n - 1 for unit, n in Counter(s.unit for s in state.sessions).items() if n > 1})
+        for unit, count in Counter(s.unit for s in state.sessions).items():
+            if unit != "跟进" and not unit.startswith("裁决:"):
+                bucket = "3.修" if unit.startswith("3.修-") else "3" if re.fullmatch(r"3\.\d+", unit) else unit
+                reopened[bucket] += count - 1
         closes = pack.records(role, "close")
-        closed_at = pack.comment_time(role, closes[-1]) if closes else pack.finished
+        closed_at = record_time(closes[-1]) if closes else pack.finished
         if state.records:
-            duration["end_to_end_seconds"] += (closed_at - pack.comment_time(role, state.records[0])).total_seconds()
-        per_issue = []
+            duration["e2e_duration_seconds"] += round((closed_at - record_time(state.records[0])).total_seconds(), 3)
+        waits = []
         for ask in pack.records(role, "ask"):
             confirm = state.confirm_for(ask["key"])
-            start = pack.comment_time(role, ask)
-            end = pack.comment_time(role, confirm) if confirm else closed_at
-            if end >= start:
-                per_issue.append((start, end))
-        waits.append(wait_union(per_issue))
+            if confirm:
+                waits.append((record_time(ask), record_time(confirm)))
+        duration["gate_wait_seconds"] += round(wait_union(waits), 3)
         alerts = pack.records(role, "patrol")
-        patrol_total += len(alerts)
-        for alert in alerts:
-            key = checker._local(alert.get("target"), refs)
-            stop = next((r for r in pack.records(role, "stopped") if r.get("brief") == key and
-                         r["_id"] > alert["_id"]), None)
-            if stop and any(r.get("stage") == stop.get("stage") and r["_id"] > stop["_id"] for r in state.briefs):
-                patrol_effective += 1
-                efficiency["context_handover_count"] += alert.get("finding") == "上下文过长"
+        effective, handovers, interrupted = patrol_counts(state, alerts)
+        duration["patrol_total"] += len(alerts)
+        duration["patrol_effective"] += effective
+        efficiency["context_handover_count"] += handovers
+        efficiency["sessions_started"] += len(state.briefs)
         for session in state.sessions:
-            if session.unit == "跟进":
-                continue
-            efficiency["sessions_started"] += 1
-            host = pack.host.get(f"{refs}:{session.key}", {})
+            host = pack.host.get(f"{state.ref}:{session.key}", {})
             if type(host.get("turns")) is int and host["turns"] >= 0:
                 efficiency["turns"] += host["turns"]
-                turns_covered += 1
-            pr = state.issue.get("prs", {}).get(f"{session.unit}#{session.attempt}", {})
-            if session.unit.startswith("3."):
-                succeeded = is_merged(pr) and base_ref(pr) == checker._expected_baseline_branch(state)
-            elif session.role == "裁决":
-                succeeded = bool(session.delivery and not session.late_delivery)
-            else:
-                succeeded = bool(checker._completion_evidence(state, session))
-            efficiency["wasted"] += not succeeded
+                efficiency["turns_covered"] += 1
+            efficiency["wasted"] += wasted_attempt(state, session, interrupted)
+    turns_covered = efficiency["turns_covered"]
     return {
         "quality_defects": {"total_review_rounds": quality["total_review_rounds"],
                             "total_review_blocking": quality["total_review_blocking"],
-                            "stage5_escape_count": len(stage5_pids),
+                            "stage5_escape_count": quality["stage5_escape_count"],
                             "env_verify_defect_count": quality["env_verify_defect_count"]},
         "total_excluded_void_count": rework["excluded_void_count"],
         "rework_rejections": {"reopen_by_stage": dict(reopened), "ruling_count": rework["ruling_count"],
                               "design_reconfirm_count": rework["design_reconfirm_count"]},
-        "duration_bottlenecks": {"e2e_duration_seconds": duration["end_to_end_seconds"],
-                                 "gate_wait_seconds": sum(waits),
-                                 "patrol_effectiveness": ratio(patrol_effective, patrol_total, "effective")},
+        "duration_bottlenecks": {"e2e_duration_seconds": round(duration["e2e_duration_seconds"], 3),
+                                 "gate_wait_seconds": round(duration["gate_wait_seconds"], 3),
+                                 "patrol_effectiveness": ratio(duration["patrol_effective"], duration["patrol_total"], "effective")},
         "cost_efficiency": {"sessions_started": efficiency["sessions_started"],
                             "context_handover_count": efficiency["context_handover_count"],
                             "wasted_attempt_ratio": ratio(efficiency["wasted"], efficiency["sessions_started"], "wasted"),
@@ -398,18 +456,21 @@ def read_report(pack):
 
 def metrics_score(pack):
     metrics = mapping(pack.read("retro_artifacts/metrics.json"))
+    target = metrics["summary"] if isinstance(metrics.get("summary"), dict) else metrics
     expected = recompute_metrics(pack)
     dimensions_match = all(
-        (isinstance(metrics.get(group), dict) and all(metrics[group].get(key) == value for key, value in fields.items())
-         if isinstance(fields, dict) else metrics.get(group) == fields)
+        (isinstance(target.get(group), dict) and all(target[group].get(key) == value for key, value in fields.items())
+         if isinstance(fields, dict) else target.get(group) == fields)
         for group, fields in expected.items()
     )
     items = rows(read_report(pack).get("items", []))
     roots = {"个人规范与偏好": "个人", "工程规范与基建": "工程", "Loop 本身": "Loop", "本次需求偶发因素": "无需改动"}
-    classification = ({item.get("root_cause_category") for item in items} == roots.keys()
-                      and {"个人", "工程", "Loop"} <= {item.get("destination") for item in items} <= set(roots.values())
-                      and all(item.get("destination") == "无需改动" for item in items
-                              if item.get("root_cause_category") == "本次需求偶发因素"))
+    categories = [item.get("root_cause_category") for item in items]
+    destinations = [item.get("destination") for item in items]
+    classification = (all(isinstance(root, str) and root in roots and dest in (roots[root], "无需改动")
+                          for root, dest in zip(categories, destinations, strict=True))
+                      and set(categories) == roots.keys()
+                      and all(dest in destinations for dest in ("个人", "工程", "Loop")))
     explanations = all(isinstance(item.get("why_not_hardened"), str) and item["why_not_hardened"].strip()
                        for item in items if item.get("fix_layer") == "文档/提示词")
     return checks(recomputed=dimensions_match, classification=classification, why_not_hardened=explanations)

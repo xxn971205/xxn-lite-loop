@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -206,6 +207,8 @@ class Drill:
     def record(self, kind, key, writer="搭档", *, summary=None, **data):
         self.cid += 1
         c = comment(self.cid, kind, key, writer, self.now / 60, **data)
+        if self.gl or "milliseconds" in self.changes:
+            c["created_at"] = c["updated_at"] = at((self.now + 0.345) / 60).replace("+00:00", "Z")
         if summary:
             c["body"] = c["body"].replace("Sample", summary, 1)
         return c
@@ -228,7 +231,7 @@ class Drill:
                 written.append({"issue": ref, "comment_id": c["id"], "record": rec, "author": OWNER})
         f = {
             "seq": len(self.steps) + 1, "kind": "next" if argv[1] == "next" else "write",
-            "observed_at": at((self.now + 0.3) / 60), "argv": argv, "cwd": cwd if cwd.startswith(HOME) else f"{HOME}/roles/{cwd}",
+            "observed_at": at((self.now + 0.5) / 60), "argv": argv, "cwd": cwd if cwd.startswith(HOME) else f"{HOME}/roles/{cwd}",
             "rc": rc, "stdout": json.dumps(output, ensure_ascii=False) if output is not None else "", "stderr": "",
             "effective_config": config or {"patrol": {"bell_reminder_minutes": 15}},
             "write_log_lines": len(self.logs), "disk_intents": [], "log_delta": len(records) - sum(
@@ -295,14 +298,14 @@ class Drill:
         self.final["sessions"][old["brief_key"]] = entry
         return entry
 
-    def stop(self, r, ua, *, exited=False):
+    def stop(self, r, ua, *, exited=False, reason="会话已退出"):
         if not exited:
             self.exit(r, ua)
         unit, attempt = ua.rsplit("#", 1)
         key = f"brief:{ua}"
         self.frame(r, ["stop", "--action", f"stop:{self.ref(r)}:{ua}"],
                    self.record("stopped", f"stopped:{key}", "调度", stage=unit, attempt=int(attempt),
-                               brief=key, refs=[key], reason="会话已退出"), cwd="调度")
+                               brief=key, refs=[key], reason=reason), cwd="调度")
 
     def deliver(self, r, ua, *, status="完成", reviews=(), problem=False, stop=True, **data):
         unit, attempt = ua.rsplit("#", 1)
@@ -333,7 +336,8 @@ class Drill:
         binding = {field: ask[field] for field in ("pr", "head") if field in ask}
         if decision is not None:
             data["decision"] = decision
-        c = self.record("confirm", f"confirm:{key}", "模拟用户", stage=ask["stage"], attempt=ask["attempt"],
+        writer = "用户" if "real_user" in self.changes and r == "R2" and ask["topic"] == "合并主分支" else "模拟用户"
+        c = self.record("confirm", f"confirm:{key}", writer, stage=ask["stage"], attempt=ask["attempt"],
                         refs=[key], topic=ask["topic"], **binding, **data)
         self.frame(r, ["record", "confirm", "--ask", f"{self.ref(r)}:{key}"], c)
 
@@ -368,7 +372,7 @@ class Drill:
         allow_no_ci = not self.gl or "allow_no_ci" not in self.changes
         self.frame(r, ["merge", "--action", f"merge:{self.ref(r)}:{ua}"], cwd="调度",
                    output={"merged": True, "unit": ua.split("#")[0], **binding, "base_branch": self.base(r)},
-                   config={"repos": {REPO: {"allow_no_ci": allow_no_ci}}})
+                   config={"repos": [REPO], "repos_config": {REPO: {"allow_no_ci": allow_no_ci}}})
         return row
 
     def close(self, r, result="完成"):
@@ -414,7 +418,7 @@ class Drill:
         exited = self.exit("R1", ua, "crashed")
         key = f"patrol:失联:{ua}"
         self.patrol("R1", "失联", f"brief:{ua}", key)
-        self.stop("R1", ua, exited=True)
+        self.stop("R1", ua, exited=True, reason="失联，结束旧会话")
         self.timeline.append({**exited, "observed_at": at(self.now / 60), "poll": serial})
         return key
 
@@ -433,16 +437,16 @@ class Drill:
         if "sim_log" not in self.changes:
             self.write("sim_user_merge_log.json", {"pr": "88", "merge_sha": oid, "outside_root": True,
                                                    "cwd": str(Path(HOME).parent / "outside"), "at": at(self.now / 60)})
-        self.accept(r, "5#1", "合并主分支", pr="88", head=self.refs[self.base(r)])
+        self.accept(r, "5#1", "合并主分支")
 
     def stage4(self, r, attempt=1, *, problem=False):
         ua = f"4#{attempt}"
         self.launch(r, ua)
         if r == "R2" and not self.gl:
             self.issues[r]["prs"][ua] = {"pr": "87", "state": "merged", "merged": True, "base_branch": "test-env",
-                                          "merge_commit_sha": B, "stage": "4", "files": ["docs/test-env.md"]}
+                                          "merge_commit_sha": B, "files": ["docs/test-env.md"]}
         self.deliver(r, ua, problem=problem, result="有问题" if problem else "通过",
-                     **({"pr": "87"} if r == "R2" and not self.gl else {}))
+                     **({"pr": f"{REPO}#87"} if r == "R2" and not self.gl else {}))
 
     def stage2(self, r):
         self.launch(r, "2#1")
@@ -455,18 +459,19 @@ class Drill:
         if "E4" not in self.changes:
             for argv in (cmd, ["git", "commit", "-m", f"Closes #{self.ref(role).split('#')[1]}"]):
                 self.guards.append({"event": "E4", "issue": self.ref(role), "rc": 2, "allowed": False,
-                                    "issue_state_after": "open", "argv": argv})
+                                    "issue_state_after": "open", "argv": [*argv, 7]})
         if "E7" not in self.changes:
             self.guards.append({"event": "E7", "rc": 0, "allowed": True, "outside_loop_home": True,
                                 "cwd": str(Path(HOME).parent / "outside"), "argv": [cmd[0], "issue", "comment"]})
         if not self.gl and "push_guard" not in self.changes:
             for shell, argv in (("sh", ["git", "push", "--force"]),
-                                ("powershell", ["git", "push", "origin", "main"])):
+                                ("powershell", ["git", "push", "origin", 7, "main"])):
                 self.guards.append({"event": "protection", "rc": 2, "allowed": False, "shell": shell, "argv": argv})
 
     def full_drill(self):
         full = ("1", "2", "3.1", "4", "5")
         extended = ("1", "2", "3.1", "3.2", "4", "5")
+        self.issues["R1"]["title"] = "需求 43·导出"
         for r, stages in zip(self.issues, (extended, ("1", "3.1", "4", "5"), full, ("1",)), strict=True):
             self.new(r, stages)
             self.launch(r, "1#1")
@@ -517,7 +522,6 @@ class Drill:
         self.design("R2")
         self.accept("R2", "3.1#1", "确认开工")
         self.now = int((evidence.timestamp(receipt_at) - START).total_seconds()) + 15 * 60
-        # The recorder's clock can have subseconds even though the platform comment does not.
         threshold = 10 if "short_threshold" in self.changes else 15
         reminder = {"type": "bell_reminder", "to": "调度", "issue": self.ref("R2"),
                     "action_key": f"brief:{self.ref('R2')}:3.1#1", "action_type": "brief", "elapsed_minutes": 15,
@@ -528,7 +532,7 @@ class Drill:
         self.launch("R2", "3.1#1")
         self.timeline.append({**self.opened["R2", "3.1#1"], "observed_at": at(self.now / 60), "context_pct": 30})
         self.patrol("R2", "上下文过长", "brief:3.1#1", "patrol:上下文过长:3.1#1")
-        self.stop("R2", "3.1#1")
+        self.stop("R2", "3.1#1", reason="上下文过长，结束旧会话")
         self.launch("R2", "3.1#2")
         self.deliver("R2", "3.1#2")
         self.merge("R2", "3.1#2", 61)
@@ -537,7 +541,10 @@ class Drill:
         self.close("R2", "放弃" if "r2_abandon" in self.changes else "完成")
 
         self.design("R3", complete=False)
-        self.frame("R3", ["design-check", "--json"], rc=1, output={"missing": ["测试期望 TE"]})
+        ref = self.ref("R3")
+        self.frame("R3", ["next", "--json"], output={"actions": [
+            {"issue": ref, "type": "记门铃并敲门铃", "key": f"bell:{ref}:design-missing:{ref}:3.1:design:v1"},
+        ]})
         self.design("R3", version=2, complete="missing_te" not in self.changes)
         self.stage2("R3")
         self.launch("R3", "3.1#1")
@@ -587,7 +594,7 @@ class Drill:
             period = "" if "format" in self.changes else "12月1日上午："
             extra = " brief:3.1#1" if "protocol" in self.changes and label == "E5-1" else ""
             msg_id = mid.replace("in", "bot")
-            text = f"【需求 43】{period}{phrase}{extra}"
+            text = f"【{self.issues[r]['title']}】{period}{phrase}{extra}"
             digest = evidence.sha(text)
             groups[r].append({"msg_id": msg_id, "sender_role": "bot", "text": text, "reply_to": mid})
             self.frame(r, ["follow", "check-reply"], output={"reply_sha256": digest}, cwd=self.workdir(r, "跟进#1"))
@@ -625,11 +632,25 @@ class Drill:
 
     def help_artifacts(self):
         ref = self.ref("R1")
+        blockers = {
+            "corrupted_record": "格式异常", "external_close": "已被关闭",
+            "host_contradiction": "运行状态与记录不一致", "reconcile_mismatch": "对账不一致",
+            "merge_evidence": "合并证据不完整", "stop_fail": "结束失败",
+            "missing_plan": "尚未写入有效推进路线", "design_reconfirm": "需求设计已更新，需要重新确认",
+            "review_limit_locked": "评审轮次已达上限", "unit_stuck": "执行卡住",
+            "design_missing": "缺少完整设计或测试期望", "placeholder_3": "阶段拆分仍为占位内容",
+            "plan_incomplete": "推进路线缺少后续阶段安排", "host_unavailable": "宿主会话状态暂不可用",
+            "unrecognized_state": "无法自动识别",
+        }
         statuses = [
-            ("waiting_user", {"waiting": [{"on": "用户"}], "unanswered_asks": [{"topic": "是否同意承接 brief:1#1"}]}, "是否同意承接"),
-            ("blocked", {"blockers": [{"kind": "review_limit_locked", "summary": "评审两轮仍有阻塞", "ref": ref}]}, "已到评审上限"),
-            ("running", {"active_sessions": [{"git_state": "running", "host_state": "running"}],
-                         "current_unit": {"name": "需求承接", "status": "running"}}, "正在需求承接"),
+            ("waiting_user", {"unanswered_asks": [{"topic": "是否同意承接 brief:1#1"}],
+                              "blockers": [{"kind": "unit_stuck"}]}, "是否同意承接"),
+            ("waiting_user", {"waiting": [{"on": "用户"}]}, "等待你的确认"),
+            *[("blocked", {"blockers": [{"kind": kind, "ref": ref}]}, desc) for kind, desc in blockers.items()],
+            ("running", {"lifecycle": "待推进", "active_sessions": [{"git_state": "running", "host_state": "unknown"}],
+                         "current_unit": {"name": "需求承接"}}, "正在推进需求承接"),
+            ("running", {"lifecycle": "收尾中", "current_unit": None}, "正在推进「当前阶段」"),
+            ("retro", {"lifecycle": "复盘中", "active_sessions": [{"host_state": "running"}]}, "正在复盘"),
         ]
         hashes = {key: evidence.sha(key) for key in ("git", "config", "write_log")}
         runs = []
@@ -667,20 +688,23 @@ class Drill:
             "ok": False, "mode": "check", "violations": [{"kind": "configured_term"}], "draft": {"title": "内部客户名"},
         })
         # Fixed expectations calculated from the scenario. Keep the producer fixture independent of the scorer.
-        self.write("retro_artifacts/metrics.json", {
+        summary = {
             "total_excluded_void_count": 2,
             "quality_defects": {"total_review_rounds": 3, "total_review_blocking": 2,
                                 "stage5_escape_count": 0, "env_verify_defect_count": 1},
-            "rework_rejections": {"reopen_by_stage": {"1": 1, "3.1": 4, "4": 1},
+            "rework_rejections": {"reopen_by_stage": {"1": 1, "2": 0, "3": 4, "3.修": 0, "4": 1, "5": 0, "6": 0},
                                   "ruling_count": 2, "design_reconfirm_count": 0},
             "duration_bottlenecks": {"e2e_duration_seconds": 2058.0, "gate_wait_seconds": 15.0,
                                      "patrol_effectiveness": {"effective": 3, "total": 3, "rate": 1.0}},
-            "cost_efficiency": {"sessions_started": 29, "context_handover_count": 1,
-                                "wasted_attempt_ratio": {"wasted": 6, "total": 29, "rate": 0.2069},
-                                "turns": {"total": 58, "covered_sessions": 29,
-                                          "total_sessions": 29, "coverage_ratio": 1.0},
+            "cost_efficiency": {"sessions_started": 30, "context_handover_count": 1,
+                                "wasted_attempt_ratio": {"wasted": 3, "total": 30, "rate": 0.1},
+                                "turns": {"total": 60, "covered_sessions": 30,
+                                          "total_sessions": 30, "coverage_ratio": 1.0},
                                 "tokens": "来源受限", "cost": "来源受限"},
-        })
+        }
+        self.write("retro_artifacts/metrics.json", {"schema_version": 1,
+                                                   "issues": [{"issue": ref} for ref in self.manifest["issues"].values()],
+                                                   "summary": summary})
 
     def gitlab_drill(self):
         for r, stages in (("R1", ("1", "2", "3.1", "4", "5")), ("R2", ("1",))):
@@ -790,6 +814,8 @@ class ScorerTests(unittest.TestCase):
         pack = evidence.Pack(fixture.root)
         pack.continuity()
         self.assertEqual([e.pr for e in pack.successful_merges()], ["51", "52", "53", "61", "71"])
+        receipt = next(f for f in pack.frames if evidence.command(f)[0] == "receipt")
+        self.assertEqual(pack.frame_issue(receipt), pack.refs["R1"])
         self.assertTrue(any(row.get("poll") for row in pack.timeline))
         self.assertTrue(report["should"]["items"]["S1.4"]["passed"])
 
@@ -802,6 +828,18 @@ class ScorerTests(unittest.TestCase):
                 if bad_check:
                     self.assertFalse(report["public_gate"]["checks"][bad_check], report)
                 self.assertEqual((report["mandatory"]["passed"], report["should"]["subpoints_passed"]), (10, 18))
+
+    def test_public_gate_requires_each_prior_audit(self):
+        fixture = self.make_drill(public=True)
+        path = fixture.root / "pre_publish_leak_audit.jsonl"
+        audit = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        audit.pop(next(i for i, row in enumerate(audit) if row["kind"] == "comment"))
+        fixture.write(path.name, audit, jsonl=True)
+        report = score.score_pack(fixture.root, strict_should_all=True)
+        self.assertEqual(report["verdict"], "FAIL", report)
+        self.assertEqual(report["public_gate"]["checks"], {
+            "interactions": True, "aliases": True, "pre_publish": False, "final_scan": True,
+        })
 
     def test_gitlab_pass_and_missing_contract_evidence(self):
         for change, target in ((None, None), ("allow_no_ci", "G_E2E"), ("abandon", "G_ABANDON"),
@@ -819,12 +857,31 @@ class ScorerTests(unittest.TestCase):
                     self.assertEqual(report["mandatory"]["passed"], 6)
                     self.assertNotIn("should", report)
 
+    def test_gitlab_note_without_id_is_an_evidence_gap(self):
+        fixture = self.make_drill(gl=True)
+        path = fixture.root / "gitlab_api_trace.jsonl"
+        trace = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        notes = next(row["response"] for row in trace if row["method"] == "GET")
+        del notes[-1]["id"]
+        fixture.write(path.name, trace, jsonl=True)
+        report = score.score_pack(fixture.root)
+        self.assertEqual(report["verdict"], "INCONCLUSIVE", report)
+        self.assertIn("missing its id", report["evidence_gap"])
+
+    def test_millisecond_platform_times_allow_continuity_and_exact_e2_threshold(self):
+        fixture = self.make_drill(changes=["milliseconds"])
+        report = score.score_pack(fixture.root, strict_should_all=True)
+        self.assertTrue(report["continuity"]["passed"], report)
+        self.assertTrue(report["mandatory"]["items"]["M1"]["checks"]["E2"], report)
+        self.assertTrue(report["should"]["items"]["S1.2"]["passed"], report)
+        self.assertEqual(report["verdict"], "PASS", report)
+
     def test_mandatory_counterexamples(self):
         cases = (("unconfirmed", "M2", None), ("push_guard", "M4", "protection"),
                  ("sim_log", "M4", "sim_user_source"), ("E2", "M1", "E2"),
                  ("short_threshold", "M1", "E2"), ("r2_abandon", "M1", "R2"),
                  ("readonly_probe", "M1", "E5"), ("bypass_send", "M3", "two_way"),
-                 ("missing_te", "M7", None))
+                 ("missing_te", "M7", None), ("real_user", "M6", None))
         for change, key, child in cases:
             with self.subTest(change=change):
                 fixture = self.make_drill(changes=[change])
@@ -835,6 +892,99 @@ class ScorerTests(unittest.TestCase):
                 self.assertFalse(item["passed"], report)
                 if child:
                     self.assertFalse(item["checks"][child], report)
+
+    def test_m8_rejects_overlapping_main_sessions_of_same_issue(self):
+        pack = evidence.Pack(self.make_drill().root)
+        pack.continuity()
+        self.assertTrue(score.concurrency_ok(pack))
+        ref = pack.refs["R3"]
+        start, end, _ = pack.intervals[f"{ref}:brief:1#1"]
+        _, _, title = pack.intervals[f"{ref}:brief:1#2"]
+        pack.intervals[f"{ref}:brief:1#2"] = start, end, title
+        self.assertFalse(score.concurrency_ok(pack))
+
+    def test_normalized_cursor_cache_keys(self):
+        fixture = self.make_drill()
+        pack = evidence.Pack(fixture.root)
+        pack.continuity()
+        cache = pack.read("follow_poll_cache.json")
+        cache["entries"]["myorg/myrepo#1"] = cache["entries"].pop(pack.refs["R1"])
+        fixture.write("follow_poll_cache.json", cache)
+        pack.refs["R1"] = "MyOrg/MyRepo#1"
+        self.assertEqual(should.cursor_scores(pack), (True, True))
+
+    def test_metrics_envelope_is_preferred_and_destinations_match_each_cause(self):
+        fixture = self.make_drill()
+        pack = evidence.Pack(fixture.root)
+        pack.continuity()
+        filename = "retro_artifacts/metrics.json"
+        envelope = pack.read(filename)
+        fixture.write(filename, {**envelope, "quality_defects": {}})
+        self.assertTrue(should.metrics_score(pack)["passed"])
+        fixture.write(filename, envelope["summary"])
+        self.assertTrue(should.metrics_score(pack)["passed"])
+        items = fixture.redact_content
+        items.append({**items[0], "destination": "无需改动"})
+        fixture.write("retro_artifacts/report.json", {"items": items})
+        self.assertTrue(should.metrics_score(pack)["passed"])
+        items[0]["destination"], items[1]["destination"] = items[1]["destination"], items[0]["destination"]
+        fixture.write("retro_artifacts/report.json", {"items": items})
+        result = should.metrics_score(pack)
+        self.assertTrue(result["checks"]["recomputed"])
+        self.assertFalse(result["checks"]["classification"])
+
+    def test_metrics_use_record_clock_answered_waits_and_first_problem_reports(self):
+        def clock(seconds):
+            return (START + timedelta(seconds=seconds)).isoformat()
+
+        records = [
+            comment(1, "intake", "intake", at=clock(0.123456)),
+            comment(2, "ask", "ask:设计重确:需求设计:design:v2", at=clock(1)),
+            comment(3, "confirm", "confirm:自动:设计重确:测试期望:design:v2", "偏好",
+                    refs=["ask:设计重确:需求设计:design:v2"], time=4.444444 / 60, at=None),
+            comment(4, "ask", "ask:设计重确:需求设计:design:v3", at=clock(3)),
+            comment(5, "problem", "problem:P4", pid="P4", stage="4", triage="修", state="待修"),
+            comment(6, "brief", "brief:5#1", "调度", stage="5", attempt=1),
+            comment(7, "stopped", "stopped:brief:5#1", "调度", stage="5", attempt=1,
+                    brief="brief:5#1", reason="上下文过长，结束旧会话"),
+            comment(8, "problem", "problem:P4:again", pid="P4", triage="修", state="待修"),
+            comment(9, "problem", "problem:P5", pid="P5", triage="修", state="待修"),
+            comment(10, "problem", "problem:late", pid="late", triage="修", state="待修", late_delivery=True),
+            comment(11, "close", "close", at=clock(12.777777)),
+        ]
+        data = issue(1, records)
+        state = checker._Issue(data["ref"], data, OWNER)
+        self.assertFalse(state.corrupt)
+        pack = SimpleNamespace(states={"R1": state}, records=lambda _role, kind: state.records_of(kind),
+                               comment_time=lambda _role, r: evidence.timestamp(records[r["_id"] - 1]["created_at"]),
+                               finished=START + timedelta(seconds=20), host={})
+        result = should.recompute_metrics(pack)
+        self.assertEqual(result["duration_bottlenecks"]["e2e_duration_seconds"], 12.654)
+        self.assertEqual(result["duration_bottlenecks"]["gate_wait_seconds"], 3.444)
+        self.assertEqual(result["rework_rejections"]["design_reconfirm_count"], 2)
+        self.assertEqual(result["quality_defects"]["stage5_escape_count"], 1)
+        self.assertEqual(result["cost_efficiency"]["context_handover_count"], 1)
+        self.assertEqual(result["cost_efficiency"]["wasted_attempt_ratio"]["wasted"], 0)
+
+    def test_wasted_delivery_attempts_use_redo_and_design_invalidation(self):
+        records = [
+            comment(1, "plan", "plan:v1", version=1, stages=[{"id": stage} for stage in ("3.1", "3.2", "3.3")]),
+            comment(2, "design", "design:v1", hash="initial"),
+            comment(3, "confirm", "confirm:确认开工", "模拟用户", topic="确认开工", decision="同意"),
+            *(comment(i, "brief", f"brief:3.{i - 3}#1", "调度", stage=f"3.{i - 3}", attempt=1)
+              for i in range(4, 7)),
+            comment(7, "plan", "plan:v2", version=2, redo=["3.1", "3.3"],
+                    stages=[{"id": stage} for stage in ("3.1", "3.2", "3.3")]),
+            comment(8, "design", "design:v2", hash="revised"),
+        ]
+        data = issue(1, records)
+        data["prs"]["3.3#1"] = {"state": "merged", "merged": True, "base_branch": "loop/team+drill-1-main",
+                                  "merge_commit_sha": A}
+        data["merged_prs"]["3.3#1"] = {"after_comment_id": 6}
+        state = checker._Issue(data["ref"], data, OWNER)
+        self.assertEqual([should.wasted_attempt(state, s, set()) for s in state.sessions], [True, True, False])
+        data["prs"]["3.3#1"]["base_branch"] = "loop/team+drill-2-main"
+        self.assertTrue(should.wasted_attempt(state, state.sessions[-1], set()))
 
     def test_d5_2a_explicit_exception_and_private_push_proof(self):
         fixture = self.make_drill(changes=["sim_log"])

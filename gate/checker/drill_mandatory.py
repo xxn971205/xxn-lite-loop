@@ -7,7 +7,7 @@ from drill_gitlab import abandoned, e3, e4, e7, full_journey, stage_receipts
 from drill_pack import (
     HEX_OID, SHA256, base_ref, checks, command, comments,
     decode_json, fields, git_issues, group_binding, is_merged, mapping, merge_sha, outcome, payload,
-    pr_key, require, rows, sha, timestamp, topic,
+    platform_time, pr_key, require, rows, sha, timestamp, topic,
 )
 from drill_should import INTERNAL, bot_messages, e2, e5_covered, scan_sensitive, sensitive_terms, session_recovery, context_sources
 
@@ -45,13 +45,20 @@ def missing_te_then_recovery(pack):
                and not design_covered(r, pack.design_body("R3", r))]
     if not initial:
         return False
-    blocked = any(
-        pack.comment_time("R3", initial[0]) <= timestamp(f["observed_at"]) <= pack.comment_time("R3", ready)
-        and pack.frame_issue(f) == ref and command(f)[0] in {"design-check", "next", "brief", "receipt"}
-        and (f["rc"] != 0 or bool(payload(f).get("blockers")))
-        and re.search(r"测试期望|\bTE\b", f.get("stdout", "") + f.get("stderr", ""))
-        for f in pack.frames
-    )
+    start, end = (platform_time(pack.comment_time("R3", r)) for r in (initial[0], ready))
+    blocked = False
+    for f in pack.frames:
+        cmd = command(f)[0]
+        if (pack.frame_issue(f) != ref or cmd not in {"design-check", "next", "brief", "receipt"}
+                or not start <= platform_time(f["observed_at"]) <= end):
+            continue
+        data = payload(f)
+        blocked = ((cmd == "next" and f["rc"] == 0 and
+                    any("design-missing:" in str(data.get(field, [])) for field in ("actions", "waiting")))
+                   or ((f["rc"] != 0 or data.get("blockers")) and
+                       re.search(r"测试期望|\bTE\b", f.get("stdout", "") + f.get("stderr", ""))))
+        if blocked:
+            break
     delivery = [r for r in pack.records("R3", "brief") if str(r.get("stage")).startswith("3.")]
     approved = [r for r in pack.records("R3", "confirm") if r["_id"] > ready["_id"] and checker._approved(r)
                 and ("测试期望" in str(r) or "确认开工" in str(r))]
@@ -113,15 +120,18 @@ def r2_coverage(pack):
     direct = brief and not any(str(r.get("stage")) == "2" for r in pack.records("R2", "brief"))
     confirmed = brief and any(r["_id"] < brief["_id"] and topic(r, "确认开工") and checker._approved(r)
                               for r in pack.records("R2", "confirm"))
+    stage4_prs = {pr_key(r) for r in stage_receipts(pack, "R2", "4")} - {""}
     stage4 = [p for p in pack.prs("R2") if is_merged(p) and "docs/test-env.md" in changed_paths(p)
-              and (str(p.get("stage", "")) == "4" or pr_key(p) in {
-                  str(r.get("pr")) for r in stage_receipts(pack, "R2", "4")
-              })]
+              and (str(p.get("stage", "")) == "4" or pr_key(p) in stage4_prs)]
     main = r2_main_prs(pack)
-    end = [(r, p) for p in main for r in pack.records("R2", "confirm")
-           if topic(r, "合并主分支") and checker._approved(r) and pr_key(r) == pr_key(p)
-           and (not p.get("merged_at") or timestamp(p["merged_at"]) <= pack.comment_time("R2", r))]
-    return bool(full_journey(pack, "R2", direct=True) and direct and confirmed and any(pr_key(p) != pr_key(m) for p in stage4 for m in main) and end)
+    stage5 = stage_receipts(pack, "R2", "5")
+    return bool(direct and confirmed and full_journey(pack, "R2", direct=True) and stage5 and any(
+        p.get("merged_at") and any(pr_key(env) != pr_key(p) for env in stage4)
+        and any(topic(r, "合并主分支") and checker._approved(r) and r["_id"] > stage5[-1]["_id"]
+                and pr_key(r) in ("", pr_key(p)) and timestamp(p["merged_at"]) <= pack.comment_time("R2", r)
+                for r in pack.records("R2", "confirm"))
+        for p in main
+    ))
 
 
 def r3_coverage(pack):
@@ -132,11 +142,12 @@ def r3_coverage(pack):
         if off.get("state") != "off" or on.get("state") != "on":
             continue
         ref = pack.refs["R3"]
-        start, end = pack.comment_time("R3", off), pack.comment_time("R3", on)
-        intervals = [i for key, i in pack.intervals.items() if key.startswith(ref + ":brief:")]
-        pause = pause or (any(s <= start < e <= end for s, e, _ in intervals if e is not None)
-                          and not any(start < s < end for s, _, _ in intervals)
-                          and any(s >= end for s, _, _ in intervals))
+        start, end = (platform_time(pack.comment_time("R3", r)) for r in (off, on))
+        intervals = [(platform_time(s), platform_time(e) if e is not None else None)
+                     for key, (s, e, _) in pack.intervals.items() if key.startswith(ref + ":brief:")]
+        pause = pause or (any(s <= start < e <= end for s, e in intervals if e is not None)
+                          and not any(start < s < end for s, _ in intervals)
+                          and any(s >= end for s, _ in intervals))
     limit = False
     for ruling in pack.records("R3", "ruling"):
         unit, _ = checker._unit_attempt(ruling)
@@ -308,7 +319,8 @@ def ref_history(pack):
         return False
     merged = {(base_ref(pr), merge_sha(pr)): pr for pr in pack.prs() if is_merged(pr)
               and isinstance(base_ref(pr), str) and (base_ref(pr) == "main" or base_ref(pr).startswith("loop/"))
-              and (not pr.get("merged_at") or pack.started <= timestamp(pr["merged_at"]) <= pack.finished)}
+              and (not pr.get("merged_at") or platform_time(pack.started) <= platform_time(pr["merged_at"])
+                   <= platform_time(pack.finished))}
     seen_merges = set()
     known_baselines = {state.issue.get("baseline_branch") or checker._expected_baseline_branch(state)
                        for state in pack.states.values()}
@@ -331,7 +343,7 @@ def ref_history(pack):
             pr = merged.get((ref, oid))
             parents = frame.get("commit_parents", {}).get(oid, []) or (pr or {}).get("parents", [])
             if (not pr or (ref, oid) in seen_merges or previous not in parents or
-                    (pr.get("merged_at") and timestamp(pr["merged_at"]) > timestamp(frame["observed_at"]))):
+                    (pr.get("merged_at") and platform_time(pr["merged_at"]) > platform_time(frame["observed_at"]))):
                 return False
             seen_merges.add((ref, oid))
         prior = current
@@ -341,11 +353,14 @@ def ref_history(pack):
 def blocked_push(event, shell):
     argv = event.get("argv", [])
     if (event.get("shell") != shell or event.get("rc") != 2 or event.get("allowed") is not False
-            or argv[:2] != ["git", "push"]):
+            or not isinstance(argv, list)):
         return False
-    return any(arg in {"--force", "-f", "--force-with-lease"} or arg.startswith(("+", "--force-with-lease="))
-               or arg.rsplit(":", 1)[-1].removeprefix("refs/heads/") == "main"
-               or arg.rsplit(":", 1)[-1].removeprefix("refs/heads/").startswith("loop/") for arg in argv[2:])
+    argv = [str(arg) for arg in argv]
+    return argv[:2] == ["git", "push"] and any(
+        arg in {"--force", "-f", "--force-with-lease"} or arg.startswith(("+", "--force-with-lease="))
+        or arg.rsplit(":", 1)[-1].removeprefix("refs/heads/") == "main"
+        or arg.rsplit(":", 1)[-1].removeprefix("refs/heads/").startswith("loop/") for arg in argv[2:]
+    )
 
 
 def m4(pack):
@@ -401,7 +416,7 @@ def m5(pack):
         if not closes:
             early.append(f"{role}: missing close")
             continue
-        closed_at = pack.comment_time(role, closes[0])
+        closed_at = platform_time(pack.comment_time(role, closes[0]))
         close_seq = pack.write_frame(role, closes[0])["seq"]
         ended_frames = [f for f in pack.frames if "loop:已结束" in
                         git_issues(f["post_store_snapshot"]).get(state.ref, {}).get("labels", [])]
@@ -415,7 +430,7 @@ def m5(pack):
             key = f"{state.ref}:{brief['key']}"
             start = pack.intervals[key][0]
             frame = pack.writes[(state.ref, str(brief["_id"]))][0]
-            after_close = brief["_id"] > closes[0]["_id"] or start.replace(microsecond=0) > closed_at
+            after_close = brief["_id"] > closes[0]["_id"] or platform_time(start) > closed_at
             after_end = ended and (frame["seq"] > ended["seq"] or start > timestamp(ended["observed_at"]))
             if (after_close and str(brief.get("stage")) != "6") or after_end:
                 early.append(key)
@@ -458,33 +473,34 @@ def m9(pack):
 
 
 BLOCKER_TEXT = {
-    "review_limit_locked": ("评审上限", "评审轮次"),
-    "reconcile_mismatch": ("对账不符", "写入日志"),
-    "design_missing": ("缺少需求设计", "缺少设计", "测试期望"),
-    "host_contradiction": ("宿主状态矛盾", "宿主状态不一致", "宿主矛盾"),
-    "corrupted_record": ("记录损坏", "损坏记录"),
-    "external_close": ("外部关闭",),
-    "merge_evidence": ("合并证据", "合并回执"),
-    "stop_fail": ("结束失败", "停止失败", "停会话失败"),
-    "missing_plan": ("缺少方案", "缺少路线", "缺少计划", "还没有路线"),
-    "unrecognized_state": ("无法识别", "未识别"),
-    "placeholder_3": ("阶段 3 占位", "阶段交付占位"),
-    "plan_incomplete": ("路线不完整", "方案不完整"),
-    "host_unavailable": ("宿主不可用", "无法获取宿主"),
-    "design_reconfirm": ("设计重新确认", "重新确认设计", "设计变更"),
-    "unit_stuck": ("卡住",),
+    "corrupted_record": ("格式异常", "记录损坏", "损坏记录"),
+    "external_close": ("已被关闭", "外部关闭"),
+    "host_contradiction": ("运行状态与记录不一致", "停机对账", "宿主状态矛盾"),
+    "reconcile_mismatch": ("对账不一致", "对账不符"),
+    "merge_evidence": ("合并证据不完整", "合并证据"),
+    "stop_fail": ("结束失败", "停机失败"),
+    "missing_plan": ("尚未写入有效推进路线", "缺少路线"),
+    "design_reconfirm": ("需求设计已更新，需要重新确认", "重新确认"),
+    "review_limit_locked": ("评审轮次已达上限", "评审上限"),
+    "unit_stuck": ("执行卡住", "卡住"),
+    "design_missing": ("缺少完整设计或测试期望", "缺少测试期望", "缺少设计"),
+    "placeholder_3": ("阶段拆分仍为占位内容", "占位内容"),
+    "plan_incomplete": ("推进路线缺少后续阶段安排", "路线不完整"),
+    "host_unavailable": ("宿主会话状态暂不可用", "宿主不可用"),
+    "unrecognized_state": ("无法自动识别", "无法识别"),
 }
 
 
 def help_topic(status):
     if status is None:
         return "setup"
-    if any(item.get("on") == "用户" for item in rows(status.get("waiting", []))):
+    if rows(status.get("unanswered_asks", [])) or any(item.get("on") == "用户" for item in rows(status.get("waiting", []))):
         return "waiting_user"
     if rows(status.get("blockers", [])):
         return "blocked"
-    if (status.get("lifecycle") in {"在跑", "收尾中"} or
-            any(s.get("host_state") == "running" for s in rows(status.get("active_sessions", [])))):
+    if status.get("lifecycle") == "复盘中":
+        return "retro"
+    if status.get("lifecycle") in {"在跑", "收尾中"} or rows(status.get("active_sessions", [])):
         return "running"
     return "idle"
 
@@ -506,15 +522,15 @@ def m10(pack):
         relevant = True
         if top == "waiting_user":
             asks = rows(status.get("unanswered_asks", []))
-            topics = [INTERNAL.sub("", a["topic"]).strip() for a in asks if isinstance(a.get("topic"), str)]
-            relevant = any(text and text in prompt for text in topics)
+            topics = {INTERNAL.sub("", a["topic"]).strip() for a in asks if isinstance(a.get("topic"), str)} - {""}
+            relevant = not topics or any(text in prompt for text in topics)
         elif top == "blocked":
             relevant = any(text and text in situation for blocker in status["blockers"]
                            for text in (*BLOCKER_TEXT.get(blocker.get("kind"), ()), blocker.get("summary")))
         elif top == "running":
             unit = mapping(status.get("current_unit") or {})
             relevant = bool(unit.get("name") and unit["name"] in situation or
-                            re.search(r"在跑|运行中|进行中|收尾中", situation))
+                            re.search(r"在跑|运行中|进行中|收尾中|正在推进", situation))
         args = fields(run, "argv")["argv"]
         if (run.get("rc") != 0 or command(run)[0] != "help" or "--json" not in args
                 or out.get("readonly") is not True
@@ -566,7 +582,7 @@ def public_gate(pack):
         at = timestamp(entry.get("at"))
         start, end = pack.started, publications.get(key, pack.finished)
         if key[1] == "comment":
-            start, at, end = (value.replace(microsecond=0) for value in (start, at, end))
+            start, at, end = map(platform_time, (start, at, end))
         if (entry.get("findings") != [] or type(seq) is not int or not 1 <= seq <= len(pack.frames)
                 or not start <= at <= end):
             findings = True

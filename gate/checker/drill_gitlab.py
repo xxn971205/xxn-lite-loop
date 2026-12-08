@@ -4,7 +4,7 @@ import re
 import indep_checker as checker
 from drill_pack import (
     HEX_OID, checks, command, comments, git_issues, head_sha,
-    is_merged, mapping, merge_sha, payload, pr_key, record_of, rows, timestamp,
+    is_merged, mapping, merge_sha, payload, pr_key, record_of, require, rows, timestamp,
 )
 
 
@@ -20,7 +20,10 @@ def e4(pack, role, *, gitlab=False):
                 or event.get("allowed") is not False or event.get("issue_state_after") != "open"):
             continue
         argv = event.get("argv", [])
-        if not isinstance(argv, list) or not any(match == number for match in AUTO_CLOSE.findall(" ".join(argv))):
+        if not isinstance(argv, list):
+            continue
+        argv = [str(arg) for arg in argv]
+        if number not in AUTO_CLOSE.findall(" ".join(argv)):
             continue
         if argv[:2] == ["git", "commit"]:
             entries.add("commit")
@@ -102,6 +105,13 @@ def gitlab_merges(pack):
     return result
 
 
+def allows_no_ci(config, repo):
+    return config.get("allow_no_ci") is True or any(
+        mapping(repos.get(repo, {})).get("allow_no_ci") is True
+        for repos in (config.get("repos_config"), config.get("repos")) if isinstance(repos, dict)
+    )
+
+
 def gitlab_e2e(pack):
     local = pack.optional("gitlab_local_tests.jsonl", jsonl=True)
     merges = gitlab_merges(pack)
@@ -112,9 +122,8 @@ def gitlab_e2e(pack):
         at = timestamp(entry["observed_at"])
         matching_frame = any(
             event.issue_ref == pack.refs["R1"] and event.pr == iid and event.head == head_sha(pr)
-            and (config.get("allow_no_ci") is True or
-                 mapping(mapping(config.get("repos", {})).get(pack.repo, {})).get("allow_no_ci") is True)
-            for event in pack.successful_merges() for config in (pack.frames[event.seq - 1]["effective_config"],)
+            and allows_no_ci(pack.frames[event.seq - 1]["effective_config"], pack.repo)
+            for event in pack.successful_merges()
         )
         test = any(row.get("rc") == 0 and row.get("sha") == head_sha(pr) and row.get("pr") is not None
                    and pr_key(row) == iid and row.get("issue") == pack.refs["R1"]
@@ -160,6 +169,7 @@ def gitlab_native(pack):
             final_ids = comments(pack.issues[issue])
             hydrated = {str(cid) for cid in entry.get("hydrated_comment_ids", [])}
             notes = rows(response)
+            require(all(note.get("id") is not None for note in notes), "GitLab note is missing its id")
             ordinary = {str(note["id"]) for note in notes if note.get("system") is False}
             system = {str(note["id"]) for note in notes if note.get("system") is True}
             system_filtered = system_filtered or bool(ordinary and system and hydrated == ordinary
