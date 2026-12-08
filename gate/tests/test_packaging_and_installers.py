@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,11 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop.design_validate import check_no_host_call_table
 
 
 class TestWheelAndInstallers(unittest.TestCase):
@@ -89,19 +95,16 @@ class TestWheelAndInstallers(unittest.TestCase):
             claude_dir = fake_home / ".claude"
             claude_dir.mkdir()
 
-            # Pre-seed legacy v2 installed skill copies in both ~/.agents and ~/.claude
             for root in (fake_home / ".agents" / "skills", claude_dir / "skills"):
                 legacy_dir = root / "xxn-lite-loop"
                 for sub in ("references", "scripts", "hooks"):
                     (legacy_dir / sub).mkdir(parents=True)
                     (legacy_dir / sub / "legacy.mjs").write_text("// old\n", encoding="utf-8")
 
-            # Pre-seed an existing helper skill that must NOT be overwritten
             custom_how = fake_home / ".agents" / "skills" / "how"
             custom_how.mkdir(parents=True)
             (custom_how / "SKILL.md").write_text("CUSTOM_USER_HOW_SKILL\n", encoding="utf-8")
 
-            # Pre-seed a legacy guard-command.mjs reference in settings.json
             (claude_dir / "settings.json").write_text(
                 '{"hooks":{"PreToolUse":[{"command":"node ~/.agents/skills/xxn-lite-loop/hooks/guard-command.mjs"}]}}\n',
                 encoding="utf-8",
@@ -125,7 +128,6 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertIn("[dry-run]", dry.stdout)
             self.assertIn("guard-command.mjs", dry.stderr)
-            # Dry-run must leave pre-seeded legacy copies untouched
             self.assertTrue((fake_home / ".agents" / "skills" / "xxn-lite-loop" / "scripts").is_dir())
 
             real = subprocess.run(
@@ -242,6 +244,34 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertTrue((REPO_ROOT / "hooks" / "guard-command.mjs").is_file())
             self.assertTrue((REPO_ROOT / "scripts" / "loopctl.mjs").is_file())
             self.assertTrue((REPO_ROOT / "references" / "lifecycle.md").is_file())
+
+    def test_formal_docs_zero_v2_residue_and_ci_wheel_cleanroom_wired(self) -> None:
+        formal_docs = (
+            "SKILL.md",
+            "README.md",
+            "docs/try-it.md",
+            "docs/status-json-schema.md",
+            "docs/forge-adapters.md",
+            "AGENTS.md",
+            "CONTRIBUTING.md",
+            ".github/ISSUE_TEMPLATE/bug-report.yml",
+            ".github/ISSUE_TEMPLATE/mechanism-proposal.yml",
+            ".gitlab/issue_templates/mechanism-proposal.md",
+        )
+        legacy_re = re.compile(r"loopctl\.mjs|forge\.mjs|~/.config/dev-loop|\bL[123]\b|drill/")
+        for rel in formal_docs:
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(check_no_host_call_table(text), [], f"{rel} failed check_no_host_call_table")
+            m = legacy_re.search(text)
+            self.assertIsNone(m, f"{rel} contains legacy v2/drill token: {m.group(0) if m else ''!r}")
+
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("wheel-cleanroom:", ci_text)
+        self.assertIn("Wheel Cleanroom Cold Install (${{ matrix.os }})", ci_text)
+        self.assertIn("UV_PYTHON_PREFERENCE", ci_text)
+        self.assertIn("blocked-python", ci_text)
+        self.assertIn("install.sh", ci_text)
+        self.assertIn("install.ps1", ci_text)
 
 
 if __name__ == "__main__":

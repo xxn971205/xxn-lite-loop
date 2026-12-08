@@ -1,34 +1,68 @@
 # xxn-lite-loop
 
-用一句话启动一个需求，在 GitHub 或 GitLab 上看到进度、独立终审和待你决定的事。合入后两步拆架，停本次任务、关台账、核验并归档。支持个人小需求 L1、个人复杂需求 L2 和多人协作 L3。
+`xxn-lite-loop` v3.0.0 是一个基于 GitHub / GitLab 需求单驱动的多会话协作引擎与命令行工具。纯 Python 标准库实现，通过 `uv` 跨平台安装运行（支持 macOS 与 Windows，不依赖系统自带 `python3`，无需 Node.js），零个人配置即可开箱使用。
 
-## 安装
+## 快速安装（纯 `uv`）
 
-需要 Node.js 20+、Git 和已登录的 `gh` 或 `glab`。
+前置条件：Git、已登录的 `gh`（GitHub）或 `glab`（GitLab），以及 [`uv`](https://docs.astral.sh/uv/)（若本机无系统 `python3`，`uv` 会自动托管所需 Python 运行时）。
+
+### macOS
 
 ```bash
+git clone https://github.com/xxn971205/xxn-lite-loop.git
+cd xxn-lite-loop
 bash install.sh
-# 可选安装本机防误推、误合提醒
-bash install.sh --with-hooks
 ```
 
-新开 AI 会话。首次运行会一次问四个问题并自动写本机档案。开始时核对确认单上的仓库、验证命令、模型和合入方式，回复「确认」。
+### Windows（PowerShell）
 
-升级到 v2.2 时，已有 `local-test` 工程档案需在 `verification.commands` 补上各仓试合命令，或用 `verification.skipReason` 写明跳过原因，否则启动新需求会报 `MISSING_VERIFICATION`。试合命令在全新检出里运行，需自行安装验证依赖。 [工程档案示例](references/lifecycle.md#projectsdemoyaml) 从 v2.3 起，终审打回的必改项必须标明等级（`【P0】`/`【P1】`/`【P2】`），熔断后只就 P0、P1 打回，P2 改写到 `--remaining` 遗留建议。
+```powershell
+git clone https://github.com/xxn971205/xxn-lite-loop.git
+cd xxn-lite-loop
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-| 想做什么 | 对 AI 说 |
-| --- | --- |
-| 启动需求 | `$xxn-lite-loop 给这个工程加一个 Markdown 导出功能` |
-| 加入团队需求 | `$xxn-lite-loop 加入 <总台账链接>` |
-| 知道卡在哪 | 在巡检会话说「现在进度怎样，要我做什么？」L1 可问主控。 |
-| 让更复杂的需求继续跑 | `$xxn-lite-loop 把当前需求从 L1 升到 L2` |
-| 设置飞书通知 | 在巡检会话说「往 XX 群推送」或「别发群了」。 |
-| 完成后关闭需求流程 | `$xxn-lite-loop 收尾拆架` |
+常用安装选项：
+- `--dry-run` / `-DryRun`：仅预览安装与升级动作，不写入任何文件。
+- `--with-helper-skills` / `-WithHelperSkills`：除默认注册 `xxn-lite-loop` 与 `loop-help` 外，额外注册 21 个随包辅助技能（遇到目标目录已有同名技能时自动跳过、绝不覆盖）。
+- 从旧版 v2 升级时，安装脚本会自动清理目标技能安装目录中的旧版 `references/`、`scripts/`、`hooks/` 副本，并检测本机是否残留旧版 `guard-command.mjs` Hook 引用以给出迁移提示。
 
-## 查看记录
+## 零个人配置冷启动与接入
 
-Git 上的台账和签名评论记录事实。开巡检会话问细节，或用 `node scripts/loopctl.mjs status --req <slug>` 看进度、待办、本机最近唤醒和巡检脚本评论。程序用 `--json` 取数据，加 `--live` 查代码平台实况。
+安装完成后，无需提前编写个人偏好文件，可直接检查环境并开始使用：
 
-每次定时唤醒先由脚本查台账和变更单。脚本完成机械检查，并把执行结果留在记录里。有需要判断的内容才交给相应会话。生产主干与公共环境分支由人合入。个人偏好和工程配置默认放在 `~/.config/dev-loop`。
+```bash
+# 1. 环境体检（只读；加 --write-host-yaml 写入 ~/.xxn-loop/host.yaml）
+loop doctor
 
-角色入口、七条底线与按场景查找的文档在 [SKILL.md](SKILL.md)。使用反馈和脱敏的流程改进提案可走 Issue。 [贡献说明](CONTRIBUTING.md)
+# 2. 引导式初始化与新仓库 3 问确认接入（单仓/多仓、无 CI 仓 allow_no_ci、本地验证命令）
+loop init --dry-run
+loop init
+
+# 3. 查看或导出带中文注释的配置模板（与 config_schema.py 同源）
+loop config template --scope personal
+loop config template --scope repo
+loop config check
+
+# 4. 只读求助向导与状态查询
+loop help
+loop status --json
+loop next --json
+```
+
+## 核心特性
+
+- **双平台原生适配**：支持 GitHub（`gh`）与 GitLab（`glab`，含自建 GitLab 14.x+），零个人配置冷启动时自动从 `git remote get-url origin` 与当前登录账号解析上下文。详见 [docs/forge-adapters.md](docs/forge-adapters.md)。
+- **三档流程控制**：支持**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与守门 Hook（`loop guard --print-hook-paths`）。
+- **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
+- **可覆盖的默认方法论与只读向导**：随包提供 10 份纯英文文件名的默认方法论（`common.md`、`intake.md`、`planning.md`、`delivery.md`、`fix.md`、`verification.md`、`release.md`、`retro.md`、`ruling.md`、`follow.md`，正文中文）及只读求助技能 `loop-help`。
+
+## 文档导航
+
+- 技能入口与规则底线：[SKILL.md](SKILL.md)
+- 10 分钟上手体验：[docs/try-it.md](docs/try-it.md)
+- GitHub / GitLab 适配器与安全不变量：[docs/forge-adapters.md](docs/forge-adapters.md)
+- `loop status --json` Schema v1 参考：[docs/status-json-schema.md](docs/status-json-schema.md)
+- 本仓工程规范与门禁分级：[AGENTS.md](AGENTS.md)
+- 反馈与贡献规范：[CONTRIBUTING.md](CONTRIBUTING.md)
+- v2 遗留资产退场方案：[docs/v2-retirement-plan.md](docs/v2-retirement-plan.md)
