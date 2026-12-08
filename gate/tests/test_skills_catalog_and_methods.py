@@ -96,7 +96,6 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     re.search(r"\bloop\s+help\b", text, re.IGNORECASE),
                     f"{fname} must not reference `loop help`",
                 )
-            # Phase 2 PR 2C: `loop retro` is registered and wired exclusively into retro.md.
             if fname == "retro.md":
                 self.assertIn("loop retro metrics", text)
                 self.assertIn("loop retro validate", text)
@@ -246,7 +245,6 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
 
 class TestNegativeViolationDetection(unittest.TestCase):
     def test_host_model_and_tool_bindings_are_rejected_while_follow_cursor_is_allowed(self) -> None:
-        # Legitimate pagination cursor wording from `methods/follow.md` must pass.
         self.assertEqual(
             check_no_host_or_model_binding("run `loop follow cursor --expected-cursor abc` and read `git_cursor`"),
             [],

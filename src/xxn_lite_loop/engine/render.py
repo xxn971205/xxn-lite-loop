@@ -127,7 +127,7 @@ def load_methods_for_unit(
     unit_id: str,
     loop_home: str | None = None,
 ) -> dict[str, Any]:
-    """R5-P1: Load common.md and <stage-or-session>.md.
+    """Load common.md and <stage-or-session>.md.
     If <loop_home>/methods/<name> exists, it replaces the repo default whole-file."""
     user_methods_dir: Path | None = None
     try:

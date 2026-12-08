@@ -1,5 +1,3 @@
-"""Regression tests for repo bootstrap (AGENTS.md + .xxn-loop/hints.md), historical Chinese method replay, and v2 retirement plan completeness."""
-
 from __future__ import annotations
 
 import json
@@ -17,9 +15,9 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
-from xxn_lite_loop.schema import render_record_comment  # noqa: E402
-from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.design_validate import check_no_host_call_table
+from xxn_lite_loop.schema import render_record_comment
+from xxn_lite_loop.store import FakeForge
 
 EXPECTED_V2_RETIREMENT_FILES: tuple[str, ...] = (
     "hooks/guard-command.mjs",
@@ -90,13 +88,11 @@ class TestRepoBootstrapAndRetirement(unittest.TestCase):
             m = forbidden_re.search(text)
             self.assertIsNone(m, f"{label} contains forbidden host/private token: {m.group(0) if m else ''!r}")
 
-        # .xxn-loop/ must ONLY contain hints.md (no preferences.yaml or redact.yaml).
         dot_loop_entries = sorted(p.name for p in (REPO_ROOT / ".xxn-loop").iterdir())
         self.assertEqual(dot_loop_entries, ["hints.md"])
         self.assertFalse((REPO_ROOT / ".xxn-loop" / "preferences.yaml").exists())
         self.assertFalse((REPO_ROOT / ".xxn-loop" / "redact.yaml").exists())
 
-        # Hints must stay minimal (3-6 non-empty lines) and point to AGENTS.md & gate/run.py.
         nonempty_hint_lines = [line for line in hints_text.splitlines() if line.strip()]
         self.assertLessEqual(len(nonempty_hint_lines), 6)
         self.assertIn("AGENTS.md", hints_text)

@@ -960,7 +960,6 @@ def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
     assert "实证" in brief and "全局个人规则若与 Loop 规范" in brief and "只允许提交一次" in brief, brief
     assert "default-stage-model" not in brief
 
-    # User override in ~/.xxn-loop/methods/delivery.md replaces default stage methodology!
     user_methods = h.loop_home / "methods"
     user_methods.mkdir(parents=True, exist_ok=True)
     (user_methods / "delivery.md").write_text("# 自定义阶段交付方法论\n\nCUSTOM_OVERRIDE_MARKER_R5P1\n", encoding="utf-8")
