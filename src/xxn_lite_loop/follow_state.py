@@ -317,7 +317,7 @@ def consume_follow_precheck_ticket(
     loop_home: str | Path | None = None,
     fallback_dir: Path | None = None,
 ) -> bool:
-    """Atomically remove a consumed precheck ticket after outbound send obtained a `msg_id`."""
+    """Atomically remove a precheck ticket right before outbound send dispatch (single-use)."""
     path = _precheck_cache_path(loop_home=loop_home, fallback_dir=fallback_dir)
     if path is None or not path.is_file():
         return False
@@ -341,12 +341,14 @@ def send_log_path(*, loop_home: str | Path | None = None, fallback_dir: Path | N
 
 
 def probe_follow_send_log_writable(path: Path) -> None:
-    """Verify send-log directory & file are writable BEFORE dispatching outbound transport."""
+    """Verify send-log directory & file are readable, valid UTF-8, and writable BEFORE dispatching outbound transport."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             if not path.is_file():
                 raise OSError(f"{FOLLOW_SEND_LOG_FILENAME} 不是普通文件：{path}")
+            raw = path.read_bytes()
+            raw.decode("utf-8")
             with open(path, "ab"):
                 pass
         fd, tmp_name = tempfile.mkstemp(prefix=".follow-send-probe-", suffix=".tmp", dir=str(path.parent))
@@ -354,8 +356,8 @@ def probe_follow_send_log_writable(path: Path) -> None:
             os.close(fd)
         finally:
             os.unlink(tmp_name)
-    except OSError as exc:
-        raise ValidationError(f"发送回执文件或目录不可写（{path}），发送前已阻断（0 消息发出）：{exc}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise ValidationError(f"发送回执文件或目录不可读/不可写（{path}），发送前已阻断（0 消息发出）：{exc}") from exc
 
 
 def append_follow_send_log(

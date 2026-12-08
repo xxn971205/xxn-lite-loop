@@ -809,6 +809,10 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.transport_script.write_text(
             "import json, os, sys\n"
             "payload = json.loads(sys.stdin.read())\n"
+            "count_file = os.environ.get('MOCK_TRANSPORT_COUNT')\n"
+            "if count_file:\n"
+            "    with open(count_file, 'a', encoding='utf-8') as cf:\n"
+            "        cf.write('1\\n')\n"
             "mode = os.environ.get('MOCK_TRANSPORT_MODE', 'ok')\n"
             "if mode == 'fail':\n"
             "    sys.stderr.write('simulated transport failure\\n')\n"
@@ -1069,12 +1073,14 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         sha = json.loads(chk.stdout)["reply_sha256"]
         transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
         send_log = self.home / "state" / follow_send.FOLLOW_SEND_LOG_FILENAME
+        zero_count_file = self.root / "zero_transport_calls.log"
+        base_env = {"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd, "MOCK_TRANSPORT_COUNT": str(zero_count_file)}
 
         # 1) Missing --expected-sha256 -> argparse error rc=2
         r_missing = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_missing.returncode, 2)
 
@@ -1083,7 +1089,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
             "--expected-sha256", "not-hex",
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_badhex.returncode, 1)
         self.assertIn("64 位", r_badhex.stderr)
@@ -1095,7 +1101,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(tampered), "--scenario", "normal",
             "--expected-sha256", sha,
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_tamper.returncode, 1)
         self.assertIn("哈希校验失败", r_tamper.stderr)
@@ -1108,7 +1114,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(tampered), "--scenario", "normal",
             "--expected-sha256", tampered_sha,
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_noticket.returncode, 1)
         self.assertIn("预检票据", r_noticket.stderr)
@@ -1118,7 +1124,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "other-group", "--file", str(self.reply_file), "--scenario", "normal",
             "--expected-sha256", sha,
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_grp.returncode, 1)
         self.assertIn("跟进群", r_grp.stderr)
@@ -1128,7 +1134,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "need-confirm",
             "--expected-sha256", sha,
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_scn.returncode, 1)
         self.assertIn("预检票据", r_scn.stderr)
@@ -1138,7 +1144,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
             "--expected-sha256", sha,
             cwd=self.stage_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_stage.returncode, 1)
         self.assertIn("禁止执行 loop follow send", r_stage.stderr)
@@ -1147,20 +1153,41 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
             "--expected-sha256", sha,
             cwd=self.other_follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_cross_iss.returncode, 1)
         self.assertIn("跨需求", r_cross_iss.stderr)
+        self.assertFalse(zero_count_file.exists(), "Pre-transport guards (1-7) MUST invoke transport 0 times")
 
         # 8) Transport non-zero exit & missing msg_id -> blocked and ZERO send log written
-        for mode in ("fail", "no_id"):
+        # Re-issue precheck ticket before each mode since tickets are consumed atomically before dispatch (R2-02)
+        tr_count_file = self.root / "transport_err_calls.log"
+        for mode, err_hint in (("fail", "非零退出码"), ("no_id", "msg_id")):
+            chk_m = self._run_cli(
+                "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+                cwd=self.follow_dir,
+            )
+            self.assertEqual(chk_m.returncode, 0, chk_m.stderr)
             r_tr = self._run_cli(
                 "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
                 "--expected-sha256", sha,
                 cwd=self.follow_dir,
-                extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd, "MOCK_TRANSPORT_MODE": mode},
+                extra_env={
+                    "XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd,
+                    "MOCK_TRANSPORT_MODE": mode,
+                    "MOCK_TRANSPORT_COUNT": str(tr_count_file),
+                },
             )
             self.assertEqual(r_tr.returncode, 1, f"mode={mode} should fail")
+            self.assertIn(err_hint, r_tr.stderr)
+        self.assertEqual(len(tr_count_file.read_text(encoding="utf-8").splitlines()), 2)
+
+        # Re-issue a fresh ticket so cases 9 & 10 genuinely test follow-stopped / brief-stopped guards
+        chk_tail = self._run_cli(
+            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+            cwd=self.follow_dir,
+        )
+        self.assertEqual(chk_tail.returncode, 0, chk_tail.stderr)
 
         # 9) Follow stopped (`follow(停)`) -> blocked
         self._add_record(
@@ -1171,7 +1198,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
             "--expected-sha256", sha,
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_stopped_follow.returncode, 1)
         self.assertIn("未处于开启状态", r_stopped_follow.stderr)
@@ -1199,11 +1226,12 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
             "--expected-sha256", sha,
             cwd=self.follow_dir,
-            extra_env={"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+            extra_env=base_env,
         )
         self.assertEqual(r_stopped_brief.returncode, 1)
         self.assertIn("stopped", r_stopped_brief.stderr)
 
+        self.assertFalse(zero_count_file.exists(), "Negative guards (1-7, 9-10) MUST invoke offline transport 0 times")
         self.assertFalse(send_log.exists(), "Negative cases must NEVER write follow-send-log.jsonl")
 
     def test_follow_send_b1_b2_forge_isolation_and_pause_blocks(self) -> None:
@@ -1263,23 +1291,30 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                         )
                     mock_run.assert_not_called()
 
-                # B2: Real forge MUST reject XXN_LOOP_FOLLOW_TRANSPORT_CMD and NEVER execute external override
+                # B2 + N1: Real forge MUST reject XXN_LOOP_FOLLOW_TRANSPORT_CMD (including empty or whitespace) with 0 subprocess calls
                 real_forge = _MockRealForge(FakeForge(self.store_path))
-                with patch.dict(os.environ, {"XXN_LOOP_FOLLOW_TRANSPORT_CMD": f"{sys.executable} {self.transport_script}"}, clear=False):
-                    with patch("xxn_lite_loop.follow_send.subprocess.run") as mock_run_b2:
-                        with self.assertRaisesRegex(ValidationError, "XXN_LOOP_FOLLOW_TRANSPORT_CMD"):
-                            follow_mod.cmd_follow(
-                                ns,
-                                real_forge,
-                                self.cfg,
-                                file_lock_fn=file_lock,
-                                fold_issue_fn=fold_issue_for_command,
-                            )
-                        mock_run_b2.assert_not_called()
+                for forbidden_val in (f"{sys.executable} {self.transport_script}", "", "   "):
+                    with self.subTest(forbidden_transport_env=forbidden_val):
+                        with patch.dict(os.environ, {"XXN_LOOP_FOLLOW_TRANSPORT_CMD": forbidden_val}, clear=False):
+                            with patch("xxn_lite_loop.follow_send.subprocess.run") as mock_run_b2:
+                                with self.assertRaisesRegex(ValidationError, "XXN_LOOP_FOLLOW_TRANSPORT_CMD"):
+                                    follow_mod.cmd_follow(
+                                        ns,
+                                        real_forge,
+                                        self.cfg,
+                                        file_lock_fn=file_lock,
+                                        fold_issue_fn=fold_issue_for_command,
+                                    )
+                                mock_run_b2.assert_not_called()
 
-                # Real forge without env override uses trusted lark-cli with binary stdin and --idempotency-key
+                # Real forge without env override resolves `shutil.which("lark-cli")` (R2-04 Windows .cmd safe),
+                # sends binary stdin and deterministic --idempotency-key
                 fake_proc = SimpleNamespace(returncode=0, stdout=json.dumps({"message_id": "om_real_999"}).encode("utf-8"), stderr=b"")
-                with patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run_real:
+                resolved_win_cmd = r"C:\fake-bin\lark-cli.cmd"
+                with (
+                    patch("xxn_lite_loop.follow_send.shutil.which", return_value=resolved_win_cmd) as mock_which,
+                    patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run_real,
+                ):
                     buf = io.StringIO()
                     with redirect_stdout(buf):
                         rc = follow_mod.cmd_follow(
@@ -1292,9 +1327,10 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         finally:
             os.chdir(prev)
         self.assertEqual(rc, 0)
+        mock_which.assert_called_once_with("lark-cli")
         mock_run_real.assert_called_once()
         called_argv = mock_run_real.call_args.args[0]
-        self.assertEqual(called_argv[:7], ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "chat_real_01"])
+        self.assertEqual(called_argv[:7], [resolved_win_cmd, "im", "+messages-send", "--as", "bot", "--chat-id", "chat_real_01"])
         self.assertEqual(called_argv[7], "--idempotency-key")
         self.assertTrue(called_argv[8].startswith("loop-"))
         self.assertLessEqual(len(called_argv[8]), 50)
@@ -1302,6 +1338,35 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertEqual(mock_run_real.call_args.kwargs["input"], self.reply_file.read_bytes())
         self.assertFalse(mock_run_real.call_args.kwargs["text"])
         self.assertEqual(json.loads(buf.getvalue())["msg_id"], "om_real_999")
+
+        # When `shutil.which("lark-cli")` returns None, falls back cleanly to literal `"lark-cli"`
+        chk_fb = self._run_cli(
+            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+            cwd=self.outside_dir,
+        )
+        self.assertEqual(chk_fb.returncode, 0, chk_fb.stderr)
+        prev = os.getcwd()
+        try:
+            os.chdir(self.outside_dir)
+            with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                os.environ.pop("XXN_LOOP_FOLLOW_TRANSPORT_CMD", None)
+                with (
+                    patch("xxn_lite_loop.follow_send.shutil.which", return_value=None),
+                    patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run_fb,
+                ):
+                    with redirect_stdout(io.StringIO()):
+                        rc_fb = follow_mod.cmd_follow(
+                            ns,
+                            real_forge,
+                            self.cfg,
+                            file_lock_fn=file_lock,
+                            fold_issue_fn=fold_issue_for_command,
+                        )
+        finally:
+            os.chdir(prev)
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual(mock_run_fb.call_args.args[0][0], "lark-cli")
 
         # `run(off)` blocks send even when `follow(开始)` is latest toggle
         self._add_record({"v": 1, "kind": "run", "key": "run:2", "by": "搭档", "state": "off"}, "暂停")
@@ -1366,6 +1431,39 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             os.chdir(prev)
         self.assertEqual(calls, [], "Rebound alias MUST block before transport is called")
 
+        # R2-01: Queued lock race — alias still points to chat_orig_01 BEFORE lock acquisition,
+        # then is rebound to chat_rebound_while_queued_03 while waiting for the send lock.
+        # Lock-held re-resolution + 5-tuple ticket check MUST reject with 0 transport calls.
+        alias_file.write_text("aliases:\n  group-r1: chat_orig_01\n", encoding="utf-8")
+        rebound_hook_ran = False
+
+        def _rebind_on_send_lock(lock_path: Path):
+            nonlocal rebound_hook_ran
+            if lock_path.name == ".follow-send-log.lock" and not rebound_hook_ran:
+                rebound_hook_ran = True
+                alias_file.write_text("aliases:\n  group-r1: chat_rebound_while_queued_03\n", encoding="utf-8")
+            return file_lock(lock_path)
+
+        queued_calls: list[dict[str, object]] = []
+        prev = os.getcwd()
+        try:
+            os.chdir(self.follow_dir)
+            with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                with self.assertRaisesRegex(ValidationError, "预检票据"):
+                    follow_mod.cmd_follow(
+                        ns,
+                        FakeForge(self.store_path),
+                        self.cfg,
+                        file_lock_fn=_rebind_on_send_lock,
+                        fold_issue_fn=fold_issue_for_command,
+                        transport_fn=lambda p: (queued_calls.append(dict(p)), {"msg_id": "should_not_send_queued"})[1],
+                    )
+        finally:
+            os.chdir(prev)
+        self.assertTrue(rebound_hook_ran, "Send lock hook must have triggered alias rebind")
+        self.assertEqual(queued_calls, [], "Queued send MUST re-resolve alias under lock and invoke transport 0 times")
+
     def test_follow_send_b5_readonly_state_blocks_before_send_and_receipt_failure_returns_rc4(self) -> None:
         import stat
         from xxn_lite_loop import follow_send, loop as loop_mod
@@ -1413,66 +1511,209 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 os.chdir(prev)
             self.assertEqual(calls, [], "Read-only state dir MUST block before transport")
 
-        # B5-2: Transport returns msg_id, then follow-send-log.jsonl persistence raises OSError -> rc=4 + msg_id + ticket consumed
-        transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        prev = os.getcwd()
-        try:
-            os.chdir(self.follow_dir)
-            with patch.dict(
-                os.environ,
-                {"XXN_LOOP_HOME": str(self.home), "XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
-                clear=False,
-            ):
-                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                with patch("xxn_lite_loop.follow_send.append_follow_send_log", side_effect=OSError("simulated disk full")):
-                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
-                        rc = loop_mod.main([
-                            "--store", str(self.store_path),
-                            "--config", str(self.cfg_path),
-                            "follow", "send",
-                            "--issue", "team/api#1",
-                            "--group", "group-r1",
-                            "--file", str(self.reply_file),
-                            "--scenario", "normal",
-                            "--expected-sha256", sha,
-                            "--json",
-                        ])
-        finally:
-            os.chdir(prev)
-        self.assertEqual(rc, 4, err_buf.getvalue())
-        payload = json.loads(out_buf.getvalue().strip())
-        self.assertTrue(payload["sent"])
-        self.assertTrue(payload["receipt_write_failed"])
-        self.assertEqual(payload["msg_id"], "msg_mock_001")
-        self.assertEqual(payload["stage"], "B")
-        self.assertEqual(payload["exit_code"], 4)
-        self.assertIn("msg_mock_001", payload["recovery"])
-
-        # Precheck ticket MUST already be consumed so blind retry is blocked with 0 transport calls
-        self.assertIsNone(
-            follow_send.verify_follow_precheck_ticket(
-                "team/api#1", "group-r1", "normal", sha, resolved_chat_id="group-r1", loop_home=self.home
-            )
-        )
-        retry_calls: list[dict[str, object]] = []
+        # R2-03-1: Existing send log is unreadable (write-only 0o200 / PermissionError) or corrupt UTF-8
+        # -> blocked BEFORE transport with 0 transport calls (ticket remains intact)
+        send_log = state_dir / follow_send.FOLLOW_SEND_LOG_FILENAME
+        send_log.write_text('{"msg_id":"old_1"}\n', encoding="utf-8")
+        unreadable_calls: list[dict[str, object]] = []
         prev = os.getcwd()
         try:
             os.chdir(self.follow_dir)
             with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                with self.assertRaisesRegex(ValidationError, "预检票据"):
+                if os.name != "nt" and os.geteuid() != 0:
+                    try:
+                        os.chmod(send_log, 0o200)
+                        with self.assertRaisesRegex(ValidationError, "不可读/不可写"):
+                            follow_mod.cmd_follow(
+                                ns,
+                                FakeForge(self.store_path),
+                                self.cfg,
+                                file_lock_fn=file_lock,
+                                fold_issue_fn=fold_issue_for_command,
+                                transport_fn=lambda p: (unreadable_calls.append(dict(p)), {"msg_id": "no"})[1],
+                            )
+                    finally:
+                        os.chmod(send_log, 0o644)
+                # Cross-platform unreadable probe test (covers Windows as well)
+                real_read_bytes = Path.read_bytes
+
+                def _deny_send_log_read(path_self: Path) -> bytes:
+                    if path_self.resolve() == send_log.resolve():
+                        raise PermissionError("simulated write-only send log")
+                    return real_read_bytes(path_self)
+
+                with patch.object(Path, "read_bytes", _deny_send_log_read):
+                    with self.assertRaisesRegex(ValidationError, "不可读/不可写"):
+                        follow_mod.cmd_follow(
+                            ns,
+                            FakeForge(self.store_path),
+                            self.cfg,
+                            file_lock_fn=file_lock,
+                            fold_issue_fn=fold_issue_for_command,
+                            transport_fn=lambda p: (unreadable_calls.append(dict(p)), {"msg_id": "no"})[1],
+                        )
+
+                # Invalid UTF-8 bytes in existing send log -> blocked BEFORE transport
+                send_log.write_bytes(b'{"msg_id":"ok"}\n\xff\xfe\x00')
+                with self.assertRaisesRegex(ValidationError, "不可读/不可写"):
                     follow_mod.cmd_follow(
                         ns,
                         FakeForge(self.store_path),
                         self.cfg,
                         file_lock_fn=file_lock,
                         fold_issue_fn=fold_issue_for_command,
-                        transport_fn=lambda p: (retry_calls.append(dict(p)), {"msg_id": "dup_send"})[1],
+                        transport_fn=lambda p: (unreadable_calls.append(dict(p)), {"msg_id": "no"})[1],
                     )
         finally:
+            send_log.unlink(missing_ok=True)
             os.chdir(prev)
-        self.assertEqual(retry_calls, [])
+        self.assertEqual(unreadable_calls, [], "Unreadable or corrupt UTF-8 send log MUST block before transport")
+
+        # R2-02-pre: If pre-dispatch ticket consumption raises OSError (disk full), abort BEFORE transport (0 calls)
+        pre_consume_calls: list[dict[str, object]] = []
+        prev = os.getcwd()
+        try:
+            os.chdir(self.follow_dir)
+            with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                with patch("xxn_lite_loop.follow_send.consume_follow_precheck_ticket", side_effect=OSError("disk full on ticket consume")):
+                    with self.assertRaisesRegex(ValidationError, "消耗预检票据失败"):
+                        follow_mod.cmd_follow(
+                            ns,
+                            FakeForge(self.store_path),
+                            self.cfg,
+                            file_lock_fn=file_lock,
+                            fold_issue_fn=fold_issue_for_command,
+                            transport_fn=lambda p: (pre_consume_calls.append(dict(p)), {"msg_id": "no"})[1],
+                        )
+        finally:
+            os.chdir(prev)
+        self.assertEqual(pre_consume_calls, [], "Pre-dispatch ticket consume OSError MUST abort with 0 transport calls")
+
+        # B5-2 + R2-02 + R2-03-2: Transport returns msg_id, then follow-send-log.jsonl persistence raises
+        # OSError OR UnicodeDecodeError -> BOTH return rc=4 with sent=True + exact msg_id, AND ticket is ALREADY consumed
+        transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
+        for exc_label, exc_obj in (
+            ("oserror", OSError("simulated disk full")),
+            ("unicode_decode", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")),
+        ):
+            with self.subTest(post_send_log_error=exc_label):
+                chk_e = self._run_cli(
+                    "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+                    cwd=self.follow_dir,
+                )
+                self.assertEqual(chk_e.returncode, 0, chk_e.stderr)
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                prev = os.getcwd()
+                try:
+                    os.chdir(self.follow_dir)
+                    with patch.dict(
+                        os.environ,
+                        {"XXN_LOOP_HOME": str(self.home), "XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+                        clear=False,
+                    ):
+                        os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                        with patch("xxn_lite_loop.follow_send.append_follow_send_log", side_effect=exc_obj):
+                            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                                rc = loop_mod.main([
+                                    "--store", str(self.store_path),
+                                    "--config", str(self.cfg_path),
+                                    "follow", "send",
+                                    "--issue", "team/api#1",
+                                    "--group", "group-r1",
+                                    "--file", str(self.reply_file),
+                                    "--scenario", "normal",
+                                    "--expected-sha256", sha,
+                                    "--json",
+                                ])
+                finally:
+                    os.chdir(prev)
+                self.assertEqual(rc, 4, err_buf.getvalue())
+                payload = json.loads(out_buf.getvalue().strip())
+                self.assertTrue(payload["sent"])
+                self.assertTrue(payload["receipt_write_failed"])
+                self.assertEqual(payload["msg_id"], "msg_mock_001")
+                self.assertEqual(payload["stage"], "B")
+                self.assertEqual(payload["exit_code"], 4)
+                self.assertIn("msg_mock_001", payload["recovery"])
+
+                # Precheck ticket MUST already be consumed before transport, so blind retry is blocked with 0 calls
+                self.assertIsNone(
+                    follow_send.verify_follow_precheck_ticket(
+                        "team/api#1", "group-r1", "normal", sha, resolved_chat_id="group-r1", loop_home=self.home
+                    )
+                )
+                retry_calls: list[dict[str, object]] = []
+                prev = os.getcwd()
+                try:
+                    os.chdir(self.follow_dir)
+                    with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                        os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                        with self.assertRaisesRegex(ValidationError, "预检票据"):
+                            follow_mod.cmd_follow(
+                                ns,
+                                FakeForge(self.store_path),
+                                self.cfg,
+                                file_lock_fn=file_lock,
+                                fold_issue_fn=fold_issue_for_command,
+                                transport_fn=lambda p: (retry_calls.append(dict(p)), {"msg_id": "dup_send"})[1],
+                            )
+                finally:
+                    os.chdir(prev)
+                self.assertEqual(retry_calls, [])
+
+        # R2-02 real filesystem read-only simulation: directory becomes read-only at the exact moment transport succeeds;
+        # even after restoring directory write permission, retrying with same reply_sha256 is rejected with 0 extra sends!
+        if os.name != "nt" and os.geteuid() != 0:
+            from xxn_lite_loop.commit_errors import CommitStageError
+
+            chk_ro = self._run_cli(
+                "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+                cwd=self.follow_dir,
+            )
+            self.assertEqual(chk_ro.returncode, 0, chk_ro.stderr)
+            ro_calls: list[dict[str, object]] = []
+
+            def _send_then_flip_state_readonly(p: dict[str, object]) -> dict[str, str]:
+                ro_calls.append(dict(p))
+                os.chmod(state_dir, stat.S_IRUSR | stat.S_IXUSR)
+                return {"msg_id": "msg_ro_after_send"}
+
+            prev = os.getcwd()
+            try:
+                os.chdir(self.follow_dir)
+                with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                    os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                    with self.assertRaises(CommitStageError) as cm_ro:
+                        follow_mod.cmd_follow(
+                            ns,
+                            FakeForge(self.store_path),
+                            self.cfg,
+                            file_lock_fn=file_lock,
+                            fold_issue_fn=fold_issue_for_command,
+                            transport_fn=_send_then_flip_state_readonly,
+                        )
+                    self.assertEqual(cm_ro.exception.exit_code, 4)
+                    self.assertEqual(cm_ro.exception.details.get("msg_id"), "msg_ro_after_send")
+                    self.assertTrue(cm_ro.exception.details.get("sent"))
+                # Restore directory write permission and attempt blind replay with same reply_sha256
+                os.chmod(state_dir, 0o755)
+                with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                    os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                    with self.assertRaisesRegex(ValidationError, "预检票据"):
+                        follow_mod.cmd_follow(
+                            ns,
+                            FakeForge(self.store_path),
+                            self.cfg,
+                            file_lock_fn=file_lock,
+                            fold_issue_fn=fold_issue_for_command,
+                            transport_fn=lambda p: (ro_calls.append(dict(p)), {"msg_id": "dup_after_restore"})[1],
+                        )
+            finally:
+                os.chmod(state_dir, 0o755)
+                os.chdir(prev)
+            self.assertEqual(len(ro_calls), 1, "Restoring dir permissions after rc=4 MUST NOT allow duplicate send")
 
     def test_follow_send_b7_fallback_extra_commitment_blocked_in_check_and_send(self) -> None:
         import hashlib
@@ -1589,7 +1830,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         )
         if os.name == "nt":
             shim_exe = shim_bin / "lark-cli.cmd"
-            shim_exe.write_text(f'@echo off\r\n"{sys.executable}" "{shim_py}" %*\r\n', encoding="utf-8")
+            shim_exe.write_bytes(f'@echo off\r\n"{sys.executable}" "{shim_py}" %*\r\n'.encode("utf-8"))
         else:
             shim_exe = shim_bin / "lark-cli"
             shim_exe.write_text(f"#!/bin/sh\nexec \"{sys.executable}\" \"{shim_py}\" \"$@\"\n", encoding="utf-8")

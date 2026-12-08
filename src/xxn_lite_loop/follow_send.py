@@ -2,7 +2,7 @@
 - I5 caller identity & workdir boundary checks
 - Four-check guarded `loop follow send --expected-sha256`
 - Simulated-vs-real transport isolation, deterministic `--idempotency-key`, binary stdin pipe
-- Pre-send writability probe, single-use ticket consumption & Stage-B `CommitStageError` recovery
+- Pre-send readability/writability probe, pre-dispatch single-use ticket consumption & Stage-B `CommitStageError` recovery
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -212,20 +213,18 @@ def _decode_stream(data: Any) -> str:
     return data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data or "")
 
 
-def _dispatch_send_transport(
+def _prepare_send_transport(
     payload: Mapping[str, Any],
     *,
     raw_bytes: bytes,
     is_simulated: bool,
     transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
-) -> str:
+) -> tuple[list[str], bytes] | None:
+    """Validate transport routing & resolve executable BEFORE consuming the precheck ticket."""
     if transport_fn is not None:
-        msg_id = _extract_msg_id(transport_fn(dict(payload)))
-        if not msg_id:
-            raise ValidationError("受控发送传输未返回有效 msg_id/message_id，拒绝记录发送回执")
-        return msg_id
-
-    raw_cmd = os.environ.get(FOLLOW_TRANSPORT_CMD_ENV, "").strip()
+        return None
+    raw_env_val = os.environ.get(FOLLOW_TRANSPORT_CMD_ENV)
+    raw_cmd = (raw_env_val or "").strip()
     if is_simulated:
         if not raw_cmd:
             raise ValidationError(
@@ -234,16 +233,39 @@ def _dispatch_send_transport(
             )
         argv = _split_transport_cmd(raw_cmd)
         stdin_bytes = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
-    else:
-        if raw_cmd:
-            raise ValidationError(f"真实托管账本模式下禁止使用环境变量 {FOLLOW_TRANSPORT_CMD_ENV} 替换受控发送传输")
-        argv = [
-            "lark-cli", "im", "+messages-send", "--as", "bot",
-            "--chat-id", str(payload["resolved_chat_id"]),
-            "--idempotency-key", str(payload["idempotency_key"]),
-            "--text", "-", "--format", "json",
-        ]
-        stdin_bytes = raw_bytes
+        return argv, stdin_bytes
+    if raw_env_val is not None:
+        raise ValidationError(
+            f"真实托管账本模式下禁止设置环境变量 {FOLLOW_TRANSPORT_CMD_ENV}（包括空值或纯空白）替换受控发送传输"
+        )
+    lark_exe = shutil.which("lark-cli") or "lark-cli"
+    argv = [
+        lark_exe, "im", "+messages-send", "--as", "bot",
+        "--chat-id", str(payload["resolved_chat_id"]),
+        "--idempotency-key", str(payload["idempotency_key"]),
+        "--text", "-", "--format", "json",
+    ]
+    return argv, raw_bytes
+
+
+def _dispatch_send_transport(
+    payload: Mapping[str, Any],
+    *,
+    raw_bytes: bytes,
+    is_simulated: bool,
+    transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+    prepared: tuple[list[str], bytes] | None = None,
+) -> str:
+    if transport_fn is not None:
+        msg_id = _extract_msg_id(transport_fn(dict(payload)))
+        if not msg_id:
+            raise ValidationError("受控发送传输未返回有效 msg_id/message_id，拒绝记录发送回执")
+        return msg_id
+
+    if prepared is None:
+        prepared = _prepare_send_transport(payload, raw_bytes=raw_bytes, is_simulated=is_simulated)
+        assert prepared is not None
+    argv, stdin_bytes = prepared
 
     try:
         proc = subprocess.run(argv, input=stdin_bytes, capture_output=True, text=False, check=False, timeout=_TRANSPORT_TIMEOUT_SECONDS)
@@ -395,14 +417,6 @@ def cmd_follow_send(
     if actual_sha256 != expected_sha256:
         raise ValidationError(f"回复稿哈希校验失败：文件实算 {actual_sha256} != --expected-sha256 {expected_sha256}（稿件已被改动）")
 
-    resolved_chat_id, alias_matched = resolve_group_chat_id(target_group, fallback_dir=fb_dir)
-    if verify_follow_precheck_ticket(canonical_ref, target_group, scenario, actual_sha256, resolved_chat_id=resolved_chat_id, fallback_dir=fb_dir) is None:
-        raise ValidationError(_TICKET_MISSING_HINT)
-
-    report = check_reply_fn(reply_text, issue_title=str(issue.get("title") or ""), issue_ref=canonical_ref, scenario=scenario)
-    if not report.get("ok"):
-        raise ValidationError(f"发送前二次内容预检未通过：{'; '.join(str(e) for e in (report.get('errors') or ()))}")
-
     is_simulated = _is_simulated_forge(forge)
     log_path = send_log_path(fallback_dir=fb_dir)
     if log_path is None:
@@ -416,9 +430,16 @@ def cmd_follow_send(
 
     exc_info: tuple[Any, Any, Any] = (None, None, None)
     try:
-        ticket = verify_follow_precheck_ticket(canonical_ref, target_group, scenario, actual_sha256, resolved_chat_id=resolved_chat_id, fallback_dir=fb_dir)
+        resolved_chat_id, alias_matched = resolve_group_chat_id(target_group, fallback_dir=fb_dir)
+        ticket = verify_follow_precheck_ticket(
+            canonical_ref, target_group, scenario, actual_sha256, resolved_chat_id=resolved_chat_id, fallback_dir=fb_dir,
+        )
         if ticket is None:
             raise ValidationError(_TICKET_MISSING_HINT)
+
+        report = check_reply_fn(reply_text, issue_title=str(issue.get("title") or ""), issue_ref=canonical_ref, scenario=scenario)
+        if not report.get("ok"):
+            raise ValidationError(f"发送前二次内容预检未通过：{'; '.join(str(e) for e in (report.get('errors') or ()))}")
 
         probe_follow_send_log_writable(log_path)
 
@@ -432,15 +453,27 @@ def cmd_follow_send(
             "scenario": scenario,
             "idempotency_key": idempotency_key,
         }
-        msg_id = _dispatch_send_transport(transport_payload, raw_bytes=raw_bytes, is_simulated=is_simulated, transport_fn=transport_fn)
+        prepared_transport = _prepare_send_transport(
+            transport_payload, raw_bytes=raw_bytes, is_simulated=is_simulated, transport_fn=transport_fn,
+        )
 
         try:
-            consume_follow_precheck_ticket(
+            consumed = consume_follow_precheck_ticket(
                 canonical_ref, target_group, resolved_chat_id, scenario, actual_sha256,
                 lock_fn=file_lock_fn, fallback_dir=fb_dir,
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            raise ValidationError(f"发送前原子消耗预检票据失败，发送已阻断（0 消息发出）：{exc}") from exc
+        if not consumed:
+            raise ValidationError(_TICKET_MISSING_HINT)
+
+        msg_id = _dispatch_send_transport(
+            transport_payload,
+            raw_bytes=raw_bytes,
+            is_simulated=is_simulated,
+            transport_fn=transport_fn,
+            prepared=prepared_transport,
+        )
 
         receipt_entry = {
             "issue": canonical_ref,
@@ -453,7 +486,7 @@ def cmd_follow_send(
         }
         try:
             append_follow_send_log(receipt_entry, lock_fn=file_lock_fn, fallback_dir=fb_dir)
-        except OSError as exc:
+        except (OSError, UnicodeError, ValueError) as exc:
             recovery = (
                 f"群消息已发出（msg_id={msg_id}，群={target_group} / {resolved_chat_id}），"
                 "请勿盲目重试 `loop follow send`；请修复本地目录权限或磁盘空间后，"

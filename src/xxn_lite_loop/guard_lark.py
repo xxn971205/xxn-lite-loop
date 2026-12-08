@@ -80,10 +80,12 @@ _LARK_READONLY_TWO_WORD: Mapping[str, frozenset[str]] = {
 
 _LARK_READONLY_THREE_WORD: Mapping[tuple[str, str], frozenset[str]] = {
     ("im", "chats"): frozenset({"list", "get"}),
+    ("im", "chat.join_requests"): frozenset({"list"}),
     ("im", "chat.members"): frozenset({"get", "bots"}),
     ("im", "chat.moderation"): frozenset({"get"}),
     ("im", "chat.nickname"): frozenset({"get"}),
     ("im", "chat.user_setting"): frozenset({"batch_query"}),
+    ("im", "feed.groups"): frozenset({"batch_query"}),
     ("im", "messages"): frozenset({"list", "get", "read_status", "read_users"}),
     ("im", "pins"): frozenset({"list"}),
     ("im", "reactions"): frozenset({"list", "batch_query"}),
