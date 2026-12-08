@@ -142,7 +142,7 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
             ("posix", "lark-cli im chat.moderation get --chat-id c1"),
             ("posix", "lark-cli im chat.nickname get --chat-id c1"),
             ("posix", "lark-cli im chat.user_setting batch_query --chat-id c1"),
-            ("posix", "lark-cli im feed.groups batch_query --feed-group-ids g1"),
+            ("posix", "lark-cli im feed.groups batch_query --as user --data '{\"group_ids\":[\"ofg_xxx\"]}'"),
             ("posix", "lark-cli im messages list --chat-id c1"),
             ("posix", "lark-cli im messages get --message-id m1"),
             ("posix", "lark-cli im messages read_status --message-id m1"),

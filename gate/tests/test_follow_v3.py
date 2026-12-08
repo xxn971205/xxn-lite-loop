@@ -761,6 +761,42 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
         self.assertIsNone(miss_v2)
 
 
+class TestFollowExecutableResolution(unittest.TestCase):
+    def test_only_absolute_path_entries_are_searched(self) -> None:
+        from xxn_lite_loop.follow_send import _resolve_executable_on_path
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cwd, trusted_bin, other_bin = root / "cwd", root / "trusted", root / "other"
+        for directory in (cwd, cwd / "relative-bin", trusted_bin, other_bin):
+            directory.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(cwd)
+
+        for directory in (cwd, cwd / "relative-bin", other_bin):
+            for suffix in ("", ".cmd", ".exe"):
+                exe = directory / ("lark-cli" + suffix)
+                exe.touch()
+                exe.chmod(0o755)
+
+        relative_entries = [".", "./", ".\\", "", "   ", "relative-bin"]
+        if os.name == "nt":
+            relative_entries.append("\\" + str(cwd.relative_to(cwd.anchor)))
+        for is_windows, suffix in ((True, ".cmd"), (False, "")):
+            with self.subTest(is_windows=is_windows):
+                expected = trusted_bin / ("lark-cli" + suffix)
+                empty_path = os.pathsep.join([*relative_entries, str(trusted_bin)])
+                env = {"PATH": empty_path, "PATHEXT": ".com;.exe;.bat;.cmd"}
+                self.assertIsNone(_resolve_executable_on_path("lark-cli", env=env, is_windows=is_windows))
+                expected.touch()
+                expected.chmod(0o755)
+                env["PATH"] = os.pathsep.join([empty_path, str(other_bin)])
+                self.assertEqual(_resolve_executable_on_path("lark-cli", env=env, is_windows=is_windows), str(expected))
+
+        (trusted_bin / "lark-cli.exe").touch()
+        env = {"PATH": str(trusted_bin), "PATHEXT": ".cmd;.exe"}
+        self.assertEqual(_resolve_executable_on_path("lark-cli", env=env, is_windows=True), str(trusted_bin / "lark-cli.cmd"))
+
+
 class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1162,7 +1198,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         # 8) Transport non-zero exit & missing msg_id -> blocked and ZERO send log written
         # Re-issue precheck ticket before each mode since tickets are consumed atomically before dispatch (R2-02)
         tr_count_file = self.root / "transport_err_calls.log"
-        for mode, err_hint in (("fail", "非零退出码"), ("no_id", "msg_id")):
+        for mode, exit_code, err_hint in (("fail", 1, "非零退出码"), ("no_id", 3, "msg_id")):
             chk_m = self._run_cli(
                 "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
                 cwd=self.follow_dir,
@@ -1178,7 +1214,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                     "MOCK_TRANSPORT_COUNT": str(tr_count_file),
                 },
             )
-            self.assertEqual(r_tr.returncode, 1, f"mode={mode} should fail")
+            self.assertEqual(r_tr.returncode, exit_code, r_tr.stderr)
             self.assertIn(err_hint, r_tr.stderr)
         self.assertEqual(len(tr_count_file.read_text(encoding="utf-8").splitlines()), 2)
 
@@ -1307,12 +1343,15 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                                     )
                                 mock_run_b2.assert_not_called()
 
-                # Real forge without env override resolves `shutil.which("lark-cli")` (R2-04 Windows .cmd safe),
-                # sends binary stdin and deterministic --idempotency-key
+                # Real forge uses the executable in an absolute PATH directory and sends binary stdin.
                 fake_proc = SimpleNamespace(returncode=0, stdout=json.dumps({"message_id": "om_real_999"}).encode("utf-8"), stderr=b"")
-                resolved_win_cmd = r"C:\fake-bin\lark-cli.cmd"
+                bin_dir = self.root / "bin"
+                bin_dir.mkdir()
+                resolved_exe = bin_dir / ("lark-cli.CMD" if os.name == "nt" else "lark-cli")
+                resolved_exe.touch()
+                resolved_exe.chmod(0o755)
                 with (
-                    patch("xxn_lite_loop.follow_send.shutil.which", return_value=resolved_win_cmd) as mock_which,
+                    patch.dict(os.environ, {"PATH": str(bin_dir), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}),
                     patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run_real,
                 ):
                     buf = io.StringIO()
@@ -1327,10 +1366,9 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         finally:
             os.chdir(prev)
         self.assertEqual(rc, 0)
-        mock_which.assert_called_once_with("lark-cli")
         mock_run_real.assert_called_once()
         called_argv = mock_run_real.call_args.args[0]
-        self.assertEqual(called_argv[:7], [resolved_win_cmd, "im", "+messages-send", "--as", "bot", "--chat-id", "chat_real_01"])
+        self.assertEqual(called_argv[:7], [str(resolved_exe), "im", "+messages-send", "--as", "bot", "--chat-id", "chat_real_01"])
         self.assertEqual(called_argv[7], "--idempotency-key")
         self.assertTrue(called_argv[8].startswith("loop-"))
         self.assertLessEqual(len(called_argv[8]), 50)
@@ -1339,34 +1377,43 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertFalse(mock_run_real.call_args.kwargs["text"])
         self.assertEqual(json.loads(buf.getvalue())["msg_id"], "om_real_999")
 
-        # When `shutil.which("lark-cli")` returns None, falls back cleanly to literal `"lark-cli"`
+        # A missing PATH executable blocks dispatch before consuming the ticket, even with cwd candidates.
         chk_fb = self._run_cli(
             "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
             cwd=self.outside_dir,
         )
         self.assertEqual(chk_fb.returncode, 0, chk_fb.stderr)
+        resolved_exe.unlink()
+        for name in ("lark-cli", "lark-cli.cmd", "lark-cli.exe"):
+            candidate = self.outside_dir / name
+            candidate.touch()
+            candidate.chmod(0o755)
         prev = os.getcwd()
         try:
             os.chdir(self.outside_dir)
             with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
                 os.environ.pop("XXN_LOOP_FOLLOW_TRANSPORT_CMD", None)
-                with (
-                    patch("xxn_lite_loop.follow_send.shutil.which", return_value=None),
-                    patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run_fb,
-                ):
-                    with redirect_stdout(io.StringIO()):
-                        rc_fb = follow_mod.cmd_follow(
-                            ns,
-                            real_forge,
-                            self.cfg,
-                            file_lock_fn=file_lock,
-                            fold_issue_fn=fold_issue_for_command,
-                        )
+                for path in (".", str(bin_dir)):
+                    with (
+                        self.subTest(path=path),
+                        patch.dict(os.environ, {"PATH": path, "PATHEXT": ".COM;.EXE;.BAT;.CMD"}),
+                        patch("xxn_lite_loop.follow_send.subprocess.run") as mock_run_missing,
+                    ):
+                        with self.assertRaisesRegex(ValidationError, "未在系统 PATH 中找到 lark-cli"):
+                            follow_mod.cmd_follow(
+                                ns,
+                                real_forge,
+                                self.cfg,
+                                file_lock_fn=file_lock,
+                                fold_issue_fn=fold_issue_for_command,
+                            )
+                        mock_run_missing.assert_not_called()
         finally:
             os.chdir(prev)
-        self.assertEqual(rc_fb, 0)
-        self.assertEqual(mock_run_fb.call_args.args[0][0], "lark-cli")
+        self.assertIsNotNone(follow_send.verify_follow_precheck_ticket(
+            "team/api#1", "group-r1", "normal", sha, resolved_chat_id="chat_real_01", loop_home=self.home,
+        ))
 
         # `run(off)` blocks send even when `follow(开始)` is latest toggle
         self._add_record({"v": 1, "kind": "run", "key": "run:2", "by": "搭档", "state": "off"}, "暂停")
@@ -1463,6 +1510,81 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             os.chdir(prev)
         self.assertTrue(rebound_hook_ran, "Send lock hook must have triggered alias rebind")
         self.assertEqual(queued_calls, [], "Queued send MUST re-resolve alias under lock and invoke transport 0 times")
+
+    def test_follow_send_unknown_outcome_returns_rc3_and_consumes_ticket(self) -> None:
+        from xxn_lite_loop import follow_send
+
+        (self.home / follow_send.GROUP_ALIASES_FILENAME).write_text(
+            "aliases:\n  group-r1: chat_alias_01\n", encoding="utf-8",
+        )
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.follow_dir)
+        self.enterContext(patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}))
+        os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+        os.environ.pop(follow_send.FOLLOW_TRANSPORT_CMD_ENV, None)
+        target_args = ["--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json"]
+        timeout = subprocess.TimeoutExpired("test-transport", 60)
+        interrupted_rc = 0xC000013A if os.name == "nt" else -15
+        lark_network_failure = subprocess.CompletedProcess([], 4, b"", b'{"ok":false,"error":{"type":"network"}}')
+        cases = (
+            ("default timeout", False, timeout, None),
+            ("offline timeout", True, timeout, None),
+            ("interrupted connection", False, ConnectionResetError("connection reset"), None),
+            ("interrupted process", False, None, subprocess.CompletedProcess([], interrupted_rc, b"", b"")),
+            ("lark network failure", False, None, lark_network_failure),
+            ("invalid JSON", False, None, subprocess.CompletedProcess([], 0, b"invalid JSON", b"")),
+            ("missing message ID", False, None, subprocess.CompletedProcess([], 0, b'{"ok":true}', b"")),
+            ("JSON scalar", False, None, subprocess.CompletedProcess([], 0, b'"ok"', b"")),
+        )
+        for label, is_simulated, failure, completed in cases:
+            with self.subTest(label=label):
+                checked = self._run_cli("check-reply", *target_args, cwd=self.follow_dir)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                sha = json.loads(checked.stdout)["reply_sha256"]
+                out, err = io.StringIO(), io.StringIO()
+                transport_env = {}
+                if is_simulated:
+                    transport_env[follow_send.FOLLOW_TRANSPORT_CMD_ENV] = f'"{sys.executable}" "{self.transport_script}"'
+                with (
+                    patch.dict(os.environ, transport_env),
+                    patch.object(follow_send, "_is_simulated_forge", return_value=is_simulated),
+                    patch.object(follow_send, "_resolve_executable_on_path", return_value=str(self.root / "lark-cli")),
+                    patch.object(follow_send.subprocess, "run", side_effect=failure, return_value=completed) as run,
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    rc = loop_mod.main([
+                        "--store", str(self.store_path), "--config", str(self.cfg_path),
+                        "follow", "send", *target_args, "--expected-sha256", sha,
+                    ])
+
+                self.assertEqual(rc, 3, err.getvalue())
+                payload = json.loads(out.getvalue())
+                self.assertEqual(payload["status"], "待重试")
+                self.assertEqual(payload["exit_code"], 3)
+                self.assertEqual(payload["stage"], "B")
+                self.assertEqual(payload["issue"], "team/api#1")
+                self.assertIs(payload["outcome_unknown"], True)
+                self.assertEqual(payload["group"], "group-r1")
+                self.assertEqual(payload["resolved_chat_id"], "chat_alias_01")
+                self.assertEqual(payload["reply_sha256"], sha)
+                self.assertEqual(payload["scenario"], "normal")
+                run.assert_called_once()
+                if is_simulated:
+                    sent_key = json.loads(run.call_args.kwargs["input"])["idempotency_key"]
+                else:
+                    argv = run.call_args.args[0]
+                    sent_key = argv[argv.index("--idempotency-key") + 1]
+                self.assertTrue(sent_key)
+                self.assertEqual(payload["idempotency_key"], sent_key)
+                self.assertIn(sent_key, payload["recovery"])
+                self.assertIn("请先核对目标群", payload["recovery"])
+                self.assertIn("若已发出请勿重发", payload["recovery"])
+                self.assertIn("确认未发出后再重新执行 `loop follow check-reply` 与 `loop follow send`", payload["recovery"])
+                self.assertIsNone(follow_send.verify_follow_precheck_ticket(
+                    "team/api#1", "group-r1", "normal", sha, resolved_chat_id="chat_alias_01", loop_home=self.home,
+                ))
+                self.assertFalse((self.home / "state" / follow_send.FOLLOW_SEND_LOG_FILENAME).exists())
 
     def test_follow_send_b5_readonly_state_blocks_before_send_and_receipt_failure_returns_rc4(self) -> None:
         import stat

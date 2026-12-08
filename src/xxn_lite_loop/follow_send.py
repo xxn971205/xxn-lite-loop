@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -74,6 +73,7 @@ __all__ = [
 
 FOLLOW_TRANSPORT_CMD_ENV = "XXN_LOOP_FOLLOW_TRANSPORT_CMD"
 _TRANSPORT_TIMEOUT_SECONDS = 60.0
+_LARK_CLI_NETWORK_EXIT_CODE = 4
 _TICKET_MISSING_HINT = (
     "未命中有效的回复稿预检票据（未预检、换群、群别名已改绑、换场景或改稿），"
     "请先执行 `loop follow check-reply --issue <仓#号> --group <群> --file <回复稿.md> --scenario <场景> --json`"
@@ -160,6 +160,10 @@ def _build_idempotency_key(canonical_ref: str, resolved_chat_id: str, reply_sha2
     return f"loop-{hashlib.sha256(raw).hexdigest()[:40]}"
 
 
+class _SendOutcomeUnknown(RuntimeError):
+    """The transport may have sent a message but yielded no usable receipt."""
+
+
 def _extract_msg_id(payload: Any) -> str | None:
     if isinstance(payload, str):
         cleaned = payload.strip()
@@ -182,7 +186,7 @@ def _extract_msg_id(payload: Any) -> str | None:
 def _parse_json_stdout(raw_stdout: str) -> Any:
     text = (raw_stdout or "").strip()
     if not text:
-        raise ValidationError("受控发送传输未输出 JSON 回执")
+        raise _SendOutcomeUnknown("受控发送传输未输出 JSON 回执")
     try:
         return json.loads(text)
     except ValueError:
@@ -193,7 +197,7 @@ def _parse_json_stdout(raw_stdout: str) -> Any:
                     return json.loads(cand)
                 except ValueError:
                     continue
-        raise ValidationError(f"受控发送传输输出不是合法 JSON：{text[:200]!r}")
+        raise _SendOutcomeUnknown(f"受控发送传输输出不是合法 JSON：{text[:200]!r}")
 
 
 def _split_transport_cmd(raw_cmd: str) -> list[str]:
@@ -211,6 +215,26 @@ def _split_transport_cmd(raw_cmd: str) -> list[str]:
 
 def _decode_stream(data: Any) -> str:
     return data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data or "")
+
+
+def _resolve_executable_on_path(
+    name: str, *, env: Mapping[str, str] | None = None, is_windows: bool | None = None,
+) -> str | None:
+    env = os.environ if env is None else env
+    is_windows = os.name == "nt" if is_windows is None else is_windows
+    if is_windows:
+        pathext = env.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        suffixes = [ext.strip() for ext in pathext.split(";") if ext.strip()]
+    else:
+        suffixes = [""]
+    for directory in env.get("PATH", "").split(os.pathsep):
+        if not directory.strip() or not Path(directory).is_absolute():
+            continue
+        for suffix in suffixes:
+            candidate = os.path.join(directory, name + suffix)
+            if os.path.isfile(candidate) and (is_windows or os.access(candidate, os.X_OK)):
+                return candidate
+    return None
 
 
 def _prepare_send_transport(
@@ -238,7 +262,9 @@ def _prepare_send_transport(
         raise ValidationError(
             f"真实托管账本模式下禁止设置环境变量 {FOLLOW_TRANSPORT_CMD_ENV}（包括空值或纯空白）替换受控发送传输"
         )
-    lark_exe = shutil.which("lark-cli") or "lark-cli"
+    lark_exe = _resolve_executable_on_path("lark-cli")
+    if lark_exe is None:
+        raise ValidationError("未在系统 PATH 中找到 lark-cli 可执行文件")
     argv = [
         lark_exe, "im", "+messages-send", "--as", "bot",
         "--chat-id", str(payload["resolved_chat_id"]),
@@ -259,7 +285,7 @@ def _dispatch_send_transport(
     if transport_fn is not None:
         msg_id = _extract_msg_id(transport_fn(dict(payload)))
         if not msg_id:
-            raise ValidationError("受控发送传输未返回有效 msg_id/message_id，拒绝记录发送回执")
+            raise _SendOutcomeUnknown("受控发送传输未返回有效 msg_id/message_id")
         return msg_id
 
     if prepared is None:
@@ -269,16 +295,24 @@ def _dispatch_send_transport(
 
     try:
         proc = subprocess.run(argv, input=stdin_bytes, capture_output=True, text=False, check=False, timeout=_TRANSPORT_TIMEOUT_SECONDS)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (ConnectionError, InterruptedError, TimeoutError):
+        raise
+    except OSError as exc:
         raise ValidationError(f"受控发送传输执行失败：{exc}") from exc
 
     stdout_text, stderr_text = _decode_stream(proc.stdout), _decode_stream(proc.stderr)
+    # POSIX signals and Windows NTSTATUS errors can terminate a process before it reports a receipt.
+    if proc.returncode < 0 or (os.name == "nt" and proc.returncode >= 0xC0000000):
+        raise _SendOutcomeUnknown(f"受控发送传输进程异常中断（rc={proc.returncode}）")
+    if not is_simulated and proc.returncode == _LARK_CLI_NETWORK_EXIT_CODE:
+        raise _SendOutcomeUnknown(f"受控发送传输网络异常（rc={proc.returncode}）：{(stderr_text or stdout_text).strip()}")
     if proc.returncode != 0:
         raise ValidationError(f"受控发送传输返回非零退出码（rc={proc.returncode}）：{(stderr_text or stdout_text).strip()}")
 
-    msg_id = _extract_msg_id(_parse_json_stdout(stdout_text))
+    receipt = _parse_json_stdout(stdout_text)
+    msg_id = _extract_msg_id(receipt) if isinstance(receipt, Mapping) else None
     if not msg_id:
-        raise ValidationError("受控发送传输返回 JSON 缺少有效 msg_id/message_id，拒绝记录发送回执")
+        raise _SendOutcomeUnknown("受控发送传输返回 JSON 缺少有效 msg_id/message_id")
     return msg_id
 
 
@@ -467,13 +501,38 @@ def cmd_follow_send(
         if not consumed:
             raise ValidationError(_TICKET_MISSING_HINT)
 
-        msg_id = _dispatch_send_transport(
-            transport_payload,
-            raw_bytes=raw_bytes,
-            is_simulated=is_simulated,
-            transport_fn=transport_fn,
-            prepared=prepared_transport,
-        )
+        try:
+            msg_id = _dispatch_send_transport(
+                transport_payload,
+                raw_bytes=raw_bytes,
+                is_simulated=is_simulated,
+                transport_fn=transport_fn,
+                prepared=prepared_transport,
+            )
+        except (
+            _SendOutcomeUnknown, subprocess.SubprocessError, ConnectionError, InterruptedError, TimeoutError, KeyboardInterrupt,
+        ) as exc:
+            recovery = (
+                f"发送结果未知（原预检票据已消耗，idempotency_key={idempotency_key}），"
+                f"请先核对目标群（{target_group} / {resolved_chat_id}）的消息记录确认是否已成功发出。"
+                "若已发出请勿重发，并按实补记回执。确认未发出后再重新执行 `loop follow check-reply` 与 `loop follow send`。"
+            )
+            raise CommitStageError(
+                f"阶段 B 发送结果未知：{str(exc) or type(exc).__name__}。补救路径：{recovery}",
+                exit_code=3,
+                stage="B",
+                issue_ref=canonical_ref,
+                recovery=recovery,
+                details={
+                    "outcome_unknown": True,
+                    "group": target_group,
+                    "resolved_chat_id": resolved_chat_id,
+                    "reply_sha256": actual_sha256,
+                    "scenario": scenario,
+                    "idempotency_key": idempotency_key,
+                },
+                cause=exc,
+            ) from exc
 
         receipt_entry = {
             "issue": canonical_ref,
