@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -127,13 +128,15 @@ def _find_marker_in_chain(work_path: Path, markers: Sequence[str]) -> tuple[str 
 
 
 def check_personal_rules_exclusion(
-    work_dir: Path, *, pstack_config_path: Path | None = None, create_marker: bool = True
+    work_dir: Path | str, *, pstack_config_path: Path | None = None, create_marker: bool = True
 ) -> dict[str, Any]:
     """Check (and optionally seed) `pstack-t3.json` exclusion rules in `work_dir` (never in `loop_home`).
 
     Strictly mirrors `pstack_config.is_excluded`: when `pstack-t3.json` exists, never falls back
-    to `.pstack-t3-ignore` if `exclude.markerFiles` is empty or omitted.
+    to `.pstack-t3-ignore` if `exclude.markerFiles` is empty or omitted, and matches `pathKeywords`
+    against the raw caller-supplied `work_dir` string (without `resolve()`).
     """
+    raw_work_text = str(work_dir or "")
     work_path = Path(work_dir)
     cfg_path = Path(pstack_config_path) if pstack_config_path is not None else (Path.home() / ".claude" / "pstack-t3.json")
     config_checked: str | None = None
@@ -161,8 +164,8 @@ def check_personal_rules_exclusion(
     matched_marker_path: str | None = None
 
     if path_keywords:
-        resolved_lower = str(work_path.resolve()).lower()
-        hit = next((f"path:{kw}" for kw in path_keywords if kw.lower() in resolved_lower), "")
+        raw_lower = raw_work_text.lower()
+        hit = next((f"path:{kw}" for kw in path_keywords if kw.lower() in raw_lower), "")
         if hit:
             exclude_match = hit
 
@@ -254,6 +257,18 @@ def _probe_h6_snapshot_trusted(host_sessions_path: Path | str | None) -> bool:
     return bool(FileHostSessionStore(resolved).query_sessions().trusted)
 
 
+_PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?w?|pypy\d*(?:\.\d+)*)(?:\.exe)?$")
+_PYTHON_OPTS_WITH_ARG = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+
+
+def _is_python_executable(exe: str) -> bool:
+    name = re.split(r"[/\\]", exe.strip())[-1].lower()
+    if _PYTHON_EXE_RE.match(name):
+        return True
+    cur_name = Path(sys.executable).name.lower()
+    return bool(name and name == cur_name)
+
+
 def _probe_h9_terminate_cmd(host_terminate_cmd: str | None) -> bool:
     if not isinstance(host_terminate_cmd, str) or not host_terminate_cmd.strip():
         return False
@@ -266,8 +281,36 @@ def _probe_h9_terminate_cmd(host_terminate_cmd: str | None) -> bool:
     exe = tokens[0]
     exe_path = Path(exe).expanduser()
     if exe_path.is_file():
-        return os.name == "nt" or os.access(exe_path, os.X_OK)
-    return shutil.which(exe) is not None
+        if os.name != "nt" and not os.access(exe_path, os.X_OK):
+            return False
+    elif shutil.which(exe) is None:
+        return False
+
+    if not _is_python_executable(exe):
+        return True
+
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _PYTHON_OPTS_WITH_ARG:
+            idx += 2
+            continue
+        if tok in {"-c", "-m"}:
+            return idx + 1 < len(tokens) and bool(tokens[idx + 1].strip())
+        if tok.startswith(("-c", "-m")) and len(tok) > 2:
+            return True
+        if tok == "--":
+            idx += 1
+            break
+        if tok == "-":
+            return False
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return Path(tok).expanduser().is_file()
+    if idx < len(tokens):
+        return Path(tokens[idx]).expanduser().is_file()
+    return False
 
 
 def probe_guard_hooks(
@@ -373,21 +416,32 @@ def run_strict_doctor(
     cwd: Path,
     fake_home: Path,
     config_path: Path | None = None,
-    caps: Mapping[str, bool] | None = None,
+    caps: Mapping[str, bool | None] | None = None,
     extra_env: Mapping[str, str] | None = None,
     host_sessions_path: Path | str | None = None,
     host_terminate_cmd: str | None = None,
 ) -> dict[str, Any]:
     """Run `loop doctor --strict-host --json`; declare H6/H9 only when genuinely verified."""
-    eff_caps: dict[str, bool] = dict(_DEFAULT_STRICT_CAPS)
-    if _probe_h6_snapshot_trusted(host_sessions_path):
-        eff_caps["H6"] = True
-    if _probe_h9_terminate_cmd(host_terminate_cmd):
-        eff_caps["H9"] = True
+    h6_probed = _probe_h6_snapshot_trusted(host_sessions_path)
+    h9_probed = _probe_h9_terminate_cmd(host_terminate_cmd)
+    eff_caps: dict[str, bool | None] = {
+        **_DEFAULT_STRICT_CAPS,
+        "H6": True if h6_probed else None,
+        "H9": True if h9_probed else None,
+    }
     if caps is not None:
-        for cap_name, cap_val in caps.items():
-            if cap_val is None:
-                eff_caps.pop(cap_name, None)
+        for raw_name, cap_val in caps.items():
+            cap_name = raw_name.strip().upper()
+            if cap_name in {"H6", "H9"}:
+                probed = h6_probed if cap_name == "H6" else h9_probed
+                if cap_val is False:
+                    eff_caps[cap_name] = False
+                elif cap_val is True and probed:
+                    eff_caps[cap_name] = True
+                else:
+                    eff_caps[cap_name] = None
+            elif cap_val is None:
+                eff_caps[cap_name] = None
             else:
                 eff_caps[cap_name] = bool(cap_val)
 
@@ -399,7 +453,9 @@ def run_strict_doctor(
 
     argv: list[str] = (["--config", str(config_path)] if config_path is not None else []) + ["doctor", "--strict-host", "--json"]
     for cap_name in sorted(eff_caps):
-        argv.extend(["--cap", f"{cap_name}={'true' if eff_caps[cap_name] else 'false'}"])
+        cap_val = eff_caps[cap_name]
+        val_str = "unknown" if cap_val is None else ("true" if cap_val else "false")
+        argv.extend(["--cap", f"{cap_name}={val_str}"])
     env = _isolated_loop_env(loop_home=Path(loop_home), fake_home=Path(fake_home), extra_env=merged_extra_env)
     proc = _run_subprocess(_loop_cli_cmd(argv), cwd=Path(cwd), env=env)
     report = _parse_json_stdout(proc.stdout) or {"ok": False, "stdout": proc.stdout, "stderr": proc.stderr}

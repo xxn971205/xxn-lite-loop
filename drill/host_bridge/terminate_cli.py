@@ -75,12 +75,14 @@ def run_terminate(
     )
     with file_lock(effective_lock):
         state = load_bridge_state(resolved_state)
-        effective_max_age = resolve_state_max_age_seconds(state, explicit=max_age_seconds)
         entry = state["sessions"].get(brief_key)
         snapshot_loop_home = (
             entry.get("loop_home")
             if isinstance(entry, dict) and isinstance(entry.get("loop_home"), str) and entry.get("loop_home")
             else (state.get("loop_home") if isinstance(state.get("loop_home"), str) and state.get("loop_home") else None)
+        )
+        effective_max_age = resolve_state_max_age_seconds(
+            state, loop_home=snapshot_loop_home, explicit=max_age_seconds
         )
 
         if entry is None or entry.get("state") == "exited":
@@ -104,6 +106,7 @@ def run_terminate(
                 "exited_normally" if exit_code_before == 0 else "crashed"
             )
             entry.update(state="exited", exit_reason=reason, exit_code=exit_code_before, observed_at=ts, pending_exit_reason=None)
+            append_timeline_event(resolved_timeline, make_timeline_event(entry, state_override="exited"))
             save_bridge_state(resolved_state, state)
             write_h6_snapshot(
                 resolved_snapshot,
@@ -112,7 +115,6 @@ def run_terminate(
                 max_age_seconds=effective_max_age,
                 loop_home=snapshot_loop_home,
             )
-            append_timeline_event(resolved_timeline, make_timeline_event(entry, state_override="exited"))
             return 0
 
         terminated, exit_code = terminate_pid(pid, timeout=timeout, force=False)
@@ -127,6 +129,7 @@ def run_terminate(
             observed_at=ts,
             pending_exit_reason=None,
         )
+        append_timeline_event(resolved_timeline, make_timeline_event(entry, state_override="exited"))
         save_bridge_state(resolved_state, state)
         write_h6_snapshot(
             resolved_snapshot,
@@ -135,7 +138,6 @@ def run_terminate(
             max_age_seconds=effective_max_age,
             loop_home=snapshot_loop_home,
         )
-        append_timeline_event(resolved_timeline, make_timeline_event(entry, state_override="exited"))
         return 0
 
 

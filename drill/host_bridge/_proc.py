@@ -7,12 +7,43 @@ import os
 import signal
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from xxn_lite_loop.file_locks import atomic_write_json
+from xxn_lite_loop.paths import canonicalize_posix_path, probe_dir_case_sensitive
+
+
+def canonicalize_loop_home(loop_home: Path | str) -> Path:
+    """Resolve `loop_home` and align existing POSIX segments to canonical on-disk casing."""
+    resolved = Path(loop_home).expanduser().resolve()
+    if os.name != "nt":
+        return Path(canonicalize_posix_path(str(resolved)))
+    return resolved
+
+
+def is_path_case_insensitive(path: Path | str) -> bool:
+    """Return True when the filesystem hosting `path` is case-insensitive."""
+    canon = canonicalize_loop_home(path)
+    for candidate in (canon, *canon.parents):
+        try:
+            if not candidate.is_dir():
+                continue
+        except OSError:
+            continue
+        cs = probe_dir_case_sensitive(candidate)
+        if cs is not None:
+            return not cs
+    return os.name == "nt"
+
+
+def normalize_loop_home_key(loop_home: Path | str) -> str:
+    """Return canonical loop_home key normalized for case-insensitive filesystems."""
+    canon = canonicalize_loop_home(loop_home)
+    text = str(canon)
+    return text.lower() if is_path_case_insensitive(canon) else text
 
 
 def parse_iso_utc(raw: str) -> datetime:
@@ -166,6 +197,7 @@ def load_bridge_state(state_file: Path) -> dict[str, Any]:
             "v": 1,
             "loop_home": None,
             "max_age_seconds": None,
+            "max_age_by_home": {},
             "last_observed_at": None,
             "support_sessions": {},
             "sessions": {},
@@ -174,6 +206,8 @@ def load_bridge_state(state_file: Path) -> dict[str, Any]:
     data.setdefault("v", 1)
     data.setdefault("loop_home", None)
     data.setdefault("max_age_seconds", None)
+    if not isinstance(data.get("max_age_by_home"), dict):
+        data["max_age_by_home"] = {}
     data.setdefault("last_observed_at", None)
     data.setdefault("support_sessions", {})
     data.setdefault("sessions", {})
@@ -181,12 +215,33 @@ def load_bridge_state(state_file: Path) -> dict[str, Any]:
 
 
 def resolve_state_max_age_seconds(
-    state: Mapping[str, Any], *, explicit: int | None = None, default: int = 3600
+    state: Mapping[str, Any],
+    *,
+    loop_home: Path | str | None = None,
+    explicit: int | None = None,
+    default: int = 3600,
 ) -> int:
     if explicit is not None:
         if isinstance(explicit, bool) or int(explicit) <= 0:
             raise ValueError(f"max_age_seconds must be a positive integer, got {explicit!r}")
         return int(explicit)
+    if loop_home is not None and str(loop_home).strip():
+        target_key = normalize_loop_home_key(loop_home)
+        by_home = state.get("max_age_by_home")
+        if isinstance(by_home, Mapping):
+            direct = by_home.get(target_key)
+            if isinstance(direct, int) and not isinstance(direct, bool) and direct > 0:
+                return direct
+            for raw_home, raw_age in by_home.items():
+                if (
+                    isinstance(raw_home, str)
+                    and raw_home.strip()
+                    and normalize_loop_home_key(raw_home) == target_key
+                    and isinstance(raw_age, int)
+                    and not isinstance(raw_age, bool)
+                    and raw_age > 0
+                ):
+                    return raw_age
     saved = state.get("max_age_seconds")
     if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0:
         return saved
@@ -197,13 +252,19 @@ def save_bridge_state(state_file: Path, state: Mapping[str, Any]) -> None:
     atomic_write_json(state_file, state, indent=2, sort_keys=True, trailing_newline=True, newline="\n")
 
 
-def append_timeline_event(timeline_path: Path, event: Mapping[str, Any]) -> None:
+def append_timeline_events(timeline_path: Path, events: Sequence[Mapping[str, Any]]) -> None:
+    if not events:
+        return
     timeline_path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(dict(event), ensure_ascii=False) + "\n"
+    payload = "".join(json.dumps(dict(event), ensure_ascii=False) + "\n" for event in events)
     with timeline_path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(line)
+        fh.write(payload)
         fh.flush()
         os.fsync(fh.fileno())
+
+
+def append_timeline_event(timeline_path: Path, event: Mapping[str, Any]) -> None:
+    append_timeline_events(timeline_path, [event])
 
 
 def make_timeline_event(entry: Mapping[str, Any], *, state_override: str | None = None) -> dict[str, Any]:
@@ -233,11 +294,17 @@ def write_h6_snapshot(
     loop_home: str | None = None,
 ) -> dict[str, Any]:
     sessions: dict[str, dict[str, Any]] = {}
+    target_home_key = normalize_loop_home_key(loop_home) if (isinstance(loop_home, str) and loop_home) else None
     state_home = state.get("loop_home")
+    state_home_key = normalize_loop_home_key(state_home) if (isinstance(state_home, str) and state_home) else None
     for fq_key, raw in sorted(dict(state.get("sessions") or {}).items()):
         entry_home = raw.get("loop_home")
-        effective_home = entry_home if (isinstance(entry_home, str) and entry_home) else state_home
-        if loop_home is not None and isinstance(effective_home, str) and effective_home and effective_home != loop_home:
+        effective_home_key = (
+            normalize_loop_home_key(entry_home)
+            if (isinstance(entry_home, str) and entry_home)
+            else state_home_key
+        )
+        if target_home_key is not None and effective_home_key is not None and effective_home_key != target_home_key:
             continue
         sessions[fq_key] = {
             "session_id": str(raw["session_id"]),

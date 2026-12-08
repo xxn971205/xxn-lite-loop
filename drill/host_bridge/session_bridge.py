@@ -20,9 +20,12 @@ from xxn_lite_loop.write_log_reconcile import canonical_issue_lock_key
 
 from drill.host_bridge._proc import (
     append_timeline_event,
+    append_timeline_events,
+    canonicalize_loop_home,
     load_bridge_state,
     make_timeline_event,
     next_monotonic_iso,
+    normalize_loop_home_key,
     probe_process_state,
     save_bridge_state,
     terminate_pid,
@@ -117,8 +120,9 @@ def is_mainline_brief(fq_brief_key: str) -> bool:
 
 
 def _default_bridge_state_dir(loop_home: Path) -> Path:
-    digest = hashlib.sha256(str(loop_home).encode("utf-8")).hexdigest()[:12]
-    return (loop_home.parent / f".xxn-host-bridge-{digest}").resolve()
+    canon_home = canonicalize_loop_home(loop_home)
+    digest = hashlib.sha256(normalize_loop_home_key(canon_home).encode("utf-8")).hexdigest()[:12]
+    return canonicalize_loop_home(canon_home.parent / f".xxn-host-bridge-{digest}")
 
 
 def _validate_spawn_command(command: Sequence[str] | None) -> list[str]:
@@ -146,9 +150,10 @@ class HostSessionBridge:
     ) -> None:
         if isinstance(max_age_seconds, bool) or int(max_age_seconds) <= 0:
             raise ValueError(f"max_age_seconds must be a positive integer, got {max_age_seconds!r}")
-        self.loop_home = Path(loop_home).expanduser().resolve()
+        self.loop_home = canonicalize_loop_home(loop_home)
+        self._loop_home_key = normalize_loop_home_key(self.loop_home)
         self.bridge_state_dir = (
-            Path(bridge_state_dir).expanduser().resolve()
+            canonicalize_loop_home(bridge_state_dir)
             if bridge_state_dir is not None
             else _default_bridge_state_dir(self.loop_home)
         )
@@ -178,7 +183,18 @@ class HostSessionBridge:
         home_str = str(self.loop_home)
         if not state.get("loop_home"):
             state["loop_home"] = home_str
-        if state.get("loop_home") == home_str or state.get("max_age_seconds") is None:
+        by_home = state.get("max_age_by_home")
+        if not isinstance(by_home, dict):
+            by_home = {}
+            state["max_age_by_home"] = by_home
+        by_home[self._loop_home_key] = self.max_age_seconds
+        state_home = state.get("loop_home")
+        same_primary_home = (
+            isinstance(state_home, str)
+            and bool(state_home)
+            and normalize_loop_home_key(state_home) == self._loop_home_key
+        )
+        if same_primary_home or state.get("max_age_seconds") is None:
             state["max_age_seconds"] = self.max_age_seconds
 
     def _is_owned_entry(self, entry: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
@@ -187,9 +203,11 @@ class HostSessionBridge:
             return True
         entry_home = entry.get("loop_home")
         if isinstance(entry_home, str) and entry_home:
-            return entry_home == str(self.loop_home)
+            return normalize_loop_home_key(entry_home) == self._loop_home_key
         state_home = state.get("loop_home")
-        return state_home in (None, str(self.loop_home))
+        if state_home is None:
+            return True
+        return isinstance(state_home, str) and normalize_loop_home_key(state_home) == self._loop_home_key
 
     def _snapshot_updated_at(self, state: Mapping[str, Any], *, now_iso: str | None = None) -> str:
         if now_iso is not None:
@@ -203,9 +221,10 @@ class HostSessionBridge:
         state: dict[str, Any],
         *,
         now_iso: str | None = None,
-    ) -> tuple[bool, list[dict[str, Any]]]:
+    ) -> tuple[bool, list[dict[str, Any]], list[str]]:
         dirty = False
         exited_events: list[dict[str, Any]] = []
+        reaped_keys: list[str] = []
         for fq_key, entry in sorted(state["sessions"].items()):
             if not self._is_owned_entry(entry, state):
                 continue
@@ -217,7 +236,7 @@ class HostSessionBridge:
                         if entry.get("exit_code") is None:
                             entry["exit_code"] = int(rc)
                             dirty = True
-                        self._procs.pop(fq_key, None)
+                        reaped_keys.append(fq_key)
                 continue
 
             alive, exit_code = probe_process_state(int(entry["pid"]), proc=proc)
@@ -225,7 +244,7 @@ class HostSessionBridge:
                 continue
 
             if proc is not None and proc.poll() is not None:
-                self._procs.pop(fq_key, None)
+                reaped_keys.append(fq_key)
             ts = next_monotonic_iso(state, floor_iso=now_iso)
             pending = entry.get("pending_exit_reason")
             exit_reason = (
@@ -242,7 +261,7 @@ class HostSessionBridge:
             )
             exited_events.append(make_timeline_event(entry, state_override="exited"))
             dirty = True
-        return dirty, exited_events
+        return dirty, exited_events, reaped_keys
 
     def _reconcile_and_persist_locked(
         self,
@@ -251,9 +270,11 @@ class HostSessionBridge:
         now_iso: str | None = None,
         force_snapshot: bool = False,
     ) -> dict[str, Any] | None:
-        dirty, exited_events = self._probe_and_reconcile_locked(state, now_iso=now_iso)
+        dirty, exited_events, reaped_keys = self._probe_and_reconcile_locked(state, now_iso=now_iso)
         if not (dirty or exited_events or force_snapshot):
             return None
+        if exited_events:
+            append_timeline_events(self.timeline_path, exited_events)
         save_bridge_state(self.state_file, state)
         snap = write_h6_snapshot(
             self.snapshot_path,
@@ -262,9 +283,25 @@ class HostSessionBridge:
             max_age_seconds=self.max_age_seconds,
             loop_home=str(self.loop_home),
         )
-        for ev in exited_events:
-            append_timeline_event(self.timeline_path, ev)
+        for fq_key in reaped_keys:
+            self._procs.pop(fq_key, None)
         return snap
+
+    def _assert_pid_not_bound_locked(
+        self,
+        state: Mapping[str, Any],
+        fq_brief_key: str,
+        pid: int,
+    ) -> None:
+        for existing in state["sessions"].values():
+            if (
+                existing.get("state") == "running"
+                and int(existing.get("pid", 0)) == int(pid)
+                and existing.get("brief_key") != fq_brief_key
+            ):
+                raise RuntimeError(
+                    f"PID {pid} is already bound to running session {existing['brief_key']}"
+                )
 
     def _validate_registration_locked(
         self,
@@ -308,6 +345,7 @@ class HostSessionBridge:
         context_pct: int,
         turns: int,
     ) -> HostSessionRecord:
+        self._assert_pid_not_bound_locked(state, fq_brief_key, pid)
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", fq_brief_key).strip("-")
         session_id = f"sess-{slug}-{uuid.uuid4().hex[:8]}"
         ts = next_monotonic_iso(state, floor_iso=observed_at)
@@ -318,7 +356,7 @@ class HostSessionBridge:
             "exit_reason": None, "exit_code": None, "pending_exit_reason": None,
             "loop_home": str(self.loop_home),
         }
-        self._owned_session_ids.add(session_id)
+        append_timeline_event(self.timeline_path, make_timeline_event(entry, state_override="running"))
         state["sessions"][fq_brief_key] = entry
         save_bridge_state(self.state_file, state)
         write_h6_snapshot(
@@ -328,7 +366,7 @@ class HostSessionBridge:
             max_age_seconds=self.max_age_seconds,
             loop_home=str(self.loop_home),
         )
-        append_timeline_event(self.timeline_path, make_timeline_event(entry, state_override="running"))
+        self._owned_session_ids.add(session_id)
         return HostSessionRecord.from_dict(entry)
 
     def start_support_sessions(
@@ -358,9 +396,8 @@ class HostSessionBridge:
                 }
                 support[sid] = dict(ev)
                 events.append(ev)
+            append_timeline_events(self.timeline_path, events)
             save_bridge_state(self.state_file, state)
-            for ev in events:
-                append_timeline_event(self.timeline_path, ev)
         return events
 
     def stop_support_sessions(
@@ -387,9 +424,8 @@ class HostSessionBridge:
                 }
                 info.update(state="exited", exit_reason=exit_reason, observed_at=ts)
                 events.append(ev)
+            append_timeline_events(self.timeline_path, events)
             save_bridge_state(self.state_file, state)
-            for ev in events:
-                append_timeline_event(self.timeline_path, ev)
         return events
 
     def spawn_session(
@@ -428,16 +464,32 @@ class HostSessionBridge:
             if proc.poll() is not None:
                 raise RuntimeError(f"拉起演练会话子进程失败（rc={proc.returncode}）")
 
+            try:
+                rec = self._register_session_locked(
+                    state,
+                    fq_brief_key,
+                    title=title,
+                    pid=int(proc.pid),
+                    observed_at=observed_at,
+                    context_pct=context_pct,
+                    turns=turns,
+                )
+            except Exception:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    except OSError:
+                        pass
+                raise
             self._procs[fq_brief_key] = proc
-            return self._register_session_locked(
-                state,
-                fq_brief_key,
-                title=title,
-                pid=int(proc.pid),
-                observed_at=observed_at,
-                context_pct=context_pct,
-                turns=turns,
-            )
+            return rec
 
     def attach_session(
         self,
@@ -461,6 +513,7 @@ class HostSessionBridge:
             self._ensure_state_metadata(state)
             self._reconcile_and_persist_locked(state)
             self._validate_registration_locked(state, fq_brief_key, title=title)
+            self._assert_pid_not_bound_locked(state, fq_brief_key, pid)
 
             alive, _ = probe_process_state(pid)
             if not alive:
@@ -506,7 +559,6 @@ class HostSessionBridge:
                 else:
                     proc.kill()
                 exit_code = int(proc.wait(timeout=5.0))
-                self._procs.pop(fq_brief_key, None)
             else:
                 terminated, exit_code = terminate_pid(pid, timeout=5.0, force=True)
                 if not terminated:
@@ -526,6 +578,7 @@ class HostSessionBridge:
                 pending_exit_reason=None,
             )
             ev = make_timeline_event(entry, state_override="exited")
+            append_timeline_event(self.timeline_path, ev)
             save_bridge_state(self.state_file, state)
             write_h6_snapshot(
                 self.snapshot_path,
@@ -534,7 +587,8 @@ class HostSessionBridge:
                 max_age_seconds=self.max_age_seconds,
                 loop_home=str(self.loop_home),
             )
-            append_timeline_event(self.timeline_path, ev)
+            if proc is not None:
+                self._procs.pop(fq_brief_key, None)
             return ev
 
     def report_context_usage(
@@ -564,6 +618,7 @@ class HostSessionBridge:
                 entry["turns"] = int(turns)
             entry["observed_at"] = ts
             ev = make_timeline_event(entry, state_override="running")
+            append_timeline_event(self.timeline_path, ev)
             save_bridge_state(self.state_file, state)
             write_h6_snapshot(
                 self.snapshot_path,
@@ -572,7 +627,6 @@ class HostSessionBridge:
                 max_age_seconds=self.max_age_seconds,
                 loop_home=str(self.loop_home),
             )
-            append_timeline_event(self.timeline_path, ev)
             return ev
 
     def build_terminate_cmd(
@@ -605,12 +659,16 @@ class HostSessionBridge:
                     pass
             self._procs.pop(fq_key, None)
 
+        if not self._owned_session_ids:
+            return
+
         if self.state_file.is_file():
             try:
                 with file_lock(self.lock_file, timeout_seconds=5.0):
                     state = load_bridge_state(self.state_file)
                     for entry in state["sessions"].values():
-                        if not self._is_owned_entry(entry, state):
+                        sid = entry.get("session_id")
+                        if not isinstance(sid, str) or sid not in self._owned_session_ids:
                             continue
                         if entry.get("state") == "running":
                             pid = int(entry.get("pid", 0))

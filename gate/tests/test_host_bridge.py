@@ -24,7 +24,9 @@ for _p in (str(REPO_ROOT), str(SRC_DIR), str(CHECKER_DIR)):
 
 import drill_gitlab  # noqa: E402
 import drill_mandatory  # noqa: E402
+import drill.host_bridge._proc as bridge_proc_mod  # noqa: E402
 import drill.host_bridge.isolation_probe as isolation_probe_mod  # noqa: E402
+import drill.host_bridge.session_bridge as session_bridge_mod  # noqa: E402
 from drill.host_bridge import (  # noqa: E402
     HostSessionBridge,
     HostSessionRecord,
@@ -36,7 +38,12 @@ from drill.host_bridge import (  # noqa: E402
     run_strict_doctor,
     snapshot_initial_home,
 )
-from drill.host_bridge._proc import parse_iso_utc, probe_process_state  # noqa: E402
+from drill.host_bridge._proc import (  # noqa: E402
+    is_path_case_insensitive,
+    normalize_loop_home_key,
+    parse_iso_utc,
+    probe_process_state,
+)
 from xxn_lite_loop.host_sessions import FileHostSessionStore, _split_command_string  # noqa: E402
 
 _SLEEP_WORKER_SNIPPET = (
@@ -799,6 +806,294 @@ class HostBridgeProcessTests(unittest.TestCase):
             self.assertTrue(drill_gitlab.e7(fake_pack))
             m9_res = drill_mandatory.m9(fake_pack)
             self.assertTrue(m9_res["passed"], msg=f"m9 checks failed: {m9_res}")
+
+    def test_duplicate_pid_binding_rejected_for_attach_and_spawn(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xxn-hb-b1-pid-") as td:
+            root = Path(td).resolve()
+            ext = subprocess.Popen(
+                [sys.executable, "-u", "-c", _SLEEP_WORKER_SNIPPET],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                with HostSessionBridge(loop_home=root / "loop-home") as bridge:
+                    k1 = "owner/repo#60:brief:3.1#1"
+                    bridge.attach_session(k1, title="主会话", pid=ext.pid)
+
+                    # Same PID bound to follow session or another issue must fail closed
+                    for conflicting_key in (
+                        "owner/repo#60:brief:跟进#1",
+                        "owner/repo#61:brief:3.1#1",
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, r"is already bound to running session"):
+                            bridge.attach_session(conflicting_key, title="重复PID冲突", pid=ext.pid)
+
+                    # spawn_session must also reject a colliding PID and clean up the spawned handle
+                    fake_proc = SimpleNamespace(
+                        pid=ext.pid,
+                        returncode=None,
+                        poll=lambda: None,
+                        terminate=mock.Mock(),
+                        kill=mock.Mock(),
+                        wait=mock.Mock(return_value=0),
+                    )
+                    with mock.patch.object(session_bridge_mod.subprocess, "Popen", return_value=fake_proc):
+                        with self.assertRaisesRegex(RuntimeError, r"is already bound to running session"):
+                            bridge.spawn_session("owner/repo#62:brief:3.1#1", title="spawn碰撞")
+                    fake_proc.terminate.assert_called_once()
+                    self.assertNotIn("owner/repo#62:brief:3.1#1", bridge._procs)
+                    state = json.loads(bridge.state_file.read_text(encoding="utf-8"))
+                    self.assertEqual(set(state["sessions"]), {k1})
+            finally:
+                if ext.poll() is None:
+                    ext.kill()
+                try:
+                    ext.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+
+    def test_empty_instance_cleanup_safe_and_case_insensitive_loop_home_canonicalization(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xxn-hb-b2-") as td:
+            root = Path(td).resolve()
+            loop_home = root / "Loop-Home"
+            fq_key = "owner/repo#71:brief:3.1#1"
+
+            owner = HostSessionBridge(loop_home=loop_home)
+            try:
+                rec = owner.spawn_session(fq_key, title="活跃会话")
+
+                # Empty bridge pointing at the exact same loop_home must NOT kill owner's process
+                empty_reader = HostSessionBridge(loop_home=loop_home)
+                snap = empty_reader.sync_snapshot()
+                self.assertIn(fq_key, snap["sessions"])
+                empty_reader.cleanup()
+
+                alive_after_empty, _ = probe_process_state(rec.pid, proc=owner._procs.get(fq_key))
+                self.assertTrue(alive_after_empty, msg="empty bridge cleanup() killed another instance's process")
+
+                # A second instance owning a different session on the same loop_home only cleans its own session
+                sibling = HostSessionBridge(loop_home=loop_home)
+                rec2 = sibling.spawn_session("owner/repo#72:brief:3.1#1", title="同home另一实例")
+                sibling.cleanup()
+                alive_owner, _ = probe_process_state(rec.pid, proc=owner._procs.get(fq_key))
+                alive_sibling, _ = probe_process_state(rec2.pid)
+                self.assertTrue(alive_owner, msg="sibling bridge cleanup() killed owner's process")
+                self.assertFalse(alive_sibling)
+            finally:
+                owner.cleanup()
+
+            # Case-insensitive filesystem canonicalization: /private/tmp vs /private/TMP & mixed-case subdirs
+            if sys.platform == "darwin" and Path("/private/tmp").is_dir():
+                b_lower = HostSessionBridge(loop_home="/private/tmp")
+                b_upper = HostSessionBridge(loop_home="/private/TMP")
+                self.assertEqual(b_lower.bridge_state_dir, b_upper.bridge_state_dir)
+                self.assertEqual(b_lower._loop_home_key, b_upper._loop_home_key)
+
+            if is_path_case_insensitive(root):
+                b_mix1 = HostSessionBridge(loop_home=root / "Case-Home")
+                b_mix2 = HostSessionBridge(loop_home=root / "case-home")
+                self.assertEqual(b_mix1.bridge_state_dir, b_mix2.bridge_state_dir)
+                self.assertEqual(b_mix1._loop_home_key, b_mix2._loop_home_key)
+
+            # Deterministic cross-platform verification of case-insensitive vs case-sensitive probing
+            with mock.patch.object(bridge_proc_mod, "probe_dir_case_sensitive", return_value=False):
+                b_ci1 = HostSessionBridge(loop_home=root / "Mock-CI-Home")
+                b_ci2 = HostSessionBridge(loop_home=root / "mock-ci-home")
+                self.assertEqual(b_ci1.bridge_state_dir, b_ci2.bridge_state_dir)
+                self.assertEqual(b_ci1._loop_home_key, b_ci2._loop_home_key)
+
+            with mock.patch.object(bridge_proc_mod, "probe_dir_case_sensitive", return_value=True):
+                b_cs1 = HostSessionBridge(loop_home=root / "Mock-CS-Home")
+                b_cs2 = HostSessionBridge(loop_home=root / "mock-cs-home")
+                self.assertNotEqual(b_cs1.bridge_state_dir, b_cs2.bridge_state_dir)
+
+    def test_timeline_write_failure_does_not_diverge_state_or_snapshot_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xxn-hb-b5-io-") as td:
+            root = Path(td).resolve()
+            fq_key = "owner/repo#83:brief:3.1#1"
+
+            with HostSessionBridge(loop_home=root / "loop-home") as bridge:
+                rec = bridge.spawn_session(fq_key, title="timeline故障恢复测试")
+                proc = bridge._procs[fq_key]
+                if os.name != "nt":
+                    os.kill(rec.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+                proc.wait(timeout=5.0)
+
+                # Simulate timeline OSError: neither bridge-state.json nor host-sessions.json may advance to exited
+                with mock.patch.object(
+                    session_bridge_mod,
+                    "append_timeline_events",
+                    side_effect=OSError("simulated timeline EACCES"),
+                ):
+                    with self.assertRaises(OSError):
+                        bridge.sync_snapshot()
+
+                state_failed = json.loads(bridge.state_file.read_text(encoding="utf-8"))
+                snap_failed = json.loads(bridge.snapshot_path.read_text(encoding="utf-8"))
+                timeline_failed = _read_jsonl(bridge.timeline_path)
+                self.assertEqual(state_failed["sessions"][fq_key]["state"], "running")
+                self.assertEqual(snap_failed["sessions"][fq_key]["state"], "running")
+                self.assertEqual([ev["state"] for ev in timeline_failed], ["running"])
+
+                # Once timeline is writable again, next sync_snapshot atomically aligns all three files
+                snap_recovered = bridge.sync_snapshot()
+                state_recovered = json.loads(bridge.state_file.read_text(encoding="utf-8"))
+                timeline_recovered = _read_jsonl(bridge.timeline_path)
+                self.assertEqual(state_recovered["sessions"][fq_key]["state"], "exited")
+                self.assertEqual(snap_recovered["sessions"][fq_key]["state"], "exited")
+                self.assertEqual([ev["state"] for ev in timeline_recovered], ["running", "exited"])
+                self.assertIsNotNone(timeline_recovered[-1]["exit_code"])
+
+                # Subsequent sync must not duplicate the exit event
+                bridge.sync_snapshot()
+                self.assertEqual(len(_read_jsonl(bridge.timeline_path)), 2)
+
+    def test_personal_rules_path_keywords_match_raw_work_dir_not_resolved_symlink(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xxn-hb-b6-raw-") as td:
+            root = Path(td).resolve()
+            real_target = root / "resolved-secret-target"
+            real_target.mkdir()
+            alias_link = root / "visible-alias"
+            cfg_target_kw = root / "pstack-target-kw.json"
+            cfg_target_kw.write_text(
+                json.dumps({"exclude": {"markerFiles": [], "pathKeywords": ["resolved-secret-target"]}}),
+                encoding="utf-8",
+            )
+            cfg_alias_kw = root / "pstack-alias-kw.json"
+            cfg_alias_kw.write_text(
+                json.dumps({"exclude": {"markerFiles": [], "pathKeywords": ["visible-alias"]}}),
+                encoding="utf-8",
+            )
+
+            symlink_created = False
+            try:
+                alias_link.symlink_to(real_target, target_is_directory=True)
+                symlink_created = True
+            except (OSError, NotImplementedError):
+                pass
+
+            if symlink_created:
+                res_resolved_kw = check_personal_rules_exclusion(
+                    alias_link, pstack_config_path=cfg_target_kw, create_marker=False
+                )
+                self.assertFalse(res_resolved_kw["personal_rules_excluded"])
+                self.assertEqual(res_resolved_kw["exclude_match"], "")
+
+                res_alias_kw = check_personal_rules_exclusion(
+                    alias_link, pstack_config_path=cfg_alias_kw, create_marker=False
+                )
+                self.assertTrue(res_alias_kw["personal_rules_excluded"])
+                self.assertEqual(res_alias_kw["exclude_match"], "path:visible-alias")
+
+            if sys.platform == "darwin" and Path("/tmp").is_symlink():
+                cfg_priv_tmp = root / "pstack-priv-tmp.json"
+                cfg_priv_tmp.write_text(
+                    json.dumps({"exclude": {"markerFiles": [], "pathKeywords": ["/private/tmp"]}}),
+                    encoding="utf-8",
+                )
+                res_tmp = check_personal_rules_exclusion(
+                    Path("/tmp"), pstack_config_path=cfg_priv_tmp, create_marker=False
+                )
+                self.assertFalse(res_tmp["personal_rules_excluded"])
+
+    def test_run_strict_doctor_rejects_missing_py_script_caps_bypass_and_stale_host_yaml(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xxn-hb-b7-") as td:
+            root = Path(td).resolve()
+            fake_home = root / "fake-home"
+            fake_home.mkdir()
+            loop_home = root / "loop-home"
+            loop_home.mkdir()
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            # 1. Seed a stale host.yaml claiming H6=true and H9=true inside isolated loop_home
+            seed_env = isolation_probe_mod._isolated_loop_env(loop_home=loop_home, fake_home=fake_home)
+            seed_argv = [
+                "doctor", "--write-host-yaml", "--json",
+                "--cap", "H1=true", "--cap", "H2=true", "--cap", "H4=true", "--cap", "H5=true",
+                "--cap", "H6=true", "--cap", "H7=true", "--cap", "H8=true", "--cap", "H9=true",
+            ]
+            seed_proc = isolation_probe_mod._run_subprocess(
+                isolation_probe_mod._loop_cli_cmd(seed_argv), cwd=work_dir, env=seed_env
+            )
+            self.assertEqual(seed_proc.returncode, 0, msg=f"seed doctor failed: {seed_proc.stderr}")
+            self.assertTrue((loop_home / "host.yaml").is_file())
+
+            # Without real H6/H9 wired, run_strict_doctor MUST override stale host.yaml to unknown
+            stale_doc = run_strict_doctor(loop_home, cwd=work_dir, fake_home=fake_home)
+            self.assertEqual(stale_doc["rc"], 1)
+            self.assertIs(stale_doc["report"].get("host_eligible"), False)
+            self.assertIsNone(stale_doc["report"]["capabilities"]["H6"]["supported"])
+            self.assertIsNone(stale_doc["report"]["capabilities"]["H9"]["supported"])
+
+            # 2. Caller cannot bypass real probes via caps={"H6": True, "H9": True} (or lowercase)
+            for bypass_caps in ({"H6": True, "H9": True}, {"h6": True, "h9": True}):
+                bypass_doc = run_strict_doctor(
+                    loop_home, cwd=work_dir, fake_home=fake_home, caps=bypass_caps
+                )
+                self.assertEqual(bypass_doc["rc"], 1)
+                self.assertIs(bypass_doc["report"].get("host_eligible"), False)
+                self.assertIsNone(bypass_doc["report"]["capabilities"]["H6"]["supported"])
+                self.assertIsNone(bypass_doc["report"]["capabilities"]["H9"]["supported"])
+
+            # 3. Python interpreter pointing to a nonexistent terminate script must fail H9 probe
+            with HostSessionBridge(loop_home=loop_home) as bridge:
+                bridge.sync_snapshot()
+                missing_script_cmd = f'"{sys.executable}" -u "{root / "missing_terminate_cli.py"}" --state-file x'
+                missing_doc = run_strict_doctor(
+                    loop_home,
+                    cwd=work_dir,
+                    fake_home=fake_home,
+                    host_sessions_path=bridge.snapshot_path,
+                    host_terminate_cmd=missing_script_cmd,
+                )
+                self.assertEqual(missing_doc["rc"], 1)
+                self.assertIs(missing_doc["report"].get("host_eligible"), False)
+                self.assertIs(missing_doc["report"]["capabilities"]["H6"]["supported"], True)
+                self.assertIsNone(missing_doc["report"]["capabilities"]["H9"]["supported"])
+
+                # Direct probe checks for Python CLI forms
+                self.assertTrue(isolation_probe_mod._probe_h9_terminate_cmd(bridge.build_terminate_cmd()))
+                self.assertTrue(isolation_probe_mod._probe_h9_terminate_cmd(f'"{sys.executable}" -c "pass"'))
+                self.assertTrue(
+                    isolation_probe_mod._probe_h9_terminate_cmd(f'"{sys.executable}" -m drill.host_bridge.terminate_cli')
+                )
+                self.assertFalse(isolation_probe_mod._probe_h9_terminate_cmd(f'"{sys.executable}"'))
+                self.assertFalse(isolation_probe_mod._probe_h9_terminate_cmd(missing_script_cmd))
+
+    def test_shared_state_dir_preserves_max_age_seconds_per_loop_home(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xxn-hb-note2-") as td:
+            root = Path(td).resolve()
+            home_a = root / "home-a"
+            home_b = root / "home-b"
+            shared_dir = root / "shared-state"
+            k_a = "owner/repo#91:brief:3.1#1"
+            k_b = "owner/repo#92:brief:3.1#1"
+
+            bridge_a = HostSessionBridge(loop_home=home_a, bridge_state_dir=shared_dir, max_age_seconds=120)
+            bridge_b = HostSessionBridge(loop_home=home_b, bridge_state_dir=shared_dir, max_age_seconds=900)
+            try:
+                bridge_a.spawn_session(k_a, title="A短有效期")
+                bridge_b.spawn_session(k_b, title="B长有效期")
+
+                state = json.loads(bridge_a.state_file.read_text(encoding="utf-8"))
+                self.assertEqual(state["max_age_seconds"], 120)
+                self.assertEqual(state["max_age_by_home"][normalize_loop_home_key(home_a)], 120)
+                self.assertEqual(state["max_age_by_home"][normalize_loop_home_key(home_b)], 900)
+
+                store_b = FileHostSessionStore(bridge_b.snapshot_path, terminate_cmd=bridge_b.build_terminate_cmd())
+                self.assertTrue(store_b.terminate_session(k_b))
+                snap_b = json.loads(bridge_b.snapshot_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap_b["max_age_seconds"], 900)
+
+                store_a = FileHostSessionStore(bridge_a.snapshot_path, terminate_cmd=bridge_a.build_terminate_cmd())
+                self.assertTrue(store_a.terminate_session(k_a))
+                snap_a = json.loads(bridge_a.snapshot_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap_a["max_age_seconds"], 120)
+            finally:
+                bridge_a.cleanup()
+                bridge_b.cleanup()
 
     def test_protocol_layer_untouched_and_module_line_limit(self) -> None:
         bridge_dir = REPO_ROOT / "drill" / "host_bridge"
