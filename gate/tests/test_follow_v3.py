@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -488,15 +488,26 @@ raise SystemExit(main(sys.argv[3:]))
             "门店尚未开通盘点权限（含历史单据），开通后重新导出即可。单号和报错如下。\n"
             "```log\nORD-20261207-001\nreason=STORE_PERM_DISABLED\nstatus=403\n```\n"
         )
-        for scenario in ("normal", "need-confirm", "defect-triage"):
+        reply_path.write_bytes((prefix + ok_body).encode("utf-8"))
+        res_norm = self._run_follow("check-reply", "--issue", "o/r#1", "--file", str(reply_path), "--scenario", "normal", "--json")
+        self.assertEqual(res_norm.returncode, 0, res_norm.stdout or res_norm.stderr)
+        self.assertTrue(json.loads(res_norm.stdout)["checks"]["no_large_source_code"])
+
+        for scenario in ("need-confirm", "defect-triage"):
             with self.subTest(scenario=scenario):
-                fallback = follow_mod.SCENARIO_FALLBACK_PHRASES.get(scenario, "")
-                reply_path.write_text(prefix + ok_body + fallback, encoding="utf-8")
-                result = self._run_follow(
-                    "check-reply", "--issue", "o/r#1", "--file", str(reply_path), "--scenario", scenario, "--json",
-                )
-                self.assertEqual(result.returncode, 0, result.stdout or result.stderr)
-                self.assertTrue(json.loads(result.stdout)["checks"]["no_large_source_code"])
+                fallback = follow_mod.SCENARIO_FALLBACK_PHRASES[scenario]
+                # Strict fallback passes
+                reply_path.write_bytes(f"【门店盘点导出】12月7日下午：{fallback}\n".encode("utf-8"))
+                res_ok = self._run_follow("check-reply", "--issue", "o/r#1", "--file", str(reply_path), "--scenario", scenario, "--json")
+                self.assertEqual(res_ok.returncode, 0, res_ok.stdout or res_ok.stderr)
+                self.assertTrue(json.loads(res_ok.stdout)["checks"]["no_large_source_code"])
+                # Extra unapproved prose before fallback is blocked (B7)
+                reply_path.write_bytes((prefix + ok_body + fallback).encode("utf-8"))
+                res_extra = self._run_follow("check-reply", "--issue", "o/r#1", "--file", str(reply_path), "--scenario", scenario, "--json")
+                self.assertEqual(res_extra.returncode, 1, res_extra.stdout or res_extra.stderr)
+                rep_extra = json.loads(res_extra.stdout)
+                self.assertTrue(rep_extra["checks"]["no_large_source_code"])
+                self.assertFalse(rep_extra["checks"]["scenario_fallback"])
 
 
 class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
@@ -792,7 +803,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
 
         self.reply_file = self.root / "reply.md"
         self.reply_text = "【门店盘点导出】12月8日上午核对完成：该单据因门店未开通盘点权限导致未导出，开通权限后重新导出即可。\n"
-        self.reply_file.write_text(self.reply_text, encoding="utf-8")
+        self.reply_file.write_bytes(self.reply_text.encode("utf-8"))
 
         self.transport_script = self.root / "mock_transport.py"
         self.transport_script.write_text(
@@ -1001,7 +1012,18 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertEqual(len(FakeForge(self.store_path).get_issue("team/api#1")["comments"]), comments_before)
         self.assertFalse(write_log_path.exists())
 
-        # Direct Python `transport_fn` injection path (from `搭档` role)
+        # Ticket is single-use: consumed immediately after send, so blind replay fails without re-precheck (B5)
+        self.assertIsNone(
+            follow_send.verify_follow_precheck_ticket(
+                "team/api#1", "group-r1", "normal", sha, resolved_chat_id="chat_mapped_r1", loop_home=self.home
+            )
+        )
+        # Re-issue precheck ticket, then verify direct Python `transport_fn` path (from `搭档` role)
+        chk2 = self._run_cli(
+            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+            cwd=self.partner_dir,
+        )
+        self.assertEqual(chk2.returncode, 0, chk2.stderr)
         from xxn_lite_loop.action_recheck import fold_issue_for_command
 
         seen: list[dict[str, object]] = []
@@ -1068,7 +1090,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
 
         # 3) Tamper 1 byte after precheck -> blocked
         tampered = self.root / "tampered.md"
-        tampered.write_text(self.reply_text + " ", encoding="utf-8")
+        tampered.write_bytes((self.reply_text + " ").encode("utf-8"))
         r_tamper = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(tampered), "--scenario", "normal",
             "--expected-sha256", sha,
@@ -1184,9 +1206,24 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
 
         self.assertFalse(send_log.exists(), "Negative cases must NEVER write follow-send-log.jsonl")
 
-    def test_follow_send_default_lark_cli_transport_and_pause_or_workdir_blocks(self) -> None:
+    def test_follow_send_b1_b2_forge_isolation_and_pause_blocks(self) -> None:
         from xxn_lite_loop import follow_send
         from xxn_lite_loop.action_recheck import fold_issue_for_command
+
+        class _MockRealForge:
+            """Non-FakeForge stand-in representing a real remote forge backend."""
+
+            def __init__(self, inner: FakeForge) -> None:
+                self._inner = inner
+
+            def refresh(self) -> None:
+                self._inner.refresh()
+
+            def get_issue(self, issue_ref: str) -> dict[str, object]:
+                return self._inner.get_issue(issue_ref)
+
+            def local_fallback_dir(self) -> Path | None:
+                return self._inner.local_fallback_dir()
 
         (self.home / follow_send.GROUP_ALIASES_FILENAME).write_text(
             "aliases:\n  group-r1: chat_real_01\n", encoding="utf-8"
@@ -1198,7 +1235,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertEqual(chk.returncode, 0, chk.stderr)
         sha = json.loads(chk.stdout)["reply_sha256"]
 
-        # Default transport invokes `lark-cli im +messages-send --as bot --chat-id <id> --text - --format json`
         ns = SimpleNamespace(
             follow_action="send",
             issue="team/api#1",
@@ -1208,19 +1244,47 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             expected_sha256=sha,
             json=True,
         )
-        fake_proc = SimpleNamespace(returncode=0, stdout=json.dumps({"message_id": "om_real_999"}), stderr="")
+
+        # B1: FakeForge without transport_fn or XXN_LOOP_FOLLOW_TRANSPORT_CMD MUST reject and NEVER touch lark-cli
         prev = os.getcwd()
         try:
             os.chdir(self.outside_dir)
             with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
                 os.environ.pop("XXN_LOOP_FOLLOW_TRANSPORT_CMD", None)
-                with patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run:
+                with patch("xxn_lite_loop.follow_send.subprocess.run") as mock_run:
+                    with self.assertRaisesRegex(ValidationError, "模拟账本"):
+                        follow_mod.cmd_follow(
+                            ns,
+                            FakeForge(self.store_path),
+                            self.cfg,
+                            file_lock_fn=file_lock,
+                            fold_issue_fn=fold_issue_for_command,
+                        )
+                    mock_run.assert_not_called()
+
+                # B2: Real forge MUST reject XXN_LOOP_FOLLOW_TRANSPORT_CMD and NEVER execute external override
+                real_forge = _MockRealForge(FakeForge(self.store_path))
+                with patch.dict(os.environ, {"XXN_LOOP_FOLLOW_TRANSPORT_CMD": f"{sys.executable} {self.transport_script}"}, clear=False):
+                    with patch("xxn_lite_loop.follow_send.subprocess.run") as mock_run_b2:
+                        with self.assertRaisesRegex(ValidationError, "XXN_LOOP_FOLLOW_TRANSPORT_CMD"):
+                            follow_mod.cmd_follow(
+                                ns,
+                                real_forge,
+                                self.cfg,
+                                file_lock_fn=file_lock,
+                                fold_issue_fn=fold_issue_for_command,
+                            )
+                        mock_run_b2.assert_not_called()
+
+                # Real forge without env override uses trusted lark-cli with binary stdin and --idempotency-key
+                fake_proc = SimpleNamespace(returncode=0, stdout=json.dumps({"message_id": "om_real_999"}).encode("utf-8"), stderr=b"")
+                with patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run_real:
                     buf = io.StringIO()
                     with redirect_stdout(buf):
                         rc = follow_mod.cmd_follow(
                             ns,
-                            FakeForge(self.store_path),
+                            real_forge,
                             self.cfg,
                             file_lock_fn=file_lock,
                             fold_issue_fn=fold_issue_for_command,
@@ -1228,13 +1292,15 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         finally:
             os.chdir(prev)
         self.assertEqual(rc, 0)
-        mock_run.assert_called_once()
-        called_argv = mock_run.call_args.args[0]
-        self.assertEqual(
-            called_argv,
-            ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "chat_real_01", "--text", "-", "--format", "json"],
-        )
-        self.assertEqual(mock_run.call_args.kwargs["input"], self.reply_text)
+        mock_run_real.assert_called_once()
+        called_argv = mock_run_real.call_args.args[0]
+        self.assertEqual(called_argv[:7], ["lark-cli", "im", "+messages-send", "--as", "bot", "--chat-id", "chat_real_01"])
+        self.assertEqual(called_argv[7], "--idempotency-key")
+        self.assertTrue(called_argv[8].startswith("loop-"))
+        self.assertLessEqual(len(called_argv[8]), 50)
+        self.assertEqual(called_argv[9:], ["--text", "-", "--format", "json"])
+        self.assertEqual(mock_run_real.call_args.kwargs["input"], self.reply_file.read_bytes())
+        self.assertFalse(mock_run_real.call_args.kwargs["text"])
         self.assertEqual(json.loads(buf.getvalue())["msg_id"], "om_real_999")
 
         # `run(off)` blocks send even when `follow(开始)` is latest toggle
@@ -1255,6 +1321,340 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                     )
         finally:
             os.chdir(prev)
+
+    def test_follow_send_b4_alias_rebind_invalidates_precheck_ticket(self) -> None:
+        from xxn_lite_loop import follow_send
+        from xxn_lite_loop.action_recheck import fold_issue_for_command
+
+        alias_file = self.home / follow_send.GROUP_ALIASES_FILENAME
+        alias_file.write_text("aliases:\n  group-r1: chat_orig_01\n", encoding="utf-8")
+        chk = self._run_cli(
+            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+            cwd=self.follow_dir,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        sha = json.loads(chk.stdout)["reply_sha256"]
+
+        # Rebind alias to a different chat_id AFTER precheck
+        alias_file.write_text("aliases:\n  group-r1: chat_rebound_02\n", encoding="utf-8")
+
+        calls: list[dict[str, object]] = []
+        ns = SimpleNamespace(
+            follow_action="send",
+            issue="team/api#1",
+            group="group-r1",
+            file=str(self.reply_file),
+            scenario="normal",
+            expected_sha256=sha,
+            json=True,
+        )
+        prev = os.getcwd()
+        try:
+            os.chdir(self.follow_dir)
+            with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                with self.assertRaisesRegex(ValidationError, "预检票据"):
+                    follow_mod.cmd_follow(
+                        ns,
+                        FakeForge(self.store_path),
+                        self.cfg,
+                        file_lock_fn=file_lock,
+                        fold_issue_fn=fold_issue_for_command,
+                        transport_fn=lambda p: (calls.append(dict(p)), {"msg_id": "should_not_send"})[1],
+                    )
+        finally:
+            os.chdir(prev)
+        self.assertEqual(calls, [], "Rebound alias MUST block before transport is called")
+
+    def test_follow_send_b5_readonly_state_blocks_before_send_and_receipt_failure_returns_rc4(self) -> None:
+        import stat
+        from xxn_lite_loop import follow_send, loop as loop_mod
+        from xxn_lite_loop.action_recheck import fold_issue_for_command
+
+        chk = self._run_cli(
+            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
+            cwd=self.follow_dir,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        sha = json.loads(chk.stdout)["reply_sha256"]
+
+        state_dir = self.home / "state"
+        self.assertTrue(state_dir.is_dir())
+        ns = SimpleNamespace(
+            follow_action="send",
+            issue="team/api#1",
+            group="group-r1",
+            file=str(self.reply_file),
+            scenario="normal",
+            expected_sha256=sha,
+            json=True,
+        )
+
+        # B5-1: Read-only state dir blocks BEFORE transport (0 transport calls)
+        if os.name != "nt" and os.geteuid() != 0:
+            calls: list[dict[str, object]] = []
+            prev = os.getcwd()
+            try:
+                os.chmod(state_dir, stat.S_IRUSR | stat.S_IXUSR)
+                os.chdir(self.follow_dir)
+                with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                    os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                    with self.assertRaisesRegex(ValidationError, "不可写"):
+                        follow_mod.cmd_follow(
+                            ns,
+                            FakeForge(self.store_path),
+                            self.cfg,
+                            file_lock_fn=file_lock,
+                            fold_issue_fn=fold_issue_for_command,
+                            transport_fn=lambda p: (calls.append(dict(p)), {"msg_id": "should_not_send"})[1],
+                        )
+            finally:
+                os.chmod(state_dir, 0o755)
+                os.chdir(prev)
+            self.assertEqual(calls, [], "Read-only state dir MUST block before transport")
+
+        # B5-2: Transport returns msg_id, then follow-send-log.jsonl persistence raises OSError -> rc=4 + msg_id + ticket consumed
+        transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        prev = os.getcwd()
+        try:
+            os.chdir(self.follow_dir)
+            with patch.dict(
+                os.environ,
+                {"XXN_LOOP_HOME": str(self.home), "XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd},
+                clear=False,
+            ):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                with patch("xxn_lite_loop.follow_send.append_follow_send_log", side_effect=OSError("simulated disk full")):
+                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        rc = loop_mod.main([
+                            "--store", str(self.store_path),
+                            "--config", str(self.cfg_path),
+                            "follow", "send",
+                            "--issue", "team/api#1",
+                            "--group", "group-r1",
+                            "--file", str(self.reply_file),
+                            "--scenario", "normal",
+                            "--expected-sha256", sha,
+                            "--json",
+                        ])
+        finally:
+            os.chdir(prev)
+        self.assertEqual(rc, 4, err_buf.getvalue())
+        payload = json.loads(out_buf.getvalue().strip())
+        self.assertTrue(payload["sent"])
+        self.assertTrue(payload["receipt_write_failed"])
+        self.assertEqual(payload["msg_id"], "msg_mock_001")
+        self.assertEqual(payload["stage"], "B")
+        self.assertEqual(payload["exit_code"], 4)
+        self.assertIn("msg_mock_001", payload["recovery"])
+
+        # Precheck ticket MUST already be consumed so blind retry is blocked with 0 transport calls
+        self.assertIsNone(
+            follow_send.verify_follow_precheck_ticket(
+                "team/api#1", "group-r1", "normal", sha, resolved_chat_id="group-r1", loop_home=self.home
+            )
+        )
+        retry_calls: list[dict[str, object]] = []
+        prev = os.getcwd()
+        try:
+            os.chdir(self.follow_dir)
+            with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                with self.assertRaisesRegex(ValidationError, "预检票据"):
+                    follow_mod.cmd_follow(
+                        ns,
+                        FakeForge(self.store_path),
+                        self.cfg,
+                        file_lock_fn=file_lock,
+                        fold_issue_fn=fold_issue_for_command,
+                        transport_fn=lambda p: (retry_calls.append(dict(p)), {"msg_id": "dup_send"})[1],
+                    )
+        finally:
+            os.chdir(prev)
+        self.assertEqual(retry_calls, [])
+
+    def test_follow_send_b7_fallback_extra_commitment_blocked_in_check_and_send(self) -> None:
+        import hashlib
+        from xxn_lite_loop import follow_send
+        from xxn_lite_loop.action_recheck import fold_issue_for_command
+
+        for scenario in ("need-confirm", "defect-triage"):
+            with self.subTest(scenario=scenario):
+                phrase = follow_mod.SCENARIO_FALLBACK_PHRASES[scenario]
+                smuggled = f"【门店盘点导出】12月8日上午：{phrase}明天先上线。\n"
+                bad_file = self.root / f"smuggled_{scenario}.md"
+                bad_file.write_bytes(smuggled.encode("utf-8"))
+                bad_sha = hashlib.sha256(bad_file.read_bytes()).hexdigest()
+
+                chk = self._run_cli(
+                    "check-reply", "--issue", "team/api#1", "--group", "group-r1",
+                    "--file", str(bad_file), "--scenario", scenario, "--json",
+                    cwd=self.follow_dir,
+                )
+                self.assertEqual(chk.returncode, 1, chk.stdout)
+                rep = json.loads(chk.stdout)
+                self.assertFalse(rep["ok"])
+                self.assertFalse(rep["checks"]["scenario_fallback"])
+                self.assertFalse(rep["precheck_cached"])
+
+                # Even if a ticket were manually injected into cache, `send` secondary check rejects with 0 transport calls
+                follow_send.save_follow_precheck_ticket(
+                    "team/api#1", "group-r1", scenario, bad_sha,
+                    resolved_chat_id="group-r1", lock_fn=file_lock, loop_home=self.home,
+                )
+                calls: list[dict[str, object]] = []
+                ns = SimpleNamespace(
+                    follow_action="send",
+                    issue="team/api#1",
+                    group="group-r1",
+                    file=str(bad_file),
+                    scenario=scenario,
+                    expected_sha256=bad_sha,
+                    json=True,
+                )
+                prev = os.getcwd()
+                try:
+                    os.chdir(self.follow_dir)
+                    with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                        os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                        with self.assertRaisesRegex(ValidationError, "二次内容预检"):
+                            follow_mod.cmd_follow(
+                                ns,
+                                FakeForge(self.store_path),
+                                self.cfg,
+                                file_lock_fn=file_lock,
+                                fold_issue_fn=fold_issue_for_command,
+                                transport_fn=lambda p: (calls.append(dict(p)), {"msg_id": "should_not_send"})[1],
+                            )
+                finally:
+                    os.chdir(prev)
+                self.assertEqual(calls, [])
+
+    def test_follow_send_b8_crlf_fence_consistency_and_binary_stdin_pipe(self) -> None:
+        import hashlib
+        from xxn_lite_loop import follow_send
+        from xxn_lite_loop.action_recheck import fold_issue_for_command
+
+        # 1) 14-line fenced log block MUST fail identically under both LF and CRLF
+        lf_lines = ["【门店盘点导出】12月8日上午日志如下：", "```log"] + [f"log line {i}" for i in range(14)] + ["```", ""]
+        lf_bytes = "\n".join(lf_lines).encode("utf-8")
+        crlf_bytes = "\r\n".join(lf_lines).encode("utf-8")
+        for label, raw in (("LF", lf_bytes), ("CRLF", crlf_bytes)):
+            with self.subTest(eol=label):
+                f_log = self.root / f"fence14_{label}.md"
+                f_log.write_bytes(raw)
+                res = self._run_cli(
+                    "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(f_log), "--json",
+                    cwd=self.follow_dir,
+                )
+                self.assertEqual(res.returncode, 1, res.stdout)
+                rep = json.loads(res.stdout)
+                self.assertFalse(rep["ok"])
+                self.assertFalse(rep["checks"]["no_large_source_code"])
+
+        # 2) Valid multi-line CRLF draft delivered via real executable `lark-cli` shim preserves exact bytes (zero \r\r\n)
+        raw_crlf_reply = (
+            "【门店盘点导出】12月8日上午核对说明：\r\n"
+            "第一行说明门店尚未开通盘点权限。\r\n"
+            "第二行说明开通权限后重新导出即可。\r\n"
+        ).encode("utf-8")
+        crlf_file = self.root / "valid_crlf.md"
+        crlf_file.write_bytes(raw_crlf_reply)
+        crlf_sha = hashlib.sha256(raw_crlf_reply).hexdigest()
+
+        (self.home / follow_send.GROUP_ALIASES_FILENAME).write_text(
+            "aliases:\n  group-r1: chat_crlf_01\n", encoding="utf-8"
+        )
+        chk = self._run_cli(
+            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(crlf_file), "--scenario", "normal", "--json",
+            cwd=self.follow_dir,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertEqual(json.loads(chk.stdout)["reply_sha256"], crlf_sha)
+
+        # Build executable fake `lark-cli` shim on PATH
+        shim_bin = self.root / "fake_bin"
+        shim_bin.mkdir()
+        captured_bin = self.root / "shim_stdin.bin"
+        captured_argv = self.root / "shim_argv.json"
+        shim_py = shim_bin / "fake_lark_impl.py"
+        shim_py.write_text(
+            "import json, os, sys\n"
+            "raw = sys.stdin.buffer.read()\n"
+            "open(os.environ['SHIM_BIN_OUT'], 'wb').write(raw)\n"
+            "open(os.environ['SHIM_ARGV_OUT'], 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n"
+            "print(json.dumps({'data': {'message_id': 'om_crlf_001'}}))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            shim_exe = shim_bin / "lark-cli.cmd"
+            shim_exe.write_text(f'@echo off\r\n"{sys.executable}" "{shim_py}" %*\r\n', encoding="utf-8")
+        else:
+            shim_exe = shim_bin / "lark-cli"
+            shim_exe.write_text(f"#!/bin/sh\nexec \"{sys.executable}\" \"{shim_py}\" \"$@\"\n", encoding="utf-8")
+            os.chmod(shim_exe, 0o755)
+
+        class _RealForgeForCrlf:
+            def __init__(self, inner: FakeForge) -> None:
+                self._inner = inner
+
+            def refresh(self) -> None:
+                self._inner.refresh()
+
+            def get_issue(self, issue_ref: str) -> dict[str, object]:
+                return self._inner.get_issue(issue_ref)
+
+            def local_fallback_dir(self) -> Path | None:
+                return self._inner.local_fallback_dir()
+
+        ns = SimpleNamespace(
+            follow_action="send",
+            issue="team/api#1",
+            group="group-r1",
+            file=str(crlf_file),
+            scenario="normal",
+            expected_sha256=crlf_sha,
+            json=True,
+        )
+        prev = os.getcwd()
+        try:
+            os.chdir(self.follow_dir)
+            new_path = f"{shim_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+            with patch.dict(
+                os.environ,
+                {
+                    "XXN_LOOP_HOME": str(self.home),
+                    "PATH": new_path,
+                    "SHIM_BIN_OUT": str(captured_bin),
+                    "SHIM_ARGV_OUT": str(captured_argv),
+                },
+                clear=False,
+            ):
+                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
+                os.environ.pop("XXN_LOOP_FOLLOW_TRANSPORT_CMD", None)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = follow_mod.cmd_follow(
+                        ns,
+                        _RealForgeForCrlf(FakeForge(self.store_path)),
+                        self.cfg,
+                        file_lock_fn=file_lock,
+                        fold_issue_fn=fold_issue_for_command,
+                    )
+        finally:
+            os.chdir(prev)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["msg_id"], "om_crlf_001")
+        received_bytes = captured_bin.read_bytes()
+        self.assertEqual(received_bytes, raw_crlf_reply)
+        self.assertNotIn(b"\r\r\n", received_bytes)
+        argv_list = json.loads(captured_argv.read_text(encoding="utf-8"))
+        self.assertIn("--idempotency-key", argv_list)
+        key_val = argv_list[argv_list.index("--idempotency-key") + 1]
+        self.assertTrue(key_val.startswith("loop-"))
+        self.assertLessEqual(len(key_val), 50)
 
 
 if __name__ == "__main__":

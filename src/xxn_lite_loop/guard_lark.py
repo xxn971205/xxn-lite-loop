@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-__all__ = ["evaluate_lark_cli"]
+__all__ = ["check_forbidden_follow_transport_env", "evaluate_lark_cli"]
+
+_FORBIDDEN_FOLLOW_TRANSPORT_ENV = "XXN_LOOP_FOLLOW_TRANSPORT_CMD"
 
 _LARK_BLOCK_HINT = (
     "Loop 根目录内禁止通过终端直接调用 lark-cli 写消息或变更群，"
@@ -30,7 +32,7 @@ _LARK_VALUE_LONG = frozenset({
     "--region",
     "--lang",
 })
-_LARK_VALUE_SHORT = frozenset({"-p", "-f", "-c", "-t"})
+_LARK_VALUE_SHORT = frozenset({"-p", "-f", "-c", "-t", "-q"})
 
 _LARK_FILE_WRITE_LONG = frozenset({
     "--output",
@@ -40,6 +42,7 @@ _LARK_FILE_WRITE_LONG = frozenset({
     "--save",
     "--write",
     "--download",
+    "--download-resources",
     "--log-file",
 })
 _LARK_FILE_WRITE_SHORT = frozenset({"o"})
@@ -54,10 +57,20 @@ _LARK_READONLY_TWO_WORD: Mapping[str, frozenset[str]] = {
         "+chat-list",
         "+chat-info",
         "+chat-members-list",
+        "+chat-messages-list",
         "+chat-search",
         "+messages-list",
         "+messages-get",
+        "+messages-mget",
+        "+messages-read-status",
         "+messages-search",
+        "+message-read-users",
+        "+threads-messages-list",
+        "+feed-group-list",
+        "+feed-group-list-item",
+        "+feed-group-query-item",
+        "+feed-shortcut-list",
+        "+flag-list",
     }),
     "contact": frozenset({
         "+user-get",
@@ -67,7 +80,13 @@ _LARK_READONLY_TWO_WORD: Mapping[str, frozenset[str]] = {
 
 _LARK_READONLY_THREE_WORD: Mapping[tuple[str, str], frozenset[str]] = {
     ("im", "chats"): frozenset({"list", "get"}),
-    ("im", "messages"): frozenset({"list", "get"}),
+    ("im", "chat.members"): frozenset({"get", "bots"}),
+    ("im", "chat.moderation"): frozenset({"get"}),
+    ("im", "chat.nickname"): frozenset({"get"}),
+    ("im", "chat.user_setting"): frozenset({"batch_query"}),
+    ("im", "messages"): frozenset({"list", "get", "read_status", "read_users"}),
+    ("im", "pins"): frozenset({"list"}),
+    ("im", "reactions"): frozenset({"list", "batch_query"}),
     ("contact", "users"): frozenset({"get", "list", "search"}),
 }
 
@@ -214,3 +233,27 @@ def evaluate_lark_cli(args: Sequence[str], *, role: str | None = None) -> tuple[
         return _block(f"禁止调用写/非白名单子命令 {sub1} {sub2 or ''}".strip(), role)
 
     return _block(f"禁止调用未在只读白名单内的子命令 {sub1}", role)
+
+
+def check_forbidden_follow_transport_env(
+    env_set: Sequence[tuple[str, str]],
+    *,
+    tokens: Sequence[str] = (),
+    exe: str = "",
+    is_loop_cmd: bool = False,
+    role: str | None = None,
+) -> tuple[bool, str, str] | None:
+    """Block setting `XXN_LOOP_FOLLOW_TRANSPORT_CMD` for `loop` inside Loop home (B2)."""
+    who = f"{role}会话" if role else "Loop 根目录内会话"
+    hint = f"Loop 根目录内禁止通过 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV} 替换受控群发传输器"
+    if is_loop_cmd and any(k.upper() == _FORBIDDEN_FOLLOW_TRANSPORT_ENV for k, _ in env_set):
+        return False, f"{who}拦截为 loop 设置 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV}", hint
+    target_upper = _FORBIDDEN_FOLLOW_TRANSPORT_ENV
+    if exe in {"export", "declare", "typeset", "set"}:
+        for tok in tokens[1:]:
+            up = tok.lstrip("-").upper()
+            if up == target_upper or up.startswith(f"{target_upper}="):
+                return False, f"{who}拦截通过 {exe} 设置 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV}", hint
+    if tokens and tokens[0].upper().startswith(f"$ENV:{target_upper}"):
+        return False, f"{who}拦截通过 PowerShell 环境变量设置 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV}", hint
+    return None

@@ -26,7 +26,8 @@ from .guard_follow import (
     evaluate_follow_command,
     find_write_redirection,
 )
-from .guard_lark import evaluate_lark_cli
+from .guard_lark import check_forbidden_follow_transport_env, evaluate_lark_cli
+from .guard_wrappers import unwrap_process_wrapper
 from .guard_shell import (
     ShellSyntaxAmbiguousError,
     _deescape_shell_text,
@@ -559,24 +560,13 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
             break
         return _evaluate_tokens(tokens[j:], ctx.next())
 
-    if exe in {"nohup", "builtin"}:
-        return _evaluate_tokens(tokens[1 + (1 if len(tokens) > 1 and tokens[1] == "--" else 0) :], ctx.next())
+    env_block = check_forbidden_follow_transport_env(ctx.env_set, tokens=tokens, exe=exe, role=ctx.role)
+    if env_block is not None:
+        return env_block
 
-    if exe in {"time", "exec"}:
-        val_flags = {"-f", "--format", "-o", "--output"} if exe == "time" else {"-a"}
-        j = 1
-        while j < len(tokens):
-            tok = tokens[j]
-            if tok == "--":
-                j += 1
-                break
-            if tok in val_flags:
-                j += 2 if j + 1 < len(tokens) else 1
-            elif tok.startswith("-"):
-                j += 1
-            else:
-                break
-        return _evaluate_tokens(tokens[j:], ctx.next())
+    unwrapped_proc = unwrap_process_wrapper(exe, tokens)
+    if unwrapped_proc is not None:
+        return _evaluate_tokens(unwrapped_proc, ctx.next())
 
     if exe == "sudo":
         rest, cur_cwd = unwrap_sudo_tokens(tokens, ctx.cwd)
@@ -629,7 +619,10 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
 
     if is_python_exe(exe):
         sub_idx = find_python_loop_sub_idx(tokens)
-        return _evaluate_loop_cli(tokens, sub_idx, ctx.role) if sub_idx is not None else (True, "放行", "")
+        if sub_idx is not None:
+            loop_env_block = check_forbidden_follow_transport_env(ctx.env_set, is_loop_cmd=True, role=ctx.role)
+            return loop_env_block if loop_env_block is not None else _evaluate_loop_cli(tokens, sub_idx, ctx.role)
+        return True, "放行", ""
 
     if exe in _HTTP_CLIENT_EXES:
         base_hosts: frozenset[str] | None = None
@@ -674,7 +667,8 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         )
 
     if exe == "loop":
-        return _evaluate_loop_cli(tokens, 1, ctx.role)
+        loop_env_block = check_forbidden_follow_transport_env(ctx.env_set, is_loop_cmd=True, role=ctx.role)
+        return loop_env_block if loop_env_block is not None else _evaluate_loop_cli(tokens, 1, ctx.role)
 
     if exe == "lark-cli":
         return evaluate_lark_cli(tokens[1:], role=ctx.role)

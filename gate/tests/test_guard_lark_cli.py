@@ -61,11 +61,32 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
             ("posix", "lark-cli im +messages-list --chat-id c1 -o /tmp/out.json"),
             ("posix", "lark-cli im +messages-list --chat-id c1 --output=/tmp/out.json"),
             ("posix", "lark-cli im +messages-list --chat-id c1 --output-file /tmp/out.json"),
+            ("posix", "lark-cli im +chat-messages-list --chat-id c1 --download-resources"),
+            ("posix", "lark-cli im +chat-messages-list --chat-id c1 --download-resources=true"),
+            ("posix", "lark-cli im +messages-resources-download --message-id m1 --file-key f1"),
+            ("posix", "lark-cli im +messages-edit --message-id m1 --text hi"),
+            ("posix", "lark-cli im +feed-shortcut-create --chat-ids c1"),
+            ("posix", "lark-cli im +flag-create --message-id m1"),
+            ("posix", "lark-cli im chat.members create --chat-id c1"),
+            ("posix", "lark-cli im pins create --message-id m1"),
+            ("posix", "lark-cli im reactions create --message-id m1"),
             ("posix", "lark-cli docs +create --title demo"),
             ("posix", "lark-cli skills install demo"),
             ("posix", "env FOO=1 lark-cli im +messages-send --chat-id c1 --text hi"),
             ("posix", "rtk lark-cli im +messages-send --chat-id c1 --text hi"),
             ("posix", "sudo lark-cli im +chat-create --name demo"),
+            ("posix", "nice -n 5 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "nice --adjustment=5 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "nice -10 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "timeout 10 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "timeout -k 5s -s KILL --foreground 10s lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "stdbuf -oL lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "stdbuf --output=L --error=0 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "ionice -c 3 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "ionice -t -c 2 -n 7 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "caffeinate -i lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "caffeinate -di -t 30 lark-cli im +messages-send --chat-id c1 --text hi"),
+            ("posix", "nice -n 5 timeout 10 stdbuf -oL lark-cli im +messages-send --chat-id c1 --text hi"),
             ("posix", 'bash -c "lark-cli im +messages-send --chat-id c1 --text hi"'),
             ("posix", 'sh -c "lark-cli api POST /open-apis/im/v1/messages"'),
             ("posix", 'echo "$(lark-cli im +messages-send --chat-id c1 --text hi)"'),
@@ -97,14 +118,39 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
             ("posix", "lark-cli im +chat-list"),
             ("posix", "lark-cli --as bot im +chat-info --chat-id c1"),
             ("posix", "lark-cli im +chat-members-list --chat-id c1"),
+            ("posix", "lark-cli im +chat-messages-list --chat-id c1"),
             ("posix", "lark-cli im +chat-search --query demo"),
             ("posix", "lark-cli im --as bot +messages-list --chat-id c1 --format json"),
             ("posix", "lark-cli im +messages-get --message-id m1"),
+            ("posix", "lark-cli im +messages-mget --message-ids m1"),
+            ("posix", "lark-cli im +messages-read-status --message-ids m1"),
             ("posix", "lark-cli im +messages-search --query demo"),
+            ("posix", "lark-cli im +message-read-users --message-id m1"),
+            ("posix", "lark-cli im +threads-messages-list --thread-id t1"),
+            ("posix", "lark-cli im +feed-group-list"),
+            ("posix", "lark-cli im +feed-group-list-item --feed-group-id g1"),
+            ("posix", "lark-cli im +feed-group-query-item --feed-group-id g1"),
+            ("posix", "lark-cli im +feed-shortcut-list"),
+            ("posix", "lark-cli im +flag-list"),
             ("posix", "lark-cli im chats list"),
             ("posix", "lark-cli im chats get --chat-id c1"),
+            ("posix", "lark-cli im chat.members get --chat-id c1"),
+            ("posix", "lark-cli im chat.members bots --chat-id c1"),
+            ("posix", "lark-cli im chat.moderation get --chat-id c1"),
+            ("posix", "lark-cli im chat.nickname get --chat-id c1"),
+            ("posix", "lark-cli im chat.user_setting batch_query --chat-id c1"),
             ("posix", "lark-cli im messages list --chat-id c1"),
             ("posix", "lark-cli im messages get --message-id m1"),
+            ("posix", "lark-cli im messages read_status --message-id m1"),
+            ("posix", "lark-cli im messages read_users --message-id m1"),
+            ("posix", "lark-cli im pins list --chat-id c1"),
+            ("posix", "lark-cli im reactions list --message-id m1"),
+            ("posix", "lark-cli im reactions batch_query --message-ids m1"),
+            ("posix", "nice -n 5 lark-cli im +chat-messages-list --chat-id c1"),
+            ("posix", "timeout 10 lark-cli im +chat-messages-list --chat-id c1"),
+            ("posix", "stdbuf -oL lark-cli im +chat-messages-list --chat-id c1"),
+            ("posix", "ionice -c 3 lark-cli im +chat-messages-list --chat-id c1"),
+            ("posix", "caffeinate -i lark-cli im +chat-messages-list --chat-id c1"),
             ("posix", "lark-cli contact +user-get --user-id u1"),
             ("posix", "lark-cli contact +user-search --query alice"),
             ("posix", "lark-cli contact users get --user-id u1"),
@@ -163,9 +209,45 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
                     self.assertEqual(data_w["role"], role)
                     self.assertIn("GUARD BLOCKED", err_w)
 
-                    rc_r, data_r, _ = _run_guard(rdir, "lark-cli im +messages-list --chat-id c1")
+                    rc_r, data_r, _ = _run_guard(rdir, "lark-cli im +chat-messages-list --chat-id c1")
                     self.assertEqual(rc_r, 0, f"role={role} expected rc=0 on readonly, got {rc_r}: {data_r}")
                     self.assertTrue(data_r["allowed"])
+
+                    rc_dl, data_dl, _ = _run_guard(rdir, "lark-cli im +chat-messages-list --chat-id c1 --download-resources")
+                    self.assertEqual(rc_dl, 2, f"role={role} expected rc=2 on --download-resources, got {rc_dl}: {data_dl}")
+                    self.assertFalse(data_dl["allowed"])
+
+            # B3: Process wrappers inside Loop home blocked with rc=2; readonly under wrapper allowed
+            follow_dir = role_dirs["跟进"]
+            for wrap_cmd in (
+                "nice -n 5 lark-cli im +messages-send --chat-id c1 --text hi",
+                "timeout 10 lark-cli im +messages-send --chat-id c1 --text hi",
+                "stdbuf -oL lark-cli im +messages-send --chat-id c1 --text hi",
+                "ionice -c 3 lark-cli im +messages-send --chat-id c1 --text hi",
+                "caffeinate -i lark-cli im +messages-send --chat-id c1 --text hi",
+                "nice -n 5 gh issue comment 1 --body hi",
+                "timeout 15 git push origin main",
+            ):
+                with self.subTest(wrapper_block=wrap_cmd):
+                    rc_wb, data_wb, _ = _run_guard(follow_dir, wrap_cmd)
+                    self.assertEqual(rc_wb, 2, f"Expected rc=2 for {wrap_cmd!r}, got {rc_wb}: {data_wb}")
+                    self.assertFalse(data_wb["allowed"])
+            rc_wok, data_wok, _ = _run_guard(follow_dir, "nice -n 5 lark-cli im +chat-messages-list --chat-id c1")
+            self.assertEqual(rc_wok, 0, data_wok)
+            self.assertTrue(data_wok["allowed"])
+
+            # B2 defense-in-depth: setting XXN_LOOP_FOLLOW_TRANSPORT_CMD for loop blocked with rc=2
+            for env_cmd in (
+                "XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
+                "env XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
+                "env XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh python -m xxn_lite_loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
+                "export XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh && loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
+            ):
+                with self.subTest(env_override_block=env_cmd):
+                    rc_eb, data_eb, _ = _run_guard(follow_dir, env_cmd)
+                    self.assertEqual(rc_eb, 2, f"Expected rc=2 for {env_cmd!r}, got {rc_eb}: {data_eb}")
+                    self.assertFalse(data_eb["allowed"])
+                    self.assertIn("XXN_LOOP_FOLLOW_TRANSPORT_CMD", str(data_eb["reason"]))
 
             # E7: Outside Loop home -> 100% allowed even for `lark-cli im +messages-send`
             rc_out, data_out, err_out = _run_guard(outside, "lark-cli im +messages-send --chat-id c1 --text hi")
