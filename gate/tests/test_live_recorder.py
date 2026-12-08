@@ -560,6 +560,7 @@ class LiveRecorderTests(unittest.TestCase):
             recorder = LiveRecorder(
                 pack_dir=pack_dir, profile="full_5_12", repo="acme/demo", owner="alice",
                 loop_home=loop_home, config_path=cfg_path, non_drill_bot_chats=chats,
+                clock_fn=lambda: datetime(2026, 12, 8, 9, 5, 0, tzinfo=timezone.utc),
                 started_at="2026-12-08T09:00:00Z",
             )
             with self.assertRaises(ValueError):
@@ -713,19 +714,24 @@ class LiveRecorderTests(unittest.TestCase):
             self.assertGreaterEqual(drill_pack.platform_time(manifest["finished_at"]), drill_pack.platform_time(f1["observed_at"]))
 
     def test_record_command_identifies_next_with_global_value_options(self) -> None:
-        """Blocker 8: global value options (--host-sessions, --host-terminate-cmd, --forge, --config, etc.) identify `next`."""
-        next_cases = [
+        """Blocker 8: global value options (--store, --config, --forge, --host, --host-sessions, --host-terminate-cmd) identify `next`."""
+        cli_next_cases = [
             ["--host-sessions", "/tmp/h.json", "next", "--json"],
             ["--host-sessions=/tmp/h.json", "next", "--json"],
             ["--forge", "gitlab", "--config", "cfg.json", "next", "--json"],
             ["--host-terminate-cmd", "echo stop", "--store", "s.json", "next", "--json"],
             ["--host-terminate-cmd=--help", "next", "--json"],
-            ["--repo", "acme/demo", "--owner", "alice", "next", "--json"],
+            ["--store=/tmp/s.json", "--config=/tmp/c.json", "--forge=github", "next", "--json"],
         ]
-        for argv in next_cases:
+        host_next_cases = [
+            ["--host", "gitlab.example", "next", "--json"],
+            ["--host=gitlab.example", "next", "--json"],
+        ]
+        for argv in cli_next_cases:
             self.assertEqual(_subcmd_name(argv), "next", msg=f"failed to detect next for {argv}")
-        for argv in next_cases[:5]:
             self.assertEqual(indep_checker._extract_subcmd(["loop", *argv])[0], "next")
+        for argv in host_next_cases:
+            self.assertEqual(_subcmd_name(argv), "next", msg=f"failed to detect next for {argv}")
 
         with tempfile.TemporaryDirectory(prefix="xxn-subcmd-") as td:
             root = Path(td).resolve()
@@ -737,11 +743,169 @@ class LiveRecorderTests(unittest.TestCase):
                 pack_dir=pack_dir, profile="gitlab_diff_pack", repo="acme/demo", owner="alice",
                 loop_home=loop_home, config_path=cfg_path, refs_collector=lambda: {"refs/heads/main": _BASE_SHA},
             )
-            for argv in next_cases:
+            for argv in (*cli_next_cases, *host_next_cases):
                 frame = recorder.record_command(argv, cwd=work_cwd, cli_runner=lambda a, **kw: (0, json.dumps({"actions": []}), ""))
                 self.assertEqual(frame["kind"], "next", msg=f"expected kind=='next' for {argv}")
             w_frame = recorder.record_command(["--host-sessions", "/tmp/h.json", "record", "confirm"], cwd=work_cwd, cli_runner=lambda a, **kw: (0, json.dumps({"ok": True}), ""))
             self.assertEqual(w_frame["kind"], "write")
+
+    def test_export_pack_explicit_final_snapshot_preserves_frozen_after_comment_id(self) -> None:
+        """R1-B5: explicit export_pack(final_snapshot=...) still enforces recorder-frozen merged_prs after_comment_id."""
+        with tempfile.TemporaryDirectory(prefix="xxn-b5-freeze-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir, work_cwd = root / "loop-home", root / "pack", root / "work"
+            work_cwd.mkdir(parents=True)
+            cfg_path = root / "loop-config.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+
+            def _make_snap(after_cid: int) -> dict[str, Any]:
+                return {
+                    "repos": {"acme/demo": {"issues": {"43": {
+                        "ref": "acme/demo#43", "repo": "acme/demo", "number": 43, "title": "R1", "body": "B",
+                        "assignee": "alice", "assignees": ["alice"], "labels": ["loop"], "state": "open",
+                        "comments": [{"id": 10, "author": "alice", "body": "c10", "created_at": "2026-12-08T09:01:00Z", "updated_at": "2026-12-08T09:01:00Z"}],
+                        "prs": {}, "merged_prs": {"3.1#1": {"pr": "acme/demo#12", "after_comment_id": after_cid}},
+                    }}}},
+                    "prs": {}, "sessions": {},
+                }
+
+            class _Provider:
+                def snapshot(self, tracked_issues: Any, *, host_sessions: Any = None, pr_unit_bindings: Any = None) -> dict[str, Any]:
+                    return _make_snap(10)
+
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="gitlab_diff_pack", repo="acme/demo", owner="alice",
+                loop_home=loop_home, config_path=cfg_path, tracked_issues={"R1": "acme/demo#43"},
+                snapshot_provider=_Provider(), refs_collector=lambda: {"refs/heads/main": _BASE_SHA},
+                clock_fn=lambda: datetime(2026, 12, 8, 9, 2, 0, tzinfo=timezone.utc),
+                started_at="2026-12-08T09:00:00Z",
+            )
+            recorder.record_command(["next", "--json"], cwd=work_cwd, cli_runner=lambda a, **kw: (0, json.dumps({"actions": []}), ""))
+
+            drifted_snap = _make_snap(11)
+            recorder.export_pack(final_snapshot=drifted_snap)
+            self.assertEqual(drifted_snap["repos"]["acme/demo"]["issues"]["43"]["merged_prs"]["3.1#1"]["after_comment_id"], 11)
+            persisted = json.loads((pack_dir / "final_git_snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["repos"]["acme/demo"]["issues"]["43"]["merged_prs"]["3.1#1"]["after_comment_id"], 10)
+
+    def test_historical_merged_pr_does_not_shift_started_at_or_break_ref_history(self) -> None:
+        """R1-B6a: pre-drill merged PR into main must not pull manifest.started_at back or break ref_history."""
+        with tempfile.TemporaryDirectory(prefix="xxn-b6-hist-pr-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir, work_cwd = root / "loop-home", root / "pack", root / "work"
+            work_cwd.mkdir(parents=True)
+            cfg_path = root / "loop-config.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+
+            hist_merge_sha = "1" * 40
+            hist_pr = {
+                "repo": "acme/demo", "pr": "acme/demo#1", "number": 1, "branch": "smoke/old",
+                "base_branch": "main", "state": "merged", "merged": True,
+                "merged_at": "2026-12-01T08:00:00Z", "merge_commit_sha": hist_merge_sha, "parents": ["0" * 40, "2" * 40],
+            }
+            state: dict[str, Any] = {"refs": {"refs/heads/main": _BASE_SHA}, "comments": []}
+
+            class _FakeProvider:
+                def snapshot(self, tracked_issues: Any, *, host_sessions: Any = None, pr_unit_bindings: Any = None) -> dict[str, Any]:
+                    return {
+                        "repos": {"acme/demo": {"issues": {"43": {
+                            "ref": "acme/demo#43", "repo": "acme/demo", "number": 43, "title": "R1", "body": "B",
+                            "assignee": "alice", "assignees": ["alice"], "labels": ["loop"], "state": "open",
+                            "comments": list(state["comments"]), "prs": {}, "merged_prs": {},
+                        }}}},
+                        "prs": {"acme/demo#1": dict(hist_pr)}, "sessions": dict(host_sessions or {}),
+                    }
+
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="gitlab_diff_pack", repo="acme/demo", owner="alice",
+                loop_home=loop_home, config_path=cfg_path, tracked_issues={"R1": "acme/demo#43"},
+                snapshot_provider=_FakeProvider(), refs_collector=lambda: dict(state["refs"]),
+                clock_fn=lambda: datetime(2026, 12, 8, 9, 0, 5, tzinfo=timezone.utc),
+                started_at="2026-12-08T09:00:00Z",
+            )
+
+            def _cli_new(argv: list[str], *, cwd: Path, env: Any) -> tuple[int, str, str]:
+                state["refs"]["refs/heads/loop/acme+demo-43-main"] = _BASE_SHA
+                state["comments"].append({"id": 101, "author": "alice", "body": "init", "created_at": "2026-12-08T09:00:05Z", "updated_at": "2026-12-08T09:00:05Z"})
+                return 0, json.dumps({"issue": "acme/demo#43"}), ""
+
+            recorder.record_command(["new", "--repo", "acme/demo"], cwd=work_cwd, cli_runner=_cli_new)
+            manifest = recorder.export_pack()
+            self.assertEqual(manifest["started_at"], "2026-12-08T09:00:00Z")
+
+            class _DummyState:
+                issue = {"baseline_branch": "loop/acme+demo-43-main"}
+
+            class _DummyPack:
+                frames = list(recorder.steps)
+                started = drill_pack.timestamp(manifest["started_at"])
+                finished = drill_pack.timestamp(manifest["finished_at"])
+                states = {"R1": _DummyState()}
+
+                def prs(self) -> list[dict[str, Any]]:
+                    return [dict(hist_pr)]
+
+            self.assertTrue(drill_mandatory.ref_history(_DummyPack()))
+
+    def test_export_pack_validates_non_drill_audit_against_effective_drill_window(self) -> None:
+        """R1-B6b: mismatched non_drill_audit fails closed; effective_drill_window() produces a matching window."""
+        with tempfile.TemporaryDirectory(prefix="xxn-b6-audit-win-") as td:
+            root = Path(td).resolve()
+            loop_home, pack_dir, work_cwd = root / "loop-home", root / "pack", root / "work"
+            work_cwd.mkdir(parents=True)
+            cfg_path = root / "loop-config.json"
+            write_json(cfg_path, {"owner": "alice", "repos": ["acme/demo"]})
+            chats = [f"oc_bbbb000000000000000000000000000{i}" for i in range(1, 6)]
+            clock_now = [datetime(2026, 12, 8, 9, 0, 0, tzinfo=timezone.utc)]
+            comments_state: list[dict[str, Any]] = []
+
+            class _FakeProvider:
+                def snapshot(self, tracked_issues: Any, *, host_sessions: Any = None, pr_unit_bindings: Any = None) -> dict[str, Any]:
+                    return {
+                        "repos": {"acme/demo": {"issues": {"43": {
+                            "ref": "acme/demo#43", "repo": "acme/demo", "number": 43, "title": "R1", "body": "B",
+                            "assignee": "alice", "assignees": ["alice"], "labels": ["loop"], "state": "open",
+                            "comments": list(comments_state), "prs": {}, "merged_prs": {},
+                        }}}},
+                        "prs": {}, "sessions": dict(host_sessions or {}),
+                    }
+
+            recorder = LiveRecorder(
+                pack_dir=pack_dir, profile="full_5_12", repo="acme/demo", owner="alice",
+                loop_home=loop_home, config_path=cfg_path, tracked_issues={"R1": "acme/demo#43"},
+                non_drill_bot_chats=chats, snapshot_provider=_FakeProvider(),
+                refs_collector=lambda: {"refs/heads/main": _BASE_SHA},
+                clock_fn=lambda: clock_now[0], started_at="2026-12-08T09:00:00Z",
+            )
+
+            def _cli_lag(argv: list[str], *, cwd: Path, env: Any) -> tuple[int, str, str]:
+                comments_state.append({"id": 101, "author": "alice", "body": "lag", "created_at": "2026-12-08T08:59:58Z", "updated_at": "2026-12-08T08:59:58Z"})
+                return 0, json.dumps({"issue": "acme/demo#43"}), ""
+
+            recorder.record_command(["new", "--repo", "acme/demo"], cwd=work_cwd, cli_runner=_cli_lag)
+
+            stale_audit = {
+                "api": "list_messages", "messages_search_used": False, "message_bodies_persisted": False,
+                "started_at": "2026-12-08T09:00:00Z", "finished_at": "2026-12-08T09:10:00Z",
+                "groups": {cid: {"bot_message_count": 0, "message_ids": []} for cid in chats},
+            }
+            with self.assertRaises(ValueError) as ctx:
+                recorder.export_pack(non_drill_audit=stale_audit)
+            self.assertIn("effective_drill_window", str(ctx.exception))
+            self.assertFalse((pack_dir / "manifest.json").exists())
+
+            win_start, win_end = recorder.effective_drill_window()
+            self.assertEqual(win_start, "2026-12-08T08:59:58Z")
+            good_audit = audit_non_drill_groups(
+                chats, started_at=win_start, finished_at=win_end,
+                runner=lambda cmd, **kw: _completed(cmd, stdout=json.dumps({"code": 0, "data": {"items": []}})),
+            )
+            # Simulate wall clock ticking forward during Lark API audit before export_pack().
+            clock_now[0] = datetime(2026, 12, 8, 9, 0, 5, tzinfo=timezone.utc)
+            manifest = recorder.export_pack(non_drill_audit=good_audit)
+            self.assertEqual((manifest["started_at"], manifest["finished_at"]), (win_start, win_end))
+            self.assertLessEqual(drill_pack.timestamp(good_audit["started_at"]), drill_pack.timestamp(manifest["started_at"]))
+            self.assertGreaterEqual(drill_pack.timestamp(good_audit["finished_at"]), drill_pack.timestamp(manifest["finished_at"]))
 
 
 if __name__ == "__main__":

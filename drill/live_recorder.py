@@ -37,7 +37,7 @@ from drill.sandbox_io import build_public_leak_audit, write_json, write_jsonl, w
 CliRunnerFn = Callable[..., Any]
 _PROFILES = ("full_5_12", "gitlab_diff_pack")
 _WIN_ABS_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
-_GLOBAL_VALUE_OPTIONS = frozenset({"--store", "--config", "--forge", "--host", "--host-sessions", "--host-terminate-cmd", "--repo", "--owner"})
+_GLOBAL_VALUE_OPTIONS = frozenset({"--store", "--config", "--forge", "--host", "--host-sessions", "--host-terminate-cmd"})
 _HELP_OPTIONS = frozenset({"-h", "--help"})
 
 
@@ -88,17 +88,19 @@ def _is_inside_dir(candidate: Path | str, root: Path | str) -> bool:
     return cand_res == root_res or root_res in cand_res.parents
 
 
-def _comments_by_ref(snapshot: Mapping[str, Any], *, owner: str | None = None) -> dict[str, dict[str, dict[str, Any]]]:
-    out: dict[str, dict[str, dict[str, Any]]] = {}
+def _iter_snapshot_issues(snapshot: Mapping[str, Any]):
     for repo_name, repo_obj in (snapshot.get("repos") or {}).items():
-        for num_str, iss in (repo_obj.get("issues") or {}).items():
-            ref = str(iss.get("ref") or f"{repo_name}#{num_str}")
-            out[ref] = {
-                str(c["id"]): c
-                for c in (iss.get("comments") or [])
-                if owner is None or (c.get("author") == owner and "loop:v1" in str(c.get("body") or ""))
-            }
-    return out
+        if isinstance(repo_obj, Mapping):
+            for num_str, iss in (repo_obj.get("issues") or {}).items():
+                if isinstance(iss, Mapping):
+                    yield str(iss.get("ref") or f"{repo_name}#{num_str}"), iss
+
+
+def _comments_by_ref(snapshot: Mapping[str, Any], *, owner: str | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+    return {
+        ref: {str(c["id"]): c for c in (iss.get("comments") or []) if owner is None or (c.get("author") == owner and "loop:v1" in str(c.get("body") or ""))}
+        for ref, iss in _iter_snapshot_issues(snapshot)
+    }
 
 
 def _subcmd_name(sub_argv: Sequence[str]) -> str:
@@ -134,26 +136,24 @@ def _protected_ref_changes(pre_refs: Mapping[str, str], post_refs: Mapping[str, 
     ]
 
 
-def _collect_snapshot_times(snapshot: Mapping[str, Any], *, include_comments: bool = True) -> tuple[list[datetime], list[datetime]]:
+def _collect_bound_comment_times(snapshot: Mapping[str, Any], bound_refs: set[str] | frozenset[str]) -> tuple[list[datetime], list[datetime]]:
     starts, ends = [], []
-    for repo_obj in (snapshot.get("repos") or {}).values():
-        for iss in (repo_obj.get("issues") or {}).values():
-            if include_comments:
-                for c in iss.get("comments") or []:
-                    if dt := _parse_iso_opt(c.get("created_at")):
-                        starts.append(dt.replace(microsecond=0))
-                    if dt := _parse_iso_opt(c.get("updated_at") or c.get("created_at")):
-                        ends.append(dt.replace(microsecond=0))
-            for pr_map in (iss.get("prs"), iss.get("merged_prs")):
-                for pr in (pr_map or {}).values():
-                    if isinstance(pr, Mapping) and (dt := _parse_iso_opt(pr.get("merged_at"))):
-                        dt_s = dt.replace(microsecond=0)
-                        starts.append(dt_s); ends.append(dt_s)
-    for pr in (snapshot.get("prs") or {}).values():
-        if isinstance(pr, Mapping) and (dt := _parse_iso_opt(pr.get("merged_at"))):
-            dt_s = dt.replace(microsecond=0)
-            starts.append(dt_s); ends.append(dt_s)
+    for ref, iss in _iter_snapshot_issues(snapshot):
+        if ref not in bound_refs:
+            continue
+        for c in iss.get("comments") or []:
+            if isinstance(c, Mapping):
+                if dt := _parse_iso_opt(c.get("created_at")):
+                    starts.append(dt.replace(microsecond=0))
+                if dt := _parse_iso_opt(c.get("updated_at") or c.get("created_at")):
+                    ends.append(dt.replace(microsecond=0))
     return starts, ends
+
+
+def _collect_merged_pr_times(snapshot: Mapping[str, Any]) -> list[datetime]:
+    prs = [pr for _, iss in _iter_snapshot_issues(snapshot) for m in (iss.get("prs"), iss.get("merged_prs")) for pr in (m or {}).values()]
+    prs.extend((snapshot.get("prs") or {}).values())
+    return [dt.replace(microsecond=0) for pr in prs if isinstance(pr, Mapping) and (dt := _parse_iso_opt(pr.get("merged_at")))]
 
 
 class LiveRecorder:
@@ -214,6 +214,7 @@ class LiveRecorder:
         self._last_refs: dict[str, str] | None = None
         self._non_drill_audit: dict[str, Any] | None = None
         self._frozen_merge_after_cid: dict[tuple[str, str], int] = {}
+        self._locked_window_end: tuple[tuple[Any, ...], datetime] | None = None
 
     def _now_utc(self) -> datetime:
         dt = self._clock_fn()
@@ -270,19 +271,23 @@ class LiveRecorder:
             return {}
         return deepcopy(dict(data["sessions"])) if isinstance(data, Mapping) and isinstance(data.get("sessions"), Mapping) else {}
 
+    def _freeze_merged_pr_after_ids(self, snap: dict[str, Any]) -> dict[str, Any]:
+        for ref, iss in _iter_snapshot_issues(snap):
+            for ua, info in (iss.get("merged_prs") or {}).items():
+                if isinstance(info, dict):
+                    key = (ref, str(ua))
+                    if key in self._frozen_merge_after_cid:
+                        info["after_comment_id"] = self._frozen_merge_after_cid[key]
+                    elif type(info.get("after_comment_id")) is int:
+                        self._frozen_merge_after_cid[key] = info["after_comment_id"]
+        return snap
+
     def _collect_snapshot(self) -> dict[str, Any]:
         tracked, sessions = self._effective_tracked_issues(), self._read_host_sessions()
         if not tracked:
             return {"repos": {self.repo: {"issues": {}}}, "prs": {}, "sessions": sessions}
         snap = self.snapshot_provider.snapshot(tracked, host_sessions=sessions, pr_unit_bindings=self.pr_unit_bindings)
-        for repo_name, repo_obj in (snap.get("repos") or {}).items():
-            for num_str, iss in (repo_obj.get("issues") or {}).items():
-                ref = str(iss.get("ref") or f"{repo_name}#{num_str}")
-                for ua, info in (iss.get("merged_prs") or {}).items():
-                    if isinstance(info, dict) and isinstance(info.get("after_comment_id"), int):
-                        key = (ref, str(ua))
-                        info["after_comment_id"] = self._frozen_merge_after_cid.setdefault(key, info["after_comment_id"])
-        return snap
+        return self._freeze_merged_pr_after_ids(snap)
 
     def _collect_refs(self) -> dict[str, str]:
         return dict(self._refs_collector()) if self._refs_collector is not None else collect_git_ls_remote(self.remote, cwd=self.local_repo_dir)
@@ -371,7 +376,7 @@ class LiveRecorder:
 
         # Clock-skew anti-drift alignment: observed_at >= max(now_utc, new/edited comment ts, merged_at, prev_observed_at).
         pre_all, post_all = _comments_by_ref(pre_store), _comments_by_ref(post_store)
-        _, merged_dts = _collect_snapshot_times(post_store, include_comments=False)
+        merged_dts = _collect_merged_pr_times(post_store)
         candidates = [self._now_utc().replace(microsecond=0), started_dt, self._prev_observed_dt, *merged_dts]
         for ref, after_map in post_all.items():
             before_map = pre_all.get(ref, {})
@@ -518,6 +523,48 @@ class LiveRecorder:
             merged["after"] = deepcopy(self._bp_after["after"])
         return merged
 
+    def _window_state_token(self) -> tuple[Any, ...]:
+        return (len(self.steps), len(self.host_timeline), len(self.sim_user_merges), len(self.preferences_timeline), self._prev_observed_dt, tuple(sorted(self.tracked_issues.items())))
+
+    def _compute_drill_window(self, *, final_snapshot: Mapping[str, Any] | None = None, timeline: Sequence[Mapping[str, Any]] | None = None, finished_at: str | None = None, use_locked_end: bool = False) -> tuple[datetime, str, datetime, str]:
+        start_cands, data_end_cands = [self.started_dt], [self._prev_observed_dt]
+        for frame in self.steps:
+            for key in ("started_at", "observed_at"):
+                if dt := _parse_iso_opt(frame.get(key)):
+                    dt_s = dt.replace(microsecond=0)
+                    start_cands.append(dt_s); data_end_cands.append(dt_s)
+        for r in (self.host_timeline if timeline is None else timeline):
+            if dt := _parse_iso_opt(r.get("observed_at")):
+                dt_s = dt.replace(microsecond=0)
+                start_cands.append(dt_s); data_end_cands.append(dt_s)
+        bound_refs = set(self.tracked_issues.values())
+        snaps: list[Mapping[str, Any]] = [f["post_store_snapshot"] for f in self.steps]
+        if final_snapshot is not None:
+            snaps.append(final_snapshot)
+        elif not self.steps and bound_refs:
+            snaps.append(self._collect_snapshot())
+        for snap in snaps:
+            s_dts, e_dts = _collect_bound_comment_times(snap, bound_refs)
+            start_cands.extend(s_dts); data_end_cands.extend(e_dts)
+        start_dt = min(start_cands)
+        start_iso = _format_iso_utc(start_dt)
+        if finished_at is not None:
+            end_dt = _parse_iso_utc(finished_at)
+            if end_dt <= start_dt:
+                raise ValueError(f"finished_at ({finished_at}) must be strictly after started_at ({start_iso})")
+            if end_dt < max(data_end_cands):
+                raise ValueError(f"finished_at ({finished_at}) precedes last observed event ({_format_iso_utc(max(data_end_cands))})")
+            return start_dt, start_iso, end_dt, finished_at
+        base_end = self._locked_window_end[1] if (use_locked_end and self._locked_window_end is not None and self._locked_window_end[0] == self._window_state_token()) else self._now_utc().replace(microsecond=0)
+        end_dt = max(base_end, start_dt + timedelta(seconds=1), *data_end_cands)
+        return start_dt, start_iso, end_dt, _format_iso_utc(end_dt)
+
+    def effective_drill_window(self, *, final_snapshot: Mapping[str, Any] | None = None, timeline: Sequence[Mapping[str, Any]] | None = None, finished_at: str | None = None) -> tuple[str, str]:
+        """Compute and pin the final (started_at, finished_at) window before auditing non-drill groups."""
+        _, start_iso, end_dt, end_iso = self._compute_drill_window(final_snapshot=final_snapshot, timeline=timeline, finished_at=finished_at, use_locked_end=False)
+        self._locked_window_end = (self._window_state_token(), end_dt)
+        return start_iso, end_iso
+
     def export_pack(self, *, finished_at: str | None = None, final_snapshot: Mapping[str, Any] | None = None, branch_protection: Mapping[str, Any] | None = None, repo_events: Sequence[Mapping[str, Any]] | None = None, host_isolation: Mapping[str, Any] | None = None, group_timelines: Mapping[str, Sequence[Mapping[str, Any]]] | None = None, non_drill_audit: Mapping[str, Any] | None = None, retro_artifacts_dir: Path | str | None = None, gitlab_api_trace: Sequence[Mapping[str, Any]] | None = None, before_labels_by_issue: Mapping[str, Sequence[str]] | None = None, mr_issue_map: Mapping[str, str] | None = None, pre_publish_leak_audit: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
         """Persist all evidence-pack.v1 artifacts and manifest.json with monotonic time & hash bindings."""
         effective_audit = non_drill_audit if non_drill_audit is not None else self._non_drill_audit
@@ -525,32 +572,14 @@ class LiveRecorder:
             raise ValueError("full_5_12 export_pack requires real non_drill_audit (pass non_drill_audit or call set_non_drill_audit first)")
 
         final_snap = deepcopy(dict(final_snapshot)) if final_snapshot is not None else (deepcopy(self.steps[-1]["post_store_snapshot"]) if self.steps else self._collect_snapshot())
-        start_cands, end_cands = [self.started_dt], [self._prev_observed_dt]
-        if self.steps:
-            for key in ("started_at", "observed_at"):
-                if dt := _parse_iso_opt(self.steps[0].get(key)):
-                    start_cands.append(dt.replace(microsecond=0))
-            if dt := _parse_iso_opt(self.steps[-1].get("observed_at")):
-                end_cands.append(dt.replace(microsecond=0))
-        for r in self.host_timeline:
-            if dt := _parse_iso_opt(r.get("observed_at")):
-                dt_s = dt.replace(microsecond=0)
-                start_cands.append(dt_s); end_cands.append(dt_s)
-        for snap in [*(f["post_store_snapshot"] for f in self.steps), final_snap]:
-            s_dts, e_dts = _collect_snapshot_times(snap)
-            start_cands.extend(s_dts); end_cands.extend(e_dts)
-        self.started_dt = min(start_cands)
-        self.started_at = _format_iso_utc(self.started_dt)
-        end_cands.append(self.started_dt + timedelta(seconds=1))
-        if finished_at is not None:
-            fdt = _parse_iso_utc(finished_at)
-            if fdt <= self.started_dt:
-                raise ValueError(f"finished_at ({finished_at}) must be strictly after started_at ({self.started_at})")
-            if fdt < self._prev_observed_dt:
-                raise ValueError(f"finished_at ({finished_at}) precedes last observed frame ({_format_iso_utc(self._prev_observed_dt)})")
-            finished_iso = finished_at
-        else:
-            finished_iso = _format_iso_utc(max(self._now_utc().replace(microsecond=0), *end_cands))
+        self._freeze_merged_pr_after_ids(final_snap)
+        start_dt, start_iso, end_dt, finished_iso = self._compute_drill_window(final_snapshot=final_snap, timeline=self.host_timeline, finished_at=finished_at, use_locked_end=True)
+        if self.profile == "full_5_12":
+            audit_start = _parse_iso_opt(effective_audit.get("started_at")) if isinstance(effective_audit, Mapping) else None
+            audit_end = _parse_iso_opt(effective_audit.get("finished_at")) if isinstance(effective_audit, Mapping) else None
+            if audit_start is None or audit_end is None or audit_start > start_dt or audit_end < end_dt:
+                raise ValueError("non_drill_audit window does not cover effective drill window; re-run audit_non_drill_groups using effective_drill_window()")
+        self.started_dt, self.started_at = start_dt, start_iso
 
         raw_pb, pb_sha = load_frozen_playbook_bytes()
         (self.pack_dir / "playbook_snapshot.yaml").write_bytes(raw_pb)
