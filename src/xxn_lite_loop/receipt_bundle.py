@@ -38,6 +38,7 @@ class _PlannedBundle:
     bundle_digest: str
     is_late: bool
     extra_refs: list[str]
+    raw_input_sha256: str = ""
     companion_doc: str | None = None
     oversized_split: dict[str, Any] | None = None
 
@@ -95,7 +96,8 @@ def _build_planned_bundle(
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
-    meta, body = parse_markdown_frontmatter(Path(args.file).read_text(encoding="utf-8"))
+    raw_file_text = Path(args.file).read_text(encoding="utf-8")
+    meta, body = parse_markdown_frontmatter(raw_file_text)
     if "by" in meta:
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
 
@@ -126,11 +128,13 @@ def _build_planned_bundle(
     design_body_msg = ""
     companion_doc: str | None = None
     oversized_split: dict[str, Any] | None = None
+    raw_design_file_text: str | None = None
     if has_design:
         if design_file_cli or design_file_fm:
             raw_df = str(design_file_cli or design_file_fm)
             p_df = Path(raw_df) if Path(raw_df).is_absolute() else Path(cwd) / raw_df
             design_content, origin_val = p_df.read_text(encoding="utf-8"), raw_df
+            raw_design_file_text = design_content
         elif isinstance(design_obj, dict):
             if not isinstance(design_obj.get("body"), str) or not design_obj["body"].strip():
                 raise ValidationError("回执 design 字段必须为含非空 body 字符串的对象（R5-S1）")
@@ -278,6 +282,20 @@ def _build_planned_bundle(
     expected_old_body_sha256 = _sha256_text(str(issue.get("body") or ""))
     target_body_sha256 = _sha256_text(design_content) if (design_content is not None and not is_late) else None
     bundle_digest = _compute_bundle_digest(comments=comments, target_body_sha256=target_body_sha256, extra_refs=extra_refs, is_late=is_late)
+    raw_input_sha256 = _sha256_text(
+        json.dumps(
+            {
+                "file": raw_file_text,
+                "design_file": raw_design_file_text,
+                "extra_refs": list(extra_refs),
+                "max_chars": max_chars,
+                "detail_link": detail_link,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
     return _PlannedBundle(
         comments=comments,
         design_content=None if is_late else design_content,
@@ -289,6 +307,7 @@ def _build_planned_bundle(
         bundle_digest=bundle_digest,
         is_late=is_late,
         extra_refs=extra_refs,
+        raw_input_sha256=raw_input_sha256,
         companion_doc=None if is_late else companion_doc,
         oversized_split=None if is_late else oversized_split,
     )
@@ -350,7 +369,8 @@ def _build_new_intent(
 ) -> dict[str, Any]:
     return {
         "fq_brief": fq_brief, "issue": issue_ref, "issue_title": issue_title, "unit": unit_id, "attempt": attempt,
-        "by": role, "workdir": workdir, "bundle_digest": planned.bundle_digest, "pre_write_max_comment_id": pre_max,
+        "by": role, "workdir": workdir, "bundle_digest": planned.bundle_digest, "raw_input_sha256": planned.raw_input_sha256,
+        "pre_write_max_comment_id": pre_max,
         "expected_old_body_sha256": planned.expected_old_body_sha256, "target_body_sha256": planned.target_body_sha256,
         "design_short_hash": planned.design_short_hash, "body_updated": False, "planned_keys": list(planned.planned_keys),
         "planned_semantic_hashes": dict(planned.planned_semantic_hashes),

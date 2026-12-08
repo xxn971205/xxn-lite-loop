@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .action_recheck import query_host_sessions_for_eval
+from .action_recheck import _untrusted_void_cids_if_logged, query_host_sessions_for_eval
 from .config_layers import resolve_patrol_grace_seconds_map
 from .engine import (
     BRIEF_KEY_RE,
@@ -181,8 +181,11 @@ def _run_step2_record_finding(
             return {"status": "已失效", "recorded": False, "reason": f"需求 {issue_ref} 不可见或非本负责人需求"}
         wl_entries = wl_store.load_all_entries()
         dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
-        iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
-        folded = fold_issue(iss, owner, exclude_comment_ids=dup_cids or None)
+        untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
+        iss = hydrate_issue_prs(
+            forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+        )
+        folded = fold_issue(iss, owner, exclude_comment_ids=(dup_cids | untrusted_voids) or None)
         att = (folded.unit_attempts.get(unit_id) or {}).get(att_num)
         if att is None or att.brief is None:
             return {"status": "已失效", "recorded": False, "reason": f"未找到目标简报 {target}"}
@@ -419,7 +422,10 @@ def cmd_patrol(
             return
         wl_entries = wl_store.load_all_entries()
         dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
-        iss = hydrate_issue_prs(forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids)
+        untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
+        iss = hydrate_issue_prs(
+            forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+        )
         intent_store = ReceiptIntentStore(fallback_dir=fb_dir)
         host_sessions = query_host_sessions_for_eval(hstore)
         if host_sessions is not None:

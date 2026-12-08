@@ -197,18 +197,20 @@ def collect_eval_inputs(
             include_ended=(include_ended and not issue_ref),
         )
     )
-    issue_pairs: list[tuple[dict[str, Any], set[int]]] = []
+    issue_pairs: list[tuple[dict[str, Any], set[int], set[int]]] = []
     for raw_i in raw_issues:
         dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
+        untrusted_i = _untrusted_void_cids_if_logged(raw_i, owner, wl_entries)
         hydrated_i = hydrate_issue_prs(
             forge,
             raw_i,
             owner,
             write_log=wl_store,
             verified_dup_cids=dup_i,
+            untrusted_void_cids=untrusted_i,
             ignore_corrupt_log=ignore_corrupt_log,
         )
-        issue_pairs.append((hydrated_i, dup_i))
+        issue_pairs.append((hydrated_i, dup_i, untrusted_i))
 
     if issue_ref:
         existing_pair = next(
@@ -223,7 +225,7 @@ def collect_eval_inputs(
             )
             if not eligible:
                 issue_pairs = [
-                    (i, d) for i, d in issue_pairs if (i.get("ref") or f"{i['repo']}#{i['number']}") != issue_ref
+                    (i, d, u) for i, d, u in issue_pairs if (i.get("ref") or f"{i['repo']}#{i['number']}") != issue_ref
                 ]
         elif prefetched_issue is not None:
             iss_pref, dup_pref = prefetched_issue
@@ -233,27 +235,29 @@ def collect_eval_inputs(
                 else issue_visible_to_owner(iss_pref, owner)
             )
             if eligible:
-                issue_pairs.append((iss_pref, dup_pref))
+                untrusted_pref = _untrusted_void_cids_if_logged(iss_pref, owner, wl_entries)
+                issue_pairs.append((iss_pref, dup_pref, untrusted_pref))
         else:
             raw_iss = forge.get_issue(issue_ref)
             eligible = is_owned_loop_issue(raw_iss, owner) if allow_ended_explicit else issue_visible_to_owner(raw_iss, owner)
             if eligible:
                 dup_arg = find_verified_duplicate_cids(raw_iss, owner, wl_entries)
+                untrusted_arg = _untrusted_void_cids_if_logged(raw_iss, owner, wl_entries)
                 iss = hydrate_issue_prs(
                     forge,
                     raw_iss,
                     owner,
                     write_log=wl_store,
                     verified_dup_cids=dup_arg,
+                    untrusted_void_cids=untrusted_arg,
                     ignore_corrupt_log=ignore_corrupt_log,
                 )
-                issue_pairs.append((iss, dup_arg))
+                issue_pairs.append((iss, dup_arg, untrusted_arg))
 
-    issues = [i for i, _ in issue_pairs]
+    issues = [i for i, _, _ in issue_pairs]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
-    for iss_item, dup_item in issue_pairs:
+    for iss_item, dup_item, untrusted_voids in issue_pairs:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
-        untrusted_voids = _untrusted_void_cids_if_logged(iss_item, owner, wl_entries)
         if ignore_corrupt_log:
             try:
                 inf_info = evaluate_trusted_inflight(

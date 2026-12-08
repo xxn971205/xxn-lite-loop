@@ -34,29 +34,6 @@ from .write_log import (
 )
 
 
-def _issue_has_owner_void_comment(issue: dict[str, Any], owner: str) -> bool:
-    for c in issue.get("comments", []):
-        if c.get("author") != owner:
-            continue
-        rec = parse_comment_record(c)
-        if isinstance(rec, dict) and rec.get("kind") == "void":
-            return True
-    return False
-
-
-def _untrusted_voids_from_entries(
-    issue: dict[str, Any],
-    owner: str,
-    entries: Iterable[dict[str, Any]],
-) -> set[int]:
-    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
-    issue_entries = list(iter_issue_entries(issue_ref, entries))
-    if not issue_entries:
-        return set()
-    _, untrusted = resolve_trusted_voided_ids(issue, owner, issue_entries, require_logged=True)
-    return untrusted
-
-
 def _resolve_hydration_fold(
     issue: dict[str, Any],
     owner: str,
@@ -76,10 +53,15 @@ def _resolve_hydration_fold(
 
     if untrusted_void_cids is not None:
         untrusted_voids = set(untrusted_void_cids)
-    elif _issue_has_owner_void_comment(issue, owner):
+    elif any(
+        c.get("author") == owner and isinstance(r := parse_comment_record(c), dict) and r.get("kind") == "void"
+        for c in issue.get("comments", [])
+    ):
         if entries is None and (write_log is not None or forge is not None):
             entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
-        untrusted_voids = _untrusted_voids_from_entries(issue, owner, entries or [])
+        issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+        issue_entries = list(iter_issue_entries(issue_ref, entries or []))
+        untrusted_voids = resolve_trusted_voided_ids(issue, owner, issue_entries, require_logged=True)[1] if issue_entries else set()
     else:
         untrusted_voids = set()
 
@@ -303,12 +285,8 @@ def _apply_pending_merge_guards(
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     if base_folded is None:
         base_folded, _ = _resolve_hydration_fold(
-            issue,
-            owner,
-            forge=forge,
-            write_log=write_log,
-            verified_dup_cids=verified_dup_cids,
-            untrusted_void_cids=untrusted_void_cids,
+            issue, owner, forge=forge, write_log=write_log,
+            verified_dup_cids=verified_dup_cids, untrusted_void_cids=untrusted_void_cids,
             ignore_corrupt_log=ignore_corrupt_log,
         )
     mutated_prs: dict[str, dict[str, Any]] | None = None
@@ -385,22 +363,13 @@ def hydrate_issue_prs(
       never fabricate `(0, 1)` fallback ordering.
     """
     base_folded, excluded_cids = _resolve_hydration_fold(
-        issue,
-        owner,
-        forge=forge,
-        write_log=write_log,
-        verified_dup_cids=verified_dup_cids,
-        untrusted_void_cids=untrusted_void_cids,
+        issue, owner, forge=forge, write_log=write_log,
+        verified_dup_cids=verified_dup_cids, untrusted_void_cids=untrusted_void_cids,
         ignore_corrupt_log=ignore_corrupt_log,
     )
     if getattr(forge, "self_hydrated_prs", False) is True:
         return _apply_pending_merge_guards(
-            forge,
-            issue,
-            owner,
-            pending_store=pending_store,
-            write_log=write_log,
-            base_folded=base_folded,
+            forge, issue, owner, pending_store=pending_store, write_log=write_log, base_folded=base_folded,
         )
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
@@ -432,9 +401,7 @@ def hydrate_issue_prs(
                     )
             else:
                 if work_branch and hasattr(forge, "find_prs"):
-                    all_cands = forge.find_prs(
-                        target_repo, head_branch=work_branch, base_branch=expected_base, state="all"
-                    )
+                    all_cands = forge.find_prs(target_repo, head_branch=work_branch, base_branch=expected_base, state="all")
                     if not all_cands:
                         pr_entry = None
                     elif len(all_cands) > 1:
@@ -443,17 +410,10 @@ def hydrate_issue_prs(
                         cand_pr_id = str(all_cands[0].get("pr") or "") or None
                         cand_repo = (extract_pr_repo(cand_pr_id) if cand_pr_id else "") or target_repo
                         pr_entry = forge.get_pr(
-                            issue_ref,
-                            ua_key,
-                            repo=cand_repo,
-                            pr_id=cand_pr_id,
-                            branch=work_branch,
-                            base_branch=expected_base,
+                            issue_ref, ua_key, repo=cand_repo, pr_id=cand_pr_id, branch=work_branch, base_branch=expected_base
                         )
                 else:
-                    pr_entry = forge.get_pr(
-                        issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
-                    )
+                    pr_entry = forge.get_pr(issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base)
 
             if not isinstance(pr_entry, dict):
                 continue

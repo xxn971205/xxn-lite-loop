@@ -126,6 +126,10 @@ def cmd_receipt(
                 raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
 
             owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
+            if isinstance(pre_intent, dict) and is_cwd_within_brief_workdir(cwd, pre_intent.get("workdir")):
+                if intent_body_mutated(pre_intent, raw_issue):
+                    pre_intent_body_mutated = True
+                    pre_intent_has_remote = True
             logged = index_issue_entries(issue_ref, all_entries)
             voided_ids, untrusted_voids = resolve_trusted_voided_ids(raw_issue, owner, logged, require_logged=True)
             verified_dups = find_verified_duplicate_cids(raw_issue, owner, all_entries, voided_ids=voided_ids)
@@ -247,13 +251,23 @@ def cmd_receipt(
             if planned.is_late and not pre_has_remote:
                 base_att = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
                 if not _is_late_before_delivery(forge, config, base_folded, unit_id, attempt, base_att, host_store=hstore):
-                    planned = _build_planned_bundle(
+                    migrated = _build_planned_bundle(
                         args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
                         brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=False,
                         validate_live=True, render_title=frozen_title,
                     )
+                    saved_raw_sha = existing_intent.get("raw_input_sha256")
+                    if isinstance(saved_raw_sha, str) and saved_raw_sha:
+                        if saved_raw_sha != migrated.raw_input_sha256:
+                            raise ValidationError("重试输入与首次中断时记录的完整输入不一致，拒绝迁移未发送的晚到意图（B3）")
+                    elif len(migrated.planned_keys) > 1 or migrated.design_content is not None:
+                        raise ValidationError(
+                            "旧版未发送晚到意图缺少附属项（design/reviews/problems）输入摘要，无法核验重试输入一致性，拒绝自动迁移（B3）"
+                        )
+                    planned = migrated
                     existing_intent.update({
                         "bundle_digest": planned.bundle_digest,
+                        "raw_input_sha256": planned.raw_input_sha256,
                         "target_body_sha256": planned.target_body_sha256,
                         "design_short_hash": planned.design_short_hash,
                         "planned_keys": list(planned.planned_keys),

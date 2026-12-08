@@ -158,6 +158,112 @@ class TestHydrationRecoveryAndEdgeCases(NonHydratedTestBase):
         assert rec4 is not None
         self.assertNotIn("late", rec4)
 
+    def test_upgrade_resume_blocks_tampered_problems_and_allows_verified_raw_input(self) -> None:
+        """R2 sec blocker 1: unsent late intent migration must reject tampered problems (both legacy
+        without raw_input_sha256 and modern with mismatched raw_input_sha256) and allow unchanged modern input."""
+        issue_ref, _, _ = seed_issue_after_3_1(self.inner_forge, self.wl, self.home, merge_3_1=True)
+        wd_4 = self.make_workdir("4", 1, issue_ref=issue_ref)
+        add_logged_comment(
+            self.inner_forge, self.wl, issue_ref, "alice",
+            {"kind": "brief", "key": "brief:4#1", "by": "调度", "stage": "4", "attempt": 1, "refs": [], "title": "HydrationDemo·测试", "session": "阶段", "workdir": str(wd_4), "done_when": ["C1"]},
+            "简报 4", created_at="2026-01-01T00:06:00Z",
+        )
+        self.inner_forge.register_session(f"{issue_ref}:brief:4#1")
+        rc4_file = self.root / "receipt-4-prob-migrate.md"
+        p1_text = (
+            "---\nstatus: 完成\nresult: 有问题\nchecks:\n  - id: C1\n    ok: true\n    evidence: found\n"
+            "problems:\n  - pid: P1\n    triage: 修\n    state: 待修\n    baseline: main\n---\n发现问题\n"
+        )
+        p2_text = p1_text.replace("pid: P1", "pid: P2")
+        rc4_file.write_text(p1_text, encoding="utf-8")
+
+        with (
+            mock.patch("xxn_lite_loop.receipt.hydrate_issue_prs", side_effect=lambda _f, iss, *_a, **_kw: iss),
+            mock.patch.object(
+                self.inner_forge, "add_comment", side_effect=ForgeNetworkError("pre-connect drop", sent=False)
+            ),
+        ):
+            with self.assertRaises(CommitStageError):
+                self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
+
+        intent_store = ReceiptIntentStore(fallback_dir=self.home)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            saved = intent_store.load(f"{issue_ref}:brief:4#1")
+        assert saved is not None
+        saved_raw_sha = saved.get("raw_input_sha256")
+        self.assertTrue(isinstance(saved_raw_sha, str) and len(saved_raw_sha) == 64)
+
+        # 1. Legacy intent (missing raw_input_sha256) with tampered P1 -> P2 must reject with zero posts
+        legacy = {k: v for k, v in saved.items() if k != "raw_input_sha256"}
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            intent_store.save(legacy)
+        before_cnt = len(self.inner_forge.get_issue(issue_ref)["comments"])
+        rc4_file.write_text(p2_text, encoding="utf-8")
+        with self.assertRaises(ValidationError):
+            self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
+        self.assertEqual(len(self.inner_forge.get_issue(issue_ref)["comments"]), before_cnt)
+
+        # 2. Modern intent (with raw_input_sha256) with tampered P1 -> P2 must also reject with zero posts
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            intent_store.save(saved)
+        with self.assertRaises(ValidationError):
+            self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
+        self.assertEqual(len(self.inner_forge.get_issue(issue_ref)["comments"]), before_cnt)
+
+        # 3. Unchanged modern input (P1 restored) succeeds and publishes P1 + receipt late=False
+        rc4_file.write_text(p1_text, encoding="utf-8")
+        rc, out, _ = self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
+        self.assertEqual(rc, 0)
+        self.assertIn("新记", out)
+        rec4 = find_record_by_key(self.inner_forge.get_issue(issue_ref), "receipt:4#1")
+        assert rec4 is not None
+        self.assertNotIn("late", rec4)
+        self.assertIsNotNone(find_record_by_key(self.inner_forge.get_issue(issue_ref), "problem:P1:1"))
+        self.assertIsNone(find_record_by_key(self.inner_forge.get_issue(issue_ref), "problem:P2:1"))
+
+    def test_initial_hydration_local_error_after_unacked_body_update_preserves_stage_b(self) -> None:
+        """R2 sec blocker 2: when platform body already matches target_body_sha256 despite body_updated=False,
+        an initial hydration local error must still raise Stage B CommitStageError(exit_code=4, mutated_body=True)."""
+        issue_ref, _, _ = seed_issue_after_3_1(self.inner_forge, self.wl, self.home, merge_3_1=True)
+        wd_2 = self.make_workdir("2", 1, issue_ref=issue_ref)
+        add_logged_comment(
+            self.inner_forge, self.wl, issue_ref, "alice",
+            {"kind": "brief", "key": "brief:2#1", "by": "调度", "stage": "2", "attempt": 1, "refs": [], "title": "HydrationDemo·设计", "session": "阶段", "workdir": str(wd_2), "done_when": ["C1"]},
+            "简报 2", created_at="2026-01-01T00:06:00Z",
+        )
+        new_body = "# 新设计正文\n已写入平台但客户端未收到响应\n"
+        import hashlib
+        old_sha = hashlib.sha256(str(self.inner_forge.get_issue(issue_ref).get("body") or "").encode("utf-8")).hexdigest()
+        target_sha = hashlib.sha256(new_body.encode("utf-8")).hexdigest()
+        self.inner_forge.update_issue(issue_ref, body=new_body)
+
+        intent_store = ReceiptIntentStore(fallback_dir=self.home)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            intent_store.save({
+                "fq_brief": f"{issue_ref}:brief:2#1", "issue": issue_ref, "issue_title": "HydrationDemo",
+                "unit": "2", "attempt": 1, "by": "阶段", "workdir": str(wd_2),
+                "bundle_digest": "d" * 64, "pre_write_max_comment_id": 10,
+                "expected_old_body_sha256": old_sha, "target_body_sha256": target_sha,
+                "design_short_hash": target_sha[:12], "body_updated": False,
+                "planned_keys": ["design:v1", "receipt:2#1"],
+                "planned_semantic_hashes": {"design:v1": "a" * 64, "receipt:2#1": "b" * 64},
+                "items": {
+                    "design:v1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
+                    "receipt:2#1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
+                },
+                "created_at": "2026-01-01T00:06:10Z", "aborted_by_stop_trigger": False, "is_late": False,
+            })
+        rc2_file = self.root / "receipt-2.md"
+        rc2_file.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
+
+        with mock.patch.object(MergePendingStore, "load", side_effect=ValidationError("待决合并文件不可读")):
+            with self.assertRaises(CommitStageError) as ctx_err:
+                self.run_receipt(brief_fq=f"{issue_ref}:brief:2#1", file_path=rc2_file, cwd=wd_2)
+        self.assertEqual(ctx_err.exception.stage, "B")
+        self.assertEqual(ctx_err.exception.exit_code, 4)
+        self.assertTrue((ctx_err.exception.details or {}).get("mutated_body"))
+        self.assertIn("loop receipt", ctx_err.exception.recovery)
+
     def test_preseal_hydration_local_error_preserves_stage_b_recovery_metadata(self) -> None:
         """R1 blocker 5: local pending-merge read/corrupt error during pre-seal hydration after partial
         comment landing must raise Stage B CommitStageError(exit_code=4) with landed_comment_ids."""
@@ -304,6 +410,49 @@ class TestUntrustedVoidAndHttpRoundTripParity(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(out_buf.getvalue())["current_stage"], "4")
 
+    def test_collect_eval_inputs_uses_single_write_log_snapshot_across_hydration_and_fold(self) -> None:
+        """R2 qual blocker 2: concurrent write-log append of a void after collect_eval_inputs reads
+        the log must NOT cause hydration to reread a newer log while final fold uses the older snapshot."""
+        server = MockGitHubServer(active_login="alice")
+        forge = GitHubForge(runner=server)
+        head, pr_id = "f" * 40, "o/r#31"
+        issue_ref, expected_base, work_branch = seed_issue_after_3_1(
+            forge, self.wl, self.home, pr_id=pr_id, head=head, merge_3_1=True
+        )
+        server.seed_pr("o/r", number=30, head="9" * 40, head_branch=work_branch, base_branch=expected_base, state="closed")
+        server.seed_pr("o/r", number=31, head=head, head_branch=work_branch, base_branch=expected_base, state="merged", required_ci={"build": "success"})
+        server.prs["o/r"][31]["merged_at"] = "2026-12-06T12:00:05Z"
+        confirm_cid = None
+        for c in server.comments[("o/r", 1)]:
+            c["created_at"] = "2026-12-06T11:00:00Z"
+            rec = parse_comment_record(c)
+            if isinstance(rec, dict) and rec.get("kind") == "confirm":
+                confirm_cid = c["id"]
+        assert confirm_cid is not None
+
+        void_rec = {
+            "v": 1, "kind": "void", "key": f"void:{confirm_cid}", "by": "搭档",
+            "stage": "", "refs": [], "comment": confirm_cid, "reason": "concurrent logged void",
+            "at": "2026-12-06T12:02:00Z",
+        }
+        v_comment = forge.add_comment(issue_ref, render_record_comment("HydrationDemo", void_rec, "并发作废"), author="alice")
+        for c in server.comments[("o/r", 1)]:
+            if c["id"] == v_comment["id"]:
+                c["created_at"] = "2026-12-06T12:02:00Z"
+
+        # Snapshot log BEFORE the void is logged, then append the void to disk before collect_eval_inputs hydrates
+        stale_entries = self.wl.load_all_entries()
+        self.wl.append(issue_ref, v_comment, void_rec)
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            issues, inflight, host_sess = collect_eval_inputs(
+                forge, self.config, issue_ref=issue_ref, write_log=self.wl, write_log_entries=stale_entries
+            )
+        self.assertEqual(len(issues), 1)
+        self.assertIn("3.1#1", issues[0].get("merged_prs") or {})
+        nxt = loop_next(issues, self.config, issue_filter=issue_ref, host_sessions=host_sess, inflight_by_issue=inflight)
+        self.assertFalse(any(a["key"].startswith(f"merge-evidence:{issue_ref}:") for a in nxt["actions"]))
+
     def test_unbound_single_pr_hydration_does_not_repeat_list_get_on_github_and_gitlab(self) -> None:
         """R1 blocker 2 (quality): unbound single-PR hydration must do list -> detail (1 list GET, NOT 2)
         and still return AMBIGUOUS_PR_ERROR when multiple PRs share the branch."""
@@ -446,42 +595,45 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
         violations: list[str] = []
         hydrated_vars: set[str] = set()
 
-        def _is_hydrated_expr(expr: ast.AST) -> bool:
+        def _is_hydrated_expr(expr: ast.AST, env: set[str]) -> bool:
             if isinstance(expr, ast.Call):
                 return cls._call_name(expr) in {"hydrate_issue_prs", "hydrate_and_fold_issue"}
             if isinstance(expr, ast.Name):
-                return expr.id in hydrated_vars
+                return expr.id in env
             if isinstance(expr, ast.Dict):
-                return any(k is None and isinstance(v, ast.Name) and v.id in hydrated_vars for k, v in zip(expr.keys, expr.values))
+                return any(k is None and isinstance(v, ast.Name) and v.id in env for k, v in zip(expr.keys, expr.values))
             return False
 
-        def _scan_expr(expr: ast.AST) -> None:
+        def _scan_expr(expr: ast.AST, env: set[str]) -> None:
             if isinstance(expr, ast.Call) and cls._call_name(expr) == "fold_issue":
                 issue_arg: ast.AST | None = expr.args[0] if expr.args else next(
                     (kw.value for kw in expr.keywords if kw.arg == "issue"), None
                 )
-                if issue_arg is None or not _is_hydrated_expr(issue_arg):
+                if issue_arg is None or not _is_hydrated_expr(issue_arg, env):
                     arg_src = ast.unparse(issue_arg) if issue_arg is not None else "<missing>"
                     violations.append(
                         f"{rel}:{qname} (line {expr.lineno}) calls fold_issue({arg_src}, ...) with non-hydrated issue"
                     )
             for child in ast.iter_child_nodes(expr):
                 if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    _scan_expr(child)
+                    _scan_expr(child, env)
 
-        def _scan_stmts(stmts: list[ast.stmt]) -> None:
+        def _scan_stmts(stmts: list[ast.stmt], env: set[str]) -> set[str]:
+            cur = set(env)
             for stmt in stmts:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     continue
-                if isinstance(stmt, ast.Assign):
-                    _scan_expr(stmt.value)
-                    is_hyd = _is_hydrated_expr(stmt.value)
+                if isinstance(stmt, ast.If):
+                    _scan_expr(stmt.test, cur)
+                    body_env = _scan_stmts(stmt.body, cur)
+                    else_env = _scan_stmts(stmt.orelse, cur)
+                    cur = body_env & else_env
+                elif isinstance(stmt, ast.Assign):
+                    _scan_expr(stmt.value, cur)
+                    is_hyd = _is_hydrated_expr(stmt.value, cur)
                     for tgt in stmt.targets:
                         if isinstance(tgt, ast.Name):
-                            if is_hyd:
-                                hydrated_vars.add(tgt.id)
-                            else:
-                                hydrated_vars.discard(tgt.id)
+                            cur.add(tgt.id) if is_hyd else cur.discard(tgt.id)
                         elif isinstance(tgt, (ast.Tuple, ast.List)):
                             for idx, elt in enumerate(tgt.elts):
                                 if isinstance(elt, ast.Name):
@@ -490,32 +642,30 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
                                         and isinstance(stmt.value, ast.Call)
                                         and cls._call_name(stmt.value) == "hydrate_and_fold_issue"
                                     ):
-                                        hydrated_vars.add(elt.id)
+                                        cur.add(elt.id)
                                     else:
-                                        hydrated_vars.discard(elt.id)
+                                        cur.discard(elt.id)
                 elif isinstance(stmt, ast.AnnAssign):
                     if stmt.value is not None:
-                        _scan_expr(stmt.value)
+                        _scan_expr(stmt.value, cur)
                         if isinstance(stmt.target, ast.Name):
-                            if _is_hydrated_expr(stmt.value):
-                                hydrated_vars.add(stmt.target.id)
-                            else:
-                                hydrated_vars.discard(stmt.target.id)
+                            cur.add(stmt.target.id) if _is_hydrated_expr(stmt.value, cur) else cur.discard(stmt.target.id)
                 else:
-                    for field_name, field_val in ast.iter_fields(stmt):
+                    for _, field_val in ast.iter_fields(stmt):
                         if isinstance(field_val, list):
                             if field_val and all(isinstance(x, ast.stmt) for x in field_val):
-                                _scan_stmts(field_val)
+                                cur = _scan_stmts(field_val, cur)
                             else:
                                 for item in field_val:
                                     if isinstance(item, ast.ExceptHandler):
-                                        _scan_stmts(item.body)
+                                        _scan_stmts(item.body, cur)
                                     elif isinstance(item, ast.AST):
-                                        _scan_expr(item)
+                                        _scan_expr(item, cur)
                         elif isinstance(field_val, ast.AST):
-                            _scan_expr(field_val)
+                            _scan_expr(field_val, cur)
+            return cur
 
-        _scan_stmts(fn.body)
+        _scan_stmts(fn.body, hydrated_vars)
         return violations
 
     def test_every_direct_fold_issue_consumes_hydrated_issue_variable(self) -> None:
