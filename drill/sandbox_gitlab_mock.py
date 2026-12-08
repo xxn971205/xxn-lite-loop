@@ -460,11 +460,19 @@ class LocalGitLabMock:
         if raw["state"] != "opened":
             return 405, {"message": f"MR !{iid} is not open (state={raw['state']})"}
         req_sha = str(body.get("sha") or "")
-        if not req_sha or req_sha != str(raw["sha"]):
-            return 409, {"message": f"SHA does not match HEAD of source branch ({req_sha!r} != {raw['sha']!r})"}
+        rc_head, live_head, err_head = self.git.run_git(["rev-parse", "--verify", f"refs/heads/{raw['source_branch']}"])
+        if rc_head != 0 or not live_head:
+            return 409, {"message": f"source branch {raw['source_branch']!r} not found: {err_head}"}
+        if not req_sha or req_sha != str(raw["sha"]) or req_sha != live_head:
+            return 409, {
+                "message": (
+                    f"SHA does not match live HEAD of source branch "
+                    f"(req={req_sha!r}, cached={raw['sha']!r}, live={live_head!r})"
+                )
+            }
         oid, parents = self.git.merge_no_ff(
-            str(raw["target_branch"]), str(raw["source_branch"]),
-            f"Merge !{iid} ({raw['source_branch']}) into {raw['target_branch']}",
+            str(raw["target_branch"]), req_sha,
+            f"Merge !{iid} ({raw['source_branch']}@{req_sha[:12]}) into {raw['target_branch']}",
         )
         self.clock.advance(seconds=2)
         merged_at = self.clock.now_iso()

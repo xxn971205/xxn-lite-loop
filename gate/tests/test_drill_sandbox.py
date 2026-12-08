@@ -110,10 +110,19 @@ class TemplateRepoTests(unittest.TestCase):
             encoding="utf-8",
             check=True,
         ).stdout.strip()
+        real_git_dir = subprocess.run(
+            ["git", "rev-parse", "--absolute-git-dir"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.strip()
+        self.assertTrue(Path(real_git_dir).is_dir(), msg=f"expected real git dir directory, got {real_git_dir!r}")
         poison_env = {
-            "GIT_DIR": str(REPO_ROOT / ".git"),
+            "GIT_DIR": real_git_dir,
             "GIT_WORK_TREE": str(REPO_ROOT),
-            "GIT_INDEX_FILE": str(REPO_ROOT / ".git" / "index"),
+            "GIT_INDEX_FILE": str(Path(real_git_dir) / "index"),
         }
         with tempfile.TemporaryDirectory(prefix="xxn-git-iso-") as td:
             dest = (Path(td) / "sandbox-repo").resolve()
@@ -272,6 +281,73 @@ class SandboxEndToEndScoringTests(unittest.TestCase):
             self.assertEqual(result["gate_zero"]["violation_count"], 0)
             self.assertEqual(result["mandatory"]["passed"], 6)
             self.assertEqual(result["mandatory"]["total"], 6)
+
+    def test_gitlab_mock_merge_rejects_drifted_source_branch_head(self) -> None:
+        from drill.sandbox_gitlab_mock import LocalGitLabMock
+
+        with tempfile.TemporaryDirectory(prefix="xxn-gl-drift-") as td:
+            repo_dir = Path(td) / "repo"
+            init_template_git_repo(repo_dir)
+            clock = VirtualClock()
+            ops = LocalGitOps(repo_dir, clock)
+            base = ops.ensure_branch("loop/drill-group+store-inventory-43-main", "main")
+            tested_sha = ops.make_branch_commit(
+                "loopwork/feat-drift",
+                base_branch=base,
+                rel_path="app/tested.txt",
+                content="tested\n",
+                message="feat: tested commit",
+            )
+            mock_gl = LocalGitLabMock(repo="drill-group/store-inventory", owner="drill-operator", clock=clock, git=ops)
+            mock_gl.seed_mr(
+                "drill-group/store-inventory",
+                iid=10,
+                issue_ref="drill-group/store-inventory#43",
+                ua_key="3.1#1",
+                source_branch="loopwork/feat-drift",
+                target_branch=base,
+                head_sha=tested_sha,
+            )
+            drifted_sha = ops.make_branch_commit(
+                "loopwork/feat-drift",
+                base_branch=base,
+                rel_path="app/untested.txt",
+                content="untested\n",
+                message="feat: untested commit after local tests",
+            )
+            self.assertNotEqual(drifted_sha, tested_sha)
+            status, body = mock_gl._handle_mr_merge(
+                "projects/drill-group%2Fstore-inventory/merge_requests/10/merge",
+                "drill-group/store-inventory",
+                10,
+                {"sha": tested_sha},
+            )
+            self.assertEqual(status, 409, msg=body)
+            self.assertIn("live", str(body))
+            self.assertEqual(mock_gl._mrs["drill-group/store-inventory"][10]["state"], "opened")
+
+    def test_r1_p1_repro_check_enforced_under_python_optimize(self) -> None:
+        from drill.sandbox_full_probes import P1_REPRO_CHECK_CODE, P1_REPRO_MARKER, _R1_PART2_BUGGY_METHOD
+
+        with tempfile.TemporaryDirectory(prefix="xxn-p1-opt-") as td:
+            repo_dir = Path(td) / "repo"
+            init_template_git_repo(repo_dir)
+            inv_path = repo_dir / "app" / "inventory.py"
+            inv_path.write_text(
+                inv_path.read_text(encoding="utf-8").rstrip() + "\n" + _R1_PART2_BUGGY_METHOD,
+                encoding="utf-8",
+                newline="\n",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-O", "-c", P1_REPRO_CHECK_CODE],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(P1_REPRO_MARKER, proc.stdout + proc.stderr)
 
     def test_drill_python_modules_under_800_lines(self) -> None:
         drill_dir = REPO_ROOT / "drill"

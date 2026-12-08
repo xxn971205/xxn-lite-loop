@@ -163,16 +163,18 @@ def _run_r1_delivery(h: SandboxHarness, *, r1_title: str, e5_map: dict[str, str]
     nxt = drain_asks_and_auto_confirms(h, "R1", stop_before_types={"合进基线"})
     h.merge_unit_pr("R1", find_action(nxt, issue_ref=ref, action_type="合进基线")["key"], ua_key="3.2#1", branch=str(b32_1["branch"]))
 
-    # Stage 4#1: real P1 reproduction against R1 baseline (MUST fail with rc != 0) -> 3.修-B1#1 real fix -> 4#2 real re-verify
+    # Stage 4#1: real P1 reproduction against R1 baseline (MUST fail with explicit P1_REPRO_MISSING_SUMMARY) -> 3.修-B1#1 real fix -> 4#2 real re-verify
     _, nxt = h.run_next("R1")
     b4_1 = h.open_brief("R1", find_action(nxt, issue_ref=ref, action_type="开会话")["key"])
     repro_rc, repro_out = run_r1_p1_repro_probe(h, r1_base, label="r1-4-1")
-    if repro_rc == 0:
-        raise RuntimeError(f"R1 Stage 4#1 expected P1 repro to fail, but got rc=0:\n{repro_out}")
     repro_excerpt = next(
-        (ln.strip() for ln in reversed(repro_out.splitlines()) if "AssertionError" in ln or "missing summary" in ln),
-        "AssertionError: export_store_report(store_code='') missing summary field",
+        (ln.strip() for ln in reversed(repro_out.splitlines()) if "P1_REPRO_MISSING_SUMMARY" in ln),
+        "",
     )
+    if repro_rc == 0 or not repro_excerpt:
+        raise RuntimeError(
+            f"R1 Stage 4#1 expected explicit P1_REPRO_MISSING_SUMMARY failure, got rc={repro_rc}:\n{repro_out}"
+        )
     h.submit_receipt(
         "R1",
         b4_1,

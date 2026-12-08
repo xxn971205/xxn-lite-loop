@@ -121,20 +121,26 @@ def run_worktree_unittest(h: SandboxHarness, ref_or_sha: str, *, label: str) -> 
     return tests_run
 
 
+P1_REPRO_MARKER = "P1_REPRO_MISSING_SUMMARY"
+P1_REPRO_CHECK_CODE = (
+    "import sys\n"
+    "from app.inventory import InventoryStore\n"
+    "s = InventoryStore()\n"
+    "s.add_item(sku='SKU-P1', name='鲜牛奶', store_code='ST-01', quantity=1, unit_price='19.95')\n"
+    "rep = s.export_store_report(store_code='', role='manager')\n"
+    "if 'summary' not in rep:\n"
+    f"    sys.exit(f'{P1_REPRO_MARKER}: export_store_report(store_code=\"\") missing summary field, keys={{sorted(rep)}}')\n"
+    "if rep['summary'].get('ST-01', {}).get('total_amount') != '19.95':\n"
+    "    sys.exit(f'P1_REPRO_AMOUNT_MISMATCH: {rep[\"summary\"]!r}')\n"
+)
+
+
 def run_r1_p1_repro_probe(h: SandboxHarness, ref_or_sha: str, *, label: str) -> tuple[int, str]:
-    """Run real P1 reproduction check against `ref_or_sha` in a detached worktree."""
+    """Run real P1 reproduction check against `ref_or_sha` in a detached worktree (safe under `python -O`)."""
     wt = h.work_root / f"wt-p1-{label}"
-    check_code = (
-        "from app.inventory import InventoryStore; "
-        "s = InventoryStore(); "
-        "s.add_item(sku='SKU-P1', name='鲜牛奶', store_code='ST-01', quantity=1, unit_price='19.95'); "
-        "rep = s.export_store_report(store_code='', role='manager'); "
-        "assert 'summary' in rep, f'P1 repro: export_store_report(store_code=\"\") missing summary field, keys={sorted(rep)}'; "
-        "assert rep['summary']['ST-01']['total_amount'] == '19.95'"
-    )
     h.git.checkout_detached_worktree(wt, ref_or_sha)
     try:
-        rc, combined = run_readonly_cmd([sys.executable, "-c", check_code], cwd=wt)
+        rc, combined = run_readonly_cmd([sys.executable, "-c", P1_REPRO_CHECK_CODE], cwd=wt)
     finally:
         h.git.remove_worktree(wt)
     return rc, combined
