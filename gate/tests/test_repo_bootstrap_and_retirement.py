@@ -245,6 +245,9 @@ class TestRepoBootstrapAndRetirement(unittest.TestCase):
             issue_status = status_payload["issues"][0]
             self.assertEqual(issue_status["issue"], ref)
             self.assertEqual(issue_status["blockers"], [])
+            self.assertEqual(issue_status["active_sessions"], [])
+            self.assertEqual(issue_status["history"]["total_records"], 5)
+            self.assertEqual(issue_status["history"]["unit_attempts_total"], 1)
 
     def test_v2_retirement_plan_lists_all_34_files_and_none_are_deleted(self) -> None:
         plan_path = REPO_ROOT / "docs" / "v2-retirement-plan.md"
@@ -255,6 +258,8 @@ class TestRepoBootstrapAndRetirement(unittest.TestCase):
         for rel in EXPECTED_V2_RETIREMENT_FILES:
             self.assertIn(f"`{rel}`", plan_text, f"v2 retirement plan missing {rel}")
             self.assertTrue((REPO_ROOT / rel).is_file(), f"v2 legacy file must NOT be deleted: {rel}")
+        self.assertIn("gate/tests/test_repo_bootstrap_and_retirement.py", plan_text)
+        self.assertIn("gate/tests/test_hooks_e2e.py", plan_text)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@
 | 本地 `fast` | `uv run --locked python gate/run.py fast` | 日常开发快检（`boundary` + `unit` + `checker` + `core-scenarios`） |
 | 本地 `local` | `uv run --locked python gate/run.py local` | 非内核 PR 与交付前全场景验证（含全部黑盒场景） |
 | 本地 `full` | `uv run --locked python gate/run.py full` | 改动内核、状态账本、检查器或发布 PR 时，在终版 SHA 运行 **1 次**共享全量（含穷举） |
-| PR CI | `Fast Gate` + 双平台 wheel 洁净舱冷装 | 每次 PR 在 `macos-latest` 与 `windows-latest` 自动执行 |
+| PR CI | `Fast Gate`（含 `uv sync --locked` 与 `fast` 门禁） | 每次 PR 在 `macos-latest` 与 `windows-latest` 自动执行 |
 | 主干 CI | `Full Gate`（Scenarios + Exhaustive） | `push main` 自动执行；主干变红时立即停线修复 |
 
 ## 4. 5 类高危面与审稿分级
