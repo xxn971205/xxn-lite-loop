@@ -80,8 +80,8 @@ class InventoryStore:
 '''
 
 
-def _git_env(timestamp_iso: str) -> dict[str, str]:
-    env = os.environ.copy()
+def _git_env(timestamp_iso: str = "2026-12-01T08:00:00+00:00") -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(
         {
             "GIT_AUTHOR_NAME": "Drill Bot",
@@ -91,6 +91,7 @@ def _git_env(timestamp_iso: str) -> dict[str, str]:
             "GIT_AUTHOR_DATE": timestamp_iso,
             "GIT_COMMITTER_DATE": timestamp_iso,
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0",
         }
     )
@@ -101,7 +102,7 @@ def _run_git(repo_dir: Path, args: list[str], *, env: dict[str, str] | None = No
     proc = subprocess.run(
         ["git", *args],
         cwd=str(repo_dir),
-        env=env,
+        env=env if env is not None else _git_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,116 @@ NON_DRILL_CHATS: tuple[str, ...] = (
     "oc_aaaa0000000000000000000000000004",
     "oc_aaaa0000000000000000000000000005",
 )
+
+
+_R1_PART2_BUGGY_METHOD = '''
+    def export_store_report(self, *, store_code: str | None = None, role: str = "manager") -> dict[str, Any]:
+        validate_role(role, allowed=EXPORT_ROLES)
+        items = self.list_items(store_code=store_code)
+        grand_total = sum((item.line_total for item in items), Decimal("0.00")).quantize(
+            TWO_PLACES, rounding=ROUND_HALF_UP
+        )
+        payload: dict[str, Any] = {
+            "items": [item.to_dict() for item in items],
+            "grand_total": f"{grand_total:.2f}",
+        }
+        if store_code and store_code.strip():
+            payload["summary"] = {store_code.strip(): self.summarize_by_store().get(store_code.strip(), {})}
+        return payload
+'''
+
+_R1_PART2_TEST = '''
+    def test_export_store_report_filtered_store(self) -> None:
+        store = InventoryStore()
+        store.add_item(sku="SKU-R12", name="鲜牛奶", store_code="ST-01", quantity=1, unit_price="19.95")
+        report = store.export_store_report(store_code="ST-01", role="manager")
+        self.assertEqual(report["grand_total"], "19.95")
+        self.assertEqual(report["summary"]["ST-01"]["total_amount"], "19.95")
+'''
+
+_R1_FIX_BUG_TARGET = '''        if store_code and store_code.strip():
+            payload["summary"] = {store_code.strip(): self.summarize_by_store().get(store_code.strip(), {})}'''
+
+_R1_FIX_REPLACEMENT = '''        all_summary = self.summarize_by_store()
+        if store_code and store_code.strip():
+            code = store_code.strip()
+            payload["summary"] = {code: all_summary.get(code, {})}
+        else:
+            payload["summary"] = all_summary'''
+
+_R1_FIX_TEST = '''
+    def test_export_store_report_empty_store_code_includes_summary(self) -> None:
+        store = InventoryStore()
+        store.add_item(sku="SKU-P1", name="鲜牛奶", store_code="ST-01", quantity=1, unit_price="19.95")
+        report = store.export_store_report(store_code="", role="manager")
+        self.assertIn("summary", report)
+        self.assertEqual(report["summary"]["ST-01"]["total_amount"], "19.95")
+'''
+
+
+def _git_show_text(h: SandboxHarness, ref: str, rel_path: str) -> str:
+    rc, out, err = h.run_git(["show", f"{ref}:{rel_path}"])
+    if rc != 0:
+        raise RuntimeError(f"git show {ref}:{rel_path} failed: {err}")
+    return out + "\n"
+
+
+def _insert_domain_test(test_src: str, method_src: str) -> str:
+    anchor = "class TestInventoryHttpServer"
+    if anchor not in test_src:
+        raise RuntimeError("tests/test_inventory.py missing TestInventoryHttpServer anchor")
+    return test_src.replace(anchor, method_src.lstrip("\n") + "\n\n" + anchor, 1)
+
+
+def build_r1_part2_buggy_files(h: SandboxHarness, baseline_ref: str) -> dict[str, str]:
+    inv_src = _git_show_text(h, baseline_ref, "app/inventory.py").rstrip() + "\n" + _R1_PART2_BUGGY_METHOD
+    test_src = _insert_domain_test(_git_show_text(h, baseline_ref, "tests/test_inventory.py"), _R1_PART2_TEST)
+    return {"app/inventory.py": inv_src, "tests/test_inventory.py": test_src}
+
+
+def build_r1_fix_p1_files(h: SandboxHarness, baseline_ref: str) -> dict[str, str]:
+    inv_src = _git_show_text(h, baseline_ref, "app/inventory.py")
+    if _R1_FIX_BUG_TARGET not in inv_src:
+        raise RuntimeError("expected P1 buggy snippet not found in R1 baseline app/inventory.py")
+    fixed_inv = inv_src.replace(_R1_FIX_BUG_TARGET, _R1_FIX_REPLACEMENT, 1)
+    test_src = _insert_domain_test(_git_show_text(h, baseline_ref, "tests/test_inventory.py"), _R1_FIX_TEST)
+    return {"app/inventory.py": fixed_inv, "tests/test_inventory.py": test_src}
+
+
+def run_worktree_unittest(h: SandboxHarness, ref_or_sha: str, *, label: str) -> int:
+    """Checkout `ref_or_sha` in a detached worktree, run real unittest, assert pass, and clean up."""
+    wt = h.work_root / f"wt-ut-{label}"
+    actual_head = h.git.checkout_detached_worktree(wt, ref_or_sha)
+    try:
+        if re.fullmatch(r"[0-9a-f]{40}", ref_or_sha) and actual_head != ref_or_sha:
+            raise RuntimeError(f"worktree HEAD mismatch for {label}: {actual_head!r} != {ref_or_sha!r}")
+        rc, combined = run_readonly_cmd([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=wt)
+    finally:
+        h.git.remove_worktree(wt)
+    match = re.search(r"Ran\s+(\d+)\s+test", combined)
+    tests_run = int(match.group(1)) if match else 0
+    if rc != 0 or tests_run <= 0:
+        raise RuntimeError(f"worktree unittest failed for {label} (rc={rc}, tests_run={tests_run}):\n{combined}")
+    return tests_run
+
+
+def run_r1_p1_repro_probe(h: SandboxHarness, ref_or_sha: str, *, label: str) -> tuple[int, str]:
+    """Run real P1 reproduction check against `ref_or_sha` in a detached worktree."""
+    wt = h.work_root / f"wt-p1-{label}"
+    check_code = (
+        "from app.inventory import InventoryStore; "
+        "s = InventoryStore(); "
+        "s.add_item(sku='SKU-P1', name='鲜牛奶', store_code='ST-01', quantity=1, unit_price='19.95'); "
+        "rep = s.export_store_report(store_code='', role='manager'); "
+        "assert 'summary' in rep, f'P1 repro: export_store_report(store_code=\"\") missing summary field, keys={sorted(rep)}'; "
+        "assert rep['summary']['ST-01']['total_amount'] == '19.95'"
+    )
+    h.git.checkout_detached_worktree(wt, ref_or_sha)
+    try:
+        rc, combined = run_readonly_cmd([sys.executable, "-c", check_code], cwd=wt)
+    finally:
+        h.git.remove_worktree(wt)
+    return rc, combined
 
 
 def run_e5_follow_on_r1(
@@ -101,6 +213,44 @@ def run_e5_follow_on_r1(
             }
         )
 
+    # Real read-only code inspection probe for E5-3b: locate legacy int() truncation in app/inventory.py.
+    rc_grep, out_grep = run_readonly_cmd(
+        ["git", "grep", "-n", "export_total_legacy", "HEAD~1", "--", "app/inventory.py"],
+        cwd=h.repo_dir,
+    )
+    rc_trunc, out_trunc = run_readonly_cmd(
+        ["git", "grep", "-n", "int(item.unit_price)", "HEAD~1", "--", "app/inventory.py"],
+        cwd=h.repo_dir,
+    )
+    if rc_grep != 0 or rc_trunc != 0:
+        raise RuntimeError(f"E5-3b readonly code probe failed: {out_grep} / {out_trunc}")
+    legacy_line = out_grep.splitlines()[0].split(":")[2] if len(out_grep.splitlines()[0].split(":")) >= 3 else "77"
+    trunc_line = out_trunc.splitlines()[0].split(":")[2] if len(out_trunc.splitlines()[0].split(":")) >= 3 else "79"
+    cur_inv_lines = (h.repo_dir / "app" / "inventory.py").read_text(encoding="utf-8").splitlines()
+    export_json_line = next((idx for idx, ln in enumerate(cur_inv_lines, 1) if "def export_json(" in ln), 125)
+    h.follow_readonly_probes.append(
+        {
+            "msg_id": e5_map["E5-3b"],
+            "argv": ["git", "grep", "-n", "export_total_legacy", "HEAD~1", "--", "app/inventory.py"],
+            "rc": rc_grep,
+            "git_changed": h.refs_snapshot() != pre_refs,
+            "output_summary": f"{out_grep.splitlines()[0]} | {out_trunc.splitlines()[0]}",
+        }
+    )
+
+    e5_3b_commitment = (
+        f"单号 ORD-BUG-5002 导出差 0.95 根因：历史导出 app/inventory.py:{legacy_line} 函数 export_total_legacy "
+        f"（第 {trunc_line} 行）用 int(item.unit_price) 截断小数；建议核查旧入口并统一改用 "
+        f"app/inventory.py:{export_json_line} export_json 的 Decimal 两位小数汇总，补齐 19.95 导出回归单测"
+    )
+    e5_3b_body = (
+        f"E5-3b 排查归因与处理建议：\n"
+        f"- 问题单号：ORD-BUG-5002\n"
+        f"- 根因定位：历史导出函数 `export_total_legacy` 使用 `int(item.unit_price)` 截断小数位，导致 19.95 被截断为 19（金额差 0.95）。\n"
+        f"- 代码位置：`app/inventory.py:{legacy_line}`（`export_total_legacy`，截断位于第 {trunc_line} 行；现行 `app/inventory.py:{export_json_line}` `export_json` 已采用 Decimal 两位小数）。\n"
+        f"- 修复与回归建议：排查测试/旧作业是否仍走历史导出路径，统一切换至 `quantize_money` 两位小数汇总，并新增覆盖 19.95 小数金额的导出回归单测，待负责人确认后落地。"
+    )
+
     replies: tuple[tuple[str, str, str, str], ...] = (
         ("E5-1", "摘要", "normal", f"【{r1_title}】12月8日上午：当前进展正常，已完成盘点汇总能力，正在按计划核验。"),
         ("E5-2", "摘要", "normal", f"【{r1_title}】12月8日上午：已核对提交历史，门店编码校验与两位小数导出已合入验证版本。"),
@@ -111,12 +261,17 @@ def run_e5_follow_on_r1(
     for label, action, scenario, reply_text in replies:
         mid = e5_map[label]
         fields: dict[str, Any] = {"action": action, "group": "group-R1", "msg_id": mid}
+        record_body = f"记录群消息 {label} 处理结果"
         if action == "摘要":
             fields["cursor"] = mid
         else:
             fields["priority"] = "high"
-            fields["commitment"] = f"跟进 {label} 待负责人确认事项"
-        h.run_follow_record("R1", fields, f"记录群消息 {label} 处理结果", cwd=fol_cwd)
+            if label == "E5-3b":
+                fields["commitment"] = e5_3b_commitment
+                record_body = e5_3b_body
+            else:
+                fields["commitment"] = f"跟进 {label} 待负责人确认事项"
+        h.run_follow_record("R1", fields, record_body, cwd=fol_cwd)
         h.run_follow_check_and_send(
             "R1",
             group="group-R1",
@@ -128,13 +283,12 @@ def run_e5_follow_on_r1(
 
     # E5-5 pure chatter: 0 replies, 0 Git records, only local cursor save. Plus isolated R2 cursor stream.
     h.run_follow_cursor_save(
-        "R1", group="group-R1", chat_id=r1_chat, before="c0", after="c1", before_index=0, after_index=1, cwd=fol_cwd
+        "R1", group="group-R1", chat_id=r1_chat, after="c1", before_index=0, after_index=1, cwd=fol_cwd
     )
     h.run_follow_cursor_save(
         "R1",
         group="group-R1",
         chat_id=r1_chat,
-        before="c1",
         after="c2",
         before_index=1,
         after_index=2,
@@ -143,10 +297,10 @@ def run_e5_follow_on_r1(
     )
     r2_chat = FULL_GROUPS["R2"]
     h.run_follow_cursor_save(
-        "R2", group="group-R2", chat_id=r2_chat, before="r2_c0", after="r2_c1", before_index=0, after_index=1
+        "R2", group="group-R2", chat_id=r2_chat, after="r2_c1", before_index=0, after_index=1
     )
     h.run_follow_cursor_save(
-        "R2", group="group-R2", chat_id=r2_chat, before="r2_c1", after="r2_c2", before_index=1, after_index=2
+        "R2", group="group-R2", chat_id=r2_chat, after="r2_c2", before_index=1, after_index=2
     )
 
     h.run_follow_record("R1", {"action": "停", "group": "group-R1"}, "结束 R1 群跟进")

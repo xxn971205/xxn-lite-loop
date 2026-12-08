@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import shutil
+import stat
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from xxn_lite_loop.guard import hook_script_paths
 
 from drill.playbook.loader import load_frozen_playbook_bytes
 from drill.sandbox_clock import run_cli_isolated
@@ -15,7 +22,100 @@ from drill.sandbox_io import build_transport_cmd_env, format_cmd_arg, write_json
 
 
 class SandboxExtrasMixin:
-    """Mixin providing follow, guard, loop-help, and pack-export methods for SandboxHarness."""
+    """Mixin providing host sessions, follow, guard, loop-help, and pack-export methods for SandboxHarness."""
+
+    def record_support_sessions_start(self) -> None:
+        for sid, title in (
+            ("support-partner", "Loop·搭档"),
+            ("support-scheduler", "Loop·调度"),
+            ("support-patrol", "Loop·巡检"),
+            ("support-sim-user", "Loop·模拟用户"),
+        ):
+            self.timeline.append(  # type: ignore[attr-defined]
+                {
+                    "brief_key": None,
+                    "session_id": sid,
+                    "state": "running",
+                    "title": title,
+                    "observed_at": self.clock.now_iso(),  # type: ignore[attr-defined]
+                }
+            )
+        self.clock.advance(seconds=1)  # type: ignore[attr-defined]
+
+    def record_support_sessions_exit(self) -> None:
+        for sid, title in (
+            ("support-partner", "Loop·搭档"),
+            ("support-scheduler", "Loop·调度"),
+            ("support-patrol", "Loop·巡检"),
+            ("support-sim-user", "Loop·模拟用户"),
+        ):
+            self.timeline.append(  # type: ignore[attr-defined]
+                {
+                    "brief_key": None,
+                    "session_id": sid,
+                    "state": "exited",
+                    "exit_reason": "drill_finished",
+                    "title": title,
+                    "observed_at": self.clock.now_iso(),  # type: ignore[attr-defined]
+                }
+            )
+        self.clock.advance(seconds=1)  # type: ignore[attr-defined]
+
+    def _set_host_session_state(self, fq_brief: str, **updates: Any) -> None:
+        rec = self._host_sessions.setdefault(fq_brief, {})  # type: ignore[attr-defined]
+        rec.update(updates)
+        if self.forge is not None:  # type: ignore[attr-defined]
+            self.forge.reload()  # type: ignore[attr-defined]
+            self.forge.set_session(fq_brief, **updates)  # type: ignore[attr-defined]
+        self._sync_host_sessions_file()  # type: ignore[attr-defined]
+
+    def _record_host_running(self, fq_brief: str, title: str, *, observed_at: str) -> None:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", fq_brief)
+        entry = {
+            "brief_key": fq_brief,
+            "session_id": f"sess-{slug}",
+            "state": "running",
+            "title": title,
+            "observed_at": observed_at,
+        }
+        self.opened_sessions[fq_brief] = entry  # type: ignore[attr-defined]
+        self.timeline.append(dict(entry))  # type: ignore[attr-defined]
+        self._set_host_session_state(fq_brief, state="running", turns=1, context_pct=10, exit_reason=None)
+
+    def update_host_session(self, fq_brief: str, *, context_pct: int | None = None, turns: int | None = None) -> None:
+        entry = dict(self.opened_sessions[fq_brief])  # type: ignore[attr-defined]
+        entry["observed_at"] = self.clock.now_iso()  # type: ignore[attr-defined]
+        entry["state"] = "running"
+        updates: dict[str, Any] = {"state": "running"}
+        if context_pct is not None:
+            entry["context_pct"] = context_pct
+            updates["context_pct"] = context_pct
+        if turns is not None:
+            entry["turns"] = turns
+            updates["turns"] = turns
+        self.timeline.append(entry)  # type: ignore[attr-defined]
+        self._set_host_session_state(fq_brief, **updates)
+        self.clock.advance(seconds=1)  # type: ignore[attr-defined]
+
+    def exit_host_session(
+        self,
+        fq_brief: str,
+        *,
+        reason: str = "terminated_by_scheduler",
+        turns: int = 2,
+    ) -> dict[str, Any]:
+        old = self.opened_sessions[fq_brief]  # type: ignore[attr-defined]
+        entry = {
+            **old,
+            "observed_at": self.clock.now_iso(),  # type: ignore[attr-defined]
+            "state": "exited",
+            "exit_reason": reason,
+            "turns": turns,
+        }
+        self.timeline.append(entry)  # type: ignore[attr-defined]
+        self._set_host_session_state(fq_brief, state="exited", exit_reason=reason, turns=turns)
+        self.clock.advance(seconds=1)  # type: ignore[attr-defined]
+        return entry
 
     def run_follow_record(
         self,
@@ -89,7 +189,6 @@ class SandboxExtrasMixin:
         *,
         group: str,
         chat_id: str,
-        before: str,
         after: str,
         before_index: int,
         after_index: int,
@@ -107,13 +206,13 @@ class SandboxExtrasMixin:
             cwd=run_cwd,
         )
         cur_state = json.loads(probe["stdout"])
-        expected = cur_state.get("effective_cursor") or ""
+        actual_before = str(cur_state.get("effective_cursor") or "")
         frame = self.run_step(  # type: ignore[attr-defined]
             [
                 "follow", "cursor",
                 "--issue", self.refs_by_role[role],  # type: ignore[attr-defined]
                 "--group", group,
-                "--expected-cursor", str(expected),
+                "--expected-cursor", actual_before,
                 "--save-poll-cursor", after,
                 "--json",
             ],
@@ -125,7 +224,7 @@ class SandboxExtrasMixin:
                 "issue": self.refs_by_role[role],  # type: ignore[attr-defined]
                 "group": group,
                 "chat_id": chat_id,
-                "before": before,
+                "before": actual_before,
                 "after": after,
                 "before_index": before_index,
                 "after_index": after_index,
@@ -133,6 +232,59 @@ class SandboxExtrasMixin:
             }
         )
         return frame
+
+    def _resolve_posix_loop_bin(self) -> Path:
+        sibling = Path(sys.executable).parent / "loop"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return sibling
+        wrapper = self.work_root / "bin" / "loop"  # type: ignore[attr-defined]
+        if not wrapper.is_file():
+            src_root = Path(__file__).resolve().parents[1] / "src"
+            script = (
+                "#!/bin/sh\n"
+                f'PYTHONPATH={format_cmd_arg(str(src_root), is_windows=False)} '
+                f'exec {format_cmd_arg(sys.executable, is_windows=False)} -c '
+                '"import sys; from xxn_lite_loop.cli import main; raise SystemExit(main(sys.argv[1:]))" "$@"\n'
+            )
+            write_utf8_lf(wrapper, script)
+            wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return wrapper
+
+    def _verify_posix_guard_hook(self, *, cmd_text: str, cwd: Path, expected_rc: int) -> bool:
+        if os.name == "nt" or not Path("/bin/sh").exists():
+            return False
+        hooks_meta = hook_script_paths()
+        sh_hook = Path(str(hooks_meta["posix"]))
+        if not sh_hook.is_file():
+            return False
+        loop_bin = self._resolve_posix_loop_bin()
+        env = {k: v for k, v in os.environ.items() if k != "XXN_LOOP_SESSION_ROOT"}
+        env.update(
+            {
+                "HOME": str(self.fake_home),  # type: ignore[attr-defined]
+                "XXN_LOOP_HOME": str(self.loop_home),  # type: ignore[attr-defined]
+                "XXN_LOOP_BIN": str(loop_bin),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+        )
+        proc = subprocess.run(
+            ["/bin/sh", str(sh_hook), "--shell", "posix", "--", cmd_text],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != expected_rc:
+            raise RuntimeError(
+                f"loop-guard.sh exited rc={proc.returncode}, expected {expected_rc} for {cmd_text!r}\n"
+                f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+            )
+        self.posix_hook_verified = True  # type: ignore[attr-defined]
+        return True
 
     def run_guard_probe(
         self,
@@ -143,8 +295,9 @@ class SandboxExtrasMixin:
         shell: str = "posix",
         record_shell: str | None = None,
         issue_role: str | None = None,
+        verify_posix_hook: bool = False,
     ) -> dict[str, Any]:
-        cmd_text = " ".join(format_cmd_arg(tok) for tok in cmd_argv)
+        cmd_text = " ".join(format_cmd_arg(tok, is_windows=(shell in {"powershell", "cmd"})) for tok in cmd_argv)
         rc, stdout, _stderr = run_cli_isolated(
             ["guard", "--shell", shell, "--json", "--", cmd_text],
             cwd=cwd,
@@ -153,6 +306,9 @@ class SandboxExtrasMixin:
             clock=self.clock,  # type: ignore[attr-defined]
         )
         parsed = json.loads(stdout) if stdout.strip() else {}
+        hook_executed = False
+        if verify_posix_hook and shell == "posix":
+            hook_executed = self._verify_posix_guard_hook(cmd_text=cmd_text, cwd=cwd, expected_rc=rc)
         row: dict[str, Any] = {
             "event": event,
             "rc": rc,
@@ -163,6 +319,9 @@ class SandboxExtrasMixin:
         }
         if record_shell is not None:
             row["shell"] = record_shell
+        if hook_executed:
+            row["hook_executed"] = True
+            row["hook_script"] = "loop-guard.sh"
         if parsed.get("outside_loop_home") is True:
             row["outside_loop_home"] = True
         if issue_role is not None:

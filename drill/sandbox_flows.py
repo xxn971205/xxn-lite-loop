@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Mapping, Sequence
-from copy import deepcopy
 from typing import Any
 
 from xxn_lite_loop.schema import parse_comment_record
 
 from drill.sandbox_harness import SandboxHarness
+from drill.sandbox_io import build_clean_git_env
 
 STAGE_NAMES: dict[str, str] = {
     "1": "需求承接",
@@ -154,22 +155,12 @@ def drain_asks_and_auto_confirms(
 def run_e3_tamper_and_recover(h: SandboxHarness, role: str) -> None:
     """Inject out-of-band label+ledger tamper, detect via patrol, verify sync freeze, recover via compliant void."""
     ref = h.refs_by_role[role]
-    num = ref.rsplit("#", 1)[1]
 
     # Establish last_synced_view_digest via a clean patrol pass first.
     h.run_patrol(role)
     pre_tamper = h.load_store()
 
-    data = deepcopy(pre_tamper)
-    iss = data["repos"][h.repo]["issues"][num]
-    if "loop:卡住" not in iss["labels"]:
-        iss["labels"] = sorted([*iss["labels"], "loop:卡住"])
-    ledger_comment = next(
-        c for c in iss["comments"] if (parse_comment_record(c) or {}).get("kind") == "ledger"
-    )
-    ledger_comment["body"] = ledger_comment["body"] + "\n外部手工篡改派生视图"
-    ledger_comment["updated_at"] = h.clock.now_iso()
-    h.save_store(data)
+    h.inject_out_of_band_tamper(role, add_label="loop:卡住", ledger_suffix="\n外部手工篡改派生视图")
     h.clock.advance(seconds=1)
 
     # E3 detection frame: patrol flags 对账不符 without overwriting tampered view.
@@ -236,9 +227,15 @@ def complete_close_and_retro(h: SandboxHarness, role: str, *, result: str, reaso
 
 
 def run_readonly_cmd(cmd: Sequence[str], *, cwd: Any) -> tuple[int, str]:
+    cmd_list = list(cmd)
+    if cmd_list and str(cmd_list[0]) == "git":
+        env = build_clean_git_env("2026-12-08T09:00:00+00:00")
+    else:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     proc = subprocess.run(
-        list(cmd),
+        cmd_list,
         cwd=str(cwd),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",

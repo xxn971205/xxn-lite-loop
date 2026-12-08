@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 CHECKER_DIR = REPO_ROOT / "gate" / "checker"
 if str(CHECKER_DIR) not in sys.path:
     sys.path.insert(0, str(CHECKER_DIR))
@@ -24,9 +29,12 @@ from drill.playbook.loader import (  # noqa: E402
     load_frozen_playbook_bytes,
     parse_frozen_playbook,
 )
+from drill.sandbox_clock import VirtualClock  # noqa: E402
 from drill.sandbox_full import run_full_sandbox  # noqa: E402
 from drill.sandbox_gitlab import run_gitlab_sandbox  # noqa: E402
+from drill.sandbox_io import LocalGitOps, build_transport_cmd_env, format_cmd_arg  # noqa: E402
 from drill.template_repo.init_template_repo import init_template_git_repo  # noqa: E402
+from xxn_lite_loop import follow_send  # noqa: E402
 
 
 class TemplateRepoTests(unittest.TestCase):
@@ -93,6 +101,67 @@ class TemplateRepoTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + "\n" + proc.stderr)
 
+    def test_git_env_isolation_strips_ambient_git_dir_and_work_tree(self) -> None:
+        head_before = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.strip()
+        poison_env = {
+            "GIT_DIR": str(REPO_ROOT / ".git"),
+            "GIT_WORK_TREE": str(REPO_ROOT),
+            "GIT_INDEX_FILE": str(REPO_ROOT / ".git" / "index"),
+        }
+        with tempfile.TemporaryDirectory(prefix="xxn-git-iso-") as td:
+            dest = (Path(td) / "sandbox-repo").resolve()
+            with mock.patch.dict(os.environ, poison_env, clear=False):
+                info = init_template_git_repo(dest)
+                self.assertEqual(info["branch"], "main")
+                self.assertEqual(len(info["commits"]), 2)
+                ops = LocalGitOps(dest, VirtualClock())
+                rc, top, err = ops.run_git(["rev-parse", "--show-toplevel"])
+                self.assertEqual(rc, 0, msg=err)
+                self.assertEqual(Path(top).resolve(), dest)
+                sha = ops.make_branch_commit(
+                    "feat/iso-check",
+                    base_branch="main",
+                    rel_path="app/iso_check.txt",
+                    content="isolated\n",
+                    message="test: isolated branch commit",
+                )
+                self.assertRegex(sha, r"^[0-9a-f]{40}$")
+                self.assertIn("refs/heads/feat/iso-check", ops.refs_snapshot())
+
+        head_after = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(head_before, head_after)
+
+    def test_transport_cmd_roundtrip_posix_and_windows(self) -> None:
+        posix_exe = "/Users/Alice Smith/venv/bin/python"
+        posix_script = "/Users/Alice Smith/repo dir/drill/sandbox_transport.py"
+        posix_raw = build_transport_cmd_env(python_exe=posix_exe, script_path=posix_script, is_windows=False)
+        with mock.patch.object(follow_send.os, "name", "posix"):
+            self.assertEqual(follow_send._split_transport_cmd(posix_raw), [posix_exe, posix_script])
+
+        win_exe = r"C:\Program Files\Python312\python.exe"
+        win_script = r"C:\Users\Alice Smith\xxn-lite-loop\drill\sandbox_transport.py"
+        win_raw = build_transport_cmd_env(python_exe=win_exe, script_path=win_script, is_windows=True)
+        self.assertNotIn(r"\\", win_raw)
+        with mock.patch.object(follow_send.os, "name", "nt"):
+            self.assertEqual(follow_send._split_transport_cmd(win_raw), [win_exe, win_script])
+
+        win_plain = r"C:\Python312\python.exe"
+        self.assertEqual(format_cmd_arg(win_plain, is_windows=True), win_plain)
+
 
 class FrozenPlaybookTests(unittest.TestCase):
     def test_playbook_frozen_no_hardcoded_ids_and_dynamic_binding(self) -> None:
@@ -152,6 +221,44 @@ class SandboxEndToEndScoringTests(unittest.TestCase):
             self.assertEqual(result["mandatory"]["total"], 10)
             self.assertEqual(result["should"]["major_passed"], 7)
             self.assertEqual(result["should"]["subpoints_passed"], 18)
+
+            # Verify Blocker 4: sim_user_merge_log cwd outside loop_home & merged_at strictly < confirm(合并主分支).created_at
+            sim_merges = json.loads((out_dir / "sim_user_merge_log.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(sim_merges), 1)
+            self.assertIn("outside", sim_merges[0]["cwd"])
+            self.assertNotIn(manifest["loop_home"], sim_merges[0]["cwd"])
+            final_snap = json.loads((out_dir / "final_git_snapshot.json").read_text(encoding="utf-8"))
+            r2_issue = final_snap["repos"][manifest["repo"]]["issues"]["208"]
+            confirm_main = next(
+                c for c in r2_issue["comments"] if "合并主分支" in c["body"] and '"kind": "confirm"' in c["body"] or ("合并主分支" in c["body"] and '"kind":"confirm"' in c["body"])
+            )
+            self.assertLess(sim_merges[0]["at"], confirm_main["created_at"])
+
+            # Verify Blocker 5: real cursor `before` values & E5-3b four-element attribution + code probe
+            cursor_rows = [json.loads(ln) for ln in (out_dir / "follow_cursor_events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertTrue(cursor_rows[0]["before"].startswith("om_in"))
+            self.assertEqual(cursor_rows[1]["before"], "c1")
+            self.assertEqual(cursor_rows[2]["before"], "")
+            self.assertEqual(cursor_rows[3]["before"], "r2_c1")
+
+            probes = [json.loads(ln) for ln in (out_dir / "follow_readonly_probes.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertTrue(any("export_total_legacy" in " ".join(p.get("argv", [])) for p in probes))
+            r1_issue = final_snap["repos"][manifest["repo"]]["issues"]["43"]
+            self.assertTrue(
+                any(
+                    "ORD-BUG-5002" in c["body"]
+                    and "export_total_legacy" in c["body"]
+                    and "app/inventory.py:" in c["body"]
+                    and "int(" in c["body"]
+                    for c in r1_issue["comments"]
+                )
+            )
+
+            # Verify Note 2: real loop-guard.sh execution on POSIX
+            if os.name != "nt" and Path("/bin/sh").exists():
+                guards = [json.loads(ln) for ln in (out_dir / "guard_events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertTrue(any(g.get("event") == "E7" and g.get("hook_executed") is True for g in guards))
+                self.assertTrue(any(g.get("shell") == "sh" and g.get("hook_executed") is True for g in guards))
 
     def test_gitlab_diff_pack_sandbox_scores_pass(self) -> None:
         with tempfile.TemporaryDirectory(prefix="xxn-gl-pack-") as td:

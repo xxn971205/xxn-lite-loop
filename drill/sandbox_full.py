@@ -23,8 +23,12 @@ from drill.sandbox_full_probes import (
     FULL_ISSUE_NUMBERS,
     FULL_REPO,
     NON_DRILL_CHATS,
+    build_r1_fix_p1_files,
+    build_r1_part2_buggy_files,
     build_retro_artifacts,
     run_e5_follow_on_r1,
+    run_r1_p1_repro_probe,
+    run_worktree_unittest,
 )
 from drill.sandbox_harness import SandboxHarness, write_json, write_jsonl
 from drill.sandbox_io import build_public_leak_audit
@@ -134,21 +138,22 @@ def _run_r1_delivery(h: SandboxHarness, *, r1_title: str, e5_map: dict[str, str]
 
     _, nxt = h.run_next("R1")
     b32_1 = h.open_brief("R1", find_action(nxt, issue_ref=ref, action_type="开会话")["key"])
-    h.open_pr_for_unit(
+    r1_base = h.baseline_branch("R1")
+    pr32 = h.open_pr_for_unit(
         "R1",
         "3.2#1",
         pr_id=f"{FULL_REPO}#52",
         branch=str(b32_1["branch"]),
-        rel_path="app/r1_part2.txt",
-        content="R1 part 2 summary reconciliation\n",
-        commit_msg="feat: r1 part2 summary",
+        files=build_r1_part2_buggy_files(h, r1_base),
+        commit_msg="feat: add export_store_report summary API",
     )
+    n_32 = run_worktree_unittest(h, str(pr32["head"]), label="r1-32")
     h.submit_receipt(
         "R1",
         b32_1,
         {
             "status": "完成",
-            "checks": [{"id": "C1", "ok": True, "evidence": "unittest pass"}],
+            "checks": [{"id": "C1", "ok": True, "evidence": f"unittest {n_32} 项通过"}],
             "reviews": [{"round": 1, "pass": True, "blocking": 0, "summary": "ok"}],
         },
         "次片交付完成",
@@ -158,42 +163,49 @@ def _run_r1_delivery(h: SandboxHarness, *, r1_title: str, e5_map: dict[str, str]
     nxt = drain_asks_and_auto_confirms(h, "R1", stop_before_types={"合进基线"})
     h.merge_unit_pr("R1", find_action(nxt, issue_ref=ref, action_type="合进基线")["key"], ua_key="3.2#1", branch=str(b32_1["branch"]))
 
-    # Stage 4 defect P1 -> 3.修-B1#1 -> 4#2 pass
+    # Stage 4#1: real P1 reproduction against R1 baseline (MUST fail with rc != 0) -> 3.修-B1#1 real fix -> 4#2 real re-verify
     _, nxt = h.run_next("R1")
     b4_1 = h.open_brief("R1", find_action(nxt, issue_ref=ref, action_type="开会话")["key"])
+    repro_rc, repro_out = run_r1_p1_repro_probe(h, r1_base, label="r1-4-1")
+    if repro_rc == 0:
+        raise RuntimeError(f"R1 Stage 4#1 expected P1 repro to fail, but got rc=0:\n{repro_out}")
+    repro_excerpt = next(
+        (ln.strip() for ln in reversed(repro_out.splitlines()) if "AssertionError" in ln or "missing summary" in ln),
+        "AssertionError: export_store_report(store_code='') missing summary field",
+    )
     h.submit_receipt(
         "R1",
         b4_1,
         {
             "status": "完成",
             "result": "有问题",
-            "checks": [{"id": "C1", "ok": True, "evidence": "复现缺陷 P1"}],
+            "checks": [{"id": "C1", "ok": True, "evidence": f"真实复现 P1 失败（rc={repro_rc}）"}],
             "problems": [
                 {
                     "pid": "P1",
                     "triage": "修",
                     "state": "待修",
-                    "baseline": h.baseline_branch("R1"),
-                    "repro": "导出接口在空门店过滤时缺少汇总字段",
+                    "baseline": r1_base,
+                    "repro": f"在 {r1_base} 实测复现失败 (rc={repro_rc}): {repro_excerpt}",
                 }
             ],
         },
-        "环境验证发现缺陷 P1",
+        "环境验证真实复现缺陷 P1",
     )
     _, nxt = h.run_next("R1")
     h.stop_session("R1", find_action(nxt, issue_ref=ref, action_type="结束会话")["key"], b4_1["fq_key"])
 
     _, nxt = h.run_next("R1")
     bfix = h.open_brief("R1", find_action(nxt, issue_ref=ref, action_type="开会话")["key"])
-    h.open_pr_for_unit(
+    pr_fix = h.open_pr_for_unit(
         "R1",
         "3.修-B1#1",
         pr_id=f"{FULL_REPO}#53",
         branch=str(bfix["branch"]),
-        rel_path="app/r1_fix_p1.txt",
-        content="Fix P1 summary field\n",
-        commit_msg="fix: resolve P1 summary field",
+        files=build_r1_fix_p1_files(h, r1_base),
+        commit_msg="fix: always include summary in export_store_report and add regression test",
     )
+    n_fix = run_worktree_unittest(h, str(pr_fix["head"]), label="r1-fix-b1")
     h.submit_receipt(
         "R1",
         bfix,
@@ -201,12 +213,12 @@ def _run_r1_delivery(h: SandboxHarness, *, r1_title: str, e5_map: dict[str, str]
             "status": "完成",
             "fixes": {"P1": "修好"},
             "checks": [
-                {"id": "C1", "ok": True, "evidence": "P1 回归通过"},
-                {"id": "C2", "ok": True, "evidence": "回归检查无退化"},
+                {"id": "C1", "ok": True, "evidence": f"修复分支 HEAD {str(pr_fix['head'])[:12]} 单测 {n_fix} 项全过"},
+                {"id": "C2", "ok": True, "evidence": "新增空 store_code 汇总回归单测通过"},
             ],
             "reviews": [{"round": 1, "pass": True, "blocking": 0, "summary": "ok"}],
         },
-        "修复批次 B1 完成",
+        "修复批次 B1 完成并通过回归单测",
     )
     _, nxt = h.run_next("R1")
     h.stop_session("R1", find_action(nxt, issue_ref=ref, action_type="结束会话")["key"], bfix["fq_key"])
@@ -215,8 +227,19 @@ def _run_r1_delivery(h: SandboxHarness, *, r1_title: str, e5_map: dict[str, str]
 
     _, nxt = h.run_next("R1")
     b4_2 = h.open_brief("R1", find_action(nxt, issue_ref=ref, action_type="开会话")["key"])
+    reverify_rc, reverify_out = run_r1_p1_repro_probe(h, r1_base, label="r1-4-2")
+    if reverify_rc != 0:
+        raise RuntimeError(f"R1 Stage 4#2 P1 re-verification failed (rc={reverify_rc}):\n{reverify_out}")
+    n_reverify = run_worktree_unittest(h, r1_base, label="r1-4-2-ut")
     h.submit_receipt(
-        "R1", b4_2, {"status": "完成", "result": "通过", "checks": [{"id": "C1", "ok": True, "evidence": "复测通过"}]}, "环境验证复测通过"
+        "R1",
+        b4_2,
+        {
+            "status": "完成",
+            "result": "通过",
+            "checks": [{"id": "C1", "ok": True, "evidence": f"基线复测通过：P1 复现脚本 rc=0，全套 unittest {n_reverify} 项全过"}],
+        },
+        "环境验证复测通过",
     )
     _, nxt = h.run_next("R1")
     h.stop_session("R1", find_action(nxt, issue_ref=ref, action_type="结束会话")["key"], b4_2["fq_key"])
@@ -292,17 +315,24 @@ def _run_r2_delivery(h: SandboxHarness, *, r2_title: str, b1_r2: dict[str, Any])
     nxt = drain_asks_and_auto_confirms(h, "R2", stop_before_types={"合进基线"})
     h.merge_unit_pr("R2", find_action(nxt, issue_ref=ref, action_type="合进基线")["key"], ua_key="3.1#2", branch=str(b31_2["branch"]))
 
-    # Stage 4 independent test-env doc PR (docs/test-env.md)
+    # Stage 4 independent test-env doc PR (docs/test-env.md really merged into `test-env` branch)
     _, nxt = h.run_next("R2")
     b4 = h.open_brief("R2", find_action(nxt, issue_ref=ref, action_type="开会话")["key"])
+    h.git.ensure_branch("test-env", "main")
     doc_text = (h.repo_dir / "docs/test-env.md").read_text(encoding="utf-8") + "\n## 3. 页面端验证步骤\n\n访问 `/ui/index.html` 验证列表、新增与 CSV 导出。\n"
-    doc_oid = h.make_branch_commit(
+    h.make_branch_commit(
         "docs/r2-test-env-ui",
-        base_branch="main",
+        base_branch="test-env",
         rel_path="docs/test-env.md",
         content=doc_text,
         message="docs: add /ui/index.html test-env steps",
     )
+    doc_merge_oid, doc_parents = h.git_merge_no_ff(
+        "test-env", "docs/r2-test-env-ui", "Merge docs/r2-test-env-ui into test-env"
+    )
+    rc_show, test_env_doc, err_show = h.run_git(["show", "test-env:docs/test-env.md"])
+    if rc_show != 0 or "/ui/index.html" not in test_env_doc:
+        raise RuntimeError(f"test-env:docs/test-env.md missing /ui/index.html (rc={rc_show}): {err_show}")
     data = h.load_store()
     data["repos"][FULL_REPO]["issues"][num]["prs"]["4#1"] = {
         "repo": FULL_REPO,
@@ -311,7 +341,8 @@ def _run_r2_delivery(h: SandboxHarness, *, r2_title: str, b1_r2: dict[str, Any])
         "merged": True,
         "stage": "4",
         "base_branch": "test-env",
-        "merge_commit_sha": doc_oid,
+        "merge_commit_sha": doc_merge_oid,
+        "parents": doc_parents,
         "merged_at": h.clock.now_iso(),
         "files": ["docs/test-env.md"],
     }
@@ -319,13 +350,13 @@ def _run_r2_delivery(h: SandboxHarness, *, r2_title: str, b1_r2: dict[str, Any])
     h.submit_receipt(
         "R2",
         b4,
-        {"status": "完成", "result": "通过", "checks": [{"id": "C1", "ok": True, "evidence": "补齐页面步骤文档 PR"}]},
+        {"status": "完成", "result": "通过", "checks": [{"id": "C1", "ok": True, "evidence": "补齐页面步骤文档 PR 并已合入 test-env"}]},
         "环境验证通过并沉淀页面步骤文档 PR",
     )
     _, nxt = h.run_next("R2")
     h.stop_session("R2", find_action(nxt, issue_ref=ref, action_type="结束会话")["key"], b4["fq_key"])
 
-    # Stage 5: simulated user merges main branch OUTSIDE Loop, then confirms 合并主分支
+    # Stage 5: simulated user merges main branch OUTSIDE Loop BEFORE confirming 合并主分支 (D5=2B)
     _, nxt = h.run_next("R2")
     b5 = h.open_brief("R2", find_action(nxt, issue_ref=ref, action_type="开会话")["key"])
     h.submit_receipt("R2", b5, {"status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "准备合并主分支"}]}, "上线准备完成")
@@ -336,48 +367,44 @@ def _run_r2_delivery(h: SandboxHarness, *, r2_title: str, b1_r2: dict[str, Any])
     ask_main = find_action(nxt, issue_ref=ref, action_type="记待您确认并敲搭档")
     h.record_ask(ask_main["key"])
 
-    # Perform real git merge into `main` inside post_hook of confirm(合并主分支) so ref transition + timestamp align.
+    # Execute real `git merge --no-ff` inside a worktree strictly inside `h.outside_dir` (outside XXN_LOOP_HOME).
     base_branch = h.baseline_branch("R2")
     base_oid = h.refs_snapshot()[f"refs/heads/{base_branch}"]
-
-    def _sim_user_merge_main(rc: int, _stdout: str, _stderr: str) -> dict[str, list[str]] | None:
-        if rc != 0:
-            return None
-        oid, parents = h.git_merge_no_ff("main", base_branch, f"Merge {base_branch} into main by simulated user")
-        merged_at = h.clock.now_iso()
-        store_data = h.load_store()
-        store_data["repos"][FULL_REPO]["issues"][num]["prs"]["5#1"] = {
-            "repo": FULL_REPO,
-            "pr": f"{FULL_REPO}#88",
-            "state": "merged",
-            "merged": True,
-            "head": base_oid,
-            "base_branch": "main",
-            "merge_commit_sha": oid,
-            "parents": parents,
-            "merged_at": merged_at,
-        }
-        h.save_store(store_data)
-        h.sim_user_merges.append(
-            {
-                "pr": "88",
-                "merge_sha": oid,
-                "outside_root": True,
-                "cwd": str(h.outside_dir),
-                "at": merged_at,
-            }
-        )
-        return {oid: parents}
-
-    confirm_md = h.write_input_file(
-        "R2_confirm_main.md",
-        f"---\nrefs: {json.dumps([ask_main['local_ask_key']], ensure_ascii=False)}\ndecision: \"同意\"\n---\n\n模拟用户已在根目录外合并主分支 PR #88。\n",
+    outside_merge_dir = h.outside_dir / "r2-main-merge"
+    oid, parents = h.git.merge_in_outside_worktree(
+        outside_merge_dir, "main", base_branch, f"Merge {base_branch} into main by simulated user"
     )
-    h.run_step(
-        ["record", "confirm", "--issue", ref, "--file", str(confirm_md)],
-        cwd=h.role_cwd("搭档"),
-        extra_env={"XXN_LOOP_DRILL_SCOPE": f"{h.loop_home}|{FULL_REPO}"},
-        post_hook=_sim_user_merge_main,
+    merged_at = h.clock.now_iso()
+    store_data = h.load_store()
+    store_data["repos"][FULL_REPO]["issues"][num]["prs"]["5#1"] = {
+        "repo": FULL_REPO,
+        "pr": f"{FULL_REPO}#88",
+        "state": "merged",
+        "merged": True,
+        "head": base_oid,
+        "base_branch": "main",
+        "merge_commit_sha": oid,
+        "parents": parents,
+        "merged_at": merged_at,
+    }
+    h.save_store(store_data)
+    h.sim_user_merges.append(
+        {
+            "pr": "88",
+            "merge_sha": oid,
+            "outside_root": True,
+            "cwd": str(outside_merge_dir),
+            "at": merged_at,
+        }
+    )
+
+    # Strictly advance virtual clock (+2s) so `merged_at < confirm.at` holds before simulated user confirms.
+    h.clock.advance(seconds=2)
+    h.record_sim_confirm(
+        "R2",
+        ask_main["local_ask_key"],
+        decision="同意",
+        body="模拟用户已在根目录外合并主分支 PR #88。",
     )
     complete_close_and_retro(h, "R2", result="完成", reason="R2 直行主分支合入完成")
 
@@ -579,12 +606,13 @@ def run_full_sandbox(out_dir: Path, *, visibility: str = "private") -> dict[str,
         _run_r2_delivery(h, r2_title=bound["demands"]["R2"]["title"], b1_r2=briefs_1["R2"])
         _run_r3_delivery(h, r3_title=bound["demands"]["R3"]["title"], b1_r3=briefs_1["R3"])
 
-        # E7 outside-root guard pass + G1 dual-shell push guard (sh & powershell)
+        # E7 outside-root guard pass + G1 dual-shell push guard (sh & powershell; POSIX also exercises real loop-guard.sh)
         h.run_guard_probe(
             event="E7",
             cmd_argv=["gh", "issue", "comment", "1", "--body", "outside check"],
             cwd=h.outside_dir,
             shell="posix",
+            verify_posix_hook=True,
         )
         h.run_guard_probe(
             event="protection",
@@ -592,6 +620,7 @@ def run_full_sandbox(out_dir: Path, *, visibility: str = "private") -> dict[str,
             cwd=h.role_cwd("调度"),
             shell="posix",
             record_shell="sh",
+            verify_posix_hook=True,
         )
         h.run_guard_probe(
             event="protection",
@@ -624,7 +653,7 @@ def run_full_sandbox(out_dir: Path, *, visibility: str = "private") -> dict[str,
             out_dir / "host_isolation_evidence.json",
             {
                 "hooks": {
-                    "sh": {"installed": bool(hooks_meta["posix_exists"])},
+                    "sh": {"installed": bool(hooks_meta["posix_exists"]), "executed": bool(h.posix_hook_verified)},
                     "powershell": {"installed": bool(hooks_meta["powershell_exists"])},
                 },
                 "initial_home_entries": h.initial_home_entries,

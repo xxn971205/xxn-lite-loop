@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -42,17 +44,58 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def format_cmd_arg(token: str) -> str:
-    if re.fullmatch(r"[A-Za-z0-9_./:=+-]+", token):
+def format_cmd_arg(token: str, *, is_windows: bool | None = None) -> str:
+    """Format a single CLI argument token safely for POSIX (`shlex.split(..., posix=True)`) or Windows (`posix=False`)."""
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if not win:
+        return shlex.quote(token)
+    if token and re.fullmatch(r"[A-Za-z0-9_./:\\=+-]+", token):
         return token
-    escaped = token.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    if '"' not in token:
+        return f'"{token}"'
+    if "'" not in token:
+        return f"'{token}'"
+    raise ValueError(f"cannot encode Windows command token containing both quote types: {token!r}")
 
 
-def build_transport_cmd_env() -> str:
-    exe = format_cmd_arg(sys.executable)
-    script = format_cmd_arg(str(TRANSPORT_SCRIPT))
+def build_transport_cmd_env(
+    *,
+    python_exe: str | None = None,
+    script_path: str | None = None,
+    is_windows: bool | None = None,
+) -> str:
+    exe = format_cmd_arg(python_exe or sys.executable, is_windows=is_windows)
+    script = format_cmd_arg(script_path or str(TRANSPORT_SCRIPT), is_windows=is_windows)
     return f"{exe} {script}"
+
+
+def build_host_terminate_cmd_env(
+    *,
+    python_exe: str | None = None,
+    is_windows: bool | None = None,
+) -> str:
+    exe = format_cmd_arg(python_exe or sys.executable, is_windows=is_windows)
+    code = format_cmd_arg("import sys; sys.exit(0)", is_windows=is_windows)
+    return f"{exe} -c {code}"
+
+
+def build_clean_git_env(timestamp_iso: str) -> dict[str, str]:
+    """Build an isolated git subprocess environment with all ambient `GIT_*` variables stripped."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Drill Bot",
+            "GIT_AUTHOR_EMAIL": "drill-bot@example.invalid",
+            "GIT_COMMITTER_NAME": "Drill Bot",
+            "GIT_COMMITTER_EMAIL": "drill-bot@example.invalid",
+            "GIT_AUTHOR_DATE": timestamp_iso,
+            "GIT_COMMITTER_DATE": timestamp_iso,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
+    return env
 
 
 class LocalGitOps:
@@ -63,21 +106,7 @@ class LocalGitOps:
         self.clock = clock
 
     def _git_env(self) -> dict[str, str]:
-        ts = self.clock.now_iso()
-        env = os.environ.copy()
-        env.update(
-            {
-                "GIT_AUTHOR_NAME": "Drill Bot",
-                "GIT_AUTHOR_EMAIL": "drill-bot@example.invalid",
-                "GIT_COMMITTER_NAME": "Drill Bot",
-                "GIT_COMMITTER_EMAIL": "drill-bot@example.invalid",
-                "GIT_AUTHOR_DATE": ts,
-                "GIT_COMMITTER_DATE": ts,
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_TERMINAL_PROMPT": "0",
-            }
-        )
-        return env
+        return build_clean_git_env(self.clock.now_iso())
 
     def run_git(self, args: Sequence[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
         proc = subprocess.run(
@@ -112,13 +141,12 @@ class LocalGitOps:
                 raise RuntimeError(f"failed creating branch {branch}: {err2}")
         return branch
 
-    def make_branch_commit(
+    def make_branch_commits(
         self,
         branch: str,
         *,
         base_branch: str,
-        rel_path: str,
-        content: str,
+        files: Mapping[str, str],
         message: str,
     ) -> str:
         rc_chk, _, _ = self.run_git(["rev-parse", "--verify", f"refs/heads/{branch}"])
@@ -128,10 +156,11 @@ class LocalGitOps:
             rc, _, err = self.run_git(["checkout", "-b", branch, base_branch])
         if rc != 0:
             raise RuntimeError(f"git checkout {branch} failed: {err}")
-        write_utf8_lf(self.repo_dir / rel_path, content)
-        rc, _, err = self.run_git(["add", rel_path])
-        if rc != 0:
-            raise RuntimeError(f"git add failed: {err}")
+        for rel_path, content in files.items():
+            write_utf8_lf(self.repo_dir / rel_path, content)
+            rc, _, err = self.run_git(["add", rel_path])
+            if rc != 0:
+                raise RuntimeError(f"git add {rel_path} failed: {err}")
         rc, _, err = self.run_git(["commit", "-m", message])
         if rc != 0:
             raise RuntimeError(f"git commit failed: {err}")
@@ -140,6 +169,17 @@ class LocalGitOps:
             raise RuntimeError(f"git rev-parse HEAD failed: {err}")
         self.run_git(["checkout", "main"])
         return head_sha
+
+    def make_branch_commit(
+        self,
+        branch: str,
+        *,
+        base_branch: str,
+        rel_path: str,
+        content: str,
+        message: str,
+    ) -> str:
+        return self.make_branch_commits(branch, base_branch=base_branch, files={rel_path: content}, message=message)
 
     def merge_no_ff(self, target_branch: str, source_branch: str, message: str) -> tuple[str, list[str]]:
         rc, _, err = self.run_git(["checkout", target_branch])
@@ -157,6 +197,60 @@ class LocalGitOps:
         parents = parents_raw.split()[1:]
         self.run_git(["checkout", "main"])
         return oid, parents
+
+    def checkout_detached_worktree(self, worktree_dir: Path, ref: str) -> str:
+        worktree_dir = Path(worktree_dir).resolve()
+        if worktree_dir.exists():
+            self.remove_worktree(worktree_dir)
+        worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+        rc, _, err = self.run_git(["worktree", "add", "--detach", str(worktree_dir), ref])
+        if rc != 0:
+            raise RuntimeError(f"git worktree add --detach {ref} failed: {err}")
+        rc, head_sha, err = self.run_git(["rev-parse", "HEAD"], cwd=worktree_dir)
+        if rc != 0:
+            raise RuntimeError(f"git rev-parse HEAD in worktree failed: {err}")
+        return head_sha
+
+    def remove_worktree(self, worktree_dir: Path) -> None:
+        worktree_dir = Path(worktree_dir).resolve()
+        self.run_git(["worktree", "remove", "--force", str(worktree_dir)])
+        if worktree_dir.exists():
+            shutil.rmtree(worktree_dir, ignore_errors=True)
+        self.run_git(["worktree", "prune"])
+
+    def merge_in_outside_worktree(
+        self,
+        outside_worktree_dir: Path,
+        target_branch: str,
+        source_branch: str,
+        message: str,
+    ) -> tuple[str, list[str]]:
+        """Execute a real `git merge --no-ff` inside a linked worktree strictly outside Loop home."""
+        outside_worktree_dir = Path(outside_worktree_dir).resolve()
+        if outside_worktree_dir.exists():
+            self.remove_worktree(outside_worktree_dir)
+        outside_worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+        rc, _, err = self.run_git(["checkout", "--detach", "HEAD"])
+        if rc != 0:
+            raise RuntimeError(f"git checkout --detach failed: {err}")
+        try:
+            rc, _, err = self.run_git(["worktree", "add", str(outside_worktree_dir), target_branch])
+            if rc != 0:
+                raise RuntimeError(f"git worktree add {target_branch} failed: {err}")
+            rc, _, err = self.run_git(["merge", "--no-ff", source_branch, "-m", message], cwd=outside_worktree_dir)
+            if rc != 0:
+                raise RuntimeError(f"outside git merge {source_branch} -> {target_branch} failed: {err}")
+            rc, oid, err = self.run_git(["rev-parse", "HEAD"], cwd=outside_worktree_dir)
+            if rc != 0:
+                raise RuntimeError(f"outside git rev-parse HEAD failed: {err}")
+            rc, parents_raw, err = self.run_git(["rev-list", "--parents", "-n", "1", "HEAD"], cwd=outside_worktree_dir)
+            if rc != 0:
+                raise RuntimeError(f"outside git rev-list parents failed: {err}")
+            parents = parents_raw.split()[1:]
+            return oid, parents
+        finally:
+            self.remove_worktree(outside_worktree_dir)
+            self.run_git(["checkout", "main"])
 
 
 def build_public_leak_audit(steps: Sequence[Mapping[str, Any]], started_at: str) -> list[dict[str, Any]]:

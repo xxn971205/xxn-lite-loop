@@ -17,7 +17,15 @@ from xxn_lite_loop.store import FakeForge
 
 from drill.sandbox_clock import VirtualClock, run_cli_isolated
 from drill.sandbox_extras import SandboxExtrasMixin
-from drill.sandbox_io import LocalGitOps, sha256_text, write_json, write_jsonl, write_utf8_lf
+from drill.sandbox_gitlab_mock import LocalGitLabMock
+from drill.sandbox_io import (
+    LocalGitOps,
+    build_host_terminate_cmd_env,
+    sha256_text,
+    write_json,
+    write_jsonl,
+    write_utf8_lf,
+)
 from drill.template_repo.init_template_repo import init_template_git_repo
 
 _SENSITIVE_TERMS_DEFAULT: tuple[str, ...] = ("内部客户名",)
@@ -37,11 +45,17 @@ class SandboxHarness(SandboxExtrasMixin):
         repo_visibility: str = "private",
         repos_config: Mapping[str, Any] | None = None,
         start_time: datetime | None = None,
+        forge_mode: str = "fake",
+        gitlab_host: str = "gitlab.example.local",
     ) -> None:
+        if forge_mode not in {"fake", "gitlab"}:
+            raise ValueError(f"unsupported forge_mode: {forge_mode!r}")
         self.profile = profile
         self.repo = repo
         self.owner = owner
         self.repo_visibility = repo_visibility
+        self.forge_mode = forge_mode
+        self.gitlab_host = gitlab_host
         self._tmpdir = tempfile.TemporaryDirectory(prefix="xxn-drill-sandbox-")
         self.work_root = Path(self._tmpdir.name).resolve()
         self.fake_home = self.work_root / "home"
@@ -75,12 +89,23 @@ class SandboxHarness(SandboxExtrasMixin):
             "repos": [self.repo],
             "patrol": {"bell_reminder_minutes": 15},
         }
+        if forge_mode == "gitlab":
+            self.base_config["forge"] = "gitlab"
+            self.base_config["host"] = gitlab_host
         if repos_config:
             self.base_config["repos_config"] = deepcopy(dict(repos_config))
         write_json(self.config_path, self.base_config)
 
-        self.forge = FakeForge(self.store_path)
-        self.forge.save()
+        self._host_sessions: dict[str, dict[str, Any]] = {}
+        self.gitlab_mock: LocalGitLabMock | None = None
+        if forge_mode == "gitlab":
+            self.forge: Any = None
+            self.gitlab_mock = LocalGitLabMock(
+                repo=self.repo, owner=self.owner, git=self.git, clock=self.clock, host=gitlab_host
+            )
+        else:
+            self.forge = FakeForge(self.store_path)
+            self.forge.save()
 
         self.refs_by_role: dict[str, str] = {}
         self.steps: list[dict[str, Any]] = []
@@ -94,6 +119,7 @@ class SandboxHarness(SandboxExtrasMixin):
         self.gitlab_api_trace: list[dict[str, Any]] = []
         self.gitlab_local_tests: list[dict[str, Any]] = []
         self.sim_user_merges: list[dict[str, Any]] = []
+        self.posix_hook_verified: bool = False
         self._input_seq = 0
         self._sync_host_sessions_file()
 
@@ -131,6 +157,16 @@ class SandboxHarness(SandboxExtrasMixin):
 
     def ensure_baseline_branch(self, role: str) -> str:
         return self.git.ensure_branch(self.baseline_branch(role), "main")
+
+    def make_branch_commits(
+        self,
+        branch: str,
+        *,
+        base_branch: str,
+        files: Mapping[str, str],
+        message: str,
+    ) -> str:
+        return self.git.make_branch_commits(branch, base_branch=base_branch, files=files, message=message)
 
     def make_branch_commit(
         self,
@@ -186,28 +222,59 @@ class SandboxHarness(SandboxExtrasMixin):
     # ------------------------------------------------------------------
 
     def load_store(self) -> dict[str, Any]:
+        if self.gitlab_mock is not None:
+            return self.gitlab_mock.export_store_snapshot(self._host_sessions)
         return json.loads(self.store_path.read_text(encoding="utf-8"))
 
     def save_store(self, data: Mapping[str, Any]) -> None:
+        if self.gitlab_mock is not None:
+            raise RuntimeError("save_store is not supported in real GitLabForge mode")
         write_json(self.store_path, dict(data))
         self.forge.reload()
 
     def set_next_issue_number(self, number: int) -> None:
+        if self.gitlab_mock is not None:
+            self.gitlab_mock.set_next_issue_number(self.repo, number)
+            return
         data = self.load_store()
         repo_obj = data.setdefault("repos", {}).setdefault(self.repo, {"next_issue_number": number, "issues": {}})
         repo_obj["next_issue_number"] = int(number)
         self.save_store(data)
 
+    def inject_out_of_band_tamper(self, role: str, *, add_label: str, ledger_suffix: str) -> None:
+        ref = self.refs_by_role[role]
+        num = ref.rsplit("#", 1)[1]
+        if self.gitlab_mock is not None:
+            self.gitlab_mock.inject_tamper(self.repo, int(num), add_label=add_label, ledger_suffix=ledger_suffix)
+            return
+        data = self.load_store()
+        iss = data["repos"][self.repo]["issues"][num]
+        if add_label not in iss["labels"]:
+            iss["labels"] = sorted([*iss["labels"], add_label])
+        ledger_comment = next(
+            c for c in iss["comments"] if (parse_comment_record(c) or {}).get("kind") == "ledger"
+        )
+        ledger_comment["body"] = ledger_comment["body"] + ledger_suffix
+        ledger_comment["updated_at"] = self.clock.now_iso()
+        self.save_store(data)
+
     def get_issue(self, role: str) -> dict[str, Any]:
+        ref = self.refs_by_role[role]
+        if self.gitlab_mock is not None:
+            num = ref.rsplit("#", 1)[1]
+            return self.load_store()["repos"][self.repo]["issues"][num]
         self.forge.reload()
-        return self.forge.get_issue(self.refs_by_role[role])
+        return self.forge.get_issue(ref)
 
     def sync_host_sessions_file(self) -> None:
         self._sync_host_sessions_file()
 
     def _sync_host_sessions_file(self) -> None:
-        self.forge.reload()
-        sessions_raw = self.forge.data.get("sessions") or {}
+        if self.forge is not None:
+            self.forge.reload()
+            sessions_raw = self.forge.data.get("sessions") or {}
+        else:
+            sessions_raw = self._host_sessions
         payload = {
             "v": 1,
             "trusted": True,
@@ -216,97 +283,6 @@ class SandboxHarness(SandboxExtrasMixin):
             "sessions": deepcopy(sessions_raw),
         }
         write_json(self.host_sessions_path, payload)
-
-    def record_support_sessions_start(self) -> None:
-        for sid, title in (
-            ("support-partner", "Loop·搭档"),
-            ("support-scheduler", "Loop·调度"),
-            ("support-patrol", "Loop·巡检"),
-            ("support-sim-user", "Loop·模拟用户"),
-        ):
-            self.timeline.append(
-                {
-                    "brief_key": None,
-                    "session_id": sid,
-                    "state": "running",
-                    "title": title,
-                    "observed_at": self.clock.now_iso(),
-                }
-            )
-        self.clock.advance(seconds=1)
-
-    def record_support_sessions_exit(self) -> None:
-        for sid, title in (
-            ("support-partner", "Loop·搭档"),
-            ("support-scheduler", "Loop·调度"),
-            ("support-patrol", "Loop·巡检"),
-            ("support-sim-user", "Loop·模拟用户"),
-        ):
-            self.timeline.append(
-                {
-                    "brief_key": None,
-                    "session_id": sid,
-                    "state": "exited",
-                    "exit_reason": "drill_finished",
-                    "title": title,
-                    "observed_at": self.clock.now_iso(),
-                }
-            )
-        self.clock.advance(seconds=1)
-
-    def _record_host_running(self, fq_brief: str, title: str, *, observed_at: str) -> None:
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", fq_brief)
-        entry = {
-            "brief_key": fq_brief,
-            "session_id": f"sess-{slug}",
-            "state": "running",
-            "title": title,
-            "observed_at": observed_at,
-        }
-        self.opened_sessions[fq_brief] = entry
-        self.timeline.append(dict(entry))
-        self.forge.reload()
-        self.forge.set_session(fq_brief, state="running", turns=1, context_pct=10, exit_reason=None)
-        self._sync_host_sessions_file()
-
-    def update_host_session(self, fq_brief: str, *, context_pct: int | None = None, turns: int | None = None) -> None:
-        entry = dict(self.opened_sessions[fq_brief])
-        entry["observed_at"] = self.clock.now_iso()
-        entry["state"] = "running"
-        updates: dict[str, Any] = {"state": "running"}
-        if context_pct is not None:
-            entry["context_pct"] = context_pct
-            updates["context_pct"] = context_pct
-        if turns is not None:
-            entry["turns"] = turns
-            updates["turns"] = turns
-        self.timeline.append(entry)
-        self.forge.reload()
-        self.forge.set_session(fq_brief, **updates)
-        self._sync_host_sessions_file()
-        self.clock.advance(seconds=1)
-
-    def exit_host_session(
-        self,
-        fq_brief: str,
-        *,
-        reason: str = "terminated_by_scheduler",
-        turns: int = 2,
-    ) -> dict[str, Any]:
-        old = self.opened_sessions[fq_brief]
-        entry = {
-            **old,
-            "observed_at": self.clock.now_iso(),
-            "state": "exited",
-            "exit_reason": reason,
-            "turns": turns,
-        }
-        self.timeline.append(entry)
-        self.forge.reload()
-        self.forge.set_session(fq_brief, state="exited", exit_reason=reason, turns=turns)
-        self._sync_host_sessions_file()
-        self.clock.advance(seconds=1)
-        return entry
 
     # ------------------------------------------------------------------
     # Core CLI execution and frame recording
@@ -366,33 +342,57 @@ class SandboxHarness(SandboxExtrasMixin):
         self._sync_host_sessions_file()
         started_at = self.clock.now_iso()
         pre_store = self.load_store()
-        pre_refs = self.refs_snapshot()
         pre_wl = self._write_log_line_count()
         eff_cfg = self._effective_config()
 
-        cli_argv = ["--store", str(self.store_path), "--config", str(self.config_path), *sub_argv]
-        env_merged = {"XXN_LOOP_HOST_SESSIONS": str(self.host_sessions_path)}
+        if self.gitlab_mock is not None:
+            cli_argv = ["--forge", "gitlab", "--config", str(self.config_path), *sub_argv]
+            env_merged = {
+                "XXN_LOOP_HOST_SESSIONS": str(self.host_sessions_path),
+                "XXN_LOOP_HOST_TERMINATE_CMD": build_host_terminate_cmd_env(),
+            }
+        else:
+            cli_argv = ["--store", str(self.store_path), "--config", str(self.config_path), *sub_argv]
+            env_merged = {"XXN_LOOP_HOST_SESSIONS": str(self.host_sessions_path)}
         if extra_env:
             env_merged.update(extra_env)
 
-        rc, stdout, stderr = run_cli_isolated(
-            cli_argv,
-            cwd=cwd,
-            loop_home=self.loop_home,
-            fake_home=self.fake_home,
-            clock=self.clock,
-            extra_env=env_merged,
-        )
+        if self.gitlab_mock is not None:
+            with self.gitlab_mock.patched():
+                rc, stdout, stderr = run_cli_isolated(
+                    cli_argv,
+                    cwd=cwd,
+                    loop_home=self.loop_home,
+                    fake_home=self.fake_home,
+                    clock=self.clock,
+                    extra_env=env_merged,
+                )
+        else:
+            rc, stdout, stderr = run_cli_isolated(
+                cli_argv,
+                cwd=cwd,
+                loop_home=self.loop_home,
+                fake_home=self.fake_home,
+                clock=self.clock,
+                extra_env=env_merged,
+            )
         if expect_rc is not None and rc != expect_rc:
             raise RuntimeError(
                 f"loop {' '.join(sub_argv)} exited rc={rc} (expected {expect_rc})\nSTDOUT: {stdout}\nSTDERR: {stderr}"
             )
 
         commit_parents: dict[str, list[str]] | None = None
+        if self.gitlab_mock is not None:
+            recent = self.gitlab_mock.pop_recent_merge_parents()
+            if recent:
+                commit_parents = recent
         if post_hook is not None:
-            commit_parents = post_hook(rc, stdout, stderr)
+            hook_parents = post_hook(rc, stdout, stderr)
+            if hook_parents:
+                commit_parents = {**(commit_parents or {}), **hook_parents}
 
-        self.forge.reload()
+        if self.forge is not None:
+            self.forge.reload()
         post_store = self.load_store()
         post_refs = self.refs_snapshot()
         post_wl = self._write_log_line_count()
@@ -428,7 +428,6 @@ class SandboxHarness(SandboxExtrasMixin):
             "log_delta": post_wl - pre_wl,
             "disk_intents": self._load_disk_intents(),
             "written_records": written_records,
-            "pre_refs_snapshot": pre_refs,
             "refs_snapshot": post_refs,
             "pre_store_snapshot": pre_store,
             "post_store_snapshot": post_store,
@@ -600,13 +599,32 @@ class SandboxHarness(SandboxExtrasMixin):
         *,
         pr_id: str,
         branch: str,
-        rel_path: str,
-        content: str,
         commit_msg: str,
+        rel_path: str | None = None,
+        content: str | None = None,
+        files: Mapping[str, str] | None = None,
         pipelines: list[Any] | None = None,
     ) -> dict[str, Any]:
         base = self.ensure_baseline_branch(role)
-        head = self.make_branch_commit(branch, base_branch=base, rel_path=rel_path, content=content, message=commit_msg)
+        commit_files: dict[str, str] = dict(files) if files is not None else {}
+        if rel_path is not None and content is not None:
+            commit_files[rel_path] = content
+        if not commit_files:
+            raise ValueError("open_pr_for_unit requires `files` or (`rel_path`, `content`)")
+        head = self.make_branch_commits(branch, base_branch=base, files=commit_files, message=commit_msg)
+        if self.gitlab_mock is not None:
+            mr_iid = int(pr_id.rsplit("!", 1)[1])
+            self.gitlab_mock.seed_mr(
+                self.repo,
+                issue_ref=self.refs_by_role[role],
+                ua_key=ua_key,
+                iid=mr_iid,
+                head_sha=head,
+                source_branch=branch,
+                target_branch=base,
+                title=commit_msg,
+            )
+            return dict(self.gitlab_mock.get_mr_snapshot(self.repo, mr_iid) or {})
         self.forge.reload()
         self.forge.set_pr(
             self.refs_by_role[role],
@@ -636,10 +654,22 @@ class SandboxHarness(SandboxExtrasMixin):
         branch: str,
         pipelines: list[Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if self.gitlab_mock is not None:
+            frame = self.run_step(["merge", "--action", action_key], cwd=self.role_cwd("调度"))
+            out = json.loads(frame["stdout"])
+            mr_iid = int(str(out["pr"]).rsplit("!", 1)[1])
+            snap = self.gitlab_mock.get_mr_snapshot(self.repo, mr_iid) or {}
+            merge_info = {
+                "pr": str(snap.get("pr") or out["pr"]),
+                "head": str(snap.get("head") or out["head"]),
+                "merge_commit_sha": str(snap.get("merge_commit_sha") or ""),
+                "parents": list(snap.get("parents") or []),
+            }
+            return frame, merge_info
         base = self.ensure_baseline_branch(role)
         ref = self.refs_by_role[role]
         num = ref.rsplit("#", 1)[1]
-        merge_info: dict[str, Any] = {}
+        merge_info = {}
 
         def _after_merge(rc: int, stdout: str, _stderr: str) -> dict[str, list[str]] | None:
             if rc != 0:
