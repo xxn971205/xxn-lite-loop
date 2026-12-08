@@ -493,6 +493,79 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "retro", bad_sub], 0, role)
                     self.assertFalse(ok_bad, f"unknown retro subcommand {bad_sub!r} must be denied for role={role!r}")
 
+    def test_follow_three_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
+        parser = loop.build_parser()
+        top_sub_action = next(
+            a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict) and "follow" in a.choices
+        )
+        follow_parser = top_sub_action.choices["follow"]
+        self.assertFalse(follow_parser.allow_abbrev, "`loop follow` parser must disable flag abbreviation")
+        follow_sub_action = next(a for a in follow_parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
+        expected_actions = {"cursor", "check-reply", "send"}
+        self.assertEqual(set(follow_sub_action.choices.keys()), expected_actions)
+        for act_name, sub_p in follow_sub_action.choices.items():
+            self.assertFalse(sub_p.allow_abbrev, f"`loop follow {act_name}` parser must disable flag abbreviation")
+
+        all_roles: tuple[str | None, ...] = (*ALL_GUARD_ROLES, None)
+        global_prefixes: tuple[list[str], ...] = (
+            [],
+            ["--forge", "fake"],
+            ["--forge=fake"],
+            ["--store", "s.json", "--config", "c.json"],
+        )
+        for role in all_roles:
+            for prefix in global_prefixes:
+                for ro_cmd in (
+                    ["follow"],
+                    ["follow", "-h"],
+                    ["follow", "--help"],
+                    ["follow", "cursor", "--issue", "o/r#1", "--json"],
+                    ["follow", "check-reply", "--issue", "o/r#1", "--file", "r.md", "--json"],
+                    ["follow", "check-reply", "--issue", "o/r#1", "--group", "G1", "--file", "r.md", "--json"],
+                ):
+                    ok, reason, _ = guard._evaluate_loop_cli([*prefix, *ro_cmd], 0, role)
+                    self.assertTrue(ok, f"expected allow for role={role!r} cmd={prefix + ro_cmd}: {reason}")
+
+                for cache_cmd in (
+                    ["follow", "cursor", "--issue", "o/r#1", "--save-poll-cursor", "c1"],
+                    ["follow", "cursor", "--issue", "o/r#1", "--save-poll-cursor=c1"],
+                ):
+                    ok_c, reason_c, _ = guard._evaluate_loop_cli([*prefix, *cache_cmd], 0, role)
+                    self.assertEqual(
+                        ok_c,
+                        role in {"跟进", "搭档"},
+                        f"unexpected guard decision for role={role!r} cmd={prefix + cache_cmd}: {reason_c}",
+                    )
+
+                ok_send, reason_send, _ = guard._evaluate_loop_cli(
+                    [
+                        *prefix,
+                        "follow",
+                        "send",
+                        "--issue",
+                        "o/r#1",
+                        "--group",
+                        "G1",
+                        "--file",
+                        "r.md",
+                        "--scenario",
+                        "normal",
+                        "--expected-sha256",
+                        "a" * 64,
+                    ],
+                    0,
+                    role,
+                )
+                self.assertEqual(
+                    ok_send,
+                    role in {"跟进", "搭档"},
+                    f"unexpected guard decision for role={role!r} follow send (prefix={prefix}): {reason_send}",
+                )
+
+                for bad_sub in ("unknown", "snd", "--save-poll-cursor"):
+                    ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "follow", bad_sub], 0, role)
+                    self.assertFalse(ok_bad, f"unknown follow subcommand {bad_sub!r} must be denied for role={role!r}")
+
     def test_every_parser_subcommand_dispatches_to_its_own_handler(self) -> None:
         parser_subcmds = _extract_parser_subcommands()
         self.assertEqual(

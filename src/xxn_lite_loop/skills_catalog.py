@@ -121,7 +121,7 @@ _UNBUNDLED_UPSTREAM_SKILL_RE = re.compile(
 _BACKTICK_SLUG_RE = re.compile(r"`([a-z][a-z0-9-]*)`")
 _METHOD_NON_SKILL_TOKENS: frozenset[str] = frozenset({
     "close", "confirm", "defect-triage", "design", "docker", "fixes", "follow",
-    "group", "loop", "need-confirm", "normal", "plan", "podman", "problems",
+    "group", "lark-cli", "loop", "need-confirm", "normal", "plan", "podman", "problems",
     "recommendation", "refs", "reviews", "stopped", "void",
 })
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")

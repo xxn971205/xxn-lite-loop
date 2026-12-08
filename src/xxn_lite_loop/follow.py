@@ -17,12 +17,20 @@ import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
+from .follow_send import (
+    FOLLOW_PRECHECK_CACHE_FILENAME,
+    FOLLOW_SEND_LOG_FILENAME,
+    GROUP_ALIASES_FILENAME,
+    cmd_follow_send,
+    handle_follow_check_reply,
+    resolve_group_chat_id,
+)
+from .follow_state import _canonical_issue_key, _now_utc_iso
 from .paths import (
     active_loop_home,
     classify_loop_workdir,
@@ -31,15 +39,20 @@ from .paths import (
 
 __all__ = [
     "FOLLOW_POLL_CACHE_FILENAME",
+    "FOLLOW_PRECHECK_CACHE_FILENAME",
+    "FOLLOW_SEND_LOG_FILENAME",
+    "GROUP_ALIASES_FILENAME",
     "SCENARIO_FALLBACK_PHRASES",
     "check_follow_reply",
     "cmd_follow",
+    "cmd_follow_send",
     "compute_follow_cursor_state",
     "deterministic_follow_key",
     "find_voided_follow_commitment_dedup",
     "format_high_priority_bell_text",
     "load_follow_poll_cache",
     "resolve_follow_brief_context",
+    "resolve_group_chat_id",
     "save_follow_poll_cursor",
     "validate_follow_record",
 ]
@@ -98,22 +111,11 @@ _LOOP_V1_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
 
 _MAX_SHORT_FENCE_NONEMPTY_LINES = 6
 _MAX_SHORT_FENCE_CHARS = 400
+_FALLBACK_EDGE_CHARS = " \t\r\n：:，,。.;；-—|"
 
 
 def _sig(text: str, length: int) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:length]
-
-
-def _now_utc_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def _canonical_issue_key(issue_ref: str) -> str:
-    raw = str(issue_ref or "").strip()
-    if "#" not in raw:
-        return raw
-    repo, num = raw.rsplit("#", 1)
-    return f"{repo.strip().strip('/').lower()}#{num.strip()}"
 
 
 def _normalize_scalar_token(val: Any, field_name: str) -> str | None:
@@ -762,7 +764,7 @@ def check_follow_reply(
     if scenario not in VALID_REPLY_SCENARIOS:
         raise ValidationError(f"非法的回复场景 scenario={scenario!r}，允许值：{sorted(VALID_REPLY_SCENARIOS)}")
 
-    text = (reply_text or "").lstrip("\ufeff").strip()
+    text = (reply_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
     errors: list[str] = []
     expected_prefix = f"【{issue_title.strip()}】"
 
@@ -783,9 +785,19 @@ def check_follow_reply(
 
     required_phrase = SCENARIO_FALLBACK_PHRASES.get(scenario)
     has_scenario_fallback = True
-    if required_phrase is not None and required_phrase not in text:
-        has_scenario_fallback = False
-        errors.append(f"场景 {scenario!r} 必须包含规定兜底话术：「{required_phrase}」")
+    if required_phrase is not None:
+        if required_phrase not in text:
+            has_scenario_fallback = False
+            errors.append(f"场景 {scenario!r} 必须包含规定兜底话术：「{required_phrase}」")
+        else:
+            body = text[len(expected_prefix) :] if has_prefix else text
+            body = _DATE_AND_MERIDIEM_RE.sub("", body, count=1).lstrip(_FALLBACK_EDGE_CHARS)
+            if not (body.startswith(required_phrase) and body[len(required_phrase) :].strip(_FALLBACK_EDGE_CHARS) == ""):
+                has_scenario_fallback = False
+                errors.append(
+                    f"场景 {scenario!r} 禁止在兜底话术前后夹带额外内容或未确认承诺，"
+                    f"剥离前缀与日期上下午后正文必须严格等于：「{required_phrase}」"
+                )
 
     return {
         "ok": not errors,
@@ -819,8 +831,9 @@ def cmd_follow(
     file_lock_fn: Callable[[Path], AbstractContextManager[Path]],
     write_log: Any | None = None,
     fold_issue_fn: Callable[..., Any] | None = None,
+    transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> int:
-    """5.6 `loop follow` CLI handler (`cursor` and `check-reply`)."""
+    """5.6 `loop follow` CLI handler (`cursor`, `check-reply`, `send`)."""
     action = getattr(args, "follow_action", None)
     issue_ref = str(getattr(args, "issue", "") or "").strip()
     if not issue_ref:
@@ -831,25 +844,31 @@ def cmd_follow(
     canonical_ref = str(issue.get("ref") or issue_ref)
 
     if action == "check-reply":
-        reply_path = Path(args.file)
-        reply_text = reply_path.read_text(encoding="utf-8")
-        scenario = str(getattr(args, "scenario", "normal") or "normal")
-        report = check_follow_reply(
-            reply_text,
-            issue_title=str(issue.get("title") or ""),
-            issue_ref=canonical_ref,
-            scenario=scenario,
+        return handle_follow_check_reply(
+            args,
+            forge,
+            config,
+            issue=issue,
+            canonical_ref=canonical_ref,
+            file_lock_fn=file_lock_fn,
+            check_reply_fn=check_follow_reply,
+            write_log=write_log,
+            fold_issue_fn=fold_issue_fn,
         )
-        if getattr(args, "json", False):
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-        else:
-            if report["ok"]:
-                print(f"OK: {canonical_ref} 回复格式预检通过（scenario={scenario}）")
-            else:
-                print(f"FAIL: {canonical_ref} 回复格式预检未通过（scenario={scenario}）：")
-                for err in report["errors"]:
-                    print(f"  - {err}")
-        return 0 if report["ok"] else 1
+
+    if action == "send":
+        return cmd_follow_send(
+            args,
+            forge,
+            config,
+            issue=issue,
+            canonical_ref=canonical_ref,
+            file_lock_fn=file_lock_fn,
+            fold_issue_fn=fold_issue_fn,
+            check_reply_fn=check_follow_reply,
+            write_log=write_log,
+            transport_fn=transport_fn,
+        )
 
     if action == "cursor":
         if fold_issue_fn is None:
