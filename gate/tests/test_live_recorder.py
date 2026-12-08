@@ -315,7 +315,7 @@ class LiveRecorderTests(unittest.TestCase):
                 "    out = {'iid': 10, 'state': 'merged', 'sha': '" + _HEAD_SHA + "', 'merge_commit_sha': '" + _MERGE_SHA + "', 'target_branch': 'loop/grp+repo-43-main'}\n"
                 "else:\n"
                 "    out = {}\n"
-                "sys.stdout.write('HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n' + json.dumps(out, ensure_ascii=False))\n",
+                "sys.stdout.buffer.write(('HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n' + json.dumps(out, ensure_ascii=False)).encode('utf-8'))\n",
             )
             with GlabTraceShim(trace_file, real_glab=str(fake_glab)) as shim:
                 assert shim.shim_dir is not None
