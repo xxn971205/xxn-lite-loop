@@ -223,18 +223,15 @@ def intent_body_mutated(intent: dict[str, Any] | None, issue: dict[str, Any]) ->
         return False
     if intent.get("body_updated") is True:
         return True
-    target_sha = intent.get("target_body_sha256")
-    old_sha = intent.get("expected_old_body_sha256")
-    body = issue.get("body")
-    return bool(
-        isinstance(target_sha, str)
-        and target_sha
-        and isinstance(old_sha, str)
-        and old_sha
-        and target_sha != old_sha
-        and not issue_body_matches_sha256(body, old_sha)
-        and issue_body_matches_sha256(body, target_sha)
-    )
+    body = str(issue.get("body") or "")
+    target_sha, old_sha = intent.get("target_body_sha256"), intent.get("expected_old_body_sha256")
+    if isinstance(target_sha, str) and target_sha and isinstance(old_sha, str) and old_sha and target_sha != old_sha:
+        if not issue_body_matches_sha256(body, old_sha) and issue_body_matches_sha256(body, target_sha):
+            return True
+    target_raw, old_raw = intent.get("target_body_raw_sha256"), intent.get("expected_old_body_raw_sha256")
+    if isinstance(target_raw, str) and target_raw and isinstance(old_raw, str) and old_raw and target_raw != old_raw:
+        return content_digest(body) == target_raw
+    return False
 
 
 def verify_intent_body_integrity(

@@ -6,11 +6,17 @@ import hashlib
 from typing import Any
 
 __all__ = [
+    "LEGACY_MAX_TRAILING_LF",
     "canonicalize_issue_body",
     "issue_body_matches_hash",
     "issue_body_matches_sha256",
     "issue_body_sha256",
 ]
+
+# Bounded compatibility window for pre-hotfix records hashed with trailing LF bytes
+# that were subsequently stripped by platforms such as GitLab 14.0.12. New writes
+# always hash `canonicalize_issue_body(text)` directly (arbitrary trailing LF/CRLF).
+LEGACY_MAX_TRAILING_LF = 4
 
 
 def canonicalize_issue_body(text: str | None) -> str:
@@ -19,7 +25,7 @@ def canonicalize_issue_body(text: str | None) -> str:
     Platforms such as GitLab 14.0.12 silently strip trailing newlines on
     `PUT /issues/:iid` and web editors may normalize line endings. Non-trailing
     content (including trailing spaces/tabs, leading newlines, and interior blank
-    lines) is preserved verbatim so real edits always change the digest.
+    lines) is preserved verbatim so real edits always change the canonical text.
     """
     return str(text or "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
@@ -32,16 +38,18 @@ def issue_body_sha256(text: str | None) -> str:
 def _issue_body_digest_candidates(text: str | None) -> tuple[str, ...]:
     """Return deduplicated 64-char SHA-256 digests accepted for `text`.
 
-    Accepts canonical (no trailing LF), legacy POSIX single trailing LF (e.g.
-    pre-hotfix records whose trailing `\\n` was stripped by GitLab 14.0.12), and
-    exact raw bytes (legacy records preserved verbatim). Every variant has the
-    exact same `canonicalize_issue_body` output, so any non-trailing-newline edit
-    is still rejected 100%.
+    Accepts canonical text (0 trailing LF), bounded legacy trailing-LF variants
+    (`1..LEGACY_MAX_TRAILING_LF` trailing `\\n` bytes for pre-hotfix records whose
+    trailing newlines were stripped on GitLab 14.0.12), and exact raw bytes. Every
+    accepted variant shares the identical `canonicalize_issue_body` output, so any
+    non-trailing-newline edit yields a distinct canonical text and fails matching
+    (12-char design hashes remain 48-bit truncated SHA-256 prefixes).
     """
     raw = str(text or "")
     canonical = canonicalize_issue_body(raw)
+    variants = [canonical, *(f"{canonical}{'\n' * n}" for n in range(1, LEGACY_MAX_TRAILING_LF + 1)), raw]
     seen: list[str] = []
-    for variant in (canonical, f"{canonical}\n", raw):
+    for variant in variants:
         digest = hashlib.sha256(variant.encode("utf-8")).hexdigest()
         if digest not in seen:
             seen.append(digest)

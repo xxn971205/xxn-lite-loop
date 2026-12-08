@@ -9,7 +9,7 @@ import os
 import shlex
 from typing import Any, NoReturn
 
-from .body_hash import issue_body_sha256
+from .body_hash import issue_body_matches_sha256
 from .design_convert import write_companion_file
 from .engine import fold_issue
 from .forge import ForgeAuthorMismatchError, ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso, parse_fq_key
@@ -19,6 +19,7 @@ from .receipt_bundle import (
     _PlannedBundle,
     _build_new_intent,
     _build_planned_bundle,
+    _build_planned_bundle_for_existing_intent,
     _collect_unit_attempt_comments,
     _compute_bundle_digest,
     _validate_existing_intent_and_partials,
@@ -180,7 +181,8 @@ def cmd_receipt(
                 pre_issue = {**issue, "comments": [c for c in issue.get("comments", []) if isinstance(c.get("id"), int) and c["id"] <= pre_max]}
                 pre_folded = fold_issue(pre_issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
                 was_late = bool(existing_intent.get("is_late")) or bool((parse_comment_record(logged_rc) or {}).get("late") is True)
-                cleanup_bundle = _build_planned_bundle(
+                cleanup_bundle = _build_planned_bundle_for_existing_intent(
+                    existing_intent,
                     args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=pre_folded,
                     brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=was_late, validate_live=False,
                     render_title=existing_intent.get("issue_title") or str(issue.get("title") or ""),
@@ -223,7 +225,8 @@ def cmd_receipt(
             own_cids = {int(c["id"]) for c, _ in [*existing_partials, *existing_receipts]}
             base_folded = fold_issue(issue, owner, exclude_comment_ids=(own_cids | verified_dups | untrusted_voids) or None)
             frozen_title = str(existing_intent.get("issue_title") or issue.get("title") or "")
-            planned = _build_planned_bundle(
+            planned = _build_planned_bundle_for_existing_intent(
+                existing_intent,
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
                 brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=bool(existing_intent.get("is_late")),
                 validate_live=not bool(existing_receipts), render_title=frozen_title,
@@ -268,7 +271,10 @@ def cmd_receipt(
                     existing_intent.update({
                         "bundle_digest": planned.bundle_digest,
                         "raw_input_sha256": planned.raw_input_sha256,
+                        "expected_old_body_sha256": planned.expected_old_body_sha256,
                         "target_body_sha256": planned.target_body_sha256,
+                        "expected_old_body_raw_sha256": planned.expected_old_body_raw_sha256,
+                        "target_body_raw_sha256": planned.target_body_raw_sha256,
                         "design_short_hash": planned.design_short_hash,
                         "planned_keys": list(planned.planned_keys),
                         "planned_semantic_hashes": dict(planned.planned_semantic_hashes),
@@ -499,7 +505,8 @@ def cmd_receipt(
                 )
                 planned = late_planned
                 intent.update({
-                    "bundle_digest": late_planned.bundle_digest, "target_body_sha256": None, "design_short_hash": None,
+                    "bundle_digest": late_planned.bundle_digest, "target_body_sha256": None,
+                    "target_body_raw_sha256": None, "design_short_hash": None,
                     "planned_keys": list(late_planned.planned_keys), "planned_semantic_hashes": dict(late_planned.planned_semantic_hashes),
                     "items": {k: {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None} for k in late_planned.planned_keys},
                     "is_late": True,
@@ -513,8 +520,8 @@ def cmd_receipt(
 
         if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
             already_on_platform = (
-                bool(intent.get("body_updated"))
-                or (was_resumed and issue_body_sha256(issue.get("body")) == planned.target_body_sha256)
+                intent.get("body_updated") is True
+                or (was_resumed and issue_body_matches_sha256(issue.get("body"), planned.target_body_sha256))
                 or str(issue.get("body") or "") == planned.design_content
             )
             if not already_on_platform:

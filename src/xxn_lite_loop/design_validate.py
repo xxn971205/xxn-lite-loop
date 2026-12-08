@@ -12,8 +12,6 @@ from typing import Any
 from .body_hash import (
     canonicalize_issue_body,
     issue_body_matches_hash,
-    issue_body_matches_sha256,
-    issue_body_sha256,
 )
 
 

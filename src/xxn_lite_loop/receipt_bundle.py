@@ -11,6 +11,7 @@ from typing import Any
 
 from .body_hash import issue_body_sha256
 from .design_convert import expected_repos_for_issue, prepare_design_submission
+from .design_validate import compute_design_hashes
 from .engine import evaluate_reviews_against_limit, is_merge_unit, review_limit_exceeded
 from .forge import now_iso
 from .receipt_intent import verify_intent_body_integrity, verify_intent_bound_items
@@ -34,6 +35,8 @@ class _PlannedBundle:
     design_short_hash: str | None
     expected_old_body_sha256: str
     target_body_sha256: str | None
+    expected_old_body_raw_sha256: str
+    target_body_raw_sha256: str | None
     planned_keys: list[str]
     planned_semantic_hashes: dict[str, str]
     bundle_digest: str
@@ -94,6 +97,7 @@ def _build_planned_bundle(
     is_late: bool,
     validate_live: bool = True,
     render_title: str | None = None,
+    legacy_raw_body_hash: bool = False,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -154,7 +158,18 @@ def _build_planned_bundle(
             cwd=cwd,
         )
         design_content = prep.content
-        full_hash, d_hash, t_hash = prep.full_hash, prep.design_hash, prep.te_hash
+        if legacy_raw_body_hash:
+            raw_full = _sha256_text(design_content)[:12]
+            prev_d = base_folded.design
+            if prev_d is not None and raw_full == prev_d.get("hash"):
+                full_hash = raw_full
+                d_hash = str(prev_d.get("design_hash") or prep.design_hash)
+                t_hash = str(prev_d.get("te_hash") or prep.te_hash)
+            else:
+                _, d_hash, t_hash = compute_design_hashes(design_content)
+                full_hash = raw_full
+        else:
+            full_hash, d_hash, t_hash = prep.full_hash, prep.design_hash, prep.te_hash
         design_short_hash = full_hash
         missing = list(prep.report.missing)
         companion_doc = prep.companion_doc
@@ -280,8 +295,14 @@ def _build_planned_bundle(
             raise ValidationError(f"无法计算记录 {rec_obj['key']!r} 的语义哈希")
         planned_sem_hashes[rec_obj["key"]] = sh
 
-    expected_old_body_sha256 = issue_body_sha256(issue.get("body"))
-    target_body_sha256 = issue_body_sha256(design_content) if (design_content is not None and not is_late) else None
+    expected_old_body_raw_sha256 = _sha256_text(str(issue.get("body") or ""))
+    target_body_raw_sha256 = _sha256_text(design_content) if (design_content is not None and not is_late) else None
+    if legacy_raw_body_hash:
+        expected_old_body_sha256 = expected_old_body_raw_sha256
+        target_body_sha256 = target_body_raw_sha256
+    else:
+        expected_old_body_sha256 = issue_body_sha256(issue.get("body"))
+        target_body_sha256 = issue_body_sha256(design_content) if (design_content is not None and not is_late) else None
     bundle_digest = _compute_bundle_digest(comments=comments, target_body_sha256=target_body_sha256, extra_refs=extra_refs, is_late=is_late)
     raw_input_sha256 = _sha256_text(
         json.dumps(
@@ -303,6 +324,8 @@ def _build_planned_bundle(
         design_short_hash=None if is_late else design_short_hash,
         expected_old_body_sha256=expected_old_body_sha256,
         target_body_sha256=target_body_sha256,
+        expected_old_body_raw_sha256=expected_old_body_raw_sha256,
+        target_body_raw_sha256=target_body_raw_sha256,
         planned_keys=planned_keys,
         planned_semantic_hashes=planned_sem_hashes,
         bundle_digest=bundle_digest,
@@ -312,6 +335,22 @@ def _build_planned_bundle(
         companion_doc=None if is_late else companion_doc,
         oversized_split=None if is_late else oversized_split,
     )
+
+
+def _build_planned_bundle_for_existing_intent(existing_intent: dict[str, Any], **kwargs: Any) -> _PlannedBundle:
+    """Build planned bundle for an existing intent, falling back to pre-hotfix raw body hashing only when
+    the legacy bundle_digest matches verbatim (preserves cross-version resume and cleanup verification)."""
+    planned = _build_planned_bundle(**kwargs)
+    if (
+        planned.bundle_digest != existing_intent.get("bundle_digest")
+        and planned.design_content is not None
+        and isinstance(existing_intent.get("target_body_sha256"), str)
+        and existing_intent["target_body_sha256"]
+    ):
+        legacy_planned = _build_planned_bundle(**kwargs, legacy_raw_body_hash=True)
+        if legacy_planned.bundle_digest == existing_intent.get("bundle_digest"):
+            return legacy_planned
+    return planned
 
 
 def _validate_existing_intent_and_partials(
@@ -373,6 +412,7 @@ def _build_new_intent(
         "by": role, "workdir": workdir, "bundle_digest": planned.bundle_digest, "raw_input_sha256": planned.raw_input_sha256,
         "pre_write_max_comment_id": pre_max,
         "expected_old_body_sha256": planned.expected_old_body_sha256, "target_body_sha256": planned.target_body_sha256,
+        "expected_old_body_raw_sha256": planned.expected_old_body_raw_sha256, "target_body_raw_sha256": planned.target_body_raw_sha256,
         "design_short_hash": planned.design_short_hash, "body_updated": False, "planned_keys": list(planned.planned_keys),
         "planned_semantic_hashes": dict(planned.planned_semantic_hashes),
         "items": {k: {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None} for k in planned.planned_keys},

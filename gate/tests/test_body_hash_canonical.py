@@ -21,16 +21,21 @@ if str(SRC_DIR) not in sys.path:
 
 from xxn_lite_loop import loop as loop_cli  # noqa: E402
 from xxn_lite_loop import store as store_mod  # noqa: E402
-from xxn_lite_loop.design_doc import (  # noqa: E402
+from xxn_lite_loop.body_hash import (  # noqa: E402
+    LEGACY_MAX_TRAILING_LF,
     canonicalize_issue_body,
-    compute_design_hashes,
     issue_body_matches_hash,
     issue_body_matches_sha256,
     issue_body_sha256,
+)
+from xxn_lite_loop.design_validate import (  # noqa: E402
+    compute_design_hashes,
     resolve_design_hashes,
 )
-from xxn_lite_loop.engine import default_workdir, fold_issue  # noqa: E402
+from xxn_lite_loop.engine import default_baseline_branch, default_work_branch, default_workdir, fold_issue  # noqa: E402
+from xxn_lite_loop.forge import ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.ledger_sync import build_expected_ledger_view  # noqa: E402
+from xxn_lite_loop.receipt_bundle import _compute_bundle_digest  # noqa: E402
 from xxn_lite_loop.receipt_intent import (  # noqa: E402
     ReceiptIntentStore,
     intent_body_mutated,
@@ -39,7 +44,7 @@ from xxn_lite_loop.receipt_intent import (  # noqa: E402
 from xxn_lite_loop.reconcile import reconcile_issue  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore, comment_semantic_hash  # noqa: E402
 
 OWNER = "alice"
 REPO = "org/app"
@@ -105,11 +110,12 @@ class TestIssueBodyCanonicalization(unittest.TestCase):
             self.assertTrue(issue_body_matches_sha256(v, expected_sha))
             self.assertTrue(issue_body_matches_hash(v, expected_hashes[0]))
 
-        # Legacy POSIX single-trailing-LF digest still matches stripped / CRLF variants
-        legacy_sha = hashlib.sha256((base_no_nl + "\n").encode("utf-8")).hexdigest()
-        for v in variants:
-            self.assertTrue(issue_body_matches_sha256(v, legacy_sha))
-            self.assertTrue(issue_body_matches_hash(v, legacy_sha[:12]))
+        # Legacy trailing-LF digests (1..LEGACY_MAX_TRAILING_LF) still match stripped / CRLF variants
+        for n_lf in range(1, LEGACY_MAX_TRAILING_LF + 1):
+            legacy_sha = hashlib.sha256((base_no_nl + ("\n" * n_lf)).encode("utf-8")).hexdigest()
+            for v in variants:
+                self.assertTrue(issue_body_matches_sha256(v, legacy_sha))
+                self.assertTrue(issue_body_matches_hash(v, legacy_sha[:12]))
 
     def test_real_tampering_always_changes_digest_and_fails_match(self) -> None:
         base_no_nl = VALID_DESIGN_POSIX.rstrip("\n")
@@ -431,6 +437,265 @@ class TestGitLab14BodyHashEndToEnd(unittest.TestCase):
             "design_short_hash": issue_body_sha256(old_body)[:12],
         }
         self.assertFalse(intent_body_mutated(trailing_only_intent, {"body": old_body}))
+
+    def _seed_stage1_for_receipt(self, title: str, initial_body: str) -> tuple[str, Path, Path, Path, str]:
+        ref = self._seed_intake_issue(title, body=initial_body)
+        plan_rec = {
+            "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+            "version": 1, "tier": "定型", "stages": [
+                {"id": "1", "name": "需求整理", "task": "整理需求并出设计", "done_when": ["C1"]},
+                {"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]},
+            ],
+            "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "retro": False,
+            "at": "2026-04-01T00:01:00Z",
+        }
+        c_plan = self.forge.add_comment(ref, render_record_comment(title, plan_rec, "规划"), author=OWNER)
+        self.wl.append(ref, c_plan, plan_rec)
+        run_rec = {
+            "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+            "state": "on", "at": "2026-04-01T00:02:00Z",
+        }
+        c_run = self.forge.add_comment(ref, render_record_comment(title, run_rec, "开工"), author=OWNER)
+        self.wl.append(ref, c_run, run_rec)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+            wd_str = default_workdir(self.forge.get_issue(ref), "1", 1)
+        assert isinstance(wd_str, str)
+        work_dir = Path(wd_str)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        brief_rec = {
+            "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1,
+            "refs": [], "title": f"{title}·需求整理", "session": "阶段",
+            "workdir": str(work_dir), "done_when": ["C1"], "at": "2026-04-01T00:03:00Z",
+        }
+        c_brief = self.forge.add_comment(ref, render_record_comment(title, brief_rec, "简报"), author=OWNER)
+        self.wl.append(ref, c_brief, brief_rec)
+        design_file = work_dir / "design.md"
+        design_file.write_text(VALID_DESIGN_POSIX, encoding="utf-8")
+        rcpt_file = work_dir / "receipt.md"
+        rcpt_file.write_text(
+            "---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n阶段 1 完成\n",
+            encoding="utf-8",
+        )
+        return ref, work_dir, design_file, rcpt_file, f"{ref}:brief:1#1"
+
+    def test_r1_b1_cross_version_legacy_inflight_receipt_resume_and_cleanup(self) -> None:
+        """R1 B1: A pre-hotfix in-flight receipt intent (hashed with raw trailing LF) resumes and cleans up cleanly."""
+        for label, forge_cls, stored_body in (
+            ("gitlab14_stripped", GitLab14StripForge, VALID_DESIGN_POSIX.rstrip("\n")),
+            ("github_preserved_lf", FakeForge, VALID_DESIGN_POSIX),
+        ):
+            with self.subTest(platform=label):
+                title = f"LegacyResume-{label}"
+                ref, work_dir, design_file, rcpt_file, fq_brief = self._seed_stage1_for_receipt(title, "# 旧草稿\n")
+                iss_before = self.forge.get_issue(ref)
+                pre_max = max(int(c["id"]) for c in iss_before["comments"])
+
+                # Build exact pre-hotfix intent (raw SHA-256 with trailing LF)
+                raw_old_sha = hashlib.sha256("# 旧草稿\n".encode("utf-8")).hexdigest()
+                raw_target_sha = hashlib.sha256(VALID_DESIGN_POSIX.encode("utf-8")).hexdigest()
+                _, d_h, t_h = compute_design_hashes(VALID_DESIGN_POSIX)
+                legacy_short = raw_target_sha[:12]
+                legacy_design_rec = {
+                    "v": 1, "kind": "design", "by": "阶段", "at": "2026-04-01T00:04:00Z",
+                    "key": "design:v1", "stage": "1", "attempt": 1, "refs": ["brief:1#1"],
+                    "version": 1, "hash": legacy_short, "design_hash": d_h, "te_hash": t_h,
+                    "origin": str(design_file), "missing": [],
+                }
+                legacy_design_msg = f"随阶段 1 回执更新设计文档 v1（hash={legacy_short}，missing=[]）"
+                legacy_rcpt_rec = {
+                    "v": 1, "kind": "receipt", "by": "阶段", "at": "2026-04-01T00:04:00Z",
+                    "key": "receipt:1#1", "stage": "1", "attempt": 1, "refs": ["brief:1#1", "design:v1"],
+                    "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                }
+                legacy_comments = [(legacy_design_rec, legacy_design_msg), (legacy_rcpt_rec, "阶段 1 完成")]
+                legacy_sem = {
+                    rec["key"]: comment_semantic_hash({"body": render_record_comment(title, rec, msg)})
+                    for rec, msg in legacy_comments
+                }
+                legacy_bundle_digest = _compute_bundle_digest(
+                    comments=legacy_comments, target_body_sha256=raw_target_sha, extra_refs=[], is_late=False
+                )
+
+                FakeForge(self.store_path).update_issue(ref, body=stored_body)
+                legacy_intent = {
+                    "fq_brief": fq_brief, "issue": ref, "issue_title": title, "unit": "1", "attempt": 1,
+                    "by": "阶段", "workdir": str(work_dir), "bundle_digest": legacy_bundle_digest,
+                    "pre_write_max_comment_id": pre_max,
+                    "expected_old_body_sha256": raw_old_sha, "target_body_sha256": raw_target_sha,
+                    "design_short_hash": legacy_short, "body_updated": True,
+                    "planned_keys": ["design:v1", "receipt:1#1"],
+                    "planned_semantic_hashes": legacy_sem,
+                    "items": {
+                        "design:v1": {"state": "not_delivered", "attempted_at": None, "comment_id": None, "resend_of": None},
+                        "receipt:1#1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
+                    },
+                    "created_at": "2026-04-01T00:04:00Z", "aborted_by_stop_trigger": False, "is_late": False,
+                }
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                    ReceiptIntentStore(fallback_dir=self.home).save(legacy_intent)
+
+                # Tampered design input MUST still fail rc=1 even on legacy fallback path
+                tampered_df = work_dir / "design_tampered.md"
+                tampered_df.write_text(VALID_DESIGN_POSIX + "\n篡改行\n", encoding="utf-8")
+                rc_bad, _, _ = self._run_cli(
+                    ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(tampered_df)],
+                    cwd=work_dir, forge_cls=forge_cls,
+                )
+                self.assertEqual(rc_bad, 1)
+
+                # Exact same input resumes with rc=0 and ZERO duplicate body PUT
+                body_puts = {"n": 0}
+                orig_upd = forge_cls.update_issue
+
+                def _spy_upd(self_f: FakeForge, issue_ref: str, *, body: str | None = None, **kw: Any) -> dict[str, Any]:
+                    if body is not None:
+                        body_puts["n"] += 1
+                    return orig_upd(self_f, issue_ref, body=body, **kw)
+
+                with mock.patch.object(forge_cls, "update_issue", new=_spy_upd):
+                    rc_ok, out_ok, err_ok = self._run_cli(
+                        ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
+                        cwd=work_dir, forge_cls=forge_cls,
+                    )
+                self.assertEqual(rc_ok, 0, err_ok)
+                self.assertEqual(body_puts["n"], 0)
+                self.assertIn("新记", out_ok)
+
+                # Reconcile passes on the completed legacy-resumed issue
+                self.forge.refresh()
+                rep = reconcile_issue(
+                    self.forge.get_issue(ref), OWNER, write_log=self.wl, forge=self.forge, config=self.config, check_body=True
+                )
+                self.assertTrue(rep.ok, rep.mismatches)
+                self.assertEqual(rep.checks["body_hash"], "pass")
+
+                # Terminal-receipt cleanup path also succeeds for a leftover legacy intent
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                    ReceiptIntentStore(fallback_dir=self.home).save(legacy_intent)
+                rc_cln, out_cln, err_cln = self._run_cli(
+                    ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
+                    cwd=work_dir, forge_cls=forge_cls,
+                )
+                self.assertEqual(rc_cln, 0, err_cln)
+                self.assertIn("已恢复", out_cln)
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
+                    self.assertIsNone(ReceiptIntentStore(fallback_dir=self.home).load(fq_brief))
+
+    def test_r1_b2_trailing_lf_only_body_update_with_save_failure_aborts_on_external_close(self) -> None:
+        """R1 B2: If stage 1 writes a body differing only by trailing LF and fails saving body_updated=True,
+        subsequent external close MUST abort rc=4 with zero late=True comment."""
+        ref, work_dir, design_file, rcpt_file, fq_brief = self._seed_stage1_for_receipt(
+            "TrailingLFCloseAbort", VALID_DESIGN_POSIX.rstrip("\n")
+        )
+        orig_save = ReceiptIntentStore.save
+        calls = {"n": 0}
+
+        def _fail_second_save(self_s: ReceiptIntentStore, intent_obj: dict[str, Any]) -> Path:
+            calls["n"] += 1
+            if calls["n"] == 2 and intent_obj.get("body_updated") is True:
+                raise OSError("disk full saving body_updated")
+            return orig_save(self_s, intent_obj)
+
+        with mock.patch.object(ReceiptIntentStore, "save", new=_fail_second_save):
+            rc1, _, err1 = self._run_cli(
+                ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
+                cwd=work_dir, forge_cls=FakeForge,
+            )
+        self.assertEqual(rc1, 4, err1)
+        self.forge.refresh()
+        self.assertEqual(self.forge.get_issue(ref)["body"], VALID_DESIGN_POSIX)
+
+        # Externally close the issue, then retry: MUST abort rc=4 and post ZERO comments
+        FakeForge(self.store_path).update_issue(ref, state="closed")
+        self.forge.refresh()
+        pre_cnt = len(self.forge.get_issue(ref)["comments"])
+        rc2, _, err2 = self._run_cli(
+            ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
+            cwd=work_dir, forge_cls=FakeForge,
+        )
+        self.assertEqual(rc2, 4, err2)
+        self.forge.refresh()
+        self.assertEqual(len(self.forge.get_issue(ref)["comments"]), pre_cnt)
+
+    def test_r1_b3_legacy_double_lf_and_real_loop_merge_cli_under_gitlab14_strip(self) -> None:
+        """R1 B3 + merge CLI: Legacy 2-LF design stripped by GitLab 14.0.12 merges cleanly; trailing space blocks merge."""
+        for label, body_on_platform, expect_merged in (
+            ("legacy_2lf_stripped", VALID_DESIGN_POSIX.rstrip("\n"), True),
+            ("legacy_2lf_tampered_trailing_space", VALID_DESIGN_POSIX.rstrip("\n") + " ", False),
+        ):
+            with self.subTest(case=label):
+                legacy_2lf_hash = hashlib.sha256((VALID_DESIGN_POSIX.rstrip("\n") + "\n\n").encode("utf-8")).hexdigest()[:12]
+                iss = self.forge.create_issue(REPO, f"MergeGL14-{label}", body_on_platform, OWNER, labels=["loop"])
+                ref = iss["ref"]
+                base_br = default_baseline_branch(iss)
+                work_br = default_work_branch(iss, "3.1", 1)
+                assert work_br is not None
+                pr_id = f"{REPO}!4"
+                head_sha = "b" * 40
+                self.forge.set_pr(
+                    ref, "3.1#1", repo=REPO, pr_id=pr_id, branch=work_br, base_branch=base_br,
+                    head=head_sha, required_ci={"fast": "pass"},
+                )
+
+                def _add(rec: dict[str, Any], text: str, ts: str) -> None:
+                    full = {"v": 1, "at": ts, **rec}
+                    c = self.forge.add_comment(ref, render_record_comment(iss["title"], full, text), author=OWNER, created_at=ts)
+                    self.wl.append(ref, c, full)
+
+                _add({"kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文"}}, "立项", "2026-04-01T00:00:00Z")
+                _add({"kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "origin": "design.md", "hash": legacy_2lf_hash, "missing": []}, "设计 v1", "2026-04-01T00:01:00Z")
+                _add({"kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "kind": "交付"}], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "开"}, "review_limit": 3, "retro": False}, "规划", "2026-04-01T00:02:00Z")
+                _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "开工", "2026-04-01T00:03:00Z")
+                wd = str(self.home / "work" / "org+app-1" / "3.1#1" / "org+app")
+                _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": f"{iss['title']}·3.1", "session": "阶段", "workdir": wd, "done_when": ["C1"], "branch": work_br}, "简报", "2026-04-01T00:04:00Z")
+                _add({"kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "round": 1, "pass": True, "blocking": 0}, "评审", "2026-04-01T00:05:00Z")
+                _add({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]}, "回执", "2026-04-01T00:06:00Z")
+                _add({"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1", "receipt:3.1#1"], "brief": "brief:3.1#1", "reason": "已交回"}, "停会话", "2026-04-01T00:06:10Z")
+                ask_key = f"ask:合并进基线:3.1#1:{hashlib.sha256(pr_id.encode('utf-8')).hexdigest()[:8]}:{head_sha[:8]}"
+                _add({"kind": "ask", "key": ask_key, "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["receipt:3.1#1"], "topic": "合并进基线", "recommendation": "同意", "pr": pr_id, "head": head_sha}, "请确认合并", "2026-04-01T00:07:00Z")
+                _add({"kind": "confirm", "key": f"confirm:{ask_key}", "by": "用户", "stage": "3.1", "attempt": 1, "refs": [ask_key], "decision": "同意", "answer": "同意合并", "pr": pr_id, "head": head_sha}, "同意合并", "2026-04-01T00:08:00Z")
+
+                rc_m, out_m, err_m = self._run_cli(
+                    ["merge", "--action", f"merge:{ref}:3.1#1"],
+                    cwd=self.home / "roles" / "调度",
+                )
+                payload = json.loads(out_m)
+                if expect_merged:
+                    self.assertEqual(rc_m, 0, err_m)
+                    self.assertTrue(payload["merged"], payload)
+                else:
+                    self.assertFalse(payload.get("merged", True), payload)
+                    self.assertIn("body_hash", out_m + err_m)
+
+    def test_put_response_lost_after_gitlab14_strip_resumes_with_single_put(self) -> None:
+        """When PUT /issues/:iid writes stripped body on GitLab 14.0.12 but response times out (body_updated=False),
+        retry recognizes the stripped body and completes with exactly 1 body PUT total."""
+        ref, work_dir, design_file, rcpt_file, fq_brief = self._seed_stage1_for_receipt("PutLostGL14", "# 旧草稿\n")
+        body_puts = {"n": 0}
+        orig_upd = GitLab14StripForge.update_issue
+
+        def _drop_first_put_response(self_f: GitLab14StripForge, issue_ref: str, *, body: str | None = None, **kw: Any) -> dict[str, Any]:
+            if body is not None:
+                body_puts["n"] += 1
+                res = orig_upd(self_f, issue_ref, body=body, **kw)
+                if body_puts["n"] == 1:
+                    raise ForgeNetworkError("timeout after server persisted stripped body", sent=True)
+                return res
+            return orig_upd(self_f, issue_ref, body=body, **kw)
+
+        with mock.patch.object(GitLab14StripForge, "update_issue", new=_drop_first_put_response):
+            rc1, _, err1 = self._run_cli(
+                ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
+                cwd=work_dir,
+            )
+            self.assertEqual(rc1, 3, err1)
+            rc2, out2, err2 = self._run_cli(
+                ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
+                cwd=work_dir,
+            )
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(body_puts["n"], 1, "Must send exactly 1 body PUT across lost-response retry")
+        self.assertIn("新记", out2)
 
 
 if __name__ == "__main__":
