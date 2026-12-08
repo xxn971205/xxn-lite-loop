@@ -347,6 +347,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "reconcile": (["reconcile"], "xxn_lite_loop.reconcile.cmd_reconcile"),
         "doctor": (["doctor"], "xxn_lite_loop.doctor.cmd_doctor"),
         "config": (["config", "show", "--json"], "xxn_lite_loop.config_layers.cmd_config"),
+        "init": (["init", "--env-only", "--dry-run", "--json"], "xxn_lite_loop.init_wizard.cmd_init"),
         "follow": (["follow", "cursor", "--issue", "o/r#1", "--json"], "xxn_lite_loop.follow.cmd_follow"),
         "design-check": (["design-check", "--file", "f.md"], "xxn_lite_loop.commands_template.cmd_design_check"),
         "design-convert": (["design-convert", "--file", "f.md", "--source-link", "https://example.com"], "xxn_lite_loop.commands_template.cmd_design_convert"),
@@ -414,6 +415,11 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
         self.assertTrue(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "调度")[0])
         self.assertFalse(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "搭档")[0])
+
+        self.assertTrue(guard._evaluate_loop_cli(["init", "--env-only", "--confirm"], 0, "搭档")[0])
+        for role in ALL_GUARD_ROLES:
+            if role != "搭档":
+                self.assertFalse(guard._evaluate_loop_cli(["init", "--env-only", "--confirm"], 0, role)[0])
 
     def test_retro_four_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()

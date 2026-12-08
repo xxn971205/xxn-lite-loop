@@ -335,7 +335,7 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
         if subcmd == "record" and subarg not in ("ask", "confirm", "bell", "follow"):
             return False, f"调度禁止执行 loop record {subarg}", "调度只允许记 ask/confirm/bell/follow"
     elif role == "搭档":
-        if subcmd not in ("new", "design", "reask", "ask-downgrade", "void", "close", "sync", "record"):
+        if subcmd not in ("init", "new", "design", "reask", "ask-downgrade", "void", "close", "sync", "record"):
             return False, f"搭档禁止执行 loop {subcmd}", "请由调度或对应工作会话执行该命令"
         if subcmd == "sync" and any(tok == "--cleanup-obsolete-prs" or tok.startswith("--cleanup-obsolete-prs=") for tok in rest):
             return False, "搭档禁止执行 loop sync --cleanup-obsolete-prs（I5）", "废弃旧 PR 清理补偿仅允许由调度执行"

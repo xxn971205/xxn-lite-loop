@@ -1,0 +1,143 @@
+"""Schema-derived Chinese-commented configuration template generator."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Literal
+
+from .config_schema import (
+    CONCURRENCY_FIELDS,
+    DEFAULT_CONFIRM,
+    DEFAULT_GATES,
+    FOLLOW_FIELDS,
+    MODEL_ROLE_KEYS,
+    PATROL_FIELDS,
+    PERSONAL_TOP_LEVEL_KEYS,
+    REPO_TOP_LEVEL_KEYS,
+    ConcurrencyPreferences,
+    EffectivePreferences,
+    FollowPreferences,
+    PatrolPreferences,
+)
+from .schema import ValidationError
+
+__all__ = ["render_config_template"]
+
+
+def _yaml_scalar(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    text = str(value)
+    if re.search(r"[:#\-\[\]{},&*!?|>'\"%@`\n\r]", text) or text.strip() != text or not text:
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def render_config_template(scope: Literal["personal", "repo", "json"] = "personal") -> str:
+    """Render a Chinese-commented config template derived directly from `config_schema.py`."""
+    if scope not in {"personal", "repo", "json"}:
+        raise ValidationError(f"不支持的模板范围: {scope!r}（可选 personal | repo | json）")
+
+    if scope == "json":
+        sample = {
+            "forge": "github",
+            "host": "github.com",
+            "owner": "<你的 GitHub 或 GitLab 账号>",
+            "repos": ["<owner>/<repo>"],
+            "repos_config": {
+                "<owner>/<repo>": {
+                    "forge": "github",
+                    "host": "github.com",
+                    "required_ci": [],
+                    "allow_no_ci": False,
+                    "merge_method": "squash",
+                }
+            },
+        }
+        return json.dumps(sample, ensure_ascii=False, indent=2) + "\n"
+
+    eff = EffectivePreferences()
+    patrol = PatrolPreferences()
+    follow = FollowPreferences()
+    concurrency = ConcurrencyPreferences()
+
+    expected_keys = PERSONAL_TOP_LEVEL_KEYS if scope == "personal" else REPO_TOP_LEVEL_KEYS
+    title = (
+        "# ~/.xxn-loop/preferences.yaml 个人偏好配置模板（零个人配置即可直接运行，按需启用）"
+        if scope == "personal"
+        else "# <repo>/.xxn-loop/preferences.yaml 工程偏好配置模板（同字段优先级高于个人偏好）"
+    )
+    lines: list[str] = [
+        title,
+        "# 字段严格与 config_schema.py 同源；未知字段会被 loop config check 拒收。",
+        "# 注意：无测试期望禁进阶段交付、Git 只走脚本、先记账再推进、回执验真、设计变更重确认五条底线不可关闭。",
+        "",
+    ]
+
+    if "confirm" in expected_keys:
+        lines.append("# 确认节点开关（可选：开 / 关；合并主分支不可设为关）")
+        lines.append("confirm:")
+        for node, default_val in DEFAULT_CONFIRM.items():
+            lines.append(f"  {node}: {_yaml_scalar(default_val)}")
+        lines.append("")
+
+    if "gates" in expected_keys:
+        lines.append("# 阶段入口卡点（可选：自动 / 停）")
+        lines.append("gates:")
+        for gate_name, default_val in DEFAULT_GATES.items():
+            lines.append(f"  {gate_name}: {_yaml_scalar(default_val)}")
+        lines.append("")
+
+    if "retro" in expected_keys:
+        lines.append("# 需求收尾后是否进入阶段 6 采集分析复盘（true / false）")
+        lines.append(f"retro: {_yaml_scalar(eff.retro)}")
+    if "prod_verify" in expected_keys:
+        lines.append("# 是否启用上线后生产验证（true / false）")
+        lines.append(f"prod_verify: {_yaml_scalar(eff.prod_verify)}")
+    if "review_limit" in expected_keys:
+        lines.append("# 单单元最大审稿轮数上限（正整数，null 表示沿用路线默认）")
+        lines.append(f"review_limit: {_yaml_scalar(eff.review_limit)}")
+    lines.append("")
+
+    if "concurrency" in expected_keys:
+        lines.append("# 并发上限（仅个人配置可声明；正整数或 null 表示不限制）")
+        lines.append("concurrency:")
+        conc_map = concurrency.to_dict()
+        for field_name in sorted(CONCURRENCY_FIELDS):
+            lines.append(f"  {field_name}: {_yaml_scalar(conc_map[field_name])}")
+        lines.append("")
+
+    if "models" in expected_keys:
+        lines.append("# 按角色可选模型名（仅个人配置可声明；null 表示沿用宿主当前默认）")
+        lines.append("models:")
+        for role_key in MODEL_ROLE_KEYS:
+            lines.append(f"  {role_key}: null")
+        lines.append("")
+
+    if "patrol" in expected_keys:
+        lines.append("# 巡检阈值与提醒间隔")
+        lines.append("patrol:")
+        patrol_map = patrol.to_dict()
+        for field_name in sorted(PATROL_FIELDS):
+            lines.append(f"  {field_name}: {_yaml_scalar(patrol_map[field_name])}")
+        lines.append("")
+
+    if "follow" in expected_keys:
+        lines.append("# 群跟进轮询与工作时段")
+        lines.append("follow:")
+        follow_map = follow.to_dict()
+        for field_name in sorted(FOLLOW_FIELDS):
+            val = follow_map[field_name]
+            if isinstance(val, list):
+                lines.append(f"  {field_name}: []")
+            else:
+                lines.append(f"  {field_name}: {_yaml_scalar(val)}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"

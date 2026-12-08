@@ -808,9 +808,19 @@ def _resolve_cli_json_paths(args: argparse.Namespace, home_path: Path | None) ->
 
 
 def cmd_config(args: argparse.Namespace) -> int:
-    """5.7 Read-only offline CLI handler for `loop config show|check|plan-defaults`."""
+    """5.7 Read-only offline CLI handler for `loop config show|check|plan-defaults|template`."""
     action = str(getattr(args, "action", "show"))
     as_json = bool(getattr(args, "json", False))
+    if action == "template":
+        from .config_template import render_config_template
+
+        scope = str(getattr(args, "scope", "personal"))
+        content = render_config_template(scope)  # type: ignore[arg-type]
+        if as_json:
+            print(json.dumps({"ok": True, "action": "template", "scope": scope, "content": content}, ensure_ascii=False, indent=2))
+        else:
+            print(content, end="")
+        return 0
     explicit_repo_arg = getattr(args, "repo_dir", None)
     cwd = Path.cwd()
 
