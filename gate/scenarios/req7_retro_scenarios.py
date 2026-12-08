@@ -479,7 +479,7 @@ def scenario_req7_retro_1(h: Harness) -> None:
                 "occurrences": 3,
                 "can_harden": False,
                 "reason_cannot_harden": "语义判断无法静态脚本穷举",
-                "target_method_file": "methods/采集分析复盘.md",
+                "target_method_file": "methods/retro.md",
                 "item_id": "R-LOOP-1",
                 "counterexample_summary": "某次交付跳过预检直接收尾导致验收逃逸。",
             }
@@ -494,7 +494,7 @@ def scenario_req7_retro_1(h: Harness) -> None:
                 "destination": "Loop",
                 "delivery_mode": "issue",
                 "proposal": "在复盘方法论补充反例提醒",
-                "target": {"forge_kind": "fake", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop", "method_file": "methods/采集分析复盘.md"},
+                "target": {"forge_kind": "fake", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop", "method_file": "methods/retro.md"},
                 "outbound_title": "复盘方法论补充反例提示",
                 "outbound_body": "已脱敏通用流程改进正文。",
                 "counterexample_summary": "某次交付跳过预检直接收尾导致验收逃逸。",

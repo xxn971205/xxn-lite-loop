@@ -73,14 +73,14 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             self.assertTrue(path.is_file(), f"Missing {path}")
             text = path.read_text(encoding="utf-8")
             lines = text.splitlines()
-            if fname == "通用.md":
+            if fname == "common.md":
                 self.assertLessEqual(len(lines), 35, f"{fname} has {len(lines)} lines")
                 self.assertIn("独立审稿", text)
                 self.assertIn("真跑实证", text)
                 self.assertIn("直行", text)
                 self.assertIn("定型", text)
                 self.assertIn("实证", text)
-            elif fname == "跟进.md":
+            elif fname == "follow.md":
                 # #8 accepted follow method must not regress.
                 self.assertIn("loop follow check-reply", text)
                 self.assertIn("五不红线", text)
@@ -89,15 +89,15 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             else:
                 self.assertLessEqual(len(lines), 30, f"{fname} has {len(lines)} lines")
 
-            if fname == "通用.md":
+            if fname == "common.md":
                 self.assertIn("loop help --skill", text)
             else:
                 self.assertIsNone(
                     re.search(r"\bloop\s+help\b", text, re.IGNORECASE),
                     f"{fname} must not reference `loop help`",
                 )
-            # Phase 2 PR 2C: `loop retro` is registered and wired exclusively into 采集分析复盘.md.
-            if fname == "采集分析复盘.md":
+            # Phase 2 PR 2C: `loop retro` is registered and wired exclusively into retro.md.
+            if fname == "retro.md":
                 self.assertIn("loop retro metrics", text)
                 self.assertIn("loop retro validate", text)
                 self.assertIn("loop retro redact", text)
@@ -109,14 +109,14 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
 
         # Verify expected 5.9 auxiliary skills are wired across the stage methods.
         expected_refs = {
-            "需求承接.md": {"how", "reframe", "why", "blast-radius", "sharpen", "figure-it-out"},
-            "需求规划.md": {"architect", "interrogate", "arena"},
-            "阶段交付.md": {"tdd", "deslop", "no-comments", "thermo-nuclear-review", "thermos", "interrogate"},
-            "修复.md": {"how", "why", "blast-radius", "thermo-nuclear-review", "thermos"},
-            "环境验证.md": {"create-verification-skill"},
-            "上线准备.md": {"make-pr-easy-to-review", "blast-radius"},
-            "采集分析复盘.md": {"recall", "reflect"},
-            "裁决.md": {"why", "blast-radius"},
+            "intake.md": {"how", "reframe", "why", "blast-radius", "sharpen", "figure-it-out"},
+            "planning.md": {"architect", "interrogate", "arena"},
+            "delivery.md": {"tdd", "deslop", "no-comments", "thermo-nuclear-review", "thermos", "interrogate"},
+            "fix.md": {"how", "why", "blast-radius", "thermo-nuclear-review", "thermos"},
+            "verification.md": {"create-verification-skill"},
+            "release.md": {"make-pr-easy-to-review", "blast-radius"},
+            "retro.md": {"recall", "reflect"},
+            "ruling.md": {"why", "blast-radius"},
         }
         for fname, must_have in expected_refs.items():
             refs = set(extract_method_skill_refs((METHODS_REPO_DIR / fname).read_text(encoding="utf-8")))
@@ -246,7 +246,7 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
 
 class TestNegativeViolationDetection(unittest.TestCase):
     def test_host_model_and_tool_bindings_are_rejected_while_follow_cursor_is_allowed(self) -> None:
-        # Legitimate pagination cursor wording from `methods/跟进.md` must pass.
+        # Legitimate pagination cursor wording from `methods/follow.md` must pass.
         self.assertEqual(
             check_no_host_or_model_binding("run `loop follow cursor --expected-cursor abc` and read `git_cursor`"),
             [],
@@ -296,7 +296,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
             tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
             shutil.copytree(METHODS_REPO_DIR, tmp_methods)
             shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
-            (tmp_methods / "裁决.md").write_text("# 裁决\n- 先用 `blast-raduis` 排查\n", encoding="utf-8")
+            (tmp_methods / "ruling.md").write_text("# 裁决\n- 先用 `blast-raduis` 排查\n", encoding="utf-8")
             report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
             self.assertFalse(report.ok)
             self.assertTrue(any("blast-raduis" in e for e in report.errors), report.errors)
@@ -310,7 +310,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
             (tmp_skills / "new-unregistered" / "SKILL.md").write_text(
                 "---\nname: new-unregistered\n---\nBody\n", encoding="utf-8"
             )
-            (tmp_methods / "裁决.md").write_text("# 裁决\n- 先用 `new-unregistered` 排查\n", encoding="utf-8")
+            (tmp_methods / "ruling.md").write_text("# 裁决\n- 先用 `new-unregistered` 排查\n", encoding="utf-8")
             report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
             self.assertFalse(report.ok)
             joined = "\n".join(report.errors)
@@ -420,9 +420,9 @@ class TestNegativeViolationDetection(unittest.TestCase):
                 encoding="utf-8",
             )
             (tmp_skills / "reflect" / "bad.mjs").write_text("console.log(1)\n", encoding="utf-8")
-            (tmp_methods / "裁决.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(35)), encoding="utf-8")
+            (tmp_methods / "ruling.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(35)), encoding="utf-8")
             (tmp_skills / "loop-help" / "SKILL.md").unlink()
-            (tmp_methods / "需求承接.md").write_text("# 需求承接\n- 用 `loop-help` 和 `how`\n", encoding="utf-8")
+            (tmp_methods / "intake.md").write_text("# 需求承接\n- 用 `loop-help` 和 `how`\n", encoding="utf-8")
 
             report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
             self.assertFalse(report.ok)
@@ -431,7 +431,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
             self.assertIn("悬空相对链接", joined)
             self.assertIn(".mjs", joined)
             self.assertIn("unslop", joined)
-            self.assertIn("methods/裁决.md 超出行数上限", joined)
+            self.assertIn("methods/ruling.md 超出行数上限", joined)
             self.assertIn("skills/loop-help/SKILL.md", joined)
 
 

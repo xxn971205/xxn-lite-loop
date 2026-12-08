@@ -960,10 +960,10 @@ def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
     assert "实证" in brief and "全局个人规则若与 Loop 规范" in brief and "只允许提交一次" in brief, brief
     assert "default-stage-model" not in brief
 
-    # User override in ~/.xxn-loop/methods/阶段交付.md replaces default stage methodology!
+    # User override in ~/.xxn-loop/methods/delivery.md replaces default stage methodology!
     user_methods = h.loop_home / "methods"
     user_methods.mkdir(parents=True, exist_ok=True)
-    (user_methods / "阶段交付.md").write_text("# 自定义阶段交付方法论\n\nCUSTOM_OVERRIDE_MARKER_R5P1\n", encoding="utf-8")
+    (user_methods / "delivery.md").write_text("# 自定义阶段交付方法论\n\nCUSTOM_OVERRIDE_MARKER_R5P1\n", encoding="utf-8")
     h.record("plan", iss, _plan_md(2, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, tier="实证", retro=False, redo=["3.1"]), cwd_role=ROLE_PARTNER)
     h.execute_action(h.next(iss)["actions"][0])  # stop 3.1#1
     b2 = h.drain_auto_open(iss)
@@ -1793,7 +1793,7 @@ def scenario_r5_patch_p7_brief_four_layer_priority(h: Harness) -> None:
     assert expected_line in brief, brief
     assert "个人方法论 > 宿主全局规则" not in brief, brief
     assert "全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准" in brief, brief
-    assert "个人 `通用.md` 优先于个人 `<阶段>.md`" in brief, brief
+    assert "个人 `common.md` 优先于个人 `<阶段>.md`" in brief, brief
 
 
 R5_SCENARIOS = [

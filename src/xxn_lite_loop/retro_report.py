@@ -53,16 +53,16 @@ ALLOWED_DEST_BY_ROOT_CAUSE: dict[str, frozenset[str]] = {
 
 BUNDLED_METHOD_FILES: frozenset[str] = frozenset(
     {
-        "methods/通用.md",
-        "methods/需求承接.md",
-        "methods/需求规划.md",
-        "methods/阶段交付.md",
-        "methods/修复.md",
-        "methods/环境验证.md",
-        "methods/上线准备.md",
-        "methods/采集分析复盘.md",
-        "methods/裁决.md",
-        "methods/跟进.md",
+        "methods/common.md",
+        "methods/intake.md",
+        "methods/planning.md",
+        "methods/delivery.md",
+        "methods/fix.md",
+        "methods/verification.md",
+        "methods/release.md",
+        "methods/retro.md",
+        "methods/ruling.md",
+        "methods/follow.md",
     }
 )
 

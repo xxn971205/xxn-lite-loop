@@ -86,7 +86,7 @@ class TestCliScaffold(unittest.TestCase):
         loop_exe = _resolve_loop_exe()
         md_files = sorted(p.name for p in METHODS_REPO_DIR.glob("*.md"))
         self.assertEqual(len(md_files), 10)
-        self.assertIn("通用.md", md_files)
+        self.assertIn("common.md", md_files)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -114,7 +114,7 @@ class TestCliScaffold(unittest.TestCase):
             self.assertTrue(checks_by_name["methods"]["ok"])
             self.assertEqual(checks_by_name["methods"]["common_source"], "默认")
             common_path = Path(checks_by_name["methods"]["common_path"])
-            self.assertEqual(common_path.name, "通用.md")
+            self.assertEqual(common_path.name, "common.md")
             self.assertTrue(common_path.is_file())
             self.assertTrue(checks_by_name["windows_long_path_helper"]["ok"])
 

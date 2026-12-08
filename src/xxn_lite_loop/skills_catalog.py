@@ -25,8 +25,8 @@ __all__ = [
 SKILLS_REPO_DIR = Path(__file__).resolve().parent / "skills"
 METHODS_REPO_DIR = Path(__file__).resolve().parent / "methods"
 EXPECTED_METHOD_FILES: tuple[str, ...] = (
-    "通用.md", "需求承接.md", "需求规划.md", "阶段交付.md", "修复.md",
-    "环境验证.md", "上线准备.md", "采集分析复盘.md", "裁决.md", "跟进.md",
+    "common.md", "intake.md", "planning.md", "delivery.md", "fix.md",
+    "verification.md", "release.md", "retro.md", "ruling.md", "follow.md",
 )
 LICENSE_ATTRIBUTION_FILES: tuple[str, ...] = (
     "LICENSE", "LICENSE-cursor-team-kit", "LICENSE-thermos", "THIRD_PARTY_NOTICES.md",
@@ -306,9 +306,9 @@ def validate_bundled_skills_and_methods(
         checked_methods.append(fname)
         text = mpath.read_text(encoding="utf-8")
         nlines = len(text.splitlines())
-        if fname == "通用.md" and nlines > 35:
+        if fname == "common.md" and nlines > 35:
             errors.append(f"{label} 超出行数上限（{nlines} > 35）")
-        elif fname not in {"通用.md", "跟进.md"} and nlines > 30:
+        elif fname not in {"common.md", "follow.md"} and nlines > 30:
             errors.append(f"{label} 超出行数上限（{nlines} > 30）")
         _check_doc_hygiene(text, label, errors)
         for skill_ref in extract_method_skill_refs(text):
