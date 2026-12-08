@@ -190,6 +190,12 @@ class MultiRepoForge:
 
     self_hydrated_prs: bool = False
 
+    @property
+    def _get_pr_checks_ambiguity(self) -> bool:
+        return bool(self._unique_adapters) and all(
+            getattr(a, "_get_pr_checks_ambiguity", False) for a in self._unique_adapters
+        )
+
     def __init__(
         self,
         *,

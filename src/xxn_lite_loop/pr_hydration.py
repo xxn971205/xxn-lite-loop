@@ -400,20 +400,14 @@ def hydrate_issue_prs(
                         issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
                     )
             else:
-                if work_branch and hasattr(forge, "find_prs"):
+                pr_entry = forge.get_pr(issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base)
+                if (
+                    isinstance(pr_entry, dict) and not pr_entry.get("error") and work_branch
+                    and hasattr(forge, "find_prs") and not getattr(forge, "_get_pr_checks_ambiguity", False)
+                ):
                     all_cands = forge.find_prs(target_repo, head_branch=work_branch, base_branch=expected_base, state="all")
-                    if not all_cands:
-                        pr_entry = None
-                    elif len(all_cands) > 1:
+                    if len(all_cands) > 1:
                         pr_entry = {"error": AMBIGUOUS_PR_ERROR, "candidates": list(all_cands)}
-                    else:
-                        cand_pr_id = str(all_cands[0].get("pr") or "") or None
-                        cand_repo = (extract_pr_repo(cand_pr_id) if cand_pr_id else "") or target_repo
-                        pr_entry = forge.get_pr(
-                            issue_ref, ua_key, repo=cand_repo, pr_id=cand_pr_id, branch=work_branch, base_branch=expected_base
-                        )
-                else:
-                    pr_entry = forge.get_pr(issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base)
 
             if not isinstance(pr_entry, dict):
                 continue

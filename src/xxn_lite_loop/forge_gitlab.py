@@ -325,6 +325,7 @@ class GitLabForge:
     """GitLab REST API v4 Forge implementation (full 14-member contract including atomic merge_pr)."""
 
     self_hydrated_prs: bool = False
+    _get_pr_checks_ambiguity: bool = True
 
     def __init__(
         self, host: str = "gitlab.com", scheme: str = "https", owner: str | None = None,
