@@ -47,7 +47,7 @@ def _issue_body_digest_candidates(text: str | None) -> tuple[str, ...]:
     """
     raw = str(text or "")
     canonical = canonicalize_issue_body(raw)
-    variants = [canonical, *(f"{canonical}{'\n' * n}" for n in range(1, LEGACY_MAX_TRAILING_LF + 1)), raw]
+    variants = [canonical, *(canonical + ("\n" * n) for n in range(1, LEGACY_MAX_TRAILING_LF + 1)), raw]
     seen: list[str] = []
     for variant in variants:
         digest = hashlib.sha256(variant.encode("utf-8")).hexdigest()
