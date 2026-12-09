@@ -18,6 +18,7 @@ from .retro_apply import _atomic_write_text, apply_retro_plan
 from .retro_metrics import _readonly_forge_guard, aggregate_retro_metrics, collect_issue_retro_metrics
 from .retro_redact import (
     _canonical_fs_path,
+    collect_forge_hosts,
     extract_sensitive_terms,
     load_redact_yaml_union,
     redact_text,
@@ -307,9 +308,11 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
 
     folded_issues = []
     config: dict[str, Any] | None = None
+    extra_hosts: tuple[str, ...] = ()
     if raw_issues:
         rt = runtime_builder(args)
         forge, config, write_log = rt.forge, rt.config, rt.write_log
+        extra_hosts = collect_forge_hosts(forge)
         owner = str(config["owner"])
         with _readonly_forge_guard(forge):
             for ref in dict.fromkeys(raw_issues):
@@ -323,7 +326,7 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
         repo_dirs=repo_dirs,
         extra_paths=redact_configs,
     )
-    vocab = extract_sensitive_terms(folded_issues, config=config, redact_cfg=redact_union)
+    vocab = extract_sensitive_terms(folded_issues, config=config, redact_cfg=redact_union, extra_hosts=extra_hosts)
 
     if check_only:
         check_res = verify_redacted_for_outbound(raw_text, vocab)

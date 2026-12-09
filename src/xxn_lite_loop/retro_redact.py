@@ -20,6 +20,16 @@ from .paths import (
     is_path_within_session_root,
 )
 from .paths import active_loop_home
+from .retro_domains import (
+    build_domain_map as _build_domain_map,
+    collect_forge_hosts,
+    find_dotted_domain_violations as _find_dotted_domain_violations,
+    is_private_or_internal_domain as _is_private_or_internal_domain,
+    iter_internal_domain_matches as _iter_internal_domain_matches,
+    normalize_domain_host as _normalize_domain_host,
+    redact_dotted_domains as _redact_dotted_domains,
+    scan_private_domains as _scan_private_domains,
+)
 from .schema import ValidationError, parse_yaml_document
 
 ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset({"v", "terms", "regex", "domains", "people", "replacements"})
@@ -30,16 +40,6 @@ _GENERIC_TITLE_STOPWORDS: frozenset[str] = frozenset({
     "升级", "处理", "实现", "模块", "接口", "页面", "脚本", "配置", "文档", "校验",
     "fix", "feat", "add", "update", "test", "bug", "issue", "pr", "mr", "api", "app", "web",
 })
-_PUBLIC_DOMAINS: frozenset[str] = frozenset({
-    "github.com", "gitlab.com", "bitbucket.org", "example.com", "example.org",
-    "example.net", "localhost", "python.org", "pypi.org", "npmjs.org", "w3.org",
-})
-_MULTI_LABEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset({
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "co.uk", "org.uk", "ac.uk", "gov.uk",
-    "co.jp", "ne.jp", "or.jp", "com.hk", "com.tw", "com.sg", "com.au", "co.kr", "com.br",
-})
-_NON_EXPANDABLE_BASE_DOMAINS: frozenset[str] = frozenset({"github.io", "gitlab.io"})
-
 # High-risk builtin secret / path / network patterns
 _PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _CREDENTIAL_RE = re.compile(
@@ -49,7 +49,7 @@ _CREDENTIAL_RE = re.compile(
     r"(?:password|passwd|secret|api_key|apikey|access_token|private_token)\s*[:=]\s*['\"]?[^\s'\",;]{6,}['\"]?)",
     re.IGNORECASE,
 )
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]++@(?:[A-Za-z0-9\-]++\.)++[A-Za-z]{2,}\b")
 _LOCAL_ABS_PATH_RE = re.compile(
     r"(?:/Users/[A-Za-z0-9._\-]+(?:/[^\s`\"'<>|()]+)*|"
     r"/home/[A-Za-z0-9._\-]+(?:/[^\s`\"'<>|()]+)*|"
@@ -60,10 +60,6 @@ _PRIVATE_IPV4_RE = re.compile(
     r"192\.168\.\d{1,3}\.\d{1,3}|"
     r"172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|"
     r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
-)
-_DOMAIN_IN_TEXT_RE = re.compile(
-    r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+(?:local|internal|corp|lan|intra|intranet|office|company|private)\b",
-    re.IGNORECASE,
 )
 
 # Fenced code blocks (including inside Markdown blockquotes `> ```...`) & unredacted business code / SQL detectors
@@ -196,31 +192,6 @@ def _is_valid_term(term: str, *, min_ascii_len: int = 3) -> bool:
     if any("\u4e00" <= ch <= "\u9fff" for ch in t):
         return len(t) >= 2 and t not in _GENERIC_TITLE_STOPWORDS
     return len(t) >= min_ascii_len and t.lower() not in _GENERIC_TITLE_STOPWORDS
-
-
-def _normalize_domain_host(host: str) -> str:
-    h = host.strip().lower().strip(".")
-    base, sep, port = h.partition(":")
-    return base.strip(".") if (sep and ":" not in port and port.isdigit()) else h
-
-
-def _is_private_or_internal_domain(host: str) -> bool:
-    h = _normalize_domain_host(host)
-    if not h or "." not in h:
-        return False
-    return not (h in _PUBLIC_DOMAINS or any(h.endswith("." + pub) for pub in _PUBLIC_DOMAINS))
-
-
-def _private_base_domain(host: str) -> str | None:
-    h = _normalize_domain_host(host)
-    parts = [p for p in h.split(".") if p]
-    if len(parts) < 2 or all(p.isdigit() for p in parts) or not _is_private_or_internal_domain(h):
-        return None
-    tail2 = ".".join(parts[-2:])
-    base = (".".join(parts[-3:]) if len(parts) >= 3 else "") if tail2 in _MULTI_LABEL_PUBLIC_SUFFIXES else tail2
-    if not base or base in _NON_EXPANDABLE_BASE_DOMAINS or not _is_private_or_internal_domain(base):
-        return None
-    return base
 
 
 def _compile_safe_regex(raw_pattern: str, source_label: str) -> re.Pattern[str]:
@@ -395,6 +366,7 @@ def extract_sensitive_terms(
     folded_issues: Sequence[FoldedIssue],
     config: Mapping[str, Any] | None = None,
     redact_cfg: RedactConfig | None = None,
+    extra_hosts: Sequence[str] = (),
 ) -> SensitiveVocabulary:
     """Auto-extract 6 sensitive term categories from folded issues and merge with `redact.yaml` union."""
     repos: list[str] = []
@@ -417,16 +389,15 @@ def extract_sensitive_terms(
             if _is_valid_term(parts[-1], min_ascii_len=3):
                 repos.append(parts[-1])
 
-    def _scan_domains(text: str) -> None:
-        for m in _DOMAIN_IN_TEXT_RE.findall(text):
-            if _is_private_or_internal_domain(m):
-                domains.append(m)
-
     def _add_private_host(raw_host: Any) -> None:
         if isinstance(raw_host, str) and (cleaned := _normalize_domain_host(raw_host)) and _is_private_or_internal_domain(cleaned):
             domains.append(cleaned)
-            if (base := _private_base_domain(cleaned)) and base != cleaned:
-                domains.append(base)
+
+    def _scan_domains(text: str) -> None:
+        domains.extend(_scan_private_domains(text))
+
+    for eh in extra_hosts:
+        _add_private_host(eh)
 
     if isinstance(config, Mapping):
         if isinstance(config.get("owner"), str) and config["owner"].strip():
@@ -461,12 +432,17 @@ def extract_sensitive_terms(
                 if isinstance(a, str) and a.strip():
                     people.append(a.strip())
 
-        # Include authors from ALL non-voided issue comments (including ordinary human discussion comments)
+        # Include authors and URL/internal domains from ALL non-voided issue comments
         for c in iss.get("comments") or []:
             if isinstance(c, Mapping) and c.get("id") not in folded.voided_comment_ids:
                 auth = c.get("author")
                 if isinstance(auth, str) and auth.strip():
                     people.append(auth.strip())
+                if isinstance(c.get("body"), str):
+                    _scan_domains(c["body"])
+
+        if isinstance(iss.get("body"), str):
+            _scan_domains(iss["body"])
 
         raw_title = str(iss.get("title") or "").strip()
         if raw_title:
@@ -515,7 +491,7 @@ def extract_sensitive_terms(
 def _term_pattern(term: str, *, category: str = "") -> re.Pattern[str]:
     escaped = re.escape(term)
     if category == "domain" and term.isascii() and "." in term and term[0].isalnum() and term[-1].isalnum():
-        return re.compile(rf"(?<![A-Za-z0-9_\-])(?:[A-Za-z0-9][A-Za-z0-9\-]{{0,62}}\.)*{escaped}(?![A-Za-z0-9_\-])", re.IGNORECASE)
+        return re.compile(rf"(?<![A-Za-z0-9_\-]){escaped}(?![A-Za-z0-9_]|\.[A-Za-z0-9_])", re.IGNORECASE)
     # Pure ASCII word-like terms use ASCII word boundaries so English words are not split mid-word,
     # while still matching adjacent Chinese characters, slashes, dots, or punctuation.
     if term.isascii() and term[0].isalnum() and term[-1].isalnum():
@@ -602,8 +578,16 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
     _sub_pattern(_FENCED_BACKTICK_RE, _next_block, "code_block")
     _sub_pattern(_FENCED_TILDE_RE, _next_block, "code_block")
 
-    # Stage 3: Vocabulary terms (longest-first deterministic) & custom regexes
-    for term, cat, repl in _ordered_vocab_entries(vocab):
+    # Stage 3: Single-pass O(N) dotted-host subdomain redaction + vocabulary terms & custom regexes
+    ordered_entries = _ordered_vocab_entries(vocab)
+
+    def _record_domain(orig: str, repl: str) -> None:
+        nonlocal total_count
+        total_count += 1
+        audit.append({"category": "domain", "original": orig, "replacement": repl})
+
+    result = _redact_dotted_domains(result, _build_domain_map(ordered_entries, use_replacement=True), _record_domain)
+    for term, cat, repl in ordered_entries:
         _sub_pattern(_term_pattern(term, category=cat), repl, cat)
 
     for idx, (_pat_str, comp) in enumerate(vocab.custom_regexes, start=1):
@@ -657,14 +641,25 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         ("email", _EMAIL_RE),
         ("local_abs_path", _LOCAL_ABS_PATH_RE),
         ("private_ipv4", _PRIVATE_IPV4_RE),
-        ("internal_domain", _DOMAIN_IN_TEXT_RE),
     ):
         for m in pat.finditer(text):
             _add(rule, f"命中未脱敏高危信息（{rule}）", line=_line_of(m.start()))
             break
+    internal_hits = _iter_internal_domain_matches(text)
+    if internal_hits:
+        _add("internal_domain", "命中未脱敏高危信息（internal_domain）", line=_line_of(internal_hits[0][0]))
 
-    # 2. Vocabulary terms & custom regex residuals
-    for term, cat, _ in _ordered_vocab_entries(vocab):
+    # 2. Single-pass O(N) dotted-host subdomain check + vocabulary terms & custom regex residuals
+    ordered_entries = _ordered_vocab_entries(vocab)
+    matched_domains: set[str] = set()
+    for offset, dom_key, orig_dom in _find_dotted_domain_violations(
+        text, _build_domain_map(ordered_entries, use_replacement=False)
+    ):
+        matched_domains.add(dom_key)
+        _add("vocab_domain", f"残余敏感词（类别=domain，词长={len(orig_dom)}）", line=_line_of(offset))
+    for term, cat, _ in ordered_entries:
+        if cat == "domain" and term.lower() in matched_domains:
+            continue
         m_term = _term_pattern(term, category=cat).search(text)
         if m_term is not None:
             _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，词长={len(term)}）", line=_line_of(m_term.start()))
