@@ -15,6 +15,7 @@ from .guard_git_config import (
     extract_env_git_configs,
     inspect_git_aliases,
 )
+from .guard_hook import GuardTimeoutError, get_remaining_deadline_seconds
 from .guard_http import extract_host_from_url, is_loopback_host
 from .paths import is_windows_style_path
 from .schema import AUTO_CLOSE_RE
@@ -212,12 +213,24 @@ def _run_git_readonly(
         for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
             env.pop(k, None)
 
+    git_timeout = 3.0
+    rem_deadline = get_remaining_deadline_seconds()
+    if rem_deadline is not None:
+        if rem_deadline <= 0:
+            raise GuardTimeoutError("guard 内部截止时间已到，终止 git 查询")
+        git_timeout = min(git_timeout, max(0.05, rem_deadline))
+
     try:
         proc = subprocess.run(
             cmd, cwd=run_cwd, env=env, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=3, check=False,
+            encoding="utf-8", errors="replace", timeout=git_timeout, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        rem_after = get_remaining_deadline_seconds()
+        if rem_after is not None and (rem_after <= 0 or git_timeout < 3.0):
+            raise GuardTimeoutError(f"git 查询超过 guard 内部截止时间: {exc}") from exc
+        return -1, "", str(exc)
+    except OSError as exc:
         return -1, "", str(exc)
     return proc.returncode, proc.stdout, proc.stderr
 

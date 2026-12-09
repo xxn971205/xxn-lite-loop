@@ -196,6 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gd = _add_sub(sub, "guard")
     p_gd.add_argument("--shell", default="auto", choices=["auto", "posix", "powershell", "cmd"])
+    p_gd.add_argument("--protocol", dest="protocol", default=None, choices=["auto", "cli", "exit-code", "decision-json"])
     p_gd.add_argument("--session-root", dest="session_root", default=None)
     p_gd.add_argument("--require-session-root", dest="require_session_root", action="store_true")
     p_gd.add_argument("--stdin-json", dest="stdin_json", action="store_true")
@@ -416,17 +417,50 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
     return None
 
 
+def _find_guard_subcmd_args(raw_argv: list[str]) -> list[str] | None:
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok in {"--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd"}:
+            i += 2
+            continue
+        if any(tok.startswith(f"{f}=") for f in ("--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd")):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        return raw_argv[i + 1 :] if tok == "guard" else None
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    guard_tail = _find_guard_subcmd_args(raw_argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if guard_tail is not None and exc.code not in (0, None):
+            from .guard_hook import emit_guard_fail_closed, extract_guard_protocol_from_argv
+
+            proto = extract_guard_protocol_from_argv(guard_tail)
+            return emit_guard_fail_closed(proto, f"loop guard 参数解析失败（exit={exc.code}）")
+        raise
 
     try:
         offline_rc = _dispatch_offline_cmd(args)
         if offline_rc is not None:
             return offline_rc
-    except (TimeoutError, KeyError, ValueError, OSError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+    except Exception as exc:
+        if args.cmd == "guard":
+            from .guard_hook import emit_guard_fail_closed, extract_guard_protocol_from_argv
+
+            proto = extract_guard_protocol_from_argv(guard_tail or [])
+            return emit_guard_fail_closed(proto, str(exc))
+        if isinstance(exc, (TimeoutError, KeyError, ValueError, OSError)):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        raise
 
     from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
     from .forge_factory import build_cli_runtime

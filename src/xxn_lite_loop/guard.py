@@ -7,12 +7,30 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from .guard_git import GitContext, evaluate_git_command, resolve_git_context
+from .guard_hook import (
+    EffectiveProtocol,
+    GuardDecision,
+    GuardScope,
+    GuardTimeoutError,
+    InternalDeadlineGuard,
+    VALID_PROTOCOLS,
+    canonicalize_hook_dir,
+    check_deadline_exceeded,
+    emit_guard_allow,
+    emit_guard_block,
+    emit_guard_fail_closed,
+    parse_hook_stdin_payload,
+    resolve_effective_protocol,
+    resolve_guard_scope,
+    resolve_requested_protocol,
+    resolve_timeout_budgets,
+)
 from .guard_http import (
     _HTTP_CLIENT_EXES,
     collect_forge_hosts,
@@ -52,14 +70,6 @@ from .guard_shell import (
     unwrap_uv_run_tokens,
     unwrap_xargs_tokens,
 )
-from .paths import (
-    _is_valid_abs_session_root_syntax,
-    active_loop_home,
-    canonicalize_posix_path,
-    classify_loop_workdir,
-    is_windows_style_path,
-    normalize_windows_abs_path,
-)
 
 __all__ = [
     "GitContext",
@@ -97,50 +107,8 @@ _LOOP_GLOBAL_VALUE_FLAGS = frozenset(
 _DESIGN_WRITE_FLAGS = ("--out", "--out-body", "--out-companion", "--companion-out")
 
 
-@dataclass(frozen=True)
-class GuardDecision:
-    allowed: bool
-    reason: str
-    hint: str = ""
-    role: str | None = None
-    unit_id: str | None = None
-    shell: str = "auto"
-    outside_loop_home: bool = False
-    session_root_source: str = "cwd_fallback"
-
-    def to_dict(self) -> dict[str, Any]:
-        if self.outside_loop_home:
-            return {
-                "allowed": True,
-                "outside_loop_home": True,
-                "session_root_source": self.session_root_source,
-                "reason": self.reason,
-            }
-        return {
-            "allowed": self.allowed,
-            "role": self.role,
-            "unit": self.unit_id,
-            "shell": self.shell,
-            "session_root_source": self.session_root_source,
-            "reason": self.reason,
-            "hint": self.hint,
-        }
-
-
-@dataclass(frozen=True)
-class GuardScope:
-    effective_root: str
-    session_root_source: Literal["arg", "env", "stdin", "cwd_fallback"]
-    outside_loop_home: bool
-    role: str | None = None
-    unit_id: str | None = None
-    attempt: int | None = None
-    issue_ref: str | None = None
-    state: Literal["outside_loop_home", "in_loop_home_invalid_role", "valid_role"] = "outside_loop_home"
-
-
 def hook_script_paths() -> dict[str, Any]:
-    """Return canonical paths and existence flags for packaged POSIX & PowerShell guard hooks."""
+    """Return canonical paths, existence flags, and supported protocols for packaged guard hooks."""
     hooks_dir = (Path(__file__).resolve().parent / "hooks").resolve()
     posix_path = hooks_dir / "loop-guard.sh"
     ps_path = hooks_dir / "loop-guard.ps1"
@@ -149,94 +117,8 @@ def hook_script_paths() -> dict[str, Any]:
         "powershell": str(ps_path),
         "posix_exists": posix_path.is_file(),
         "powershell_exists": ps_path.is_file(),
+        "protocols": ["auto", "exit-code", "decision-json", "cli"],
     }
-
-
-def _normalize_explicit_session_root(raw: Any, label: str) -> tuple[str, str]:
-    if not isinstance(raw, str) or not _is_valid_abs_session_root_syntax(raw):
-        raise ValueError(f"{label} 必须为合法规范绝对路径且不能留空或含首尾空白，收到: {raw!r}")
-    if is_windows_style_path(raw):
-        norm = normalize_windows_abs_path(raw)
-        if norm is None:
-            raise ValueError(f"{label} Windows 路径非法: {raw!r}")
-        return norm, norm.lower()
-    norm = canonicalize_posix_path(raw)
-    return norm, norm
-
-
-def resolve_guard_scope(
-    *,
-    cwd: str | None = None,
-    arg_session_root: str | None = None,
-    stdin_session_root: Any = None,
-    stdin_has_session_root: bool = False,
-    require_session_root: bool = False,
-    env: Mapping[str, str] | None = None,
-) -> GuardScope:
-    """Resolve effective session root & Loop role scope per Blueprint §1.2 and §3.2.2."""
-    active_loop_home()
-    env_map = os.environ if env is None else env
-
-    has_explicit_session_root = (
-        arg_session_root is not None
-        or "XXN_LOOP_SESSION_ROOT" in env_map
-        or stdin_has_session_root
-    )
-    if has_explicit_session_root and env_map.get("XXN_LOOP_HOME") == "":
-        raise ValueError("已提供会话启动根目录时，XXN_LOOP_HOME 不得为空字符串")
-
-    explicit: list[tuple[Literal["arg", "env", "stdin"], str, str]] = []
-    if arg_session_root is not None:
-        norm, key = _normalize_explicit_session_root(arg_session_root, "--session-root")
-        explicit.append(("arg", norm, key))
-    if "XXN_LOOP_SESSION_ROOT" in env_map:
-        norm, key = _normalize_explicit_session_root(env_map["XXN_LOOP_SESSION_ROOT"], "XXN_LOOP_SESSION_ROOT")
-        explicit.append(("env", norm, key))
-    if stdin_has_session_root:
-        norm, key = _normalize_explicit_session_root(stdin_session_root, "stdin.session_root")
-        explicit.append(("stdin", norm, key))
-
-    if len(explicit) > 1:
-        first_src, first_norm, first_key = explicit[0]
-        for other_src, other_norm, other_key in explicit[1:]:
-            if other_key != first_key:
-                raise ValueError(
-                    f"显式会话启动根目录冲突：{first_src}={first_norm!r} 与 {other_src}={other_norm!r} 不一致"
-                )
-
-    if explicit:
-        source, effective_root, _ = explicit[0]
-    else:
-        if require_session_root:
-            raise ValueError(
-                "启用了 --require-session-root 但未提供显式会话启动根目录（--session-root / XXN_LOOP_SESSION_ROOT / stdin.session_root）"
-            )
-        source = "cwd_fallback"
-        effective_root = cwd if cwd is not None else os.getcwd()
-
-    cls = classify_loop_workdir(effective_root)
-    if cls.state == "outside_loop_home":
-        return GuardScope(effective_root=effective_root, session_root_source=source, outside_loop_home=True, state="outside_loop_home")
-    if cls.state == "valid_role" and cls.context is not None:
-        ctx = cls.context
-        return GuardScope(
-            effective_root=effective_root,
-            session_root_source=source,
-            outside_loop_home=False,
-            role=ctx.role,
-            unit_id=ctx.unit_id,
-            attempt=ctx.attempt,
-            issue_ref=ctx.issue_ref,
-            state="valid_role",
-        )
-    return GuardScope(
-        effective_root=effective_root,
-        session_root_source=source,
-        outside_loop_home=False,
-        role=None,
-        unit_id=None,
-        state="in_loop_home_invalid_role",
-    )
 
 
 def _has_design_write_flag(cmd_tokens: Sequence[str]) -> bool:
@@ -768,109 +650,144 @@ def evaluate_guard_command(
     return _evaluate_tokens(cmd_text, ctx)
 
 
-def _parse_stdin_json_payload(raw_text: str) -> tuple[str, Any, bool, str | None, str | None]:
-    try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"--stdin-json 输入不是合法 JSON: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError("--stdin-json 输入必须是 JSON 对象")
-
-    cmd_val: Any = None
-    found_cmd = False
-    if "command" in data:
-        cmd_val, found_cmd = data["command"], True
-    elif "cmd" in data:
-        cmd_val, found_cmd = data["cmd"], True
-    elif isinstance(data.get("tool_input"), dict) and "command" in data["tool_input"]:
-        cmd_val, found_cmd = data["tool_input"]["command"], True
-    if not found_cmd or not isinstance(cmd_val, str):
-        raise ValueError("--stdin-json 缺少有效的字符串命令字段（command / cmd / tool_input.command）")
-
-    has_sr = "session_root" in data
-    sr_val = data.get("session_root") if has_sr else None
-
-    stdin_cwd: str | None = None
-    if "cwd" in data and data["cwd"] is not None:
-        if not isinstance(data["cwd"], str) or not data["cwd"].strip():
-            raise ValueError("--stdin-json 中 cwd 字段必须为非空字符串")
-        stdin_cwd = data["cwd"]
-
-    stdin_shell: str | None = None
-    if "shell" in data and data["shell"] is not None:
-        if not isinstance(data["shell"], str) or data["shell"] not in _VALID_SHELLS:
-            raise ValueError(f"--stdin-json 中 shell 字段非法: {data['shell']!r}")
-        stdin_shell = data["shell"]
-
-    return cmd_val, sr_val, has_sr, stdin_cwd, stdin_shell
-
-
 def cmd_guard(args: argparse.Namespace) -> int:
-    """5.10 `loop guard` CLI handler (read-only; rc=0 allow, rc=2 block, rc=1 invalid input/env)."""
+    """5.10 `loop guard` CLI handler (read-only; protocol-aware fail-closed, never rc=1)."""
     if getattr(args, "print_hook_paths", False):
         print(json.dumps(hook_script_paths(), ensure_ascii=False))
         return 0
 
-    eff_shell = getattr(args, "shell", "auto") or "auto"
-    stdin_sr: Any = None
-    stdin_has_sr = False
-    stdin_cwd: str | None = None
-    command: str | list[str]
+    stdin_json = bool(getattr(args, "stdin_json", False))
+    json_flag = bool(getattr(args, "json", False))
+    cli_protocol = getattr(args, "protocol", None)
+
+    eff_protocol: EffectiveProtocol = "exit-code" if stdin_json and not json_flag else "cli"
+    raw_stdin = ""
+    try:
+        requested = resolve_requested_protocol(cli_protocol)
+        eff_protocol = resolve_effective_protocol(requested, stdin_json=stdin_json, json_flag=json_flag)
+        _, internal_timeout = resolve_timeout_budgets()
+    except Exception as exc:
+        if cli_protocol in VALID_PROTOCOLS:
+            eff_protocol = resolve_effective_protocol(cli_protocol, stdin_json=stdin_json, json_flag=json_flag)
+        return emit_guard_fail_closed(eff_protocol, str(exc))
+
+    def _hard_timeout_exit() -> None:
+        rc = emit_guard_fail_closed(eff_protocol, f"guard 超过内部超时预算（{internal_timeout:.2f}s）")
+        os._exit(rc)
+
+    hard_cb = _hard_timeout_exit if os.environ.get("XXN_LOOP_GUARD_HARD_DEADLINE") == "1" else None
 
     try:
-        if getattr(args, "stdin_json", False):
-            command, stdin_sr, stdin_has_sr, stdin_cwd, stdin_shell = _parse_stdin_json_payload(sys.stdin.read())
-            if eff_shell == "auto" and stdin_shell is not None:
-                eff_shell = stdin_shell
-        else:
-            cmd_parts = list(getattr(args, "command", None) or [])
-            if cmd_parts and cmd_parts[0] == "--":
-                cmd_parts = cmd_parts[1:]
-            command = cmd_parts if len(cmd_parts) > 1 else (cmd_parts[0] if cmd_parts else "")
+        with InternalDeadlineGuard(internal_timeout, hard_timeout_callback=hard_cb):
+            eff_shell = getattr(args, "shell", "auto") or "auto"
+            if eff_shell not in _VALID_SHELLS:
+                raise ValueError(f"--shell 值非法: {eff_shell!r}")
 
-        eval_cwd = stdin_cwd if stdin_cwd is not None else os.getcwd()
-        scope = resolve_guard_scope(
-            cwd=eval_cwd,
-            arg_session_root=getattr(args, "session_root", None),
-            stdin_session_root=stdin_sr,
-            stdin_has_session_root=stdin_has_sr,
-            require_session_root=bool(getattr(args, "require_session_root", False)),
-        )
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+            stdin_sr: Any = None
+            stdin_has_sr = False
+            top_cwd: str | None = None
+            args_cwd: str | None = None
+            workspace_paths: tuple[str, ...] = ()
+            non_command_tool = False
+            command: str | list[str]
 
-    if scope.outside_loop_home:
-        decision = GuardDecision(
-            allowed=True,
-            reason="工作目录在 Loop 根目录外，直接放行",
-            outside_loop_home=True,
-            session_root_source=scope.session_root_source,
-        )
-        print(json.dumps(decision.to_dict(), ensure_ascii=False))
-        return 0
+            if stdin_json:
+                raw_stdin = sys.stdin.read()
+                check_deadline_exceeded()
+                eff_protocol = resolve_effective_protocol(
+                    requested, stdin_json=True, json_flag=json_flag, raw_stdin=raw_stdin
+                )
+                parsed = parse_hook_stdin_payload(raw_stdin, valid_shells=_VALID_SHELLS)
+                eff_protocol = resolve_effective_protocol(
+                    requested,
+                    stdin_json=True,
+                    json_flag=json_flag,
+                    inferred_from_payload=parsed.inferred_protocol,
+                    raw_stdin=raw_stdin,
+                )
+                stdin_sr = parsed.stdin_session_root
+                stdin_has_sr = parsed.stdin_has_session_root
+                top_cwd = parsed.top_cwd
+                args_cwd = parsed.args_cwd
+                workspace_paths = parsed.workspace_paths
+                if eff_shell == "auto" and parsed.stdin_shell is not None:
+                    eff_shell = parsed.stdin_shell
+                if parsed.kind == "non_command_tool":
+                    non_command_tool = True
+                    command = ""
+                else:
+                    assert parsed.command is not None
+                    command = parsed.command
+            else:
+                cmd_parts = list(getattr(args, "command", None) or [])
+                if cmd_parts and cmd_parts[0] == "--":
+                    cmd_parts = cmd_parts[1:]
+                command = cmd_parts if len(cmd_parts) > 1 else (cmd_parts[0] if cmd_parts else "")
 
-    allowed, reason, hint = evaluate_guard_command(
-        command,
-        scope.role,
-        scope.unit_id,
-        shell=eff_shell,
-        cwd=eval_cwd,
-        session_root=scope.effective_root,
-        config_path=getattr(args, "config", None),
-    )
-    decision = GuardDecision(
-        allowed=allowed,
-        reason=reason,
-        hint=hint,
-        role=scope.role,
-        unit_id=scope.unit_id,
-        shell=eff_shell,
-        outside_loop_home=False,
-        session_root_source=scope.session_root_source,
-    )
-    print(json.dumps(decision.to_dict(), ensure_ascii=False))
-    if not allowed:
-        print(f"GUARD BLOCKED: {reason}（{hint}）", file=sys.stderr)
-        return 2
-    return 0
+            check_deadline_exceeded()
+            scope = resolve_guard_scope(
+                cwd=os.getcwd(),
+                top_cwd=top_cwd,
+                args_cwd=args_cwd,
+                workspace_paths=workspace_paths,
+                arg_session_root=getattr(args, "session_root", None),
+                stdin_session_root=stdin_sr,
+                stdin_has_session_root=stdin_has_sr,
+                require_session_root=bool(getattr(args, "require_session_root", False)),
+            )
+
+            if non_command_tool:
+                decision = GuardDecision(
+                    allowed=True,
+                    reason="非命令工具调用放行",
+                    outside_loop_home=scope.outside_loop_home,
+                    session_root_source=scope.session_root_source,
+                    non_command_tool=True,
+                )
+                return emit_guard_allow(eff_protocol, decision)
+
+            if scope.outside_loop_home:
+                decision = GuardDecision(
+                    allowed=True,
+                    reason="工作目录在 Loop 根目录外，直接放行",
+                    outside_loop_home=True,
+                    session_root_source=scope.session_root_source,
+                )
+                return emit_guard_allow(eff_protocol, decision)
+
+            canon_top = canonicalize_hook_dir(top_cwd, label="stdin.cwd") if top_cwd is not None else None
+            canon_args = (
+                canonicalize_hook_dir(args_cwd, base_dir=canon_top, label="args.Cwd")
+                if args_cwd is not None
+                else None
+            )
+            eval_cwd = canon_args if canon_args is not None else (canon_top if canon_top is not None else os.getcwd())
+
+            check_deadline_exceeded()
+            allowed, reason, hint = evaluate_guard_command(
+                command,
+                scope.role,
+                scope.unit_id,
+                shell=eff_shell,
+                cwd=eval_cwd,
+                session_root=scope.effective_root,
+                config_path=getattr(args, "config", None),
+            )
+            check_deadline_exceeded()
+            decision = GuardDecision(
+                allowed=allowed,
+                reason=reason,
+                hint=hint,
+                role=scope.role,
+                unit_id=scope.unit_id,
+                shell=eff_shell,
+                outside_loop_home=False,
+                session_root_source=scope.session_root_source,
+            )
+            if not allowed:
+                return emit_guard_block(eff_protocol, decision)
+            return emit_guard_allow(eff_protocol, decision)
+    except GuardTimeoutError as exc:
+        return emit_guard_fail_closed(eff_protocol, str(exc), prefix="LOOP GUARD FAIL-CLOSED")
+    except Exception as exc:
+        return emit_guard_fail_closed(eff_protocol, str(exc))
