@@ -19,6 +19,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from xxn_lite_loop import __version__ as PKG_VERSION
 from xxn_lite_loop.design_validate import check_no_host_call_table
 
 
@@ -26,6 +27,7 @@ class TestWheelAndInstallers(unittest.TestCase):
     def test_pyproject_version_is_3_0_0_and_wheel_contains_all_assets_and_exec_bit(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["version"], "3.0.0")
+        self.assertEqual(PKG_VERSION, pyproject["project"]["version"])
 
         uv_bin = shutil.which("uv")
         if uv_bin is None:
