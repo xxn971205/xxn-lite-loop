@@ -24,16 +24,14 @@
 | PR CI | `Fast Gate` + 双平台 wheel 洁净舱冷装 | 每次 PR 在 `macos-latest` 与 `windows-latest` 自动执行 |
 | 主干 CI | `Full Gate`（Scenarios + Exhaustive） | `push main` 自动执行；主干变红时立即停线修复 |
 
-## 4. 5 类高危面与审稿分级
+## 4. 5 类高危风险面
 
-以下 5 类改动触及安全与数据一致性，必须由非作者独立深审并附可复现验证：
+以下 5 类改动触及安全与数据一致性，修改时须补齐可复现验证并由非作者独立复核（具体验证、止损与按需深审遵循上层协作流程，本仓不另设多轮审稿阶梯）：
 1. 守门 Hook 与命令拦截（`guard*.py`、`hooks/loop-guard.sh` / `.ps1`）
 2. I5 角色写权限与工作目录隔离（`paths.py`、`write_ops.py`、`commands_*.py`）
 3. 双向对账与写日志恢复（`reconcile.py`、`write_log*.py`、`patrol*.py`）
 4. 防漂移原子合并与分支保护/CI 校验（`forge_merge.py`、`forge_github.py`、`forge_gitlab.py`、`commands_merge.py`）
 5. 复盘脱敏与外发阻断（`retro_redact.py`、`retro_apply.py`、`retro_report.py`）
-
-纯文档、注释或纯清理类低风险 PR 可免逐个 PR 深审，由需求末独立黑盒终验兜底。
 
 ## 5. 合并底线
 
