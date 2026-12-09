@@ -1,6 +1,6 @@
 # v2 旧代码与旧文档退场方案
 
-> **当前状态**：本方案仅作审批交付；**当前仓库内全部 34 个 v2 旧文件均保持字节完好、未修改、未删除**。须待维护者明确批准后，再另起独立清理 PR 执行删除。
+> **当前状态**：**已执行退场（2026-12-09）**。已获维护者正式批准，删除前已在 `origin/main@0c91681` 打并推送归档标签 `archive/v2-before-retirement`，全部 34 个 v2 旧文件（`hooks/`、`scripts/`、`tests/`、`references/`）已从仓库移除并由 `gate/tests/test_repo_bootstrap_and_retirement.py` 守护退场洁净态。
 
 ## 1. 背景与目标
 
@@ -14,7 +14,7 @@
 | 长期核心门禁与 CI | `gate/checker/indep_checker.py`、`test_counterexamples.py`、`gate/scenarios/`、`gate/exhaustive/`、`gate/probes/`、`gate/tests/`、`.github/workflows/ci.yml` | **永久保留** |
 | 正式文档与仓库元信息 | `AGENTS.md`、`.xxn-loop/hints.md`、`README.md`、`SKILL.md`、`CONTRIBUTING.md`、`docs/`、`install.sh`（及后续 PR B 交付的 `install.ps1`）、Issue 模板 | **永久保留** |
 | 一次性演练资产 | `drill/`、`gate/checker/drill_*.py`、`test_drill_scorer.py`、`gate/tests/test_drill_sandbox.py` / `test_host_bridge.py` / `test_live_recorder.py` | 已在 PR A 卸载 |
-| **v2 待退场资产（共 34 个文件）** | `hooks/` (2)、`scripts/` (14)、`tests/` (11)、`references/` (7) | **本方案审批通过后删除** |
+| **v2 退场资产（共 34 个文件）** | `hooks/` (2)、`scripts/` (14)、`tests/` (11)、`references/` (7) | **已于 2026-12-09 删除**（归档标签 `archive/v2-before-retirement`） |
 
 ## 3. 待退场文件完整清单（34 个，零遗漏）
 
