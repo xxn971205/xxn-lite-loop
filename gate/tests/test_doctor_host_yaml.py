@@ -26,6 +26,7 @@ from xxn_lite_loop import tooling as tooling_mod  # noqa: E402
 from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
 from xxn_lite_loop.doctor import (  # noqa: E402
     ALL_CAPABILITIES,
+    CAPABILITY_LABELS,
     OPTIONAL_CAPABILITIES,
     REQUIRED_CAPABILITIES,
     check_write_host_yaml_permission,
@@ -643,6 +644,9 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
         self.assertIn("符合宿主条件", text_out)
         self.assertIn("降级 C", text_out)
         self.assertIn("已原子写入", text_out)
+        for cap in ALL_CAPABILITIES:
+            level_tag = "必须" if cap in REQUIRED_CAPABILITIES else "最好有"
+            self.assertIn(f"  - {cap} [{level_tag}] {CAPABILITY_LABELS[cap]}：", text_out)
         self.assertTrue((self.loop_home / "host.yaml").is_file())
 
     def test_reexports_and_zero_host_brand_names_static_assertion(self) -> None:
@@ -1022,6 +1026,8 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
             self.assertEqual(rc_unprof, 0)
             self.assertEqual(set(rep_unprof.keys()), expected_json_keys)
             txt_unprof = format_doctor_text(rep_unprof)
+            for cap in ALL_CAPABILITIES:
+                self.assertIn(CAPABILITY_LABELS[cap], txt_unprof)
             self.assertEqual(sum(1 for ln in txt_unprof.splitlines() if ln.startswith("下一步：")), 1)
             self.assertEqual(
                 txt_unprof.splitlines()[-1],

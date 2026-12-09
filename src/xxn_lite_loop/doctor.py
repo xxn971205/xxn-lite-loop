@@ -600,7 +600,7 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
         sup = entry.get("supported")
         sup_cn = "支持" if sup is True else ("不支持" if sup is False else "未确认")
         level_tag = "必须" if cap in REQUIRED_CAPABILITIES else "最好有"
-        lines.append(f"  - {cap} [{level_tag}]：{sup_cn}（来源：{src_cn.get(str(entry.get('source')), str(entry.get('source')))}）")
+        lines.append(f"  - {cap} [{level_tag}] {CAPABILITY_LABELS[cap]}：{sup_cn}（来源：{src_cn.get(str(entry.get('source')), str(entry.get('source')))}）")
 
     rejections = list(report.get("rejection_reasons") or [])
     if rejections:

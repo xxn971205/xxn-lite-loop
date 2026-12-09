@@ -2,6 +2,24 @@
 
 `xxn-lite-loop` v3.0.0 是一个基于 GitHub / GitLab 需求单驱动的多会话协作引擎与命令行工具。纯 Python 标准库实现，通过 `uv` 跨平台安装运行（支持 macOS 与 Windows，不依赖系统自带 `python3`，无需 Node.js），零个人配置即可开箱使用。
 
+## 让 Agent 帮你装（可直接复制）
+
+<!-- xxn-lite-loop:bootstrap-prompt:begin -->
+```text
+请帮我在这台电脑上安装并初始化 xxn-lite-loop。规则：每一步先说明要做什么；任何会写入本机文件的动作先给我看预览，我同意后再执行；不要改动任何业务仓库；不要替我登录任何账号。
+
+1. 检查前置条件：git、uv，以及 gh（GitHub）或 glab（GitLab）是否已安装并已登录。缺什么就告诉我怎么装、怎么登录。
+2. 把 https://github.com/xxn971205/xxn-lite-loop 克隆到一个临时目录。按当前系统运行安装脚本：macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`。把预览结果给我看，我同意后去掉预览参数正式安装。
+3. 运行 `loop doctor --format text`，逐项解释未通过的检查和修复方法，修好后再运行一次直到通过。
+4. 运行 `loop guard --print-hook-paths`，按你所在工具支持的方式，把与当前系统匹配的守门脚本挂为“命令执行前拦截”；告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
+5. 核验当前工具能力并落盘本机体检档案：对照 `loop doctor --format text` 列出的各项能力中文说明，逐项如实判断你所在工具是否支持，不确定的保持未知。向我汇报时必须用业务大白话讲清当前工具支持哪些能力、缺哪项会怎么降级，不要直接向我抛内部能力编号。经我确认后，再由你按已确认结果运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，则对该项显式传 `unknown` 清回未知）写入本机体检档案。
+6. 问我二选一：
+   A. 直接零配置启用（推荐）：什么都不用配，跳到第 7 步。
+   B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下各角色槽位（stage、fix、ruling、follow、retro、patrol、partner、scheduler）想用什么，我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
+7. 运行 `loop help`，用大白话告诉我现在的状态和下一步。
+```
+<!-- xxn-lite-loop:bootstrap-prompt:end -->
+
 ## 快速安装（纯 `uv`）
 
 前置条件：Git、已登录的 `gh`（GitHub）或 `glab`（GitLab），以及 [`uv`](https://docs.astral.sh/uv/)（若本机无系统 `python3`，`uv` 会自动托管所需 Python 运行时）。
@@ -32,8 +50,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 安装完成后，无需提前编写个人偏好文件，可直接检查环境并开始使用：
 
 ```bash
-# 1. 环境体检（只读；加 --write-host-yaml 写入 ~/.xxn-loop/host.yaml）
-loop doctor
+# 1. 环境体检（只读人读输出；加 --write-host-yaml 写入 ~/.xxn-loop/host.yaml）
+loop doctor --format text
 
 # 2. 引导式初始化与新仓库 3 问确认接入（单仓/多仓、无 CI 仓 allow_no_ci、本地验证命令）
 loop init --dry-run
@@ -59,8 +77,8 @@ loop next --json
 
 ## 文档导航
 
-- 技能入口与规则底线：[SKILL.md](SKILL.md)
-- 10 分钟上手体验：[docs/try-it.md](docs/try-it.md)
+- 技能入口、启动协议与规则底线：[SKILL.md](SKILL.md)
+- 从零上手指南（Day-0 / Day-1 / Day-N）：[docs/try-it.md](docs/try-it.md)
 - GitHub / GitLab 适配器与安全不变量：[docs/forge-adapters.md](docs/forge-adapters.md)
 - `loop status --json` Schema v1 参考：[docs/status-json-schema.md](docs/status-json-schema.md)
 - 本仓工程规范与门禁分级：[AGENTS.md](AGENTS.md)

@@ -1,109 +1,146 @@
-# 10 分钟体验指南 (v3.0.0)
+# 上手指南：Day-0 / Day-1 / Day-N (v3.0.0)
 
-本指南演示如何在零个人配置下通过 `uv` 完成 `xxn-lite-loop` 安装、本机体检、3 问仓库接入，并用 `loop` CLI 查看状态、校验设计与导出配置模板。
+本指南按实际使用阶段分为三部分：Day-0 本机安装与初始化、Day-1 仓库首次接入与多仓绑定、Day-N 日常推进与只读向导。全程支持零个人配置开箱使用。
 
-## 1. 安装与环境体检
+## Day-0：本机安装与初始化
 
-前置条件：Git、已登录的 `gh`（或 `glab`），以及 `uv`（不依赖系统 `python3`）。
+### 1. 前置条件与安装
 
-macOS：
+前置条件：Git、已登录的 `gh`（GitHub）或 `glab`（GitLab），以及 `uv`（若本机没有系统 `python3`，`uv` 会自动托管所需 Python 运行时）。
+
+克隆本仓库后，先预览再正式安装（也可以直接把 [README.md](../README.md) 中的“让 Agent 帮你装”提示词发给 Agent 执行）：
 
 ```bash
+# macOS / Linux
+bash install.sh --dry-run
 bash install.sh
 ```
 
-Windows（PowerShell）：
-
 ```powershell
+# Windows（PowerShell）
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-验证安装结果并运行零配置环境体检：
+安装完成后，运行 `loop --help` 确认全局命令可用。
+
+**隔离试跑与影响范围说明**：
+
+- `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、`host.yaml` 与运行状态），**不会**隔离 `install.sh` / `install.ps1` 的全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
+- **不触碰日常配置与全局安装目录的隔离试跑（推荐）**：不运行全局安装脚本，在临时克隆目录内将 `XXN_LOOP_HOME` 指向 `<临时目录>` 并通过 `uv run loop ...` 试跑。`uv run` 会在该临时克隆目录内创建 `.venv/` 并使用本机 `uv` 缓存，试跑结束后直接删除该临时克隆目录与 `<临时目录>` 即可清理干净：
 
 ```bash
-loop --help
-loop doctor
+# macOS / Linux
+XXN_LOOP_HOME="$(mktemp -d /tmp/xxn-loop-try.XXXXXX)" uv run loop doctor --format text
 ```
-
-预期结果：`loop doctor` 返回 `"ok": true`，其 `checks` 数组中 `name == "methods"` 的检查项显示 `common_source` 为 `"默认"`（指向随包 `methods/common.md`），并输出打包的 `loop-guard.sh` / `loop-guard.ps1` 路径。
-
-## 2. 使用隔离目录安全体验（可选）
-
-如果希望体验过程与日常目录完全隔离，可设置 `XXN_LOOP_HOME`：
-
-macOS / Linux：
-
-```bash
-export XXN_LOOP_HOME="$(mktemp -d /tmp/xxn-loop-try.XXXXXX)"
-```
-
-Windows（PowerShell）：
 
 ```powershell
+# Windows（PowerShell）
 $env:XXN_LOOP_HOME = Join-Path $env:TEMP "xxn-loop-try"
+uv run loop doctor --format text
 ```
 
-## 3. 3 问引导接入仓库（`loop init`）
+- **单独预览或隔离安装器的技能目录**：如需检验安装脚本写入技能的效果而不改动默认技能目录，请给安装器传 `--target <临时目录>`（Windows 为 `-Target <临时目录>`）并先用 `--dry-run` / `-DryRun` 预览；若同时不想改动全局 `uv` 工具，再配合 `--skip-tool-install` / `-SkipToolInstall`。
 
-进入任意已配置 `origin` 远端的 Git 仓库（支持 GitHub 与 GitLab），先用 `--dry-run` 预览扫描结果：
+### 2. 环境体检、守门脚本与能力核验
 
-```bash
-loop init --dry-run
-```
-
-`loop init` 会自动扫描 `git remote get-url origin`、默认分支以及仓库内已有的 CI 工作流文件（如 `.github/workflows/*.yml`、`.gitlab-ci.yml`），不会静默写入任何配置。确认无误后执行：
+先运行只读体检并获取守门脚本路径：
 
 ```bash
-loop init
-```
-
-按提示回答 3 个问题并确认写入：
-1. **单仓还是多仓**：单仓直接回车默认 `single`，多仓选 `multi` 并补充附加仓库。
-2. **无 CI 仓库是否开启 `allow_no_ci: true`**：默认 `no`（安全 fail-closed）；仅在确认无分支保护的临时/沙箱仓才按需开启。
-3. **本地验证命令**：例如 `uv run pytest` 或 `npm test`（留空则不写入仓库 `.xxn-loop/hints.md`）。
-
-确认后，`loop init` 会原子更新 `<loop_home>/.loop-config.json` 并写入 `<loop_home>/host.yaml`。重复执行幂等，不会覆盖其它已接入仓库。
-
-## 4. 校验配置与导出模板
-
-```bash
-# 校验当前仓库与 Loop 根目录配置
-loop config check
-
-# 查看生效的五层配置合并结果
-loop config show
-
-# 导出带中文注释的个人或工程偏好模板（与 config_schema.py 同源）
-loop config template --scope personal
-loop config template --scope repo
-```
-
-## 5. 常用运行命令速查
-
-```bash
-# 查看当前账号负责的未结束 Loop 需求（纯只读 JSON 快照）
-loop status --json
-
-# 查看当前推荐的下一步受控动作
-loop next --json
-
-# 不知道卡在哪或怎么推进时，调用只读向导
-loop help
-loop help --skills
-
-# 查看设计文档模板并离线校验
-loop template design
-loop design-check --file design.md
-
-# 获取跨平台守门 Hook 路径
+loop doctor --format text
 loop guard --print-hook-paths
 ```
 
-## 6. 选择流程档位与启动需求
+预期结果：`loop doctor --format text` 输出本机环境检查项、各项能力的中文说明与末尾的 `下一步：` 提示；`loop guard --print-hook-paths` 输出与当前系统对应的 `loop-guard.sh` 或 `loop-guard.ps1` 路径，供你按当前工具支持的方式挂为命令执行前拦截。
 
-在接入好的仓库中启动需求时，按复杂度选择三档之一：
-- **直行**：范围清楚、单仓或低风险改动；
-- **定型**：需要正式设计评审、测试期望确认与多阶段拆解；
-- **实证**：关键架构改动或高不确定性任务，强调实跑验证证据。
+接下来需要核验当前工具支持哪些能力并写入本机体检档案（`<loop_home>/host.yaml`）：
 
-详细规则、角色边界与方法论覆盖说明见 [SKILL.md](../SKILL.md) 与 [docs/forge-adapters.md](forge-adapters.md)。
+- 由 Agent 对照 `loop doctor --format text` 列出的能力中文说明逐项判断当前工具是否支持，不确定的项保持未知。
+- 面向用户沟通时，Agent 必须用业务大白话讲清“当前工具支持哪些能力、缺哪项会怎么降级”，不直接向用户抛内部能力编号。
+- 经用户确认后，由 Agent 运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按已确认项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，对该项显式传 `unknown` 清回未知）原子写入 `host.yaml`。
+
+### 3. 个人偏好：零配置启用或按模板选配
+
+- **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。
+- **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板，备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`（`models` 各角色留 `null` 即沿用默认），写完运行 `loop config check --json` 校验通过即可。
+
+## Day-1：仓库首次接入、重入幂等与多仓绑定
+
+### 1. 先预览，再只回答必须回答的问题
+
+进入已配置 `origin` 远端的 Git 仓库（支持 GitHub 与 GitLab），先运行只读预览：
+
+```bash
+loop init --dry-run --json
+```
+
+人读查看也可以运行 `loop init --dry-run`。该命令不落盘，会扫描 `origin`、默认分支、CI 文件以及仓库内已有的 `.xxn-loop/hints.md`，并在 JSON 中返回：
+
+- `registration`：当前登记状态（`unregistered` / `unbound` / `registered`）、仓库清单变化与 `noop` 标志。
+- `known`：已从本机配置或仓库提示中读取到的验证命令与设置。
+- `needs_answers`：尚缺的必填项清单（按固定顺序最多 3 问：单仓/多仓、无 CI 仓是否开启 `allow_no_ci`、本地验证命令）。
+- `confirm_argv`：`needs_answers` 为空时给出的可直接执行的确认命令参数列表。
+
+只回答 `needs_answers` 里列出的问题，带答案再预览一次确认无误后执行 `confirm_argv`（或在终端直接交互运行 `loop init`）。
+
+### 2. 重入幂等与队友仓库自动沿用
+
+- **重复执行安全**：对已登记仓库再次运行 `loop init --dry-run --json`，未传入的选项不会覆盖既有的 `allow_no_ci` 或验证命令；没有任何变更时 `registration.noop` 为 `true`。
+- **队友已接入的仓库**：如果仓库里已有团队提交的 `.xxn-loop/hints.md` 验证命令块，本机首次接入会自动识别为待补登记并沿用该验证命令，无需重复输入。
+
+### 3. 多仓绑定
+
+- **首次以多仓接入**：在主仓预览 `loop init --dry-run --json --mode multi --extra-repo <owner/repo>`，确认后执行。
+- **后续追加附加仓**：在主仓直接运行 `loop init --dry-run --json --extra-repo <owner/repo>`，无需显式再传 `--mode multi`，主仓原有配置和既有附加仓都会完整保留（注意：显式传 `--mode single` 同时传 `--extra-repo` 会被拒绝且零写入）。
+- **绑定附加仓本地路径**：切到附加仓本地克隆目录运行 `loop help`，会识别出本地路径待更新；按提示运行 `loop init --dry-run --json` 确认一次即可补绑 `local_path`，仓库顺序和主仓地位不变。
+
+## Day-N：日常推进、`loop help` 与 `xxn-lite-loop-help`
+
+### 1. 用 `loop help` 看当前状态与 `下一步：`
+
+日常在任意仓库中忘记状态或不确定怎么推进时，运行只读向导：
+
+```bash
+loop help
+loop help --json
+```
+
+`loop help` 一次只读调用聚合本机体检、仓库登记和需求台账，输出统一状态字段（`onboarding_state`、`work_state`、`entry_mode`、`pending_setup`）与结构化 `next_steps`。
+
+- 人读文本会在顶部显示当前状态与空状态或待办摘要，并在末尾给出最多一个以 `下一步：` 开头的动作块；凡是会写盘的命令都会在同一行标注“会写入”。
+- 认证或网络失败时，命令按实返回非零退出码并在错误后给出 `下一步：` 排查提示，不伪装成冷启动。
+- **JSON 兼容性契约**：`loop help --json` 保持 `schema_version=1`，后续演进采用纯增字段契约，**所有消费方必须忽略未知字段**。
+
+### 2. 随包只读向导技能 `xxn-lite-loop-help`
+
+安装脚本会默认注册主技能 `xxn-lite-loop` 与只读向导技能 `xxn-lite-loop-help`（如需同时注册全部 21 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
+
+- `xxn-lite-loop-help` 全程只读、零写入，用来把 `loop help --json` 的结果翻译成业务大白话，并给出可直接复制发给搭档的话术。
+- 用 `loop help --skills` 列出全部随包或个人覆盖技能，用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
+
+### 3. 日常速查与流程档位
+
+```bash
+# 查看生效的五层配置与校验结果
+loop config show
+loop config check
+
+# 查看当前账号负责的活跃需求与下一步受控动作（纯只读 JSON）
+loop status --json
+loop next --json
+
+# 导出团队级工程偏好模板
+loop config template --scope repo
+
+# 查看设计模板并离线校验设计文档
+loop template design
+loop design-check --file <路径>
+```
+
+在已就绪仓库中提出需求时，按复杂度选择三档之一：
+
+- **直行**：范围清楚、风险可控的改动。
+- **定型**：需要方案设计、测试期望确认与多阶段拆解或跨仓协作。
+- **实证**：关键架构改动或高不确定性任务，强调实跑验证证据与独立审查。
+
+启动协议、规则优先级与五条不可关闭底线见 [SKILL.md](../SKILL.md)；GitHub / GitLab 适配器说明见 [docs/forge-adapters.md](forge-adapters.md)；`loop status --json` 快照契约见 [docs/status-json-schema.md](status-json-schema.md)。
