@@ -13,7 +13,7 @@
 - 同步 `methods/delivery.md`、`methods/fix.md`、简报渲染、`SKILL.md`、`README.md` 与 `docs/try-it.md` 中的受控开 PR 与守门协议指引，以及防老化清单与双平台洁净舱 CI 断言；全量同步版本号与锁定文件至 `3.2.1`。
 
 ### 修复与安全
-- 消除守门脚本与 `loop guard` 在缺失 `loop`、参数或 JSON 解析失败及内部异常路径上返回 `rc=1` 导致静默放行的问题：包装器先定协议再解析其余参数，`exit-code` 协议下放行保持空标准输出、拦截与 fail-closed 统一返回 `rc=2`；`decision-json` 协议下收齐并校验单行决策 JSON，异常时返回纯 ASCII 兜底拒绝 JSON 并写详因至标准错误；正式 Hook 模式禁止回退外部目录放行。
+- 消除守门脚本与 `loop guard` 在缺失 `loop`、参数或 JSON 解析失败及内部异常路径上返回 `rc=1` 导致静默放行的问题：包装器先定协议再解析其余参数，`exit-code` 协议下放行保持空标准输出、拦截与 fail-closed 统一返回 `rc=2`；`decision-json` 协议下 `loop guard` 返回单行 `{"decision":"allow"|"deny",...}` 决策 JSON（含解析失败与内部异常的 `LOOP GUARD FAIL-CLOSED` 拒绝原因），包装器收齐并校验子进程输出，在缺失 `loop`、子进程异常退出、超时或输出不合规时丢弃异常输出并返回固定纯 ASCII 兜底拒绝 JSON，同时写详因至标准错误；正式 Hook 模式禁止回退外部目录放行。
 - 为守门调用增加双层超时预算与子进程回收（默认 `XXN_LOOP_GUARD_TIMEOUT_SECONDS=8`，Python 侧设更短内部截止时间，超时按当前协议 fail-closed 拒绝），按载荷结构区分非命令工具放行与命令别名冲突拒绝，并仅在缺失有效当前工作目录时才将 `workspacePaths` 作为范围线索，防止工作目录冲突越界。守门定位为防止日常协作会话跑偏，而非隔离恶意对手，核心写权限闸门位于 `loop pr create` Stage A。
 - 禁止多仓 `MultiRepoForge.create_pr` 对未知仓回落默认适配器；守门仅对交付合并子阶段与修复角色放行 `loop pr create`（`unit_id` 缺失即拒），各角色下继续以 `rc=2` 拦截裸 `gh pr create` / `glab mr create`。
 
