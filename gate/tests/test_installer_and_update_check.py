@@ -616,12 +616,19 @@ class TestLoopInstallCLI(unittest.TestCase):
                     "warnings": [],
                 }, ensure_ascii=False)
 
+            norm_tool_bin = os.path.normcase(str(tool_bin))
+            norm_old_loop = os.path.normcase(str(old_loop))
+            norm_new_installer = os.path.normcase(str(new_installer))
+
+            def _norm_calls(recorded: list[list[str]]) -> list[list[str]]:
+                return [[os.path.normcase(cmd[0]), *cmd[1:]] if cmd else [] for cmd in recorded]
+
             # Case 1: UV_TOOL_BIN_DIR set, PATH prepends old venv -> calls tool_bin/loop-install & warns on PATH shadowing
             calls_env: list[list[str]] = []
 
             def _runner_env(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
                 calls_env.append(list(cmd))
-                if cmd[0] == str(new_installer):
+                if os.path.normcase(cmd[0]) == norm_new_installer:
                     return subprocess.CompletedProcess(cmd, 0, stdout=_make_sync_json("3.1.1"), stderr="")
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
@@ -644,13 +651,16 @@ class TestLoopInstallCLI(unittest.TestCase):
             p_j = json.loads(out_j)
             self.assertTrue(p_j["ok"])
             self.assertEqual(p_j["upgraded_version"], "3.1.1")
-            self.assertEqual(calls_env, [
+            self.assertEqual(_norm_calls(calls_env), _norm_calls([
                 [str(uv_fake), "tool", "install", "--force", "--reinstall", "dist/pkg-3.1.1.whl"],
                 [str(new_installer), "--target", str(skills_root), "--json"],
-            ])
-            self.assertTrue(any(str(tool_bin) in w and str(old_loop) in w for w in p_j["warnings"]), p_j["warnings"])
+            ]))
+            self.assertTrue(
+                any(norm_tool_bin in os.path.normcase(w) and norm_old_loop in os.path.normcase(w) for w in p_j["warnings"]),
+                p_j["warnings"],
+            )
             self.assertIn("WARNING:", err_j)
-            self.assertIn(str(old_loop), err_j)
+            self.assertIn(norm_old_loop, os.path.normcase(err_j))
             self.assertEqual(check_no_host_or_model_binding(out_j, label="upgrade shadow json"), [])
             self.assertEqual(check_no_host_or_model_binding(err_j, label="upgrade shadow stderr"), [])
 
@@ -661,7 +671,7 @@ class TestLoopInstallCLI(unittest.TestCase):
                 calls_dir.append(list(cmd))
                 if cmd[1:4] == ["tool", "dir", "--bin"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout=f"{tool_bin}\n", stderr="")
-                if cmd[0] == str(new_installer):
+                if os.path.normcase(cmd[0]) == norm_new_installer:
                     return subprocess.CompletedProcess(cmd, 0, stdout=_make_sync_json("3.1.1"), stderr="")
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
@@ -672,14 +682,14 @@ class TestLoopInstallCLI(unittest.TestCase):
                 runner=_runner_dir,
             )
             self.assertEqual(rc_t, 0, err_t)
-            self.assertEqual(calls_dir, [
+            self.assertEqual(_norm_calls(calls_dir), _norm_calls([
                 [str(uv_fake), "tool", "install", "--force", "--reinstall", "dist/pkg-3.1.1.whl"],
                 [str(uv_fake), "tool", "dir", "--bin"],
                 [str(new_installer), "--target", str(skills_root), "--json"],
-            ])
+            ]))
             self.assertIn("WARNING:", err_t)
-            self.assertIn(str(tool_bin), err_t)
-            self.assertIn(str(old_loop), err_t)
+            self.assertIn(norm_tool_bin, os.path.normcase(err_t))
+            self.assertIn(norm_old_loop, os.path.normcase(err_t))
             self.assertIn("v3.1.1", out_t)
             self.assertNotIn('"mode": "install"', out_t)
             self.assertEqual(check_no_host_or_model_binding(out_t, label="upgrade dir text"), [])
