@@ -137,21 +137,28 @@ class TestRetroRedactSecurity(unittest.TestCase):
     def test_private_url_hosts_domain_boundaries_no_overbroad_parent_and_linear_perf(self) -> None:
         import time
 
-        # 1) Non-public URL host in source issue is auto-redacted/blocked even without config.host or redact.yaml
+        # 1) Non-public URL hosts (ASCII, IDN, underscore subdomain, + userinfo) in source issue comments are auto-captured
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             forge = FakeForge(root / "store.json")
-            ref = _seed_source_issue(forge, "team/orders", "订单同步", "订单群", "https://erp.acme-cloud.cn/v1")
+            ref = _seed_source_issue(
+                forge, "team/orders", "订单同步", "订单群",
+                "https://erp.acme-cloud.cn/v1、https://账户.技术.cn/v1、https://finance_api.acme-cloud.cn/v1、https://user+build@pay.acme-cloud.cn/v1",
+            )
             folded = fold_issue_for_command(forge.get_issue(ref), "alice", forge=forge)
             vocab_zero_host = extract_sensitive_terms([folded], config={"owner": "alice", "repos": ["team/orders"]})
-            self.assertIn("erp.acme-cloud.cn", vocab_zero_host.terms_by_category["domain"])
-            chk_leak = verify_redacted_for_outbound("排查 https://erp.acme-cloud.cn/v1 超时", vocab_zero_host)
-            self.assertFalse(chk_leak.ok)
-            self.assertTrue(any(v["rule"] == "vocab_domain" for v in chk_leak.violations), chk_leak.violations)
+            for expected_host in ("erp.acme-cloud.cn", "账户.技术.cn", "finance_api.acme-cloud.cn", "pay.acme-cloud.cn"):
+                self.assertIn(expected_host, vocab_zero_host.terms_by_category["domain"])
+                chk_leak = verify_redacted_for_outbound(f"排查 https://{expected_host}/v1 超时", vocab_zero_host)
+                self.assertFalse(chk_leak.ok, expected_host)
+                self.assertTrue(any(v["rule"] == "vocab_domain" for v in chk_leak.violations), chk_leak.violations)
+                red_u = redact_text(f"排查 https://{expected_host}/v1 与 {expected_host}", vocab_zero_host)
+                self.assertNotIn(expected_host, red_u.redacted_text)
+                self.assertTrue(verify_redacted_for_outbound(red_u.redacted_text, vocab_zero_host).ok)
 
             # Runtime Forge host (without config.host) is also captured by collect_forge_hosts
             from types import SimpleNamespace
-            from xxn_lite_loop.retro_domains import collect_forge_hosts
+            from xxn_lite_loop.retro_domains import collect_forge_hosts, normalize_domain_host
 
             fake_multi = SimpleNamespace(
                 host="github.com",
@@ -159,6 +166,8 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 _repo_targets={"team/orders": SimpleNamespace(host="git.partner-corp.cn")},
             )
             self.assertEqual(collect_forge_hosts(fake_multi), ("gitlab.runtime-corp.cn", "git.partner-corp.cn"))
+            for bad_host in ("gitlab.acme.cn:65536", "gitlab.acme.cn:0", "gitlab.acme.cn:12²", "[::ffff:127.0.0.1]:8443", "10.0.0.1:8080"):
+                self.assertIsNone(normalize_domain_host(bad_host), bad_host)
 
             # End-to-end apply_retro_plan preflight also blocks the source-issue URL with zero config.host / redact.yaml
             home = root / "loop-home"
@@ -198,7 +207,19 @@ class TestRetroRedactSecurity(unittest.TestCase):
                     cwd=str(partner_root), env=env, cli_issues=[ref], repo_dirs={"team/orders": repo_dir},
                 )
 
-        # 2) Domain boundaries: log filename with hyphen caught, underscore subdomain fully redacted, public suffix host untouched
+        # 2) Domain boundaries: date-prefixed/subdomain log filenames fully redacted, public URL hosts untouched
+        vocab_host_only = extract_sensitive_terms([], config={"owner": "alice", "host": "gitlab.northstar-tech.com.cn:8443"})
+        for log_case, forbidden_bits in (
+            ("见 20261209-gitlab.northstar-tech.com.cn-timeout.log", ("gitlab.northstar-tech.com.cn",)),
+            ("见 finance_api.gitlab.northstar-tech.com.cn-timeout.log", ("finance_api.", "gitlab.northstar-tech.com.cn")),
+        ):
+            self.assertFalse(verify_redacted_for_outbound(log_case, vocab_host_only).ok, log_case)
+            red_log = redact_text(log_case, vocab_host_only)
+            for bit in forbidden_bits:
+                self.assertNotIn(bit, red_log.redacted_text)
+            self.assertIn("-timeout.log", red_log.redacted_text)
+            self.assertTrue(verify_redacted_for_outbound(red_log.redacted_text, vocab_host_only).ok)
+
         redact_cfg = parse_redact_yaml_text("v: 1\ndomains:\n  - northstar-tech.com.cn\n")
         vocab_dom = extract_sensitive_terms(
             [],
@@ -207,17 +228,17 @@ class TestRetroRedactSecurity(unittest.TestCase):
         )
         sample = (
             "日志 gitlab.northstar-tech.com.cn-timeout.log，接口 https://finance_api.northstar-tech.com.cn/v1，"
-            "cookie=.northstar-tech.com.cn，公开地址 https://billing.northstar-tech.com.cn.example.net/v1。"
+            "cookie=.northstar-tech.com.cn，公开地址 https://billing.northstar-tech.com.cn.example.net/v1 "
+            "与 https://foo.northstar-tech.com.cn-backup.example.net/v1。"
         )
         red = redact_text(sample, vocab_dom)
         for leaked in ("gitlab.northstar-tech.com.cn", "finance_api.", "finance_api.northstar-tech.com.cn"):
             self.assertNotIn(leaked, red.redacted_text)
         self.assertIn("-timeout.log", red.redacted_text)
         self.assertIn("https://billing.northstar-tech.com.cn.example.net/v1", red.redacted_text)
+        self.assertIn("https://foo.northstar-tech.com.cn-backup.example.net/v1", red.redacted_text)
         self.assertTrue(verify_redacted_for_outbound(red.redacted_text, vocab_dom).ok)
-        self.assertFalse(verify_redacted_for_outbound("日志 gitlab.northstar-tech.com.cn-timeout.log", vocab_dom).ok)
-        self.assertFalse(verify_redacted_for_outbound("https://finance_api.northstar-tech.com.cn/v1", vocab_dom).ok)
-        self.assertTrue(verify_redacted_for_outbound("https://billing.northstar-tech.com.cn.example.net/v1", vocab_dom).ok)
+        self.assertTrue(verify_redacted_for_outbound("https://foo.northstar-tech.com.cn-backup.example.net/v1", vocab_dom).ok)
 
         # 3) Never guess-strip parent domains into public suffixes (co.nz) or multi-tenant hosts (ghe.com)
         vocab_no_strip = extract_sensitive_terms(
@@ -238,10 +259,16 @@ class TestRetroRedactSecurity(unittest.TestCase):
         self.assertFalse(verify_redacted_for_outbound("访问 https://gitlab.aurora.co.nz/a", vocab_no_strip).ok)
         self.assertFalse(verify_redacted_for_outbound("访问 https://team-a.ghe.com/b", vocab_no_strip).ok)
 
-        # 4) Built-in generic internal suffixes still block without config
-        generic_leak = verify_redacted_for_outbound("服务地址 pay.internal 与 ops.corp 未脱敏", extract_sensitive_terms([], config=None))
-        self.assertFalse(generic_leak.ok)
-        self.assertTrue(any(v["rule"] == "internal_domain" for v in generic_leak.violations), generic_leak.violations)
+        # 4) Built-in generic internal suffixes block bare hosts, hyphenated log filenames, and leading-dot Cookie domains
+        empty_vocab = extract_sensitive_terms([], config=None)
+        for internal_case in (
+            "服务地址 pay.internal 与 ops.corp 未脱敏",
+            "见 api.ops.internal-timeout.log",
+            "Cookie Domain=.api.ops.internal",
+        ):
+            generic_leak = verify_redacted_for_outbound(internal_case, empty_vocab)
+            self.assertFalse(generic_leak.ok, internal_case)
+            self.assertTrue(any(v["rule"] == "internal_domain" for v in generic_leak.violations), generic_leak.violations)
 
         # 5) Linear-time O(N) guard on long dot-separated text (no quadratic blowup)
         long_dotted = ".".join(["section"] * 4000)
