@@ -338,6 +338,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "brief": (["brief", "--issue", "o/r#1"], "xxn_lite_loop.commands_session.cmd_brief"),
         "design": (["design", "--issue", "o/r#1", "--file", "f.md"], "xxn_lite_loop.commands_partner.cmd_design"),
         "merge": (["merge", "--action", "merge:o/r#1:3.1#1"], "xxn_lite_loop.commands_merge.cmd_merge"),
+        "pr": (["pr", "create", "--brief", "o/r#1:brief:3.1#1", "--title", "t"], "xxn_lite_loop.commands_pr.cmd_pr"),
         "close": (["close", "--issue", "o/r#1"], "xxn_lite_loop.commands_session.cmd_close"),
         "sync": (["sync"], "xxn_lite_loop.commands_partner.cmd_sync"),
         "status": (["status", "--json"], "xxn_lite_loop.commands_partner.cmd_status"),
@@ -367,7 +368,12 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
         write_allowed: set[str] = set()
         for subcmd in sorted(parser_subcmds - readonly_subcmds):
-            probe_tokens = ["record", "plan"] if subcmd == "record" else [subcmd]
+            if subcmd == "record":
+                probe_tokens = ["record", "plan"]
+            elif subcmd == "pr":
+                probe_tokens = ["pr", "create"]
+            else:
+                probe_tokens = [subcmd]
             ok_none, _, _ = guard._evaluate_loop_cli(probe_tokens, 0, None)
             self.assertFalse(ok_none, f"invalid role unexpectedly allowed to run `loop {subcmd}`")
 
@@ -638,6 +644,91 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 for bad_sub in ("unknown", "snd", "pol", "fetch", "--save-poll-cursor"):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "follow", bad_sub], 0, role)
                     self.assertFalse(ok_bad, f"unknown follow subcommand {bad_sub!r} must be denied for role={role!r}")
+
+    def test_pr_create_parser_dispatch_and_guard_full_matrix(self) -> None:
+        parser = loop.build_parser()
+        top_sub_action = next(
+            a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict) and "pr" in a.choices
+        )
+        pr_parser = top_sub_action.choices["pr"]
+        self.assertFalse(pr_parser.allow_abbrev, "`loop pr` parser must disable flag abbreviation")
+        pr_sub_action = next(a for a in pr_parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
+        self.assertEqual(set(pr_sub_action.choices.keys()), {"create"})
+        create_parser = pr_sub_action.choices["create"]
+        self.assertFalse(create_parser.allow_abbrev, "`loop pr create` parser must disable flag abbreviation")
+
+        # C4: `--repo`, `--head`, `--base`, `--draft` must NOT be exposed
+        create_opts = {opt for act in create_parser._actions for opt in act.option_strings}
+        self.assertEqual(
+            create_opts & {"--repo", "--head", "--base", "--draft"},
+            set(),
+            f"`loop pr create` must not expose forbidden override/draft flags: {sorted(create_opts)}",
+        )
+        self.assertTrue({"--brief", "--title", "--body", "--body-file", "--json"}.issubset(create_opts))
+
+        # Dispatch parity through loop.main -> commands_pr.cmd_pr -> cmd_pr_create
+        dummy_runtime = SimpleNamespace(config={"owner": "u"}, forge=object(), host_store=object(), write_log=object())
+        with (
+            mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", return_value=dummy_runtime),
+            mock.patch("xxn_lite_loop.commands_pr.cmd_pr_create", return_value=233) as patched,
+        ):
+            rc = loop.main(["pr", "create", "--brief", "o/r#1:brief:3.1#1", "--title", "Deliver 3.1"])
+        self.assertEqual(rc, 233)
+        patched.assert_called_once()
+
+        all_roles: tuple[str | None, ...] = (*ALL_GUARD_ROLES, None)
+        global_prefixes: tuple[list[str], ...] = (
+            [],
+            ["--forge", "fake"],
+            ["--forge=fake"],
+            ["--store", "s.json", "--config", "c.json"],
+        )
+        for role in all_roles:
+            for prefix in global_prefixes:
+                # Read-only help probes allowed for every role + None
+                for ro_cmd in (["pr"], ["pr", "-h"], ["pr", "--help"], ["pr", "create", "--help"]):
+                    ok, reason, _ = guard._evaluate_loop_cli([*prefix, *ro_cmd], 0, role)
+                    self.assertTrue(ok, f"expected allow for role={role!r} cmd={prefix + ro_cmd}: {reason}")
+
+                # Unknown subactions fail-closed for every role + None
+                for bad_sub in ("merge", "close", "edit", "cr", "--title"):
+                    ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "pr", bad_sub], 0, role)
+                    self.assertFalse(ok_bad, f"unknown pr subcommand {bad_sub!r} must be denied for role={role!r}")
+
+        # Role + unit_id matrix across direct loop, wrappers, and python -m xxn_lite_loop entrypoints
+        entry_cmds = (
+            "loop pr create --brief o/r#1:brief:3.1#1 --title t",
+            "rtk loop pr create --brief o/r#1:brief:3.1#1 --title t",
+            "env FOO=1 loop pr create --brief o/r#1:brief:3.1#1 --title t",
+            "uv run loop pr create --brief o/r#1:brief:3.1#1 --title t",
+            "sh -c 'loop pr create --brief o/r#1:brief:3.1#1 --title t'",
+            "python3 -m xxn_lite_loop pr create --brief o/r#1:brief:3.1#1 --title t",
+            "python -m xxn_lite_loop.loop pr create --brief o/r#1:brief:3.1#1 --title t",
+        )
+        cases = (
+            ("阶段", "3.1", True),
+            ("阶段", "3.12", True),
+            ("修复", "3.修-B1", True),
+            ("修复", None, True),
+            ("阶段", None, False),
+            ("阶段", "1", False),
+            ("阶段", "2", False),
+            ("阶段", "3", False),
+            ("阶段", "4", False),
+            ("阶段", "5", False),
+            ("搭档", None, False),
+            ("调度", None, False),
+            ("巡检", None, False),
+            ("裁决", "裁决:3.1#1", False),
+            ("跟进", "跟进", False),
+            ("复盘", "6", False),
+            (None, None, False),
+        )
+        for role, uid, expected in cases:
+            for cmd_text in entry_cmds:
+                with self.subTest(role=role, unit_id=uid, cmd=cmd_text):
+                    ok, reason, _ = guard.evaluate_guard_command(cmd_text, role, unit_id=uid, shell="posix")
+                    self.assertEqual(ok, expected, f"unexpected guard result for role={role!r} unit={uid!r} cmd={cmd_text!r}: {reason}")
 
     def test_every_parser_subcommand_dispatches_to_its_own_handler(self) -> None:
         parser_subcmds = _extract_parser_subcommands()
@@ -1173,7 +1264,8 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
 
     def test_forge_protocol_methods_and_attributes_parity(self) -> None:
         proto_methods = self._protocol_methods(forge.Forge)
-        self.assertGreaterEqual(len(proto_methods), 15, "Forge Protocol method inventory unexpectedly shrank")
+        self.assertGreaterEqual(len(proto_methods), 16, "Forge Protocol method inventory unexpectedly shrank")
+        self.assertIn("create_pr", proto_methods)
         proto_attrs = sorted(name for name in forge.Forge.__annotations__ if not name.startswith("_"))
         self.assertEqual(proto_attrs, ["self_hydrated_prs"])
 

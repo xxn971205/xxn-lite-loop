@@ -205,6 +205,7 @@ class MockGitHubServer:
         self.branch_rules: dict[tuple[str, str], list[dict[str, Any]] | int] = {}
         self.calls: list[dict[str, Any]] = []
         self.pr_merge_behaviors: dict[tuple[str, int], dict[str, Any]] = {}
+        self.pr_queued: dict[tuple[str, int], bool] = {}
         self.repo_settings: dict[str, dict[str, Any]] = {}
         self.comments_page_size: int = 100
         self.statuses_page_size: int = 100
@@ -232,6 +233,7 @@ class MockGitHubServer:
         conflict: bool = False,
         draft: bool = False,
         auto_merge: bool = False,
+        queued: bool = False,
         is_fork: bool = False,
         deleted_fork: bool = False,
         required_ci: dict[str, str | None] | None = None,
@@ -240,6 +242,7 @@ class MockGitHubServer:
         merge_rejected_queue: bool = False,
         merge_queued: bool = False,
         merge_unknown_outcome: str | None = None,
+        body: str = "",
     ) -> str:
         self._repo_id(repo)
         is_merged = state == "merged"
@@ -262,10 +265,12 @@ class MockGitHubServer:
             "draft": draft,
             "auto_merge": {"enabled_by": {"login": "alice"}} if auto_merge else None,
             "html_url": f"https://github.com/{repo}/pull/{number}",
+            "body": body,
             "head": {"sha": head, "ref": head_branch, "repo": head_repo},
             "base": {"ref": base_branch, "repo": {"full_name": repo}},
         }
         self.prs.setdefault(repo, {})[number] = raw_pr
+        self.pr_queued[(repo, number)] = bool(queued)
         self.pr_merge_behaviors[(repo, number)] = {
             "merge_base_override": merge_base_override,
             "merge_rejected_queue": merge_rejected_queue,
@@ -350,6 +355,26 @@ class MockGitHubServer:
 
         if method == "GET" and path == "user":
             return _proc(cmd_list, stdout=_http_bytes(200, "OK", {"login": login}), rc=0)
+
+        # POST graphql (read-only PR mergeQueueEntry queries)
+        if method == "POST" and path == "graphql":
+            assert isinstance(body, dict)
+            query_str = str(body.get("query") or "")
+            variables = body.get("variables") if isinstance(body.get("variables"), dict) else {}
+            owner_var = str(variables.get("owner") or "")
+            name_var = str(variables.get("name") or "")
+            repo_slug = f"{owner_var}/{name_var}" if owner_var and name_var else ""
+            repo_prs = self.prs.get(repo_slug, {})
+            repo_data: dict[str, Any] = {}
+            for alias, num_str in re.findall(r"(\w+)\s*:\s*pullRequest\(\s*number\s*:\s*(\d+)\s*\)", query_str):
+                num = int(num_str)
+                pr_obj = repo_prs.get(num)
+                if pr_obj is None:
+                    repo_data[alias] = None
+                else:
+                    mqe = {"state": "QUEUED"} if self.pr_queued.get((repo_slug, num), False) else None
+                    repo_data[alias] = {"number": num, "mergeQueueEntry": mqe}
+            return _proc(cmd_list, stdout=_http_bytes(200, "OK", {"data": {"repository": repo_data}}), rc=0)
 
         # POST / GET repos/{o}/{r}/issues
         if m := re.match(r"^repos/([^/]+/[^/]+)/issues$", path):
@@ -476,9 +501,49 @@ class MockGitHubServer:
             iss["labels"] = [{"name": x} for x in before if x != lb]
             return _proc(cmd_list, stdout=_http_bytes(204, "No Content", ""), rc=0)
 
-        # GET repos/{o}/{r}/pulls (list omits merged/mergeable/mergeable_state like real GitHub)
+        # GET / POST repos/{o}/{r}/pulls (list omits merged/mergeable/mergeable_state like real GitHub)
         if m := re.match(r"^repos/([^/]+/[^/]+)/pulls$", path):
             repo = m.group(1)
+            if method == "POST":
+                assert isinstance(body, dict)
+                head_ref = str(body.get("head") or "")
+                base_ref = str(body.get("base") or "")
+                for existing in self.prs.get(repo, {}).values():
+                    if (
+                        existing["state"] == "open"
+                        and existing["head"]["ref"] == head_ref
+                        and existing["base"]["ref"] == base_ref
+                        and existing["head"]["repo"]
+                        and existing["head"]["repo"]["full_name"].lower() == repo.lower()
+                    ):
+                        return _proc(
+                            cmd_list,
+                            stdout=_http_bytes(
+                                422,
+                                "Unprocessable Entity",
+                                {"message": "Validation Failed", "errors": [{"message": f"A pull request already exists for {repo}:{head_ref}"}]},
+                            ),
+                            rc=1,
+                        )
+                next_num = max(self.prs.get(repo, {}).keys(), default=0) + 1
+                self._repo_id(repo)
+                raw_pr = {
+                    "number": next_num,
+                    "title": str(body.get("title") or ""),
+                    "body": "" if body.get("body") is None else str(body.get("body")),
+                    "state": "open",
+                    "merged": False,
+                    "merged_at": None,
+                    "mergeable": True,
+                    "mergeable_state": "clean",
+                    "draft": bool(body.get("draft", False)),
+                    "auto_merge": None,
+                    "html_url": f"https://github.com/{repo}/pull/{next_num}",
+                    "head": {"sha": f"{next_num:040x}", "ref": head_ref, "repo": {"full_name": repo}},
+                    "base": {"sha": "0" * 40, "ref": base_ref, "repo": {"full_name": repo}},
+                }
+                self.prs.setdefault(repo, {})[next_num] = raw_pr
+                return _proc(cmd_list, stdout=_http_bytes(201, "Created", raw_pr), rc=0)
             req_state = qs.get("state", ["open"])[0]
             req_head = qs.get("head", [None])[0]
             req_base = qs.get("base", [None])[0]
@@ -647,10 +712,10 @@ class TestGitHubForgeContract(ForgeContractMixin, unittest.TestCase):
         merge_queued: bool = False,
         merge_unknown_outcome: str | None = None,
     ) -> str:
-        del issue_ref, ua_key, queued
+        del issue_ref, ua_key
         return self.server.seed_pr(
             repo, number=number, head=head, head_branch=head_branch, base_branch=base_branch,
-            state=state, conflict=conflict, draft=draft, auto_merge=auto_merge,
+            state=state, conflict=conflict, draft=draft, auto_merge=auto_merge, queued=queued,
             is_fork=is_fork, required_ci=required_ci,
             merge_base_override=merge_base_override, merge_rejected_queue=merge_rejected_queue,
             merge_queued=merge_queued, merge_unknown_outcome=merge_unknown_outcome,
@@ -810,6 +875,10 @@ class TestGitHubForgeFixturesAndPagination(unittest.TestCase):
                     "number": 11, "state": "open", "merged": False, "mergeable": True,
                     "head": {"sha": "b" * 40, "ref": "deleted-fork", "repo": None},
                     "base": {"ref": "loop/o+r-1"},
+                }))
+            if ep == "graphql":
+                return _proc(cmd, stdout=_http_bytes(200, "OK", {
+                    "data": {"repository": {"pr_10": {"number": 10, "mergeQueueEntry": None}}},
                 }))
             raise AssertionError(f"unexpected endpoint: {ep}")
 
@@ -1624,6 +1693,185 @@ class TestGitHubForgeB6B7AndWriteEdgeCases(unittest.TestCase):
         )
         self.assertFalse(merge_res.merged)
         self.assertEqual(merge_res.status, "not_open")
+
+    def test_create_pr_anti_fork_owner_check_and_body_roundtrip(self) -> None:
+        server = MockGitHubServer()
+        forge = GitHubForge(owner="alice", runner=server, base_env={})
+
+        # Normal creation sends draft=False and preserves body
+        pr = forge.create_pr(
+            "o/r",
+            head_branch="loopwork/o+r-1-3.1-r1",
+            base_branch="loop/o+r-1-main",
+            title="阶段 3.1",
+            body="实现说明\n\nLoop: o/r#1",
+        )
+        self.assertEqual(pr["pr"], "o/r#1")
+        self.assertEqual(pr["body"], "实现说明\n\nLoop: o/r#1")
+        self.assertFalse(pr["draft"])
+        post_calls = [c for c in server.calls if c.get("method") == "POST" and c.get("endpoint") == "repos/o/r/pulls"]
+        self.assertEqual(len(post_calls), 1)
+        self.assertIs(post_calls[0]["body"]["draft"], False)
+
+        # Fork PR returned by server is rejected with ForgeConflictError
+        def fork_resp(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            del b, env
+            if m == "POST" and ep == "repos/o/r/pulls":
+                raw = {
+                    "number": 99,
+                    "state": "open",
+                    "draft": False,
+                    "body": "Loop: o/r#1",
+                    "html_url": "https://github.com/o/r/pull/99",
+                    "head": {"sha": "a" * 40, "ref": "loopwork/o+r-1-3.2-r1", "repo": {"full_name": "evil/r"}},
+                    "base": {"sha": "0" * 40, "ref": "loop/o+r-1-main", "repo": {"full_name": "o/r"}},
+                }
+                return _proc(["gh"], stdout=_http_bytes(201, "Created", raw), rc=0)
+            return None
+
+        server.custom_handler = fork_resp
+        with self.assertRaises(ForgeConflictError):
+            forge.create_pr(
+                "o/r",
+                head_branch="loopwork/o+r-1-3.2-r1",
+                base_branch="loop/o+r-1-main",
+                title="Fork response",
+                body="Loop: o/r#1",
+            )
+
+        # B7 owner mismatch blocks before POST
+        server.custom_handler = None
+        wrong_owner_forge = GitHubForge(owner="bob", runner=server, base_env={})
+        with self.assertRaises(ForgeAuthError):
+            wrong_owner_forge.create_pr(
+                "o/r",
+                head_branch="loopwork/o+r-1-3.3-r1",
+                base_branch="loop/o+r-1-main",
+                title="Wrong owner",
+                body="Loop: o/r#1",
+            )
+
+    def test_github_queued_pr_detected_via_graphql_with_null_auto_merge(self) -> None:
+        """GitHub REST omits merge queue state (`auto_merge=None`); GraphQL `mergeQueueEntry` must hydrate `queued=True`."""
+        server = MockGitHubServer()
+        server.seed_pr(
+            "o/r",
+            number=65880,
+            head="a" * 40,
+            head_branch="loopwork/o+r-1-3.1-r1",
+            base_branch="loop/o+r-1-main",
+            state="open",
+            auto_merge=False,
+            queued=True,
+            body="Loop: o/r#1",
+        )
+        server.seed_pr(
+            "o/r",
+            number=65881,
+            head="b" * 40,
+            head_branch="loopwork/o+r-1-3.2-r1",
+            base_branch="loop/o+r-1-main",
+            state="open",
+            auto_merge=False,
+            queued=False,
+            body="Loop: o/r#1",
+        )
+        server.seed_pr(
+            "o/r",
+            number=65882,
+            head="c" * 40,
+            head_branch="loopwork/o+r-1-3.3-r1",
+            base_branch="loop/o+r-1-main",
+            state="closed",
+            queued=True,
+        )
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+
+        # find_prs batches open PRs into a single GraphQL query and detects queued=True despite auto_merge=False
+        server.calls.clear()
+        open_prs = forge.find_prs("o/r", state="open")
+        by_id = {p["pr"]: p for p in open_prs}
+        self.assertIs(by_id["o/r#65880"]["auto_merge"], False)
+        self.assertIs(by_id["o/r#65880"]["queued"], True)
+        self.assertIs(by_id["o/r#65881"]["queued"], False)
+        gql_calls = [c for c in server.calls if c.get("method") == "POST" and c.get("endpoint") == "graphql"]
+        self.assertEqual(len(gql_calls), 1, f"expected single batched GraphQL query, got {gql_calls}")
+
+        # get_pr (by branch and by pr_id) also hydrates queued=True with at most 1 GraphQL call
+        server.calls.clear()
+        pr_by_branch = forge.get_pr(
+            "o/r#1", "3.1#1", repo="o/r", branch="loopwork/o+r-1-3.1-r1", base_branch="loop/o+r-1-main"
+        )
+        assert pr_by_branch is not None
+        self.assertIs(pr_by_branch["queued"], True)
+        gql_calls_get = [c for c in server.calls if c.get("method") == "POST" and c.get("endpoint") == "graphql"]
+        self.assertEqual(len(gql_calls_get), 1)
+
+        # Closed/merged PRs issue zero GraphQL calls
+        server.calls.clear()
+        closed_prs = forge.find_prs("o/r", state="closed")
+        self.assertEqual(len(closed_prs), 1)
+        self.assertFalse(any(c.get("endpoint") == "graphql" for c in server.calls))
+
+    def test_github_graphql_merge_queue_errors_fail_closed_and_old_ghes_fallback(self) -> None:
+        server = MockGitHubServer()
+        server.seed_pr(
+            "o/r",
+            number=70,
+            head="d" * 40,
+            head_branch="loopwork/o+r-1-3.1-r1",
+            base_branch="loop/o+r-1-main",
+            state="open",
+            auto_merge=False,
+            queued=True,
+        )
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+
+        # 1. GraphQL 500 fails closed with sent=False
+        server.custom_handler = lambda m, ep, b, env: (
+            _proc(["gh"], stdout=_http_bytes(502, "Bad Gateway", {"message": "upstream failure"}), rc=1)
+            if (m == "POST" and ep == "graphql") else None
+        )
+        with self.assertRaises(ForgeNetworkError) as cm_502:
+            forge.find_prs("o/r", state="open")
+        self.assertIs(cm_502.exception.sent, False)
+
+        # 2. GraphQL RATE_LIMITED fails closed with ForgeRateLimitError(sent=False)
+        server.custom_handler = lambda m, ep, b, env: (
+            _proc(
+                ["gh"],
+                stdout=_http_bytes(200, "OK", {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}),
+                rc=0,
+            )
+            if (m == "POST" and ep == "graphql") else None
+        )
+        with self.assertRaises(ForgeRateLimitError) as cm_rl:
+            forge.find_prs("o/r", state="open")
+        self.assertIs(cm_rl.exception.sent, False)
+
+        # 3. Older GHES schema without mergeQueueEntry degrades cleanly to queued=False
+        server.custom_handler = lambda m, ep, b, env: (
+            _proc(
+                ["gh"],
+                stdout=_http_bytes(
+                    200,
+                    "OK",
+                    {
+                        "errors": [
+                            {
+                                "extensions": {"code": "undefinedField"},
+                                "message": "Field 'mergeQueueEntry' doesn't exist on type 'PullRequest'",
+                            }
+                        ]
+                    },
+                ),
+                rc=0,
+            )
+            if (m == "POST" and ep == "graphql") else None
+        )
+        prs_ghes = forge.find_prs("o/r", state="open")
+        self.assertEqual(len(prs_ghes), 1)
+        self.assertIs(prs_ghes[0]["queued"], False)
 
 
 if __name__ == "__main__":

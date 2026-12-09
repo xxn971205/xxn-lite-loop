@@ -256,6 +256,7 @@ class _OfflineGitLabServer:
             "iid": number,
             "project_id": pid,
             "title": f"MR !{number}",
+            "description": "",
             "state": gl_state,
             "sha": head,
             "source_branch": head_branch,
@@ -424,6 +425,48 @@ class _OfflineGitLabServer:
 
         # Merge Requests
         if res == "merge_requests":
+            if not rest and method == "POST":
+                assert isinstance(payload, dict)
+                src_br = str(payload.get("source_branch") or "")
+                tgt_br = str(payload.get("target_branch") or "")
+                for existing in self.mrs.get(repo, {}).values():
+                    if existing["state"] in {"opened", "locked"} and existing["source_branch"] == src_br and existing["target_branch"] == tgt_br:
+                        return subprocess.CompletedProcess(
+                            list(cmd),
+                            1,
+                            stdout=_http_bytes(
+                                "HTTP/1.1 409 Conflict",
+                                {"message": [f"Another open merge request already exists for this source branch: !{existing['iid']}"]},
+                            ),
+                            stderr=b"",
+                        )
+                pid = self._project_id(repo)
+                iid = max(self.mrs.get(repo, {}).keys(), default=0) + 1
+                raw_mr = {
+                    "id": 9000 + iid,
+                    "iid": iid,
+                    "project_id": pid,
+                    "title": str(payload.get("title") or ""),
+                    "description": "" if payload.get("description") is None else str(payload.get("description")),
+                    "state": "opened",
+                    "sha": f"{iid:040x}",
+                    "source_branch": src_br,
+                    "target_branch": tgt_br,
+                    "source_project_id": pid,
+                    "target_project_id": pid,
+                    "merged_at": None,
+                    "has_conflicts": False,
+                    "draft": False,
+                    "work_in_progress": False,
+                    "merge_when_pipeline_succeeds": False,
+                    "merge_status": "can_be_merged",
+                    "detailed_merge_status": "mergeable",
+                    "web_url": f"{self.scheme}://{self.host}/{repo}/-/merge_requests/{iid}",
+                    "head_pipeline": None,
+                }
+                self.mrs.setdefault(repo, {})[iid] = raw_mr
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", raw_mr), stderr=b"")
+
             if not rest and method == "GET":
                 state_f = (qs.get("state") or ["all"])[0]
                 src_f = (qs.get("source_branch") or [None])[0]
@@ -1427,6 +1470,151 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
             self.assertNotEqual(rc2, 0)
             post_notes_after_2 = sum(1 for c in server.calls if c["method"] == "POST" and "/notes" in c["endpoint"])
             self.assertEqual(post_notes_after_2 - post_notes_before, 1)
+
+    def test_gitlab14_create_pr_missing_sha_reread_wip_draft_and_409_conflict(self) -> None:
+        # 1. GitLab 14.0.12 fixture: initial POST returns sha=None & diff_refs=None; bounded reread fills sha
+        get_count = {"n": 0}
+        sleeps: list[float] = []
+
+        def gl14_reread_runner(
+            cmd: Sequence[str], *, input: bytes | None = None, capture_output: bool = True,
+            timeout: float | None = None, env: Mapping[str, str] | None = None, check: bool = False,
+        ) -> subprocess.CompletedProcess[bytes]:
+            del capture_output, timeout, env, check
+            if cmd[:3] == ["glab", "config", "get"]:
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=b"glpat-gl14-token\n", stderr=b"")
+            _, method, endpoint, _, payload = _parse_glab_cmd(cmd, input)
+            if method == "GET" and endpoint == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_USER_HTTP.encode("utf-8"), stderr=b"")
+            if method == "POST" and endpoint == "projects/acme%2Fdemo-repo/merge_requests":
+                assert isinstance(payload, dict)
+                body = {
+                    "id": 701,
+                    "iid": 14,
+                    "project_id": 301,
+                    "title": payload["title"],
+                    "description": payload["description"],
+                    "state": "opened",
+                    "source_branch": payload["source_branch"],
+                    "target_branch": payload["target_branch"],
+                    "source_project_id": 301,
+                    "target_project_id": 301,
+                    "draft": False,
+                    "work_in_progress": False,
+                    "merge_when_pipeline_succeeds": False,
+                    "merge_status": "unchecked",
+                    "sha": None,
+                    "diff_refs": None,
+                    "web_url": "http://gitlab.example.local/acme/demo-repo/-/merge_requests/14",
+                }
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", body), stderr=b"")
+            if method == "GET" and endpoint == "projects/acme%2Fdemo-repo/merge_requests/14":
+                get_count["n"] += 1
+                hydrated_sha = "b" * 40 if get_count["n"] >= 2 else None
+                body = {
+                    "id": 701,
+                    "iid": 14,
+                    "project_id": 301,
+                    "title": "GL14 MR",
+                    "description": "说明\n\nLoop: acme/demo-repo#1",
+                    "state": "opened",
+                    "source_branch": "loopwork/acme+demo-repo-1-3.1-r1",
+                    "target_branch": "loop/acme+demo-repo-1-main",
+                    "source_project_id": 301,
+                    "target_project_id": 301,
+                    "draft": False,
+                    "work_in_progress": False,
+                    "merge_when_pipeline_succeeds": False,
+                    "merge_status": "can_be_merged",
+                    "sha": hydrated_sha,
+                    "diff_refs": {"head_sha": hydrated_sha, "start_sha": "a" * 40} if hydrated_sha else None,
+                    "web_url": "http://gitlab.example.local/acme/demo-repo/-/merge_requests/14",
+                }
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", body), stderr=b"")
+            return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404"}), stderr=b"")
+
+        gl14 = GitLabForge(
+            host="gitlab.example.local",
+            scheme="http",
+            owner="alice",
+            runner=gl14_reread_runner,
+            checking_retries=2,
+            retry_sleep=sleeps.append,
+        )
+        created = gl14.create_pr(
+            "acme/demo-repo",
+            head_branch="loopwork/acme+demo-repo-1-3.1-r1",
+            base_branch="loop/acme+demo-repo-1-main",
+            title="GL14 MR",
+            body="说明\n\nLoop: acme/demo-repo#1",
+        )
+        self.assertEqual(created["pr"], "acme/demo-repo!14")
+        self.assertEqual(created["head"], "b" * 40)
+        self.assertEqual(created["body"], "说明\n\nLoop: acme/demo-repo#1")
+        self.assertEqual(get_count["n"], 2)
+        self.assertEqual(len(sleeps), 2)
+
+        # 2. GitLab 14.0.12 work_in_progress=True (draft=False) rejected as draft
+        def gl14_wip_runner(
+            cmd: Sequence[str], *, input: bytes | None = None, capture_output: bool = True,
+            timeout: float | None = None, env: Mapping[str, str] | None = None, check: bool = False,
+        ) -> subprocess.CompletedProcess[bytes]:
+            del capture_output, timeout, env, check
+            if cmd[:3] == ["glab", "config", "get"]:
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=b"glpat-gl14-token\n", stderr=b"")
+            _, method, endpoint, _, payload = _parse_glab_cmd(cmd, input)
+            if method == "GET" and endpoint == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_USER_HTTP.encode("utf-8"), stderr=b"")
+            if method == "POST" and endpoint == "projects/acme%2Fdemo-repo/merge_requests":
+                assert isinstance(payload, dict)
+                body = {
+                    "id": 702,
+                    "iid": 15,
+                    "project_id": 301,
+                    "title": payload["title"],
+                    "description": payload["description"],
+                    "state": "opened",
+                    "source_branch": payload["source_branch"],
+                    "target_branch": payload["target_branch"],
+                    "source_project_id": 301,
+                    "target_project_id": 301,
+                    "draft": False,
+                    "work_in_progress": True,
+                    "sha": "c" * 40,
+                    "web_url": "http://gitlab.example.local/acme/demo-repo/-/merge_requests/15",
+                }
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", body), stderr=b"")
+            return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404"}), stderr=b"")
+
+        gl14_wip = GitLabForge(host="gitlab.example.local", scheme="http", owner="alice", runner=gl14_wip_runner)
+        with self.assertRaises(ForgeConflictError):
+            gl14_wip.create_pr(
+                "acme/demo-repo",
+                head_branch="loopwork/acme+demo-repo-1-3.2-r1",
+                base_branch="loop/acme+demo-repo-1-main",
+                title="WIP: GL14",
+                body="Loop: acme/demo-repo#1",
+            )
+
+        # 3. GitLab 409 duplicate MR conflict
+        srv = _OfflineGitLabServer(host="gitlab.example.local", scheme="http", auth_user="alice")
+        gl_dup = GitLabForge(host="gitlab.example.local", scheme="http", owner="alice", runner=srv.runner)
+        first = gl_dup.create_pr(
+            "acme/demo-repo",
+            head_branch="loopwork/acme+demo-repo-1-3.3-r1",
+            base_branch="loop/acme+demo-repo-1-main",
+            title="GL14 first",
+            body="Loop: acme/demo-repo#1",
+        )
+        self.assertEqual(first["pr"], "acme/demo-repo!1")
+        with self.assertRaises(ForgeConflictError):
+            gl_dup.create_pr(
+                "acme/demo-repo",
+                head_branch="loopwork/acme+demo-repo-1-3.3-r1",
+                base_branch="loop/acme+demo-repo-1-main",
+                title="GL14 dup",
+                body="Loop: acme/demo-repo#1",
+            )
 
 
 if __name__ == "__main__":

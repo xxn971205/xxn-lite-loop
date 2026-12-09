@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Sequence
@@ -12,6 +13,7 @@ from .forge import (
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
     extract_pr_repo, format_fq_key, format_issue_ref, issue_assignees,
     issue_visible_to_owner, now_iso, parse_fq_key, parse_issue_ref, pr_identity,
+    validate_create_pr_args,
 )
 from .forge_http import is_loop_label
 
@@ -22,7 +24,7 @@ _OPTIONAL_PR_FLAGS = (
 _PR_DEFAULTS: tuple[tuple[str, Any], ...] = (
     ("head_branch", ""), ("base_branch", ""), ("merged_at", None),
     ("draft", False), ("conflict", False), ("altered", False),
-    ("auto_merge", False), ("queued", False), ("url", ""),
+    ("auto_merge", False), ("queued", False), ("url", ""), ("body", ""),
 )
 
 
@@ -63,6 +65,8 @@ def _build_pr_entry(
     queued: bool = False,
     merged_at: str | None = None,
     url: str | None = None,
+    body: str = "",
+    title: str | None = None,
     error: str | None = None,
     detail: str | None = None,
     merge_base_override: str | None = None,
@@ -78,7 +82,10 @@ def _build_pr_entry(
         "conflict": conflict, "draft": draft, "altered": altered,
         "auto_merge": auto_merge, "queued": queued,
         "url": url or f"https://fake.git/{repo}/pull/{pr_id}",
+        "body": body,
     }
+    if title is not None:
+        entry["title"] = title
     if required_ci is not None:
         entry["required_ci"] = dict(required_ci)
     for opt_k, opt_v in (
@@ -484,6 +491,65 @@ class FakeForge:
                 if isinstance(entry, dict):
                     _consider(entry, repo_name)
         return list(seen.values())
+
+    def _next_pr_number(self, repo: str, repo_obj: dict[str, Any]) -> int:
+        existing_max = 0
+        for entry in self.find_prs(repo, state="all"):
+            pr_id = str(entry.get("pr") or "")
+            sep = "#" if "#" in pr_id else ("!" if "!" in pr_id else "")
+            if sep:
+                tail = pr_id.rsplit(sep, 1)[-1]
+                if tail.isascii() and tail.isdigit():
+                    existing_max = max(existing_max, int(tail))
+        cur = int(repo_obj.get("next_pr_number") or 1)
+        num = max(cur, existing_max + 1, 1)
+        repo_obj["next_pr_number"] = num + 1
+        return num
+
+    def create_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        if not isinstance(repo, str) or not repo.strip() or repo != repo.strip() or "/" not in repo:
+            raise ValueError(f"invalid repo slug for create_pr: {repo!r}")
+        validate_create_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
+        fault = self._consume_fault("create_pr", target=f"{repo}:{head_branch}->{base_branch}")
+        if fault and not fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+
+        existing_open = self.find_prs(repo, head_branch=head_branch, base_branch=base_branch, state="open")
+        if existing_open:
+            raise ForgeConflictError(f"open PR already exists for {repo} ({head_branch} -> {base_branch})")
+
+        repo_obj = self._ensure_repo(repo)
+        num = self._next_pr_number(repo, repo_obj)
+        pr_id = f"{repo}#{num}"
+        branch_heads = repo_obj.get("branch_heads")
+        if isinstance(branch_heads, dict) and isinstance(branch_heads.get(head_branch), str) and branch_heads[head_branch]:
+            head_sha = branch_heads[head_branch]
+        else:
+            head_sha = hashlib.sha1(f"{repo}:{head_branch}:{num}".encode("utf-8")).hexdigest()
+        entry = _build_pr_entry(
+            repo=repo,
+            pr_id=pr_id,
+            head=head_sha,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            state="open",
+            url=f"https://fake.git/{repo}/pull/{num}",
+            body=body,
+            title=title.strip(),
+        )
+        repo_obj.setdefault("extra_prs", []).append(entry)
+        self.save()
+        if fault and fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+        return _copy_pr(entry, default_repo=repo)
 
     def mark_pr_merged(
         self, issue_ref: str, unit_attempt_key: str, *, pr_id: str,

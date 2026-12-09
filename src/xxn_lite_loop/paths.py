@@ -45,6 +45,13 @@ def is_fix_batch_unit(unit_id: str) -> bool:
     return bool(FIX_BATCH_RE.match(unit_id))
 
 
+def is_merge_unit(unit_id: str, *, case_insensitive: bool = False) -> bool:
+    """5.2 B10 & I7: Delivery sub-stages (3.1..3.N) and fix batch units (3.修-B<k>) require baseline merge."""
+    return is_delivery_substage(unit_id) or is_fix_batch_unit(unit_id) or (
+        case_insensitive and bool(FIX_BATCH_CI_RE.match(unit_id))
+    )
+
+
 def unit_to_session_role(unit_id: str, *, case_insensitive: bool = False) -> str:
     if is_fix_batch_unit(unit_id) or (case_insensitive and bool(FIX_BATCH_CI_RE.match(unit_id))):
         return "修复"

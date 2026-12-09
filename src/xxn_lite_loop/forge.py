@@ -14,6 +14,76 @@ ALLOW_NO_CI_DETAIL_MARKER = "allow_no_ci"
 _GITHUB_PR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+$")
 _GITLAB_MR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+!\d+$")
 
+# Dedicated superset auto-close regex for `loop pr create` (C2: never expand global schema_core.AUTO_CLOSE_RE).
+# Covers GitHub and GitLab default closing keywords (with optional colon) plus cross-repo and issue/work_item URLs.
+PR_AUTO_CLOSE_RE = re.compile(
+    r"\b(?:close|closes|closed|closing|"
+    r"fix|fixes|fixed|fixing|"
+    r"resolve|resolves|resolved|resolving|"
+    r"implement|implements|implemented|implementing)"
+    r"(?:\s*:\s*|\s+)"
+    r"(?:(?:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)?#\d+|https?://[^\s<>\"')]+/(?:issues|work_items)/\d+\b)",
+    re.IGNORECASE,
+)
+
+_FORBIDDEN_BRANCH_SUBSTRS: tuple[str, ...] = ("..", "@{", "~", "^", ":", "?", "*", "[", "\\", "//")
+
+
+def is_valid_git_branch_name(branch: Any) -> bool:
+    """Validate git ref branch syntax without shell or control characters."""
+    if not isinstance(branch, str) or not branch or branch != branch.strip():
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in branch):
+        return False
+    if branch.startswith(("/", ".", "-")) or branch.endswith(("/", ".", ".lock")):
+        return False
+    if any(bad in branch for bad in _FORBIDDEN_BRANCH_SUBSTRS):
+        return False
+    segments = branch.split("/")
+    if any(not seg or seg.startswith(".") or seg.endswith(".lock") for seg in segments):
+        return False
+    return True
+
+
+def find_pr_auto_close_match(text: str) -> str | None:
+    """Return the first GitHub/GitLab default auto-close keyword match in `text`, or None."""
+    if not text:
+        return None
+    m = PR_AUTO_CLOSE_RE.search(text)
+    return m.group(0) if m else None
+
+
+def validate_create_pr_args(
+    *,
+    head_branch: str,
+    base_branch: str,
+    title: str,
+    body: str = "",
+) -> None:
+    """Enforce local safety invariants at the Forge.create_pr boundary (D1/C2)."""
+    if not is_valid_git_branch_name(head_branch) or not head_branch.startswith("loopwork/"):
+        raise ValueError(f"create_pr head_branch 必须为合法的 loopwork/* 分支名，收到：{head_branch!r}")
+    if (
+        not is_valid_git_branch_name(base_branch)
+        or not base_branch.startswith("loop/")
+        or base_branch in {"main", "master"}
+    ):
+        raise ValueError(f"create_pr base_branch 必须为合法的 loop/* 基线分支名，收到：{base_branch!r}")
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("create_pr title 不能为空")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in title):
+        raise ValueError("create_pr title 不能包含换行或控制字符")
+    if not isinstance(body, str):
+        raise ValueError("create_pr body 必须是字符串")
+    if "\x00" in body:
+        raise ValueError("create_pr body 不能包含 NUL 控制字符")
+    hit_title = find_pr_auto_close_match(title)
+    if hit_title is not None:
+        raise ValueError(f"PR 标题禁止包含平台自动关单关键词（命中 {hit_title!r}），请改用 `Loop: <仓#号>` 引用需求")
+    hit_body = find_pr_auto_close_match(body)
+    if hit_body is not None:
+        raise ValueError(f"PR 正文禁止包含平台自动关单关键词（命中 {hit_body!r}），请改用 `Loop: <仓#号>` 引用需求")
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -296,6 +366,16 @@ class Forge(Protocol):
         pr_id: str | None = None,
         state: Literal["open", "closed", "merged", "all"] = "all",
     ) -> list[dict[str, Any]]: ...
+
+    def create_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]: ...
 
     def get_pr(
         self,

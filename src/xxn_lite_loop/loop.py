@@ -173,6 +173,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mg.add_argument("--action", required=True)
     p_mg.add_argument("--issue")
 
+    p_pr = _add_sub(sub, "pr")
+    pr_sub = p_pr.add_subparsers(dest="pr_action", required=True)
+    p_prc = _add_sub(pr_sub, "create")
+    p_prc.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
+    p_prc.add_argument("--title", required=True)
+    pr_body_grp = p_prc.add_mutually_exclusive_group()
+    pr_body_grp.add_argument("--body")
+    pr_body_grp.add_argument("--body-file", dest="body_file")
+    p_prc.add_argument("--json", action="store_true")
+
     p_cl = _add_sub(sub, "close")
     p_cl.add_argument("--action")
     p_cl.add_argument("--issue")
@@ -524,6 +534,10 @@ def main(argv: list[str] | None = None) -> int:
             from .commands_merge import cmd_merge
 
             return cmd_merge(args, forge, config, write_log=write_log, host_store=host_store)
+        if args.cmd == "pr":
+            from .commands_pr import cmd_pr
+
+            return cmd_pr(args, forge, config, write_log=write_log)
         if args.cmd == "where":
             from .tooling import cmd_where
 

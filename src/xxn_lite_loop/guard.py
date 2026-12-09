@@ -50,6 +50,7 @@ from .guard_lark import (
     evaluate_loop_follow_cli,
 )
 from .guard_wrappers import unwrap_process_wrapper
+from .paths import is_merge_unit
 from .guard_shell import (
     ShellSyntaxAmbiguousError,
     _deescape_shell_text,
@@ -133,7 +134,12 @@ def _has_retro_redact_write_flag(cmd_tokens: Sequence[str]) -> bool:
     return any(tok == "--out" or tok.startswith("--out=") for tok in cmd_tokens)
 
 
-def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | None) -> tuple[bool, str, str]:
+def _evaluate_loop_cli(
+    tokens: Sequence[str],
+    sub_start_idx: int,
+    role: str | None,
+    unit_id: str | None = None,
+) -> tuple[bool, str, str]:
     j = sub_start_idx
     while j < len(tokens):
         tok = tokens[j]
@@ -157,6 +163,23 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
 
     if subcmd == "follow":
         return evaluate_loop_follow_cli(rest, role)
+
+    if subcmd == "pr":
+        if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
+            return True, "放行", ""
+        if subarg == "create":
+            if len(rest) == 2 and rest[1] in {"-h", "--help"}:
+                return True, "放行", ""
+            if (role == "修复" and (unit_id is None or is_merge_unit(unit_id, case_insensitive=(os.name == "nt")))) or (
+                role == "阶段" and unit_id is not None and is_merge_unit(unit_id, case_insensitive=(os.name == "nt"))
+            ):
+                return True, "放行", ""
+            return (
+                False,
+                f"{role or '未识别角色'}会话（unit={unit_id or '缺失'}）禁止执行 loop pr create（I5）",
+                "仅交付子阶段（3.<n>）和修复批次（3.修-B<k>）会话允许调用 loop pr create",
+            )
+        return False, f"禁止执行未知的 loop pr 子命令 {subarg!r}", "仅允许 loop pr create"
 
     if subcmd == "retro":
         if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
@@ -491,7 +514,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         sub_idx = find_python_loop_sub_idx(tokens)
         if sub_idx is not None:
             loop_env_block = check_forbidden_follow_transport_env(ctx.env_set, is_loop_cmd=True, role=ctx.role)
-            return loop_env_block if loop_env_block is not None else _evaluate_loop_cli(tokens, sub_idx, ctx.role)
+            return loop_env_block if loop_env_block is not None else _evaluate_loop_cli(tokens, sub_idx, ctx.role, unit_id=ctx.unit_id)
         return True, "放行", ""
 
     if exe in _HTTP_CLIENT_EXES:
@@ -538,7 +561,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
 
     if exe == "loop":
         loop_env_block = check_forbidden_follow_transport_env(ctx.env_set, is_loop_cmd=True, role=ctx.role)
-        return loop_env_block if loop_env_block is not None else _evaluate_loop_cli(tokens, 1, ctx.role)
+        return loop_env_block if loop_env_block is not None else _evaluate_loop_cli(tokens, 1, ctx.role, unit_id=ctx.unit_id)
 
     if exe == "lark-cli":
         return evaluate_lark_cli(tokens[1:], role=ctx.role)

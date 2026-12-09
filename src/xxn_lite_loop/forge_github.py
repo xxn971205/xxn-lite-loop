@@ -11,6 +11,7 @@ from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, pr_identity,
+    validate_create_pr_args,
 )
 from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
@@ -137,6 +138,26 @@ def _is_same_repo_pr(raw_pr: Mapping[str, Any], repo: str) -> bool:
     return isinstance(full_name, str) and bool(full_name.strip()) and full_name.strip().lower() == repo.lower()
 
 
+def _extract_raw_queued(raw: Mapping[str, Any]) -> bool:
+    if raw.get("queued") is True:
+        return True
+    mqe = raw.get("merge_queue_entry")
+    if mqe is None:
+        mqe = raw.get("mergeQueueEntry")
+    return isinstance(mqe, Mapping) or bool(mqe)
+
+
+def _is_unsupported_merge_queue_field_error(err: Any) -> bool:
+    if not isinstance(err, Mapping):
+        return False
+    ext = err.get("extensions")
+    code = str(ext.get("code") or "") if isinstance(ext, Mapping) else ""
+    msg = str(err.get("message") or "")
+    return "mergeQueueEntry" in msg and (
+        code == "undefinedField" or "doesn't exist" in msg or "Cannot query field" in msg
+    )
+
+
 def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     number = _require_non_bool_int(raw, "number", "pull_request")
     head_obj = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
@@ -151,8 +172,9 @@ def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         "state": state, "merged": merged, "merged_at": raw.get("merged_at") if merged else None,
         "merge_commit_sha": str(raw.get("merge_commit_sha") or "") or None,
         "conflict": conflict, "draft": bool(raw.get("draft")), "altered": False,
-        "auto_merge": raw.get("auto_merge") is not None, "queued": False,
+        "auto_merge": raw.get("auto_merge") is not None, "queued": _extract_raw_queued(raw),
         "url": str(raw.get("html_url") or raw.get("url") or ""),
+        "body": "" if raw.get("body") is None else str(raw["body"]),
     }
 
 
@@ -568,9 +590,98 @@ class GitHubForge:
         raw, _ = self._fetch_pr_detail_with_headers(repo, number, retry_mergeable=retry_mergeable)
         return raw
 
-    def find_prs(
+    def _hydrate_open_prs_queued(self, repo: str, prs: Sequence[dict[str, Any]]) -> None:
+        """Hydrate GitHub merge-queue membership for open PRs via read-only GraphQL `mergeQueueEntry`.
+
+        GitHub REST `/pulls` omits merge-queue state (and `auto_merge` can be null while queued).
+        Only older GHES schemas lacking `mergeQueueEntry` gracefully degrade to `queued=False`;
+        transport, rate-limit, auth, and unexpected GraphQL errors fail closed.
+        """
+        targets: list[tuple[int, dict[str, Any]]] = []
+        for pr in prs:
+            if pr.get("state") != "open" or pr.get("queued") is True:
+                continue
+            parsed = _try_parse_github_pr_id(str(pr.get("pr") or ""))
+            if parsed is not None and parsed[0] == repo:
+                targets.append((parsed[1], pr))
+        if not targets:
+            return
+
+        owner_name, repo_name = repo.split("/", 1)
+        secrets = self._client._secrets()
+        batch_size = 50
+        for start in range(0, len(targets), batch_size):
+            chunk = targets[start : start + batch_size]
+            fields = "\n".join(
+                f"    pr_{num}: pullRequest(number: {num}) {{ number mergeQueueEntry {{ state }} }}"
+                for num, _ in chunk
+            )
+            query = (
+                "query($owner: String!, $name: String!) {\n"
+                "  repository(owner: $owner, name: $name) {\n"
+                f"{fields}\n"
+                "  }\n"
+                "}"
+            )
+            resp = self._client.request(
+                "POST",
+                "graphql",
+                json_body={"query": query, "variables": {"owner": owner_name, "name": repo_name}},
+            )
+            if resp.status is None or not (200 <= resp.status < 300):
+                err = classify_http_error("github", resp, secrets=secrets)
+                if isinstance(err, ForgeRateLimitError):
+                    raise ForgeRateLimitError(str(err), sent=False, cause=err) from err
+                if isinstance(err, ForgeNetworkError):
+                    raise ForgeNetworkError(str(err), sent=False, cause=err) from err
+                raise err
+            if resp.returncode != 0 or not isinstance(resp.body_json, Mapping):
+                raise ForgeNetworkError(
+                    redact_secrets(
+                        f"github GraphQL mergeQueueEntry query returned invalid response (exit={resp.returncode})",
+                        secrets,
+                    ),
+                    sent=False,
+                )
+            errors = resp.body_json.get("errors")
+            if isinstance(errors, list) and errors:
+                if all(_is_unsupported_merge_queue_field_error(item) for item in errors):
+                    return
+                err_texts = [
+                    str(item.get("message") or item) if isinstance(item, Mapping) else str(item)
+                    for item in errors
+                ]
+                joined = "; ".join(err_texts)
+                if any(
+                    (isinstance(item, Mapping) and str(item.get("type") or "").upper() == "RATE_LIMITED")
+                    or "rate limit" in txt.lower()
+                    for item, txt in zip(errors, err_texts)
+                ):
+                    raise ForgeRateLimitError(
+                        redact_secrets(f"github GraphQL mergeQueueEntry rate-limited: {joined}", secrets),
+                        sent=False,
+                    )
+                raise ForgeNetworkError(
+                    redact_secrets(f"github GraphQL mergeQueueEntry error: {joined}", secrets),
+                    sent=False,
+                )
+            data = resp.body_json.get("data")
+            repo_node = data.get("repository") if isinstance(data, Mapping) else None
+            if not isinstance(repo_node, Mapping):
+                raise ForgeNetworkError(
+                    "github GraphQL mergeQueueEntry response missing data.repository",
+                    sent=False,
+                )
+            for num, pr in chunk:
+                node = repo_node.get(f"pr_{num}")
+                if isinstance(node, Mapping):
+                    mqe = node.get("mergeQueueEntry")
+                    pr["queued"] = isinstance(mqe, Mapping) or bool(mqe)
+
+    def _find_prs_internal(
         self, repo: str, *, head_branch: str | None = None, base_branch: str | None = None,
         pr_id: str | None = None, state: Literal["open", "closed", "merged", "all"] = "all",
+        hydrate_queued: bool = True,
     ) -> list[dict[str, Any]]:
         validate_repo_slug("github", repo)
         if state not in ("open", "closed", "merged", "all"):
@@ -584,7 +695,11 @@ class GitHubForge:
             if raw is None or not _is_same_repo_pr(raw, repo):
                 return []
             pr = _normalize_pr(repo, raw)
-            return [pr] if _pr_matches_filters(pr, head_branch=head_branch, base_branch=base_branch, state=state) else []
+            if not _pr_matches_filters(pr, head_branch=head_branch, base_branch=base_branch, state=state):
+                return []
+            if hydrate_queued:
+                self._hydrate_open_prs_queued(repo, [pr])
+            return [pr]
 
         params = [f"state={'closed' if state == 'merged' else state}", "per_page=100"]
         if head_branch is not None:
@@ -603,7 +718,54 @@ class GitHubForge:
             pr = _normalize_pr(repo, raw)
             if _pr_matches_filters(pr, head_branch=head_branch, base_branch=base_branch, state=state):
                 seen.setdefault(pr_identity(repo, pr["pr"]), pr)
-        return list(seen.values())
+        results = list(seen.values())
+        if hydrate_queued:
+            self._hydrate_open_prs_queued(repo, results)
+        return results
+
+    def find_prs(
+        self, repo: str, *, head_branch: str | None = None, base_branch: str | None = None,
+        pr_id: str | None = None, state: Literal["open", "closed", "merged", "all"] = "all",
+    ) -> list[dict[str, Any]]:
+        return self._find_prs_internal(
+            repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state, hydrate_queued=True,
+        )
+
+    def create_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        validate_repo_slug("github", repo)
+        validate_create_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
+        self._ensure_write_owner()
+        payload = {
+            "title": title.strip(),
+            "head": head_branch,
+            "base": base_branch,
+            "body": body,
+            "draft": False,
+        }
+        raw = self._client.write_json("POST", f"repos/{repo}/pulls", json_body=payload, required_keys=("number",))
+        assert raw is not None
+        _require_non_bool_int(raw, "number", "create_pr")
+        if not _is_same_repo_pr(raw, repo):
+            raise ForgeConflictError(f"GitHub create_pr 返回跨仓或 fork PR，拒绝接受（expected repo={repo!r}）")
+        pr = _normalize_pr(repo, raw)
+        if pr["head_branch"] != head_branch or pr["base_branch"] != base_branch:
+            raise ForgeConflictError(
+                f"GitHub create_pr 返回分支不符（got {pr['head_branch']!r}->{pr['base_branch']!r}, "
+                f"expected {head_branch!r}->{base_branch!r}）"
+            )
+        if pr["state"] != "open" or pr["draft"] is True:
+            raise ForgeConflictError(
+                f"GitHub create_pr 返回非预期状态（state={pr['state']!r}, draft={pr['draft']!r}）"
+            )
+        return pr
 
     def get_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
@@ -620,7 +782,9 @@ class GitHubForge:
                 return None
             pr_num = parsed[1]
         else:
-            matches = self.find_prs(target_repo, head_branch=branch, base_branch=base_branch, state="all")
+            matches = self._find_prs_internal(
+                target_repo, head_branch=branch, base_branch=base_branch, state="all", hydrate_queued=False,
+            )
             if not matches:
                 return None
             if len(matches) > 1:
@@ -634,7 +798,10 @@ class GitHubForge:
         if raw is None or not _is_same_repo_pr(raw, target_repo):
             return None
         pr = _normalize_pr(target_repo, raw)
-        return pr if _pr_matches_filters(pr, head_branch=branch, base_branch=base_branch) else None
+        if not _pr_matches_filters(pr, head_branch=branch, base_branch=base_branch):
+            return None
+        self._hydrate_open_prs_queued(target_repo, [pr])
+        return pr
 
     def _paginate_pages(
         self, endpoint: str, extract_items: Callable[[Any], list[Any] | None], desc: str, *, optional_first_page: bool = False,
