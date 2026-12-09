@@ -138,36 +138,6 @@ class TestHooksStaticAndPackaging(unittest.TestCase):
                     self.assertEqual(blob.returncode, 0)
                     self.assertNotIn(b"\r\n", blob.stdout, f"git blob HEAD:{rel} must not contain CRLF")
 
-            # Legacy v2 .mjs hooks must remain untouched relative to origin/main
-            verify_ref = subprocess.run(
-                [git_exe, "rev-parse", "--verify", "origin/main"],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                check=False,
-            )
-            if verify_ref.returncode == 0:
-                diff = subprocess.run(
-                    [
-                        git_exe,
-                        "diff",
-                        "--name-only",
-                        "origin/main",
-                        "--",
-                        "hooks/guard-command.mjs",
-                        "hooks/install-hooks.mjs",
-                    ],
-                    cwd=str(REPO_ROOT),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(diff.returncode, 0)
-                self.assertEqual(
-                    diff.stdout.strip(),
-                    "",
-                    "Legacy hooks/guard-command.mjs or install-hooks.mjs must not be modified",
-                )
-
 
 @unittest.skipIf(os.name == "nt", "POSIX shell E2E tests run on macOS/Linux")
 class TestPosixHookEndToEnd(unittest.TestCase):

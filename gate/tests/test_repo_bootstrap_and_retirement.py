@@ -249,15 +249,19 @@ class TestRepoBootstrapAndRetirement(unittest.TestCase):
             self.assertEqual(issue_status["history"]["total_records"], 5)
             self.assertEqual(issue_status["history"]["unit_attempts_total"], 1)
 
-    def test_v2_retirement_plan_lists_all_34_files_and_none_are_deleted(self) -> None:
+    def test_v2_retirement_plan_lists_all_34_files_and_all_are_retired(self) -> None:
         plan_path = REPO_ROOT / "docs" / "v2-retirement-plan.md"
         self.assertTrue(plan_path.is_file(), "Missing docs/v2-retirement-plan.md")
         plan_text = plan_path.read_text(encoding="utf-8")
 
+        self.assertIn("已执行退场", plan_text)
+        self.assertIn("archive/v2-before-retirement", plan_text)
         self.assertEqual(len(EXPECTED_V2_RETIREMENT_FILES), 34)
         for rel in EXPECTED_V2_RETIREMENT_FILES:
             self.assertIn(f"`{rel}`", plan_text, f"v2 retirement plan missing {rel}")
-            self.assertTrue((REPO_ROOT / rel).is_file(), f"v2 legacy file must NOT be deleted: {rel}")
+            self.assertFalse((REPO_ROOT / rel).exists(), f"retired v2 legacy file must be removed: {rel}")
+        for legacy_dir in ("hooks", "scripts", "tests", "references"):
+            self.assertFalse((REPO_ROOT / legacy_dir).exists(), f"retired v2 legacy directory still exists: {legacy_dir}")
         self.assertIn("gate/tests/test_repo_bootstrap_and_retirement.py", plan_text)
         self.assertIn("gate/tests/test_hooks_e2e.py", plan_text)
 

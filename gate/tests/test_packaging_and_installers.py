@@ -151,9 +151,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertFalse((root / "xxn-lite-loop" / sub).exists(), f"Legacy {sub} not cleaned in {root}")
 
             self.assertEqual((custom_how / "SKILL.md").read_text(encoding="utf-8"), "CUSTOM_USER_HOW_SKILL\n")
-            self.assertTrue((REPO_ROOT / "hooks" / "guard-command.mjs").is_file())
-            self.assertTrue((REPO_ROOT / "scripts" / "loopctl.mjs").is_file())
-            self.assertTrue((REPO_ROOT / "references" / "lifecycle.md").is_file())
+            self.assertTrue((REPO_ROOT / "pyproject.toml").is_file())
 
     @unittest.skipIf(os.name == "nt", "POSIX install.sh safety regressions run on macOS/Linux")
     def test_install_sh_guards_other_git_checkouts_missing_flag_values_custom_loop_help_and_all_hook_paths(self) -> None:
@@ -319,9 +317,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertFalse((root / "xxn-lite-loop" / sub).exists(), f"Legacy {sub} not cleaned in {root}")
 
             self.assertEqual((custom_how / "SKILL.md").read_text(encoding="utf-8"), "CUSTOM_USER_HOW_SKILL\n")
-            self.assertTrue((REPO_ROOT / "hooks" / "guard-command.mjs").is_file())
-            self.assertTrue((REPO_ROOT / "scripts" / "loopctl.mjs").is_file())
-            self.assertTrue((REPO_ROOT / "references" / "lifecycle.md").is_file())
+            self.assertTrue((REPO_ROOT / "pyproject.toml").is_file())
 
             other_skills_root = Path(tmp) / "other-skills"
             other_checkout = other_skills_root / "xxn-lite-loop"
