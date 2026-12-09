@@ -41,7 +41,9 @@ from xxn_lite_loop.init_wizard import (
     scan_repo_context,
 )
 from xxn_lite_loop.loop import build_parser
+from xxn_lite_loop.onboarding import VERIFY_BEGIN, VERIFY_END
 from xxn_lite_loop.schema import ValidationError
+from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
 
 
 def _resolve_loop_exe() -> str:
@@ -959,6 +961,389 @@ class TestLoopInitWizard(unittest.TestCase):
                     os.environ.pop("XXN_LOOP_HOME", None)
                 else:
                     os.environ["XXN_LOOP_HOME"] = prev_home
+
+    def test_pr_b_g1_g2_g3_g4_reentry_idempotency_and_text_outputs(self) -> None:
+        loop_exe = _resolve_loop_exe()
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            repo_a = root / "repo-a"
+            _init_git_repo(repo_a, remote_url="https://github.com/acme/demo.git", with_ci=False)
+            env = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(loop_home),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop("LOOP_CONFIG", None)
+
+            def _cli(*argv: str, cwd: Path = repo_a) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [loop_exe, *argv],
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+
+            # G4: --env-only sets registration=None, needs_answers=[], confirm_argv starts with loop init --env-only
+            r_env = _cli("init", "--env-only", "--dry-run", "--json")
+            self.assertEqual(r_env.returncode, 0, r_env.stderr)
+            p_env = json.loads(r_env.stdout)
+            self.assertIsNone(p_env["registration"])
+            self.assertEqual(p_env["needs_answers"], [])
+            self.assertEqual(p_env["confirm_argv"], ["loop", "init", "--env-only", "--confirm"])
+
+            # G4: Initial dry-run on unregistered no-CI repo -> needs_answers=["mode", "allow_no_ci", "verify_cmd"]
+            r_dry0 = _cli("init", "--repo-dir", str(repo_a), "--dry-run", "--json")
+            self.assertEqual(r_dry0.returncode, 0, r_dry0.stderr)
+            p_dry0 = json.loads(r_dry0.stdout)
+            self.assertEqual(p_dry0["registration"]["status"], "unregistered")
+            self.assertFalse(p_dry0["registration"]["noop"])
+            self.assertEqual(p_dry0["registration"]["added_repos"], ["acme/demo"])
+            self.assertEqual(p_dry0["known"], {"verify_cmd": None, "allow_no_ci": None, "extra_repos": []})
+            self.assertEqual(p_dry0["needs_answers"], ["mode", "allow_no_ci", "verify_cmd"])
+            self.assertIsNone(p_dry0["confirm_argv"])
+
+            r_dry0_txt = _cli("init", "--repo-dir", str(repo_a), "--dry-run")
+            self.assertEqual(r_dry0_txt.returncode, 0, r_dry0_txt.stderr)
+            self.assertIn("登记状态：未登记", r_dry0_txt.stdout)
+            self.assertIn("还需回答：", r_dry0_txt.stdout)
+            self.assertEqual(sum(1 for ln in r_dry0_txt.stdout.splitlines() if ln.startswith("下一步：")), 1)
+            self.assertEqual(check_no_host_or_model_binding(r_dry0_txt.stdout), [])
+
+            # G4: Passing --verify-cmd "" satisfies verify_cmd without creating hints.md
+            r_dry_empty_v = _cli(
+                "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
+                "--verify-cmd", "", "--dry-run", "--json",
+            )
+            self.assertEqual(r_dry_empty_v.returncode, 0, r_dry_empty_v.stderr)
+            p_dry_ev = json.loads(r_dry_empty_v.stdout)
+            self.assertEqual(p_dry_ev["needs_answers"], [])
+            self.assertIsNotNone(p_dry_ev["confirm_argv"])
+
+            # G4 + idempotent closure: preview with all answers -> execute confirm_argv -> dry-run yields noop=True
+            r_dry1 = _cli(
+                "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
+                "--verify-cmd", "uv run pytest", "--dry-run", "--json",
+            )
+            self.assertEqual(r_dry1.returncode, 0, r_dry1.stderr)
+            p_dry1 = json.loads(r_dry1.stdout)
+            self.assertEqual(p_dry1["needs_answers"], [])
+            confirm_argv = p_dry1["confirm_argv"]
+            self.assertIsInstance(confirm_argv, list)
+            self.assertEqual(confirm_argv[:2], ["loop", "init"])
+            parser.parse_args(confirm_argv[1:])
+
+            r_dry1_txt = _cli(
+                "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
+                "--verify-cmd", "uv run pytest", "--dry-run",
+            )
+            self.assertEqual(r_dry1_txt.returncode, 0, r_dry1_txt.stderr)
+            self.assertIn("（会写入本机配置）", r_dry1_txt.stdout)
+            self.assertEqual(sum(1 for ln in r_dry1_txt.stdout.splitlines() if ln.startswith("下一步：")), 1)
+
+            r_exec = _cli(*confirm_argv[1:], "--json")
+            self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+            self.assertTrue(json.loads(r_exec.stdout)["ok"])
+
+            # G1 regression: re-running `loop init --confirm` without --allow-no-ci preserves allow_no_ci=True!
+            hints_path = repo_a / ".xxn-loop" / "hints.md"
+            custom_hints = f"# 团队自定义说明\n\n  {VERIFY_BEGIN}\n- 本地验证命令：`uv run pytest`\n{VERIFY_END}\n\n尾部备注\n"
+            hints_path.write_text(custom_hints, encoding="utf-8")
+            hints_bytes_before = hints_path.read_bytes()
+
+            r_reenter = _cli("init", "--repo-dir", str(repo_a), "--confirm", "--json")
+            self.assertEqual(r_reenter.returncode, 0, r_reenter.stderr)
+            cfg_saved = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+            self.assertIs(cfg_saved["repos_config"]["acme/demo"]["allow_no_ci"], True)
+            # G3: existing hints.md verify block is untouched byte-for-byte when --verify-cmd is omitted
+            self.assertEqual(hints_path.read_bytes(), hints_bytes_before)
+
+            # Idempotent closure: dry-run after confirm yields noop=True and text says 本次无变化
+            r_noop = _cli("init", "--repo-dir", str(repo_a), "--dry-run", "--json")
+            self.assertEqual(r_noop.returncode, 0, r_noop.stderr)
+            p_noop = json.loads(r_noop.stdout)
+            self.assertEqual(p_noop["registration"]["status"], "registered")
+            self.assertTrue(p_noop["registration"]["noop"])
+            self.assertEqual(p_noop["registration"]["changes"], [])
+            self.assertEqual(p_noop["known"]["allow_no_ci"], True)
+            self.assertEqual(p_noop["known"]["verify_cmd"], "uv run pytest")
+            self.assertEqual(p_noop["needs_answers"], [])
+
+            r_noop_txt = _cli("init", "--repo-dir", str(repo_a), "--dry-run")
+            self.assertEqual(r_noop_txt.returncode, 0, r_noop_txt.stderr)
+            self.assertIn("本次无变化", r_noop_txt.stdout)
+            self.assertEqual(sum(1 for ln in r_noop_txt.stdout.splitlines() if ln.startswith("下一步：")), 1)
+
+            # G2 branch 1: --mode single + --extra-repo -> Stage A rc=1, zero writes
+            cfg_bytes_before = (loop_home / ".loop-config.json").read_bytes()
+            r_g2_err = _cli("init", "--repo-dir", str(repo_a), "--mode", "single", "--extra-repo", "acme/b", "--confirm", "--json")
+            self.assertEqual(r_g2_err.returncode, 1)
+            self.assertIn("--extra-repo", r_g2_err.stderr)
+            self.assertIn("--mode multi", r_g2_err.stderr)
+            self.assertEqual((loop_home / ".loop-config.json").read_bytes(), cfg_bytes_before)
+
+            # G2 branch 2: --extra-repo without --mode -> implicitly multi, preserves acme/demo allow_no_ci=True
+            r_g2_ok = _cli("init", "--repo-dir", str(repo_a), "--extra-repo", "acme/b", "--confirm", "--json")
+            self.assertEqual(r_g2_ok.returncode, 0, r_g2_ok.stderr)
+            p_g2 = json.loads(r_g2_ok.stdout)
+            self.assertEqual(p_g2["answers"]["mode"], "multi")
+            self.assertEqual(p_g2["registration"]["added_repos"], ["acme/b"])
+            cfg_g2 = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_g2["repos"], ["acme/demo", "acme/b"])
+            self.assertIs(cfg_g2["repos_config"]["acme/demo"]["allow_no_ci"], True)
+
+            # G1 interactive protection: CI added to repo with allow_no_ci=True -> interactive without --allow-no-ci rejects rc=1
+            wf = repo_a / ".github" / "workflows" / "ci.yml"
+            wf.parent.mkdir(parents=True, exist_ok=True)
+            wf.write_text("name: CI\n", encoding="utf-8")
+            cfg_before_ci = (loop_home / ".loop-config.json").read_bytes()
+            prompts_seen: list[str] = []
+
+            def _capture_prompt(prompt: str) -> str:
+                prompts_seen.append(prompt)
+                if "确认写入" in prompt:
+                    return "y"
+                return ""
+
+            prev_home = os.environ.get("XXN_LOOP_HOME")
+            os.environ["XXN_LOOP_HOME"] = str(loop_home)
+            try:
+                with self.assertRaisesRegex(ValidationError, "allow_no_ci"):
+                    run_init(repo_dir=repo_a, interactive=True, input_fn=_capture_prompt)
+            finally:
+                if prev_home is None:
+                    os.environ.pop("XXN_LOOP_HOME", None)
+                else:
+                    os.environ["XXN_LOOP_HOME"] = prev_home
+            # G3 interactive prompt shows 回车沿用：<cmd>
+            self.assertTrue(any("回车沿用：uv run pytest" in p for p in prompts_seen), prompts_seen)
+            self.assertEqual((loop_home / ".loop-config.json").read_bytes(), cfg_before_ci)
+            self.assertEqual(hints_path.read_bytes(), hints_bytes_before)
+
+            # G4: repo with CI skips allow_no_ci in needs_answers
+            repo_ci = root / "repo-ci"
+            _init_git_repo(repo_ci, remote_url="https://github.com/acme/with-ci.git", with_ci=True)
+            r_ci = _cli("init", "--repo-dir", str(repo_ci), "--dry-run", "--json")
+            self.assertEqual(r_ci.returncode, 0, r_ci.stderr)
+            self.assertEqual(json.loads(r_ci.stdout)["needs_answers"], ["mode", "verify_cmd"])
+
+            # Text output for confirmed success and doctor failure
+            r_ok_txt = _cli("init", "--env-only", "--confirm")
+            self.assertEqual(r_ok_txt.returncode, 0, r_ok_txt.stderr)
+            self.assertEqual(sum(1 for ln in r_ok_txt.stdout.splitlines() if ln.startswith("下一步：")), 1)
+            self.assertIn("下一步：直接用一句话说需求", r_ok_txt.stdout)
+
+            (loop_home / "preferences.yaml").write_text("bad_unknown: 1\n", encoding="utf-8")
+            r_bad_txt = _cli("init", "--env-only", "--confirm")
+            self.assertEqual(r_bad_txt.returncode, 1)
+            self.assertEqual(sum(1 for ln in r_bad_txt.stdout.splitlines() if ln.startswith("下一步：")), 1)
+            self.assertIn("下一步：loop doctor --format text", r_bad_txt.stdout)
+
+    def test_pr92_r1_repo_slug_case_change_reuses_existing_entry_without_duplication(self) -> None:
+        loop_exe = _resolve_loop_exe()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            repo_a = root / "repo-a"
+            _init_git_repo(repo_a, remote_url="https://github.com/acme/demo.git", with_ci=False)
+            env = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(loop_home),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop("LOOP_CONFIG", None)
+
+            def _cli(*argv: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [loop_exe, *argv],
+                    cwd=str(repo_a),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+
+            r_init = _cli(
+                "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
+                "--verify-cmd", "uv run pytest", "--confirm", "--json",
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", "https://github.com/Acme/Demo.git"],
+                cwd=str(repo_a),
+                check=True,
+            )
+
+            r_dry = _cli("init", "--repo-dir", str(repo_a), "--dry-run", "--json")
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            p_dry = json.loads(r_dry.stdout)
+            self.assertEqual(p_dry["registration"]["status"], "registered")
+            self.assertEqual(p_dry["registration"]["added_repos"], [])
+            self.assertEqual(p_dry["registration"]["repos_after"], ["acme/demo"])
+            self.assertTrue(p_dry["registration"]["noop"])
+            self.assertIs(p_dry["known"]["allow_no_ci"], True)
+            self.assertEqual(p_dry["needs_answers"], [])
+            confirm_argv = p_dry["confirm_argv"]
+            self.assertIsInstance(confirm_argv, list)
+
+            r_exec = _cli(*confirm_argv[1:], "--json")
+            self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+            p_exec = json.loads(r_exec.stdout)
+            self.assertTrue(p_exec["ok"])
+            self.assertIs(p_exec["answers"]["allow_no_ci"], True)
+
+            cfg_path = loop_home / ".loop-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["repos"], ["acme/demo"])
+            self.assertEqual(list(cfg["repos_config"].keys()), ["acme/demo"])
+            self.assertIs(cfg["repos_config"]["acme/demo"]["allow_no_ci"], True)
+
+            r_noop = _cli("init", "--repo-dir", str(repo_a), "--dry-run", "--json")
+            self.assertEqual(r_noop.returncode, 0, r_noop.stderr)
+            p_noop = json.loads(r_noop.stdout)
+            self.assertTrue(p_noop["registration"]["noop"])
+            self.assertEqual(p_noop["registration"]["changes"], [])
+
+            r_extras = _cli(
+                "init", "--repo-dir", str(repo_a), "--extra-repo", "ACME/DEMO",
+                "--extra-repo", "acme/sub", "--extra-repo", "Acme/Sub", "--confirm", "--json",
+            )
+            self.assertEqual(r_extras.returncode, 0, r_extras.stderr)
+            cfg_extras = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg_extras["repos"], ["acme/demo", "acme/sub"])
+            self.assertEqual(list(cfg_extras["repos_config"].keys()), ["acme/demo", "acme/sub"])
+            self.assertIs(cfg_extras["repos_config"]["acme/demo"]["allow_no_ci"], True)
+
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", "https://gitlab.example.local/ACME/DEMO.git"],
+                cwd=str(repo_a),
+                check=True,
+            )
+            r_cross = _cli("init", "--repo-dir", str(repo_a), "--confirm", "--json")
+            self.assertEqual(r_cross.returncode, 1, r_cross.stdout)
+            self.assertIn("拒绝跨平台/跨主机覆盖", r_cross.stderr)
+
+    def test_pr92_r1_confirm_argv_executes_noninteractively_in_tty_after_ci_added(self) -> None:
+        loop_exe = _resolve_loop_exe()
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / "loop-home"
+            repo_a = root / "repo-a"
+            _init_git_repo(repo_a, remote_url="https://github.com/acme/demo.git", with_ci=False)
+            env = {
+                **os.environ,
+                "XXN_LOOP_HOME": str(loop_home),
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop("LOOP_CONFIG", None)
+
+            def _cli(*argv: str, cwd: Path = repo_a) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [loop_exe, *argv],
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+
+            r_init = _cli(
+                "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
+                "--verify-cmd", "uv run pytest", "--confirm", "--json",
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+            wf = repo_a / ".github" / "workflows" / "ci.yml"
+            wf.parent.mkdir(parents=True, exist_ok=True)
+            wf.write_text("name: CI\n", encoding="utf-8")
+
+            r_dry = _cli("init", "--repo-dir", str(repo_a), "--extra-repo", "acme/extra", "--dry-run", "--json")
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            p_dry = json.loads(r_dry.stdout)
+            self.assertEqual(p_dry["needs_answers"], [])
+            confirm_argv = p_dry["confirm_argv"]
+            self.assertIsInstance(confirm_argv, list)
+            self.assertNotIn("--allow-no-ci", confirm_argv)
+            self.assertNotIn("--verify-cmd", confirm_argv)
+
+            parsed = parser.parse_args(confirm_argv[1:])
+            prompt_calls: list[str] = []
+
+            def _forbid_prompt(prompt: str) -> str:
+                prompt_calls.append(prompt)
+                raise AssertionError(f"confirm_argv unexpectedly prompted in TTY: {prompt}")
+
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(loop_home)}):
+                rc_tty, p_tty = run_init(
+                    repo_dir=Path(parsed.repo_dir) if parsed.repo_dir else None,
+                    env_only=bool(parsed.env_only),
+                    repo_override=parsed.repo,
+                    forge_override=parsed.init_forge,
+                    host_override=parsed.host,
+                    owner_override=parsed.owner,
+                    mode=parsed.mode,
+                    extra_repos=list(parsed.extra_repo or []),
+                    allow_no_ci=parsed.allow_no_ci,
+                    verify_cmd=parsed.verify_cmd,
+                    confirm=bool(parsed.confirm),
+                    dry_run=bool(parsed.dry_run),
+                    interactive=True,
+                    input_fn=_forbid_prompt,
+                )
+            self.assertEqual(prompt_calls, [])
+            self.assertEqual(rc_tty, 0, p_tty)
+            self.assertTrue(p_tty["ok"])
+
+            cfg = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["repos"], ["acme/demo", "acme/extra"])
+            self.assertIs(cfg["repos_config"]["acme/demo"]["allow_no_ci"], True)
+            self.assertIs(cfg["repos_config"]["acme/extra"]["allow_no_ci"], False)
+
+            r_noop = _cli("init", "--repo-dir", str(repo_a), "--dry-run", "--json")
+            self.assertEqual(r_noop.returncode, 0, r_noop.stderr)
+            p_noop = json.loads(r_noop.stdout)
+            self.assertEqual(p_noop["registration"]["status"], "registered")
+            self.assertTrue(p_noop["registration"]["noop"])
+            self.assertEqual(p_noop["registration"]["changes"], [])
+
+            repo_empty_v = root / "repo-empty-v"
+            _init_git_repo(repo_empty_v, remote_url="https://github.com/acme/empty-v.git", with_ci=False)
+            r_dry_ev = _cli(
+                "init", "--repo-dir", str(repo_empty_v), "--mode", "single", "--allow-no-ci", "no",
+                "--verify-cmd", "", "--dry-run", "--json", cwd=repo_empty_v,
+            )
+            self.assertEqual(r_dry_ev.returncode, 0, r_dry_ev.stderr)
+            ev_argv = json.loads(r_dry_ev.stdout)["confirm_argv"]
+            self.assertIsInstance(ev_argv, list)
+            ev_parsed = parser.parse_args(ev_argv[1:])
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(loop_home)}):
+                rc_ev, p_ev = run_init(
+                    repo_dir=Path(ev_parsed.repo_dir) if ev_parsed.repo_dir else None,
+                    mode=ev_parsed.mode,
+                    extra_repos=list(ev_parsed.extra_repo or []),
+                    allow_no_ci=ev_parsed.allow_no_ci,
+                    verify_cmd=ev_parsed.verify_cmd,
+                    confirm=bool(ev_parsed.confirm),
+                    interactive=True,
+                    input_fn=_forbid_prompt,
+                )
+            self.assertEqual(prompt_calls, [])
+            self.assertEqual(rc_ev, 0, p_ev)
+            self.assertFalse((repo_empty_v / ".xxn-loop" / "hints.md").exists())
 
 
 if __name__ == "__main__":

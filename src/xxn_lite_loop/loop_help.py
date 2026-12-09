@@ -17,12 +17,18 @@ from .action_recheck import collect_eval_inputs
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .doctor import run_doctor
 from .engine import loop_status
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, readonly_forge_guard
-from .forge_factory import RemoteRepoInfo, build_cli_runtime, parse_git_remote_url
+from .forge import ForgeAuthError, ForgeError, ForgeNetworkError, ForgeRateLimitError, readonly_forge_guard
+from .forge_factory import RemoteRepoInfo, _repo_config_map, _repo_names, build_cli_runtime, parse_git_remote_url
 from .forge_http import SubprocessRunner
+from .onboarding import (
+    ENTRY_MODE_LABELS, ONBOARDING_STATE_LABELS, WORK_STATE_LABELS, WORK_STATE_PRIORITY,
+    EntryDecision, EntryMode, MachineFacts, RepoFacts, WorkState,
+    bootstrap_machine_card, classify_repo_registration, derive_entry, detect_ci_files,
+    format_next_steps_lines, help_error_next_step, next_steps_for, onboard_repo_card, read_verify_hint,
+)
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
-from .skills_catalog import ResolvedSkill, list_available_skills, resolve_skill_path
+from .skills_catalog import ResolvedSkill, find_retired_skill_overrides, list_available_skills, resolve_skill_path
 from .store import FakeForge
 from .write_log import WriteLogCorruptedError, load_write_log_entries, resolve_write_log_store
 from .write_ops import load_config
@@ -148,7 +154,7 @@ def _collect_doctor_summary(*, cfg_path: Path, config_explicit: bool, cwd: Path,
         _, report = run_doctor(config_path=cfg_path, config_explicit=config_explicit, write_host_yaml=False, cwd=str(cwd), env=env)
     except (ValidationError, ValueError, OSError) as exc:
         return {
-            "ok": False, "host_status": "unknown", "error": str(exc), "cli_tools": {},
+            "ok": False, "host_profiled": False, "host_status": "unknown", "error": str(exc), "cli_tools": {},
             "hooks_ready": False, "degradations": [], "rejection_reasons": [],
             "failed_checks": [{"name": "doctor", "error": str(exc)}],
         }
@@ -156,14 +162,72 @@ def _collect_doctor_summary(*, cfg_path: Path, config_explicit: bool, cwd: Path,
         {"name": str(c.get("name") or ""), "error": str(c.get("error") or "检查未通过")}
         for c in (report.get("checks") or []) if isinstance(c, dict) and not c.get("ok")
     ]
+    host_yaml_path = report.get("host_yaml_path")
+    host_profiled = bool(host_yaml_path and Path(str(host_yaml_path)).is_file())
     return {
-        "ok": bool(report.get("ok")), "host_status": report.get("host_status"), "os": report.get("os"),
+        "ok": bool(report.get("ok")), "host_profiled": host_profiled,
+        "host_status": report.get("host_status"), "os": report.get("os"),
         "default_shell": report.get("default_shell"), "loop_home": report.get("loop_home"),
         "cli_tools": dict(report.get("cli_tools") or {}),
         "hooks_ready": bool((report.get("hooks") or {}).get("scripts_ready")),
         "degradations": list(report.get("degradations") or []),
         "rejection_reasons": list(report.get("rejection_reasons") or []),
         "failed_checks": failed_checks,
+    }
+
+
+def _load_trusted_config(cfg_path: Path, config_explicit: bool, local_home: Path | None) -> dict[str, Any]:
+    target = cfg_path if config_explicit else (local_home / ".loop-config.json" if local_home is not None else None)
+    if target is None or not target.is_file():
+        return {}
+    try:
+        loaded = load_config(target)
+    except (ValidationError, ValueError, OSError):
+        return {}
+    return dict(loaded) if isinstance(loaded, dict) else {}
+
+
+def _probe_git_toplevel(cwd: Path, *, runner: SubprocessRunner | None = None) -> Path:
+    exec_fn = runner or subprocess.run
+    try:
+        proc = exec_fn(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, timeout=5.0, check=False)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return cwd.resolve()
+    out = proc.stdout.decode("utf-8", errors="replace").strip() if isinstance(proc.stdout, bytes) else str(proc.stdout or "").strip()
+    if proc.returncode == 0 and out and Path(out).is_dir():
+        return Path(out).resolve()
+    return cwd.resolve()
+
+
+def _build_repo_facts(
+    probe: OriginProbeResult | None, probe_cwd: Path, *,
+    registered_repos: list[str], trusted_repos_cfg: Mapping[str, Mapping[str, Any]], runner: SubprocessRunner | None,
+) -> RepoFacts:
+    if probe is None or probe.status != "ok" or probe.remote is None or not probe.remote.repo:
+        return RepoFacts.not_applicable()
+    repo_root = _probe_git_toplevel(probe_cwd, runner=runner)
+    reg = classify_repo_registration(
+        probe.remote.repo, repo_dir=repo_root, registered_repos=registered_repos, repos_config=trusted_repos_cfg,
+    )
+    hints_path = repo_root / ".xxn-loop" / "hints.md"
+    return RepoFacts(
+        registration=reg, in_git_repo=True, slug=probe.remote.repo, forge=probe.remote.forge,
+        host=probe.remote.host, repo_dir=str(repo_root),
+        team_hints=hints_path.is_file() or (repo_root / ".xxn-loop" / "preferences.yaml").is_file(),
+        known_verify_cmd=read_verify_hint(hints_path), has_ci=bool(detect_ci_files(repo_root)),
+    )
+
+
+def _derive_work_state(status_available: bool, buckets: Mapping[str, list[dict[str, Any]]]) -> WorkState:
+    return next((k for k in WORK_STATE_PRIORITY if buckets[k]), "idle") if status_available else "unknown"
+
+
+def _config_err_summary(exc: BaseException, resolved_home: str | None, resolved_repo_dir: Path | None) -> dict[str, Any]:
+    return {
+        "ok": False, "error": str(exc), "loop_home": resolved_home,
+        "repo_dir": str(resolved_repo_dir) if resolved_repo_dir is not None else None,
+        "has_personal_preferences": False, "has_repo_preferences": False,
+        "conflicts": [], "hints_count": 0, "hints_errors": [],
     }
 
 
@@ -178,38 +242,19 @@ def _collect_config_summary(
         exp_path = Path(str(exp_src["path"])) if (exp_src.get("applied") and exp_src.get("path")) else None
         leg_path = Path(str(leg_src["path"])) if (leg_src.get("applied") and leg_src.get("path")) else None
         if exp_path is not None:
-            layered = resolve_layered_config(
-                loop_home=resolved_home, repo_dir=resolved_repo_dir,
-                explicit_config_path=exp_path, include_hints=True, env=env,
-            )
+            layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, explicit_config_path=exp_path, include_hints=True, env=env)
         else:
             try:
-                layered = resolve_layered_config(
-                    loop_home=resolved_home, repo_dir=resolved_repo_dir,
-                    legacy_auto_path=leg_path, discover_legacy_home_json=False, include_hints=True, env=env,
-                )
+                layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, legacy_auto_path=leg_path, discover_legacy_home_json=False, include_hints=True, env=env)
             except (ValidationError, ValueError, OSError) as exc:
-                return {
-                    "ok": False, "error": str(exc), "loop_home": resolved_home,
-                    "repo_dir": str(resolved_repo_dir) if resolved_repo_dir is not None else None,
-                    "has_personal_preferences": False, "has_repo_preferences": False,
-                    "conflicts": [], "hints_count": 0, "hints_errors": [],
-                }
+                return _config_err_summary(exc, resolved_home, resolved_repo_dir)
     elif config_explicit:
-        layered = resolve_layered_config(
-            loop_home=resolved_home, repo_dir=resolved_repo_dir,
-            explicit_config_path=cfg_path, include_hints=True, env=env,
-        )
+        layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, explicit_config_path=cfg_path, include_hints=True, env=env)
     else:
         try:
             layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, include_hints=True, env=env)
         except (ValidationError, ValueError, OSError) as exc:
-            return {
-                "ok": False, "error": str(exc), "loop_home": resolved_home,
-                "repo_dir": str(resolved_repo_dir) if resolved_repo_dir is not None else None,
-                "has_personal_preferences": False, "has_repo_preferences": False,
-                "conflicts": [], "hints_count": 0, "hints_errors": [],
-            }
+            return _config_err_summary(exc, resolved_home, resolved_repo_dir)
     return {
         "ok": not layered.hints_errors, "loop_home": layered.loop_home, "repo_dir": layered.repo_dir,
         "has_personal_preferences": layered.has_personal_preferences,
@@ -292,6 +337,7 @@ def _classify_issues(status_payload: Mapping[str, Any] | None) -> dict[str, list
 def _select_topic(
     *, requested_topic: str, question_intent: str | None, skill_only_mode: bool,
     status_available: bool, buckets: Mapping[str, list[dict[str, Any]]],
+    entry_mode: EntryMode | None = None, explicit_target: bool = False,
 ) -> str:
     if skill_only_mode or requested_topic == "skills":
         return "skills"
@@ -302,12 +348,15 @@ def _select_topic(
     if requested_topic == "stuck" or (requested_topic == "auto" and question_intent == "stuck"):
         return next((k for k in ("blocked", "waiting_user", "retro", "running") if buckets[k]), "idle")
     if requested_topic == "partner" or (requested_topic == "auto" and question_intent == "partner"):
-        return next((k for k in ("waiting_user", "blocked", "retro", "running") if buckets[k]), "idle")
+        return next((k for k in WORK_STATE_PRIORITY if buckets[k]), "idle")
     if requested_topic == "auto" and question_intent in {"config", "skills"}:
         return question_intent
     if requested_topic == "auto" and question_intent == "retro" and buckets["retro"]:
         return "retro"
-    return next((k for k in ("waiting_user", "blocked", "retro", "running") if buckets[k]), "idle")
+    selected = next((k for k in WORK_STATE_PRIORITY if buckets[k]), "idle")
+    if requested_topic == "auto" and not explicit_target and selected == "idle" and entry_mode in ("bootstrap_machine", "onboard_repo"):
+        return "setup"
+    return selected
 
 
 def _resolve_recommended_skills(
@@ -330,7 +379,8 @@ def _resolve_recommended_skills(
 def _build_recommendations_and_summary(
     *, topic: str, buckets: Mapping[str, list[dict[str, Any]]], doctor_summary: Mapping[str, Any],
     config_summary: Mapping[str, Any], explicit_skill: ResolvedSkill | None, list_all_skills: bool,
-    skills_out: list[dict[str, Any]],
+    skills_out: list[dict[str, Any]], decision: EntryDecision | None = None,
+    machine: MachineFacts | None = None, repo: RepoFacts | None = None,
 ) -> tuple[str, list[HelpRecommendation]]:
     recs: list[HelpRecommendation] = []
     if topic == "skills":
@@ -354,13 +404,14 @@ def _build_recommendations_and_summary(
                 "loop help --skills --json",
             ))
     elif topic == "setup":
-        summary = "当前目录尚未检测到已初始化的需求台账或已绑定远端仓库，已为你切换到初次上手只读引导。"
+        if decision is not None and decision.entry_mode == "onboard_repo" and repo is not None:
+            summary, card = onboard_repo_card(decision, repo)
+        else:
+            ready_flag = machine.ready if machine is not None else bool(doctor_summary.get("ok", True))
+            summary, card = bootstrap_machine_card(machine_ready=ready_flag)
         recs.extend((
             HelpRecommendation(
-                "high", "尚未在仓库中绑定远端或初始化需求台账",
-                "先切到已绑定 Git 远端的项目目录并确认命令行登录状态，再让搭档帮你发起第一个需求",
-                "我准备在这个仓库用 Loop 推进一个新需求，请先帮我核对环境和习惯配置，不要直接改代码。",
-                "loop doctor --format text",
+                card["priority"], card["situation"], card["action"], card["partner_prompt"], card["readonly_cmd_hint"],
             ),
             HelpRecommendation(
                 "medium", "想提前了解默认卡点与个人习惯配置",
@@ -388,7 +439,7 @@ def _build_recommendations_and_summary(
         ))
     else:
         seen_issues: set[str] = set()
-        order = ("blocked", "waiting_user", "retro", "running") if topic == "blocked" else ("waiting_user", "blocked", "retro", "running")
+        order = ("blocked", "waiting_user", "retro", "running") if topic == "blocked" else WORK_STATE_PRIORITY
         for bucket_name in order:
             for item in buckets[bucket_name]:
                 ref = str(item.get("issue") or "")
@@ -478,7 +529,7 @@ def _build_recommendations_and_summary(
             "我本地的 Loop 配置检查有报错，请帮我看一下具体是哪一项写错了并给出最小修复建议。",
             "loop config check --json",
         ))
-    if doctor_summary.get("ok") is False:
+    if doctor_summary.get("ok") is False and not (topic == "setup" and decision is not None and decision.entry_mode == "bootstrap_machine"):
         recs.append(HelpRecommendation(
             "medium", "本机环境或宿主能力自检发现未就绪项",
             "运行只读自检查看缺失的命令行工具或未核验项，补齐后再正式推进",
@@ -498,8 +549,17 @@ def format_help_text(payload: Mapping[str, Any]) -> str:
         doc_label = "通过"
     else:
         doc_label = "待处理"
+    ob, wk, em = payload.get("onboarding_state"), str(payload.get("work_state") or "unknown"), payload.get("entry_mode")
+    if ob is not None and em is not None:
+        status_line = (
+            f"当前状态：{ONBOARDING_STATE_LABELS.get(ob, str(ob))} ｜ "
+            f"{WORK_STATE_LABELS.get(wk, wk)} ｜ 入口：{ENTRY_MODE_LABELS.get(em, str(em))}"
+        )
+    else:
+        status_line = f"当前状态：未检查（仅查技能） ｜ {WORK_STATE_LABELS.get(wk, wk)} ｜ 入口：仅查技能"
     lines: list[str] = [
         f"Loop 只读向导（主题：{_TOPIC_LABELS.get(topic, topic)}）",
+        status_line,
         f"现状说明：{payload.get('plain_summary', '')}",
         f"环境与配置：环境自检={doc_label} | 配置检查={'通过' if cfg.get('ok') else '异常'} | 需求状态={'已读取' if payload.get('status_available') else '未加载'}",
     ]
@@ -519,6 +579,7 @@ def format_help_text(payload: Mapping[str, Any]) -> str:
     if skills:
         lines.append("相关辅助技能：")
         lines.extend(f"  - {sk.get('name')}（{sk.get('source')}）：{sk.get('summary', '')} -> {sk.get('path')}" for sk in skills)
+    lines.extend(format_next_steps_lines(payload.get("next_steps") or []))
     lines.append(str(payload.get("guardrail") or HELP_GUARDRAIL))
     return "\n".join(lines)
 
@@ -578,38 +639,30 @@ def run_help(
 
     if skill_only_mode:
         doctor_summary = {
-            "ok": None,
-            "skipped": True,
-            "host_status": "skipped",
-            "cli_tools": {},
-            "hooks_ready": None,
-            "degradations": [],
-            "rejection_reasons": [],
-            "failed_checks": [],
+            "ok": None, "host_profiled": None, "skipped": True, "host_status": "skipped",
+            "cli_tools": {}, "hooks_ready": None, "degradations": [], "rejection_reasons": [], "failed_checks": [],
         }
     else:
-        doctor_summary = _collect_doctor_summary(
-            cfg_path=cfg_path,
-            config_explicit=config_explicit,
-            cwd=eff_cwd,
-            env=eff_env,
-        )
+        doctor_summary = _collect_doctor_summary(cfg_path=cfg_path, config_explicit=config_explicit, cwd=eff_cwd, env=eff_env)
 
     explicit_target = _has_explicit_target(args, eff_env)
     status_available, status_payload = False, None
     runtime_config: Mapping[str, Any] | None = None
+    probe_result: OriginProbeResult | None = None
+    probe_cwd = explicit_repo_dir if explicit_repo_dir is not None else eff_cwd
+    local_home = Path(resolved_home) if (resolved_home and not (os.name != "nt" and is_windows_style_path(resolved_home))) else None
 
     if not skill_only_mode:
-        local_home = Path(resolved_home) if (resolved_home and not (os.name != "nt" and is_windows_style_path(resolved_home))) else None
         home_cfg_exists = bool(local_home is not None and (local_home / ".loop-config.json").is_file())
-        probe_cwd = explicit_repo_dir if explicit_repo_dir is not None else eff_cwd
+        if not explicit_target:
+            probe_result = probe_origin_remote(probe_cwd, runner=runner)
 
         cold_start = False
         if not explicit_target and not home_cfg_exists and not store_path.is_file():
-            probe = probe_origin_remote(probe_cwd, runner=runner)
-            if probe.status == "git_error":
-                raise RuntimeError(probe.error or "无法检测当前目录的 git origin 远端，请检查 Git 环境")
-            if probe.status == "no_remote":
+            assert probe_result is not None
+            if probe_result.status == "git_error":
+                raise RuntimeError(probe_result.error or "无法检测当前目录的 git origin 远端，请检查 Git 环境")
+            if probe_result.status == "no_remote":
                 cold_start = True
 
         if not cold_start:
@@ -654,10 +707,30 @@ def run_help(
     )
 
     buckets = _classify_issues(status_payload)
+    work_state: WorkState = _derive_work_state(status_available, buckets)
+    machine_facts: MachineFacts | None = None
+    repo_facts: RepoFacts | None = None
+    decision: EntryDecision | None = None
+
+    if not skill_only_mode:
+        trusted_cfg = _load_trusted_config(cfg_path, config_explicit, local_home)
+        registered_repos = _repo_names(trusted_cfg)
+        retired_overrides = tuple(str(p) for p in find_retired_skill_overrides(resolved_home, env=eff_env))
+        machine_facts = MachineFacts(
+            ready=bool(doctor_summary.get("ok")), profiled=bool(doctor_summary.get("host_profiled")),
+            registered_repo_count=len(registered_repos), retired_skill_overrides=retired_overrides,
+        )
+        repo_facts = RepoFacts.not_applicable() if explicit_target else _build_repo_facts(
+            probe_result, probe_cwd, registered_repos=registered_repos,
+            trusted_repos_cfg=_repo_config_map(trusted_cfg), runner=runner,
+        )
+        decision = derive_entry(machine_facts, repo_facts, work_state, explicit_target=explicit_target)
+
     topic = _select_topic(
         requested_topic=str(getattr(args, "topic", "auto") or "auto"),
         question_intent=_detect_question_intent(getattr(args, "question", None)),
         skill_only_mode=skill_only_mode, status_available=status_available, buckets=buckets,
+        entry_mode=decision.entry_mode if decision is not None else None, explicit_target=explicit_target,
     )
     skills_out = _resolve_recommended_skills(
         topic, explicit_skill=explicit_skill, list_all_skills=list_all_skills, loop_home=resolved_home, env=eff_env,
@@ -665,12 +738,34 @@ def run_help(
     plain_summary, recs = _build_recommendations_and_summary(
         topic=topic, buckets=buckets, doctor_summary=doctor_summary, config_summary=config_summary,
         explicit_skill=explicit_skill, list_all_skills=list_all_skills, skills_out=skills_out,
+        decision=decision, machine=machine_facts, repo=repo_facts,
     )
+    primary_issue = next((str(buckets[k][0].get("issue") or "") for k in WORK_STATE_PRIORITY if buckets[k]), None) or None
+    if skill_only_mode:
+        next_steps = (
+            [{"cmd": f"loop help --skill {explicit_skill.name} --json", "writes": False, "why": "按 JSON 格式读取该辅助技能的本机绝对路径"}]
+            if explicit_skill is not None
+            else [{"cmd": "loop help --skills --json", "writes": False, "why": "查看全部可用辅助技能的本机路径"}]
+        )
+        onboarding_payload: dict[str, Any] = {"machine": None, "repo": None}
+    else:
+        assert decision is not None and machine_facts is not None and repo_facts is not None
+        if topic == "config":
+            next_steps = [{"cmd": "loop config check --json", "writes": False, "why": "只读核对当前分层偏好配置与冲突项"}]
+        elif topic == "skills":
+            next_steps = [{"cmd": "loop help --skills --json", "writes": False, "why": "查看全部可用辅助技能的本机路径"}]
+        else:
+            next_steps = next_steps_for(decision, repo_facts, machine_ready=machine_facts.ready, primary_issue=primary_issue)
+        onboarding_payload = {"machine": machine_facts.to_dict(), "repo": repo_facts.to_dict()}
+
     return 0, {
-        "schema_version": HELP_SCHEMA_VERSION, "readonly": True, "status_available": status_available,
-        "topic": topic, "plain_summary": plain_summary, "doctor_summary": doctor_summary,
-        "config_summary": config_summary, "recommendations": [rec.to_dict() for rec in recs],
-        "skills": skills_out, "guardrail": HELP_GUARDRAIL,
+        "schema_version": HELP_SCHEMA_VERSION, "readonly": True, "status_available": status_available, "topic": topic,
+        "onboarding_state": decision.onboarding_state if decision is not None else None,
+        "work_state": work_state, "entry_mode": decision.entry_mode if decision is not None else None,
+        "pending_setup": list(decision.pending_setup) if decision is not None else [],
+        "onboarding": onboarding_payload, "next_steps": next_steps,
+        "plain_summary": plain_summary, "doctor_summary": doctor_summary, "config_summary": config_summary,
+        "recommendations": [rec.to_dict() for rec in recs], "skills": skills_out, "guardrail": HELP_GUARDRAIL,
     }
 
 
@@ -680,9 +775,11 @@ def cmd_help(args: argparse.Namespace) -> int:
         rc, payload = run_help(args)
     except (ForgeNetworkError, ForgeRateLimitError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        print("下一步：稍后重试；持续失败时运行 loop doctor --format text", file=sys.stderr)
         return 3
     except (ForgeError, ValidationError, WriteLogCorruptedError, RuntimeError, TimeoutError, KeyError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        print(help_error_next_step(str(exc), is_auth=isinstance(exc, ForgeAuthError)), file=sys.stderr)
         return 1
     print(json.dumps(payload, ensure_ascii=False, indent=2) if getattr(args, "json", False) else format_help_text(payload))
     return rc

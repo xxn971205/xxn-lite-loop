@@ -36,6 +36,7 @@ from .paths import (
 )
 from .schema import ValidationError, parse_yaml_document
 from .forge import now_iso
+from .onboarding import machine_next_step_lines
 from .write_log import resolve_loop_storage_dir
 from .write_ops import load_config
 
@@ -617,6 +618,9 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
     failed_checks = [c for c in report.get("checks", []) if isinstance(c, dict) and not c.get("ok")]
     if failed_checks:
         lines.extend(["基础环境异常项：", *(f"  - {c.get('name')}: {c.get('error', '检查未通过')}" for c in failed_checks)])
+    host_yaml_path = report.get("host_yaml_path")
+    profiled = bool(report.get("host_yaml_written")) or bool(host_yaml_path and Path(str(host_yaml_path)).is_file())
+    lines.extend(machine_next_step_lines(bool(report.get("ok")), profiled))
     return "\n".join(lines)
 
 

@@ -343,10 +343,137 @@ def scenario_req7_help_1(h: Harness) -> None:
     assert len(faults) == 2 and all(f.get("after_calls") == 3 for f in faults), f"fault_rules mutated: {faults}"
 
 
+def scenario_onboarding_entry_modes(h: Harness) -> None:
+    """TE-B5: End-to-end offline onboarding state transitions (bootstrap -> onboard -> noop -> half-configured)."""
+    base_dir = h.dir / "onboarding_journey"
+    loop_home = base_dir / "home"
+    non_git = base_dir / "non_git"
+    repo_a = base_dir / "repo_a"
+    repo_b = base_dir / "repo_b"
+    non_git.mkdir(parents=True)
+    repo_a.mkdir(parents=True)
+    repo_b.mkdir(parents=True)
+
+    for repo_dir in (repo_a, repo_b):
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), capture_output=True, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/team/onboard-demo.git"],
+            cwd=str(repo_dir), capture_output=True, check=True,
+        )
+
+    def _run(args: list[str], *, cwd: Path, home: Path = loop_home) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "XXN_LOOP_HOME": str(home),
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        for key in ("LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "XXN_LOOP_SESSION_ROOT"):
+            env.pop(key, None)
+        return h.cli_worker.run(args, cwd=cwd, env=env)
+
+    # 1. Empty loop_home + non-git dir -> bootstrap_machine, zero writes
+    p1 = _run_help_cli_readonly_audited(
+        ["help", "--json"], cwd=non_git, loop_home=loop_home,
+        cli_worker=h.cli_worker, watch_dirs=(base_dir,), step="ONBOARD:cold",
+    )
+    assert p1.returncode == 0, p1.stderr
+    pl1 = json.loads(p1.stdout)
+    assert pl1["onboarding_state"] == "machine_cold"
+    assert pl1["entry_mode"] == "bootstrap_machine"
+    assert pl1["doctor_summary"]["host_profiled"] is False
+    assert not loop_home.exists()
+    _assert_help_contract(pl1, (h.dir,), "ONBOARD:cold")
+
+    # 2. Write host.yaml -> doctor text ends with 下一步：loop help
+    p_doc = _run(["doctor", "--write-host-yaml", "--format", "text"], cwd=non_git)
+    assert p_doc.returncode == 0, p_doc.stderr
+    assert p_doc.stdout.splitlines()[-1] == "下一步：loop help"
+
+    # 3. Profiled + non-git dir + 0 registered repos -> onboard_repo
+    p2 = _run_help_cli_readonly_audited(
+        ["help", "--json"], cwd=non_git, loop_home=loop_home,
+        cli_worker=h.cli_worker, watch_dirs=(non_git,), step="ONBOARD:non-git-profiled",
+    )
+    assert p2.returncode == 0, p2.stderr
+    pl2 = json.loads(p2.stdout)
+    assert pl2["onboarding_state"] == "repo_unregistered"
+    assert pl2["entry_mode"] == "onboard_repo"
+    assert pl2["doctor_summary"]["host_profiled"] is True
+
+    # 4. Unregistered git repo -> init dry-run reports needs_answers, then preview with answers gives confirm_argv
+    p_dry0 = _run(["init", "--repo-dir", str(repo_a), "--dry-run", "--json"], cwd=repo_a)
+    assert p_dry0.returncode == 0, p_dry0.stderr
+    d0 = json.loads(p_dry0.stdout)
+    assert d0["registration"]["status"] == "unregistered"
+    assert d0["needs_answers"] == ["mode", "allow_no_ci", "verify_cmd"]
+    assert d0["confirm_argv"] is None
+
+    p_dry1 = _run(
+        ["init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes", "--verify-cmd", "uv run pytest", "--dry-run", "--json"],
+        cwd=repo_a,
+    )
+    assert p_dry1.returncode == 0, p_dry1.stderr
+    d1 = json.loads(p_dry1.stdout)
+    assert d1["needs_answers"] == []
+    confirm_argv = d1["confirm_argv"]
+    assert isinstance(confirm_argv, list) and confirm_argv[:2] == ["loop", "init"]
+
+    # 5. Execute confirm_argv -> re-run dry-run -> noop=True
+    p_conf = _run([*confirm_argv[1:], "--json"], cwd=repo_a)
+    assert p_conf.returncode == 0, p_conf.stderr
+    assert json.loads(p_conf.stdout)["ok"] is True
+
+    p_noop = _run(["init", "--repo-dir", str(repo_a), "--dry-run", "--json"], cwd=repo_a)
+    assert p_noop.returncode == 0, p_noop.stderr
+    d_noop = json.loads(p_noop.stdout)
+    assert d_noop["registration"]["status"] == "registered"
+    assert d_noop["registration"]["noop"] is True
+    assert d_noop["known"]["allow_no_ci"] is True
+    assert d_noop["known"]["verify_cmd"] == "uv run pytest"
+
+    # 6. Second clone with team hints.md -> unbound in original home; repo_half_configured in fresh profiled home (offline FakeForge)
+    hints_b = repo_b / ".xxn-loop" / "hints.md"
+    hints_b.parent.mkdir(parents=True)
+    hints_b.write_text((repo_a / ".xxn-loop" / "hints.md").read_text(encoding="utf-8"), encoding="utf-8")
+
+    p_unbound = _run(["init", "--repo-dir", str(repo_b), "--dry-run", "--json"], cwd=repo_b)
+    assert p_unbound.returncode == 0, p_unbound.stderr
+    d_unb = json.loads(p_unbound.stdout)
+    assert d_unb["registration"]["status"] == "unbound"
+    assert d_unb["known"]["verify_cmd"] == "uv run pytest"
+    assert d_unb["needs_answers"] == []
+
+    home_teammate = base_dir / "home_teammate"
+    assert _run(["doctor", "--write-host-yaml"], cwd=non_git, home=home_teammate).returncode == 0
+    FakeForge(repo_b / ".fake-forge.json").save()
+    (repo_b / ".loop-config.json").write_text(
+        json.dumps({"owner": "alice", "repos": ["team/onboard-demo"]}), encoding="utf-8",
+    )
+    p_half = _run_help_cli_readonly_audited(
+        ["help", "--json"], cwd=repo_b, loop_home=home_teammate,
+        cli_worker=h.cli_worker, store_path=(repo_b / ".fake-forge.json"), watch_dirs=(repo_b,), step="ONBOARD:half",
+    )
+    assert p_half.returncode == 0, p_half.stderr
+    pl_half = json.loads(p_half.stdout)
+    assert pl_half["onboarding_state"] == "repo_half_configured"
+    assert pl_half["entry_mode"] == "onboard_repo"
+    assert pl_half["onboarding"]["repo"]["team_hints"] is True
+    assert pl_half["onboarding"]["repo"]["known_verify_cmd"] == "uv run pytest"
+    assert "uv run pytest" in pl_half["plain_summary"]
+    _assert_help_contract(pl_half, (h.dir,), "ONBOARD:half")
+
+
 REQ7_HELP_SCENARIOS: list[tuple[str, str, Any]] = [
     (
         "REQ7-HELP-1",
         "loop help 零配置冷启动 + 含故障注入规则多态台账 + --skill/--skills 绝对路径解析，字节级 0 写入零副作用",
         scenario_req7_help_1,
+    ),
+    (
+        "REQ7-HELP-2",
+        "状态驱动引导全链路：冷机 -> doctor 落档 -> 非仓 -> init 预览/确认/幂等 noop -> 克隆与团队 hints 半配置态（全离线/FakeForge）",
+        scenario_onboarding_entry_modes,
     ),
 ]

@@ -989,6 +989,68 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     load_host_profile(case_dir)
 
+    def test_pr_b_format_text_next_step_lines_and_json_key_set_unchanged(self) -> None:
+        fresh_home = self.root / "fresh-doc-home"
+        env = self._clean_env(XXN_LOOP_HOME=str(fresh_home))
+        expected_json_keys = {
+            "ok", "platform", "os", "default_shell", "checked_at", "loop_home", "raw_loop_home",
+            "windows_long_path", "cli_tools", "hooks", "capabilities", "host_status", "host_eligible",
+            "rejection_reasons", "unverified_optional_capabilities", "degradations",
+            "host_yaml_path", "host_yaml_written", "rule_isolation", "checks",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            # 1. Failed check -> fix and rerun hint
+            rc_fail, rep_fail = run_doctor(
+                config_path=self.missing_cfg,
+                tool_probe=lambda _t: None,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(set(rep_fail.keys()), expected_json_keys)
+            txt_fail = format_doctor_text(rep_fail)
+            self.assertEqual(sum(1 for ln in txt_fail.splitlines() if ln.startswith("下一步：")), 1)
+            self.assertEqual(txt_fail.splitlines()[-1], "下一步：按上方异常项修复后重跑本命令")
+
+            # 2. Passed, unprofiled (no host.yaml yet) -> write-host-yaml hint
+            rc_unprof, rep_unprof = run_doctor(
+                config_path=self.missing_cfg,
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(rc_unprof, 0)
+            self.assertEqual(set(rep_unprof.keys()), expected_json_keys)
+            txt_unprof = format_doctor_text(rep_unprof)
+            self.assertEqual(sum(1 for ln in txt_unprof.splitlines() if ln.startswith("下一步：")), 1)
+            self.assertEqual(
+                txt_unprof.splitlines()[-1],
+                "下一步：loop doctor --write-host-yaml --format text（会写入 host.yaml）",
+            )
+
+            # 3. Passed and profiled -> loop help hint
+            rc_prof, rep_prof = run_doctor(
+                config_path=self.missing_cfg,
+                write_host_yaml=True,
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(rc_prof, 0)
+            self.assertEqual(set(rep_prof.keys()), expected_json_keys)
+            txt_prof = format_doctor_text(rep_prof)
+            self.assertEqual(sum(1 for ln in txt_prof.splitlines() if ln.startswith("下一步：")), 1)
+            self.assertEqual(txt_prof.splitlines()[-1], "下一步：loop help")
+
+            # Readonly re-run after host.yaml exists also recommends loop help
+            _, rep_prof_ro = run_doctor(
+                config_path=self.missing_cfg,
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside_dir),
+                env=env,
+            )
+            self.assertEqual(format_doctor_text(rep_prof_ro).splitlines()[-1], "下一步：loop help")
+
 
 if __name__ == "__main__":
     unittest.main()
