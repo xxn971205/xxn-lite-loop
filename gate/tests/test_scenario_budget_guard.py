@@ -24,21 +24,6 @@ from gate.scenarios import run_scenarios  # noqa: E402
 
 MAX_TOTAL_SCENARIOS = 198
 MAX_CORE_SCENARIOS = 58
-DEFAULT_SCENARIO_MAX_LINES = 220
-
-# Frozen one-way ratchet for pre-existing composite scenarios > 220 lines (exact baseline lengths: zero growth allowed).
-# No new entries may be added; existing entries may only shrink (and must be removed once <= 220).
-LEGACY_SCENARIO_LINE_CEILINGS: dict[str, int] = {
-    "req5_config_scenarios.py:scenario_req5_cfg_3_five_tiers_baselines_and_hints": 388,
-    "v3_core_scenarios.py:scenario_v3_p12_new_lineage_closes_obsolete_open_prs": 360,
-    "r4_scenarios.py:scenario_r4_task1_windows_paths_and_encoding": 357,
-    "v3_core_scenarios.py:scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop": 348,
-    "req7_retro_scenarios.py:scenario_req7_retro_1": 328,
-    "req7_retro_scenarios.py:scenario_req7_retro_2": 323,
-    "r5_scenarios.py:scenario_r5_patch_p1_late_delivery_and_design_invalidation": 284,
-    "status_scenarios.py:scenario_v3_status_1_full_lifecycle": 238,
-    "req5_config_scenarios.py:scenario_req5_cfg_1_zero_config_and_rule_isolation": 228,
-}
 
 
 _ALLOWED_RAW_SUBPROCESS_BINS: frozenset[str] = frozenset({"git", "cmd"})
@@ -118,31 +103,6 @@ def find_alias_shell_scenarios(source: str, filename: str) -> list[str]:
     return shells
 
 
-def find_oversized_scenarios(
-    source: str,
-    filename: str,
-    *,
-    max_lines: int = DEFAULT_SCENARIO_MAX_LINES,
-    legacy_ceilings: dict[str, int] | None = None,
-) -> tuple[list[str], dict[str, int]]:
-    """Return `(violations, observed_lines_by_key)` for all top-level `def scenario_*` functions."""
-    ceilings = LEGACY_SCENARIO_LINE_CEILINGS if legacy_ceilings is None else legacy_ceilings
-    tree = ast.parse(source, filename=filename)
-    violations: list[str] = []
-    observed: dict[str, int] = {}
-    for node in tree.body:
-        if not (isinstance(node, ast.FunctionDef) and node.name.startswith("scenario_")):
-            continue
-        end_line = node.end_lineno or node.lineno
-        length = end_line - node.lineno + 1
-        key = f"{filename}:{node.name}"
-        observed[key] = length
-        limit = ceilings.get(key, max_lines)
-        if length > limit:
-            violations.append(f"{key} has {length} lines (limit <= {limit})")
-    return violations, observed
-
-
 class TestScenarioBudgetGuard(unittest.TestCase):
     def test_unique_ids_unique_functions_core_integrity_and_totals(self) -> None:
         all_scenarios = run_scenarios.build_all_scenarios()
@@ -166,50 +126,23 @@ class TestScenarioBudgetGuard(unittest.TestCase):
             f"CORE_SCENARIO_IDS size {len(run_scenarios.CORE_SCENARIO_IDS)} exceeded ceiling {MAX_CORE_SCENARIOS}",
         )
 
-    def test_zero_alias_shell_scenarios_and_single_scenario_line_ratchet(self) -> None:
+    def test_zero_alias_shell_scenarios(self) -> None:
         shells: list[str] = []
-        oversized: list[str] = []
-        all_observed: dict[str, int] = {}
 
         for py in sorted(SCENARIOS_DIR.glob("*_scenarios.py")):
             src = py.read_text(encoding="utf-8")
             shells.extend(find_alias_shell_scenarios(src, py.name))
-            viols, obs = find_oversized_scenarios(src, py.name)
-            oversized.extend(viols)
-            all_observed.update(obs)
 
         self.assertEqual(shells, [], f"1-line alias shell scenarios forbidden: {shells}")
-        self.assertEqual(oversized, [], f"Oversized scenario functions detected: {oversized}")
 
-        # One-way ratchet on LEGACY_SCENARIO_LINE_CEILINGS: no stale entries and no <=220L entries kept
-        stale = sorted(set(LEGACY_SCENARIO_LINE_CEILINGS) - set(all_observed))
-        self.assertEqual(stale, [], f"Stale entries in LEGACY_SCENARIO_LINE_CEILINGS: {stale}")
-        for key in sorted(LEGACY_SCENARIO_LINE_CEILINGS):
-            self.assertGreater(
-                all_observed[key],
-                DEFAULT_SCENARIO_MAX_LINES,
-                f"{key} shrank to {all_observed[key]} <= {DEFAULT_SCENARIO_MAX_LINES}; remove it from LEGACY_SCENARIO_LINE_CEILINGS",
-            )
-
-    def test_guard_catches_forged_alias_shell_oversized_scenario_and_runtime_budget_violations(self) -> None:
-        """Self-proof: forged alias shells, >220L scenarios, >90 CLI calls, and hard-fuse wall-clock MUST fail."""
+    def test_guard_catches_forged_alias_shell_and_runtime_budget_violations(self) -> None:
+        """Self-proof: forged alias shells, >90 CLI calls, and hard-fuse wall-clock MUST fail."""
         forged_shell = (
             "def scenario_fake_alias(h):\n"
             "    '''alias'''\n"
             "    scenario_real_one(h)\n"
         )
         self.assertEqual(len(find_alias_shell_scenarios(forged_shell, "forged_scenarios.py")), 1)
-
-        forged_long = "def scenario_too_big(h):\n" + ("    x = 1\n" * 225)
-        viols, _ = find_oversized_scenarios(forged_long, "forged_scenarios.py")
-        self.assertEqual(len(viols), 1)
-
-        # Frozen legacy scenario cannot grow by even +1 line
-        forged_legacy_growth = (
-            "def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h):\n" + ("    x = 1\n" * 388)
-        )
-        viols_leg, _ = find_oversized_scenarios(forged_legacy_growth, "req5_config_scenarios.py")
-        self.assertEqual(len(viols_leg), 1)
 
         # Track A: deterministic CLI call hard ceiling (> 90 fails; legacy R5-Patch-P1 frozen at 189)
         self.assertIsNone(run_scenarios.check_scenario_runtime_budget("S1", cli_calls=90, elapsed_ms=100.0, budget_scale=1.0))

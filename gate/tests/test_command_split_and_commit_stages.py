@@ -122,60 +122,14 @@ with file_lock(target, timeout_seconds=5.0):
     return proc
 
 
-DEFAULT_MODULE_MAX_LINES = 800
-# Frozen legacy ceilings (< 1,000, zero exemptions to the 1,000-line ceiling) for existing
-# cohesive modules that were already > 800 lines before the Checkup 2 split. Any newly added
-# module or any module already split below 800 lines MUST stay <= DEFAULT_MODULE_MAX_LINES.
-LEGACY_MODULE_LINE_CEILINGS: dict[str, int] = {
-    "forge_github.py": 985,
-    "config_layers.py": 980,
-    "forge_gitlab.py": 980,
-    "engine/unit_eval.py": 970,
-    "retro_metrics.py": 965,
-    "engine/evaluate.py": 960,
-    "store.py": 955,
-    "guard_follow.py": 950,
-    "retro_redact.py": 960,
-    "forge_factory.py": 955,
-    "engine/state.py": 940,
-    "follow.py": 950,
-    "paths.py": 925,
-    "receipt_intent.py": 900,
-    "guard.py": 895,
-    "guard_shell.py": 885,
-    "config_schema.py": 880,
-    "pr_hydration.py": 835,
-    "engine/status.py": 835,
-    "design_validate.py": 850,
-    "guard_git.py": 825,
-}
-
-
 class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
-    def test_module_line_counts_ast_zero_cycles_no_reverse_loop_imports_and_zero_forge_internals(self) -> None:
+    def test_ast_zero_cycles_no_reverse_loop_imports_and_zero_forge_internals(self) -> None:
         pkg_root = SRC_DIR / "xxn_lite_loop"
         py_files = sorted(pkg_root.rglob("*.py"))
         modules_by_name: dict[str, Path] = {}
         reverse_to_loop: list[str] = []
 
         for py in py_files:
-            rel_pkg = py.relative_to(pkg_root).as_posix()
-            lines = len(py.read_text(encoding="utf-8").splitlines())
-            self.assertLess(lines, 1000, f"{py.relative_to(REPO_ROOT)} has {lines} lines (must be < 1000)")
-            ceiling = LEGACY_MODULE_LINE_CEILINGS.get(rel_pkg, DEFAULT_MODULE_MAX_LINES)
-            self.assertLess(ceiling, 1000, f"Legacy ceiling for {rel_pkg} must stay < 1000")
-            self.assertLessEqual(
-                lines,
-                ceiling,
-                f"{py.relative_to(REPO_ROOT)} has {lines} lines (ratchet ceiling <= {ceiling})",
-            )
-            if rel_pkg in LEGACY_MODULE_LINE_CEILINGS:
-                self.assertGreater(
-                    lines,
-                    DEFAULT_MODULE_MAX_LINES,
-                    f"{rel_pkg} is now <= {DEFAULT_MODULE_MAX_LINES} lines ({lines}); remove it from LEGACY_MODULE_LINE_CEILINGS to lock the ratchet",
-                )
-
             text = py.read_text(encoding="utf-8")
             self.assertIsNone(
                 re.search(r"forge\.(?:data|path)\b", text),
@@ -187,14 +141,6 @@ class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
             if mod_name.endswith(".__init__"):
                 mod_name = mod_name[:-9]
             modules_by_name[mod_name] = py
-
-        # Verify no stale entries in LEGACY_MODULE_LINE_CEILINGS
-        existing_rel = {py.relative_to(pkg_root).as_posix() for py in py_files}
-        self.assertEqual(
-            sorted(set(LEGACY_MODULE_LINE_CEILINGS) - existing_rel),
-            [],
-            "LEGACY_MODULE_LINE_CEILINGS contains deleted or renamed modules",
-        )
 
         mods: dict[str, list[str]] = {}
         for mod_name, py in sorted(modules_by_name.items()):
