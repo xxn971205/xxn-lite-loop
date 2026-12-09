@@ -496,22 +496,22 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                 pfx = f"{shell_name}:{mode_label}"
                 tasks.extend(
                     [
-                        (f"{pfx}:pwd_in_loop", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["stage"], env=m)),
-                        (f"{pfx}:env_sr_in_loop", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_SESSION_ROOT": str(self.dirs["stage"])})),
-                        (f"{pfx}:env_sr_outside_q3", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_SESSION_ROOT": str(self.dirs["outside"])})),
-                        (f"{pfx}:env_sr_blank", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_SESSION_ROOT": "   "})),
-                        (f"{pfx}:arg_sr_in_loop", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root", str(self.dirs["stage"]), "--", "git status"], cwd=self.dirs["outside"], env=m)),
-                        (f"{pfx}:arg_sr_outside_q3", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root", str(self.dirs["outside"]), "--", "git status"], cwd=self.dirs["outside"], env=m)),
-                        (f"{pfx}:arg_sr_empty", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root", "", "--", "git status"], cwd=self.dirs["outside"], env=m)),
-                        (f"{pfx}:arg_sr_eq_empty", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root=", "--", "git status"], cwd=self.dirs["outside"], env=m)),
-                        (f"{pfx}:piped_stdin", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, [], cwd=self.dirs["outside"], env=m, stdin_bytes=pipe_bytes)),
-                        (f"{pfx}:strict_env", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOOK_STRICT": "1"})),
-                        (f"{pfx}:require_sr", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--require-session-root", "--", "git status"], cwd=self.dirs["outside"], env=m)),
-                        (f"{pfx}:junction_cwd", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=ext_link, env=m)),
-                        (f"{pfx}:dangling_home", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOME": str(dangling_link)})),
-                        (f"{pfx}:dangling_home_sub", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOME": str(dangling_link / "sub")})),
+                        (f"{pfx}:pwd_in_loop", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["stage"], env=m)),
+                        (f"{pfx}:env_sr_in_loop", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_SESSION_ROOT": str(self.dirs["stage"])})),
+                        (f"{pfx}:env_sr_outside_q3", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_SESSION_ROOT": str(self.dirs["outside"])})),
+                        (f"{pfx}:env_sr_blank", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_SESSION_ROOT": "   "})),
+                        (f"{pfx}:arg_sr_in_loop", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root", str(self.dirs["stage"]), "--", "git status"], cwd=self.dirs["outside"], env=m)),
+                        (f"{pfx}:arg_sr_outside_q3", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root", str(self.dirs["outside"]), "--", "git status"], cwd=self.dirs["outside"], env=m)),
+                        (f"{pfx}:arg_sr_empty", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root", "", "--", "git status"], cwd=self.dirs["outside"], env=m)),
+                        (f"{pfx}:arg_sr_eq_empty", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--session-root=", "--", "git status"], cwd=self.dirs["outside"], env=m)),
+                        (f"{pfx}:piped_stdin", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, [], cwd=self.dirs["outside"], env=m, stdin_bytes=pipe_bytes)),
+                        (f"{pfx}:strict_env", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOOK_STRICT": "1"})),
+                        (f"{pfx}:require_sr", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--require-session-root", "--", "git status"], cwd=self.dirs["outside"], env=m)),
+                        (f"{pfx}:junction_cwd", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=ext_link, env=m)),
+                        (f"{pfx}:dangling_home", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOME": str(dangling_link)})),
+                        (f"{pfx}:dangling_home_sub", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOME": str(dangling_link / "sub")})),
                         (f"{pfx}:similar_prefix_ok", 0, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["similar_outside"], env=m)),
-                        (f"{pfx}:bad_home_root", 1, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOME": bad_home})),
+                        (f"{pfx}:bad_home_root", 2, lambda e=ps_exe, m=miss_env: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**m, "XXN_LOOP_HOME": bad_home})),
                     ]
                 )
 
@@ -523,7 +523,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                     tasks.append(
                         (
                             f"{sh_name}:empty_sr_env_retained",
-                            1,
+                            2,
                             lambda e=sh_exe: run_ps_hook(
                                 e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env=empty_sr_env
                             ),
@@ -547,21 +547,21 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             for sec_name, sec_exe in self.secondary_shells:
                 tasks.extend(
                     [
-                        (f"{sec_name}:pwd_in_loop", 1, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["stage"], env=sec_miss)),
-                        (f"{sec_name}:arg_sr_outside_q3", 1, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--session-root", str(self.dirs["outside"]), "--", "git status"], cwd=self.dirs["outside"], env=sec_miss)),
-                        (f"{sec_name}:env_sr_outside_q3", 1, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**sec_miss, "XXN_LOOP_SESSION_ROOT": str(self.dirs["outside"])})),
-                        (f"{sec_name}:junction_cwd", 1, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=ext_link, env=sec_miss)),
-                        (f"{sec_name}:dangling_home", 1, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**sec_miss, "XXN_LOOP_HOME": str(dangling_link)})),
+                        (f"{sec_name}:pwd_in_loop", 2, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["stage"], env=sec_miss)),
+                        (f"{sec_name}:arg_sr_outside_q3", 2, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--session-root", str(self.dirs["outside"]), "--", "git status"], cwd=self.dirs["outside"], env=sec_miss)),
+                        (f"{sec_name}:env_sr_outside_q3", 2, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**sec_miss, "XXN_LOOP_SESSION_ROOT": str(self.dirs["outside"])})),
+                        (f"{sec_name}:junction_cwd", 2, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=ext_link, env=sec_miss)),
+                        (f"{sec_name}:dangling_home", 2, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env={**sec_miss, "XXN_LOOP_HOME": str(dangling_link)})),
                         (f"{sec_name}:similar_prefix_ok", 0, lambda e=sec_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=self.dirs["similar_outside"], env=sec_miss)),
                     ]
                 )
 
-            # Live loop malformed stdin JSON & missing required session-root -> rc=1
+            # Live loop malformed stdin JSON & missing required session-root -> rc=2
             for bad_label, bad_json in (("broken", b"{broken"), ("null_sr", b'{"command":"git status","session_root":null}')):
                 tasks.append(
                     (
                         f"{self.primary_name}:live_{bad_label}",
-                        1,
+                        2,
                         lambda b=bad_json: run_ps_hook(
                             self.primary_exe, PS_HOOK, [], cwd=self.dirs["stage"], env=live_env, stdin_bytes=b
                         ),
@@ -570,7 +570,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             tasks.append(
                 (
                     f"{self.primary_name}:live_req_sr",
-                    1,
+                    2,
                     lambda: run_ps_hook(
                         self.primary_exe,
                         PS_HOOK,
@@ -711,7 +711,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             )
 
         r_loop = res_map["standalone_in_loop_fail_closed"]
-        self.assertEqual(r_loop.returncode, 1)
+        self.assertEqual(r_loop.returncode, 2)
 
     def test_windows_subst_drive_missing_loop_fail_closed(self) -> None:
         if os.name != "nt":
@@ -752,12 +752,12 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                     [
                         (
                             f"{sh_name}:subst_cwd_root",
-                            1,
+                            2,
                             lambda e=sh_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=subst_root, env=miss_env),
                         ),
                         (
                             f"{sh_name}:subst_cwd_stage",
-                            1,
+                            2,
                             lambda e=sh_exe: run_ps_hook(e, PS_HOOK, ["--", "git status"], cwd=subst_stage, env=miss_env),
                         ),
                     ]
@@ -765,8 +765,8 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             tasks.extend(
                 [
                     (
-                        f"{self.primary_name}:subst_home_stage_rc1",
-                        1,
+                        f"{self.primary_name}:subst_home_stage_rc2",
+                        2,
                         lambda: run_ps_hook(
                             self.primary_exe, PS_HOOK, ["--", "git status"], cwd=self.dirs["stage"], env=subst_home_env
                         ),
@@ -793,7 +793,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             subprocess.run([subst_exe, mapped_drive, "/D"], capture_output=True, check=False)
 
     def test_in_place_uv_launch_failure_falls_back_to_step5(self) -> None:
-        """In-place loop-guard.ps1 falls back to Step 5 when uv fails without loop guard signature (rc=0 outside, rc=1 inside/strict/stdin)."""
+        """In-place loop-guard.ps1 falls back to Step 5 when uv fails without loop guard signature (rc=0 outside, rc=2 inside/strict/stdin)."""
         unsynced = self.root / "unsynced-ps-repo"
         (unsynced / "src" / "xxn_lite_loop" / "hooks").mkdir(parents=True)
         shutil.copy2(REPO_ROOT / "pyproject.toml", unsynced / "pyproject.toml")
@@ -837,13 +837,13 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             r_out = run_ps_hook(exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env=e_env)
             self.assertEqual(r_out.returncode, 0, f"{lbl}/outside: {decode_utf8(r_out.stderr)}")
             r_in = run_ps_hook(exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["stage"], env=e_env)
-            self.assertEqual(r_in.returncode, 1, f"{lbl}/inside: {decode_utf8(r_in.stderr)}")
+            self.assertEqual(r_in.returncode, 2, f"{lbl}/inside: {decode_utf8(r_in.stderr)}")
             r_sr = run_ps_hook(exe, unsynced_hook, ["--session-root", str(self.dirs["outside"]), "--", "git status"], cwd=self.dirs["outside"], env=e_env)
-            self.assertEqual(r_sr.returncode, 1, f"{lbl}/sr")
+            self.assertEqual(r_sr.returncode, 2, f"{lbl}/sr")
             r_st = run_ps_hook(exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env={**e_env, "XXN_LOOP_HOOK_STRICT": "1"})
-            self.assertEqual(r_st.returncode, 1, f"{lbl}/strict")
+            self.assertEqual(r_st.returncode, 2, f"{lbl}/strict")
             r_in_json = run_ps_hook(exe, unsynced_hook, [], cwd=self.dirs["outside"], env=e_env, stdin_bytes=stdin_b)
-            self.assertIn(r_in_json.returncode, (1, 2), f"{lbl}/stdin")
+            self.assertEqual(r_in_json.returncode, 2, f"{lbl}/stdin")
         r_blk = run_ps_hook(exe, unsynced_hook, ["--", "git push origin main"], cwd=self.dirs["outside"], env=env_blk)
         self.assertEqual(r_blk.returncode, 2, decode_utf8(r_blk.stderr))
         self.assertIn("GUARD BLOCKED:", decode_utf8(r_blk.stderr))

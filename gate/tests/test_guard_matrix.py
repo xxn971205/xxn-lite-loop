@@ -716,6 +716,7 @@ class TestCmdGuardCliAndScope(unittest.TestCase):
         self.assertTrue(data["powershell"].endswith(os.path.join("hooks", "loop-guard.ps1")))
         self.assertEqual(data["posix_exists"], Path(data["posix"]).is_file())
         self.assertEqual(data["powershell_exists"], Path(data["powershell"]).is_file())
+        self.assertEqual(data["protocols"], ["auto", "exit-code", "decision-json", "cli"])
         self.assertEqual(check_no_host_call_table(out), [])
 
     def test_session_root_prevents_cd_escape_and_fail_closed_cases(self) -> None:
@@ -743,29 +744,29 @@ class TestCmdGuardCliAndScope(unittest.TestCase):
         self.assertEqual(p_arg["role"], "搭档")
         self.assertEqual(p_arg["session_root_source"], "arg")
 
-        # 3. Explicit empty / whitespace / relative / device path -> fail-closed rc=1
+        # 3. Explicit empty / whitespace / relative / device path -> fail-closed rc=2
         for bad_sr in ("", "   ", "relative/path", r"\\.\C:\loop"):
             rc_e, _, err_e = self._invoke(
                 ["guard", "--", "git status"],
                 cwd=self.outside_dir,
                 env_extra={"XXN_LOOP_SESSION_ROOT": bad_sr},
             )
-            self.assertEqual(rc_e, 1, f"Expected rc=1 for env XXN_LOOP_SESSION_ROOT={bad_sr!r}")
+            self.assertEqual(rc_e, 2, f"Expected rc=2 for env XXN_LOOP_SESSION_ROOT={bad_sr!r}")
             self.assertIn("ERROR:", err_e)
 
             rc_a, _, _ = self._invoke(
                 ["guard", "--session-root", bad_sr, "--", "git status"],
                 cwd=self.outside_dir,
             )
-            self.assertEqual(rc_a, 1, f"Expected rc=1 for --session-root={bad_sr!r}")
+            self.assertEqual(rc_a, 2, f"Expected rc=2 for --session-root={bad_sr!r}")
 
-        # 4. Conflicting --session-root vs XXN_LOOP_SESSION_ROOT -> fail-closed rc=1
+        # 4. Conflicting --session-root vs XXN_LOOP_SESSION_ROOT -> fail-closed rc=2
         rc_conf, _, err_conf = self._invoke(
             ["guard", "--session-root", str(self.stage_dir), "--", "git status"],
             cwd=self.stage_dir,
             env_extra={"XXN_LOOP_SESSION_ROOT": str(self.partner_dir)},
         )
-        self.assertEqual(rc_conf, 1)
+        self.assertEqual(rc_conf, 2)
         self.assertIn("冲突", err_conf)
 
         # Equivalent paths (trailing slash) match without conflict
@@ -777,21 +778,21 @@ class TestCmdGuardCliAndScope(unittest.TestCase):
         self.assertEqual(rc_eq, 0, err_eq)
         self.assertEqual(json.loads(out_eq)["session_root_source"], "arg")
 
-        # 5. --require-session-root without explicit session root -> fail-closed rc=1
+        # 5. --require-session-root without explicit session root -> fail-closed rc=2
         rc_req, _, err_req = self._invoke(
             ["guard", "--require-session-root", "--", "git status"],
             cwd=self.stage_dir,
         )
-        self.assertEqual(rc_req, 1)
+        self.assertEqual(rc_req, 2)
         self.assertIn("--require-session-root", err_req)
 
-        # 6. Invalid XXN_LOOP_HOME -> fail-closed rc=1
+        # 6. Invalid XXN_LOOP_HOME -> fail-closed rc=2
         rc_home, _, _ = self._invoke(
             ["guard", "--", "git status"],
             cwd=self.outside_dir,
             env_extra={"XXN_LOOP_HOME": "/"},
         )
-        self.assertEqual(rc_home, 1)
+        self.assertEqual(rc_home, 2)
 
         # 7. in_loop_home_invalid_role is controlled (role=None), NOT treated as outside
         rc_inv, out_inv, _ = self._invoke(["guard", "--", "git push origin loopwork/a"], cwd=self.invalid_dir)
@@ -824,7 +825,7 @@ class TestCmdGuardCliAndScope(unittest.TestCase):
         self.assertEqual(rc_ok, 0)
         self.assertTrue(json.loads(out_ok)["outside_loop_home"])
 
-        # 3. Malformed / non-object / missing command / empty stdin.session_root / bad shell -> rc=1
+        # 3. Malformed / non-object / missing command / empty stdin.session_root / bad shell -> rc=2
         bad_inputs = [
             "{not valid json",
             "[]",
@@ -838,7 +839,7 @@ class TestCmdGuardCliAndScope(unittest.TestCase):
         for raw in bad_inputs:
             with self.subTest(bad_stdin=raw):
                 rc_b, _, err_b = self._invoke(["guard", "--stdin-json"], cwd=self.stage_dir, stdin_text=raw)
-                self.assertEqual(rc_b, 1, f"Expected rc=1 for stdin={raw!r}")
+                self.assertEqual(rc_b, 2, f"Expected rc=2 for stdin={raw!r}")
                 self.assertIn("ERROR:", err_b)
 
 

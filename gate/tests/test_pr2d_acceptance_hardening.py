@@ -89,9 +89,9 @@ class TestDefect1EmptyLoopHomeWithExplicitSessionRoot(unittest.TestCase):
                     env={"XXN_LOOP_HOME": ""},
                 )
 
-            # 2. Real CLI repro: loop guard returns rc=1 (NOT outside_loop_home=true / rc=0)
+            # 2. Real CLI repro: loop guard returns rc=2 fail-closed (NOT outside_loop_home=true / rc=0)
             res_guard = _run_loop_cli(["guard", "--", "git push origin main"], cwd=outside_dir, env=base_env)
-            self.assertEqual(res_guard.returncode, 1, f"stdout={res_guard.stdout!r}\nstderr={res_guard.stderr!r}")
+            self.assertEqual(res_guard.returncode, 2, f"stdout={res_guard.stdout!r}\nstderr={res_guard.stderr!r}")
             self.assertIn("ERROR:", res_guard.stderr)
             self.assertIn("XXN_LOOP_HOME", res_guard.stderr)
 
@@ -102,14 +102,14 @@ class TestDefect1EmptyLoopHomeWithExplicitSessionRoot(unittest.TestCase):
                 cwd=outside_dir,
                 env=env_no_sr,
             )
-            self.assertEqual(res_arg.returncode, 1, f"stdout={res_arg.stdout!r}\nstderr={res_arg.stderr!r}")
+            self.assertEqual(res_arg.returncode, 2, f"stdout={res_arg.stdout!r}\nstderr={res_arg.stderr!r}")
             res_stdin = _run_loop_cli(
                 ["guard", "--stdin-json"],
                 cwd=outside_dir,
                 env=env_no_sr,
                 stdin_text=json.dumps({"command": "git push origin main", "session_root": str(stage_dir)}),
             )
-            self.assertEqual(res_stdin.returncode, 1, f"stdout={res_stdin.stdout!r}\nstderr={res_stdin.stderr!r}")
+            self.assertEqual(res_stdin.returncode, 2, f"stdout={res_stdin.stdout!r}\nstderr={res_stdin.stderr!r}")
 
             # 3. doctor --write-host-yaml fails closed and does NOT write ~/.xxn-loop/host.yaml
             with self.assertRaisesRegex(ValidationError, "XXN_LOOP_HOME"):

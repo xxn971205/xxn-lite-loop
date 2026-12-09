@@ -78,6 +78,7 @@ class TestHooksStaticAndPackaging(unittest.TestCase):
         ps_raw = PS_HOOK.read_bytes()
         helpers_file = TESTS_DIR / "hooks_e2e_helpers.py"
         ps_test_file = TESTS_DIR / "test_hooks_powershell_e2e.py"
+        proto_test_file = TESTS_DIR / "test_hooks_protocol_e2e.py"
 
         self.assertTrue(sh_raw.startswith(b"#!/bin/sh\n"), "loop-guard.sh must start with #!/bin/sh and LF")
         self.assertNotIn(b"\r\n", sh_raw, "loop-guard.sh working tree file must use LF line endings only")
@@ -93,6 +94,7 @@ class TestHooksStaticAndPackaging(unittest.TestCase):
             ("hooks_e2e_helpers.py", helpers_file.read_text(encoding="utf-8")),
             ("test_hooks_e2e.py", Path(__file__).read_text(encoding="utf-8")),
             ("test_hooks_powershell_e2e.py", ps_test_file.read_text(encoding="utf-8")),
+            ("test_hooks_protocol_e2e.py", proto_test_file.read_text(encoding="utf-8")),
         )
 
         for label, text in (("loop-guard.sh", sh_text), ("loop-guard.ps1", ps_text), *test_files):
@@ -310,7 +312,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     extra={"HOME": str(tilde_home), "XXN_LOOP_HOME": "~/.xxn-loop"},
                 )
                 r_in = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "git status"], cwd=tilde_partner, env=tilde_env)
-                self.assertEqual(r_in.returncode, 1, f"~/.xxn-loop inside session must fail-closed: {decode_utf8(r_in.stderr)}")
+                self.assertEqual(r_in.returncode, 2, f"~/.xxn-loop inside session must fail-closed: {decode_utf8(r_in.stderr)}")
                 r_out = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env=tilde_env)
                 self.assertEqual(r_out.returncode, 0, decode_utf8(r_out.stderr))
 
@@ -322,7 +324,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 r_bare_in = run_posix_hook(
                     shell_exe, POSIX_HOOK, ["--", "git status"], cwd=bare_tilde_partner, env=bare_env
                 )
-                self.assertEqual(r_bare_in.returncode, 1)
+                self.assertEqual(r_bare_in.returncode, 2)
                 r_bare_out = run_posix_hook(
                     shell_exe, POSIX_HOOK, ["--", "git status"], cwd=self.dirs["outside"], env=bare_env
                 )
@@ -330,11 +332,11 @@ class TestPosixHookEndToEnd(unittest.TestCase):
 
             for mode_label, miss_env in missing_modes:
                 with self.subTest(shell=name, mode=mode_label):
-                    # 1. PWD inside loop_home -> rc=1
+                    # 1. PWD inside loop_home -> rc=2
                     r1 = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "git status"], cwd=self.dirs["stage"], env=miss_env)
-                    self.assertEqual(r1.returncode, 1, decode_utf8(r1.stderr))
+                    self.assertEqual(r1.returncode, 2, decode_utf8(r1.stderr))
 
-                    # 2. Outside PWD + Loop OR outside XXN_LOOP_SESSION_ROOT (Q-3!) -> rc=1
+                    # 2. Outside PWD + Loop OR outside XXN_LOOP_SESSION_ROOT (Q-3!) -> rc=2
                     for sr_val in (str(self.dirs["stage"]), str(self.dirs["outside"]), ""):
                         r_sr_env = run_posix_hook(
                             shell_exe,
@@ -343,9 +345,9 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                             cwd=self.dirs["outside"],
                             env={**miss_env, "XXN_LOOP_SESSION_ROOT": sr_val},
                         )
-                        self.assertEqual(r_sr_env.returncode, 1, f"Expected rc=1 for XXN_LOOP_SESSION_ROOT={sr_val!r}")
+                        self.assertEqual(r_sr_env.returncode, 2, f"Expected rc=2 for XXN_LOOP_SESSION_ROOT={sr_val!r}")
 
-                    # 3. Outside PWD + Loop OR outside --session-root (Q-3!) -> rc=1
+                    # 3. Outside PWD + Loop OR outside --session-root (Q-3!) -> rc=2
                     for sr_arg in (str(self.dirs["stage"]), str(self.dirs["outside"])):
                         r_sr_arg = run_posix_hook(
                             shell_exe,
@@ -354,18 +356,18 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                             cwd=self.dirs["outside"],
                             env=miss_env,
                         )
-                        self.assertEqual(r_sr_arg.returncode, 1, f"Expected rc=1 for --session-root {sr_arg!r}")
+                        self.assertEqual(r_sr_arg.returncode, 2, f"Expected rc=2 for --session-root {sr_arg!r}")
 
-                    # 4. Outside PWD + stdin JSON pipe -> rc=1
+                    # 4. Outside PWD + stdin JSON pipe -> rc=2
                     pipe_bytes = json.dumps({"command": "git status", "session_root": str(self.dirs["stage"])}).encode(
                         "utf-8"
                     )
                     r_pipe = run_posix_hook(
                         shell_exe, POSIX_HOOK, [], cwd=self.dirs["outside"], env=miss_env, stdin_bytes=pipe_bytes
                     )
-                    self.assertEqual(r_pipe.returncode, 1)
+                    self.assertEqual(r_pipe.returncode, 2)
 
-                    # 5. Strict mode & --require-session-root -> rc=1
+                    # 5. Strict mode & --require-session-root -> rc=2
                     r_strict = run_posix_hook(
                         shell_exe,
                         POSIX_HOOK,
@@ -373,7 +375,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                         cwd=self.dirs["outside"],
                         env={**miss_env, "XXN_LOOP_HOOK_STRICT": "1"},
                     )
-                    self.assertEqual(r_strict.returncode, 1)
+                    self.assertEqual(r_strict.returncode, 2)
                     r_req = run_posix_hook(
                         shell_exe,
                         POSIX_HOOK,
@@ -381,11 +383,11 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                         cwd=self.dirs["outside"],
                         env=miss_env,
                     )
-                    self.assertEqual(r_req.returncode, 1)
+                    self.assertEqual(r_req.returncode, 2)
 
-                    # 6. Symlink into loop_home & dangling symlink XXN_LOOP_HOME -> rc=1
+                    # 6. Symlink into loop_home & dangling symlink XXN_LOOP_HOME -> rc=2
                     r_sym = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "git status"], cwd=symlink_to_loop, env=miss_env)
-                    self.assertEqual(r_sym.returncode, 1)
+                    self.assertEqual(r_sym.returncode, 2)
                     r_dang = run_posix_hook(
                         shell_exe,
                         POSIX_HOOK,
@@ -393,7 +395,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                         cwd=self.dirs["outside"],
                         env={**miss_env, "XXN_LOOP_HOME": str(dangling_link)},
                     )
-                    self.assertEqual(r_dang.returncode, 1)
+                    self.assertEqual(r_dang.returncode, 2)
 
                     # 7. Outside PWD + no session-root + CLI/env command -> rc=0 (including similar prefix)
                     r_ok_cli = run_posix_hook(
@@ -409,7 +411,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     )
                     self.assertEqual(r_ok_env.returncode, 0, decode_utf8(r_ok_env.stderr))
 
-                    # 8. Invalid XXN_LOOP_HOME (bare root / empty / relative) -> rc=1
+                    # 8. Invalid XXN_LOOP_HOME (bare root / empty / relative) -> rc=2
                     for bad_home in ("/", "", "relative/loop"):
                         r_bad = run_posix_hook(
                             shell_exe,
@@ -418,7 +420,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                             cwd=self.dirs["outside"],
                             env={**miss_env, "XXN_LOOP_HOME": bad_home},
                         )
-                        self.assertEqual(r_bad.returncode, 1, f"Expected rc=1 for XXN_LOOP_HOME={bad_home!r}")
+                        self.assertEqual(r_bad.returncode, 2, f"Expected rc=2 for XXN_LOOP_HOME={bad_home!r}")
 
                     # 9. macOS case-variant bypass defense on PWD (without --session-root)
                     if sys.platform == "darwin":
@@ -430,20 +432,20 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                             cwd=self.dirs["stage"],
                             env={**miss_env, "XXN_LOOP_HOME": upper_home},
                         )
-                        self.assertEqual(r_case.returncode, 1)
+                        self.assertEqual(r_case.returncode, 2)
 
-    def test_malformed_inputs_and_strict_cli_errors_return_rc1(self) -> None:
+    def test_malformed_inputs_and_strict_cli_errors_return_rc2(self) -> None:
         env = base_env(self.dirs["loop_home"], loop_bin=self.loop_exe)
         shell_exe = self.shells[0][1]
 
         for bad_json in (b"{broken", b'{"command":"git status","session_root":null}', b'{"cwd":"/tmp"}'):
             r = run_posix_hook(shell_exe, POSIX_HOOK, [], cwd=self.dirs["stage"], env=env, stdin_bytes=bad_json)
-            self.assertEqual(r.returncode, 1, f"Expected rc=1 for {bad_json!r}")
+            self.assertEqual(r.returncode, 2, f"Expected rc=2 for {bad_json!r}")
 
         r_req = run_posix_hook(
             shell_exe, POSIX_HOOK, ["--require-session-root", "--", "git status"], cwd=self.dirs["stage"], env=env
         )
-        self.assertEqual(r_req.returncode, 1)
+        self.assertEqual(r_req.returncode, 2)
 
         for bad_args in (
             ["--session-root"],
@@ -452,7 +454,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
             ["--shell", "fish", "--", "git status"],
         ):
             r_opt = run_posix_hook(shell_exe, POSIX_HOOK, bad_args, cwd=self.dirs["outside"], env=env)
-            self.assertEqual(r_opt.returncode, 1, f"Expected rc=1 for args={bad_args!r}")
+            self.assertEqual(r_opt.returncode, 2, f"Expected rc=2 for args={bad_args!r}")
 
     def test_uv_fallback_scoped_strictly_to_project_name(self) -> None:
         uv_exe = shutil.which("uv")
@@ -538,10 +540,10 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 r_unrel_in_loop = run_posix_hook(
                     shell_exe, copied_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_env
                 )
-                self.assertEqual(r_unrel_in_loop.returncode, 1)
+                self.assertEqual(r_unrel_in_loop.returncode, 2)
 
     def test_in_place_uv_launch_failure_falls_back_to_step5_and_preserves_guard_decisions(self) -> None:
-        """In-place uv_project/uv_cwd non-zero without loop-guard signature falls back to Step 5 (rc=0 outside, rc=1 inside/strict/stdin)."""
+        """In-place uv_project/uv_cwd non-zero without loop-guard signature falls back to Step 5 (rc=0 outside, rc=2 inside/strict/stdin)."""
         # 1. Real unsynced repo fixture (no .venv) with real `uv`
         uv_exe = shutil.which("uv")
         unsynced_repo = self.root / "unsynced-repo"
@@ -591,7 +593,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     )
                     self.assertEqual(r_env.returncode, 0, f"{name}/{label}/env: {decode_utf8(r_env.stderr)}")
 
-                    # Loop home, explicit session-root, strict mode, and stdin MUST still fail closed rc=1
+                    # Loop home, explicit session-root, strict mode, and stdin MUST still fail closed rc=2
                     for fail_label, args, cwd, extra, stdin_b in (
                         ("inside_loop", ["--", "git status"], self.dirs["stage"], {}, None),
                         ("arg_sr", ["--session-root", str(self.dirs["outside"]), "--", "git status"], self.dirs["outside"], {}, None),
@@ -603,10 +605,9 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                         r_fc = run_posix_hook(
                             shell_exe, unsynced_hook, args, cwd=cwd, env={**stub_env, **extra}, stdin_bytes=stdin_b
                         )
-                        expected_rcs = (1, 2) if fail_label == "stdin" else (1,)
-                        self.assertIn(
+                        self.assertEqual(
                             r_fc.returncode,
-                            expected_rcs,
+                            2,
                             f"{name}/{label}/{fail_label}: rc={r_fc.returncode} err={decode_utf8(r_fc.stderr)}",
                         )
 
@@ -617,15 +618,15 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 self.assertIn("GUARD BLOCKED:", decode_utf8(r_blk.stderr))
 
                 r_err = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env=env_real_err)
-                self.assertEqual(r_err.returncode, 1)
+                self.assertEqual(r_err.returncode, 2)
                 self.assertIn("ERROR:", decode_utf8(r_err.stderr))
 
-                # Real `uv` against unsynced repo (no .venv): external project -> rc=0, inside Loop -> rc=1
+                # Real `uv` against unsynced repo (no .venv): external project -> rc=0, inside Loop -> rc=2
                 if uv_only_env is not None:
                     r_real_ext = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["outside"], env=uv_only_env)
                     self.assertEqual(r_real_ext.returncode, 0, f"{name}/real_uv_ext: {decode_utf8(r_real_ext.stderr)}")
                     r_real_in = run_posix_hook(shell_exe, unsynced_hook, ["--", "git status"], cwd=self.dirs["stage"], env=uv_only_env)
-                    self.assertEqual(r_real_in.returncode, 1, f"{name}/real_uv_in: {decode_utf8(r_real_in.stderr)}")
+                    self.assertEqual(r_real_in.returncode, 2, f"{name}/real_uv_in: {decode_utf8(r_real_in.stderr)}")
 
         # SIGTERM (both single-PID and process-group) during in-place uv capture must clean up temp files in TMPDIR
         import signal as _signal
