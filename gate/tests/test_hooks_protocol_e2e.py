@@ -457,12 +457,21 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
         self.assertEqual(pre_obj["decision"], "deny")
         self.assertEqual(pre_obj["reason"], DECISION_JSON_FALLBACK_REASON)
 
-        # 4. C7: decision-json with missing `loop` fails closed with fixed ASCII deny JSON (even when cwd outside)
+        # 4. C7: formal protocols (`decision-json` & `exit-code`) with missing `loop` ALWAYS fail closed (stdin AND argv)
         r_c7 = run_fn(hook_path, ["--protocol", "decision-json"], cwd=self.dirs["outside"], env=miss_env, stdin_bytes=dj_allow_in)
         self.assertEqual(r_c7.returncode, 0)
         c7_obj = json.loads(decode_utf8(r_c7.stdout))
         self.assertEqual(c7_obj, {"decision": "deny", "reason": DECISION_JSON_FALLBACK_REASON})
         self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_c7.stderr))
+
+        r_c7_argv = run_fn(hook_path, ["--protocol", "decision-json", "--", "git status"], cwd=self.dirs["outside"], env=miss_env)
+        self.assertEqual(r_c7_argv.returncode, 0)
+        self.assertEqual(json.loads(decode_utf8(r_c7_argv.stdout)), {"decision": "deny", "reason": DECISION_JSON_FALLBACK_REASON})
+
+        r_ec_miss_argv = run_fn(hook_path, ["--protocol", "exit-code", "--", "git status"], cwd=self.dirs["outside"], env=miss_env)
+        self.assertEqual(r_ec_miss_argv.returncode, 2)
+        self.assertEqual(r_ec_miss_argv.stdout, b"")
+        self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_ec_miss_argv.stderr))
 
         # 5. auto + missing loop + camelCase stdin sniffs decision-json fallback
         r_sniff = run_fn(hook_path, [], cwd=self.dirs["outside"], env=miss_env, stdin_bytes=dj_allow_in)
@@ -499,6 +508,9 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
             ("rc1_with_allow", 'printf \'{"decision":"allow"}\\n\'\nexit 1'),
             ("garbage_out", 'printf \'not json at all\\n\'\nexit 0'),
             ("empty_out", 'exit 0'),
+            ("bad_escape_q", 'printf \'{"decision":"deny","reason":"bad\\\\q"}\\n\'\nexit 0'),
+            ("bad_unicode", 'printf \'{"decision":"deny","reason":"bad\\\\u12zz"}\\n\'\nexit 0'),
+            ("raw_ctrl_char", 'printf \'{"decision":"deny","reason":"bad\\007bell"}\\n\'\nexit 0'),
         ]
         for label, body in bad_stubs:
             with self.subTest(malformed_child=label):
@@ -581,20 +593,29 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
             git_pid = int(git_pid_file.read_text(encoding="utf-8").strip())
             self.assertTrue(_wait_pid_dead(git_pid), f"slow git child {git_pid} survived Layer-1 timeout")
 
-        # Layer 2: Wrapper kills hanging loop stub AND its grandchild (even when grandchild ignores SIGTERM)
-        grandchild_pid_file = self.root / "grandchild.pid"
-        hang_stub = self.root / "hang-loop-stub"
-        hang_stub.write_text(
-            "#!/bin/sh\n"
-            f"(\n  trap '' TERM\n  echo $$ > '{grandchild_pid_file}'\n  /bin/sleep 30\n) &\n"
-            "wait\n",
+        # Layer 2: Wrapper kills multi-level hanging tree (parent -> child -> grandchild ignoring SIGTERM)
+        pid_dir = self.root / "tree-pids"
+        pid_dir.mkdir()
+        tree_py = self.root / "hang_tree.py"
+        tree_py.write_text(
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "n = int(os.environ.get('TREE_LVL', '0'))\n"
+            "if n == 2:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "pathlib.Path(os.environ['TREE_DIR'], str(n)).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "if n < 2:\n"
+            "    subprocess.Popen([sys.executable, __file__], env=dict(os.environ, TREE_LVL=str(n + 1)))\n"
+            "while True:\n"
+            "    time.sleep(1)\n",
             encoding="utf-8",
         )
+        hang_stub = self.root / "hang-loop-stub"
+        hang_stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{tree_py}"\n', encoding="utf-8")
         hang_stub.chmod(hang_stub.stat().st_mode | stat.S_IXUSR)
         layer2_env = base_env(
             self.dirs["loop_home"],
             loop_bin=str(hang_stub),
-            extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0.6"},
+            extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "1.2", "TREE_DIR": str(pid_dir)},
         )
         t1 = time.monotonic()
         r_l2 = run_posix_hook(
@@ -606,11 +627,13 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
         )
         elapsed_l2 = time.monotonic() - t1
         self.assertEqual(r_l2.returncode, 0)
-        self.assertLess(elapsed_l2, 4.0, f"Layer-2 wrapper timeout took too long: {elapsed_l2:.2f}s")
+        self.assertLess(elapsed_l2, 4.5, f"Layer-2 wrapper timeout took too long: {elapsed_l2:.2f}s")
         self.assertEqual(json.loads(decode_utf8(r_l2.stdout)), {"decision": "deny", "reason": DECISION_JSON_FALLBACK_REASON})
-        self.assertTrue(grandchild_pid_file.is_file(), "grandchild did not start before timeout")
-        gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
-        self.assertTrue(_wait_pid_dead(gc_pid), f"grandchild pid {gc_pid} leaked after wrapper timeout")
+        for lvl in ("0", "1", "2"):
+            pf = pid_dir / lvl
+            self.assertTrue(pf.is_file(), f"level {lvl} did not start before timeout")
+            pid = int(pf.read_text(encoding="utf-8").strip())
+            self.assertTrue(_wait_pid_dead(pid), f"level {lvl} pid {pid} leaked after wrapper timeout")
 
         # Also verify exit-code mode timeout returns rc=2 with empty stdout
         r_l2_ec = run_posix_hook(

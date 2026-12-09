@@ -34,6 +34,8 @@ _PS_BIN=$(find_sys_bin ps)
 _PGREP_BIN=$(find_sys_bin pgrep)
 _GREP_BIN=$(find_sys_bin grep)
 _DD_BIN=$(find_sys_bin dd)
+_TR_BIN=$(find_sys_bin tr)
+_WC_BIN=$(find_sys_bin wc)
 
 fail_closed() {
     printf 'LOOP GUARD FAIL-CLOSED: %s\n' "$1" >&2
@@ -63,33 +65,54 @@ is_valid_timeout_seconds() {
     esac
 }
 
-kill_tree() {
+collect_tree_pids() {
     _kt_root=$1
-    _kt_sig=$2
+    TREE_PIDS=""
     [ -n "$_kt_root" ] || return 0
+    _kt_order="$_kt_root"
     if [ -n "$_PGREP_BIN" ]; then
-        _kt_kids=$("$_PGREP_BIN" -P "$_kt_root" 2>/dev/null || true)
-        while [ -n "$_kt_kids" ]; do
-            case "$_kt_kids" in
-                *"$LF"*)
-                    _kt_c=${_kt_kids%%"$LF"*}
-                    _kt_kids=${_kt_kids#*"$LF"}
+        _kt_queue="$_kt_root"
+        while [ -n "$_kt_queue" ]; do
+            case "$_kt_queue" in
+                *" "*)
+                    _kt_cur=${_kt_queue%%" "*}
+                    _kt_queue=${_kt_queue#*" "}
                     ;;
                 *)
-                    _kt_c=$_kt_kids
-                    _kt_kids=""
+                    _kt_cur=$_kt_queue
+                    _kt_queue=""
                     ;;
             esac
-            [ -n "$_kt_c" ] && kill_tree "$_kt_c" "$_kt_sig"
+            [ -n "$_kt_cur" ] || continue
+            _kt_kids=$("$_PGREP_BIN" -P "$_kt_cur" 2>/dev/null || true)
+            while [ -n "$_kt_kids" ]; do
+                case "$_kt_kids" in
+                    *"$LF"*)
+                        _kt_c=${_kt_kids%%"$LF"*}
+                        _kt_kids=${_kt_kids#*"$LF"}
+                        ;;
+                    *)
+                        _kt_c=$_kt_kids
+                        _kt_kids=""
+                        ;;
+                esac
+                [ -n "$_kt_c" ] || continue
+                case " $_kt_order " in
+                    *" $_kt_c "*) ;;
+                    *)
+                        _kt_order="$_kt_c $_kt_order"
+                        if [ -n "$_kt_queue" ]; then
+                            _kt_queue="$_kt_queue $_kt_c"
+                        else
+                            _kt_queue="$_kt_c"
+                        fi
+                        ;;
+                esac
+            done
         done
-        kill "-$_kt_sig" "$_kt_root" 2>/dev/null || true
-        return 0
-    fi
-    _kt_all=$_kt_root
-    if [ -n "$_PS_BIN" ]; then
+    elif [ -n "$_PS_BIN" ]; then
         _kt_table=$("$_PS_BIN" -eo pid=,ppid= 2>/dev/null || true)
         _kt_queue=" $_kt_root "
-        _kt_order="$_kt_root"
         while [ -n "$_kt_queue" ]; do
             _kt_next=""
             while read -r _kt_p _kt_pp; do
@@ -110,61 +133,68 @@ $_kt_table
 EOF_KT
             _kt_queue=$_kt_next
         done
-        _kt_all=$_kt_order
     fi
-    _kt_rem=$_kt_all
-    while [ -n "$_kt_rem" ]; do
-        case "$_kt_rem" in
+    TREE_PIDS=$_kt_order
+}
+
+kill_pid_list() {
+    _kl_rem=$1
+    _kl_sig=$2
+    while [ -n "$_kl_rem" ]; do
+        case "$_kl_rem" in
             *" "*)
-                _kt_p=${_kt_rem%%" "*}
-                _kt_rem=${_kt_rem#*" "}
+                _kl_p=${_kl_rem%%" "*}
+                _kl_rem=${_kl_rem#*" "}
                 ;;
             *)
-                _kt_p=$_kt_rem
-                _kt_rem=""
+                _kl_p=$_kl_rem
+                _kl_rem=""
                 ;;
         esac
-        [ -n "$_kt_p" ] && kill "-$_kt_sig" "$_kt_p" 2>/dev/null || true
+        [ -n "$_kl_p" ] && kill "-$_kl_sig" "$_kl_p" 2>/dev/null || true
     done
+}
+
+kill_tree() {
+    collect_tree_pids "$1"
+    kill_pid_list "$TREE_PIDS" "$2"
 }
 
 is_valid_json_string_body() {
     _js_rest=$1
-    case "$_js_rest" in
-        *"${TAB}"*|*"${CR}"*) return 1 ;;
-    esac
+    if [ -n "$_TR_BIN" ]; then
+        _js_clean=$(printf '%s' "$_js_rest" | LC_ALL=C "$_TR_BIN" -d '\001-\037' 2>/dev/null) || return 1
+        [ "$_js_clean" = "$_js_rest" ] || return 1
+    else
+        case "$_js_rest" in
+            *"${TAB}"*|*"${CR}"*) return 1 ;;
+        esac
+    fi
     while :; do
         case "$_js_rest" in
-            *'"'*)
-                _js_pre=${_js_rest%%'"'*}
-                _js_after=${_js_rest#*'"'}
-                _js_odd="0"
-                _js_tmp=$_js_pre
-                while :; do
-                    case "$_js_tmp" in
-                        *'\')
-                            if [ "$_js_odd" = "0" ]; then _js_odd="1"; else _js_odd="0"; fi
-                            _js_tmp=${_js_tmp%'\'}
-                            ;;
-                        *) break ;;
-                    esac
-                done
-                [ "$_js_odd" = "1" ] || return 1
-                _js_rest=$_js_after
+            *'\'*)
+                _js_pre=${_js_rest%%'\'*}
+                case "$_js_pre" in
+                    *'"'*) return 1 ;;
+                esac
+                _js_after=${_js_rest#*'\'}
+                [ -n "$_js_after" ] || return 1
+                case "$_js_after" in
+                    '"'*|'\'*|'/'*|b*|f*|n*|r*|t*)
+                        _js_rest=${_js_after#?}
+                        ;;
+                    u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*)
+                        _js_rest=${_js_after#?????}
+                        ;;
+                    *)
+                        return 1
+                        ;;
+                esac
                 ;;
             *)
-                _js_odd="0"
-                _js_tmp=$_js_rest
-                while :; do
-                    case "$_js_tmp" in
-                        *'\')
-                            if [ "$_js_odd" = "0" ]; then _js_odd="1"; else _js_odd="0"; fi
-                            _js_tmp=${_js_tmp%'\'}
-                            ;;
-                        *) break ;;
-                    esac
-                done
-                [ "$_js_odd" = "0" ] || return 1
+                case "$_js_rest" in
+                    *'"'*) return 1 ;;
+                esac
                 return 0
                 ;;
         esac
@@ -174,6 +204,11 @@ is_valid_json_string_body() {
 is_valid_decision_json_file() {
     _dj_file=$1
     [ -f "$_dj_file" ] && [ -r "$_dj_file" ] || return 1
+    if [ -n "$_TR_BIN" ] && [ -n "$_WC_BIN" ]; then
+        _dj_nuls=$(LC_ALL=C "$_TR_BIN" -cd '\000' < "$_dj_file" 2>/dev/null | "$_WC_BIN" -c 2>/dev/null || echo 1)
+        trim_ws "$_dj_nuls"
+        [ "$TRIM_OUT" = "0" ] || return 1
+    fi
     _dj_count=0
     _dj_line=""
     while IFS= read -r _dj_cur || [ -n "$_dj_cur" ]; do
@@ -931,8 +966,11 @@ if [ "$LOOP_MODE" != "missing" ]; then
     _wd_pid=""
     _cleanup_run_tmp() {
         [ -n "$_wd_pid" ] && kill -TERM "$_wd_pid" 2>/dev/null || true
-        [ -n "$_child_pid" ] && kill_tree "$_child_pid" TERM
-        [ -n "$_child_pid" ] && kill_tree "$_child_pid" KILL
+        if [ -n "$_child_pid" ]; then
+            collect_tree_pids "$_child_pid"
+            kill_pid_list "$TREE_PIDS" TERM
+            kill_pid_list "$TREE_PIDS" KILL
+        fi
         [ -n "$_tmp_out" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_out" 2>/dev/null || true
         [ -n "$_tmp_err" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_err" 2>/dev/null || true
         [ -n "$_tmp_to" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_to" 2>/dev/null || true
@@ -976,9 +1014,12 @@ if [ "$LOOP_MODE" != "missing" ]; then
             "$_SLEEP_BIN" "$HOOK_TIMEOUT_SECONDS" </dev/null >/dev/null 2>&1 &
             _slp_pid=$!
             wait "$_slp_pid" 2>/dev/null || exit 0
-            printf '1\n' >"$_tmp_to" 2>/dev/null || true
-            kill_tree "$_child_pid" TERM
+            collect_tree_pids "$_child_pid"
+            _wd_snap=$TREE_PIDS
+            printf '%s\n' "$_wd_snap" >"$_tmp_to" 2>/dev/null || true
+            kill_pid_list "$_wd_snap" TERM
             "$_SLEEP_BIN" 0.2 2>/dev/null || "$_SLEEP_BIN" 1 2>/dev/null || true
+            kill_pid_list "$_wd_snap" KILL
             kill_tree "$_child_pid" KILL
         ) </dev/null >/dev/null 2>&1 &
         _wd_pid=$!
@@ -994,6 +1035,9 @@ if [ "$LOOP_MODE" != "missing" ]; then
     fi
 
     if [ -f "$_tmp_to" ]; then
+        _to_snap=""
+        IFS= read -r _to_snap <"$_tmp_to" 2>/dev/null || true
+        [ -n "$_to_snap" ] && kill_pid_list "$_to_snap" KILL
         if [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ]; then
             "$_CAT_BIN" "$_tmp_err" >&2
         fi
@@ -1071,6 +1115,11 @@ if [ "$HOOK_PROTOCOL" = "auto" ] && [ "$INPUT_MODE" = "stdin" ] && [ ! -t 0 ]; t
             FAIL_PROTOCOL="decision-json"
             ;;
     esac
+fi
+
+# Entry 0: formal hook protocols (`exit-code` / `decision-json`) always fail closed when `loop` is missing
+if [ "$HOOK_PROTOCOL" = "exit-code" ] || [ "$HOOK_PROTOCOL" = "decision-json" ]; then
+    fail_closed "找不到可执行 loop，正式 Hook 协议（${HOOK_PROTOCOL}）下拒绝放行"
 fi
 
 if ! resolve_loop_home; then

@@ -1209,6 +1209,11 @@ try {
             $script:failProtocol = "decision-json"
         }
     }
+    # Entry 0: formal hook protocols (`exit-code` / `decision-json`) always fail closed when `loop` is missing
+    if (($script:hookProtocol -ceq "exit-code") -or ($script:hookProtocol -ceq "decision-json")) {
+        Fail-Closed ((Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u6b63\u5f0f Hook \u534f\u8bae\uff08') + $script:hookProtocol + (Decode-U '\uff09\u4e0b\u62d2\u7edd\u653e\u884c'))
+    }
+
     $canonLoopHome = Resolve-ExpectedLoopHome
     if ($null -eq $canonLoopHome) {
         Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14\u65e0\u6cd5\u89e3\u6790\u5408\u6cd5\u7684 Loop \u6839\u76ee\u5f55\uff08XXN_LOOP_HOME / USERPROFILE\uff09')
