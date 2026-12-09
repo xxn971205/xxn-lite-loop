@@ -65,4 +65,3 @@ loop next --json
 - `loop status --json` Schema v1 参考：[docs/status-json-schema.md](docs/status-json-schema.md)
 - 本仓工程规范与门禁分级：[AGENTS.md](AGENTS.md)
 - 反馈与贡献规范：[CONTRIBUTING.md](CONTRIBUTING.md)
-- v2 遗留资产退场方案：[docs/v2-retirement-plan.md](docs/v2-retirement-plan.md)

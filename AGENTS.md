@@ -48,7 +48,6 @@
 - **场景预算棘轮**：严格遵守场景总数、核心场景数、单场景行数与 CLI 调用次数预算（由 `gate/tests/test_scenario_budget_guard.py` 强制守护）。
 - **仓库自举通道**：本仓仅维护 `.xxn-loop/hints.md` 作为轻量入口提醒，不提交 `.xxn-loop/preferences.yaml` 或 `.xxn-loop/redact.yaml`，避免覆盖零个人配置默认基线。
 
-## 7. v2 遗留资产退场记录
+## 7. v2 遗留资产退场边界
 
-- 全部 34 个 v2 旧文件（`hooks/`、`scripts/`、`tests/` 下 `.mjs` 及 `references/` 下 7 篇旧文档）已于 2026-12-09 获维护者批准并按 `docs/v2-retirement-plan.md` 完成退场清理，历史快照归档于远端标签 `archive/v2-before-retirement`。
-- 禁止在仓库中重新引入旧版 `.mjs` 脚本或 `references/` 目录；保留 `gate/tests/test_repo_bootstrap_and_retirement.py` 守护退场洁净态。
+- v2 旧目录（`hooks/`、`scripts/`、`tests/` 下 `.mjs` 及 `references/`）已退场并归档于远端标签 `archive/v2-before-retirement`，禁止重新引入；由 `gate/tests/test_repo_bootstrap_and_retirement.py` 守护退场洁净态。
