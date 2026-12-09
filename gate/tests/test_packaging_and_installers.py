@@ -429,6 +429,11 @@ class TestWheelAndInstallers(unittest.TestCase):
         self.assertIn("blocked-python", ci_text)
         self.assertIn("install.sh", ci_text)
         self.assertIn("install.ps1", ci_text)
+        self.assertIn("loop-install --version", ci_text)
+        self.assertIn("loop-install --changelog --offline --json", ci_text)
+        self.assertIn("loop-install --check --json", ci_text)
+        self.assertIn("loop-install --upgrade --dry-run", ci_text)
+        self.assertIn("XXN_LOOP_NO_UPDATE_CHECK", ci_text)
 
     def test_legacy_loop_help_fixture_sha256_matches_installers(self) -> None:
         fixture = REPO_ROOT / "gate" / "tests" / "fixtures" / "legacy_loop_help_v3_0_0_SKILL.md"
