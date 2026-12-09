@@ -71,7 +71,17 @@ loop doctor --format text
 loop guard --print-hook-paths
 ```
 
-预期结果：`loop doctor --format text` 输出本机环境检查项、各项能力的中文说明与末尾的 `下一步：` 提示；`loop guard --print-hook-paths` 输出与当前系统对应的 `loop-guard.sh` 或 `loop-guard.ps1` 路径，供你按当前工具支持的方式挂为命令执行前拦截。
+预期结果：`loop doctor --format text` 输出本机环境检查项、各项能力的中文说明与末尾的 `下一步：` 提示；`loop guard --print-hook-paths` 输出与当前系统对应的 `loop-guard.sh` 或 `loop-guard.ps1` 路径以及支持的协议清单（`protocols`），供你按当前工具的命令前拦截协议挂载。
+
+**守门协议选择与挂载建议**：
+
+- **协议选择**：正式挂钩时显式传入 `--protocol`（也可通过环境变量 `XXN_LOOP_GUARD_PROTOCOL` 指定；默认 `auto` 仅作兼容兜底）：
+  - 工具按退出码判定拦截（退出码 `0` 放行、`2` 拦截且要求放行 stdout 洁净）时，挂 `--protocol exit-code`；
+  - 工具要求退出码 `0` 且通过标准输出决策 JSON（`{"decision":"allow"}` / `{"decision":"deny","reason":"..."}`）判定拦截时，挂 `--protocol decision-json`；
+  - Windows PowerShell 挂钩请使用 `-NoProfile -ExecutionPolicy Bypass -File <loop-guard.ps1路径> --protocol <exit-code|decision-json>`，不要使用 `-Command` 拼接；
+  - 守门超时预算可通过 `XXN_LOOP_GUARD_TIMEOUT_SECONDS` 调整（默认 `8` 秒，内部截止时间短于包装器预算，超时强制回收子进程并按协议 fail-closed 拦截）。
+- **`decision-json` 缺失 `loop` 时的 fail-closed 说明与推荐挂载级别**：在 `--protocol decision-json` 模式下，如果非交互终端找不到可执行 `loop`，包装器无法解析 stdin JSON 证明当前目录不在 Loop 根目录内，因此会按 fail-closed 返回拒绝决策 JSON。启用用户级全局挂载前，请先确认全局 `loop` 已安装且非交互终端可直接执行 `loop --version`；若仅在特定项目环境安装了 `loop`，建议挂载到对应工作区/项目级配置，避免影响未安装 `loop` 的外部目录。
+- **定位说明**：守门脚本的目标是防止协作会话在日常执行中跑偏（如误推受保护分支、越权直连写平台接口或偏离角色目录），并非替代操作系统沙箱隔离恶意对手。
 
 接下来需要核验当前工具支持哪些能力并写入本机体检档案（`<loop_home>/host.yaml`）：
 
