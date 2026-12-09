@@ -24,9 +24,9 @@ from xxn_lite_loop.design_validate import check_no_host_call_table
 
 
 class TestWheelAndInstallers(unittest.TestCase):
-    def test_pyproject_version_is_3_0_0_and_wheel_contains_all_assets_and_exec_bit(self) -> None:
+    def test_pyproject_version_is_3_1_0_and_wheel_contains_all_assets_and_exec_bit(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["version"], "3.0.0")
+        self.assertEqual(pyproject["project"]["version"], "3.1.0")
         self.assertEqual(PKG_VERSION, pyproject["project"]["version"])
 
         uv_bin = shutil.which("uv")
@@ -43,7 +43,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            whls = sorted(Path(out_dir).glob("xxn_lite_loop-3.0.0-*.whl"))
+            whls = sorted(Path(out_dir).glob("xxn_lite_loop-3.1.0-*.whl"))
             self.assertEqual(len(whls), 1, whls)
 
             with zipfile.ZipFile(whls[0]) as zf:
