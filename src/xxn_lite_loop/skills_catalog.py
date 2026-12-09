@@ -17,9 +17,10 @@ from .paths import _is_valid_fs_segment, active_loop_home, is_windows_style_path
 __all__ = [
     "ALL_BUNDLED_SKILLS", "BUNDLED_MIT_SKILLS", "CatalogValidationReport",
     "EXPECTED_METHOD_FILES", "LICENSE_ATTRIBUTION_FILES", "METHODS_REPO_DIR",
-    "NATIVE_SKILLS", "ResolvedSkill", "SKILLS_REPO_DIR", "SKILL_REGISTRY",
+    "NATIVE_SKILLS", "RETIRED_SKILL_NAMES", "ResolvedSkill", "SKILLS_REPO_DIR", "SKILL_REGISTRY",
     "SkillSpec", "check_no_host_or_model_binding", "extract_method_skill_refs",
-    "list_available_skills", "resolve_skill_path", "validate_bundled_skills_and_methods",
+    "find_retired_skill_overrides", "list_available_skills", "resolve_skill_path",
+    "validate_bundled_skills_and_methods",
 ]
 
 SKILLS_REPO_DIR = Path(__file__).resolve().parent / "skills"
@@ -65,7 +66,6 @@ class CatalogValidationReport:
     errors: tuple[str, ...]
 
 
-# `loop-help` lands in PR 1B; PR 1A registers its metadata so `require_native=True` enforces all 22 once bundled.
 _SPECS: tuple[SkillSpec, ...] = (
     SkillSpec("how", "梳理代码架构、调用链路与模块归属（只读）", "LICENSE", _PSTACK, ("需求承接", "修复")),
     SkillSpec("why", "查证提交、PR 与记录中的历史决策与约束", "LICENSE", _PSTACK, ("需求承接", "修复", "裁决")),
@@ -88,12 +88,13 @@ _SPECS: tuple[SkillSpec, ...] = (
     SkillSpec("thermo-nuclear-review", "独立深审变更的正确性、安全性、Devex 与功能门控", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
     SkillSpec("thermo-nuclear-code-quality-review", "严苛审稿结构简化、千行红线与反面条化可维护性", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
     SkillSpec("thermos", "并行运行安全正确性与代码质量双路深审并汇总结论", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
-    SkillSpec("loop-help", "只读向导：检查状态配置并给出大白话建议与搭档话术", "", "xxn-lite-loop (inspired by poteto-help)", ("通用", "搭档沟通"), bundled_native=True),
+    SkillSpec("xxn-lite-loop-help", "只读向导：检查状态配置并给出大白话建议与搭档话术", "", "xxn-lite-loop (inspired by poteto-help)", ("通用", "搭档沟通"), bundled_native=True),
 )
 BUNDLED_MIT_SKILLS: tuple[str, ...] = tuple(s.name for s in _SPECS if not s.bundled_native)
 NATIVE_SKILLS: tuple[str, ...] = tuple(s.name for s in _SPECS if s.bundled_native)
 ALL_BUNDLED_SKILLS: tuple[str, ...] = BUNDLED_MIT_SKILLS + NATIVE_SKILLS
 SKILL_REGISTRY: Mapping[str, SkillSpec] = MappingProxyType({s.name: s for s in _SPECS})
+RETIRED_SKILL_NAMES: Mapping[str, str] = MappingProxyType({"loop-help": "xxn-lite-loop-help"})
 
 _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Platform Adaptation", re.compile(r"\bplatform\s+adaptation\b", re.IGNORECASE)),
@@ -141,6 +142,9 @@ def resolve_skill_path(
     """Resolve a bundled or personal-override skill `SKILL.md` path strictly read-only."""
     if not isinstance(name, str) or not name or "/" in name or "\\" in name or not _is_valid_fs_segment(name) or validate_asset_rel_paths([name]):
         raise ValidationError(f"非法辅助 skill 名称: {name!r}")
+    if name in RETIRED_SKILL_NAMES:
+        new_name = RETIRED_SKILL_NAMES[name]
+        raise ValidationError(f"辅助技能 {name} 已改名为 {new_name}，请改用 loop help --skill {new_name}")
     spec = SKILL_REGISTRY.get(name)
     if spec is None:
         raise ValidationError(f"未知辅助 skill: {name!r}")
@@ -168,6 +172,32 @@ def resolve_skill_path(
             raise ValidationError(f"随包 skill 符号链接越界: {repo_file}")
         return ResolvedSkill(name=name, source="默认", path=resolved_repo, spec=spec)
     raise FileNotFoundError(f"随包未找到辅助 skill 文件: {repo_file}")
+
+
+def find_retired_skill_overrides(
+    loop_home: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, ...]:
+    """Return existing `<loop_home>/skills/<retired-name>` override directories, strictly read-only."""
+    home_str: str | None = str(loop_home) if loop_home is not None else None
+    if home_str is None:
+        try:
+            home_str = active_loop_home(env=env)
+        except ValueError:
+            return ()
+    if not home_str or (os.name != "nt" and is_windows_style_path(home_str)):
+        return ()
+    skills_dir = Path(home_str) / "skills"
+    if not skills_dir.is_dir():
+        return ()
+    resolved_skills_dir = skills_dir.resolve()
+    found: list[Path] = []
+    for old_name in RETIRED_SKILL_NAMES:
+        candidate = resolved_skills_dir / old_name
+        if candidate.is_dir():
+            found.append(candidate)
+    return tuple(found)
 
 
 def list_available_skills(*, loop_home: str | Path | None = None, env: Mapping[str, str] | None = None) -> list[ResolvedSkill]:
@@ -285,11 +315,7 @@ def validate_bundled_skills_and_methods(
     methods_dir: Path | None = None,
     skills_dir: Path | None = None,
 ) -> CatalogValidationReport:
-    """Validate bundled licenses, 10 default methods, bundled skills, bidirectional refs, and path safety.
-
-    `require_native=False` (PR 1A default) validates all 21 MIT skills plus any native skills present on disk;
-    PR 1B sets `require_native=True` once `skills/loop-help/SKILL.md` is bundled.
-    """
+    """Validate bundled licenses, 10 default methods, bundled skills, bidirectional refs, and path safety."""
     mdir = METHODS_REPO_DIR if methods_dir is None else Path(methods_dir)
     sdir = SKILLS_REPO_DIR if skills_dir is None else Path(skills_dir)
     errors, checked_methods, checked_skills = [], [], []

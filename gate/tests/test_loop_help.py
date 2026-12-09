@@ -254,12 +254,18 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertEqual(payload["skills"][0]["source"], "默认")
             self.assertEqual(Path(payload["skills"][0]["path"]), (SKILLS_REPO_DIR / "how" / "SKILL.md").resolve())
 
-            rc_lh, out_lh, err_lh = _run_loop_cli(["help", "--skill", "loop-help", "--json"], cwd=work, env_overrides=env)
+            rc_lh, out_lh, err_lh = _run_loop_cli(["help", "--skill", "xxn-lite-loop-help", "--json"], cwd=work, env_overrides=env)
             self.assertEqual(rc_lh, 0, err_lh)
             self.assertEqual(
                 Path(json.loads(out_lh)["skills"][0]["path"]),
-                (SKILLS_REPO_DIR / "loop-help" / "SKILL.md").resolve(),
+                (SKILLS_REPO_DIR / "xxn-lite-loop-help" / "SKILL.md").resolve(),
             )
+
+            # Retired name `loop-help` returns rc=1 with explicit rename guidance.
+            rc_ret, _, err_ret = _run_loop_cli(["help", "--skill", "loop-help", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_ret, 1)
+            self.assertIn("xxn-lite-loop-help", err_ret)
+            self.assertIn("loop help --skill xxn-lite-loop-help", err_ret)
 
             # Personal override wins over bundled copy.
             override = home / "skills" / "how" / "SKILL.md"
@@ -483,7 +489,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                 side_effect=AssertionError("skill-only lookup must not initialize remote forge"),
             ):
                 rc_sk1, out_sk1, err_sk1 = _run_loop_cli(
-                    ["help", "--skill", "loop-help", "--json"], cwd=work_empty, env_overrides=env_with_forge
+                    ["help", "--skill", "xxn-lite-loop-help", "--json"], cwd=work_empty, env_overrides=env_with_forge
                 )
                 self.assertEqual(rc_sk1, 0, err_sk1)
                 p_sk1 = json.loads(out_sk1)
