@@ -378,7 +378,7 @@ def render_brief_body(
     ref_detail = ("；" + "；".join(ref_notes)) if ref_notes else ""
 
     boundary_extra = (
-        "交付小阶段和修复会话不自己合基线：完成判定只到 PR 可合（CI 过、评审无阻塞），合进基线由调度在确认后执行，算同一次 attempt。"
+        f"交付小阶段和修复会话不自己合基线：推完干活分支后用 `loop pr create --brief {fq_brief_key} --title <标题>` 创建或复用指向需求基线 `loop/*` 的 PR（禁止直调裸平台建 PR 命令）；完成判定只到 PR 可合（CI 过、评审无阻塞），合进基线由调度在确认后执行，算同一次 attempt。"
         if is_merge_unit(unit_id)
         else ""
     )

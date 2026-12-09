@@ -166,6 +166,9 @@ loop config template --scope repo
 # 查看设计模板并离线校验设计文档
 loop template design
 loop design-check --file <路径>
+
+# 交付/修复会话在干活分支推送后受控开 PR 或幂等复用（自动推导仓、源分支与基线分支）
+loop pr create --brief <简报key> --title <标题> --json
 ```
 
 在已就绪仓库中提出需求时，按复杂度选择三档之一：
