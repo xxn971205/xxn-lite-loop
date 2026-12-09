@@ -121,36 +121,58 @@ install_main_skill() {
   echo "✅ 已注册 $SKILL_NAME -> $dest"
 }
 
+expand_tilde() {
+  local p="$1"
+  case "$p" in
+    "~") printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s\n' "$HOME/${p#\~/}" ;;
+    *) printf '%s\n' "$p" ;;
+  esac
+}
+
 install_xxn_lite_loop_help_skill() {
   local root_dir="$1"
   local src="$BUNDLED_SKILLS_DIR/$HELP_SKILL_NAME"
   local dest="$root_dir/$HELP_SKILL_NAME"
   if [ ! -f "$src/SKILL.md" ]; then
-    return 0
+    return 1
   fi
   if [ -L "$dest" ]; then
     echo "WARNING: 目标向导技能目录是符号链接，未覆盖: $dest" >&2
-    return 0
+    return 1
   fi
   if [ -e "$dest" ] && [ ! -d "$dest" ]; then
     echo "WARNING: 目标向导技能路径不是目录，未覆盖: $dest" >&2
-    return 0
+    return 1
   fi
   if ([ -e "$dest" ] && [ "$src" -ef "$dest" ]) || [ -e "$dest/.git" ] || [ -L "$dest/.git" ]; then
     echo "[skip] 目标目录与源码目录相同或为 Git 检出，跳过写操作: $dest"
-    return 0
+    return 1
   fi
   if [ -L "$dest/SKILL.md" ] || ([ -e "$dest/SKILL.md" ] && [ ! -f "$dest/SKILL.md" ]); then
     echo "WARNING: 目标向导技能文件是符号链接或非常规文件，未覆盖: $dest/SKILL.md" >&2
-    return 0
+    return 1
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] 将注册默认向导技能 $HELP_SKILL_NAME -> $dest"
     return 0
   fi
-  mkdir -p "$dest"
-  cp "$src/SKILL.md" "$dest/SKILL.md"
-  echo "✅ 已注册 $HELP_SKILL_NAME -> $dest"
+  if ! mkdir -p "$dest" 2>/dev/null; then
+    echo "WARNING: 无法创建默认向导技能目录，已跳过该根目录: $dest" >&2
+    return 1
+  fi
+  local tmp_skill
+  if ! tmp_skill="$(mktemp "$dest/.SKILL.md.tmp.XXXXXX" 2>/dev/null)"; then
+    echo "WARNING: 写入默认向导技能失败，已跳过该根目录: $dest" >&2
+    return 1
+  fi
+  if cp "$src/SKILL.md" "$tmp_skill" && chmod 0644 "$tmp_skill" && mv -f "$tmp_skill" "$dest/SKILL.md"; then
+    echo "✅ 已注册 $HELP_SKILL_NAME -> $dest"
+    return 0
+  fi
+  rm -f "$tmp_skill" 2>/dev/null || true
+  echo "WARNING: 写入默认向导技能失败，已跳过该根目录: $dest" >&2
+  return 1
 }
 
 hash_file_lf_sha256() {
@@ -180,7 +202,8 @@ cleanup_legacy_loop_help_skill() {
   if [ ! -e "$legacy" ]; then
     return 0
   fi
-  local loop_home="${XXN_LOOP_HOME:-$HOME/.xxn-loop}"
+  local loop_home
+  loop_home="$(expand_tilde "${XXN_LOOP_HOME:-$HOME/.xxn-loop}")"
   local personal_skills_root="$loop_home/skills"
   local personal_legacy="$personal_skills_root/loop-help"
   if ([ -e "$personal_skills_root" ] && [ "$root_dir" -ef "$personal_skills_root" ]) || ([ -e "$personal_legacy" ] && [ "$legacy" -ef "$personal_legacy" ]); then
@@ -226,8 +249,11 @@ cleanup_legacy_loop_help_skill() {
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[dry-run] 将清理旧名托管技能目录: $legacy"
     else
-      rm -rf "$legacy"
-      echo "🧹 已清理旧名托管技能目录: $legacy"
+      if rm -rf "$legacy" 2>/dev/null; then
+        echo "🧹 已清理旧名托管技能目录: $legacy"
+      else
+        echo "WARNING: 无法清理旧名托管技能目录，已跳过并继续；请检查权限后手动删除: $legacy" >&2
+      fi
     fi
     return 0
   fi
@@ -264,7 +290,8 @@ install_helper_skills() {
 }
 
 check_legacy_guard_hook_conflicts() (
-  local loop_home="${XXN_LOOP_HOME:-$HOME/.xxn-loop}"
+  local loop_home
+  loop_home="$(expand_tilde "${XXN_LOOP_HOME:-$HOME/.xxn-loop}")"
   local candidates=(
     "$HOME/.claude/settings.json"
     "$HOME/.claude/settings.local.json"
@@ -302,8 +329,9 @@ check_legacy_guard_hook_conflicts() (
 
 for root_dir in "${SKILL_ROOTS[@]}"; do
   install_main_skill "$root_dir"
-  install_xxn_lite_loop_help_skill "$root_dir"
-  cleanup_legacy_loop_help_skill "$root_dir"
+  if install_xxn_lite_loop_help_skill "$root_dir"; then
+    cleanup_legacy_loop_help_skill "$root_dir"
+  fi
   if [ "$WITH_HELPER_SKILLS" -eq 1 ]; then
     install_helper_skills "$root_dir"
   fi
