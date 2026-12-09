@@ -161,7 +161,9 @@ jobs:
           loop config template --scope personal | grep -Fq 'confirm:'
           loop config template --scope repo | grep -Fq 'gates:'
           loop config check --json | grep -Fq '"ok": true'
-          loop help --json | grep -Fq '"ok": true'
+          HELP_OUT="$(loop help --json)"
+          printf '%s\n' "$HELP_OUT" | grep -Fq '"ok": true'
+          printf '%s\n' "$HELP_OUT" | grep -Fq '"entry_mode": "bootstrap_machine"'
           loop help --skills --json | grep -Fq 'xxn-lite-loop-help'
           loop help --skill xxn-lite-loop-help --json | grep -Fq 'xxn-lite-loop-help'
           if loop help --skill loop-help --json 2> "${CLEAN_ROOT}/tombstone.err"; then
@@ -171,6 +173,7 @@ jobs:
           grep -Fq 'xxn-lite-loop-help' "${CLEAN_ROOT}/tombstone.err"
           loop init --env-only --confirm --json | grep -Fq '"ok": true'
           loop init --repo-dir "$DEMO_REPO" --mode single --allow-no-ci no --verify-cmd "echo ok" --confirm --json | grep -Fq '"ok": true'
+          loop init --repo-dir "$DEMO_REPO" --dry-run --json | grep -Fq '"noop": true'
           loop config check --repo-dir "$DEMO_REPO" --json | grep -Fq '"ok": true'
 
       - name: Cold-install and verify outside source tree without system python3 (Windows)
@@ -250,7 +253,7 @@ jobs:
           $tplP = (& loop config template --scope personal | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplP.Contains('confirm:')) { throw "template personal failed" }
           $tplR = (& loop config template --scope repo | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplR.Contains('gates:')) { throw "template repo failed" }
           $chk0 = (& loop config check --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk0.Contains('"ok": true')) { throw "config check failed: $chk0" }
-          $hlp = (& loop help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $hlp.Contains('"ok": true')) { throw "help failed: $hlp" }
+          $hlp = (& loop help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $hlp.Contains('"ok": true') -or -not $hlp.Contains('"entry_mode": "bootstrap_machine"')) { throw "help failed: $hlp" }
           $skl = (& loop help --skills --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $skl.Contains('xxn-lite-loop-help')) { throw "help --skills failed" }
           $skOne = (& loop help --skill xxn-lite-loop-help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $skOne.Contains('xxn-lite-loop-help')) { throw "help --skill xxn-lite-loop-help failed" }
           $tombErrFile = Join-Path $cleanRoot "tombstone.err"
@@ -260,6 +263,7 @@ jobs:
           if (-not $tombErrText.Contains("xxn-lite-loop-help")) { throw "Tombstone error missing new skill name: $tombErrText" }
           $ini0 = (& loop init --env-only --confirm --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $ini0.Contains('"ok": true')) { throw "init env-only failed: $ini0" }
           $ini1 = (& loop init --repo-dir $demoRepo --mode single --allow-no-ci no --verify-cmd "echo ok" --confirm --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $ini1.Contains('"ok": true')) { throw "init repo failed: $ini1" }
+          $ini2 = (& loop init --repo-dir $demoRepo --dry-run --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $ini2.Contains('"noop": true')) { throw "init re-entry dry-run noop failed: $ini2" }
           $chk1 = (& loop config check --repo-dir $demoRepo --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk1.Contains('"ok": true')) { throw "config check repo failed: $chk1" }
 
   full-gate-scenarios:

@@ -13,20 +13,25 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from .doctor import check_write_host_yaml_permission, run_doctor
-from .forge_factory import (
-    _default_host_for,
-    _normalize_host_key,
-    _normalize_real_forge_kind,
-    _repo_config_map,
-    _repo_names,
-    bind_repo_owners,
-    configured_main_owner,
-    infer_config_forge,
-    origin_target_defaults,
-    resolve_repo_targets,
-)
+from .forge_factory import _default_host_for, _normalize_real_forge_kind, _repo_config_map, _repo_names
 from .forge_http import validate_repo_slug
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
+from .init_merge import (
+    _merge_loop_config,
+    build_confirm_argv,
+    compute_needs_answers,
+    compute_registration_summary,
+    extract_known_repo_state,
+    format_argv_for_platform,
+)
+from .onboarding import (
+    REGISTRATION_LABELS,
+    VERIFY_BEGIN as _VERIFY_BEGIN,
+    VERIFY_END as _VERIFY_END,
+    classify_repo_registration,
+    detect_ci_files,
+    read_verify_hint,
+)
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
 from .write_log import file_lock
@@ -40,8 +45,11 @@ __all__ = [
 ]
 
 _ROLE_SUBDIRS: tuple[str, ...] = ("搭档", "调度", "巡检")
-_VERIFY_BEGIN = "<!-- loop-init:verify-begin -->"
-_VERIFY_END = "<!-- loop-init:verify-end -->"
+_ANSWER_LABELS: Mapping[str, str] = {
+    "mode": "单仓还是多仓（--mode single|multi）",
+    "allow_no_ci": "无 CI 时是否放行合并（--allow-no-ci yes|no）",
+    "verify_cmd": "本地验证命令（--verify-cmd <命令>，不设置传空串）",
+}
 
 
 def sanitize_remote_url(raw_url: str | None) -> str | None:
@@ -130,17 +138,7 @@ def scan_repo_context(repo_dir: Path) -> dict[str, Any]:
     if not default_branch:
         default_branch = _run_git(root, ["branch", "--show-current"]) or "main"
 
-    ci_files: list[str] = []
-    gh_workflows = root / ".github" / "workflows"
-    if gh_workflows.is_dir():
-        for ext in ("*.yml", "*.yaml"):
-            for item in sorted(gh_workflows.glob(ext)):
-                if item.is_file():
-                    ci_files.append(item.relative_to(root).as_posix())
-    for rel in (".gitlab-ci.yml", ".circleci/config.yml", "Jenkinsfile"):
-        if (root / rel).is_file():
-            ci_files.append(rel)
-    ci_files = sorted(dict.fromkeys(ci_files))
+    ci_files = detect_ci_files(root)
 
     return {
         "is_git_repo": True,
@@ -203,98 +201,6 @@ def _load_existing_config(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def _merge_loop_config(
-    existing: Mapping[str, Any],
-    *,
-    repo: str,
-    extra_repos: Sequence[str],
-    forge: RealForgeKind,
-    host: str,
-    scheme: str,
-    explicit_owner: str | None,
-    allow_no_ci: bool,
-    repo_root: str | None,
-    origin_remote: RemoteRepoInfo | None,
-) -> dict[str, Any]:
-    top_forge = str(existing.get("forge") or "").strip().lower()
-    default_forge = (
-        _normalize_real_forge_kind(top_forge, field_desc="config.forge")
-        if top_forge not in ("", "auto")
-        else infer_config_forge(existing) or (origin_remote.forge if origin_remote else None)
-    )
-    if default_forge is None:
-        repos_config = _repo_config_map(existing)
-        unbound = [
-            name for name in _repo_names(existing)
-            if name != repo and not repos_config.get(name, {}).get("forge")
-        ]
-        if unbound:
-            raise ValidationError(f"既有仓库平台未知，请先为既有仓库显式配置 forge（{', '.join(unbound)}）")
-        default_forge = forge
-    origin_host, origin_scheme = origin_target_defaults(existing, default_forge, origin_remote)
-    targets = resolve_repo_targets(
-        existing, default_forge=default_forge, default_host=origin_host, default_scheme=origin_scheme,
-    )
-    main_target = next(iter(targets.values()), None)
-    prior = bind_repo_owners(targets, configured_main_owner(existing, main_target))
-    requested = tuple(dict.fromkeys((repo, *extra_repos)))
-    for name in requested:
-        target = prior.get(name)
-        if target and (target.forge != forge or _normalize_host_key(target.host) != _normalize_host_key(host)):
-            raise ValidationError(
-                f"仓库 {name!r} 已在配置中绑定到 {target.forge} ({target.host})，"
-                f"拒绝跨平台/跨主机覆盖为 {forge} ({host})"
-            )
-
-    merged = dict(existing)
-    if not top_forge:
-        merged["forge"] = default_forge if prior else forge
-    if not str(merged.get("host") or "").strip():
-        merged["host"] = main_target.host if main_target else host
-    merged["repos"] = list(dict.fromkeys([*prior, *requested]))
-    if explicit_owner and (not prior or merged["repos"] == [repo]):
-        merged["owner"] = explicit_owner
-
-    repos_cfg = {}
-    for name, target in prior.items():
-        entry = dict(target.repo_config, forge=target.forge, host=target.host, scheme=target.scheme)
-        if target.owner:
-            entry["owner"] = target.owner
-        repos_cfg[name] = entry
-
-    if top_forge == "auto":
-        merged_forge = main_target.forge if main_target else forge
-    else:
-        merged_forge = default_forge if prior or top_forge else forge
-    top_scheme = str(merged.get("scheme") or "").strip().lower()
-    for name in requested:
-        if name != repo and name in prior:
-            continue
-        entry = repos_cfg.setdefault(name, {"forge": forge, "host": host})
-        if scheme == "http" or (merged_forge == forge and top_scheme == "http"):
-            entry["scheme"] = scheme
-        else:
-            entry.pop("scheme", None)
-        if explicit_owner:
-            entry["owner"] = explicit_owner
-        entry["allow_no_ci"] = allow_no_ci if name == repo else False
-        if name == repo and repo_root:
-            entry["local_path"] = repo_root
-    merged["repos_config"] = repos_cfg
-
-    merged_targets = resolve_repo_targets(merged, default_forge=merged_forge)
-    after = bind_repo_owners(merged_targets, configured_main_owner(merged, next(iter(merged_targets.values()))))
-    for name, target in prior.items():
-        expected = (
-            target.forge, target.host, scheme if name == repo else target.scheme,
-            (explicit_owner or target.owner) if name == repo else target.owner,
-        )
-        actual = after[name]
-        if (actual.forge, actual.host, actual.scheme, actual.owner) != expected:
-            raise ValidationError(f"接入将改变仓库 {name!r} 的既有绑定，请先明确配置该仓库的 owner")
-    return merged
-
-
 def _parse_yes_no(raw: str, *, default: bool) -> bool:
     val = raw.strip().lower()
     if not val:
@@ -313,9 +219,11 @@ def _prompt_three_questions(
     extra_repos: Sequence[str],
     allow_no_ci: str | None,
     verify_cmd: str | None,
+    known_allow_no_ci: bool | None = None,
+    known_verify_cmd: str | None = None,
     input_fn: Callable[[str], str],
     out_stream: Any,
-) -> tuple[str, list[str], bool, str]:
+) -> tuple[str, list[str], bool, bool, str]:
     resolved_mode = mode
     resolved_extras = [r.strip() for r in extra_repos if r.strip()]
     if resolved_mode is None:
@@ -334,18 +242,26 @@ def _prompt_three_questions(
         print(f"2/3 {ci_note}。", file=out_stream)
         if scan["has_ci"]:
             resolved_allow_no_ci = False
+            allow_explicit = False
         else:
-            ans2 = input_fn("    无 CI 仓库是否明确开启 allow_no_ci: true？（仅无分支保护时生效）[y/N]: ")
-            resolved_allow_no_ci = _parse_yes_no(ans2, default=False)
+            default_allow = bool(known_allow_no_ci) if known_allow_no_ci is not None else False
+            prompt_hint = "[Y/n]" if default_allow else "[y/N]"
+            ans2 = input_fn(f"    无 CI 仓库是否明确开启 allow_no_ci: true？（仅无分支保护时生效）{prompt_hint}: ")
+            resolved_allow_no_ci = _parse_yes_no(ans2, default=default_allow)
+            allow_explicit = True
     else:
         resolved_allow_no_ci = _parse_yes_no(allow_no_ci, default=False)
+        allow_explicit = True
 
     if verify_cmd is None:
-        resolved_verify = input_fn("3/3 本地验证命令是什么？（例如 uv run pytest 或 npm test，留空跳过写入）: ").strip()
+        if known_verify_cmd:
+            resolved_verify = input_fn(f"3/3 本地验证命令是什么？（回车沿用：{known_verify_cmd}）: ").strip()
+        else:
+            resolved_verify = input_fn("3/3 本地验证命令是什么？（例如 uv run pytest 或 npm test，留空跳过写入）: ").strip()
     else:
         resolved_verify = verify_cmd.strip()
 
-    return resolved_mode, resolved_extras, resolved_allow_no_ci, resolved_verify
+    return resolved_mode, resolved_extras, resolved_allow_no_ci, allow_explicit, resolved_verify
 
 
 def _partial_failure_payload(
@@ -445,27 +361,54 @@ def run_init(
     if will_write_repo and repo_slug:
         validate_repo_slug(forge_kind, repo_slug)
 
-    resolved_mode = mode or "single"
     resolved_extras = [r.strip() for r in extra_repos if r.strip()]
-    resolved_allow_no_ci = _parse_yes_no(allow_no_ci, default=False) if allow_no_ci is not None else False
+    if mode == "single" and resolved_extras:
+        raise ValidationError("`--extra-repo` 需要 `--mode multi`，不能与 `--mode single` 同时使用")
+    resolved_mode = mode if mode is not None else ("multi" if resolved_extras else "single")
+
+    repo_root_str = scan["repo_root"] if (scan and scan["is_git_repo"]) else None
+    known_verify_cmd = (
+        read_verify_hint(Path(repo_root_str) / ".xxn-loop" / "hints.md")
+        if (not env_only and repo_root_str is not None)
+        else None
+    )
+    existing_cfg = _load_existing_config(target_cfg_path)
+    initial_status = (
+        classify_repo_registration(
+            repo_slug,
+            repo_dir=repo_root_str,
+            registered_repos=_repo_names(existing_cfg),
+            repos_config=_repo_config_map(existing_cfg),
+        )
+        if (will_write_repo and repo_slug is not None)
+        else "not_applicable"
+    )
+    initial_known = extract_known_repo_state(
+        existing_cfg, repo=repo_slug, status=initial_status, known_verify_cmd=known_verify_cmd
+    )
+
+    allow_no_ci_opt: bool | None = _parse_yes_no(allow_no_ci, default=False) if allow_no_ci is not None else None
+    allow_no_ci_explicit = allow_no_ci is not None
     resolved_verify = verify_cmd.strip() if verify_cmd is not None else ""
 
     if not env_only and scan is not None and scan["is_git_repo"] and repo_slug:
-        all_answered = mode is not None and allow_no_ci is not None and verify_cmd is not None
+        all_answered = (mode is not None or bool(resolved_extras)) and allow_no_ci is not None and verify_cmd is not None
         if is_tty and not dry_run and not (confirm and all_answered):
-            resolved_mode, resolved_extras, resolved_allow_no_ci, resolved_verify = _prompt_three_questions(
+            resolved_mode, resolved_extras, allow_no_ci_opt, allow_no_ci_explicit, resolved_verify = _prompt_three_questions(
                 scan,
-                mode=mode,
-                extra_repos=extra_repos,
+                mode=(resolved_mode if (mode is not None or resolved_extras) else None),
+                extra_repos=resolved_extras,
                 allow_no_ci=allow_no_ci,
                 verify_cmd=verify_cmd,
+                known_allow_no_ci=initial_known["allow_no_ci"],
+                known_verify_cmd=known_verify_cmd,
                 input_fn=input_fn,
                 out_stream=stream,
             )
             if not confirm:
                 print(
                     f"即将接入仓库 {repo_slug}（模式={resolved_mode}, forge={forge_kind}, host={host_name}, "
-                    f"allow_no_ci={resolved_allow_no_ci}, 目标配置={target_cfg_path}）",
+                    f"allow_no_ci={allow_no_ci_opt}, 目标配置={target_cfg_path}）",
                     file=stream,
                 )
                 confirm = _parse_yes_no(input_fn("确认写入以上配置？[y/N]: "), default=False)
@@ -473,6 +416,11 @@ def run_init(
     for extra in resolved_extras:
         validate_repo_slug(forge_kind, extra)
 
+    effective_allow_no_ci = (
+        allow_no_ci_opt
+        if allow_no_ci_opt is not None
+        else (initial_known["allow_no_ci"] if initial_known["allow_no_ci"] is not None else False)
+    )
     hints_target = (
         (Path(scan["repo_root"]) / ".xxn-loop" / "hints.md")
         if (will_write_repo and scan and scan["is_git_repo"] and resolved_verify)
@@ -490,13 +438,57 @@ def run_init(
             host=host_name,
             scheme=scheme,
             explicit_owner=explicit_owner,
-            allow_no_ci=resolved_allow_no_ci,
-            repo_root=scan["repo_root"] if (scan and scan["is_git_repo"]) else None,
+            allow_no_ci=allow_no_ci_opt,
+            allow_no_ci_explicit=allow_no_ci_explicit,
+            repo_root=repo_root_str,
             origin_remote=origin_remote,
         )
 
+    def _build_onboarding_meta(
+        current_cfg: Mapping[str, Any], planned_cfg: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        if env_only or not will_write_repo or repo_slug is None or planned_cfg is None:
+            return {
+                "registration": None,
+                "known": {"verify_cmd": known_verify_cmd, "allow_no_ci": None, "extra_repos": []},
+                "needs_answers": [],
+                "confirm_argv": build_confirm_argv(
+                    env_only=env_only, will_write_repo=False, needs_answers=[],
+                    repo_dir=str(target_repo_dir), status="not_applicable", repos_before=[],
+                    repo_override=repo_override, forge_override=forge_override,
+                    host_override=host_override, owner_override=explicit_owner,
+                    mode=mode, resolved_mode=resolved_mode, resolved_extras=resolved_extras,
+                    allow_no_ci_arg=allow_no_ci, effective_allow_no_ci=effective_allow_no_ci,
+                    verify_cmd_arg=verify_cmd, resolved_verify=resolved_verify,
+                    known={"verify_cmd": known_verify_cmd, "allow_no_ci": None, "extra_repos": []},
+                ),
+            }
+        reg = compute_registration_summary(
+            current_cfg, planned_cfg, repo=repo_slug, repo_root=repo_root_str,
+            known_verify_cmd=known_verify_cmd, hints_verify_cmd=(resolved_verify if hints_target else None),
+        )
+        known_now = extract_known_repo_state(
+            current_cfg, repo=repo_slug, status=reg["status"], known_verify_cmd=known_verify_cmd
+        )
+        needs = compute_needs_answers(
+            will_write_repo=True, status=reg["status"], has_ci=bool(scan and scan.get("has_ci")),
+            mode=mode, extra_repos=resolved_extras, allow_no_ci=allow_no_ci, verify_cmd=verify_cmd,
+            known=known_now,
+        )
+        confirm_cmd = build_confirm_argv(
+            env_only=False, will_write_repo=True, needs_answers=needs,
+            repo_dir=(repo_root_str or str(target_repo_dir)), status=reg["status"],
+            repos_before=reg["repos_before"], repo_override=repo_override,
+            forge_override=forge_override, host_override=host_override, owner_override=explicit_owner,
+            mode=mode, resolved_mode=resolved_mode, resolved_extras=resolved_extras,
+            allow_no_ci_arg=allow_no_ci, effective_allow_no_ci=effective_allow_no_ci,
+            verify_cmd_arg=verify_cmd, resolved_verify=resolved_verify, known=known_now,
+        )
+        return {"registration": reg, "known": known_now, "needs_answers": needs, "confirm_argv": confirm_cmd}
+
     if dry_run:
-        preview_cfg = _build_planned(_load_existing_config(target_cfg_path))
+        preview_cfg = _build_planned(existing_cfg)
+        meta = _build_onboarding_meta(existing_cfg, preview_cfg)
         doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
         return 0, {
             "ok": True,
@@ -508,18 +500,20 @@ def run_init(
             "answers": {
                 "mode": resolved_mode,
                 "extra_repos": resolved_extras if resolved_mode == "multi" else [],
-                "allow_no_ci": resolved_allow_no_ci,
+                "allow_no_ci": effective_allow_no_ci,
                 "verify_cmd": resolved_verify,
             },
             "planned_config": preview_cfg,
             "hints_target": str(hints_target) if hints_target else None,
+            **meta,
             "doctor_ok": doc_rc == 0,
             "doctor": doc_report,
             "wrote_files": [],
         }
 
     if not confirm:
-        preview_cfg = _build_planned(_load_existing_config(target_cfg_path))
+        preview_cfg = _build_planned(existing_cfg)
+        meta = _build_onboarding_meta(existing_cfg, preview_cfg)
         doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
         return 1, {
             "ok": False,
@@ -532,17 +526,18 @@ def run_init(
             "answers": {
                 "mode": resolved_mode,
                 "extra_repos": resolved_extras if resolved_mode == "multi" else [],
-                "allow_no_ci": resolved_allow_no_ci,
+                "allow_no_ci": effective_allow_no_ci,
                 "verify_cmd": resolved_verify,
             },
             "planned_config": preview_cfg,
+            **meta,
             "doctor_ok": doc_rc == 0,
             "wrote_files": [],
         }
 
     check_write_host_yaml_permission(cwd=os.getcwd())
-    if will_write_repo:
-        _build_planned(_load_existing_config(target_cfg_path))
+    preflight_planned = _build_planned(existing_cfg) if will_write_repo else None
+    preflight_meta = _build_onboarding_meta(existing_cfg, preflight_planned)
 
     if hints_target is not None:
         dot_loop_dir = hints_target.parent
@@ -567,6 +562,7 @@ def run_init(
             "loop_home": str(home_path),
             "config_path": str(target_cfg_path),
             "scan": scan,
+            **preflight_meta,
             "doctor_ok": False,
             "doctor": pre_doc_report,
             "wrote_files": [],
@@ -575,10 +571,12 @@ def run_init(
     wrote_files: list[str] = []
     lock_path = target_cfg_path.parent / f".{target_cfg_path.name}.lock"
     planned_config: dict[str, Any] | None = None
+    locked_before_cfg: Mapping[str, Any] = existing_cfg
     try:
         if will_write_repo:
             with file_lock(lock_path, timeout_seconds=10.0):
                 fresh_cfg = _load_existing_config(target_cfg_path)
+                locked_before_cfg = fresh_cfg
                 planned_config = _build_planned(fresh_cfg)
                 if planned_config is not None:
                     rendered_json = json.dumps(planned_config, ensure_ascii=False, indent=2) + "\n"
@@ -649,6 +647,12 @@ def run_init(
             "wrote_files": [],
         }
 
+    final_meta = _build_onboarding_meta(locked_before_cfg, planned_config)
+    final_allow_no_ci = (
+        (planned_config.get("repos_config") or {}).get(repo_slug, {}).get("allow_no_ci", effective_allow_no_ci)
+        if (planned_config is not None and repo_slug is not None)
+        else effective_allow_no_ci
+    )
     return 0, {
         "ok": True,
         "dry_run": False,
@@ -659,11 +663,12 @@ def run_init(
         "answers": {
             "mode": resolved_mode,
             "extra_repos": resolved_extras if resolved_mode == "multi" else [],
-            "allow_no_ci": resolved_allow_no_ci,
+            "allow_no_ci": final_allow_no_ci,
             "verify_cmd": resolved_verify,
         },
         "planned_config": planned_config,
         "hints_target": str(hints_target) if hints_target else None,
+        **final_meta,
         "doctor_ok": True,
         "doctor": doc_report,
         "wrote_files": wrote_files,
@@ -686,15 +691,49 @@ def _format_init_text(payload: Mapping[str, Any]) -> str:
         lines.append(
             f"仓库扫描：{scan.get('repo') or '(未识别 origin)'} | 默认分支={scan.get('default_branch')} | CI={ci_desc}"
         )
+    reg = payload.get("registration")
+    if isinstance(reg, Mapping):
+        st = str(reg.get("status") or "")
+        st_cn = REGISTRATION_LABELS.get(st, st)
+        if reg.get("noop"):
+            lines.append(f"登记状态：{st_cn}（本次无变化）")
+        else:
+            changes = list(reg.get("changes") or [])
+            lines.append(f"登记状态：{st_cn}（变更 {len(changes)} 项）")
+            lines.extend(f"  - {item}" for item in changes)
     ans = payload.get("answers") or {}
+    known = payload.get("known") or {}
+    verify_disp = ans.get("verify_cmd") or known.get("verify_cmd") or "(未设置)"
     lines.append(
-        f"接入确认：mode={ans.get('mode')} | allow_no_ci={ans.get('allow_no_ci')} | verify_cmd={ans.get('verify_cmd') or '(未设置)'}"
+        f"接入确认：mode={ans.get('mode')} | allow_no_ci={ans.get('allow_no_ci')} | verify_cmd={verify_disp}"
     )
+    needs = list(payload.get("needs_answers") or [])
+    if needs and payload.get("dry_run"):
+        lines.append("还需回答：" + "；".join(_ANSWER_LABELS.get(k, k) for k in needs))
     if payload.get("error"):
         lines.append(f"提示：{payload['error']}")
     wrote = payload.get("wrote_files") or []
     lines.append(f"本次写入：{', '.join(wrote) if wrote else '无（已最新或只读预览）'}")
     lines.append(f"环境体检（loop doctor）：{'通过' if payload.get('doctor_ok') else '存在异常'}")
+
+    confirm_argv = payload.get("confirm_argv")
+    if not payload.get("doctor_ok"):
+        lines.append("下一步：loop doctor --format text")
+    elif payload.get("dry_run"):
+        if needs:
+            lines.append("下一步：补齐上方待答项后重新运行 loop init --dry-run 预览")
+        elif isinstance(reg, Mapping) and reg.get("noop"):
+            lines.append("下一步：直接用一句话说需求；不确定时运行 loop help")
+        elif isinstance(confirm_argv, list) and confirm_argv:
+            lines.append(f"下一步：确认无误后运行：{format_argv_for_platform(confirm_argv)}（会写入本机配置）")
+        else:
+            lines.append("下一步：直接用一句话说需求；不确定时运行 loop help")
+    elif payload.get("ok"):
+        lines.append("下一步：直接用一句话说需求；不确定时运行 loop help")
+    elif isinstance(confirm_argv, list) and confirm_argv:
+        lines.append(f"下一步：确认无误后运行：{format_argv_for_platform(confirm_argv)}（会写入本机配置）")
+    else:
+        lines.append("下一步：先运行 loop init --dry-run 预览并补齐待答项")
     return "\n".join(lines)
 
 

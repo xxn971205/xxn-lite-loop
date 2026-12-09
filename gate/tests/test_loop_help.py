@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.forge import ForgeAuthError, ForgeNetworkError, ForgeRateLimitError  # noqa: E402
 from xxn_lite_loop.loop_help import HELP_GUARDRAIL, HELP_SCHEMA_VERSION, probe_origin_remote  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
-from xxn_lite_loop.skills_catalog import ALL_BUNDLED_SKILLS, SKILLS_REPO_DIR, check_no_host_or_model_binding  # noqa: E402
+from xxn_lite_loop.skills_catalog import ALL_BUNDLED_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO_DIR, check_no_host_or_model_binding  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 
 _INTERNAL_CODE_LEAK_RE = re.compile(
@@ -674,6 +675,191 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertEqual(eff["review_limit"], 9)
             self.assertTrue(eff["prod_verify"])
             self.assertEqual(Path(p_def["config_summary"]["repo_dir"]).resolve(), repo_b.resolve())
+
+    def test_pr_b_onboarding_states_text_cards_next_steps_and_epilog(self) -> None:
+        parser = loop_mod.build_parser()
+        self.assertIn("首次使用或不知道下一步：运行 loop help（只读向导）", parser.format_help())
+
+        def _assert_next_steps_parseable(payload: dict[str, Any], redact_root: Path) -> None:
+            steps = payload.get("next_steps")
+            self.assertIsInstance(steps, list)
+            self.assertTrue(steps)
+            for step in steps:
+                tokens = shlex.split(step["cmd"])
+                self.assertEqual(tokens[0], "loop")
+                parser.parse_args(tokens[1:])
+                self.assertIsInstance(step["writes"], bool)
+                self.assertIsNone(_INTERNAL_CODE_LEAK_RE.search(step["why"]))
+                scrubbed = step["why"].replace(str(redact_root), "<TMP>")
+                self.assertEqual(check_no_host_or_model_binding(scrubbed), [])
+
+        def _init_git(repo_dir: Path, remote_url: str) -> None:
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), capture_output=True, check=True)
+            subprocess.run(["git", "remote", "add", "origin", remote_url], cwd=str(repo_dir), capture_output=True, check=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            env = {"XXN_LOOP_HOME": str(home)}
+
+            # 1. Cold start -> bootstrap_machine, zero writes, text has status line + single 下一步 block
+            rc1, out1, err1 = _run_loop_cli(["help", "--json"], cwd=empty_dir, env_overrides=env)
+            self.assertEqual(rc1, 0, err1)
+            p1 = json.loads(out1)
+            self.assertEqual(p1["schema_version"], 1)
+            self.assertEqual(p1["onboarding_state"], "machine_cold")
+            self.assertEqual(p1["work_state"], "unknown")
+            self.assertEqual(p1["entry_mode"], "bootstrap_machine")
+            self.assertEqual(p1["pending_setup"], [])
+            self.assertIs(p1["doctor_summary"]["host_profiled"], False)
+            self.assertEqual(p1["onboarding"]["repo"]["registration"], "not_applicable")
+            self.assertIsNone(p1["onboarding"]["repo"]["slug"])
+            self.assertIsNone(p1["onboarding"]["repo"]["in_git_repo"])
+            _assert_next_steps_parseable(p1, root)
+            _assert_no_internal_leaks_or_host_bindings(self, p1, root)
+            self.assertFalse(home.exists())
+
+            rc1_t, out1_t, err1_t = _run_loop_cli(["help"], cwd=empty_dir, env_overrides=env)
+            self.assertEqual(rc1_t, 0, err1_t)
+            lines1 = out1_t.splitlines()
+            self.assertTrue(lines1[1].startswith("当前状态：本机未就绪 ｜ 未读取 ｜ 入口：本机初始化"))
+            self.assertEqual(sum(1 for ln in lines1 if ln.startswith("下一步：")), 1)
+            self.assertIn("（会写入 host.yaml）", out1_t)
+            self.assertLess(out1_t.index("下一步："), out1_t.index(HELP_GUARDRAIL))
+
+            # 6. Skill-only -> onboarding_state=None, entry_mode=None, work_state="unknown"
+            rc_sk, out_sk, err_sk = _run_loop_cli(["help", "--skill", "how", "--json"], cwd=empty_dir, env_overrides=env)
+            self.assertEqual(rc_sk, 0, err_sk)
+            p_sk = json.loads(out_sk)
+            self.assertIsNone(p_sk["onboarding_state"])
+            self.assertIsNone(p_sk["entry_mode"])
+            self.assertEqual(p_sk["work_state"], "unknown")
+            _assert_next_steps_parseable(p_sk, root)
+
+            # Profile host.yaml via doctor --write-host-yaml
+            rc_doc, _, err_doc = _run_loop_cli(["doctor", "--write-host-yaml"], cwd=empty_dir, env_overrides=env)
+            self.assertEqual(rc_doc, 0, err_doc)
+
+            # 2. Profiled + unregistered git repo + 0 issues (local .fake-forge.json, explicit_target=False) -> topic=setup, onboard_repo
+            repo_unreg = root / "repo-unreg"
+            _init_git(repo_unreg, "https://github.com/acme/unreg.git")
+            FakeForge(repo_unreg / ".fake-forge.json").save()
+            (repo_unreg / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["acme/unreg"]}), encoding="utf-8",
+            )
+            rc2, out2, err2 = _run_loop_cli(["help", "--json"], cwd=repo_unreg, env_overrides=env)
+            self.assertEqual(rc2, 0, err2)
+            p2 = json.loads(out2)
+            self.assertEqual(p2["topic"], "setup")
+            self.assertEqual(p2["onboarding_state"], "repo_unregistered")
+            self.assertEqual(p2["work_state"], "idle")
+            self.assertEqual(p2["entry_mode"], "onboard_repo")
+            self.assertIs(p2["doctor_summary"]["host_profiled"], True)
+            self.assertEqual(p2["onboarding"]["repo"]["registration"], "unregistered")
+            self.assertIn("acme/unreg", p2["plain_summary"])
+            _assert_next_steps_parseable(p2, root)
+            _assert_no_internal_leaks_or_host_bindings(self, p2, root)
+
+            # 3. Unregistered repo with team hints.md (verify block) -> repo_half_configured + known_verify_cmd
+            hints_file = repo_unreg / ".xxn-loop" / "hints.md"
+            hints_file.parent.mkdir(parents=True)
+            hints_file.write_text(
+                "# 仓库提示词\n\n<!-- loop-init:verify-begin -->\n- 本地验证命令：`uv run pytest`\n<!-- loop-init:verify-end -->\n",
+                encoding="utf-8",
+            )
+            rc3, out3, err3 = _run_loop_cli(["help", "--json"], cwd=repo_unreg, env_overrides=env)
+            self.assertEqual(rc3, 0, err3)
+            p3 = json.loads(out3)
+            self.assertEqual(p3["onboarding_state"], "repo_half_configured")
+            self.assertEqual(p3["entry_mode"], "onboard_repo")
+            self.assertTrue(p3["onboarding"]["repo"]["team_hints"])
+            self.assertEqual(p3["onboarding"]["repo"]["known_verify_cmd"], "uv run pytest")
+            self.assertIn("uv run pytest", p3["plain_summary"])
+            _assert_next_steps_parseable(p3, root)
+
+            # 4. Registered in loop_home/.loop-config.json with different local_path -> unbound -> repo_half_configured
+            other_clone = root / "elsewhere"
+            other_clone.mkdir()
+            (home / ".loop-config.json").write_text(
+                json.dumps(
+                    {
+                        "forge": "auto",
+                        "owner": "alice",
+                        "repos": ["acme/unreg"],
+                        "repos_config": {"acme/unreg": {"forge": "github", "host": "github.com", "local_path": str(other_clone)}},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            rc4, out4, err4 = _run_loop_cli(["help", "--json"], cwd=repo_unreg, env_overrides=env)
+            self.assertEqual(rc4, 0, err4)
+            p4 = json.loads(out4)
+            self.assertEqual(p4["onboarding"]["repo"]["registration"], "unbound")
+            self.assertEqual(p4["onboarding_state"], "repo_half_configured")
+            self.assertEqual(p4["entry_mode"], "onboard_repo")
+            self.assertIn("本地路径不是当前目录", p4["plain_summary"])
+            _assert_next_steps_parseable(p4, root)
+
+            # 5. Zero-config (unprofiled, 0 repos) with waiting_user issue + retired override -> attend_work + pending_setup
+            cold_home = root / "cold-wait-home"
+            retired_name = next(iter(RETIRED_SKILL_NAMES))
+            (cold_home / "skills" / retired_name).mkdir(parents=True)
+            wait_repo = root / "wait-repo"
+            _init_git(wait_repo, "https://github.com/acme/wait.git")
+            ff_wait = FakeForge(wait_repo / ".fake-forge.json")
+            iss = ff_wait.create_issue("acme/wait", "等用户确认需求", "正文", "alice", labels=["loop"])
+            ref = iss["ref"]
+            _seed_record(ff_wait, ref, "alice", {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:00:00+08:00", "owner": "alice", "source": "用户", "repos": ["acme/wait"],
+                "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            })
+            _seed_record(ff_wait, ref, "alice", {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "定型",
+                "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
+                "gates": {"进入需求规划": "确认"},
+            })
+            _seed_record(ff_wait, ref, "alice", {
+                "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T10:02:00+08:00", "state": "on",
+            })
+            _seed_record(ff_wait, ref, "alice", {
+                "v": 1, "kind": "ask", "key": "ask:入口:1:p1:r1", "by": "调度", "stage": "1", "refs": [],
+                "at": "2026-12-01T10:03:00+08:00", "topic": "确认范围", "options": ["通过", "拒绝"],
+            })
+            (wait_repo / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["acme/wait"]}), encoding="utf-8",
+            )
+            rc5, out5, err5 = _run_loop_cli(
+                ["help", "--json"], cwd=wait_repo, env_overrides={"XXN_LOOP_HOME": str(cold_home)},
+            )
+            self.assertEqual(rc5, 0, err5)
+            p5 = json.loads(out5)
+            self.assertEqual(p5["onboarding_state"], "machine_cold")
+            self.assertEqual(p5["work_state"], "waiting_user")
+            self.assertEqual(p5["entry_mode"], "attend_work")
+            self.assertEqual(p5["pending_setup"], ["bootstrap_machine", "rename_skill_override"])
+            self.assertEqual(len(p5["onboarding"]["machine"]["retired_skill_overrides"]), 1)
+            _assert_next_steps_parseable(p5, root)
+            _assert_no_internal_leaks_or_host_bindings(self, p5, root)
+
+            # 7. rc=1 auth error & rc=3 network error emit single 下一步 line on stderr
+            for exc_obj, exp_rc, exp_snippet in (
+                (ForgeAuthError("401 unauthorized"), 1, "gh auth status"),
+                (ForgeNetworkError("timeout"), 3, "稍后重试"),
+            ):
+                with mock.patch("xxn_lite_loop.loop_help.build_cli_runtime", side_effect=exc_obj):
+                    rc_e, _, err_e = _run_loop_cli(["--forge", "github", "help"], cwd=empty_dir, env_overrides=env)
+                self.assertEqual(rc_e, exp_rc)
+                self.assertIn("ERROR:", err_e)
+                self.assertIn("下一步：", err_e)
+                self.assertIn(exp_snippet, err_e)
+                self.assertEqual(check_no_host_or_model_binding(err_e), [])
 
 
 if __name__ == "__main__":

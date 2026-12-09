@@ -32,7 +32,12 @@ class _TrackExplicitAction(argparse.Action):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="loop", description="xxn-lite-loop CLI", allow_abbrev=False)
+    p = argparse.ArgumentParser(
+        prog="loop",
+        description="xxn-lite-loop CLI",
+        epilog="首次使用或不知道下一步：运行 loop help（只读向导）",
+        allow_abbrev=False,
+    )
     p.set_defaults(_store_explicit=False, _config_explicit=False)
     p.add_argument(
         "--forge",
