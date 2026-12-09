@@ -59,7 +59,7 @@ jobs:
       - name: Install uv-managed Python
         run: uv python install
 
-      - name: Build 3.0.0 wheel
+      - name: Build 3.1.0 wheel
         run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"
 
       - name: Stage cleanroom bundle outside source tree (POSIX)
@@ -70,7 +70,7 @@ jobs:
           STAGE="${RUNNER_TEMP}/cleanroom-bundle"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/src/xxn_lite_loop"
-          cp "${RUNNER_TEMP}"/dist-wheel/xxn_lite_loop-3.0.0-*.whl "$STAGE/"
+          cp "${RUNNER_TEMP}"/dist-wheel/xxn_lite_loop-3.1.0-*.whl "$STAGE/"
           cp install.sh SKILL.md README.md "$STAGE/"
           cp gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md "$STAGE/"
           cp -R src/xxn_lite_loop/skills "$STAGE/src/xxn_lite_loop/skills"
@@ -83,7 +83,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "src\xxn_lite_loop") | Out-Null
-          Copy-Item (Join-Path $env:RUNNER_TEMP "dist-wheel\xxn_lite_loop-3.0.0-*.whl") $stage
+          Copy-Item (Join-Path $env:RUNNER_TEMP "dist-wheel\xxn_lite_loop-3.1.0-*.whl") $stage
           Copy-Item install.ps1, SKILL.md, README.md $stage
           Copy-Item "gate\tests\fixtures\legacy_loop_help_v3_0_0_SKILL.md" $stage
           Copy-Item -Recurse "src\xxn_lite_loop\skills" (Join-Path $stage "src\xxn_lite_loop\skills")
@@ -101,7 +101,7 @@ jobs:
           TOOL_BIN="${CLEAN_ROOT}/uv-bin"
           DEMO_REPO="${CLEAN_ROOT}/demo-repo"
           BUNDLE="${RUNNER_TEMP}/cleanroom-bundle"
-          WHEEL_PATH="$(ls "${BUNDLE}"/xxn_lite_loop-3.0.0-*.whl)"
+          WHEEL_PATH="$(ls "${BUNDLE}"/xxn_lite_loop-3.1.0-*.whl)"
 
           rm -rf "$CLEAN_ROOT"
           mkdir -p "$BLOCK_BIN" "$FAKE_HOME/.claude" "$DEMO_REPO"
@@ -189,7 +189,7 @@ jobs:
           $toolBin = Join-Path $cleanRoot "uv-bin"
           $demoRepo = Join-Path $cleanRoot "demo-repo"
           $bundle = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
-          $wheelPath = (Get-ChildItem -Path $bundle -Filter "xxn_lite_loop-3.0.0-*.whl" | Select-Object -First 1).FullName
+          $wheelPath = (Get-ChildItem -Path $bundle -Filter "xxn_lite_loop-3.1.0-*.whl" | Select-Object -First 1).FullName
 
           if (Test-Path $cleanRoot) { Remove-Item -Recurse -Force $cleanRoot }
           New-Item -ItemType Directory -Force -Path $blockBin, (Join-Path $fakeHome ".claude"), $demoRepo | Out-Null

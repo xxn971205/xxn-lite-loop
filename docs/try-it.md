@@ -1,4 +1,4 @@
-# 上手指南：Day-0 / Day-1 / Day-N (v3.0.0)
+# 上手指南：Day-0 / Day-1 / Day-N (v3.1.0)
 
 本指南按实际使用阶段分为三部分：Day-0 本机安装与初始化、Day-1 仓库首次接入与多仓绑定、Day-N 日常推进与只读向导。全程支持零个人配置开箱使用。
 
@@ -27,7 +27,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 **隔离试跑与影响范围说明**：
 
 - `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、`host.yaml` 与运行状态），**不会**隔离 `install.sh` / `install.ps1` 的全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
-- **不触碰日常配置与全局安装目录的隔离试跑（推荐）**：不运行全局安装脚本，在临时克隆目录内将 `XXN_LOOP_HOME` 指向 `<临时目录>` 并通过 `uv run loop ...` 试跑。`uv run` 会在该临时克隆目录内创建 `.venv/` 并使用本机 `uv` 缓存，试跑结束后直接删除该临时克隆目录与 `<临时目录>` 即可清理干净：
+- **不触碰日常配置与全局安装目录的隔离试跑（推荐）**：不运行全局安装脚本，在临时克隆目录内将 `XXN_LOOP_HOME` 指向 `<临时目录>` 并通过 `uv run loop ...` 试跑。`uv run` 会在该临时克隆目录内创建 `.venv/` 并使用本机 `uv` 缓存，试跑结束后直接删除该临时克隆目录与 `<临时目录>` 即可清掉试跑目录（本机 `uv` 缓存会照常保留）：
 
 ```bash
 # macOS / Linux
