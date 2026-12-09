@@ -7,6 +7,18 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 你说需求、拍板范围与确认点；`loop` 脚本负责状态折算、守门拦截、双向对账与原子合入；角色会话在独立工作目录中完成设计、开发、审稿、验证、跟进与复盘。GitHub 或 GitLab 上的需求单正文与结构化评论是唯一事实来源。
 
+## 启动协议（每次在仓库里启动先做这一步）
+
+1. 运行只读命令 `loop help --json`（多仓时可加 `--repo-dir <仓库路径>`）。
+   - 提示找不到 `loop` 命令：按同目录 `README.md` 的“让 Agent 帮你装”完成安装后再继续。
+   - 退出码非 0：把错误原文和其中的“下一步”转告用户，不猜测状态；需要接入仓库时可改跑 `loop init --dry-run --json`，它不读平台。
+2. 按返回的 `entry_mode` 分支：
+   - `bootstrap_machine`：按 `README.md`“让 Agent 帮你装”的第 3 到 7 步完成本机初始化。
+   - `onboard_repo`：运行 `loop init --dry-run --json`；只问 `needs_answers` 里列出的问题；带上答案再预览一次，把 `registration` 的变化讲给用户，用户确认后执行 `confirm_argv`。
+   - `attend_work`：先按 `recommendations` 处理等用户拍板或卡住的需求；用户本轮另提新需求时，先用一句话说明待办，再承接新需求。
+   - `fast_lane`：用户已经给出一句话需求，直接承接，不复述状态、不走向导；用户没给需求，只展示一次 `plain_summary` 和第一条搭档话术。
+3. `pending_setup` 不为空时，在本轮回复末尾提醒一次，不阻塞当前事项。
+
 ## 三档与适用边界
 
 | 档位 | 适用场景 | 核心特征 |
@@ -21,7 +33,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 | 你想做什么 | 运行命令或入口 |
 | --- | --- |
-| 体检本机环境与平台 CLI | `loop doctor`（加 `--write-host-yaml` 记录本机体检档案） |
+| 体检本机环境与平台 CLI | `loop doctor --format text`（加 `--write-host-yaml` 记录本机体检档案） |
 | 首次初始化或引导接入新仓库 | `loop init`（先预览可用 `loop init --dry-run`，确认 3 问后写配置） |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` |
 | 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
@@ -29,7 +41,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 获取内置方法论与辅助技能路径 | `loop help --skills` / `loop help --skill <名称>` |
 | 获取本机守门 Hook 脚本路径 | `loop guard --print-hook-paths` |
 | 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell>` / `loop design-check --file <路径>` |
-| 需求复盘指标、校验与出仓脱敏 | `loop retro metrics` / `loop retro validate` / `loop retro redact` |
+| 需求复盘指标、校验与出仓脱敏 | `loop retro metrics` / `loop retro validate --file <路径>` / `loop retro redact --file <路径>` |
 
 ## 规则优先级与方法论
 
