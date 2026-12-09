@@ -2,6 +2,23 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/) 规范记录 `xxn-lite-loop` 各正式版本的主要变化，版本号遵循语义化版本（SemVer）。
 
+## [3.2.0] - 2026-12-09
+
+### 新增
+- 免克隆安装与原地升级入口 `loop-install`：将 `SKILL.md`、`README.md` 与 `CHANGELOG.md` 打入 wheel 分发包，支持 `--dry-run`、多 `--target`、`--with-helper-skills`、`--check`、`--changelog`、`--upgrade`、`--json` 与 `--version`，并保留 `install.sh` / `install.ps1` 离线兜底与旧版托管技能安全清理。
+- 发布说明查询与非阻塞更新提醒：新增 `loop --version` 与纯标准库更新检查模块；`loop-install --changelog` 联网优先读取 GitHub Releases，离线或网络异常时优雅回退随包 `CHANGELOG.md`，并支持 `--from` / `--to` 版本区间过滤；`loop help --json` 新增只读、零网络、零写入的 `update_summary` 字段，用于对比本地缓存版本与已装技能目录漂移，支持 `XXN_LOOP_NO_UPDATE_CHECK=1` 关闭联网检查。
+- 跟进定时抓取与纯命令行零开销预筛：支持通过 `follow` 开始记录的 `interval_minutes` 或路线字段 `follow_interval_minutes` 配置抓取间隔（1 至 120 分钟，默认 15 分钟，按 `follow(开始).interval_minutes > plan.follow_interval_minutes > 15` 生效）；新增 `loop follow poll`，采用 `<时间戳>:<消息ID>` 复合水位过滤机器人、系统、撤回与旧游标消息，支持 `--quiet-if-empty` 零输出短路与 `--save-empty-cursor` 缓存更新。
+- 跟进发送表达升级与轻量联调：`loop follow check-reply` 与 `loop follow send` 新增 `--scenario tech-sync` 轻量技术联调场景，支持 `--markdown`（拦截本地或远程图片链接）、`<at user_id="ou_xxx">` 真实提醒（拦截全员提醒）、`--reply-to` 与 `--reply-in-thread` 引用或话题回复，并在发送前核验目标消息归属绑定群且未撤回。
+- 受控只读看图能力 `loop follow fetch-media`：仅限跟进与搭档角色针对绑定群内已核验消息下载图片（仅支持 `--type image`，`--max-bytes` 限制 1B 至 20MiB、默认 10MiB），严格校验符号链接、硬链接计数与 5 种位图魔数白名单（PNG/JPEG/GIF/WebP/BMP，拦截 SVG/HTML/PDF/脚本），原子落盘至 `<loop_home>/cache/follow-media/` 并支持幂等命中缓存。
+
+### 变更
+- 更新 `README.md`、`SKILL.md`、`docs/try-it.md` 与 `xxn-lite-loop-help` 启动协议：以 `uv tool install` + `loop-install` 作为免克隆安装主路径，启动协议按 `update_summary` 非阻塞提示新版与技能漂移，并扩展文档防漂移测试同时校验 `loop` 与 `loop-install` 命令。
+- 扩展双平台（macOS 与 Windows）`wheel-cleanroom` 洁净舱冷装 CI，在屏蔽系统 `python` / `python3` 的环境中实测免源码树 `loop-install` 安装、离线更新日志、离线检查、漂移修复与升级预览。
+- 移除源码模块与黑盒场景的机械行数硬上限，保留 AST 零循环依赖、角色隔离、CLI 调用次数与耗时预算等结构化门禁；全量同步版本号与锁定文件至 `3.2.0`。
+
+### 修复与安全
+- 收紧命令守门矩阵：只读 `loop follow poll` 面向各角色放行，仅对跟进与搭档角色放行会写入本地水位的 `loop follow poll --save-empty-cursor` 及 `loop follow fetch-media`；全部角色下继续以 `rc=2` 拦截直接调用聊天工具的写/下载标志与资源下载子命令，并保留既有五元组预检票据与纯文本回执向后兼容。
+
 ## [3.1.0] - 2026-12-09
 
 ### 新增

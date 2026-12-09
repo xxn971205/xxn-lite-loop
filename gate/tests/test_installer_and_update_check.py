@@ -162,10 +162,16 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
 
         entries = update_check.load_bundled_changelog()
         versions = [e.version for e in entries]
+        self.assertIn("3.2.0", versions)
         self.assertIn("3.1.0", versions)
         self.assertIn("3.0.0", versions)
-        self.assertEqual(versions[0], "3.1.0")
+        self.assertEqual(versions[0], "3.2.0")
         self.assertEqual(entries[0].source, "bundled_changelog")
+        ranged_320 = update_check.filter_releases_range(entries, from_version="3.1.0", to_version="3.2.0")
+        self.assertEqual([e.version for e in ranged_320], ["3.2.0"])
+        self.assertIn("loop-install", ranged_320[0].summary_md)
+        self.assertIn("loop follow poll", ranged_320[0].summary_md)
+        self.assertIn("loop follow fetch-media", ranged_320[0].summary_md)
 
         sample = (
             "# Changelog\n\n"
@@ -481,8 +487,8 @@ class TestLoopInstallCLI(unittest.TestCase):
 
             def _mock_releases(_req: Any, timeout: float = 4.0) -> _FakeHttpResponse:
                 return _FakeHttpResponse([
-                    {"tag_name": "v3.2.0", "draft": False, "prerelease": False, "published_at": "2026-12-15T00:00:00Z", "body": "- 零克隆安装入口", "html_url": "https://example.test/v3.2.0"},
-                    {"tag_name": "v3.1.0", "draft": False, "prerelease": False, "published_at": "2026-12-09T00:00:00Z", "body": "- 新手引导", "html_url": "https://example.test/v3.1.0"},
+                    {"tag_name": "v3.3.0", "draft": False, "prerelease": False, "published_at": "2026-12-20T00:00:00Z", "body": "- 后续版本特性", "html_url": "https://example.test/v3.3.0"},
+                    {"tag_name": "v3.2.0", "draft": False, "prerelease": False, "published_at": "2026-12-09T00:00:00Z", "body": "- 零克隆安装入口与跟进升级", "html_url": "https://example.test/v3.2.0"},
                 ])
 
             # --check --no-cache writes zero cache
@@ -490,25 +496,25 @@ class TestLoopInstallCLI(unittest.TestCase):
             self.assertEqual(rc_nc, 0, err_nc)
             p_nc = json.loads(out_nc)
             self.assertTrue(p_nc["update_summary"]["update_available"])
-            self.assertEqual(p_nc["update_summary"]["latest_version"], "3.2.0")
+            self.assertEqual(p_nc["update_summary"]["latest_version"], "3.3.0")
             self.assertEqual(p_nc["update_summary"]["skill_drifts"][0]["status"], "drift")
             self.assertFalse((loop_home / update_check.UPDATE_CACHE_FILENAME).exists())
 
             # --check writes cache & prints Chinese suggestions
             rc_ck, out_ck, err_ck = _run_installer(["--check"], env=env, opener=_mock_releases)
             self.assertEqual(rc_ck, 0, err_ck)
-            self.assertIn("v3.2.0", out_ck)
+            self.assertIn("v3.3.0", out_ck)
             self.assertIn("loop-install --changelog", out_ck)
             self.assertIn("loop-install --upgrade --dry-run", out_ck)
             self.assertEqual(check_no_host_or_model_binding(out_ck, label="check text"), [])
             self.assertTrue((loop_home / update_check.UPDATE_CACHE_FILENAME).is_file())
 
-            # --changelog online shows versions > current (3.2.0)
+            # --changelog online shows versions > current (3.3.0)
             rc_cl, out_cl, err_cl = _run_installer(["--changelog", "--json"], env=env, opener=_mock_releases)
             self.assertEqual(rc_cl, 0, err_cl)
             p_cl = json.loads(out_cl)
             self.assertEqual(p_cl["source"], "remote_release")
-            self.assertEqual([r["version"] for r in p_cl["releases"]], ["3.2.0"])
+            self.assertEqual([r["version"] for r in p_cl["releases"]], ["3.3.0"])
 
             # --changelog --offline falls back to bundled CHANGELOG.md and shows current version when none newer
             rc_off, out_off, err_off = _run_installer(["--changelog", "--offline", "--json"], env=env)
@@ -849,7 +855,7 @@ class TestLoopVersionAndHelpUpdateSummary(unittest.TestCase):
             (skills_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
             loop_home.mkdir()
             cache_file = update_check.write_update_cache(
-                (update_check.ReleaseEntry("3.2.0", "2026-12-15", "- 新特性", "https://example.test/v3.2.0", "remote_release"),),
+                (update_check.ReleaseEntry("3.3.0", "2026-12-20", "- 新特性", "https://example.test/v3.3.0", "remote_release"),),
                 loop_home=loop_home,
                 env=env,
             )
@@ -862,12 +868,12 @@ class TestLoopVersionAndHelpUpdateSummary(unittest.TestCase):
             p2 = json.loads(out_j2)
             self.assertEqual(p2["schema_version"], 1)
             self.assertTrue(p2["update_summary"]["update_available"])
-            self.assertEqual(p2["update_summary"]["latest_version"], "3.2.0")
+            self.assertEqual(p2["update_summary"]["latest_version"], "3.3.0")
             self.assertEqual(p2["update_summary"]["skill_drifts"][0]["status"], "drift")
 
             rc_t2, out_t2, err_t2 = _run_loop(["help"], cwd=work, env=env)
             self.assertEqual(rc_t2, 0, err_t2)
-            self.assertIn("提示：发现新版本 v3.2.0", out_t2)
+            self.assertIn("提示：发现新版本 v3.3.0", out_t2)
             self.assertIn("主技能版本（v3.0.0）与当前命令行版本", out_t2)
             scrubbed = out_t2.replace(str(root), "<TMP>").replace(str(root.resolve()), "<TMP>")
             self.assertEqual(check_no_host_or_model_binding(scrubbed, label="loop help update notice"), [])
