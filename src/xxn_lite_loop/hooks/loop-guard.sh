@@ -9,9 +9,236 @@ TAB=$(printf '\t')
 LF='
 '
 
+HOOK_PROTOCOL="auto"
+FAIL_PROTOCOL="exit-code"
+DECISION_JSON_FALLBACK='{"decision":"deny","reason":"LOOP GUARD FAIL-CLOSED: guard execution failed; check stderr"}'
+
+find_sys_bin() {
+    _fb_name=$1
+    if [ -x "/bin/${_fb_name}" ]; then
+        printf '%s' "/bin/${_fb_name}"
+        return 0
+    fi
+    if [ -x "/usr/bin/${_fb_name}" ]; then
+        printf '%s' "/usr/bin/${_fb_name}"
+        return 0
+    fi
+    command -v "$_fb_name" 2>/dev/null || true
+}
+
+_CAT_BIN=$(find_sys_bin cat)
+_RM_BIN=$(find_sys_bin rm)
+_MKTEMP_BIN=$(find_sys_bin mktemp)
+_SLEEP_BIN=$(find_sys_bin sleep)
+_PS_BIN=$(find_sys_bin ps)
+_PGREP_BIN=$(find_sys_bin pgrep)
+_GREP_BIN=$(find_sys_bin grep)
+_DD_BIN=$(find_sys_bin dd)
+_TR_BIN=$(find_sys_bin tr)
+_WC_BIN=$(find_sys_bin wc)
+
 fail_closed() {
     printf 'LOOP GUARD FAIL-CLOSED: %s\n' "$1" >&2
-    exit 1
+    if [ "$FAIL_PROTOCOL" = "decision-json" ]; then
+        printf '%s\n' "$DECISION_JSON_FALLBACK"
+        exit 0
+    fi
+    exit 2
+}
+
+is_valid_protocol() {
+    case "$1" in
+        auto|cli|exit-code|decision-json) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_valid_timeout_seconds() {
+    _tv=$1
+    [ -n "$_tv" ] || return 1
+    case "$_tv" in
+        *[!0-9.]*) return 1 ;;
+        *.*.*) return 1 ;;
+        .|.*|*.) return 1 ;;
+        *[1-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+collect_tree_pids() {
+    _kt_root=$1
+    TREE_PIDS=""
+    [ -n "$_kt_root" ] || return 0
+    _kt_order="$_kt_root"
+    if [ -n "$_PGREP_BIN" ]; then
+        _kt_queue="$_kt_root"
+        while [ -n "$_kt_queue" ]; do
+            case "$_kt_queue" in
+                *" "*)
+                    _kt_cur=${_kt_queue%%" "*}
+                    _kt_queue=${_kt_queue#*" "}
+                    ;;
+                *)
+                    _kt_cur=$_kt_queue
+                    _kt_queue=""
+                    ;;
+            esac
+            [ -n "$_kt_cur" ] || continue
+            _kt_kids=$("$_PGREP_BIN" -P "$_kt_cur" 2>/dev/null || true)
+            while [ -n "$_kt_kids" ]; do
+                case "$_kt_kids" in
+                    *"$LF"*)
+                        _kt_c=${_kt_kids%%"$LF"*}
+                        _kt_kids=${_kt_kids#*"$LF"}
+                        ;;
+                    *)
+                        _kt_c=$_kt_kids
+                        _kt_kids=""
+                        ;;
+                esac
+                [ -n "$_kt_c" ] || continue
+                case " $_kt_order " in
+                    *" $_kt_c "*) ;;
+                    *)
+                        _kt_order="$_kt_c $_kt_order"
+                        if [ -n "$_kt_queue" ]; then
+                            _kt_queue="$_kt_queue $_kt_c"
+                        else
+                            _kt_queue="$_kt_c"
+                        fi
+                        ;;
+                esac
+            done
+        done
+    elif [ -n "$_PS_BIN" ]; then
+        _kt_table=$("$_PS_BIN" -eo pid=,ppid= 2>/dev/null || true)
+        _kt_queue=" $_kt_root "
+        while [ -n "$_kt_queue" ]; do
+            _kt_next=""
+            while read -r _kt_p _kt_pp; do
+                [ -n "$_kt_p" ] && [ -n "$_kt_pp" ] || continue
+                case "$_kt_queue" in
+                    *" $_kt_pp "*)
+                        case " $_kt_order " in
+                            *" $_kt_p "*) ;;
+                            *)
+                                _kt_order="$_kt_p $_kt_order"
+                                _kt_next="$_kt_next $_kt_p "
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<EOF_KT
+$_kt_table
+EOF_KT
+            _kt_queue=$_kt_next
+        done
+    fi
+    TREE_PIDS=$_kt_order
+}
+
+kill_pid_list() {
+    _kl_rem=$1
+    _kl_sig=$2
+    while [ -n "$_kl_rem" ]; do
+        case "$_kl_rem" in
+            *" "*)
+                _kl_p=${_kl_rem%%" "*}
+                _kl_rem=${_kl_rem#*" "}
+                ;;
+            *)
+                _kl_p=$_kl_rem
+                _kl_rem=""
+                ;;
+        esac
+        [ -n "$_kl_p" ] && kill "-$_kl_sig" "$_kl_p" 2>/dev/null || true
+    done
+}
+
+kill_tree() {
+    collect_tree_pids "$1"
+    kill_pid_list "$TREE_PIDS" "$2"
+}
+
+is_valid_json_string_body() {
+    _js_rest=$1
+    if [ -n "$_TR_BIN" ]; then
+        _js_clean=$(printf '%s' "$_js_rest" | LC_ALL=C "$_TR_BIN" -d '\001-\037' 2>/dev/null) || return 1
+        [ "$_js_clean" = "$_js_rest" ] || return 1
+    else
+        case "$_js_rest" in
+            *"${TAB}"*|*"${CR}"*) return 1 ;;
+        esac
+    fi
+    while :; do
+        case "$_js_rest" in
+            *'\'*)
+                _js_pre=${_js_rest%%'\'*}
+                case "$_js_pre" in
+                    *'"'*) return 1 ;;
+                esac
+                _js_after=${_js_rest#*'\'}
+                [ -n "$_js_after" ] || return 1
+                case "$_js_after" in
+                    '"'*|'\'*|'/'*|b*|f*|n*|r*|t*)
+                        _js_rest=${_js_after#?}
+                        ;;
+                    u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*)
+                        _js_rest=${_js_after#?????}
+                        ;;
+                    *)
+                        return 1
+                        ;;
+                esac
+                ;;
+            *)
+                case "$_js_rest" in
+                    *'"'*) return 1 ;;
+                esac
+                return 0
+                ;;
+        esac
+    done
+}
+
+is_valid_decision_json_file() {
+    _dj_file=$1
+    [ -f "$_dj_file" ] && [ -r "$_dj_file" ] || return 1
+    if [ -n "$_TR_BIN" ] && [ -n "$_WC_BIN" ]; then
+        _dj_nuls=$(LC_ALL=C "$_TR_BIN" -cd '\000' < "$_dj_file" 2>/dev/null | "$_WC_BIN" -c 2>/dev/null || echo 1)
+        trim_ws "$_dj_nuls"
+        [ "$TRIM_OUT" = "0" ] || return 1
+    fi
+    _dj_count=0
+    _dj_line=""
+    while IFS= read -r _dj_cur || [ -n "$_dj_cur" ]; do
+        _dj_count=$((_dj_count + 1))
+        if [ "$_dj_count" -gt 1 ]; then
+            return 1
+        fi
+        _dj_line=${_dj_cur%"$CR"}
+    done < "$_dj_file"
+    [ "$_dj_count" -eq 1 ] || return 1
+    case "$_dj_line" in
+        '{"decision":"allow"}'|'{"decision": "allow"}')
+            return 0
+            ;;
+        '{"decision":"deny","reason":"'*'"}')
+            _dj_body=${_dj_line#'{"decision":"deny","reason":"'}
+            _dj_body=${_dj_body%'"}'}
+            is_valid_json_string_body "$_dj_body"
+            return $?
+            ;;
+        '{"decision": "deny", "reason": "'*'"}')
+            _dj_body=${_dj_line#'{"decision": "deny", "reason": "'}
+            _dj_body=${_dj_body%'"}'}
+            is_valid_json_string_body "$_dj_body"
+            return $?
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 has_outer_ws() {
@@ -468,6 +695,87 @@ resolve_loop_home() {
     return 0
 }
 
+# 0. Determine protocol & timeout budget BEFORE parsing remaining options so all errors fail closed per protocol.
+PROTO_EXPLICIT="0"
+_proto_from_cli="0"
+_proto_err=""
+if [ "${XXN_LOOP_GUARD_PROTOCOL+x}" = "x" ]; then
+    if is_valid_protocol "$XXN_LOOP_GUARD_PROTOCOL"; then
+        HOOK_PROTOCOL=$XXN_LOOP_GUARD_PROTOCOL
+        PROTO_EXPLICIT="1"
+    else
+        _proto_err="环境变量 XXN_LOOP_GUARD_PROTOCOL 值非法: $XXN_LOOP_GUARD_PROTOCOL"
+    fi
+fi
+
+_scan_skip="0"
+_scan_expect_proto="0"
+for _scan_arg in "$@"; do
+    if [ "$_scan_expect_proto" = "1" ]; then
+        _scan_expect_proto="0"
+        if ! is_valid_protocol "$_scan_arg"; then
+            _proto_err="参数 --protocol 值非法: $_scan_arg"
+            break
+        fi
+        if [ "$_proto_from_cli" = "1" ] && [ "$HOOK_PROTOCOL" != "$_scan_arg" ]; then
+            _proto_err="重复传入了不一致的 --protocol 参数"
+            break
+        fi
+        HOOK_PROTOCOL=$_scan_arg
+        PROTO_EXPLICIT="1"
+        _proto_from_cli="1"
+        _proto_err=""
+        continue
+    fi
+    if [ "$_scan_skip" = "1" ]; then
+        _scan_skip="0"
+        continue
+    fi
+    case "$_scan_arg" in
+        --) break ;;
+        --require-session-root) ;;
+        --session-root|--shell) _scan_skip="1" ;;
+        --session-root=*|--shell=*) ;;
+        --protocol) _scan_expect_proto="1" ;;
+        --protocol=*)
+            _sp_val=${_scan_arg#--protocol=}
+            if ! is_valid_protocol "$_sp_val"; then
+                _proto_err="参数 --protocol 值非法: $_sp_val"
+                break
+            fi
+            if [ "$_proto_from_cli" = "1" ] && [ "$HOOK_PROTOCOL" != "$_sp_val" ]; then
+                _proto_err="重复传入了不一致的 --protocol 参数"
+                break
+            fi
+            HOOK_PROTOCOL=$_sp_val
+            PROTO_EXPLICIT="1"
+            _proto_from_cli="1"
+            _proto_err=""
+            ;;
+        *) break ;;
+    esac
+done
+if [ "$_scan_expect_proto" = "1" ]; then
+    _proto_err="参数 --protocol 缺少值"
+fi
+if [ "$HOOK_PROTOCOL" = "decision-json" ] && [ -z "$_proto_err" ]; then
+    FAIL_PROTOCOL="decision-json"
+else
+    FAIL_PROTOCOL="exit-code"
+fi
+if [ -n "$_proto_err" ]; then
+    FAIL_PROTOCOL="exit-code"
+    fail_closed "$_proto_err"
+fi
+
+HOOK_TIMEOUT_SECONDS="8"
+if [ "${XXN_LOOP_GUARD_TIMEOUT_SECONDS+x}" = "x" ]; then
+    if ! is_valid_timeout_seconds "$XXN_LOOP_GUARD_TIMEOUT_SECONDS"; then
+        fail_closed "环境变量 XXN_LOOP_GUARD_TIMEOUT_SECONDS 值非法: $XXN_LOOP_GUARD_TIMEOUT_SECONDS"
+    fi
+    HOOK_TIMEOUT_SECONDS=$XXN_LOOP_GUARD_TIMEOUT_SECONDS
+fi
+
 # 1. Parse leading hook options only; stop at `--` or first non-hook token.
 HOOK_SHELL="posix"
 HAS_SESSION_ROOT="0"
@@ -482,6 +790,12 @@ while [ "$#" -gt 0 ]; do
             ;;
         --require-session-root)
             REQUIRE_SESSION_ROOT="1"
+            shift
+            ;;
+        --protocol)
+            shift 2
+            ;;
+        --protocol=*)
             shift
             ;;
         --session-root)
@@ -598,113 +912,216 @@ fi
 
 invoke_guard() {
     if [ "$LOOP_MODE" = "bin" ]; then
-        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$LOOP_BIN" guard "$@"
+        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 XXN_LOOP_GUARD_HARD_DEADLINE=1 XXN_LOOP_GUARD_TIMEOUT_SECONDS="$HOOK_TIMEOUT_SECONDS" "$LOOP_BIN" guard "$@"
     elif [ "$LOOP_MODE" = "uv_project" ]; then
-        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$UV_BIN" run --quiet --project "$LOOP_PROJECT_ROOT" --no-sync loop guard "$@"
+        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 XXN_LOOP_GUARD_HARD_DEADLINE=1 XXN_LOOP_GUARD_TIMEOUT_SECONDS="$HOOK_TIMEOUT_SECONDS" "$UV_BIN" run --quiet --project "$LOOP_PROJECT_ROOT" --no-sync loop guard "$@"
     elif [ "$LOOP_MODE" = "uv_cwd" ]; then
-        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$UV_BIN" run --quiet --no-sync loop guard "$@"
+        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 XXN_LOOP_GUARD_HARD_DEADLINE=1 XXN_LOOP_GUARD_TIMEOUT_SECONDS="$HOOK_TIMEOUT_SECONDS" "$UV_BIN" run --quiet --no-sync loop guard "$@"
     else
         return 127
     fi
 }
 
 dispatch_guard_argv() {
-    if [ "$HAS_SESSION_ROOT" = "1" ] && [ "$REQUIRE_SESSION_ROOT" = "1" ]; then
-        invoke_guard --shell "$HOOK_SHELL" --session-root "$HOOK_SESSION_ROOT" --require-session-root -- "$@"
-    elif [ "$HAS_SESSION_ROOT" = "1" ]; then
-        invoke_guard --shell "$HOOK_SHELL" --session-root "$HOOK_SESSION_ROOT" -- "$@"
-    elif [ "$REQUIRE_SESSION_ROOT" = "1" ]; then
-        invoke_guard --shell "$HOOK_SHELL" --require-session-root -- "$@"
-    else
-        invoke_guard --shell "$HOOK_SHELL" -- "$@"
+    set -- --shell "$HOOK_SHELL" "$@"
+    if [ "$PROTO_EXPLICIT" = "1" ]; then
+        set -- --protocol "$HOOK_PROTOCOL" "$@"
     fi
+    if [ "$REQUIRE_SESSION_ROOT" = "1" ]; then
+        set -- --require-session-root "$@"
+    fi
+    if [ "$HAS_SESSION_ROOT" = "1" ]; then
+        set -- --session-root "$HOOK_SESSION_ROOT" "$@"
+    fi
+    invoke_guard "$@"
 }
 
 dispatch_guard_stdin() {
-    if [ "$HAS_SESSION_ROOT" = "1" ] && [ "$REQUIRE_SESSION_ROOT" = "1" ]; then
-        invoke_guard --shell "$HOOK_SHELL" --session-root "$HOOK_SESSION_ROOT" --require-session-root --stdin-json
-    elif [ "$HAS_SESSION_ROOT" = "1" ]; then
-        invoke_guard --shell "$HOOK_SHELL" --session-root "$HOOK_SESSION_ROOT" --stdin-json
-    elif [ "$REQUIRE_SESSION_ROOT" = "1" ]; then
-        invoke_guard --shell "$HOOK_SHELL" --require-session-root --stdin-json
-    else
-        invoke_guard --shell "$HOOK_SHELL" --stdin-json
+    set -- --shell "$HOOK_SHELL" --stdin-json
+    if [ "$PROTO_EXPLICIT" = "1" ]; then
+        set -- --protocol "$HOOK_PROTOCOL" "$@"
     fi
+    if [ "$REQUIRE_SESSION_ROOT" = "1" ]; then
+        set -- --require-session-root "$@"
+    fi
+    if [ "$HAS_SESSION_ROOT" = "1" ]; then
+        set -- --session-root "$HOOK_SESSION_ROOT" "$@"
+    fi
+    invoke_guard "$@"
 }
 
-# 4. When `loop` is available, delegate and preserve exact exit code (0/1/2; else fail-closed 1).
-# For in-place `uv_project`/`uv_cwd` in CLI/env mode, fall back to Step 5 if `uv` itself failed before running `loop guard`.
+# 4. When `loop` is available, delegate with timeout supervision, process-tree reaping, and protocol validation.
 if [ "$LOOP_MODE" != "missing" ]; then
-    rc=0
+    ALLOW_UV_FALLBACK="0"
     if [ "$INPUT_MODE" != "stdin" ] && { [ "$LOOP_MODE" = "uv_project" ] || [ "$LOOP_MODE" = "uv_cwd" ]; }; then
-        _uv_out=""
-        _uv_err=""
-        _uv_pid=""
-        _cleanup_uv_tmp() {
-            [ -n "$_uv_pid" ] && kill -TERM "$_uv_pid" 2>/dev/null || true
-            [ -n "$_uv_out" ] && rm -f "$_uv_out" 2>/dev/null || true
-            [ -n "$_uv_err" ] && rm -f "$_uv_err" 2>/dev/null || true
-        }
-        trap '_cleanup_uv_tmp' EXIT
-        trap '_cleanup_uv_tmp; trap - HUP; kill -HUP $$' HUP
-        trap '_cleanup_uv_tmp; trap - INT; kill -INT $$' INT
-        trap '_cleanup_uv_tmp; trap - TERM; kill -TERM $$' TERM
-        _uv_out=$(mktemp "${TMPDIR:-/tmp}/xxn-loop-guard-out.XXXXXX" 2>/dev/null || true)
-        _uv_err=$(mktemp "${TMPDIR:-/tmp}/xxn-loop-guard-err.XXXXXX" 2>/dev/null || true)
-        if [ -n "$_uv_out" ] && [ -n "$_uv_err" ]; then
-            if [ "$INPUT_MODE" = "argv" ]; then
-                dispatch_guard_argv "$@" >"$_uv_out" 2>"$_uv_err" &
-            else
-                dispatch_guard_argv "$XXN_LOOP_GUARD_COMMAND" >"$_uv_out" 2>"$_uv_err" &
-            fi
-            _uv_pid=$!
-            wait "$_uv_pid" || rc=$?
-            _uv_pid=""
-            if [ "$rc" -eq 0 ]; then
-                cat "$_uv_out"
-                cat "$_uv_err" >&2
-                _cleanup_uv_tmp
-                exit 0
-            fi
-            if grep -Fq '"allowed":' "$_uv_out" 2>/dev/null || grep -Fq 'GUARD BLOCKED:' "$_uv_err" 2>/dev/null || grep -Fq 'ERROR:' "$_uv_err" 2>/dev/null; then
-                cat "$_uv_out"
-                cat "$_uv_err" >&2
-                _cleanup_uv_tmp
-                case "$rc" in
-                    1|2) exit "$rc" ;;
-                    *) exit 1 ;;
-                esac
-            fi
-            _cleanup_uv_tmp
-            # Fall through to Step 5 when `uv` itself failed to launch `loop guard`.
-        else
-            _cleanup_uv_tmp
-            if [ "$INPUT_MODE" = "argv" ]; then
-                dispatch_guard_argv "$@" || rc=$?
-            else
-                dispatch_guard_argv "$XXN_LOOP_GUARD_COMMAND" || rc=$?
-            fi
-            case "$rc" in
-                0|1|2) exit "$rc" ;;
-                *) exit 1 ;;
-            esac
+        if [ "$HOOK_PROTOCOL" = "auto" ] || [ "$HOOK_PROTOCOL" = "cli" ]; then
+            ALLOW_UV_FALLBACK="1"
         fi
+    fi
+
+    _tmp_out=""
+    _tmp_err=""
+    _tmp_to=""
+    _child_pid=""
+    _wd_pid=""
+    _cleanup_run_tmp() {
+        [ -n "$_wd_pid" ] && kill -TERM "$_wd_pid" 2>/dev/null || true
+        if [ -n "$_child_pid" ]; then
+            collect_tree_pids "$_child_pid"
+            kill_pid_list "$TREE_PIDS" TERM
+            kill_pid_list "$TREE_PIDS" KILL
+        fi
+        [ -n "$_tmp_out" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_out" 2>/dev/null || true
+        [ -n "$_tmp_err" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_err" 2>/dev/null || true
+        [ -n "$_tmp_to" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_to" 2>/dev/null || true
+        _wd_pid=""
+        _child_pid=""
+        _tmp_out=""
+        _tmp_err=""
+        _tmp_to=""
+    }
+    trap '_cleanup_run_tmp' EXIT
+    trap '_cleanup_run_tmp; trap - HUP; kill -HUP $$' HUP
+    trap '_cleanup_run_tmp; trap - INT; kill -INT $$' INT
+    trap '_cleanup_run_tmp; trap - TERM; kill -TERM $$' TERM
+
+    if [ -n "$_MKTEMP_BIN" ]; then
+        _tmp_out=$("$_MKTEMP_BIN" "${TMPDIR:-/tmp}/xxn-loop-guard-out.XXXXXX" 2>/dev/null || true)
+        _tmp_err=$("$_MKTEMP_BIN" "${TMPDIR:-/tmp}/xxn-loop-guard-err.XXXXXX" 2>/dev/null || true)
+        _tmp_to=$("$_MKTEMP_BIN" "${TMPDIR:-/tmp}/xxn-loop-guard-to.XXXXXX" 2>/dev/null || true)
+    fi
+    if [ -z "$_tmp_out" ] || [ -z "$_tmp_err" ] || [ -z "$_tmp_to" ]; then
+        _cleanup_run_tmp
+        fail_closed "无法创建临时缓冲文件以安全监督 loop guard 执行"
+    fi
+    [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_to" 2>/dev/null || true
+
+    if [ "$INPUT_MODE" = "argv" ]; then
+        dispatch_guard_argv -- "$@" </dev/null >"$_tmp_out" 2>"$_tmp_err" &
+    elif [ "$INPUT_MODE" = "env" ]; then
+        dispatch_guard_argv -- "$XXN_LOOP_GUARD_COMMAND" </dev/null >"$_tmp_out" 2>"$_tmp_err" &
     else
-        if [ "$INPUT_MODE" = "argv" ]; then
-            dispatch_guard_argv "$@" || rc=$?
-        elif [ "$INPUT_MODE" = "env" ]; then
-            dispatch_guard_argv "$XXN_LOOP_GUARD_COMMAND" || rc=$?
-        else
-            dispatch_guard_stdin || rc=$?
+        exec 3<&0
+        dispatch_guard_stdin <&3 >"$_tmp_out" 2>"$_tmp_err" &
+        exec 3<&-
+    fi
+    _child_pid=$!
+
+    if [ -n "$_SLEEP_BIN" ]; then
+        (
+            _slp_pid=""
+            trap '[ -n "$_slp_pid" ] && kill -TERM "$_slp_pid" 2>/dev/null || true; exit 0' TERM INT HUP
+            "$_SLEEP_BIN" "$HOOK_TIMEOUT_SECONDS" </dev/null >/dev/null 2>&1 &
+            _slp_pid=$!
+            wait "$_slp_pid" 2>/dev/null || exit 0
+            collect_tree_pids "$_child_pid"
+            _wd_snap=$TREE_PIDS
+            printf '%s\n' "$_wd_snap" >"$_tmp_to" 2>/dev/null || true
+            kill_pid_list "$_wd_snap" TERM
+            "$_SLEEP_BIN" 0.2 2>/dev/null || "$_SLEEP_BIN" 1 2>/dev/null || true
+            kill_pid_list "$_wd_snap" KILL
+            kill_tree "$_child_pid" KILL
+        ) </dev/null >/dev/null 2>&1 &
+        _wd_pid=$!
+    fi
+
+    rc=0
+    wait "$_child_pid" || rc=$?
+    _child_pid=""
+    if [ -n "$_wd_pid" ]; then
+        kill_tree "$_wd_pid" TERM
+        wait "$_wd_pid" 2>/dev/null || true
+        _wd_pid=""
+    fi
+
+    if [ -f "$_tmp_to" ]; then
+        _to_snap=""
+        IFS= read -r _to_snap <"$_tmp_to" 2>/dev/null || true
+        [ -n "$_to_snap" ] && kill_pid_list "$_to_snap" KILL
+        if [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ]; then
+            "$_CAT_BIN" "$_tmp_err" >&2
         fi
-        case "$rc" in
-            0|1|2) exit "$rc" ;;
-            *) exit 1 ;;
-        esac
+        _cleanup_run_tmp
+        fail_closed "loop guard 执行超过 ${HOOK_TIMEOUT_SECONDS}s 超时预算，已强制回收子进程并按 fail-closed 拦截"
+    fi
+
+    if [ "$HOOK_PROTOCOL" = "decision-json" ]; then
+        if [ "$rc" -eq 0 ] && is_valid_decision_json_file "$_tmp_out"; then
+            [ -n "$_CAT_BIN" ] && "$_CAT_BIN" "$_tmp_out"
+            [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
+            _cleanup_run_tmp
+            exit 0
+        fi
+        [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
+        _cleanup_run_tmp
+        fail_closed "decision-json 模式下 loop guard 返回非法响应或异常退出（rc=${rc}）"
+    fi
+
+    if [ "$HOOK_PROTOCOL" = "exit-code" ]; then
+        if [ "$rc" -eq 0 ]; then
+            _cleanup_run_tmp
+            exit 0
+        fi
+        if [ "$rc" -eq 2 ]; then
+            [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
+            _cleanup_run_tmp
+            exit 2
+        fi
+        [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
+        _cleanup_run_tmp
+        fail_closed "exit-code 模式下 loop guard 异常退出（rc=${rc}）"
+    fi
+
+    # `auto` or `cli` mode
+    if [ "$rc" -eq 0 ]; then
+        [ -n "$_CAT_BIN" ] && "$_CAT_BIN" "$_tmp_out"
+        [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
+        _cleanup_run_tmp
+        exit 0
+    fi
+
+    _has_guard_sig="0"
+    if [ -n "$_GREP_BIN" ]; then
+        if "$_GREP_BIN" -Fq '"allowed":' "$_tmp_out" 2>/dev/null \
+            || "$_GREP_BIN" -Fq 'GUARD BLOCKED:' "$_tmp_err" 2>/dev/null \
+            || "$_GREP_BIN" -Fq 'ERROR:' "$_tmp_err" 2>/dev/null \
+            || "$_GREP_BIN" -Fq 'LOOP GUARD FAIL-CLOSED:' "$_tmp_err" 2>/dev/null; then
+            _has_guard_sig="1"
+        fi
+    fi
+
+    if [ "$ALLOW_UV_FALLBACK" = "1" ] && [ "$_has_guard_sig" = "0" ]; then
+        _cleanup_run_tmp
+        # Fall through to Step 5 when `uv` itself failed to launch `loop guard` in legacy CLI/env mode.
+    else
+        [ -n "$_CAT_BIN" ] && [ -s "$_tmp_out" ] && "$_CAT_BIN" "$_tmp_out"
+        [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
+        _cleanup_run_tmp
+        exit 2
     fi
 fi
 
 # 5. Missing `loop`: fail-closed evaluation across all promised entrypoints (Blueprint §4.2 #2).
+# In `auto` + missing `loop` + redirected stdin, sniff camelCase decision-json markers for fallback formatting.
+if [ "$HOOK_PROTOCOL" = "auto" ] && [ "$INPUT_MODE" = "stdin" ] && [ ! -t 0 ]; then
+    _sniff_in=""
+    if [ -n "$_DD_BIN" ]; then
+        _sniff_in=$("$_DD_BIN" bs=4096 count=16 2>/dev/null || true)
+    else
+        IFS= read -r _sniff_in || true
+    fi
+    case "$_sniff_in" in
+        *'"toolCall"'*|*'"hookEventName"'*|*'"conversationId"'*|*'"workspacePaths"'*|*'"CommandLine"'*)
+            FAIL_PROTOCOL="decision-json"
+            ;;
+    esac
+fi
+
+# Entry 0: formal hook protocols (`exit-code` / `decision-json`) always fail closed when `loop` is missing
+if [ "$HOOK_PROTOCOL" = "exit-code" ] || [ "$HOOK_PROTOCOL" = "decision-json" ]; then
+    fail_closed "找不到可执行 loop，正式 Hook 协议（${HOOK_PROTOCOL}）下拒绝放行"
+fi
+
 if ! resolve_loop_home; then
     fail_closed "找不到可执行 loop，且无法解析合法的 Loop 根目录（XXN_LOOP_HOME / HOME）"
 fi
@@ -745,4 +1162,7 @@ if is_same_or_within "$CANON_OUT" "$CANON_LOOP_HOME"; then
 fi
 
 # Entry 6: confirmed non-Loop invocation in CLI/env command mode strictly outside Loop home
+if [ "$HOOK_PROTOCOL" = "decision-json" ]; then
+    printf '{"decision":"allow"}\n'
+fi
 exit 0

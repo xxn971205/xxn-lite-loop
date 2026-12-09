@@ -14,7 +14,7 @@
    - 再运行 `loop-install --dry-run` 预览技能目录注册动作（若当前工具使用的技能目录不是默认 `~/.agents/skills`，加上 `--target <目录>`；需要同时安装随包辅助技能可加 `--with-helper-skills`）。把预览结果给我看，我同意后去掉 `--dry-run` 正式运行 `loop-install`。
    - 离线或受限网络兜底：如果只有本地 `.whl` 文件（完全离线时需先有兼容的 Python `>=3.11` 运行时），经我同意后运行 `uv tool install --force --reinstall <本地.whl路径>`，再用 `loop-install --dry-run` 预览并在我同意后运行 `loop-install`；如果已有完整本地源码目录，则在源码目录内运行离线脚本预览：macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`（完全离线且 `uv` 缓存无构建依赖 `hatchling` 时，同时加上 `--wheel <本地.whl路径>` 或 `-Wheel <本地.whl路径>`），我同意后去掉预览参数正式安装。
 3. 运行 `loop doctor --format text`，逐项解释未通过的检查和修复方法，修好后再运行一次直到通过。
-4. 运行 `loop guard --print-hook-paths`，按你所在工具支持的方式，把与当前系统匹配的守门脚本挂为“命令执行前拦截”；告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
+4. 运行 `loop guard --print-hook-paths`，按你所在工具的命令前拦截协议选择 `--protocol exit-code`（退出码 0 放行、2 拦截）或 `--protocol decision-json`（退出码 0 输出决策 JSON），把与当前系统匹配的守门脚本挂为“命令执行前拦截”（Windows PowerShell 请使用 `-File` 传参，不要用 `-Command` 拼接）；若选择 `decision-json` 协议且准备挂为用户级全局配置，先确认非交互环境可直接运行 `loop --version`（找不到 `loop` 时会按 fail-closed 拒绝），否则改挂工作区级配置。告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
 5. 核验当前工具能力并落盘本机体检档案：对照 `loop doctor --format text` 列出的各项能力中文说明，逐项如实判断你所在工具是否支持，不确定的保持未知。向我汇报时必须用业务大白话讲清当前工具支持哪些能力、缺哪项会怎么降级，不要直接向我抛内部能力编号。经我确认后，再由你按已确认结果运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，则对该项显式传 `unknown` 清回未知）写入本机体检档案。
 6. 问我二选一：
    A. 直接零配置启用（推荐）：什么都不用配，跳到第 7 步。
@@ -118,7 +118,7 @@ loop next --json
 ## 核心特性
 
 - **双平台原生适配**：支持 GitHub（`gh`）与 GitLab（`glab`，含自建 GitLab 14.x+），零个人配置冷启动时自动从 `git remote get-url origin` 与当前登录账号解析上下文。详见 [docs/forge-adapters.md](docs/forge-adapters.md)。
-- **三档流程控制**：支持**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与守门 Hook（`loop guard --print-hook-paths`）。
+- **三档流程控制**：支持**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
 - **可覆盖的默认方法论与只读向导**：随包提供 10 份纯英文文件名的默认方法论（`common.md`、`intake.md`、`planning.md`、`delivery.md`、`fix.md`、`verification.md`、`release.md`、`retro.md`、`ruling.md`、`follow.md`，正文中文）及只读求助技能 `xxn-lite-loop-help`。
 

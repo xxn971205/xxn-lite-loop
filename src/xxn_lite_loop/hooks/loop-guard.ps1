@@ -27,6 +27,22 @@ function Decode-U {
     return [System.Text.RegularExpressions.Regex]::Unescape($Text)
 }
 
+$script:hookProtocol = "auto"
+$script:failProtocol = "exit-code"
+$script:decisionJsonFallback = '{"decision":"deny","reason":"LOOP GUARD FAIL-CLOSED: guard execution failed; check stderr"}'
+
+function Write-Utf8Stdout {
+    param([string]$Message)
+    try {
+        $bytes = $utf8NoBom.GetBytes($Message + "`n")
+        $outStream = [Console]::OpenStandardOutput()
+        $outStream.Write($bytes, 0, $bytes.Length)
+        $outStream.Flush()
+    } catch {
+        try { [Console]::Out.WriteLine($Message) } catch {}
+    }
+}
+
 function Write-Utf8Stderr {
     param([string]$Message)
     try {
@@ -42,7 +58,118 @@ function Write-Utf8Stderr {
 function Fail-Closed {
     param([string]$Reason)
     Write-Utf8Stderr ("LOOP GUARD FAIL-CLOSED: " + $Reason)
-    exit 1
+    if ($script:failProtocol -ceq "decision-json") {
+        Write-Utf8Stdout $script:decisionJsonFallback
+        exit 0
+    }
+    exit 2
+}
+
+function Test-ValidProtocol {
+    param([string]$Value)
+    return ($Value -cin @("auto", "cli", "exit-code", "decision-json") -and $Value -ceq $Value.ToLowerInvariant())
+}
+
+function Parse-TimeoutSeconds {
+    param([string]$Raw)
+    if ([string]::IsNullOrEmpty($Raw) -or ($Raw -cne $Raw.Trim())) { return $null }
+    $val = 0.0
+    $ok = [double]::TryParse(
+        $Raw,
+        [System.Globalization.NumberStyles]::Float,
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [ref]$val
+    )
+    if (-not $ok -or [double]::IsNaN($val) -or [double]::IsInfinity($val) -or $val -le 0.0) {
+        return $null
+    }
+    return $val
+}
+
+function Test-ValidDecisionJson {
+    param([string]$RawText)
+    if ($null -eq $RawText) { return $false }
+    $trimmed = $RawText.TrimEnd("`r", "`n")
+    if ([string]::IsNullOrEmpty($trimmed)) { return $false }
+    if ($trimmed.IndexOf("`n") -ge 0 -or $trimmed.IndexOf("`r") -ge 0) { return $false }
+    try {
+        $obj = $trimmed | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if ($null -eq $obj -or (-not ($obj -is [System.Management.Automation.PSCustomObject]))) {
+        return $false
+    }
+    $props = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($props.Count -eq 1 -and $props[0] -ceq "decision") {
+        return (($obj.decision -is [string]) -and ($obj.decision -ceq "allow"))
+    }
+    if ($props.Count -eq 2) {
+        $hasDecision = ($props -ccontains "decision")
+        $hasReason = ($props -ccontains "reason")
+        if ($hasDecision -and $hasReason) {
+            return (($obj.decision -is [string]) -and ($obj.decision -ceq "deny") -and ($obj.reason -is [string]))
+        }
+    }
+    return $false
+}
+
+function Stop-ProcessTree {
+    param([System.Diagnostics.Process]$Proc)
+    if ($null -eq $Proc) { return }
+    try {
+        if ($Proc.HasExited) { return }
+    } catch {
+        return
+    }
+    $killed = $false
+    try {
+        $Proc.Kill($true)
+        $killed = $true
+    } catch {}
+    if (-not $killed) {
+        if ($isWinHost) {
+            try {
+                $tkPsi = New-Object System.Diagnostics.ProcessStartInfo
+                $tkPsi.FileName = "taskkill.exe"
+                $tkPsi.Arguments = ("/PID " + $Proc.Id + " /T /F")
+                $tkPsi.UseShellExecute = $false
+                $tkPsi.CreateNoWindow = $true
+                $tkPsi.RedirectStandardOutput = $true
+                $tkPsi.RedirectStandardError = $true
+                $tk = [System.Diagnostics.Process]::Start($tkPsi)
+                if ($null -ne $tk) {
+                    [void]$tk.WaitForExit(2000)
+                    $tk.Dispose()
+                }
+            } catch {}
+        }
+        try {
+            if (-not $Proc.HasExited) { $Proc.Kill() }
+        } catch {}
+    }
+    try { [void]$Proc.WaitForExit(1000) } catch {}
+}
+
+function Read-SniffStdinForDecisionJson {
+    try {
+        $inStream = [Console]::OpenStandardInput()
+        $buf = New-Object byte[] 65536
+        $total = 0
+        while ($total -lt $buf.Length) {
+            $n = $inStream.Read($buf, $total, $buf.Length - $total)
+            if ($n -le 0) { break }
+            $total += $n
+        }
+        if ($total -le 0) { return $false }
+        $text = $utf8NoBom.GetString($buf, 0, $total)
+        foreach ($marker in @('"toolCall"', '"hookEventName"', '"conversationId"', '"workspacePaths"', '"CommandLine"')) {
+            if ($text.Contains($marker)) { return $true }
+        }
+        return $false
+    } catch {
+        return $false
+    }
 }
 
 function Get-EnvEntry {
@@ -613,6 +740,102 @@ function Resolve-ExpectedLoopHome {
 }
 
 try {
+    # 0. Determine protocol & timeout budget BEFORE parsing remaining options so all errors fail closed per protocol.
+    $protoExplicit = $false
+    $protoFromCli = $false
+    $protoErr = ""
+    $protoEnvEntry = Get-EnvEntry "XXN_LOOP_GUARD_PROTOCOL"
+    if ($protoEnvEntry[0]) {
+        $envProtoVal = [string]$protoEnvEntry[1]
+        if (Test-ValidProtocol $envProtoVal) {
+            $script:hookProtocol = $envProtoVal
+            $protoExplicit = $true
+        } else {
+            $protoErr = (Decode-U '\u73af\u5883\u53d8\u91cf XXN_LOOP_GUARD_PROTOCOL \u503c\u975e\u6cd5: ') + $envProtoVal
+        }
+    }
+
+    $argCount = $scriptArgs.Length
+    $scanIdx = 0
+    while ($scanIdx -lt $argCount) {
+        $st = [string]$scriptArgs[$scanIdx]
+        if ($st -ceq "--") { break }
+        if ($st -ceq "--require-session-root") { $scanIdx++; continue }
+        if ($st -ceq "--session-root" -or $st -ceq "--shell") { $scanIdx += 2; continue }
+        if ($st.StartsWith("--session-root=", [System.StringComparison]::Ordinal)) {
+            $sv = $st.Substring("--session-root=".Length)
+            $cons = 1
+            if (($scanIdx + 1) -lt $argCount) {
+                $nxt = [string]$scriptArgs[$scanIdx + 1]
+                if (($nxt.StartsWith("\", [System.StringComparison]::Ordinal) -or $nxt.StartsWith("/", [System.StringComparison]::Ordinal)) -and ($sv -match '^[A-Za-z]:?$')) {
+                    $cons = 2
+                }
+            }
+            $scanIdx += $cons
+            continue
+        }
+        if ($st.StartsWith("--shell=", [System.StringComparison]::Ordinal)) { $scanIdx++; continue }
+        if ($st -ceq "--protocol") {
+            if (($scanIdx + 1) -ge $argCount) {
+                $protoErr = Decode-U '\u53c2\u6570 --protocol \u7f3a\u5c11\u503c'
+                break
+            }
+            $pval = [string]$scriptArgs[$scanIdx + 1]
+            if (-not (Test-ValidProtocol $pval)) {
+                $protoErr = (Decode-U '\u53c2\u6570 --protocol \u503c\u975e\u6cd5: ') + $pval
+                break
+            }
+            if ($protoFromCli -and ($script:hookProtocol -cne $pval)) {
+                $protoErr = Decode-U '\u91cd\u590d\u4f20\u5165\u4e86\u4e0d\u4e00\u81f4\u7684 --protocol \u53c2\u6570'
+                break
+            }
+            $script:hookProtocol = $pval
+            $protoExplicit = $true
+            $protoFromCli = $true
+            $protoErr = ""
+            $scanIdx += 2
+            continue
+        }
+        if ($st.StartsWith("--protocol=", [System.StringComparison]::Ordinal)) {
+            $pval = $st.Substring("--protocol=".Length)
+            if (-not (Test-ValidProtocol $pval)) {
+                $protoErr = (Decode-U '\u53c2\u6570 --protocol \u503c\u975e\u6cd5: ') + $pval
+                break
+            }
+            if ($protoFromCli -and ($script:hookProtocol -cne $pval)) {
+                $protoErr = Decode-U '\u91cd\u590d\u4f20\u5165\u4e86\u4e0d\u4e00\u81f4\u7684 --protocol \u53c2\u6570'
+                break
+            }
+            $script:hookProtocol = $pval
+            $protoExplicit = $true
+            $protoFromCli = $true
+            $protoErr = ""
+            $scanIdx++
+            continue
+        }
+        break
+    }
+
+    if (($script:hookProtocol -ceq "decision-json") -and [string]::IsNullOrEmpty($protoErr)) {
+        $script:failProtocol = "decision-json"
+    } else {
+        $script:failProtocol = "exit-code"
+    }
+    if (-not [string]::IsNullOrEmpty($protoErr)) {
+        $script:failProtocol = "exit-code"
+        Fail-Closed $protoErr
+    }
+
+    $hookTimeoutSeconds = 8.0
+    $timeoutEnvEntry = Get-EnvEntry "XXN_LOOP_GUARD_TIMEOUT_SECONDS"
+    if ($timeoutEnvEntry[0]) {
+        $parsedTo = Parse-TimeoutSeconds ([string]$timeoutEnvEntry[1])
+        if ($null -eq $parsedTo) {
+            Fail-Closed ((Decode-U '\u73af\u5883\u53d8\u91cf XXN_LOOP_GUARD_TIMEOUT_SECONDS \u503c\u975e\u6cd5: ') + [string]$timeoutEnvEntry[1])
+        }
+        $hookTimeoutSeconds = $parsedTo
+    }
+
     # 1. Manually parse leading hook options from index 0; stop at `--` or first non-hook token.
     $hookShell = "powershell"
     $hasSessionRoot = $false
@@ -621,7 +844,6 @@ try {
     $cmdArgs = New-Object System.Collections.Generic.List[string]
 
     $idx = 0
-    $argCount = $scriptArgs.Length
     while ($idx -lt $argCount) {
         $tok = [string]$scriptArgs[$idx]
         if ($tok -ceq "--") {
@@ -634,6 +856,14 @@ try {
         }
         if ($tok -ceq "--require-session-root") {
             $requireSessionRoot = $true
+            $idx++
+            continue
+        }
+        if ($tok -ceq "--protocol") {
+            $idx += 2
+            continue
+        }
+        if ($tok.StartsWith("--protocol=", [System.StringComparison]::Ordinal)) {
             $idx++
             continue
         }
@@ -781,13 +1011,17 @@ try {
         }
     }
 
-    # 4. When `loop` is available, delegate via System.Diagnostics.Process and preserve exit code (0/1/2).
+    # 4. When `loop` is available, delegate via System.Diagnostics.Process with timeout supervision and protocol validation.
     if ($loopMode -cne "missing") {
         $childArgs = New-Object System.Collections.Generic.List[string]
         foreach ($pa in $prefixArgs) { $childArgs.Add($pa) }
         $childArgs.Add("guard")
         $childArgs.Add("--shell")
         $childArgs.Add($hookShell)
+        if ($protoExplicit) {
+            $childArgs.Add("--protocol")
+            $childArgs.Add($script:hookProtocol)
+        }
         if ($hasSessionRoot) {
             $childArgs.Add("--session-root")
             $childArgs.Add($hookSessionRoot)
@@ -805,19 +1039,23 @@ try {
             $childArgs.Add("--stdin-json")
         }
 
-        $captureUvFallback = (($loopMode -ceq "uv_project") -or ($loopMode -ceq "uv_cwd")) -and ($inputMode -cne "stdin")
+        $allowUvFallback = (
+            (($loopMode -ceq "uv_project") -or ($loopMode -ceq "uv_cwd")) `
+            -and ($inputMode -cne "stdin") `
+            -and (($script:hookProtocol -ceq "auto") -or ($script:hookProtocol -ceq "cli"))
+        )
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exePath
         $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $captureUvFallback
-        $psi.RedirectStandardError = $captureUvFallback
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
         $psi.RedirectStandardInput = ($inputMode -ceq "stdin")
-        if ($captureUvFallback) {
-            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-        }
+        $psi.StandardOutputEncoding = $utf8NoBom
+        $psi.StandardErrorEncoding = $utf8NoBom
         $psi.EnvironmentVariables["PYTHONUTF8"] = "1"
         $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"
+        $psi.EnvironmentVariables["XXN_LOOP_GUARD_HARD_DEADLINE"] = "1"
+        $psi.EnvironmentVariables["XXN_LOOP_GUARD_TIMEOUT_SECONDS"] = $hookTimeoutSeconds.ToString([System.Globalization.CultureInfo]::InvariantCulture)
         try {
             $curLoc = Get-Location
             if ($null -ne $curLoc -and $curLoc.Provider.Name -ceq "FileSystem") {
@@ -839,66 +1077,123 @@ try {
         try {
             try {
                 if (-not $proc.Start()) {
-                    if ($captureUvFallback) {
+                    if ($allowUvFallback) {
                         $uvFallback = $true
                     } else {
                         Fail-Closed ((Decode-U '\u6267\u884c loop guard \u5931\u8d25: ') + $exePath)
                     }
                 }
             } catch [System.ComponentModel.Win32Exception] {
-                if ($captureUvFallback) {
+                if ($allowUvFallback) {
                     $uvFallback = $true
                 } else {
                     throw
                 }
             } catch [System.InvalidOperationException] {
-                if ($captureUvFallback) {
+                if ($allowUvFallback) {
                     $uvFallback = $true
                 } else {
                     throw
                 }
             }
             if (-not $uvFallback) {
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $timeoutMs = [int][Math]::Ceiling($hookTimeoutSeconds * 1000.0)
+                if ($timeoutMs -lt 50) { $timeoutMs = 50 }
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                $stdinClosed = $false
+                $copyTask = $null
                 if ($inputMode -ceq "stdin") {
-                    $inStream = [Console]::OpenStandardInput()
-                    $dstStream = $proc.StandardInput.BaseStream
-                    $buf = New-Object byte[] 8192
                     try {
-                        while ($true) {
-                            $n = $inStream.Read($buf, 0, $buf.Length)
-                            if ($n -le 0) { break }
-                            $dstStream.Write($buf, 0, $n)
+                        $inStream = [Console]::OpenStandardInput()
+                        $copyTask = $inStream.CopyToAsync($proc.StandardInput.BaseStream)
+                        if ($copyTask.Wait([Math]::Min(50, $timeoutMs))) {
+                            try { $proc.StandardInput.Flush() } catch {}
+                            try { $proc.StandardInput.Close() } catch {}
+                            $stdinClosed = $true
                         }
-                        $dstStream.Flush()
-                    } catch [System.IO.IOException] {
-                        # Child may exit early on invalid args/env before consuming all stdin.
-                    } finally {
+                    } catch {
                         try { $proc.StandardInput.Close() } catch {}
+                        $stdinClosed = $true
                     }
                 }
-                if ($captureUvFallback) {
-                    $errTask = $proc.StandardError.ReadToEndAsync()
-                    $outText = $proc.StandardOutput.ReadToEnd()
-                    $errText = $errTask.GetAwaiter().GetResult()
-                    $proc.WaitForExit()
-                    $rc = $proc.ExitCode
-                    $hasGuardSig = ($outText.Contains('"allowed":')) -or ($errText.Contains('GUARD BLOCKED:')) -or ($errText.Contains('ERROR:'))
-                    if ($rc -eq 0 -or $hasGuardSig) {
-                        if ($outText.Length -gt 0) { [Console]::Out.Write($outText) }
-                        if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
-                        if ($rc -eq 0 -or $rc -eq 1 -or $rc -eq 2) {
-                            exit $rc
+
+                $exited = $false
+                while ($true) {
+                    if ($null -ne $copyTask -and (-not $stdinClosed) -and $copyTask.IsCompleted) {
+                        try { $proc.StandardInput.Flush() } catch {}
+                        try { $proc.StandardInput.Close() } catch {}
+                        $stdinClosed = $true
+                    }
+                    $remMs = $timeoutMs - [int]$sw.ElapsedMilliseconds
+                    if ($remMs -le 0) { break }
+                    $sliceMs = if ($remMs -lt 25) { $remMs } else { 25 }
+                    if ($proc.WaitForExit($sliceMs)) {
+                        $exited = $true
+                        break
+                    }
+                }
+
+                if (-not $exited) {
+                    if ($inputMode -ceq "stdin" -and (-not $stdinClosed)) {
+                        try { $proc.StandardInput.Close() } catch {}
+                    }
+                    Stop-ProcessTree $proc
+                    try {
+                        if ($errTask.Wait(200) -and $errTask.Result.Length -gt 0) {
+                            [Console]::Error.Write($errTask.Result)
                         }
-                        exit 1
+                    } catch {}
+                    Fail-Closed ((Decode-U 'loop guard \u6267\u884c\u8d85\u8fc7 ') + $hookTimeoutSeconds.ToString([System.Globalization.CultureInfo]::InvariantCulture) + (Decode-U 's \u8d85\u65f6\u9884\u7b97\uff0c\u5df2\u5f3a\u5236\u56de\u6536\u5b50\u8fdb\u7a0b\u5e76\u6309 fail-closed \u62e6\u622a'))
+                }
+
+                $proc.WaitForExit()
+                $rc = $proc.ExitCode
+                $outText = $outTask.GetAwaiter().GetResult()
+                $errText = $errTask.GetAwaiter().GetResult()
+
+                if ($script:hookProtocol -ceq "decision-json") {
+                    if ($rc -eq 0 -and (Test-ValidDecisionJson $outText)) {
+                        [Console]::Out.Write($outText)
+                        if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
+                        exit 0
                     }
-                    # Fall through to Step 5 when `uv` itself failed to launch `loop guard`.
+                    if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
+                    Fail-Closed ((Decode-U 'decision-json \u6a21\u5f0f\u4e0b loop guard \u8fd4\u56de\u975e\u6cd5\u54cd\u5e94\u6216\u5f02\u5e38\u9000\u51fa\uff08rc=') + $rc + (Decode-U '\uff09'))
+                }
+
+                if ($script:hookProtocol -ceq "exit-code") {
+                    if ($rc -eq 0) {
+                        exit 0
+                    }
+                    if ($rc -eq 2) {
+                        if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
+                        exit 2
+                    }
+                    if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
+                    Fail-Closed ((Decode-U 'exit-code \u6a21\u5f0f\u4e0b loop guard \u5f02\u5e38\u9000\u51fa\uff08rc=') + $rc + (Decode-U '\uff09'))
+                }
+
+                # `auto` or `cli` mode
+                if ($rc -eq 0) {
+                    if ($outText.Length -gt 0) { [Console]::Out.Write($outText) }
+                    if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
+                    exit 0
+                }
+
+                $hasGuardSig = (
+                    $outText.Contains('"allowed":') `
+                    -or $errText.Contains('GUARD BLOCKED:') `
+                    -or $errText.Contains('ERROR:') `
+                    -or $errText.Contains('LOOP GUARD FAIL-CLOSED:')
+                )
+                if ($allowUvFallback -and (-not $hasGuardSig)) {
+                    # Fall through to Step 5 when `uv` itself failed to launch `loop guard` in legacy CLI/env mode.
                 } else {
-                    $proc.WaitForExit()
-                    $rc = $proc.ExitCode
-                    if ($rc -eq 0 -or $rc -eq 1 -or $rc -eq 2) {
-                        exit $rc
-                    }
-                    exit 1
+                    if ($outText.Length -gt 0) { [Console]::Out.Write($outText) }
+                    if ($errText.Length -gt 0) { [Console]::Error.Write($errText) }
+                    exit 2
                 }
             }
         } finally {
@@ -907,6 +1202,18 @@ try {
     }
 
     # 5. Missing `loop`: fail-closed evaluation across all promised entrypoints (Blueprint section 4.2 #2).
+    if (($script:hookProtocol -ceq "auto") -and ($inputMode -ceq "stdin")) {
+        $isRedir = $true
+        try { $isRedir = [Console]::IsInputRedirected } catch { $isRedir = $true }
+        if ($isRedir -and (Read-SniffStdinForDecisionJson)) {
+            $script:failProtocol = "decision-json"
+        }
+    }
+    # Entry 0: formal hook protocols (`exit-code` / `decision-json`) always fail closed when `loop` is missing
+    if (($script:hookProtocol -ceq "exit-code") -or ($script:hookProtocol -ceq "decision-json")) {
+        Fail-Closed ((Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u6b63\u5f0f Hook \u534f\u8bae\uff08') + $script:hookProtocol + (Decode-U '\uff09\u4e0b\u62d2\u7edd\u653e\u884c'))
+    }
+
     $canonLoopHome = Resolve-ExpectedLoopHome
     if ($null -eq $canonLoopHome) {
         Fail-Closed (Decode-U '\u627e\u4e0d\u5230\u53ef\u6267\u884c loop\uff0c\u4e14\u65e0\u6cd5\u89e3\u6790\u5408\u6cd5\u7684 Loop \u6839\u76ee\u5f55\uff08XXN_LOOP_HOME / USERPROFILE\uff09')
@@ -954,6 +1261,9 @@ try {
     }
 
     # Entry 6: confirmed non-Loop invocation in CLI/env command mode strictly outside Loop home
+    if ($script:hookProtocol -ceq "decision-json") {
+        Write-Utf8Stdout '{"decision":"allow"}'
+    }
     exit 0
 } catch {
     Fail-Closed ((Decode-U '\u5b88\u95e8 Hook \u5185\u90e8\u5f02\u5e38: ') + $_.Exception.Message)

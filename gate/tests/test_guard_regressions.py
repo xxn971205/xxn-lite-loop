@@ -550,9 +550,9 @@ class TestB6CurlNextB7ForgeCliAndB8B9FollowRole(unittest.TestCase):
 
 
 class TestN1StdinNullAndQN1ProtectedBranches(unittest.TestCase):
-    """N-1 (`stdin.session_root: null` -> rc=1) and QN-1 (`XXN_LOOP_PROTECTED_BRANCHES`)."""
+    """N-1 (`stdin.session_root: null` -> rc=2 fail-closed) and QN-1 (`XXN_LOOP_PROTECTED_BRANCHES`)."""
 
-    def test_stdin_json_null_session_root_returns_rc1(self) -> None:
+    def test_stdin_json_null_session_root_returns_rc2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             loop_home = root / "loop-home"
@@ -574,7 +574,7 @@ class TestN1StdinNullAndQN1ProtectedBranches(unittest.TestCase):
                     rc = loop_mod.main(["guard", "--stdin-json"])
             finally:
                 os.chdir(prev_cwd)
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, 2)
             self.assertIn("ERROR:", err_buf.getvalue())
 
             # Positive control: omitting session_root key falls back cleanly to cwd (rc=0)
