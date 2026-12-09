@@ -24,6 +24,7 @@ from .onboarding import RepoRegistration, classify_repo_registration
 from .schema import ValidationError
 
 __all__ = [
+    "_lookup_repo_entry",
     "_merge_loop_config",
     "build_confirm_argv",
     "compute_needs_answers",
@@ -55,6 +56,17 @@ def _lookup_repo_entry(repos_cfg: Mapping[str, Mapping[str, Any]], slug: str) ->
         return repos_cfg[slug]
     needle = slug.strip().lower()
     return next((v for k, v in repos_cfg.items() if k.strip().lower() == needle), None)
+
+
+def _dedupe_slugs_ci(slugs: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for slug in slugs:
+        key = slug.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(slug)
+    return result
 
 
 def extract_known_repo_state(
@@ -96,28 +108,44 @@ def _merge_loop_config(
 ) -> dict[str, Any]:
     eff_allow_explicit = (allow_no_ci is not None) if allow_no_ci_explicit is None else allow_no_ci_explicit
 
+    prior_by_lower: dict[str, str] = {}
+    for name in _repo_names(existing):
+        prior_by_lower.setdefault(name.lower(), name)
+    eff_origin = origin_remote
+    if origin_remote and origin_remote.repo:
+        mapped_origin = prior_by_lower.get(origin_remote.repo.lower())
+        if mapped_origin and mapped_origin != origin_remote.repo:
+            eff_origin = RemoteRepoInfo(
+                forge=origin_remote.forge,
+                host=origin_remote.host,
+                scheme=origin_remote.scheme,
+                repo=mapped_origin,
+            )
+
     top_forge = str(existing.get("forge") or "").strip().lower()
     default_forge = (
         _normalize_real_forge_kind(top_forge, field_desc="config.forge")
         if top_forge not in ("", "auto")
-        else infer_config_forge(existing) or (origin_remote.forge if origin_remote else None)
+        else infer_config_forge(existing) or (eff_origin.forge if eff_origin else None)
     )
     if default_forge is None:
         repos_config = _repo_config_map(existing)
+        repo_lower = repo.lower()
         unbound = [
             name for name in _repo_names(existing)
-            if name != repo and not repos_config.get(name, {}).get("forge")
+            if name.lower() != repo_lower and not repos_config.get(name, {}).get("forge")
         ]
         if unbound:
             raise ValidationError(f"既有仓库平台未知，请先为既有仓库显式配置 forge（{', '.join(unbound)}）")
         default_forge = forge
-    origin_host, origin_scheme = origin_target_defaults(existing, default_forge, origin_remote)
+    origin_host, origin_scheme = origin_target_defaults(existing, default_forge, eff_origin)
     targets = resolve_repo_targets(
         existing, default_forge=default_forge, default_host=origin_host, default_scheme=origin_scheme,
     )
     main_target = next(iter(targets.values()), None)
     prior = bind_repo_owners(targets, configured_main_owner(existing, main_target))
-    requested = tuple(dict.fromkeys((repo, *extra_repos)))
+    canonical_repo = prior_by_lower.get(repo.lower(), repo)
+    requested = tuple(_dedupe_slugs_ci([prior_by_lower.get(r.lower(), r) for r in (repo, *extra_repos)]))
     for name in requested:
         target = prior.get(name)
         if target and (target.forge != forge or _normalize_host_key(target.host) != _normalize_host_key(host)):
@@ -132,7 +160,7 @@ def _merge_loop_config(
     if not str(merged.get("host") or "").strip():
         merged["host"] = main_target.host if main_target else host
     merged["repos"] = list(dict.fromkeys([*prior, *requested]))
-    if explicit_owner and (not prior or merged["repos"] == [repo]):
+    if explicit_owner and (not prior or merged["repos"] == [canonical_repo]):
         merged["owner"] = explicit_owner
 
     repos_cfg: dict[str, dict[str, Any]] = {}
@@ -148,10 +176,10 @@ def _merge_loop_config(
         merged_forge = default_forge if prior or top_forge else forge
     top_scheme = str(merged.get("scheme") or "").strip().lower()
     for name in requested:
-        if name != repo and name in prior:
+        if name != canonical_repo and name in prior:
             continue
         entry = repos_cfg.setdefault(name, {"forge": forge, "host": host})
-        if name != repo:
+        if name != canonical_repo:
             entry["scheme"] = scheme
         elif scheme == "http" or (merged_forge == forge and top_scheme == "http"):
             entry["scheme"] = scheme
@@ -159,7 +187,7 @@ def _merge_loop_config(
             entry.pop("scheme", None)
         if explicit_owner:
             entry["owner"] = explicit_owner
-        if name == repo:
+        if name == canonical_repo:
             if allow_no_ci is not None:
                 entry["allow_no_ci"] = allow_no_ci
             elif name in prior:
@@ -176,7 +204,9 @@ def _merge_loop_config(
     after = bind_repo_owners(merged_targets, configured_main_owner(merged, next(iter(merged_targets.values()))))
     for name, target in prior.items():
         prior_allow = bool(target.repo_config.get("allow_no_ci", False))
-        expected_allow = allow_no_ci if (name == repo and eff_allow_explicit and allow_no_ci is not None) else prior_allow
+        expected_allow = (
+            allow_no_ci if (name == canonical_repo and eff_allow_explicit and allow_no_ci is not None) else prior_allow
+        )
         actual_allow = bool(after[name].repo_config.get("allow_no_ci", False))
         if actual_allow != expected_allow:
             flag_val = "yes" if actual_allow else "no"
@@ -184,8 +214,8 @@ def _merge_loop_config(
                 f"接入将改变仓库 {name!r} 的既有 allow_no_ci 设置，请显式传入 --allow-no-ci {flag_val}"
             )
         expected = (
-            target.forge, target.host, scheme if name == repo else target.scheme,
-            (explicit_owner or target.owner) if name == repo else target.owner,
+            target.forge, target.host, scheme if name == canonical_repo else target.scheme,
+            (explicit_owner or target.owner) if name == canonical_repo else target.owner,
         )
         actual = after[name]
         if (actual.forge, actual.host, actual.scheme, actual.owner) != expected:
@@ -223,7 +253,7 @@ def compute_registration_summary(
     changes: list[str] = []
     added_lower = {r.lower() for r in added_repos}
     for name in repos_after:
-        after_entry = after_cfg.get(name) or {}
+        after_entry = _lookup_repo_entry(after_cfg, name) or {}
         if name.lower() in added_lower:
             for key in ("forge", "host", "scheme", "owner", "allow_no_ci", "local_path"):
                 if key in after_entry and after_entry[key] is not None:
@@ -319,14 +349,15 @@ def build_confirm_argv(
         argv.extend(["--owner", owner_override])
 
     before_lower = {r.lower() for r in repos_before}
-    new_extras = [r for r in resolved_extras if r.lower() not in before_lower]
+    deduped_extras = _dedupe_slugs_ci(resolved_extras)
+    new_extras = [r for r in deduped_extras if r.lower() not in before_lower]
     if status == "unregistered":
         argv.extend(["--mode", resolved_mode])
         if resolved_mode == "multi":
-            for ex in resolved_extras:
+            for ex in deduped_extras:
                 argv.extend(["--extra-repo", ex])
     else:
-        if mode == "multi" and resolved_extras:
+        if mode == "multi" and deduped_extras:
             argv.extend(["--mode", "multi"])
         for ex in new_extras:
             argv.extend(["--extra-repo", ex])
@@ -335,8 +366,8 @@ def build_confirm_argv(
     if allow_no_ci_arg is not None and (known_allow is None or effective_allow_no_ci != known_allow):
         argv.extend(["--allow-no-ci", "yes" if effective_allow_no_ci else "no"])
 
-    known_verify = known.get("verify_cmd") or ""
-    if verify_cmd_arg is not None and resolved_verify != known_verify:
+    known_verify = known.get("verify_cmd")
+    if verify_cmd_arg is not None and (known_verify is None or resolved_verify != known_verify):
         argv.extend(["--verify-cmd", resolved_verify])
 
     argv.append("--confirm")

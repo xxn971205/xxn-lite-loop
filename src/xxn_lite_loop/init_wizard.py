@@ -17,6 +17,7 @@ from .forge_factory import _default_host_for, _normalize_real_forge_kind, _repo_
 from .forge_http import validate_repo_slug
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
 from .init_merge import (
+    _lookup_repo_entry,
     _merge_loop_config,
     build_confirm_argv,
     compute_needs_answers,
@@ -386,14 +387,23 @@ def run_init(
     initial_known = extract_known_repo_state(
         existing_cfg, repo=repo_slug, status=initial_status, known_verify_cmd=known_verify_cmd
     )
+    initial_needs = compute_needs_answers(
+        will_write_repo=will_write_repo,
+        status=initial_status,
+        has_ci=bool(scan and scan.get("has_ci")),
+        mode=mode,
+        extra_repos=resolved_extras,
+        allow_no_ci=allow_no_ci,
+        verify_cmd=verify_cmd,
+        known=initial_known,
+    )
 
     allow_no_ci_opt: bool | None = _parse_yes_no(allow_no_ci, default=False) if allow_no_ci is not None else None
     allow_no_ci_explicit = allow_no_ci is not None
     resolved_verify = verify_cmd.strip() if verify_cmd is not None else ""
 
     if not env_only and scan is not None and scan["is_git_repo"] and repo_slug:
-        all_answered = (mode is not None or bool(resolved_extras)) and allow_no_ci is not None and verify_cmd is not None
-        if is_tty and not dry_run and not (confirm and all_answered):
+        if is_tty and not dry_run and not (confirm and not initial_needs):
             resolved_mode, resolved_extras, allow_no_ci_opt, allow_no_ci_explicit, resolved_verify = _prompt_three_questions(
                 scan,
                 mode=(resolved_mode if (mode is not None or resolved_extras) else None),
@@ -648,10 +658,13 @@ def run_init(
         }
 
     final_meta = _build_onboarding_meta(locked_before_cfg, planned_config)
-    final_allow_no_ci = (
-        (planned_config.get("repos_config") or {}).get(repo_slug, {}).get("allow_no_ci", effective_allow_no_ci)
+    final_entry = (
+        _lookup_repo_entry(planned_config.get("repos_config") or {}, repo_slug)
         if (planned_config is not None and repo_slug is not None)
-        else effective_allow_no_ci
+        else None
+    )
+    final_allow_no_ci = (
+        final_entry.get("allow_no_ci", effective_allow_no_ci) if final_entry is not None else effective_allow_no_ci
     )
     return 0, {
         "ok": True,
