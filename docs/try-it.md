@@ -20,7 +20,7 @@ loop-install
 
 **离线或受限网络兜底**（完全离线环境需预先准备兼容的 Python `>=3.11` 运行时）：
 
-- **仅有本地 `.whl` 文件（免源码目录，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
+- **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
 
 ```bash
 uv tool install --force --reinstall ./xxn_lite_loop-3.1.0-py3-none-any.whl
@@ -28,16 +28,16 @@ loop-install --dry-run
 loop-install
 ```
 
-- **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：在源码目录内运行离线脚本（如需复用本地 `.whl`，可额外传 `--wheel <路径>` / `-Wheel <路径>`）：
+- **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：进入已获取的源码目录后运行离线脚本。若处于完全离线且 `uv` 缓存不含构建依赖 `hatchling` 的环境，必须额外传入 `--wheel <本地.whl路径>`（Windows 为 `-Wheel <本地.whl路径>`），或提前预备包含 `hatchling` 的 `uv` 缓存：
 
 ```bash
-# macOS / Linux
+# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-3.1.0-py3-none-any.whl）
 bash install.sh --dry-run
 bash install.sh
 ```
 
 ```powershell
-# Windows（PowerShell）
+# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-3.1.0-py3-none-any.whl）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
