@@ -80,6 +80,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
             "prod_verify",
             "review_limit",
             "follow_group",
+            "follow_interval_minutes",
             "redo",
             "tier",
         },
@@ -128,7 +129,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "follow": {
         "required": {"action", "group"},
-        "optional": {"items", "cursor", "commitment", "priority", "msg_id"},
+        "optional": {"items", "cursor", "commitment", "priority", "msg_id", "interval_minutes"},
     },
     "patrol": {
         "required": {"finding", "target", "evidence"},

@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-__all__ = ["check_forbidden_follow_transport_env", "evaluate_lark_cli"]
+__all__ = [
+    "check_forbidden_follow_transport_env",
+    "evaluate_lark_cli",
+    "evaluate_loop_follow_cli",
+]
 
-_FORBIDDEN_FOLLOW_TRANSPORT_ENV = "XXN_LOOP_FOLLOW_TRANSPORT_CMD"
+_FORBIDDEN_FOLLOW_TRANSPORT_ENVS: tuple[str, ...] = (
+    "XXN_LOOP_FOLLOW_TRANSPORT_CMD",
+    "XXN_LOOP_FOLLOW_LARK_READ_CMD",
+)
 
 _LARK_BLOCK_HINT = (
     "Loop 根目录内禁止通过终端直接调用 lark-cli 写消息或变更群，"
@@ -237,6 +244,44 @@ def evaluate_lark_cli(args: Sequence[str], *, role: str | None = None) -> tuple[
     return _block(f"禁止调用未在只读白名单内的子命令 {sub1}", role)
 
 
+def _has_flag_token(cmd_tokens: Sequence[str], flag: str) -> bool:
+    return any(tok == flag or tok.startswith(f"{flag}=") for tok in cmd_tokens)
+
+
+def evaluate_loop_follow_cli(rest: Sequence[str], role: str | None) -> tuple[bool, str, str]:
+    """Evaluate `loop follow <subcmd>` role permissions inside Loop home."""
+    subarg = rest[0] if rest else ""
+    if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
+        return True, "放行", ""
+    if subarg == "cursor":
+        if _has_flag_token(rest[1:], "--save-poll-cursor") and role not in {"跟进", "搭档"}:
+            return (
+                False,
+                f"{role or '未识别角色'}会话禁止执行 loop follow --save-poll-cursor",
+                "仅跟进会话或搭档会话允许更新本地拉取水位缓存",
+            )
+        return True, "放行", ""
+    if subarg == "check-reply":
+        return True, "放行", ""
+    if subarg == "poll":
+        if _has_flag_token(rest[1:], "--save-empty-cursor") and role not in {"跟进", "搭档"}:
+            return (
+                False,
+                f"{role or '未识别角色'}会话禁止执行 loop follow poll --save-empty-cursor",
+                "仅跟进会话或搭档会话允许更新本地拉取水位缓存",
+            )
+        return True, "放行", ""
+    if subarg == "send":
+        if role not in {"跟进", "搭档"}:
+            return (
+                False,
+                f"{role or '未识别角色'}会话禁止执行 loop follow send",
+                "仅跟进会话或搭档会话允许经受控通道发送群回复",
+            )
+        return True, "放行", ""
+    return False, f"禁止执行未知的 loop follow 子命令 {subarg!r}", "仅允许 cursor / check-reply / send / poll"
+
+
 def check_forbidden_follow_transport_env(
     env_set: Sequence[tuple[str, str]],
     *,
@@ -245,17 +290,17 @@ def check_forbidden_follow_transport_env(
     is_loop_cmd: bool = False,
     role: str | None = None,
 ) -> tuple[bool, str, str] | None:
-    """Block setting `XXN_LOOP_FOLLOW_TRANSPORT_CMD` for `loop` inside Loop home (B2)."""
+    """Block setting follow transport override env vars for `loop` inside Loop home (B2)."""
     who = f"{role}会话" if role else "Loop 根目录内会话"
-    hint = f"Loop 根目录内禁止通过 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV} 替换受控群发传输器"
-    if is_loop_cmd and any(k.upper() == _FORBIDDEN_FOLLOW_TRANSPORT_ENV for k, _ in env_set):
-        return False, f"{who}拦截为 loop 设置 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV}", hint
-    target_upper = _FORBIDDEN_FOLLOW_TRANSPORT_ENV
-    if exe in {"export", "declare", "typeset", "set"}:
-        for tok in tokens[1:]:
-            up = tok.lstrip("-").upper()
-            if up == target_upper or up.startswith(f"{target_upper}="):
-                return False, f"{who}拦截通过 {exe} 设置 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV}", hint
-    if tokens and tokens[0].upper().startswith(f"$ENV:{target_upper}"):
-        return False, f"{who}拦截通过 PowerShell 环境变量设置 {_FORBIDDEN_FOLLOW_TRANSPORT_ENV}", hint
+    for target_upper in _FORBIDDEN_FOLLOW_TRANSPORT_ENVS:
+        hint = f"Loop 根目录内禁止通过 {target_upper} 替换受控群跟进传输器"
+        if is_loop_cmd and any(k.upper() == target_upper for k, _ in env_set):
+            return False, f"{who}拦截为 loop 设置 {target_upper}", hint
+        if exe in {"export", "declare", "typeset", "set"}:
+            for tok in tokens[1:]:
+                up = tok.lstrip("-").upper()
+                if up == target_upper or up.startswith(f"{target_upper}="):
+                    return False, f"{who}拦截通过 {exe} 设置 {target_upper}", hint
+        if tokens and tokens[0].upper().startswith(f"$ENV:{target_upper}"):
+            return False, f"{who}拦截通过 PowerShell 环境变量设置 {target_upper}", hint
     return None

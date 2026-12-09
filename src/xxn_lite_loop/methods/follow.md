@@ -3,7 +3,7 @@
 ## 1. 定位、拉取节奏与游标隔离
 
 - 同一需求最多开一个群跟进会话（关联群写在路线 `follow_group` 或开启记录中），不占主线会话名额。
-- 默认在工作日 `09:00-20:00` 按配置间隔（默认每 15 分钟）派轻量只读子代理拉取群增量消息；子代理**绝不回群、绝不写 Git**。
+- 默认在工作日 `09:00-20:00` 按配置间隔（`follow(开始)` 的 `interval_minutes` > 路线 `follow_interval_minutes` > 缺省 15 分钟，范围 1–120）优先通过纯 CLI 预筛 `loop follow poll --issue <仓#号> --quiet-if-empty --save-empty-cursor --json` 拉取群增量消息；无新非机器人消息直接零输出短路，有新消息再交给只读跟进流程研判；只读子代理**绝不回群、绝不写 Git**。
 - **严禁绕过受控命令直接调用 `lark-cli` 等外部命令发群**：`loop guard` 对 Loop 根目录内全角色统一拦截非只读的 `lark-cli` 写操作。所有对外群回复须先过 `loop follow check-reply --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <...> --json` 拿到 `reply_sha256` 与本机预检票据，再由跟进会话经唯一受控通道 `loop follow send --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <...> --expected-sha256 <sha256>` 向已授权绑定群直接发送 5.6 允许的业务直答或规定兜底话术。
 - 拉取前先查 `loop follow cursor --issue <仓#号> --json` 读取当前 `(需求, 群)` 的 `group`、`git_cursor`、`effective_cursor` 与未闭合高优待办（`pending_high_priority_commitments`）。
 - 仅在未记 `stopped` 期间按增量写账：
@@ -29,14 +29,18 @@
 - **负责人本人在群里口头做了承诺**：不发接话回复，只在 Git 记 `新承诺` 敲搭档补录进正式设计或路线。
 - **高优待办闭合规则**：`follow(停)` 仅结束跟进会话，绝不闭合未处理的高优 `新承诺`；高优待办持续保留在 `pending_high_priority_commitments`，直至出现显式在 `refs` 中引用该 `follow` 记录 key 的正式 `plan` / `design` / `confirm`（或需求 `close`，或原评论被 `loop void` 作废）才闭合。
 
-## 4. 回复稿格式预检、受控发送与三场景兜底话术
+## 4. 回复稿格式预检、受控发送与四场景规范
 
-所有拟发往已授权绑定群的回复稿**必须**先通过 `loop follow check-reply --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <normal|need-confirm|defect-triage> --json` 拿到 `reply_sha256` 与本机预检票据，再由跟进会话经唯一受控通道 `loop follow send --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <normal|need-confirm|defect-triage> --expected-sha256 <sha256>` 发送（严禁绕过直接调 `lark-cli` 等外部命令发群），且满足：
+所有拟发往已授权绑定群的回复稿**必须**先通过 `loop follow check-reply --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <normal|need-confirm|defect-triage|tech-sync> [--markdown] [--reply-to <om_xxx> [--reply-in-thread]] --json` 拿到 `reply_sha256` 与本机预检票据，再由跟进会话经唯一受控通道 `loop follow send --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <...> --expected-sha256 <sha256> [--markdown] [--reply-to <om_xxx> [--reply-in-thread]]` 发送（严禁绕过直接调 `lark-cli` 等外部命令发群），且满足：
 
-1. 开头必须带 `【需求名称】`（与需求单标题完全一致）。
-2. 写清日期和上下午（例如 `12月7日上午` 或 `2026-12-07 下午`）。
-3. 说业务大白话，禁止贴大段源码（仅允许简短围栏包单号或简短报错日志），禁止泄露内部阶段号、干活分支名或协议键名。
+1. 非 `tech-sync` 场景开头必须带 `【需求名称】`（与需求单标题完全一致）并写清日期和上下午（例如 `12月7日上午` 或 `2026-12-07 下午`）。
+2. 说业务大白话，禁止贴大段源码（仅允许简短围栏包单号或简短报错日志），禁止泄露内部阶段号、干活分支名或协议键名。
+3. 富文本与引用表达：
+   - `--markdown` 以飞书 `post` 富文本发送，支持列表、加粗、行内代码字段名与普通/飞书云文档链接，禁止在回复中写本地图片路径或远程图片 URL。
+   - 真实 `@人` 仅允许闭合标签 `<at user_id="ou_xxx">姓名</at>`，严禁 `<at user_id="all">`；`need-confirm` / `defect-triage` 允许在兜底话术前携带合法 `@人`。
+   - 引用回复通过 `--reply-to <om_xxx>`（可选 `--reply-in-thread`），发送前由脚本只读核验目标消息确属当前绑定群且未撤回。
 4. 按场景严格遵守兜底话术：
    - `normal`：有明确设计、路线或只读排查依据的常规大白话答疑稿。
+   - `tech-sync`：技术联调群轻量直接接话（免除 `【需求名称】` 与日期上下午头，仍保留禁大段源码与禁内部协议黑话护栏）。
    - `need-confirm`（被 `@` / 改范围 / 要排期 / 报新问题）：必须包含「收到，这件事需要负责人确认，确认后在群里回复。」
    - `defect-triage`（排查出代码缺陷 / 环境异常 / 拿不准原因）：必须包含「已初步定位原因，待负责人确认处理方式后回复。」

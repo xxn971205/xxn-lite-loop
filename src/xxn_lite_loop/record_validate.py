@@ -6,6 +6,7 @@ from typing import Any
 
 from .design_validate import ValidationError
 from .follow import validate_follow_record
+from .follow_state import validate_interval_minutes
 from .paths import (
     DELIVERY_SUBSTAGE_RE,
     is_delivery_substage,
@@ -316,6 +317,8 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
                 or record["review_limit"] < 1
             ):
                 raise ValidationError("plan.review_limit 必须为正整数")
+        if "follow_interval_minutes" in record and record["follow_interval_minutes"] is not None:
+            validate_interval_minutes(record["follow_interval_minutes"], "plan.follow_interval_minutes")
         if "redo" in record and record["redo"] is not None:
             if not isinstance(record["redo"], list) or not all(isinstance(x, str) for x in record["redo"]):
                 raise ValidationError("plan.redo 必须为阶段 id 字符串列表")

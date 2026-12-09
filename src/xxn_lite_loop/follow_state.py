@@ -1,6 +1,8 @@
-"""Local state persistence & ledger state helpers for controlled group-follow outbound channel (5.6 / 5.12):
+"""Local state persistence, interval config, I5 boundary & ledger state helpers for group-follow (5.6 / 5.12):
+- Configurable follow fetch interval validation & priority resolution (`follow(开始) > plan > 15`)
+- Shared I5 caller identity & workdir boundary checks
 - Group alias mapping (`<loop_home>/group-aliases.yaml`, pure stdlib YAML subset)
-- 5-tuple byte-accurate precheck tickets (`<loop_home>/state/follow-precheck-cache.json`)
+- Backward-compatible 5/8-tuple byte-accurate precheck tickets (`<loop_home>/state/follow-precheck-cache.json`)
 - Writability pre-check & atomic send receipt log (`<loop_home>/state/follow-send-log.jsonl`)
 - Authoritative ledger `follow_group` & active-state helpers
 """
@@ -20,29 +22,47 @@ from typing import Any
 
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, atomic_write_text
-from .paths import active_loop_home, is_windows_style_path
+from .paths import (
+    WorkdirContext,
+    _is_valid_abs_session_root_syntax,
+    active_loop_home,
+    classify_loop_workdir,
+    is_cwd_within_brief_workdir,
+    is_path_within_session_root,
+    is_windows_style_path,
+)
 from .yaml_frontmatter import parse_yaml_document
 
 __all__ = [
+    "DEFAULT_FOLLOW_INTERVAL_MINUTES",
+    "FOLLOW_MESSAGE_ID_RE",
     "FOLLOW_PRECHECK_CACHE_FILENAME",
     "FOLLOW_SEND_LOG_FILENAME",
     "GROUP_ALIASES_FILENAME",
+    "MAX_FOLLOW_INTERVAL_MINUTES",
+    "MIN_FOLLOW_INTERVAL_MINUTES",
     "_SHA256_HEX_RE",
     "_canonical_issue_key",
+    "_check_follow_writer_permission",
     "_has_control_chars",
     "_now_utc_iso",
+    "_resolve_caller_context",
     "_validate_alias_token",
     "append_follow_send_log",
     "consume_follow_precheck_ticket",
     "is_follow_active_for_send",
+    "is_simulated_forge",
     "load_follow_precheck_cache",
     "load_group_aliases",
     "probe_follow_send_log_writable",
     "resolve_follow_home_dir",
+    "resolve_follow_interval_minutes",
     "resolve_group_chat_id",
     "resolve_ledger_follow_group",
     "save_follow_precheck_ticket",
     "send_log_path",
+    "validate_follow_message_id",
+    "validate_interval_minutes",
     "verify_follow_precheck_ticket",
 ]
 
@@ -50,7 +70,132 @@ GROUP_ALIASES_FILENAME = "group-aliases.yaml"
 FOLLOW_PRECHECK_CACHE_FILENAME = "follow-precheck-cache.json"
 FOLLOW_SEND_LOG_FILENAME = "follow-send-log.jsonl"
 
+DEFAULT_FOLLOW_INTERVAL_MINUTES = 15
+MIN_FOLLOW_INTERVAL_MINUTES = 1
+MAX_FOLLOW_INTERVAL_MINUTES = 120
+
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+FOLLOW_MESSAGE_ID_RE = re.compile(r"^om_[A-Za-z0-9_-]{1,128}$")
+
+
+def is_simulated_forge(forge: Any) -> bool:
+    return forge is not None and any(cls.__name__ == "FakeForge" for cls in type(forge).__mro__)
+
+
+def validate_follow_message_id(raw: Any, label: str = "--reply-to") -> str:
+    if not isinstance(raw, str):
+        raise ValidationError(f"{label} 必须为合法飞书消息 ID（om_xxx），收到 {type(raw).__name__}")
+    cleaned = raw.strip()
+    if not FOLLOW_MESSAGE_ID_RE.match(cleaned):
+        raise ValidationError(f"{label} 非法（须匹配 ^om_[A-Za-z0-9_-]{{1,128}}$），收到：{raw!r}")
+    return cleaned
+
+
+def validate_interval_minutes(raw: Any, field_name: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValidationError(
+            f"{field_name} 必须为 {MIN_FOLLOW_INTERVAL_MINUTES}–{MAX_FOLLOW_INTERVAL_MINUTES} 之间的整数，收到 {raw!r}"
+        )
+    if raw < MIN_FOLLOW_INTERVAL_MINUTES or raw > MAX_FOLLOW_INTERVAL_MINUTES:
+        raise ValidationError(
+            f"{field_name} 必须在 {MIN_FOLLOW_INTERVAL_MINUTES}–{MAX_FOLLOW_INTERVAL_MINUTES} 分钟范围内，收到 {raw}"
+        )
+    return raw
+
+
+def resolve_follow_interval_minutes(folded: Any) -> tuple[int, str]:
+    """Resolve effective follow fetch interval (`最新 follow(开始) > plan > 15`)."""
+    follows = list(getattr(folded, "follows", ()) or ())
+    latest_start: Mapping[str, Any] | None = None
+    for rec in reversed(follows):
+        if isinstance(rec, Mapping) and rec.get("action") == "开始":
+            latest_start = rec
+            break
+    if latest_start is not None:
+        raw_start = latest_start.get("interval_minutes")
+        if (
+            isinstance(raw_start, int)
+            and not isinstance(raw_start, bool)
+            and MIN_FOLLOW_INTERVAL_MINUTES <= raw_start <= MAX_FOLLOW_INTERVAL_MINUTES
+        ):
+            return raw_start, "follow_start"
+
+    plan = getattr(folded, "plan", None)
+    if isinstance(plan, Mapping):
+        raw_plan = plan.get("follow_interval_minutes")
+        if (
+            isinstance(raw_plan, int)
+            and not isinstance(raw_plan, bool)
+            and MIN_FOLLOW_INTERVAL_MINUTES <= raw_plan <= MAX_FOLLOW_INTERVAL_MINUTES
+        ):
+            return raw_plan, "plan"
+
+    return DEFAULT_FOLLOW_INTERVAL_MINUTES, "default"
+
+
+def _resolve_caller_context(*, cwd: str | None = None, env: Mapping[str, str] | None = None) -> tuple[str, WorkdirContext | None, str]:
+    env_map = os.environ if env is None else env
+    eff_cwd = os.getcwd() if cwd is None else cwd
+    if "XXN_LOOP_SESSION_ROOT" in env_map:
+        if env_map.get("XXN_LOOP_HOME") == "":
+            return "invalid", None, "已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串（I5）"
+        raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
+        if not _is_valid_abs_session_root_syntax(raw_sr):
+            return "invalid", None, f"XXN_LOOP_SESSION_ROOT 语法非法：{raw_sr!r}（I5）"
+        sr_cls = classify_loop_workdir(raw_sr)
+        if sr_cls.state != "outside_loop_home":
+            if sr_cls.state != "valid_role" or sr_cls.context is None:
+                return "invalid", None, "XXN_LOOP_SESSION_ROOT 位于 Loop 根目录内但非合法角色目录（I5）"
+            cwd_cls = classify_loop_workdir(eff_cwd)
+            if cwd_cls.state != "valid_role" or cwd_cls.context is None:
+                return "invalid", None, "当前工作目录不在会话启动根对应的合法角色目录内（I5）"
+            ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
+            return ("valid_role", cwd_cls.context, "") if ok_sub else ("invalid", None, err_msg)
+    cls = classify_loop_workdir(eff_cwd)
+    if cls.state == "outside_loop_home":
+        return "outside_loop_home", None, ""
+    if cls.state == "valid_role" and cls.context is not None:
+        return "valid_role", cls.context, ""
+    return "invalid", None, "当前目录位于 Loop 根目录内但非合法角色目录（I5）"
+
+
+def _check_follow_writer_permission(
+    *,
+    canonical_ref: str,
+    folded: Any | None,
+    cwd: str | None = None,
+    action_label: str = "loop follow send",
+) -> tuple[bool, str]:
+    eff_cwd = os.getcwd() if cwd is None else cwd
+    state, ctx, err = _resolve_caller_context(cwd=eff_cwd)
+    if state == "invalid":
+        return False, f"{err}，禁止执行 {action_label}"
+    if state == "outside_loop_home":
+        return True, ""
+    assert ctx is not None
+    if ctx.role not in {"跟进", "搭档"}:
+        return False, f"{ctx.role}会话禁止执行 {action_label}（仅跟进会话或搭档会话允许）"
+    if ctx.role == "跟进":
+        if not ctx.issue_ref or _canonical_issue_key(ctx.issue_ref) != _canonical_issue_key(canonical_ref):
+            return False, f"跟进会话工作目录所属需求为 {ctx.issue_ref!r}，禁止跨需求执行 {action_label}（目标 {canonical_ref!r}，I5）"
+        if folded is not None:
+            by_key = getattr(folded, "by_key", {}) or {}
+            own_brief_key = f"brief:跟进#{ctx.attempt}"
+            brief_rec = by_key.get(own_brief_key)
+            if not isinstance(brief_rec, Mapping) or brief_rec.get("kind") != "brief":
+                return False, f"在 {canonical_ref} 中未找到当前跟进简报 {own_brief_key}，禁止执行 {action_label}（I5）"
+            if f"stopped:{own_brief_key}" in by_key:
+                return False, f"简报 {own_brief_key} 已记 stopped，禁止执行 {action_label}（I4/I5）"
+            unit_attempts = getattr(folded, "unit_attempts", None)
+            if isinstance(unit_attempts, Mapping):
+                att_obj = (unit_attempts.get("跟进") or {}).get(ctx.attempt) if isinstance(unit_attempts.get("跟进"), Mapping) else None
+                if att_obj is not None and getattr(att_obj, "stopped", None) is not None:
+                    return False, f"简报 {own_brief_key} 已记 stopped，禁止执行 {action_label}（I4/I5）"
+            if not is_cwd_within_brief_workdir(eff_cwd, brief_rec.get("workdir")):
+                return False, f"当前工作目录 {eff_cwd!r} 不在简报 {own_brief_key} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
+    return True, ""
 
 
 def _now_utc_iso() -> str:
@@ -199,12 +344,39 @@ def _precheck_cache_path(*, loop_home: str | Path | None = None, fallback_dir: P
     return (root / "state" / FOLLOW_PRECHECK_CACHE_FILENAME) if root is not None else None
 
 
-def _ticket_key(issue_ref: str, group: str, resolved_chat_id: str, scenario: str, reply_sha256: str) -> str:
-    return json.dumps(
-        [_canonical_issue_key(issue_ref), group.strip(), resolved_chat_id.strip(), scenario.strip(), reply_sha256.strip().lower()],
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+def _normalize_ticket_mode(
+    reply_format: str = "text",
+    reply_to: str = "",
+    reply_in_thread: bool = False,
+) -> tuple[str, str, bool]:
+    fmt = str(reply_format or "text").strip().lower() or "text"
+    rto = str(reply_to or "").strip()
+    rit = bool(reply_in_thread)
+    return fmt, rto, rit
+
+
+def _ticket_key(
+    issue_ref: str,
+    group: str,
+    resolved_chat_id: str,
+    scenario: str,
+    reply_sha256: str,
+    *,
+    reply_format: str = "text",
+    reply_to: str = "",
+    reply_in_thread: bool = False,
+) -> str:
+    fmt, rto, rit = _normalize_ticket_mode(reply_format, reply_to, reply_in_thread)
+    base = [
+        _canonical_issue_key(issue_ref),
+        group.strip(),
+        resolved_chat_id.strip(),
+        scenario.strip(),
+        reply_sha256.strip().lower(),
+    ]
+    if fmt == "text" and not rto and not rit:
+        return json.dumps(base, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps([*base, fmt, rto, rit], ensure_ascii=False, separators=(",", ":"))
 
 
 def _read_precheck_tickets(path: Path) -> dict[str, dict[str, Any]]:
@@ -233,12 +405,16 @@ def save_follow_precheck_ticket(
     reply_sha256: str,
     *,
     resolved_chat_id: str | None = None,
+    reply_format: str = "text",
+    reply_to: str = "",
+    reply_in_thread: bool = False,
     lock_fn: Callable[[Path], AbstractContextManager[Path]],
     loop_home: str | Path | None = None,
     fallback_dir: Path | None = None,
 ) -> Path:
-    """Atomically persist a 5-tuple ticket `(issue, group, resolved_chat_id, scenario, reply_sha256)`."""
+    """Atomically persist a 5/8-tuple precheck ticket."""
     grp, scn, sha = group.strip(), scenario.strip(), reply_sha256.strip().lower()
+    fmt, rto, rit = _normalize_ticket_mode(reply_format, reply_to, reply_in_thread)
     if not grp:
         raise ValidationError("签发回复预检票据需要明确群名")
     if not _SHA256_HEX_RE.match(sha):
@@ -252,7 +428,7 @@ def save_follow_precheck_ticket(
     if path is None:
         raise ValidationError("无法解析本地 Loop 存储目录以写入 follow-precheck-cache.json")
 
-    tkey = _ticket_key(issue_ref, grp, rcid, scn, sha)
+    tkey = _ticket_key(issue_ref, grp, rcid, scn, sha, reply_format=fmt, reply_to=rto, reply_in_thread=rit)
     with lock_fn(path.parent / ".follow-precheck-cache.lock"):
         tickets = _read_precheck_tickets(path)
         tickets[tkey] = {
@@ -261,6 +437,9 @@ def save_follow_precheck_ticket(
             "resolved_chat_id": rcid,
             "scenario": scn,
             "reply_sha256": sha,
+            "format": fmt,
+            "reply_to": rto,
+            "reply_in_thread": rit,
             "checked_at": _now_utc_iso(),
         }
         atomic_write_json(path, {"v": 1, "tickets": tickets}, prefix=".follow-precheck-cache-", trailing_newline=True, newline="\n")
@@ -274,11 +453,15 @@ def verify_follow_precheck_ticket(
     reply_sha256: str,
     *,
     resolved_chat_id: str | None = None,
+    reply_format: str = "text",
+    reply_to: str = "",
+    reply_in_thread: bool = False,
     loop_home: str | Path | None = None,
     fallback_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Verify an exact 5-tuple `(issue, group, resolved_chat_id, scenario, reply_sha256)` ticket."""
+    """Verify an exact 5/8-tuple precheck ticket."""
     sha, grp, scn = reply_sha256.strip().lower(), group.strip(), scenario.strip()
+    fmt, rto, rit = _normalize_ticket_mode(reply_format, reply_to, reply_in_thread)
     if not grp or not _SHA256_HEX_RE.match(sha):
         return None
     if resolved_chat_id is None:
@@ -292,15 +475,23 @@ def verify_follow_precheck_ticket(
         return None
 
     tickets = load_follow_precheck_cache(loop_home=loop_home, fallback_dir=fallback_dir)
-    entry = tickets.get(_ticket_key(issue_ref, grp, rcid, scn, sha))
+    entry = tickets.get(_ticket_key(issue_ref, grp, rcid, scn, sha, reply_format=fmt, reply_to=rto, reply_in_thread=rit))
     if not isinstance(entry, dict):
         return None
+    entry_fmt, entry_rto, entry_rit = _normalize_ticket_mode(
+        str(entry.get("format") or "text"),
+        str(entry.get("reply_to") or ""),
+        bool(entry.get("reply_in_thread", False)),
+    )
     if (
         _canonical_issue_key(str(entry.get("issue") or "")) != _canonical_issue_key(issue_ref)
         or str(entry.get("group") or "").strip() != grp
         or str(entry.get("resolved_chat_id") or "").strip() != rcid
         or str(entry.get("scenario") or "").strip() != scn
         or str(entry.get("reply_sha256") or "").strip().lower() != sha
+        or entry_fmt != fmt
+        or entry_rto != rto
+        or entry_rit != rit
     ):
         return None
     return entry
@@ -313,6 +504,9 @@ def consume_follow_precheck_ticket(
     scenario: str,
     reply_sha256: str,
     *,
+    reply_format: str = "text",
+    reply_to: str = "",
+    reply_in_thread: bool = False,
     lock_fn: Callable[[Path], AbstractContextManager[Path]],
     loop_home: str | Path | None = None,
     fallback_dir: Path | None = None,
@@ -321,7 +515,16 @@ def consume_follow_precheck_ticket(
     path = _precheck_cache_path(loop_home=loop_home, fallback_dir=fallback_dir)
     if path is None or not path.is_file():
         return False
-    tkey = _ticket_key(issue_ref, group, resolved_chat_id, scenario, reply_sha256)
+    tkey = _ticket_key(
+        issue_ref,
+        group,
+        resolved_chat_id,
+        scenario,
+        reply_sha256,
+        reply_format=reply_format,
+        reply_to=reply_to,
+        reply_in_thread=reply_in_thread,
+    )
     with lock_fn(path.parent / ".follow-precheck-cache.lock"):
         tickets = _read_precheck_tickets(path)
         if tkey not in tickets:
