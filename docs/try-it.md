@@ -8,18 +8,6 @@
 
 前置条件：Git、已登录的 `gh`（GitHub）或 `glab`（GitLab），以及 `uv`（若本机没有系统 `python3`，`uv` 会自动托管所需 Python 运行时）。
 
-如果想体验而不影响日常目录，可以先设置隔离目录 `XXN_LOOP_HOME`：
-
-```bash
-# macOS / Linux
-export XXN_LOOP_HOME="$(mktemp -d /tmp/xxn-loop-try.XXXXXX)"
-```
-
-```powershell
-# Windows（PowerShell）
-$env:XXN_LOOP_HOME = Join-Path $env:TEMP "xxn-loop-try"
-```
-
 克隆本仓库后，先预览再正式安装（也可以直接把 [README.md](../README.md) 中的“让 Agent 帮你装”提示词发给 Agent 执行）：
 
 ```bash
@@ -36,6 +24,24 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 安装完成后，运行 `loop --help` 确认全局命令可用。
 
+**隔离试跑与影响范围说明**：
+
+- `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、`host.yaml` 与运行状态），**不会**隔离 `install.sh` / `install.ps1` 的全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
+- **零影响试跑（推荐）**：不运行全局安装脚本，直接在克隆仓目录内设置临时 `XXN_LOOP_HOME` 并通过 `uv run loop ...` 试跑：
+
+```bash
+# macOS / Linux
+XXN_LOOP_HOME="$(mktemp -d /tmp/xxn-loop-try.XXXXXX)" uv run loop doctor --format text
+```
+
+```powershell
+# Windows（PowerShell）
+$env:XXN_LOOP_HOME = Join-Path $env:TEMP "xxn-loop-try"
+uv run loop doctor --format text
+```
+
+- **单独预览或隔离安装器的技能目录**：如需检验安装脚本写入技能的效果而不改动默认技能目录，请给安装器传 `--target <临时目录>`（Windows 为 `-Target <临时目录>`）并先用 `--dry-run` / `-DryRun` 预览；若同时不想改动全局 `uv` 工具，再配合 `--skip-tool-install` / `-SkipToolInstall`。
+
 ### 2. 环境体检、守门脚本与能力核验
 
 先运行只读体检并获取守门脚本路径：
@@ -51,7 +57,7 @@ loop guard --print-hook-paths
 
 - 由 Agent 对照 `loop doctor --format text` 列出的能力中文说明逐项判断当前工具是否支持，不确定的项保持未知。
 - 面向用户沟通时，Agent 必须用业务大白话讲清“当前工具支持哪些能力、缺哪项会怎么降级”，不直接向用户抛内部能力编号。
-- 经用户确认后，由 Agent 运行 `loop doctor --cap <能力=true|false> --write-host-yaml --format text`（按已确认项重复传 `--cap`，不确定的项不传）原子写入 `host.yaml`。
+- 经用户确认后，由 Agent 运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按已确认项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，对该项显式传 `unknown` 清回未知）原子写入 `host.yaml`。
 
 ### 3. 个人偏好：零配置启用或按模板选配
 

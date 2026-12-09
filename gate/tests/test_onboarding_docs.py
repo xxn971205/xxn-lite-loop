@@ -51,52 +51,70 @@ def extract_bootstrap_prompt(readme_text: str) -> str:
     return block
 
 
-def sanitize_doc_loop_command(raw_cmd: str) -> list[str]:
-    """Normalize placeholders (e.g. `<...>`, `a|b`, `…`) in a documented `loop ...` command into argv."""
+def expand_doc_loop_commands(raw_cmd: str) -> list[list[str]]:
+    """Normalize placeholders and expand every `|` alternative in a documented `loop ...` command."""
     cleaned = raw_cmd.strip().replace("\\|", "|")
 
     def _replace_angle(match: re.Match[str]) -> str:
         inner = match.group(1).strip()
         if "=" in inner:
+            _, _, rhs = inner.partition("=")
+            if "|" in rhs:
+                return "H1=" + "|".join(p.strip() for p in rhs.split("|"))
             return "H1=true"
         if "|" in inner:
-            first = inner.split("|", 1)[0].strip()
-            return first or "placeholder"
+            return "|".join(p.strip() for p in inner.split("|"))
         return "placeholder"
 
     cleaned = _ANGLE_PLACEHOLDER_RE.sub(_replace_angle, cleaned)
     cleaned = re.sub(r"[…]+|\.{3,}", " ", cleaned)
 
     tokens = shlex.split(cleaned)
-    normalized: list[str] = []
+    slot_options: list[list[str]] = []
     for tok in tokens:
         if not tok or tok in {"...", "…"}:
             continue
-        if not tok.startswith("-") and "|" in tok and "=" not in tok:
-            normalized.append(tok.split("|", 1)[0])
+        if "|" in tok:
+            if "=" in tok:
+                lhs, _, rhs = tok.partition("=")
+                opts = [f"{lhs}={alt}" for alt in rhs.split("|")] if "|" in rhs else [tok]
+            else:
+                opts = tok.split("|")
+            slot_options.append(opts)
         else:
-            normalized.append(tok)
-    return normalized
+            slot_options.append([tok])
+
+    if not slot_options:
+        return []
+    base = [opts[0] for opts in slot_options]
+    variants: list[list[str]] = [base]
+    for idx, opts in enumerate(slot_options):
+        for alt in opts[1:]:
+            variants.append([*base[:idx], alt, *base[idx + 1 :]])
+    return variants
 
 
-def parse_doc_loop_command(raw_cmd: str) -> list[str]:
-    """Parse a documented `loop ...` command with `loop.build_parser()` and fail on any parse error."""
-    tokens = sanitize_doc_loop_command(raw_cmd)
-    if not tokens or tokens[0] != "loop":
-        raise AssertionError(f"Expected command starting with 'loop', got {tokens!r} from {raw_cmd!r}")
+def parse_doc_loop_command(raw_cmd: str) -> list[list[str]]:
+    """Parse every expanded variant of a documented `loop ...` command via `loop.build_parser()`."""
+    variants = expand_doc_loop_commands(raw_cmd)
+    if not variants:
+        raise AssertionError(f"Expected non-empty command starting with 'loop', got {variants!r} from {raw_cmd!r}")
 
     parser = loop_mod.build_parser()
-    out_buf, err_buf = io.StringIO(), io.StringIO()
-    try:
-        with redirect_stdout(out_buf), redirect_stderr(err_buf):
-            parser.parse_args(tokens[1:])
-    except SystemExit as exc:
-        if exc.code == 0 and any(flag in tokens[1:] for flag in ("-h", "--help")):
-            return tokens
-        raise AssertionError(
-            f"CLI parse failed (exit={exc.code}) for {raw_cmd!r} -> {tokens!r}: {err_buf.getvalue().strip()}"
-        ) from exc
-    return tokens
+    for tokens in variants:
+        if not tokens or tokens[0] != "loop":
+            raise AssertionError(f"Expected command starting with 'loop', got {tokens!r} from {raw_cmd!r}")
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                parser.parse_args(tokens[1:])
+        except SystemExit as exc:
+            if exc.code == 0 and any(flag in tokens[1:] for flag in ("-h", "--help")):
+                continue
+            raise AssertionError(
+                f"CLI parse failed (exit={exc.code}) for {raw_cmd!r} -> {tokens!r}: {err_buf.getvalue().strip()}"
+            ) from exc
+    return variants
 
 
 def extract_fenced_bash_loop_commands(md_text: str) -> list[str]:
@@ -147,6 +165,7 @@ class TestOnboardingDocsContract(unittest.TestCase):
         self.assertIn("loop doctor --format text", block)
         self.assertIn("--write-host-yaml", block)
         self.assertIn("--cap", block)
+        self.assertIn("unknown", block)
         self.assertIn("大白话", block)
         self.assertIn("降级", block)
         self.assertIn("保持未知", block)
@@ -189,6 +208,7 @@ class TestOnboardingDocsContract(unittest.TestCase):
                 self.assertIn(mode, help_text, f"xxn-lite-loop-help/SKILL.md missing entry_mode {mode!r}")
 
         self.assertIn("pending_setup", skill_text)
+        self.assertIn("loop init --dry-run --json --repo-dir", skill_text)
         self.assertIn("pending_setup", help_text)
         for state in ONBOARDING_STATES:
             self.assertIn(state, help_text, f"xxn-lite-loop-help/SKILL.md missing onboarding_state {state!r}")
@@ -228,6 +248,9 @@ class TestOnboardingDocsContract(unittest.TestCase):
             "loop retro validate",
             "loop help --unknown-flag",
             "loop template invalid_tpl",
+            "loop help --topic auto|not-a-real-topic --json",
+            "loop help --topic=auto|not-a-real-topic --json",
+            "loop template <design|invalid_tpl>",
         ):
             with self.subTest(bad_cmd=bad_cmd):
                 with self.assertRaises(AssertionError):

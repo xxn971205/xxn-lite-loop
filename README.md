@@ -12,7 +12,7 @@
 2. 把 https://github.com/xxn971205/xxn-lite-loop 克隆到一个临时目录。按当前系统运行安装脚本：macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`。把预览结果给我看，我同意后去掉预览参数正式安装。
 3. 运行 `loop doctor --format text`，逐项解释未通过的检查和修复方法，修好后再运行一次直到通过。
 4. 运行 `loop guard --print-hook-paths`，按你所在工具支持的方式，把与当前系统匹配的守门脚本挂为“命令执行前拦截”；告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
-5. 核验当前工具能力并落盘本机体检档案：对照 `loop doctor --format text` 列出的各项能力中文说明，逐项如实判断你所在工具是否支持，不确定的保持未知。向我汇报时必须用业务大白话讲清当前工具支持哪些能力、缺哪项会怎么降级，不要直接向我抛内部能力编号。经我确认后，再由你按已确认结果运行 `loop doctor --cap <能力=true|false> --write-host-yaml --format text`（按项重复传 `--cap`，不确定的项保持未知、不要传入）写入本机体检档案。
+5. 核验当前工具能力并落盘本机体检档案：对照 `loop doctor --format text` 列出的各项能力中文说明，逐项如实判断你所在工具是否支持，不确定的保持未知。向我汇报时必须用业务大白话讲清当前工具支持哪些能力、缺哪项会怎么降级，不要直接向我抛内部能力编号。经我确认后，再由你按已确认结果运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，则对该项显式传 `unknown` 清回未知）写入本机体检档案。
 6. 问我二选一：
    A. 直接零配置启用（推荐）：什么都不用配，跳到第 7 步。
    B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下各角色槽位（stage、fix、ruling、follow、retro、patrol、partner、scheduler）想用什么，我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。

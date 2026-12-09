@@ -9,12 +9,12 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 ## 启动协议（每次在仓库里启动先做这一步）
 
-1. 运行只读命令 `loop help --json`（多仓时可加 `--repo-dir <仓库路径>`）。
+1. 运行只读命令 `loop help --json`（指定其他仓或多仓检查时加 `--repo-dir <仓库路径>`，即 `loop help --repo-dir <仓库路径> --json`）。
    - 提示找不到 `loop` 命令：按同目录 `README.md` 的“让 Agent 帮你装”完成安装后再继续。
-   - 退出码非 0：把错误原文和其中的“下一步”转告用户，不猜测状态；需要接入仓库时可改跑 `loop init --dry-run --json`，它不读平台。
+   - 退出码非 0：把错误原文和其中的“下一步”转告用户，不猜测状态；需要接入仓库时可改跑离线只读预览 `loop init --dry-run --json`（若刚用 `--repo-dir <仓库路径>` 指定了目标仓，继续带上相同路径：`loop init --dry-run --json --repo-dir <仓库路径>`），它不读平台。
 2. 按返回的 `entry_mode` 分支：
    - `bootstrap_machine`：按 `README.md`“让 Agent 帮你装”的第 3 到 7 步完成本机初始化。
-   - `onboard_repo`：运行 `loop init --dry-run --json`；只问 `needs_answers` 里列出的问题；带上答案再预览一次，把 `registration` 的变化讲给用户，用户确认后执行 `confirm_argv`。
+   - `onboard_repo`：运行 `loop init --dry-run --json`（若第 1 步用了 `--repo-dir <仓库路径>` 指定目标仓，继续带上与 `onboarding.repo.repo_dir` 一致的路径：`loop init --dry-run --json --repo-dir <仓库路径>`）；只问 `needs_answers` 里列出的问题；带上答案再预览一次，把 `registration` 的变化讲给用户，用户确认后执行 `confirm_argv`。
    - `attend_work`：先按 `recommendations` 处理等用户拍板或卡住的需求；用户本轮另提新需求时，先用一句话说明待办，再承接新需求。
    - `fast_lane`：用户已经给出一句话需求，直接承接，不复述状态、不走向导；用户没给需求，只展示一次 `plain_summary` 和第一条搭档话术。
 3. `pending_setup` 不为空时，在本轮回复末尾提醒一次，不阻塞当前事项。

@@ -27,7 +27,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 消费契约：`loop help --json` 为纯增字段契约（`schema_version=1`），**消费方必须忽略未知字段**，只读取本向导关心的字段。
 
-若命令返回非零退出码（例如指定需求不存在、显式配置缺失、认证失败、网络限流或 Git 环境异常），如实把错误原因与输出里的“下一步”转告用户，不伪造状态也不猜测；用户需要接入仓库时可提示改跑离线只读命令 `loop init --dry-run --json`。
+若命令返回非零退出码（例如指定需求不存在、显式配置缺失、认证失败、网络限流或 Git 环境异常），如实把错误原因与输出里的“下一步”转告用户，不伪造状态也不猜测；用户需要接入仓库时可提示改跑离线只读命令 `loop init --dry-run --json`（若刚用 `--repo-dir <路径>` 指定了目标仓，继续带上相同路径：`loop init --dry-run --json --repo-dir <路径>`）。
 
 ## 2. 按状态字段组织只读答复
 
@@ -36,7 +36,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 ### 2.1 按 `entry_mode` 确定主线
 
 - `bootstrap_machine`（对应 `onboarding_state=machine_cold`，本机体检未通过或尚未完成本机初始化）：先讲清本机卡在哪一项，给出只读排查命令 `loop doctor --format text` 与发给搭档的本机初始化话术；需要向用户说明当前工具能力时，必须用业务大白话解释支持项与缺失时的降级影响，不直接抛内部能力编号。
-- `onboard_repo`（对应 `onboarding_state` 为 `repo_unregistered` 或 `repo_half_configured`）：说明当前仓库是未登记、已有团队提示文件可沿用验证命令，还是已登记但本地路径待更新；给出只读预览命令 `loop init --dry-run`（不在仓库内时为 `loop help --repo-dir <仓库路径>`）与发给搭档的接入话术。
+- `onboard_repo`（对应 `onboarding_state` 为 `repo_unregistered` 或 `repo_half_configured`）：说明当前仓库是未登记、已有团队提示文件可沿用验证命令，还是已登记但本地路径待更新；给出只读预览命令 `loop init --dry-run`（若刚通过 `--repo-dir <仓库路径>` 指定了目标仓，继续带上与 `onboarding.repo.repo_dir` 一致的路径：`loop init --dry-run --repo-dir <仓库路径>`；当前不在任何仓库内且未指定路径时，先运行 `loop help --repo-dir <仓库路径>`）与发给搭档的接入话术。
 - `attend_work`（对应 `work_state` 为 `waiting_user` 或 `blocked`）：优先把等你拍板的确认要点或阻塞原因翻译成业务大白话，按 `recommendations` 给出 1 到 3 条建议及可直接复制发给搭档的话术（`partner_prompt`）。
 - `fast_lane`（对应 `onboarding_state=ready` 且 `work_state` 为 `idle`、`running`、`retro` 或 `unknown`）：用一句话说明当前需求进展或空闲状态，给出第一条建议动作与搭档话术，不冗长复述。
 - 仅查技能模式（指定 `--skill` 或 `--skills` 且未指定需求或配置目标时，`entry_mode` 与 `onboarding_state` 为 `null`，`work_state` 为 `unknown`）：直接返回解析后的辅助 skill 绝对路径与来源（优先 `<loop_home>/skills/<技能名>/SKILL.md` 个人覆盖，否则随包默认件）。
