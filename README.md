@@ -9,7 +9,10 @@
 请帮我在这台电脑上安装并初始化 xxn-lite-loop。规则：每一步先说明要做什么；任何会写入本机文件的动作先给我看预览，我同意后再执行；不要改动任何业务仓库；不要替我登录任何账号。
 
 1. 检查前置条件：git、uv，以及 gh（GitHub）或 glab（GitLab）是否已安装并已登录。缺什么就告诉我怎么装、怎么登录。
-2. 把 https://github.com/xxn971205/xxn-lite-loop 克隆到一个临时目录。按当前系统运行安装脚本：macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`。把预览结果给我看，我同意后去掉预览参数正式安装。
+2. 免克隆安装命令行与技能（推荐）：
+   - 先说明将通过 `uv tool install --force --reinstall git+https://github.com/xxn971205/xxn-lite-loop.git` 安装命令行工具 `loop` 和 `loop-install`，我同意后再执行。
+   - 再运行 `loop-install --dry-run` 预览技能目录注册动作（若当前工具使用的技能目录不是默认 `~/.agents/skills`，加上 `--target <目录>`；需要同时安装随包辅助技能可加 `--with-helper-skills`）。把预览结果给我看，我同意后去掉 `--dry-run` 正式运行 `loop-install`。
+   - 离线或受限网络兜底：如果无法直接从远端仓库安装，改用本地源码目录或本地 wheel 运行离线脚本预览。macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`，我同意后去掉预览参数正式安装。
 3. 运行 `loop doctor --format text`，逐项解释未通过的检查和修复方法，修好后再运行一次直到通过。
 4. 运行 `loop guard --print-hook-paths`，按你所在工具支持的方式，把与当前系统匹配的守门脚本挂为“命令执行前拦截”；告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
 5. 核验当前工具能力并落盘本机体检档案：对照 `loop doctor --format text` 列出的各项能力中文说明，逐项如实判断你所在工具是否支持，不确定的保持未知。向我汇报时必须用业务大白话讲清当前工具支持哪些能力、缺哪项会怎么降级，不要直接向我抛内部能力编号。经我确认后，再由你按已确认结果运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，则对该项显式传 `unknown` 清回未知）写入本机体检档案。
@@ -24,26 +27,60 @@
 
 前置条件：Git、已登录的 `gh`（GitHub）或 `glab`（GitLab），以及 [`uv`](https://docs.astral.sh/uv/)（若本机无系统 `python3`，`uv` 会自动托管所需 Python 运行时）。
 
-### macOS
+### 免克隆安装（推荐，macOS / Linux / Windows 通用）
+
+```bash
+uv tool install --force --reinstall git+https://github.com/xxn971205/xxn-lite-loop.git
+loop-install --dry-run
+loop-install
+```
+
+常用 `loop-install` 选项与日常更新：
+
+```bash
+# 查看当前命令行版本
+loop --version
+
+# 联网检查最新版本，并检测技能目录与命令行版本是否一致
+loop-install --check
+
+# 查看发布说明（断网或加 --offline 时自动读取随包 CHANGELOG.md）
+loop-install --changelog
+loop-install --changelog --offline
+
+# 预览并执行原地升级与技能同步
+loop-install --upgrade --dry-run
+loop-install --upgrade
+```
+
+- `--dry-run`：仅预览安装或升级动作，不写入任何文件。
+- `--target <目录>`：指定技能安装根目录（可重复传入；默认 `~/.agents/skills`，也可通过环境变量 `XXN_LOOP_SKILL_ROOTS` 指定多个目录）。
+- `--with-helper-skills`：除默认注册 `xxn-lite-loop` 与 `xxn-lite-loop-help` 外，额外注册 21 个随包辅助技能（目标目录已有同名技能时自动跳过，绝不覆盖）。
+- `XXN_LOOP_NO_UPDATE_CHECK=1`：禁用 `loop-install --check` 与 `loop-install --changelog` 的联网检查（`--changelog` 自动回退读取随包 `CHANGELOG.md`）。
+
+### 离线安装兜底（克隆源码目录或本地 wheel）
+
+在无法直连 Git 仓库的环境，可克隆仓库或使用本地 `.whl` 文件运行离线安装脚本：
+
+#### macOS / Linux
 
 ```bash
 git clone https://github.com/xxn971205/xxn-lite-loop.git
 cd xxn-lite-loop
+bash install.sh --dry-run
 bash install.sh
 ```
 
-### Windows（PowerShell）
+#### Windows（PowerShell）
 
 ```powershell
 git clone https://github.com/xxn971205/xxn-lite-loop.git
 cd xxn-lite-loop
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-常用安装选项：
-- `--dry-run` / `-DryRun`：仅预览安装与升级动作，不写入任何文件。
-- `--with-helper-skills` / `-WithHelperSkills`：除默认注册 `xxn-lite-loop` 与 `xxn-lite-loop-help` 外，额外注册 21 个随包辅助技能（遇到目标目录已有同名技能时自动跳过、绝不覆盖）。
-- 从旧版 v2 升级时，安装脚本会自动清理目标技能安装目录中的旧版 `references/`、`scripts/`、`hooks/` 副本，并检测本机是否残留旧版 `guard-command.mjs` Hook 引用以给出迁移提示。
+离线安装脚本同样支持 `--dry-run` / `-DryRun`、`--target` / `-Target`、`--with-helper-skills` / `-WithHelperSkills` 与 `--wheel` / `-Wheel`；从旧版 v2 升级时会自动清理目标技能目录中的旧版 `references/`、`scripts/`、`hooks/` 副本，并检测本机是否残留旧版 `guard-command.mjs` Hook 引用以给出迁移提示。
 
 ## 零个人配置冷启动与接入
 
@@ -79,6 +116,7 @@ loop next --json
 
 - 技能入口、启动协议与规则底线：[SKILL.md](SKILL.md)
 - 从零上手指南（Day-0 / Day-1 / Day-N）：[docs/try-it.md](docs/try-it.md)
+- 版本更新日志：[CHANGELOG.md](CHANGELOG.md)
 - GitHub / GitLab 适配器与安全不变量：[docs/forge-adapters.md](docs/forge-adapters.md)
 - `loop status --json` Schema v1 参考：[docs/status-json-schema.md](docs/status-json-schema.md)
 - 本仓工程规范与门禁分级：[AGENTS.md](AGENTS.md)

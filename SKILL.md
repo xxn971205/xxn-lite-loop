@@ -18,6 +18,10 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
    - `attend_work`：先按 `recommendations` 处理等用户拍板或卡住的需求；用户本轮另提新需求时，先用一句话说明待办，再承接新需求。
    - `fast_lane`：用户已经给出一句话需求，直接承接，不复述状态、不走向导；用户没给需求，只展示一次 `plain_summary` 和第一条搭档话术。
 3. `pending_setup` 不为空时，在本轮回复末尾提醒一次，不阻塞当前事项。
+4. 消费 `update_summary`（由 `loop help --json` 本地只读、零网络、零写入返回），不阻塞当前事项：
+   - 当 `update_summary.update_available` 为 `true` 时，在本轮回复末尾用一句话提醒有新版本（对照 `current_version` 与 `latest_version`），告知用户可运行 `loop-install --changelog` 查看发布内容，或运行 `loop-install --upgrade --dry-run` 预览升级。
+   - 当 `update_summary.skill_drifts` 中存在 `status` 为 `drift` 或 `missing` 的目录项时，提醒对应技能目录与当前命令行版本不一致（或缺失），可运行 `loop-install --target <目录>` 同步技能。
+   - 当用户追问新版发布内容或更新日志时，运行 `loop-install --changelog`（按需加 `--from <旧版本> --to <新版本>`、`--offline` 或 `--json`）读取真实发布说明后转述，不凭空编造改动。
 
 ## 三档与适用边界
 
@@ -37,6 +41,8 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 首次初始化或引导接入新仓库 | `loop init`（先预览可用 `loop init --dry-run`，确认 3 问后写配置） |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` |
 | 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
+| 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |
+| 同步技能目录或原地升级工具 | `loop-install --dry-run` / `loop-install` / `loop-install --upgrade --dry-run` |
 | 查看需求状态与待执行动作 | `loop status --json` / `loop next --json` |
 | 获取内置方法论与辅助技能路径 | `loop help --skills` / `loop help --skill <名称>` |
 | 获取本机守门 Hook 脚本路径 | `loop guard --print-hook-paths` |
