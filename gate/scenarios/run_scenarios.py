@@ -91,6 +91,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ5-FOLLOW-1",
         "REQ5-FOLLOW-2",
         "REQ5-FOLLOW-3",
+        "REQ5-FOLLOW-4",
         "REQ7-HELP-1",
         "REQ7-RETRO-1",
         "REQ7-RETRO-2",
@@ -1146,6 +1147,7 @@ def _plan_md(
     review_limit: int | None = 3,
     redo: list[str] | None = None,
     follow_group: str | None = None,
+    follow_interval_minutes: int | None = None,
     tier: str | None = None,
 ) -> str:
     g = {
@@ -1197,6 +1199,8 @@ def _plan_md(
         lines.append(f"review_limit: {review_limit}")
     if follow_group is not None:
         lines.append(f"follow_group: {json.dumps(follow_group, ensure_ascii=False)}")
+    if follow_interval_minutes is not None:
+        lines.append(f"follow_interval_minutes: {follow_interval_minutes}")
     if redo:
         lines.append(f"redo: {json.dumps(redo, ensure_ascii=False)}")
     lines += ["---", f"路线版本 v{version}"]
