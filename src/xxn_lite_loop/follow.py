@@ -22,6 +22,13 @@ from typing import Any
 
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
+from .follow_lark import FOLLOW_LARK_READ_CMD_ENV, cmd_follow_poll
+from .follow_reply import (
+    SCENARIO_FALLBACK_PHRASES,
+    VALID_REPLY_SCENARIOS,
+    _check_large_source_code,
+    check_follow_reply,
+)
 from .follow_send import (
     FOLLOW_PRECHECK_CACHE_FILENAME,
     FOLLOW_SEND_LOG_FILENAME,
@@ -30,21 +37,32 @@ from .follow_send import (
     handle_follow_check_reply,
     resolve_group_chat_id,
 )
-from .follow_state import _canonical_issue_key, _now_utc_iso
+from .follow_state import (
+    DEFAULT_FOLLOW_INTERVAL_MINUTES,
+    _canonical_issue_key,
+    _check_follow_writer_permission,
+    _now_utc_iso,
+    _resolve_caller_context,
+    resolve_follow_interval_minutes,
+    validate_interval_minutes,
+)
 from .paths import (
     active_loop_home,
-    classify_loop_workdir,
     is_windows_style_path,
 )
 
 __all__ = [
+    "DEFAULT_FOLLOW_INTERVAL_MINUTES",
+    "FOLLOW_LARK_READ_CMD_ENV",
     "FOLLOW_POLL_CACHE_FILENAME",
     "FOLLOW_PRECHECK_CACHE_FILENAME",
     "FOLLOW_SEND_LOG_FILENAME",
     "GROUP_ALIASES_FILENAME",
     "SCENARIO_FALLBACK_PHRASES",
+    "VALID_REPLY_SCENARIOS",
     "check_follow_reply",
     "cmd_follow",
+    "cmd_follow_poll",
     "cmd_follow_send",
     "compute_follow_cursor_state",
     "deterministic_follow_key",
@@ -52,6 +70,8 @@ __all__ = [
     "format_high_priority_bell_text",
     "load_follow_poll_cache",
     "resolve_follow_brief_context",
+    "resolve_follow_brief_metadata",
+    "resolve_follow_interval_minutes",
     "resolve_group_chat_id",
     "save_follow_poll_cursor",
     "validate_follow_record",
@@ -59,59 +79,9 @@ __all__ = [
 
 FOLLOW_POLL_CACHE_FILENAME = "follow-poll-cache.json"
 VALID_FOLLOW_PRIORITIES: frozenset[str] = frozenset({"normal", "high"})
-VALID_REPLY_SCENARIOS: frozenset[str] = frozenset({"normal", "need-confirm", "defect-triage"})
-
-SCENARIO_FALLBACK_PHRASES: Mapping[str, str] = {
-    "need-confirm": "收到，这件事需要负责人确认，确认后在群里回复。",
-    "defect-triage": "已初步定位原因，待负责人确认处理方式后回复。",
-}
 
 _SAFE_MSG_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_DATE_AND_MERIDIEM_RE = re.compile(
-    r"(?:(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}日?\s*(?:上午|下午)|(?:上午|下午)\s*(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}日?)"
-)
-_FENCED_BLOCK_RE = re.compile(r"(^|\n)([`~]{3,})([^\n]*)\n(.*?)\n\2(?=\n|$)", re.DOTALL)
-_SOURCE_CODE_LANGS: frozenset[str] = frozenset({
-    "python", "py", "java", "javascript", "js", "typescript", "ts", "tsx", "jsx",
-    "go", "golang", "rust", "rs", "c", "cpp", "cxx", "cc", "h", "hpp", "csharp", "cs",
-    "php", "ruby", "rb", "kotlin", "kt", "swift", "scala", "sql",
-    "bash", "sh", "shell", "zsh", "powershell", "ps1", "bat", "cmd",
-})
-_CODE_DEF_LINE_RE = re.compile(
-    r"^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[\s(:]|function\s+\w+\s*\(|func\s+\w+\s*\(|"
-    r"(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|enum|void|int|long|double|boolean|String|final)\s+\w+)"
-)
-_SIGNATURE_TOKEN_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()[\]]|#|//""")
-_UNFENCED_CODE_LINE_RE = re.compile(
-    r"^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[\s(:]|function\s+\w+\s*\(|"
-    r"(?:const|let|var)\s+\w+\s*=|(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|enum|void|int|long|double|boolean|String|final)\b|"
-    r"import\s+[A-Za-z0-9_.*]+|from\s+[A-Za-z0-9_.]+\s+import\s+|package\s+[A-Za-z0-9_.]+|"
-    r"func\s+\w+\s*\(|return\b(?:\s+\S|$)|(?:if|elif|for|while)\s+[^:\n]+:\s*$|(?:else|try|finally):\s*$|"
-    r"except\b[^:\n]*:\s*$|(?:if|for|while|switch)\s*\([^)]+\)\s*\{|"
-    r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*=\s*(?:\[|\{|\w+\s*\())|"
-    r"^\s{2,}[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*(?:=\s*\S|\([^)]*\)\s*;?$)"
-)
-_INTERNAL_PROTOCOL_RE = re.compile(
-    r"(?:<!--\s*loop:v1\b|"
-    r"\bloop:v1\b|"
-    r"loop:(?:需求承接|需求规划|阶段交付|环境验证|上线准备|采集分析复盘|等您|卡住|已停|待复盘|已结束)|"
-    r"\b(?:brief|receipt|review|problem|ruling|ask|confirm|follow|patrol|bell|merge|stopped|void|close|intake):[^\s，。；、）】]+|"
-    r"\b(?:plan|design):v\d+\b|"
-    r"(?<![A-Za-z0-9_/-])loopwork/[^\s，。；、）】]+|"
-    r"(?<![A-Za-z0-9_/-])loop/[^\s，。；、）】]+|"
-    r"\b3\.修-B\d+\b|"
-    r"\b3\.\d+#\d+\b|"
-    r"(?:阶段|小阶段)\s*[1-6](?:\.\d+)?|"
-    r"修复批次\s*B\d+|"
-    r"\battempt\s*#?\d+\b|"
-    r"\bloop\s+(?:record|next|status|brief|receipt|ruling|patrol|follow|merge|stop|close|void|sync|guard)\b)",
-    re.IGNORECASE,
-)
 _LOOP_V1_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
-
-_MAX_SHORT_FENCE_NONEMPTY_LINES = 6
-_MAX_SHORT_FENCE_CHARS = 400
-_FALLBACK_EDGE_CHARS = " \t\r\n：:，,。.;；-—|"
 
 
 def _sig(text: str, length: int) -> str:
@@ -192,6 +162,12 @@ def validate_follow_record(record: Mapping[str, Any]) -> None:
     commitment = record.get("commitment")
     if commitment is not None and not isinstance(commitment, str):
         raise ValidationError("follow.commitment 必须为字符串")
+
+    interval_minutes = record.get("interval_minutes")
+    if interval_minutes is not None:
+        validate_interval_minutes(interval_minutes, "follow.interval_minutes")
+        if action != "开始":
+            raise ValidationError(f"follow.interval_minutes 仅允许用于 action='开始'，收到 action={action!r}")
 
 
 def deterministic_follow_key(rec: Mapping[str, Any], folded: Any) -> str:
@@ -625,6 +601,7 @@ def compute_follow_cursor_state(
 
     latest_toggle = folded.latest_follow_toggle() if hasattr(folded, "latest_follow_toggle") else None
     follow_active = bool(latest_toggle and latest_toggle.get("action") == "开始" and not issue_closed)
+    interval_minutes, interval_source = resolve_follow_interval_minutes(folded)
 
     selected_info = groups_info.get(resolved_group or "", {})
     return {
@@ -632,6 +609,8 @@ def compute_follow_cursor_state(
         "title": issue_title,
         "group": resolved_group,
         "active": follow_active,
+        "interval_minutes": interval_minutes,
+        "interval_source": interval_source,
         "git_cursor": selected_info.get("git_cursor"),
         "local_poll_cursor": selected_info.get("local_poll_cursor"),
         "effective_cursor": selected_info.get("effective_cursor"),
@@ -642,12 +621,12 @@ def compute_follow_cursor_state(
     }
 
 
-def resolve_follow_brief_context(
+def resolve_follow_brief_metadata(
     folded: Any,
     *,
     loop_home: str | Path | None = None,
-) -> tuple[str | None, str | None]:
-    """Return `(group, effective_cursor)` for injection into a follow-session brief header."""
+) -> tuple[str | None, str | None, int]:
+    """Return `(group, effective_cursor, interval_minutes)` for follow-session brief header injection."""
     eff_home = loop_home
     if eff_home is None:
         try:
@@ -655,168 +634,22 @@ def resolve_follow_brief_context(
         except ValueError:
             eff_home = None
     state = compute_follow_cursor_state(folded, loop_home=eff_home)
-    return state.get("group"), state.get("effective_cursor")
+    interval = int(state.get("interval_minutes") or DEFAULT_FOLLOW_INTERVAL_MINUTES)
+    return state.get("group"), state.get("effective_cursor"), interval
 
 
-# ---------------------------------------------------------------------------
-# Outbound reply format & scenario fallback pre-check (`loop follow check-reply`)
-# ---------------------------------------------------------------------------
-
-def _definition_body_start(lines: Sequence[str], start: int) -> int | None:
-    """Find the first line after a definition, skipping any open signature brackets."""
-    keyword = lines[start].lstrip().split(maxsplit=1)[0]
-    comment = "#" if keyword in {"def", "async", "class"} else "//"
-    closers: list[str] = []
-    for idx in range(start, len(lines)):
-        line = lines[idx]
-        for match in _SIGNATURE_TOKEN_RE.finditer(line):
-            token = match.group()
-            if token == comment:
-                line = line[:match.start()]
-                break
-            if token in {"(", "["}:
-                closers.append(")" if token == "(" else "]")
-            elif token in {")", "]"} and (not closers or closers.pop() != token):
-                return None
-        if not closers:
-            return idx + 1 if idx == start or line.rstrip().endswith((":", "{")) else None
-    return None
-
-
-def _check_large_source_code(reply_text: str) -> list[str]:
-    errors: list[str] = []
-    fenced_spans: list[tuple[int, int]] = []
-    for m in _FENCED_BLOCK_RE.finditer(reply_text):
-        fenced_spans.append((m.start(), m.end()))
-        lang = m.group(3).strip().split()[0].lower() if m.group(3).strip() else ""
-        body = m.group(4)
-        non_empty_lines = [ln for ln in body.splitlines() if ln.strip()]
-        if lang in _SOURCE_CODE_LANGS:
-            errors.append(f"禁止在对外群回复中贴源码代码块（语言标记 `{lang}`），请改用业务大白话描述")
-            continue
-        if len(non_empty_lines) > _MAX_SHORT_FENCE_NONEMPTY_LINES or len(body.strip()) > _MAX_SHORT_FENCE_CHARS:
-            errors.append(
-                f"代码块过长（{len(non_empty_lines)} 行 / {len(body.strip())} 字），仅允许短围栏包单号或简短日志"
-            )
-            continue
-        code_hits = sum(1 for ln in non_empty_lines if _UNFENCED_CODE_LINE_RE.search(ln))
-        if code_hits >= 2:
-            errors.append("围栏代码块包含源码片段，请改用业务大白话或仅保留单号/简短日志")
-
-    # Check unfenced multi-line source dumps outside fenced blocks
-    if fenced_spans:
-        parts: list[str] = []
-        pos = 0
-        for s, e in fenced_spans:
-            parts.append(reply_text[pos:s])
-            pos = e
-        parts.append(reply_text[pos:])
-        outside_text = "\n".join(parts)
-    else:
-        outside_text = reply_text
-
-    outside_lines = outside_text.splitlines()
-    unfenced_hits = sum(1 for ln in outside_lines if _UNFENCED_CODE_LINE_RE.search(ln))
-    has_unfenced_def_block = False
-    for idx, ln in enumerate(outside_lines):
-        if not _CODE_DEF_LINE_RE.search(ln):
-            continue
-        body_start = _definition_body_start(outside_lines, idx)
-        if body_start is None:
-            continue
-        header_indent = len(ln) - len(ln.lstrip(" \t"))
-        body_lines = 0
-        for follow_idx in range(body_start, len(outside_lines)):
-            follow_ln = outside_lines[follow_idx]
-            stripped = follow_ln.strip()
-            if not stripped:
-                continue
-            indent = len(follow_ln) - len(follow_ln.lstrip(" \t"))
-            if indent <= header_indent and stripped not in {"}", "]", ")", ");", "};"}:
-                break
-            body_lines += 1
-            if body_lines >= 2:
-                has_unfenced_def_block = True
-                break
-        if has_unfenced_def_block:
-            break
-    if unfenced_hits >= 3 or has_unfenced_def_block:
-        errors.append("正文包含大段未围栏源码，请改用业务大白话")
-    if not errors:
-        for ln in outside_text.splitlines():
-            stripped = ln.strip()
-            if stripped.startswith(("```", "~~~")):
-                tag = stripped.lstrip("`~").strip().split()[0].lower() if stripped.lstrip("`~").strip() else ""
-                if tag in _SOURCE_CODE_LANGS:
-                    errors.append(f"禁止在对外群回复中贴源码代码块（语言标记 `{tag}`），请改用业务大白话描述")
-                    break
-    return errors
-
-
-def check_follow_reply(
-    reply_text: str,
+def resolve_follow_brief_context(
+    folded: Any,
     *,
-    issue_title: str,
-    issue_ref: str = "",
-    scenario: str = "normal",
-) -> dict[str, Any]:
-    """Validate an outbound group reply against 5.6 business-prose rules and scenario fallbacks."""
-    if scenario not in VALID_REPLY_SCENARIOS:
-        raise ValidationError(f"非法的回复场景 scenario={scenario!r}，允许值：{sorted(VALID_REPLY_SCENARIOS)}")
-
-    text = (reply_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
-    errors: list[str] = []
-    expected_prefix = f"【{issue_title.strip()}】"
-
-    has_prefix = bool(issue_title.strip()) and text.startswith(expected_prefix)
-    if not has_prefix:
-        errors.append(f"回复开头必须带需求名称前缀 {expected_prefix}")
-
-    has_date_meridiem = bool(_DATE_AND_MERIDIEM_RE.search(text))
-    if not has_date_meridiem:
-        errors.append("回复必须写清日期和上下午（例如：12月7日上午 或 2026-12-07 下午）")
-
-    code_errors = _check_large_source_code(text)
-    errors.extend(code_errors)
-
-    jargon_matches = sorted({m.group(0) for m in _INTERNAL_PROTOCOL_RE.finditer(text)})
-    if jargon_matches:
-        errors.append(f"回复禁止泄露内部阶段号、分支名或协议键名：{', '.join(jargon_matches)}")
-
-    required_phrase = SCENARIO_FALLBACK_PHRASES.get(scenario)
-    has_scenario_fallback = True
-    if required_phrase is not None:
-        if required_phrase not in text:
-            has_scenario_fallback = False
-            errors.append(f"场景 {scenario!r} 必须包含规定兜底话术：「{required_phrase}」")
-        else:
-            body = text[len(expected_prefix) :] if has_prefix else text
-            body = _DATE_AND_MERIDIEM_RE.sub("", body, count=1).lstrip(_FALLBACK_EDGE_CHARS)
-            if not (body.startswith(required_phrase) and body[len(required_phrase) :].strip(_FALLBACK_EDGE_CHARS) == ""):
-                has_scenario_fallback = False
-                errors.append(
-                    f"场景 {scenario!r} 禁止在兜底话术前后夹带额外内容或未确认承诺，"
-                    f"剥离前缀与日期上下午后正文必须严格等于：「{required_phrase}」"
-                )
-
-    return {
-        "ok": not errors,
-        "issue": issue_ref,
-        "title": issue_title,
-        "scenario": scenario,
-        "errors": errors,
-        "checks": {
-            "title_prefix": has_prefix,
-            "date_meridiem": has_date_meridiem,
-            "no_large_source_code": not code_errors,
-            "no_internal_jargon": not jargon_matches,
-            "scenario_fallback": has_scenario_fallback,
-        },
-    }
+    loop_home: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Return `(group, effective_cursor)` for injection into a follow-session brief header."""
+    group, cursor, _ = resolve_follow_brief_metadata(folded, loop_home=loop_home)
+    return group, cursor
 
 
 # ---------------------------------------------------------------------------
-# CLI entrypoint (`loop follow cursor` / `loop follow check-reply`)
+# CLI entrypoint (`loop follow cursor` / `check-reply` / `send` / `poll`)
 # ---------------------------------------------------------------------------
 
 def _resolve_fallback_dir_for_cmd(write_log: Any, forge: Any) -> Path | None:
@@ -832,8 +665,9 @@ def cmd_follow(
     write_log: Any | None = None,
     fold_issue_fn: Callable[..., Any] | None = None,
     transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+    read_transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> int:
-    """5.6 `loop follow` CLI handler (`cursor`, `check-reply`, `send`)."""
+    """5.6 `loop follow` CLI handler (`cursor`, `check-reply`, `send`, `poll`)."""
     action = getattr(args, "follow_action", None)
     issue_ref = str(getattr(args, "issue", "") or "").strip()
     if not issue_ref:
@@ -868,6 +702,22 @@ def cmd_follow(
             check_reply_fn=check_follow_reply,
             write_log=write_log,
             transport_fn=transport_fn,
+            read_transport_fn=read_transport_fn,
+        )
+
+    if action == "poll":
+        return cmd_follow_poll(
+            args,
+            forge,
+            config,
+            issue=issue,
+            canonical_ref=canonical_ref,
+            file_lock_fn=file_lock_fn,
+            fold_issue_fn=fold_issue_fn,
+            compute_cursor_state_fn=compute_follow_cursor_state,
+            save_poll_cursor_fn=save_follow_poll_cursor,
+            write_log=write_log,
+            read_transport_fn=read_transport_fn,
         )
 
     if action == "cursor":
@@ -892,32 +742,22 @@ def cmd_follow(
                 raise ValidationError(
                     "更新本地拉取水位缓存必须显式传入 --expected-cursor <拉取时的effective_cursor或空串>，防止过期拉取回退游标"
                 )
-            cls = classify_loop_workdir(os.getcwd())
-            if cls.state == "in_loop_home_invalid_role":
-                raise ValidationError("当前目录位于 Loop 根目录内但非合法角色目录，禁止写入 follow-poll-cache.json（I5）")
-            if cls.state == "valid_role" and cls.context is not None:
-                if cls.context.role not in {"跟进", "搭档"}:
+            can_write, deny_reason = _check_follow_writer_permission(
+                canonical_ref=canonical_ref,
+                folded=folded,
+                action_label="loop follow cursor --save-poll-cursor",
+            )
+            if not can_write:
+                raise ValidationError(deny_reason)
+            caller_state, caller_ctx, _ = _resolve_caller_context()
+            if caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进":
+                if not state.get("active"):
+                    raise ValidationError("当前需求群跟进已停止，禁止写入新的本地拉取水位缓存")
+                active_group = _resolve_active_group(folded)
+                if active_group != target_group:
                     raise ValidationError(
-                        f"{cls.context.role}会话禁止执行 loop follow cursor --save-poll-cursor（仅跟进或搭档允许更新拉取水位缓存）"
+                        f"当前活跃跟进群为 {active_group!r}，禁止由旧群 {target_group!r} 会话写入本地拉取水位缓存"
                     )
-                if cls.context.role == "跟进":
-                    if cls.context.issue_ref and _canonical_issue_key(cls.context.issue_ref) != _canonical_issue_key(canonical_ref):
-                        raise ValidationError(
-                            f"跟进会话工作目录所属需求为 {cls.context.issue_ref!r}，禁止更新 {canonical_ref!r} 的拉取水位缓存（I5）"
-                        )
-                    by_key = getattr(folded, "by_key", {}) or {}
-                    own_brief_key = f"brief:跟进#{cls.context.attempt}"
-                    if own_brief_key not in by_key:
-                        raise ValidationError(f"在 {canonical_ref} 中未找到当前跟进简报 {own_brief_key}，禁止更新拉取水位缓存（I5）")
-                    if f"stopped:{own_brief_key}" in by_key:
-                        raise ValidationError(f"简报 {own_brief_key} 已记 stopped，禁止更新本地拉取水位缓存（I4/I5）")
-                    if not state.get("active"):
-                        raise ValidationError("当前需求群跟进已停止，禁止写入新的本地拉取水位缓存")
-                    active_group = _resolve_active_group(folded)
-                    if active_group != target_group:
-                        raise ValidationError(
-                            f"当前活跃跟进群为 {active_group!r}，禁止由旧群 {target_group!r} 会话写入本地拉取水位缓存"
-                        )
             grp_state = state["groups"].get(target_group) or {}
             save_follow_poll_cursor(
                 canonical_ref,
@@ -938,7 +778,7 @@ def cmd_follow(
             print(
                 f"{canonical_ref} | 群={state['group'] or '无'} | 活跃={state['active']} | "
                 f"git_cursor={state['git_cursor'] or '无'} | effective_cursor={state['effective_cursor'] or '无'} | "
-                f"待拍板高优承诺={len(state['pending_high_priority_commitments'])}"
+                f"待拍板高优承诺={len(state['pending_high_priority_commitments'])} | 间隔={state['interval_minutes']}m"
             )
             if state["high_priority_bell_text"]:
                 print(state["high_priority_bell_text"])

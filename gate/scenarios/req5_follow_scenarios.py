@@ -1,4 +1,4 @@
-"""5.6 Follow-session black-box scenarios (`REQ5-FOLLOW-1` through `REQ5-FOLLOW-3`):
+"""5.6 Follow-session black-box scenarios (`REQ5-FOLLOW-1` through `REQ5-FOLLOW-4`):
 - REQ5-FOLLOW-1: `(issue, group)` cursor isolation, multi-high-priority same-page `msg_id` dedup without
   advancing page-tail cursor, summary tail cursor advance, pure-chatter zero-Git-write local poll cache,
   and follow brief header `group`/`cursor` injection.
@@ -7,6 +7,8 @@
   explicit `refs` closure via `plan`/`design`/`confirm`, `void` removal, and `close` closure.
 - REQ5-FOLLOW-3: Three-scenario reply pre-check (`normal`/`need-confirm`/`defect-triage`), real `loop guard`
   five-nos read-only allow vs mutation/DB-write block in follow workdir, and zero-personal-config execution.
+- REQ5-FOLLOW-4: Configurable interval propagation, pure-CLI 0-Token `follow poll`, and send upgrades
+  (`tech-sync`, `--markdown` SSRF guard, `<at user_id="ou_xxx">`, `--reply-to` same-group vs cross-group check).
 """
 
 from __future__ import annotations
@@ -33,7 +35,12 @@ from xxn_lite_loop.follow import FOLLOW_POLL_CACHE_FILENAME
 from xxn_lite_loop.store import FakeForge
 
 
-def _run_loop_in_workdir(h: Harness, workdir: str, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_loop_in_workdir(
+    h: Harness,
+    workdir: str,
+    *args: str,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     target = h._resolve_target_cwd(workdir, None)
     env = {
         **os.environ,
@@ -41,6 +48,7 @@ def _run_loop_in_workdir(h: Harness, workdir: str, *args: str) -> subprocess.Com
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONDONTWRITEBYTECODE": "1",
+        **(extra_env or {}),
     }
     worker = h.cli_worker or get_shared_worker()
     return worker.run(
@@ -524,6 +532,150 @@ def scenario_req5_follow_3_reply_check_five_nos_and_zero_config(h: Harness) -> N
         assert json.loads(p_zchk.stdout)["ok"] is True
 
 
+def scenario_req5_follow_4_interval_poll_and_send_upgrades(h: Harness) -> None:
+    """REQ5-FOLLOW-4: 可配抓取间隔透传、0-Token 增量预筛 poll、tech-sync/--markdown/@人/绑定群核验引用回复"""
+    iss = h.new_issue("REQ5-FOLLOW-4-联调升级", with_design_record=True)
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            1,
+            [("3.1", "接口联调")],
+            gates={"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            confirm={"确认开工": "关"},
+            follow_group="技术联调群",
+            follow_interval_minutes=20,
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+    h.record(
+        "follow",
+        iss,
+        '---\naction: 开始\ngroup: "技术联调群"\ninterval_minutes: 5\n---\n开启高频联调跟进',
+        cwd_role=ROLE_PARTNER,
+    )
+    out = h.next(iss)
+    open_fol = [a for a in out["actions"] if a["type"] == "开会话" and a["unit"] == "跟进"]
+    assert len(open_fol) == 1, out
+    b_fol = h.execute_action(open_fol[0])
+
+    # 1) Brief header & cursor propagate interval_minutes=5 (overriding plan=20)
+    brief_head = next(ln for ln in h.issue_data(iss)["comments"][-1]["body"].splitlines() if ln.startswith("1. 头："))
+    assert "拉取间隔：5分钟" in brief_head, brief_head
+    cur_txt = h.cli("follow", "cursor", "--issue", iss, cwd_role=ROLE_PARTNER).stdout
+    assert "间隔=5m" in cur_txt, cur_txt
+
+    # Configure group alias + offline read/send stubs (zero real Feishu traffic)
+    (h.loop_home / "group-aliases.yaml").write_text("aliases:\n  技术联调群: oc_tech_01\n", encoding="utf-8")
+    read_stub = h.dir / "lark_read_stub.py"
+    read_mode = h.dir / "lark_read_mode.txt"
+    read_stub.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "op = req.get('operation')\n"
+        f"mode = Path({str(read_mode)!r}).read_text(encoding='utf-8').strip()\n"
+        "if op == 'list_messages':\n"
+        "    if mode == 'bot_only':\n"
+        "        items = [{'message_id': 'om_b1', 'create_time': '1765094400000', 'msg_type': 'text', 'sender': {'id': 'cli_bot', 'sender_type': 'app'}, 'body': {'content': 'bot'}}]\n"
+        "    else:\n"
+        "        items = [\n"
+        "            {'message_id': 'om_b1', 'create_time': '1765094400000', 'msg_type': 'text', 'sender': {'id': 'cli_bot', 'sender_type': 'app'}, 'body': {'content': 'bot'}},\n"
+        "            {'message_id': 'om_h1', 'create_time': '1765094400000', 'msg_type': 'text', 'sender': {'id': 'ou_dev1', 'sender_type': 'user'}, 'body': {'content': '字段确认'}},\n"
+        "        ]\n"
+        "    print(json.dumps({'data': {'items': items}}))\n"
+        "elif op == 'get_message':\n"
+        "    mid = req.get('message_id')\n"
+        "    cid = 'oc_tech_01' if mid == 'om_h1' else 'oc_foreign_99'\n"
+        "    print(json.dumps({'data': {'items': [{'message_id': mid, 'chat_id': cid, 'deleted': False}]}}))\n",
+        encoding="utf-8",
+    )
+    send_stub = h.dir / "lark_send_stub.py"
+    send_capture = h.dir / "sent_payload.json"
+    send_stub.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        f"Path({str(send_capture)!r}).write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')\n"
+        "print(json.dumps({'message_id': 'om_reply_ok_1'}))\n",
+        encoding="utf-8",
+    )
+    stub_env = {
+        "XXN_LOOP_FOLLOW_LARK_READ_CMD": f'"{sys.executable}" "{read_stub}"',
+        "XXN_LOOP_FOLLOW_TRANSPORT_CMD": f'"{sys.executable}" "{send_stub}"',
+    }
+
+    # 2) Pure-CLI 0-Token poll: bot-only page short-circuits with empty stdout and advances cache
+    comments_before = len(h.issue_data(iss)["comments"])
+    read_mode.write_text("bot_only", encoding="utf-8")
+    p_empty = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "poll", "--issue", iss, "--save-empty-cursor", "--quiet-if-empty", "--json",
+        extra_env=stub_env,
+    )
+    assert p_empty.returncode == 0 and p_empty.stdout == "", (p_empty.returncode, p_empty.stdout, p_empty.stderr)
+    assert len(h.issue_data(iss)["comments"]) == comments_before
+
+    # Second poll: same-ms human message om_h1 after om_b1 is emitted
+    read_mode.write_text("human_msg", encoding="utf-8")
+    p_new = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "poll", "--issue", iss, "--quiet-if-empty", "--json",
+        extra_env=stub_env,
+    )
+    assert p_new.returncode == 0, p_new.stderr
+    poll_data = json.loads(p_new.stdout)
+    assert poll_data["has_new"] is True and [m["message_id"] for m in poll_data["messages"]] == ["om_h1"], poll_data
+    assert poll_data["latest_cursor"] == "1765094400000:om_h1", poll_data
+
+    # 3) tech-sync + --markdown SSRF rejection + valid @人 & same-group reply-in-thread send
+    f_ssrf = h.write_md("reply_ssrf", "![x](https://evil.example/a.png)\n")
+    p_ssrf = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "check-reply", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_ssrf), "--scenario", "tech-sync", "--markdown", "--json",
+    )
+    assert p_ssrf.returncode == 1 and json.loads(p_ssrf.stdout)["checks"]["safe_markdown_images"] is False
+
+    f_sync = h.write_md("reply_sync", '**字段确认**：`store_code` 已对齐，<at user_id="ou_dev1">李四</at> 可直接联调。\n')
+    p_chk = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "check-reply", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_sync), "--scenario", "tech-sync", "--markdown", "--reply-to", "om_h1", "--reply-in-thread", "--json",
+    )
+    assert p_chk.returncode == 0, p_chk.stderr
+    sha_sync = json.loads(p_chk.stdout)["reply_sha256"]
+
+    p_snd = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "send", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_sync), "--scenario", "tech-sync", "--expected-sha256", sha_sync,
+        "--markdown", "--reply-to", "om_h1", "--reply-in-thread", "--json",
+        extra_env=stub_env,
+    )
+    assert p_snd.returncode == 0, p_snd.stderr
+    assert json.loads(p_snd.stdout)["msg_id"] == "om_reply_ok_1"
+    captured = json.loads(send_capture.read_text(encoding="utf-8"))
+    assert captured["format"] == "markdown" and captured["reply_to"] == "om_h1" and captured["reply_in_thread"] is True
+    assert len(captured["idempotency_key"]) <= 50
+    assert len(h.issue_data(iss)["comments"]) == comments_before
+
+    # 4) Cross-group reply-to om_foreign_1 rejected Stage A rc=1 with zero send
+    p_chk_x = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "check-reply", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_sync), "--scenario", "tech-sync", "--markdown", "--reply-to", "om_foreign_1", "--json",
+    )
+    assert p_chk_x.returncode == 0, p_chk_x.stderr
+    p_snd_x = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "send", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_sync), "--scenario", "tech-sync", "--expected-sha256", json.loads(p_chk_x.stdout)["reply_sha256"],
+        "--markdown", "--reply-to", "om_foreign_1", "--json",
+        extra_env=stub_env,
+    )
+    assert p_snd_x.returncode == 1 and "不一致" in p_snd_x.stderr
+
+    # 5) Guard blocks XXN_LOOP_FOLLOW_LARK_READ_CMD override in Loop home
+    g_blk = h.guard(f"XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow poll --issue {iss}", cwd_role=b_fol["workdir"])
+    assert g_blk.returncode == 2, (g_blk.returncode, g_blk.stdout, g_blk.stderr)
+
+
 REQ5_FOLLOW_SCENARIOS: list[tuple[str, str, Any]] = [
     (
         "REQ5-FOLLOW-1",
@@ -539,5 +691,10 @@ REQ5_FOLLOW_SCENARIOS: list[tuple[str, str, Any]] = [
         "REQ5-FOLLOW-3",
         "REQ5-FOLLOW-3: 三场景回复格式预检、五不红线真拦截与只读放行及零个人配置可跑",
         scenario_req5_follow_3_reply_check_five_nos_and_zero_config,
+    ),
+    (
+        "REQ5-FOLLOW-4",
+        "REQ5-FOLLOW-4: 可配抓取间隔透传、0-Token 增量预筛 poll、tech-sync/--markdown/@人/绑定群核验引用回复",
+        scenario_req5_follow_4_interval_poll_and_send_upgrades,
     ),
 ]

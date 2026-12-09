@@ -26,7 +26,11 @@ from .guard_follow import (
     evaluate_follow_command,
     find_write_redirection,
 )
-from .guard_lark import check_forbidden_follow_transport_env, evaluate_lark_cli
+from .guard_lark import (
+    check_forbidden_follow_transport_env,
+    evaluate_lark_cli,
+    evaluate_loop_follow_cli,
+)
 from .guard_wrappers import unwrap_process_wrapper
 from .guard_shell import (
     ShellSyntaxAmbiguousError,
@@ -243,10 +247,6 @@ def _has_doctor_write_flag(cmd_tokens: Sequence[str]) -> bool:
     return any(tok == "--write-host-yaml" or tok.startswith("--write-host-yaml=") for tok in cmd_tokens)
 
 
-def _has_follow_poll_cache_write_flag(cmd_tokens: Sequence[str]) -> bool:
-    return any(tok == "--save-poll-cursor" or tok.startswith("--save-poll-cursor=") for tok in cmd_tokens)
-
-
 def _has_retro_redact_write_flag(cmd_tokens: Sequence[str]) -> bool:
     return any(tok == "--out" or tok.startswith("--out=") for tok in cmd_tokens)
 
@@ -274,19 +274,7 @@ def _evaluate_loop_cli(tokens: Sequence[str], sub_start_idx: int, role: str | No
         return True, "放行", ""
 
     if subcmd == "follow":
-        if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
-            return True, "放行", ""
-        if subarg == "cursor":
-            if _has_follow_poll_cache_write_flag(rest[1:]) and role not in {"跟进", "搭档"}:
-                return False, f"{role or '未识别角色'}会话禁止执行 loop follow --save-poll-cursor", "仅跟进会话或搭档会话允许更新本地拉取水位缓存"
-            return True, "放行", ""
-        if subarg == "check-reply":
-            return True, "放行", ""
-        if subarg == "send":
-            if role not in {"跟进", "搭档"}:
-                return False, f"{role or '未识别角色'}会话禁止执行 loop follow send", "仅跟进会话或搭档会话允许经受控通道发送群回复"
-            return True, "放行", ""
-        return False, f"禁止执行未知的 loop follow 子命令 {subarg!r}", "仅允许 cursor / check-reply / send"
+        return evaluate_loop_follow_cli(rest, role)
 
     if subcmd == "retro":
         if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):

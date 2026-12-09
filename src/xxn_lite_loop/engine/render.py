@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..design_validate import compute_design_hashes, extract_test_expectations
-from ..follow import resolve_follow_brief_context
+from ..follow import resolve_follow_brief_metadata
 from ..forge import format_fq_key
 from ..messages import COMPACTION_REREAD_CLAUSE, load_hints
 from ..paths import (
@@ -279,12 +279,13 @@ def render_brief_body(
 
     if session == "跟进":
         design_part = f"；设计版本 {design_info}" if folded.design else ""
-        f_group, f_cursor = resolve_follow_brief_context(folded, loop_home=loop_home)
+        f_group, f_cursor, f_interval = resolve_follow_brief_metadata(folded, loop_home=loop_home)
         group_part = f" | 群：{f_group}" if f_group else ""
         cursor_part = f" | 当前游标：{f_cursor}" if f_cursor else " | 当前游标：无（首次拉取）"
+        interval_part = f" | 拉取间隔：{f_interval}分钟"
         body = "\n".join(
             [
-                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}{group_part}{cursor_part}",
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}{group_part}{cursor_part}{interval_part}",
                 f"2. 任务：{task}",
                 f"3. 依据：refs={refs}{design_part}",
                 f"4. 方法论与规则：\n{methods_block}",

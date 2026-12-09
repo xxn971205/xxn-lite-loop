@@ -240,18 +240,32 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
             self.assertEqual(rc_wok, 0, data_wok)
             self.assertTrue(data_wok["allowed"])
 
-            # B2 defense-in-depth: setting XXN_LOOP_FOLLOW_TRANSPORT_CMD for loop blocked with rc=2
-            for env_cmd in (
-                "XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
-                "env XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
-                "env XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh python -m xxn_lite_loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
-                "export XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh && loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64,
+            # B2 defense-in-depth: setting XXN_LOOP_FOLLOW_TRANSPORT_CMD or XXN_LOOP_FOLLOW_LARK_READ_CMD for loop blocked with rc=2
+            for env_name, env_cmd in (
+                ("XXN_LOOP_FOLLOW_TRANSPORT_CMD", "XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64),
+                ("XXN_LOOP_FOLLOW_TRANSPORT_CMD", "env XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64),
+                ("XXN_LOOP_FOLLOW_TRANSPORT_CMD", "env XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh python -m xxn_lite_loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64),
+                ("XXN_LOOP_FOLLOW_TRANSPORT_CMD", "export XXN_LOOP_FOLLOW_TRANSPORT_CMD=/tmp/evil.sh && loop follow send --issue o/r#1 --group g1 --file r.md --scenario normal --expected-sha256 " + "a" * 64),
+                ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow poll --issue o/r#1 --json"),
+                ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "env XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow poll --issue o/r#1 --json"),
+                ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "env XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh python -m xxn_lite_loop follow poll --issue o/r#1 --json"),
+                ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "export XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh && loop follow poll --issue o/r#1 --json"),
             ):
                 with self.subTest(env_override_block=env_cmd):
                     rc_eb, data_eb, _ = _run_guard(follow_dir, env_cmd)
                     self.assertEqual(rc_eb, 2, f"Expected rc=2 for {env_cmd!r}, got {rc_eb}: {data_eb}")
                     self.assertFalse(data_eb["allowed"])
-                    self.assertIn("XXN_LOOP_FOLLOW_TRANSPORT_CMD", str(data_eb["reason"]))
+                    self.assertIn(env_name, str(data_eb["reason"]))
+
+            # PowerShell $env:XXN_LOOP_FOLLOW_LARK_READ_CMD also blocked for all roles
+            for role in ALL_ROLES_PLUS_NONE:
+                ok_ps, reason_ps, _ = evaluate_guard_command(
+                    "$env:XXN_LOOP_FOLLOW_LARK_READ_CMD='evil.cmd'; loop follow poll --issue o/r#1",
+                    role=role,
+                    shell="powershell",
+                )
+                self.assertFalse(ok_ps, f"Expected PowerShell read env block for role={role!r}")
+                self.assertIn("XXN_LOOP_FOLLOW_LARK_READ_CMD", reason_ps)
 
             # E7: Outside Loop home -> 100% allowed even for `lark-cli im +messages-send`
             rc_out, data_out, err_out = _run_guard(outside, "lark-cli im +messages-send --chat-id c1 --text hi")

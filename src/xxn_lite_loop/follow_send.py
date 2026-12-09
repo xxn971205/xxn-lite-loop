@@ -11,7 +11,6 @@ import argparse
 import hashlib
 import json
 import os
-import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -22,18 +21,27 @@ from typing import Any
 from .commit_errors import CommitStageError
 from .design_validate import ValidationError
 from .file_locks import resolve_compat_fallback_dir
+from .follow_lark import (
+    decode_stream as _decode_stream,
+    resolve_executable_on_path as _resolve_executable_on_path,
+    split_env_command,
+    verify_message_in_chat,
+)
 from .follow_state import (
     FOLLOW_PRECHECK_CACHE_FILENAME,
     FOLLOW_SEND_LOG_FILENAME,
     GROUP_ALIASES_FILENAME,
     _SHA256_HEX_RE,
     _canonical_issue_key,
+    _check_follow_writer_permission,
     _has_control_chars,
     _now_utc_iso,
+    _resolve_caller_context,
     _validate_alias_token,
     append_follow_send_log,
     consume_follow_precheck_ticket,
     is_follow_active_for_send,
+    is_simulated_forge as _is_simulated_forge,
     load_follow_precheck_cache,
     load_group_aliases,
     probe_follow_send_log_writable,
@@ -42,14 +50,8 @@ from .follow_state import (
     resolve_ledger_follow_group,
     save_follow_precheck_ticket,
     send_log_path,
+    validate_follow_message_id,
     verify_follow_precheck_ticket,
-)
-from .paths import (
-    WorkdirContext,
-    _is_valid_abs_session_root_syntax,
-    classify_loop_workdir,
-    is_cwd_within_brief_workdir,
-    is_path_within_session_root,
 )
 
 __all__ = [
@@ -81,82 +83,37 @@ _TICKET_MISSING_HINT = (
 
 
 # ---------------------------------------------------------------------------
-# 1. Caller identity & workdir boundary checks (I5)
+# 1. Controlled transport helpers (B1 / B2 / B5 / B8)
 # ---------------------------------------------------------------------------
 
-def _resolve_caller_context(*, cwd: str | None = None, env: Mapping[str, str] | None = None) -> tuple[str, WorkdirContext | None, str]:
-    env_map = os.environ if env is None else env
-    eff_cwd = os.getcwd() if cwd is None else cwd
-    if "XXN_LOOP_SESSION_ROOT" in env_map:
-        if env_map.get("XXN_LOOP_HOME") == "":
-            return "invalid", None, "已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串（I5）"
-        raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
-        if not _is_valid_abs_session_root_syntax(raw_sr):
-            return "invalid", None, f"XXN_LOOP_SESSION_ROOT 语法非法：{raw_sr!r}（I5）"
-        sr_cls = classify_loop_workdir(raw_sr)
-        if sr_cls.state != "outside_loop_home":
-            if sr_cls.state != "valid_role" or sr_cls.context is None:
-                return "invalid", None, "XXN_LOOP_SESSION_ROOT 位于 Loop 根目录内但非合法角色目录（I5）"
-            cwd_cls = classify_loop_workdir(eff_cwd)
-            if cwd_cls.state != "valid_role" or cwd_cls.context is None:
-                return "invalid", None, "当前工作目录不在会话启动根对应的合法角色目录内（I5）"
-            ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
-            return ("valid_role", cwd_cls.context, "") if ok_sub else ("invalid", None, err_msg)
-    cls = classify_loop_workdir(eff_cwd)
-    if cls.state == "outside_loop_home":
-        return "outside_loop_home", None, ""
-    if cls.state == "valid_role" and cls.context is not None:
-        return "valid_role", cls.context, ""
-    return "invalid", None, "当前目录位于 Loop 根目录内但非合法角色目录（I5）"
+def _parse_reply_mode_args(args: argparse.Namespace) -> tuple[bool, str, str, bool]:
+    is_markdown = bool(getattr(args, "markdown", False))
+    reply_format = "markdown" if is_markdown else "text"
+    raw_reply_to = getattr(args, "reply_to", None)
+    reply_to = validate_follow_message_id(raw_reply_to, "--reply-to") if raw_reply_to is not None else ""
+    reply_in_thread = bool(getattr(args, "reply_in_thread", False))
+    if reply_in_thread and not reply_to:
+        raise ValidationError("--reply-in-thread 必须配合 --reply-to <om_xxx> 使用")
+    return is_markdown, reply_format, reply_to, reply_in_thread
 
 
-def _check_follow_writer_permission(
-    *,
+def _build_idempotency_key(
     canonical_ref: str,
-    folded: Any | None,
-    cwd: str | None = None,
-    action_label: str = "loop follow send",
-) -> tuple[bool, str]:
-    eff_cwd = os.getcwd() if cwd is None else cwd
-    state, ctx, err = _resolve_caller_context(cwd=eff_cwd)
-    if state == "invalid":
-        return False, f"{err}，禁止执行 {action_label}"
-    if state == "outside_loop_home":
-        return True, ""
-    assert ctx is not None
-    if ctx.role not in {"跟进", "搭档"}:
-        return False, f"{ctx.role}会话禁止执行 {action_label}（仅跟进会话或搭档会话允许）"
-    if ctx.role == "跟进":
-        if not ctx.issue_ref or _canonical_issue_key(ctx.issue_ref) != _canonical_issue_key(canonical_ref):
-            return False, f"跟进会话工作目录所属需求为 {ctx.issue_ref!r}，禁止跨需求执行 {action_label}（目标 {canonical_ref!r}，I5）"
-        if folded is not None:
-            by_key = getattr(folded, "by_key", {}) or {}
-            own_brief_key = f"brief:跟进#{ctx.attempt}"
-            brief_rec = by_key.get(own_brief_key)
-            if not isinstance(brief_rec, Mapping) or brief_rec.get("kind") != "brief":
-                return False, f"在 {canonical_ref} 中未找到当前跟进简报 {own_brief_key}，禁止执行 {action_label}（I5）"
-            if f"stopped:{own_brief_key}" in by_key:
-                return False, f"简报 {own_brief_key} 已记 stopped，禁止执行 {action_label}（I4/I5）"
-            unit_attempts = getattr(folded, "unit_attempts", None)
-            if isinstance(unit_attempts, Mapping):
-                att_obj = (unit_attempts.get("跟进") or {}).get(ctx.attempt) if isinstance(unit_attempts.get("跟进"), Mapping) else None
-                if att_obj is not None and getattr(att_obj, "stopped", None) is not None:
-                    return False, f"简报 {own_brief_key} 已记 stopped，禁止执行 {action_label}（I4/I5）"
-            if not is_cwd_within_brief_workdir(eff_cwd, brief_rec.get("workdir")):
-                return False, f"当前工作目录 {eff_cwd!r} 不在简报 {own_brief_key} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
-    return True, ""
-
-
-# ---------------------------------------------------------------------------
-# 2. Controlled transport helpers (B1 / B2 / B5 / B8)
-# ---------------------------------------------------------------------------
-
-def _is_simulated_forge(forge: Any) -> bool:
-    return forge is not None and any(cls.__name__ == "FakeForge" for cls in type(forge).__mro__)
-
-
-def _build_idempotency_key(canonical_ref: str, resolved_chat_id: str, reply_sha256: str, ticket_checked_at: str) -> str:
-    raw = f"{canonical_ref}|{resolved_chat_id}|{reply_sha256}|{ticket_checked_at}".encode("utf-8")
+    resolved_chat_id: str,
+    reply_sha256: str,
+    ticket_checked_at: str,
+    *,
+    reply_format: str = "text",
+    reply_to: str = "",
+    reply_in_thread: bool = False,
+) -> str:
+    if reply_format == "text" and not reply_to and not reply_in_thread:
+        raw = f"{canonical_ref}|{resolved_chat_id}|{reply_sha256}|{ticket_checked_at}".encode("utf-8")
+    else:
+        raw = (
+            f"{canonical_ref}|{resolved_chat_id}|{reply_sha256}|{ticket_checked_at}|"
+            f"{reply_format}|{reply_to}|{int(reply_in_thread)}"
+        ).encode("utf-8")
     return f"loop-{hashlib.sha256(raw).hexdigest()[:40]}"
 
 
@@ -201,40 +158,7 @@ def _parse_json_stdout(raw_stdout: str) -> Any:
 
 
 def _split_transport_cmd(raw_cmd: str) -> list[str]:
-    try:
-        parts = shlex.split(raw_cmd, posix=(os.name != "nt"))
-    except ValueError as exc:
-        raise ValidationError(f"{FOLLOW_TRANSPORT_CMD_ENV} 解析失败：{exc}") from exc
-    if os.name == "nt":
-        parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in {'"', "'"} else p for p in parts]
-    cleaned = [p for p in parts if p]
-    if not cleaned:
-        raise ValidationError(f"{FOLLOW_TRANSPORT_CMD_ENV} 不能为空")
-    return cleaned
-
-
-def _decode_stream(data: Any) -> str:
-    return data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data or "")
-
-
-def _resolve_executable_on_path(
-    name: str, *, env: Mapping[str, str] | None = None, is_windows: bool | None = None,
-) -> str | None:
-    env = os.environ if env is None else env
-    is_windows = os.name == "nt" if is_windows is None else is_windows
-    if is_windows:
-        pathext = env.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-        suffixes = [ext.strip() for ext in pathext.split(";") if ext.strip()]
-    else:
-        suffixes = [""]
-    for directory in env.get("PATH", "").split(os.pathsep):
-        if not directory.strip() or not Path(directory).is_absolute():
-            continue
-        for suffix in suffixes:
-            candidate = os.path.join(directory, name + suffix)
-            if os.path.isfile(candidate) and (is_windows or os.access(candidate, os.X_OK)):
-                return candidate
-    return None
+    return split_env_command(raw_cmd, FOLLOW_TRANSPORT_CMD_ENV)
 
 
 def _prepare_send_transport(
@@ -265,12 +189,25 @@ def _prepare_send_transport(
     lark_exe = _resolve_executable_on_path("lark-cli")
     if lark_exe is None:
         raise ValidationError("未在系统 PATH 中找到 lark-cli 可执行文件")
-    argv = [
-        lark_exe, "im", "+messages-send", "--as", "bot",
-        "--chat-id", str(payload["resolved_chat_id"]),
-        "--idempotency-key", str(payload["idempotency_key"]),
-        "--text", "-", "--format", "json",
-    ]
+
+    content_flag = "--markdown" if payload.get("format") == "markdown" else "--text"
+    reply_to = str(payload.get("reply_to") or "").strip()
+    reply_in_thread = bool(payload.get("reply_in_thread", False))
+    if reply_to:
+        argv = [lark_exe, "im", "+messages-reply", "--as", "bot", "--message-id", reply_to]
+        if reply_in_thread:
+            argv.append("--reply-in-thread")
+        argv.extend([
+            "--idempotency-key", str(payload["idempotency_key"]),
+            content_flag, "-", "--format", "json",
+        ])
+    else:
+        argv = [
+            lark_exe, "im", "+messages-send", "--as", "bot",
+            "--chat-id", str(payload["resolved_chat_id"]),
+            "--idempotency-key", str(payload["idempotency_key"]),
+            content_flag, "-", "--format", "json",
+        ]
     return argv, raw_bytes
 
 
@@ -344,10 +281,19 @@ def handle_follow_check_reply(
     write_log: Any | None = None,
     fold_issue_fn: Callable[..., Any] | None = None,
 ) -> int:
-    """Enhanced `loop follow check-reply` with byte-accurate SHA-256 and 5-tuple precheck tickets."""
+    """Enhanced `loop follow check-reply` with byte-accurate SHA-256 and 5/8-tuple precheck tickets."""
+    is_markdown, reply_format, reply_to, reply_in_thread = _parse_reply_mode_args(args)
     _, reply_text, reply_sha256 = _read_reply_file_bytes(str(args.file))
     scenario = str(getattr(args, "scenario", "normal") or "normal")
-    report = dict(check_reply_fn(reply_text, issue_title=str(issue.get("title") or ""), issue_ref=canonical_ref, scenario=scenario))
+    report = dict(
+        check_reply_fn(
+            reply_text,
+            issue_title=str(issue.get("title") or ""),
+            issue_ref=canonical_ref,
+            scenario=scenario,
+            markdown=is_markdown,
+        )
+    )
     report["errors"] = list(report.get("errors") or [])
     report["checks"] = dict(report.get("checks") or {})
 
@@ -388,13 +334,20 @@ def handle_follow_check_reply(
             resolved_chat_id, _ = resolve_group_chat_id(bound_group, fallback_dir=fb_dir)
             save_follow_precheck_ticket(
                 canonical_ref, bound_group, scenario, reply_sha256,
-                resolved_chat_id=resolved_chat_id, lock_fn=file_lock_fn, fallback_dir=fb_dir,
+                resolved_chat_id=resolved_chat_id,
+                reply_format=reply_format,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+                lock_fn=file_lock_fn, fallback_dir=fb_dir,
             )
             precheck_cached = True
 
     report["group"] = bound_group
     if resolved_chat_id is not None:
         report["resolved_chat_id"] = resolved_chat_id
+    report["format"] = reply_format
+    report["reply_to"] = reply_to or None
+    report["reply_in_thread"] = reply_in_thread
     report["reply_sha256"] = reply_sha256
     report["precheck_cached"] = precheck_cached
 
@@ -421,11 +374,13 @@ def cmd_follow_send(
     check_reply_fn: Callable[..., dict[str, Any]],
     write_log: Any | None = None,
     transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+    read_transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> int:
     """5.6 / 5.12 `loop follow send` controlled outbound channel (zero Git / write-log writes)."""
     if fold_issue_fn is None:
         raise ValidationError("内部调用缺少 fold_issue_fn")
 
+    is_markdown, reply_format, reply_to, reply_in_thread = _parse_reply_mode_args(args)
     target_group = _validate_alias_token(getattr(args, "group", ""), "--group")
     scenario = str(getattr(args, "scenario", "") or "").strip()
     raw_expected_sha = str(getattr(args, "expected_sha256", "") or "").strip()
@@ -466,18 +421,40 @@ def cmd_follow_send(
     try:
         resolved_chat_id, alias_matched = resolve_group_chat_id(target_group, fallback_dir=fb_dir)
         ticket = verify_follow_precheck_ticket(
-            canonical_ref, target_group, scenario, actual_sha256, resolved_chat_id=resolved_chat_id, fallback_dir=fb_dir,
+            canonical_ref, target_group, scenario, actual_sha256,
+            resolved_chat_id=resolved_chat_id,
+            reply_format=reply_format,
+            reply_to=reply_to,
+            reply_in_thread=reply_in_thread,
+            fallback_dir=fb_dir,
         )
         if ticket is None:
             raise ValidationError(_TICKET_MISSING_HINT)
 
-        report = check_reply_fn(reply_text, issue_title=str(issue.get("title") or ""), issue_ref=canonical_ref, scenario=scenario)
+        report = check_reply_fn(
+            reply_text,
+            issue_title=str(issue.get("title") or ""),
+            issue_ref=canonical_ref,
+            scenario=scenario,
+            markdown=is_markdown,
+        )
         if not report.get("ok"):
             raise ValidationError(f"发送前二次内容预检未通过：{'; '.join(str(e) for e in (report.get('errors') or ()))}")
 
         probe_follow_send_log_writable(log_path)
 
-        idempotency_key = _build_idempotency_key(canonical_ref, resolved_chat_id, actual_sha256, str(ticket.get("checked_at") or ""))
+        if reply_to:
+            verify_message_in_chat(
+                reply_to,
+                resolved_chat_id,
+                is_simulated=is_simulated,
+                read_transport_fn=read_transport_fn,
+            )
+
+        idempotency_key = _build_idempotency_key(
+            canonical_ref, resolved_chat_id, actual_sha256, str(ticket.get("checked_at") or ""),
+            reply_format=reply_format, reply_to=reply_to, reply_in_thread=reply_in_thread,
+        )
         transport_payload = {
             "issue": canonical_ref,
             "group": target_group,
@@ -485,6 +462,9 @@ def cmd_follow_send(
             "text": reply_text,
             "reply_sha256": actual_sha256,
             "scenario": scenario,
+            "format": reply_format,
+            "reply_to": reply_to or None,
+            "reply_in_thread": reply_in_thread,
             "idempotency_key": idempotency_key,
         }
         prepared_transport = _prepare_send_transport(
@@ -494,6 +474,9 @@ def cmd_follow_send(
         try:
             consumed = consume_follow_precheck_ticket(
                 canonical_ref, target_group, resolved_chat_id, scenario, actual_sha256,
+                reply_format=reply_format,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
                 lock_fn=file_lock_fn, fallback_dir=fb_dir,
             )
         except OSError as exc:
@@ -529,12 +512,15 @@ def cmd_follow_send(
                     "resolved_chat_id": resolved_chat_id,
                     "reply_sha256": actual_sha256,
                     "scenario": scenario,
+                    "format": reply_format,
+                    "reply_to": reply_to or None,
+                    "reply_in_thread": reply_in_thread,
                     "idempotency_key": idempotency_key,
                 },
                 cause=exc,
             ) from exc
 
-        receipt_entry = {
+        receipt_entry: dict[str, Any] = {
             "issue": canonical_ref,
             "group": target_group,
             "resolved_chat_id": resolved_chat_id,
@@ -543,6 +529,12 @@ def cmd_follow_send(
             "scenario": scenario,
             "at": _now_utc_iso(),
         }
+        if reply_format != "text":
+            receipt_entry["format"] = reply_format
+        if reply_to:
+            receipt_entry["reply_to"] = reply_to
+        if reply_in_thread:
+            receipt_entry["reply_in_thread"] = True
         try:
             append_follow_send_log(receipt_entry, lock_fn=file_lock_fn, fallback_dir=fb_dir)
         except (OSError, UnicodeError, ValueError) as exc:

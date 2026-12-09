@@ -5,7 +5,7 @@
 ## 1. 运行时与架构底线
 
 - **技术栈**：纯标准库 Python `>=3.11`，由 `uv` 管理锁定依赖（`uv.lock`），运行时零第三方包，须同时通过 macOS 与 Windows 验证。
-- **模块规模与依赖图**：`src/xxn_lite_loop/` 内新增或已低于 800 行的模块上限 **800 行**，历史豁免模块仅允许单向收紧且全部严格 **<1,000 行**；AST 零循环依赖；禁止除入口外反向导入 `loop.py`；禁止业务代码访问 `forge.data` 或 `forge.path`（由 `gate/tests/test_command_split_and_commit_stages.py` 强制守护）。
+- **模块边界与依赖图**：按职责内聚与低阅读负担自然拆分模块，不设机械行数硬上限；`src/xxn_lite_loop/` 内必须保持 AST 零循环依赖、禁止除入口外反向导入 `loop.py`、禁止业务代码访问 `forge.data` 或 `forge.path`（由 `gate/tests/test_command_split_and_commit_stages.py` 强制守护）。
 - **三段提交与退出码**：所有写命令严格遵守 Stage A（前置拒绝/未写，`rc=1`）、守门拦截（`rc=2`）、Stage B 可重试故障（`rc=3`）、Stage B 部分已落盘需人工恢复（`rc=4`，输出恢复命令与 JSON）、Stage C 派生同步失败降级告警（`rc=0` + `WARNING:`）。
 - **契约与零宿主绑定（决定清单第 18 条）**：任何文档、模板、提示词或运行输出严禁写入特定宿主工具映射、专有工具名或固定模型绑定（由 `check_no_host_call_table` 与 `skills_catalog.py` 守护）。
 
@@ -43,7 +43,7 @@
 - **先场景后代码**：新增或修改对外行为前，先补齐最小可复现单测或黑盒场景；细节回归优先下沉 `gate/tests/` 与 `gate/checker/`，避免黑盒场景膨胀。
 - **先硬化后提示词**：发现同类问题反复发生时，优先固化为静态检查、运行时校验或 CI 门禁，确无法静态校验时才补充方法论文字。
 - **4 张防老化清单**：新增 CLI 子命令、动作前缀、记录类型或 Forge/Host 接口方法时，必须同步更新所有消费端与 `gate/tests/test_anti_rot_inventories.py`。
-- **场景预算棘轮**：严格遵守场景总数、核心场景数、单场景行数与 CLI 调用次数预算（由 `gate/tests/test_scenario_budget_guard.py` 强制守护）。
+- **场景预算棘轮**：严格遵守场景总数、核心场景数、CLI 调用次数预算与耗时软告警/硬熔断（由 `gate/tests/test_scenario_budget_guard.py` 强制守护）。
 - **仓库自举通道**：本仓仅维护 `.xxn-loop/hints.md` 作为轻量入口提醒，不提交 `.xxn-loop/preferences.yaml` 或 `.xxn-loop/redact.yaml`，避免覆盖零个人配置默认基线。
 
 ## 7. v2 遗留资产退场边界
