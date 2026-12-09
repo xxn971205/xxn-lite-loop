@@ -10,7 +10,9 @@ import tempfile
 import tomllib
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -783,6 +785,58 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertIn("WARNING:", res_bt.stderr)
             self.assertTrue((t_badtr / "loop-help" / "SKILL.md").is_file())
 
+    @unittest.skipIf(os.name == "nt", "Requires POSIX file modes and rename of open files")
+    def test_install_ps1_atomically_replaces_read_only_hardlinked_help_skill(self) -> None:
+        shell_exe = shutil.which("pwsh")
+        if shell_exe is None:
+            self.skipTest("PowerShell not available")
+
+        old_content = b"# user edited legacy skill\n"
+        bundled_skill = SRC_DIR / "xxn_lite_loop" / "skills" / "xxn-lite-loop-help" / "SKILL.md"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_skill = root / "loop-help" / "SKILL.md"
+            new_skill = root / "xxn-lite-loop-help" / "SKILL.md"
+            old_skill.parent.mkdir()
+            new_skill.parent.mkdir()
+            old_skill.write_bytes(old_content)
+            os.link(old_skill, new_skill)
+            old_skill.chmod(0o444)
+            stop_reading = Event()
+            env = {**os.environ, "USERPROFILE": tmp, "XXN_LOOP_HOME": str(root / ".xxn-loop")}
+
+            def read_during_install() -> tuple[int, int]:
+                reads = missing = 0
+                while not stop_reading.is_set():
+                    try:
+                        new_skill.read_bytes()
+                    except FileNotFoundError:
+                        missing += 1
+                    reads += 1
+                return reads, missing
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                reader = executor.submit(read_during_install)
+                try:
+                    result = subprocess.run(
+                        [
+                            shell_exe, "-NoProfile", "-File", str(REPO_ROOT / "install.ps1"),
+                            "-SkipToolInstall", "-Target", str(root),
+                        ],
+                        cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                    )
+                finally:
+                    stop_reading.set()
+                reads, missing = reader.result()
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertGreater(reads, 0)
+            self.assertEqual(missing, 0, f"SKILL.md disappeared during {missing} of {reads} reads")
+            self.assertEqual(old_skill.read_bytes(), old_content)
+            self.assertEqual(old_skill.stat().st_mode & 0o777, 0o444)
+            self.assertEqual(new_skill.read_bytes(), bundled_skill.read_bytes())
+            self.assertFalse(old_skill.samefile(new_skill))
+
     @unittest.skipUnless(os.name == "nt", "Windows install.ps1 legacy migration test runs on Windows")
     def test_install_ps1_legacy_loop_help_migration_safety(self) -> None:
         shell_exe = shutil.which("pwsh") or shutil.which("powershell")
@@ -930,19 +984,27 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertIn("WARNING:", res_jn.stderr)
                     self.assertEqual(junc_skill.read_bytes(), j_bytes)
 
-            # R2-F1: Hardlink on xxn-lite-loop-help/SKILL.md -> modified loop-help/SKILL.md must NOT overwrite legacy content.
-            t_hlink = root / "target-hardlink-win"
-            (t_hlink / "loop-help").mkdir(parents=True)
-            (t_hlink / "xxn-lite-loop-help").mkdir(parents=True)
-            hl_user = t_hlink / "loop-help" / "SKILL.md"
-            hl_user.write_text("# USER_HARDLINK_WIN\n", encoding="utf-8")
-            os.link(hl_user, t_hlink / "xxn-lite-loop-help" / "SKILL.md")
-            res_hl = subprocess.run(
-                [*install_cmd, "-SkipToolInstall", "-Target", str(t_hlink)],
-                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
-            )
-            self.assertEqual(res_hl.returncode, 0, res_hl.stderr)
-            self.assertEqual(hl_user.read_text(encoding="utf-8"), "# USER_HARDLINK_WIN\n")
+            bundled_skill = SRC_DIR / "xxn_lite_loop" / "skills" / "xxn-lite-loop-help" / "SKILL.md"
+            for runtime in ("pwsh", "powershell"):
+                hardlink_shell = shutil.which(runtime)
+                if hardlink_shell is None:
+                    continue
+                with self.subTest(hardlink_runtime=runtime):
+                    target = root / f"target-hardlink-{runtime}"
+                    old_skill = target / "loop-help" / "SKILL.md"
+                    new_skill = target / "xxn-lite-loop-help" / "SKILL.md"
+                    old_skill.parent.mkdir(parents=True)
+                    new_skill.parent.mkdir()
+                    old_skill.write_bytes(b"# user edited legacy skill\n")
+                    os.link(old_skill, new_skill)
+                    result = subprocess.run(
+                        [hardlink_shell, *install_cmd[1:], "-SkipToolInstall", "-Target", str(target)],
+                        cwd=REPO_ROOT, env=env, capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(old_skill.read_bytes(), b"# user edited legacy skill\n")
+                    self.assertEqual(new_skill.read_bytes(), bundled_skill.read_bytes(), result.stderr)
+                    self.assertFalse(old_skill.samefile(new_skill))
 
             # R2-F2: Junction ~/.agents/skills -> personal override skills root must preserve personal loop-help.
             home_junc_root = root / "home-junc-root"

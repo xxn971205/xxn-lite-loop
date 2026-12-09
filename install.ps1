@@ -261,7 +261,13 @@ function Install-XxnLiteLoopHelpSkill([string]$RootDir) {
         New-Item -ItemType Directory -Path $Dest -Force | Out-Null
         $TmpSkill = Join-Path $Dest ".SKILL.md.tmp.$([guid]::NewGuid().ToString('N'))"
         Copy-Item -LiteralPath $SrcSkill -Destination $TmpSkill -Force
-        Move-Item -LiteralPath $TmpSkill -Destination $DestSkill -Force
+        if ($null -ne [System.IO.File].GetMethod("Move", [type[]]@([string], [string], [bool]))) {
+            [System.IO.File]::Move($TmpSkill, $DestSkill, $true)
+        } elseif ($null -ne $DestSkillItem) {
+            [System.IO.File]::Replace($TmpSkill, $DestSkill, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($TmpSkill, $DestSkill)
+        }
     } catch {
         if ($TmpSkill -and (Test-Path -LiteralPath $TmpSkill)) {
             Remove-Item -LiteralPath $TmpSkill -Force -ErrorAction SilentlyContinue
