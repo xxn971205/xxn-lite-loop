@@ -25,7 +25,9 @@ _HOST_RUN_RE = re.compile(r"(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+")
 _INTERNAL_SUFFIX_RE = re.compile(
     r"(?<=[\w-])\.(?:" + "|".join(INTERNAL_SUFFIXES) + r")(?![A-Za-z0-9_])", re.IGNORECASE
 )
-_URL_HOST_RE = re.compile(r"(?i:https?|wss?|ssh|ftp|git)://(?:[^\s/?#@]*@)?([\w.%-]+)")
+_URL_HOST_RE = re.compile(
+    r"(?i:https?|wss?|ssh|ftp|git)://(?:(?:[A-Za-z0-9._~:%+-]++|\([A-Za-z0-9._~:%+-]*+\))*+@)?([\w.%-]+)"
+)
 
 
 def is_public_host(host: str) -> bool:

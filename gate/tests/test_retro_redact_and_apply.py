@@ -255,6 +255,42 @@ class TestRetroRedactSecurity(unittest.TestCase):
                     self.assertNotIn(host, redacted)
                     self.assertTrue(verify_redacted_for_outbound(redacted, vocab).ok)
 
+    def test_source_url_adjacent_punctuation_email_and_userinfo_collection(self) -> None:
+        from xxn_lite_loop.retro_domains import scan_source_hosts
+
+        cases = (
+            ("cjk_comma_email", "访问 https://billing.acme-cloud.cn，联系alice@example.com。", "billing.acme-cloud.cn"),
+            ("paren_comma_email", "(https://billing.acme-cloud.cn),联系alice@example.com", "billing.acme-cloud.cn"),
+            ("smart_quote_email", "“https://billing.acme-cloud.cn”alice@example.com", "billing.acme-cloud.cn"),
+            ("pipe_space_email", "https://billing.acme-cloud.cn|echo alice@example.com", "billing.acme-cloud.cn"),
+            ("pipe_tight_email", "https://billing.acme-cloud.cn|alice@example.com", "billing.acme-cloud.cn"),
+            ("userinfo_user_pass", "https://user:pass@billing.acme-cloud.cn/v1", "billing.acme-cloud.cn"),
+            ("userinfo_empty_pass", "https://user:@billing.acme-cloud.cn/v1", "billing.acme-cloud.cn"),
+            ("userinfo_ssh_git", "ssh://git@git.acme-cloud.cn/org/repo.git", "git.acme-cloud.cn"),
+            ("host_with_port", "https://billing.acme-cloud.cn:8443/v1", "billing.acme-cloud.cn"),
+            ("idn_host", "https://账户.技术.cn/v1", "账户.技术.cn"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label, source_comment, expected_host in cases:
+                with self.subTest(case=label):
+                    self.assertIn(expected_host, scan_source_hosts(source_comment))
+                    forge = FakeForge(root / f"{label}.json")
+                    iss = forge.create_issue(
+                        repo="team/orders", title="来源工单", body="init", assignee="alice", labels=["loop"]
+                    )
+                    forge.add_comment(iss["ref"], source_comment, author="bob")
+                    folded = fold_issue_for_command(forge.get_issue(iss["ref"]), "alice", forge=forge)
+                    vocab = extract_sensitive_terms([folded], config={"owner": "alice", "repos": ["team/orders"]})
+                    self.assertIn(expected_host, vocab.terms_by_category["domain"])
+                    outbound = f"排查 https://{expected_host}/v1 超时"
+                    chk_leak = verify_redacted_for_outbound(outbound, vocab)
+                    self.assertFalse(chk_leak.ok, label)
+                    self.assertIn("vocab_domain", {v["rule"] for v in chk_leak.violations})
+                    red = redact_text(outbound, vocab)
+                    self.assertNotIn(expected_host, red.redacted_text)
+                    self.assertTrue(verify_redacted_for_outbound(red.redacted_text, vocab).ok)
+
     def test_p1_1_and_p1_2_outbound_literal_domain_and_email_boundaries(self) -> None:
         host = "gitlab.northstar-tech.com.cn"
         vocab = extract_sensitive_terms([], config={"host": host})
@@ -402,6 +438,18 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 elapsed = process_time() - t0
                 self.assertTrue(chk.ok, chk.violations)
                 self.assertLess(elapsed, 2.0, f"200k {label} scan regressed ({elapsed:.3f}s)")
+
+        from xxn_lite_loop.retro_domains import scan_source_hosts
+
+        for label, payload in (
+            ("url_no_at", "https://" + "a" * 200_000),
+            ("url_parens_no_at", "https://" + "a(b)" * 50_000),
+        ):
+            with self.subTest(source_url_payload=label):
+                t0 = process_time()
+                self.assertEqual(scan_source_hosts(payload), [])
+                elapsed = process_time() - t0
+                self.assertLess(elapsed, 1.0, f"200k {label} source URL scan regressed ({elapsed:.3f}s)")
 
     def test_invalid_redact_yaml_fails_closed(self) -> None:
         # Unknown allowlist key -> fail closed
