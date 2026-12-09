@@ -23,6 +23,7 @@ from .paths import active_loop_home
 from .retro_domains import (
     build_domain_map as _build_domain_map,
     collect_forge_hosts,
+    find_url_hosts as _find_url_hosts,
     is_private_or_internal_domain as _is_private_or_internal_domain,
     iter_domain_spans as _iter_domain_spans,
     iter_internal_domain_matches as _iter_internal_domain_matches,
@@ -493,11 +494,12 @@ def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, s
     cat_labels = {"repo": "仓名", "org": "组织", "domain": "域名", "group": "群名", "person": "人员", "title": "业务词", "custom": "敏感词"}
     seen_keys: set[str] = set()
     raw_entries: list[tuple[str, str]] = []
+    domain_keys = {_vocab_dedup_key(term) for term in vocab.terms_by_category.get("domain", ())}
     for k in sorted(vocab.replacements.keys(), key=lambda s: (-len(s), s)):
         dk = _vocab_dedup_key(k)
         if dk not in seen_keys:
             seen_keys.add(dk)
-            raw_entries.append((k, "custom"))
+            raw_entries.append((k, "domain" if dk in domain_keys else "custom"))
     for cat in ("repo", "domain", "org", "group", "person", "title", "custom"):
         for term in vocab.terms_by_category.get(cat, ()):
             dk = _vocab_dedup_key(term)
@@ -554,9 +556,8 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
     _sub_pattern(_FENCED_BACKTICK_RE, _next_block, "code_block")
     _sub_pattern(_FENCED_TILDE_RE, _next_block, "code_block")
 
-    # Stage 3: Single-pass O(N) domain/URL redaction + vocabulary terms & custom regexes
-    ordered_entries = _ordered_vocab_entries(vocab)
-    domain_repl_map = _build_domain_map(ordered_entries, use_replacement=True)
+    # Stage 3: Domain/URL redaction, vocabulary terms and custom regexes
+    domain_repl_map, literals = _build_domain_map(_ordered_vocab_entries(vocab), use_replacement=True)
 
     def _record_domain(orig: str, repl: str) -> None:
         nonlocal total_count
@@ -564,9 +565,7 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
         audit.append({"category": "domain", "original": orig, "replacement": repl})
 
     result = _redact_domains_in_text(result, domain_repl_map, _record_domain)
-    for term, cat, repl in ordered_entries:
-        if cat == "domain" and term.lower() in domain_repl_map:
-            continue
+    for term, cat, repl in literals:
         _sub_pattern(_term_pattern(term), repl, cat)
 
     for idx, (_pat_str, comp) in enumerate(vocab.custom_regexes, start=1):
@@ -624,21 +623,21 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         for m in pat.finditer(text):
             _add(rule, f"命中未脱敏高危信息（{rule}）", line=_line_of(m.start()))
             break
-    internal_hits = _iter_internal_domain_matches(text)
-    if internal_hits:
-        _add("internal_domain", "命中未脱敏高危信息（internal_domain）", line=_line_of(internal_hits[0][0]))
+    url_hosts = _find_url_hosts(text)
+    if first_internal := next(_iter_internal_domain_matches(text, url_hosts), None):
+        _add("internal_domain", "命中未脱敏高危信息（internal_domain）", line=_line_of(first_internal[0]))
 
-    # 2. Single-pass O(N) domain/URL check + vocabulary terms & custom regex residuals
-    ordered_entries = _ordered_vocab_entries(vocab)
-    domain_check_map = _build_domain_map(ordered_entries, use_replacement=False)
+    # 2. Domain/URL check, vocabulary terms and custom regex residuals
+    domain_check_map, literals = _build_domain_map(_ordered_vocab_entries(vocab), use_replacement=False)
     seen_domains: set[str] = set()
-    for offset, _end, dom_key, orig_dom in _iter_domain_spans(text, domain_check_map):
-        if dom_key not in seen_domains:
-            seen_domains.add(dom_key)
-            _add("vocab_domain", f"残余敏感词（类别=domain，词长={len(orig_dom)}）", line=_line_of(offset))
-    for term, cat, _ in ordered_entries:
-        if cat == "domain" and term.lower() in domain_check_map:
-            continue
+    line, prev_offset = 1, 0
+    for offset, _end, term in _iter_domain_spans(text, domain_check_map, url_hosts):
+        if term not in seen_domains:
+            seen_domains.add(term)
+            line += text.count("\n", prev_offset, offset)
+            prev_offset = offset
+            _add("vocab_domain", f"残余敏感词（类别=domain，词长={len(term)}）", line=line)
+    for term, cat, _ in literals:
         m_term = _term_pattern(term).search(text)
         if m_term is not None:
             _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，词长={len(term)}）", line=_line_of(m_term.start()))

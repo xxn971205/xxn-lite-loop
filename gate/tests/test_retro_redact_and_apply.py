@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import chdir
 from pathlib import Path
+from time import process_time
 from typing import Any
 from unittest import mock
 
@@ -143,11 +144,15 @@ class TestRetroRedactSecurity(unittest.TestCase):
             forge = FakeForge(root / "store.json")
             ref = _seed_source_issue(
                 forge, "team/orders", "订单同步", "订单群",
-                "https://erp.acme-cloud.cn/v1、https://账户.技术.cn/v1、https://finance_api.acme-cloud.cn/v1、https://user+build@pay.acme-cloud.cn/v1",
+                "https://erp.acme-cloud.cn/v1、https://账户.技术.cn/v1、https://finance_api.acme-cloud.cn/v1、"
+                "https://user+build@pay.acme-cloud.cn/v1、https://ops(build)@billing.acme-cloud.cn/v1",
             )
             folded = fold_issue_for_command(forge.get_issue(ref), "alice", forge=forge)
             vocab_zero_host = extract_sensitive_terms([folded], config={"owner": "alice", "repos": ["team/orders"]})
-            for expected_host in ("erp.acme-cloud.cn", "账户.技术.cn", "finance_api.acme-cloud.cn", "pay.acme-cloud.cn"):
+            for expected_host in (
+                "erp.acme-cloud.cn", "账户.技术.cn", "finance_api.acme-cloud.cn",
+                "pay.acme-cloud.cn", "billing.acme-cloud.cn",
+            ):
                 self.assertIn(expected_host, vocab_zero_host.terms_by_category["domain"])
                 chk_leak = verify_redacted_for_outbound(f"排查 https://{expected_host}/v1 超时", vocab_zero_host)
                 self.assertFalse(chk_leak.ok, expected_host)
@@ -166,7 +171,10 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 _repo_targets={"team/orders": SimpleNamespace(host="git.partner-corp.cn")},
             )
             self.assertEqual(collect_forge_hosts(fake_multi), ("gitlab.runtime-corp.cn", "git.partner-corp.cn"))
-            for bad_host in ("gitlab.acme.cn:65536", "gitlab.acme.cn:0", "gitlab.acme.cn:12²", "[::ffff:127.0.0.1]:8443", "10.0.0.1:8080"):
+            for bad_host in (
+                "gitlab.acme.cn:65536", "gitlab.acme.cn:0", "gitlab.acme.cn:12²",
+                "gitlab.acme.cn:" + "9" * 4400, "[::ffff:127.0.0.1]:8443", "10.0.0.1:8080",
+            ):
                 self.assertIsNone(normalize_domain_host(bad_host), bad_host)
 
             # End-to-end apply_retro_plan preflight also blocks the source-issue URL with zero config.host / redact.yaml
@@ -186,7 +194,7 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 "proposal": "改进提示",
                 "target": {"forge_kind": "fake", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop"},
                 "outbound_title": "提示优化",
-                "outbound_body": "排查 https://erp.acme-cloud.cn/v1 超时",
+                "outbound_body": "排查 https://billing.acme-cloud.cn/v1 超时",
             }
             env_sha = compute_outbound_envelope_sha256(leak_item, [ref])
             plan = {"v": 1, "plan_id": "plan-url", "source_issues": [ref], "items": [leak_item]}
@@ -201,11 +209,14 @@ class TestRetroRedactSecurity(unittest.TestCase):
                     "reviewed_redacted_sha256": env_sha,
                 }],
             }
-            with self.assertRaises(RedactionBlockedError):
+            snapshot = (root / "store.json").read_bytes()
+            with self.assertRaises(RedactionBlockedError) as blocked:
                 apply_retro_plan(
                     plan, approval, forge=forge, config={"owner": "alice", "repos": ["team/orders"]},
                     cwd=str(partner_root), env=env, cli_issues=[ref], repo_dirs={"team/orders": repo_dir},
                 )
+            self.assertIn("vocab_domain", {v["rule"] for v in blocked.exception.violations})
+            self.assertEqual((root / "store.json").read_bytes(), snapshot)
 
         # 2) Domain boundaries: date-prefixed/subdomain log filenames fully redacted, public URL hosts untouched
         vocab_host_only = extract_sensitive_terms([], config={"owner": "alice", "host": "gitlab.northstar-tech.com.cn:8443"})
@@ -263,6 +274,7 @@ class TestRetroRedactSecurity(unittest.TestCase):
         empty_vocab = extract_sensitive_terms([], config=None)
         for internal_case in (
             "服务地址 pay.internal 与 ops.corp 未脱敏",
+            "服务api.ops.internal超时",
             "见 api.ops.internal-timeout.log",
             "Cookie Domain=.api.ops.internal",
         ):
@@ -278,6 +290,88 @@ class TestRetroRedactSecurity(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertTrue(chk_long.ok, chk_long.violations)
         self.assertLess(elapsed, 0.5, f"Long dotted scan regressed ({elapsed:.3f}s)")
+
+    def test_url_host_boundaries_and_malformed_authorities(self) -> None:
+        host = "gitlab.northstar-tech.com.cn"
+        vocab = extract_sensitive_terms([], config={"host": host})
+        for sample in (
+            f"curl https://{host}; done",
+            f"(https://ops(build)@{host})",
+            f"https://ops%40build@{host}:65535/v1",
+            f"https://{host}!,",
+            f"https://user@@{host}/v1",
+            f"https://{host}:bad/v1",
+            f"https://{host}-timeout.log:bad/v1",
+            f"https://{host}:" + "9" * 4400,
+            f"访问{host}超时",
+        ):
+            with self.subTest(sample=sample[:90]):
+                check = verify_redacted_for_outbound(sample, vocab)
+                self.assertIn("vocab_domain", {v["rule"] for v in check.violations})
+                redacted = redact_text(sample, vocab).redacted_text
+                self.assertNotIn(host, redacted)
+                self.assertTrue(verify_redacted_for_outbound(redacted, vocab).ok)
+        self.assertEqual(
+            redact_text(f"curl https://{host}; done", vocab).redacted_text,
+            "curl https://[已脱敏-域名-1]; done",
+        )
+        unrelated = f"https://{host}-timeout.log/v1"
+        self.assertTrue(verify_redacted_for_outbound(unrelated, vocab).ok)
+        self.assertEqual(redact_text(unrelated, vocab).redacted_text, unrelated)
+        bad_config = parse_redact_yaml_text(f"v: 1\ndomains:\n  - {host}:" + "9" * 4400 + "\n")
+        literal_vocab = extract_sensitive_terms([], config=None, redact_cfg=bad_config)
+        literal = bad_config.domains[0]
+        self.assertFalse(verify_redacted_for_outbound(literal, literal_vocab).ok)
+        self.assertEqual(redact_text(literal, literal_vocab).redacted_text, "[已脱敏-域名-1]")
+
+    def test_configured_domain_with_port_or_leading_dot(self) -> None:
+        host = "gitlab.northstar-tech.com.cn"
+        for entry in (f"{host}:8443", f".{host}"):
+            cfg = parse_redact_yaml_text(f"v: 1\ndomains:\n  - {entry}\n")
+            vocab = extract_sensitive_terms([], config=None, redact_cfg=cfg)
+            for sample in (entry, f"https://{host}:8443/v1", f"Cookie Domain=.{host}", host):
+                with self.subTest(entry=entry, sample=sample):
+                    self.assertFalse(verify_redacted_for_outbound(sample, vocab).ok)
+                    redacted = redact_text(sample, vocab).redacted_text
+                    self.assertNotIn(host, redacted)
+                    self.assertTrue(verify_redacted_for_outbound(redacted, vocab).ok)
+            unrelated = f"https://{host}.example.net:8443/v1"
+            self.assertTrue(verify_redacted_for_outbound(unrelated, vocab).ok)
+            self.assertEqual(redact_text(unrelated, vocab).redacted_text, unrelated)
+
+    def test_idn_aliases_match_in_both_directions(self) -> None:
+        unicode_host, ascii_host = "账户.技术.cn", "xn--zouq96g.xn--2qu37h.cn"
+        mixed_host = "账户.xn--2qu37h.cn"
+        for source in (unicode_host, ascii_host):
+            vocab = extract_sensitive_terms([], config={"host": source})
+            for spelling in (unicode_host, ascii_host, mixed_host):
+                for sample in (f"https://sub.{spelling}/v1", f"（sub.{spelling}）"):
+                    with self.subTest(source=source, sample=sample):
+                        self.assertFalse(verify_redacted_for_outbound(sample, vocab).ok)
+                        redacted = redact_text(sample, vocab).redacted_text
+                        self.assertNotIn(f"sub.{spelling}", redacted)
+                        self.assertTrue(verify_redacted_for_outbound(redacted, vocab).ok)
+            unrelated = f"https://sub.{unicode_host}.example.net/v1"
+            self.assertTrue(verify_redacted_for_outbound(unrelated, vocab).ok)
+            self.assertEqual(redact_text(unrelated, vocab).redacted_text, unrelated)
+
+        cfg = parse_redact_yaml_text(f"v: 1\ndomains:\n  - {unicode_host}\nreplacements:\n  {unicode_host}: '[域名]'\n")
+        vocab = extract_sensitive_terms([], config=None, redact_cfg=cfg)
+        self.assertEqual(redact_text(f"https://{ascii_host}/v1", vocab).redacted_text, "https://[域名]/v1")
+
+    def test_outbound_check_scales_with_batch_url_count(self) -> None:
+        host = "gitlab.northstar-tech.com.cn"
+        vocab = extract_sensitive_terms([], config={"host": host})
+        row = f"curl https://{host}/v1 https://example.net/v1 status=200\n"
+        timings = []
+        for count in (1000, 4000):
+            log = row * count
+            start = process_time()
+            check = verify_redacted_for_outbound(log, vocab)
+            timings.append(process_time() - start)
+            self.assertEqual([(v["rule"], v["line"]) for v in check.violations], [("vocab_domain", 1)])
+        small, large = timings
+        self.assertLess(large, 6 * small + 0.02, f"URL log scan regressed ({small:.3f}s -> {large:.3f}s)")
 
     def test_invalid_redact_yaml_fails_closed(self) -> None:
         # Unknown allowlist key -> fail closed
