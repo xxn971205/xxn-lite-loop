@@ -1,0 +1,673 @@
+"""Unit and end-to-end tests for `update_check.py`, `installer.py` (`loop-install`), `loop --version`, and `loop help` update summary."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop import __version__ as PKG_VERSION  # noqa: E402
+from xxn_lite_loop import installer, loop as loop_mod, update_check  # noqa: E402
+from xxn_lite_loop.skills_catalog import BUNDLED_MIT_SKILLS, check_no_host_or_model_binding  # noqa: E402
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: Any) -> None:
+        self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+
+def _run_installer(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    runner: Any = None,
+    opener: Any = None,
+    which_fn: Any = None,
+) -> tuple[int, str, str]:
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+        try:
+            rc = installer.main(argv, env=env, runner=runner, opener=opener, which_fn=which_fn)
+        except SystemExit as exc:
+            rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+def _run_loop(argv: list[str], *, cwd: Path, env: dict[str, str]) -> tuple[int, str, str]:
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "XXN_LOOP_SESSION_ROOT", "XXN_LOOP_SKILL_ROOTS"}}
+    clean_env.update(env)
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with mock.patch.dict(os.environ, clean_env, clear=True), redirect_stdout(out_buf), redirect_stderr(err_buf):
+            try:
+                rc = loop_mod.main(argv)
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        os.chdir(prev_cwd)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
+    def test_semver_parsing_and_ordering_boundaries(self) -> None:
+        v310 = update_check.parse_version("v3.1.0")
+        v310_plain = update_check.parse_version("3.1.0")
+        v320a1 = update_check.parse_version("3.2.0a1")
+        v320rc1 = update_check.parse_version("3.2.0-rc.1")
+        v320 = update_check.parse_version("3.2.0")
+        v3100 = update_check.parse_version("3.10.0")
+        self.assertIsNotNone(v310)
+        self.assertEqual(v310, v310_plain)
+        assert v310 and v320a1 and v320rc1 and v320 and v3100
+        self.assertLess(v310, v320a1)
+        self.assertLess(v320a1, v320rc1)
+        self.assertLess(v320rc1, v320)
+        self.assertLess(v320, v3100)
+
+        self.assertTrue(update_check.is_newer_version("3.2.0a1", "3.1.0"))
+        self.assertTrue(update_check.is_newer_version("3.2.0", "3.2.0a1"))
+        self.assertTrue(update_check.is_newer_version("v3.10.0", "3.2.0"))
+        self.assertFalse(update_check.is_newer_version("3.1.0", "v3.1.0"))
+        self.assertFalse(update_check.is_newer_version("3.0.9", "3.1.0"))
+        self.assertFalse(update_check.is_newer_version("invalid", "3.1.0"))
+        for bad in ("", "3.1", "v3", "abc", "3.1.0.4"):
+            self.assertIsNone(update_check.parse_version(bad), bad)
+
+    def test_repo_changelog_and_new_modules_pass_zero_host_binding_check(self) -> None:
+        for rel in ("CHANGELOG.md", "src/xxn_lite_loop/update_check.py", "src/xxn_lite_loop/installer.py"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(check_no_host_or_model_binding(text, label=rel), [], f"{rel} failed Decision #18 check")
+
+        entries = update_check.load_bundled_changelog()
+        versions = [e.version for e in entries]
+        self.assertIn("3.1.0", versions)
+        self.assertIn("3.0.0", versions)
+        self.assertEqual(versions[0], "3.1.0")
+        self.assertEqual(entries[0].source, "bundled_changelog")
+
+        sample = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n- wip\n\n"
+            "## [3.3.0] - 2026-12-20\n- third\n\n"
+            "## [v3.2.0] - 2026-12-15\n- second\n\n"
+            "## [3.1.0] - 2026-12-09\n- first\n"
+        )
+        parsed = update_check.parse_changelog_md(sample)
+        self.assertEqual([e.version for e in parsed], ["3.3.0", "3.2.0", "3.1.0"])
+        self.assertEqual([e.version for e in update_check.filter_releases_range(parsed, from_version="3.1.0")], ["3.3.0", "3.2.0"])
+        self.assertEqual(
+            [e.version for e in update_check.filter_releases_range(parsed, from_version="3.1.0", to_version="3.2.0")],
+            ["3.2.0"],
+        )
+        with self.assertRaises(ValueError):
+            update_check.filter_releases_range(parsed, from_version="not-a-version")
+
+    def test_offline_cache_missing_corrupt_stale_and_post_upgrade_clearing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "user-home"
+            home.mkdir()
+            loop_home = root / "missing-loop-home"
+            env = {"HOME": str(home), "USERPROFILE": str(home), "XXN_LOOP_HOME": str(loop_home)}
+
+            # Missing cache -> safe defaults, zero writes
+            s_missing = update_check.read_update_summary(loop_home=loop_home, env=env, now=1_700_000_000.0)
+            self.assertIsNone(s_missing.latest_version)
+            self.assertFalse(s_missing.update_available)
+            self.assertTrue(s_missing.cache_stale)
+            self.assertFalse(loop_home.exists())
+            self.assertEqual(update_check.format_update_notice_lines(s_missing), [])
+
+            # Corrupt cache -> silently ignored, never raises, zero writes
+            loop_home.mkdir()
+            cache_file = loop_home / update_check.UPDATE_CACHE_FILENAME
+            cache_file.write_text("{broken json", encoding="utf-8")
+            s_corrupt = update_check.read_update_summary(loop_home=loop_home, env=env, now=1_700_000_000.0)
+            self.assertIsNone(s_corrupt.latest_version)
+            self.assertFalse(s_corrupt.update_available)
+            self.assertEqual(cache_file.read_text(encoding="utf-8"), "{broken json")
+
+            # Valid cache with 3.2.0: stale check + post-upgrade auto-clear
+            entries = (
+                update_check.ReleaseEntry("3.2.0", "2026-12-15", "- 新特性", "https://example.test/r/3.2.0", "remote_release"),
+                update_check.ReleaseEntry("3.1.0", "2026-12-09", "- 当前版", "https://example.test/r/3.1.0", "remote_release"),
+            )
+            update_check.write_update_cache(entries, loop_home=loop_home, env=env, now=1_700_000_000.0)
+            s_fresh = update_check.read_update_summary(loop_home=loop_home, cli_version="3.1.0", env=env, now=1_700_001_000.0)
+            self.assertTrue(s_fresh.update_available)
+            self.assertFalse(s_fresh.cache_stale)
+            self.assertEqual(s_fresh.latest_version, "3.2.0")
+            self.assertEqual([e.version for e in s_fresh.releases_since_current], ["3.2.0"])
+
+            s_stale = update_check.read_update_summary(loop_home=loop_home, cli_version="3.1.0", env=env, now=1_700_100_000.0)
+            self.assertTrue(s_stale.cache_stale)
+            self.assertTrue(s_stale.update_available)
+
+            # Once CLI upgrades to 3.2.0, old cache stops reporting update_available
+            s_upgraded = update_check.read_update_summary(loop_home=loop_home, cli_version="3.2.0", env=env, now=1_700_001_000.0)
+            self.assertFalse(s_upgraded.update_available)
+            self.assertEqual(s_upgraded.releases_since_current, ())
+            self.assertEqual(update_check.format_update_notice_lines(s_upgraded), [])
+
+    def test_online_fetch_filters_draft_prerelease_handles_disable_and_errors(self) -> None:
+        seen_urls: list[str] = []
+
+        def _ok_opener(req: Any, timeout: float = 4.0) -> _FakeHttpResponse:
+            seen_urls.append(req.full_url)
+            return _FakeHttpResponse([
+                {"tag_name": "v3.3.0-rc.1", "draft": False, "prerelease": True, "published_at": "2026-12-18T00:00:00Z", "body": "pre", "html_url": "https://example.test/pre"},
+                {"tag_name": "v3.4.0", "draft": True, "prerelease": False, "published_at": "2026-12-19T00:00:00Z", "body": "draft", "html_url": "https://example.test/draft"},
+                {"tag_name": "v3.2.0", "draft": False, "prerelease": False, "published_at": "2026-12-15T08:00:00Z", "body": "- 正式版", "html_url": "https://example.test/v3.2.0"},
+                {"tag_name": "v3.1.0", "draft": False, "prerelease": False, "published_at": "2026-12-09T08:00:00Z", "body": "- 旧版", "html_url": "https://example.test/v3.1.0"},
+            ])
+
+        entries, warn = update_check.fetch_github_releases(
+            opener=_ok_opener,
+            env={update_check.ENV_UPDATE_API_URL: "https://api.example.test/releases"},
+        )
+        self.assertIsNone(warn)
+        self.assertEqual(seen_urls, ["https://api.example.test/releases"])
+        self.assertEqual([e.version for e in entries], ["3.2.0", "3.1.0"])
+        self.assertEqual(entries[0].date, "2026-12-15")
+
+        # XXN_LOOP_NO_UPDATE_CHECK=1 -> zero outbound calls
+        called = {"n": 0}
+
+        def _must_not_call(*_a: Any, **_kw: Any) -> Any:
+            called["n"] += 1
+            raise AssertionError("network must not be called when disabled")
+
+        entries_dis, warn_dis = update_check.fetch_github_releases(
+            opener=_must_not_call,
+            env={update_check.ENV_NO_UPDATE_CHECK: "1"},
+        )
+        self.assertEqual(called["n"], 0)
+        self.assertEqual(entries_dis, ())
+        self.assertIsNotNone(warn_dis)
+
+        # Network error -> graceful warning, never raises
+        def _fail_opener(*_a: Any, **_kw: Any) -> Any:
+            raise urllib.error.URLError("offline")
+
+        entries_err, warn_err = update_check.fetch_github_releases(opener=_fail_opener, env={})
+        self.assertEqual(entries_err, ())
+        self.assertIsNotNone(warn_err)
+        assert warn_err is not None
+        self.assertIn("offline", warn_err)
+
+    def test_skill_drift_detection_all_four_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r_ok = root / "r_ok"
+            r_drift = root / "r_drift"
+            r_missing = root / "r_missing"
+            r_unknown = root / "r_unknown"
+            for d in (r_ok / "xxn-lite-loop", r_drift / "xxn-lite-loop", r_unknown / "xxn-lite-loop"):
+                d.mkdir(parents=True)
+            (r_ok / "xxn-lite-loop" / "SKILL.md").write_text("---\nname: xxn-lite-loop\n---\n\n# xxn-lite-loop (v3.1.0)\n", encoding="utf-8")
+            (r_drift / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+            (r_unknown / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop\n", encoding="utf-8")
+
+            drifts = update_check.inspect_skill_drifts([r_ok, r_drift, r_missing, r_unknown], cli_version="3.1.0")
+            self.assertEqual([(d.status, d.installed_version) for d in drifts], [
+                ("ok", "3.1.0"),
+                ("drift", "3.0.0"),
+                ("missing", None),
+                ("unknown", None),
+            ])
+
+            env_multi = {update_check.ENV_SKILL_ROOTS: os.pathsep.join([str(r_ok), str(r_drift)])}
+            self.assertEqual(update_check.default_skill_roots(env=env_multi), (r_ok, r_drift))
+
+
+class TestLoopInstallCLI(unittest.TestCase):
+    def test_version_help_dry_run_multi_target_idempotent_v2_cleanup_and_helper_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            t1 = root / "skills-a"
+            t2 = root / "skills-b"
+            for sub in ("references", "scripts", "hooks"):
+                (t1 / "xxn-lite-loop" / sub).mkdir(parents=True)
+                (t1 / "xxn-lite-loop" / sub / "old.txt").write_text("legacy\n", encoding="utf-8")
+            custom_how = t1 / "how"
+            custom_how.mkdir(parents=True)
+            (custom_how / "SKILL.md").write_text("USER_CUSTOM_HOW\n", encoding="utf-8")
+
+            env = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+            }
+
+            rc_v, out_v, err_v = _run_installer(["--version"], env=env)
+            self.assertEqual(rc_v, 0, err_v)
+            self.assertEqual(out_v.strip(), f"xxn-lite-loop {PKG_VERSION}")
+
+            rc_h, out_h, _ = _run_installer(["--help"], env=env)
+            self.assertEqual(rc_h, 0)
+            self.assertEqual(check_no_host_or_model_binding(out_h, label="loop-install --help"), [])
+
+            # Dry-run writes zero files and preserves legacy dirs
+            rc_dry, out_dry, err_dry = _run_installer(
+                ["--dry-run", "--with-helper-skills", "--target", str(t1), "--target", str(t2)],
+                env=env,
+            )
+            self.assertEqual(rc_dry, 0, err_dry)
+            self.assertIn("[dry-run]", out_dry)
+            self.assertEqual(check_no_host_or_model_binding(out_dry, label="dry-run"), [])
+            self.assertTrue((t1 / "xxn-lite-loop" / "scripts").is_dir())
+            self.assertFalse((t1 / "xxn-lite-loop" / "SKILL.md").exists())
+            self.assertFalse(t2.exists())
+
+            # Real install across two targets + helper skills, then repeat for idempotency
+            for _ in range(2):
+                rc_go, out_go, err_go = _run_installer(
+                    ["--with-helper-skills", "--target", str(t1), "--target", str(t2), "--json"],
+                    env=env,
+                )
+                self.assertEqual(rc_go, 0, err_go)
+                payload = json.loads(out_go)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(check_no_host_or_model_binding(out_go, label="install json"), [])
+
+            for target in (t1, t2):
+                self.assertTrue((target / "xxn-lite-loop" / "SKILL.md").is_file())
+                self.assertTrue((target / "xxn-lite-loop" / "README.md").is_file())
+                self.assertTrue((target / "xxn-lite-loop-help" / "SKILL.md").is_file())
+                for helper in BUNDLED_MIT_SKILLS:
+                    self.assertTrue((target / helper / "SKILL.md").is_file(), f"missing helper {helper} in {target}")
+            for sub in ("references", "scripts", "hooks"):
+                self.assertFalse((t1 / "xxn-lite-loop" / sub).exists())
+            self.assertEqual((custom_how / "SKILL.md").read_text(encoding="utf-8"), "USER_CUSTOM_HOW\n")
+
+    def test_legacy_loop_help_migration_safety_and_readonly_hardlink_atomic_replace(self) -> None:
+        fixture_bytes = (REPO_ROOT / "gate" / "tests" / "fixtures" / "legacy_loop_help_v3_0_0_SKILL.md").read_bytes()
+        crlf_bytes = fixture_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            loop_home = fake_home / ".xxn-loop"
+            env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home), "XXN_LOOP_HOME": str(loop_home)}
+
+            # 1. Exact LF & CRLF hash matches are cleaned only after xxn-lite-loop-help succeeds
+            t_lf = root / "t-lf"
+            t_crlf = root / "t-crlf"
+            (t_lf / "loop-help").mkdir(parents=True)
+            (t_crlf / "loop-help").mkdir(parents=True)
+            (t_lf / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            (t_crlf / "loop-help" / "SKILL.md").write_bytes(crlf_bytes)
+
+            rc_d, out_d, err_d = _run_installer(["--dry-run", "--target", str(t_lf), "--target", str(t_crlf)], env=env)
+            self.assertEqual(rc_d, 0, err_d)
+            self.assertIn("[dry-run] 将清理旧名托管技能目录", out_d)
+            self.assertTrue((t_lf / "loop-help").is_dir())
+            self.assertTrue((t_crlf / "loop-help").is_dir())
+
+            rc_r, _, err_r = _run_installer(["--target", str(t_lf), "--target", str(t_crlf)], env=env)
+            self.assertEqual(rc_r, 0, err_r)
+            self.assertFalse((t_lf / "loop-help").exists())
+            self.assertFalse((t_crlf / "loop-help").exists())
+            self.assertTrue((t_lf / "xxn-lite-loop-help" / "SKILL.md").is_file())
+            self.assertTrue((t_crlf / "xxn-lite-loop-help" / "SKILL.md").is_file())
+
+            # 2. Protected non-managed cases must all survive with WARNING
+            protected_cases: list[tuple[str, Path, Path]] = []
+
+            t_mod = root / "t-mod"
+            (t_mod / "loop-help").mkdir(parents=True)
+            p_mod = t_mod / "loop-help" / "SKILL.md"
+            p_mod.write_text("# user edited\n", encoding="utf-8")
+            protected_cases.append(("modified", t_mod, p_mod))
+
+            t_extra = root / "t-extra"
+            (t_extra / "loop-help").mkdir(parents=True)
+            (t_extra / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            p_extra = t_extra / "loop-help" / "extra.md"
+            p_extra.write_text("keep\n", encoding="utf-8")
+            protected_cases.append(("extra-file", t_extra, p_extra))
+
+            t_git = root / "t-git"
+            (t_git / "loop-help" / ".git").mkdir(parents=True)
+            p_git = t_git / "loop-help" / "SKILL.md"
+            p_git.write_bytes(fixture_bytes)
+            protected_cases.append(("git-checkout", t_git, p_git))
+
+            personal_skills = loop_home / "skills"
+            (personal_skills / "loop-help").mkdir(parents=True)
+            p_personal = personal_skills / "loop-help" / "SKILL.md"
+            p_personal.write_bytes(fixture_bytes)
+            protected_cases.append(("personal-override", personal_skills, p_personal))
+
+            if os.name != "nt":
+                t_sym = root / "t-sym"
+                t_sym.mkdir()
+                ext_dir = root / "ext-legacy"
+                ext_dir.mkdir()
+                p_ext = ext_dir / "SKILL.md"
+                p_ext.write_bytes(fixture_bytes)
+                (t_sym / "loop-help").symlink_to(ext_dir, target_is_directory=True)
+                protected_cases.append(("symlink-dir", t_sym, p_ext))
+
+                # Symlink on new xxn-lite-loop-help -> managed loop-help skips cleanup
+                t_skip = root / "t-skip-link"
+                (t_skip / "loop-help").mkdir(parents=True)
+                p_skip = t_skip / "loop-help" / "SKILL.md"
+                p_skip.write_bytes(fixture_bytes)
+                (t_skip / "xxn-lite-loop-help").symlink_to(t_skip / "loop-help", target_is_directory=True)
+                protected_cases.append(("new-dir-symlink", t_skip, p_skip))
+
+            for label, target_dir, must_survive in protected_cases:
+                with self.subTest(case=label):
+                    rc_p, _, err_p = _run_installer(["--target", str(target_dir)], env=env)
+                    self.assertEqual(rc_p, 0, err_p)
+                    self.assertIn("WARNING:", err_p, f"{label} missing WARNING")
+                    self.assertTrue(must_survive.exists() or must_survive.is_symlink())
+                    self.assertTrue((target_dir / "loop-help").exists() or (target_dir / "loop-help").is_symlink())
+
+            # 3. Read-only hardlinked target replaced atomically without mutating original file
+            t_hl = root / "t-hardlink"
+            (t_hl / "loop-help").mkdir(parents=True)
+            (t_hl / "xxn-lite-loop-help").mkdir(parents=True)
+            old_file = t_hl / "loop-help" / "SKILL.md"
+            new_file = t_hl / "xxn-lite-loop-help" / "SKILL.md"
+            old_file.write_bytes(b"# USER_HARDLINK_ORIGINAL\n")
+            os.link(old_file, new_file)
+            old_file.chmod(0o444)
+            try:
+                rc_hl, _, err_hl = _run_installer(["--target", str(t_hl)], env=env)
+                self.assertEqual(rc_hl, 0, err_hl)
+                self.assertEqual(old_file.read_bytes(), b"# USER_HARDLINK_ORIGINAL\n")
+                self.assertIn("name: xxn-lite-loop-help", new_file.read_text(encoding="utf-8"))
+                self.assertFalse(os.path.samefile(old_file, new_file))
+            finally:
+                old_file.chmod(0o644)
+
+    def test_check_changelog_and_upgrade_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            loop_home = fake_home / ".xxn-loop"
+            skills_root = fake_home / ".agents" / "skills"
+            (skills_root / "xxn-lite-loop").mkdir(parents=True)
+            (skills_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+            env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home), "XXN_LOOP_HOME": str(loop_home)}
+
+            def _mock_releases(_req: Any, timeout: float = 4.0) -> _FakeHttpResponse:
+                return _FakeHttpResponse([
+                    {"tag_name": "v3.2.0", "draft": False, "prerelease": False, "published_at": "2026-12-15T00:00:00Z", "body": "- 零克隆安装入口", "html_url": "https://example.test/v3.2.0"},
+                    {"tag_name": "v3.1.0", "draft": False, "prerelease": False, "published_at": "2026-12-09T00:00:00Z", "body": "- 新手引导", "html_url": "https://example.test/v3.1.0"},
+                ])
+
+            # --check --no-cache writes zero cache
+            rc_nc, out_nc, err_nc = _run_installer(["--check", "--no-cache", "--json"], env=env, opener=_mock_releases)
+            self.assertEqual(rc_nc, 0, err_nc)
+            p_nc = json.loads(out_nc)
+            self.assertTrue(p_nc["update_summary"]["update_available"])
+            self.assertEqual(p_nc["update_summary"]["latest_version"], "3.2.0")
+            self.assertEqual(p_nc["update_summary"]["skill_drifts"][0]["status"], "drift")
+            self.assertFalse((loop_home / update_check.UPDATE_CACHE_FILENAME).exists())
+
+            # --check writes cache & prints Chinese suggestions
+            rc_ck, out_ck, err_ck = _run_installer(["--check"], env=env, opener=_mock_releases)
+            self.assertEqual(rc_ck, 0, err_ck)
+            self.assertIn("v3.2.0", out_ck)
+            self.assertIn("loop-install --changelog", out_ck)
+            self.assertIn("loop-install --upgrade --dry-run", out_ck)
+            self.assertEqual(check_no_host_or_model_binding(out_ck, label="check text"), [])
+            self.assertTrue((loop_home / update_check.UPDATE_CACHE_FILENAME).is_file())
+
+            # --changelog online shows versions > current (3.2.0)
+            rc_cl, out_cl, err_cl = _run_installer(["--changelog", "--json"], env=env, opener=_mock_releases)
+            self.assertEqual(rc_cl, 0, err_cl)
+            p_cl = json.loads(out_cl)
+            self.assertEqual(p_cl["source"], "remote_release")
+            self.assertEqual([r["version"] for r in p_cl["releases"]], ["3.2.0"])
+
+            # --changelog --offline falls back to bundled CHANGELOG.md and shows current version when none newer
+            rc_off, out_off, err_off = _run_installer(["--changelog", "--offline", "--json"], env=env)
+            self.assertEqual(rc_off, 0, err_off)
+            p_off = json.loads(out_off)
+            self.assertEqual(p_off["source"], "bundled_changelog")
+            self.assertEqual([r["version"] for r in p_off["releases"]], [PKG_VERSION])
+
+            # --changelog network failure falls back to bundled CHANGELOG.md with WARNING
+            def _net_err(*_a: Any, **_kw: Any) -> Any:
+                raise urllib.error.URLError("dns failed")
+
+            rc_fb, out_fb, err_fb = _run_installer(["--changelog"], env=env, opener=_net_err)
+            self.assertEqual(rc_fb, 0)
+            self.assertIn("WARNING:", err_fb)
+            self.assertIn("随包更新日志", out_fb)
+            self.assertEqual(check_no_host_or_model_binding(out_fb, label="changelog fallback"), [])
+
+            # --upgrade --dry-run invokes zero subprocesses and writes zero files
+            calls: list[list[str]] = []
+
+            def _fake_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+            rc_ud, out_ud, err_ud = _run_installer(
+                ["--upgrade", "--dry-run", "--target", str(skills_root), "--with-helper-skills"],
+                env=env,
+                runner=_fake_runner,
+            )
+            self.assertEqual(rc_ud, 0, err_ud)
+            self.assertEqual(calls, [])
+            self.assertIn("uv tool install --force --reinstall", out_ud)
+            self.assertEqual(check_no_host_or_model_binding(out_ud, label="upgrade dry-run"), [])
+
+            # --upgrade real with missing uv fails rc=1 cleanly
+            rc_nouv, _, err_nouv = _run_installer(
+                ["--upgrade"],
+                env=env,
+                runner=_fake_runner,
+                which_fn=lambda _name: None,
+            )
+            self.assertEqual(rc_nouv, 1)
+            self.assertIn("未找到 uv", err_nouv)
+
+            # Empty --target or --source rejected cleanly with rc=1 and zero writes
+            rc_bt, _, err_bt = _run_installer(["--target", "  "], env=env)
+            self.assertEqual(rc_bt, 1)
+            self.assertIn("--target", err_bt)
+            rc_bs, _, err_bs = _run_installer(["--upgrade", "--source", "  "], env=env)
+            self.assertEqual(rc_bs, 1)
+            self.assertIn("--source", err_bs)
+
+            # --upgrade real runs uv then refreshed loop-install with forwarded flags, and clears stale cache
+            rc_up, out_up, err_up = _run_installer(
+                ["--upgrade", "--source", "dist/pkg.whl", "--target", str(skills_root), "--with-helper-skills", "--json"],
+                env=env,
+                runner=_fake_runner,
+                which_fn=lambda name: f"/fake/bin/{name}",
+            )
+            self.assertEqual(rc_up, 0, err_up)
+            p_up = json.loads(out_up)
+            self.assertTrue(p_up["ok"])
+            self.assertTrue(p_up["cache_cleared"])
+            self.assertEqual(calls, [
+                ["/fake/bin/uv", "tool", "install", "--force", "--reinstall", "dist/pkg.whl"],
+                ["/fake/bin/loop-install", "--target", str(skills_root), "--with-helper-skills"],
+            ])
+            self.assertFalse((loop_home / update_check.UPDATE_CACHE_FILENAME).exists())
+
+
+class TestLoopVersionAndHelpUpdateSummary(unittest.TestCase):
+    def test_loop_version_and_loop_help_readonly_update_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            loop_home = root / "loop-home"
+            work = root / "work"
+            work.mkdir()
+            env = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(loop_home),
+            }
+
+            rc_ver, out_ver, err_ver = _run_loop(["--version"], cwd=work, env=env)
+            self.assertEqual(rc_ver, 0, err_ver)
+            self.assertEqual(out_ver.strip(), f"xxn-lite-loop {PKG_VERSION}")
+
+            # 1. No cache & no skill drift -> zero notice lines, zero writes
+            rc_j1, out_j1, err_j1 = _run_loop(["help", "--json"], cwd=work, env=env)
+            self.assertEqual(rc_j1, 0, err_j1)
+            p1 = json.loads(out_j1)
+            self.assertEqual(p1["schema_version"], 1)
+            self.assertEqual(p1["update_summary"]["current_version"], PKG_VERSION)
+            self.assertFalse(p1["update_summary"]["update_available"])
+            self.assertFalse(loop_home.exists())
+
+            rc_t1, out_t1, err_t1 = _run_loop(["help"], cwd=work, env=env)
+            self.assertEqual(rc_t1, 0, err_t1)
+            self.assertNotIn("提示：发现新版本", out_t1)
+            self.assertNotIn("主技能版本", out_t1)
+            self.assertFalse(loop_home.exists())
+
+            # 2. Cached newer version + drifted skill -> surfaced in JSON & text with byte-level zero writes
+            skills_root = fake_home / ".agents" / "skills"
+            (skills_root / "xxn-lite-loop").mkdir(parents=True)
+            (skills_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+            loop_home.mkdir()
+            cache_file = update_check.write_update_cache(
+                (update_check.ReleaseEntry("3.2.0", "2026-12-15", "- 新特性", "https://example.test/v3.2.0", "remote_release"),),
+                loop_home=loop_home,
+                env=env,
+            )
+            assert cache_file is not None
+            before_bytes = cache_file.read_bytes()
+            before_files = sorted(p.relative_to(loop_home).as_posix() for p in loop_home.rglob("*"))
+
+            rc_j2, out_j2, err_j2 = _run_loop(["help", "--json"], cwd=work, env=env)
+            self.assertEqual(rc_j2, 0, err_j2)
+            p2 = json.loads(out_j2)
+            self.assertEqual(p2["schema_version"], 1)
+            self.assertTrue(p2["update_summary"]["update_available"])
+            self.assertEqual(p2["update_summary"]["latest_version"], "3.2.0")
+            self.assertEqual(p2["update_summary"]["skill_drifts"][0]["status"], "drift")
+
+            rc_t2, out_t2, err_t2 = _run_loop(["help"], cwd=work, env=env)
+            self.assertEqual(rc_t2, 0, err_t2)
+            self.assertIn("提示：发现新版本 v3.2.0", out_t2)
+            self.assertIn("主技能版本（v3.0.0）与当前命令行版本", out_t2)
+            scrubbed = out_t2.replace(str(root), "<TMP>").replace(str(root.resolve()), "<TMP>")
+            self.assertEqual(check_no_host_or_model_binding(scrubbed, label="loop help update notice"), [])
+
+            # Byte-level zero writes asserted
+            self.assertEqual(cache_file.read_bytes(), before_bytes)
+            self.assertEqual(sorted(p.relative_to(loop_home).as_posix() for p in loop_home.rglob("*")), before_files)
+            self.assertEqual(list(work.iterdir()), [])
+
+    def test_wheel_installed_loop_install_and_loop_version_work_without_repo(self) -> None:
+        uv_bin = shutil.which("uv")
+        if uv_bin is None:
+            self.skipTest("uv binary not on PATH")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wheel_dir = root / "dist"
+            venv_dir = root / "venv"
+            fake_home = root / "home"
+            fake_home.mkdir()
+            target_skills = root / "installed-skills"
+
+            built = subprocess.run(
+                [uv_bin, "build", "--wheel", "--offline", "--out-dir", str(wheel_dir)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            whls = sorted(wheel_dir.glob("xxn_lite_loop-*.whl"))
+            self.assertEqual(len(whls), 1, whls)
+
+            mk = subprocess.run(
+                [uv_bin, "venv", "--offline", "--python", sys.executable, str(venv_dir)],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(mk.returncode, 0, mk.stderr)
+
+            venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+            venv_py = venv_bin / ("python.exe" if os.name == "nt" else "python")
+            inst = subprocess.run(
+                [uv_bin, "pip", "install", "--offline", "--no-deps", "--python", str(venv_py), str(whls[0])],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+
+            loop_bin = venv_bin / ("loop.exe" if os.name == "nt" else "loop")
+            installer_bin = venv_bin / ("loop-install.exe" if os.name == "nt" else "loop-install")
+            self.assertTrue(loop_bin.is_file(), f"Missing console script: {loop_bin}")
+            self.assertTrue(installer_bin.is_file(), f"Missing console script: {installer_bin}")
+
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+                "PYTHONUTF8": "1",
+            }
+            v_loop = subprocess.run([str(loop_bin), "--version"], cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(v_loop.returncode, 0, v_loop.stderr)
+            self.assertEqual(v_loop.stdout.strip(), f"xxn-lite-loop {PKG_VERSION}")
+
+            v_inst = subprocess.run([str(installer_bin), "--target", str(target_skills), "--json"], cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(v_inst.returncode, 0, v_inst.stderr)
+            self.assertTrue(json.loads(v_inst.stdout)["ok"])
+            self.assertTrue((target_skills / "xxn-lite-loop" / "SKILL.md").is_file())
+            self.assertTrue((target_skills / "xxn-lite-loop" / "README.md").is_file())
+            self.assertTrue((target_skills / "xxn-lite-loop-help" / "SKILL.md").is_file())
+
+            v_log = subprocess.run([str(installer_bin), "--changelog", "--offline", "--json"], cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(v_log.returncode, 0, v_log.stderr)
+            log_payload = json.loads(v_log.stdout)
+            self.assertEqual(log_payload["source"], "bundled_changelog")
+            self.assertEqual([r["version"] for r in log_payload["releases"]], [PKG_VERSION])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -28,6 +28,7 @@ class TestWheelAndInstallers(unittest.TestCase):
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["version"], "3.1.0")
         self.assertEqual(PKG_VERSION, pyproject["project"]["version"])
+        self.assertEqual(pyproject["project"]["scripts"]["loop-install"], "xxn_lite_loop.installer:main")
 
         uv_bin = shutil.which("uv")
         if uv_bin is None:
@@ -68,6 +69,9 @@ class TestWheelAndInstallers(unittest.TestCase):
                 self.assertIn("xxn_lite_loop/hooks/loop-guard.sh", names)
                 self.assertIn("xxn_lite_loop/hooks/loop-guard.ps1", names)
                 self.assertIn("xxn_lite_loop/schemas/status.v1.schema.json", names)
+                self.assertIn("xxn_lite_loop/assets/SKILL.md", names)
+                self.assertIn("xxn_lite_loop/assets/README.md", names)
+                self.assertIn("xxn_lite_loop/assets/CHANGELOG.md", names)
 
                 if os.name != "nt":
                     sh_mode = (zf.getinfo("xxn_lite_loop/hooks/loop-guard.sh").external_attr >> 16) & 0o777
@@ -449,6 +453,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             ".github/workflows/ci.yml",
             "gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md",
             "gate/tests/test_packaging_and_installers.py",
+            "gate/tests/test_installer_and_update_check.py",
             "gate/tests/test_skills_catalog_and_methods.py",
             "gate/tests/test_loop_help.py",
         }
