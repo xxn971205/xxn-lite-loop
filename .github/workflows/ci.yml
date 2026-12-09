@@ -38,6 +38,190 @@ jobs:
       - name: Run fast gate
         run: uv run --locked python gate/run.py fast
 
+  wheel-cleanroom:
+    name: Wheel Cleanroom Cold Install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install uv-managed Python
+        run: uv python install
+
+      - name: Build 3.0.0 wheel
+        run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"
+
+      - name: Stage cleanroom bundle outside source tree (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/cleanroom-bundle"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/src/xxn_lite_loop"
+          cp "${RUNNER_TEMP}"/dist-wheel/xxn_lite_loop-3.0.0-*.whl "$STAGE/"
+          cp install.sh SKILL.md README.md "$STAGE/"
+          cp -R src/xxn_lite_loop/skills "$STAGE/src/xxn_lite_loop/skills"
+
+      - name: Stage cleanroom bundle outside source tree (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "src\xxn_lite_loop") | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP "dist-wheel\xxn_lite_loop-3.0.0-*.whl") $stage
+          Copy-Item install.ps1, SKILL.md, README.md $stage
+          Copy-Item -Recurse "src\xxn_lite_loop\skills" (Join-Path $stage "src\xxn_lite_loop\skills")
+
+      - name: Cold-install and verify outside source tree without system python3 (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLEAN_ROOT="${RUNNER_TEMP}/cleanroom-run"
+          BLOCK_BIN="${CLEAN_ROOT}/blocked-python"
+          FAKE_HOME="${CLEAN_ROOT}/home"
+          LOOP_HOME="${FAKE_HOME}/.xxn-loop"
+          TOOL_DIR="${CLEAN_ROOT}/uv-tools"
+          TOOL_BIN="${CLEAN_ROOT}/uv-bin"
+          DEMO_REPO="${CLEAN_ROOT}/demo-repo"
+          BUNDLE="${RUNNER_TEMP}/cleanroom-bundle"
+          WHEEL_PATH="$(ls "${BUNDLE}"/xxn_lite_loop-3.0.0-*.whl)"
+
+          rm -rf "$CLEAN_ROOT"
+          mkdir -p "$BLOCK_BIN" "$FAKE_HOME/.claude" "$DEMO_REPO"
+          for pycmd in python python3; do
+            cat > "${BLOCK_BIN}/${pycmd}" <<'EOF'
+          #!/usr/bin/env bash
+          echo "ERROR: system python must NOT be invoked during uv cleanroom install" >&2
+          exit 99
+          EOF
+            chmod +x "${BLOCK_BIN}/${pycmd}"
+          done
+
+          for sroot in "${FAKE_HOME}/.agents/skills" "${FAKE_HOME}/.claude/skills"; do
+            for sub in references scripts hooks; do
+              mkdir -p "${sroot}/xxn-lite-loop/${sub}"
+              echo "old" > "${sroot}/xxn-lite-loop/${sub}/old.mjs"
+            done
+          done
+          printf '{"hooks":{"PreToolUse":[{"command":"node ~/.agents/skills/xxn-lite-loop/hooks/guard-command.mjs"}]}}\n' > "${FAKE_HOME}/.claude/settings.json"
+
+          cd "$CLEAN_ROOT"
+          export HOME="$FAKE_HOME"
+          export XXN_LOOP_HOME="$LOOP_HOME"
+          export UV_TOOL_DIR="$TOOL_DIR"
+          export UV_TOOL_BIN_DIR="$TOOL_BIN"
+          export UV_PYTHON_PREFERENCE="only-managed"
+          export PATH="${TOOL_BIN}:${BLOCK_BIN}:${PATH}"
+
+          git init -b main "$DEMO_REPO"
+          git -C "$DEMO_REPO" remote add origin https://github.com/team/cleanroom-demo.git
+
+          bash "${BUNDLE}/install.sh" --wheel "$WHEEL_PATH" --with-helper-skills 2> "${CLEAN_ROOT}/install.err"
+          grep -Fq "guard-command.mjs" "${CLEAN_ROOT}/install.err"
+          for sroot in "${FAKE_HOME}/.agents/skills" "${FAKE_HOME}/.claude/skills"; do
+            test -f "${sroot}/xxn-lite-loop/SKILL.md"
+            test -f "${sroot}/loop-help/SKILL.md"
+            test -f "${sroot}/architect/SKILL.md"
+            for sub in references scripts hooks; do
+              test ! -e "${sroot}/xxn-lite-loop/${sub}"
+            done
+          done
+
+          loop --help >/dev/null
+          loop doctor | grep -Fq '"ok": true'
+          loop doctor | grep -Fq 'common.md'
+          loop config template --scope personal | grep -Fq 'confirm:'
+          loop config template --scope repo | grep -Fq 'gates:'
+          loop config check --json | grep -Fq '"ok": true'
+          loop help --json | grep -Fq '"ok": true'
+          loop help --skills --json | grep -Fq 'loop-help'
+          loop init --env-only --confirm --json | grep -Fq '"ok": true'
+          loop init --repo-dir "$DEMO_REPO" --mode single --allow-no-ci no --verify-cmd "echo ok" --confirm --json | grep -Fq '"ok": true'
+          loop config check --repo-dir "$DEMO_REPO" --json | grep -Fq '"ok": true'
+
+      - name: Cold-install and verify outside source tree without system python3 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cleanRoot = Join-Path $env:RUNNER_TEMP "cleanroom-run"
+          $blockBin = Join-Path $cleanRoot "blocked-python"
+          $fakeHome = Join-Path $cleanRoot "home"
+          $loopHome = Join-Path $fakeHome ".xxn-loop"
+          $toolDir = Join-Path $cleanRoot "uv-tools"
+          $toolBin = Join-Path $cleanRoot "uv-bin"
+          $demoRepo = Join-Path $cleanRoot "demo-repo"
+          $bundle = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
+          $wheelPath = (Get-ChildItem -Path $bundle -Filter "xxn_lite_loop-3.0.0-*.whl" | Select-Object -First 1).FullName
+
+          if (Test-Path $cleanRoot) { Remove-Item -Recurse -Force $cleanRoot }
+          New-Item -ItemType Directory -Force -Path $blockBin, (Join-Path $fakeHome ".claude"), $demoRepo | Out-Null
+          foreach ($pycmd in @("python", "python3", "py")) {
+            Set-Content -Path (Join-Path $blockBin "$pycmd.cmd") -Value "@echo off`r`necho ERROR: system python must NOT be invoked 1>&2`r`nexit /b 99`r`n" -Encoding Ascii
+          }
+
+          foreach ($sroot in @((Join-Path $fakeHome ".agents\skills"), (Join-Path $fakeHome ".claude\skills"))) {
+            foreach ($sub in @("references", "scripts", "hooks")) {
+              $dir = Join-Path $sroot "xxn-lite-loop\$sub"
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+              Set-Content -Path (Join-Path $dir "old.mjs") -Value "old" -Encoding UTF8
+            }
+          }
+          Set-Content -Path (Join-Path $fakeHome ".claude\settings.json") -Value '{"hooks":{"PreToolUse":[{"command":"node ~/.agents/skills/xxn-lite-loop/hooks/guard-command.mjs"}]}}' -Encoding UTF8
+
+          Set-Location $cleanRoot
+          $env:HOME = $fakeHome
+          $env:USERPROFILE = $fakeHome
+          $env:XXN_LOOP_HOME = $loopHome
+          $env:UV_TOOL_DIR = $toolDir
+          $env:UV_TOOL_BIN_DIR = $toolBin
+          $env:UV_PYTHON_PREFERENCE = "only-managed"
+          $env:PATH = "$toolBin;$blockBin;$env:PATH"
+
+          git init -b main $demoRepo
+          git -C $demoRepo remote add origin https://github.com/team/cleanroom-demo.git
+
+          $errFile = Join-Path $cleanRoot "install.err"
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bundle "install.ps1") -Wheel $wheelPath -WithHelperSkills 2> $errFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $errText = Get-Content -Path $errFile -Raw -Encoding UTF8
+          if (-not $errText.Contains("guard-command.mjs")) { throw "Missing guard-command.mjs warning" }
+
+          foreach ($sroot in @((Join-Path $fakeHome ".agents\skills"), (Join-Path $fakeHome ".claude\skills"))) {
+            if (-not (Test-Path (Join-Path $sroot "xxn-lite-loop\SKILL.md"))) { throw "Missing SKILL.md" }
+            if (-not (Test-Path (Join-Path $sroot "loop-help\SKILL.md"))) { throw "Missing loop-help" }
+            if (-not (Test-Path (Join-Path $sroot "architect\SKILL.md"))) { throw "Missing architect helper skill" }
+            foreach ($sub in @("references", "scripts", "hooks")) {
+              if (Test-Path (Join-Path $sroot "xxn-lite-loop\$sub")) { throw "Legacy $sub was not removed" }
+            }
+          }
+
+          & loop --help | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $doc = (& loop doctor | Out-String); if ($LASTEXITCODE -ne 0 -or -not $doc.Contains('"ok": true') -or -not $doc.Contains('common.md')) { throw "doctor failed: $doc" }
+          $tplP = (& loop config template --scope personal | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplP.Contains('confirm:')) { throw "template personal failed" }
+          $tplR = (& loop config template --scope repo | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplR.Contains('gates:')) { throw "template repo failed" }
+          $chk0 = (& loop config check --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk0.Contains('"ok": true')) { throw "config check failed: $chk0" }
+          $hlp = (& loop help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $hlp.Contains('"ok": true')) { throw "help failed: $hlp" }
+          $skl = (& loop help --skills --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $skl.Contains('loop-help')) { throw "help --skills failed" }
+          $ini0 = (& loop init --env-only --confirm --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $ini0.Contains('"ok": true')) { throw "init env-only failed: $ini0" }
+          $ini1 = (& loop init --repo-dir $demoRepo --mode single --allow-no-ci no --verify-cmd "echo ok" --confirm --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $ini1.Contains('"ok": true')) { throw "init repo failed: $ini1" }
+          $chk1 = (& loop config check --repo-dir $demoRepo --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk1.Contains('"ok": true')) { throw "config check repo failed: $chk1" }
+
   full-gate-scenarios:
     name: Full Gate - Scenarios (${{ matrix.os }})
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'

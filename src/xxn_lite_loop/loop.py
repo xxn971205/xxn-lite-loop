@@ -212,9 +212,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", dest="json_flag", action="store_true")
 
     p_cfg = _add_sub(sub, "config")
-    p_cfg.add_argument("action", choices=["show", "check", "plan-defaults"])
+    p_cfg.add_argument("action", choices=["show", "check", "plan-defaults", "template"])
     p_cfg.add_argument("--repo-dir", dest="repo_dir")
+    p_cfg.add_argument("--scope", choices=["personal", "repo", "json"], default="personal")
     p_cfg.add_argument("--json", action="store_true")
+
+    p_init = _add_sub(sub, "init")
+    p_init.add_argument("--repo-dir", dest="repo_dir")
+    p_init.add_argument("--env-only", dest="env_only", action="store_true")
+    p_init.add_argument("--repo")
+    p_init.add_argument("--forge", dest="init_forge", choices=["github", "gitlab"])
+    p_init.add_argument("--host")
+    p_init.add_argument("--owner")
+    p_init.add_argument("--mode", choices=["single", "multi"])
+    p_init.add_argument("--extra-repo", dest="extra_repo", action="append", default=[])
+    p_init.add_argument("--allow-no-ci", dest="allow_no_ci", choices=["yes", "no"])
+    p_init.add_argument("--verify-cmd", dest="verify_cmd")
+    p_init.add_argument("--confirm", "--yes", dest="confirm", action="store_true")
+    p_init.add_argument("--dry-run", dest="dry_run", action="store_true")
+    p_init.add_argument("--json", action="store_true")
 
     p_fol = _add_sub(sub, "follow")
     fol_sub = p_fol.add_subparsers(dest="follow_action", required=True)
@@ -333,9 +349,17 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
 
         return cmd_doctor(args)
     if args.cmd == "config":
+        if getattr(args, "action", None) == "template":
+            from .config_template import cmd_config_template
+
+            return cmd_config_template(args)
         from .config_layers import cmd_config
 
         return cmd_config(args)
+    if args.cmd == "init":
+        from .init_wizard import cmd_init
+
+        return cmd_init(args)
     if args.cmd == "design-check":
         from .commands_template import cmd_design_check
 

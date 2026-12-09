@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xxn-lite-loop"
-version = "3.0.0a0"
+version = "3.0.0"
 description = "Git-issue-backed multi-session workflow loop engine and CLI"
 readme = "README.md"
 requires-python = ">=3.11"

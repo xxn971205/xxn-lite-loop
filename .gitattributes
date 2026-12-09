@@ -1,1 +1,2 @@
+/install.sh text eol=lf
 src/xxn_lite_loop/hooks/loop-guard.sh text eol=lf
