@@ -27,7 +27,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 **隔离试跑与影响范围说明**：
 
 - `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、`host.yaml` 与运行状态），**不会**隔离 `install.sh` / `install.ps1` 的全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
-- **零影响试跑（推荐）**：不运行全局安装脚本，直接在克隆仓目录内设置临时 `XXN_LOOP_HOME` 并通过 `uv run loop ...` 试跑：
+- **不触碰日常配置与全局安装目录的隔离试跑（推荐）**：不运行全局安装脚本，在临时克隆目录内将 `XXN_LOOP_HOME` 指向 `<临时目录>` 并通过 `uv run loop ...` 试跑。`uv run` 会在该临时克隆目录内创建 `.venv/` 并使用本机 `uv` 缓存，试跑结束后直接删除该临时克隆目录与 `<临时目录>` 即可清理干净：
 
 ```bash
 # macOS / Linux
