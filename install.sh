@@ -128,8 +128,20 @@ install_xxn_lite_loop_help_skill() {
   if [ ! -f "$src/SKILL.md" ]; then
     return 0
   fi
+  if [ -L "$dest" ]; then
+    echo "WARNING: 目标向导技能目录是符号链接，未覆盖: $dest" >&2
+    return 0
+  fi
+  if [ -e "$dest" ] && [ ! -d "$dest" ]; then
+    echo "WARNING: 目标向导技能路径不是目录，未覆盖: $dest" >&2
+    return 0
+  fi
   if ([ -e "$dest" ] && [ "$src" -ef "$dest" ]) || [ -e "$dest/.git" ] || [ -L "$dest/.git" ]; then
     echo "[skip] 目标目录与源码目录相同或为 Git 检出，跳过写操作: $dest"
+    return 0
+  fi
+  if [ -L "$dest/SKILL.md" ] || ([ -e "$dest/SKILL.md" ] && [ ! -f "$dest/SKILL.md" ]); then
+    echo "WARNING: 目标向导技能文件是符号链接或非常规文件，未覆盖: $dest/SKILL.md" >&2
     return 0
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -143,12 +155,15 @@ install_xxn_lite_loop_help_skill() {
 
 hash_file_lf_sha256() {
   local target_file="$1"
+  local out
   if command -v shasum >/dev/null 2>&1; then
-    tr -d '\r' < "$target_file" | shasum -a 256 | awk '{print $1}'
+    out="$(LC_ALL=C tr -d '\r' < "$target_file" | shasum -a 256)" || return 1
+    printf '%s\n' "${out%% *}"
     return 0
   fi
   if command -v sha256sum >/dev/null 2>&1; then
-    tr -d '\r' < "$target_file" | sha256sum | awk '{print $1}'
+    out="$(LC_ALL=C tr -d '\r' < "$target_file" | sha256sum)" || return 1
+    printf '%s\n' "${out%% *}"
     return 0
   fi
   return 1
@@ -163,6 +178,13 @@ cleanup_legacy_loop_help_skill() {
     return 0
   fi
   if [ ! -e "$legacy" ]; then
+    return 0
+  fi
+  local loop_home="${XXN_LOOP_HOME:-$HOME/.xxn-loop}"
+  local personal_skills_root="$loop_home/skills"
+  local personal_legacy="$personal_skills_root/loop-help"
+  if ([ -e "$personal_skills_root" ] && [ "$root_dir" -ef "$personal_skills_root" ]) || ([ -e "$personal_legacy" ] && [ "$legacy" -ef "$personal_legacy" ]); then
+    echo "WARNING: 检测到个人覆盖目录，不由安装器删除；请手动改名为 $HELP_SKILL_NAME: $legacy" >&2
     return 0
   fi
   if [ ! -d "$legacy" ]; then
@@ -194,8 +216,10 @@ cleanup_legacy_loop_help_skill() {
 
   local skill_file="$legacy/SKILL.md"
   local actual_sha=""
-  if [ "$entry_count" -eq 1 ] && [ "$only_entry" = "SKILL.md" ] && [ -f "$skill_file" ] && [ ! -L "$skill_file" ]; then
-    actual_sha="$(hash_file_lf_sha256 "$skill_file" || true)"
+  if [ "$entry_count" -eq 1 ] && [ "$only_entry" = "SKILL.md" ] && [ -f "$skill_file" ] && [ ! -L "$skill_file" ] && [ -r "$skill_file" ]; then
+    if ! actual_sha="$(hash_file_lf_sha256 "$skill_file" 2>/dev/null)"; then
+      actual_sha=""
+    fi
   fi
 
   if [ "$actual_sha" = "$LEGACY_LOOP_HELP_SHA256" ]; then

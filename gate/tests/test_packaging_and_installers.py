@@ -575,11 +575,26 @@ class TestWheelAndInstallers(unittest.TestCase):
             mod_skill.write_text("# user edited\n", encoding="utf-8")
             cases.append(("modified-skill", t_mod, mod_skill))
 
+            # R1-F1: Non-UTF-8 trailing byte 0xFF under UTF-8 locale must NOT truncate & match managed hash.
+            t_nonutf8 = root / "target-nonutf8"
+            (t_nonutf8 / "loop-help").mkdir(parents=True)
+            nonutf8_skill = t_nonutf8 / "loop-help" / "SKILL.md"
+            nonutf8_skill.write_bytes(fixture_bytes + b"\xff")
+            cases.append(("non-utf8-tail", t_nonutf8, nonutf8_skill))
+
+            # R1-F4: Personal override directory `<XXN_LOOP_HOME>/skills/loop-help` must NEVER be deleted.
+            personal_skills_root = fake_home / ".xxn-loop" / "skills"
+            (personal_skills_root / "loop-help").mkdir(parents=True)
+            personal_override_skill = personal_skills_root / "loop-help" / "SKILL.md"
+            personal_override_skill.write_bytes(fixture_bytes)
+            cases.append(("personal-override", personal_skills_root, personal_override_skill))
+
+            env_utf8 = {**env, "LC_ALL": "en_US.UTF-8"}
             for label, target_dir, must_survive in cases:
                 with self.subTest(case=label):
                     res = subprocess.run(
                         ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install", "--target", str(target_dir)],
-                        cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                        cwd=str(REPO_ROOT), env=env_utf8, capture_output=True, text=True, encoding="utf-8", check=False,
                     )
                     self.assertEqual(res.returncode, 0, res.stderr)
                     self.assertIn("WARNING:", res.stderr, f"{label} missing WARNING")
@@ -593,13 +608,59 @@ class TestWheelAndInstallers(unittest.TestCase):
                         f"{label} must preserve legacy loop-help entry",
                     )
 
+            # R1-F3: Symlink on new xxn-lite-loop-help dir or SKILL.md must NEVER overwrite legacy user content.
+            for link_kind in ("dir-link", "file-link"):
+                with self.subTest(case=f"new-skill-{link_kind}"):
+                    t_link = root / f"target-new-{link_kind}"
+                    (t_link / "loop-help").mkdir(parents=True)
+                    user_legacy_skill = t_link / "loop-help" / "SKILL.md"
+                    user_legacy_skill.write_text("# USER_CUSTOM_CONTENT\n", encoding="utf-8")
+                    if link_kind == "dir-link":
+                        (t_link / "xxn-lite-loop-help").symlink_to(t_link / "loop-help", target_is_directory=True)
+                    else:
+                        (t_link / "xxn-lite-loop-help").mkdir(parents=True)
+                        (t_link / "xxn-lite-loop-help" / "SKILL.md").symlink_to(user_legacy_skill)
+                    res_lk = subprocess.run(
+                        ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install", "--target", str(t_link)],
+                        cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                    )
+                    self.assertEqual(res_lk.returncode, 0, res_lk.stderr)
+                    self.assertIn("WARNING:", res_lk.stderr)
+                    self.assertEqual(user_legacy_skill.read_text(encoding="utf-8"), "# USER_CUSTOM_CONTENT\n")
+
+            # R1-F5: Unreadable legacy SKILL.md in first root warns & preserves without aborting second root.
+            if os.geteuid() != 0:
+                home_unreadable = root / "home-unreadable"
+                (home_unreadable / ".claude").mkdir(parents=True)
+                u_agents_legacy = home_unreadable / ".agents" / "skills" / "loop-help"
+                u_claude_legacy = home_unreadable / ".claude" / "skills" / "loop-help"
+                u_agents_legacy.mkdir(parents=True)
+                u_claude_legacy.mkdir(parents=True)
+                u_locked = u_agents_legacy / "SKILL.md"
+                u_locked.write_bytes(fixture_bytes)
+                (u_claude_legacy / "SKILL.md").write_bytes(fixture_bytes)
+                u_locked.chmod(0o000)
+                try:
+                    env_u = {**env, "HOME": str(home_unreadable), "XXN_LOOP_HOME": str(home_unreadable / ".xxn-loop")}
+                    res_u = subprocess.run(
+                        ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install"],
+                        cwd=str(REPO_ROOT), env=env_u, capture_output=True, text=True, encoding="utf-8", check=False,
+                    )
+                    self.assertEqual(res_u.returncode, 0, res_u.stderr)
+                    self.assertIn("WARNING:", res_u.stderr)
+                    self.assertTrue(u_locked.exists())
+                    self.assertTrue((home_unreadable / ".claude" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
+                    self.assertFalse(u_claude_legacy.exists())
+                finally:
+                    u_locked.chmod(0o644)
+
             # 4. Fail-safe when no SHA-256 CLI tool exists on PATH: preserve managed dir with WARNING.
             t_nohash = root / "target-nohash"
             (t_nohash / "loop-help").mkdir(parents=True)
             (t_nohash / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
             min_bin = root / "min-bin"
             min_bin.mkdir()
-            for tool in ("bash", "mkdir", "cp", "rm", "basename", "dirname", "grep", "tr", "awk"):
+            for tool in ("bash", "mkdir", "cp", "rm", "basename", "dirname", "grep", "tr"):
                 found = shutil.which(tool)
                 if found:
                     (min_bin / tool).symlink_to(found)
@@ -611,6 +672,27 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertEqual(res_nh.returncode, 0, res_nh.stderr)
             self.assertIn("WARNING:", res_nh.stderr)
             self.assertTrue((t_nohash / "loop-help" / "SKILL.md").is_file())
+
+            # R1-F1b: Failing `tr` that emits managed bytes then exits 1 must still NOT delete legacy dir.
+            t_badtr = root / "target-badtr"
+            (t_badtr / "loop-help").mkdir(parents=True)
+            (t_badtr / "loop-help" / "SKILL.md").write_bytes(fixture_bytes + b"extra")
+            badtr_bin = root / "badtr-bin"
+            badtr_bin.mkdir()
+            fake_tr = badtr_bin / "tr"
+            fake_tr.write_text(
+                f"#!/usr/bin/env bash\ncat {str(REPO_ROOT / 'gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md')!r}\nexit 1\n",
+                encoding="utf-8",
+            )
+            fake_tr.chmod(0o755)
+            env_badtr = {**env, "PATH": f"{badtr_bin}:{os.environ.get('PATH', '')}"}
+            res_bt = subprocess.run(
+                ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install", "--target", str(t_badtr)],
+                cwd=str(REPO_ROOT), env=env_badtr, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(res_bt.returncode, 0, res_bt.stderr)
+            self.assertIn("WARNING:", res_bt.stderr)
+            self.assertTrue((t_badtr / "loop-help" / "SKILL.md").is_file())
 
     @unittest.skipUnless(os.name == "nt", "Windows install.ps1 legacy migration test runs on Windows")
     def test_install_ps1_legacy_loop_help_migration_safety(self) -> None:
@@ -700,6 +782,13 @@ class TestWheelAndInstallers(unittest.TestCase):
             mod_skill.write_text("# user edited\n", encoding="utf-8")
             cases.append(("modified-skill", t_mod, mod_skill))
 
+            # R1-F4: Personal override directory `<XXN_LOOP_HOME>/skills/loop-help` must NEVER be deleted.
+            personal_skills_root = fake_home / ".xxn-loop" / "skills"
+            (personal_skills_root / "loop-help").mkdir(parents=True)
+            personal_override_skill = personal_skills_root / "loop-help" / "SKILL.md"
+            personal_override_skill.write_bytes(fixture_bytes)
+            cases.append(("personal-override", personal_skills_root, personal_override_skill))
+
             for label, target_dir, must_survive in cases:
                 with self.subTest(case=label):
                     res = subprocess.run(
@@ -711,6 +800,76 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertTrue((target_dir / "xxn-lite-loop-help" / "SKILL.md").is_file())
                     self.assertTrue(must_survive.exists(), f"{label} must preserve {must_survive}")
                     self.assertTrue((target_dir / "loop-help").exists(), f"{label} must preserve legacy loop-help")
+
+            # R1-F2: Relative -Target after Set-Location must hash and remove the exact same directory.
+            dir_a = root / "cwd-start"
+            dir_b = root / "cwd-after-set-location"
+            (dir_a / "target" / "loop-help").mkdir(parents=True)
+            (dir_a / "target" / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            (dir_b / "target" / "loop-help").mkdir(parents=True)
+            dir_b_skill = dir_b / "target" / "loop-help" / "SKILL.md"
+            dir_b_skill.write_text("# USER_MODIFIED_IN_DIR_B\n", encoding="utf-8")
+            ps_rel_cmd = (
+                f"Set-Location -LiteralPath '{dir_b}'; "
+                f"& '{REPO_ROOT / 'install.ps1'}' -SkipToolInstall -Target target"
+            )
+            res_rel = subprocess.run(
+                [shell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_rel_cmd],
+                cwd=str(dir_a), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(res_rel.returncode, 0, res_rel.stderr)
+            self.assertIn("WARNING:", res_rel.stderr)
+            self.assertEqual(dir_b_skill.read_text(encoding="utf-8"), "# USER_MODIFIED_IN_DIR_B\n")
+            self.assertTrue((dir_a / "target" / "loop-help" / "SKILL.md").is_file())
+
+            # R1-F3: Junction on xxn-lite-loop-help pointing to loop-help must NOT overwrite user content.
+            t_junc_new = root / "target-new-junction"
+            (t_junc_new / "loop-help").mkdir(parents=True)
+            junc_user_skill = t_junc_new / "loop-help" / "SKILL.md"
+            junc_user_skill.write_text("# USER_CUSTOM_WIN\n", encoding="utf-8")
+            mk_new = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(t_junc_new / "xxn-lite-loop-help"), str(t_junc_new / "loop-help")],
+                capture_output=True, text=True, check=False,
+            )
+            if mk_new.returncode == 0:
+                res_jn = subprocess.run(
+                    [*install_cmd, "-SkipToolInstall", "-Target", str(t_junc_new)],
+                    cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(res_jn.returncode, 0, res_jn.stderr)
+                self.assertIn("WARNING:", res_jn.stderr)
+                self.assertEqual(junc_user_skill.read_text(encoding="utf-8"), "# USER_CUSTOM_WIN\n")
+
+            # R1-F5: Unreadable legacy SKILL.md in first root must warn & continue to second root.
+            home_locked = root / "home-locked"
+            (home_locked / ".claude").mkdir(parents=True)
+            lk_agents = home_locked / ".agents" / "skills" / "loop-help"
+            lk_claude = home_locked / ".claude" / "skills" / "loop-help"
+            lk_agents.mkdir(parents=True)
+            lk_claude.mkdir(parents=True)
+            lk_file = lk_agents / "SKILL.md"
+            lk_file.write_bytes(fixture_bytes)
+            (lk_claude / "SKILL.md").write_bytes(fixture_bytes)
+            ps_lock_script = (
+                f"$fs = [System.IO.File]::Open('{lk_file}', [System.IO.FileMode]::Open, "
+                f"[System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); "
+                f"try {{ & '{REPO_ROOT / 'install.ps1'}' -SkipToolInstall }} finally {{ $fs.Dispose() }}"
+            )
+            env_lk = {
+                **env,
+                "HOME": str(home_locked),
+                "USERPROFILE": str(home_locked),
+                "XXN_LOOP_HOME": str(home_locked / ".xxn-loop"),
+            }
+            res_lk = subprocess.run(
+                [shell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_lock_script],
+                cwd=str(REPO_ROOT), env=env_lk, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(res_lk.returncode, 0, res_lk.stderr)
+            self.assertIn("WARNING:", res_lk.stderr)
+            self.assertTrue(lk_file.is_file())
+            self.assertTrue((home_locked / ".claude" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
+            self.assertFalse(lk_claude.exists())
 
 
 if __name__ == "__main__":

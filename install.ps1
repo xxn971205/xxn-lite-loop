@@ -74,7 +74,7 @@ if (-not $SkipToolInstall) {
 
 $SkillRoots = @()
 if ($Target) {
-    $SkillRoots += $Target
+    $SkillRoots += $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
 } else {
     $SkillRoots += (Join-Path $HomeDir ".agents\skills")
     $ClaudeDir = Join-Path $HomeDir ".claude"
@@ -155,17 +155,36 @@ function Install-XxnLiteLoopHelpSkill([string]$RootDir) {
         return
     }
     $Dest = Join-Path $RootDir $HelpSkillName
+    $DestItem = Get-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
+    if ($null -ne $DestItem) {
+        if (Test-IsReparsePoint $DestItem) {
+            [Console]::Error.WriteLine("WARNING: 目标向导技能目录是符号链接，未覆盖: $Dest")
+            return
+        }
+        if (-not $DestItem.PSIsContainer) {
+            [Console]::Error.WriteLine("WARNING: 目标向导技能路径不是目录，未覆盖: $Dest")
+            return
+        }
+    }
     $DestGit = Get-Item -LiteralPath (Join-Path $Dest ".git") -Force -ErrorAction SilentlyContinue
     if ((Test-SamePath $Src $Dest) -or ($null -ne $DestGit)) {
         Write-Output "[skip] 目标目录与源码目录相同或为 Git 检出，跳过写操作: $Dest"
         return
+    }
+    $DestSkill = Join-Path $Dest "SKILL.md"
+    $DestSkillItem = Get-Item -LiteralPath $DestSkill -Force -ErrorAction SilentlyContinue
+    if ($null -ne $DestSkillItem) {
+        if ((Test-IsReparsePoint $DestSkillItem) -or $DestSkillItem.PSIsContainer) {
+            [Console]::Error.WriteLine("WARNING: 目标向导技能文件是符号链接或非常规文件，未覆盖: $DestSkill")
+            return
+        }
     }
     if ($DryRun) {
         Write-Output "[dry-run] 将注册默认向导技能 $HelpSkillName -> $Dest"
         return
     }
     New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-    Copy-Item -LiteralPath $SrcSkill -Destination (Join-Path $Dest "SKILL.md") -Force
+    Copy-Item -LiteralPath $SrcSkill -Destination $DestSkill -Force
     Write-Output "已注册 $HelpSkillName -> $Dest"
 }
 
@@ -175,43 +194,61 @@ function Remove-LegacyLoopHelpSkill([string]$RootDir) {
     if ($null -eq $Item) {
         return
     }
+    $LegacyFull = $Item.FullName
     if (Test-IsReparsePoint $Item) {
-        [Console]::Error.WriteLine("WARNING: 旧名技能目录是符号链接，未处理: $Legacy")
+        [Console]::Error.WriteLine("WARNING: 旧名技能目录是符号链接，未处理: $LegacyFull")
+        return
+    }
+    $LoopHome = if ($env:XXN_LOOP_HOME) { $env:XXN_LOOP_HOME } else { Join-Path $HomeDir ".xxn-loop" }
+    $PersonalSkillsRoot = Join-Path $LoopHome "skills"
+    $PersonalLegacy = Join-Path $PersonalSkillsRoot "loop-help"
+    if ((Test-SamePath $RootDir $PersonalSkillsRoot) -or (Test-SamePath $LegacyFull $PersonalLegacy)) {
+        [Console]::Error.WriteLine("WARNING: 检测到个人覆盖目录，不由安装器删除；请手动改名为 ${HelpSkillName}: $LegacyFull")
         return
     }
     if (-not $Item.PSIsContainer) {
-        [Console]::Error.WriteLine("WARNING: 检测到旧名技能目录含非托管内容，已保留；确认无用后可手动删除: $Legacy")
+        [Console]::Error.WriteLine("WARNING: 检测到旧名技能目录含非托管内容，已保留；确认无用后可手动删除: $LegacyFull")
         return
     }
-    $GitMarker = Get-Item -LiteralPath (Join-Path $Legacy ".git") -Force -ErrorAction SilentlyContinue
+    $GitMarker = Get-Item -LiteralPath (Join-Path $LegacyFull ".git") -Force -ErrorAction SilentlyContinue
     if ($null -ne $GitMarker) {
-        [Console]::Error.WriteLine("WARNING: 旧名目录是 Git 检出，未处理: $Legacy")
+        [Console]::Error.WriteLine("WARNING: 旧名目录是 Git 检出，未处理: $LegacyFull")
         return
     }
-    $Children = @(Get-ChildItem -LiteralPath $Legacy -Force)
-    $SkillPath = Join-Path $Legacy "SKILL.md"
+    try {
+        $Children = @(Get-ChildItem -LiteralPath $LegacyFull -Force)
+    } catch {
+        [Console]::Error.WriteLine("WARNING: 无法读取旧名技能目录，已保留；确认无用后可手动删除: $LegacyFull")
+        return
+    }
     $Matched = $false
     if (
         $Children.Count -eq 1 -and
+        $null -ne $Children[0] -and
         [string]::Equals($Children[0].Name, "SKILL.md", [System.StringComparison]::Ordinal) -and
         (-not $Children[0].PSIsContainer) -and
         (-not (Test-IsReparsePoint $Children[0]))
     ) {
-        $ActualSha = Get-LfNormalizedSha256 $SkillPath
+        $ActualSha = ""
+        try {
+            $ActualSha = Get-LfNormalizedSha256 $Children[0].FullName
+        } catch {
+            $ActualSha = ""
+        }
         if ($ActualSha -eq $LegacyLoopHelpSha256) {
             $Matched = $true
         }
     }
     if ($Matched) {
         if ($DryRun) {
-            Write-Output "[dry-run] 将清理旧名托管技能目录: $Legacy"
+            Write-Output "[dry-run] 将清理旧名托管技能目录: $LegacyFull"
         } else {
-            Remove-Item -LiteralPath $Legacy -Recurse -Force
-            Write-Output "已清理旧名托管技能目录: $Legacy"
+            Remove-Item -LiteralPath $LegacyFull -Recurse -Force
+            Write-Output "已清理旧名托管技能目录: $LegacyFull"
         }
         return
     }
-    [Console]::Error.WriteLine("WARNING: 检测到旧名技能目录含非托管内容，已保留；确认无用后可手动删除: $Legacy")
+    [Console]::Error.WriteLine("WARNING: 检测到旧名技能目录含非托管内容，已保留；确认无用后可手动删除: $LegacyFull")
 }
 
 function Install-HelperSkills([string]$RootDir) {
