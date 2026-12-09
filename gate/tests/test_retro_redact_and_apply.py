@@ -104,16 +104,16 @@ class TestRetroRedactSecurity(unittest.TestCase):
             )
 
             forge = FakeForge(root / "store.json")
-            ref1 = _seed_source_issue(forge, "dmall/store-pay", "门店结算大促导出", "店务大促群", "erp.dmall-os.cn")
+            ref1 = _seed_source_issue(forge, "acme/store-pay", "门店结算大促导出", "店务大促群", "erp.acme-os.cn")
             folded1 = fold_issue_for_command(forge.get_issue(ref1), "alice", forge=forge)
-            cfg = {"owner": "alice", "repos": ["dmall/store-pay"], "repos_config": {"dmall/store-pay": {"host": "gitlab.dmall-os.cn"}}}
+            cfg = {"owner": "alice", "repos": ["acme/store-pay"], "repos_config": {"acme/store-pay": {"host": "gitlab.acme-os.cn"}}}
 
             union_cfg = load_redact_yaml_union(loop_home=loop_home, repo_dirs=[repo_a, repo_b])
             vocab = extract_sensitive_terms([folded1], config=cfg, redact_cfg=union_cfg)
 
             sample = (
-                "负责人员 alice 与 zhangsan 在 dmall/store-pay（组织 dmall）处理门店结算大促导出，\n"
-                "群名：店务大促群，服务地址 erp.dmall-os.cn 与 pay.corp.local，内网 10.20.30.40。\n"
+                "负责人员 alice 与 zhangsan 在 acme/store-pay（组织 acme）处理门店结算大促导出，\n"
+                "群名：店务大促群，服务地址 erp.acme-os.cn 与 pay.corp.local，内网 10.20.30.40。\n"
                 "代号 机密项目代号X / 仓A核心表 / 仓B结算价 / 工单 PROJ-8899。\n"
                 "令牌 ghp_1234567890abcdef123456 路径 /Users/alice/work/app.py 邮箱 bob@corp.local。\n"
                 "```python\ndef secret_calc(x):\n    return x * 2\n```\n"
@@ -124,8 +124,8 @@ class TestRetroRedactSecurity(unittest.TestCase):
             self.assertEqual(r1.redacted_text, r2.redacted_text)
             self.assertGreater(r1.replacements_count, 10)
             for forbidden in (
-                "alice", "zhangsan", "dmall/store-pay", "门店结算大促导出", "店务大促群",
-                "erp.dmall-os.cn", "pay.corp.local", "10.20.30.40", "机密项目代号X",
+                "alice", "zhangsan", "acme/store-pay", "门店结算大促导出", "店务大促群",
+                "erp.acme-os.cn", "erp.", "pay.corp.local", "10.20.30.40", "机密项目代号X",
                 "仓A核心表", "仓B结算价", "PROJ-8899", "ghp_1234567890abcdef123456",
                 "/Users/alice/work/app.py", "bob@corp.local", "secret_calc", "```",
             ):
@@ -133,6 +133,33 @@ class TestRetroRedactSecurity(unittest.TestCase):
 
             chk = verify_redacted_for_outbound(r1.redacted_text, vocab)
             self.assertTrue(chk.ok, chk.violations)
+
+    def test_private_forge_host_generalizes_sibling_subdomains_without_hardcoded_company_names(self) -> None:
+        vocab_top = extract_sensitive_terms([], config={"owner": "alice", "host": "gitlab.northstar-tech.com.cn:8443"})
+        sample = (
+            "访问 https://billing.northstar-tech.com.cn/v1、cookie=.northstar-tech.com.cn、"
+            "子域 a.b.northstar-tech.com.cn、公共 github.com 与 unrelated.com.cn。"
+        )
+        redacted = redact_text(sample, vocab_top)
+        for leaked in ("billing.northstar-tech.com.cn", "billing.", "northstar-tech.com.cn", "a.b."):
+            self.assertNotIn(leaked, redacted.redacted_text)
+        self.assertIn("github.com", redacted.redacted_text)
+        self.assertIn("unrelated.com.cn", redacted.redacted_text)
+        self.assertTrue(verify_redacted_for_outbound(redacted.redacted_text, vocab_top).ok)
+
+        leak_check = verify_redacted_for_outbound("未脱敏域名 api.northstar-tech.com.cn 混入正文", vocab_top)
+        self.assertFalse(leak_check.ok)
+        self.assertTrue(any(v["rule"] == "vocab_domain" for v in leak_check.violations), leak_check.violations)
+
+        # Shared hosting bases and multi-label public suffixes must never be over-broadened
+        vocab_shared = extract_sensitive_terms([], config={"owner": "alice", "host": "team.gitlab.io"})
+        self.assertIn("team.gitlab.io", vocab_shared.terms_by_category["domain"])
+        self.assertNotIn("gitlab.io", vocab_shared.terms_by_category["domain"])
+
+        # Built-in generic internal suffixes still block without config
+        generic_leak = verify_redacted_for_outbound("服务地址 pay.internal 与 ops.corp 未脱敏", extract_sensitive_terms([], config=None))
+        self.assertFalse(generic_leak.ok)
+        self.assertTrue(any(v["rule"] == "internal_domain" for v in generic_leak.violations), generic_leak.violations)
 
     def test_invalid_redact_yaml_fails_closed(self) -> None:
         # Unknown allowlist key -> fail closed
@@ -300,8 +327,8 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             env = {**os.environ, "XXN_LOOP_HOME": str(home), "XXN_LOOP_SESSION_ROOT": str(partner_root)}
 
             forge = FakeForge(root / "store.json")
-            ref = _seed_source_issue(forge, "dmall/store-pay", "门店秘密项目", "机密群", "erp.dmall-os.cn")
-            cfg = {"owner": "alice", "repos": ["dmall/store-pay"]}
+            ref = _seed_source_issue(forge, "acme/store-pay", "门店秘密项目", "机密群", "erp.acme-os.cn")
+            cfg = {"owner": "alice", "repos": ["acme/store-pay"]}
 
             item_personal = {
                 "id": "R-1",
@@ -325,7 +352,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "proposal": "改进复盘提示",
                 "target": {"forge_kind": "fake", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop"},
                 "outbound_title": "复盘提示改进",
-                "outbound_body": "这里意外泄漏了 dmall/store-pay 和 门店秘密项目",
+                "outbound_body": "这里意外泄漏了 acme/store-pay 和 门店秘密项目",
             }
             env_sha = compute_outbound_envelope_sha256(item_loop_leaking, [ref])
             plan, approval = self._make_plan_and_approval(
@@ -337,11 +364,11 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 ],
             )
             # 1) Missing cli_issues / repo_dirs on Loop item fails closed; with valid bindings, leaking body blocks all-or-nothing
-            repo_a = _init_git_repo(root / "repo-store-pay", "dmall/store-pay")
+            repo_a = _init_git_repo(root / "repo-store-pay", "acme/store-pay")
             with self.assertRaises(RedactionBlockedError):
                 apply_retro_plan(
                     plan, approval, forge=forge, config=cfg, cwd=str(partner_root), env=env,
-                    cli_issues=[ref], repo_dirs={"dmall/store-pay": repo_a},
+                    cli_issues=[ref], repo_dirs={"acme/store-pay": repo_a},
                 )
             self.assertFalse((home / "preferences.yaml").exists())
 

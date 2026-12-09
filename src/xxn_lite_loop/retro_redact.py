@@ -22,29 +22,26 @@ from .paths import (
 from .paths import active_loop_home
 from .schema import ValidationError, parse_yaml_document
 
-ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset(
-    {"v", "terms", "regex", "domains", "people", "replacements"}
-)
+ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset({"v", "terms", "regex", "domains", "people", "replacements"})
 ALLOWED_DRAFT_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt", ".json"})
 
-_GENERIC_TITLE_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "需求", "修复", "优化", "功能", "新增", "支持", "问题", "测试", "改造", "重构",
-        "升级", "处理", "实现", "模块", "接口", "页面", "脚本", "配置", "文档", "校验",
-        "fix", "feat", "add", "update", "test", "bug", "issue", "pr", "mr", "api", "app", "web",
-    }
-)
-_PUBLIC_DOMAINS: frozenset[str] = frozenset(
-    {
-        "github.com", "gitlab.com", "bitbucket.org", "example.com", "example.org",
-        "example.net", "localhost", "python.org", "pypi.org", "npmjs.org", "w3.org",
-    }
-)
+_GENERIC_TITLE_STOPWORDS: frozenset[str] = frozenset({
+    "需求", "修复", "优化", "功能", "新增", "支持", "问题", "测试", "改造", "重构",
+    "升级", "处理", "实现", "模块", "接口", "页面", "脚本", "配置", "文档", "校验",
+    "fix", "feat", "add", "update", "test", "bug", "issue", "pr", "mr", "api", "app", "web",
+})
+_PUBLIC_DOMAINS: frozenset[str] = frozenset({
+    "github.com", "gitlab.com", "bitbucket.org", "example.com", "example.org",
+    "example.net", "localhost", "python.org", "pypi.org", "npmjs.org", "w3.org",
+})
+_MULTI_LABEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset({
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "co.jp", "ne.jp", "or.jp", "com.hk", "com.tw", "com.sg", "com.au", "co.kr", "com.br",
+})
+_NON_EXPANDABLE_BASE_DOMAINS: frozenset[str] = frozenset({"github.io", "gitlab.io"})
 
 # High-risk builtin secret / path / network patterns
-_PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-)
+_PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _CREDENTIAL_RE = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"glpat-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9\-_]{16,}|AKIA[0-9A-Z]{16}|"
@@ -65,7 +62,7 @@ _PRIVATE_IPV4_RE = re.compile(
     r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
 )
 _DOMAIN_IN_TEXT_RE = re.compile(
-    r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+(?:local|internal|corp|lan|intra|intranet|office|dmall-os\.cn|dmall\.com|company|private)\b",
+    r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+(?:local|internal|corp|lan|intra|intranet|office|company|private)\b",
     re.IGNORECASE,
 )
 
@@ -201,13 +198,29 @@ def _is_valid_term(term: str, *, min_ascii_len: int = 3) -> bool:
     return len(t) >= min_ascii_len and t.lower() not in _GENERIC_TITLE_STOPWORDS
 
 
+def _normalize_domain_host(host: str) -> str:
+    h = host.strip().lower().strip(".")
+    base, sep, port = h.partition(":")
+    return base.strip(".") if (sep and ":" not in port and port.isdigit()) else h
+
+
 def _is_private_or_internal_domain(host: str) -> bool:
-    h = host.strip().lower().rstrip(".")
+    h = _normalize_domain_host(host)
     if not h or "." not in h:
         return False
-    if h in _PUBLIC_DOMAINS or any(h.endswith("." + pub) for pub in _PUBLIC_DOMAINS):
-        return False
-    return True
+    return not (h in _PUBLIC_DOMAINS or any(h.endswith("." + pub) for pub in _PUBLIC_DOMAINS))
+
+
+def _private_base_domain(host: str) -> str | None:
+    h = _normalize_domain_host(host)
+    parts = [p for p in h.split(".") if p]
+    if len(parts) < 2 or all(p.isdigit() for p in parts) or not _is_private_or_internal_domain(h):
+        return None
+    tail2 = ".".join(parts[-2:])
+    base = (".".join(parts[-3:]) if len(parts) >= 3 else "") if tail2 in _MULTI_LABEL_PUBLIC_SUFFIXES else tail2
+    if not base or base in _NON_EXPANDABLE_BASE_DOMAINS or not _is_private_or_internal_domain(base):
+        return None
+    return base
 
 
 def _compile_safe_regex(raw_pattern: str, source_label: str) -> re.Pattern[str]:
@@ -409,9 +422,16 @@ def extract_sensitive_terms(
             if _is_private_or_internal_domain(m):
                 domains.append(m)
 
+    def _add_private_host(raw_host: Any) -> None:
+        if isinstance(raw_host, str) and (cleaned := _normalize_domain_host(raw_host)) and _is_private_or_internal_domain(cleaned):
+            domains.append(cleaned)
+            if (base := _private_base_domain(cleaned)) and base != cleaned:
+                domains.append(base)
+
     if isinstance(config, Mapping):
         if isinstance(config.get("owner"), str) and config["owner"].strip():
             people.append(config["owner"].strip())
+        _add_private_host(config.get("host"))
         for r in config.get("repos") or []:
             _add_repo_slug(r)
         rcfg = config.get("repos_config")
@@ -419,9 +439,7 @@ def extract_sensitive_terms(
             for rname, rinfo in rcfg.items():
                 _add_repo_slug(rname)
                 if isinstance(rinfo, Mapping):
-                    host = rinfo.get("host")
-                    if isinstance(host, str) and _is_private_or_internal_domain(host):
-                        domains.append(host.strip())
+                    _add_private_host(rinfo.get("host"))
                     if isinstance(rinfo.get("owner"), str) and rinfo["owner"].strip():
                         people.append(rinfo["owner"].strip())
 
@@ -494,8 +512,10 @@ def extract_sensitive_terms(
     )
 
 
-def _term_pattern(term: str) -> re.Pattern[str]:
+def _term_pattern(term: str, *, category: str = "") -> re.Pattern[str]:
     escaped = re.escape(term)
+    if category == "domain" and term.isascii() and "." in term and term[0].isalnum() and term[-1].isalnum():
+        return re.compile(rf"(?<![A-Za-z0-9_\-])(?:[A-Za-z0-9][A-Za-z0-9\-]{{0,62}}\.)*{escaped}(?![A-Za-z0-9_\-])", re.IGNORECASE)
     # Pure ASCII word-like terms use ASCII word boundaries so English words are not split mid-word,
     # while still matching adjacent Chinese characters, slashes, dots, or punctuation.
     if term.isascii() and term[0].isalnum() and term[-1].isalnum():
@@ -584,7 +604,7 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
 
     # Stage 3: Vocabulary terms (longest-first deterministic) & custom regexes
     for term, cat, repl in _ordered_vocab_entries(vocab):
-        _sub_pattern(_term_pattern(term), repl, cat)
+        _sub_pattern(_term_pattern(term, category=cat), repl, cat)
 
     for idx, (_pat_str, comp) in enumerate(vocab.custom_regexes, start=1):
         _sub_pattern(comp, f"[已脱敏正则-{idx}]", "custom_regex")
@@ -645,7 +665,7 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
 
     # 2. Vocabulary terms & custom regex residuals
     for term, cat, _ in _ordered_vocab_entries(vocab):
-        m_term = _term_pattern(term).search(text)
+        m_term = _term_pattern(term, category=cat).search(text)
         if m_term is not None:
             _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，词长={len(term)}）", line=_line_of(m_term.start()))
 
