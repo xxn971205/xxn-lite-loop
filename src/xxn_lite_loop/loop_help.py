@@ -73,10 +73,10 @@ _QUESTION_INTENT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("partner", ("搭档", "怎么说", "话术", "确认", "沟通")),
 )
 _TOPIC_SKILLS: dict[str, tuple[str, ...]] = {
-    "setup": ("loop-help", "how"), "waiting_user": ("ketchup", "bro"),
+    "setup": ("xxn-lite-loop-help", "how"), "waiting_user": ("ketchup", "bro"),
     "blocked": ("how", "why", "blast-radius"), "running": ("ketchup", "how"),
-    "retro": ("recall", "reflect"), "idle": ("loop-help", "reframe"),
-    "config": ("loop-help", "bro"), "skills": ("loop-help", "how", "ketchup"),
+    "retro": ("recall", "reflect"), "idle": ("xxn-lite-loop-help", "reframe"),
+    "config": ("xxn-lite-loop-help", "bro"), "skills": ("xxn-lite-loop-help", "how", "ketchup"),
 }
 
 
@@ -319,7 +319,7 @@ def _resolve_recommended_skills(
     if explicit_skill is not None:
         return [explicit_skill.to_dict()]
     out: list[dict[str, Any]] = []
-    for name in _TOPIC_SKILLS.get(topic, ("loop-help",)):
+    for name in _TOPIC_SKILLS.get(topic, ("xxn-lite-loop-help",)):
         try:
             out.append(resolve_skill_path(name, loop_home=loop_home, env=env).to_dict())
         except (ValidationError, FileNotFoundError):

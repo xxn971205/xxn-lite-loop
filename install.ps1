@@ -49,6 +49,8 @@ if ($Help) {
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ResolvedScriptDir = (Resolve-Path -LiteralPath $ScriptDir).Path
 $SkillName = "xxn-lite-loop"
+$HelpSkillName = "xxn-lite-loop-help"
+$LegacyLoopHelpSha256 = "187e417108e7c7f2bb02c683216b448947dae8c615d35d413db5a91965299989"
 $BundledSkillsDir = Join-Path $ResolvedScriptDir "src\xxn_lite_loop\skills"
 
 $HomeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
@@ -72,7 +74,7 @@ if (-not $SkipToolInstall) {
 
 $SkillRoots = @()
 if ($Target) {
-    $SkillRoots += $Target
+    $SkillRoots += $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
 } else {
     $SkillRoots += (Join-Path $HomeDir ".agents\skills")
     $ClaudeDir = Join-Path $HomeDir ".claude"
@@ -81,13 +83,86 @@ if ($Target) {
     }
 }
 
+function Test-IsReparsePoint([System.IO.FileSystemInfo]$Item) {
+    return [bool]($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+}
+
+function Expand-LoopHome([string]$RawHome) {
+    if ([string]::IsNullOrWhiteSpace($RawHome)) {
+        return (Join-Path $HomeDir ".xxn-loop")
+    }
+    if ($RawHome -eq "~") {
+        return $HomeDir
+    }
+    if ($RawHome.StartsWith("~/") -or $RawHome.StartsWith("~\")) {
+        return (Join-Path $HomeDir $RawHome.Substring(2))
+    }
+    return $RawHome
+}
+
+function Normalize-PathKey([string]$PathValue) {
+    $Trimmed = $PathValue.TrimEnd('\', '/')
+    if ([string]::IsNullOrEmpty($Trimmed)) {
+        return "/"
+    }
+    if ($Trimmed -match '^[A-Za-z]:$') {
+        return "$Trimmed\"
+    }
+    return $Trimmed
+}
+
+function Get-CanonicalPath([string]$PathValue, [int]$LinkDepth = 0) {
+    if ($LinkDepth -ge 16 -or [string]::IsNullOrWhiteSpace($PathValue)) {
+        return $null
+    }
+    $Item = Get-Item -LiteralPath $PathValue -Force -ErrorAction SilentlyContinue
+    if ($null -eq $Item) {
+        return $null
+    }
+    $Full = $Item.FullName
+    $Parent = Split-Path -Parent $Full
+    $Leaf = Split-Path -Leaf $Full
+    if (-not [string]::IsNullOrEmpty($Parent) -and -not [string]::IsNullOrEmpty($Leaf) -and $Parent -ne $Full) {
+        $CanonParent = Get-CanonicalPath $Parent $LinkDepth
+        if ($null -ne $CanonParent) {
+            $Full = Join-Path $CanonParent $Leaf
+        }
+    }
+    $CurItem = Get-Item -LiteralPath $Full -Force -ErrorAction SilentlyContinue
+    if ($null -ne $CurItem -and (Test-IsReparsePoint $CurItem)) {
+        $LinkDest = $null
+        if ($CurItem.PSObject.Properties.Match("ResolvedTarget").Count -gt 0 -and -not [string]::IsNullOrEmpty($CurItem.ResolvedTarget)) {
+            $LinkDest = $CurItem.ResolvedTarget
+        } elseif ($CurItem.PSObject.Properties.Match("Target").Count -gt 0 -and $CurItem.Target) {
+            $FirstTarget = @($CurItem.Target)[0]
+            if (-not [string]::IsNullOrEmpty($FirstTarget)) {
+                if ($FirstTarget.StartsWith("\??\")) {
+                    $FirstTarget = $FirstTarget.Substring(4)
+                }
+                $LinkDest = if ([System.IO.Path]::IsPathRooted($FirstTarget)) {
+                    $FirstTarget
+                } else {
+                    [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $Full) $FirstTarget))
+                }
+            }
+        }
+        if (-not [string]::IsNullOrEmpty($LinkDest)) {
+            $Resolved = Get-CanonicalPath $LinkDest ($LinkDepth + 1)
+            if ($null -ne $Resolved) {
+                return $Resolved
+            }
+        }
+    }
+    return (Normalize-PathKey $Full)
+}
+
 function Test-SamePath([string]$PathA, [string]$PathB) {
-    if (-not (Test-Path -LiteralPath $PathA) -or -not (Test-Path -LiteralPath $PathB)) {
+    $CanonA = Get-CanonicalPath $PathA
+    $CanonB = Get-CanonicalPath $PathB
+    if ($null -eq $CanonA -or $null -eq $CanonB) {
         return $false
     }
-    $NormA = (Resolve-Path -LiteralPath $PathA).Path.TrimEnd('\', '/')
-    $NormB = (Resolve-Path -LiteralPath $PathB).Path.TrimEnd('\', '/')
-    return [string]::Equals($NormA, $NormB, [System.StringComparison]::OrdinalIgnoreCase)
+    return [string]::Equals($CanonA, $CanonB, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Install-MainSkill([string]$RootDir) {
@@ -125,24 +200,150 @@ function Install-MainSkill([string]$RootDir) {
     Write-Output "已注册 $SkillName -> $Dest"
 }
 
-function Install-LoopHelpSkill([string]$RootDir) {
-    $Src = Join-Path $BundledSkillsDir "loop-help"
+function Get-LfNormalizedSha256([string]$FilePath) {
+    $RawBytes = [System.IO.File]::ReadAllBytes($FilePath)
+    $Clean = [System.Collections.Generic.List[byte]]::new($RawBytes.Length)
+    foreach ($B in $RawBytes) {
+        if ($B -ne 13) {
+            $Clean.Add($B)
+        }
+    }
+    $Sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $HashBytes = $Sha.ComputeHash($Clean.ToArray())
+        return ([System.BitConverter]::ToString($HashBytes) -replace "-", "").ToLowerInvariant()
+    } finally {
+        $Sha.Dispose()
+    }
+}
+
+$Script:LastHelpSkillRegistered = $false
+
+function Install-XxnLiteLoopHelpSkill([string]$RootDir) {
+    $Script:LastHelpSkillRegistered = $false
+    $Src = Join-Path $BundledSkillsDir $HelpSkillName
     $SrcSkill = Join-Path $Src "SKILL.md"
     if (-not (Test-Path -LiteralPath $SrcSkill -PathType Leaf)) {
         return
     }
-    $Dest = Join-Path $RootDir "loop-help"
-    if (Test-Path -LiteralPath (Join-Path $Dest ".git")) {
-        Write-Output "[skip] 目标目录为 Git 检出，跳过写操作: $Dest"
+    $Dest = Join-Path $RootDir $HelpSkillName
+    $DestItem = Get-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
+    if ($null -ne $DestItem) {
+        if (Test-IsReparsePoint $DestItem) {
+            [Console]::Error.WriteLine("WARNING: 目标向导技能目录是符号链接，未覆盖: $Dest")
+            return
+        }
+        if (-not $DestItem.PSIsContainer) {
+            [Console]::Error.WriteLine("WARNING: 目标向导技能路径不是目录，未覆盖: $Dest")
+            return
+        }
+    }
+    $DestGit = Get-Item -LiteralPath (Join-Path $Dest ".git") -Force -ErrorAction SilentlyContinue
+    if ((Test-SamePath $Src $Dest) -or ($null -ne $DestGit)) {
+        Write-Output "[skip] 目标目录与源码目录相同或为 Git 检出，跳过写操作: $Dest"
         return
+    }
+    $DestSkill = Join-Path $Dest "SKILL.md"
+    $DestSkillItem = Get-Item -LiteralPath $DestSkill -Force -ErrorAction SilentlyContinue
+    if ($null -ne $DestSkillItem) {
+        if ((Test-IsReparsePoint $DestSkillItem) -or $DestSkillItem.PSIsContainer) {
+            [Console]::Error.WriteLine("WARNING: 目标向导技能文件是符号链接或非常规文件，未覆盖: $DestSkill")
+            return
+        }
     }
     if ($DryRun) {
-        Write-Output "[dry-run] 将注册默认向导技能 loop-help -> $Dest"
+        $Script:LastHelpSkillRegistered = $true
+        Write-Output "[dry-run] 将注册默认向导技能 $HelpSkillName -> $Dest"
         return
     }
-    New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-    Copy-Item -LiteralPath $SrcSkill -Destination (Join-Path $Dest "SKILL.md") -Force
-    Write-Output "已注册 loop-help -> $Dest"
+    $TmpSkill = $null
+    try {
+        New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+        $TmpSkill = Join-Path $Dest ".SKILL.md.tmp.$([guid]::NewGuid().ToString('N'))"
+        Copy-Item -LiteralPath $SrcSkill -Destination $TmpSkill -Force
+        if ($null -ne [System.IO.File].GetMethod("Move", [type[]]@([string], [string], [bool]))) {
+            [System.IO.File]::Move($TmpSkill, $DestSkill, $true)
+        } elseif ($null -ne $DestSkillItem) {
+            [System.IO.File]::Replace($TmpSkill, $DestSkill, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($TmpSkill, $DestSkill)
+        }
+    } catch {
+        if ($TmpSkill -and (Test-Path -LiteralPath $TmpSkill)) {
+            Remove-Item -LiteralPath $TmpSkill -Force -ErrorAction SilentlyContinue
+        }
+        [Console]::Error.WriteLine("WARNING: 写入默认向导技能失败，已跳过该根目录: $Dest")
+        return
+    }
+    $Script:LastHelpSkillRegistered = $true
+    Write-Output "已注册 $HelpSkillName -> $Dest"
+}
+
+function Remove-LegacyLoopHelpSkill([string]$RootDir) {
+    $Legacy = Join-Path $RootDir "loop-help"
+    $Item = Get-Item -LiteralPath $Legacy -Force -ErrorAction SilentlyContinue
+    if ($null -eq $Item) {
+        return
+    }
+    $LegacyFull = $Item.FullName
+    if (Test-IsReparsePoint $Item) {
+        [Console]::Error.WriteLine("WARNING: 旧名技能目录是符号链接，未处理: $LegacyFull")
+        return
+    }
+    $LoopHome = Expand-LoopHome $env:XXN_LOOP_HOME
+    $PersonalSkillsRoot = Join-Path $LoopHome "skills"
+    $PersonalLegacy = Join-Path $PersonalSkillsRoot "loop-help"
+    if ((Test-SamePath $RootDir $PersonalSkillsRoot) -or (Test-SamePath $LegacyFull $PersonalLegacy)) {
+        [Console]::Error.WriteLine("WARNING: 检测到个人覆盖目录，不由安装器删除；请手动改名为 ${HelpSkillName}: $LegacyFull")
+        return
+    }
+    if (-not $Item.PSIsContainer) {
+        [Console]::Error.WriteLine("WARNING: 检测到旧名技能目录含非托管内容，已保留；确认无用后可手动删除: $LegacyFull")
+        return
+    }
+    $GitMarker = Get-Item -LiteralPath (Join-Path $LegacyFull ".git") -Force -ErrorAction SilentlyContinue
+    if ($null -ne $GitMarker) {
+        [Console]::Error.WriteLine("WARNING: 旧名目录是 Git 检出，未处理: $LegacyFull")
+        return
+    }
+    try {
+        $Children = @(Get-ChildItem -LiteralPath $LegacyFull -Force)
+    } catch {
+        [Console]::Error.WriteLine("WARNING: 无法读取旧名技能目录，已保留；确认无用后可手动删除: $LegacyFull")
+        return
+    }
+    $Matched = $false
+    if (
+        $Children.Count -eq 1 -and
+        $null -ne $Children[0] -and
+        [string]::Equals($Children[0].Name, "SKILL.md", [System.StringComparison]::Ordinal) -and
+        (-not $Children[0].PSIsContainer) -and
+        (-not (Test-IsReparsePoint $Children[0]))
+    ) {
+        $ActualSha = ""
+        try {
+            $ActualSha = Get-LfNormalizedSha256 $Children[0].FullName
+        } catch {
+            $ActualSha = ""
+        }
+        if ($ActualSha -eq $LegacyLoopHelpSha256) {
+            $Matched = $true
+        }
+    }
+    if ($Matched) {
+        if ($DryRun) {
+            Write-Output "[dry-run] 将清理旧名托管技能目录: $LegacyFull"
+        } else {
+            try {
+                Remove-Item -LiteralPath $LegacyFull -Recurse -Force -ErrorAction Stop
+                Write-Output "已清理旧名托管技能目录: $LegacyFull"
+            } catch {
+                [Console]::Error.WriteLine("WARNING: 无法清理旧名托管技能目录，已跳过并继续；请检查权限后手动删除: $LegacyFull")
+            }
+        }
+        return
+    }
+    [Console]::Error.WriteLine("WARNING: 检测到旧名技能目录含非托管内容，已保留；确认无用后可手动删除: $LegacyFull")
 }
 
 function Install-HelperSkills([string]$RootDir) {
@@ -150,7 +351,7 @@ function Install-HelperSkills([string]$RootDir) {
         return
     }
     foreach ($Child in Get-ChildItem -LiteralPath $BundledSkillsDir -Directory) {
-        if ($Child.Name -eq "loop-help") {
+        if ($Child.Name -eq $HelpSkillName) {
             continue
         }
         if (-not (Test-Path -LiteralPath (Join-Path $Child.FullName "SKILL.md") -PathType Leaf)) {
@@ -172,7 +373,7 @@ function Install-HelperSkills([string]$RootDir) {
 }
 
 function Test-LegacyGuardHookConflicts {
-    $LoopHome = if ($env:XXN_LOOP_HOME) { $env:XXN_LOOP_HOME } else { Join-Path $HomeDir ".xxn-loop" }
+    $LoopHome = Expand-LoopHome $env:XXN_LOOP_HOME
     $CwdDir = (Get-Location).Path
     $Candidates = [System.Collections.Generic.List[string]]::new()
     foreach ($P in @(
@@ -221,7 +422,10 @@ function Test-LegacyGuardHookConflicts {
 
 foreach ($RootDir in $SkillRoots) {
     Install-MainSkill $RootDir
-    Install-LoopHelpSkill $RootDir
+    Install-XxnLiteLoopHelpSkill $RootDir
+    if ($Script:LastHelpSkillRegistered) {
+        Remove-LegacyLoopHelpSkill $RootDir
+    }
     if ($WithHelperSkills) {
         Install-HelperSkills $RootDir
     }
@@ -232,7 +436,7 @@ Test-LegacyGuardHookConflicts
 if ($DryRun) {
     Write-Output "预览完成（-DryRun 未做任何磁盘改动）。"
 } else {
-    Write-Output "安装完成。下一步可运行："
-    Write-Output "  loop doctor"
-    Write-Output "  loop init --dry-run"
+    Write-Output "安装完成。"
+    Write-Output "下一步：在任意仓库目录运行 loop help 查看当前状态与推荐动作"
+    Write-Output "体检：loop doctor --format text"
 }

@@ -32,10 +32,12 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
     LICENSE_ATTRIBUTION_FILES,
     METHODS_REPO_DIR,
     NATIVE_SKILLS,
+    RETIRED_SKILL_NAMES,
     SKILLS_REPO_DIR,
     SKILL_REGISTRY,
     check_no_host_or_model_binding,
     extract_method_skill_refs,
+    find_retired_skill_overrides,
     list_available_skills,
     resolve_skill_path,
     validate_bundled_skills_and_methods,
@@ -51,20 +53,20 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         self.assertEqual(len(report.checked_skills), 22)
         self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
         self.assertEqual(len(ALL_BUNDLED_SKILLS), 22)
-        self.assertEqual(NATIVE_SKILLS, ("loop-help",))
+        self.assertEqual(NATIVE_SKILLS, ("xxn-lite-loop-help",))
         self.assertEqual(set(SKILL_REGISTRY.keys()), set(ALL_BUNDLED_SKILLS))
 
-    def test_require_native_flags_missing_loop_help(self) -> None:
+    def test_require_native_flags_missing_xxn_lite_loop_help(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_methods, tmp_skills = Path(tmp) / "methods", Path(tmp) / "skills"
             shutil.copytree(METHODS_REPO_DIR, tmp_methods)
             shutil.copytree(SKILLS_REPO_DIR, tmp_skills)
-            (tmp_skills / "loop-help" / "SKILL.md").unlink()
+            (tmp_skills / "xxn-lite-loop-help" / "SKILL.md").unlink()
             report = validate_bundled_skills_and_methods(
                 require_native=True, methods_dir=tmp_methods, skills_dir=tmp_skills
             )
             self.assertFalse(report.ok)
-            self.assertTrue(any("skills/loop-help/SKILL.md" in e for e in report.errors), report.errors)
+            self.assertTrue(any("skills/xxn-lite-loop-help/SKILL.md" in e for e in report.errors), report.errors)
 
     def test_methods_line_limits_follow_intact_and_no_unregistered_cli_commands(self) -> None:
         self.assertEqual(len(EXPECTED_METHOD_FILES), 10)
@@ -172,7 +174,7 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
             by_name = {item.name: item for item in available}
             self.assertEqual(by_name["how"].source, "个人")
             self.assertEqual(by_name["why"].source, "默认")
-            self.assertEqual(by_name["loop-help"].source, "默认")
+            self.assertEqual(by_name["xxn-lite-loop-help"].source, "默认")
 
             # Simulated Windows-style loop_home on POSIX skips local stat and falls back cleanly.
             if os.name != "nt":
@@ -183,6 +185,33 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
             with self.subTest(bad_name=bad_name):
                 with self.assertRaises(ValidationError):
                     resolve_skill_path(bad_name)
+
+    def test_retired_skill_name_tombstone_and_override_discovery(self) -> None:
+        self.assertEqual(dict(RETIRED_SKILL_NAMES), {"loop-help": "xxn-lite-loop-help"})
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_home = Path(tmp) / "nonexistent-loop-home"
+            self.assertEqual(find_retired_skill_overrides(missing_home), ())
+            self.assertFalse(missing_home.exists(), "find_retired_skill_overrides must be strictly read-only")
+
+            # Even if user has an old personal override directory, resolve_skill_path still raises tombstone error.
+            legacy_override = missing_home / "skills" / "loop-help"
+            legacy_override.mkdir(parents=True)
+            (legacy_override / "SKILL.md").write_text("---\nname: loop-help\n---\nold\n", encoding="utf-8")
+
+            with self.assertRaises(ValidationError) as ctx:
+                resolve_skill_path("loop-help", loop_home=missing_home)
+            self.assertEqual(
+                str(ctx.exception),
+                "辅助技能 loop-help 已改名为 xxn-lite-loop-help，请改用 loop help --skill xxn-lite-loop-help",
+            )
+
+            self.assertEqual(find_retired_skill_overrides(missing_home), (legacy_override.resolve(),))
+            self.assertEqual(
+                find_retired_skill_overrides(env={"XXN_LOOP_HOME": str(missing_home)}),
+                (legacy_override.resolve(),),
+            )
+            if os.name != "nt":
+                self.assertEqual(find_retired_skill_overrides(r"C:\Users\demo\.xxn-loop"), ())
 
     def test_resolve_skill_path_rejects_symlink_escape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,8 +448,8 @@ class TestNegativeViolationDetection(unittest.TestCase):
             )
             (tmp_skills / "reflect" / "bad.mjs").write_text("console.log(1)\n", encoding="utf-8")
             (tmp_methods / "ruling.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(35)), encoding="utf-8")
-            (tmp_skills / "loop-help" / "SKILL.md").unlink()
-            (tmp_methods / "intake.md").write_text("# 需求承接\n- 用 `loop-help` 和 `how`\n", encoding="utf-8")
+            (tmp_skills / "xxn-lite-loop-help" / "SKILL.md").unlink()
+            (tmp_methods / "intake.md").write_text("# 需求承接\n- 用 `xxn-lite-loop-help` 和 `how`\n", encoding="utf-8")
 
             report = validate_bundled_skills_and_methods(methods_dir=tmp_methods, skills_dir=tmp_skills)
             self.assertFalse(report.ok)
@@ -430,7 +459,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
             self.assertIn(".mjs", joined)
             self.assertIn("unslop", joined)
             self.assertIn("methods/ruling.md 超出行数上限", joined)
-            self.assertIn("skills/loop-help/SKILL.md", joined)
+            self.assertIn("skills/xxn-lite-loop-help/SKILL.md", joined)
 
 
 class TestWheelPackagingIncludesSkillsAndMethods(unittest.TestCase):
@@ -464,7 +493,7 @@ class TestWheelPackagingIncludesSkillsAndMethods(unittest.TestCase):
             self.assertIn(f"xxn_lite_loop/skills/{fname}", names)
         for skill in ALL_BUNDLED_SKILLS:
             self.assertIn(f"xxn_lite_loop/skills/{skill}/SKILL.md", names)
-        self.assertIn("xxn_lite_loop/skills/loop-help/SKILL.md", names)
+        self.assertIn("xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", names)
         for sample_doc in ("README.md", "create-note.md", "search.md"):
             self.assertIn(
                 f"xxn_lite_loop/skills/create-verification-skill/references/feature-map-example/{sample_doc}",

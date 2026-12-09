@@ -24,7 +24,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 体检本机环境与平台 CLI | `loop doctor`（加 `--write-host-yaml` 记录本机体检档案） |
 | 首次初始化或引导接入新仓库 | `loop init`（先预览可用 `loop init --dry-run`，确认 3 问后写配置） |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` |
-| 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `loop-help`） |
+| 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
 | 查看需求状态与待执行动作 | `loop status --json` / `loop next --json` |
 | 获取内置方法论与辅助技能路径 | `loop help --skills` / `loop help --skill <名称>` |
 | 获取本机守门 Hook 脚本路径 | `loop guard --print-hook-paths` |

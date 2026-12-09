@@ -304,8 +304,8 @@ def scenario_req7_help_1(h: Harness) -> None:
     assert "发给搭档：" in p_txt.stdout
     assert _INTERNAL_CODE_LEAK_RE.search(p_txt.stdout) is None
 
-    # Skill lookups (--skill how, --skill loop-help, --skills)
-    for sk_name in ("how", "loop-help"):
+    # Skill lookups (--skill how, --skill xxn-lite-loop-help, --skills)
+    for sk_name in ("how", "xxn-lite-loop-help"):
         p_sk = _run_help_cli_readonly_audited(
             ["help", "--skill", sk_name, "--json"], cwd=cold_cwd, loop_home=cold_home,
             cli_worker=h.cli_worker, store_path=h.store, watch_dirs=(cold_root,), step=f"REQ7-HELP-1:skill-{sk_name}",
