@@ -18,7 +18,17 @@ loop-install
 
 如需指定非默认技能目录（默认 `~/.agents/skills`）或同时注册 21 个随包辅助技能，可在 `loop-install` 后追加 `--target <目录>` 或 `--with-helper-skills`。
 
-**离线或受限网络兜底（本地克隆目录 / 本地 wheel）**：
+**离线或受限网络兜底**（完全离线环境需预先准备兼容的 Python `>=3.11` 运行时）：
+
+- **仅有本地 `.whl` 文件（免源码目录，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
+
+```bash
+uv tool install --force --reinstall ./xxn_lite_loop-3.1.0-py3-none-any.whl
+loop-install --dry-run
+loop-install
+```
+
+- **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：在源码目录内运行离线脚本（如需复用本地 `.whl`，可额外传 `--wheel <路径>` / `-Wheel <路径>`）：
 
 ```bash
 # macOS / Linux

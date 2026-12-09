@@ -12,7 +12,7 @@
 2. 免克隆安装命令行与技能（推荐）：
    - 先说明将通过 `uv tool install --force --reinstall git+https://github.com/xxn971205/xxn-lite-loop.git` 安装命令行工具 `loop` 和 `loop-install`，我同意后再执行。
    - 再运行 `loop-install --dry-run` 预览技能目录注册动作（若当前工具使用的技能目录不是默认 `~/.agents/skills`，加上 `--target <目录>`；需要同时安装随包辅助技能可加 `--with-helper-skills`）。把预览结果给我看，我同意后去掉 `--dry-run` 正式运行 `loop-install`。
-   - 离线或受限网络兜底：如果无法直接从远端仓库安装，改用本地源码目录或本地 wheel 运行离线脚本预览。macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`，我同意后去掉预览参数正式安装。
+   - 离线或受限网络兜底：如果只有本地 `.whl` 文件（完全离线时需先有兼容的 Python `>=3.11` 运行时），经我同意后运行 `uv tool install --force --reinstall <本地.whl路径>`，再用 `loop-install --dry-run` 预览并在我同意后运行 `loop-install`；如果已有完整本地源码目录，则在源码目录内运行离线脚本预览：macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`，我同意后去掉预览参数正式安装。
 3. 运行 `loop doctor --format text`，逐项解释未通过的检查和修复方法，修好后再运行一次直到通过。
 4. 运行 `loop guard --print-hook-paths`，按你所在工具支持的方式，把与当前系统匹配的守门脚本挂为“命令执行前拦截”；告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
 5. 核验当前工具能力并落盘本机体检档案：对照 `loop doctor --format text` 列出的各项能力中文说明，逐项如实判断你所在工具是否支持，不确定的保持未知。向我汇报时必须用业务大白话讲清当前工具支持哪些能力、缺哪项会怎么降级，不要直接向我抛内部能力编号。经我确认后，再由你按已确认结果运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，则对该项显式传 `unknown` 清回未知）写入本机体检档案。
@@ -58,11 +58,23 @@ loop-install --upgrade
 - `--with-helper-skills`：除默认注册 `xxn-lite-loop` 与 `xxn-lite-loop-help` 外，额外注册 21 个随包辅助技能（目标目录已有同名技能时自动跳过，绝不覆盖）。
 - `XXN_LOOP_NO_UPDATE_CHECK=1`：禁用 `loop-install --check` 与 `loop-install --changelog` 的联网检查（`--changelog` 自动回退读取随包 `CHANGELOG.md`）。
 
-### 离线安装兜底（克隆源码目录或本地 wheel）
+### 离线安装兜底（本地 wheel 或完整源码目录）
 
-在无法直连 Git 仓库的环境，可克隆仓库或使用本地 `.whl` 文件运行离线安装脚本：
+无法直连 Git 仓库时，按手头介质二选一（完全离线环境需预先准备兼容的 Python `>=3.11` 运行时）：
 
-#### macOS / Linux
+#### 方式 A：仅有本地 `.whl` 文件（免源码目录，跨平台通用）
+
+```bash
+uv tool install --force --reinstall ./xxn_lite_loop-3.1.0-py3-none-any.whl
+loop-install --dry-run
+loop-install
+```
+
+#### 方式 B：完整本地源码目录（运行离线脚本）
+
+在包含 `SKILL.md` 与 `src/xxn_lite_loop/skills/` 的源码目录内执行（如需复用本地 `.whl` 避免在源码目录重新构建，可在源码目录内额外传 `--wheel <路径>` / `-Wheel <路径>`）：
+
+##### macOS / Linux
 
 ```bash
 git clone https://github.com/xxn971205/xxn-lite-loop.git
@@ -71,7 +83,7 @@ bash install.sh --dry-run
 bash install.sh
 ```
 
-#### Windows（PowerShell）
+##### Windows（PowerShell）
 
 ```powershell
 git clone https://github.com/xxn971205/xxn-lite-loop.git
