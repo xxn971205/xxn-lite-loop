@@ -14,6 +14,7 @@ from ..paths import (
     encode_unit_dir_segment,
     is_delivery_substage,
     is_fix_batch_unit,
+    is_merge_unit,
 )
 from ..schema import (
     CorruptedRecord,
@@ -111,11 +112,6 @@ def is_stage_unit(unit_id: str) -> bool:
     if unit_id in {"1", "2", "3", "4", "5"}:
         return True
     return is_delivery_substage(unit_id)
-
-
-def is_merge_unit(unit_id: str) -> bool:
-    """5.2 B10 & I7: Delivery sub-stages (3.1..3.N) and fix batch units (3.修-B<k>) require baseline merge."""
-    return is_delivery_substage(unit_id) or is_fix_batch_unit(unit_id)
 
 
 def first_delivery_stage_id(plan: dict[str, Any] | None) -> str | None:

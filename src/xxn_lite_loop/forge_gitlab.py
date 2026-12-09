@@ -10,7 +10,7 @@ from urllib.parse import quote
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue,
+    MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, validate_create_pr_args,
 )
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
@@ -189,6 +189,7 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
         ),
         "queued": bool(dms == "merge_train_waiting" or raw_state == "locked"),
         "url": str(raw_mr.get("web_url") or ""),
+        "body": "" if raw_mr.get("description") is None else str(raw_mr["description"]),
         "_gitlab_raw_state": raw_state, "_gitlab_detailed_merge_status": dms, "_gitlab_merge_status": ms,
     }
 
@@ -626,6 +627,59 @@ class GitLabForge:
                     seen_prs.add(pr_key)
                     matches.append(norm)
         return matches
+
+    def create_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        enc = _encode_project(repo)
+        validate_create_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
+        self._ensure_write_owner()
+        payload = {
+            "source_branch": head_branch,
+            "target_branch": base_branch,
+            "title": title.strip(),
+            "description": body,
+        }
+        raw = self._client.write_json(
+            "POST", f"projects/{enc}/merge_requests", json_body=payload, required_keys=("iid",)
+        )
+        assert raw is not None
+        iid = raw.get("iid")
+        if not _is_strict_int(iid) or int(iid) <= 0:
+            raise ForgeNetworkError(f"GitLab create_pr returned invalid iid={iid!r} (delivery uncertain)", sent=True)
+        iid_int = int(iid)
+        if not _is_same_project_mr(raw):
+            raise ForgeConflictError(f"GitLab create_pr 返回跨项目 MR，拒绝接受（expected repo={repo!r}）")
+        pr = normalize_gitlab_mr(repo, raw)
+        # GitLab 14.x may omit sha/diff_refs immediately after MR creation; run bounded reread via _get_raw_mr.
+        if not pr["head"]:
+            reread_attempts = max(1, self._checking_retries)
+            for idx in range(reread_attempts):
+                self._retry_sleep(0.25 * (idx + 1))
+                try:
+                    refreshed_raw = self._get_raw_mr(repo, iid_int, wait_checking=False)
+                except ForgeError:
+                    break
+                if refreshed_raw is not None:
+                    pr = normalize_gitlab_mr(repo, refreshed_raw)
+                    if pr["head"]:
+                        break
+        if pr["head_branch"] != head_branch or pr["base_branch"] != base_branch:
+            raise ForgeConflictError(
+                f"GitLab create_pr 返回分支不符（got {pr['head_branch']!r}->{pr['base_branch']!r}, "
+                f"expected {head_branch!r}->{base_branch!r}）"
+            )
+        if pr["state"] != "open" or pr["draft"] is True:
+            raise ForgeConflictError(
+                f"GitLab create_pr 返回非预期状态（state={pr['state']!r}, draft={pr['draft']!r}）"
+            )
+        return pr
 
     def _resolve_mr_detail(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,

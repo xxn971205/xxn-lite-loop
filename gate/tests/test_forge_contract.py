@@ -505,6 +505,33 @@ class TestForgeContract(unittest.TestCase):
         updated = self.forge.update_issue(self.issue_ref, labels=["loop", "loop:进行中"])
         self.assertIn("loop:进行中", updated["labels"])
 
+        # create_pr fault injection with persist_before_raise=True simulates sent=True lost response
+        self.forge.inject_fault(
+            "create_pr",
+            error="network",
+            sent=True,
+            persist_before_raise=True,
+            match_key="loopwork/team+api-1-3.1-r1",
+        )
+        with self.assertRaises(ForgeNetworkError) as ctx_pr_sent:
+            self.forge.create_pr(
+                "team/api",
+                head_branch="loopwork/team+api-1-3.1-r1",
+                base_branch="loop/team+api-1-main",
+                title="Lost response PR",
+                body=f"Loop: {self.issue_ref}",
+            )
+        self.assertIs(ctx_pr_sent.exception.sent, True)
+        self.forge.refresh()
+        persisted = self.forge.find_prs(
+            "team/api",
+            head_branch="loopwork/team+api-1-3.1-r1",
+            base_branch="loop/team+api-1-main",
+            state="open",
+        )
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]["body"], f"Loop: {self.issue_ref}")
+
     def test_r1_regressions_alias_consistency_legacy_archive_merged_order_and_host_unavailable_stop(self) -> None:
         base = default_baseline_branch(self.forge.get_issue(self.issue_ref))
         sha_old = "a" * 40

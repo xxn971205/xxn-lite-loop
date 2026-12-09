@@ -262,6 +262,7 @@ class MockGitHubServer:
             "draft": draft,
             "auto_merge": {"enabled_by": {"login": "alice"}} if auto_merge else None,
             "html_url": f"https://github.com/{repo}/pull/{number}",
+            "body": "",
             "head": {"sha": head, "ref": head_branch, "repo": head_repo},
             "base": {"ref": base_branch, "repo": {"full_name": repo}},
         }
@@ -476,9 +477,49 @@ class MockGitHubServer:
             iss["labels"] = [{"name": x} for x in before if x != lb]
             return _proc(cmd_list, stdout=_http_bytes(204, "No Content", ""), rc=0)
 
-        # GET repos/{o}/{r}/pulls (list omits merged/mergeable/mergeable_state like real GitHub)
+        # GET / POST repos/{o}/{r}/pulls (list omits merged/mergeable/mergeable_state like real GitHub)
         if m := re.match(r"^repos/([^/]+/[^/]+)/pulls$", path):
             repo = m.group(1)
+            if method == "POST":
+                assert isinstance(body, dict)
+                head_ref = str(body.get("head") or "")
+                base_ref = str(body.get("base") or "")
+                for existing in self.prs.get(repo, {}).values():
+                    if (
+                        existing["state"] == "open"
+                        and existing["head"]["ref"] == head_ref
+                        and existing["base"]["ref"] == base_ref
+                        and existing["head"]["repo"]
+                        and existing["head"]["repo"]["full_name"].lower() == repo.lower()
+                    ):
+                        return _proc(
+                            cmd_list,
+                            stdout=_http_bytes(
+                                422,
+                                "Unprocessable Entity",
+                                {"message": "Validation Failed", "errors": [{"message": f"A pull request already exists for {repo}:{head_ref}"}]},
+                            ),
+                            rc=1,
+                        )
+                next_num = max(self.prs.get(repo, {}).keys(), default=0) + 1
+                self._repo_id(repo)
+                raw_pr = {
+                    "number": next_num,
+                    "title": str(body.get("title") or ""),
+                    "body": "" if body.get("body") is None else str(body.get("body")),
+                    "state": "open",
+                    "merged": False,
+                    "merged_at": None,
+                    "mergeable": True,
+                    "mergeable_state": "clean",
+                    "draft": bool(body.get("draft", False)),
+                    "auto_merge": None,
+                    "html_url": f"https://github.com/{repo}/pull/{next_num}",
+                    "head": {"sha": f"{next_num:040x}", "ref": head_ref, "repo": {"full_name": repo}},
+                    "base": {"sha": "0" * 40, "ref": base_ref, "repo": {"full_name": repo}},
+                }
+                self.prs.setdefault(repo, {})[next_num] = raw_pr
+                return _proc(cmd_list, stdout=_http_bytes(201, "Created", raw_pr), rc=0)
             req_state = qs.get("state", ["open"])[0]
             req_head = qs.get("head", [None])[0]
             req_base = qs.get("base", [None])[0]
@@ -1624,6 +1665,63 @@ class TestGitHubForgeB6B7AndWriteEdgeCases(unittest.TestCase):
         )
         self.assertFalse(merge_res.merged)
         self.assertEqual(merge_res.status, "not_open")
+
+    def test_create_pr_anti_fork_owner_check_and_body_roundtrip(self) -> None:
+        server = MockGitHubServer()
+        forge = GitHubForge(owner="alice", runner=server, base_env={})
+
+        # Normal creation sends draft=False and preserves body
+        pr = forge.create_pr(
+            "o/r",
+            head_branch="loopwork/o+r-1-3.1-r1",
+            base_branch="loop/o+r-1-main",
+            title="阶段 3.1",
+            body="实现说明\n\nLoop: o/r#1",
+        )
+        self.assertEqual(pr["pr"], "o/r#1")
+        self.assertEqual(pr["body"], "实现说明\n\nLoop: o/r#1")
+        self.assertFalse(pr["draft"])
+        post_calls = [c for c in server.calls if c.get("method") == "POST" and c.get("endpoint") == "repos/o/r/pulls"]
+        self.assertEqual(len(post_calls), 1)
+        self.assertIs(post_calls[0]["body"]["draft"], False)
+
+        # Fork PR returned by server is rejected with ForgeConflictError
+        def fork_resp(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            del b, env
+            if m == "POST" and ep == "repos/o/r/pulls":
+                raw = {
+                    "number": 99,
+                    "state": "open",
+                    "draft": False,
+                    "body": "Loop: o/r#1",
+                    "html_url": "https://github.com/o/r/pull/99",
+                    "head": {"sha": "a" * 40, "ref": "loopwork/o+r-1-3.2-r1", "repo": {"full_name": "evil/r"}},
+                    "base": {"sha": "0" * 40, "ref": "loop/o+r-1-main", "repo": {"full_name": "o/r"}},
+                }
+                return _proc(["gh"], stdout=_http_bytes(201, "Created", raw), rc=0)
+            return None
+
+        server.custom_handler = fork_resp
+        with self.assertRaises(ForgeConflictError):
+            forge.create_pr(
+                "o/r",
+                head_branch="loopwork/o+r-1-3.2-r1",
+                base_branch="loop/o+r-1-main",
+                title="Fork response",
+                body="Loop: o/r#1",
+            )
+
+        # B7 owner mismatch blocks before POST
+        server.custom_handler = None
+        wrong_owner_forge = GitHubForge(owner="bob", runner=server, base_env={})
+        with self.assertRaises(ForgeAuthError):
+            wrong_owner_forge.create_pr(
+                "o/r",
+                head_branch="loopwork/o+r-1-3.3-r1",
+                base_branch="loop/o+r-1-main",
+                title="Wrong owner",
+                body="Loop: o/r#1",
+            )
 
 
 if __name__ == "__main__":

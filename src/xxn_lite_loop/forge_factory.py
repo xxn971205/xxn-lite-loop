@@ -78,9 +78,11 @@ def detect_origin_remote(
 
 def _extract_repo_hint_from_args(args: argparse.Namespace) -> str | None:
     """Extract a repo slug hint from CLI flags (`--repo`, `--issue`, `--brief`, `--ask`, `--action`)."""
-    raw_repo = getattr(args, "repo", None)
-    if isinstance(raw_repo, str) and raw_repo.strip():
-        return raw_repo.strip()
+    cmd = getattr(args, "cmd", None)
+    if cmd != "pr":
+        raw_repo = getattr(args, "repo", None)
+        if isinstance(raw_repo, str) and raw_repo.strip():
+            return raw_repo.strip()
 
     for attr in ("issue", "brief", "ask"):
         val = getattr(args, attr, None)
@@ -171,6 +173,32 @@ class MultiRepoForge:
         if clean in self._repo_adapters:
             return self._repo_adapters[clean]
         return self._default_adapter
+
+    def resolve_configured_repo(self, repo: str, *, case_insensitive: bool = False) -> str:
+        """Resolve `repo` strictly against configured adapters (never falls back to `_default_adapter`)."""
+        clean = repo.strip()
+        if not clean:
+            raise ForgeAuthError("目标仓库不能为空，拒绝执行多仓写入操作")
+        if clean in self._repo_adapters:
+            return clean
+        if case_insensitive:
+            low = clean.lower()
+            matches = [name for name in self._repo_adapters if name.lower() == low]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise ForgeAuthError(
+                    f"目标仓库 {clean!r} 在多仓配置中匹配多个大小写等价项 {matches!r}，无法唯一确定写入目标"
+                )
+        raise ForgeAuthError(
+            f"仓库 {clean!r} 未在多仓配置中登记，拒绝回落默认适配器执行写入操作"
+        )
+
+    def assert_configured_write_repo(self, repo: str, op: str, *, case_insensitive: bool = False) -> str:
+        """Verify `repo` is registered and has a configured write owner (B7), returning canonical repo slug."""
+        canonical_repo = self.resolve_configured_repo(repo, case_insensitive=case_insensitive)
+        self._assert_write_owner_configured(canonical_repo, op)
+        return canonical_repo
 
     def _adapter_for_issue(self, issue_ref: str) -> GitHubForge | GitLabForge:
         repo, _ = parse_issue_ref(issue_ref)
@@ -271,6 +299,24 @@ class MultiRepoForge:
     ) -> list[dict[str, Any]]:
         return self.adapter_for_repo(repo).find_prs(
             repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state
+        )
+
+    def create_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        canonical_repo = self.assert_configured_write_repo(repo, "create_pr", case_insensitive=(os.name == "nt"))
+        return self._repo_adapters[canonical_repo].create_pr(
+            canonical_repo,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            title=title,
+            body=body,
         )
 
     def get_pr(

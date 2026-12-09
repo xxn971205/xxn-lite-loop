@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -993,6 +994,84 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
                 {i["issue"] for i in payload["issues"]},
                 {iss_active["ref"], iss_ended_gh["ref"], iss_ended_gl["ref"]},
             )
+
+    def test_multi_repo_create_pr_rejects_unknown_repo_and_unowned_subrepo_and_pr_hint_uses_brief(self) -> None:
+        gh_srv = MockGitHubServer(active_token="ghp_main_tok", active_login="alice")
+        gl_srv = _OfflineGitLabServer(host="gitlab.example.local", scheme="https", auth_user="bob")
+
+        def _combined_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd[0] == "gh":
+                return gh_srv(cmd, **kwargs)
+            if cmd[0] == "glab":
+                return gl_srv.runner(cmd, **kwargs)
+            return _proc(cmd, stderr=b"not a git repo", rc=128)
+
+        cfg = {
+            "forge": "github",
+            "owner": "alice",
+            "repos": ["Team/Main", "group/sub", "group/unowned"],
+            "repos_config": {
+                "group/sub": {"forge": "gitlab", "host": "gitlab.example.local", "owner": "bob"},
+                "group/unowned": {"forge": "gitlab", "host": "gitlab.example.local"},
+            },
+        }
+        env = {
+            "GH_TOKEN": "ghp_main_tok",
+            "GITLAB_HOST": "gitlab.example.local",
+            "GITLAB_TOKEN": "glpat-bob-tok",
+        }
+        router, resolved_owner = create_multi_repo_forge(
+            cfg, default_forge="github", runner=_combined_runner, base_env=env
+        )
+        self.assertEqual(resolved_owner, "alice")
+
+        # 1. Unknown repo MUST NOT fall back to _default_adapter
+        gh_calls_before = len(gh_srv.calls)
+        with self.assertRaises(ForgeAuthError):
+            router.create_pr(
+                "evil/unconfigured",
+                head_branch="loopwork/evil-1-3.1-r1",
+                base_branch="loop/evil-1-main",
+                title="Unknown repo",
+                body="Loop: Team/Main#1",
+            )
+        self.assertEqual(len(gh_srv.calls), gh_calls_before)
+
+        # 2. Cross-host sub-repo without explicit owner is blocked (B7)
+        gl_calls_before = len(gl_srv.calls)
+        with self.assertRaises(ForgeAuthError):
+            router.create_pr(
+                "group/unowned",
+                head_branch="loopwork/Team+Main-1-3.1-r1",
+                base_branch="loop/Team+Main-1-main",
+                title="Unowned subrepo",
+                body="Loop: Team/Main#1",
+            )
+        self.assertEqual(len(gl_srv.calls), gl_calls_before)
+
+        # 3. Configured sub-repo routes cleanly to GitLab adapter
+        sub_mr = router.create_pr(
+            "group/sub",
+            head_branch="loopwork/Team+Main-1-3.1-r1",
+            base_branch="loop/Team+Main-1-main",
+            title="Subrepo MR",
+            body="Loop: Team/Main#1",
+        )
+        self.assertEqual(sub_mr["repo"], "group/sub")
+        self.assertEqual(sub_mr["pr"], "group/sub!1")
+
+        # 4. Windows case-insensitive canonicalization normalizes back to configured casing
+        self.assertEqual(router.resolve_configured_repo("team/main", case_insensitive=True), "Team/Main")
+        with self.assertRaises(ForgeAuthError):
+            router.resolve_configured_repo("team/main", case_insensitive=False)
+
+        # 5. _extract_repo_hint_from_args derives main issue repo solely from --brief for `pr`
+        pr_args = loop_mod.build_parser().parse_args(
+            ["pr", "create", "--brief", "Team/Main#12:brief:3.1#1", "--title", "Deliver"]
+        )
+        self.assertEqual(ff_mod._extract_repo_hint_from_args(pr_args), "Team/Main")
+        pr_args_spoof = argparse.Namespace(cmd="pr", repo="evil/other", brief="Team/Main#12:brief:3.1#1")
+        self.assertEqual(ff_mod._extract_repo_hint_from_args(pr_args_spoof), "Team/Main")
 
 
 if __name__ == "__main__":

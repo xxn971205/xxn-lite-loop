@@ -11,6 +11,7 @@ from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, pr_identity,
+    validate_create_pr_args,
 )
 from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
@@ -153,6 +154,7 @@ def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         "conflict": conflict, "draft": bool(raw.get("draft")), "altered": False,
         "auto_merge": raw.get("auto_merge") is not None, "queued": False,
         "url": str(raw.get("html_url") or raw.get("url") or ""),
+        "body": "" if raw.get("body") is None else str(raw["body"]),
     }
 
 
@@ -604,6 +606,42 @@ class GitHubForge:
             if _pr_matches_filters(pr, head_branch=head_branch, base_branch=base_branch, state=state):
                 seen.setdefault(pr_identity(repo, pr["pr"]), pr)
         return list(seen.values())
+
+    def create_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        validate_repo_slug("github", repo)
+        validate_create_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
+        self._ensure_write_owner()
+        payload = {
+            "title": title.strip(),
+            "head": head_branch,
+            "base": base_branch,
+            "body": body,
+            "draft": False,
+        }
+        raw = self._client.write_json("POST", f"repos/{repo}/pulls", json_body=payload, required_keys=("number",))
+        assert raw is not None
+        _require_non_bool_int(raw, "number", "create_pr")
+        if not _is_same_repo_pr(raw, repo):
+            raise ForgeConflictError(f"GitHub create_pr 返回跨仓或 fork PR，拒绝接受（expected repo={repo!r}）")
+        pr = _normalize_pr(repo, raw)
+        if pr["head_branch"] != head_branch or pr["base_branch"] != base_branch:
+            raise ForgeConflictError(
+                f"GitHub create_pr 返回分支不符（got {pr['head_branch']!r}->{pr['base_branch']!r}, "
+                f"expected {head_branch!r}->{base_branch!r}）"
+            )
+        if pr["state"] != "open" or pr["draft"] is True:
+            raise ForgeConflictError(
+                f"GitHub create_pr 返回非预期状态（state={pr['state']!r}, draft={pr['draft']!r}）"
+            )
+        return pr
 
     def get_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,

@@ -520,6 +520,52 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         self.assertFalse(res_merged_close.closed)
         self.assertEqual(res_merged_close.status, "already_merged")
 
+    def test_contract_create_pr_and_body_preservation(self) -> None:
+        forge = self._forge()
+        repo = self.default_repo()
+        issue = self._create_loop_issue(forge, repo=repo)
+        issue_ref = issue["ref"]
+        base = "loop/team+api-1-main"
+        head_br = "loopwork/team+api-1-3.1-r1"
+        pr_body = f"交付说明\n\nLoop: {issue_ref}"
+
+        created = forge.create_pr(
+            repo,
+            head_branch=head_br,
+            base_branch=base,
+            title="阶段 3.1 交付",
+            body=pr_body,
+        )
+        self.assertEqual(created["repo"], repo)
+        self.assertTrue(bool(created["pr"]))
+        self.assertEqual(created["head_branch"], head_br)
+        self.assertEqual(created["base_branch"], base)
+        self.assertEqual(created["state"], "open")
+        self.assertFalse(created["draft"])
+        self.assertFalse(created["merged"])
+        self.assertEqual(created["body"], pr_body)
+
+        forge.refresh()
+        found = forge.find_prs(repo, head_branch=head_br, base_branch=base, state="open")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["pr"], created["pr"])
+        self.assertEqual(found[0]["body"], pr_body)
+
+        # Duplicate open PR on same (repo, head_branch, base_branch) raises ForgeConflictError
+        with self.assertRaises(ForgeConflictError):
+            forge.create_pr(repo, head_branch=head_br, base_branch=base, title="重复", body=pr_body)
+
+        # Local boundary rejections: non-loopwork head, non-loop base, auto-close keywords
+        for bad_kwargs in (
+            {"head_branch": "feature/bad", "base_branch": base, "title": "t", "body": pr_body},
+            {"head_branch": "loopwork/ok", "base_branch": "main", "title": "t", "body": pr_body},
+            {"head_branch": "loopwork/ok", "base_branch": base, "title": "Closes: #1", "body": pr_body},
+            {"head_branch": "loopwork/ok", "base_branch": base, "title": "t", "body": "Implements #1"},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    forge.create_pr(repo, **bad_kwargs)
+
 
 class ForgeMergeContractMixin(ForgeContractAdapter):
     """Shared contract suite covering merge_pr (all 11 MergeStatus values) and merged protection."""
