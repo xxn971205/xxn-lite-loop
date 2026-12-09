@@ -17,6 +17,8 @@ from .forge_factory import (
     _default_host_for,
     _normalize_host_key,
     _normalize_real_forge_kind,
+    _repo_config_map,
+    _repo_names,
     bind_repo_owners,
     configured_main_owner,
     infer_config_forge,
@@ -218,8 +220,17 @@ def _merge_loop_config(
     default_forge = (
         _normalize_real_forge_kind(top_forge, field_desc="config.forge")
         if top_forge not in ("", "auto")
-        else infer_config_forge(existing) or (origin_remote.forge if origin_remote else None) or "github"
+        else infer_config_forge(existing) or (origin_remote.forge if origin_remote else None)
     )
+    if default_forge is None:
+        repos_config = _repo_config_map(existing)
+        unbound = [
+            name for name in _repo_names(existing)
+            if name != repo and not repos_config.get(name, {}).get("forge")
+        ]
+        if unbound:
+            raise ValidationError(f"既有仓库平台未知，请先为既有仓库显式配置 forge（{', '.join(unbound)}）")
+        default_forge = forge
     origin_host, origin_scheme = origin_target_defaults(existing, default_forge, origin_remote)
     targets = resolve_repo_targets(
         existing, default_forge=default_forge, default_host=origin_host, default_scheme=origin_scheme,
@@ -415,8 +426,10 @@ def run_init(
     is_tty = sys.stdin.isatty() if interactive is None else interactive
     target_repo_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
     scan = None if env_only else scan_repo_context(target_repo_dir)
-    origin_url = scan["origin_url"] if scan else None
-    origin_remote = _parse_remote_url(origin_url) if origin_url else None
+    origin_remote = (
+        RemoteRepoInfo(forge=scan["forge"], host=scan["host"], scheme=scan["scheme"], repo=scan["repo"])
+        if scan and scan["repo"] else None
+    )
 
     repo_slug = (repo_override or (scan["repo"] if scan else None) or "").strip() or None
     will_write_repo = bool((not env_only) and repo_slug)

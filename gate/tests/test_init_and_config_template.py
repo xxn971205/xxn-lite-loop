@@ -215,6 +215,82 @@ class TestLoopInitWizard(unittest.TestCase):
                 self.assertEqual(config.read_text(encoding="utf-8"), old_json)
                 self.assertEqual(set(root.iterdir()), {config, repo})
 
+    def test_unknown_origin_forge_only_adopts_explicit_forge_for_current_repo(self) -> None:
+        auto = {"forge": "auto", "host": "code.example.test", "repos": ["team/main"]}
+        unknown_forge = "既有仓库平台未知，请先为既有仓库显式配置 forge"
+        bound_lib = {"forge": "github", "host": "corp.ghe.com"}
+        cases = (
+            (auto, "team/new", [], unknown_forge),
+            ({**auto, "repos_config": {"team/lib": {}}}, "team/main", [], unknown_forge),
+            (auto, "team/main", ["--host", "other.example.test"], "拒绝跨平台/跨主机覆盖"),
+            (auto, "team/main", [], None),
+            ({"host": "code.example.test", "repos": ["team/main"]}, "team/main", [], None),
+            ({"owner": "alice", "repos": ["team/main"]}, "team/main", [], None),
+            ({**auto, "repos_config": {"team/lib": bound_lib}}, "team/main", [], None),
+        )
+        for existing, slug, flags, error in cases:
+            with self.subTest(existing=existing, slug=slug, flags=flags), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                _init_git_repo(repo, remote_url=f"https://code.example.test/{slug}.git")
+                config = root / "config.json"
+                old_json = json.dumps(existing).encode("utf-8")
+                config.write_bytes(old_json)
+                env = {**os.environ, "XXN_LOOP_HOME": str(root / "loop-home"), "PYTHONUTF8": "1"}
+                cmd = [
+                    _resolve_loop_exe(), "--config", str(config), "init", "--forge", "gitlab",
+                    "--confirm", "--verify-cmd", "python -V", "--json", *flags,
+                ]
+                proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8")
+                if error:
+                    self.assertEqual(proc.returncode, 1, proc.stdout)
+                    self.assertIn(error, proc.stderr)
+                    self.assertEqual(config.read_bytes(), old_json)
+                    self.assertEqual(set(root.iterdir()), {config, repo})
+                    self.assertFalse((repo / ".xxn-loop").exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    targets = json.loads(config.read_bytes())["repos_config"]
+                    self.assertEqual((targets[slug]["forge"], targets[slug]["host"]), ("gitlab", "code.example.test"))
+                    if "team/lib" in existing.get("repos_config", {}):
+                        self.assertEqual(targets["team/lib"], {**bound_lib, "scheme": "https"})
+
+    def test_reonboarding_uses_origin_host_with_only_ssh_port_removed(self) -> None:
+        cases = (
+            ("ssh://git@gitlab.corp.test:2222", "gitlab.corp.test", "https", {"forge": "gitlab"}),
+            ("ssh://git@gitlab.corp.test:2222", "gitlab.corp.test", "https", {"forge": "auto"}),
+            ("ssh://git@gitlab.corp.test:2222", "gitlab.corp.test", "https", {"owner": "alice"}),
+            ("https://gitlab.corp.test:8443", "gitlab.corp.test:8443", "https", {"forge": "gitlab"}),
+            ("http://gitlab.corp.test:8080", "gitlab.corp.test:8080", "http", {"forge": "gitlab"}),
+        )
+        for origin, host, scheme, existing in cases:
+            with self.subTest(origin=origin, existing=existing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                _init_git_repo(repo, remote_url=f"{origin}/team/main.git")
+                config = root / "config.json"
+                old_json = json.dumps({**existing, "repos": ["team/main"]}).encode("utf-8")
+                config.write_bytes(old_json)
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(root / "loop-home")}):
+                    for dry_run in (True, False):
+                        rc, report = run_init(
+                            repo_dir=repo, config_path=config, config_explicit=True,
+                            dry_run=dry_run, confirm=not dry_run, interactive=False,
+                        )
+                        self.assertEqual(rc, 0, report)
+                        if dry_run:
+                            self.assertEqual(config.read_bytes(), old_json)
+                            self.assertEqual(set(root.iterdir()), {config, repo})
+                            result = report["planned_config"]
+                        else:
+                            result = json.loads(config.read_bytes())
+                        self.assertEqual(result["host"], host)
+                        target = result["repos_config"]["team/main"]
+                        self.assertEqual(
+                            (target["forge"], target["host"], target.get("scheme", "https")),
+                            ("gitlab", host, scheme),
+                        )
+
     def test_onboarding_preserves_all_existing_runtime_targets(self) -> None:
         cases = (
             (
