@@ -180,15 +180,16 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 "outbound_body": "排查 https://erp.acme-cloud.cn/v1 超时",
             }
             env_sha = compute_outbound_envelope_sha256(leak_item, [ref])
-            plan = {
-                "v": 1, "plan_id": "plan-url", "source_issues": [ref], "items": [leak_item],
-                "item_fingerprints": {"R-URL": compute_item_fingerprint(leak_item)},
-            }
+            plan = {"v": 1, "plan_id": "plan-url", "source_issues": [ref], "items": [leak_item]}
             approval = {
-                "v": 1, "plan_id": "plan-url", "approved_by": "user", "approved_at": "2026-12-09T00:00:00Z",
-                "decisions": [{
-                    "id": "R-URL", "approved": True, "fingerprint": compute_item_fingerprint(leak_item),
-                    "user_reviewed_redacted": True, "reviewed_redacted_sha256": env_sha,
+                "v": 1,
+                "plan_id": "plan-url",
+                "items": [{
+                    "id": "R-URL",
+                    "approved": True,
+                    "expected_item_sha256": compute_item_fingerprint("plan-url", leak_item, source_issues=[ref]),
+                    "user_reviewed_redacted": True,
+                    "reviewed_redacted_sha256": env_sha,
                 }],
             }
             with self.assertRaises(RedactionBlockedError):
