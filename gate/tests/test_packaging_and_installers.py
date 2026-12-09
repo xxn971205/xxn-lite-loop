@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -58,7 +59,8 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertIn(f"xxn_lite_loop/methods/{method}", names)
                 for tpl in ("bell.md", "brief.md", "design.md", "receipt.md", "ruling.md"):
                     self.assertIn(f"xxn_lite_loop/templates/{tpl}", names)
-                self.assertIn("xxn_lite_loop/skills/loop-help/SKILL.md", names)
+                self.assertIn("xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", names)
+                self.assertNotIn("xxn_lite_loop/skills/loop-help/SKILL.md", names)
                 self.assertIn("xxn_lite_loop/hooks/loop-guard.sh", names)
                 self.assertIn("xxn_lite_loop/hooks/loop-guard.ps1", names)
                 self.assertIn("xxn_lite_loop/schemas/status.v1.schema.json", names)
@@ -82,7 +84,7 @@ class TestWheelAndInstallers(unittest.TestCase):
         for text in (sh_text, ps_text):
             self.assertIn("uv tool install", text)
             self.assertIn("guard-command.mjs", text)
-            self.assertIn("loop-help", text)
+            self.assertIn("xxn-lite-loop-help", text)
             self.assertNotIn("node ", text)
             self.assertNotIn("python3 ", text)
 
@@ -142,10 +144,12 @@ class TestWheelAndInstallers(unittest.TestCase):
             )
             self.assertEqual(real.returncode, 0, real.stderr)
             self.assertIn("guard-command.mjs", real.stderr)
+            self.assertIn("下一步：在任意仓库目录运行 loop help 查看当前状态与推荐动作", real.stdout)
+            self.assertIn("体检：loop doctor --format text", real.stdout)
 
             for root in (fake_home / ".agents" / "skills", claude_dir / "skills"):
                 self.assertTrue((root / "xxn-lite-loop" / "SKILL.md").is_file())
-                self.assertTrue((root / "loop-help" / "SKILL.md").is_file())
+                self.assertTrue((root / "xxn-lite-loop-help" / "SKILL.md").is_file())
                 self.assertTrue((root / "architect" / "SKILL.md").is_file())
                 for sub in ("references", "scripts", "hooks"):
                     self.assertFalse((root / "xxn-lite-loop" / sub).exists(), f"Legacy {sub} not cleaned in {root}")
@@ -154,7 +158,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertTrue((REPO_ROOT / "pyproject.toml").is_file())
 
     @unittest.skipIf(os.name == "nt", "POSIX install.sh safety regressions run on macOS/Linux")
-    def test_install_sh_guards_other_git_checkouts_missing_flag_values_custom_loop_help_and_all_hook_paths(self) -> None:
+    def test_install_sh_guards_other_git_checkouts_missing_flag_values_custom_help_and_all_hook_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_home = root / "home"
@@ -166,7 +170,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             preserved = other_checkout / "scripts" / "preserved.mjs"
             preserved.write_text("// must survive\n", encoding="utf-8")
 
-            custom_help_dir = other_skills_root / "loop-help"
+            custom_help_dir = other_skills_root / "xxn-lite-loop-help"
             custom_help_dir.mkdir(parents=True)
             custom_note = custom_help_dir / "custom-user-note.md"
             custom_note.write_text("KEEP_ME\n", encoding="utf-8")
@@ -224,7 +228,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue(preserved.is_file(), "Other git checkout v2 file must NOT be deleted")
-            self.assertTrue(custom_note.is_file(), "Custom user file inside loop-help must survive upgrade")
+            self.assertTrue(custom_note.is_file(), "Custom user file inside xxn-lite-loop-help must survive upgrade")
             self.assertTrue((custom_help_dir / "SKILL.md").is_file())
             self.assertIn(str(gemini_hooks), res.stderr)
             self.assertIn(str(t3_hooks), res.stderr)
@@ -308,10 +312,12 @@ class TestWheelAndInstallers(unittest.TestCase):
             )
             self.assertEqual(real.returncode, 0, real.stderr)
             self.assertIn("guard-command.mjs", real.stderr)
+            self.assertIn("下一步：在任意仓库目录运行 loop help 查看当前状态与推荐动作", real.stdout)
+            self.assertIn("体检：loop doctor --format text", real.stdout)
 
             for root in (fake_home / ".agents" / "skills", claude_dir / "skills"):
                 self.assertTrue((root / "xxn-lite-loop" / "SKILL.md").is_file())
-                self.assertTrue((root / "loop-help" / "SKILL.md").is_file())
+                self.assertTrue((root / "xxn-lite-loop-help" / "SKILL.md").is_file())
                 self.assertTrue((root / "architect" / "SKILL.md").is_file())
                 for sub in ("references", "scripts", "hooks"):
                     self.assertFalse((root / "xxn-lite-loop" / sub).exists(), f"Legacy {sub} not cleaned in {root}")
@@ -326,7 +332,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             preserved = other_checkout / "scripts" / "preserved.mjs"
             preserved.write_text("// must survive\n", encoding="utf-8")
 
-            custom_help_dir = other_skills_root / "loop-help"
+            custom_help_dir = other_skills_root / "xxn-lite-loop-help"
             custom_help_dir.mkdir(parents=True)
             custom_note = custom_help_dir / "custom-user-note.md"
             custom_note.write_text("KEEP_ME\n", encoding="utf-8")
@@ -415,6 +421,296 @@ class TestWheelAndInstallers(unittest.TestCase):
         self.assertIn("blocked-python", ci_text)
         self.assertIn("install.sh", ci_text)
         self.assertIn("install.ps1", ci_text)
+
+    def test_legacy_loop_help_fixture_sha256_matches_installers(self) -> None:
+        fixture = REPO_ROOT / "gate" / "tests" / "fixtures" / "legacy_loop_help_v3_0_0_SKILL.md"
+        self.assertTrue(fixture.is_file(), f"Missing fixture: {fixture}")
+        expected_sha = hashlib.sha256(fixture.read_bytes().replace(b"\r", b"")).hexdigest()
+
+        sh_text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        ps_text = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+        m_sh = re.search(r'LEGACY_LOOP_HELP_SHA256="([0-9a-f]{64})"', sh_text)
+        m_ps = re.search(r'\$LegacyLoopHelpSha256\s*=\s*"([0-9a-f]{64})"', ps_text)
+        self.assertIsNotNone(m_sh, "install.sh missing LEGACY_LOOP_HELP_SHA256 constant")
+        self.assertIsNotNone(m_ps, "install.ps1 missing $LegacyLoopHelpSha256 constant")
+        assert m_sh is not None and m_ps is not None
+        self.assertEqual(m_sh.group(1), expected_sha)
+        self.assertEqual(m_ps.group(1), expected_sha)
+
+    def test_legacy_loop_help_name_only_appears_in_allowlisted_files(self) -> None:
+        allowlist = {
+            "src/xxn_lite_loop/skills_catalog.py",
+            "install.sh",
+            "install.ps1",
+            ".github/workflows/ci.yml",
+            "gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md",
+            "gate/tests/test_packaging_and_installers.py",
+            "gate/tests/test_skills_catalog_and_methods.py",
+            "gate/tests/test_loop_help.py",
+        }
+        proc = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if proc.returncode == 0:
+            rel_paths = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        else:
+            skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", "build"}
+            rel_paths = [
+                p.relative_to(REPO_ROOT).as_posix()
+                for p in REPO_ROOT.rglob("*")
+                if p.is_file() and not (skip_dirs & set(p.relative_to(REPO_ROOT).parts))
+            ]
+
+        pat = re.compile(r"(?<![A-Za-z0-9-])loop-help\b")
+        unexpected: list[str] = []
+        for rel in rel_paths:
+            if rel in allowlist:
+                continue
+            fpath = REPO_ROOT / rel
+            if not fpath.is_file():
+                continue
+            try:
+                text = fpath.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            if pat.search(text):
+                unexpected.append(rel)
+        self.assertEqual(unexpected, [], f"Standalone legacy 'loop-help' leaked outside allowlist: {unexpected}")
+
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh legacy migration test runs on macOS/Linux")
+    def test_install_sh_legacy_loop_help_migration_safety(self) -> None:
+        fixture_bytes = (REPO_ROOT / "gate" / "tests" / "fixtures" / "legacy_loop_help_v3_0_0_SKILL.md").read_bytes()
+        crlf_bytes = fixture_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            agents_legacy = fake_home / ".agents" / "skills" / "loop-help"
+            claude_legacy = fake_home / ".claude" / "skills" / "loop-help"
+            agents_legacy.mkdir(parents=True)
+            claude_legacy.mkdir(parents=True)
+            (agents_legacy / "SKILL.md").write_bytes(fixture_bytes)
+            (claude_legacy / "SKILL.md").write_bytes(crlf_bytes)
+
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+            }
+
+            # 1. Dry-run reports planned cleanup and performs zero writes/deletes.
+            dry = subprocess.run(
+                ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install", "--dry-run"],
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("[dry-run] 将清理旧名托管技能目录", dry.stdout)
+            self.assertTrue((agents_legacy / "SKILL.md").is_file())
+            self.assertTrue((claude_legacy / "SKILL.md").is_file())
+            self.assertFalse((fake_home / ".agents" / "skills" / "xxn-lite-loop-help").exists())
+
+            # 2. Real run cleans both LF and CRLF managed v3.0.0 dirs and installs xxn-lite-loop-help.
+            real = subprocess.run(
+                ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install"],
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(real.returncode, 0, real.stderr)
+            self.assertFalse(agents_legacy.exists())
+            self.assertFalse(claude_legacy.exists())
+            self.assertTrue((fake_home / ".agents" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
+            self.assertTrue((fake_home / ".claude" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
+
+            # 3. Non-managed cases must all be preserved with WARNING on stderr.
+            cases: list[tuple[str, Path, Path]] = []
+            t_extra = root / "target-extra"
+            (t_extra / "loop-help").mkdir(parents=True)
+            (t_extra / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            extra_note = t_extra / "loop-help" / "note.md"
+            extra_note.write_text("keep\n", encoding="utf-8")
+            cases.append(("extra-file", t_extra, extra_note))
+
+            t_dot = root / "target-dotfile"
+            (t_dot / "loop-help").mkdir(parents=True)
+            (t_dot / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            dot_note = t_dot / "loop-help" / ".user-dot"
+            dot_note.write_text("keep\n", encoding="utf-8")
+            cases.append(("dotfile", t_dot, dot_note))
+
+            t_sym = root / "target-symlink"
+            t_sym.mkdir()
+            sym_target = root / "external-help-dir"
+            sym_target.mkdir()
+            sym_target_skill = sym_target / "SKILL.md"
+            sym_target_skill.write_bytes(fixture_bytes)
+            (t_sym / "loop-help").symlink_to(sym_target, target_is_directory=True)
+            cases.append(("symlink", t_sym, sym_target_skill))
+
+            t_dangling = root / "target-dangling"
+            t_dangling.mkdir()
+            (t_dangling / "loop-help").symlink_to(root / "does-not-exist", target_is_directory=True)
+            cases.append(("dangling-symlink", t_dangling, t_dangling / "loop-help"))
+
+            t_sym_skill = root / "target-symlink-skill"
+            (t_sym_skill / "loop-help").mkdir(parents=True)
+            ext_skill = root / "ext-skill.md"
+            ext_skill.write_bytes(fixture_bytes)
+            (t_sym_skill / "loop-help" / "SKILL.md").symlink_to(ext_skill)
+            cases.append(("symlink-skill-file", t_sym_skill, t_sym_skill / "loop-help" / "SKILL.md"))
+
+            t_git = root / "target-git"
+            (t_git / "loop-help" / ".git").mkdir(parents=True)
+            git_skill = t_git / "loop-help" / "SKILL.md"
+            git_skill.write_bytes(fixture_bytes)
+            cases.append(("git-checkout", t_git, git_skill))
+
+            t_mod = root / "target-modified"
+            (t_mod / "loop-help").mkdir(parents=True)
+            mod_skill = t_mod / "loop-help" / "SKILL.md"
+            mod_skill.write_text("# user edited\n", encoding="utf-8")
+            cases.append(("modified-skill", t_mod, mod_skill))
+
+            for label, target_dir, must_survive in cases:
+                with self.subTest(case=label):
+                    res = subprocess.run(
+                        ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install", "--target", str(target_dir)],
+                        cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn("WARNING:", res.stderr, f"{label} missing WARNING")
+                    self.assertTrue((target_dir / "xxn-lite-loop-help" / "SKILL.md").is_file())
+                    self.assertTrue(
+                        must_survive.exists() or must_survive.is_symlink(),
+                        f"{label} must preserve {must_survive}",
+                    )
+                    self.assertTrue(
+                        (target_dir / "loop-help").exists() or (target_dir / "loop-help").is_symlink(),
+                        f"{label} must preserve legacy loop-help entry",
+                    )
+
+            # 4. Fail-safe when no SHA-256 CLI tool exists on PATH: preserve managed dir with WARNING.
+            t_nohash = root / "target-nohash"
+            (t_nohash / "loop-help").mkdir(parents=True)
+            (t_nohash / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            min_bin = root / "min-bin"
+            min_bin.mkdir()
+            for tool in ("bash", "mkdir", "cp", "rm", "basename", "dirname", "grep", "tr", "awk"):
+                found = shutil.which(tool)
+                if found:
+                    (min_bin / tool).symlink_to(found)
+            env_nohash = {**env, "PATH": str(min_bin)}
+            res_nh = subprocess.run(
+                [str(min_bin / "bash"), str(REPO_ROOT / "install.sh"), "--skip-tool-install", "--target", str(t_nohash)],
+                cwd=str(REPO_ROOT), env=env_nohash, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(res_nh.returncode, 0, res_nh.stderr)
+            self.assertIn("WARNING:", res_nh.stderr)
+            self.assertTrue((t_nohash / "loop-help" / "SKILL.md").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows install.ps1 legacy migration test runs on Windows")
+    def test_install_ps1_legacy_loop_help_migration_safety(self) -> None:
+        shell_exe = shutil.which("pwsh") or shutil.which("powershell")
+        if shell_exe is None:
+            self.skipTest("PowerShell not available")
+
+        fixture_bytes = (REPO_ROOT / "gate" / "tests" / "fixtures" / "legacy_loop_help_v3_0_0_SKILL.md").read_bytes()
+        crlf_bytes = fixture_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        install_cmd = [shell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(REPO_ROOT / "install.ps1")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            agents_legacy = fake_home / ".agents" / "skills" / "loop-help"
+            claude_legacy = fake_home / ".claude" / "skills" / "loop-help"
+            agents_legacy.mkdir(parents=True)
+            claude_legacy.mkdir(parents=True)
+            (agents_legacy / "SKILL.md").write_bytes(fixture_bytes)
+            (claude_legacy / "SKILL.md").write_bytes(crlf_bytes)
+
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+            }
+
+            dry = subprocess.run(
+                [*install_cmd, "-SkipToolInstall", "-DryRun"],
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("[dry-run] 将清理旧名托管技能目录", dry.stdout)
+            self.assertTrue((agents_legacy / "SKILL.md").is_file())
+            self.assertTrue((claude_legacy / "SKILL.md").is_file())
+
+            real = subprocess.run(
+                [*install_cmd, "-SkipToolInstall"],
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(real.returncode, 0, real.stderr)
+            self.assertFalse(agents_legacy.exists())
+            self.assertFalse(claude_legacy.exists())
+            self.assertTrue((fake_home / ".agents" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
+            self.assertTrue((fake_home / ".claude" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
+
+            cases: list[tuple[str, Path, Path]] = []
+            t_extra = root / "target-extra"
+            (t_extra / "loop-help").mkdir(parents=True)
+            (t_extra / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            extra_note = t_extra / "loop-help" / "note.md"
+            extra_note.write_text("keep\n", encoding="utf-8")
+            cases.append(("extra-file", t_extra, extra_note))
+
+            t_hidden = root / "target-hidden"
+            (t_hidden / "loop-help").mkdir(parents=True)
+            (t_hidden / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
+            hidden_note = t_hidden / "loop-help" / ".user-hidden"
+            hidden_note.write_text("keep\n", encoding="utf-8")
+            subprocess.run(["attrib", "+H", str(hidden_note)], check=True, capture_output=True)
+            cases.append(("hidden-file", t_hidden, hidden_note))
+
+            t_junc = root / "target-junction"
+            t_junc.mkdir()
+            junc_target = root / "external-help-dir"
+            junc_target.mkdir()
+            junc_target_skill = junc_target / "SKILL.md"
+            junc_target_skill.write_bytes(fixture_bytes)
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(t_junc / "loop-help"), str(junc_target)],
+                capture_output=True, text=True, check=False,
+            )
+            if mk.returncode == 0:
+                cases.append(("junction", t_junc, junc_target_skill))
+
+            t_git = root / "target-git"
+            (t_git / "loop-help" / ".git").mkdir(parents=True)
+            git_skill = t_git / "loop-help" / "SKILL.md"
+            git_skill.write_bytes(fixture_bytes)
+            cases.append(("git-checkout", t_git, git_skill))
+
+            t_mod = root / "target-modified"
+            (t_mod / "loop-help").mkdir(parents=True)
+            mod_skill = t_mod / "loop-help" / "SKILL.md"
+            mod_skill.write_text("# user edited\n", encoding="utf-8")
+            cases.append(("modified-skill", t_mod, mod_skill))
+
+            for label, target_dir, must_survive in cases:
+                with self.subTest(case=label):
+                    res = subprocess.run(
+                        [*install_cmd, "-SkipToolInstall", "-Target", str(target_dir)],
+                        cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn("WARNING:", res.stderr, f"{label} missing WARNING")
+                    self.assertTrue((target_dir / "xxn-lite-loop-help" / "SKILL.md").is_file())
+                    self.assertTrue(must_survive.exists(), f"{label} must preserve {must_survive}")
+                    self.assertTrue((target_dir / "loop-help").exists(), f"{label} must preserve legacy loop-help")
 
 
 if __name__ == "__main__":

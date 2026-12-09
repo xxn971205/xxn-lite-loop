@@ -48,4 +48,4 @@ All 21 bundled skills have been adapted under the same MIT license terms to remo
 
 ## Loop-Native Skills Attribution
 
-- `loop-help` (bundled separately as an original `xxn-lite-loop` read-only guide skill) acknowledges inspiration from the read-only guide concept of `poteto-help` in `pstack`.
+- `xxn-lite-loop-help` (bundled separately as an original `xxn-lite-loop` read-only guide skill) acknowledges inspiration from the read-only guide concept of `poteto-help` in `pstack`.
