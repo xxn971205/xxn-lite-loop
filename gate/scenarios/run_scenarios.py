@@ -92,6 +92,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ5-FOLLOW-2",
         "REQ5-FOLLOW-3",
         "REQ5-FOLLOW-4",
+        "REQ5-FOLLOW-5",
         "REQ7-HELP-1",
         "REQ7-RETRO-1",
         "REQ7-RETRO-2",

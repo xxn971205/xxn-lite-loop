@@ -279,7 +279,15 @@ def evaluate_loop_follow_cli(rest: Sequence[str], role: str | None) -> tuple[boo
                 "仅跟进会话或搭档会话允许经受控通道发送群回复",
             )
         return True, "放行", ""
-    return False, f"禁止执行未知的 loop follow 子命令 {subarg!r}", "仅允许 cursor / check-reply / send / poll"
+    if subarg == "fetch-media":
+        if role not in {"跟进", "搭档"}:
+            return (
+                False,
+                f"{role or '未识别角色'}会话禁止执行 loop follow fetch-media",
+                "仅跟进会话或搭档会话允许经受控通道拉取群图片资源",
+            )
+        return True, "放行", ""
+    return False, f"禁止执行未知的 loop follow 子命令 {subarg!r}", "仅允许 cursor / check-reply / send / poll / fetch-media"
 
 
 def check_forbidden_follow_transport_env(

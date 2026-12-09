@@ -23,6 +23,7 @@ from typing import Any
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .follow_lark import FOLLOW_LARK_READ_CMD_ENV, cmd_follow_poll
+from .follow_media import cmd_follow_fetch_media
 from .follow_reply import (
     SCENARIO_FALLBACK_PHRASES,
     VALID_REPLY_SCENARIOS,
@@ -62,6 +63,7 @@ __all__ = [
     "VALID_REPLY_SCENARIOS",
     "check_follow_reply",
     "cmd_follow",
+    "cmd_follow_fetch_media",
     "cmd_follow_poll",
     "cmd_follow_send",
     "compute_follow_cursor_state",
@@ -649,7 +651,7 @@ def resolve_follow_brief_context(
 
 
 # ---------------------------------------------------------------------------
-# CLI entrypoint (`loop follow cursor` / `check-reply` / `send` / `poll`)
+# CLI entrypoint (`loop follow cursor` / `check-reply` / `send` / `poll` / `fetch-media`)
 # ---------------------------------------------------------------------------
 
 def _resolve_fallback_dir_for_cmd(write_log: Any, forge: Any) -> Path | None:
@@ -667,7 +669,7 @@ def cmd_follow(
     transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
     read_transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> int:
-    """5.6 `loop follow` CLI handler (`cursor`, `check-reply`, `send`, `poll`)."""
+    """5.6 `loop follow` CLI handler (`cursor`, `check-reply`, `send`, `poll`, `fetch-media`)."""
     action = getattr(args, "follow_action", None)
     issue_ref = str(getattr(args, "issue", "") or "").strip()
     if not issue_ref:
@@ -716,6 +718,19 @@ def cmd_follow(
             fold_issue_fn=fold_issue_fn,
             compute_cursor_state_fn=compute_follow_cursor_state,
             save_poll_cursor_fn=save_follow_poll_cursor,
+            write_log=write_log,
+            read_transport_fn=read_transport_fn,
+        )
+
+    if action == "fetch-media":
+        return cmd_follow_fetch_media(
+            args,
+            forge,
+            config,
+            issue=issue,
+            canonical_ref=canonical_ref,
+            file_lock_fn=file_lock_fn,
+            fold_issue_fn=fold_issue_fn,
             write_log=write_log,
             read_transport_fn=read_transport_fn,
         )

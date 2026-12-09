@@ -59,11 +59,15 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
             ("posix", "lark-cli api GET /open-apis/im/v1/chats -d '{}'"),
             ("posix", "lark-cli api GET /open-apis/im/v1/chats --body '{}'"),
             ("posix", "lark-cli im +messages-list --chat-id c1 -o /tmp/out.json"),
+            ("posix", "lark-cli im +messages-list --chat-id c1 --output /tmp/out.json"),
             ("posix", "lark-cli im +messages-list --chat-id c1 --output=/tmp/out.json"),
+            ("posix", "lark-cli im +messages-list --chat-id c1 --out /tmp/out.json"),
             ("posix", "lark-cli im +messages-list --chat-id c1 --output-file /tmp/out.json"),
+            ("posix", "lark-cli im +messages-list --chat-id c1 --download"),
             ("posix", "lark-cli im +chat-messages-list --chat-id c1 --download-resources"),
             ("posix", "lark-cli im +chat-messages-list --chat-id c1 --download-resources=true"),
             ("posix", "lark-cli im +messages-resources-download --message-id m1 --file-key f1"),
+            ("posix", "lark-cli im +messages-resources-download --as bot --message-id om_1 --file-key img_1 --type image --output payload.bin --format json"),
             ("posix", "lark-cli im +messages-edit --message-id m1 --text hi"),
             ("posix", "lark-cli im +feed-shortcut-create --chat-ids c1"),
             ("posix", "lark-cli im +flag-create --message-id m1"),
@@ -221,6 +225,21 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
                     self.assertEqual(rc_dl, 2, f"role={role} expected rc=2 on --download-resources, got {rc_dl}: {data_dl}")
                     self.assertFalse(data_dl["allowed"])
 
+                    rc_res, data_res, _ = _run_guard(
+                        rdir,
+                        "lark-cli im +messages-resources-download --as bot --message-id om_1 --file-key img_1 --type image --output payload.bin",
+                    )
+                    self.assertEqual(rc_res, 2, f"role={role} expected rc=2 on +messages-resources-download, got {rc_res}: {data_res}")
+                    self.assertFalse(data_res["allowed"])
+
+                    rc_fm, data_fm, _ = _run_guard(
+                        rdir,
+                        "loop follow fetch-media --issue o/r#1 --message-id om_1 --file-key img_1 --json",
+                    )
+                    expected_fm_rc = 0 if role in {"跟进", "搭档"} else 2
+                    self.assertEqual(rc_fm, expected_fm_rc, f"role={role} expected rc={expected_fm_rc} on fetch-media, got {rc_fm}: {data_fm}")
+                    self.assertEqual(data_fm["allowed"], role in {"跟进", "搭档"})
+
             # B3: Process wrappers inside Loop home blocked with rc=2; readonly under wrapper allowed
             follow_dir = role_dirs["跟进"]
             for wrap_cmd in (
@@ -250,6 +269,8 @@ class TestGuardLarkCliMatrix(unittest.TestCase):
                 ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "env XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow poll --issue o/r#1 --json"),
                 ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "env XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh python -m xxn_lite_loop follow poll --issue o/r#1 --json"),
                 ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "export XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh && loop follow poll --issue o/r#1 --json"),
+                ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow fetch-media --issue o/r#1 --message-id om_1 --file-key img_1 --json"),
+                ("XXN_LOOP_FOLLOW_LARK_READ_CMD", "env XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow fetch-media --issue o/r#1 --message-id om_1 --file-key img_1 --json"),
             ):
                 with self.subTest(env_override_block=env_cmd):
                     rc_eb, data_eb, _ = _run_guard(follow_dir, env_cmd)

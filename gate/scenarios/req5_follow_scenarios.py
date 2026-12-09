@@ -1,4 +1,4 @@
-"""5.6 Follow-session black-box scenarios (`REQ5-FOLLOW-1` through `REQ5-FOLLOW-4`):
+"""5.6 Follow-session black-box scenarios (`REQ5-FOLLOW-1` through `REQ5-FOLLOW-5`):
 - REQ5-FOLLOW-1: `(issue, group)` cursor isolation, multi-high-priority same-page `msg_id` dedup without
   advancing page-tail cursor, summary tail cursor advance, pure-chatter zero-Git-write local poll cache,
   and follow brief header `group`/`cursor` injection.
@@ -9,6 +9,8 @@
   five-nos read-only allow vs mutation/DB-write block in follow workdir, and zero-personal-config execution.
 - REQ5-FOLLOW-4: Configurable interval propagation, pure-CLI 0-Token `follow poll`, and send upgrades
   (`tech-sync`, `--markdown` SSRF guard, `<at user_id="ou_xxx">`, `--reply-to` same-group vs cross-group check).
+- REQ5-FOLLOW-5: Controlled read-only image fetch (`loop follow fetch-media`), idempotent cache hit,
+  cross-group/non-image/oversize/symlink rejection, and real `loop guard` high-risk matrix.
 """
 
 from __future__ import annotations
@@ -676,6 +678,116 @@ def scenario_req5_follow_4_interval_poll_and_send_upgrades(h: Harness) -> None:
     assert g_blk.returncode == 2, (g_blk.returncode, g_blk.stdout, g_blk.stderr)
 
 
+def scenario_req5_follow_5_controlled_fetch_media_and_guard_matrix(h: Harness) -> None:
+    """REQ5-FOLLOW-5: 受控看图成功与幂等缓存命中、跨群/非图/超大小/符号链接拒绝与真实 loop guard 矩阵"""
+    iss, b_fol = _open_follow_session(h, "REQ5-FOLLOW-5-受控看图", "排查截图群")
+    (h.loop_home / "group-aliases.yaml").write_text("aliases:\n  排查截图群: oc_media_01\n", encoding="utf-8")
+
+    dl_counter = h.dir / "media_dl_count.txt"
+    dl_counter.write_text("0", encoding="utf-8")
+    media_stub = h.dir / "lark_media_stub.py"
+    media_stub.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "op = req.get('operation')\n"
+        "mid = req.get('message_id')\n"
+        "fk = req.get('file_key')\n"
+        "if op == 'get_message':\n"
+        "    if mid == 'om_foreign_1':\n"
+        "        item = {'message_id': mid, 'chat_id': 'oc_other_99', 'deleted': False, 'msg_type': 'image', 'body': {'content': json.dumps({'image_key': 'img_png_1'})}}\n"
+        "    elif mid == 'om_svg_1':\n"
+        "        item = {'message_id': mid, 'chat_id': 'oc_media_01', 'deleted': False, 'msg_type': 'image', 'body': {'content': json.dumps({'image_key': 'img_svg_1'})}}\n"
+        "    else:\n"
+        "        post_body = {'zh_cn': {'title': '截图', 'content': [[{'tag': 'img', 'image_key': 'img_png_1'}]]}}\n"
+        "        item = {'message_id': mid, 'chat_id': 'oc_media_01', 'deleted': False, 'msg_type': 'post', 'body': {'content': json.dumps(post_body)}}\n"
+        "    print(json.dumps({'data': {'items': [item]}}))\n"
+        "elif op == 'download_resource':\n"
+        f"    cnt_path = Path({str(dl_counter)!r})\n"
+        "    cnt_path.write_text(str(int(cnt_path.read_text(encoding='utf-8')) + 1), encoding='utf-8')\n"
+        "    out_p = Path(req['output_path'])\n"
+        "    if fk == 'img_svg_1':\n"
+        "        out_p.write_bytes(b'<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>')\n"
+        "    else:\n"
+        "        out_p.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + b'\\x00\\x00\\x00\\rIHDR' + b'\\x00' * 24)\n"
+        "    print(json.dumps({'ok': True, 'data': {'saved_path': req['output']}}))\n",
+        encoding="utf-8",
+    )
+    stub_env = {"XXN_LOOP_FOLLOW_LARK_READ_CMD": f'"{sys.executable}" "{media_stub}"'}
+
+    # 1) Controlled fetch-media succeeds (post embedded PNG) with zero Git comments
+    pre_comments = len(h.issue_data(iss)["comments"])
+    p_ok = h.cli(
+        "follow", "fetch-media", "--issue", iss, "--message-id", "om_post_img", "--file-key", "img_png_1", "--json",
+        cwd_role=b_fol["workdir"], env_extra=stub_env,
+    )
+    res1 = json.loads(p_ok.stdout)
+    assert res1["ok"] is True and res1["ext"] == "png" and res1["mime_type"] == "image/png" and res1["cached"] is False, res1
+    assert Path(res1["cache_path"]).is_file()
+    assert dl_counter.read_text(encoding="utf-8").strip() == "1"
+    assert len(h.issue_data(iss)["comments"]) == pre_comments
+
+    # 2) Second call hits idempotent cache (cached=True, zero additional downloads)
+    p_hit = h.cli(
+        "follow", "fetch-media", "--issue", iss, "--message-id", "om_post_img", "--file-key", "img_png_1", "--json",
+        cwd_role=b_fol["workdir"], env_extra=stub_env,
+    )
+    res2 = json.loads(p_hit.stdout)
+    assert res2["cached"] is True and res2["cache_path"] == res1["cache_path"] and res2["sha256"] == res1["sha256"], res2
+    assert dl_counter.read_text(encoding="utf-8").strip() == "1"
+
+    # 3) Oversize (--max-bytes), cross-group, and non-image SVG rejected rc=1 with zero staging residue
+    p_big = h.cli(
+        "follow", "fetch-media", "--issue", iss, "--message-id", "om_post_img", "--file-key", "img_png_1",
+        "--max-bytes", "8", "--json", cwd_role=b_fol["workdir"], env_extra=stub_env, expect_ok=False,
+    )
+    assert p_big.returncode == 1
+
+    p_cross = h.cli(
+        "follow", "fetch-media", "--issue", iss, "--message-id", "om_foreign_1", "--file-key", "img_png_1", "--json",
+        cwd_role=b_fol["workdir"], env_extra=stub_env, expect_ok=False,
+    )
+    assert p_cross.returncode == 1 and "不一致" in p_cross.stderr
+
+    p_svg = h.cli(
+        "follow", "fetch-media", "--issue", iss, "--message-id", "om_svg_1", "--file-key", "img_svg_1", "--json",
+        cwd_role=b_fol["workdir"], env_extra=stub_env, expect_ok=False,
+    )
+    assert p_svg.returncode == 1 and "魔数" in p_svg.stderr
+    staging_root = h.loop_home / "cache" / "follow-media" / ".staging"
+    assert not staging_root.exists() or list(staging_root.iterdir()) == []
+
+    # 4) Symlink ancestor cache check (skip only if OS refuses symlink creation)
+    sym_dir = h.dir / "evil_sym_target"
+    sym_dir.mkdir()
+    sym_home = h.dir / "sym-loop-home"
+    try:
+        os.symlink(sym_dir, sym_home)
+        can_sym = True
+    except OSError:
+        can_sym = False
+    if can_sym:
+        p_sym = h.cli(
+            "follow", "fetch-media", "--issue", iss, "--message-id", "om_post_img", "--file-key", "img_png_1", "--json",
+            real_cwd=h.outside_dir, env_extra={**stub_env, "XXN_LOOP_HOME": str(sym_home)}, expect_ok=False,
+        )
+        assert p_sym.returncode == 1 and "符号链接" in p_sym.stderr
+
+    # 5) Real `loop guard` matrix: fetch-media allowed for 跟进/搭档, blocked rc=2 for 阶段;
+    #    direct lark-cli download / --output / env override blocked rc=2 for 跟进!
+    stage_wd = h.loop_home / "work" / f"{REPO.replace('/', '+')}-1" / "3.1#1" / REPO.replace("/", "+")
+    stage_wd.mkdir(parents=True, exist_ok=True)
+    assert h.guard(f"loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1 --json", cwd_role=b_fol["workdir"]).returncode == 0
+    assert h.guard(f"loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1 --json", cwd_role=ROLE_PARTNER).returncode == 0
+    assert h.guard(f"loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1 --json", real_cwd=stage_wd).returncode == 2
+    for blk_cmd in (
+        "lark-cli im +messages-resources-download --as bot --message-id om_1 --file-key img_1 --type image --output payload.bin",
+        "lark-cli im +chat-messages-list --chat-id oc_1 --output /tmp/out.json",
+        f"XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1",
+    ):
+        assert h.guard(blk_cmd, cwd_role=b_fol["workdir"]).returncode == 2, blk_cmd
+
+
 REQ5_FOLLOW_SCENARIOS: list[tuple[str, str, Any]] = [
     (
         "REQ5-FOLLOW-1",
@@ -696,5 +808,10 @@ REQ5_FOLLOW_SCENARIOS: list[tuple[str, str, Any]] = [
         "REQ5-FOLLOW-4",
         "REQ5-FOLLOW-4: 可配抓取间隔透传、0-Token 增量预筛 poll、tech-sync/--markdown/@人/绑定群核验引用回复",
         scenario_req5_follow_4_interval_poll_and_send_upgrades,
+    ),
+    (
+        "REQ5-FOLLOW-5",
+        "REQ5-FOLLOW-5: 受控看图 fetch-media、幂等缓存命中、跨群/非图/超大小/符号链接拒绝与真实 loop guard 矩阵",
+        scenario_req5_follow_5_controlled_fetch_media_and_guard_matrix,
     ),
 ]
