@@ -2,6 +2,21 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/) 规范记录 `xxn-lite-loop` 各正式版本的主要变化，版本号遵循语义化版本（SemVer）。
 
+## [3.2.1] - 2026-12-10
+
+### 新增
+- 交付与修复会话受控开 PR 入口 `loop pr create` 与 `Forge.create_pr`：支持 `--brief`、`--title`、`--body` / `--body-file` 与 `--json`，由台账与简报唯一推导目标仓、源分支（`loopwork/*`）与基线分支（`loop/*`），不提供草稿 PR 参数。
+- 在需求级锁内执行全窗口 Stage A 前置校验（校验角色与合并单元、当前有效尝试、无硬链接或符号链接的安全 `--body-file` 读取上限 256 KiB，以及专供开 PR 的 `PR_AUTO_CLOSE_RE` 自动关单关键词拦截）；创建前按状态与归属核验执行幂等复用，并处理并发 409/422 或发送后响应不明的回读收敛与三段提交退出码（未写 `rc=1`、可重试 `rc=3`、发后不明 `rc=4` 且保留恢复参数）；同步覆盖 GitHub（含合并队列 `mergeQueueEntry` 状态回读）与 GitLab（兼容 14.x `diff_refs` 暂缺回读）。
+- 纯标准库守门协议适配模块 `guard_hook.py` 与多协议挂钩支持：`loop-guard.sh`、`loop-guard.ps1` 与 `loop guard` 新增宿主中立参数 `--protocol auto|cli|exit-code|decision-json` 与环境变量 `XXN_LOOP_GUARD_PROTOCOL`，`loop guard --print-hook-paths` 同步输出 `protocols` 列表；协议形态已由测试锁定，真实宿主待实测。
+
+### 变更
+- 同步 `methods/delivery.md`、`methods/fix.md`、简报渲染、`SKILL.md`、`README.md` 与 `docs/try-it.md` 中的受控开 PR 与守门协议指引，以及防老化清单与双平台洁净舱 CI 断言；全量同步版本号与锁定文件至 `3.2.1`。
+
+### 修复与安全
+- 消除守门脚本与 `loop guard` 在缺失 `loop`、参数或 JSON 解析失败及内部异常路径上返回 `rc=1` 导致静默放行的问题：包装器先定协议再解析其余参数，`exit-code` 协议下放行保持空标准输出、拦截与 fail-closed 统一返回 `rc=2`；`decision-json` 协议下 `loop guard` 返回单行 `{"decision":"allow"|"deny",...}` 决策 JSON（含解析失败与内部异常的 `LOOP GUARD FAIL-CLOSED` 拒绝原因），包装器收齐并校验子进程输出，在缺失 `loop`、子进程异常退出、超时或输出不合规时丢弃异常输出并返回固定纯 ASCII 兜底拒绝 JSON，同时写详因至标准错误；正式 Hook 模式禁止回退外部目录放行。
+- 为守门调用增加双层超时预算与子进程回收（默认 `XXN_LOOP_GUARD_TIMEOUT_SECONDS=8`，Python 侧设更短内部截止时间，超时按当前协议 fail-closed 拒绝），按载荷结构区分非命令工具放行与命令别名冲突拒绝，并仅在缺失有效当前工作目录时才将 `workspacePaths` 作为范围线索，防止工作目录冲突越界。守门定位为防止日常协作会话跑偏，而非隔离恶意对手，核心写权限闸门位于 `loop pr create` Stage A。
+- 禁止多仓 `MultiRepoForge.create_pr` 对未知仓回落默认适配器；守门仅对交付合并子阶段与修复角色放行 `loop pr create`（`unit_id` 缺失即拒），各角色下继续以 `rc=2` 拦截裸 `gh pr create` / `glab mr create`。
+
 ## [3.2.0] - 2026-12-09
 
 ### 新增

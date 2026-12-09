@@ -1,4 +1,4 @@
-# 上手指南：Day-0 / Day-1 / Day-N (v3.2.0)
+# 上手指南：Day-0 / Day-1 / Day-N (v3.2.1)
 
 本指南按实际使用阶段分为三部分：Day-0 本机安装与初始化、Day-1 仓库首次接入与多仓绑定、Day-N 日常推进与只读向导。全程支持零个人配置开箱使用。
 
@@ -23,7 +23,7 @@ loop-install
 - **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-3.2.0-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-3.2.1-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -31,13 +31,13 @@ loop-install
 - **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：进入已获取的源码目录后运行离线脚本。若处于完全离线且 `uv` 缓存不含构建依赖 `hatchling` 的环境，必须额外传入 `--wheel <本地.whl路径>`（Windows 为 `-Wheel <本地.whl路径>`），或提前预备包含 `hatchling` 的 `uv` 缓存：
 
 ```bash
-# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-3.2.0-py3-none-any.whl）
+# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-3.2.1-py3-none-any.whl）
 bash install.sh --dry-run
 bash install.sh
 ```
 
 ```powershell
-# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-3.2.0-py3-none-any.whl）
+# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-3.2.1-py3-none-any.whl）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```

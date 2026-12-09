@@ -162,11 +162,16 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
 
         entries = update_check.load_bundled_changelog()
         versions = [e.version for e in entries]
+        self.assertIn("3.2.1", versions)
         self.assertIn("3.2.0", versions)
         self.assertIn("3.1.0", versions)
         self.assertIn("3.0.0", versions)
-        self.assertEqual(versions[0], "3.2.0")
+        self.assertEqual(versions[0], "3.2.1")
         self.assertEqual(entries[0].source, "bundled_changelog")
+        ranged_321 = update_check.filter_releases_range(entries, from_version="3.2.0", to_version="3.2.1")
+        self.assertEqual([e.version for e in ranged_321], ["3.2.1"])
+        self.assertIn("loop pr create", ranged_321[0].summary_md)
+        self.assertIn("--protocol", ranged_321[0].summary_md)
         ranged_320 = update_check.filter_releases_range(entries, from_version="3.1.0", to_version="3.2.0")
         self.assertEqual([e.version for e in ranged_320], ["3.2.0"])
         self.assertIn("loop-install", ranged_320[0].summary_md)

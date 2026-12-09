@@ -59,7 +59,7 @@ jobs:
       - name: Install uv-managed Python
         run: uv python install
 
-      - name: Build 3.2.0 wheel
+      - name: Build 3.2.1 wheel
         run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"
 
       - name: Stage cleanroom bundle outside source tree (POSIX)
@@ -70,7 +70,7 @@ jobs:
           STAGE="${RUNNER_TEMP}/cleanroom-bundle"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/src/xxn_lite_loop"
-          cp "${RUNNER_TEMP}"/dist-wheel/xxn_lite_loop-3.2.0-*.whl "$STAGE/"
+          cp "${RUNNER_TEMP}"/dist-wheel/xxn_lite_loop-3.2.1-*.whl "$STAGE/"
           cp install.sh SKILL.md README.md "$STAGE/"
           cp gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md "$STAGE/"
           cp -R src/xxn_lite_loop/skills "$STAGE/src/xxn_lite_loop/skills"
@@ -83,7 +83,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "src\xxn_lite_loop") | Out-Null
-          Copy-Item (Join-Path $env:RUNNER_TEMP "dist-wheel\xxn_lite_loop-3.2.0-*.whl") $stage
+          Copy-Item (Join-Path $env:RUNNER_TEMP "dist-wheel\xxn_lite_loop-3.2.1-*.whl") $stage
           Copy-Item install.ps1, SKILL.md, README.md $stage
           Copy-Item "gate\tests\fixtures\legacy_loop_help_v3_0_0_SKILL.md" $stage
           Copy-Item -Recurse "src\xxn_lite_loop\skills" (Join-Path $stage "src\xxn_lite_loop\skills")
@@ -101,7 +101,7 @@ jobs:
           TOOL_BIN="${CLEAN_ROOT}/uv-bin"
           DEMO_REPO="${CLEAN_ROOT}/demo-repo"
           BUNDLE="${RUNNER_TEMP}/cleanroom-bundle"
-          WHEEL_PATH="$(ls "${BUNDLE}"/xxn_lite_loop-3.2.0-*.whl)"
+          WHEEL_PATH="$(ls "${BUNDLE}"/xxn_lite_loop-3.2.1-*.whl)"
 
           rm -rf "$CLEAN_ROOT"
           mkdir -p "$BLOCK_BIN" "$FAKE_HOME/.claude" "$DEMO_REPO"
@@ -141,8 +141,8 @@ jobs:
 
           # Zero-clone wheel install + loop-install verification outside source tree
           uv tool install --force --reinstall "$WHEEL_PATH"
-          loop --version | grep -Fq "3.2.0"
-          loop-install --version | grep -Fq "3.2.0"
+          loop --version | grep -Fq "3.2.1"
+          loop-install --version | grep -Fq "3.2.1"
 
           ZERO_CLONE_SKILLS="${CLEAN_ROOT}/zero-clone-skills"
           for sub in references scripts hooks; do
@@ -160,7 +160,7 @@ jobs:
 
           INSTALL_OUT="$(loop-install --target "$ZERO_CLONE_SKILLS" --with-helper-skills --json)"
           printf '%s\n' "$INSTALL_OUT" | grep -Fq '"ok": true'
-          printf '%s\n' "$INSTALL_OUT" | grep -Fq '"version": "3.2.0"'
+          printf '%s\n' "$INSTALL_OUT" | grep -Fq '"version": "3.2.1"'
           test -f "${ZERO_CLONE_SKILLS}/xxn-lite-loop/SKILL.md"
           test -f "${ZERO_CLONE_SKILLS}/xxn-lite-loop/README.md"
           test -f "${ZERO_CLONE_SKILLS}/xxn-lite-loop-help/SKILL.md"
@@ -173,7 +173,7 @@ jobs:
           CLOG_OUT="$(loop-install --changelog --offline --json)"
           printf '%s\n' "$CLOG_OUT" | grep -Fq '"ok": true'
           printf '%s\n' "$CLOG_OUT" | grep -Fq '"source": "bundled_changelog"'
-          printf '%s\n' "$CLOG_OUT" | grep -Fq '"version": "3.2.0"'
+          printf '%s\n' "$CLOG_OUT" | grep -Fq '"version": "3.2.1"'
 
           CHECK_OUT="$(XXN_LOOP_NO_UPDATE_CHECK=1 XXN_LOOP_SKILL_ROOTS="$ZERO_CLONE_SKILLS" loop-install --check --json 2> "${CLEAN_ROOT}/check.err")"
           printf '%s\n' "$CHECK_OUT" | grep -Fq '"ok": true'
@@ -192,7 +192,7 @@ jobs:
           loop-install --target "$DRIFT_SKILLS" --json | grep -Fq '"ok": true'
           FIXED_HELP="$(XXN_LOOP_SKILL_ROOTS="$DRIFT_SKILLS" loop help --json)"
           printf '%s\n' "$FIXED_HELP" | grep -Fq '"status": "ok"'
-          printf '%s\n' "$FIXED_HELP" | grep -Fq '"installed_version": "3.2.0"'
+          printf '%s\n' "$FIXED_HELP" | grep -Fq '"installed_version": "3.2.1"'
 
           UPG_OUT="$(loop-install --upgrade --dry-run --source "$WHEEL_PATH" --target "$ZERO_CLONE_SKILLS" --json)"
           printf '%s\n' "$UPG_OUT" | grep -Fq '"ok": true'
@@ -249,7 +249,7 @@ jobs:
           $toolBin = Join-Path $cleanRoot "uv-bin"
           $demoRepo = Join-Path $cleanRoot "demo-repo"
           $bundle = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
-          $wheelPath = (Get-ChildItem -Path $bundle -Filter "xxn_lite_loop-3.2.0-*.whl" | Select-Object -First 1).FullName
+          $wheelPath = (Get-ChildItem -Path $bundle -Filter "xxn_lite_loop-3.2.1-*.whl" | Select-Object -First 1).FullName
 
           if (Test-Path $cleanRoot) { Remove-Item -Recurse -Force $cleanRoot }
           New-Item -ItemType Directory -Force -Path $blockBin, (Join-Path $fakeHome ".claude"), $demoRepo | Out-Null
@@ -288,8 +288,8 @@ jobs:
           # Zero-clone wheel install + loop-install verification outside source tree
           & uv tool install --force --reinstall $wheelPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $loopVer = (& loop --version | Out-String); if ($LASTEXITCODE -ne 0 -or -not $loopVer.Contains("3.2.0")) { throw "loop --version failed: $loopVer" }
-          $instVer = (& loop-install --version | Out-String); if ($LASTEXITCODE -ne 0 -or -not $instVer.Contains("3.2.0")) { throw "loop-install --version failed: $instVer" }
+          $loopVer = (& loop --version | Out-String); if ($LASTEXITCODE -ne 0 -or -not $loopVer.Contains("3.2.1")) { throw "loop --version failed: $loopVer" }
+          $instVer = (& loop-install --version | Out-String); if ($LASTEXITCODE -ne 0 -or -not $instVer.Contains("3.2.1")) { throw "loop-install --version failed: $instVer" }
 
           $zeroCloneSkills = Join-Path $cleanRoot "zero-clone-skills"
           foreach ($sub in @("references", "scripts", "hooks")) {
@@ -307,7 +307,7 @@ jobs:
           if (-not (Test-Path (Join-Path $zeroCloneSkills "loop-help\SKILL.md"))) { throw "loop-install --dry-run unexpectedly removed loop-help" }
 
           $instOut = (& loop-install --target $zeroCloneSkills --with-helper-skills --json | Out-String)
-          if ($LASTEXITCODE -ne 0 -or -not $instOut.Contains('"ok": true') -or -not $instOut.Contains('"version": "3.2.0"')) { throw "loop-install failed: $instOut" }
+          if ($LASTEXITCODE -ne 0 -or -not $instOut.Contains('"ok": true') -or -not $instOut.Contains('"version": "3.2.1"')) { throw "loop-install failed: $instOut" }
           if (-not (Test-Path (Join-Path $zeroCloneSkills "xxn-lite-loop\SKILL.md"))) { throw "loop-install missing SKILL.md" }
           if (-not (Test-Path (Join-Path $zeroCloneSkills "xxn-lite-loop\README.md"))) { throw "loop-install missing README.md" }
           if (-not (Test-Path (Join-Path $zeroCloneSkills "xxn-lite-loop-help\SKILL.md"))) { throw "loop-install missing xxn-lite-loop-help" }
@@ -318,7 +318,7 @@ jobs:
           }
 
           $clogOut = (& loop-install --changelog --offline --json | Out-String)
-          if ($LASTEXITCODE -ne 0 -or -not $clogOut.Contains('"ok": true') -or -not $clogOut.Contains('"source": "bundled_changelog"') -or -not $clogOut.Contains('"version": "3.2.0"')) { throw "loop-install --changelog --offline failed: $clogOut" }
+          if ($LASTEXITCODE -ne 0 -or -not $clogOut.Contains('"ok": true') -or -not $clogOut.Contains('"source": "bundled_changelog"') -or -not $clogOut.Contains('"version": "3.2.1"')) { throw "loop-install --changelog --offline failed: $clogOut" }
 
           $checkErrFile = Join-Path $cleanRoot "check.err"
           $env:XXN_LOOP_NO_UPDATE_CHECK = "1"
@@ -340,7 +340,7 @@ jobs:
             $syncOut = (& loop-install --target $driftSkills --json | Out-String)
             if ($LASTEXITCODE -ne 0 -or -not $syncOut.Contains('"ok": true')) { throw "drift sync via loop-install failed: $syncOut" }
             $fixedHelp = (& loop help --json | Out-String)
-            if ($LASTEXITCODE -ne 0 -or -not $fixedHelp.Contains('"status": "ok"') -or -not $fixedHelp.Contains('"installed_version": "3.2.0"')) { throw "post-sync drift check failed: $fixedHelp" }
+            if ($LASTEXITCODE -ne 0 -or -not $fixedHelp.Contains('"status": "ok"') -or -not $fixedHelp.Contains('"installed_version": "3.2.1"')) { throw "post-sync drift check failed: $fixedHelp" }
           } finally {
             Remove-Item Env:XXN_LOOP_NO_UPDATE_CHECK -ErrorAction SilentlyContinue
             Remove-Item Env:XXN_LOOP_SKILL_ROOTS -ErrorAction SilentlyContinue
