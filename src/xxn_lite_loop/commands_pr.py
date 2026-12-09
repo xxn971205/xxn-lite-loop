@@ -445,10 +445,18 @@ def _emit_pr_result(result: Mapping[str, Any], *, as_json: bool) -> None:
         )
 
 
-def _format_pr_recovery_cmd(fq_brief: str, title: str, *, body_file: str | None = None) -> str:
+def _format_pr_recovery_cmd(
+    fq_brief: str,
+    title: str,
+    *,
+    body: str | None = None,
+    body_file: str | None = None,
+) -> str:
     parts = ["loop", "pr", "create", "--brief", fq_brief, "--title", title]
-    if body_file:
+    if body_file is not None:
         parts.extend(["--body-file", body_file])
+    elif body is not None:
+        parts.extend(["--body", body])
     return " ".join(shlex.quote(p) for p in parts)
 
 
@@ -632,7 +640,12 @@ def cmd_pr_create(
             raise ValidationError(str(exc)) from exc
 
         fq_brief = format_fq_key(issue_ref, bkey)
-        recovery_cmd = _format_pr_recovery_cmd(fq_brief, clean_title, body_file=raw_body_file)
+        recovery_cmd = _format_pr_recovery_cmd(
+            fq_brief,
+            clean_title,
+            body=raw_body_arg,
+            body_file=raw_body_file,
+        )
 
         # Stage A pre-create idempotency lookup (C3: any anomaly BEFORE create request -> rc=1)
         existing = forge.find_prs(target_repo, head_branch=head_branch, base_branch=base_branch, state="open")

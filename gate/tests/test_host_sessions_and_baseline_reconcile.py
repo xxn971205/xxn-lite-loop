@@ -1436,6 +1436,8 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
                 payload = [pr_obj]
             elif endpoint == f"repos/{REPO}/pulls/801" and method == "GET":
                 payload = pr_obj
+            elif endpoint == "graphql" and method == "POST":
+                payload = {"data": {"repository": {"pr_801": {"number": 801, "mergeQueueEntry": None}}}}
             elif endpoint == f"repos/{REPO}/pulls/801/merge" and method == "PUT":
                 state["merged"] = True
                 payload = {"merged": True, "sha": merge_sha}
@@ -1543,6 +1545,11 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             f"repos/{REPO}/pulls/801": (
                 200,
                 {**_pr801_payload(), "base": {"ref": "loop/org+app-81-main", "sha": anchor_sha, "repo": {"full_name": REPO}}},
+                {},
+            ),
+            "graphql": (
+                200,
+                {"data": {"repository": {"pr_801": {"number": 801, "mergeQueueEntry": None}}}},
                 {},
             ),
         }

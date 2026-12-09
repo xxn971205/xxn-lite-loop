@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -29,9 +31,18 @@ from xxn_lite_loop.forge import (  # noqa: E402
     PR_AUTO_CLOSE_RE,
     find_pr_auto_close_match,
 )
+from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.schema import AUTO_CLOSE_RE, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore, file_lock as _orig_file_lock, issue_lock_path  # noqa: E402
+
+if __package__:
+    from .test_forge_github import MockGitHubServer
+else:
+    _TESTS_DIR = str(Path(__file__).resolve().parent)
+    if _TESTS_DIR not in sys.path:
+        sys.path.insert(0, _TESTS_DIR)
+    from test_forge_github import MockGitHubServer
 
 HOOK_SH = SRC_DIR / "xxn_lite_loop" / "hooks" / "loop-guard.sh"
 
@@ -448,6 +459,139 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
         self.assertEqual(rc3, 3, err3)
 
         # 5. sent=False pre-send network failure -> rc=3 without extra reread
+
+    def test_rc4_recovery_command_preserves_inline_body_argument(self) -> None:
+        """Regression: Stage B rc=4 recovery command must preserve `--body` so rerunning it keeps the PR summary."""
+        issue_ref, fq_brief, work_dir, head_br, base_br = self._seed_issue_with_unit(unit_id="3.1", session="阶段")
+        inline_body = "Notes required for the reviewer"
+
+        def _race_conflict_draft(path: str) -> FakeForge:
+            live = FakeForge(path)
+
+            def _race_create(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                del args, kwargs
+                live.add_repo_pr(
+                    "team/api",
+                    pr_id="team/api#95",
+                    head="d" * 40,
+                    head_branch=head_br,
+                    base_branch=base_br,
+                    state="open",
+                    draft=True,
+                    body=f"Loop: {issue_ref}",
+                )
+                raise ForgeConflictError("409 concurrent draft PR")
+
+            live.create_pr = _race_create  # type: ignore[method-assign]
+            return live
+
+        rc4, out4, err4 = self._run_cli(
+            ["pr", "create", "--brief", fq_brief, "--title", "Recover body", "--body", inline_body, "--json"],
+            cwd=work_dir,
+            forge_factory=_race_conflict_draft,
+        )
+        self.assertEqual(rc4, 4, err4)
+        payload4 = json.loads(out4)
+        recovery_text = payload4["recovery"]
+        m_cmd = re.search(r"`(loop pr create [^`]+)`", recovery_text)
+        self.assertIsNotNone(m_cmd, f"expected recovery command in {recovery_text!r}")
+        assert m_cmd is not None
+        recovery_argv = shlex.split(m_cmd.group(1))
+        self.assertEqual(recovery_argv[:3], ["loop", "pr", "create"])
+        self.assertIn("--body", recovery_argv)
+        self.assertIn(inline_body, recovery_argv)
+
+        # Close the offending draft PR, then run the emitted recovery command verbatim
+        FakeForge(self.store_path).close_pr(issue_ref, "3.1#1", repo="team/api", pr_id="team/api#95", reason="cleanup")
+        rc_rec, out_rec, err_rec = self._run_cli([*recovery_argv[1:], "--json"], cwd=work_dir)
+        self.assertEqual(rc_rec, 0, err_rec)
+        rec_payload = json.loads(out_rec)
+        self.assertEqual(rec_payload["status"], "新创建")
+        new_pr = FakeForge(self.store_path).find_prs("team/api", pr_id=rec_payload["pr"])[0]
+        self.assertIn(inline_body, new_pr["body"])
+        self.assertIn(f"Loop: {issue_ref}", new_pr["body"])
+
+    def test_github_adapter_queued_pr_rejected_in_stage_a_and_stage_b(self) -> None:
+        """Regression: GitHubForge must detect merge-queue PRs (even when REST auto_merge=None) so Stage A returns rc=1."""
+        server = MockGitHubServer(active_token="ghp_alice_queued_test", active_login="alice")
+        gh_forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+
+        iss = gh_forge.create_issue("team/api", "Queued GH PR Test", "## 目标\n测试 GitHub 合并队列拦截\n", "alice", labels=["loop"])
+        issue_ref = iss["ref"]
+        base_br = default_baseline_branch(iss)
+        head_br = default_work_branch(iss, "3.1", 1)
+        assert head_br is not None
+        work_dir = self.home / "work" / "team+api-1" / "3.1#1" / "team+api"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        brief_rec = {
+            "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度",
+            "stage": "3.1", "attempt": 1, "refs": [], "title": "Queued GH PR Test·3.1",
+            "session": "阶段", "workdir": str(work_dir), "done_when": ["C1"],
+            "branch": head_br, "repo": "team/api",
+        }
+        gh_forge.add_comment(issue_ref, render_record_comment("Queued GH PR Test", brief_rec, "简报正文"), author="alice")
+        fq_brief = f"{issue_ref}:brief:3.1#1"
+
+        # Seed a queued GitHub PR with REST auto_merge=None (GraphQL mergeQueueEntry.state=QUEUED)
+        server.seed_pr(
+            "team/api",
+            number=65880,
+            head="e" * 40,
+            head_branch=head_br,
+            base_branch=base_br,
+            state="open",
+            auto_merge=False,
+            queued=True,
+            body=f"Loop: {issue_ref}",
+        )
+
+        # Stage A: must reject queued GitHub PR with rc=1 and ZERO POST /pulls
+        server.calls.clear()
+        rc1, _, err1 = self._run_cli(
+            ["pr", "create", "--brief", fq_brief, "--title", "Should reject queued"],
+            cwd=work_dir,
+            forge_factory=lambda _: gh_forge,
+        )
+        self.assertEqual(rc1, 1, f"expected Stage A rc=1 for queued GitHub PR, got rc={rc1} err={err1}")
+        self.assertIn("合并队列", err1)
+        post_pulls = [c for c in server.calls if c.get("method") == "POST" and c.get("endpoint") == "repos/team/api/pulls"]
+        self.assertEqual(post_pulls, [], "Stage A rejection must issue zero POST /pulls")
+
+        # Stage B: if PR was absent during Stage A and a queued PR appears concurrently on 422 reread -> rc=4
+        server.prs["team/api"].clear()
+        server.pr_queued.clear()
+
+        orig_create_pr = gh_forge.create_pr
+
+        def _race_queued_create(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            del args, kwargs
+            server.seed_pr(
+                "team/api",
+                number=65881,
+                head="f" * 40,
+                head_branch=head_br,
+                base_branch=base_br,
+                state="open",
+                auto_merge=False,
+                queued=True,
+                body=f"Loop: {issue_ref}",
+            )
+            raise ForgeConflictError("422 concurrent queued PR")
+
+        gh_forge.create_pr = _race_queued_create  # type: ignore[method-assign]
+        try:
+            rc4, out4, err4 = self._run_cli(
+                ["pr", "create", "--brief", fq_brief, "--title", "Race queued", "--body", "Keep this note", "--json"],
+                cwd=work_dir,
+                forge_factory=lambda _: gh_forge,
+            )
+        finally:
+            gh_forge.create_pr = orig_create_pr  # type: ignore[method-assign]
+        self.assertEqual(rc4, 4, err4)
+        payload4 = json.loads(out4)
+        self.assertEqual(payload4["pr"], "team/api#65881")
+        self.assertIn("--body", payload4["recovery"])
+        self.assertIn("Keep this note", payload4["recovery"])
         _, fq_brief5, work_dir5, _, _ = self._seed_issue_with_unit(unit_id="3.1", session="阶段")
         FakeForge(self.store_path).inject_fault("create_pr", error="network", sent=False, persist_before_raise=False)
         rc3_pre, _, err3_pre = self._run_cli(
