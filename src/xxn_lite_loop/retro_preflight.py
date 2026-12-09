@@ -25,13 +25,13 @@ from .paths import (
     classify_loop_workdir,
     is_path_within_session_root,
 )
+from .retro_domains import forge_private_hosts
 from .retro_redact import (
     RedactConfig,
     RedactionBlockedError,
     _canonical_fs_path,
     _is_subpath,
     _patched_env,
-    collect_forge_hosts,
     extract_sensitive_terms,
     load_redact_yaml_union,
     parse_redact_yaml_text,
@@ -724,5 +724,5 @@ def _load_loop_vocab_for_sources(
         extra_configs=extra_redact_configs,
     )
     return extract_sensitive_terms(
-        folded_issues, config=config, redact_cfg=redact_union, extra_hosts=collect_forge_hosts(forge)
+        folded_issues, config=config, redact_cfg=redact_union, extra_hosts=forge_private_hosts(forge)
     )

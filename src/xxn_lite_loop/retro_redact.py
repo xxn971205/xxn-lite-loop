@@ -21,28 +21,27 @@ from .paths import (
 )
 from .paths import active_loop_home
 from .retro_domains import (
-    build_domain_map as _build_domain_map,
-    collect_forge_hosts,
-    find_url_hosts as _find_url_hosts,
-    is_private_or_internal_domain as _is_private_or_internal_domain,
-    iter_domain_spans as _iter_domain_spans,
-    iter_internal_domain_matches as _iter_internal_domain_matches,
-    normalize_domain_host as _normalize_domain_host,
-    redact_domains_in_text as _redact_domains_in_text,
-    scan_private_domains as _scan_private_domains,
+    domain_spellings, iter_internal_host_spans, normalize_host, private_host, replace_internal_hosts, scan_source_hosts,
 )
 from .schema import ValidationError, parse_yaml_document
 
-ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset({"v", "terms", "regex", "domains", "people", "replacements"})
+ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset(
+    {"v", "terms", "regex", "domains", "people", "replacements"}
+)
 ALLOWED_DRAFT_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt", ".json"})
 
-_GENERIC_TITLE_STOPWORDS: frozenset[str] = frozenset({
-    "需求", "修复", "优化", "功能", "新增", "支持", "问题", "测试", "改造", "重构",
-    "升级", "处理", "实现", "模块", "接口", "页面", "脚本", "配置", "文档", "校验",
-    "fix", "feat", "add", "update", "test", "bug", "issue", "pr", "mr", "api", "app", "web",
-})
+_GENERIC_TITLE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "需求", "修复", "优化", "功能", "新增", "支持", "问题", "测试", "改造", "重构",
+        "升级", "处理", "实现", "模块", "接口", "页面", "脚本", "配置", "文档", "校验",
+        "fix", "feat", "add", "update", "test", "bug", "issue", "pr", "mr", "api", "app", "web",
+    }
+)
+
 # High-risk builtin secret / path / network patterns
-_PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
 _CREDENTIAL_RE = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"glpat-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9\-_]{16,}|AKIA[0-9A-Z]{16}|"
@@ -50,7 +49,7 @@ _CREDENTIAL_RE = re.compile(
     r"(?:password|passwd|secret|api_key|apikey|access_token|private_token)\s*[:=]\s*['\"]?[^\s'\",;]{6,}['\"]?)",
     re.IGNORECASE,
 )
-_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]++@(?:[A-Za-z0-9\-]++\.)++[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9])")
 _LOCAL_ABS_PATH_RE = re.compile(
     r"(?:/Users/[A-Za-z0-9._\-]+(?:/[^\s`\"'<>|()]+)*|"
     r"/home/[A-Za-z0-9._\-]+(?:/[^\s`\"'<>|()]+)*|"
@@ -394,9 +393,9 @@ def extract_sensitive_terms(
         if isinstance(raw, str) and (val := raw.strip()):
             target.append(val)
 
-    def _add_private_host(raw_host: Any) -> None:
-        if isinstance(raw_host, str) and (cleaned := _normalize_domain_host(raw_host)) and _is_private_or_internal_domain(cleaned):
-            domains.append(cleaned)
+    def _add_private_host(raw: Any) -> None:
+        if host := private_host(raw):
+            domains.append(host)
 
     for eh in extra_hosts:
         _add_private_host(eh)
@@ -421,26 +420,27 @@ def extract_sensitive_terms(
             for r in folded.intake.get("repos") or []:
                 _add_repo_slug(r)
             _add_nonempty(people, folded.intake.get("owner"))
+
         _add_nonempty(people, folded.owner)
         _add_nonempty(people, iss.get("assignee"))
         if isinstance(iss.get("assignees"), list):
             for a in iss["assignees"]:
                 _add_nonempty(people, a)
 
-        # Include authors and URL/internal domains from ALL non-voided issue comments
+        # Include authors and hosts from ALL non-voided issue comments (including ordinary human comments)
         for c in iss.get("comments") or []:
             if isinstance(c, Mapping) and c.get("id") not in folded.voided_comment_ids:
                 _add_nonempty(people, c.get("author"))
                 if isinstance(c.get("body"), str):
-                    domains.extend(_scan_private_domains(c["body"]))
+                    domains.extend(scan_source_hosts(c["body"]))
         if isinstance(iss.get("body"), str):
-            domains.extend(_scan_private_domains(iss["body"]))
+            domains.extend(scan_source_hosts(iss["body"]))
 
         raw_title = str(iss.get("title") or "").strip()
         if raw_title:
             if _is_valid_term(raw_title, min_ascii_len=3):
                 titles.append(raw_title)
-            domains.extend(_scan_private_domains(raw_title))
+            domains.extend(scan_source_hosts(raw_title))
             for tok in _TITLE_SPLIT_RE.split(raw_title):
                 if _is_valid_term(tok, min_ascii_len=3):
                     titles.append(tok)
@@ -451,12 +451,15 @@ def extract_sensitive_terms(
             _add_nonempty(groups, f_rec.get("group"))
         for body_text in folded.comment_body_by_key.values():
             if isinstance(body_text, str):
-                domains.extend(_scan_private_domains(body_text))
+                domains.extend(scan_source_hosts(body_text))
 
     explicit_people: list[str] = []
     if redact_cfg is not None:
         extra_terms.extend(redact_cfg.terms)
-        domains.extend(redact_cfg.domains)
+        for raw_dom in redact_cfg.domains:
+            domains.append(raw_dom)
+            if norm := normalize_host(raw_dom):
+                domains.append(norm)
         explicit_people.extend(redact_cfg.people)
 
     auto_people = [x.strip() for x in people if isinstance(x, str) and x.strip()]
@@ -466,7 +469,7 @@ def extract_sensitive_terms(
         "title": tuple(dict.fromkeys(x for x in titles if x)),
         "group": tuple(dict.fromkeys(x for x in groups if x)),
         "person": tuple(dict.fromkeys([*auto_people, *(x for x in explicit_people if x)])),
-        "domain": tuple(dict.fromkeys(x for x in domains if x)),
+        "domain": tuple(dict.fromkeys(sp for d in domains if d for sp in domain_spellings(d))),
         "custom": tuple(dict.fromkeys(x for x in extra_terms if x)),
     }
     return SensitiveVocabulary(
@@ -477,11 +480,17 @@ def extract_sensitive_terms(
     )
 
 
-def _term_pattern(term: str) -> re.Pattern[str]:
+_SUBDOMAIN_PREFIX = r"(?:(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_-]++\.)+)?"
+
+
+def _term_pattern(term: str, *, domain: bool = False) -> re.Pattern[str]:
     escaped = re.escape(term)
+    prefix = _SUBDOMAIN_PREFIX if domain else ""
+    # Pure ASCII word-like terms use ASCII word boundaries so English words are not split mid-word,
+    # while still matching adjacent Chinese characters, slashes, dots, or punctuation.
     if term.isascii() and term[0].isalnum() and term[-1].isalnum():
-        return re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
-    return re.compile(escaped, re.IGNORECASE if term.isascii() else 0)
+        return re.compile(rf"{prefix}(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return re.compile(rf"{prefix}{escaped}", re.IGNORECASE if term.isascii() else 0)
 
 
 def _vocab_dedup_key(term: str) -> str:
@@ -489,9 +498,17 @@ def _vocab_dedup_key(term: str) -> str:
     return term.lower() if term.isascii() else term
 
 
-def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, str]]:
-    """Return deterministic `(term, category, replacement)` sorted by length descending, then lexicographically."""
-    cat_labels = {"repo": "仓名", "org": "组织", "domain": "域名", "group": "群名", "person": "人员", "title": "业务词", "custom": "敏感词"}
+def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, str, bool]]:
+    """Return deterministic `(term, category, replacement, is_domain)` sorted by length descending, then lexicographically."""
+    cat_labels = {
+        "repo": "仓名",
+        "org": "组织",
+        "domain": "域名",
+        "group": "群名",
+        "person": "人员",
+        "title": "业务词",
+        "custom": "敏感词",
+    }
     seen_keys: set[str] = set()
     raw_entries: list[tuple[str, str]] = []
     domain_keys = {_vocab_dedup_key(term) for term in vocab.terms_by_category.get("domain", ())}
@@ -499,7 +516,7 @@ def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, s
         dk = _vocab_dedup_key(k)
         if dk not in seen_keys:
             seen_keys.add(dk)
-            raw_entries.append((k, "domain" if dk in domain_keys else "custom"))
+            raw_entries.append((k, "custom"))
     for cat in ("repo", "domain", "org", "group", "person", "title", "custom"):
         for term in vocab.terms_by_category.get(cat, ()):
             dk = _vocab_dedup_key(term)
@@ -509,14 +526,14 @@ def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, s
     raw_entries.sort(key=lambda item: (-len(item[0]), item[0].lower(), item[0], item[1]))
 
     counters: dict[str, int] = {}
-    out: list[tuple[str, str, str]] = []
+    out: list[tuple[str, str, str, bool]] = []
     for term, cat in raw_entries:
         if term in vocab.replacements:
             repl = vocab.replacements[term]
         else:
             counters[cat] = counters.get(cat, 0) + 1
             repl = f"[已脱敏-{cat_labels.get(cat, cat)}-{counters[cat]}]"
-        out.append((term, cat, repl))
+        out.append((term, cat, repl, cat == "domain" or _vocab_dedup_key(term) in domain_keys))
     return out
 
 
@@ -556,20 +573,17 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
     _sub_pattern(_FENCED_BACKTICK_RE, _next_block, "code_block")
     _sub_pattern(_FENCED_TILDE_RE, _next_block, "code_block")
 
-    # Stage 3: Domain/URL redaction, vocabulary terms and custom regexes
-    domain_repl_map, literals = _build_domain_map(_ordered_vocab_entries(vocab), use_replacement=True)
-
-    def _record_domain(orig: str, repl: str) -> None:
-        nonlocal total_count
-        total_count += 1
-        audit.append({"category": "domain", "original": orig, "replacement": repl})
-
-    result = _redact_domains_in_text(result, domain_repl_map, _record_domain)
-    for term, cat, repl in literals:
-        _sub_pattern(_term_pattern(term), repl, cat)
+    # Stage 3: Vocabulary terms (longest-first deterministic) & custom regexes
+    for term, cat, repl, is_domain in _ordered_vocab_entries(vocab):
+        _sub_pattern(_term_pattern(term, domain=is_domain), repl, cat)
 
     for idx, (_pat_str, comp) in enumerate(vocab.custom_regexes, start=1):
         _sub_pattern(comp, f"[已脱敏正则-{idx}]", "custom_regex")
+
+    # Stage 4: Generic internal-suffix domains fallback
+    result, internal_hits = replace_internal_hosts(result, "[已脱敏内网域名]")
+    total_count += len(internal_hits)
+    audit.extend({"category": "internal_domain", "original": orig, "replacement": "[已脱敏内网域名]"} for orig in internal_hits)
 
     digest = hashlib.sha256(result.encode("utf-8")).hexdigest()
     return RedactionResult(
@@ -623,22 +637,12 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         for m in pat.finditer(text):
             _add(rule, f"命中未脱敏高危信息（{rule}）", line=_line_of(m.start()))
             break
-    url_hosts = _find_url_hosts(text)
-    if first_internal := next(_iter_internal_domain_matches(text, url_hosts), None):
+    if first_internal := next(iter_internal_host_spans(text), None):
         _add("internal_domain", "命中未脱敏高危信息（internal_domain）", line=_line_of(first_internal[0]))
 
-    # 2. Domain/URL check, vocabulary terms and custom regex residuals
-    domain_check_map, literals = _build_domain_map(_ordered_vocab_entries(vocab), use_replacement=False)
-    seen_domains: set[str] = set()
-    line, prev_offset = 1, 0
-    for offset, _end, term in _iter_domain_spans(text, domain_check_map, url_hosts):
-        if term not in seen_domains:
-            seen_domains.add(term)
-            line += text.count("\n", prev_offset, offset)
-            prev_offset = offset
-            _add("vocab_domain", f"残余敏感词（类别=domain，词长={len(term)}）", line=line)
-    for term, cat, _ in literals:
-        m_term = _term_pattern(term).search(text)
+    # 2. Vocabulary terms & custom regex residuals
+    for term, cat, _, is_domain in _ordered_vocab_entries(vocab):
+        m_term = _term_pattern(term, domain=is_domain).search(text)
         if m_term is not None:
             _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，词长={len(term)}）", line=_line_of(m_term.start()))
 
