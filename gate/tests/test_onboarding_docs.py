@@ -15,6 +15,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from xxn_lite_loop import installer as installer_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.config_schema import MODEL_ROLE_KEYS  # noqa: E402
 from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
@@ -29,8 +30,9 @@ SKILL_PATH = REPO_ROOT / "SKILL.md"
 TRY_IT_PATH = REPO_ROOT / "docs" / "try-it.md"
 HELP_SKILL_PATH = REPO_ROOT / "src" / "xxn_lite_loop" / "skills" / "xxn-lite-loop-help" / "SKILL.md"
 
-_INLINE_LOOP_CMD_RE = re.compile(r"(?<!`)`(loop [^`\r\n]+)`(?!`)")
+_INLINE_CLI_CMD_RE = re.compile(r"(?<!`)`(loop [^`\r\n]+|loop-install(?: [^`\r\n]+)?)`(?!`)")
 _ANGLE_PLACEHOLDER_RE = re.compile(r"<([^>\r\n]+)>")
+_EXIT_ZERO_FLAGS = frozenset({"-h", "--help", "--version"})
 
 
 def extract_bootstrap_prompt(readme_text: str) -> str:
@@ -94,22 +96,26 @@ def expand_doc_loop_commands(raw_cmd: str) -> list[list[str]]:
     return variants
 
 
-def parse_doc_loop_command(raw_cmd: str) -> list[list[str]]:
-    """Parse every expanded variant of a documented `loop ...` command via `loop.build_parser()`."""
+def parse_doc_cli_command(raw_cmd: str) -> list[list[str]]:
+    """Parse every expanded variant of a documented `loop` or `loop-install` command."""
     variants = expand_doc_loop_commands(raw_cmd)
     if not variants:
-        raise AssertionError(f"Expected non-empty command starting with 'loop', got {variants!r} from {raw_cmd!r}")
+        raise AssertionError(f"Expected non-empty CLI command, got {variants!r} from {raw_cmd!r}")
 
-    parser = loop_mod.build_parser()
+    parsers = {
+        "loop": loop_mod.build_parser(),
+        "loop-install": installer_mod.build_parser(),
+    }
     for tokens in variants:
-        if not tokens or tokens[0] != "loop":
-            raise AssertionError(f"Expected command starting with 'loop', got {tokens!r} from {raw_cmd!r}")
+        if not tokens or tokens[0] not in parsers:
+            raise AssertionError(f"Expected command starting with 'loop' or 'loop-install', got {tokens!r} from {raw_cmd!r}")
+        parser = parsers[tokens[0]]
         out_buf, err_buf = io.StringIO(), io.StringIO()
         try:
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
                 parser.parse_args(tokens[1:])
         except SystemExit as exc:
-            if exc.code == 0 and any(flag in tokens[1:] for flag in ("-h", "--help")):
+            if exc.code == 0 and any(flag in _EXIT_ZERO_FLAGS for flag in tokens[1:]):
                 continue
             raise AssertionError(
                 f"CLI parse failed (exit={exc.code}) for {raw_cmd!r} -> {tokens!r}: {err_buf.getvalue().strip()}"
@@ -117,8 +123,8 @@ def parse_doc_loop_command(raw_cmd: str) -> list[list[str]]:
     return variants
 
 
-def extract_fenced_bash_loop_commands(md_text: str) -> list[str]:
-    """Extract standalone `loop ...` command lines from fenced bash/sh/shell blocks."""
+def extract_fenced_bash_cli_commands(md_text: str) -> list[str]:
+    """Extract standalone `loop ...` and `loop-install ...` lines from fenced bash/sh/shell blocks."""
     cmds: list[str] = []
     in_bash_fence = False
     for raw_line in md_text.splitlines():
@@ -130,7 +136,7 @@ def extract_fenced_bash_loop_commands(md_text: str) -> list[str]:
         if stripped.startswith("```"):
             in_bash_fence = False
             continue
-        if stripped.startswith("loop "):
+        if stripped.startswith("loop ") or stripped == "loop-install" or stripped.startswith("loop-install "):
             cmds.append(stripped)
     return cmds
 
@@ -159,6 +165,9 @@ class TestOnboardingDocsContract(unittest.TestCase):
             f"Bootstrap prompt must list MODEL_ROLE_KEYS in exact order: {MODEL_ROLE_KEYS}",
         )
 
+        self.assertIn("uv tool install", block)
+        self.assertIn("loop-install --dry-run", block)
+        self.assertIn("`loop-install`", block)
         self.assertIn("install.sh", block)
         self.assertIn("install.ps1", block)
 
@@ -210,6 +219,10 @@ class TestOnboardingDocsContract(unittest.TestCase):
         self.assertIn("pending_setup", skill_text)
         self.assertIn("loop init --dry-run --json --repo-dir", skill_text)
         self.assertIn("pending_setup", help_text)
+        for token in ("update_summary", "update_available", "skill_drifts", "loop-install --changelog"):
+            with self.subTest(update_protocol_token=token):
+                self.assertIn(token, skill_text, f"SKILL.md missing update protocol token {token!r}")
+                self.assertIn(token, help_text, f"xxn-lite-loop-help/SKILL.md missing update protocol token {token!r}")
         for state in ONBOARDING_STATES:
             self.assertIn(state, help_text, f"xxn-lite-loop-help/SKILL.md missing onboarding_state {state!r}")
         for state in WORK_STATES:
@@ -217,32 +230,53 @@ class TestOnboardingDocsContract(unittest.TestCase):
         self.assertIn("next_steps", help_text)
 
     def test_te_c4_documented_loop_commands_parse_cleanly(self) -> None:
-        readme_block = extract_bootstrap_prompt(README_PATH.read_text(encoding="utf-8"))
+        readme_text = README_PATH.read_text(encoding="utf-8")
+        readme_block = extract_bootstrap_prompt(readme_text)
         sources: tuple[tuple[str, str, bool], ...] = (
             ("README.md:bootstrap-prompt", readme_block, False),
+            ("README.md", readme_text, True),
             ("SKILL.md", SKILL_PATH.read_text(encoding="utf-8"), False),
             ("docs/try-it.md", TRY_IT_PATH.read_text(encoding="utf-8"), True),
             ("src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", HELP_SKILL_PATH.read_text(encoding="utf-8"), False),
         )
 
-        total_parsed = 0
+        parsed_counts = {"loop": 0, "loop-install": 0}
         for label, text, also_scan_bash_fences in sources:
-            inline_cmds = _INLINE_LOOP_CMD_RE.findall(text)
-            self.assertGreater(len(inline_cmds), 0, f"{label} yielded zero inline backtick `loop ...` commands")
+            inline_cmds = _INLINE_CLI_CMD_RE.findall(text)
+            self.assertGreater(len(inline_cmds), 0, f"{label} yielded zero inline backtick CLI commands")
             all_cmds = list(inline_cmds)
             if also_scan_bash_fences:
-                fenced_cmds = extract_fenced_bash_loop_commands(text)
-                self.assertGreater(len(fenced_cmds), 0, f"{label} yielded zero fenced bash `loop ...` commands")
+                fenced_cmds = extract_fenced_bash_cli_commands(text)
+                self.assertGreater(len(fenced_cmds), 0, f"{label} yielded zero fenced bash CLI commands")
                 all_cmds.extend(fenced_cmds)
 
+            doc_programs: set[str] = set()
             for raw_cmd in all_cmds:
                 with self.subTest(doc=label, cmd=raw_cmd):
-                    parse_doc_loop_command(raw_cmd)
-                    total_parsed += 1
+                    variants = parse_doc_cli_command(raw_cmd)
+                    prog = variants[0][0]
+                    parsed_counts[prog] += 1
+                    doc_programs.add(prog)
+            self.assertEqual(
+                doc_programs,
+                {"loop", "loop-install"},
+                f"{label} expected both `loop` and `loop-install` commands, got {sorted(doc_programs)}",
+            )
 
-        self.assertGreater(total_parsed, 0)
+        self.assertGreater(parsed_counts["loop"], 0)
+        self.assertGreater(parsed_counts["loop-install"], 0)
 
-    def test_te_c4_parser_helper_rejects_invalid_commands(self) -> None:
+    def test_te_c4_parser_helper_accepts_version_and_rejects_invalid_commands(self) -> None:
+        for good_cmd in (
+            "loop --version",
+            "loop-install",
+            "loop-install --version",
+            "loop-install --changelog --from <旧版本> --to <新版本> --offline --json",
+            "loop-install --upgrade --dry-run --target <目录>",
+        ):
+            with self.subTest(good_cmd=good_cmd):
+                parse_doc_cli_command(good_cmd)
+
         for bad_cmd in (
             "loop nonexistent-subcmd",
             "loop retro validate",
@@ -251,10 +285,16 @@ class TestOnboardingDocsContract(unittest.TestCase):
             "loop help --topic auto|not-a-real-topic --json",
             "loop help --topic=auto|not-a-real-topic --json",
             "loop template <design|invalid_tpl>",
+            "loop-install --unknown-flag",
+            "loop-install --check --upgrade",
+            "loop-install --check --changelog",
+            "loop-install --from",
+            "loop-install --target",
+            "other-cli --help",
         ):
             with self.subTest(bad_cmd=bad_cmd):
                 with self.assertRaises(AssertionError):
-                    parse_doc_loop_command(bad_cmd)
+                    parse_doc_cli_command(bad_cmd)
 
 
 if __name__ == "__main__":

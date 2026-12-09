@@ -13,6 +13,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - 怎么配置个人或工程习惯、卡点、提示词，或者怎么排查配置冲突？
 - 现在应该怎么跟搭档说（需要可直接复制的话术）？
 - 某个阶段该用哪个辅助 skill、随包或个人覆盖文件路径在哪？
+- 当前是不是最新版本、命令行和技能目录版本是否一致，或者新版改了什么？
 
 ## 1. 先跑只读诊断命令
 
@@ -24,6 +25,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - 定位单个辅助 skill 绝对路径：`loop help --skill <技能名> --json`
 - 列出全部随包或个人覆盖辅助 skill：`loop help --skills --json`
 - 指定工程目录检查仓库配置：`loop help --repo-dir <路径> --json`
+- 查看当前命令行版本或追问新版发布内容：`loop --version`、`loop-install --changelog --no-cache`（若仅离线查阅随包更新日志可改用 `loop-install --changelog --offline`，按版本区间筛选可补充 `--from <旧版本> --to <新版本>` 或 `--json`）
 
 消费契约：`loop help --json` 为纯增字段契约（`schema_version=1`），**消费方必须忽略未知字段**，只读取本向导关心的字段。
 
@@ -31,7 +33,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 ## 2. 按状态字段组织只读答复
 
-基于 `loop help --json` 返回的 `entry_mode`、`onboarding_state`、`work_state`、`pending_setup`、`next_steps`、`recommendations` 与 `skills`，用业务大白话答复用户，绝不堆砌内部记录代号或技术黑话；需要进一步翻译复杂背景时，可参照 [bro](../bro/SKILL.md) 或 [ketchup](../ketchup/SKILL.md)。
+基于 `loop help --json` 返回的 `entry_mode`、`onboarding_state`、`work_state`、`pending_setup`、`update_summary`、`next_steps`、`recommendations` 与 `skills`，用业务大白话答复用户，绝不堆砌内部记录代号或技术黑话；需要进一步翻译复杂背景时，可参照 [bro](../bro/SKILL.md) 或 [ketchup](../ketchup/SKILL.md)。
 
 ### 2.1 按 `entry_mode` 确定主线
 
@@ -46,6 +48,10 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 1. **环境与配置提醒**：仅当 `doctor_summary` 或 `config_summary` 发现工具缺失、宿主未核验、配置冲突或提示词异常时，简明说明影响与只读排查命令。
 2. **结构化 `next_steps`**：按 `next_steps` 顺序转述可执行命令与原因；凡是 `writes` 为 `true` 的命令，必须明确标出“会写入”并交由用户决定是否让搭档执行。
 3. **非阻塞 `pending_setup` 提醒**：若 `pending_setup` 非空（例如 `bootstrap_machine`、`onboard_repo`、`rename_skill_override`），在答复末尾用一句话提醒一次，不打断当前主线；出现 `rename_skill_override` 时，提示用户把个人目录 `<loop_home>/skills/` 下的旧名覆盖目录手动改名为 `xxn-lite-loop-help`。
+4. **非阻塞版本与漂移提醒（`update_summary`）**：读取 `loop help --json` 中只读、零网络、零写入的 `update_summary`，不打断当前主线。
+   - 若 `update_summary.update_available` 为 `true`，在答复末尾用一句话提醒发现新版本（对照 `current_version` 与 `latest_version`），给出 `loop-install --changelog` 查看发布内容与 `loop-install --upgrade --dry-run` 预览升级。
+   - 若 `update_summary.skill_drifts` 中存在 `status` 为 `drift` 或 `missing` 的目录项，用一句话说明对应技能目录与当前命令行版本不一致（或未安装），并提示可交由搭档运行 `loop-install --target <目录>`（会写入）同步技能；若给出 `loop-install` 或 `loop-install --upgrade` 等写入命令，必须标明“会写入”并留给用户决定。
+   - 若用户追问新版改了什么或发布内容，运行 `loop-install --changelog --no-cache`（离线场景用 `loop-install --changelog --offline`）读取真实发布说明后用大白话转述，不猜测未查到的改动。
 
 ## 3. 硬边界（只读零副作用）
 

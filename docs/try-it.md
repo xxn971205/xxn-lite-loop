@@ -8,26 +8,46 @@
 
 前置条件：Git、已登录的 `gh`（GitHub）或 `glab`（GitLab），以及 `uv`（若本机没有系统 `python3`，`uv` 会自动托管所需 Python 运行时）。
 
-克隆本仓库后，先预览再正式安装（也可以直接把 [README.md](../README.md) 中的“让 Agent 帮你装”提示词发给 Agent 执行）：
+**免克隆安装（推荐，macOS / Linux / Windows 通用）**：直接通过 `uv` 安装命令行工具，再先预览、后注册技能（也可以直接把 [README.md](../README.md) 中的“让 Agent 帮你装”提示词发给 Agent 执行）：
 
 ```bash
-# macOS / Linux
+uv tool install --force --reinstall git+https://github.com/xxn971205/xxn-lite-loop.git
+loop-install --dry-run
+loop-install
+```
+
+如需指定非默认技能目录（默认 `~/.agents/skills`）或同时注册 21 个随包辅助技能，可在 `loop-install` 后追加 `--target <目录>` 或 `--with-helper-skills`。
+
+**离线或受限网络兜底**（完全离线环境需预先准备兼容的 Python `>=3.11` 运行时）：
+
+- **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
+
+```bash
+uv tool install --force --reinstall ./xxn_lite_loop-3.1.0-py3-none-any.whl
+loop-install --dry-run
+loop-install
+```
+
+- **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：进入已获取的源码目录后运行离线脚本。若处于完全离线且 `uv` 缓存不含构建依赖 `hatchling` 的环境，必须额外传入 `--wheel <本地.whl路径>`（Windows 为 `-Wheel <本地.whl路径>`），或提前预备包含 `hatchling` 的 `uv` 缓存：
+
+```bash
+# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-3.1.0-py3-none-any.whl）
 bash install.sh --dry-run
 bash install.sh
 ```
 
 ```powershell
-# Windows（PowerShell）
+# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-3.1.0-py3-none-any.whl）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-安装完成后，运行 `loop --help` 确认全局命令可用。
+安装完成后，运行 `loop --version` 和 `loop --help` 确认全局命令可用。
 
 **隔离试跑与影响范围说明**：
 
-- `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、`host.yaml` 与运行状态），**不会**隔离 `install.sh` / `install.ps1` 的全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
-- **不触碰日常配置与全局安装目录的隔离试跑（推荐）**：不运行全局安装脚本，在临时克隆目录内将 `XXN_LOOP_HOME` 指向 `<临时目录>` 并通过 `uv run loop ...` 试跑。`uv run` 会在该临时克隆目录内创建 `.venv/` 并使用本机 `uv` 缓存，试跑结束后直接删除该临时克隆目录与 `<临时目录>` 即可清掉试跑目录（本机 `uv` 缓存会照常保留）：
+- `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、`host.yaml`、本地更新缓存与运行状态），**不会**隔离全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
+- **不触碰日常配置与全局安装目录的隔离试跑（推荐）**：不运行全局安装，在临时克隆目录内将 `XXN_LOOP_HOME` 指向 `<临时目录>` 并通过 `uv run loop ...` 试跑。`uv run` 会在该临时克隆目录内创建 `.venv/` 并使用本机 `uv` 缓存，试跑结束后直接删除该临时克隆目录与 `<临时目录>` 即可清掉试跑目录（本机 `uv` 缓存会照常保留）：
 
 ```bash
 # macOS / Linux
@@ -40,7 +60,7 @@ $env:XXN_LOOP_HOME = Join-Path $env:TEMP "xxn-loop-try"
 uv run loop doctor --format text
 ```
 
-- **单独预览或隔离安装器的技能目录**：如需检验安装脚本写入技能的效果而不改动默认技能目录，请给安装器传 `--target <临时目录>`（Windows 为 `-Target <临时目录>`）并先用 `--dry-run` / `-DryRun` 预览；若同时不想改动全局 `uv` 工具，再配合 `--skip-tool-install` / `-SkipToolInstall`。
+- **单独预览或隔离技能目录写入**：如需检验技能注册效果而不改动默认技能目录，可对 `loop-install` 传 `--target <临时目录>` 并先加 `--dry-run` 预览（离线脚本对应为 `--target <临时目录>` / `-Target <临时目录>`，若同时不想改动全局 `uv` 工具，再配合 `--skip-tool-install` / `-SkipToolInstall`）。
 
 ### 2. 环境体检、守门脚本与能力核验
 
@@ -105,15 +125,16 @@ loop help
 loop help --json
 ```
 
-`loop help` 一次只读调用聚合本机体检、仓库登记和需求台账，输出统一状态字段（`onboarding_state`、`work_state`、`entry_mode`、`pending_setup`）与结构化 `next_steps`。
+`loop help` 一次只读调用聚合本机体检、仓库登记和需求台账，输出统一状态字段（`onboarding_state`、`work_state`、`entry_mode`、`pending_setup`、`update_summary`）与结构化 `next_steps`。
 
-- 人读文本会在顶部显示当前状态与空状态或待办摘要，并在末尾给出最多一个以 `下一步：` 开头的动作块；凡是会写盘的命令都会在同一行标注“会写入”。
+- 人读文本会在顶部显示当前状态与空状态或待办摘要，在发现新版本或技能版本漂移时给出轻提醒，并在末尾给出最多一个以 `下一步：` 开头的动作块；凡是会写盘的命令都会在同一行标注“会写入”。
+- `update_summary` 全程只读、零网络、零写入：只读取已存在的 `<loop_home>/update-check.json` 缓存并比对已装技能版本与当前命令行版本。
 - 认证或网络失败时，命令按实返回非零退出码并在错误后给出 `下一步：` 排查提示，不伪装成冷启动。
 - **JSON 兼容性契约**：`loop help --json` 保持 `schema_version=1`，后续演进采用纯增字段契约，**所有消费方必须忽略未知字段**。
 
 ### 2. 随包只读向导技能 `xxn-lite-loop-help`
 
-安装脚本会默认注册主技能 `xxn-lite-loop` 与只读向导技能 `xxn-lite-loop-help`（如需同时注册全部 21 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
+`loop-install`（以及离线安装脚本）会默认注册主技能 `xxn-lite-loop` 与只读向导技能 `xxn-lite-loop-help`（如需同时注册全部 21 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
 
 - `xxn-lite-loop-help` 全程只读、零写入，用来把 `loop help --json` 的结果翻译成业务大白话，并给出可直接复制发给搭档的话术。
 - 用 `loop help --skills` 列出全部随包或个人覆盖技能，用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
@@ -143,4 +164,25 @@ loop design-check --file <路径>
 - **定型**：需要方案设计、测试期望确认与多阶段拆解或跨仓协作。
 - **实证**：关键架构改动或高不确定性任务，强调实跑验证证据与独立审查。
 
-启动协议、规则优先级与五条不可关闭底线见 [SKILL.md](../SKILL.md)；GitHub / GitLab 适配器说明见 [docs/forge-adapters.md](forge-adapters.md)；`loop status --json` 快照契约见 [docs/status-json-schema.md](status-json-schema.md)。
+### 4. 版本检查、发布说明与原地升级
+
+```bash
+# 查看当前命令行版本
+loop --version
+
+# 联网检查最新版本，并检测技能目录与命令行版本是否一致
+loop-install --check
+
+# 查看发布说明（断网或传 --offline 时自动读取随包 CHANGELOG.md）
+loop-install --changelog
+loop-install --changelog --offline
+
+# 先预览再执行原地升级与技能同步
+loop-install --upgrade --dry-run
+loop-install --upgrade
+```
+
+- 设置 `XXN_LOOP_NO_UPDATE_CHECK=1` 可关闭 `loop-install --check` 与 `loop-install --changelog` 的联网检查。
+- 如果只需把某个技能目录同步到当前命令行版本，可先运行 `loop-install --dry-run --target <目录>` 预览，确认后执行 `loop-install --target <目录>`。
+
+启动协议、规则优先级与五条不可关闭底线见 [SKILL.md](../SKILL.md)；版本变更记录见 [CHANGELOG.md](../CHANGELOG.md)；GitHub / GitLab 适配器说明见 [docs/forge-adapters.md](forge-adapters.md)；`loop status --json` 快照契约见 [docs/status-json-schema.md](status-json-schema.md)。
