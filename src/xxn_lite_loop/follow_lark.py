@@ -253,6 +253,15 @@ def verify_message_in_chat(
     if bool(msg.get("deleted")) or str(msg.get("msg_type") or "").strip().lower() == "deleted":
         raise ValidationError(f"目标消息 {mid} 已撤回或删除，拒绝引用回复或拉取资源")
 
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(resp, Mapping):
+        data = resp.get("data")
+        src_items = data.get("items") if isinstance(data, Mapping) else resp.get("items")
+        if isinstance(src_items, list):
+            raw_items = [dict(it) for it in src_items if isinstance(it, Mapping)]
+    if not raw_items:
+        raw_items = [dict(msg)]
+
     return {
         "message_id": str(msg.get("message_id") or mid).strip(),
         "chat_id": actual_chat,
@@ -261,6 +270,7 @@ def verify_message_in_chat(
         "thread_id": msg.get("thread_id"),
         "body": msg.get("body"),
         "raw": dict(msg),
+        "items": raw_items,
     }
 
 

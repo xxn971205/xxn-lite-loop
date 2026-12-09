@@ -499,7 +499,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "retro", bad_sub], 0, role)
                     self.assertFalse(ok_bad, f"unknown retro subcommand {bad_sub!r} must be denied for role={role!r}")
 
-    def test_follow_four_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
+    def test_follow_five_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()
         top_sub_action = next(
             a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict) and "follow" in a.choices
@@ -507,10 +507,52 @@ class TestCliSubcommandInventory(unittest.TestCase):
         follow_parser = top_sub_action.choices["follow"]
         self.assertFalse(follow_parser.allow_abbrev, "`loop follow` parser must disable flag abbreviation")
         follow_sub_action = next(a for a in follow_parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
-        expected_actions = {"cursor", "check-reply", "send", "poll"}
+        expected_actions = {"cursor", "check-reply", "send", "poll", "fetch-media"}
         self.assertEqual(set(follow_sub_action.choices.keys()), expected_actions)
         for act_name, sub_p in follow_sub_action.choices.items():
             self.assertFalse(sub_p.allow_abbrev, f"`loop follow {act_name}` parser must disable flag abbreviation")
+
+        # `fetch-media` must never expose `--output` / `--out` / `-o`
+        fetch_media_opts = {opt for act in follow_sub_action.choices["fetch-media"]._actions for opt in act.option_strings}
+        self.assertEqual(
+            fetch_media_opts & {"--output", "--out", "-o"},
+            set(),
+            f"`loop follow fetch-media` must never expose output path flags: {sorted(fetch_media_opts)}",
+        )
+
+        # Dispatch parity: every follow subaction dispatches through loop.main -> follow.cmd_follow -> dedicated handler
+        dummy_forge = SimpleNamespace(refresh=lambda: None, get_issue=lambda ref: {"ref": ref, "title": "t"})
+        dummy_runtime = SimpleNamespace(config={"owner": "u"}, forge=dummy_forge, host_store=object(), write_log=object())
+        follow_dispatch_cases = {
+            "check-reply": (
+                ["follow", "check-reply", "--issue", "o/r#1", "--file", "r.md", "--json"],
+                "xxn_lite_loop.follow.handle_follow_check_reply",
+            ),
+            "send": (
+                [
+                    "follow", "send", "--issue", "o/r#1", "--group", "G1", "--file", "r.md",
+                    "--scenario", "normal", "--expected-sha256", "a" * 64,
+                ],
+                "xxn_lite_loop.follow.cmd_follow_send",
+            ),
+            "poll": (
+                ["follow", "poll", "--issue", "o/r#1", "--json"],
+                "xxn_lite_loop.follow.cmd_follow_poll",
+            ),
+            "fetch-media": (
+                ["follow", "fetch-media", "--issue", "o/r#1", "--message-id", "om_1", "--file-key", "img_1", "--json"],
+                "xxn_lite_loop.follow.cmd_follow_fetch_media",
+            ),
+        }
+        for idx, (act_name, (argv, target)) in enumerate(sorted(follow_dispatch_cases.items()), start=210):
+            with self.subTest(follow_action=act_name):
+                with (
+                    mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", return_value=dummy_runtime),
+                    mock.patch(target, return_value=idx) as patched,
+                ):
+                    rc = loop.main(argv)
+                self.assertEqual(rc, idx)
+                patched.assert_called_once()
 
         all_roles: tuple[str | None, ...] = (*ALL_GUARD_ROLES, None)
         global_prefixes: tuple[list[str], ...] = (
@@ -571,7 +613,29 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     f"unexpected guard decision for role={role!r} follow send (prefix={prefix}): {reason_send}",
                 )
 
-                for bad_sub in ("unknown", "snd", "pol", "--save-poll-cursor"):
+                ok_media, reason_media, _ = guard._evaluate_loop_cli(
+                    [
+                        *prefix,
+                        "follow",
+                        "fetch-media",
+                        "--issue",
+                        "o/r#1",
+                        "--message-id",
+                        "om_1",
+                        "--file-key",
+                        "img_1",
+                        "--json",
+                    ],
+                    0,
+                    role,
+                )
+                self.assertEqual(
+                    ok_media,
+                    role in {"跟进", "搭档"},
+                    f"unexpected guard decision for role={role!r} follow fetch-media (prefix={prefix}): {reason_media}",
+                )
+
+                for bad_sub in ("unknown", "snd", "pol", "fetch", "--save-poll-cursor"):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "follow", bad_sub], 0, role)
                     self.assertFalse(ok_bad, f"unknown follow subcommand {bad_sub!r} must be denied for role={role!r}")
 

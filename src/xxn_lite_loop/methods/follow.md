@@ -17,6 +17,7 @@
 - **诚实双层安全边界**：真实环境与数据安全由工程提供的只读数据库账号、只读从库与只读排查入口保证；`loop guard` 仅作为静态防误撞护栏拦截写文件、变更子命令与显式写动词。
 - **只读代码仓视角**：可查阅需求基线分支与只读 Git 历史（`git status` / `git log` / `git diff` / `git show` / 只读 PR/MR 视图），严禁切分支、提交、修改文件或推送。
 - **只读测试环境与日志排查**：仅允许只读排查命令（如 `kubectl get/describe/logs/top/rollout status|history/config view|get-contexts|current-context/auth can-i`、`helm list/status/history/get/show`、`docker`/`podman ps/logs/inspect/compose ps|logs` 以及只读数据库 `SELECT`/`EXPLAIN`/`SHOW`/`GET`/`findOne` 查询）。
+- **受控只读看图**：群内出现报错截图等图片资源时，**必须**经唯一受控命令 `loop follow fetch-media --issue <仓#号> --message-id <om_xxx> --file-key <img_xxx> --json` 拉取，严禁直接调用 `lark-cli im +messages-resources-download` 或携带 `--output`/`--download`。该命令不接受自定义输出路径，固定隔离落盘至 `<loop_home>/cache/follow-media/`，仅放行 5 类位图魔数（PNG/JPEG/GIF/WebP/BMP，默认上限 10 MiB、硬顶 20 MiB，禁止 SVG 与通用文件）。
 
 ## 3. 业务大白话直答与测试失败排查规范
 
