@@ -887,23 +887,27 @@ class TestGuardStaticContracts(unittest.TestCase):
         probe = (
             "import json, sys\n"
             "from xxn_lite_loop.loop import main\n"
-            "rc = main(['guard', '--shell', 'posix', '--', 'git status'])\n"
+            "rc1 = main(['guard', '--shell', 'posix', '--', 'git status'])\n"
+            "rc2 = main(['guard', '--shell', 'posix', '--', 'loop pr create --brief o/r#1:brief:3.1#1 --title t'])\n"
             "heavy = sorted(m for m in sys.modules if m in {\n"
             "  'xxn_lite_loop.engine', 'xxn_lite_loop.forge_github', 'xxn_lite_loop.forge_gitlab',\n"
             "  'xxn_lite_loop.forge_factory', 'xxn_lite_loop.receipt', 'xxn_lite_loop.commands_partner',\n"
-            "  'xxn_lite_loop.store', 'xxn_lite_loop.write_ops'\n"
+            "  'xxn_lite_loop.commands_pr', 'xxn_lite_loop.store', 'xxn_lite_loop.write_ops'\n"
             "})\n"
-            "print(json.dumps({'rc': rc, 'heavy': heavy}))\n"
+            "print(json.dumps({'rc1': rc1, 'rc2': rc2, 'heavy': heavy}))\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
+            lh = Path(tmp) / "lh"
+            stage_31 = lh / "work" / "o+r-1" / "3.1#1" / "o+r"
+            stage_31.mkdir(parents=True)
             env = {
                 **os.environ,
                 "PYTHONPATH": str(SRC_DIR),
-                "XXN_LOOP_HOME": str(Path(tmp) / "lh"),
+                "XXN_LOOP_HOME": str(lh),
             }
             proc = subprocess.run(
                 [sys.executable, "-c", probe],
-                cwd=tmp,
+                cwd=str(stage_31),
                 capture_output=True,
                 text=True,
                 env=env,
@@ -912,7 +916,8 @@ class TestGuardStaticContracts(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         last_line = proc.stdout.strip().splitlines()[-1]
         data = json.loads(last_line)
-        self.assertEqual(data["rc"], 0)
+        self.assertEqual(data["rc1"], 0)
+        self.assertEqual(data["rc2"], 0)
         self.assertEqual(data["heavy"], [], f"loop guard eagerly imported heavy modules: {data['heavy']}")
 
 
