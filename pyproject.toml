@@ -12,9 +12,15 @@ dependencies = []
 
 [project.scripts]
 loop = "xxn_lite_loop.cli:main"
+loop-install = "xxn_lite_loop.installer:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/xxn_lite_loop"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"SKILL.md" = "xxn_lite_loop/assets/SKILL.md"
+"README.md" = "xxn_lite_loop/assets/README.md"
+"CHANGELOG.md" = "xxn_lite_loop/assets/CHANGELOG.md"
 
 [tool.uv]
 package = true

@@ -30,6 +30,7 @@ from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
 from .skills_catalog import ResolvedSkill, find_retired_skill_overrides, list_available_skills, resolve_skill_path
 from .store import FakeForge
+from .update_check import format_update_notice_lines, read_update_summary
 from .write_log import WriteLogCorruptedError, load_write_log_entries, resolve_write_log_store
 from .write_ops import load_config
 
@@ -581,6 +582,7 @@ def format_help_text(payload: Mapping[str, Any]) -> str:
         lines.extend(f"  - {sk.get('name')}（{sk.get('source')}）：{sk.get('summary', '')} -> {sk.get('path')}" for sk in skills)
     lines.extend(format_next_steps_lines(payload.get("next_steps") or []))
     lines.append(str(payload.get("guardrail") or HELP_GUARDRAIL))
+    lines.extend(format_update_notice_lines(payload.get("update_summary")))
     return "\n".join(lines)
 
 
@@ -758,6 +760,7 @@ def run_help(
             next_steps = next_steps_for(decision, repo_facts, machine_ready=machine_facts.ready, primary_issue=primary_issue)
         onboarding_payload = {"machine": machine_facts.to_dict(), "repo": repo_facts.to_dict()}
 
+    update_summary = read_update_summary(loop_home=resolved_home, env=eff_env)
     return 0, {
         "schema_version": HELP_SCHEMA_VERSION, "readonly": True, "status_available": status_available, "topic": topic,
         "onboarding_state": decision.onboarding_state if decision is not None else None,
@@ -765,7 +768,8 @@ def run_help(
         "pending_setup": list(decision.pending_setup) if decision is not None else [],
         "onboarding": onboarding_payload, "next_steps": next_steps,
         "plain_summary": plain_summary, "doctor_summary": doctor_summary, "config_summary": config_summary,
-        "recommendations": [rec.to_dict() for rec in recs], "skills": skills_out, "guardrail": HELP_GUARDRAIL,
+        "recommendations": [rec.to_dict() for rec in recs], "skills": skills_out,
+        "update_summary": update_summary.to_dict(), "guardrail": HELP_GUARDRAIL,
     }
 
 

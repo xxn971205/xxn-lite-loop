@@ -9,6 +9,8 @@ import os
 import sys
 from typing import Any
 
+from . import __version__
+
 __all__ = ["build_parser", "main"]
 
 
@@ -39,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     p.set_defaults(_store_explicit=False, _config_explicit=False)
+    p.add_argument("--version", action="version", version=f"xxn-lite-loop {__version__}")
     p.add_argument(
         "--forge",
         default=None,
