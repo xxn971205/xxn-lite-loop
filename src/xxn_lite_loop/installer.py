@@ -149,7 +149,9 @@ def _install_main_skill(
         _record_warning("main_skill", dest, f"目标主技能路径不是目录，未覆盖: {dest}", actions, warnings)
         return
     if _is_same_path(skill_src.parent, dest) or os.path.lexists(dest / ".git"):
-        actions.append(InstallAction("main_skill", str(dest), "skipped", f"目标目录与源码目录相同或为 Git 检出，跳过: {dest}"))
+        msg = f"目标主技能目录与源码目录相同或为 Git 检出，跳过未覆盖: {dest}"
+        warnings.append(msg)
+        actions.append(InstallAction("main_skill", str(dest), "skipped", msg))
         return
 
     file_pairs: list[tuple[Path, Path]] = [(skill_src, dest / "SKILL.md")]
@@ -198,7 +200,9 @@ def _install_help_skill(root: Path, *, dry_run: bool, actions: list[InstallActio
         _record_warning("help_skill", dest, f"目标向导技能路径不是目录，未覆盖: {dest}", actions, warnings)
         return False
     if _is_same_path(src_dir, dest) or os.path.lexists(dest / ".git"):
-        actions.append(InstallAction("help_skill", str(dest), "skipped", f"目标目录与源码目录相同或为 Git 检出，跳过: {dest}"))
+        msg = f"目标向导技能目录与源码目录相同或为 Git 检出，跳过未覆盖: {dest}"
+        warnings.append(msg)
+        actions.append(InstallAction("help_skill", str(dest), "skipped", msg))
         return False
 
     dest_file = dest / "SKILL.md"
@@ -323,12 +327,20 @@ def sync_skills(
     )
 
 
-def _format_sync_text(report: SyncReport) -> str:
+def _format_sync_action_lines(actions: Sequence[Mapping[str, Any]]) -> list[str]:
     lines: list[str] = []
-    for act in report.actions:
-        if act.status != "warning":
-            prefix = "[dry-run] " if act.status == "planned" else ("[skip] " if act.status == "skipped" else "")
-            lines.append(f"{prefix}{act.detail}")
+    for act in actions:
+        status = act.get("status")
+        detail = act.get("detail")
+        if status == "warning" or not isinstance(detail, str) or not detail:
+            continue
+        prefix = "[dry-run] " if status == "planned" else ("[skip] " if status == "skipped" else "")
+        lines.append(f"{prefix}{detail}")
+    return lines
+
+
+def _format_sync_text(report: SyncReport) -> str:
+    lines = _format_sync_action_lines([act.to_dict() for act in report.actions])
     if report.dry_run:
         lines.append("预览完成（--dry-run 未做任何磁盘改动）。")
     else:
@@ -444,12 +456,90 @@ def _run_changelog_mode(
     return 0
 
 
-def _resolve_refreshed_installer_cmd(which_fn: Callable[[str], str | None]) -> list[str]:
+def _append_unique_warning(warnings: list[str], message: str) -> None:
+    cleaned = message.strip()
+    if cleaned and cleaned not in warnings:
+        warnings.append(cleaned)
+
+
+def _tool_bin_candidate(bin_dir: Path | None, name: str) -> Path | None:
+    if bin_dir is None:
+        return None
+    names = (f"{name}.exe", name) if os.name == "nt" else (name,)
+    for fname in names:
+        cand = bin_dir / fname
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_uv_tool_bin_dir(
+    uv_bin: str, *, eff_env: Mapping[str, str], exec_fn: Callable[..., Any],
+) -> Path | None:
+    raw_env_dir = (eff_env.get("UV_TOOL_BIN_DIR") or "").strip()
+    if raw_env_dir:
+        return expand_user_path(raw_env_dir, eff_env)
+    try:
+        proc = exec_fn(
+            [uv_bin, "tool", "dir", "--bin"],
+            env=dict(eff_env), capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    out = (proc.stdout or "").strip()
+    if not out:
+        return None
+    first_line = out.splitlines()[0].strip()
+    return expand_user_path(first_line, eff_env) if first_line else None
+
+
+def _resolve_refreshed_installer_cmd(
+    which_fn: Callable[[str], str | None], *, uv_tool_bin_dir: Path | None = None,
+) -> list[str]:
+    tool_installer = _tool_bin_candidate(uv_tool_bin_dir, "loop-install")
+    if tool_installer is not None:
+        return [str(tool_installer)]
     found = which_fn("loop-install")
     if found:
         return [found]
     sibling = Path(sys.executable).parent / ("loop-install.exe" if os.name == "nt" else "loop-install")
     return [str(sibling)] if sibling.is_file() else [sys.executable, "-m", "xxn_lite_loop.installer"]
+
+
+def _parse_sync_subprocess_output(
+    stdout: str, stderr: str,
+) -> tuple[dict[str, Any] | None, str | None, list[str]]:
+    sync_report: dict[str, Any] | None = None
+    upgraded_version: str | None = None
+    sync_warnings: list[str] = []
+
+    stripped_out = stdout.strip()
+    if stripped_out:
+        try:
+            parsed = json.loads(stripped_out)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and (
+            parsed.get("mode") == "install" or "version" in parsed or "warnings" in parsed or "actions" in parsed
+        ):
+            sync_report = parsed
+            raw_ver = parsed.get("version")
+            if isinstance(raw_ver, str) and raw_ver.strip():
+                upgraded_version = raw_ver.strip()
+            raw_warns = parsed.get("warnings")
+            if isinstance(raw_warns, list):
+                for item in raw_warns:
+                    if isinstance(item, str):
+                        _append_unique_warning(sync_warnings, item)
+
+    for line in stderr.splitlines():
+        cleaned = line.strip()
+        if cleaned.startswith("WARNING:"):
+            _append_unique_warning(sync_warnings, cleaned[len("WARNING:"):])
+
+    return sync_report, upgraded_version, sync_warnings
 
 
 def _run_upgrade_mode(
@@ -474,6 +564,7 @@ def _run_upgrade_mode(
                 "ok": True, "mode": "upgrade", "dry_run": True, "current_version": __version__,
                 "source": source, "uv_command": uv_cmd_display,
                 "sync_command": ["loop-install", *sync_flags], "sync_preview": preview.to_dict(),
+                "warnings": list(preview.warnings),
             }, ensure_ascii=False, indent=2))
             return 0
         print("\n".join([
@@ -497,12 +588,30 @@ def _run_upgrade_mode(
         print(f"ERROR: uv 升级失败: {err_msg}", file=sys.stderr)
         return int(uv_proc.returncode) if uv_proc.returncode else 1
 
-    sync_cmd = [*_resolve_refreshed_installer_cmd(resolve_bin), *sync_flags]
+    uv_tool_bin_dir = _resolve_uv_tool_bin_dir(uv_bin, eff_env=eff_env, exec_fn=exec_fn)
+    all_warnings: list[str] = []
+    installed_loop = _tool_bin_candidate(uv_tool_bin_dir, "loop")
+    if installed_loop is not None:
+        active_loop = resolve_bin("loop")
+        if active_loop and not _is_same_path(installed_loop, Path(active_loop)):
+            _append_unique_warning(
+                all_warnings,
+                f"新版命令行已安装到 {uv_tool_bin_dir}，但当前环境 PATH 中的 {active_loop} 正在遮蔽它；请退出旧虚拟环境或调整 PATH 优先级后再运行 loop。",
+            )
+
+    refreshed_cmd = _resolve_refreshed_installer_cmd(resolve_bin, uv_tool_bin_dir=uv_tool_bin_dir)
+    sync_cmd = [*refreshed_cmd, *sync_flags, "--json"]
     sync_proc = exec_fn(sync_cmd, env=dict(eff_env), capture_output=True, text=True, encoding="utf-8", check=False)
     if sync_proc.returncode != 0:
         err_msg = (sync_proc.stderr or sync_proc.stdout or f"exit code {sync_proc.returncode}").strip()
         print(f"ERROR: CLI 已升级，但技能同步失败: {err_msg}", file=sys.stderr)
         return int(sync_proc.returncode) if sync_proc.returncode else 1
+
+    raw_sync_stdout = (sync_proc.stdout or "").strip()
+    raw_sync_stderr = (sync_proc.stderr or "").strip()
+    sync_report, upgraded_version, sync_warnings = _parse_sync_subprocess_output(raw_sync_stdout, raw_sync_stderr)
+    for warn in sync_warnings:
+        _append_unique_warning(all_warnings, warn)
 
     cache_cleared = False
     if not args.no_cache:
@@ -514,17 +623,37 @@ def _run_upgrade_mode(
             except OSError:
                 pass
 
+    for warn in all_warnings:
+        print(f"WARNING: {warn}", file=sys.stderr)
+
     if args.json:
-        print(json.dumps({
+        payload: dict[str, Any] = {
             "ok": True, "mode": "upgrade", "dry_run": False, "source": source,
+            "upgraded_version": upgraded_version,
             "uv_command": uv_exec_cmd, "sync_command": sync_cmd,
-            "cache_cleared": cache_cleared, "sync_stdout": (sync_proc.stdout or "").strip(),
-        }, ensure_ascii=False, indent=2))
+            "cache_cleared": cache_cleared, "warnings": all_warnings,
+            "sync_report": sync_report, "sync_stdout": raw_sync_stdout,
+        }
+        if raw_sync_stderr:
+            payload["sync_stderr"] = raw_sync_stderr
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"升级与技能同步完成（来源：{source}）。")
-    if (sync_proc.stdout or "").strip():
-        print(sync_proc.stdout.strip())
+    ver_desc = f"版本 v{upgraded_version}，来源：{source}" if upgraded_version else f"来源：{source}"
+    if sync_warnings:
+        header = f"升级已完成（{ver_desc}），但技能同步存在告警，请检查上述 WARNING 并确认技能目录状态。"
+    elif all_warnings:
+        header = f"升级与技能同步完成（{ver_desc}），但存在环境告警，请检查上述 WARNING 并确认命令行路径。"
+    else:
+        header = f"升级与技能同步完成（{ver_desc}）。"
+    lines = [header]
+    if sync_report is not None:
+        raw_actions = sync_report.get("actions")
+        if isinstance(raw_actions, list):
+            lines.extend(_format_sync_action_lines([a for a in raw_actions if isinstance(a, Mapping)]))
+    elif raw_sync_stdout:
+        lines.append(raw_sync_stdout)
+    print("\n".join(lines))
     return 0
 
 

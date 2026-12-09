@@ -99,6 +99,62 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
         for bad in ("", "3.1", "v3", "abc", "3.1.0.4"):
             self.assertIsNone(update_check.parse_version(bad), bad)
 
+    def test_prerelease_semver_total_order_and_changelog_range_regression(self) -> None:
+        rc_dot_1 = update_check.parse_version("3.2.0-rc.1")
+        rc_1 = update_check.parse_version("3.2.0-rc1")
+        assert rc_dot_1 is not None and rc_1 is not None
+
+        self.assertLess(rc_dot_1, rc_1)
+        self.assertGreater(rc_1, rc_dot_1)
+        self.assertFalse(rc_dot_1 > rc_1)
+        self.assertNotEqual(rc_dot_1, rc_1)
+        self.assertFalse(update_check.is_newer_version("3.2.0-rc.1", "3.2.0-rc1"))
+        self.assertTrue(update_check.is_newer_version("3.2.0-rc1", "3.2.0-rc.1"))
+
+        # Trichotomy & hash/eq consistency across SemVer prerelease variants
+        samples = [
+            update_check.parse_version(v)
+            for v in (
+                "3.2.0-1", "3.2.0-2", "3.2.0-10", "3.2.0-alpha", "3.2.0-alpha.1",
+                "3.2.0-rc.1", "3.2.0-RC.1", "3.2.0-rc.01", "3.2.0-rc.2", "3.2.0-rc.10",
+                "3.2.0-rc1", "3.2.0",
+            )
+        ]
+        parsed = [sv for sv in samples if sv is not None]
+        self.assertEqual(len(parsed), len(samples))
+        for a in parsed:
+            for b in parsed:
+                outcomes = [a < b, a == b, a > b]
+                self.assertEqual(sum(bool(x) for x in outcomes), 1, f"trichotomy broken for {a!r} vs {b!r}: {outcomes}")
+                if a == b:
+                    self.assertEqual(hash(a), hash(b), f"hash mismatch for equal SemVer {a!r} vs {b!r}")
+
+        entries = (
+            update_check.ReleaseEntry("3.2.0", "2026-12-20", "final", None, "remote_release"),
+            update_check.ReleaseEntry("3.2.0-rc1", "2026-12-18", "rc1", None, "remote_release"),
+            update_check.ReleaseEntry("3.2.0-rc.1", "2026-12-16", "rc.1", None, "remote_release"),
+        )
+        self.assertEqual(update_check.filter_releases_range(entries, from_version="3.2.0-rc1", to_version="3.2.0-rc.1"), ())
+        self.assertEqual(
+            [e.version for e in update_check.filter_releases_range(entries, from_version="3.2.0-rc.1", to_version="3.2.0-rc1")],
+            ["3.2.0-rc1"],
+        )
+
+        # CLI --changelog --from 3.2.0-rc1 --to 3.2.0-rc.1 must return empty list, never out-of-range 3.2.0-rc.1
+        def _rc_releases(_req: Any, timeout: float = 4.0) -> _FakeHttpResponse:
+            return _FakeHttpResponse([
+                {"tag_name": "v3.2.0-rc1", "draft": False, "prerelease": False, "published_at": "2026-12-18T00:00:00Z", "body": "rc1", "html_url": "https://example.test/rc1"},
+                {"tag_name": "v3.2.0-rc.1", "draft": False, "prerelease": False, "published_at": "2026-12-16T00:00:00Z", "body": "rc.1", "html_url": "https://example.test/rc.1"},
+            ])
+
+        rc_cl, out_cl, err_cl = _run_installer(
+            ["--changelog", "--no-cache", "--from", "3.2.0-rc1", "--to", "3.2.0-rc.1", "--json"],
+            env={},
+            opener=_rc_releases,
+        )
+        self.assertEqual(rc_cl, 0, err_cl)
+        self.assertEqual(json.loads(out_cl)["releases"], [])
+
     def test_repo_changelog_and_new_modules_pass_zero_host_binding_check(self) -> None:
         for rel in ("CHANGELOG.md", "src/xxn_lite_loop/update_check.py", "src/xxn_lite_loop/installer.py"):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -517,11 +573,230 @@ class TestLoopInstallCLI(unittest.TestCase):
             p_up = json.loads(out_up)
             self.assertTrue(p_up["ok"])
             self.assertTrue(p_up["cache_cleared"])
+            self.assertEqual(p_up["warnings"], [])
+            self.assertIsNone(p_up["sync_report"])
+            self.assertIsNone(p_up["upgraded_version"])
             self.assertEqual(calls, [
                 ["/fake/bin/uv", "tool", "install", "--force", "--reinstall", "dist/pkg.whl"],
-                ["/fake/bin/loop-install", "--target", str(skills_root), "--with-helper-skills"],
+                ["/fake/bin/uv", "tool", "dir", "--bin"],
+                ["/fake/bin/loop-install", "--target", str(skills_root), "--with-helper-skills", "--json"],
             ])
             self.assertFalse((loop_home / update_check.UPDATE_CACHE_FILENAME).exists())
+
+    def test_upgrade_prefers_uv_tool_bin_dir_and_warns_on_venv_path_shadowing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            skills_root = root / "skills"
+            venv_bin = root / "old-venv" / ("Scripts" if os.name == "nt" else "bin")
+            tool_bin = root / "uv-tool-bin"
+            venv_bin.mkdir(parents=True)
+            tool_bin.mkdir(parents=True)
+
+            exe_suffix = ".exe" if os.name == "nt" else ""
+            old_installer = venv_bin / f"loop-install{exe_suffix}"
+            old_loop = venv_bin / f"loop{exe_suffix}"
+            new_installer = tool_bin / f"loop-install{exe_suffix}"
+            new_loop = tool_bin / f"loop{exe_suffix}"
+            uv_fake = tool_bin / f"uv{exe_suffix}"
+            for bin_path in (old_installer, old_loop, new_installer, new_loop, uv_fake):
+                bin_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                if os.name != "nt":
+                    bin_path.chmod(0o755)
+
+            def _make_sync_json(ver: str) -> str:
+                return json.dumps({
+                    "ok": True,
+                    "mode": "install",
+                    "dry_run": False,
+                    "version": ver,
+                    "targets": [str(skills_root)],
+                    "actions": [{"kind": "main_skill", "target": str(skills_root / "xxn-lite-loop"), "status": "installed", "detail": f"已注册 xxn-lite-loop -> {skills_root / 'xxn-lite-loop'}"}],
+                    "warnings": [],
+                }, ensure_ascii=False)
+
+            # Case 1: UV_TOOL_BIN_DIR set, PATH prepends old venv -> calls tool_bin/loop-install & warns on PATH shadowing
+            calls_env: list[list[str]] = []
+
+            def _runner_env(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                calls_env.append(list(cmd))
+                if cmd[0] == str(new_installer):
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_make_sync_json("3.1.1"), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+            env_shadow = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+                "UV_TOOL_BIN_DIR": str(tool_bin),
+                "PATH": os.pathsep.join([str(venv_bin), str(tool_bin)]),
+            }
+            if os.name == "nt":
+                env_shadow["PATHEXT"] = ".EXE;.CMD;.BAT"
+
+            rc_j, out_j, err_j = _run_installer(
+                ["--upgrade", "--source", "dist/pkg-3.1.1.whl", "--target", str(skills_root), "--json"],
+                env=env_shadow,
+                runner=_runner_env,
+            )
+            self.assertEqual(rc_j, 0, err_j)
+            p_j = json.loads(out_j)
+            self.assertTrue(p_j["ok"])
+            self.assertEqual(p_j["upgraded_version"], "3.1.1")
+            self.assertEqual(calls_env, [
+                [str(uv_fake), "tool", "install", "--force", "--reinstall", "dist/pkg-3.1.1.whl"],
+                [str(new_installer), "--target", str(skills_root), "--json"],
+            ])
+            self.assertTrue(any(str(tool_bin) in w and str(old_loop) in w for w in p_j["warnings"]), p_j["warnings"])
+            self.assertIn("WARNING:", err_j)
+            self.assertIn(str(old_loop), err_j)
+            self.assertEqual(check_no_host_or_model_binding(out_j, label="upgrade shadow json"), [])
+            self.assertEqual(check_no_host_or_model_binding(err_j, label="upgrade shadow stderr"), [])
+
+            # Case 2: UV_TOOL_BIN_DIR unset -> discovers tool_bin via `uv tool dir --bin`, still picks new installer & warns
+            calls_dir: list[list[str]] = []
+
+            def _runner_dir(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                calls_dir.append(list(cmd))
+                if cmd[1:4] == ["tool", "dir", "--bin"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{tool_bin}\n", stderr="")
+                if cmd[0] == str(new_installer):
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_make_sync_json("3.1.1"), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+            env_dir = {k: v for k, v in env_shadow.items() if k != "UV_TOOL_BIN_DIR"}
+            rc_t, out_t, err_t = _run_installer(
+                ["--upgrade", "--source", "dist/pkg-3.1.1.whl", "--target", str(skills_root)],
+                env=env_dir,
+                runner=_runner_dir,
+            )
+            self.assertEqual(rc_t, 0, err_t)
+            self.assertEqual(calls_dir, [
+                [str(uv_fake), "tool", "install", "--force", "--reinstall", "dist/pkg-3.1.1.whl"],
+                [str(uv_fake), "tool", "dir", "--bin"],
+                [str(new_installer), "--target", str(skills_root), "--json"],
+            ])
+            self.assertIn("WARNING:", err_t)
+            self.assertIn(str(tool_bin), err_t)
+            self.assertIn(str(old_loop), err_t)
+            self.assertIn("v3.1.1", out_t)
+            self.assertNotIn('"mode": "install"', out_t)
+            self.assertEqual(check_no_host_or_model_binding(out_t, label="upgrade dir text"), [])
+
+            # Case 3: PATH points directly to tool_bin -> zero shadow warnings
+            env_clean = {**env_shadow, "PATH": str(tool_bin)}
+            rc_c, out_c, err_c = _run_installer(
+                ["--upgrade", "--source", "dist/pkg-3.1.1.whl", "--target", str(skills_root), "--json"],
+                env=env_clean,
+                runner=_runner_env,
+            )
+            self.assertEqual(rc_c, 0, err_c)
+            self.assertEqual(json.loads(out_c)["warnings"], [])
+            self.assertEqual(err_c, "")
+
+    def test_upgrade_surfaces_skill_sync_warnings_for_symlink_git_and_non_json_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            env = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+            }
+
+            def _inprocess_upgrade_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[0].endswith("uv"):
+                    if cmd[1:4] == ["tool", "dir", "--bin"]:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no tool bin")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Installed\n", stderr="")
+                rc_sub, sub_out, sub_err = _run_installer(cmd[1:], env=env)
+                return subprocess.CompletedProcess(cmd, rc_sub, stdout=sub_out, stderr=sub_err)
+
+            # 1. Symlink main skill directory must stay untouched AND surface WARNING in JSON & text --upgrade
+            if os.name != "nt":
+                skills_sym = root / "skills-sym"
+                skills_sym.mkdir()
+                pinned_310 = root / "pinned-v310"
+                pinned_310.mkdir()
+                pinned_md = pinned_310 / "SKILL.md"
+                pinned_md.write_text("# xxn-lite-loop (v3.1.0)\nPINNED_SYMLINK\n", encoding="utf-8")
+                (skills_sym / "xxn-lite-loop").symlink_to(pinned_310, target_is_directory=True)
+
+                rc_sj, out_sj, err_sj = _run_installer(
+                    ["--upgrade", "--source", "dist/pkg.whl", "--target", str(skills_sym), "--json"],
+                    env=env,
+                    runner=_inprocess_upgrade_runner,
+                    which_fn=lambda name: f"/fake/bin/{name}",
+                )
+                self.assertEqual(rc_sj, 0, err_sj)
+                self.assertTrue((skills_sym / "xxn-lite-loop").is_symlink())
+                self.assertEqual(pinned_md.read_text(encoding="utf-8"), "# xxn-lite-loop (v3.1.0)\nPINNED_SYMLINK\n")
+                p_sj = json.loads(out_sj)
+                self.assertTrue(p_sj["ok"])
+                self.assertEqual(p_sj["upgraded_version"], PKG_VERSION)
+                self.assertIsInstance(p_sj["sync_report"], dict)
+                self.assertTrue(any("符号链接" in w for w in p_sj["warnings"]), p_sj["warnings"])
+                self.assertEqual(len(p_sj["warnings"]), len(set(p_sj["warnings"])))
+                self.assertIn("WARNING:", err_sj)
+                self.assertIn("符号链接", err_sj)
+
+                rc_st, out_st, err_st = _run_installer(
+                    ["--upgrade", "--source", "dist/pkg.whl", "--target", str(skills_sym)],
+                    env=env,
+                    runner=_inprocess_upgrade_runner,
+                    which_fn=lambda name: f"/fake/bin/{name}",
+                )
+                self.assertEqual(rc_st, 0, err_st)
+                self.assertIn("WARNING:", err_st)
+                self.assertIn("符号链接", err_st)
+                self.assertIn("告警", out_st)
+                self.assertNotIn('"mode": "install"', out_st)
+                self.assertEqual(check_no_host_or_model_binding(out_st, label="upgrade symlink text"), [])
+                self.assertEqual(check_no_host_or_model_binding(err_st, label="upgrade symlink stderr"), [])
+
+            # 2. .git checkout in main & help skill dirs records SyncReport warnings AND propagates through --upgrade
+            skills_git = root / "skills-git"
+            (skills_git / "xxn-lite-loop" / ".git").mkdir(parents=True)
+            (skills_git / "xxn-lite-loop" / "SKILL.md").write_text("GIT_CHECKOUT_MAIN\n", encoding="utf-8")
+            (skills_git / "xxn-lite-loop-help" / ".git").mkdir(parents=True)
+            (skills_git / "xxn-lite-loop-help" / "SKILL.md").write_text("GIT_CHECKOUT_HELP\n", encoding="utf-8")
+
+            rc_gj, out_gj, err_gj = _run_installer(
+                ["--upgrade", "--source", "dist/pkg.whl", "--target", str(skills_git), "--json"],
+                env=env,
+                runner=_inprocess_upgrade_runner,
+                which_fn=lambda name: f"/fake/bin/{name}",
+            )
+            self.assertEqual(rc_gj, 0, err_gj)
+            self.assertEqual((skills_git / "xxn-lite-loop" / "SKILL.md").read_text(encoding="utf-8"), "GIT_CHECKOUT_MAIN\n")
+            self.assertEqual((skills_git / "xxn-lite-loop-help" / "SKILL.md").read_text(encoding="utf-8"), "GIT_CHECKOUT_HELP\n")
+            p_gj = json.loads(out_gj)
+            self.assertEqual(len([w for w in p_gj["warnings"] if "Git 检出" in w]), 2, p_gj["warnings"])
+            self.assertIn("WARNING:", err_gj)
+
+            # 3. Non-JSON subprocess output safely falls back while still propagating stderr WARNING lines
+            def _non_json_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[0].endswith("uv"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="plain sync ok\n", stderr="WARNING: 自定义同步告警\n",
+                )
+
+            rc_nj, out_nj, err_nj = _run_installer(
+                ["--upgrade", "--source", "dist/pkg.whl", "--target", str(skills_git), "--json"],
+                env=env,
+                runner=_non_json_runner,
+                which_fn=lambda name: f"/fake/bin/{name}",
+            )
+            self.assertEqual(rc_nj, 0, err_nj)
+            p_nj = json.loads(out_nj)
+            self.assertIsNone(p_nj["sync_report"])
+            self.assertIsNone(p_nj["upgraded_version"])
+            self.assertEqual(p_nj["sync_stdout"], "plain sync ok")
+            self.assertEqual(p_nj["warnings"], ["自定义同步告警"])
+            self.assertIn("WARNING: 自定义同步告警", err_nj)
 
 
 class TestLoopVersionAndHelpUpdateSummary(unittest.TestCase):

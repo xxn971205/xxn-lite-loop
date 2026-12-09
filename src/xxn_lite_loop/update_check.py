@@ -41,7 +41,6 @@ _SEMVER_RE = re.compile(
     r"(?:(?:-([0-9A-Za-z][0-9A-Za-z.-]*))|((?:a|b|rc|alpha|beta|dev)[0-9A-Za-z.-]*))?"
     r"(?:\+[0-9A-Za-z.-]+)?$"
 )
-_PRE_TOKEN_RE = re.compile(r"\d+|[A-Za-z]+")
 _CHANGELOG_H2_RE = re.compile(r"^##\s+\[(v?[^\]]+)\](?:\s*-\s*(\d{4}-\d{2}-\d{2}))?\s*$")
 _H2_ANY_RE = re.compile(r"^##\s+")
 _SKILL_TITLE_VER_RE = re.compile(r"^\s*#\s+xxn-lite-loop\s+\(\s*v([^)\s]+)\s*\)\s*$")
@@ -49,7 +48,10 @@ _DISABLED_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def _pre_sort_key(pre: str) -> tuple[tuple[int, int | str], ...]:
-    return tuple((0, int(tok)) if tok.isdigit() else (1, tok.lower()) for tok in _PRE_TOKEN_RE.findall(pre))
+    return tuple(
+        (0, int(seg)) if (seg.isascii() and seg.isdigit()) else (1, seg.lower())
+        for seg in pre.split(".")
+    )
 
 
 @total_ordering
@@ -64,6 +66,14 @@ class SemVer:
         if self.pre is None:
             return (self.major, self.minor, self.patch, 1, ())
         return (self.major, self.minor, self.patch, 0, _pre_sort_key(self.pre))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SemVer):
+            return NotImplemented
+        return self._sort_key() == other._sort_key()
+
+    def __hash__(self) -> int:
+        return hash(self._sort_key())
 
     def __lt__(self, other: object) -> bool:
         if not isinstance(other, SemVer):
