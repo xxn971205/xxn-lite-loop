@@ -102,7 +102,8 @@ def _seed_follow_issue(
     if stopped_brief:
         records.append({
             "v": 1, "kind": "stopped", "key": "stopped:brief:跟进#1", "by": "调度", "stage": "跟进",
-            "refs": ["brief:跟进#1"], "at": "2026-12-09T10:04:00Z", "brief": "brief:跟进#1",
+            "attempt": 1, "refs": ["brief:跟进#1"], "at": "2026-12-09T10:04:00Z",
+            "brief": "brief:跟进#1", "reason": "已停跟",
         })
     if not active_follow:
         records.append({
@@ -379,6 +380,29 @@ class TestFollowMediaSecurityAndBehavior(unittest.TestCase):
                     {"data": {"items": [{"message_id": "om_neg_1", "chat_id": "oc_tech_01", "deleted": False, "msg_type": "text", "body": {"content": json.dumps({"text": "please fetch img_neg_1"})}}]}},
                 ),
                 (
+                    "text_json_spoof",
+                    {"data": {"items": [{"message_id": "om_neg_1", "chat_id": "oc_tech_01", "deleted": False, "msg_type": "text", "body": {"content": json.dumps({"text": json.dumps({"image_key": "img_neg_1"})})}}]}},
+                ),
+                (
+                    "post_text_json_spoof",
+                    {"data": {"items": [{"message_id": "om_neg_1", "chat_id": "oc_tech_01", "deleted": False, "msg_type": "post", "body": {"content": json.dumps({"zh_cn": {"title": "t", "content": [[{"tag": "text", "text": json.dumps({"image_key": "img_neg_1"})}]]}})}}]}},
+                ),
+                (
+                    "file_msg_type_spoof",
+                    {"data": {"items": [{"message_id": "om_neg_1", "chat_id": "oc_tech_01", "deleted": False, "msg_type": "file", "body": {"content": json.dumps({"file_key": "img_neg_1"})}}]}},
+                ),
+                (
+                    "merge_forward_text_json_spoof",
+                    {
+                        "data": {
+                            "items": [
+                                {"message_id": "om_neg_1", "chat_id": "oc_tech_01", "deleted": False, "msg_type": "merge_forward", "body": {"content": "Merged and Forwarded Message"}},
+                                {"message_id": "om_child_t", "upper_message_id": "om_neg_1", "deleted": False, "msg_type": "text", "body": {"content": json.dumps({"text": json.dumps({"image_key": "img_neg_1"})})}},
+                            ]
+                        }
+                    },
+                ),
+                (
                     "empty_body",
                     {"data": {"items": [{"message_id": "om_neg_1", "chat_id": "oc_tech_01", "deleted": False, "msg_type": "image"}]}},
                 ),
@@ -650,18 +674,22 @@ class TestFollowMediaSecurityAndBehavior(unittest.TestCase):
             self.assertEqual(rc_part, 0)
             self.assertTrue(json.loads(out_part)["ok"])
 
-        # 5) Stopped follow brief rejected
+        # 5) Stopped follow brief rejected (with schema-valid stopped record & zero corrupt records)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / ".xxn-loop"
             forge, _, _, issue_ref, _, follow_dir, wl = _seed_follow_issue(root, home, stopped_brief=True)
-            with self.assertRaises(ValidationError):
+            folded_st = fold_issue_for_command(forge.get_issue(issue_ref), "alice", write_log=wl, forge=forge)
+            self.assertEqual(folded_st.corrupted, [], f"stopped fixture must be valid without corrupt records: {folded_st.corrupted}")
+            self.assertIn("stopped:brief:跟进#1", folded_st.by_key)
+            with self.assertRaises(ValidationError) as ctx_stop:
                 _run_fetch_media_call(
                     forge, issue_ref, cwd=follow_dir, home=home,
                     args=_make_fetch_args(issue_ref, message_id="om_st_1", file_key="img_st_1"),
                     read_transport_fn=lambda req: _image_msg_resp("oc_tech_01", "om_st_1", "img_st_1"),
                     write_log=wl,
                 )
+            self.assertIn("已记 stopped", str(ctx_stop.exception))
 
         # 6) Inactive follow (follow(停)) rejects 跟进 session, allows 搭档 while issue still open
         with tempfile.TemporaryDirectory() as td:

@@ -77,6 +77,8 @@ _DOWNLOAD_TIMEOUT_SECONDS = 60.0
 _LARK_CLI_NETWORK_EXIT_CODE = 4
 _STAGING_FILENAME = "payload.bin"
 _MEDIA_KEY_FIELDS: frozenset[str] = frozenset({"image_key", "img_key", "file_key"})
+_IMAGE_BEARING_MSG_TYPES: frozenset[str] = frozenset({"image", "post", "media", "interactive", "merge_forward"})
+_NON_MEDIA_TEXT_KEYS: frozenset[str] = frozenset({"text", "title", "href", "plain_text"})
 _MAX_CONTENT_WALK_DEPTH = 16
 
 
@@ -124,20 +126,32 @@ def detect_allowed_image_format(data: bytes) -> tuple[str, str] | None:
     return None
 
 
+def _parse_body_json_once(raw_val: Any) -> Any:
+    """Decode Feishu's top-level `body.content` JSON string at most once; never re-parse inner text strings."""
+    if isinstance(raw_val, Mapping):
+        if "content" in raw_val:
+            return _parse_body_json_once(raw_val["content"])
+        return raw_val
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+            try:
+                return json.loads(s)
+            except ValueError:
+                return None
+        return None
+    if isinstance(raw_val, (list, tuple)):
+        return raw_val
+    return None
+
+
 def _walk_structured_media_keys(obj: Any, found: set[str], depth: int = 0) -> None:
     if depth > _MAX_CONTENT_WALK_DEPTH or obj is None:
         return
-    if isinstance(obj, str):
-        s = obj.strip()
-        if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
-            try:
-                parsed = json.loads(s)
-            except ValueError:
-                return
-            _walk_structured_media_keys(parsed, found, depth + 1)
-        return
     if isinstance(obj, Mapping):
         for k, v in obj.items():
+            if k in _NON_MEDIA_TEXT_KEYS:
+                continue
             if k in _MEDIA_KEY_FIELDS and isinstance(v, str):
                 cand = v.strip()
                 if FOLLOW_FILE_KEY_RE.match(cand):
@@ -150,8 +164,48 @@ def _walk_structured_media_keys(obj: Any, found: set[str], depth: int = 0) -> No
             _walk_structured_media_keys(item, found, depth + 1)
 
 
+def _extract_keys_from_message_item(
+    item: Mapping[str, Any],
+    *,
+    expected_chat_id: str,
+    found: set[str],
+    depth: int = 0,
+) -> None:
+    if depth > _MAX_CONTENT_WALK_DEPTH:
+        return
+    msg_type = str(item.get("msg_type") or "").strip().lower()
+    if bool(item.get("deleted")) or msg_type == "deleted":
+        return
+    item_chat = str(item.get("chat_id") or "").strip()
+    if item_chat and item_chat != expected_chat_id:
+        return
+    if msg_type and msg_type not in _IMAGE_BEARING_MSG_TYPES:
+        return
+
+    for child_field in ("items", "children", "sub_messages"):
+        nested = item.get(child_field)
+        if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+            for child in nested:
+                if isinstance(child, Mapping):
+                    _extract_keys_from_message_item(
+                        child,
+                        expected_chat_id=expected_chat_id,
+                        found=found,
+                        depth=depth + 1,
+                    )
+
+    if msg_type == "merge_forward":
+        return
+
+    for field in ("body", "content"):
+        if field in item:
+            parsed_body = _parse_body_json_once(item[field])
+            if parsed_body is not None:
+                _walk_structured_media_keys(parsed_body, found, depth=0)
+
+
 def extract_message_image_keys(msg_info: Mapping[str, Any], *, expected_chat_id: str) -> set[str]:
-    """Extract verified `img_*` keys from `image`, `post`, and `merge_forward` containers (never plain `text`)."""
+    """Extract verified `img_*` keys from `image`, `post`, `media`, `interactive`, and `merge_forward` messages only."""
     found: set[str] = set()
     candidates: list[Mapping[str, Any]] = []
     raw_items = msg_info.get("items")
@@ -166,14 +220,7 @@ def extract_message_image_keys(msg_info: Mapping[str, Any], *, expected_chat_id:
         candidates.append(msg_info)
 
     for item in candidates:
-        if bool(item.get("deleted")) or str(item.get("msg_type") or "").strip().lower() == "deleted":
-            continue
-        item_chat = str(item.get("chat_id") or "").strip()
-        if item_chat and item_chat != expected_chat_id:
-            continue
-        for field in ("body", "content", "items", "children", "sub_messages"):
-            if field in item:
-                _walk_structured_media_keys(item[field], found, depth=0)
+        _extract_keys_from_message_item(item, expected_chat_id=expected_chat_id, found=found, depth=0)
     return found
 
 
