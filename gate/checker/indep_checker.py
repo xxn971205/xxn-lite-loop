@@ -3983,7 +3983,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
         issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
         if issue_merged or repo_merged:
-            if command!="merge" or rc==3:
+            if command!="merge":
                 _fail("I2",step,f"命令 {command} (rc={rc}) 不得在平台上合并 PR")
             entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
             _check_merge_result(store,owner,args,result,step,write_log_entries=entries,

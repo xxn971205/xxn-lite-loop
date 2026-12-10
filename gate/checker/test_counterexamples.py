@@ -5041,6 +5041,30 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
             ),
         )
 
+    def test_rule2c_unconfirmed_merge_readback_allows_only_pinned_pr(self):
+        head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+        for merged_pr, legal in (("PR 1", True), ("PR 2", False)):
+            with self.subTest(merged_pr=merged_pr):
+                f = self.fixture()
+                f.plan(["3.1", "3.2"], confirm={"合并进基线": "关"})
+                f.brief("3.1")
+                f.receipt("3.1", stop=True, delivery_pr={"pr": "PR 1", "head": head})
+                f.confirm("合并进基线", "3.1", by="偏好", head=head)
+                pr = {"pr": merged_pr, "state": "open", "merged": False, "head": head, "required_ci": {"unit": "pass"}}
+                f.issue["prs"]["3.1#1"] = {**pr, "state": "merged", "merged": True}
+                result = {
+                    "rc": 3,
+                    "written_records": [],
+                    "pre_prs": {f.ref: {"3.1#1": pr}},
+                    "post_prs": {f.ref: {"3.1#1": dict(f.issue["prs"]["3.1#1"])}},
+                }
+                cmd = ["loop", "merge", "--action", f"merge:{f.ref}:3.1#1"]
+                check = lambda: check_after_write(f.data, f.home, OWNER, cmd, f.directory(role="调度"), result, "test")
+                if legal:
+                    check()
+                else:
+                    self.bad("I2", check)
+
     def test_rule3b_legacy_already_merged_without_delivery_pr_can_continue_but_unmerged_cannot_merge(self):
         full_head = "1111222233334444555566667777888899990000"
 
