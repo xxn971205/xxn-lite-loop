@@ -5398,7 +5398,7 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
                     next_act = f.action("4", extra={"key": f"open:{f.ref}:4#2", "attempt": 2})
                 else:
                     next_act = f.action("3.2")
-                self.bad("I2", lambda: f.next(f.out([next_act])))
+                f.next(f.out([next_act]))
 
                 fa, a_attempt, a_ua = setup_no_receipt(unit, trigger, waive_mode, trusted_host, confirm_mode="关")
                 auto_key = f"confirm:自动:合并进基线:{a_ua}:{token}:{pinned_head[:8]}"
@@ -5406,6 +5406,18 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
                 self.bad("I2", lambda: fa.next(fa.out([auto_act])))
                 auto_rec = fa.add("confirm", auto_key, unit, a_attempt, by="偏好", decision="同意", pr="PR 1", head=pinned_head)
                 self.bad("I2", lambda: fa.write(auto_rec, ["loop", "confirm", "--issue", fa.ref], fa.directory(role="调度")))
+
+    def test_rule3g_confirmed_commit_merged_after_recorded_failure_counts_as_done(self):
+        head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+        f = self.fixture()
+        f.plan(["3.1", "3.2"], confirm={"合并进基线": "关"})
+        f.brief("3.1")
+        f.receipt("3.1", stop=True, delivery_pr={"pr": "PR 1", "head": head})
+        f.confirm("合并进基线", "3.1", by="偏好", head=head)
+        f.add("merge", "merge:3.1#1:失败", "3.1", 1, unit="3.1", pr="PR 1", reason="PR 状态被改", refs=["brief:3.1#1"])
+        f.issue["prs"]["3.1#1"] = {"pr": "PR 1", "state": "open", "merged": False, "head": head, "required_ci": {"unit": "pass"}}
+        f.merged("3.1", 1, head=head)
+        f.next(f.out([f.action("3.2")]))
 
     def test_rule3d_preserved_behaviors_for_manual_premerge_non_pr_waive_and_pinned_stuck_receipt(self):
         pinned_head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"

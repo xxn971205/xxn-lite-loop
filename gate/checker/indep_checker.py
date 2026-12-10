@@ -541,8 +541,6 @@ def _delivery_gate_confirmed(state,unit):
 def _platform_merge(state,session,confirm,until=None):
     key=f"{session.unit}#{session.attempt}"
     if session.late_delivery: return False
-    if any(_unit_attempt(r)==(session.unit,session.attempt) for r in state.records_of("merge",until)):
-        return False
     pr=state.issue.get("prs",{}).get(key)
     info=state.issue.get("merged_prs",{}).get(key)
     if not isinstance(pr,dict) or pr.get("state")!="merged" or pr.get("merged") is not True: return False
