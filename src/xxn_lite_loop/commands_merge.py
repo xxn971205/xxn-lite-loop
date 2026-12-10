@@ -35,7 +35,6 @@ from .pr_hydration import (
     resolve_expected_base_branch,
     resolve_target_repo,
 )
-from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
 from .forge import issue_visible_to_owner
@@ -157,7 +156,6 @@ def cmd_merge(
 
     wl_store = _resolve_write_log(write_log, forge=forge)
     pending_store = _resolve_pending_store(write_log, forge=forge)
-    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
 
     # Parse issue_ref & ua_key up front before acquiring per-issue lock (B4) and running Step 0 (B2)
     hinted_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
@@ -358,7 +356,6 @@ def cmd_merge(
                         write_log=wl_store,
                         forge=forge,
                         config=config,
-                        intent_store=intent_store,
                         check_body=True,
                         check_host=False,
                     )
@@ -496,7 +493,6 @@ def cmd_merge(
             write_log=wl_store,
             forge=forge,
             config=config,
-            intent_store=intent_store,
             check_body=True,
             check_host=False,
         )

@@ -24,7 +24,6 @@ from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
     resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
 )
-from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError, is_fix_batch_unit, parse_markdown_frontmatter, unit_to_session_role
 from .forge import parse_fq_key
@@ -429,7 +428,6 @@ def cmd_close(
 
     lock_issue_ref = canonicalize_issue_ref(_resolve_action_or_issue_ref(args.action, args.issue))
     wl_store = _resolve_write_log(write_log, forge=forge)
-    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
     hstore = host_store if host_store is not None else forge
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
@@ -461,7 +459,6 @@ def cmd_close(
                     write_log=wl_store,
                     forge=forge,
                     config=config,
-                    intent_store=intent_store,
                     host_store=hstore,
                     check_body=True,
                     check_host=is_mark_ended,
@@ -536,7 +533,6 @@ def cmd_close(
             write_log=wl_store,
             forge=forge,
             config=config,
-            intent_store=intent_store,
             check_body=True,
             check_host=False,
         )

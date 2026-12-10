@@ -994,32 +994,13 @@ class TestCompanionOutputFailures(unittest.TestCase):
         ]
         return issue_ref, workdir, argv
 
-    def test_resume_checks_companion_path_before_logging_landed_design(self) -> None:
-        self._assert_companion_output_retry("design:v2")
-
-    def test_resume_checks_companion_path_before_logging_landed_receipt(self) -> None:
-        self._assert_companion_output_retry("receipt:2#1")
-
-    def _assert_companion_output_retry(self, key: str) -> None:
-        issue_ref, workdir, argv = self._start_receipt(key)
-        original_append = JsonlWriteLogStore.append
-
-        def fail_append(
-            store: JsonlWriteLogStore, ref: str, comment: dict[str, Any], record: dict[str, Any],
-            *, extra: dict[str, Any] | None = None,
-        ) -> dict[str, Any]:
-            if record["key"] == key:
-                raise OSError("write-log disk full")
-            return original_append(store, ref, comment, record, extra=extra)
-
-        with mock.patch.object(JsonlWriteLogStore, "append", fail_append):
-            rc, _, stderr = self._run_cli(argv, cwd=workdir)
+    def test_resume_checks_companion_path_before_updating_body_after_logged_design(self) -> None:
+        issue_ref, workdir, argv = self._start_receipt("design:v2")
+        forge = FakeForge(self.harness.store)
+        forge.inject_fault("update_issue", error="network", sent=False)
+        rc, _, stderr = self._run_cli(argv, cwd=workdir)
         self.assertEqual(rc, 3, stderr)
-        (intent_path,) = self.intent_dir.glob("*.json")
-        before_intent = intent_path.read_bytes()
-        pending = json.loads(before_intent)["items"][key]
-        self.assertEqual(pending["state"], "landed_unlogged")
-        self.assertIsInstance(pending["comment_id"], int)
+        self.assertEqual(list(self.intent_dir.glob("*.json")), [])
         before_log = self.log.read_bytes()
         before_remote = self.harness.store.read_bytes()
 
@@ -1030,10 +1011,7 @@ class TestCompanionOutputFailures(unittest.TestCase):
         self.assertIn("已有目录", stderr)
         self.assertNotIn("Traceback", stderr)
         self.assertEqual(self.harness.store.read_bytes(), before_remote)
-        with self.subTest(file="write-log.jsonl"):
-            self.assertEqual(self.log.read_bytes(), before_log, "Bad output must not append to write-log.jsonl")
-        with self.subTest(file="receipt intent"):
-            self.assertEqual(intent_path.read_bytes(), before_intent, "The pending intent must stay unchanged")
+        self.assertEqual(self.log.read_bytes(), before_log)
 
         good_output = workdir / "detail.md"
         rc, stdout, stderr = self._run_cli([*argv, "--companion-out", str(good_output)], cwd=workdir)
@@ -1042,27 +1020,69 @@ class TestCompanionOutputFailures(unittest.TestCase):
         self.assertEqual(Path(split["companion_out"]).resolve(), good_output.resolve())
         companion = good_output.read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(companion.encode("utf-8")).hexdigest()[:12], split["companion_sha256"])
-        self.assertFalse(intent_path.exists())
 
         bundle_keys = ["design:v2", "receipt:2#1"]
         issue = self.harness.issue_data(issue_ref)
         records = [(record["key"], c["id"]) for c in issue["comments"] if (record := schema.parse_comment_record(c))]
         self.assertEqual([k for k, _ in records if k in bundle_keys], bundle_keys)
-        self.assertEqual(dict(records)[key], pending["comment_id"])
         after_log = self.log.read_bytes()
         self.assertTrue(after_log.startswith(before_log))
         new_entries = after_log[len(before_log):].splitlines()
-        self.assertEqual([json.loads(e)["key"] for e in new_entries], bundle_keys[bundle_keys.index(key):])
+        self.assertEqual([json.loads(e)["key"] for e in new_entries], ["receipt:2#1"])
+
+    def test_resume_checks_companion_path_before_logging_landed_receipt(self) -> None:
+        issue_ref, workdir, argv = self._start_receipt("receipt:2#1")
+        original_append = JsonlWriteLogStore.append
+
+        def fail_append(
+            store: JsonlWriteLogStore, ref: str, comment: dict[str, Any], record: dict[str, Any],
+            *, extra: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            if record["key"] == "receipt:2#1":
+                raise OSError("write-log disk full")
+            return original_append(store, ref, comment, record, extra=extra)
+
+        with mock.patch.object(JsonlWriteLogStore, "append", fail_append):
+            rc, _, stderr = self._run_cli(argv, cwd=workdir)
+        self.assertEqual(rc, 3, stderr)
+        self.assertEqual(list(self.intent_dir.glob("*.json")), [])
+        before_log = self.log.read_bytes()
+        before_remote = self.harness.store.read_bytes()
+
+        bad_output = workdir / "existing-directory"
+        bad_output.mkdir()
+        rc, _, stderr = self._run_cli([*argv, "--companion-out", str(bad_output)], cwd=workdir)
+        self.assertEqual(rc, 1, stderr)
+        self.assertIn("已有目录", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.harness.store.read_bytes(), before_remote)
+        self.assertEqual(self.log.read_bytes(), before_log, "Bad output must not append to write-log.jsonl")
+
+        good_output = workdir / "detail.md"
+        rc, stdout, stderr = self._run_cli([*argv, "--companion-out", str(good_output)], cwd=workdir)
+        self.assertEqual(rc, 0, stderr)
+        split = json.loads(stdout)["oversized_split"]
+        self.assertEqual(Path(split["companion_out"]).resolve(), good_output.resolve())
+        companion = good_output.read_text(encoding="utf-8")
+        self.assertEqual(hashlib.sha256(companion.encode("utf-8")).hexdigest()[:12], split["companion_sha256"])
+
+        bundle_keys = ["design:v2", "receipt:2#1"]
+        issue = self.harness.issue_data(issue_ref)
+        records = [(record["key"], c["id"]) for c in issue["comments"] if (record := schema.parse_comment_record(c))]
+        self.assertEqual([k for k, _ in records if k in bundle_keys], bundle_keys)
+        after_log = self.log.read_bytes()
+        self.assertTrue(after_log.startswith(before_log))
+        new_entries = after_log[len(before_log):].splitlines()
+        self.assertEqual([json.loads(e)["key"] for e in new_entries], ["receipt:2#1"])
 
     def test_resumed_receipt_that_turns_late_uses_plain_receipt_output(self) -> None:
-        issue_ref, workdir, argv = self._start_receipt("Late after pending receipt")
+        issue_ref, workdir, argv = self._start_receipt("Late after pre-send network drop")
         forge = FakeForge(self.harness.store)
         before_body = forge.get_issue(issue_ref)["body"]
-        forge.inject_fault("update_issue", error="network", sent=False)
+        forge.inject_fault("add_comment", error="network", sent=False, match_key="design:v2")
         rc, _, stderr = self._run_cli(argv, cwd=workdir)
         self.assertEqual(rc, 3, stderr)
-        (intent_path,) = self.intent_dir.glob("*.json")
-        self.assertFalse(json.loads(intent_path.read_bytes())["is_late"])
+        self.assertEqual(list(self.intent_dir.glob("*.json")), [])
 
         FakeForge(self.harness.store).update_issue(issue_ref, state="closed")
         rc, stdout, stderr = self._run_cli([*argv, "--companion-out", str(workdir / "detail.md")], cwd=workdir)
@@ -1072,7 +1092,6 @@ class TestCompanionOutputFailures(unittest.TestCase):
         self.assertEqual(stdout, f"{receipt['url']}\t新记\n")
         self.assertTrue((schema.parse_comment_record(receipt) or {}).get("late"))
         self.assertEqual(issue["body"], before_body)
-        self.assertFalse(intent_path.exists())
 
     def test_unsearchable_output_parent_is_a_validation_error_for_all_entries(self) -> None:
         issue_ref, workdir, receipt_argv = self._start_receipt("Unsearchable output")

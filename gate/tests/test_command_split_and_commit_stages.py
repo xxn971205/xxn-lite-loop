@@ -716,15 +716,15 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         rfile_r2 = wd_r2 / "receipt.md"
         rfile_r2.write_text(f"---\nstatus: 完成\nchecks:\n{checks_r2}\n---\n阶段1完成\n", encoding="utf-8")
 
-        def _receipt_first_comment_409(path: str) -> FakeForge:
+        def _receipt_body_update_409(path: str) -> FakeForge:
             live = FakeForge(path)
-            live.add_comment = mock.MagicMock(side_effect=ForgeConflictError("409 on design comment after body update"))  # type: ignore[method-assign]
+            live.update_issue = mock.MagicMock(side_effect=ForgeConflictError("409 on body update after design comment"))  # type: ignore[method-assign]
             return live
 
         rc_r4, out_r4, err_r4 = self._run_cli(
             ["receipt", "--brief", binfo_r2["fq_key"], "--file", str(rfile_r2), "--design-file", str(dfile_r2)],
             cwd=wd_r2,
-            forge_factory=_receipt_first_comment_409,
+            forge_factory=_receipt_body_update_409,
         )
         self.assertEqual(rc_r4, 4, err_r4)
         r4_payload = json.loads(out_r4)

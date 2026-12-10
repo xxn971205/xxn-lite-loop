@@ -18,7 +18,6 @@ for p in (str(TESTS_DIR), str(SRC_DIR)):
 
 from test_reconcile import DESIGN_MD, OWNER, REPO, ReconcileFixture, _receipt_done_md  # noqa: E402
 from xxn_lite_loop.action_recheck import fold_issue_for_command  # noqa: E402
-from xxn_lite_loop.receipt_intent import ReceiptIntentStore  # noqa: E402
 from xxn_lite_loop.reconcile import reconcile_issue  # noqa: E402
 from xxn_lite_loop.schema import parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
@@ -509,8 +508,8 @@ class TestReconcileRegressions(ReconcileFixture):
         payload = json.loads(out_err)
         self.assertEqual(payload["exit_code"], 4)
         self.assertEqual(payload["stage"], "B")
-        self.assertEqual(payload["state"], "delivery_unknown")
-        self.assertIn("loop sync --issue", payload["recovery"])
+        self.assertEqual(payload["key"], "receipt:1#1")
+        self.assertIn("loop receipt", payload["recovery"])
 
     def test_real_receipt_intent_fault_injection_tampered_comment_never_exempted(self) -> None:
         sched = self.home / "roles" / "调度"
@@ -545,14 +544,12 @@ class TestReconcileRegressions(ReconcileFixture):
         des_c["body"] += "\n外部篡改在途设计"
         forge2.save()
 
-        intent_store = ReceiptIntentStore(fallback_dir=self.home)
         report = reconcile_issue(
             FakeForge(self.store_path).get_issue(issue_ref),
             OWNER,
             write_log=self.wl,
             forge=forge2,
             config=self.config,
-            intent_store=intent_store,
             check_body=True,
         )
         self.assertFalse(report.ok)

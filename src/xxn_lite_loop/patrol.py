@@ -35,7 +35,6 @@ from .patrol_runtime import (
     _patrol_thresholds,
 )
 from .pr_hydration import hydrate_issue_prs
-from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
 from .schema import ValidationError
 from .forge import issue_assignees, issue_visible_to_owner
@@ -413,7 +412,6 @@ def cmd_patrol(
         iss = hydrate_issue_prs(
             forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
         )
-        intent_store = ReceiptIntentStore(fallback_dir=fb_dir)
         host_sessions = query_host_sessions_for_eval(hstore)
         if host_sessions is not None:
             latest_host_sessions = host_sessions
@@ -423,7 +421,6 @@ def cmd_patrol(
             write_log=wl_store,
             forge=forge,
             config=config,
-            intent_store=intent_store,
             host_sessions=host_sessions,
             check_body=True,
             check_host=True,

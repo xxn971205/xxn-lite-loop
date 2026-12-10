@@ -77,7 +77,7 @@ Routing rules:
 - Adapters resolve and pin the host token in memory (passed via child process `env`, never argv or disk, and scrubbed from logs/errors).
 - Before any remote write, `authenticated_user()` must exactly match the configured `owner`; mismatches fail closed with `ForgeAuthError` and emit zero writes.
 - Unpinned fallbacks re-verify identity before every sub-write and after any retry sleep.
-- If a landed comment/note ever reports a different author, `ForgeAuthorMismatchError` preserves the in-flight B3 intent and exits with `rc=4` for manual reconciliation.
+- If a landed comment/note ever reports a different author, `ForgeAuthorMismatchError` refuses blind resends and exits with `rc=4` for manual reconciliation.
 
 ### Required CI Evaluation (D1=A)
 - **Fail-closed by default**: repositories reporting zero CI checks or pipelines return `"缺必需的 CI 结果"`.

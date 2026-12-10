@@ -34,7 +34,6 @@ from xxn_lite_loop.forge_http import (  # noqa: E402
     parse_include_stdout, parse_json_safe, parse_server_date_second, redact_secrets,
     validate_repo_slug, validate_write_json_response,
 )
-from xxn_lite_loop.receipt_intent import ReceiptIntentStore  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 from xxn_lite_loop.write_ops import CommitStageError, _sync_labels_and_ledger, record_entry  # noqa: E402
@@ -813,10 +812,6 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
         self.assertEqual(strict.carry_over_calls[0]["repo"], "o/r")
         self.assertEqual(strict.carry_over_calls[0]["branch"], "loopwork/o+r-1-3.1-r1")
 
-    def _load_intent(self, fq_brief: str) -> dict[str, Any] | None:
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            return ReceiptIntentStore().load(fq_brief)
-
     def _make_counting_factory(self) -> tuple[dict[str, int], Any]:
         post_count = {"n": 0}
         def _factory(path: str) -> _StrictProtocolForge:
@@ -829,7 +824,7 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
             return wrapper
         return post_count, _factory
 
-    def test_receipt_author_mismatch_preserves_intent_exits_rc4_and_refuses_blind_resend(self) -> None:
+    def test_receipt_author_mismatch_exits_rc4_and_refuses_blind_resend(self) -> None:
         stage_dir, fq_brief = self._seed_stage_brief(self.issue)
         receipt_file = stage_dir / "receipt.md"
         receipt_file.write_text(
@@ -846,20 +841,13 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
         self.assertEqual(rc1, 4, err1 or out1)
         self.assertIn("loop void", out1 + err1)
         self.assertEqual(post_count["n"], 1)
+        self.assertFalse((self.home / "receipt-intents").exists())
 
-        saved_intent = self._load_intent(fq_brief)
-        assert saved_intent is not None
-        item = saved_intent["items"]["receipt:3.1#1"]
-        self.assertEqual(item["state"], "landed_unlogged")
-        self.assertIsInstance(item["comment_id"], int)
-        self.assertEqual(item["attempt_outcome"], "author_mismatch")
-        self.assertTrue(item.get("resend_of"))
-
-        rc2, _, _ = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(receipt_file)], forge_factory=factory)
-        self.assertNotEqual(rc2, 0)
+        rc2, out2, err2 = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(receipt_file)], forge_factory=factory)
+        self.assertEqual(rc2, 4, err2 or out2)
+        self.assertIn("loop void", out2 + err2)
         self.assertEqual(post_count["n"], 1)
 
-        # Also test landed_comment_id=None path (state=delivery_unknown, resend_of set, rc=4, 0 resend POSTs)
         self.forge.refresh()
         issue2 = self.forge.create_issue("o/r", "Author Mismatch No Cid", "body", "alice", ["loop"])
         stage_dir2, fq_brief2 = self._seed_stage_brief(issue2)
@@ -873,63 +861,7 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
         rc3, out3, err3 = self._run_loop(stage_dir2, ["receipt", "--brief", fq_brief2, "--file", str(rcpt2)], forge_factory=factory)
         self.assertEqual(rc3, 4, err3 or out3)
         self.assertEqual(post_count["n"], 1)
-        saved2 = self._load_intent(fq_brief2)
-        assert saved2 is not None
-        item2 = saved2["items"]["receipt:3.1#1"]
-        self.assertEqual(item2["state"], "delivery_unknown")
-        self.assertEqual(item2["attempt_outcome"], "author_mismatch")
-        self.assertTrue(item2.get("resend_of"))
-
-        rc4, out4, err4 = self._run_loop(stage_dir2, ["receipt", "--brief", fq_brief2, "--file", str(rcpt2)], forge_factory=factory)
-        self.assertEqual(rc4, 4, err4 or out4)
-        self.assertEqual(post_count["n"], 1)
-
-    def test_b2_author_mismatch_save_oserror_blocks_resend_after_settle_window(self) -> None:
-        self.forge.refresh()
-        issue = self.forge.create_issue("o/r", "B2 Save Failure", "body", "alice", ["loop"])
-        ref = issue["ref"]
-        stage_dir, fq_brief = self._seed_stage_brief(issue)
-        rcpt = stage_dir / "receipt.md"
-        rcpt.write_text("---\nstatus: 卡住\nreason: 卡住\nchecks:\n  - id: C1\n    ok: false\n    evidence: blocked\n---\nB2 正文\n", encoding="utf-8")
-        self.forge.inject_fault(
-            "add_comment", error="author_mismatch", persist_before_raise=True,
-            expected_author="alice", actual_author="evil-bob", message="wrong author on post",
-        )
-        orig_save = ReceiptIntentStore.save
-        def _fail_mismatch_save(store_self: ReceiptIntentStore, intent: dict[str, Any]) -> Path:
-            if (intent.get("items") or {}).get("receipt:3.1#1", {}).get("attempt_outcome") == "author_mismatch":
-                raise OSError("simulated disk full during author_mismatch save")
-            return orig_save(store_self, intent)
-
-        post_count, factory = self._make_counting_factory()
-        with mock.patch.object(ReceiptIntentStore, "save", _fail_mismatch_save):
-            rc1, out1, err1 = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
-        self.assertEqual(rc1, 4, err1 or out1)
-        self.assertEqual(post_count["n"], 1)
-
-        # Disk still has state="delivery_unknown"; backdate attempted_at past post_settle_seconds
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            istore = ReceiptIntentStore()
-            stale = istore.load(fq_brief)
-            assert stale is not None
-            self.assertEqual(stale["items"]["receipt:3.1#1"]["state"], "delivery_unknown")
-            stale["items"]["receipt:3.1#1"]["attempted_at"] = "2020-01-01T00:00:00Z"
-            istore.save(stale)
-
-        self.forge.refresh()
-        wrong_c = [c for c in self.forge.get_issue(ref)["comments"] if c.get("author") == "evil-bob"]
-        self.assertEqual(len(wrong_c), 1)
-        bad_cid = int(wrong_c[0]["id"])
-
-        rc2, out2, err2 = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
-        self.assertEqual(rc2, 4, err2 or out2)
-        self.assertEqual(post_count["n"], 1)
-        self.assertIn(f"loop void --issue {ref} --comment {bad_cid}", out2 + err2)
-        repaired = self._load_intent(fq_brief)
-        assert repaired is not None
-        self.assertEqual(repaired["items"]["receipt:3.1#1"]["state"], "landed_unlogged")
-        self.assertEqual(repaired["items"]["receipt:3.1#1"]["comment_id"], bad_cid)
-        self.assertEqual(repaired["items"]["receipt:3.1#1"]["attempt_outcome"], "author_mismatch")
+        self.assertFalse((self.home / "receipt-intents").exists())
 
     def test_b3_void_author_mismatch_allows_clean_recovery_without_duplicating_committed(self) -> None:
         self.forge.refresh()
@@ -954,12 +886,11 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
         self.assertEqual(rc1, 4, err1 or out1)
         self.assertEqual(post_count["n"], 2)
 
-        saved = self._load_intent(fq_brief)
-        assert saved is not None
-        self.assertEqual(saved["items"]["review:3.1#1-r1"]["state"], "committed")
-        rev_cid = int(saved["items"]["review:3.1#1-r1"]["comment_id"])
-        self.assertEqual(saved["items"]["receipt:3.1#1"]["state"], "landed_unlogged")
-        bad_cid = int(saved["items"]["receipt:3.1#1"]["comment_id"])
+        self.forge.refresh()
+        comments_after_rc4 = self.forge.get_issue(ref)["comments"]
+        rev_cid = next(int(c["id"]) for c in comments_after_rc4 if '"key":"review:3.1#1-r1"' in c.get("body", ""))
+        bad_cid = next(int(c["id"]) for c in comments_after_rc4 if '"key":"receipt:3.1#1"' in c.get("body", ""))
+        self.assertFalse((self.home / "receipt-intents").exists())
 
         # Before void: re-run is rejected with 0 new POSTs
         rc_pre, _, _ = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
@@ -985,7 +916,7 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
         rc_ok, out_ok, err_ok = self._run_loop(stage_dir, ["receipt", "--brief", fq_brief, "--file", str(rcpt)], forge_factory=factory)
         self.assertEqual(rc_ok, 0, err_ok or out_ok)
         self.assertEqual(post_count["n"], 4)
-        self.assertIsNone(self._load_intent(fq_brief))
+        self.assertFalse((self.home / "receipt-intents").exists())
 
         self.forge.refresh()
         comments = self.forge.get_issue(ref)["comments"]

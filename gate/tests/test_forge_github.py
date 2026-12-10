@@ -39,7 +39,6 @@ from xxn_lite_loop.forge_github import (  # noqa: E402
     RequiredCheckSpec,
     evaluate_github_ci,
 )
-from xxn_lite_loop.receipt_intent import ReceiptIntentStore  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 from xxn_lite_loop.write_ops import CommitStageError, record_entry  # noqa: E402
 
@@ -1637,16 +1636,32 @@ class TestGitHubForgeB6B7AndWriteEdgeCases(unittest.TestCase):
                 self.assertEqual(len(cm_rc4.exception.landed_comment_ids), 1)
                 bad_cid = cm_rc4.exception.landed_comment_ids[0]
                 self.assertIn(f"loop void --issue {ref} --comment {bad_cid}", cm_rc4.exception.recovery)
+                self.assertFalse((home / "receipt-intents").exists())
 
-                # B3 intent MUST be preserved on disk with landed_unlogged + author_mismatch
-                istore = ReceiptIntentStore()
-                saved_intent = istore.load(fq_brief)
-                self.assertIsNotNone(saved_intent)
-                assert saved_intent is not None
-                item = saved_intent["items"]["receipt:3.1#1"]
-                self.assertEqual(item["state"], "landed_unlogged")
-                self.assertEqual(item["comment_id"], bad_cid)
-                self.assertEqual(item["attempt_outcome"], "author_mismatch")
+                post_before_retry = sum(
+                    1 for c in server.calls if c.get("method") == "POST" and "/comments" in str(c.get("endpoint", ""))
+                )
+                prev_cwd2 = os.getcwd()
+                os.chdir(stage_dir)
+                try:
+                    with self.assertRaises(CommitStageError) as cm_retry:
+                        receipt_mod.cmd_receipt(
+                            argparse.Namespace(
+                                brief=fq_brief, file=str(rcpt_file), design_file=None,
+                                max_chars=None, detail_link=None, companion_out=None, refs="",
+                            ),
+                            forge,
+                            cfg,
+                            write_log=wl,
+                            host_store=UnavailableHostSessionStore(),
+                        )
+                finally:
+                    os.chdir(prev_cwd2)
+                self.assertEqual(cm_retry.exception.exit_code, 4)
+                post_after_retry = sum(
+                    1 for c in server.calls if c.get("method") == "POST" and "/comments" in str(c.get("endpoint", ""))
+                )
+                self.assertEqual(post_after_retry, post_before_retry)
 
     def test_update_issue_partial_failure_preserves_error_class_and_reports_progress(self) -> None:
         server = MockGitHubServer()
