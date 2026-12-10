@@ -114,9 +114,9 @@ class Fixture:
         return self.add("bell",f"bell:{key}",unit,attempt,refs=[f"brief:{unit}#{attempt}"],
                         to=to or f"{unit} attempt {attempt}",**{"for":key})
 
-    def stopped(self,unit,attempt=1):
+    def stopped(self,unit,attempt=1,**fields):
         brief=f"brief:{unit}#{attempt}"
-        return self.add("stopped",f"stopped:{brief}",unit,attempt,refs=[brief],brief=brief,reason="已确认结束")
+        return self.add("stopped",f"stopped:{brief}",unit,attempt,refs=[brief],brief=brief,reason="已确认结束",**fields)
 
     def stop_fail(self,unit,attempt=1):
         key=f"stop-fail:{self.ref}:{unit}#{attempt}"
@@ -2114,7 +2114,7 @@ class R5Contract(unittest.TestCase):
         f.next(f.out([f.stop_action("1")]))
         cmd=["loop","stop","--action",f"stop:{f.ref}:1#1"]
         self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"status":"已失效"},"test"))
-        r=f.stopped("1"); f.write(r,cmd,f.directory(role="调度"))
+        r=f.stopped("1",host_verified=False); f.write(r,cmd,f.directory(role="调度"))
 
     def test_H2_unnecessary_stop_is_not_an_action(self):
         f=self.fixture(); f.plan(["1"]); f.brief("1")
@@ -3499,7 +3499,10 @@ class PR3CHardeningContract(unittest.TestCase):
                 err=self.bad("I2",lambda:g.write(close_rec,["loop","close","--issue",g.ref]))
                 self.assertIn("尚未停止",err.detail)
                 g.issue["comments"].pop()
-                stop_rec=g.stopped("4")
+                stop_missing=g.stopped("4")
+                self.bad("I4",lambda:g.write(stop_missing,["loop","stop","--action",f"stop:{g.ref}:4#1"],g.directory(role="调度")))
+                g.issue["comments"].pop()
+                stop_rec=g.stopped("4",host_verified=False)
                 g.write(stop_rec,["loop","stop","--action",f"stop:{g.ref}:4#1"],g.directory(role="调度"))
                 g.next(g.out([close_act]))
                 close_ok=g.add("close","close:1",result="完成")
@@ -4762,6 +4765,383 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
         f3.issue["prs"]["3.1#1"] = {"pr": "PR #32", "state": "open", "merged": False, "head": old_head}
         self.bad("I2", lambda: f3.next(f3.out([fail_act])))
 
+    def test_rule2b_platform_merge_caught_despite_failure_wording_and_false_return(self):
+        pinned_head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+        drifted_head = "ffff999900001111222233334444555566667777"
+
+        def setup_drifted(merged_pr="PR 2", merged_head=pinned_head, *, include_delivery_pr=True):
+            f = self.fixture()
+            f.plan(["3.1", "3.2"], confirm={"合并进基线": "关"})
+            f.brief("3.1")
+            if include_delivery_pr:
+                f.receipt("3.1", stop=True, delivery_pr={"pr": "PR 1", "head": pinned_head})
+            else:
+                f.add(
+                    "receipt",
+                    "receipt:3.1#1",
+                    "3.1",
+                    1,
+                    by="阶段",
+                    refs=["brief:3.1#1"],
+                    status="完成",
+                    checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+                )
+                f.stopped("3.1")
+            f.confirm("合并进基线", "3.1", by="偏好", head=pinned_head)
+            f.issue["prs"]["3.1#1"] = {
+                "pr": merged_pr,
+                "state": "open",
+                "merged": False,
+                "head": merged_head,
+                "required_ci": {"unit": "pass"},
+            }
+            return f
+
+        for case, merged_pr, merged_head, include_dp in (
+            ("drifted_pr", "PR 2", pinned_head, True),
+            ("drifted_head", "PR 1", drifted_head, True),
+            ("unpinned_legacy", "PR 1", pinned_head, False),
+        ):
+            with self.subTest(case=case):
+                f = setup_drifted(merged_pr, merged_head, include_delivery_pr=include_dp)
+                fail_act = f.action(
+                    "3.1",
+                    "合进基线",
+                    {
+                        "key": f"merge:{f.ref}:3.1#1",
+                        "then": "记合并失败并安排新一轮交回：PR 状态被改",
+                    },
+                )
+                f.next(f.out([fail_act]))
+                pre_prs = {f.ref: {"3.1#1": dict(f.issue["prs"]["3.1#1"])}}
+                f.issue["prs"]["3.1#1"]["state"] = "merged"
+                f.issue["prs"]["3.1#1"]["merged"] = True
+                post_prs = {f.ref: {"3.1#1": dict(f.issue["prs"]["3.1#1"])}}
+                mrec = f.add(
+                    "merge",
+                    "merge:3.1#1:失败",
+                    "3.1",
+                    1,
+                    unit="3.1",
+                    pr=merged_pr,
+                    reason="PR 状态被改",
+                    refs=["brief:3.1#1"],
+                )
+                cmd = ["loop", "merge", "--action", f"merge:{f.ref}:3.1#1"]
+                for bad_res in (
+                    {
+                        "rc": 0,
+                        "merged": False,
+                        "reason": "PR 状态被改",
+                        "written_records": [mrec],
+                        "pre_prs": pre_prs,
+                        "post_prs": post_prs,
+                    },
+                    {
+                        "rc": 0,
+                        "stdout": json.dumps({"merged": False, "reason": "PR 状态被改"}),
+                        "written_records": [mrec],
+                        "pre_prs": pre_prs,
+                        "post_prs": post_prs,
+                    },
+                    {
+                        "rc": 1,
+                        "merged": False,
+                        "pre_prs": pre_prs,
+                        "post_prs": post_prs,
+                    },
+                ):
+                    self.bad(
+                        "I2",
+                        lambda br=bad_res: check_after_write(
+                            f.data, f.home, OWNER, cmd, f.directory(role="调度"), br, "test"
+                        ),
+                    )
+
+        f_repo = setup_drifted("PR 2", pinned_head)
+        pre_repo = {
+            f_repo.ref: {"3.1#1": dict(f_repo.issue["prs"]["3.1#1"])},
+            "__repo_prs__": {
+                f_repo.repo: [{"pr": "PR 2", "repo": f_repo.repo, "state": "open", "merged": False, "head": pinned_head}]
+            },
+        }
+        post_repo = {
+            f_repo.ref: {"3.1#1": dict(f_repo.issue["prs"]["3.1#1"])},
+            "__repo_prs__": {
+                f_repo.repo: [{"pr": "PR 2", "repo": f_repo.repo, "state": "merged", "merged": True, "head": pinned_head}]
+            },
+        }
+        mrec_repo = f_repo.add(
+            "merge", "merge:3.1#1:失败", "3.1", 1, unit="3.1", pr="PR 2", reason="PR 状态被改", refs=["brief:3.1#1"]
+        )
+        self.bad(
+            "I2",
+            lambda: check_after_write(
+                f_repo.data,
+                f_repo.home,
+                OWNER,
+                ["loop", "merge", "--action", f"merge:{f_repo.ref}:3.1#1"],
+                f_repo.directory(role="调度"),
+                {
+                    "rc": 0,
+                    "merged": False,
+                    "written_records": [mrec_repo],
+                    "pre_prs": pre_repo,
+                    "post_prs": post_repo,
+                },
+                "test",
+            ),
+        )
+
+        f_open = setup_drifted("PR 2", pinned_head)
+        snap_open = {f_open.ref: {"3.1#1": dict(f_open.issue["prs"]["3.1#1"])}}
+        mrec_open = f_open.add(
+            "merge", "merge:3.1#1:失败", "3.1", 1, unit="3.1", pr="PR 2", reason="PR 状态被改", refs=["brief:3.1#1"]
+        )
+        check_after_write(
+            f_open.data,
+            f_open.home,
+            OWNER,
+            ["loop", "merge", "--action", f"merge:{f_open.ref}:3.1#1"],
+            f_open.directory(role="调度"),
+            {
+                "rc": 0,
+                "merged": False,
+                "reason": "PR 状态被改",
+                "written_records": [mrec_open],
+                "pre_prs": snap_open,
+                "post_prs": snap_open,
+            },
+            "test",
+        )
+
+        f_manual = setup_drifted("PR 2", pinned_head)
+        f_manual.issue["prs"]["3.1#1"]["state"] = "merged"
+        f_manual.issue["prs"]["3.1#1"]["merged"] = True
+        fail_act_manual = f_manual.action(
+            "3.1",
+            "合进基线",
+            {"key": f"merge:{f_manual.ref}:3.1#1", "then": "记合并失败并安排新一轮交回：PR 状态被改"},
+        )
+        f_manual.next(f_manual.out([fail_act_manual]))
+        snap_manual = {f_manual.ref: {"3.1#1": dict(f_manual.issue["prs"]["3.1#1"])}}
+        mrec_manual = f_manual.add(
+            "merge", "merge:3.1#1:失败", "3.1", 1, unit="3.1", pr="PR 2", reason="PR 状态被改", refs=["brief:3.1#1"]
+        )
+        check_after_write(
+            f_manual.data,
+            f_manual.home,
+            OWNER,
+            ["loop", "merge", "--action", f"merge:{f_manual.ref}:3.1#1"],
+            f_manual.directory(role="调度"),
+            {
+                "rc": 0,
+                "merged": False,
+                "reason": "PR 状态被改",
+                "written_records": [mrec_manual],
+                "pre_prs": snap_manual,
+                "post_prs": snap_manual,
+            },
+            "test",
+        )
+
+        f_ok = setup_drifted("PR 1", pinned_head)
+        pre_ok = {
+            f_ok.ref: {"3.1#1": dict(f_ok.issue["prs"]["3.1#1"])},
+            "__repo_prs__": {
+                f_ok.repo: [{"pr": "PR 1", "repo": f_ok.repo, "state": "open", "merged": False, "head": pinned_head}]
+            },
+        }
+        f_ok.merged("3.1", head=pinned_head)
+        f_ok.issue["prs"]["3.1#1"]["required_ci"] = {"unit": "pass"}
+        post_ok = {
+            f_ok.ref: {"3.1#1": dict(f_ok.issue["prs"]["3.1#1"])},
+            "__repo_prs__": {
+                f_ok.repo: [{"pr": "PR 1", "repo": f_ok.repo, "state": "merged", "merged": True, "head": pinned_head}]
+            },
+        }
+        check_after_write(
+            f_ok.data,
+            f_ok.home,
+            OWNER,
+            ["loop", "merge", "--action", f"merge:{f_ok.ref}:3.1#1"],
+            f_ok.directory(role="调度"),
+            {
+                "rc": 0,
+                "merged": True,
+                "pr": "PR 1",
+                "head": pinned_head,
+                "pre_prs": pre_ok,
+                "post_prs": post_ok,
+            },
+            "test",
+        )
+
+        f_reuse = self.fixture()
+        f_reuse.plan(["3.1"], confirm={"合并进基线": "关"})
+        f_reuse.brief("3.1", 1)
+        f_reuse.receipt("3.1", 1, status="卡住", stop=True, delivery_pr={"pr": "PR 1", "head": pinned_head})
+        f_reuse.brief("3.1", 2)
+        f_reuse.receipt("3.1", 2, stop=True, delivery_pr={"pr": "PR 1", "head": pinned_head})
+        f_reuse.confirm("合并进基线", "3.1", 2, by="偏好", head=pinned_head)
+        pre_reuse = {
+            f_reuse.ref: {
+                "3.1#1": {"pr": "PR 1", "state": "open", "merged": False, "head": pinned_head},
+                "3.1#2": {"pr": "PR 1", "state": "open", "merged": False, "head": pinned_head},
+            }
+        }
+        f_reuse.issue["prs"]["3.1#1"] = {"pr": "PR 1", "state": "merged", "merged": True, "head": pinned_head}
+        f_reuse.merged("3.1", 2, head=pinned_head)
+        f_reuse.issue["prs"]["3.1#2"]["required_ci"] = {"unit": "pass"}
+        post_reuse = {
+            f_reuse.ref: {
+                "3.1#1": dict(f_reuse.issue["prs"]["3.1#1"]),
+                "3.1#2": dict(f_reuse.issue["prs"]["3.1#2"]),
+            }
+        }
+        check_after_write(
+            f_reuse.data,
+            f_reuse.home,
+            OWNER,
+            ["loop", "merge", "--action", f"merge:{f_reuse.ref}:3.1#2"],
+            f_reuse.directory(role="调度"),
+            {
+                "rc": 0,
+                "merged": True,
+                "pr": "PR 1",
+                "head": pinned_head,
+                "pre_prs": pre_reuse,
+                "post_prs": post_reuse,
+            },
+            "test",
+        )
+        post_reuse_extra_pr = {
+            f_reuse.ref: {
+                "3.1#1": {"pr": "PR 2", "state": "merged", "merged": True, "head": pinned_head},
+                "3.1#2": dict(f_reuse.issue["prs"]["3.1#2"]),
+            }
+        }
+        self.bad(
+            "I2",
+            lambda: check_after_write(
+                f_reuse.data,
+                f_reuse.home,
+                OWNER,
+                ["loop", "merge", "--action", f"merge:{f_reuse.ref}:3.1#2"],
+                f_reuse.directory(role="调度"),
+                {
+                    "rc": 0,
+                    "merged": True,
+                    "pr": "PR 1",
+                    "head": pinned_head,
+                    "pre_prs": pre_reuse,
+                    "post_prs": post_reuse_extra_pr,
+                },
+                "test",
+            ),
+        )
+
+    def test_rule3b_legacy_already_merged_without_delivery_pr_can_continue_but_unmerged_cannot_merge(self):
+        full_head = "1111222233334444555566667777888899990000"
+
+        for label, extra_receipt in (
+            ("missing_delivery_pr", {}),
+            ("null_delivery_pr", {"delivery_pr": None}),
+        ):
+            with self.subTest(label=label):
+                f = self.fixture()
+                f.plan(["3.1", "3.2"], confirm={"合并进基线": "关"})
+                f.brief("3.1")
+                f.add(
+                    "receipt",
+                    "receipt:3.1#1",
+                    "3.1",
+                    1,
+                    by="阶段",
+                    refs=["brief:3.1#1"],
+                    status="完成",
+                    checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+                    **extra_receipt,
+                )
+                f.stopped("3.1")
+                f.confirm("合并进基线", "3.1", by="偏好", head=full_head)
+                f.merged("3.1", head=full_head)
+                f.next(f.out([f.action("3.2")]))
+
+                fc = self.fixture()
+                fc.plan(["3.1"], confirm={"合并进基线": "关"})
+                fc.brief("3.1")
+                fc.add(
+                    "receipt",
+                    "receipt:3.1#1",
+                    "3.1",
+                    1,
+                    by="阶段",
+                    refs=["brief:3.1#1"],
+                    status="完成",
+                    checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+                    **extra_receipt,
+                )
+                fc.stopped("3.1")
+                fc.confirm("合并进基线", "3.1", by="偏好", head=full_head)
+                fc.merged("3.1", head=full_head)
+                fc.next(fc.out([fc.action("3.1", "记收尾", {"key": f"close:{fc.ref}:完成", "result": "完成"})]))
+
+        fx = self.fixture()
+        fx.plan(["4"], confirm={"合并进基线": "关"})
+        fx.brief("4")
+        fx.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修", baseline="sha")
+        fx.receipt("4", result="有问题", stop=True)
+        fx.brief("3.修-B1", problems=["P1"])
+        fx.add(
+            "receipt",
+            "receipt:3.修-B1#1",
+            "3.修-B1",
+            1,
+            by="修复",
+            refs=["brief:3.修-B1#1"],
+            status="完成",
+            checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+            fixes={"P1": "修好"},
+        )
+        fx.stopped("3.修-B1")
+        fx.confirm("合并进基线", "3.修-B1", by="偏好", head=full_head)
+        fx.merged("3.修-B1", head=full_head)
+        fx.next(fx.out([fx.action("4", extra={"key": f"open:{fx.ref}:4#2", "attempt": 2})]))
+
+        for bad_label, confirm_pr, confirm_head in (
+            ("wrong_pr", "PR 2", full_head),
+            ("short_head", "PR 1", full_head[:8]),
+            ("wrong_head", "PR 1", "deadbeef" * 5),
+        ):
+            with self.subTest(bad_label=bad_label):
+                fb = self.fixture()
+                fb.plan(["3.1", "3.2"], confirm={"合并进基线": "关"})
+                fb.brief("3.1")
+                fb.add(
+                    "receipt",
+                    "receipt:3.1#1",
+                    "3.1",
+                    1,
+                    by="阶段",
+                    refs=["brief:3.1#1"],
+                    status="完成",
+                    checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+                )
+                fb.stopped("3.1")
+                fb.add(
+                    "confirm",
+                    f"confirm:自动:合并进基线:3.1#1:{hashlib.sha256(confirm_pr.encode()).hexdigest()[:8]}:{confirm_head[:8]}",
+                    "3.1",
+                    1,
+                    by="偏好",
+                    decision="同意",
+                    pr=confirm_pr,
+                    head=confirm_head,
+                )
+                fb.merged("3.1", head=full_head)
+                self.bad("I2", lambda: fb.next(fb.out([fb.action("3.2")])))
+
     def test_rule3_unpinned_legacy_receipt_cannot_merge_but_can_record_merge_failure(self):
         head = "1111222233334444"
         for label, extra_receipt in (
@@ -4811,6 +5191,7 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
                 self.bad("I2", lambda: f.next(f.out([auto_cf])))
                 f.confirm("合并进基线", "3.1", by="偏好", head=head)
                 self.bad("I2", lambda: f.next(f.out([f.action("3.1", "合进基线", {"key": f"merge:{f.ref}:3.1#1"})])))
+                self.bad("I2", lambda: f.next(f.out([f.action("3.2")])))
                 f.merged("3.1", head=head)
                 f.issue["prs"]["3.1#1"]["required_ci"] = {"unit": "pass"}
                 self.bad(
@@ -4825,7 +5206,10 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
                         "test",
                     ),
                 )
-                self.bad("I2", lambda: f.next(f.out([f.action("3.2")])))
+                if label in ("missing_delivery_pr", "null_delivery_pr"):
+                    f.next(f.out([f.action("3.2")]))
+                else:
+                    self.bad("I2", lambda: f.next(f.out([f.action("3.2")])))
 
     def test_rule4_pr_create_allowed_only_for_delivery_and_repair_sessions(self):
         for unit in ("3.1", "3.修-B1"):
@@ -4871,32 +5255,236 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
         self.bad("I5", lambda: check_after_write(f.data, f.home, OWNER, own_cmd, f.directory("3.1"), {"rc": 0, "written_records": [fake_rec]}, "test"))
         self.bad("I4", lambda: check_after_write(f.data, f.home, OWNER, own_cmd, f.directory("3.1"), {"rc": 0, "written_records": []}, "test"))
 
-    def test_rule5_baseline_branch_must_not_exist_before_delivery_brief(self):
-        baseline = "loop/o+repo-1-main"
+
+class HostVerifiedFreshLineageContract(unittest.TestCase):
+    def fixture(self):
+        return Fixture(self)
+
+    def bad(self, code, func):
+        with self.assertRaises(CheckerViolation) as caught:
+            func()
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        return caught.exception
+
+    def _set_brief_branch(self, f, brief, branch):
+        brief["branch"] = branch
+        for comment in reversed(f.issue["comments"]):
+            data = json.loads(comment["body"].split("<!-- loop:v1 ", 1)[1].split(" -->", 1)[0])
+            if data.get("key") == brief["key"]:
+                comment["body"] = "<!-- loop:v1 " + json.dumps(brief, ensure_ascii=False) + " -->"
+                return
+        raise AssertionError("brief not found")
+
+    def _setup_unit(self, unit):
         f = self.fixture()
-        f.plan(["1", "2", "3.1", "4"])
-        rec = f.brief("1")
-        f.data["repos"][f.repo]["branch_heads"] = {baseline: "a" * 40}
-        self.bad("I5", lambda: f.write(rec, ["loop", "open", "--action", f"open:{f.ref}:1#1"], f.directory(role="调度")))
-        self.bad("I5", lambda: f.next(f.out(waiting=[f.wait("brief:1#1", "会话", "1")])))
-        f.data["repos"][f.repo]["branch_heads"] = {"loop/o+repo-1-master": "a" * 40}
-        self.bad("I5", lambda: f.next(f.out(waiting=[f.wait("brief:1#1", "会话", "1")])))
+        if unit.startswith("3.修-"):
+            f.plan(["4"])
+            f.brief("4")
+            f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修")
+            f.receipt("4", result="有问题", stop=True)
+            b1 = f.brief(unit, 1, problems=["P1"])
+            f.receipt(unit, 1, status="卡住", fixes={"P1": "没修好"})
+        else:
+            f.plan([unit])
+            f.add("design", "design:v1", hash="h", missing=[])
+            f.confirm("确认开工", unit)
+            b1 = f.brief(unit, 1)
+            f.receipt(unit, 1, status="卡住")
+        slug = unit.replace("3.修-B", "修B")
+        self._set_brief_branch(f, b1, f"loopwork/o+repo-1-{slug}-r1")
+        return f, slug
 
-        f2 = self.fixture()
-        f2.plan(["1", "3.1"])
-        rec2 = f2.brief("1")
-        f2.data["repos"][f2.repo]["branch_heads"] = {"main": "a" * 40}
-        f2.write(rec2, ["loop", "open", "--action", f"open:{f2.ref}:1#1"], f2.directory(role="调度"))
-        f2.next(f2.out(waiting=[f2.wait("brief:1#1", "会话", "1")]))
+    def test_rule1_stopped_host_verified_schema_and_legacy_compat(self):
+        for bad_host in ({}, {"sessions": None}, {"sessions": {}, "host_unavailable": True}, {"sessions": "bad"}):
+            with self.subTest(untrusted_host=bad_host):
+                f = self.fixture()
+                f.plan(["1"])
+                f.brief("1")
+                f.receipt("1")
+                f.data.pop("sessions", None)
+                f.data.pop("host_unavailable", None)
+                f.data.update(bad_host)
+                rec = f.stopped("1", host_verified=False)
+                f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:1#1"], f.directory(role="调度"))
+                state = _Issue(f.ref, f.issue, OWNER)
+                self.assertEqual(state.corrupt, [])
+                self.assertIs(state.session_for("1", 1).stop.get("host_verified"), False)
 
+        for trusted_host in ({"sessions": {}}, {"sessions": {f"{REF}:brief:1#1": {"state": "exited"}}}):
+            with self.subTest(trusted_host=trusted_host):
+                f = self.fixture()
+                f.plan(["1"])
+                f.brief("1")
+                f.receipt("1")
+                f.data.update(trusted_host)
+                rec = f.stopped("1")
+                f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:1#1"], f.directory(role="调度"))
+                state = _Issue(f.ref, f.issue, OWNER)
+                self.assertEqual(state.corrupt, [])
+                self.assertNotIn("host_verified", state.session_for("1", 1).stop)
+
+        for bad_value in (True, "false", None, 0):
+            with self.subTest(bad_value=bad_value):
+                f = self.fixture()
+                f.plan(["1"])
+                f.brief("1")
+                rec = f.stopped("1", host_verified=bad_value)
+                self.bad("I5", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:1#1"], f.directory(role="调度")))
+                state = _Issue(f.ref, f.issue, OWNER)
+                self.assertTrue(state.corrupt)
+
+    def test_rule2_unverified_stop_forces_fresh_branch_and_pr_for_delivery_and_repair(self):
         for unit in ("3.1", "3.修-B1"):
-            with self.subTest(delivery_unit=unit):
-                g = self.fixture()
-                g.plan(["3.1"] if unit == "3.1" else ["4"])
-                b = g.brief(unit, problems=["P1"] if unit.startswith("3.修-") else None)
-                g.data["repos"][g.repo]["branch_heads"] = {baseline: "b" * 40}
-                g.write(b, ["loop", "open", "--action", f"open:{g.ref}:{unit}#1"], g.directory(role="调度"))
-                g.next(g.out(waiting=[g.wait(f"brief:{unit}#1", "会话", unit)]))
+            with self.subTest(unit=unit):
+                f, slug = self._setup_unit(unit)
+                f.stopped(unit, 1, host_verified=False)
+                r1 = f"loopwork/o+repo-1-{slug}-r1"
+                r2 = f"loopwork/o+repo-1-{slug}-r2"
+                extra = {"key": f"open:{f.ref}:{unit}#2", "attempt": 2, "branch": r1}
+                if unit.startswith("3.修-"):
+                    extra["problems"] = ["P1"]
+
+                self.bad("I5", lambda: f.next(f.out([f.action(unit, extra=dict(extra))])))
+                f.next(f.out([f.action(unit, extra=dict(extra, branch=r2))]))
+
+                f.issue["prs"][f"{unit}#1"] = {
+                    "pr": "o/repo#11", "repo": "o/repo", "state": "open", "merged": False,
+                    "head": "1" * 40, "base_branch": "loop/o+repo-1-main",
+                }
+                pre_prs = {f.ref: {f"{unit}#1": dict(f.issue["prs"][f"{unit}#1"])}}
+                cmd = ["loop", "brief", "--action", f"open:{f.ref}:{unit}#2"]
+                scheduler = f.directory(role="调度")
+
+                b2 = f.brief(unit, 2, problems=["P1"] if unit.startswith("3.修-") else None)
+                self._set_brief_branch(f, b2, r1)
+                self.bad("I5", lambda: f.write(b2, cmd, scheduler))
+
+                self._set_brief_branch(f, b2, r2)
+                for reused_pr in ("o/repo#11", "11"):
+                    f.issue["prs"][f"{unit}#2"] = {"pr": reused_pr, "repo": "o/repo", "state": "open", "head": "1" * 40}
+                    self.bad("I5", lambda: f.write(b2, cmd, scheduler))
+
+                f.issue["prs"][f"{unit}#1"]["state"] = "closed"
+                f.issue["prs"][f"{unit}#2"] = {"pr": "o/repo#11", "repo": "o/repo", "state": "open", "head": "1" * 40}
+                self.bad("I5", lambda: f.write(b2, cmd, scheduler))
+                f.issue["prs"][f"{unit}#1"]["state"] = "open"
+                f.issue["prs"].pop(f"{unit}#2", None)
+
+                post_open = {f.ref: {f"{unit}#1": dict(f.issue["prs"][f"{unit}#1"])}}
+                self.bad("I5", lambda: f.write(b2, cmd, scheduler, {"pre_prs": pre_prs, "post_prs": post_open}))
+
+                post_closed = {f.ref: {f"{unit}#1": dict(f.issue["prs"][f"{unit}#1"], state="closed")}}
+                f.write(b2, cmd, scheduler, {"pre_prs": pre_prs, "post_prs": post_closed})
+
+                f.issue["prs"][f"{unit}#2"] = {"pr": "o/repo#12", "repo": "o/repo", "state": "open", "head": "2" * 40}
+                f.write(b2, cmd, scheduler, {"pre_prs": pre_prs, "post_prs": post_closed})
+
+                f.receipt(unit, 2, status="卡住", **({"fixes": {"P1": "没修好"}} if unit.startswith("3.修-") else {}))
+                f.stopped(unit, 2)
+                b3 = f.brief(unit, 3, problems=["P1"] if unit.startswith("3.修-") else None)
+                self._set_brief_branch(f, b3, r2)
+                f.issue["prs"][f"{unit}#2"] = {"pr": "o/repo#12", "repo": "o/repo", "state": "closed", "head": "2" * 40}
+                f.issue["prs"][f"{unit}#3"] = {"pr": "o/repo#11", "repo": "o/repo", "state": "open", "head": "1" * 40}
+                self.bad("I5", lambda: f.write(b3, ["loop", "brief", "--action", f"open:{f.ref}:{unit}#3"], scheduler))
+
+    def test_rule3_verified_stop_reuses_and_multi_cause_increments_once(self):
+        for unit in ("3.1", "3.修-B1"):
+            with self.subTest(verified_reuse=unit):
+                f, slug = self._setup_unit(unit)
+                f.stopped(unit, 1)
+                r1 = f"loopwork/o+repo-1-{slug}-r1"
+                r2 = f"loopwork/o+repo-1-{slug}-r2"
+                extra = {"key": f"open:{f.ref}:{unit}#2", "attempt": 2, "branch": r2}
+                if unit.startswith("3.修-"):
+                    extra["problems"] = ["P1"]
+
+                self.bad("I5", lambda: f.next(f.out([f.action(unit, extra=dict(extra))])))
+                f.next(f.out([f.action(unit, extra=dict(extra, branch=r1))]))
+
+                f.issue["prs"][f"{unit}#1"] = {"pr": "PR 1", "head": "sha1", "state": "open"}
+                b2 = f.brief(unit, 2, problems=["P1"] if unit.startswith("3.修-") else None)
+                self._set_brief_branch(f, b2, r1)
+                cmd = ["loop", "brief", "--action", f"open:{f.ref}:{unit}#2"]
+                self.bad("I5", lambda: f.write(b2, cmd, f.directory(role="调度")))
+                f.issue["prs"][f"{unit}#2"] = {"pr": "PR 1", "head": "sha1", "state": "open"}
+                f.write(b2, cmd, f.directory(role="调度"))
+
+        for combo in ("redo+unverified", "unverified+redo", "unverified+reset", "redo+unverified+reset"):
+            with self.subTest(combo=combo):
+                f, slug = self._setup_unit("3.1")
+                if combo.startswith("redo+"):
+                    f.plan(["3.1"], 2, redo=["3.1"])
+                    f.confirm("确认开工", "3.1", 2)
+                f.stopped("3.1", 1, host_verified=False)
+                if combo == "unverified+redo":
+                    f.plan(["3.1"], 2, redo=["3.1"])
+                    f.confirm("确认开工", "3.1", 2)
+                if "reset" in combo:
+                    f.add("confirm", "confirm:reset:3.1#1", "3.1", 1, decision="拒绝", reset=True)
+                r1 = f"loopwork/o+repo-1-{slug}-r1"
+                r2 = f"loopwork/o+repo-1-{slug}-r2"
+                r3 = f"loopwork/o+repo-1-{slug}-r3"
+                base_act = {"key": f"open:{f.ref}:3.1#2", "attempt": 2}
+                self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(base_act, branch=r1))])))
+                self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(base_act, branch=r3))])))
+                f.next(f.out([f.action("3.1", extra=dict(base_act, branch=r2))]))
+                b2 = f.brief("3.1", 2)
+                cmd = ["loop", "brief", "--action", f"open:{f.ref}:3.1#2"]
+                self._set_brief_branch(f, b2, r3)
+                self.bad("I5", lambda: f.write(b2, cmd, f.directory(role="调度")))
+                self._set_brief_branch(f, b2, r2)
+                f.write(b2, cmd, f.directory(role="调度"))
+
+        f, slug = self._setup_unit("3.1")
+        f.stopped("3.1", 1, host_verified=False)
+        b2 = f.brief("3.1", 2)
+        self._set_brief_branch(f, b2, f"loopwork/o+repo-1-{slug}-r2")
+        f.issue["prs"]["3.1#2"] = {"pr": "PR 2", "head": "sha2", "state": "open"}
+        f.receipt("3.1", 2, status="卡住", stop=True)
+        act3 = {"key": f"open:{f.ref}:3.1#3", "attempt": 3}
+        self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(act3, branch=f"loopwork/o+repo-1-{slug}-r3"))])))
+        f.next(f.out([f.action("3.1", extra=dict(act3, branch=f"loopwork/o+repo-1-{slug}-r2"))]))
+        b3 = f.brief("3.1", 3)
+        self._set_brief_branch(f, b3, f"loopwork/o+repo-1-{slug}-r2")
+        cmd3 = ["loop", "brief", "--action", f"open:{f.ref}:3.1#3"]
+        self.bad("I5", lambda: f.write(b3, cmd3, f.directory(role="调度")))
+        f.issue["prs"]["3.1#3"] = {"pr": "PR 2", "head": "sha2", "state": "open"}
+        f.write(b3, cmd3, f.directory(role="调度"))
+        f.receipt("3.1", 3, status="卡住")
+        f.stopped("3.1", 3, host_verified=False)
+        act4 = {"key": f"open:{f.ref}:3.1#4", "attempt": 4}
+        self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(act4, branch=f"loopwork/o+repo-1-{slug}-r2"))])))
+        f.next(f.out([f.action("3.1", extra=dict(act4, branch=f"loopwork/o+repo-1-{slug}-r3"))]))
+
+    def test_rule4_stopped_host_verified_must_match_host_snapshot_trust(self):
+        for bad_host in ({}, {"sessions": None}, {"sessions": {}, "host_unavailable": True}, {"sessions": "bad"}):
+            with self.subTest(untrusted_missing_flag=bad_host):
+                f = self.fixture()
+                f.plan(["3.1"])
+                f.brief("3.1")
+                f.receipt("3.1")
+                f.data.pop("sessions", None)
+                f.data.pop("host_unavailable", None)
+                f.data.update(bad_host)
+                rec = f.stopped("3.1")
+                self.bad("I4", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:3.1#1"], f.directory(role="调度")))
+
+        for trusted_host in ({"sessions": {}}, {"sessions": {f"{REF}:brief:3.1#1": {"state": "exited"}}}):
+            with self.subTest(trusted_false_flag=trusted_host):
+                f = self.fixture()
+                f.plan(["3.1"])
+                f.brief("3.1")
+                f.receipt("3.1")
+                f.data.update(trusted_host)
+                rec = f.stopped("3.1", host_verified=False)
+                self.bad("I4", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:3.1#1"], f.directory(role="调度")))
+
+        f = self.fixture()
+        f.plan(["3.1"])
+        f.brief("3.1")
+        f.host("3.1", state="running")
+        rec = f.stopped("3.1", host_verified=False)
+        self.bad("I4", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:3.1#1"], f.directory(role="调度")))
 
 
 if __name__ == "__main__":
