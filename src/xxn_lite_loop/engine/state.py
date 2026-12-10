@@ -76,6 +76,7 @@ CLOSE_CHOICES = {"收尾（暂停）", "收尾（放弃）"}
 
 
 RULING_UNIT_OPTIONS = ["返工", "放行", "改计划", "收尾（暂停）", "收尾（放弃）"]
+MERGE_RELEASE_NOTICE = "合并只接受回执锁定的 PR 提交。若本轮没有锁定提交的回执，放行后会重新安排一轮交回。"
 
 
 RULING_MERGE_FAIL_OPTIONS = ["返工", "改计划", "收尾（暂停）", "收尾（放弃）"]
@@ -870,12 +871,11 @@ def is_valid_issue_baseline_branch(issue: dict[str, Any], actual_base: str) -> b
 
 def delivery_pr_problem(att: UnitAttempt, pr: dict[str, Any] | None) -> str | None:
     receipt = att.receipt
-    if receipt is None:
-        return None
-    if "delivery_pr" not in receipt:
-        if pr and pr.get("merged") is True and pr.get("state") == "merged":
-            return None
-        return "回执未记录交回时的 PR 提交，请重新交回"
+    already_merged = pr is not None and pr.get("merged") is True and pr.get("state") == "merged"
+    if not already_merged and (receipt is None or att.late_delivery):
+        return "本轮没有有效回执，请重新交回"
+    if receipt is None or "delivery_pr" not in receipt:
+        return None if already_merged else "回执未记录交回时的 PR 提交，请重新交回"
     bound = receipt["delivery_pr"]
     if bound is None:
         return "交回时未找到 PR，请先创建 PR，再重新交回"

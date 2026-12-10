@@ -1846,9 +1846,17 @@ def scenario_s11(h: Harness) -> None:
     rb1 = h.execute_action(h.next(iss)["actions"][0])
     assert rb1["key"].startswith("brief:裁决:")
 
-    # B6: ruling 放行 -> I2 仍需过合并进基线自动确认 + B8 合并 -> 开 3.2#1
+    # B6: 无回执的裁决放行先开新一轮交回，再确认合并。
     h.submit_ruling(rb1["fq_key"], '---\noutcome: 放行\ninstructions: "合理，放行"\n---\n放行', workdir=rb1["workdir"])
-    h.drain_merge_auto_confirm(iss, "3.1", 1)
+    h.ensure_pr(iss, "3.1#1")
+    failed_merge, = h.next(iss)["actions"]
+    assert failed_merge["type"] == "合进基线" and failed_merge["attempt"] == 1, failed_merge
+    failed = h.execute_action(failed_merge)
+    assert not failed["merged"] and failed["reason"] == "PR 状态被改", failed
+    b31_2 = h.drain_auto_open(iss)
+    assert b31_2["key"] == "brief:3.1#2", b31_2
+    h.submit_receipt(b31_2["fq_key"], _receipt_done_md(), workdir=b31_2["workdir"])
+    h.drain_merge_auto_confirm(iss, "3.1", 2)
     b32 = h.execute_action(h.next(iss)["actions"][0])
     assert b32["key"] == "brief:3.2#1"
 

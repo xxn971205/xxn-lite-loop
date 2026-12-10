@@ -8,10 +8,11 @@ from pathlib import Path
 from gate.scenarios.r4_scenarios import _open_stage4
 from gate.scenarios.r5_scenarios import _open_stage31
 from gate.scenarios.run_scenarios import (
-    ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, _confirm_md, _receipt_done_md, _receipt_stuck_md, _run_md,
+    OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, _confirm_md, _receipt_done_md, _receipt_fix_md,
+    _receipt_stuck_md, _run_md,
 )
-from xxn_lite_loop.engine import default_baseline_branch, default_workdir
-from xxn_lite_loop.schema import parse_comment_record
+from xxn_lite_loop.engine import default_baseline_branch, default_workdir, fold_issue, is_unit_done
+from xxn_lite_loop.schema import parse_comment_record, pr_token, render_record_comment
 
 
 def _git(workdir: Path, *args: str) -> str:
@@ -82,6 +83,133 @@ class TestDeliveryHandoff(unittest.TestCase):
         self.assertEqual(ask["topic"], "待您裁决", ask)
         result = h.execute_action(ask)
         h.record("confirm", issue, _confirm_md(choice="放行"), refs=[result["ask_key"]], cwd_role=ROLE_PARTNER)
+
+    def _patrol(self, h: Harness, issue: str, brief: dict, finding: str) -> None:
+        unit, attempt = brief["key"].removeprefix("brief:").rsplit("#", 1)
+        h.record(
+            "patrol", issue, f'---\nfinding: {finding}\ntarget: {brief["key"]}\nevidence: 巡检发现\n---\n',
+            stage=unit, attempt=int(attempt), cwd_role=ROLE_PATROL,
+        )
+
+    def test_release_without_receipt_requires_new_delivery(self) -> None:
+        cases = [
+            ("3.1", "偏离", False, False),
+            ("3.1", "失联", False, False),
+            ("3.1", "偏离", True, False),
+            ("3.修-B1", "偏离", False, False),
+            ("3.1", "偏离", False, True),
+        ]
+        for unit, finding, ask_user, trusted_host in cases:
+            with self.subTest(unit=unit, finding=finding, ask_user=ask_user, trusted_host=trusted_host):
+                with tempfile.TemporaryDirectory() as tmp:
+                    h = Harness(Path(tmp), "release-without-receipt")
+                    h.forge.data["host_unavailable"] = not trusted_host
+                    h.forge.save()
+                    if unit == "3.1":
+                        confirm = {"合并进基线": "开"} if ask_user else {}
+                        issue, brief = _open_stage31(h, "没有交回的放行", retro=False, confirm=confirm)
+                    else:
+                        issue, verify = _open_stage4(h, "修复会话没有交回的放行", retro=False)
+                        h.submit_receipt(
+                            verify["fq_key"],
+                            _receipt_done_md(result="有问题", problems=[
+                                {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "待修问题"},
+                            ]),
+                            workdir=verify["workdir"],
+                        )
+                        brief = h.drain_auto_open(issue)
+
+                    self._patrol(h, issue, brief, finding)
+                    if finding == "失联":
+                        h.stop_delivered(brief["fq_key"])
+                        brief = h.drain_auto_open(issue)
+                    old_attempt = int(brief["key"].rsplit("#", 1)[1])
+                    old_key = f"{unit}#{old_attempt}"
+                    h.ensure_pr(issue, old_key, head="a" * 40)
+                    self._patrol(h, issue, brief, finding)
+                    h.stop_delivered(brief["fq_key"])
+                    stopped = self._record(h, issue, f"stopped:{brief['key']}")
+                    self.assertEqual(stopped.get("host_verified", True), trusted_host)
+                    ruling = h.drain_auto_open(issue)
+                    self.assertTrue(ruling["key"].startswith("brief:裁决:"), ruling)
+                    outcome = "超出授权" if ask_user else "放行"
+                    h.submit_ruling(
+                        ruling["fq_key"], f"---\noutcome: {outcome}\ninstructions: 裁决说明\n---\n",
+                        workdir=ruling["workdir"],
+                    )
+                    if ask_user:
+                        ask, = h.next(issue)["actions"]
+                        self.assertEqual(ask["topic"], "待您裁决", ask)
+                        result = h.execute_action(ask)
+                        h.record("confirm", issue, _confirm_md(choice="放行"), refs=[result["ask_key"]], cwd_role=ROLE_PARTNER)
+                    h.forge.reload()
+                    h.forge.update_pr_head(issue, old_key, "b" * 40)
+
+                    self._reject_changed_delivery(h, issue)
+                    self.assertFalse(h.issue_data(issue)["prs"][old_key]["merged"])
+                    self.assertIn("重新安排一轮", ruling["brief"])
+                    if ask_user:
+                        self.assertIn("重新安排一轮", ask["summary"])
+
+                    new_attempt = old_attempt + 1
+                    next_brief = h.drain_auto_open(issue)
+                    self.assertEqual(next_brief["key"], f"brief:{unit}#{new_attempt}")
+                    new_key = f"{unit}#{new_attempt}"
+                    pr = h.ensure_pr(issue, new_key, head="c" * 40)
+                    receipt = _receipt_done_md() if unit == "3.1" else _receipt_fix_md({"P1": "修好"})
+                    h.submit_receipt(next_brief["fq_key"], receipt, workdir=next_brief["workdir"], prepare_pr=False)
+                    self.assertEqual(self._record(h, issue, f"receipt:{new_key}")["delivery_pr"]["head"], pr["head"])
+                    if ask_user:
+                        merge_ask, = h.next(issue)["actions"]
+                        self.assertEqual((merge_ask["topic"], merge_ask["head"]), ("合并进基线", pr["head"]))
+                        result = h.execute_action(merge_ask)
+                        h.record("confirm", issue, _confirm_md(decision="同意"), refs=[result["ask_key"]], cwd_role=ROLE_PARTNER)
+                        merge, = h.next(issue)["actions"]
+                        self.assertTrue(h.execute_action(merge)["merged"])
+                    else:
+                        h.drain_merge_auto_confirm(issue, unit, attempt=new_attempt, ensure_pr=False)
+                    self.assertEqual(h.issue_data(issue)["merged_prs"][new_key]["head"], pr["head"])
+                    if unit != "3.1":
+                        retest = h.drain_auto_open(issue)
+                        self.assertEqual(retest["key"], "brief:4#2")
+                        h.submit_receipt(
+                            retest["fq_key"],
+                            _receipt_done_md(result="通过", problems=[
+                                {"pid": "P1", "triage": "修", "state": "关闭", "baseline": pr["head"], "body": "复测通过"},
+                            ]),
+                            workdir=retest["workdir"],
+                        )
+                    h.drain_actions(issue)
+                    self.assertEqual(h.issue_data(issue)["state"], "closed")
+
+    def test_legacy_merge_without_receipt_stays_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp), "legacy-merge-without-receipt")
+            issue, brief = _open_stage31(h, "升级前已合并", retro=False)
+            pr = h.ensure_pr(issue, "3.1#1")
+            self._patrol(h, issue, brief, "偏离")
+            self._patrol(h, issue, brief, "偏离")
+            h.stop_delivered(brief["fq_key"])
+            ruling = h.drain_auto_open(issue)
+            h.submit_ruling(
+                ruling["fq_key"], "---\noutcome: 放行\ninstructions: 裁决说明\n---\n",
+                workdir=ruling["workdir"],
+            )
+            ruling_key = ruling["key"].replace("brief:", "ruling:", 1)
+            base = default_baseline_branch(h.issue_data(issue))
+            confirm = {
+                "v": 1, "kind": "confirm", "by": "偏好", "stage": "3.1", "attempt": 1, "refs": [ruling_key],
+                "key": f"confirm:自动:合并进基线:3.1#1:{pr_token(pr['pr'])}:{pr['head'][:8]}",
+                "decision": "同意", "answer": "按个人偏好自动通过", "pr": pr["pr"], "head": pr["head"],
+                "at": self._record(h, issue, ruling_key)["at"],
+            }
+            recorded = h.inject_external_comment(issue, OWNER, render_record_comment("升级前已合并", confirm, "同意"))
+            h.set_pr_state(issue, "3.1#1", state="merged", merged=True, base_branch=base)
+            h.mutate_issue(issue, lambda data: data["merged_prs"].update({
+                "3.1#1": {**pr, "base_branch": base, "after_comment_id": recorded["id"]},
+            }))
+            folded = fold_issue(h.issue_data(issue), OWNER)
+            self.assertTrue(is_unit_done(folded, "3.1"))
 
     def test_unverified_stop_isolates_late_pushes_from_new_delivery(self) -> None:
         for status in ("完成", "卡住"):

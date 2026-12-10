@@ -9,6 +9,7 @@ from ..schema import is_fix_batch_unit, pr_token
 from ..forge import format_fq_key
 
 from .state import (
+    MERGE_RELEASE_NOTICE,
     delivery_pr_problem,
     FoldedIssue,
     UNFIXED_PROBLEM_TRIGGER_RE,
@@ -640,6 +641,9 @@ def _evaluate_unit(
             policy = ruling_policy_for_unit(folded, ru_id)
             if ask_key not in folded.asks:
                 rec_choice = r_rec.get("recommendation") if r_rec.get("recommendation") in policy["ask_options"] else policy["ask_options"][0]
+                summary = r_rec["instructions"]
+                if is_merge_unit(unit_id) and "放行" in policy["ask_options"]:
+                    summary = f"{summary}\n\n{MERGE_RELEASE_NOTICE}"
                 actions.append(
                     _ask_action(
                         folded,
@@ -650,7 +654,7 @@ def _evaluate_unit(
                         options=policy["ask_options"],
                         recommendation=rec_choice,
                         refs=[r_rec["key"]],
-                        summary=r_rec["instructions"],
+                        summary=summary,
                     )
                 )
                 return actions, waiting

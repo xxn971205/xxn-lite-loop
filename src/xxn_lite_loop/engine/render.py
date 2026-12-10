@@ -18,6 +18,7 @@ from ..paths import (
 )
 
 from .state import (
+    MERGE_RELEASE_NOTICE,
     FoldedIssue,
     UnitAttempt,
     _expected_issue_base_branch,
@@ -262,6 +263,10 @@ def render_brief_body(
 
     if session == "裁决":
         policy = ruling_policy_for_unit(folded, unit_id)
+        parent = policy["parent"]
+        release_notice = (
+            MERGE_RELEASE_NOTICE if parent and is_merge_unit(parent[0]) and "放行" in policy["ask_options"] else ""
+        )
         allowed_str = "、".join(sorted(policy["allowed_outcomes"]))
         opts_str = " / ".join(policy["ask_options"])
         design_part = f"；设计版本 {design_info}" if folded.design else ""
@@ -269,7 +274,7 @@ def render_brief_body(
             [
                 f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
                 f"2. 要裁的事：refs={refs}{design_part}",
-                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。",
+                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。{release_notice}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --file 裁决.md`；"
