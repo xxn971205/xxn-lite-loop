@@ -387,6 +387,26 @@ class TestDeliveryHandoff(unittest.TestCase):
                     self.assertIn("工作目录单元/尝试", result.stderr)
                     self.assertEqual(h.issue_data(issue), before)
 
+    def test_manual_brief_rejects_other_issue_or_repo_workdir(self) -> None:
+        for scope in ("issue", "repo"):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
+                h = Harness(Path(tmp), "manual-brief-workdir-scope")
+                issue, _ = _open_stage31(h, "手动简报目录归属", retro=False)
+                other = h.new_issue("另一个需求")
+                valid = default_workdir(h.issue_data(issue), "3.1", 2).replace("~/.xxn-loop", str(h.loop_home))
+                if scope == "issue":
+                    invalid = default_workdir(h.issue_data(other), "3.1", 2).replace("~/.xxn-loop", str(h.loop_home))
+                else:
+                    invalid = str(Path(valid).with_name("other+repo"))
+                before = h.store.read_bytes()
+                args = ("--stage", "3.1", "--attempt", "2", "--workdir")
+                result = h.cli("brief", "--issue", issue, *args, invalid, cwd_role=ROLE_SCHED, expect_ok=None)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(h.store.read_bytes(), before)
+                repo, number = issue.rsplit("#", 1)
+                h.cli("brief", "--issue", f"{repo}#0{number}", *args, valid, cwd_role=ROLE_SCHED)
+                self.assertEqual(self._record(h, issue, "brief:3.1#2")["workdir"], valid)
+
     def test_pr_created_after_handoff_requires_a_new_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "pr-after-handoff")

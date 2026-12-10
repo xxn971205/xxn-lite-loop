@@ -550,19 +550,15 @@ def cmd_pr_create(
         if brief_rec.get("kind") != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
 
-        if not ctx.issue_ref or not _eq_str(ctx.issue_ref, issue_ref, case_insensitive=ctx.is_windows):
-            raise ValidationError(
-                f"当前工作目录所属需求为 {ctx.issue_ref!r}，与简报需求 {issue_ref!r} 不一致（I5）"
-            )
-
         unit_id = str(brief_rec.get("stage") or "")
         attempt = brief_rec.get("attempt")
         bkey = str(brief_rec.get("key") or "")
         if not unit_id or not is_merge_unit(unit_id):
             raise ValidationError(f"简报 {args.brief!r} 对应单元 {unit_id!r} 不是可建 PR 的交付/修复单元")
-        if not workdir_matches_attempt(ctx, unit_id, attempt):
+        if not workdir_matches_attempt(ctx, unit_id, attempt, issue_ref=issue_ref):
             raise ValidationError(
-                f"当前工作目录单元/尝试（{ctx.unit_id}#{ctx.attempt}）与简报（{unit_id}#{attempt}）不一致（I5）"
+                f"当前工作目录需求和单元/尝试（{ctx.issue_ref}:{ctx.unit_id}#{ctx.attempt}）"
+                f"与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
             )
         if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
             raise ValidationError(

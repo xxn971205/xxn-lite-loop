@@ -123,15 +123,19 @@ def cmd_brief(
             session = args.session or unit_to_session_role(unit_id)
             refs = [r for r in (args.refs or "").split(",") if r]
             workdir = args.workdir or ""
-            if workdir:
-                work_ctx = parse_loop_workdir(workdir, allow_tilde_logical=True)
-                if work_ctx is None or not workdir_matches_attempt(work_ctx, unit_id, attempt):
-                    raise ValidationError(f"--workdir 的工作目录单元/尝试与简报（{unit_id}#{attempt}）不一致（I5）")
             key = args.key or f"brief:{unit_id}#{attempt}"
             title_override = args.title
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         repos = (folded.intake or {}).get("repos")
+        if workdir and not args.action:
+            work_ctx = parse_loop_workdir(workdir, allow_tilde_logical=True)
+            if work_ctx is None or not workdir_matches_attempt(
+                work_ctx, unit_id, attempt, issue_ref=folded.ref, repos=repos or [issue["repo"]],
+            ):
+                raise ValidationError(
+                    f"--workdir 的工作目录单元/尝试、需求或参与仓与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
+                )
         if not workdir:
             workdir = default_workdir(issue, unit_id, attempt, repos=repos)
         batch_problems = _batch_problems_for_unit(folded, unit_id, problems_override) if is_fix_batch_unit(unit_id) else None

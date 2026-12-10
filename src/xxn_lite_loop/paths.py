@@ -6,7 +6,7 @@ import posixpath
 import re
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -694,10 +694,25 @@ def _parse_rel_to_workdir_ctx(rel: str, is_win: bool) -> WorkdirContext | None:
     return None
 
 
-def workdir_matches_attempt(ctx: WorkdirContext, unit_id: str, attempt: int) -> bool:
-    if ctx.unit_id is None or ctx.attempt != attempt:
-        return False
-    return ctx.unit_id.lower() == unit_id.lower() if ctx.is_windows else ctx.unit_id == unit_id
+def workdir_matches_attempt(
+    ctx: WorkdirContext,
+    unit_id: str,
+    attempt: int,
+    *,
+    issue_ref: str,
+    repos: Collection[str] | None = None,
+) -> bool:
+    def matches(actual: str | None, expected: str) -> bool:
+        if actual is None:
+            return False
+        return actual.lower() == expected.lower() if ctx.is_windows else actual == expected
+
+    return (
+        ctx.attempt == attempt
+        and matches(ctx.unit_id, unit_id)
+        and matches(ctx.issue_ref, issue_ref)
+        and (repos is None or any(matches(ctx.part_repo, repo) for repo in repos))
+    )
 
 
 def parse_loop_workdir(workdir: str | None, *, allow_tilde_logical: bool = False) -> WorkdirContext | None:
