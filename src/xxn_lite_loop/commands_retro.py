@@ -372,13 +372,20 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
 
 
 def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argparse.Namespace], Any]) -> int:
-    plan = load_retro_report(args.plan)
-    raw_app = _read_text_file(args.approval, label="审批单")
-    try:
-        approval = json.loads(raw_app)
-    except json.JSONDecodeError as exc:
-        raise ValidationError(f"审批单 JSON 解析失败：{args.approval}（{exc}）") from exc
+    dry_run = bool(getattr(args, "dry_run", False))
+    raw_approval_path = getattr(args, "approval", None)
+    if raw_approval_path is None:
+        if not dry_run:
+            raise ValidationError("非 --dry-run 执行 loop retro apply 必须提供 --approval <审批单.json>")
+        approval = None
+    else:
+        raw_app = _read_text_file(raw_approval_path, label="审批单")
+        try:
+            approval = json.loads(raw_app)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"审批单 JSON 解析失败：{raw_approval_path}（{exc}）") from exc
 
+    plan = load_retro_report(args.plan)
     rt = runtime_builder(args)
     cwd = Path(os.getcwd())
     cli_issues = _clean_issue_args(getattr(args, "issue", None))
@@ -410,13 +417,26 @@ def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argp
         redact_configs=list(getattr(args, "redact_config", None) or []),
         cli_loop_repo=getattr(args, "loop_repo", None),
         out_dir=getattr(args, "out_dir", None),
-        dry_run=bool(getattr(args, "dry_run", False)),
+        dry_run=dry_run,
     )
     if getattr(args, "json", False):
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         mode_lbl = "预演通过" if res.get("dry_run") else "执行完成"
-        print(f"OK: 复盘建议{mode_lbl}（plan_id={res['plan_id']}，处理 {len(res['results'])} 项，跳过 {len(res['skipped_ids'])} 项）")
+        print(
+            f"OK: 复盘建议{mode_lbl}（plan_id={res['plan_id']}，plan_sha256={res['plan_sha256']}，"
+            f"处理 {len(res['results'])} 项，跳过 {len(res['skipped_ids'])} 项）"
+        )
+        if res.get("dry_run"):
+            for pv in res.get("item_previews") or ():
+                print(f"- [{pv['id']}] {pv['destination']}/{pv['delivery_mode']}: {pv.get('proposal', '')}")
+                if pv.get("destination") == "Loop":
+                    print(f"  脱敏标题：{pv.get('outbound_title', '')}")
+                    print(f"  脱敏正文：{pv.get('outbound_body', '')}")
+                    if pv.get("counterexample_summary"):
+                        print(f"  反例摘要：{pv['counterexample_summary']}")
+            print("审批单模板（请核对后将需执行项改为 true 再传 --approval）：")
+            print(json.dumps(res["approval_template"], ensure_ascii=False, indent=2))
     return 0
 
 

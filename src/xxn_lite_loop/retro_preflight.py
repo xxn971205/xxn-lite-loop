@@ -107,51 +107,63 @@ def check_retro_apply_permission(
         raise ValidationError(f"{role_label}目录禁止执行 loop retro apply，仅搭档会话或 Loop 根目录外终端允许")
 
 
-def compute_item_fingerprint(
-    plan_id: str,
-    item: Mapping[str, Any],
-    *,
-    source_issues: Sequence[str] = (),
-) -> str:
-    """Compute canonical SHA-256 fingerprint binding plan_id, destination, delivery_mode, target, content, and source_issues."""
+def compute_plan_sha256(plan: Mapping[str, Any]) -> str:
+    """Compute canonical top-level SHA-256 over the full normalized retrospective plan."""
+    normalized: dict[str, Any] = dict(plan)
+    raw_sources = plan.get("source_issues")
+    if isinstance(raw_sources, list):
+        normalized["source_issues"] = sorted(str(s).strip() for s in raw_sources)
+    return _canonical_sha256(normalized)
+
+
+def build_approval_template(plan: Mapping[str, Any], plan_sha256: str | None = None) -> dict[str, Any]:
+    """Build a fail-closed approval manifest template (all confirmation flags default to false)."""
+    sha = plan_sha256 if plan_sha256 is not None else compute_plan_sha256(plan)
+    tmpl_items: list[dict[str, Any]] = []
+    for item in plan.get("items") or ():
+        entry: dict[str, Any] = {
+            "id": str(item["id"]).strip(),
+            "approved": False,
+        }
+        dest = str(item.get("destination") or "")
+        mode = str(item.get("delivery_mode") or "")
+        if dest == "工程" and mode == "branch_pr":
+            entry["explicit_direct_edit_approved"] = False
+        if dest == "Loop":
+            entry["user_reviewed_redacted"] = False
+        tmpl_items.append(entry)
+    return {
+        "v": 1,
+        "plan_id": str(plan["plan_id"]),
+        "plan_sha256": sha,
+        "items": tmpl_items,
+    }
+
+
+def build_item_preview(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Build structured preview metadata (including full redacted outbound text for Loop items)."""
     dest = str(item.get("destination") or "")
-    target = item.get("target") if isinstance(item.get("target"), Mapping) else {}
-    payload: dict[str, Any] = {
-        "plan_id": str(plan_id),
-        "id": str(item.get("id") or ""),
+    preview: dict[str, Any] = {
+        "id": str(item["id"]).strip(),
         "destination": dest,
         "delivery_mode": str(item.get("delivery_mode") or ""),
-        "target": dict(target),
+        "target": dict(item["target"]) if isinstance(item.get("target"), Mapping) else {},
         "proposal": str(item.get("proposal") or ""),
-        "title": item.get("title"),
-        "body": item.get("body"),
-        "patch": item.get("patch"),
-        "content": item.get("content"),
-        "labels": list(item.get("labels")) if isinstance(item.get("labels"), list) else None,
-        "outbound_title": item.get("outbound_title"),
-        "outbound_body": item.get("outbound_body"),
-        "counterexample_summary": item.get("counterexample_summary"),
     }
-    if dest == "Loop":
-        payload["source_issues"] = sorted(str(s) for s in source_issues)
-    return _canonical_sha256(payload)
-
-
-def compute_outbound_envelope_sha256(item: Mapping[str, Any], source_issues: Sequence[str]) -> str:
-    """Compute canonical SHA-256 over the full Loop outbound envelope (routing target + sources + redacted payload)."""
-    target = item.get("target") if isinstance(item.get("target"), Mapping) else {}
-    envelope = {
-        "forge_kind": str(target.get("forge_kind") or ""),
-        "host": str(target.get("host") or ""),
-        "loop_repo": str(target.get("loop_repo") or ""),
-        "fork_repo": str(target.get("fork_repo") or ""),
-        "head_branch": str(target.get("head_branch") or ""),
-        "source_issues": sorted(str(s) for s in source_issues),
-        "outbound_title": str(item.get("outbound_title") or ""),
-        "outbound_body": str(item.get("outbound_body") or ""),
-        "counterexample_summary": str(item.get("counterexample_summary") or ""),
-    }
-    return _canonical_sha256(envelope)
+    if dest == "个人":
+        preview["content"] = item.get("content")
+    elif dest == "工程":
+        if item.get("title") is not None:
+            preview["title"] = item.get("title")
+        if item.get("body") is not None:
+            preview["body"] = item.get("body")
+        if item.get("patch") is not None:
+            preview["patch"] = item.get("patch")
+    elif dest == "Loop":
+        preview["outbound_title"] = str(item.get("outbound_title") or "")
+        preview["outbound_body"] = str(item.get("outbound_body") or "")
+        preview["counterexample_summary"] = str(item.get("counterexample_summary") or "")
+    return preview
 
 
 def _is_protected_branch(branch: str, config: Mapping[str, Any] | None = None, repo: str = "") -> bool:
@@ -395,6 +407,7 @@ def _preflight_engineering_item(
     home_canon: Path,
     out_dir: str | Path | None,
     plan_id: str,
+    require_confirm_flags: bool = True,
 ) -> dict[str, Any]:
     iid = str(item["id"])
     mode = str(item["delivery_mode"])
@@ -447,7 +460,7 @@ def _preflight_engineering_item(
 
     if mode == "branch_pr":
         stem = _safe_bundle_stem(iid)
-        if approval_entry.get("explicit_direct_edit_approved") is not True:
+        if require_confirm_flags and approval_entry.get("explicit_direct_edit_approved") is not True:
             raise ValidationError(
                 f"工程 branch_pr 项 {iid!r} 必须由用户在审批单显式设置 explicit_direct_edit_approved=true"
             )
@@ -489,7 +502,6 @@ def _preflight_loop_item(
     item: Mapping[str, Any],
     approval_entry: Mapping[str, Any],
     *,
-    plan_source_issues: Sequence[str],
     cli_loop_repo: str | None,
     vocab: Any,
     business_forge: Any,
@@ -499,6 +511,8 @@ def _preflight_loop_item(
     home_canon: Path,
     out_dir: str | Path | None,
     plan_id: str,
+    plan_sha256: str,
+    require_confirm_flags: bool = True,
 ) -> dict[str, Any]:
     iid = str(item["id"])
     mode = str(item["delivery_mode"])
@@ -540,14 +554,8 @@ def _preflight_loop_item(
             violations=check.violations,
         )
 
-    if approval_entry.get("user_reviewed_redacted") is not True:
+    if require_confirm_flags and approval_entry.get("user_reviewed_redacted") is not True:
         raise ValidationError(f"Loop 去向项 {iid!r} 必须经用户过目脱敏全文并设置 user_reviewed_redacted=true")
-    expected_env_sha = compute_outbound_envelope_sha256(item, plan_source_issues)
-    actual_env_sha = str(approval_entry.get("reviewed_redacted_sha256") or "")
-    if actual_env_sha != expected_env_sha:
-        raise ValidationError(
-            f"Loop 去向项 {iid!r} reviewed_redacted_sha256 失配（出仓目标/来源/正文任一变更须重新过目确认）"
-        )
 
     if mode == "issue":
         loop_adapter = _resolve_independent_loop_forge(
@@ -561,7 +569,7 @@ def _preflight_loop_item(
             "loop_repo": loop_repo,
             "title": out_title,
             "body": final_body,
-            "envelope_sha256": expected_env_sha,
+            "plan_sha256": plan_sha256,
         }
 
     if mode == "fork_pr":
@@ -574,6 +582,7 @@ def _preflight_loop_item(
         bundle_doc = {
             "schema_version": 1,
             "plan_id": plan_id,
+            "plan_sha256": plan_sha256,
             "item_id": iid,
             "forge_kind": fk,
             "host": host,
@@ -583,7 +592,6 @@ def _preflight_loop_item(
             "outbound_title": out_title,
             "outbound_body": out_body,
             "counterexample_summary": counterexample,
-            "reviewed_redacted_sha256": expected_env_sha,
             "instructions": "请核对脱敏内容与已审批的平台/主机后，向个人 fork 非主分支提交并向 Loop 上游 main 提 PR，严禁直推上游 main。",
         }
         return {

@@ -1,11 +1,12 @@
-"""5.11 deep retrospective strongly-bound approval manifest and 3-destination anti-escalation executor.
+"""5.11 deep retrospective single-layer plan_sha256 approval manifest and 3-destination anti-escalation executor.
 
 Enforces:
 - Double-layer `XXN_LOOP_SESSION_ROOT` + `cwd` permission lock (`搭档` or outside `<loop_home>`);
-- Canonical SHA-256 item fingerprint (`expected_item_sha256`) and full outbound envelope hash (`reviewed_redacted_sha256`);
+- Single top-level canonical `plan_sha256` binding the normalized plan (`plan_id`, `source_issues`, and all items),
+  with `--dry-run` auto-generating fail-closed approval templates (all confirmation flags default to `false`);
 - Strict All-or-Nothing preflight (0 local writes & 0 Forge writes until every approved item passes);
 - 3 destination boundaries: personal config atomic update, engineering issue/new_loop_demand/branch_pr,
-  and Loop-repo independent platform routing with 5-lock outbound redaction enforcement.
+  and Loop-repo independent platform routing with mandatory outbound redaction hard block (`rc=2`).
 """
 
 from __future__ import annotations
@@ -20,27 +21,17 @@ from .paths import active_loop_home
 from .retro_preflight import (
     PROTECTED_BRANCH_NAMES,
     PROTECTED_BRANCH_PREFIXES,
-    _allowed_business_repos,
-    _canonical_sha256,
     _config_repos,
-    _is_protected_branch,
     _load_loop_vocab_for_sources,
     _new_loop_demand_workdir,
-    _normalized_forge_host,
     _preflight_engineering_item,
     _preflight_loop_item,
     _preflight_personal_item,
     _resolve_independent_loop_forge,
-    _resolve_repo_owner,
-    _safe_bundle_stem,
-    _validate_engineering_issue_labels,
-    _validate_loop_platform_target,
-    _validate_new_loop_demand_intake,
-    _verify_engineering_forge_routing,
-    _verify_repo_dir_matches_slug,
+    build_approval_template,
+    build_item_preview,
     check_retro_apply_permission,
-    compute_item_fingerprint,
-    compute_outbound_envelope_sha256,
+    compute_plan_sha256,
 )
 from .retro_redact import _canonical_fs_path, _patched_env
 from .retro_report import validate_retro_report
@@ -53,9 +44,9 @@ __all__ = [
     "PROTECTED_BRANCH_PREFIXES",
     "_resolve_independent_loop_forge",
     "apply_retro_plan",
+    "build_approval_template",
     "check_retro_apply_permission",
-    "compute_item_fingerprint",
-    "compute_outbound_envelope_sha256",
+    "compute_plan_sha256",
 ]
 
 
@@ -65,7 +56,7 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
 
 def apply_retro_plan(
     plan: Mapping[str, Any],
-    approval: Mapping[str, Any],
+    approval: Mapping[str, Any] | None = None,
     *,
     forge: Any,
     config: dict[str, Any],
@@ -90,47 +81,54 @@ def apply_retro_plan(
     if not rep_res.ok:
         raise ValidationError(f"复盘建议计划校验失败：{'; '.join(rep_res.errors)}")
 
-    if not isinstance(approval, Mapping):
-        raise ValidationError("审批单顶层必须是对象")
-    if approval.get("v") != 1 or isinstance(approval.get("v"), bool):
-        raise ValidationError(f"审批单字段 v 必须为整数 1，收到 {approval.get('v')!r}")
     plan_id = str(plan["plan_id"])
-    if str(approval.get("plan_id") or "") != plan_id:
-        raise ValidationError(f"审批单 plan_id={approval.get('plan_id')!r} 与计划 {plan_id!r} 不一致")
-    raw_app_items = approval.get("items")
-    if not isinstance(raw_app_items, list):
-        raise ValidationError("审批单 items 必须是列表")
-
+    plan_sha256 = compute_plan_sha256(plan)
+    approval_template = build_approval_template(plan, plan_sha256)
     plan_items_by_id = {str(it["id"]).strip(): it for it in plan["items"]}
     source_issues = [str(s) for s in plan["source_issues"]]
 
     approved_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
     skipped_ids: list[str] = []
-    seen_app_ids: set[str] = set()
-    for idx, app_it in enumerate(raw_app_items):
-        if not isinstance(app_it, Mapping):
-            raise ValidationError(f"approval.items[{idx}] 必须是对象")
-        iid = str(app_it.get("id") or "").strip()
-        if not iid or iid not in plan_items_by_id:
-            raise ValidationError(f"approval.items[{idx}].id={iid!r} 未在计划中找到")
-        if iid in seen_app_ids:
-            raise ValidationError(f"审批单中存在重复项 id={iid!r}")
-        seen_app_ids.add(iid)
-        # Blueprint §2B: omitted `approved` or `approved: false` both skip cleanly; non-bool fails closed
-        approved_flag = app_it.get("approved", False)
-        if not isinstance(approved_flag, bool):
-            raise ValidationError(f"审批项 {iid!r} 的 approved 必须是布尔值 true/false")
-        if not approved_flag:
-            skipped_ids.append(iid)
-            continue
-        plan_item = plan_items_by_id[iid]
-        expected_fp = compute_item_fingerprint(plan_id, plan_item, source_issues=source_issues)
-        actual_fp = str(app_it.get("expected_item_sha256") or "")
-        if actual_fp != expected_fp:
+    require_confirm_flags = True
+
+    if approval is None:
+        if not dry_run:
+            raise ValidationError("非 --dry-run 执行 loop retro apply 必须提供审批单（请先使用 --dry-run 生成审批模板并确认）")
+        require_confirm_flags = False
+        approved_pairs = [(it, {}) for it in plan["items"]]
+    else:
+        if not isinstance(approval, Mapping):
+            raise ValidationError("审批单顶层必须是对象")
+        if approval.get("v") != 1 or isinstance(approval.get("v"), bool):
+            raise ValidationError(f"审批单字段 v 必须为整数 1，收到 {approval.get('v')!r}")
+        if str(approval.get("plan_id") or "") != plan_id:
+            raise ValidationError(f"审批单 plan_id={approval.get('plan_id')!r} 与计划 {plan_id!r} 不一致")
+        actual_plan_sha = str(approval.get("plan_sha256") or "").strip().lower()
+        if actual_plan_sha != plan_sha256:
             raise ValidationError(
-                f"审批项 {iid!r} expected_item_sha256 失配（计划内容、目标仓/主机或来源已变化，须重新确认）"
+                "审批单 plan_sha256 失配（计划内容、目标或来源已变化，请重新运行 --dry-run 生成审批模板并确认）"
             )
-        approved_pairs.append((plan_item, app_it))
+        raw_app_items = approval.get("items")
+        if not isinstance(raw_app_items, list):
+            raise ValidationError("审批单 items 必须是列表")
+
+        seen_app_ids: set[str] = set()
+        for idx, app_it in enumerate(raw_app_items):
+            if not isinstance(app_it, Mapping):
+                raise ValidationError(f"approval.items[{idx}] 必须是对象")
+            iid = str(app_it.get("id") or "").strip()
+            if not iid or iid not in plan_items_by_id:
+                raise ValidationError(f"approval.items[{idx}].id={iid!r} 未在计划中找到")
+            if iid in seen_app_ids:
+                raise ValidationError(f"审批单中存在重复项 id={iid!r}")
+            seen_app_ids.add(iid)
+            approved_flag = app_it.get("approved", False)
+            if not isinstance(approved_flag, bool):
+                raise ValidationError(f"审批项 {iid!r} 的 approved 必须是布尔值 true/false")
+            if not approved_flag:
+                skipped_ids.append(iid)
+                continue
+            approved_pairs.append((plan_items_by_id[iid], app_it))
 
     # Phase 1: All-or-Nothing Preflight (STRICTLY 0 local file writes & 0 Forge writes)
     has_loop_item = any(p_it["destination"] == "Loop" for p_it, _ in approved_pairs)
@@ -163,23 +161,28 @@ def apply_retro_plan(
         elif dest == "工程":
             prepared.append((p_it, _preflight_engineering_item(
                 p_it, a_it, forge=forge, config=config, write_log=write_log, source_issues=source_issues,
-                caller_role=caller_role, cwd=cwd, env=env, home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
+                caller_role=caller_role, cwd=cwd, env=env, home_canon=home_canon, out_dir=out_dir,
+                plan_id=plan_id, require_confirm_flags=require_confirm_flags,
             )))
         elif dest == "Loop":
             prepared.append((p_it, _preflight_loop_item(
-                p_it, a_it, plan_source_issues=source_issues, cli_loop_repo=cli_loop_repo, vocab=loop_vocab,
+                p_it, a_it, cli_loop_repo=cli_loop_repo, vocab=loop_vocab,
                 business_forge=forge, env=env, cwd=cwd, loop_forge_factory=loop_forge_factory,
-                home_canon=home_canon, out_dir=out_dir, plan_id=plan_id,
+                home_canon=home_canon, out_dir=out_dir, plan_id=plan_id, plan_sha256=plan_sha256,
+                require_confirm_flags=require_confirm_flags,
             )))
 
     if dry_run:
         return {
             "schema_version": 1,
             "plan_id": plan_id,
+            "plan_sha256": plan_sha256,
             "dry_run": True,
             "preflight_ok": True,
-            "approved_ids": [str(p["id"]) for p, _ in prepared],
-            "skipped_ids": skipped_ids,
+            "approval_template": approval_template,
+            "item_previews": [build_item_preview(p) for p, _ in prepared],
+            "approved_ids": [] if approval is None else [str(p["id"]) for p, _ in prepared],
+            "skipped_ids": [str(p["id"]) for p, _ in prepared] if approval is None else skipped_ids,
             "results": [
                 {
                     "id": str(p["id"]),
@@ -258,7 +261,7 @@ def apply_retro_plan(
                 {
                     "id": iid, "destination": dest, "delivery_mode": mode,
                     "execution_status": "applied", "issue": created.get("ref"), "url": created.get("url"),
-                    "reviewed_redacted_sha256": ctx["envelope_sha256"],
+                    "plan_sha256": ctx["plan_sha256"],
                 }
             )
         elif dest == "Loop" and mode == "fork_pr":
@@ -274,6 +277,7 @@ def apply_retro_plan(
     return {
         "schema_version": 1,
         "plan_id": plan_id,
+        "plan_sha256": plan_sha256,
         "dry_run": False,
         "preflight_ok": True,
         "skipped_ids": skipped_ids,

@@ -25,9 +25,9 @@ from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.retro_apply import (  # noqa: E402
     apply_retro_plan,
+    build_approval_template,
     check_retro_apply_permission,
-    compute_item_fingerprint,
-    compute_outbound_envelope_sha256,
+    compute_plan_sha256,
 )
 from xxn_lite_loop.retro_redact import (  # noqa: E402
     RedactionBlockedError,
@@ -201,17 +201,15 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 "outbound_title": "提示优化",
                 "outbound_body": "排查 https://billing.acme-cloud.cn/v1 超时",
             }
-            env_sha = compute_outbound_envelope_sha256(leak_item, [ref])
             plan = {"v": 1, "plan_id": "plan-url", "source_issues": [ref], "items": [leak_item]}
             approval = {
                 "v": 1,
                 "plan_id": "plan-url",
+                "plan_sha256": compute_plan_sha256(plan),
                 "items": [{
                     "id": "R-URL",
                     "approved": True,
-                    "expected_item_sha256": compute_item_fingerprint("plan-url", leak_item, source_issues=[ref]),
                     "user_reviewed_redacted": True,
-                    "reviewed_redacted_sha256": env_sha,
                 }],
             }
             snapshot = (root / "store.json").read_bytes()
@@ -576,16 +574,12 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             "source_issues": [source_ref],
             "items": items,
         }
-        app_items = []
-        by_id = {it["id"]: it for it in items}
-        for a in approvals:
-            entry = dict(a)
-            if entry.get("approved") is True and "expected_item_sha256" not in entry:
-                entry["expected_item_sha256"] = compute_item_fingerprint(
-                    plan["plan_id"], by_id[entry["id"]], source_issues=plan["source_issues"]
-                )
-            app_items.append(entry)
-        return plan, {"v": 1, "plan_id": plan["plan_id"], "items": app_items}
+        return plan, {
+            "v": 1,
+            "plan_id": plan["plan_id"],
+            "plan_sha256": compute_plan_sha256(plan),
+            "items": [dict(a) for a in approvals],
+        }
 
     def test_double_layer_session_root_lock_blocks_retro_session_even_after_cd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -644,30 +638,53 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "outbound_title": "复盘提示改进",
                 "outbound_body": "这里意外泄漏了 acme/store-pay 和 门店秘密项目",
             }
-            env_sha = compute_outbound_envelope_sha256(item_loop_leaking, [ref])
             plan, approval = self._make_plan_and_approval(
                 ref,
                 [item_personal, item_loop_leaking],
                 [
                     {"id": "R-1", "approved": True},
-                    {"id": "R-2", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": env_sha},
+                    {"id": "R-2", "approved": True, "user_reviewed_redacted": True},
                 ],
             )
             # 1) Missing cli_issues / repo_dirs on Loop item fails closed; with valid bindings, leaking body blocks all-or-nothing
             repo_a = _init_git_repo(root / "repo-store-pay", "acme/store-pay")
-            with self.assertRaises(RedactionBlockedError):
+            for app_arg, is_dry in ((approval, False), (approval, True), (None, True)):
+                with self.assertRaises(RedactionBlockedError):
+                    apply_retro_plan(
+                        plan, app_arg, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                        cli_issues=[ref], repo_dirs={"acme/store-pay": repo_a}, dry_run=is_dry,
+                    )
+                self.assertFalse((home / "preferences.yaml").exists())
+
+            # 2) `--dry-run` without approval emits fail-closed approval template (all flags default false);
+            #    non-dry-run without approval fails closed; tampering plan.json invalidates plan_sha256 with 0 writes
+            clean_loop = dict(item_loop_leaking, outbound_body="已脱敏通用改进建议")
+            plan_clean = {"v": 1, "plan_id": "retro-clean", "source_issues": [ref], "items": [dict(item_personal), clean_loop]}
+            with self.assertRaisesRegex(ValidationError, "审批单"):
                 apply_retro_plan(
-                    plan, approval, forge=forge, config=cfg, cwd=str(partner_root), env=env,
-                    cli_issues=[ref], repo_dirs={"acme/store-pay": repo_a},
+                    plan_clean, None, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                    cli_issues=[ref], repo_dirs={"acme/store-pay": repo_a}, dry_run=False,
                 )
+            dry_res = apply_retro_plan(
+                plan_clean, None, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                cli_issues=[ref], repo_dirs={"acme/store-pay": repo_a}, dry_run=True,
+            )
+            self.assertTrue(dry_res["dry_run"] and dry_res["preflight_ok"])
+            tmpl = dry_res["approval_template"]
+            self.assertEqual(tmpl, build_approval_template(plan_clean))
+            self.assertEqual(tmpl["plan_sha256"], compute_plan_sha256(plan_clean))
+            self.assertFalse(tmpl["items"][0]["approved"])
+            self.assertFalse(tmpl["items"][1]["approved"])
+            self.assertFalse(tmpl["items"][1]["user_reviewed_redacted"])
+            self.assertEqual(dry_res["item_previews"][1]["outbound_body"], "已脱敏通用改进建议")
             self.assertFalse((home / "preferences.yaml").exists())
 
-            # Tampering item content after approval -> fingerprint mismatch fails closed with 0 writes
+            # Tampering item content after approval -> top-level plan_sha256 mismatch fails closed with 0 writes
             plan_ok, approval_ok = self._make_plan_and_approval(
-                ref, [item_personal], [{"id": "R-1", "approved": True}]
+                ref, [dict(item_personal)], [{"id": "R-1", "approved": True}]
             )
             plan_ok["items"][0]["content"] = "confirm:\n  合并进基线: 关\n"
-            with self.assertRaises(ValidationError):
+            with self.assertRaisesRegex(ValidationError, "plan_sha256"):
                 apply_retro_plan(plan_ok, approval_ok, forge=forge, config=cfg, cwd=str(partner_root), env=env)
             self.assertFalse((home / "preferences.yaml").exists())
 
@@ -778,7 +795,6 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "counterexample_summary": "某次短需求未先复述目标即直接改代码。",
             }
             item_skip = dict(item_eng_issue, id="R-SKIP", title="未勾选不应创建")
-            env_sha = compute_outbound_envelope_sha256(item_loop_fork, [ref])
 
             # new_loop_demand outside 搭档 dir MUST be rejected
             p_nd, a_nd = self._make_plan_and_approval(ref, [item_new_demand], [{"id": "R-NEW", "approved": True}])
@@ -793,10 +809,16 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     {"id": "R-ENG", "approved": True},
                     {"id": "R-NEW", "approved": True},
                     {"id": "R-BPR", "approved": True, "explicit_direct_edit_approved": True},
-                    {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": env_sha},
+                    {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True},
                     {"id": "R-SKIP", "approved": False},
                 ],
             )
+            # Template generated for mixed destinations defaults all confirmation flags to false
+            mixed_tmpl = build_approval_template(plan_all)
+            tmpl_by_id = {x["id"]: x for x in mixed_tmpl["items"]}
+            self.assertFalse(tmpl_by_id["R-BPR"]["explicit_direct_edit_approved"])
+            self.assertFalse(tmpl_by_id["R-LOOP"]["user_reviewed_redacted"])
+            self.assertTrue(all(x["approved"] is False for x in mixed_tmpl["items"]))
             repo_api = _init_git_repo(root / "repo-api", "team/api")
             res = apply_retro_plan(
                 plan_all, app_all, forge=forge, config=cfg, cwd=str(partner_root), env=env_partner,
@@ -911,11 +933,10 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "outbound_title": "方法论补充说明",
                 "outbound_body": "已彻底脱敏的通用建议正文。",
             }
-            env_sha = compute_outbound_envelope_sha256(item_loop, ["corp/app#1"])
             plan, approval = self._make_plan_and_approval(
                 "corp/app#1",
                 [item_loop],
-                [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": env_sha}],
+                [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True}],
             )
             dedicated_gh = mock.MagicMock()
             dedicated_gh.create_issue.return_value = {"ref": "xxn971205/xxn-lite-loop#99", "url": "https://github.com/xxn971205/xxn-lite-loop/issues/99"}
@@ -964,7 +985,6 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             }
             plan, approval = self._make_plan_and_approval(ref, [item], [{
                 "id": "R-HOST", "approved": True, "user_reviewed_redacted": True,
-                "reviewed_redacted_sha256": compute_outbound_envelope_sha256(item, [ref]),
             }])
             wrong_dir = _init_git_repo(root / "wrong", "corp/app", host="unrelated.example.net")
             for adapter, good_host in (
@@ -1028,11 +1048,9 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "outbound_body": "脱敏正文",
                 "counterexample_summary": "脱敏反例摘要",
             }
-            orig_env_sha = compute_outbound_envelope_sha256(base_loop, [ref])
-
             # 1) Missing user_reviewed_redacted -> rejected
             p1, a1 = self._make_plan_and_approval(
-                ref, [base_loop], [{"id": "R-L1", "approved": True, "reviewed_redacted_sha256": orig_env_sha}]
+                ref, [base_loop], [{"id": "R-L1", "approved": True}]
             )
             with self.assertRaises(ValidationError):
                 apply_retro_plan(
@@ -1040,15 +1058,16 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     cli_issues=[ref], repo_dirs={"team/api": repo_a},
                 )
 
-            # 2) Tampered host / loop_repo with stale reviewed_redacted_sha256 -> rejected
-            tampered_host = dict(base_loop, target={**base_loop["target"], "host": "evil.example.org"})
-            p2, a2 = self._make_plan_and_approval(
-                ref, [tampered_host],
-                [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": orig_env_sha}],
+            # 2) Tampered host / loop_repo with stale top-level plan_sha256 -> rejected
+            p_orig, a_orig = self._make_plan_and_approval(
+                ref, [base_loop],
+                [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True}],
             )
-            with self.assertRaises(ValidationError):
+            tampered_host = dict(base_loop, target={**base_loop["target"], "host": "evil.example.org"})
+            p2 = dict(p_orig, items=[tampered_host])
+            with self.assertRaisesRegex(ValidationError, "plan_sha256"):
                 apply_retro_plan(
-                    p2, a2, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                    p2, a_orig, forge=forge, config=cfg, cwd=str(partner_root), env=env,
                     cli_issues=[ref], repo_dirs={"team/api": repo_a},
                 )
 
@@ -1056,10 +1075,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             leaked_ce = dict(base_loop, counterexample_summary="某次在 team/api 的 门店核心账单 漏校验")
             p3, a3 = self._make_plan_and_approval(
                 ref, [leaked_ce],
-                [{
-                    "id": "R-L1", "approved": True, "user_reviewed_redacted": True,
-                    "reviewed_redacted_sha256": compute_outbound_envelope_sha256(leaked_ce, [ref]),
-                }],
+                [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True}],
             )
             with self.assertRaises(RedactionBlockedError):
                 apply_retro_plan(
@@ -1070,7 +1086,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             # 4) Directory coverage and input shapes are checked before outbound delivery.
             p4, a4 = self._make_plan_and_approval(
                 ref, [base_loop],
-                [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": orig_env_sha}],
+                [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True}],
             )
             with self.assertRaises(ValidationError):
                 apply_retro_plan(
@@ -1109,10 +1125,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 bad_item = dict(base_loop, target=bad_tgt)
                 p5, a5 = self._make_plan_and_approval(
                     ref, [bad_item],
-                    [{
-                        "id": "R-L1", "approved": True, "user_reviewed_redacted": True,
-                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(bad_item, [ref]),
-                    }],
+                    [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True}],
                 )
                 with self.assertRaises(ValidationError):
                     apply_retro_plan(
@@ -1124,10 +1137,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
             bad_id_item = dict(base_loop, id="../escape")
             p6, a6 = self._make_plan_and_approval(
                 ref, [bad_id_item],
-                [{
-                    "id": "../escape", "approved": True, "user_reviewed_redacted": True,
-                    "reviewed_redacted_sha256": compute_outbound_envelope_sha256(bad_id_item, [ref]),
-                }],
+                [{"id": "../escape", "approved": True, "user_reviewed_redacted": True}],
             )
             with self.assertRaises(ValidationError):
                 apply_retro_plan(
@@ -1636,10 +1646,9 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 "outbound_title": "通用标题",
                 "outbound_body": "干净正文内容",
             }
-            pad_sha = compute_outbound_envelope_sha256(loop_padded, [ref])
             p_lp, a_lp = self._make_plan_and_approval(
                 ref, [loop_padded],
-                [{"id": "R-LPAD", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": pad_sha}],
+                [{"id": "R-LPAD", "approved": True, "user_reviewed_redacted": True}],
             )
             for bad_rdir in (wrong_dir, wrong_git, good_git / ".xxn-loop"):
                 with self.assertRaises(ValidationError):
@@ -1738,7 +1747,6 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                         entry: dict[str, Any] = {"id": it["id"], "approved": True}
                         if it["destination"] == "Loop":
                             entry["user_reviewed_redacted"] = True
-                            entry["reviewed_redacted_sha256"] = compute_outbound_envelope_sha256(it, [ref])
                         app_specs.append(entry)
                     p_blk, a_blk = self._make_plan_and_approval(ref, items_pair, app_specs)
                     for is_dry in (True, False):
@@ -1758,10 +1766,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 [personal_drop, loop_leak_old],
                 [
                     {"id": "P-DROP", "approved": True},
-                    {
-                        "id": "L-OLD", "approved": True, "user_reviewed_redacted": True,
-                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_leak_old, [ref]),
-                    },
+                    {"id": "L-OLD", "approved": True, "user_reviewed_redacted": True},
                 ],
             )
             with self.assertRaises(RedactionBlockedError):
@@ -1786,10 +1791,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 [personal_nonascii_repl, loop_nonascii_leak],
                 [
                     {"id": "P-NONASCII", "approved": True},
-                    {
-                        "id": "L-NA", "approved": True, "user_reviewed_redacted": True,
-                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_nonascii_leak, [ref]),
-                    },
+                    {"id": "L-NA", "approved": True, "user_reviewed_redacted": True},
                 ],
             )
             with self.assertRaises(RedactionBlockedError):
@@ -1816,10 +1818,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 ref,
                 [loop_leak_old, personal_bad_pref],
                 [
-                    {
-                        "id": "L-OLD", "approved": True, "user_reviewed_redacted": True,
-                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_leak_old, [ref]),
-                    },
+                    {"id": "L-OLD", "approved": True, "user_reviewed_redacted": True},
                     {"id": "P-BADPREF", "approved": True},
                 ],
             )
@@ -1840,10 +1839,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 [
                     {"id": "P-ADD", "approved": True},
                     {"id": "P-SKIP", "approved": False},
-                    {
-                        "id": "L-OK", "approved": True, "user_reviewed_redacted": True,
-                        "reviewed_redacted_sha256": compute_outbound_envelope_sha256(loop_clean, [ref]),
-                    },
+                    {"id": "L-OK", "approved": True, "user_reviewed_redacted": True},
                 ],
             )
             res_ok = apply_retro_plan(
