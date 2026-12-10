@@ -31,7 +31,6 @@ from .follow_reply import (
     check_follow_reply,
 )
 from .follow_send import (
-    FOLLOW_PRECHECK_CACHE_FILENAME,
     FOLLOW_SEND_LOG_FILENAME,
     GROUP_ALIASES_FILENAME,
     cmd_follow_send,
@@ -56,7 +55,6 @@ __all__ = [
     "DEFAULT_FOLLOW_INTERVAL_MINUTES",
     "FOLLOW_LARK_READ_CMD_ENV",
     "FOLLOW_POLL_CACHE_FILENAME",
-    "FOLLOW_PRECHECK_CACHE_FILENAME",
     "FOLLOW_SEND_LOG_FILENAME",
     "GROUP_ALIASES_FILENAME",
     "SCENARIO_FALLBACK_PHRASES",

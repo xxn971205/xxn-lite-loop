@@ -41,7 +41,7 @@ from xxn_lite_loop.config_schema import parse_preferences_yaml
 from xxn_lite_loop.forge import ForgeNetworkError
 from xxn_lite_loop.forge_factory import MultiRepoForge, RepoTargetConfig
 from xxn_lite_loop.forge_gitlab import GitLabForge
-from xxn_lite_loop.retro_apply import apply_retro_plan, compute_item_fingerprint, compute_outbound_envelope_sha256
+from xxn_lite_loop.retro_apply import apply_retro_plan, compute_plan_sha256
 from xxn_lite_loop.schema import ValidationError, render_record_comment
 from xxn_lite_loop.store import FakeForge, now_iso
 
@@ -179,14 +179,12 @@ def _make_plan_and_approval(
         "repeated_noncompliance": [],
         "items": items,
     }
-    by_id = {it["id"]: it for it in items}
-    enriched: list[dict[str, Any]] = []
-    for entry in approval_items:
-        e = dict(entry)
-        if e.get("approved") is True and "expected_item_sha256" not in e:
-            e["expected_item_sha256"] = compute_item_fingerprint(plan_id, by_id[e["id"]], source_issues=source_issues)
-        enriched.append(e)
-    return plan, {"v": 1, "plan_id": plan_id, "items": enriched}
+    return plan, {
+        "v": 1,
+        "plan_id": plan_id,
+        "plan_sha256": compute_plan_sha256(plan),
+        "items": [dict(entry) for entry in approval_items],
+    }
 
 
 def scenario_req7_retro_1(h: Harness) -> None:
@@ -575,7 +573,6 @@ def scenario_req7_retro_2(h: Harness) -> None:
         "proposal": "未勾选不应执行", "target": {"forge_kind": "fake", "host": "fake.local", "repo": REPO},
         "title": "绝对不应创建", "body": "不应落单",
     }
-    env_sha = compute_outbound_envelope_sha256(item_loop, [ref])
 
     def _write_pair(tag: str, plan: dict[str, Any], app: dict[str, Any]) -> tuple[Path, Path]:
         pf = h.files / f"{tag}_plan.json"
@@ -628,15 +625,19 @@ def scenario_req7_retro_2(h: Harness) -> None:
     assert rnd.returncode == 1
 
     # 5) `复盘` session even after `cd` to outside_dir:
-    # First prove the personal plan passes `--dry-run` in a true outside terminal, then verify `复盘` session root blocks BOTH `guard` and `retro apply`,
+    # First prove `--dry-run` (omitting --approval!) succeeds in a true outside terminal and outputs fail-closed template,
+    # then verify `复盘` session root blocks BOTH `guard` and `retro apply`,
     # AND verify `redact --out <loop_home>/hints.md` (valid `.md` ext!) hits the `<loop_home>` directory whitelist!
     p_per_only, a_per_only = _make_plan_and_approval("p2-per-only", [ref], [dict(item_per)], [{"id": "R-PER", "approved": True}])
     pf_po, af_po = _write_pair("per_only", p_per_only, a_per_only)
     r_out_dry = _run_retro_cli(
-        h, ["retro", "apply", "--plan", str(pf_po), "--approval", str(af_po), "--dry-run", "--json"],
+        h, ["retro", "apply", "--plan", str(pf_po), "--dry-run", "--json"],
         cwd=h.outside_dir, expect_readonly=True, step="REQ7-RETRO-2:outside-dry-run-ok",
     )
     assert r_out_dry.returncode == 0, f"outside terminal must allow personal dry-run: {r_out_dry.stderr}"
+    dry_payload = json.loads(r_out_dry.stdout)
+    assert dry_payload["approval_template"]["plan_sha256"] == compute_plan_sha256(p_per_only)
+    assert dry_payload["approval_template"]["items"][0]["approved"] is False
     g_proc = _run_retro_cli(
         h, ["guard", "--session-root", str(retro_dir), "--", "loop", "--forge", "fake", "retro", "apply", "--plan", str(pf_po), "--approval", str(af_po)],
         cwd=h.outside_dir, env_extra=env_retro, expect_readonly=True, step="REQ7-RETRO-2:guard-retro-apply",
@@ -655,13 +656,15 @@ def scenario_req7_retro_2(h: Harness) -> None:
     )
     assert r_ret_out.returncode == 1 and "复盘会话" in r_ret_out.stderr, f"expected dir whitelist block: {r_ret_out.stderr}"
 
-    # 6) Loop destination: missing user_reviewed_redacted / tampered envelope / mismatched --loop-repo -> rc=1, 0 writes
-    for tag, l_app, extra_cli in (
-        ("loop_no_rev", {"id": "R-LOOP", "approved": True, "reviewed_redacted_sha256": env_sha}, []),
-        ("loop_bad_sha", {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": "0" * 64}, []),
-        ("loop_mismatch_repo", {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": env_sha}, ["--loop-repo", "evil/repo"]),
+    # 6) Loop destination: missing user_reviewed_redacted / tampered plan_sha256 / mismatched --loop-repo -> rc=1, 0 writes
+    for tag, l_app, bad_sha, extra_cli in (
+        ("loop_no_rev", {"id": "R-LOOP", "approved": True}, False, []),
+        ("loop_bad_sha", {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True}, True, []),
+        ("loop_mismatch_repo", {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True}, False, ["--loop-repo", "evil/repo"]),
     ):
         p_l, a_l = _make_plan_and_approval(f"p2-{tag}", [ref], [item_loop], [l_app])
+        if bad_sha:
+            a_l["plan_sha256"] = "0" * 64
         pf, af = _write_pair(tag, p_l, a_l)
         rl = _run_retro_cli(
             h, ["retro", "apply", "--plan", str(pf), "--approval", str(af), "--issue", ref, "--repo-dir", str(repo_dir), *extra_cli, "--json"],
@@ -688,10 +691,9 @@ def scenario_req7_retro_2(h: Harness) -> None:
         "target": {"forge_kind": "github", "host": "github.com", "loop_repo": "xxn971205/xxn-lite-loop"},
         "outbound_title": "通用改进", "outbound_body": "干净正文",
     }
-    gh_sha = compute_outbound_envelope_sha256(item_loop_gh, ["corp/app#1"])
     p_gh, a_gh = _make_plan_and_approval(
         "p2-gh", ["corp/app#1"], [item_loop_gh],
-        [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": gh_sha}],
+        [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True}],
     )
     dedicated_gh = mock.MagicMock()
     dedicated_gh.create_issue.return_value = {"ref": "xxn971205/xxn-lite-loop#88", "url": "https://github.com/xxn971205/xxn-lite-loop/issues/88"}
@@ -707,7 +709,7 @@ def scenario_req7_retro_2(h: Harness) -> None:
     bad_gl_loop = dict(item_loop_gh, target={**item_loop_gh["target"], "forge_kind": "gitlab", "host": "gitlab.corp.local"})
     p_bgl, a_bgl = _make_plan_and_approval(
         "p2-bgl", ["corp/app#1"], [bad_gl_loop],
-        [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": compute_outbound_envelope_sha256(bad_gl_loop, ["corp/app#1"])}],
+        [{"id": "R-LOOP-GH", "approved": True, "user_reviewed_redacted": True}],
     )
     try:
         apply_retro_plan(
@@ -729,7 +731,7 @@ def scenario_req7_retro_2(h: Harness) -> None:
             {"id": "R-ENG", "approved": True},
             {"id": "R-NEW", "approved": True},
             {"id": "R-BPR", "approved": True, "explicit_direct_edit_approved": True},
-            {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": env_sha},
+            {"id": "R-LOOP", "approved": True, "user_reviewed_redacted": True},
             {"id": "R-SKIP", "approved": False},
         ],
     )
@@ -943,12 +945,11 @@ def scenario_req7_retro_3(h: Harness) -> None:
         "outbound_body": "干净正文内容",
         "counterexample_summary": "某次在 前端密词B 流程漏校验",
     }
-    leak_env_sha = compute_outbound_envelope_sha256(item_loop_leak, [ref_a, ref_b])
     p_lk, a_lk = _make_plan_and_approval(
         "p3-leak", [ref_a, ref_b], [item_hints, item_loop_leak],
         [
             {"id": "R-H", "approved": True},
-            {"id": "R-L", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": leak_env_sha},
+            {"id": "R-L", "approved": True, "user_reviewed_redacted": True},
         ],
     )
     pf_lk = h.files / "p3_leak_plan.json"
@@ -976,12 +977,11 @@ def scenario_req7_retro_3(h: Harness) -> None:
         ("sql_body", dict(item_loop_leak, outbound_body="We select the repo's branch.\nSELECT 'a;b' FROM \"订单表\"", counterexample_summary="干净反例")),
         ("inline_code_body", dict(item_loop_leak, outbound_body="调用了 `orderSvc.calcTax(userId)`", counterexample_summary="干净反例")),
     ):
-        blk_sha = compute_outbound_envelope_sha256(blk_item, [ref_a, ref_b])
         p_b, a_b = _make_plan_and_approval(
             f"p3-{blk_tag}", [ref_a, ref_b], [item_hints, blk_item],
             [
                 {"id": "R-H", "approved": True},
-                {"id": "R-L", "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": blk_sha},
+                {"id": "R-L", "approved": True, "user_reviewed_redacted": True},
             ],
         )
         pf_b = h.files / f"p3_{blk_tag}_plan.json"
@@ -1032,12 +1032,11 @@ def scenario_req7_retro_3(h: Harness) -> None:
         ("inbatch_add_blocks_new_term", p_redact_add, l_new_term),
         ("inbatch_drop_keeps_disk_term", p_redact_drop, l_old_term),
     ):
-        l_sha = compute_outbound_envelope_sha256(l_item, [ref_a, ref_b])
         p_ib, a_ib = _make_plan_and_approval(
             f"p3-{ib_tag}", [ref_a, ref_b], [p_item, l_item],
             [
                 {"id": p_item["id"], "approved": True},
-                {"id": l_item["id"], "approved": True, "user_reviewed_redacted": True, "reviewed_redacted_sha256": l_sha},
+                {"id": l_item["id"], "approved": True, "user_reviewed_redacted": True},
             ],
         )
         pf_ib = h.files / f"p3_{ib_tag}_plan.json"

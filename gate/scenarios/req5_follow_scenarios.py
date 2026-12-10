@@ -627,35 +627,51 @@ def scenario_req5_follow_4_interval_poll_and_send_upgrades(h: Harness) -> None:
     assert p_ssrf.returncode == 1 and json.loads(p_ssrf.stdout)["checks"]["safe_markdown_images"] is False
 
     f_sync = h.write_md("reply_sync", '**字段确认**：`store_code` 已对齐，<at user_id="ou_dev1">李四</at> 可直接联调。\n')
-    p_chk = _run_loop_in_workdir(
-        h, b_fol["workdir"], "follow", "check-reply", "--issue", iss, "--group", "技术联调群",
-        "--file", str(f_sync), "--scenario", "tech-sync", "--markdown", "--reply-to", "om_h1", "--reply-in-thread", "--json",
+    p_dry = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "send", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_sync), "--scenario", "tech-sync", "--markdown", "--reply-to", "om_h1", "--reply-in-thread",
+        "--dry-run", "--json", extra_env=stub_env,
     )
-    assert p_chk.returncode == 0, p_chk.stderr
-    sha_sync = json.loads(p_chk.stdout)["reply_sha256"]
+    assert p_dry.returncode == 0 and json.loads(p_dry.stdout)["dry_run"] is True, (p_dry.returncode, p_dry.stderr)
+    assert not send_capture.exists()
 
     p_snd = _run_loop_in_workdir(
         h, b_fol["workdir"], "follow", "send", "--issue", iss, "--group", "技术联调群",
-        "--file", str(f_sync), "--scenario", "tech-sync", "--expected-sha256", sha_sync,
+        "--file", str(f_sync), "--scenario", "tech-sync",
         "--markdown", "--reply-to", "om_h1", "--reply-in-thread", "--json",
         extra_env=stub_env,
     )
     assert p_snd.returncode == 0, p_snd.stderr
-    assert json.loads(p_snd.stdout)["msg_id"] == "om_reply_ok_1"
+    snd_out = json.loads(p_snd.stdout)
+    assert snd_out["msg_id"] == "om_reply_ok_1"
+    key1 = snd_out["idempotency_key"]
+    assert key1 in p_snd.stderr and len(key1) <= 50
     captured = json.loads(send_capture.read_text(encoding="utf-8"))
     assert captured["format"] == "markdown" and captured["reply_to"] == "om_h1" and captured["reply_in_thread"] is True
-    assert len(captured["idempotency_key"]) <= 50
+    assert captured["idempotency_key"] == key1
     assert len(h.issue_data(iss)["comments"]) == comments_before
 
-    # 4) Cross-group reply-to om_foreign_1 rejected Stage A rc=1 with zero send
-    p_chk_x = _run_loop_in_workdir(
-        h, b_fol["workdir"], "follow", "check-reply", "--issue", iss, "--group", "技术联调群",
-        "--file", str(f_sync), "--scenario", "tech-sync", "--markdown", "--reply-to", "om_foreign_1", "--json",
+    # Retry with original --idempotency-key reuses the key; tampering content rejects rc=1
+    p_retry = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "send", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_sync), "--scenario", "tech-sync",
+        "--markdown", "--reply-to", "om_h1", "--reply-in-thread", "--idempotency-key", key1, "--json",
+        extra_env=stub_env,
     )
-    assert p_chk_x.returncode == 0, p_chk_x.stderr
+    assert p_retry.returncode == 0 and json.loads(p_retry.stdout)["idempotency_key"] == key1, p_retry.stderr
+    f_sync_mod = h.write_md("reply_sync_mod", '**字段确认**：已更新说明。\n')
+    p_bad_retry = _run_loop_in_workdir(
+        h, b_fol["workdir"], "follow", "send", "--issue", iss, "--group", "技术联调群",
+        "--file", str(f_sync_mod), "--scenario", "tech-sync",
+        "--markdown", "--reply-to", "om_h1", "--reply-in-thread", "--idempotency-key", key1, "--json",
+        extra_env=stub_env,
+    )
+    assert p_bad_retry.returncode == 1 and "内容摘要失配" in p_bad_retry.stderr
+
+    # 4) Cross-group reply-to om_foreign_1 rejected Stage A rc=1 with zero send
     p_snd_x = _run_loop_in_workdir(
         h, b_fol["workdir"], "follow", "send", "--issue", iss, "--group", "技术联调群",
-        "--file", str(f_sync), "--scenario", "tech-sync", "--expected-sha256", json.loads(p_chk_x.stdout)["reply_sha256"],
+        "--file", str(f_sync), "--scenario", "tech-sync",
         "--markdown", "--reply-to", "om_foreign_1", "--json",
         extra_env=stub_env,
     )

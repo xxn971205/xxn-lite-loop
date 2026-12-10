@@ -2,7 +2,6 @@
 - Configurable follow fetch interval validation & priority resolution (`follow(开始) > plan > 15`)
 - Shared I5 caller identity & workdir boundary checks
 - Group alias mapping (`<loop_home>/group-aliases.yaml`, pure stdlib YAML subset)
-- Backward-compatible 5/8-tuple byte-accurate precheck tickets (`<loop_home>/state/follow-precheck-cache.json`)
 - Writability pre-check & atomic send receipt log (`<loop_home>/state/follow-send-log.jsonl`)
 - Authoritative ledger `follow_group` & active-state helpers
 """
@@ -21,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .design_validate import ValidationError
-from .file_locks import atomic_write_json, atomic_write_text
+from .file_locks import atomic_write_text
 from .paths import (
     WorkdirContext,
     _is_valid_abs_session_root_syntax,
@@ -36,7 +35,6 @@ from .yaml_frontmatter import parse_yaml_document
 __all__ = [
     "DEFAULT_FOLLOW_INTERVAL_MINUTES",
     "FOLLOW_MESSAGE_ID_RE",
-    "FOLLOW_PRECHECK_CACHE_FILENAME",
     "FOLLOW_SEND_LOG_FILENAME",
     "GROUP_ALIASES_FILENAME",
     "MAX_FOLLOW_INTERVAL_MINUTES",
@@ -49,25 +47,20 @@ __all__ = [
     "_resolve_caller_context",
     "_validate_alias_token",
     "append_follow_send_log",
-    "consume_follow_precheck_ticket",
     "is_follow_active_for_send",
     "is_simulated_forge",
-    "load_follow_precheck_cache",
     "load_group_aliases",
     "probe_follow_send_log_writable",
     "resolve_follow_home_dir",
     "resolve_follow_interval_minutes",
     "resolve_group_chat_id",
     "resolve_ledger_follow_group",
-    "save_follow_precheck_ticket",
     "send_log_path",
     "validate_follow_message_id",
     "validate_interval_minutes",
-    "verify_follow_precheck_ticket",
 ]
 
 GROUP_ALIASES_FILENAME = "group-aliases.yaml"
-FOLLOW_PRECHECK_CACHE_FILENAME = "follow-precheck-cache.json"
 FOLLOW_SEND_LOG_FILENAME = "follow-send-log.jsonl"
 
 DEFAULT_FOLLOW_INTERVAL_MINUTES = 15
@@ -336,206 +329,7 @@ def resolve_group_chat_id(
 
 
 # ---------------------------------------------------------------------------
-# 3. 5-tuple precheck ticket cache (`<loop_home>/state/follow-precheck-cache.json`)
-# ---------------------------------------------------------------------------
-
-def _precheck_cache_path(*, loop_home: str | Path | None = None, fallback_dir: Path | None = None) -> Path | None:
-    root = resolve_follow_home_dir(loop_home=loop_home, fallback_dir=fallback_dir)
-    return (root / "state" / FOLLOW_PRECHECK_CACHE_FILENAME) if root is not None else None
-
-
-def _normalize_ticket_mode(
-    reply_format: str = "text",
-    reply_to: str = "",
-    reply_in_thread: bool = False,
-) -> tuple[str, str, bool]:
-    fmt = str(reply_format or "text").strip().lower() or "text"
-    rto = str(reply_to or "").strip()
-    rit = bool(reply_in_thread)
-    return fmt, rto, rit
-
-
-def _ticket_key(
-    issue_ref: str,
-    group: str,
-    resolved_chat_id: str,
-    scenario: str,
-    reply_sha256: str,
-    *,
-    reply_format: str = "text",
-    reply_to: str = "",
-    reply_in_thread: bool = False,
-) -> str:
-    fmt, rto, rit = _normalize_ticket_mode(reply_format, reply_to, reply_in_thread)
-    base = [
-        _canonical_issue_key(issue_ref),
-        group.strip(),
-        resolved_chat_id.strip(),
-        scenario.strip(),
-        reply_sha256.strip().lower(),
-    ]
-    if fmt == "text" and not rto and not rit:
-        return json.dumps(base, ensure_ascii=False, separators=(",", ":"))
-    return json.dumps([*base, fmt, rto, rit], ensure_ascii=False, separators=(",", ":"))
-
-
-def _read_precheck_tickets(path: Path) -> dict[str, dict[str, Any]]:
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return {}
-    raw_tickets = data.get("tickets") if isinstance(data, dict) else None
-    if not isinstance(raw_tickets, dict):
-        return {}
-    return {k: dict(entry) for k, entry in raw_tickets.items() if isinstance(k, str) and isinstance(entry, dict)}
-
-
-def load_follow_precheck_cache(*, loop_home: str | Path | None = None, fallback_dir: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Pure read-only load of local precheck tickets (`{}` if missing or corrupt)."""
-    path = _precheck_cache_path(loop_home=loop_home, fallback_dir=fallback_dir)
-    return _read_precheck_tickets(path) if path is not None else {}
-
-
-def save_follow_precheck_ticket(
-    issue_ref: str,
-    group: str,
-    scenario: str,
-    reply_sha256: str,
-    *,
-    resolved_chat_id: str | None = None,
-    reply_format: str = "text",
-    reply_to: str = "",
-    reply_in_thread: bool = False,
-    lock_fn: Callable[[Path], AbstractContextManager[Path]],
-    loop_home: str | Path | None = None,
-    fallback_dir: Path | None = None,
-) -> Path:
-    """Atomically persist a 5/8-tuple precheck ticket."""
-    grp, scn, sha = group.strip(), scenario.strip(), reply_sha256.strip().lower()
-    fmt, rto, rit = _normalize_ticket_mode(reply_format, reply_to, reply_in_thread)
-    if not grp:
-        raise ValidationError("签发回复预检票据需要明确群名")
-    if not _SHA256_HEX_RE.match(sha):
-        raise ValidationError(f"非法的回复稿 SHA-256：{reply_sha256!r}")
-    if resolved_chat_id is None:
-        rcid, _ = resolve_group_chat_id(grp, loop_home=loop_home, fallback_dir=fallback_dir)
-    else:
-        rcid = _validate_alias_token(resolved_chat_id, "解析后的群标识")
-
-    path = _precheck_cache_path(loop_home=loop_home, fallback_dir=fallback_dir)
-    if path is None:
-        raise ValidationError("无法解析本地 Loop 存储目录以写入 follow-precheck-cache.json")
-
-    tkey = _ticket_key(issue_ref, grp, rcid, scn, sha, reply_format=fmt, reply_to=rto, reply_in_thread=rit)
-    with lock_fn(path.parent / ".follow-precheck-cache.lock"):
-        tickets = _read_precheck_tickets(path)
-        tickets[tkey] = {
-            "issue": issue_ref,
-            "group": grp,
-            "resolved_chat_id": rcid,
-            "scenario": scn,
-            "reply_sha256": sha,
-            "format": fmt,
-            "reply_to": rto,
-            "reply_in_thread": rit,
-            "checked_at": _now_utc_iso(),
-        }
-        atomic_write_json(path, {"v": 1, "tickets": tickets}, prefix=".follow-precheck-cache-", trailing_newline=True, newline="\n")
-    return path
-
-
-def verify_follow_precheck_ticket(
-    issue_ref: str,
-    group: str,
-    scenario: str,
-    reply_sha256: str,
-    *,
-    resolved_chat_id: str | None = None,
-    reply_format: str = "text",
-    reply_to: str = "",
-    reply_in_thread: bool = False,
-    loop_home: str | Path | None = None,
-    fallback_dir: Path | None = None,
-) -> dict[str, Any] | None:
-    """Verify an exact 5/8-tuple precheck ticket."""
-    sha, grp, scn = reply_sha256.strip().lower(), group.strip(), scenario.strip()
-    fmt, rto, rit = _normalize_ticket_mode(reply_format, reply_to, reply_in_thread)
-    if not grp or not _SHA256_HEX_RE.match(sha):
-        return None
-    if resolved_chat_id is None:
-        try:
-            rcid, _ = resolve_group_chat_id(grp, loop_home=loop_home, fallback_dir=fallback_dir)
-        except ValidationError:
-            return None
-    else:
-        rcid = resolved_chat_id.strip()
-    if not rcid:
-        return None
-
-    tickets = load_follow_precheck_cache(loop_home=loop_home, fallback_dir=fallback_dir)
-    entry = tickets.get(_ticket_key(issue_ref, grp, rcid, scn, sha, reply_format=fmt, reply_to=rto, reply_in_thread=rit))
-    if not isinstance(entry, dict):
-        return None
-    entry_fmt, entry_rto, entry_rit = _normalize_ticket_mode(
-        str(entry.get("format") or "text"),
-        str(entry.get("reply_to") or ""),
-        bool(entry.get("reply_in_thread", False)),
-    )
-    if (
-        _canonical_issue_key(str(entry.get("issue") or "")) != _canonical_issue_key(issue_ref)
-        or str(entry.get("group") or "").strip() != grp
-        or str(entry.get("resolved_chat_id") or "").strip() != rcid
-        or str(entry.get("scenario") or "").strip() != scn
-        or str(entry.get("reply_sha256") or "").strip().lower() != sha
-        or entry_fmt != fmt
-        or entry_rto != rto
-        or entry_rit != rit
-    ):
-        return None
-    return entry
-
-
-def consume_follow_precheck_ticket(
-    issue_ref: str,
-    group: str,
-    resolved_chat_id: str,
-    scenario: str,
-    reply_sha256: str,
-    *,
-    reply_format: str = "text",
-    reply_to: str = "",
-    reply_in_thread: bool = False,
-    lock_fn: Callable[[Path], AbstractContextManager[Path]],
-    loop_home: str | Path | None = None,
-    fallback_dir: Path | None = None,
-) -> bool:
-    """Atomically remove a precheck ticket right before outbound send dispatch (single-use)."""
-    path = _precheck_cache_path(loop_home=loop_home, fallback_dir=fallback_dir)
-    if path is None or not path.is_file():
-        return False
-    tkey = _ticket_key(
-        issue_ref,
-        group,
-        resolved_chat_id,
-        scenario,
-        reply_sha256,
-        reply_format=reply_format,
-        reply_to=reply_to,
-        reply_in_thread=reply_in_thread,
-    )
-    with lock_fn(path.parent / ".follow-precheck-cache.lock"):
-        tickets = _read_precheck_tickets(path)
-        if tkey not in tickets:
-            return False
-        del tickets[tkey]
-        atomic_write_json(path, {"v": 1, "tickets": tickets}, prefix=".follow-precheck-cache-", trailing_newline=True, newline="\n")
-    return True
-
-
-# ---------------------------------------------------------------------------
-# 4. Atomic send receipt log (`<loop_home>/state/follow-send-log.jsonl`)
+# 3. Atomic send receipt log (`<loop_home>/state/follow-send-log.jsonl`)
 # ---------------------------------------------------------------------------
 
 def send_log_path(*, loop_home: str | Path | None = None, fallback_dir: Path | None = None) -> Path | None:

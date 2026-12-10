@@ -19,7 +19,7 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from xxn_lite_loop import guard, loop  # noqa: E402
-from xxn_lite_loop.retro_apply import compute_item_fingerprint, compute_outbound_envelope_sha256  # noqa: E402
+from xxn_lite_loop.retro_apply import compute_plan_sha256  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 
@@ -260,12 +260,11 @@ class TestRetroCliCommands(unittest.TestCase):
             approval = {
                 "v": 1,
                 "plan_id": "p-cli-1",
+                "plan_sha256": compute_plan_sha256(plan),
                 "items": [{
                     "id": "R-L1",
                     "approved": True,
-                    "expected_item_sha256": compute_item_fingerprint("p-cli-1", leak_item, source_issues=[ref]),
                     "user_reviewed_redacted": True,
-                    "reviewed_redacted_sha256": compute_outbound_envelope_sha256(leak_item, [ref]),
                 }],
             }
             plan_f = root / "plan.json"
@@ -273,6 +272,19 @@ class TestRetroCliCommands(unittest.TestCase):
             plan_f.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
             app_f.write_text(json.dumps(approval, ensure_ascii=False), encoding="utf-8")
 
+            # Omitting --approval without --dry-run -> rc=1
+            rc_no_app, _, err_no_app = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(plan_f),
+                    "--issue", ref, "--repo-dir", str(repo_dir), "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_no_app, 1)
+            self.assertIn("--approval", err_no_app)
+
+            # Leaking payload hits rc=2 both with approval AND with `--dry-run` omitting --approval
             rc_leak, out_leak, _ = _run_loop_inproc(
                 [
                     "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
@@ -284,22 +296,55 @@ class TestRetroCliCommands(unittest.TestCase):
             self.assertEqual(rc_leak, 2)
             self.assertEqual(json.loads(out_leak)["exit_code"], 2)
 
-            # 3) Clean outbound payload with bare `--repo-dir <git_path>` succeeds cleanly
+            rc_leak_dry, out_leak_dry, _ = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(plan_f),
+                    "--issue", ref, "--repo-dir", str(repo_dir), "--dry-run", "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_leak_dry, 2)
+            self.assertEqual(json.loads(out_leak_dry)["exit_code"], 2)
+
+            # 3) Clean outbound payload: `--dry-run` omitting --approval generates fail-closed approval template,
+            #    then modifying plan.json rejects stale approval, and confirming template succeeds cleanly
             clean_item = dict(leak_item, outbound_body="已脱敏的通用流程改进建议")
             plan_ok = dict(plan, items=[clean_item])
-            app_ok = {
-                "v": 1,
-                "plan_id": "p-cli-1",
-                "items": [{
-                    "id": "R-L1",
-                    "approved": True,
-                    "expected_item_sha256": compute_item_fingerprint("p-cli-1", clean_item, source_issues=[ref]),
-                    "user_reviewed_redacted": True,
-                    "reviewed_redacted_sha256": compute_outbound_envelope_sha256(clean_item, [ref]),
-                }],
-            }
             plan_f.write_text(json.dumps(plan_ok, ensure_ascii=False), encoding="utf-8")
+
+            rc_tmpl, out_tmpl, err_tmpl = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(plan_f),
+                    "--issue", ref, "--repo-dir", str(repo_dir), "--dry-run", "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_tmpl, 0, err_tmpl)
+            tmpl_res = json.loads(out_tmpl)
+            app_ok = tmpl_res["approval_template"]
+            self.assertEqual(app_ok["plan_sha256"], compute_plan_sha256(plan_ok))
+            self.assertFalse(app_ok["items"][0]["approved"])
+            self.assertFalse(app_ok["items"][0]["user_reviewed_redacted"])
+            app_ok["items"][0]["approved"] = True
+            app_ok["items"][0]["user_reviewed_redacted"] = True
             app_f.write_text(json.dumps(app_ok, ensure_ascii=False), encoding="utf-8")
+
+            # Tampering plan.json rejects old approval with rc=1
+            plan_tampered = dict(plan_ok, items=[dict(clean_item, outbound_body="改后的正文")])
+            tampered_f = root / "plan_tampered.json"
+            tampered_f.write_text(json.dumps(plan_tampered, ensure_ascii=False), encoding="utf-8")
+            rc_tamp, _, err_tamp = _run_loop_inproc(
+                [
+                    "--forge", "fake", "--store", str(store_path), "--config", str(cfg_path),
+                    "retro", "apply", "--plan", str(tampered_f), "--approval", str(app_f),
+                    "--issue", ref, "--repo-dir", str(repo_dir), "--json",
+                ],
+                cwd=partner_root, env=env_partner,
+            )
+            self.assertEqual(rc_tamp, 1)
+            self.assertIn("plan_sha256", err_tamp)
 
             rc_ok, out_ok, _ = _run_loop_inproc(
                 [
@@ -377,10 +422,10 @@ class TestRetroCliCommands(unittest.TestCase):
             }
             approval = {
                 "v": 1, "plan_id": plan["plan_id"],
+                "plan_sha256": compute_plan_sha256(plan),
                 "items": [{
                     "id": item["id"],
                     "approved": True,
-                    "expected_item_sha256": compute_item_fingerprint(plan["plan_id"], item, source_issues=source_issues),
                 }],
             }
             plan_path = root / "plan.json"

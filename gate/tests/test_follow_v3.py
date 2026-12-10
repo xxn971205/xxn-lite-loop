@@ -945,13 +945,12 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     follow_send.load_group_aliases(loop_home=self.home)
 
-    def test_check_reply_sha256_ticket_cross_group_and_readonly_zero_side_effect(self) -> None:
-        from xxn_lite_loop import follow_send
+    def test_check_reply_sha256_cross_group_and_readonly_zero_side_effect(self) -> None:
         import hashlib
 
         expected_sha = hashlib.sha256(self.reply_file.read_bytes()).hexdigest()
 
-        # 1) Read-only role (`阶段`) returns ok + reply_sha256 but writes ZERO ticket / state dir
+        # 1) Read-only role (`阶段`) returns ok + reply_sha256 and writes ZERO state files
         res_stage = self._run_cli(
             "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--json",
             cwd=self.stage_dir,
@@ -961,10 +960,10 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertTrue(data_stage["ok"])
         self.assertEqual(data_stage["reply_sha256"], expected_sha)
         self.assertEqual(data_stage["group"], "group-r1")
-        self.assertFalse(data_stage["precheck_cached"])
-        self.assertFalse((self.home / "state" / follow_send.FOLLOW_PRECHECK_CACHE_FILENAME).exists())
+        self.assertNotIn("precheck_cached", data_stage)
+        self.assertFalse((self.home / "state").exists())
 
-        # 2) Cross-group `--group` mismatch against ledger `follow_group` fails ok=False and writes NO ticket
+        # 2) Cross-group `--group` mismatch against ledger `follow_group` fails ok=False
         res_cross = self._run_cli(
             "check-reply", "--issue", "team/api#1", "--group", "other-group", "--file", str(self.reply_file), "--json",
             cwd=self.follow_dir,
@@ -972,10 +971,9 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertEqual(res_cross.returncode, 1, res_cross.stdout)
         data_cross = json.loads(res_cross.stdout)
         self.assertFalse(data_cross["ok"])
-        self.assertFalse(data_cross["precheck_cached"])
-        self.assertFalse((self.home / "state" / follow_send.FOLLOW_PRECHECK_CACHE_FILENAME).exists())
+        self.assertFalse((self.home / "state").exists())
 
-        # 3) Valid `跟进` session without explicit `--group` binds ledger `follow_group` and caches ticket
+        # 3) Valid `跟进` session without explicit `--group` binds ledger `follow_group` (pure read-only, zero cache file)
         res_ok = self._run_cli(
             "check-reply", "--issue", "team/api#1", "--file", str(self.reply_file), "--json",
             cwd=self.follow_dir,
@@ -985,31 +983,82 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertTrue(data_ok["ok"])
         self.assertEqual(data_ok["group"], "group-r1")
         self.assertEqual(data_ok["reply_sha256"], expected_sha)
-        self.assertTrue(data_ok["precheck_cached"])
-        self.assertIsNotNone(
-            follow_send.verify_follow_precheck_ticket("team/api#1", "group-r1", "normal", expected_sha, loop_home=self.home)
-        )
+        self.assertFalse((self.home / "state").exists())
 
-    def test_follow_send_positive_transport_cmd_and_transport_fn_zero_git_writes(self) -> None:
+    def test_follow_send_dry_run_inline_precheck_idempotency_and_zero_git_writes(self) -> None:
+        import hashlib
         from xxn_lite_loop import follow_send
+        from xxn_lite_loop.action_recheck import fold_issue_for_command
 
         (self.home / follow_send.GROUP_ALIASES_FILENAME).write_text(
             "aliases:\n  group-r1: chat_mapped_r1\n", encoding="utf-8"
         )
-        chk = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.follow_dir,
-        )
-        self.assertEqual(chk.returncode, 0, chk.stderr)
-        sha = json.loads(chk.stdout)["reply_sha256"]
-
+        sha = hashlib.sha256(self.reply_file.read_bytes()).hexdigest()
         comments_before = len(FakeForge(self.store_path).get_issue("team/api#1")["comments"])
         write_log_path = self.home / "write-log.jsonl"
         capture_path = self.root / "captured.json"
+        count_path = self.root / "send_count.log"
         transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
+        send_env = {
+            "XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd,
+            "MOCK_TRANSPORT_CAPTURE": str(capture_path),
+            "MOCK_TRANSPORT_COUNT": str(count_path),
+        }
 
-        # Send using uppercase sha256 to verify case-insensitive normalization
-        snd = self._run_cli(
+        # 1) `--dry-run` runs inline precheck and emits preview with ZERO transport calls and ZERO state/lock writes
+        dry = self._run_cli(
+            "send",
+            "--issue", "team/api#1",
+            "--group", "group-r1",
+            "--file", str(self.reply_file),
+            "--scenario", "normal",
+            "--dry-run",
+            "--json",
+            cwd=self.follow_dir,
+            extra_env=send_env,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_data = json.loads(dry.stdout)
+        self.assertTrue(dry_data["ok"])
+        self.assertTrue(dry_data["dry_run"])
+        self.assertEqual(dry_data["resolved_chat_id"], "chat_mapped_r1")
+        self.assertEqual(dry_data["reply_sha256"], sha)
+        self.assertEqual(len(dry_data["content_digest12"]), 12)
+        self.assertFalse(count_path.exists())
+        self.assertFalse((self.home / "state").exists())
+
+        # 2) Direct inline send WITHOUT `--expected-sha256` succeeds and emits idempotency key to stderr before dispatch
+        snd1 = self._run_cli(
+            "send",
+            "--issue", "team/api#1",
+            "--group", "group-r1",
+            "--file", str(self.reply_file),
+            "--scenario", "normal",
+            "--json",
+            cwd=self.follow_dir,
+            extra_env=send_env,
+        )
+        self.assertEqual(snd1.returncode, 0, snd1.stderr)
+        snd1_data = json.loads(snd1.stdout)
+        key1 = snd1_data["idempotency_key"]
+        self.assertRegex(key1, r"^loop-[0-9a-f]{16}-[0-9a-f]{12}$")
+        self.assertLessEqual(len(key1), 50)
+        self.assertIn(key1, snd1.stderr)
+        self.assertTrue(snd1_data["ok"])
+        self.assertEqual(snd1_data["resolved_chat_id"], "chat_mapped_r1")
+        self.assertEqual(snd1_data["msg_id"], "msg_mock_001")
+        self.assertEqual(snd1_data["reply_sha256"], sha)
+        self.assertTrue(snd1_data["alias_matched"])
+
+        captured1 = json.loads(capture_path.read_text(encoding="utf-8"))
+        self.assertEqual(captured1["resolved_chat_id"], "chat_mapped_r1")
+        self.assertEqual(captured1["reply_sha256"], sha)
+        self.assertEqual(captured1["text"], self.reply_text)
+        self.assertEqual(captured1["idempotency_key"], key1)
+
+        # 3) Second identical send within 1 hour (no `--idempotency-key`) gets a DIFFERENT random prefix (not swallowed)
+        #    and accepts optional uppercase `--expected-sha256`
+        snd2 = self._run_cli(
             "send",
             "--issue", "team/api#1",
             "--group", "group-r1",
@@ -1018,54 +1067,62 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             "--expected-sha256", sha.upper(),
             "--json",
             cwd=self.follow_dir,
-            extra_env={
-                "XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd,
-                "MOCK_TRANSPORT_CAPTURE": str(capture_path),
-            },
+            extra_env=send_env,
         )
-        self.assertEqual(snd.returncode, 0, snd.stderr)
-        snd_data = json.loads(snd.stdout)
-        self.assertTrue(snd_data["ok"])
-        self.assertEqual(snd_data["issue"], "team/api#1")
-        self.assertEqual(snd_data["group"], "group-r1")
-        self.assertEqual(snd_data["resolved_chat_id"], "chat_mapped_r1")
-        self.assertEqual(snd_data["msg_id"], "msg_mock_001")
-        self.assertEqual(snd_data["reply_sha256"], sha)
-        self.assertEqual(snd_data["scenario"], "normal")
-        self.assertTrue(snd_data["alias_matched"])
+        self.assertEqual(snd2.returncode, 0, snd2.stderr)
+        key2 = json.loads(snd2.stdout)["idempotency_key"]
+        self.assertRegex(key2, r"^loop-[0-9a-f]{16}-[0-9a-f]{12}$")
+        self.assertNotEqual(key1, key2)
+        self.assertEqual(key1.rsplit("-", 1)[1], key2.rsplit("-", 1)[1])
 
-        # Verify payload passed to neutral transport command
-        captured = json.loads(capture_path.read_text(encoding="utf-8"))
-        self.assertEqual(captured["resolved_chat_id"], "chat_mapped_r1")
-        self.assertEqual(captured["reply_sha256"], sha)
-        self.assertEqual(captured["text"], self.reply_text)
+        # 4) Explicit retry with `--idempotency-key <key1>` reuses exact key
+        snd_retry = self._run_cli(
+            "send",
+            "--issue", "team/api#1",
+            "--group", "group-r1",
+            "--file", str(self.reply_file),
+            "--scenario", "normal",
+            "--idempotency-key", key1,
+            "--json",
+            cwd=self.follow_dir,
+            extra_env=send_env,
+        )
+        self.assertEqual(snd_retry.returncode, 0, snd_retry.stderr)
+        self.assertEqual(json.loads(snd_retry.stdout)["idempotency_key"], key1)
+        self.assertEqual(json.loads(capture_path.read_text(encoding="utf-8"))["idempotency_key"], key1)
 
-        # Verify atomic send log entry & ZERO Git / write-log writes
+        # 5) Reusing old `--idempotency-key` with modified content -> rc=1 & 0 extra sends
+        edited = self.root / "edited.md"
+        edited.write_text(self.reply_text + "补充一句说明。\n", encoding="utf-8")
+        pre_sends = len(count_path.read_text(encoding="utf-8").splitlines())
+        snd_mismatch = self._run_cli(
+            "send",
+            "--issue", "team/api#1",
+            "--group", "group-r1",
+            "--file", str(edited),
+            "--scenario", "normal",
+            "--idempotency-key", key1,
+            "--json",
+            cwd=self.follow_dir,
+            extra_env=send_env,
+        )
+        self.assertEqual(snd_mismatch.returncode, 1)
+        self.assertIn("内容摘要失配", snd_mismatch.stderr)
+        self.assertEqual(len(count_path.read_text(encoding="utf-8").splitlines()), pre_sends)
+
+        # Verify atomic send log entries & ZERO Git / write-log writes
         log_path = self.home / "state" / follow_send.FOLLOW_SEND_LOG_FILENAME
         log_lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(log_lines), 1)
+        self.assertEqual(len(log_lines), 3)
         self.assertEqual(
             set(log_lines[0].keys()),
-            {"issue", "group", "resolved_chat_id", "msg_id", "reply_sha256", "scenario", "at"},
+            {"issue", "group", "resolved_chat_id", "msg_id", "reply_sha256", "scenario", "idempotency_key", "at"},
         )
         self.assertEqual(log_lines[0]["msg_id"], "msg_mock_001")
         self.assertEqual(len(FakeForge(self.store_path).get_issue("team/api#1")["comments"]), comments_before)
         self.assertFalse(write_log_path.exists())
 
-        # Ticket is single-use: consumed immediately after send, so blind replay fails without re-precheck (B5)
-        self.assertIsNone(
-            follow_send.verify_follow_precheck_ticket(
-                "team/api#1", "group-r1", "normal", sha, resolved_chat_id="chat_mapped_r1", loop_home=self.home
-            )
-        )
-        # Re-issue precheck ticket, then verify direct Python `transport_fn` path (from `搭档` role)
-        chk2 = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.partner_dir,
-        )
-        self.assertEqual(chk2.returncode, 0, chk2.stderr)
-        from xxn_lite_loop.action_recheck import fold_issue_for_command
-
+        # Direct Python `transport_fn` path (from `搭档` role)
         seen: list[dict[str, object]] = []
         ns = SimpleNamespace(
             follow_action="send",
@@ -1073,7 +1130,9 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             group="group-r1",
             file=str(self.reply_file),
             scenario="normal",
-            expected_sha256=sha,
+            expected_sha256=None,
+            idempotency_key=None,
+            dry_run=False,
             json=True,
         )
         prev = os.getcwd()
@@ -1081,8 +1140,8 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             os.chdir(self.partner_dir)
             with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                buf = io.StringIO()
-                with redirect_stdout(buf):
+                buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(err_buf):
                     rc = follow_mod.cmd_follow(
                         ns,
                         FakeForge(self.store_path),
@@ -1095,32 +1154,21 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             os.chdir(prev)
         self.assertEqual(rc, 0)
         self.assertEqual(len(seen), 1)
+        self.assertIn(seen[0]["idempotency_key"], err_buf.getvalue())
         self.assertEqual(json.loads(buf.getvalue())["msg_id"], "msg_fn_002")
-        self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 2)
+        self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 4)
 
     def test_follow_send_all_negative_guards_block_and_never_write_log(self) -> None:
+        import hashlib
         from xxn_lite_loop import follow_send
 
-        chk = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.follow_dir,
-        )
-        self.assertEqual(chk.returncode, 0, chk.stderr)
-        sha = json.loads(chk.stdout)["reply_sha256"]
+        sha = hashlib.sha256(self.reply_file.read_bytes()).hexdigest()
         transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
         send_log = self.home / "state" / follow_send.FOLLOW_SEND_LOG_FILENAME
         zero_count_file = self.root / "zero_transport_calls.log"
         base_env = {"XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd, "MOCK_TRANSPORT_COUNT": str(zero_count_file)}
 
-        # 1) Missing --expected-sha256 -> argparse error rc=2
-        r_missing = self._run_cli(
-            "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
-            cwd=self.follow_dir,
-            extra_env=base_env,
-        )
-        self.assertEqual(r_missing.returncode, 2)
-
-        # 2) Malformed --expected-sha256 -> ValidationError rc=1
+        # 1) Malformed optional `--expected-sha256` -> ValidationError rc=1
         r_badhex = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
             "--expected-sha256", "not-hex",
@@ -1130,7 +1178,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertEqual(r_badhex.returncode, 1)
         self.assertIn("64 位", r_badhex.stderr)
 
-        # 3) Tamper 1 byte after precheck -> blocked
+        # 2) Tampered file vs optional `--expected-sha256` -> blocked rc=1
         tampered = self.root / "tampered.md"
         tampered.write_bytes((self.reply_text + " ").encode("utf-8"))
         r_tamper = self._run_cli(
@@ -1142,43 +1190,46 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         self.assertEqual(r_tamper.returncode, 1)
         self.assertIn("哈希校验失败", r_tamper.stderr)
 
-        # 4) Unchecked file (valid sha256 matching file, but NO precheck ticket) -> blocked
-        import hashlib
-
-        tampered_sha = hashlib.sha256(tampered.read_bytes()).hexdigest()
-        r_noticket = self._run_cli(
-            "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(tampered), "--scenario", "normal",
-            "--expected-sha256", tampered_sha,
+        # 3) Malformed `--idempotency-key` or digest mismatch -> blocked rc=1
+        r_badkey = self._run_cli(
+            "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
+            "--idempotency-key", "bad-key",
             cwd=self.follow_dir,
             extra_env=base_env,
         )
-        self.assertEqual(r_noticket.returncode, 1)
-        self.assertIn("预检票据", r_noticket.stderr)
+        self.assertEqual(r_badkey.returncode, 1)
+        self.assertIn("格式非法", r_badkey.stderr)
 
-        # 5) Wrong `--group` mismatch against ledger `follow_group` -> blocked
+        r_wrong_digest = self._run_cli(
+            "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
+            "--idempotency-key", "loop-0123456789abcdef-000000000000",
+            cwd=self.follow_dir,
+            extra_env=base_env,
+        )
+        self.assertEqual(r_wrong_digest.returncode, 1)
+        self.assertIn("内容摘要失配", r_wrong_digest.stderr)
+
+        # 4) Wrong `--group` mismatch against ledger `follow_group` -> blocked
         r_grp = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "other-group", "--file", str(self.reply_file), "--scenario", "normal",
-            "--expected-sha256", sha,
             cwd=self.follow_dir,
             extra_env=base_env,
         )
         self.assertEqual(r_grp.returncode, 1)
         self.assertIn("跟进群", r_grp.stderr)
 
-        # 6) Swapped `--scenario` -> blocked (no ticket for need-confirm)
+        # 5) Swapped `--scenario` fails inline precheck (missing need-confirm fallback phrase)
         r_scn = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "need-confirm",
-            "--expected-sha256", sha,
             cwd=self.follow_dir,
             extra_env=base_env,
         )
         self.assertEqual(r_scn.returncode, 1)
-        self.assertIn("预检票据", r_scn.stderr)
+        self.assertIn("内联内容预检", r_scn.stderr)
 
-        # 7) Unauthorized role (`阶段`) & cross-issue follow session -> blocked
+        # 6) Unauthorized role (`阶段`) & cross-issue follow session -> blocked
         r_stage = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
-            "--expected-sha256", sha,
             cwd=self.stage_dir,
             extra_env=base_env,
         )
@@ -1187,26 +1238,18 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
 
         r_cross_iss = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
-            "--expected-sha256", sha,
             cwd=self.other_follow_dir,
             extra_env=base_env,
         )
         self.assertEqual(r_cross_iss.returncode, 1)
         self.assertIn("跨需求", r_cross_iss.stderr)
-        self.assertFalse(zero_count_file.exists(), "Pre-transport guards (1-7) MUST invoke transport 0 times")
+        self.assertFalse(zero_count_file.exists(), "Pre-transport guards (1-6) MUST invoke transport 0 times")
 
-        # 8) Transport non-zero exit & missing msg_id -> blocked and ZERO send log written
-        # Re-issue precheck ticket before each mode since tickets are consumed atomically before dispatch (R2-02)
+        # 7) Transport non-zero exit & missing msg_id -> blocked and ZERO send log written
         tr_count_file = self.root / "transport_err_calls.log"
         for mode, exit_code, err_hint in (("fail", 1, "非零退出码"), ("no_id", 3, "msg_id")):
-            chk_m = self._run_cli(
-                "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-                cwd=self.follow_dir,
-            )
-            self.assertEqual(chk_m.returncode, 0, chk_m.stderr)
             r_tr = self._run_cli(
                 "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
-                "--expected-sha256", sha,
                 cwd=self.follow_dir,
                 extra_env={
                     "XXN_LOOP_FOLLOW_TRANSPORT_CMD": transport_cmd,
@@ -1218,28 +1261,20 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             self.assertIn(err_hint, r_tr.stderr)
         self.assertEqual(len(tr_count_file.read_text(encoding="utf-8").splitlines()), 2)
 
-        # Re-issue a fresh ticket so cases 9 & 10 genuinely test follow-stopped / brief-stopped guards
-        chk_tail = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.follow_dir,
-        )
-        self.assertEqual(chk_tail.returncode, 0, chk_tail.stderr)
-
-        # 9) Follow stopped (`follow(停)`) -> blocked
+        # 8) Follow stopped (`follow(停)`) -> blocked
         self._add_record(
             {"v": 1, "kind": "follow", "key": "follow:停:2", "by": "搭档", "action": "停", "group": "group-r1"},
             "停止跟进",
         )
         r_stopped_follow = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
-            "--expected-sha256", sha,
             cwd=self.follow_dir,
             extra_env=base_env,
         )
         self.assertEqual(r_stopped_follow.returncode, 1)
         self.assertIn("未处于开启状态", r_stopped_follow.stderr)
 
-        # 10) Re-enable follow, then mark brief `stopped:brief:跟进#1` -> blocked for follow session
+        # 9) Re-enable follow, then mark brief `stopped:brief:跟进#1` -> blocked for follow session
         self._add_record(
             {"v": 1, "kind": "follow", "key": "follow:开始:3", "by": "搭档", "action": "开始", "group": "group-r1"},
             "重新开始跟进",
@@ -1260,14 +1295,13 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         )
         r_stopped_brief = self._run_cli(
             "send", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal",
-            "--expected-sha256", sha,
             cwd=self.follow_dir,
             extra_env=base_env,
         )
         self.assertEqual(r_stopped_brief.returncode, 1)
         self.assertIn("stopped", r_stopped_brief.stderr)
 
-        self.assertFalse(zero_count_file.exists(), "Negative guards (1-7, 9-10) MUST invoke offline transport 0 times")
+        self.assertFalse(zero_count_file.exists(), "Negative guards MUST invoke offline transport 0 times")
         self.assertFalse(send_log.exists(), "Negative cases must NEVER write follow-send-log.jsonl")
 
     def test_follow_send_b1_b2_forge_isolation_and_pause_blocks(self) -> None:
@@ -1292,20 +1326,15 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         (self.home / follow_send.GROUP_ALIASES_FILENAME).write_text(
             "aliases:\n  group-r1: chat_real_01\n", encoding="utf-8"
         )
-        chk = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.outside_dir,
-        )
-        self.assertEqual(chk.returncode, 0, chk.stderr)
-        sha = json.loads(chk.stdout)["reply_sha256"]
-
         ns = SimpleNamespace(
             follow_action="send",
             issue="team/api#1",
             group="group-r1",
             file=str(self.reply_file),
             scenario="normal",
-            expected_sha256=sha,
+            expected_sha256=None,
+            idempotency_key=None,
+            dry_run=False,
             json=True,
         )
 
@@ -1354,8 +1383,8 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                     patch.dict(os.environ, {"PATH": str(bin_dir), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}),
                     patch("xxn_lite_loop.follow_send.subprocess.run", return_value=fake_proc) as mock_run_real,
                 ):
-                    buf = io.StringIO()
-                    with redirect_stdout(buf):
+                    buf, err_buf = io.StringIO(), io.StringIO()
+                    with redirect_stdout(buf), redirect_stderr(err_buf):
                         rc = follow_mod.cmd_follow(
                             ns,
                             real_forge,
@@ -1370,19 +1399,15 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         called_argv = mock_run_real.call_args.args[0]
         self.assertEqual(called_argv[:7], [str(resolved_exe), "im", "+messages-send", "--as", "bot", "--chat-id", "chat_real_01"])
         self.assertEqual(called_argv[7], "--idempotency-key")
-        self.assertTrue(called_argv[8].startswith("loop-"))
+        self.assertRegex(called_argv[8], r"^loop-[0-9a-f]{16}-[0-9a-f]{12}$")
         self.assertLessEqual(len(called_argv[8]), 50)
+        self.assertIn(called_argv[8], err_buf.getvalue())
         self.assertEqual(called_argv[9:], ["--text", "-", "--format", "json"])
         self.assertEqual(mock_run_real.call_args.kwargs["input"], self.reply_file.read_bytes())
         self.assertFalse(mock_run_real.call_args.kwargs["text"])
         self.assertEqual(json.loads(buf.getvalue())["msg_id"], "om_real_999")
 
-        # A missing PATH executable blocks dispatch before consuming the ticket, even with cwd candidates.
-        chk_fb = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.outside_dir,
-        )
-        self.assertEqual(chk_fb.returncode, 0, chk_fb.stderr)
+        # A missing PATH executable blocks dispatch even with cwd candidates.
         resolved_exe.unlink()
         for name in ("lark-cli", "lark-cli.cmd", "lark-cli.exe"):
             candidate = self.outside_dir / name
@@ -1411,9 +1436,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                         mock_run_missing.assert_not_called()
         finally:
             os.chdir(prev)
-        self.assertIsNotNone(follow_send.verify_follow_precheck_ticket(
-            "team/api#1", "group-r1", "normal", sha, resolved_chat_id="chat_real_01", loop_home=self.home,
-        ))
 
         # `run(off)` blocks send even when `follow(开始)` is latest toggle
         self._add_record({"v": 1, "kind": "run", "key": "run:2", "by": "搭档", "state": "off"}, "暂停")
@@ -1434,22 +1456,19 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         finally:
             os.chdir(prev)
 
-    def test_follow_send_b4_alias_rebind_invalidates_precheck_ticket(self) -> None:
+    def test_follow_send_alias_rebind_invalidates_reused_idempotency_key(self) -> None:
+        import hashlib
         from xxn_lite_loop import follow_send
         from xxn_lite_loop.action_recheck import fold_issue_for_command
 
         alias_file = self.home / follow_send.GROUP_ALIASES_FILENAME
         alias_file.write_text("aliases:\n  group-r1: chat_orig_01\n", encoding="utf-8")
-        chk = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.follow_dir,
-        )
-        self.assertEqual(chk.returncode, 0, chk.stderr)
-        sha = json.loads(chk.stdout)["reply_sha256"]
+        sha = hashlib.sha256(self.reply_file.read_bytes()).hexdigest()
+        orig_digest = follow_send.compute_send_content_digest12("team/api#1", "group-r1", "chat_orig_01", sha)
+        orig_key = f"loop-0123456789abcdef-{orig_digest}"
 
-        # Rebind alias to a different chat_id AFTER precheck
+        # Rebind alias to a different chat_id AFTER obtaining the original idempotency key
         alias_file.write_text("aliases:\n  group-r1: chat_rebound_02\n", encoding="utf-8")
-
         calls: list[dict[str, object]] = []
         ns = SimpleNamespace(
             follow_action="send",
@@ -1457,7 +1476,9 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             group="group-r1",
             file=str(self.reply_file),
             scenario="normal",
-            expected_sha256=sha,
+            expected_sha256=None,
+            idempotency_key=orig_key,
+            dry_run=False,
             json=True,
         )
         prev = os.getcwd()
@@ -1465,7 +1486,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             os.chdir(self.follow_dir)
             with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                with self.assertRaisesRegex(ValidationError, "预检票据"):
+                with self.assertRaisesRegex(ValidationError, "内容摘要失配"):
                     follow_mod.cmd_follow(
                         ns,
                         FakeForge(self.store_path),
@@ -1476,11 +1497,9 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                     )
         finally:
             os.chdir(prev)
-        self.assertEqual(calls, [], "Rebound alias MUST block before transport is called")
+        self.assertEqual(calls, [], "Rebound alias MUST reject reused idempotency key with 0 transport calls")
 
-        # R2-01: Queued lock race — alias still points to chat_orig_01 BEFORE lock acquisition,
-        # then is rebound to chat_rebound_while_queued_03 while waiting for the send lock.
-        # Lock-held re-resolution + 5-tuple ticket check MUST reject with 0 transport calls.
+        # Queued lock race: alias rebounds while waiting for send lock -> lock-held re-resolution rejects old key
         alias_file.write_text("aliases:\n  group-r1: chat_orig_01\n", encoding="utf-8")
         rebound_hook_ran = False
 
@@ -1497,7 +1516,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             os.chdir(self.follow_dir)
             with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                with self.assertRaisesRegex(ValidationError, "预检票据"):
+                with self.assertRaisesRegex(ValidationError, "内容摘要失配"):
                     follow_mod.cmd_follow(
                         ns,
                         FakeForge(self.store_path),
@@ -1508,15 +1527,17 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                     )
         finally:
             os.chdir(prev)
-        self.assertTrue(rebound_hook_ran, "Send lock hook must have triggered alias rebind")
-        self.assertEqual(queued_calls, [], "Queued send MUST re-resolve alias under lock and invoke transport 0 times")
+        self.assertTrue(rebound_hook_ran)
+        self.assertEqual(queued_calls, [])
 
-    def test_follow_send_unknown_outcome_returns_rc3_and_consumes_ticket(self) -> None:
+    def test_follow_send_unknown_outcome_returns_rc3_and_supports_key_retry(self) -> None:
+        import hashlib
         from xxn_lite_loop import follow_send
 
         (self.home / follow_send.GROUP_ALIASES_FILENAME).write_text(
             "aliases:\n  group-r1: chat_alias_01\n", encoding="utf-8",
         )
+        sha = hashlib.sha256(self.reply_file.read_bytes()).hexdigest()
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(self.follow_dir)
         self.enterContext(patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}))
@@ -1538,9 +1559,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         )
         for label, is_simulated, failure, completed in cases:
             with self.subTest(label=label):
-                checked = self._run_cli("check-reply", *target_args, cwd=self.follow_dir)
-                self.assertEqual(checked.returncode, 0, checked.stderr)
-                sha = json.loads(checked.stdout)["reply_sha256"]
                 out, err = io.StringIO(), io.StringIO()
                 transport_env = {}
                 if is_simulated:
@@ -1555,7 +1573,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 ):
                     rc = loop_mod.main([
                         "--store", str(self.store_path), "--config", str(self.cfg_path),
-                        "follow", "send", *target_args, "--expected-sha256", sha,
+                        "follow", "send", *target_args,
                     ])
 
                 self.assertEqual(rc, 3, err.getvalue())
@@ -1575,15 +1593,12 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 else:
                     argv = run.call_args.args[0]
                     sent_key = argv[argv.index("--idempotency-key") + 1]
-                self.assertTrue(sent_key)
+                self.assertRegex(sent_key, r"^loop-[0-9a-f]{16}-[0-9a-f]{12}$")
                 self.assertEqual(payload["idempotency_key"], sent_key)
+                self.assertIn(f"IDEMPOTENCY_KEY: {sent_key}", err.getvalue())
                 self.assertIn(sent_key, payload["recovery"])
-                self.assertIn("请先核对目标群", payload["recovery"])
-                self.assertIn("若已发出请勿重发", payload["recovery"])
-                self.assertIn("确认未发出后再重新执行 `loop follow check-reply` 与 `loop follow send`", payload["recovery"])
-                self.assertIsNone(follow_send.verify_follow_precheck_ticket(
-                    "team/api#1", "group-r1", "normal", sha, resolved_chat_id="chat_alias_01", loop_home=self.home,
-                ))
+                self.assertIn("1 小时内可带原键重试", payload["recovery"])
+                self.assertIn("超时须先核对群消息", payload["recovery"])
                 self.assertFalse((self.home / "state" / follow_send.FOLLOW_SEND_LOG_FILENAME).exists())
 
     def test_follow_send_b5_readonly_state_blocks_before_send_and_receipt_failure_returns_rc4(self) -> None:
@@ -1591,22 +1606,17 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         from xxn_lite_loop import follow_send, loop as loop_mod
         from xxn_lite_loop.action_recheck import fold_issue_for_command
 
-        chk = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-            cwd=self.follow_dir,
-        )
-        self.assertEqual(chk.returncode, 0, chk.stderr)
-        sha = json.loads(chk.stdout)["reply_sha256"]
-
         state_dir = self.home / "state"
-        self.assertTrue(state_dir.is_dir())
+        state_dir.mkdir(parents=True, exist_ok=True)
         ns = SimpleNamespace(
             follow_action="send",
             issue="team/api#1",
             group="group-r1",
             file=str(self.reply_file),
             scenario="normal",
-            expected_sha256=sha,
+            expected_sha256=None,
+            idempotency_key=None,
+            dry_run=False,
             json=True,
         )
 
@@ -1633,8 +1643,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 os.chdir(prev)
             self.assertEqual(calls, [], "Read-only state dir MUST block before transport")
 
-        # R2-03-1: Existing send log is unreadable (write-only 0o200 / PermissionError) or corrupt UTF-8
-        # -> blocked BEFORE transport with 0 transport calls (ticket remains intact)
+        # R2-03-1: Existing send log is unreadable or corrupt UTF-8 -> blocked BEFORE transport
         send_log = state_dir / follow_send.FOLLOW_SEND_LOG_FILENAME
         send_log.write_text('{"msg_id":"old_1"}\n', encoding="utf-8")
         unreadable_calls: list[dict[str, object]] = []
@@ -1657,7 +1666,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                             )
                     finally:
                         os.chmod(send_log, 0o644)
-                # Cross-platform unreadable probe test (covers Windows as well)
                 real_read_bytes = Path.read_bytes
 
                 def _deny_send_log_read(path_self: Path) -> bytes:
@@ -1676,7 +1684,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                             transport_fn=lambda p: (unreadable_calls.append(dict(p)), {"msg_id": "no"})[1],
                         )
 
-                # Invalid UTF-8 bytes in existing send log -> blocked BEFORE transport
                 send_log.write_bytes(b'{"msg_id":"ok"}\n\xff\xfe\x00')
                 with self.assertRaisesRegex(ValidationError, "不可读/不可写"):
                     follow_mod.cmd_follow(
@@ -1692,40 +1699,13 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             os.chdir(prev)
         self.assertEqual(unreadable_calls, [], "Unreadable or corrupt UTF-8 send log MUST block before transport")
 
-        # R2-02-pre: If pre-dispatch ticket consumption raises OSError (disk full), abort BEFORE transport (0 calls)
-        pre_consume_calls: list[dict[str, object]] = []
-        prev = os.getcwd()
-        try:
-            os.chdir(self.follow_dir)
-            with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-                os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                with patch("xxn_lite_loop.follow_send.consume_follow_precheck_ticket", side_effect=OSError("disk full on ticket consume")):
-                    with self.assertRaisesRegex(ValidationError, "消耗预检票据失败"):
-                        follow_mod.cmd_follow(
-                            ns,
-                            FakeForge(self.store_path),
-                            self.cfg,
-                            file_lock_fn=file_lock,
-                            fold_issue_fn=fold_issue_for_command,
-                            transport_fn=lambda p: (pre_consume_calls.append(dict(p)), {"msg_id": "no"})[1],
-                        )
-        finally:
-            os.chdir(prev)
-        self.assertEqual(pre_consume_calls, [], "Pre-dispatch ticket consume OSError MUST abort with 0 transport calls")
-
-        # B5-2 + R2-02 + R2-03-2: Transport returns msg_id, then follow-send-log.jsonl persistence raises
-        # OSError OR UnicodeDecodeError -> BOTH return rc=4 with sent=True + exact msg_id, AND ticket is ALREADY consumed
+        # B5-2: Transport returns msg_id, then follow-send-log.jsonl persistence raises -> rc=4 with sent=True + exact msg_id
         transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
         for exc_label, exc_obj in (
             ("oserror", OSError("simulated disk full")),
             ("unicode_decode", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")),
         ):
             with self.subTest(post_send_log_error=exc_label):
-                chk_e = self._run_cli(
-                    "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-                    cwd=self.follow_dir,
-                )
-                self.assertEqual(chk_e.returncode, 0, chk_e.stderr)
                 out_buf, err_buf = io.StringIO(), io.StringIO()
                 prev = os.getcwd()
                 try:
@@ -1746,7 +1726,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                                     "--group", "group-r1",
                                     "--file", str(self.reply_file),
                                     "--scenario", "normal",
-                                    "--expected-sha256", sha,
                                     "--json",
                                 ])
                 finally:
@@ -1760,86 +1739,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 self.assertEqual(payload["exit_code"], 4)
                 self.assertIn("msg_mock_001", payload["recovery"])
 
-                # Precheck ticket MUST already be consumed before transport, so blind retry is blocked with 0 calls
-                self.assertIsNone(
-                    follow_send.verify_follow_precheck_ticket(
-                        "team/api#1", "group-r1", "normal", sha, resolved_chat_id="group-r1", loop_home=self.home
-                    )
-                )
-                retry_calls: list[dict[str, object]] = []
-                prev = os.getcwd()
-                try:
-                    os.chdir(self.follow_dir)
-                    with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-                        os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                        with self.assertRaisesRegex(ValidationError, "预检票据"):
-                            follow_mod.cmd_follow(
-                                ns,
-                                FakeForge(self.store_path),
-                                self.cfg,
-                                file_lock_fn=file_lock,
-                                fold_issue_fn=fold_issue_for_command,
-                                transport_fn=lambda p: (retry_calls.append(dict(p)), {"msg_id": "dup_send"})[1],
-                            )
-                finally:
-                    os.chdir(prev)
-                self.assertEqual(retry_calls, [])
-
-        # R2-02 real filesystem read-only simulation: directory becomes read-only at the exact moment transport succeeds;
-        # even after restoring directory write permission, retrying with same reply_sha256 is rejected with 0 extra sends!
-        if os.name != "nt" and os.geteuid() != 0:
-            from xxn_lite_loop.commit_errors import CommitStageError
-
-            chk_ro = self._run_cli(
-                "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(self.reply_file), "--scenario", "normal", "--json",
-                cwd=self.follow_dir,
-            )
-            self.assertEqual(chk_ro.returncode, 0, chk_ro.stderr)
-            ro_calls: list[dict[str, object]] = []
-
-            def _send_then_flip_state_readonly(p: dict[str, object]) -> dict[str, str]:
-                ro_calls.append(dict(p))
-                os.chmod(state_dir, stat.S_IRUSR | stat.S_IXUSR)
-                return {"msg_id": "msg_ro_after_send"}
-
-            prev = os.getcwd()
-            try:
-                os.chdir(self.follow_dir)
-                with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-                    os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                    with self.assertRaises(CommitStageError) as cm_ro:
-                        follow_mod.cmd_follow(
-                            ns,
-                            FakeForge(self.store_path),
-                            self.cfg,
-                            file_lock_fn=file_lock,
-                            fold_issue_fn=fold_issue_for_command,
-                            transport_fn=_send_then_flip_state_readonly,
-                        )
-                    self.assertEqual(cm_ro.exception.exit_code, 4)
-                    self.assertEqual(cm_ro.exception.details.get("msg_id"), "msg_ro_after_send")
-                    self.assertTrue(cm_ro.exception.details.get("sent"))
-                # Restore directory write permission and attempt blind replay with same reply_sha256
-                os.chmod(state_dir, 0o755)
-                with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-                    os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                    with self.assertRaisesRegex(ValidationError, "预检票据"):
-                        follow_mod.cmd_follow(
-                            ns,
-                            FakeForge(self.store_path),
-                            self.cfg,
-                            file_lock_fn=file_lock,
-                            fold_issue_fn=fold_issue_for_command,
-                            transport_fn=lambda p: (ro_calls.append(dict(p)), {"msg_id": "dup_after_restore"})[1],
-                        )
-            finally:
-                os.chmod(state_dir, 0o755)
-                os.chdir(prev)
-            self.assertEqual(len(ro_calls), 1, "Restoring dir permissions after rc=4 MUST NOT allow duplicate send")
-
     def test_follow_send_b7_fallback_extra_commitment_blocked_in_check_and_send(self) -> None:
-        import hashlib
-        from xxn_lite_loop import follow_send
         from xxn_lite_loop.action_recheck import fold_issue_for_command
 
         for scenario in ("need-confirm", "defect-triage"):
@@ -1848,7 +1748,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 smuggled = f"【门店盘点导出】12月8日上午：{phrase}明天先上线。\n"
                 bad_file = self.root / f"smuggled_{scenario}.md"
                 bad_file.write_bytes(smuggled.encode("utf-8"))
-                bad_sha = hashlib.sha256(bad_file.read_bytes()).hexdigest()
 
                 chk = self._run_cli(
                     "check-reply", "--issue", "team/api#1", "--group", "group-r1",
@@ -1859,13 +1758,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                 rep = json.loads(chk.stdout)
                 self.assertFalse(rep["ok"])
                 self.assertFalse(rep["checks"]["scenario_fallback"])
-                self.assertFalse(rep["precheck_cached"])
 
-                # Even if a ticket were manually injected into cache, `send` secondary check rejects with 0 transport calls
-                follow_send.save_follow_precheck_ticket(
-                    "team/api#1", "group-r1", scenario, bad_sha,
-                    resolved_chat_id="group-r1", lock_fn=file_lock, loop_home=self.home,
-                )
                 calls: list[dict[str, object]] = []
                 ns = SimpleNamespace(
                     follow_action="send",
@@ -1873,7 +1766,9 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                     group="group-r1",
                     file=str(bad_file),
                     scenario=scenario,
-                    expected_sha256=bad_sha,
+                    expected_sha256=None,
+                    idempotency_key=None,
+                    dry_run=False,
                     json=True,
                 )
                 prev = os.getcwd()
@@ -1881,7 +1776,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
                     os.chdir(self.follow_dir)
                     with patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
                         os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
-                        with self.assertRaisesRegex(ValidationError, "二次内容预检"):
+                        with self.assertRaisesRegex(ValidationError, "内联内容预检"):
                             follow_mod.cmd_follow(
                                 ns,
                                 FakeForge(self.store_path),
@@ -1929,12 +1824,6 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         (self.home / follow_send.GROUP_ALIASES_FILENAME).write_text(
             "aliases:\n  group-r1: chat_crlf_01\n", encoding="utf-8"
         )
-        chk = self._run_cli(
-            "check-reply", "--issue", "team/api#1", "--group", "group-r1", "--file", str(crlf_file), "--scenario", "normal", "--json",
-            cwd=self.follow_dir,
-        )
-        self.assertEqual(chk.returncode, 0, chk.stderr)
-        self.assertEqual(json.loads(chk.stdout)["reply_sha256"], crlf_sha)
 
         # Build executable fake `lark-cli` shim on PATH
         shim_bin = self.root / "fake_bin"
@@ -1978,6 +1867,8 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             file=str(crlf_file),
             scenario="normal",
             expected_sha256=crlf_sha,
+            idempotency_key=None,
+            dry_run=False,
             json=True,
         )
         prev = os.getcwd()
@@ -1996,8 +1887,8 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             ):
                 os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
                 os.environ.pop("XXN_LOOP_FOLLOW_TRANSPORT_CMD", None)
-                buf = io.StringIO()
-                with redirect_stdout(buf):
+                buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(err_buf):
                     rc = follow_mod.cmd_follow(
                         ns,
                         _RealForgeForCrlf(FakeForge(self.store_path)),
@@ -2016,8 +1907,9 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         argv_list = json.loads(captured_argv.read_text(encoding="utf-8"))
         self.assertIn("--idempotency-key", argv_list)
         key_val = argv_list[argv_list.index("--idempotency-key") + 1]
-        self.assertTrue(key_val.startswith("loop-"))
+        self.assertRegex(key_val, r"^loop-[0-9a-f]{16}-[0-9a-f]{12}$")
         self.assertLessEqual(len(key_val), 50)
+        self.assertIn(key_val, err_buf.getvalue())
 
 
 if __name__ == "__main__":

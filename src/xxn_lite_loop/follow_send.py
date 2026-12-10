@@ -1,8 +1,8 @@
 """5.6 / 5.12 Controlled group-follow outbound channel:
 - I5 caller identity & workdir boundary checks
-- Four-check guarded `loop follow send --expected-sha256`
-- Simulated-vs-real transport isolation, deterministic `--idempotency-key`, binary stdin pipe
-- Pre-send readability/writability probe, pre-dispatch single-use ticket consumption & Stage-B `CommitStageError` recovery
+- Inline-prechecked `loop follow send` with `--dry-run` preview and optional `--expected-sha256`
+- Simulated-vs-real transport isolation, operation-scoped content-bound `--idempotency-key`, binary stdin pipe
+- Pre-send readability/writability probe, pre-dispatch stderr idempotency key emit & Stage-B `CommitStageError` recovery
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -28,7 +30,6 @@ from .follow_lark import (
     verify_message_in_chat,
 )
 from .follow_state import (
-    FOLLOW_PRECHECK_CACHE_FILENAME,
     FOLLOW_SEND_LOG_FILENAME,
     GROUP_ALIASES_FILENAME,
     _SHA256_HEX_RE,
@@ -36,50 +37,38 @@ from .follow_state import (
     _check_follow_writer_permission,
     _has_control_chars,
     _now_utc_iso,
-    _resolve_caller_context,
     _validate_alias_token,
     append_follow_send_log,
-    consume_follow_precheck_ticket,
     is_follow_active_for_send,
     is_simulated_forge as _is_simulated_forge,
-    load_follow_precheck_cache,
     load_group_aliases,
     probe_follow_send_log_writable,
     resolve_follow_home_dir,
     resolve_group_chat_id,
     resolve_ledger_follow_group,
-    save_follow_precheck_ticket,
     send_log_path,
     validate_follow_message_id,
-    verify_follow_precheck_ticket,
 )
 
 __all__ = [
-    "FOLLOW_PRECHECK_CACHE_FILENAME",
     "FOLLOW_SEND_LOG_FILENAME",
     "FOLLOW_TRANSPORT_CMD_ENV",
     "GROUP_ALIASES_FILENAME",
     "append_follow_send_log",
     "cmd_follow_send",
-    "consume_follow_precheck_ticket",
+    "compute_send_content_digest12",
     "handle_follow_check_reply",
     "is_follow_active_for_send",
-    "load_follow_precheck_cache",
     "load_group_aliases",
     "resolve_follow_home_dir",
     "resolve_group_chat_id",
     "resolve_ledger_follow_group",
-    "save_follow_precheck_ticket",
-    "verify_follow_precheck_ticket",
 ]
 
 FOLLOW_TRANSPORT_CMD_ENV = "XXN_LOOP_FOLLOW_TRANSPORT_CMD"
 _TRANSPORT_TIMEOUT_SECONDS = 60.0
 _LARK_CLI_NETWORK_EXIT_CODE = 4
-_TICKET_MISSING_HINT = (
-    "未命中有效的回复稿预检票据（未预检、换群、群别名已改绑、换场景或改稿），"
-    "请先执行 `loop follow check-reply --issue <仓#号> --group <群> --file <回复稿.md> --scenario <场景> --json`"
-)
+_IDEMPOTENCY_KEY_RE = re.compile(r"^loop-([0-9a-f]{16})-([0-9a-f]{12})$")
 
 
 # ---------------------------------------------------------------------------
@@ -97,24 +86,52 @@ def _parse_reply_mode_args(args: argparse.Namespace) -> tuple[bool, str, str, bo
     return is_markdown, reply_format, reply_to, reply_in_thread
 
 
-def _build_idempotency_key(
+def compute_send_content_digest12(
     canonical_ref: str,
+    target_group: str,
     resolved_chat_id: str,
     reply_sha256: str,
-    ticket_checked_at: str,
     *,
     reply_format: str = "text",
     reply_to: str = "",
     reply_in_thread: bool = False,
 ) -> str:
-    if reply_format == "text" and not reply_to and not reply_in_thread:
-        raw = f"{canonical_ref}|{resolved_chat_id}|{reply_sha256}|{ticket_checked_at}".encode("utf-8")
-    else:
-        raw = (
-            f"{canonical_ref}|{resolved_chat_id}|{reply_sha256}|{ticket_checked_at}|"
-            f"{reply_format}|{reply_to}|{int(reply_in_thread)}"
-        ).encode("utf-8")
-    return f"loop-{hashlib.sha256(raw).hexdigest()[:40]}"
+    """Compute 12-hex content digest binding issue, group/chat_id, reply bytes, format, and reply target."""
+    raw = json.dumps(
+        [
+            _canonical_issue_key(canonical_ref),
+            target_group.strip(),
+            resolved_chat_id.strip(),
+            reply_sha256.strip().lower(),
+            reply_format,
+            reply_to,
+            bool(reply_in_thread),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _resolve_idempotency_key(raw_key: Any, digest12: str) -> str:
+    if raw_key is None:
+        return f"loop-{secrets.token_hex(8)}-{digest12}"
+    if not isinstance(raw_key, str):
+        raise ValidationError(f"--idempotency-key 必须为字符串，收到 {type(raw_key).__name__}")
+    if _has_control_chars(raw_key):
+        raise ValidationError(f"--idempotency-key 禁止包含控制字符：{raw_key!r}")
+    cleaned = raw_key.strip()
+    m = _IDEMPOTENCY_KEY_RE.match(cleaned)
+    if not m or len(cleaned) > 50:
+        raise ValidationError(
+            f"--idempotency-key 格式非法（须为 loop-<16位随机十六进制>-<12位内容摘要>，总长 ≤50 字符），收到：{raw_key!r}"
+        )
+    if m.group(2) != digest12:
+        raise ValidationError(
+            f"--idempotency-key 内容摘要失配（键内 {m.group(2)} != 当前实算 {digest12}）："
+            "需求、群、正文、格式或回复目标已变化，禁止复用旧幂等键"
+        )
+    return cleaned
 
 
 class _SendOutcomeUnknown(RuntimeError):
@@ -168,7 +185,7 @@ def _prepare_send_transport(
     is_simulated: bool,
     transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> tuple[list[str], bytes] | None:
-    """Validate transport routing & resolve executable BEFORE consuming the precheck ticket."""
+    """Validate transport routing & resolve executable BEFORE dispatching outbound send."""
     if transport_fn is not None:
         return None
     raw_env_val = os.environ.get(FOLLOW_TRANSPORT_CMD_ENV)
@@ -276,12 +293,13 @@ def handle_follow_check_reply(
     *,
     issue: Mapping[str, Any],
     canonical_ref: str,
-    file_lock_fn: Callable[[Path], AbstractContextManager[Path]],
+    file_lock_fn: Callable[[Path], AbstractContextManager[Path]] | None = None,
     check_reply_fn: Callable[..., dict[str, Any]],
     write_log: Any | None = None,
     fold_issue_fn: Callable[..., Any] | None = None,
 ) -> int:
-    """Enhanced `loop follow check-reply` with byte-accurate SHA-256 and 5/8-tuple precheck tickets."""
+    """Pure read-only `loop follow check-reply` with byte-accurate SHA-256 and ledger group binding check."""
+    del file_lock_fn
     is_markdown, reply_format, reply_to, reply_in_thread = _parse_reply_mode_args(args)
     _, reply_text, reply_sha256 = _read_reply_file_bytes(str(args.file))
     scenario = str(getattr(args, "scenario", "normal") or "normal")
@@ -306,7 +324,6 @@ def handle_follow_check_reply(
             report["errors"].append("--group 不能为空白字符串")
             report["checks"]["group_binding"] = False
 
-    folded: Any | None = None
     ledger_group = ""
     if fold_issue_fn is not None and "owner" in config:
         folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
@@ -325,22 +342,10 @@ def handle_follow_check_reply(
     else:
         bound_group = ledger_group or None
 
-    precheck_cached = False
     resolved_chat_id: str | None = None
     if report["ok"] and bound_group:
-        can_write, _ = _check_follow_writer_permission(canonical_ref=canonical_ref, folded=folded, action_label="loop follow check-reply")
-        if can_write:
-            fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
-            resolved_chat_id, _ = resolve_group_chat_id(bound_group, fallback_dir=fb_dir)
-            save_follow_precheck_ticket(
-                canonical_ref, bound_group, scenario, reply_sha256,
-                resolved_chat_id=resolved_chat_id,
-                reply_format=reply_format,
-                reply_to=reply_to,
-                reply_in_thread=reply_in_thread,
-                lock_fn=file_lock_fn, fallback_dir=fb_dir,
-            )
-            precheck_cached = True
+        fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
+        resolved_chat_id, _ = resolve_group_chat_id(bound_group, fallback_dir=fb_dir)
 
     report["group"] = bound_group
     if resolved_chat_id is not None:
@@ -349,12 +354,11 @@ def handle_follow_check_reply(
     report["reply_to"] = reply_to or None
     report["reply_in_thread"] = reply_in_thread
     report["reply_sha256"] = reply_sha256
-    report["precheck_cached"] = precheck_cached
 
     if getattr(args, "json", False):
         print(json.dumps(report, ensure_ascii=False, indent=2))
     elif report["ok"]:
-        print(f"OK: {canonical_ref} 回复格式预检通过（scenario={scenario}, group={bound_group or '无'}, sha256={reply_sha256}, precheck_cached={precheck_cached}）")
+        print(f"OK: {canonical_ref} 回复格式预检通过（scenario={scenario}, group={bound_group or '无'}, sha256={reply_sha256}）")
     else:
         print(f"FAIL: {canonical_ref} 回复格式预检未通过（scenario={scenario}）：")
         for err in report["errors"]:
@@ -376,17 +380,22 @@ def cmd_follow_send(
     transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
     read_transport_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> int:
-    """5.6 / 5.12 `loop follow send` controlled outbound channel (zero Git / write-log writes)."""
+    """5.6 / 5.12 `loop follow send` controlled outbound channel (inline precheck, `--dry-run`, zero Git writes)."""
     if fold_issue_fn is None:
         raise ValidationError("内部调用缺少 fold_issue_fn")
 
     is_markdown, reply_format, reply_to, reply_in_thread = _parse_reply_mode_args(args)
     target_group = _validate_alias_token(getattr(args, "group", ""), "--group")
     scenario = str(getattr(args, "scenario", "") or "").strip()
-    raw_expected_sha = str(getattr(args, "expected_sha256", "") or "").strip()
-    if not _SHA256_HEX_RE.match(raw_expected_sha):
-        raise ValidationError(f"--expected-sha256 必须为 64 位合法十六进制字符串，收到：{raw_expected_sha!r}")
-    expected_sha256 = raw_expected_sha.lower()
+    raw_expected_sha = getattr(args, "expected_sha256", None)
+    expected_sha256: str | None = None
+    if raw_expected_sha is not None:
+        cleaned_sha = str(raw_expected_sha).strip()
+        if not _SHA256_HEX_RE.match(cleaned_sha):
+            raise ValidationError(f"--expected-sha256 必须为 64 位合法十六进制字符串，收到：{cleaned_sha!r}")
+        expected_sha256 = cleaned_sha.lower()
+    raw_idempotency_key = getattr(args, "idempotency_key", None)
+    dry_run = bool(getattr(args, "dry_run", False))
 
     folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
@@ -403,10 +412,61 @@ def cmd_follow_send(
         raise ValidationError(f"目标群 {target_group!r} 与需求账本绑定的跟进群 {ledger_group!r} 不一致，拒绝跨群发送")
 
     raw_bytes, reply_text, actual_sha256 = _read_reply_file_bytes(str(args.file))
-    if actual_sha256 != expected_sha256:
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
         raise ValidationError(f"回复稿哈希校验失败：文件实算 {actual_sha256} != --expected-sha256 {expected_sha256}（稿件已被改动）")
 
+    report = check_reply_fn(
+        reply_text,
+        issue_title=str(issue.get("title") or ""),
+        issue_ref=canonical_ref,
+        scenario=scenario,
+        markdown=is_markdown,
+    )
+    if not report.get("ok"):
+        raise ValidationError(f"发送前内联内容预检未通过：{'; '.join(str(e) for e in (report.get('errors') or ()))}")
+
     is_simulated = _is_simulated_forge(forge)
+    if dry_run:
+        resolved_chat_id, alias_matched = resolve_group_chat_id(target_group, fallback_dir=fb_dir)
+        if reply_to:
+            verify_message_in_chat(
+                reply_to,
+                resolved_chat_id,
+                is_simulated=is_simulated,
+                read_transport_fn=read_transport_fn,
+            )
+        digest12 = compute_send_content_digest12(
+            canonical_ref, target_group, resolved_chat_id, actual_sha256,
+            reply_format=reply_format, reply_to=reply_to, reply_in_thread=reply_in_thread,
+        )
+        validated_key = _resolve_idempotency_key(raw_idempotency_key, digest12) if raw_idempotency_key is not None else None
+        preview: dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "issue": canonical_ref,
+            "group": target_group,
+            "resolved_chat_id": resolved_chat_id,
+            "alias_matched": alias_matched,
+            "scenario": scenario,
+            "format": reply_format,
+            "reply_to": reply_to or None,
+            "reply_in_thread": reply_in_thread,
+            "reply_sha256": actual_sha256,
+            "content_digest12": digest12,
+            "idempotency_key": validated_key,
+            "text_preview": reply_text[:200],
+            "precheck": report,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(preview, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"DRY-RUN: {canonical_ref} -> {target_group} ({resolved_chat_id}) "
+                f"scenario={scenario} format={reply_format} sha256={actual_sha256}"
+            )
+            print(f"PREVIEW: {reply_text[:200]}")
+        return 0
+
     log_path = send_log_path(fallback_dir=fb_dir)
     if log_path is None:
         raise ValidationError("无法解析本地 Loop 存储目录以写入 follow-send-log.jsonl")
@@ -420,27 +480,6 @@ def cmd_follow_send(
     exc_info: tuple[Any, Any, Any] = (None, None, None)
     try:
         resolved_chat_id, alias_matched = resolve_group_chat_id(target_group, fallback_dir=fb_dir)
-        ticket = verify_follow_precheck_ticket(
-            canonical_ref, target_group, scenario, actual_sha256,
-            resolved_chat_id=resolved_chat_id,
-            reply_format=reply_format,
-            reply_to=reply_to,
-            reply_in_thread=reply_in_thread,
-            fallback_dir=fb_dir,
-        )
-        if ticket is None:
-            raise ValidationError(_TICKET_MISSING_HINT)
-
-        report = check_reply_fn(
-            reply_text,
-            issue_title=str(issue.get("title") or ""),
-            issue_ref=canonical_ref,
-            scenario=scenario,
-            markdown=is_markdown,
-        )
-        if not report.get("ok"):
-            raise ValidationError(f"发送前二次内容预检未通过：{'; '.join(str(e) for e in (report.get('errors') or ()))}")
-
         probe_follow_send_log_writable(log_path)
 
         if reply_to:
@@ -451,10 +490,11 @@ def cmd_follow_send(
                 read_transport_fn=read_transport_fn,
             )
 
-        idempotency_key = _build_idempotency_key(
-            canonical_ref, resolved_chat_id, actual_sha256, str(ticket.get("checked_at") or ""),
+        digest12 = compute_send_content_digest12(
+            canonical_ref, target_group, resolved_chat_id, actual_sha256,
             reply_format=reply_format, reply_to=reply_to, reply_in_thread=reply_in_thread,
         )
+        idempotency_key = _resolve_idempotency_key(raw_idempotency_key, digest12)
         transport_payload = {
             "issue": canonical_ref,
             "group": target_group,
@@ -471,18 +511,12 @@ def cmd_follow_send(
             transport_payload, raw_bytes=raw_bytes, is_simulated=is_simulated, transport_fn=transport_fn,
         )
 
-        try:
-            consumed = consume_follow_precheck_ticket(
-                canonical_ref, target_group, resolved_chat_id, scenario, actual_sha256,
-                reply_format=reply_format,
-                reply_to=reply_to,
-                reply_in_thread=reply_in_thread,
-                lock_fn=file_lock_fn, fallback_dir=fb_dir,
-            )
-        except OSError as exc:
-            raise ValidationError(f"发送前原子消耗预检票据失败，发送已阻断（0 消息发出）：{exc}") from exc
-        if not consumed:
-            raise ValidationError(_TICKET_MISSING_HINT)
+        # Emit idempotency key to stderr BEFORE dispatching so an interrupted process never loses it.
+        print(
+            f"IDEMPOTENCY_KEY: {idempotency_key}（1 小时内可带 --idempotency-key {idempotency_key} 重试，超时须先核对群消息）",
+            file=sys.stderr,
+            flush=True,
+        )
 
         try:
             msg_id = _dispatch_send_transport(
@@ -496,9 +530,9 @@ def cmd_follow_send(
             _SendOutcomeUnknown, subprocess.SubprocessError, ConnectionError, InterruptedError, TimeoutError, KeyboardInterrupt,
         ) as exc:
             recovery = (
-                f"发送结果未知（原预检票据已消耗，idempotency_key={idempotency_key}），"
-                f"请先核对目标群（{target_group} / {resolved_chat_id}）的消息记录确认是否已成功发出。"
-                "若已发出请勿重发，并按实补记回执。确认未发出后再重新执行 `loop follow check-reply` 与 `loop follow send`。"
+                f"发送结果未知（idempotency_key={idempotency_key}，群={target_group} / {resolved_chat_id}）："
+                f"1 小时内可带原键重试（追加 --idempotency-key {idempotency_key} 执行原 `loop follow send` 命令）；"
+                "超时须先核对群消息确认是否已发出，若已发出请勿重发，确认未发出后再重新发送。"
             )
             raise CommitStageError(
                 f"阶段 B 发送结果未知：{str(exc) or type(exc).__name__}。补救路径：{recovery}",
@@ -527,6 +561,7 @@ def cmd_follow_send(
             "msg_id": msg_id,
             "reply_sha256": actual_sha256,
             "scenario": scenario,
+            "idempotency_key": idempotency_key,
             "at": _now_utc_iso(),
         }
         if reply_format != "text":
@@ -556,6 +591,7 @@ def cmd_follow_send(
                     "resolved_chat_id": resolved_chat_id,
                     "reply_sha256": actual_sha256,
                     "scenario": scenario,
+                    "idempotency_key": idempotency_key,
                     "receipt_write_failed": True,
                 },
                 cause=exc,
