@@ -19,6 +19,7 @@ from ..paths import (
 
 from .state import (
     FoldedIssue,
+    _expected_issue_base_branch,
     _latest_ruling_for_parent,
     default_workdir,
     is_merge_unit,
@@ -371,6 +372,8 @@ def render_brief_body(
         ref_notes.append(f"群新承诺：{len(commitments)} 条")
     if branch:
         ref_notes.append(f"干活分支：{branch}")
+    if is_merge_unit(unit_id):
+        ref_notes.append(f"需求基线分支：{_expected_issue_base_branch(folded.issue)}")
     if carried_over_pr is not None:
         ref_notes.append(
             f"沿用原分支与原 PR 接着改，保留既有审查意见（PR={carried_over_pr.get('pr')} @ {str(carried_over_pr.get('head', ''))[:8]}）"

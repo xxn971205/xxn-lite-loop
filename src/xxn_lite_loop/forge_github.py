@@ -11,13 +11,13 @@ from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, pr_identity,
-    validate_create_pr_args,
+    validate_baseline_branch, validate_create_pr_args,
 )
 from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
     SubprocessRunner, assert_authenticated_owner, classify_http_error,
     compute_loop_label_delta, extract_next_page_path, parse_server_date_second,
-    redact_secrets, validate_repo_slug,
+    create_baseline_ref, read_branch_head, read_default_branch_head, redact_secrets, validate_repo_slug,
 )
 from .forge_merge import (
     _QUEUE_OR_AUTO_RE,
@@ -729,6 +729,22 @@ class GitHubForge:
     ) -> list[dict[str, Any]]:
         return self._find_prs_internal(
             repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state, hydrate_queued=True,
+        )
+
+    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+        validate_repo_slug("github", repo)
+        validate_baseline_branch(branch)
+        project = f"repos/{repo}"
+        branches = f"{project}/branches"
+        lookup = f"{branches}/{quote(branch, safe='')}"
+        if read_branch_head(self._client, lookup, "sha") is not None:
+            return False
+        sha = read_default_branch_head(self._client, project, branches, "sha")
+        self._ensure_write_owner()
+        ref = f"refs/heads/{branch}"
+        return create_baseline_ref(
+            self._client, f"{project}/git/refs", {"ref": ref, "sha": sha},
+            lookup=lookup, sha_key="sha", response_field="ref", expected=ref,
         )
 
     def create_pr(

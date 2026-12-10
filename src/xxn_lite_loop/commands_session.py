@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ from .forge import ForgeError
 from .paths import is_cwd_within_brief_workdir
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
-    resolve_carry_over_pr,
+    resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
 )
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
@@ -38,6 +39,17 @@ __all__ = [
     "cmd_brief", "cmd_close",
     "cmd_forbidden_session_cmd", "cmd_ruling", "cmd_stop",
 ]
+
+
+def _brief_retry_command(args: argparse.Namespace) -> str:
+    command = ["loop", "brief"]
+    if args.action:
+        return shlex.join([*command, "--action", args.action])
+    for name in ("issue", "stage", "attempt", "session", "key", "refs", "title", "workdir"):
+        value = getattr(args, name, None)
+        if value is not None:
+            command.extend([f"--{name}", str(value)])
+    return shlex.join(command)
 
 
 def cmd_brief(
@@ -145,9 +157,8 @@ def cmd_brief(
 
         if is_merge_unit(unit_id):
             from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore, extract_trusted_remote_anchors
-            from .engine import default_baseline_branch
 
-            bl_branch = default_baseline_branch(issue)
+            bl_branch = resolve_expected_base_branch(issue)
             a_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
             remote_anchors = extract_trusted_remote_anchors(issue, folded)
             cfg_anchors = config.get("baseline_anchors") if isinstance(config.get("baseline_anchors"), dict) else {}
@@ -176,7 +187,43 @@ def cmd_brief(
             fields["branch"] = branch
         if batch_problems is not None:
             fields["problems"] = batch_problems
-        res = record_entry(forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd, write_log=wl_store)
+        baseline = ""
+        baseline_repos: list[str] = []
+        if is_merge_unit(unit_id) and key not in folded.by_key:
+            record_entry(
+                forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,
+                write_log=wl_store, pre_folded=(issue, folded), dry_run=True,
+            )
+            baseline = resolve_expected_base_branch(issue)
+            planned_repo = resolve_target_repo(folded, unit_id, None)
+            baseline_repos = list(dict.fromkeys([*(repos or [issue["repo"]]), planned_repo]))
+
+        created_repos: list[str] = []
+        current_repo = ""
+        try:
+            for current_repo in baseline_repos:
+                if forge.ensure_baseline_branch(current_repo, baseline):
+                    created_repos.append(current_repo)
+            res = record_entry(forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd, write_log=wl_store)
+        except (ForgeError, CommitStageError, OSError, ValidationError, ValueError) as exc:
+            unknown = isinstance(exc, ForgeError) and exc.code == "branch_create_unknown"
+            if not created_repos and not unknown:
+                raise
+            recovery = f"核对基线分支后重跑 `{_brief_retry_command(args)}`"
+            details = {"baseline_branch": baseline, "created_repos": created_repos}
+            if unknown:
+                details["unconfirmed_repo"] = current_repo
+            landed_ids = None
+            if isinstance(exc, CommitStageError):
+                details.update(exc.details)
+                landed_ids = exc.landed_comment_ids
+                if exc.recovery:
+                    recovery = f"{exc.recovery}。随后{recovery}"
+            raise CommitStageError(
+                f"阶段 B 准备需求基线或写入简报时中断：{exc}",
+                exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_ids,
+                recovery=recovery, details=details, cause=exc,
+            ) from exc
         closed_obsolete_prs: list[dict[str, Any]] = []
         obsolete_pr_close_warnings: list[dict[str, Any]] = []
         if not res["dedup"]:

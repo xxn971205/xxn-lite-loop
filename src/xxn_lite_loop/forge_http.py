@@ -10,9 +10,12 @@ import subprocess
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Any, Callable, Literal, Mapping, Sequence
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
-from .forge import ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError, ForgeRateLimitError
+from .forge import (
+    ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
+    ForgeRateLimitError, is_valid_git_branch_name,
+)
 
 PlatformKind = Literal["github", "gitlab"]
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[bytes]]
@@ -451,6 +454,64 @@ class CliHttpClient:
     ) -> dict[str, Any] | None:
         resp = self.request(method, endpoint, json_body=json_body, headers=headers, timeout=timeout)
         return validate_write_json_response(self.platform, resp, required_keys=required_keys, allow_empty_204=allow_empty_204, secrets=self._secrets())
+
+
+def read_branch_head(client: CliHttpClient, endpoint: str, sha_key: str) -> str | None:
+    try:
+        raw = client.get_json(endpoint)
+    except ForgeNotFoundError:
+        return None
+    commit = raw.get("commit") if isinstance(raw, dict) else None
+    sha = commit.get(sha_key) if isinstance(commit, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise ForgeError(f"平台未返回有效的分支提交号：{endpoint}")
+    return sha
+
+
+def read_default_branch_head(
+    client: CliHttpClient, project: str, branches: str, sha_key: str,
+) -> str:
+    raw = client.get_json(project)
+    default = raw.get("default_branch") if isinstance(raw, dict) else None
+    if not is_valid_git_branch_name(default):
+        raise ForgeError(f"平台未返回有效的默认分支：{project}")
+    sha = read_branch_head(client, f"{branches}/{quote(default, safe='')}", sha_key)
+    if sha is None:
+        raise ForgeNotFoundError(f"默认分支 {default!r} 不存在：{project}")
+    return sha
+
+
+def create_baseline_ref(
+    client: CliHttpClient,
+    endpoint: str,
+    payload: dict[str, str],
+    *,
+    lookup: str,
+    sha_key: str,
+    response_field: str,
+    expected: str,
+) -> bool:
+    try:
+        raw = client.write_json("POST", endpoint, json_body=payload, required_keys=(response_field,))
+        if raw is None or raw[response_field] != expected:
+            raise ForgeNetworkError(f"创建基线分支返回的名称与 {expected!r} 不符", sent=True)
+    except ForgeError as exc:
+        ambiguous = isinstance(exc, ForgeNetworkError) and exc.sent is not False
+        conflict = isinstance(exc, ForgeConflictError) or exc.code == "http_400"
+        if not (ambiguous or conflict):
+            raise
+        try:
+            sha = read_branch_head(client, lookup, sha_key)
+        except ForgeError as read_exc:
+            if not ambiguous:
+                raise exc from read_exc
+            raise ForgeError(
+                f"基线分支创建结果未能回读：{read_exc}", code="branch_create_unknown", cause=exc
+            ) from read_exc
+        if sha is None:
+            raise
+        return ambiguous
+    return True
 
 
 def is_loop_label(label: str) -> bool:

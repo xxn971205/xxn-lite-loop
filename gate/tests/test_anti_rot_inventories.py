@@ -1263,8 +1263,9 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
 
     def test_forge_protocol_methods_and_attributes_parity(self) -> None:
         proto_methods = self._protocol_methods(forge.Forge)
-        self.assertGreaterEqual(len(proto_methods), 16, "Forge Protocol method inventory unexpectedly shrank")
+        self.assertGreaterEqual(len(proto_methods), 17, "Forge Protocol method inventory unexpectedly shrank")
         self.assertIn("create_pr", proto_methods)
+        self.assertIn("ensure_baseline_branch", proto_methods)
         proto_attrs = sorted(name for name in forge.Forge.__annotations__ if not name.startswith("_"))
         self.assertEqual(proto_attrs, ["self_hydrated_prs"])
 
