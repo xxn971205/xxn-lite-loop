@@ -180,7 +180,7 @@ class _Issue:
                 malformed.append(int(comment.get("id",0))); continue
             rec=dict(rec); rec["_id"]=int(comment.get("id",0)); raw.append(rec)
         self.raw_records=sorted(raw,key=lambda r:r["_id"])
-        voids={str(r.get("comment")) for r in raw if r.get("kind")=="void" and r.get("by")=="搭档"}
+        voids=_effective_voids(self.raw_records)
         self.corrupt=[n for n in malformed if str(n) not in voids]
         has_issue_log=any(_log_issue(e)==self.ref for e in self._write_log_entries)
         if has_issue_log:
@@ -1805,6 +1805,7 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
         inflight_cids,inflight_briefs,_,tampered_cids=_evaluate_trusted_inflight_with_tamper(
             ref,issue,owner,intents,cfg,now,write_log_entries=entries,allow_unlogged_duplicates=True,
         )
+        inflight_cids.update(_write_log_inflight_cids(ref,issue,owner,entries))
         st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries,allow_unlogged_duplicates=True)
         st.inflight_briefs=inflight_briefs
         for bad_cid in sorted(tampered_cids):
@@ -1905,7 +1906,7 @@ _CLI_VALUE_OPTIONS = {
     "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--body-file", "--brief",
     "--cap", "--capabilities", "--chat-id", "--comment", "--companion-out", "--design-file",
     "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--expected-sha256", "--file", "--finalized",
-    "--format", "--group", "--issue", "--key", "--loop-repo", "--max-chars", "--obs-id",
+    "--format", "--group", "--idempotency-key", "--issue", "--key", "--loop-repo", "--max-chars", "--obs-id",
     "--observed-at", "--origin", "--out", "--out-body", "--out-companion", "--out-dir",
     "--plan", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
     "--repo", "--repo-dir", "--repos", "--result", "--save-poll-cursor", "--scenario",
@@ -1968,7 +1969,7 @@ def _is_readonly_cli_invocation(argv):
     if flags & _HELP_OPTIONS:
         return True
     if command == "follow":
-        return action != "send"
+        return action != "send" or "--dry-run" in flags
     if command == "retro":
         return action in {None, "metrics", "validate", "redact"} or (
             action == "apply" and "--dry-run" in flags
@@ -2475,6 +2476,76 @@ def _trusted_inflight_reconcile_cids(state,intents,config=None,now=None):
 def _entry_digest(entry):
     return entry.get("digest") or entry.get("body_sha256") or entry.get("sha256") or entry.get("body_hash") or entry.get("hash")
 
+def _log_metadata_matches_comment(entry,comment,rec,brief_key,issue_ref):
+    return (all(field not in entry or entry[field]==rec.get(field) for field in ("key","kind")) and
+            ("author" not in entry or entry["author"]==comment.get("author")) and
+            ("brief_key" not in entry or _same_ref(entry["brief_key"],brief_key,issue_ref)) and
+            ("semantic_hash" not in entry or entry["semantic_hash"]==_comment_semantic_hash(comment)))
+
+def _write_log_inflight_cids(issue_ref,issue_dict,owner,write_log_entries):
+    logs={}
+    for entry in write_log_entries:
+        if _log_issue(entry)==issue_ref and entry.get("duplicate_delivery") is not True:
+            logs.setdefault(str(entry.get("comment_id")),[]).append(entry)
+    if not logs:
+        return set()
+
+    records=[]
+    comments={}
+    for comment in issue_dict.get("comments",[]):
+        cid=comment.get("id")
+        if comment.get("author")!=owner or not str(cid).isdecimal():
+            continue
+        rec=_parse_comment_record_dict(comment)
+        if rec is not None:
+            rec["_id"]=int(cid)
+            records.append(rec)
+            comments[rec["_id"]]=comment
+    records.sort(key=lambda rec:rec["_id"])
+    voids=_effective_voids(records)
+    active=[rec for rec in records if str(rec["_id"]) not in voids]
+    briefs={}
+    terminal_attempts=set()
+    for rec in active:
+        unit,attempt=_unit_attempt(rec)
+        kind,key=rec.get("kind"),rec.get("key")
+        brief_key=f"brief:{unit}#{attempt}"
+        if kind=="brief" and key==brief_key and rec.get("by")=="调度":
+            briefs.setdefault((unit,attempt),rec["_id"])
+        if ((kind=="stopped" and key==f"stopped:{brief_key}") or
+                (kind in {"receipt","ruling"} and key==f"{kind}:{unit}#{attempt}")):
+            terminal_attempts.add((unit,attempt))
+
+    inflight=set()
+    for rec in active:
+        cid,kind=rec["_id"],rec.get("kind")
+        candidates=logs.get(str(cid),[])
+        if not candidates or rec.get("by") not in {"阶段","修复"}:
+            continue
+        unit,attempt=_unit_attempt(rec)
+        valid_unit=(kind=="design" and unit in {"1","2"} or
+                    kind=="review" and (re.fullmatch(r"3\.\d+",unit) or unit.startswith("3.修-")) or
+                    kind=="problem" and unit=="4")
+        if not valid_unit or not _valid_unit(unit) or attempt<1 or not str(rec.get("attempt")).isdecimal():
+            continue
+        brief_id=briefs.get((unit,attempt))
+        brief_key=f"brief:{unit}#{attempt}"
+        if (brief_id is None or brief_id>=cid or (unit,attempt) in terminal_attempts or
+                not any(_same_ref(ref,brief_key,issue_ref) for ref in _refs(rec))):
+            continue
+        comment=comments[cid]
+        digest=hashlib.sha256(comment["body"].encode("utf-8")).hexdigest()
+        for entry in candidates:
+            if "pre_write_max_comment_id" in entry:
+                pre_max=entry["pre_write_max_comment_id"]
+                if type(pre_max) is not int or not 0<=pre_max<cid:
+                    continue
+            if ("brief_key" in entry and _entry_digest(entry)==digest and
+                    _log_metadata_matches_comment(entry,comment,rec,brief_key,issue_ref)):
+                inflight.add(cid)
+                break
+    return inflight
+
 def _is_verified_duplicate_comment(issue_ref,issue_dict,entries,cid_str,comments=None,voids=None,*,owner=None,allow_unlogged=False):
     if comments is None:
         comments={str(c.get("id")):c for c in issue_dict.get("comments",[]) if c.get("id") is not None}
@@ -2756,6 +2827,25 @@ def _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,
     return any(isinstance(m.get("planned_keys"),list) and all(key in m["planned_keys"] for key in keys)
                for m in pre_matched)
 
+def _terminal_receipt_log_recovery_allowed(state,session,comment,digest,log_delta,entries):
+    if not isinstance(log_delta,list) or len(log_delta)!=1 or comment.get("author")!=state.owner:
+        return False
+    delivery=session.delivery
+    cid=str(delivery["_id"])
+    rec=_parse_comment_record_dict(comment)
+    if (not rec or rec.get("key")!=delivery["key"] or rec.get("kind")!="receipt" or
+            _unit_attempt(rec)!=(session.unit,session.attempt)):
+        return False
+
+    def matches(entry):
+        return (_log_issue(entry)==state.ref and str(entry.get("comment_id"))==cid and
+                _entry_digest(entry)==digest and entry.get("duplicate_delivery") is not True)
+
+    entry=log_delta[0]
+    return (isinstance(entry,dict) and matches(entry) and
+            _log_metadata_matches_comment(entry,comment,rec,session.key,state.ref) and
+            sum(matches(e) for e in entries)==len(log_delta))
+
 def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None,disk_intents=None):
     command, rest = _extract_subcmd(argv)
     record_kind = _cli_action_and_flags(rest)[0] if command == "record" else None
@@ -2796,6 +2886,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         written_keys={r.get("key") for r in written_list if isinstance(r,dict)}
         payload_i5=_parse_stdout_json(result)
         pre_intents=_normalize_intents(result.get("pre_intents")) if isinstance(result,dict) else []
+        log_delta=result.get("log_delta") if isinstance(result,dict) else None
         if disk_intents is None:
             disk_intents=_load_disk_intents(home)
         for ref,issue in _issues(store,owner):
@@ -2807,13 +2898,13 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                 own_session=session
                 if command=="receipt":
                     _verify_duplicate_deliveries(state,entries,session.unit,session.attempt,step)
-                keys={r.get("key") for r in records}
+                keys=written_keys if command=="receipt" else {r.get("key") for r in records}
                 terminal=session.stop or session.delivery
                 duplicate=terminal and len(state.observed.get(terminal["key"],[]))>1
                 status_existing=_has_status_existing(result,payload_i5)
                 already=terminal and (terminal["kind"]=="stopped" or terminal["key"] not in keys or
                          duplicate or status_existing)
-                if already:
+                if already or (command=="receipt" and not raw_written and log_delta):
                     recovered=False
                     if command=="receipt" and not status_existing:
                         pre_matched=_matching_intent_in(pre_intents,state.ref,session.unit,session.attempt)
@@ -2830,7 +2921,6 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                                     _log_issue(e)==state.ref and str(e.get("comment_id"))==str(delivery["_id"]) and _entry_digest(e)==ddigest
                                     for e in entries
                                 )
-                        log_delta=result.get("log_delta") if isinstance(result,dict) else None
                         has_body_delta=_reported_body_changed(result)
                         valid_recovery_output=True
                         if isinstance(result,dict):
@@ -2847,9 +2937,12 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                             if payload_i5.get("status") in {"已存在","已失效","跳过"}:
                                 valid_recovery_output=False
                         if delivery_logged and not has_body_delta and valid_recovery_output:
-                            # Both recovery paths can clear an intent without platform writes.
                             if (pre_matched and not post_matched and not written_list and
                                     _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,entries,comments_map)):
+                                recovered=True
+                            elif (not pre_matched and not post_matched and session.stop is None and
+                                    not raw_written and not duplicate and
+                                    _terminal_receipt_log_recovery_allowed(state,session,dc,ddigest,log_delta,entries)):
                                 recovered=True
                             elif duplicate and session.stop is None and terminal["key"] in written_keys:
                                 recovered=True
