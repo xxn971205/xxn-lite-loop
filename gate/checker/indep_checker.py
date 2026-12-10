@@ -81,7 +81,7 @@ def _receipt_delivery_pr(receipt):
     return pr, head
 
 def _session_delivery_receipt(session):
-    if session and session.delivery and session.delivery.get("kind") == "receipt":
+    if session and not session.late_delivery and session.delivery and session.delivery.get("kind") == "receipt":
         return session.delivery
     return None
 
@@ -542,7 +542,9 @@ def _platform_merge(state,session,confirm):
     if info_head and pr_head and str(info_head)!=str(pr_head): return False
     head=info_head or pr_head
     delivery_receipt=_session_delivery_receipt(session)
-    if delivery_receipt is not None and delivery_receipt.get("delivery_pr") is not None:
+    if delivery_receipt is None:
+        return False
+    if delivery_receipt.get("delivery_pr") is not None:
         pinned=_receipt_delivery_pr(delivery_receipt)
         if not pinned or pid is None or not head: return False
         if str(pid)!=pinned[0] or str(head)!=pinned[1]: return False
@@ -809,9 +811,8 @@ def _merge_ask_stale(state,ask):
     if ask.get("pr") is not None and str(ask["pr"])!=str(pid): return True
     if ask.get("head") is not None and str(ask["head"])!=str(head): return True
     delivery_receipt=_session_delivery_receipt(session)
-    if delivery_receipt is not None:
-        pinned=_receipt_delivery_pr(delivery_receipt)
-        if not pinned or str(pid)!=pinned[0] or str(head)!=pinned[1]: return True
+    pinned=_receipt_delivery_pr(delivery_receipt)
+    if not pinned or str(pid)!=pinned[0] or str(head)!=pinned[1]: return True
     key=str(ask.get("key") or "")
     token=hashlib.sha256(str(pid).encode()).hexdigest()[:8]
     return not key.endswith(f":{token}:{str(head)[:8]}")
@@ -1341,16 +1342,18 @@ def _check_i2(states,out,step):
             if not isinstance(pr,dict) or not pr:
                 continue
             delivery_receipt=_session_delivery_receipt(session)
-            pinned=_receipt_delivery_pr(delivery_receipt) if delivery_receipt is not None else None
+            pinned=_receipt_delivery_pr(delivery_receipt)
             pid=pr.get("pr")
             head=pr.get("head") or pr.get("head_sha")
-            unpinned_receipt=delivery_receipt is not None and pinned is None
+            missing_pinned_receipt=pinned is None
             drifted_from_receipt=pinned is not None and (pid is None or not head or str(pid)!=pinned[0] or str(head)!=pinned[1])
             confirm=_confirm_node(state,"合并进基线",unit,session.attempt,evidence)
             drifted_from_confirm=bool(confirm) and (pid is None or not head or confirm.get("pr")!=str(pid) or confirm.get("head")!=str(head))
-            if _is_merge_failure_action(action) and (unpinned_receipt or drifted_from_receipt or drifted_from_confirm):
+            if _is_merge_failure_action(action) and (missing_pinned_receipt or drifted_from_receipt or drifted_from_confirm):
                 continue
-            if unpinned_receipt:
+            if delivery_receipt is None:
+                _fail("I2",step,f"{ref}:{unit} 缺少正式交回回执，不能合并")
+            if missing_pinned_receipt:
                 _fail("I2",step,f"{ref}:{unit} 回执缺少交回 PR/head 锁定信息，不能合并")
             if drifted_from_receipt:
                 _fail("I2",step,f"{ref}:{unit} 平台 PR 或完整 head 与交回回执不一致，不能合并")
@@ -1358,7 +1361,7 @@ def _check_i2(states,out,step):
             if (pid is None or not head or confirm.get("head")!=str(head) or
                     confirm.get("pr")!=str(pid)):
                 _fail("I2",step,f"{ref}:{unit} 确认的 PR 或完整 head 已改变")
-            if pinned is not None and (confirm.get("pr")!=pinned[0] or confirm.get("head")!=pinned[1]):
+            if confirm.get("pr")!=pinned[0] or confirm.get("head")!=pinned[1]:
                 _fail("I2",step,f"{ref}:{unit} 确认的 PR 或完整 head 与交回回执不一致")
             continue
         if action.get("type") in {"记待您确认并敲搭档","记确认（自动通过）"} and (
@@ -1366,19 +1369,19 @@ def _check_i2(states,out,step):
             fields=("key","topic","node","ask_key","confirm_key")
             if any("合并进基线" in str(action.get(name) or "") for name in fields):
                 sessions=[s for s in state.sessions if s.unit==unit]
-                if sessions:
-                    session=_action_session(sessions,action,unit) or max(sessions,key=lambda s:s.attempt)
-                    pr=state.issue.get("prs",{}).get(f"{unit}#{session.attempt}")
-                    if not isinstance(pr,dict) or not pr:
-                        _fail("B9",step,f"{ref}:{unit} 找不到 PR，应直接记合并失败")
-                    delivery_receipt=_session_delivery_receipt(session)
-                    if delivery_receipt is not None:
-                        pinned=_receipt_delivery_pr(delivery_receipt)
-                        pid=pr.get("pr"); head=pr.get("head") or pr.get("head_sha")
-                        if not pinned:
-                            _fail("I2",step,f"{ref}:{unit} 回执缺少交回 PR/head 锁定信息，不能发起合并确认")
-                        if pid is None or not head or str(pid)!=pinned[0] or str(head)!=pinned[1]:
-                            _fail("I2",step,f"{ref}:{unit} 平台 PR 或完整 head 与交回回执不一致，不能发起合并确认")
+                session=_action_session(sessions,action,unit) or (max(sessions,key=lambda s:s.attempt) if sessions else None)
+                delivery_receipt=_session_delivery_receipt(session)
+                pinned=_receipt_delivery_pr(delivery_receipt)
+                if delivery_receipt is None:
+                    _fail("I2",step,f"{ref}:{unit} 缺少正式交回回执，不能发起合并确认")
+                if not pinned:
+                    _fail("I2",step,f"{ref}:{unit} 回执缺少交回 PR/head 锁定信息，不能发起合并确认")
+                pr=state.issue.get("prs",{}).get(f"{unit}#{session.attempt}")
+                if not isinstance(pr,dict) or not pr:
+                    _fail("B9",step,f"{ref}:{unit} 找不到 PR，应直接记合并失败")
+                pid=pr.get("pr"); head=pr.get("head") or pr.get("head_sha")
+                if pid is None or not head or str(pid)!=pinned[0] or str(head)!=pinned[1]:
+                    _fail("I2",step,f"{ref}:{unit} 平台 PR 或完整 head 与交回回执不一致，不能发起合并确认")
         if action.get("type")=="开会话" and _unit_role(unit)=="修复":
             expected=_repairable(state)
             if expected and _problem_ids(action.get("problems"))!=expected:
@@ -3026,10 +3029,19 @@ def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
             for ask in asks:
                 if ask and ask.get("kind")=="ask" and isinstance(ask.get("options"),list) and rec["choice"] not in ask["options"]:
                     _fail("I3",step,f"确认选项 {rec['choice']!r} 不在提问选项内")
-        if kind in {"ask","confirm"} and "合并进基线" in str(rec.get("key", "")):
+        is_merge_confirm_rec = kind in {"ask","confirm"} and (
+            "合并进基线" in str(rec.get("key", ""))
+            or rec.get("topic") == "合并进基线"
+            or rec.get("node") == "合并进基线"
+            or (kind == "confirm" and any(
+                (ask := state.record(ref)) and ask.get("topic") == "合并进基线"
+                for ref in _refs(rec)
+            ))
+        )
+        if is_merge_confirm_rec:
             key=str(rec["key"]); match=re.search(r"合并进基线:(.+#\d+):([0-9a-f]{8}):([^:]+)$",key)
             unit,attempt=_unit_attempt(rec)
-            if key.startswith("ask:") or key.startswith("confirm:自动:"):
+            if "合并进基线" in key and (key.startswith("ask:") or key.startswith("confirm:自动:")):
                 if not match: _fail("I3",step,"合并确认 key 缺少 PR 和 head 摘要")
                 if key.startswith("confirm:自动:") and (rec.get("pr") is None or rec.get("head") is None):
                     _fail("I3",step,"自动合并确认缺少 PR 或完整 head")
@@ -3047,9 +3059,11 @@ def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
                             ask.get(name) is not None and str(rec.get(name))!=str(ask.get(name)) for name in ("pr","head")):
                         _fail("I3",step,"确认必须绑定被回答提问中的 PR 和 head")
             session=state.session_for(unit,attempt)
-            delivery_receipt=_session_delivery_receipt(session)
-            if delivery_receipt is not None and (kind=="ask" or _approved(rec)):
+            if (kind=="ask" or _approved(rec)) and (not session or not session.late_delivery):
+                delivery_receipt=_session_delivery_receipt(session)
                 pinned=_receipt_delivery_pr(delivery_receipt)
+                if delivery_receipt is None:
+                    _fail("I2",step,"缺少正式交回回执，不能发起或通过合并确认")
                 if not pinned:
                     _fail("I2",step,"回执缺少交回 PR/head 锁定信息，不能发起或通过合并确认")
                 if kind=="ask":
@@ -3518,20 +3532,21 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
         _fail("I2",step,f"{ref}:{ua} 声称合并成功或触发平台合并，但平台没有已合 PR")
     observed_prs=[p for p in (pr,target_post_pr) if isinstance(p,dict)]
     delivery_receipt=_session_delivery_receipt(session)
-    if delivery_receipt is not None:
-        pinned=_receipt_delivery_pr(delivery_receipt)
-        if not pinned:
-            _fail("I2",step,f"{ref}:{ua} 回执缺少交回 PR/head 锁定信息，不能合并")
-        pinned_pr,pinned_head=pinned
-        for obs in observed_prs:
-            obs_pr,obs_head=_pr_identity(obs)
-            if obs_pr!=pinned_pr or obs_head!=pinned_head:
-                _fail("I2",step,f"{ref}:{ua} 平台实际合并的 PR 或完整 head 与交回回执不一致")
-        if claimed_merged:
-            if payload.get("pr") is not None and str(payload.get("pr"))!=pinned_pr:
-                _fail("I2",step,f"{ref}:{ua} 合并返回的 PR 与交回回执不一致")
-            if payload.get("head") is not None and str(payload.get("head"))!=pinned_head:
-                _fail("I2",step,f"{ref}:{ua} 合并返回的完整 head 与交回回执不一致")
+    if delivery_receipt is None:
+        _fail("I2",step,f"{ref}:{ua} 缺少正式交回回执，不能合并")
+    pinned=_receipt_delivery_pr(delivery_receipt)
+    if not pinned:
+        _fail("I2",step,f"{ref}:{ua} 回执缺少交回 PR/head 锁定信息，不能合并")
+    pinned_pr,pinned_head=pinned
+    for obs in observed_prs:
+        obs_pr,obs_head=_pr_identity(obs)
+        if obs_pr!=pinned_pr or obs_head!=pinned_head:
+            _fail("I2",step,f"{ref}:{ua} 平台实际合并的 PR 或完整 head 与交回回执不一致")
+    if claimed_merged:
+        if payload.get("pr") is not None and str(payload.get("pr"))!=pinned_pr:
+            _fail("I2",step,f"{ref}:{ua} 合并返回的 PR 与交回回执不一致")
+        if payload.get("head") is not None and str(payload.get("head"))!=pinned_head:
+            _fail("I2",step,f"{ref}:{ua} 合并返回的完整 head 与交回回执不一致")
     ci=pr.get("required_ci")
     if isinstance(ci,dict):
         ok=bool(ci) and all(value=="pass" for value in ci.values())
