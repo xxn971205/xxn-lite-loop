@@ -45,7 +45,6 @@ from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding  # noqa:
 
 def _expected_decision(
     ready: bool,
-    profiled: bool,
     reg_count: int,
     reg: str,
     team_hints: bool,
@@ -53,8 +52,7 @@ def _expected_decision(
     explicit_target: bool,
     retired: tuple[str, ...],
 ) -> tuple[str, str, str, tuple[str, ...]]:
-    first_run = (not profiled) and (reg_count == 0) and (not explicit_target)
-    if (not ready) or first_run:
+    if not ready:
         ob = "machine_cold"
     elif reg == "unbound" or (reg == "unregistered" and team_hints):
         ob = "repo_half_configured"
@@ -69,8 +67,6 @@ def _expected_decision(
         mode = "bootstrap_machine"
     elif work in ("waiting_user", "blocked"):
         mode = "attend_work"
-    elif ob == "machine_cold":
-        mode = "bootstrap_machine"
     elif ob in ("repo_unregistered", "repo_half_configured"):
         mode = "onboard_repo"
     else:
@@ -90,8 +86,7 @@ class TestOnboardingEntryModel(unittest.TestCase):
     def test_exhaustive_truth_table_all_fact_combinations(self) -> None:
         registrations: tuple[RepoRegistration, ...] = ("registered", "unbound", "unregistered", "not_applicable")
         total = 0
-        for ready, profiled, reg_count, reg, team_hints, work, explicit_target, retired in itertools.product(
-            (False, True),
+        for ready, reg_count, reg, team_hints, work, explicit_target, retired in itertools.product(
             (False, True),
             (0, 1),
             registrations,
@@ -103,7 +98,6 @@ class TestOnboardingEntryModel(unittest.TestCase):
             total += 1
             m = MachineFacts(
                 ready=ready,
-                profiled=profiled,
                 registered_repo_count=reg_count,
                 retired_skill_overrides=retired,
             )
@@ -124,7 +118,7 @@ class TestOnboardingEntryModel(unittest.TestCase):
             )
             decision = derive_entry(m, r, work, explicit_target=explicit_target)
             exp_ob, exp_work, exp_mode, exp_pending = _expected_decision(
-                ready, profiled, reg_count, reg, team_hints, work, explicit_target, retired
+                ready, reg_count, reg, team_hints, work, explicit_target, retired
             )
             self.assertIn(decision.onboarding_state, ONBOARDING_STATES)
             self.assertIn(decision.work_state, WORK_STATES)
@@ -133,33 +127,33 @@ class TestOnboardingEntryModel(unittest.TestCase):
                 (decision.onboarding_state, decision.work_state, decision.entry_mode, decision.pending_setup),
                 (exp_ob, exp_work, exp_mode, exp_pending),
             )
-        self.assertEqual(total, 2 * 2 * 2 * 4 * 2 * 6 * 2 * 2)
+        self.assertEqual(total, 2 * 2 * 4 * 2 * 6 * 2 * 2)
 
     def test_curated_priority_cases(self) -> None:
         # 1. Machine failure beats waiting_user
         d_broken = derive_entry(
-            MachineFacts(ready=False, profiled=True, registered_repo_count=2),
+            MachineFacts(ready=False, registered_repo_count=2),
             RepoFacts.not_applicable(),
             "waiting_user",
             explicit_target=False,
         )
         self.assertEqual((d_broken.onboarding_state, d_broken.entry_mode, d_broken.pending_setup), ("machine_cold", "bootstrap_machine", ()))
 
-        # 2. waiting_user beats first-run cold machine and records bootstrap_machine in pending_setup
-        d_wait_cold = derive_entry(
-            MachineFacts(ready=True, profiled=False, registered_repo_count=0),
+        # 2. Ready machine with 0 repos and unregistered repo goes directly to onboard_repo (no host.yaml step)
+        d_cold_repo = derive_entry(
+            MachineFacts(ready=True, registered_repo_count=0),
             RepoFacts("unregistered", True, "acme/demo", "github", "github.com", "/tmp/demo", False, None, False),
-            "waiting_user",
+            "unknown",
             explicit_target=False,
         )
         self.assertEqual(
-            (d_wait_cold.onboarding_state, d_wait_cold.entry_mode, d_wait_cold.pending_setup),
-            ("machine_cold", "attend_work", ("bootstrap_machine",)),
+            (d_cold_repo.onboarding_state, d_cold_repo.entry_mode, d_cold_repo.pending_setup),
+            ("repo_unregistered", "onboard_repo", ()),
         )
 
         # 3. blocked beats onboard_repo and records onboard_repo in pending_setup
         d_blk_unreg = derive_entry(
-            MachineFacts(ready=True, profiled=True, registered_repo_count=1),
+            MachineFacts(ready=True, registered_repo_count=1),
             RepoFacts("unregistered", True, "acme/new", "github", "github.com", "/tmp/new", False, None, True),
             "blocked",
             explicit_target=False,
@@ -171,7 +165,7 @@ class TestOnboardingEntryModel(unittest.TestCase):
 
         # 4. Registered repo + idle -> fast_lane
         d_fast = derive_entry(
-            MachineFacts(ready=True, profiled=False, registered_repo_count=1),
+            MachineFacts(ready=True, registered_repo_count=1),
             RepoFacts("registered", True, "acme/demo", "github", "github.com", "/tmp/demo", True, "pytest", True),
             "idle",
             explicit_target=False,
@@ -262,15 +256,14 @@ class TestOnboardingEntryModel(unittest.TestCase):
             # Every next_steps cmd parses with loop.build_parser() and all human text is clean
             parser = loop_mod.build_parser()
             samples = [
-                (MachineFacts(False, False, 0), RepoFacts.not_applicable(), "unknown", None),
-                (MachineFacts(True, False, 0), RepoFacts.not_applicable(), "unknown", None),
-                (MachineFacts(True, True, 0), RepoFacts.not_applicable(), "unknown", None),
-                (MachineFacts(True, True, 1), RepoFacts("unregistered", True, "a/b", "github", "github.com", str(repo), False, None, False), "idle", None),
-                (MachineFacts(True, True, 1), RepoFacts("unregistered", True, "a/b", "github", "github.com", str(repo), True, "uv run pytest", True), "idle", None),
-                (MachineFacts(True, True, 1), RepoFacts("unbound", True, "a/b", "github", "github.com", str(repo), False, None, True), "idle", None),
-                (MachineFacts(True, False, 0, ("/tmp/old",)), RepoFacts("unregistered", True, "a/b", "github", "github.com", str(repo), False, None, False), "waiting_user", "a/b#1"),
-                (MachineFacts(True, True, 1), RepoFacts("registered", True, "a/b", "github", "github.com", str(repo), False, None, True), "running", "a/b#2"),
-                (MachineFacts(True, True, 1), RepoFacts("registered", True, "a/b", "github", "github.com", str(repo), False, None, True), "idle", None),
+                (MachineFacts(False, 0), RepoFacts.not_applicable(), "unknown", None),
+                (MachineFacts(True, 0), RepoFacts.not_applicable(), "unknown", None),
+                (MachineFacts(True, 1), RepoFacts("unregistered", True, "a/b", "github", "github.com", str(repo), False, None, False), "idle", None),
+                (MachineFacts(True, 1), RepoFacts("unregistered", True, "a/b", "github", "github.com", str(repo), True, "uv run pytest", True), "idle", None),
+                (MachineFacts(True, 1), RepoFacts("unbound", True, "a/b", "github", "github.com", str(repo), False, None, True), "idle", None),
+                (MachineFacts(True, 0, ("/tmp/old",)), RepoFacts("unregistered", True, "a/b", "github", "github.com", str(repo), False, None, False), "waiting_user", "a/b#1"),
+                (MachineFacts(True, 1), RepoFacts("registered", True, "a/b", "github", "github.com", str(repo), False, None, True), "running", "a/b#2"),
+                (MachineFacts(True, 1), RepoFacts("registered", True, "a/b", "github", "github.com", str(repo), False, None, True), "idle", None),
             ]
             for m, r, wk, iss in samples:
                 d = derive_entry(m, r, wk, explicit_target=False)
@@ -297,8 +290,8 @@ class TestOnboardingEntryModel(unittest.TestCase):
                     self.assertEqual(check_no_host_or_model_binding(txt), [])
                     self.assertIsNone(loop_help._INTERNAL_CODE_RE.search(txt))
 
-            for ok_flag, prof_flag in ((False, False), (True, False), (True, True)):
-                lines = machine_next_step_lines(ok_flag, prof_flag)
+            for ok_flag in (False, True):
+                lines = machine_next_step_lines(ok_flag)
                 self.assertEqual(len(lines), 1)
                 self.assertTrue(lines[0].startswith("下一步："))
                 self.assertEqual(check_no_host_or_model_binding(lines[0]), [])

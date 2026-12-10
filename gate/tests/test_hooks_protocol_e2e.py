@@ -152,12 +152,12 @@ class TestC1PayloadClassificationAndC8Scope(unittest.TestCase):
         wp_only = json.dumps({
             "hookEventName": "PreToolUse",
             "workspacePaths": [str(self.dirs["partner"])],
-            "toolCall": {"name": "run_command", "args": {"CommandLine": "loop doctor --write-host-yaml"}},
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "loop init --env-only --confirm"}},
         })
         rc_wp, out_wp, err_wp = self._invoke(["guard", "--protocol", "decision-json", "--stdin-json"], cwd=self.dirs["outside"], stdin_text=wp_only)
         self.assertEqual(rc_wp, 0)
         self.assertEqual(json.loads(out_wp)["decision"], "deny")
-        self.assertIn("未识别角色", err_wp)
+        self.assertIn("未识别", err_wp)
 
         # 3. top_cwd in stage + args.Cwd jumps outside -> keep stage role & BLOCK
         esc_payload = json.dumps({

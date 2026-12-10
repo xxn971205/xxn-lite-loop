@@ -83,8 +83,8 @@ _BASELINE_RULE_KEYWORDS: tuple[tuple[str, ...], ...] = (
     ("重新确认",),
 )
 
-_OFFLINE_READONLY_SUBCMDS: frozenset[str] = frozenset({"config", "doctor", "guard", "next", "status", "where"})
-_CHECKER_READONLY_SUBCMDS: frozenset[str] = frozenset({"next", "status", "guard", "where", "doctor"})
+_OFFLINE_READONLY_SUBCMDS: frozenset[str] = frozenset({"config", "doctor", "guard", "help", "next", "status", "where"})
+_CHECKER_READONLY_SUBCMDS: frozenset[str] = frozenset({"next", "status", "guard", "help", "where", "doctor"})
 
 
 def _extract_subcmd_argv(args: Sequence[str]) -> tuple[str, list[str], Path | None]:
@@ -525,7 +525,8 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     assert pd_data["plan_defaults"]["prod_verify"] is False, pd_data
 
     doc_data = json_payloads["doctor"]
-    assert doc_data["host_yaml_written"] is False, doc_data
+    assert doc_data["readonly"] is True, doc_data
+    assert "host_yaml_written" not in doc_data, doc_data
     assert _check_doctor_entry(doc_data, "loop_home_layout")["ok"] is True, doc_data
     assert _check_doctor_entry(doc_data, "preferences")["ok"] is True, doc_data
 
@@ -559,7 +560,6 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
         assert _snapshot_tree(h.outside_dir) == outside_before, f"{argv} mutated cwd!"
 
     # 3) Full end-to-end issue lifecycle (stages 1-6) using verbatim 5.7 `plan_defaults` under zero personal config
-    h.update_config(models={})
     assert not (h.loop_home / "preferences.yaml").exists()
     assert not (h.loop_home / "hints.md").exists()
     assert not (h.loop_home / ".loop-config.json").exists()
@@ -847,13 +847,13 @@ def scenario_req5_cfg_2_layout_naming_and_worktree_detection(h: Harness) -> None
 
 
 def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
-    """REQ5-CFG-3: 五档优先级与冲突记录、个人并发清零遗留上限、五条不可关闭底线硬拦截、坏 hints.md 容错与 guard 只读放行"""
+    """REQ5-CFG-3: 三层 YAML 优先级与冲突记录、残留旧 JSON 偏好键明确拒收、个人并发上下限、五条不可关闭底线硬拦截、坏 hints.md 容错与 guard 只读放行"""
     # ------------------------------------------------------------------
-    # Part A: 5-tier precedence via real offline CLI `loop config show --json`
+    # Part A: 3-tier YAML precedence via real offline CLI `loop config show --json`
     # ------------------------------------------------------------------
-    home5 = h.dir / "home-5tier"
+    home5 = h.dir / "home-3tier"
     home5.mkdir(parents=True, exist_ok=True)
-    repo5 = h.dir / "repo-5tier"
+    repo5 = h.dir / "repo-3tier"
     repo5.mkdir(parents=True, exist_ok=True)
 
     # Tier 1: Defaults only
@@ -867,30 +867,33 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
     assert p_t1.returncode == 0, p_t1
     d_t1 = json.loads(p_t1.stdout)
     assert d_t1["sources"]["defaults"]["applied"] is True, d_t1["sources"]
-    assert all(d_t1["sources"][k]["applied"] is False for k in ("legacy_auto_json", "personal_yaml", "repo_yaml", "explicit_config"))
+    assert all(d_t1["sources"][k]["applied"] is False for k in ("personal_yaml", "repo_yaml"))
+    assert "legacy_auto_json" not in d_t1["sources"]
     assert d_t1["effective"]["retro"] is True
     assert d_t1["effective"]["gates"]["进入阶段交付"] == "停"
     assert d_t1["effective"]["patrol"]["stale_minutes"] == 60
     assert d_t1["effective"]["concurrency"]["max_mainline_sessions"] is None
     assert d_t1["effective"]["models"]["stage"] is None
+    assert "partner" not in d_t1["effective"]["models"]
+    assert "patrol" in d_t1["effective"]["models"] and "scheduler" in d_t1["effective"]["models"]
     _assert_unclosable_baselines(d_t1["unclosable_baselines"], label="REQ5-CFG-3:tier1")
 
-    # Tier 2: Auto-discovered legacy `<loop_home>/.loop-config.json`
-    (home5 / ".loop-config.json").write_text(
-        json.dumps(
-            {
-                "owner": OWNER,
-                "repos": [REPO],
-                "retro": False,
-                "review_limit": 4,
-                "max_mainline_sessions": 1,
-                "models": {"stage": "legacy-stage", "fix": "legacy-fix"},
-                "patrol": {"stale_minutes": 45},
-                "gates": {"进入阶段交付": "自动"},
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
+    # Tier 2: Personal `<loop_home>/preferences.yaml` (including silent backward compat for `models.partner: null`)
+    (home5 / "preferences.yaml").write_text(
+        "retro: true\n"
+        "review_limit: 4\n"
+        "gates:\n"
+        "  进入阶段交付: 停\n"
+        "  进入环境验证: 自动\n"
+        "concurrency:\n"
+        "  max_mainline_sessions: 2\n"
+        "models:\n"
+        "  stage: personal-stage\n"
+        "  patrol: personal-patrol\n"
+        "  scheduler: personal-scheduler\n"
+        "  partner: null\n"
+        "patrol:\n"
+        "  stale_minutes: 35\n",
         encoding="utf-8",
     )
     p_t2 = _run_offline_cli(
@@ -902,47 +905,17 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
     )
     assert p_t2.returncode == 0, p_t2
     d_t2 = json.loads(p_t2.stdout)
-    assert d_t2["sources"]["legacy_auto_json"]["applied"] is True, d_t2["sources"]
-    assert d_t2["effective"]["retro"] is False
+    assert d_t2["sources"]["personal_yaml"]["applied"] is True, d_t2["sources"]
+    assert d_t2["effective"]["retro"] is True
     assert d_t2["effective"]["review_limit"] == 4
-    assert d_t2["effective"]["concurrency"]["max_mainline_sessions"] == 1
-    assert d_t2["effective"]["models"]["stage"] == "legacy-stage"
-    assert d_t2["effective"]["patrol"]["stale_minutes"] == 45
-    assert d_t2["effective"]["gates"]["进入阶段交付"] == "自动"
+    assert d_t2["effective"]["gates"]["进入阶段交付"] == "停"
+    assert d_t2["effective"]["concurrency"]["max_mainline_sessions"] == 2
+    assert d_t2["effective"]["models"]["stage"] == "personal-stage"
+    assert d_t2["effective"]["models"]["patrol"] == "personal-patrol"
+    assert d_t2["effective"]["models"]["scheduler"] == "personal-scheduler"
+    assert d_t2["effective"]["patrol"]["stale_minutes"] == 35
 
-    # Tier 3: Personal `<loop_home>/preferences.yaml` beats Tier 2
-    (home5 / "preferences.yaml").write_text(
-        "retro: true\n"
-        "gates:\n"
-        "  进入阶段交付: 停\n"
-        "  进入环境验证: 自动\n"
-        "concurrency:\n"
-        "  max_mainline_sessions: 2\n"
-        "models:\n"
-        "  stage: personal-stage\n"
-        "patrol:\n"
-        "  stale_minutes: 35\n",
-        encoding="utf-8",
-    )
-    p_t3 = _run_offline_cli(
-        ["config", "show", "--json"],
-        cwd=h.outside_dir,
-        loop_home=home5,
-        cli_worker=h.cli_worker,
-        step="REQ5-CFG-3:tier3",
-    )
-    assert p_t3.returncode == 0, p_t3
-    d_t3 = json.loads(p_t3.stdout)
-    assert d_t3["sources"]["personal_yaml"]["applied"] is True, d_t3["sources"]
-    assert d_t3["effective"]["retro"] is True
-    assert d_t3["effective"]["review_limit"] == 4
-    assert d_t3["effective"]["gates"]["进入阶段交付"] == "停"
-    assert d_t3["effective"]["concurrency"]["max_mainline_sessions"] == 2
-    assert d_t3["effective"]["models"]["stage"] == "personal-stage"
-    assert d_t3["effective"]["models"]["fix"] == "legacy-fix"
-    assert d_t3["effective"]["patrol"]["stale_minutes"] == 35
-
-    # Tier 4: Repo `<repo_dir>/.xxn-loop/preferences.yaml` beats Tier 3 & records conflicts
+    # Tier 3: Repo `<repo_dir>/.xxn-loop/preferences.yaml` beats personal & records conflicts
     repo5_pref = repo5 / ".xxn-loop" / "preferences.yaml"
     repo5_pref.parent.mkdir(parents=True, exist_ok=True)
     repo5_pref.write_text(
@@ -953,22 +926,22 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         "  stale_minutes: 25\n",
         encoding="utf-8",
     )
-    p_t4 = _run_offline_cli(
+    p_t3 = _run_offline_cli(
         ["config", "show", "--repo-dir", str(repo5), "--json"],
         cwd=h.outside_dir,
         loop_home=home5,
         cli_worker=h.cli_worker,
         watch_dirs=(repo5,),
-        step="REQ5-CFG-3:tier4",
+        step="REQ5-CFG-3:tier3",
     )
-    assert p_t4.returncode == 0, p_t4
-    d_t4 = json.loads(p_t4.stdout)
-    assert d_t4["sources"]["repo_yaml"]["applied"] is True, d_t4["sources"]
-    assert d_t4["effective"]["retro"] is False
-    assert d_t4["effective"]["gates"]["进入阶段交付"] == "自动"
-    assert d_t4["effective"]["gates"]["进入环境验证"] == "自动"
-    assert d_t4["effective"]["patrol"]["stale_minutes"] == 25
-    conflicts_by_key = {c["key"]: c for c in d_t4["conflicts"]}
+    assert p_t3.returncode == 0, p_t3
+    d_t3 = json.loads(p_t3.stdout)
+    assert d_t3["sources"]["repo_yaml"]["applied"] is True, d_t3["sources"]
+    assert d_t3["effective"]["retro"] is False
+    assert d_t3["effective"]["gates"]["进入阶段交付"] == "自动"
+    assert d_t3["effective"]["gates"]["进入环境验证"] == "自动"
+    assert d_t3["effective"]["patrol"]["stale_minutes"] == 25
+    conflicts_by_key = {c["key"]: c for c in d_t3["conflicts"]}
     assert set(conflicts_by_key) == {"gates.进入阶段交付", "patrol.stale_minutes", "retro"}, conflicts_by_key
     assert conflicts_by_key["gates.进入阶段交付"] == {
         "key": "gates.进入阶段交付",
@@ -978,43 +951,53 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
         "winner": "repo",
     }
 
-    # Tier 5: Explicit `--config` non-empty fields win, while empty `models: {}` does NOT wipe personal `models`
-    explicit_cfg = h.dir / "explicit-tier5.json"
-    explicit_cfg.write_text(
+    # Residual legacy JSON preference keys in `.loop-config.json` MUST be rejected (rc=1) by business commands,
+    # while `config check`, `doctor`, and `help` still run and clearly report the offending keys + `preferences.yaml`.
+    h.forge.save()
+    legacy_json_cfg = h.dir / "residual-legacy-prefs.json"
+    legacy_json_cfg.write_text(
         json.dumps(
             {
                 "owner": OWNER,
                 "repos": [REPO],
-                "retro": True,
-                "review_limit": 2,
-                "models": {},
-                "patrol": {"stale_minutes": 15},
+                "retro": False,
+                "models": {"stage": "legacy-stage"},
             },
             ensure_ascii=False,
             indent=2,
         ),
         encoding="utf-8",
     )
-    p_t5 = _run_offline_cli(
-        ["--config", str(explicit_cfg), "config", "show", "--repo-dir", str(repo5), "--json"],
+    p_leg_next = _run_offline_cli(
+        ["--store", str(h.store), "--config", str(legacy_json_cfg), "next", "--json"],
         cwd=h.outside_dir,
         loop_home=home5,
         cli_worker=h.cli_worker,
-        watch_dirs=(repo5,),
-        step="REQ5-CFG-3:tier5",
+        store_path=h.store,
+        forge=h.forge,
+        owner=OWNER,
+        step="REQ5-CFG-3:legacy-json-next-reject",
     )
-    assert p_t5.returncode == 0, p_t5
-    d_t5 = json.loads(p_t5.stdout)
-    assert d_t5["sources"]["explicit_config"]["applied"] is True, d_t5["sources"]
-    assert d_t5["sources"]["legacy_auto_json"]["applied"] is False, d_t5["sources"]
-    assert d_t5["effective"]["retro"] is True
-    assert d_t5["effective"]["review_limit"] == 2
-    assert d_t5["effective"]["patrol"]["stale_minutes"] == 15
-    assert d_t5["effective"]["models"]["stage"] == "personal-stage", d_t5["effective"]["models"]
-    assert d_t5["effective"]["gates"]["进入阶段交付"] == "自动"
+    assert p_leg_next.returncode == 1, p_leg_next
+    assert "models" in p_leg_next.stderr and "retro" in p_leg_next.stderr and "preferences.yaml" in p_leg_next.stderr, p_leg_next.stderr
+
+    p_leg_help = _run_offline_cli(
+        ["--store", str(h.store), "--config", str(legacy_json_cfg), "help", "--json"],
+        cwd=h.outside_dir,
+        loop_home=home5,
+        cli_worker=h.cli_worker,
+        store_path=h.store,
+        forge=h.forge,
+        owner=OWNER,
+        step="REQ5-CFG-3:legacy-json-help-report",
+    )
+    assert p_leg_help.returncode == 0, p_leg_help
+    d_leg_help = json.loads(p_leg_help.stdout)
+    assert d_leg_help["doctor_summary"]["ok"] is False and d_leg_help["config_summary"]["ok"] is False, d_leg_help
+    assert "models" in d_leg_help["config_summary"]["error"] and "preferences.yaml" in d_leg_help["config_summary"]["error"], d_leg_help
 
     # ------------------------------------------------------------------
-    # Part B: Personal `concurrency.max_mainline_sessions: null` clears legacy JSON `max_mainline_sessions: 1`
+    # Part B: Personal `concurrency.max_mainline_sessions: 1` blocks iss2, then `null` clears limit
     # ------------------------------------------------------------------
     iss1 = h.new_issue("REQ5-CFG-3-并发需求1", with_design_record=True)
     iss2 = h.new_issue("REQ5-CFG-3-并发需求2", with_design_record=True)
@@ -1036,27 +1019,23 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
     assert len(out_iss2_entry["actions"]) == 1 and out_iss2_entry["actions"][0]["type"] == "记确认（自动通过）", out_iss2_entry
     h.execute_action(out_iss2_entry["actions"][0])
 
-    legacy_home_cfg = h.loop_home / ".loop-config.json"
     personal_pref_path = h.loop_home / "preferences.yaml"
-    legacy_home_cfg.write_text(
-        json.dumps({"owner": OWNER, "repos": [REPO], "max_mainline_sessions": 1}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    personal_pref_path.write_text("concurrency:\n  max_mainline_sessions: 1\n", encoding="utf-8")
 
-    # Without personal YAML: legacy cap=1 blocks iss2 with `等名额` (audited by BOTH check_after_write & check_after_next)
+    # Personal YAML cap=1 blocks iss2 with `等名额` (audited by BOTH check_after_write & check_after_next)
     cap1_cfg = {"owner": OWNER, "repos": [REPO], "max_mainline_sessions": 1}
     p_cap1 = _run_offline_cli(
-        ["--store", str(h.store), "next", "--json"],
+        ["--store", str(h.store), "--config", str(h.config), "next", "--json"],
         cwd=h.loop_home,
         loop_home=h.loop_home,
         cli_worker=h.cli_worker,
         store_path=h.store,
         forge=h.forge,
         owner=OWNER,
-        step="REQ5-CFG-3:legacy-cap-1",
+        step="REQ5-CFG-3:personal-cap-1",
         config=cap1_cfg,
     )
-    assert p_cap1.returncode == 0, f"next under legacy cap=1 failed: {p_cap1.stderr}"
+    assert p_cap1.returncode == 0, f"next under personal cap=1 failed: {p_cap1.stderr}"
     out_cap1 = json.loads(p_cap1.stdout)
     if not _skip_indep_checker():
         h.forge.reload()
@@ -1066,24 +1045,24 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
             OWNER,
             None,
             out_cap1,
-            "REQ5-CFG-3:legacy-cap-1",
+            "REQ5-CFG-3:personal-cap-1",
             config=cap1_cfg,
         )
     assert not any(a["type"] == "开会话" and a["issue"] == iss2 for a in out_cap1["actions"]), out_cap1
     assert any(w.get("issue") == iss2 and w.get("why") == "等名额" for w in out_cap1["waiting"]), out_cap1
 
-    # Personal YAML sets `max_mainline_sessions: null` -> overrides legacy cap=1 -> iss2 immediately gets `开会话`!
+    # Personal YAML sets `max_mainline_sessions: null` -> unlimited -> iss2 immediately gets `开会话`!
     personal_pref_path.write_text("concurrency:\n  max_mainline_sessions: null\n", encoding="utf-8")
     cap_null_cfg = {"owner": OWNER, "repos": [REPO], "max_mainline_sessions": None}
     p_cap_null = _run_offline_cli(
-        ["--store", str(h.store), "next", "--json"],
+        ["--store", str(h.store), "--config", str(h.config), "next", "--json"],
         cwd=h.loop_home,
         loop_home=h.loop_home,
         cli_worker=h.cli_worker,
         store_path=h.store,
         forge=h.forge,
         owner=OWNER,
-        step="REQ5-CFG-3:personal-null-clears-legacy-cap",
+        step="REQ5-CFG-3:personal-null-cap",
         config=cap_null_cfg,
     )
     assert p_cap_null.returncode == 0, f"next under personal null cap failed: {p_cap_null.stderr}"
@@ -1096,14 +1075,13 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
             OWNER,
             None,
             out_cap_null,
-            "REQ5-CFG-3:personal-null-clears-legacy-cap",
+            "REQ5-CFG-3:personal-null-cap",
             config=cap_null_cfg,
         )
     assert any(a["type"] == "开会话" and a["issue"] == iss2 and a["unit"] == "3.1" for a in out_cap_null["actions"]), out_cap_null
     assert not any(w.get("issue") == iss2 and w.get("why") == "等名额" for w in out_cap_null["waiting"]), out_cap_null
 
-    # Clean up legacy/personal concurrency files before fail-closed checks
-    legacy_home_cfg.unlink()
+    # Clean up personal concurrency file before fail-closed checks
     personal_pref_path.unlink()
 
     # ------------------------------------------------------------------
@@ -1442,7 +1420,7 @@ REQ5_CONFIG_SCENARIOS = [
     ),
     (
         "REQ5-CFG-3",
-        "REQ5-CFG-3: 5.7 五档优先级分层、个人并发清零遗留上限、五条不可关闭底线、坏 hints 容错与 guard 只读放行",
+        "REQ5-CFG-3: 5.7 三层 YAML 优先级与冲突、残留旧 JSON 偏好键拒收、五条不可关闭底线、坏 hints 容错与 guard 只读放行",
         scenario_req5_cfg_3_five_tiers_baselines_and_hints,
     ),
     (

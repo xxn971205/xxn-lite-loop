@@ -20,12 +20,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from xxn_lite_loop import doctor as doctor_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_cli  # noqa: E402
 from xxn_lite_loop.commands_partner import cmd_design, cmd_sync  # noqa: E402
 from xxn_lite_loop.engine import evaluate_issue, fold_issue, running_session_stop_reason  # noqa: E402
 from xxn_lite_loop.forge import ForgeError  # noqa: E402
-from xxn_lite_loop.patrol import PatrolRuntimeStore, cmd_patrol, read_host_h7_status  # noqa: E402
+from xxn_lite_loop.patrol import PatrolRuntimeStore, cmd_patrol  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -264,24 +263,7 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         # Immediate 2nd run: 15m bell reminder is deduped via patrol-runtime.json!
         p2 = self._run_patrol([], config=partial_cfg)
         self.assertFalse(any(r["type"] == "bell_reminder" and r["to"] == "调度" for r in p2["reminders"]), p2)
-
-        # H7 tri-state without patrol ever calling run_doctor
-        self.assertIsNone(read_host_h7_status(self.home)["h7_supported"])
-        full_caps = [f"H{i}=true" for i in range(1, 10)]
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-            doctor_mod.run_doctor(cap_overrides=full_caps, write_host_yaml=True, cwd=str(self.home / "roles" / "搭档"))
-        st_true = read_host_h7_status(self.home)
-        self.assertTrue(st_true["h7_supported"], st_true)
-        self.assertFalse(st_true["degradation_c_active"])
-        self.assertEqual(st_true["subagent_check_mode"], "full_h7_history")
-
-        caps_no_h7 = [f"H{i}={'false' if i == 7 else 'true'}" for i in range(1, 10)]
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-            doctor_mod.run_doctor(cap_overrides=caps_no_h7, write_host_yaml=True, cwd=str(self.home / "roles" / "搭档"))
-        st_false = read_host_h7_status(self.home)
-        self.assertFalse(st_false["h7_supported"], st_false)
-        self.assertTrue(st_false["degradation_c_active"])
-        self.assertEqual(st_false["subagent_check_mode"], "degraded_c_no_h7")
+        self.assertNotIn("host_capabilities", p2)
 
         # Canonical digest ignores dynamic `at` timestamp
         d1 = canonical_ledger_view_digest(["b", "a"], {"kind": "ledger", "at": "2026-01-01T00:00:00Z"}, "body")

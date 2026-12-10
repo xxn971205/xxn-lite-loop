@@ -58,14 +58,7 @@ def _open_stage31(h: Harness, title: str, *, retro: bool = False) -> tuple[str, 
 
 
 def scenario_req5_patrol_1_dry_run_and_d1a_grace(h: Harness) -> None:
-    """REQ5-PATROL-1: --dry-run 锁前零写盘 + 只读 host.yaml(H7 降级 C) + D1=A 默认 120s 仅限 missing、exited 立即报失联"""
-    # 1) Write schema-valid host.yaml via `loop doctor --write-host-yaml` with H7=false (Degradation C)
-    cap_args: list[str] = []
-    for i in range(1, 10):
-        cap_args += ["--cap", f"H{i}={'false' if i == 7 else 'true'}"]
-    h.cli("doctor", *cap_args, "--write-host-yaml", cwd_role=ROLE_PARTNER)
-    host_yaml = h.loop_home / "host.yaml"
-    assert host_yaml.is_file(), "doctor should have written host.yaml"
+    """REQ5-PATROL-1: --dry-run 锁前零写盘 + D1=A 默认 120s 仅限 missing、exited 立即报失联"""
     iss_m, b_m = _open_stage31(h, "REQ5-PATROL-1-missing宽限期")
     iss_e, b_e = _open_stage31(h, "REQ5-PATROL-1-exited立即失联")
 
@@ -74,14 +67,10 @@ def scenario_req5_patrol_1_dry_run_and_d1a_grace(h: Harness) -> None:
     h.forge.delete_session(b_m["fq_key"])
     h.forge.set_session(b_e["fq_key"], state="exited", exit_reason="oom_killed")
 
-    # Remove explicit patrol_grace_seconds so unconfigured D1=A default (120s) takes effect
-    h.update_config(patrol_grace_seconds=None, patrol=None)
-
     # Clean locks/ & state/ under a fresh temporary XXN_LOOP_HOME to prove byte-level zero disk writes on --dry-run
     with tempfile.TemporaryDirectory() as clean_tmp:
         dry_home = Path(clean_tmp) / "dry-home"
         (dry_home / "roles" / "巡检").mkdir(parents=True)
-        (dry_home / "host.yaml").write_text(host_yaml.read_text(encoding="utf-8"), encoding="utf-8")
         # Copy write-log so reconciliation passes read-only without needing writes
         src_wl = h.loop_home / "write-log.jsonl"
         if src_wl.is_file():
@@ -102,8 +91,7 @@ def scenario_req5_patrol_1_dry_run_and_d1a_grace(h: Harness) -> None:
         dry_out = json.loads(proc_dry.stdout)
         assert dry_out["dry_run"] is True, dry_out
         assert dry_out["findings"] == [], dry_out
-        assert dry_out["host_capabilities"]["h7_supported"] is False, dry_out
-        assert dry_out["host_capabilities"]["degradation_c_active"] is True, dry_out
+        assert "host_capabilities" not in dry_out, dry_out
         # D1=A in dry-run: exited session WOULD record 失联 immediately; missing session is within 120s grace!
         would = dry_out["would_record"]
         assert any(w["issue"] == iss_e and w["finding"] == "失联" for w in would), would
@@ -113,7 +101,7 @@ def scenario_req5_patrol_1_dry_run_and_d1a_grace(h: Harness) -> None:
     p_live = h.patrol()
     assert any(f["issue"] == iss_e and f["finding"] == "失联" for f in p_live["findings"]), p_live
     assert not any(f["issue"] == iss_m and f["finding"] == "失联" for f in p_live["findings"]), p_live
-    assert p_live["host_capabilities"]["degradation_c_active"] is True, p_live
+    assert "host_capabilities" not in p_live, p_live
 
     # 3) --ignore-grace overrides missing 120s grace to 0s and immediately records 失联
     p_force = h.patrol(iss_m, ignore_grace=True)
@@ -382,7 +370,7 @@ def scenario_req5_patrol_4_reminders_and_global_stop_handoff(h: Harness) -> None
 
 
 REQ5_PATROL_SCENARIOS = [
-    ("REQ5-PATROL-1", "REQ5-PATROL-1: --dry-run 锁前零写盘、只读 H7 降级 C 与 D1=A 默认 120s 宽限期（仅 missing、exited 立即失联）", scenario_req5_patrol_1_dry_run_and_d1a_grace),
+    ("REQ5-PATROL-1", "REQ5-PATROL-1: --dry-run 锁前零写盘与 D1=A 默认 120s 宽限期（仅 missing、exited 立即失联）", scenario_req5_patrol_1_dry_run_and_d1a_grace),
     ("REQ5-PATROL-2", "REQ5-PATROL-2: Step 1B 轮数/静默筛查（含 activity_unavailable）与 Step 2 锁内复核及防重/防误杀水位", scenario_req5_patrol_2_step1b_suspects_and_step2_watermark),
     ("REQ5-PATROL-3A", "REQ5-PATROL-3A: 正常同步落摘要首巡检识私改、异常态视图写保护、滞后首轮刷新不中停与伪造 loop:已结束拦截", scenario_req5_patrol_3a_view_protection_tamper_lag_and_spoofed_ended),
     ("REQ5-PATROL-3", "REQ5-PATROL-3: D2=A 对账不符先停会话、停机回写失败不误记失联、不计失败及 void 沿原 -r1 接手", scenario_req5_patrol_3_d2a_stop_first_no_count_and_void_resume),

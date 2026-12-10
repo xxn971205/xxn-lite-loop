@@ -1,4 +1,4 @@
-"""5.7 Five-tier config resolution, conflict tracking, runtime hydration, plan auto-transcription, and `loop config`."""
+"""5.7 Layered YAML config resolution, conflict tracking, runtime hydration, plan auto-transcription, and `loop config`."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from .config_schema import (
     _norm_path,
     _unique_config_repos,
     discover_mapped_repo_dirs,
-    extract_legacy_json_preferences,
     load_preferences_file,
+    reject_legacy_json_preferences,
     validate_loop_home_layout,
 )
 from .design_validate import ValidationError, check_no_host_call_table
@@ -272,22 +272,14 @@ def resolve_layered_config(
     *,
     loop_home: str | Path | None = None,
     repo_dir: str | Path | None = None,
-    legacy_auto_config: Mapping[str, Any] | None = None,
-    legacy_auto_path: str | Path | None = None,
-    discover_legacy_home_json: bool = True,
-    explicit_config: Mapping[str, Any] | None = None,
-    explicit_config_path: str | Path | None = None,
-    cli_overrides: Mapping[str, Any] | None = None,
     include_hints: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> LayeredConfigResult:
-    """Resolve 5.7 preferences across 5 priority tiers (low -> high):
+    """Resolve 5.7 preferences across YAML layers (low -> high):
 
     1. Built-in 5.7 defaults
-    2. Auto-discovered legacy `.loop-config.json` (only when no explicit `--config` / `LOOP_CONFIG`)
-    3. Personal `<loop_home>/preferences.yaml`
-    4. Repo `<repo_dir>/.xxn-loop/preferences.yaml` (beats personal; conflicts recorded)
-    5. Explicit `--config` / `LOOP_CONFIG` non-empty preference fields and CLI overrides
+    2. Personal `<loop_home>/preferences.yaml`
+    3. Repo `<repo_dir>/.xxn-loop/preferences.yaml` (beats personal; conflicts recorded)
     """
     resolved_home = str(loop_home) if loop_home is not None else active_loop_home(env=env)
     home_path = _local_home_path(resolved_home)
@@ -311,50 +303,13 @@ def resolve_layered_config(
     }
 
     has_explicit_grace = False
-    is_explicit_mode = explicit_config is not None or explicit_config_path is not None
-
     sources: dict[str, dict[str, Any]] = {
         "defaults": {"path": None, "exists": True, "applied": True},
-        "legacy_auto_json": {"path": None, "exists": False, "applied": False},
         "personal_yaml": {"path": None, "exists": False, "applied": False},
         "repo_yaml": {"path": None, "exists": False, "applied": False},
-        "explicit_config": {"path": None, "exists": False, "applied": False},
     }
 
-    # Tier 2: Auto-discovered legacy `.loop-config.json` (never active when explicit `--config` is passed)
-    if not is_explicit_mode:
-        legacy_dict: Mapping[str, Any] | None = None
-        legacy_src_path: Path | None = Path(legacy_auto_path) if legacy_auto_path is not None else None
-        if legacy_auto_config is not None:
-            legacy_dict = legacy_auto_config
-            sources["legacy_auto_json"] = {
-                "path": str(legacy_src_path) if legacy_src_path is not None else None,
-                "exists": True,
-                "applied": True,
-            }
-        elif legacy_src_path is not None:
-            exists = legacy_src_path.is_file()
-            sources["legacy_auto_json"] = {"path": str(legacy_src_path), "exists": exists, "applied": exists}
-            if exists:
-                legacy_dict = _load_json_dict(legacy_src_path)
-        elif discover_legacy_home_json and home_path is not None:
-            cand = home_path / ".loop-config.json"
-            exists = cand.is_file()
-            sources["legacy_auto_json"] = {"path": str(cand), "exists": exists, "applied": exists}
-            if exists:
-                legacy_dict = _load_json_dict(cand)
-                legacy_src_path = cand
-
-        if legacy_dict is not None:
-            patch2, grace2 = extract_legacy_json_preferences(
-                legacy_dict,
-                explicit=False,
-                source_label=str(legacy_src_path) if legacy_src_path is not None else ".loop-config.json",
-            )
-            _apply_patch(state, patch2)
-            has_explicit_grace = has_explicit_grace or grace2
-
-    # Tier 3: Personal `<loop_home>/preferences.yaml`
+    # Tier 2: Personal `<loop_home>/preferences.yaml`
     personal_declared: dict[str, Any] = {}
     has_personal = False
     if home_path is not None:
@@ -362,13 +317,13 @@ def resolve_layered_config(
         has_personal = personal_path.is_file()
         sources["personal_yaml"] = {"path": str(personal_path), "exists": has_personal, "applied": has_personal}
         if has_personal:
-            patch3 = load_preferences_file(personal_path, scope="personal")
-            personal_declared = _flatten_patch(patch3)
-            _apply_patch(state, patch3)
-            if "patrol" in patch3 and "grace_seconds" in patch3["patrol"]:
+            patch_personal = load_preferences_file(personal_path, scope="personal")
+            personal_declared = _flatten_patch(patch_personal)
+            _apply_patch(state, patch_personal)
+            if "patrol" in patch_personal and "grace_seconds" in patch_personal["patrol"]:
                 has_explicit_grace = True
 
-    # Tier 4: Repo `<repo_dir>/.xxn-loop/preferences.yaml` (repo beats personal)
+    # Tier 3: Repo `<repo_dir>/.xxn-loop/preferences.yaml` (repo beats personal)
     repo_declared: dict[str, Any] = {}
     has_repo = False
     if resolved_repo_dir is not None:
@@ -376,42 +331,11 @@ def resolve_layered_config(
         has_repo = repo_path.is_file()
         sources["repo_yaml"] = {"path": str(repo_path), "exists": has_repo, "applied": has_repo}
         if has_repo:
-            patch4 = load_preferences_file(repo_path, scope="repo")
-            repo_declared = _flatten_patch(patch4)
-            _apply_patch(state, patch4)
-            if "patrol" in patch4 and "grace_seconds" in patch4["patrol"]:
+            patch_repo = load_preferences_file(repo_path, scope="repo")
+            repo_declared = _flatten_patch(patch_repo)
+            _apply_patch(state, patch_repo)
+            if "patrol" in patch_repo and "grace_seconds" in patch_repo["patrol"]:
                 has_explicit_grace = True
-
-    # Tier 5: Explicit `--config` / `LOOP_CONFIG` non-empty preference fields + CLI overrides
-    if is_explicit_mode:
-        exp_path = Path(explicit_config_path) if explicit_config_path is not None else None
-        exp_dict: Mapping[str, Any] | None = explicit_config
-        if exp_dict is None and exp_path is not None:
-            if not exp_path.is_file():
-                raise FileNotFoundError(f"config file not found: {exp_path}")
-            exp_dict = _load_json_dict(exp_path)
-        sources["explicit_config"] = {
-            "path": str(exp_path) if exp_path is not None else None,
-            "exists": exp_dict is not None,
-            "applied": exp_dict is not None,
-        }
-        if exp_dict is not None:
-            patch5, grace5 = extract_legacy_json_preferences(
-                exp_dict,
-                explicit=True,
-                source_label=str(exp_path) if exp_path is not None else "--config",
-            )
-            _apply_patch(state, patch5)
-            has_explicit_grace = has_explicit_grace or grace5
-
-    if cli_overrides:
-        patch_cli, grace_cli = extract_legacy_json_preferences(
-            cli_overrides,
-            explicit=True,
-            source_label="CLI",
-        )
-        _apply_patch(state, patch_cli)
-        has_explicit_grace = has_explicit_grace or grace_cli
 
     effective = EffectivePreferences(
         confirm=dict(state["confirm"]),
@@ -471,27 +395,6 @@ def resolve_layered_config(
     )
 
 
-def _extract_json_paths_from_sources(
-    cfg_sources: Mapping[str, Any] | None,
-) -> tuple[Path | None, Path | None]:
-    explicit_path: Path | None = None
-    legacy_path: Path | None = None
-    if cfg_sources is None:
-        return None, None
-    exp_src = cfg_sources.get("explicit_config")
-    if isinstance(exp_src, Mapping) and exp_src.get("applied") and exp_src.get("path"):
-        cand = Path(str(exp_src["path"]))
-        if cand.is_file():
-            explicit_path = cand
-    else:
-        leg_src = cfg_sources.get("legacy_auto_json")
-        if isinstance(leg_src, Mapping) and leg_src.get("applied") and leg_src.get("path"):
-            cand = Path(str(leg_src["path"]))
-            if cand.is_file():
-                legacy_path = cand
-    return explicit_path, legacy_path
-
-
 def hydrate_runtime_config(
     config: dict[str, Any],
     *,
@@ -503,22 +406,19 @@ def hydrate_runtime_config(
     cwd: str | Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> LayeredConfigResult:
-    """Resolve 5-tier preferences and hydrate runtime `config` dict in place for `build_cli_runtime()`."""
+    """Validate infrastructure-only `.loop-config.json` and hydrate runtime `config` dict in place from YAML layers."""
+    del config_explicit
+    source_label = str(config_path) if config_path is not None else ".loop-config.json"
+    reject_legacy_json_preferences(config, source_label=source_label)
+
     resolved_home = active_loop_home(env=env)
     resolved_repo = resolve_repo_dir_for_issue(
         config, issue_ref, target_repo=target_repo, explicit_repo_dir=repo_dir,
         cwd=cwd, loop_home=resolved_home, discover_from_cwd=True,
     )
-    if config_explicit:
-        result = resolve_layered_config(
-            loop_home=resolved_home, repo_dir=resolved_repo,
-            explicit_config=config, explicit_config_path=config_path, include_hints=False, env=env,
-        )
-    else:
-        result = resolve_layered_config(
-            loop_home=resolved_home, repo_dir=resolved_repo, legacy_auto_config=config,
-            legacy_auto_path=config_path, discover_legacy_home_json=False, include_hints=False, env=env,
-        )
+    result = resolve_layered_config(
+        loop_home=resolved_home, repo_dir=resolved_repo, include_hints=False, env=env,
+    )
 
     eff = result.effective
     non_empty_models = {k: v for k, v in eff.models.items() if v is not None}
@@ -568,20 +468,8 @@ def resolve_patrol_grace_seconds_for_issue(
         fallback = int(raw_grace) if isinstance(raw_grace, int) and not isinstance(raw_grace, bool) else 120
     resolved_home = str(loop_home) if loop_home is not None else active_loop_home(env=env)
     resolved_repo = resolve_repo_dir_for_issue(config, issue_ref, loop_home=resolved_home, discover_from_cwd=False)
-    cfg_sources = config.get("config_sources") if isinstance(config.get("config_sources"), Mapping) else None
-    if cfg_sources is None:
-        if resolved_repo is None or not (resolved_repo / ".xxn-loop" / "preferences.yaml").is_file():
-            return fallback
-        layered = resolve_layered_config(
-            loop_home=resolved_home, repo_dir=resolved_repo, legacy_auto_config=config,
-            discover_legacy_home_json=False, include_hints=False, env=env,
-        )
-        return layered.explicit_patrol_grace_seconds if layered.explicit_patrol_grace_seconds is not None else fallback
-
-    explicit_path, legacy_path = _extract_json_paths_from_sources(cfg_sources)
     layered = resolve_layered_config(
-        loop_home=resolved_home, repo_dir=resolved_repo, legacy_auto_path=legacy_path,
-        discover_legacy_home_json=False, explicit_config_path=explicit_path, include_hints=False, env=env,
+        loop_home=resolved_home, repo_dir=resolved_repo, include_hints=False, env=env,
     )
     return layered.explicit_patrol_grace_seconds if layered.explicit_patrol_grace_seconds is not None else fallback
 
@@ -677,15 +565,9 @@ def maybe_apply_plan_preferences(
         discover_from_cwd=False,
     )
 
-    cfg_sources = config.get("config_sources") if isinstance(config.get("config_sources"), Mapping) else None
-    explicit_path, legacy_path = _extract_json_paths_from_sources(cfg_sources)
-
     layered = resolve_layered_config(
         loop_home=resolved_home,
         repo_dir=resolved_repo,
-        legacy_auto_path=legacy_path,
-        discover_legacy_home_json=(cfg_sources is None and explicit_path is None and legacy_path is None),
-        explicit_config_path=explicit_path,
         include_hints=False,
         env=env,
     )
@@ -709,11 +591,9 @@ def maybe_apply_plan_preferences(
 
 def _format_sources_lines(sources: Mapping[str, Mapping[str, Any]]) -> list[str]:
     labels = (
-        ("defaults", "1. 内置 5.7 默认基线"),
-        ("legacy_auto_json", "2. 遗留自动配置 (.loop-config.json)"),
-        ("personal_yaml", "3. 个人偏好 (preferences.yaml)"),
-        ("repo_yaml", "4. 工程偏好 (.xxn-loop/preferences.yaml)"),
-        ("explicit_config", "5. 显式配置 (--config / LOOP_CONFIG)"),
+        ("defaults", "1. 内置默认基线"),
+        ("personal_yaml", "2. 个人偏好 (preferences.yaml)"),
+        ("repo_yaml", "3. 工程偏好 (.xxn-loop/preferences.yaml)"),
     )
     lines = ["配置来源（低 -> 高）："]
     for key, title in labels:
@@ -839,6 +719,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                 if active_json_path.is_file():
                     try:
                         active_json_data = _load_json_dict(active_json_path)
+                        reject_legacy_json_preferences(active_json_data, source_label=str(active_json_path))
                     except (ValidationError, ValueError, OSError) as exc:
                         _append_unique(config_errors, str(exc))
                 else:
@@ -854,15 +735,11 @@ def cmd_config(args: argparse.Namespace) -> int:
                 check_targets = [(rn, rp) for rn, rp in merged] if merged else [(None, None)]
                 resolved_repo = cwd_repo if cwd_repo is not None else (mapped_repos[0][1] if len(mapped_repos) == 1 else None)
 
-            eff_explicit_path = explicit_cfg_path if (config_explicit and active_json_data is not None) else None
-            eff_discover_home = (not config_explicit) and (active_json_data is not None)
             for rname, rpath in check_targets:
                 try:
                     res = resolve_layered_config(
                         loop_home=resolved_home,
                         repo_dir=rpath,
-                        discover_legacy_home_json=eff_discover_home,
-                        explicit_config_path=eff_explicit_path,
                         include_hints=True,
                     )
                     if layered is None:
@@ -883,14 +760,6 @@ def cmd_config(args: argparse.Namespace) -> int:
                     _, h_errs = _load_hints_safely(repo_dir=rpath, loop_home=home_path)
                     for he in h_errs:
                         _append_unique(hints_errors, he)
-
-            if active_json_data is not None and config_errors:
-                try:
-                    extract_legacy_json_preferences(
-                        active_json_data, explicit=config_explicit, source_label=str(active_json_path)
-                    )
-                except ValidationError as exc:
-                    _append_unique(config_errors, str(exc))
 
         ok = not (layout_errors or config_errors or hints_errors)
         if config_errors:
@@ -916,7 +785,11 @@ def cmd_config(args: argparse.Namespace) -> int:
     resolved_home = active_loop_home()
     home_path = _local_home_path(resolved_home)
     config_explicit, explicit_cfg_path, active_json_path = _resolve_cli_json_paths(args, home_path)
+    if config_explicit and (explicit_cfg_path is None or not explicit_cfg_path.is_file()):
+        raise FileNotFoundError(f"config file not found: {explicit_cfg_path}")
     active_json_data = _load_json_dict(active_json_path) if (active_json_path is not None and active_json_path.is_file()) else None
+    if active_json_data is not None and active_json_path is not None:
+        reject_legacy_json_preferences(active_json_data, source_label=str(active_json_path))
     if isinstance(explicit_repo_arg, str) and explicit_repo_arg.strip():
         resolved_repo = Path(explicit_repo_arg.strip())
     else:
@@ -926,7 +799,6 @@ def cmd_config(args: argparse.Namespace) -> int:
     layered = resolve_layered_config(
         loop_home=resolved_home,
         repo_dir=resolved_repo,
-        explicit_config_path=explicit_cfg_path,
         include_hints=(action == "show"),
     )
 

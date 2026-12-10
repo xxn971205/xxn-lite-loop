@@ -24,8 +24,9 @@ from gate.tests.hooks_e2e_helpers import (  # noqa: E402
     run_posix_hook,
     setup_workspace_dirs,
 )
-from xxn_lite_loop.doctor import _default_tool_probe, check_write_host_yaml_permission  # noqa: E402
+from xxn_lite_loop.doctor import _default_tool_probe  # noqa: E402
 from xxn_lite_loop.guard import resolve_guard_scope  # noqa: E402
+from xxn_lite_loop.init_wizard import _check_init_write_permission  # noqa: E402
 from xxn_lite_loop.paths import active_loop_home  # noqa: E402
 from xxn_lite_loop.schema import ValidationError  # noqa: E402
 from xxn_lite_loop.write_ops import _require_workdir_ctx  # noqa: E402
@@ -99,13 +100,13 @@ class TestDefect1EmptyLoopHomeWithExplicitSessionRoot(unittest.TestCase):
             self.assertEqual(res_stdin.returncode, 2, res_stdin.stderr)
 
             with self.assertRaisesRegex(ValidationError, "XXN_LOOP_HOME"):
-                check_write_host_yaml_permission(
+                _check_init_write_permission(
                     cwd=str(outside_dir),
                     env={"XXN_LOOP_HOME": "", "XXN_LOOP_SESSION_ROOT": str(stage_dir)},
                 )
-            res_doc = _run_loop_cli(["doctor", "--write-host-yaml"], cwd=outside_dir, env=env_full)
-            self.assertEqual(res_doc.returncode, 1, res_doc.stderr)
-            self.assertFalse((fake_home / ".xxn-loop" / "host.yaml").exists())
+            res_init = _run_loop_cli(["init", "--env-only", "--confirm"], cwd=outside_dir, env=env_full)
+            self.assertEqual(res_init.returncode, 1, res_init.stderr)
+            self.assertFalse((fake_home / ".xxn-loop" / ".loop-config.json").exists())
 
             default_partner = fake_home / ".xxn-loop" / "roles" / "搭档"
             default_partner.mkdir(parents=True)

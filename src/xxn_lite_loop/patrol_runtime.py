@@ -1,4 +1,4 @@
-"""Patrol runtime helpers: read-only H7 capability status, locked patrol-runtime.json store,
+"""Patrol runtime helpers: locked patrol-runtime.json store,
 canonical view-sync lag/tamper evaluation, and 15m/24h reminders + global stop-patrol handoff."""
 
 from __future__ import annotations
@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .doctor import load_host_profile
 from .engine import (
     FoldedIssue,
     _is_retro_ended,
@@ -20,7 +19,7 @@ from .engine import (
 from .engine.state import _extract_comment_human_body
 from .forge import ForgeError
 from .pr_hydration import hydrate_issue_prs
-from .schema import ValidationError, parse_comment_record
+from .schema import parse_comment_record
 from .patrol_store import (
     PATROL_RUNTIME_FILENAME,
     PatrolRuntimeStore,
@@ -43,7 +42,6 @@ __all__ = [
     "_is_ended_label_legitimate",
     "_parse_iso_dt",
     "_patrol_thresholds",
-    "read_host_h7_status",
 ]
 
 _MANAGEMENT_ROLE_TOKENS = frozenset({"搭档", "调度", "巡检", "partner", "scheduler", "patrol"})
@@ -87,46 +85,6 @@ def _patrol_thresholds(config: Mapping[str, Any]) -> dict[str, int]:
         "stale_minutes": _int_or("stale_minutes", 60, min_val=1),
         "bell_reminder_minutes": _int_or("bell_reminder_minutes", 15, min_val=1),
         "user_wait_reminder_hours": _int_or("user_wait_reminder_hours", 24, min_val=1),
-    }
-
-
-def read_host_h7_status(loop_home: str | Path | None = None) -> dict[str, Any]:
-    """Read-only H7 capability probe from `<loop_home>/host.yaml` (NEVER runs `run_doctor()` or writes disk)."""
-    try:
-        profile = load_host_profile(loop_home=loop_home)
-    except ValidationError as exc:
-        return {
-            "host_profile_present": True,
-            "host_profile_error": str(exc),
-            "h7_supported": None,
-            "h7_source": "invalid",
-            "degradation_c_active": False,
-            "subagent_check_mode": "unverified",
-        }
-    if not isinstance(profile, Mapping):
-        return {
-            "host_profile_present": False,
-            "h7_supported": None,
-            "h7_source": "unknown",
-            "degradation_c_active": False,
-            "subagent_check_mode": "unverified",
-        }
-    caps = profile.get("capabilities") if isinstance(profile.get("capabilities"), Mapping) else {}
-    h7 = caps.get("H7") if isinstance(caps.get("H7"), Mapping) else {}
-    sup = h7.get("supported")
-    if sup is True:
-        mode = "full_h7_history"
-    elif sup is False:
-        mode = "degraded_c_no_h7"
-    else:
-        sup = None
-        mode = "unverified"
-    return {
-        "host_profile_present": True,
-        "h7_supported": sup,
-        "h7_source": str(h7.get("source") or "unknown"),
-        "degradation_c_active": sup is False,
-        "subagent_check_mode": mode,
     }
 
 

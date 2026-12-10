@@ -30,9 +30,12 @@ __all__ = [
     "CONCURRENCY_FIELDS",
     "DEFAULT_CONFIRM",
     "DEFAULT_GATES",
+    "DEPRECATED_MODEL_ROLES",
     "EffectivePreferences",
     "FOLLOW_FIELDS",
     "FollowPreferences",
+    "LEGACY_JSON_PREFERENCE_KEYS",
+    "LegacyJsonPreferenceError",
     "MODEL_ROLE_KEYS",
     "PATROL_FIELDS",
     "PERSONAL_TOP_LEVEL_KEYS",
@@ -42,9 +45,10 @@ __all__ = [
     "VALID_MODEL_ROLES",
     "ConcurrencyPreferences",
     "discover_mapped_repo_dirs",
-    "extract_legacy_json_preferences",
+    "find_legacy_json_preference_keys",
     "load_preferences_file",
     "parse_preferences_yaml",
+    "reject_legacy_json_preferences",
     "validate_asset_rel_paths",
     "validate_loop_home_layout",
     "validate_preferences_for_doctor",
@@ -59,10 +63,26 @@ MODEL_ROLE_KEYS: tuple[str, ...] = (
     "follow",
     "retro",
     "patrol",
-    "partner",
     "scheduler",
 )
 VALID_MODEL_ROLES: frozenset[str] = frozenset(MODEL_ROLE_KEYS)
+DEPRECATED_MODEL_ROLES: frozenset[str] = frozenset({"partner"})
+LEGACY_JSON_PREFERENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "confirm",
+        "gates",
+        "retro",
+        "prod_verify",
+        "review_limit",
+        "max_mainline_sessions",
+        "max_follow_sessions",
+        "concurrency",
+        "models",
+        "patrol_grace_seconds",
+        "patrol",
+        "follow",
+    }
+)
 
 DEFAULT_CONFIRM: dict[str, str] = {
     "承接": "开",
@@ -228,23 +248,51 @@ class EffectivePreferences:
         }
 
 
-def _is_empty_explicit_value(val: Any) -> bool:
-    """Return True if an explicit `--config` preference value is empty/unset.
+def _is_empty_legacy_json_value(val: Any) -> bool:
+    """Return True if a legacy JSON preference value is unset (`None`, blank string, `{}`, `[]`).
 
-    Note: `0` and `False` are valid non-empty explicit values and return `False`.
+    `0` and `False` are non-empty values and return `False`.
     """
     if val is None:
         return True
     if isinstance(val, str):
         return not val.strip()
-    if isinstance(val, (dict, list, tuple)):
+    if isinstance(val, (Mapping, list, tuple)):
         return len(val) == 0
     return False
 
 
-def _is_empty_scalar_value(val: Any) -> bool:
-    """Return True if an explicit scalar preference field is unset (`None` or blank string)."""
-    return val is None or (isinstance(val, str) and not val.strip())
+def find_legacy_json_preference_keys(raw_config: Mapping[str, Any]) -> list[str]:
+    """Return sorted non-empty legacy preference keys still present in `.loop-config.json`."""
+    if not isinstance(raw_config, Mapping):
+        return []
+    return sorted(
+        k
+        for k in LEGACY_JSON_PREFERENCE_KEYS
+        if k in raw_config and not _is_empty_legacy_json_value(raw_config[k])
+    )
+
+
+class LegacyJsonPreferenceError(ValidationError):
+    """Raised when `.loop-config.json` still contains removed non-empty preference keys."""
+
+
+def reject_legacy_json_preferences(
+    raw_config: Mapping[str, Any],
+    *,
+    source_label: str = ".loop-config.json",
+) -> None:
+    """Fail closed when `.loop-config.json` still contains non-empty preference keys."""
+    if not isinstance(raw_config, Mapping):
+        raise ValidationError(f"{source_label} 根节点必须为对象")
+    bad_keys = find_legacy_json_preference_keys(raw_config)
+    if bad_keys:
+        joined = ", ".join(bad_keys)
+        raise LegacyJsonPreferenceError(
+            f"{source_label} 包含已移除的旧 JSON 偏好键：{joined}；"
+            ".loop-config.json 仅保留基础设施字段，请将偏好配置迁往 "
+            "~/.xxn-loop/preferences.yaml（个人）或 <repo>/.xxn-loop/preferences.yaml（工程）"
+        )
 
 
 def _require_str_mapping(raw: Any, *, field_desc: str) -> dict[str, Any]:
@@ -299,7 +347,7 @@ def validate_work_hours(val: Any, *, field_path: str = "follow.work_hours") -> s
     return val
 
 
-def _validate_confirm_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, str]:
+def _validate_confirm_map(raw: Any, *, source_label: str) -> dict[str, str]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 confirm")
     unknown = set(mapping.keys()) - VALID_CONFIRM_NODES
     if unknown:
@@ -308,8 +356,6 @@ def _validate_confirm_map(raw: Any, *, source_label: str, skip_empty: bool = Fal
         )
     out: dict[str, str] = {}
     for k, v in mapping.items():
-        if skip_empty and _is_empty_scalar_value(v):
-            continue
         if not isinstance(v, str) or v not in VALID_CONFIRM_SWITCH_VALUES:
             raise ValidationError(f"{source_label} 中的 confirm.{k}={v!r} 非法，仅允许 '开' 或 '关'")
         if k == "合并主分支" and v == "关":
@@ -320,67 +366,62 @@ def _validate_confirm_map(raw: Any, *, source_label: str, skip_empty: bool = Fal
     return out
 
 
-def _validate_gates_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, str]:
+def _validate_gates_map(raw: Any, *, source_label: str) -> dict[str, str]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 gates")
     unknown = set(mapping.keys()) - VALID_GATES
     if unknown:
         raise ValidationError(f"{source_label} 中的 gates 包含未知卡点：{sorted(unknown)}")
     out: dict[str, str] = {}
     for k, v in mapping.items():
-        if skip_empty and _is_empty_scalar_value(v):
-            continue
         if not isinstance(v, str) or v not in VALID_GATE_VALUES:
             raise ValidationError(f"{source_label} 中的 gates.{k}={v!r} 非法，仅允许 '停' 或 '自动'")
         out[k] = v
     return out
 
 
-def _validate_concurrency_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, int | None]:
+def _validate_concurrency_map(raw: Any, *, source_label: str) -> dict[str, int | None]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 concurrency")
     unknown = set(mapping.keys()) - CONCURRENCY_FIELDS
     if unknown:
         raise ValidationError(f"{source_label} 中的 concurrency 包含未知字段：{sorted(unknown)}")
     out: dict[str, int | None] = {}
     for k, v in mapping.items():
-        if skip_empty and _is_empty_scalar_value(v):
-            continue
         out[k] = _require_optional_pos_int(v, f"{source_label}:concurrency.{k}")
     return out
 
 
-def _validate_models_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, str | None]:
+def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, str | None]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 models")
-    unknown = set(mapping.keys()) - VALID_MODEL_ROLES
+    unknown = set(mapping.keys()) - VALID_MODEL_ROLES - DEPRECATED_MODEL_ROLES
     if unknown:
         raise ValidationError(
             f"{source_label} 中的 models 包含未知角色键：{sorted(unknown)}（允许值：{list(MODEL_ROLE_KEYS)}）"
         )
     out: dict[str, str | None] = {}
     for k, v in mapping.items():
+        if k in DEPRECATED_MODEL_ROLES:
+            if v is None or (isinstance(v, str) and not v.strip()):
+                continue
+            raise ValidationError(
+                f"{source_label} 中的 models.{k} 已废弃（搭档会话由用户自行打开，请移除该项）"
+            )
         if v is None:
-            if not skip_empty:
-                out[k] = None
+            out[k] = None
             continue
         if not isinstance(v, str):
             raise ValidationError(f"{source_label} 中的 models.{k}={v!r} 非法：必须为字符串或 null")
         stripped = v.strip()
-        if not stripped:
-            if not skip_empty:
-                out[k] = None
-            continue
-        out[k] = stripped
+        out[k] = stripped or None
     return out
 
 
-def _validate_patrol_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, int]:
+def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 patrol")
     unknown = set(mapping.keys()) - PATROL_FIELDS
     if unknown:
         raise ValidationError(f"{source_label} 中的 patrol 包含未知字段：{sorted(unknown)}")
     out: dict[str, int] = {}
     for k, v in mapping.items():
-        if skip_empty and _is_empty_scalar_value(v):
-            continue
         fpath = f"{source_label}:patrol.{k}"
         if k == "grace_seconds":
             out[k] = _require_int(v, fpath, min_value=0)
@@ -391,17 +432,13 @@ def _validate_patrol_map(raw: Any, *, source_label: str, skip_empty: bool = Fals
     return out
 
 
-def _validate_follow_map(raw: Any, *, source_label: str, skip_empty: bool = False) -> dict[str, Any]:
+def _validate_follow_map(raw: Any, *, source_label: str) -> dict[str, Any]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 follow")
     unknown = set(mapping.keys()) - FOLLOW_FIELDS
     if unknown:
         raise ValidationError(f"{source_label} 中的 follow 包含未知字段：{sorted(unknown)}")
     out: dict[str, Any] = {}
     for k, v in mapping.items():
-        if skip_empty and (
-            _is_empty_explicit_value(v) if k == "readonly_probe_hints" else _is_empty_scalar_value(v)
-        ):
-            continue
         fpath = f"{source_label}:follow.{k}"
         if k == "poll_interval_minutes":
             out[k] = _require_int(v, fpath, min_value=1)
@@ -496,117 +533,6 @@ def load_preferences_file(
     except (OSError, UnicodeDecodeError) as exc:
         raise ValidationError(f"无法读取配置文件 {file_path}: {exc}") from exc
     return parse_preferences_yaml(raw_text, scope=scope, source_label=str(file_path))
-
-
-def extract_legacy_json_preferences(
-    raw_config: Mapping[str, Any],
-    *,
-    explicit: bool = False,
-    source_label: str = ".loop-config.json",
-) -> tuple[dict[str, Any], bool]:
-    """Extract and validate known preference fields from legacy/explicit `.loop-config.json`.
-
-    Infrastructure keys (`owner`, `repos`, `repos_config`, `forge`, `host`, `scheme`, `repo_dirs`, etc.)
-    are ignored without raising unknown-key errors. Invalid values on declared preference fields still
-    fail closed with `ValidationError`.
-
-    When `explicit=True`, empty/unset values (`None`, blank strings, `{}`, `[]`) are skipped so they
-    do not clobber personal/repo `preferences.yaml`; `0` and `False` are preserved as valid overrides.
-
-    Returns `(normalized_patch, has_explicit_patrol_grace)`.
-    """
-    if not isinstance(raw_config, Mapping):
-        raise ValidationError(f"{source_label} 根节点必须为对象")
-
-    out: dict[str, Any] = {}
-    has_explicit_grace = False
-
-    if "confirm" in raw_config:
-        val = raw_config["confirm"]
-        if not (explicit and _is_empty_explicit_value(val)):
-            if val is not None:
-                parsed = _validate_confirm_map(val, source_label=source_label, skip_empty=explicit)
-                if parsed or not explicit:
-                    out["confirm"] = parsed
-
-    if "gates" in raw_config:
-        val = raw_config["gates"]
-        if not (explicit and _is_empty_explicit_value(val)):
-            if val is not None:
-                parsed = _validate_gates_map(val, source_label=source_label, skip_empty=explicit)
-                if parsed or not explicit:
-                    out["gates"] = parsed
-
-    if "retro" in raw_config:
-        val = raw_config["retro"]
-        if not (explicit and _is_empty_scalar_value(val)):
-            if val is not None:
-                out["retro"] = _require_bool(val, f"{source_label}:retro")
-
-    if "prod_verify" in raw_config:
-        val = raw_config["prod_verify"]
-        if not (explicit and _is_empty_scalar_value(val)):
-            if val is not None:
-                out["prod_verify"] = _require_bool(val, f"{source_label}:prod_verify")
-
-    if "review_limit" in raw_config:
-        val = raw_config["review_limit"]
-        if not (explicit and _is_empty_scalar_value(val)):
-            out["review_limit"] = _require_optional_pos_int(val, f"{source_label}:review_limit")
-
-    conc_patch: dict[str, int | None] = {}
-    for flat_key in ("max_mainline_sessions", "max_follow_sessions"):
-        if flat_key in raw_config:
-            val = raw_config[flat_key]
-            if explicit and _is_empty_scalar_value(val):
-                continue
-            conc_patch[flat_key] = _require_optional_pos_int(val, f"{source_label}:{flat_key}")
-    if "concurrency" in raw_config:
-        val = raw_config["concurrency"]
-        if not (explicit and _is_empty_explicit_value(val)):
-            if val is not None:
-                conc_patch.update(
-                    _validate_concurrency_map(val, source_label=source_label, skip_empty=explicit)
-                )
-    if conc_patch:
-        out["concurrency"] = conc_patch
-
-    if "models" in raw_config:
-        val = raw_config["models"]
-        if not (explicit and _is_empty_explicit_value(val)):
-            if val is not None:
-                parsed_models = _validate_models_map(val, source_label=source_label, skip_empty=explicit)
-                if parsed_models or not explicit:
-                    out["models"] = parsed_models
-
-    patrol_patch: dict[str, int] = {}
-    if "patrol_grace_seconds" in raw_config:
-        val = raw_config["patrol_grace_seconds"]
-        if val is not None and not (explicit and _is_empty_scalar_value(val)):
-            patrol_patch["grace_seconds"] = _require_int(
-                val, f"{source_label}:patrol_grace_seconds", min_value=0
-            )
-            has_explicit_grace = True
-    if "patrol" in raw_config:
-        val = raw_config["patrol"]
-        if not (explicit and _is_empty_explicit_value(val)):
-            if val is not None:
-                nested_patrol = _validate_patrol_map(val, source_label=source_label, skip_empty=explicit)
-                if "grace_seconds" in nested_patrol:
-                    has_explicit_grace = True
-                patrol_patch.update(nested_patrol)
-    if patrol_patch:
-        out["patrol"] = patrol_patch
-
-    if "follow" in raw_config:
-        val = raw_config["follow"]
-        if not (explicit and _is_empty_explicit_value(val)):
-            if val is not None:
-                parsed_follow = _validate_follow_map(val, source_label=source_label, skip_empty=explicit)
-                if parsed_follow or not explicit:
-                    out["follow"] = parsed_follow
-
-    return out, has_explicit_grace
 
 
 _WINDOWS_EXTENDED_RESERVED_NAMES: frozenset[str] = WINDOWS_RESERVED_NAMES | frozenset(

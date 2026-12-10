@@ -8,7 +8,6 @@ import json
 import os
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from .action_recheck import _untrusted_void_cids_if_logged, query_host_sessions_for_eval
@@ -25,7 +24,6 @@ from .engine import (
     running_session_stop_reason,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
-from .paths import active_loop_home
 from .patrol_runtime import (
     PatrolRuntimeStore,
     _collect_management_context_reminders,
@@ -35,7 +33,6 @@ from .patrol_runtime import (
     _is_ended_label_legitimate,
     _parse_iso_dt,
     _patrol_thresholds,
-    read_host_h7_status,
 )
 from .pr_hydration import hydrate_issue_prs
 from .receipt_intent import ReceiptIntentStore
@@ -61,7 +58,6 @@ from .write_ops import (
 __all__ = [
     "PatrolRuntimeStore",
     "cmd_patrol",
-    "read_host_h7_status",
 ]
 
 
@@ -319,12 +315,6 @@ def cmd_patrol(
         )
 
     fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
-    loop_home_for_profile: str | Path | None = None
-    try:
-        loop_home_for_profile = active_loop_home()
-    except ValueError:
-        loop_home_for_profile = fb_dir
-    host_caps = read_host_h7_status(loop_home=loop_home_for_profile)
     runtime_store = PatrolRuntimeStore(fallback_dir=fb_dir)
     rt_all = runtime_store.load_all()
     thresholds = _patrol_thresholds(config)
@@ -584,7 +574,7 @@ def cmd_patrol(
                             "threshold": max_turns,
                             "obs_id": f"turns:{bkey}:{turns}",
                             "observed_at": obs_at,
-                            "subagent_check_mode": host_caps["subagent_check_mode"],
+                            "subagent_check_mode": "git_and_pr",
                         }
                     )
                 last_act = sess.get("last_activity_at")
@@ -604,7 +594,7 @@ def cmd_patrol(
                                 "threshold_minutes": thresholds["stale_minutes"],
                                 "obs_id": f"silent:{bkey}:{last_act}",
                                 "observed_at": now_dt.isoformat(),
-                                "subagent_check_mode": host_caps["subagent_check_mode"],
+                                "subagent_check_mode": "git_and_pr",
                             }
                         )
                 elif turns == 0:
@@ -623,7 +613,7 @@ def cmd_patrol(
                                 "threshold_minutes": thresholds["stale_minutes"],
                                 "obs_id": f"silent:{bkey}:{att.brief.get('at')}",
                                 "observed_at": now_dt.isoformat(),
-                                "subagent_check_mode": host_caps["subagent_check_mode"],
+                                "subagent_check_mode": "git_and_pr",
                             }
                         )
                 else:
@@ -725,7 +715,6 @@ def cmd_patrol(
         "suspects": suspects,
         "reminders": reminders,
         "view_sync": view_sync_results,
-        "host_capabilities": host_caps,
         "patrol_should_stop": patrol_should_stop,
         "partner_handoff_user_waits": handoff_waits,
     }

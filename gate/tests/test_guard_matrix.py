@@ -184,12 +184,9 @@ class TestFourGuardrailsAndWrappers(unittest.TestCase):
                     ok, reason, _ = evaluate_guard_command(allowed_cmd, role=role)
                     self.assertTrue(ok, f"Expected allow for {role!r}: {allowed_cmd} ({reason})")
 
-    def test_doctor_write_host_yaml_kept_until_phase2(self) -> None:
+    def test_doctor_is_readonly_for_all_roles(self) -> None:
         for role in ("搭档", "调度", "巡检", "阶段", "修复", "裁决", "跟进", "复盘", None):
-            self.assertTrue(evaluate_guard_command("loop doctor", role=role)[0])
-            for write_cmd in ("loop doctor --write-host-yaml", "loop doctor --strict-host --write-host-yaml=true"):
-                ok, _, _ = evaluate_guard_command(write_cmd, role=role)
-                self.assertEqual(ok, role == "搭档", f"role={role!r} cmd={write_cmd!r}")
+            self.assertTrue(evaluate_guard_command("loop doctor --format text", role=role)[0])
 
 
 class TestGitPushRealRepoAndImplicitPush(unittest.TestCase):

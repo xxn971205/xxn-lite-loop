@@ -373,34 +373,24 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
             env.pop(key, None)
         return h.cli_worker.run(args, cwd=cwd, env=env)
 
-    # 1. Empty loop_home + non-git dir -> bootstrap_machine, zero writes
+    # 1. Empty loop_home + non-git dir (doctor ok) -> onboard_repo directly (no host.yaml step), zero writes
     p1 = _run_help_cli_readonly_audited(
         ["help", "--json"], cwd=non_git, loop_home=loop_home,
         cli_worker=h.cli_worker, watch_dirs=(base_dir,), step="ONBOARD:cold",
     )
     assert p1.returncode == 0, p1.stderr
     pl1 = json.loads(p1.stdout)
-    assert pl1["onboarding_state"] == "machine_cold"
-    assert pl1["entry_mode"] == "bootstrap_machine"
-    assert pl1["doctor_summary"]["host_profiled"] is False
+    assert pl1["onboarding_state"] == "repo_unregistered"
+    assert pl1["entry_mode"] == "onboard_repo"
+    assert "host_profiled" not in pl1["doctor_summary"]
     assert not loop_home.exists()
     _assert_help_contract(pl1, (h.dir,), "ONBOARD:cold")
 
-    # 2. Write host.yaml -> doctor text ends with 下一步：loop help
-    p_doc = _run(["doctor", "--write-host-yaml", "--format", "text"], cwd=non_git)
+    # 2. Read-only `doctor --format text` ends with 下一步：loop help and writes zero files
+    p_doc = _run(["doctor", "--format", "text"], cwd=non_git)
     assert p_doc.returncode == 0, p_doc.stderr
     assert p_doc.stdout.splitlines()[-1] == "下一步：loop help"
-
-    # 3. Profiled + non-git dir + 0 registered repos -> onboard_repo
-    p2 = _run_help_cli_readonly_audited(
-        ["help", "--json"], cwd=non_git, loop_home=loop_home,
-        cli_worker=h.cli_worker, watch_dirs=(non_git,), step="ONBOARD:non-git-profiled",
-    )
-    assert p2.returncode == 0, p2.stderr
-    pl2 = json.loads(p2.stdout)
-    assert pl2["onboarding_state"] == "repo_unregistered"
-    assert pl2["entry_mode"] == "onboard_repo"
-    assert pl2["doctor_summary"]["host_profiled"] is True
+    assert not loop_home.exists()
 
     # 4. Unregistered git repo -> init dry-run reports needs_answers, then preview with answers gives confirm_argv
     p_dry0 = _run(["init", "--repo-dir", str(repo_a), "--dry-run", "--json"], cwd=repo_a)
@@ -446,7 +436,6 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     assert d_unb["needs_answers"] == []
 
     home_teammate = base_dir / "home_teammate"
-    assert _run(["doctor", "--write-host-yaml"], cwd=non_git, home=home_teammate).returncode == 0
     FakeForge(repo_b / ".fake-forge.json").save()
     (repo_b / ".loop-config.json").write_text(
         json.dumps({"owner": "alice", "repos": ["team/onboard-demo"]}), encoding="utf-8",
@@ -473,7 +462,7 @@ REQ7_HELP_SCENARIOS: list[tuple[str, str, Any]] = [
     ),
     (
         "REQ7-HELP-2",
-        "状态驱动引导全链路：冷机 -> doctor 落档 -> 非仓 -> init 预览/确认/幂等 noop -> 克隆与团队 hints 半配置态（全离线/FakeForge）",
+        "状态驱动引导全链路：冷机只读体检 -> 非仓 -> init 预览/确认/幂等 noop -> 克隆与团队 hints 半配置态（全离线/FakeForge）",
         scenario_onboarding_entry_modes,
     ),
 ]

@@ -91,7 +91,27 @@ class TestConfigSchemaValidation(unittest.TestCase):
         self.assertEqual(eff.concurrency, ConcurrencyPreferences(None, None))
         self.assertEqual(eff.patrol, PatrolPreferences(120, 70, 60, 60, 15, 24))
         self.assertEqual(eff.follow, FollowPreferences(15, "09:00-20:00", True, ()))
+        self.assertEqual(
+            MODEL_ROLE_KEYS,
+            ("stage", "fix", "ruling", "follow", "retro", "patrol", "scheduler"),
+        )
         self.assertEqual(set(eff.models.keys()), set(MODEL_ROLE_KEYS))
+        self.assertNotIn("partner", eff.models)
+        # Legacy personal YAML with `models.partner: null` or blank string is silently ignored;
+        # explicit non-empty `models.partner` raises a clear deprecation error.
+        parsed_compat = parse_preferences_yaml(
+            "models:\n"
+            "  stage: s1\n"
+            "  patrol: p1\n"
+            "  scheduler: sch1\n"
+            "  partner: null\n",
+            scope="personal",
+        )
+        self.assertEqual(parsed_compat["models"], {"stage": "s1", "patrol": "p1", "scheduler": "sch1"})
+        parsed_blank = parse_preferences_yaml("models:\n  partner: '   '\n", scope="personal")
+        self.assertEqual(parsed_blank["models"], {})
+        with self.assertRaisesRegex(ValidationError, "models\\.partner.*已废弃"):
+            parse_preferences_yaml("models:\n  partner: some-model\n", scope="personal")
         self.assertTrue(all(v is None for v in eff.models.values()))
         self.assertEqual(len(UNCLOSABLE_BASELINES), 5)
 
@@ -287,7 +307,7 @@ class TestDualPlatformLayoutValidation(unittest.TestCase):
 
 
 class TestFiveTierPriorityAndConflicts(unittest.TestCase):
-    def test_five_tiers_order_conflicts_and_explicit_empty_non_override(self) -> None:
+    def test_three_tier_yaml_order_and_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "loop-home"
@@ -295,22 +315,7 @@ class TestFiveTierPriorityAndConflicts(unittest.TestCase):
             (repo / ".xxn-loop").mkdir(parents=True)
             home.mkdir(parents=True)
 
-            # Tier 2: auto-discovered legacy `<loop_home>/.loop-config.json`
-            (home / ".loop-config.json").write_text(
-                json.dumps(
-                    {
-                        "owner": "alice",
-                        "repos": ["team/api"],
-                        "models": {"stage": "legacy-stage", "fix": "legacy-fix"},
-                        "max_mainline_sessions": 5,
-                        "patrol_grace_seconds": 300,
-                        "retro": False,
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            # Tier 3: personal `<loop_home>/preferences.yaml` beats Tier 2
+            # Tier 2: personal `<loop_home>/preferences.yaml`
             (home / "preferences.yaml").write_text(
                 "gates:\n"
                 "  进入阶段交付: 停\n"
@@ -323,6 +328,9 @@ class TestFiveTierPriorityAndConflicts(unittest.TestCase):
                 "  max_mainline_sessions: 2\n"
                 "models:\n"
                 "  stage: personal-stage\n"
+                "  patrol: personal-patrol\n"
+                "  scheduler: personal-scheduler\n"
+                "  partner: null\n"
                 "patrol:\n"
                 "  grace_seconds: 90\n"
                 "  max_turns: 40\n"
@@ -332,7 +340,7 @@ class TestFiveTierPriorityAndConflicts(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Tier 4: repo `<repo>/.xxn-loop/preferences.yaml` beats Tier 3 and records conflicts
+            # Tier 3: repo `<repo>/.xxn-loop/preferences.yaml` beats personal and records conflicts
             (repo / ".xxn-loop" / "preferences.yaml").write_text(
                 "gates:\n"
                 "  进入阶段交付: 自动\n"
@@ -346,28 +354,28 @@ class TestFiveTierPriorityAndConflicts(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Without explicit `--config`: Tier 1 < Tier 2 < Tier 3 < Tier 4
-            res_auto = resolve_layered_config(loop_home=home, repo_dir=repo)
-            self.assertTrue(res_auto.sources["legacy_auto_json"]["applied"])
-            self.assertTrue(res_auto.has_personal_preferences)
-            self.assertTrue(res_auto.has_repo_preferences)
-            # Legacy fix survives where personal didn't override; personal stage overrides legacy stage.
-            self.assertEqual(res_auto.effective.models["stage"], "personal-stage")
-            self.assertEqual(res_auto.effective.models["fix"], "legacy-fix")
-            self.assertEqual(res_auto.effective.concurrency.max_mainline_sessions, 2)
-            # Personal beats legacy retro=False.
-            self.assertTrue(res_auto.effective.retro)
+            res = resolve_layered_config(loop_home=home, repo_dir=repo)
+            self.assertEqual(set(res.sources.keys()), {"defaults", "personal_yaml", "repo_yaml"})
+            self.assertTrue(res.has_personal_preferences)
+            self.assertTrue(res.has_repo_preferences)
+            self.assertEqual(res.effective.models["stage"], "personal-stage")
+            self.assertEqual(res.effective.models["patrol"], "personal-patrol")
+            self.assertEqual(res.effective.models["scheduler"], "personal-scheduler")
+            self.assertNotIn("partner", res.effective.models)
+            self.assertIsNone(res.effective.models["fix"])
+            self.assertEqual(res.effective.concurrency.max_mainline_sessions, 2)
+            self.assertTrue(res.effective.retro)
             # Repo beats personal on overlapping keys, while personal-only keys stay intact.
-            self.assertEqual(res_auto.effective.gates["进入阶段交付"], "自动")
-            self.assertEqual(res_auto.effective.gates["进入环境验证"], "自动")
-            self.assertEqual(res_auto.effective.confirm["合并进基线"], "关")
-            self.assertEqual(res_auto.effective.review_limit, 4)
-            self.assertEqual(res_auto.effective.patrol.grace_seconds, 45)
-            self.assertEqual(res_auto.effective.patrol.max_turns, 40)
-            self.assertEqual(res_auto.effective.follow.work_hours, "09:00-18:00")
-            self.assertEqual(res_auto.explicit_patrol_grace_seconds, 45)
+            self.assertEqual(res.effective.gates["进入阶段交付"], "自动")
+            self.assertEqual(res.effective.gates["进入环境验证"], "自动")
+            self.assertEqual(res.effective.confirm["合并进基线"], "关")
+            self.assertEqual(res.effective.review_limit, 4)
+            self.assertEqual(res.effective.patrol.grace_seconds, 45)
+            self.assertEqual(res.effective.patrol.max_turns, 40)
+            self.assertEqual(res.effective.follow.work_hours, "09:00-18:00")
+            self.assertEqual(res.explicit_patrol_grace_seconds, 45)
 
-            conflict_map = {c.key: c for c in res_auto.conflicts}
+            conflict_map = {c.key: c for c in res.conflicts}
             self.assertEqual(
                 set(conflict_map.keys()),
                 {"gates.进入阶段交付", "confirm.合并进基线", "review_limit", "patrol.grace_seconds", "follow.work_hours"},
@@ -377,57 +385,56 @@ class TestFiveTierPriorityAndConflicts(unittest.TestCase):
             self.assertEqual(conflict_map["gates.进入阶段交付"].effective, "自动")
             self.assertEqual(conflict_map["gates.进入阶段交付"].winner, "repo")
 
-            # Tier 5: explicit `--config` disables Tier 2, skips empty values (`{}`, `""`, `None`, `[]`),
-            # while honoring `0`, `False`, and non-empty overrides!
-            exp_cfg = root / "explicit.json"
-            exp_cfg.write_text(
+    def test_residual_legacy_json_preference_keys_rejected_with_migration_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            store_path = root / ".fake-forge.json"
+            FakeForge(store_path).save()
+
+            # Non-empty values including `0` and `False` are rejected; empty `{}` / `None` are ignored.
+            empty_cfg = root / "empty-legacy.json"
+            empty_cfg.write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api"], "models": {}, "max_mainline_sessions": None}),
+                encoding="utf-8",
+            )
+            args_ok = loop_mod.build_parser().parse_args(
+                ["--store", str(store_path), "--config", str(empty_cfg), "next", "--json"]
+            )
+            rt_ok = build_cli_runtime(args_ok, env={"XXN_LOOP_HOME": str(home)}, cwd=root)
+            self.assertEqual(rt_ok.config["models"], {})
+
+            bad_cfg = root / "bad-legacy.json"
+            bad_cfg.write_text(
                 json.dumps(
                     {
                         "owner": "alice",
                         "repos": ["team/api"],
-                        "models": {},
-                        "max_mainline_sessions": None,
-                        "patrol": {"grace_seconds": 0},
+                        "models": {"stage": "legacy-stage"},
                         "retro": False,
-                        "follow": {"workdays_only": False, "readonly_probe_hints": []},
+                        "patrol_grace_seconds": 0,
                     }
                 ),
                 encoding="utf-8",
             )
-            res_exp = resolve_layered_config(loop_home=home, repo_dir=repo, explicit_config_path=exp_cfg)
-            self.assertFalse(res_exp.sources["legacy_auto_json"]["applied"])
-            self.assertTrue(res_exp.sources["explicit_config"]["applied"])
-            # Empty `models: {}` did NOT wipe personal `models.stage`; legacy `fix` was NOT loaded.
-            self.assertEqual(res_exp.effective.models["stage"], "personal-stage")
-            self.assertIsNone(res_exp.effective.models["fix"])
-            # `max_mainline_sessions: None` did NOT wipe personal `2`.
-            self.assertEqual(res_exp.effective.concurrency.max_mainline_sessions, 2)
-            # Explicit `0` and `False` DID override personal & repo!
-            self.assertEqual(res_exp.effective.patrol.grace_seconds, 0)
-            self.assertEqual(res_exp.explicit_patrol_grace_seconds, 0)
-            self.assertFalse(res_exp.effective.retro)
-            self.assertFalse(res_exp.effective.follow.workdays_only)
-            # Conflict still records personal vs repo with final effective value `0`.
-            c_grace = next(c for c in res_exp.conflicts if c.key == "patrol.grace_seconds")
-            self.assertEqual((c_grace.personal, c_grace.repo, c_grace.effective, c_grace.winner), (90, 45, 0, "repo"))
-
-    def test_legacy_json_invalid_preference_value_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            home.mkdir()
-            (home / ".loop-config.json").write_text(
-                json.dumps({"owner": "alice", "confirm": {"合并主分支": "关"}}),
-                encoding="utf-8",
+            args_bad = loop_mod.build_parser().parse_args(
+                ["--store", str(store_path), "--config", str(bad_cfg), "next", "--json"]
             )
-            with self.assertRaises(ValidationError):
-                resolve_layered_config(loop_home=home)
+            with self.assertRaises(ValidationError) as ctx:
+                build_cli_runtime(args_bad, env={"XXN_LOOP_HOME": str(home)}, cwd=root)
+            err_msg = str(ctx.exception)
+            for token in ("models", "retro", "patrol_grace_seconds", "preferences.yaml"):
+                self.assertIn(token, err_msg)
 
-            (home / ".loop-config.json").write_text(
-                json.dumps({"owner": "alice", "max_mainline_sessions": 0}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValidationError):
-                resolve_layered_config(loop_home=home)
+            env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
+            env["XXN_LOOP_HOME"] = str(home)
+            err_buf = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err_buf):
+                rc_next = loop_mod.main(["--store", str(store_path), "--config", str(bad_cfg), "next", "--json"])
+            self.assertEqual(rc_next, 1)
+            for token in ("models", "retro", "patrol_grace_seconds", "preferences.yaml"):
+                self.assertIn(token, err_buf.getvalue())
 
 
 class TestRuntimeWiringAndPlanAutoTranscription(unittest.TestCase):
@@ -1020,7 +1027,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
             self.assertEqual(rc_ignore, 0, err_ignore.getvalue())
             self.assertIn("失联", [finding["finding"] for finding in json.loads(out_ignore.getvalue())["findings"]])
 
-    def test_blocker3_personal_null_concurrency_and_models_clear_legacy_json_limits(self) -> None:
+    def test_blocker3_personal_yaml_concurrency_cap_and_null_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "loop-home"
@@ -1028,17 +1035,17 @@ class TestR1BlockerRegressions(unittest.TestCase):
             work_cwd = root / "work-cwd"
             work_cwd.mkdir(parents=True)
             store_path = work_cwd / ".fake-forge.json"
-            # Legacy auto `.loop-config.json` (no `--config` flag) sets max_mainline_sessions=1 & models.
             (work_cwd / ".loop-config.json").write_text(
-                json.dumps(
-                    {
-                        "owner": "alice",
-                        "repos": ["team/api"],
-                        "max_mainline_sessions": 1,
-                        "max_follow_sessions": 1,
-                        "models": {"stage": "legacy-stage", "fix": "legacy-fix"},
-                    }
-                ),
+                json.dumps({"owner": "alice", "repos": ["team/api"]}),
+                encoding="utf-8",
+            )
+            (home / "preferences.yaml").write_text(
+                "concurrency:\n"
+                "  max_mainline_sessions: 1\n"
+                "  max_follow_sessions: 1\n"
+                "models:\n"
+                "  stage: m-stage\n"
+                "  fix: m-fix\n",
                 encoding="utf-8",
             )
             ff = FakeForge(store_path)
@@ -1101,7 +1108,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
             env["XXN_LOOP_HOME"] = str(home)
 
-            # Before personal YAML override: legacy limit=1 queues iss2 under `等名额`.
+            # With personal YAML cap=1: iss2 queues under `等名额`.
             out_before = io.StringIO()
             with chdir(work_cwd), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_before):
                 rc_before = loop_mod.main(["--store", str(store_path), "next", "--json"])
@@ -1124,9 +1131,11 @@ class TestR1BlockerRegressions(unittest.TestCase):
             )
             args_nx = loop_mod.build_parser().parse_args(["--store", str(store_path), "next", "--json"])
             rt = build_cli_runtime(args_nx, env=env, cwd=work_cwd)
-            self.assertIsNone(rt.config["max_mainline_sessions"])
-            self.assertIsNone(rt.config["max_follow_sessions"])
-            self.assertEqual(rt.config["models"], {})
+            self.assertIsNone(rt.config.get("max_mainline_sessions"))
+            self.assertIsNone(rt.config.get("max_follow_sessions"))
+            self.assertEqual(rt.config.get("models", {}), {})
+            self.assertIsNone(rt.config["preferences"]["concurrency"]["max_mainline_sessions"])
+            self.assertIsNone(rt.config["preferences"]["concurrency"]["max_follow_sessions"])
 
             out_after = io.StringIO()
             with chdir(work_cwd), mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_after):
@@ -1179,7 +1188,8 @@ class TestR1BlockerRegressions(unittest.TestCase):
             self.assertFalse(pref_chk["ok"])
             self.assertIn("models", pref_chk["error"])
 
-            # Explicit `--config` JSON with `confirm.合并主分支: 关` must fail both `config check --json` and `doctor --json`.
+            # Explicit `--config` JSON with legacy preference key `confirm` must fail both `config check --json` and `doctor --json`
+            # and clearly name the key and `preferences.yaml`.
             bad_exp_cfg = root / "bad-explicit.json"
             bad_exp_cfg.write_text(
                 json.dumps({"owner": "alice", "repos": ["team/api"], "confirm": {"合并主分支": "关"}}),
@@ -1191,7 +1201,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
             self.assertEqual(rc_exp_chk, 1)
             p_exp_chk = json.loads(out_exp_chk.getvalue())
             self.assertFalse(p_exp_chk["ok"])
-            self.assertTrue(any("合并主分支" in e for e in p_exp_chk["config_errors"]), p_exp_chk)
+            self.assertTrue(any("confirm" in e and "preferences.yaml" in e for e in p_exp_chk["config_errors"]), p_exp_chk)
 
             out_exp_doc = io.StringIO()
             with (
@@ -1206,7 +1216,8 @@ class TestR1BlockerRegressions(unittest.TestCase):
             self.assertFalse(rep_exp_doc["ok"])
             cfg_chk = next(c for c in rep_exp_doc["checks"] if c["name"] == "config")
             self.assertFalse(cfg_chk["ok"])
-            self.assertIn("合并主分支", cfg_chk["error"])
+            self.assertIn("confirm", cfg_chk["error"])
+            self.assertIn("preferences.yaml", cfg_chk["error"])
 
     def test_blocker5_unhashable_yaml_values_raise_validation_error_and_produce_json(self) -> None:
         bad_docs = (
