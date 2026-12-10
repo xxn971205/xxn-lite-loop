@@ -248,7 +248,7 @@ jobs:
           loop config check --json | grep -Fq '"ok": true'
           HELP_OUT="$(loop help --json)"
           printf '%s\n' "$HELP_OUT" | grep -Fq '"ok": true'
-          printf '%s\n' "$HELP_OUT" | grep -Fq '"entry_mode": "bootstrap_machine"'
+          printf '%s\n' "$HELP_OUT" | grep -Fq '"entry_mode": "onboard_repo"'
           loop help --skills --json | grep -Fq 'xxn-lite-loop-help'
           loop help --skill xxn-lite-loop-help --json | grep -Fq 'xxn-lite-loop-help'
           if loop help --skill loop-help --json 2> "${CLEAN_ROOT}/tombstone.err"; then
@@ -402,7 +402,7 @@ jobs:
           $tplP = (& loop config template --scope personal | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplP.Contains('confirm:')) { throw "template personal failed" }
           $tplR = (& loop config template --scope repo | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplR.Contains('gates:')) { throw "template repo failed" }
           $chk0 = (& loop config check --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk0.Contains('"ok": true')) { throw "config check failed: $chk0" }
-          $hlp = (& loop help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $hlp.Contains('"ok": true') -or -not $hlp.Contains('"entry_mode": "bootstrap_machine"')) { throw "help failed: $hlp" }
+          $hlp = (& loop help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $hlp.Contains('"ok": true') -or -not $hlp.Contains('"entry_mode": "onboard_repo"')) { throw "help failed: $hlp" }
           $skl = (& loop help --skills --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $skl.Contains('xxn-lite-loop-help')) { throw "help --skills failed" }
           $skOne = (& loop help --skill xxn-lite-loop-help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $skOne.Contains('xxn-lite-loop-help')) { throw "help --skill xxn-lite-loop-help failed" }
           $tombErrFile = Join-Path $cleanRoot "tombstone.err"

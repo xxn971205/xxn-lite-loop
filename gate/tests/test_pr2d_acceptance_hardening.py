@@ -195,6 +195,43 @@ class TestDefect4DoctorToolProbeEnv(unittest.TestCase):
         self.assertEqual(probe_env["GH_PROMPT_DISABLED"], "1")
         self.assertEqual(probe_env["GLAB_CHECK_UPDATE"], "false")
         self.assertEqual(probe_env["GIT_TERMINAL_PROMPT"], "0")
+        isolated_dir = probe_env["GH_CONFIG_DIR"]
+        self.assertTrue(isolated_dir and "xxn-loop-probe-" in isolated_dir)
+        for key in (
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "GLAB_CONFIG_DIR",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ):
+            self.assertEqual(probe_env[key], isolated_dir)
+        self.assertFalse(Path(isolated_dir).exists())
+
+    def test_default_tool_probe_does_not_write_to_caller_home_or_xdg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_cfg = root / "xdg-config"
+            fake_state = root / "xdg-state"
+            fake_home.mkdir()
+            fake_cfg.mkdir()
+            fake_state.mkdir()
+            env_patch = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XDG_CONFIG_HOME": str(fake_cfg),
+                "XDG_STATE_HOME": str(fake_state),
+                "XDG_CACHE_HOME": str(root / "xdg-cache"),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                with mock.patch("xxn_lite_loop.doctor._TOOL_PROBE_CACHE", {}):
+                    for tool in ("git", "uv", "gh", "glab"):
+                        _default_tool_probe(tool)
+            created = [str(p.relative_to(root)) for p in sorted(root.rglob("*")) if p.is_file()]
+            self.assertEqual(created, [], f"Tool probe must not write into caller HOME/XDG dirs: {created}")
 
 
 if __name__ == "__main__":

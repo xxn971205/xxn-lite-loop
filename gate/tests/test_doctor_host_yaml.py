@@ -102,10 +102,24 @@ class TestStandaloneYamlParser(unittest.TestCase):
         self.assertEqual(fm, {"v": 1, "kind": "run", "state": "on"})
         self.assertEqual(body, "正文内容")
 
-    def test_parse_yaml_document_rejects_duplicate_keys_when_enabled(self) -> None:
-        dup_yaml = "a: 1\na: 2\n"
+    def test_parse_yaml_document_reject_duplicate_keys_block_inline_and_list_item(self) -> None:
+        block_dup = "H7: false\nH7: true\n"
+        self.assertEqual(parse_yaml_document(block_dup), {"H7": True})
         with self.assertRaises(ValidationError):
-            parse_yaml_document(dup_yaml, reject_duplicate_keys=True)
+            parse_yaml_document(block_dup, reject_duplicate_keys=True)
+
+        inline_dup = "{H7: false, H7: true}\n"
+        self.assertEqual(parse_yaml_document(inline_dup), {"H7": True})
+        with self.assertRaises(ValidationError):
+            parse_yaml_document(inline_dup, reject_duplicate_keys=True)
+
+        nested_inline_dup = "capabilities:\n  H7: { supported: false, supported: true }\n"
+        with self.assertRaises(ValidationError):
+            parse_yaml_document(nested_inline_dup, reject_duplicate_keys=True)
+
+        list_item_dup = "degradations:\n  - level: C\n    level: D\n"
+        with self.assertRaises(ValidationError):
+            parse_yaml_document(list_item_dup, reject_duplicate_keys=True)
 
 
 class TestReadonlyDoctor(unittest.TestCase):

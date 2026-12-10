@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -96,15 +97,28 @@ def _default_tool_probe(name: str) -> bool:
     probe_env["GIT_TERMINAL_PROMPT"] = "0"
     timed_out = False
     try:
-        proc = subprocess.run(
-            [exe, "--version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=probe_env,
-            timeout=10,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="xxn-loop-probe-", ignore_cleanup_errors=True) as probe_dir:
+            for env_key in (
+                "HOME",
+                "USERPROFILE",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+                "GH_CONFIG_DIR",
+                "GLAB_CONFIG_DIR",
+                "APPDATA",
+                "LOCALAPPDATA",
+            ):
+                probe_env[env_key] = probe_dir
+            proc = subprocess.run(
+                [exe, "--version"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=probe_env,
+                timeout=10,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         timed_out = True
         ok = False
