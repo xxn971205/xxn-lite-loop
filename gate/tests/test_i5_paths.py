@@ -310,6 +310,17 @@ class TestPosixAndMacOSPaths(unittest.TestCase):
                     error_cls=ValidationError,
                 )
 
+            with mock.patch.dict(
+                os.environ,
+                {"XXN_LOOP_HOME": r"C:\Users\Alice\.xxn-loop", "USERPROFILE": "relative/bad/path"},
+                clear=False,
+            ):
+                logical = parse_loop_workdir(r"%USERPROFILE%\.xxn-loop\roles\搭档", allow_tilde_logical=True)
+                self.assertIsNotNone(logical)
+                assert logical is not None
+                self.assertEqual(logical.role, "搭档")
+                self.assertIsNone(parse_loop_workdir(r"%USERPROFILE%\.xxn-loop\roles\搭档", allow_tilde_logical=False))
+
 
 class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
     def test_windows_drive_unc_extended_accept_and_reject_matrix(self) -> None:
@@ -886,6 +897,47 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
             second_probe = str(recreate_b) if case_sensitive else str(root / "RECREATE_A")
             second = paths_mod.canonicalize_posix_path(second_probe)
             self.assertTrue(second.endswith("/recreate_A"), second)
+
+            # Traverse-only (0o111) and unreadable (0o000) Loop home with mismatched casing stays fail-closed
+            if not case_sensitive:
+                loop_home = root / "loop-home"
+                stage_dir = loop_home / "work" / "team+api-1" / "3.1#1" / "team+api"
+                stage_dir.mkdir(parents=True)
+                alias_home = root / "LOOP-HOME"
+                self.assertTrue(os.path.samefile(loop_home, alias_home))
+                real_loop_home = paths_mod.canonicalize_posix_path(str(loop_home))
+
+                os.chmod(loop_home, 0o111)
+                try:
+                    self.assertEqual(paths_mod.canonicalize_posix_path(str(alias_home)), real_loop_home)
+                    env_111 = {
+                        **os.environ,
+                        "XXN_LOOP_HOME": str(alias_home),
+                        "XXN_LOOP_SESSION_ROOT": str(stage_dir),
+                    }
+                    with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(alias_home)}, clear=False):
+                        cls_stage = classify_loop_workdir(str(stage_dir))
+                    self.assertEqual(cls_stage.state, "valid_role")
+                    self.assertIsNotNone(cls_stage.context)
+                    assert cls_stage.context is not None
+                    self.assertEqual(cls_stage.context.role, "阶段")
+                    with self.assertRaises(ValidationError):
+                        require_partner_or_outside_permission(
+                            action_label="demo",
+                            cwd=str(stage_dir),
+                            env=env_111,
+                            error_cls=ValidationError,
+                        )
+                finally:
+                    os.chmod(loop_home, 0o700)
+
+                os.chmod(loop_home, 0o000)
+                try:
+                    with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(alias_home)}, clear=False):
+                        cls_zero = classify_loop_workdir(str(loop_home))
+                    self.assertEqual(cls_zero.state, "in_loop_home_invalid_role")
+                finally:
+                    os.chmod(loop_home, 0o700)
 
 
 if __name__ == "__main__":

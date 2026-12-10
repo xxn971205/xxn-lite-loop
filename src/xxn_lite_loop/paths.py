@@ -367,11 +367,18 @@ def _normalize_userprofile_subpath(raw: str) -> str | None:
 def _darwin_f_getpath(probe: str, probe_parts: list[str]) -> list[str] | None:
     if fcntl is None or os.path.islink(probe):
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    rd_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | cloexec
     try:
-        fd = os.open(probe, flags)
+        fd = os.open(probe, rd_flags)
     except OSError:
-        return None
+        o_search = getattr(os, "O_SEARCH", 0)
+        if not o_search:
+            return None
+        try:
+            fd = os.open(probe, o_search | cloexec)
+        except OSError:
+            return None
     try:
         fd_st = os.fstat(fd)
         raw_buf = fcntl.fcntl(fd, _DARWIN_F_GETPATH, bytes(1024))
@@ -524,10 +531,9 @@ def _extract_loop_rel_with_platform(
 
     # 1. Logical %USERPROFILE% prefix (case-insensitive)
     if WIN_USERPROFILE_RE.match(workdir):
-        up = _resolve_userprofile_path(workdir, os.environ)
-        if up is None:
+        sub = _normalize_userprofile_subpath(workdir)
+        if sub is None:
             return None
-        resolved_up, sub, expanded = up
         rel_from_default = _relative_path_segments(sub, ".xxn-loop", case_insensitive=True)
         if allow_tilde_logical and rel_from_default is not None:
             return _finalize_rel(rel_from_default, is_win=True, validate_segments=validate_segments)
@@ -536,6 +542,10 @@ def _extract_loop_rel_with_platform(
         if active_root is None or not active_root[1]:
             return None
         root = active_root[0]
+        up = _resolve_userprofile_path(workdir, os.environ)
+        if up is None:
+            return None
+        resolved_up, _, expanded = up
         if expanded or root.lower().startswith("%userprofile%"):
             rel = _relative_path_segments(resolved_up, root, case_insensitive=True)
             return _finalize_rel(rel, is_win=True, validate_segments=validate_segments)
@@ -573,6 +583,17 @@ def _extract_loop_rel_with_platform(
         return None
     real_w = canonicalize_posix_path(expanded_p).rstrip("/")
     rel = _relative_path_segments(real_w, root, case_insensitive=False)
+    if rel is None and sys.platform == "darwin":
+        ci_rel = _relative_path_segments(real_w, root, case_insensitive=True)
+        if ci_rel is not None:
+            _, t_parts = _split_normalized_path(real_w)
+            _, r_parts = _split_normalized_path(root)
+            prefix_w = "/" + "/".join(t_parts[: len(r_parts)])
+            try:
+                if os.path.samestat(os.lstat(prefix_w), os.lstat(root)):
+                    rel = ci_rel
+            except OSError:
+                pass
     return _finalize_rel(rel, is_win=False, validate_segments=validate_segments)
 
 
