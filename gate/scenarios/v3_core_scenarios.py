@@ -23,7 +23,6 @@ from gate.scenarios.run_scenarios import (
     _receipt_done_md,
     _receipt_stuck_md,
     _run_md,
-    receipt_checkout,
 )
 from xxn_lite_loop.engine import default_baseline_branch, fold_issue
 from xxn_lite_loop.schema import parse_comment_record, render_record_comment
@@ -847,6 +846,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     h.stop_delivered(b1["fq_key"])
 
     iss2, b2 = _open_b3_stage31(h, "V3-B3-1-故障2345与在途协同")
+    h.ensure_pr(iss2, "3.1#1")
     rcpt2_file = h.write_md("b3_f2345_rcpt", _receipt_with_reviews_md(reviews=2))
 
     h.forge.reload()
@@ -867,11 +867,9 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
         after_calls=2,
         message="read-back timeout after review r2",
     )
-    with receipt_checkout(Path(b2["workdir"])) as head:
-        h.ensure_pr(iss2, "3.1#1", head=head)
-        p2 = h.cli(
-            "receipt", "--brief", b2["fq_key"], "--file", str(rcpt2_file), cwd_role=b2["workdir"], expect_ok=False
-        )
+    p2 = h.cli(
+        "receipt", "--brief", b2["fq_key"], "--file", str(rcpt2_file), cwd_role=b2["workdir"], expect_ok=False
+    )
     assert p2.returncode == 3, f"Expected rc=3 on Fault 2 dual drop, got {p2.returncode}: {p2.stderr}"
     h.forge.reload()
     assert all(r.get("remaining", 0) == 0 for r in h.forge.data.get("faults", [])), h.forge.data.get("faults")
@@ -898,8 +896,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     intent2_data["items"]["review:3.1#1-r2"]["attempted_at"] = past_ts
     intents2[0].write_text(json.dumps(intent2_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    with receipt_checkout(Path(b2["workdir"])):
-        p4 = h.cli("receipt", "--brief", b2["fq_key"], "--file", str(rcpt2_file), cwd_role=b2["workdir"])
+    p4 = h.cli("receipt", "--brief", b2["fq_key"], "--file", str(rcpt2_file), cwd_role=b2["workdir"])
     assert p4.returncode == 0, p4
     assert not _list_intents(h)
     assert reconcile_issue_write_log(h.issue_data(iss2), OWNER, write_log=wl) == []
@@ -1099,6 +1096,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
 
     # PR 4B: 迟到同语义副本经 patrol 归类后，stop -> merge -> close(完成) -> close_issue -> label_done 端到端闭环
     iss5, b5 = _open_b3_stage31(h, "V3-B3-1-迟到副本归类后完整闭环收尾", with_stage4=False, retro=False)
+    h.ensure_pr(iss5, "3.1#1")
     rcpt5_file = h.write_md("b3_dup_close_rcpt", _receipt_with_reviews_md(reviews=2))
     h.forge.reload()
     h.forge.inject_fault(
@@ -1118,11 +1116,9 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
         after_calls=2,
         message="read-back timeout after review r2 for closeout",
     )
-    with receipt_checkout(Path(b5["workdir"])) as head:
-        h.ensure_pr(iss5, "3.1#1", head=head)
-        p5_drop = h.cli(
-            "receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"], expect_ok=False
-        )
+    p5_drop = h.cli(
+        "receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"], expect_ok=False
+    )
     assert p5_drop.returncode == 3, p5_drop
     intents5 = _list_intents(h)
     assert len(intents5) == 1, intents5
@@ -1132,8 +1128,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     ).isoformat(timespec="seconds")
     intents5[0].write_text(json.dumps(intent5_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    with receipt_checkout(Path(b5["workdir"])):
-        p5_resend = h.cli("receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"])
+    p5_resend = h.cli("receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"])
     assert p5_resend.returncode == 0, p5_resend
     assert not _list_intents(h)
 

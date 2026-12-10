@@ -26,7 +26,6 @@ from gate.scenarios.run_scenarios import (
     _receipt_stuck_md,
     _ruling_md,
     _run_md,
-    receipt_checkout,
 )
 from xxn_lite_loop.engine import fold_issue, is_unit_done
 from xxn_lite_loop.paths import canonicalize_posix_path, to_windows_extended_path
@@ -643,9 +642,9 @@ def scenario_r5_r5_r8_branch_isolation_and_pr_carryover(h: Harness) -> None:
 def scenario_r5_r6_merge_confirm_binds_pr_and_head(h: Harness) -> None:
     """R5-R6: 同 SHA 换 PR 号仍须重新交回；答复旧 ask 绑定旧 PR 号"""
     iss, b1 = _open_stage31(h, "R5-R6-合并确认同时绑定PR与SHA", confirm={"合并进基线": "开"}, retro=False)
-    with receipt_checkout(Path(b1["workdir"]), message="same head") as same_sha:
-        h.ensure_pr(iss, "3.1#1", pr="PR #32", head=same_sha)
-        h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"], prepare_pr=False)
+    same_sha = "deadbeef12345678"
+    h.ensure_pr(iss, "3.1#1", pr="PR #32", head=same_sha)
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
 
     # 1) Ask for PR #32 + same_sha
     act1 = h.next(iss)["actions"][0]
@@ -667,8 +666,7 @@ def scenario_r5_r6_merge_confirm_binds_pr_and_head(h: Harness) -> None:
 
     retry = h.drain_auto_open(iss)
     assert retry["carried_over_pr"] == "PR #33", retry
-    with receipt_checkout(Path(retry["workdir"]), message="same head"):
-        h.submit_receipt(retry["fq_key"], _receipt_done_md(), workdir=retry["workdir"], prepare_pr=False)
+    h.submit_receipt(retry["fq_key"], _receipt_done_md(), workdir=retry["workdir"])
     ak2 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     assert ak2 == f"ask:合并进基线:3.1#2:{pt33}:{same_sha[:8]}", ak2
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak2], cwd_role=ROLE_PARTNER)
@@ -1151,9 +1149,9 @@ def scenario_r5_exhaustive_2_stale_merge_pr_swap_status(h: Harness) -> None:
     """R5-R6: PR 号或 head 变更后执行旧 loop merge --action 记失败并要求重新交回；无关过时动作仍返回已失效"""
     # Part A: Auto-confirm on (PR #1, headA), then swap to (PR #2, headA) -> stale loop merge records drift
     iss1, b1 = _open_stage31(h, "R5-Exhaustive-2A-自动确认换PR号", confirm={"合并进基线": "关"}, retro=False)
-    with receipt_checkout(Path(b1["workdir"]), message="same head") as head_a:
-        h.ensure_pr(iss1, "3.1#1", pr="PR #1", head=head_a)
-        h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"], prepare_pr=False, auto_stop=False)
+    head_a = "aaaa1111bbbb2222"
+    h.ensure_pr(iss1, "3.1#1", pr="PR #1", head=head_a)
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"], auto_stop=False)
     h.stop_delivered(b1["fq_key"])
 
     ac1 = h.next(iss1)["actions"][0]
@@ -1171,17 +1169,16 @@ def scenario_r5_exhaustive_2_stale_merge_pr_swap_status(h: Harness) -> None:
     h.forge.reload()
     assert not h.forge.is_pr_merged(iss1, "3.1#1")
     retry1 = h.drain_auto_open(iss1)
-    with receipt_checkout(Path(retry1["workdir"]), message="same head"):
-        h.submit_receipt(retry1["fq_key"], _receipt_done_md(), workdir=retry1["workdir"], prepare_pr=False)
+    h.submit_receipt(retry1["fq_key"], _receipt_done_md(), workdir=retry1["workdir"])
     h.drain_merge_auto_confirm(iss1, "3.1", 2, ensure_pr=False)
 
     # Part B: Manual confirm + run=off returns 已失效 (unchanged PR), then head change records drift
     iss2, b2 = _open_stage31(h, "R5-Exhaustive-2B-人工确认换head", confirm={"合并进基线": "开"}, retro=False)
-    h.ensure_pr(iss2, "3.1#1", pr="PR #10")
+    head_1 = "1111aaaa2222bbbb"
+    h.ensure_pr(iss2, "3.1#1", pr="PR #10", head=head_1)
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"], auto_stop=False)
     h.stop_delivered(b2["fq_key"])
-    with receipt_checkout(Path(b2["workdir"]), message="changed head") as head_2:
-        pass
+    head_2 = "3333cccc4444dddd"
 
     ak1 = h.execute_action(h.next(iss2)["actions"][0])["ask_key"]
     h.record("confirm", iss2, _confirm_md(decision="同意"), refs=[ak1], cwd_role=ROLE_PARTNER)
@@ -1200,8 +1197,7 @@ def scenario_r5_exhaustive_2_stale_merge_pr_swap_status(h: Harness) -> None:
     assert m_res2["reason"] == "PR 状态被改" and m_res2["merged"] is False and m_res2["pr"] == "PR #10", m_res2
 
     retry2 = h.drain_auto_open(iss2)
-    with receipt_checkout(Path(retry2["workdir"]), message="changed head"):
-        h.submit_receipt(retry2["fq_key"], _receipt_done_md(), workdir=retry2["workdir"], prepare_pr=False)
+    h.submit_receipt(retry2["fq_key"], _receipt_done_md(), workdir=retry2["workdir"])
     ak2 = h.execute_action(h.next(iss2)["actions"][0])["ask_key"]
     assert head_2[:8] in ak2, ak2
     h.record("confirm", iss2, _confirm_md(decision="同意"), refs=[ak2], cwd_role=ROLE_PARTNER)

@@ -476,6 +476,8 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
         note = record.get("note")
         if note is not None and not isinstance(note, str):
             raise ValidationError("stopped.note 必须为字符串")
+        if "host_verified" in record and record["host_verified"] is not False:
+            raise ValidationError("stopped.host_verified 只记录未获宿主确认的情况，须为 false")
 
     elif kind == "ask":
         opts = record.get("options")

@@ -694,7 +694,13 @@ def _parse_rel_to_workdir_ctx(rel: str, is_win: bool) -> WorkdirContext | None:
     return None
 
 
-def parse_loop_workdir(workdir: str | None) -> WorkdirContext | None:
+def workdir_matches_attempt(ctx: WorkdirContext, unit_id: str, attempt: int) -> bool:
+    if ctx.unit_id is None or ctx.attempt != attempt:
+        return False
+    return ctx.unit_id.lower() == unit_id.lower() if ctx.is_windows else ctx.unit_id == unit_id
+
+
+def parse_loop_workdir(workdir: str | None, *, allow_tilde_logical: bool = False) -> WorkdirContext | None:
     """Parse session role and unit context from working directory per 5.1 I5 & 5.10 (rev 1154):
     - <loop_home>/roles/搭档(/...) -> 搭档
     - <loop_home>/roles/调度(/...) -> 调度
@@ -702,7 +708,7 @@ def parse_loop_workdir(workdir: str | None) -> WorkdirContext | None:
     - <loop_home>/work/<主仓路径>-<号>/<unit_dir>#<attempt>/<参与仓路径>(/...)
       where <仓路径> replaces '/' with '+' and <unit_dir> replaces ':' with '+'.
     Anything outside Loop root, relative, or containing illegal segments returns None."""
-    extracted = _extract_loop_rel_with_platform(workdir, allow_tilde_logical=False, validate_segments=True)
+    extracted = _extract_loop_rel_with_platform(workdir, allow_tilde_logical=allow_tilde_logical, validate_segments=True)
     if extracted is None:
         return None
     rel, is_win = extracted

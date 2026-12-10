@@ -239,7 +239,7 @@ def compute_branch_lineage(
 ) -> tuple[int, bool, int | None]:
     """R5-R8 & P-4: Compute (lineage_round, should_carry_over_pr, prev_attempt_num) for `unit_id#next_attempt`.
     Default rework/handover keeps `-r<k>` and carries over open PR.
-    Only redo cutoff or explicit structured `reset: true` increments `-r<k+1>` without carry-over."""
+    A stop without host verification, redo cutoff, or explicit reset starts a new branch."""
     if not is_merge_unit(unit_id):
         return 1, False, None
     atts = folded.unit_attempts.get(unit_id) or {}
@@ -253,10 +253,8 @@ def compute_branch_lineage(
         m = re.search(r"-r(\d+)$", prev_att.brief["branch"])
         if m:
             prev_round = int(m.group(1))
-    # 1. Redo cutoff voided previous attempt -> new lineage
-    if prev_att.first_idx <= folded.cutoff_for(unit_id):
+    if prev_att.stop_unverified or prev_att.first_idx <= folded.cutoff_for(unit_id):
         return prev_round + 1, False, prev_num
-    # 2. Explicit reset requested on previous attempt's confirm or ruling confirm -> new lineage
     for ask_rec in prev_att.asks.values():
         conf = folded.confirms_by_ask.get(ask_rec["key"])
         if _confirm_requests_reset(folded, conf):
@@ -335,6 +333,10 @@ class UnitAttempt:
     merge_asks: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     auto_confirms: dict[str, dict[str, Any]] = field(default_factory=dict)
     merge_auto_confirms: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def stop_unverified(self) -> bool:
+        return self.stopped is not None and self.stopped.get("host_verified") is False
 
 
 @dataclass

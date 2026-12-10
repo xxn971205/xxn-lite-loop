@@ -12,6 +12,7 @@ from .engine import (
     _completion_basis_info,
     _latest_review_has_blocking,
     _valid_merge_confirm_for_attempt,
+    compute_branch_lineage,
     default_work_branch,
     design_reconfirm_needed,
     has_release_override,
@@ -531,7 +532,8 @@ def cmd_merge(
         else:
             pr_info = (issue.get("prs") or {}).get(ua_key)
             if pr_info is None:
-                work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, 1)
+                lineage_round, _, _ = compute_branch_lineage(folded, unit_id, attempt)
+                work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, lineage_round)
                 pr_info = forge.get_pr(issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base)
 
         fail_reason: str | None = None

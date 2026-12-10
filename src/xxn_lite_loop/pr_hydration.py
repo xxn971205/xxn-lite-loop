@@ -387,7 +387,10 @@ def hydrate_issue_prs(
             ua_key = f"{unit_id}#{attempt}"
             is_active_latest = latest_att is not None and att.attempt == latest_att.attempt and att.merge_failure is None
             target_repo = resolve_target_repo(base_folded, unit_id, att)
-            work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, 1)
+            work_branch = (att.brief or {}).get("branch")
+            if not work_branch:
+                lineage_round, _, _ = compute_branch_lineage(base_folded, unit_id, attempt)
+                work_branch = default_work_branch(issue, unit_id, lineage_round)
             bound_pr_id, bound_head = _latest_bound_merge_confirm(base_folded, att)
 
             pr_entry: dict[str, Any] | None = None
@@ -614,7 +617,7 @@ def cleanup_obsolete_prs_for_unit(
     """Opus Note 12 / B7: Scan superseded attempts (< `current_attempt`) in reverse order and close obsolete open PRs.
 
     - Passes `expected_base_branch` and bound `known_pr_id` to narrow lookup.
-    - Never closes PRs on `current_branch`, merged PRs, or PRs in `protected_pr_ids`.
+    - Retains PRs from unverified stops for handoff review. Also preserves the current branch, merged PRs, and protected PRs.
     - Deduplicates by repo-qualified `(repo, pr_id)` across superseded attempts.
     - Surfaces lookup errors, ambiguous multi-PR sentinels (`stage="ambiguous_lookup"`), and close errors as
       per-target warnings without raising so callers stay fault-tolerant (`rc=0`).
@@ -629,11 +632,16 @@ def cleanup_obsolete_prs_for_unit(
     recovery_cmd = f"loop sync --issue {issue_ref} --cleanup-obsolete-prs"
 
     atts = folded.unit_attempts.get(unit_id) or {}
+    retained_branches = {
+        (att.brief or {}).get("branch") for att in atts.values() if att.stop_unverified
+    }
     for old_num in sorted((a for a in atts.keys() if a < current_attempt), reverse=True):
         old_att = atts[old_num]
         ua_key = f"{unit_id}#{old_num}"
         old_branch = str((old_att.brief or {}).get("branch") or "")
-        if old_branch and current_branch and old_branch == current_branch:
+        if old_att.stop_unverified or (old_branch and old_branch in retained_branches):
+            continue
+        if old_branch and old_branch == current_branch:
             continue
 
         target_repo = resolve_target_repo(folded, unit_id, old_att)

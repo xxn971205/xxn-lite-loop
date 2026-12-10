@@ -36,7 +36,6 @@ from xxn_lite_loop.write_log import (  # noqa: E402
     resolve_trusted_voided_ids,
 )
 from xxn_lite_loop.write_ops import CommitStageError, MergePendingStore  # noqa: E402
-from gate.scenarios.run_scenarios import receipt_checkout  # noqa: E402
 
 OWNER = "alice"
 REPO = "o/r"
@@ -299,18 +298,25 @@ class ReconcileFixture(unittest.TestCase):
         rc, out, err = self._run_cli(["brief", "--action", act31["key"]], cwd=sched)
         self.assertEqual(rc, 0, err)
         b31 = json.loads(out)
-        workdir = Path(b31["workdir"])
-        with receipt_checkout(workdir) as head:
-            forge = FakeForge(self.store_path)
-            expected_base = default_baseline_branch(forge.get_issue(issue_ref))
-            forge.set_pr(
-                issue_ref, "3.1#1", pr_id=f"{REPO}#101", head=head, state="open",
-                ci="pass", repo=REPO, base_branch=expected_base,
-            )
-            rc, _, err = self._run_cli(
-                ["receipt", "--brief", b31["fq_key"], "--file", str(self._write_md("r31", _receipt_done_md()))],
-                cwd=workdir,
-            )
+        Path(b31["workdir"]).mkdir(parents=True, exist_ok=True)
+        # Register open PR for 3.1#1
+        forge = FakeForge(self.store_path)
+        expected_base = default_baseline_branch(forge.get_issue(issue_ref))
+        forge.set_pr(
+            issue_ref,
+            "3.1#1",
+            pr_id=f"{REPO}#101",
+            head="1111111111111111111111111111111111111111",
+            state="open",
+            ci="pass",
+            repo=REPO,
+            base_branch=expected_base,
+        )
+        # Submit receipt 3.1#1
+        rc, _, err = self._run_cli(
+            ["receipt", "--brief", b31["fq_key"], "--file", str(self._write_md("r31", _receipt_done_md()))],
+            cwd=Path(b31["workdir"]),
+        )
         self.assertEqual(rc, 0, err)
         # Stop delivered 3.1#1
         rc, out, err = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched)

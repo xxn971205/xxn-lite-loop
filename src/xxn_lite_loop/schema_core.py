@@ -146,7 +146,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "stopped": {
         "required": {"brief", "reason"},
-        "optional": {"note"},
+        "optional": {"note", "host_verified"},
     },
     "void": {
         "required": {"comment", "reason"},

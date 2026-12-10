@@ -22,7 +22,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -30,7 +29,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -569,28 +568,6 @@ def _diff_written_records(pre_snap: dict[str, dict[int, str]], forge: FakeForge)
     return written
 
 
-@contextlib.contextmanager
-def receipt_checkout(path: Path, *, message: str | None = None) -> Iterator[str]:
-    """Provide a real empty commit for a receipt fixture and restore the test directory afterward."""
-    marker = path / ".git"
-    if marker.exists():
-        yield subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-        return
-
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "-C", str(path), "init", "-q", "--template="], check=True)
-    try:
-        subprocess.run(
-            ["git", "-C", str(path), "-c", "user.name=Loop Test", "-c", "user.email=loop@example.test",
-             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", message or path.as_posix()],
-            env={**os.environ, "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"},
-            check=True,
-        )
-        yield subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    finally:
-        shutil.rmtree(marker)
-
-
 class Harness:
     """Isolated temp workspace invoking loop.py as a real CLI using real os.getcwd() & XXN_LOOP_HOME,
     with unconditional framework-level checker hooks."""
@@ -843,20 +820,13 @@ class Harness:
     ) -> subprocess.CompletedProcess[str]:
         issue_ref, _, unit_attempt = fq_brief_key.rpartition(":brief:")
         unit_id = unit_attempt.rsplit("#", 1)[0]
+        if expect_ok and prepare_pr and is_merge_unit(unit_id):
+            self.ensure_pr(issue_ref, unit_attempt)
         f = self.write_md("receipt", md_content)
         args = ["receipt", "--brief", fq_brief_key, "--file", str(f)]
         if design_file is not None:
             args += ["--design-file", str(design_file)]
-        if expect_ok and prepare_pr and is_merge_unit(unit_id):
-            with receipt_checkout(self._resolve_target_cwd(workdir, real_cwd)) as head:
-                self.forge.reload()
-                if self.forge.get_pr(issue_ref, unit_attempt) is None:
-                    self.ensure_pr(issue_ref, unit_attempt, head=head)
-                else:
-                    self.forge.update_pr_head(issue_ref, unit_attempt, head)
-                proc = self.cli(*args, cwd_role=workdir, real_cwd=real_cwd, expect_ok=expect_ok)
-        else:
-            proc = self.cli(*args, cwd_role=workdir, real_cwd=real_cwd, expect_ok=expect_ok)
+        proc = self.cli(*args, cwd_role=workdir, real_cwd=real_cwd, expect_ok=expect_ok)
         if expect_ok and auto_stop and proc.returncode == 0:
             self.stop_delivered(fq_brief_key)
         return proc
@@ -2784,9 +2754,8 @@ def scenario_a22(h: Harness) -> None:
     tokens = shlex.split(m.group(1))[1:]
     rf = h.write_md("receipt", _receipt_done_md())
     tokens[tokens.index("回执.md")] = str(rf)
-    with receipt_checkout(Path(opened["workdir"])) as head:
-        h.ensure_pr(iss, "3.1#1", head=head)
-        h.cli(*tokens, cwd_role=opened["workdir"])
+    h.ensure_pr(iss, "3.1#1")
+    h.cli(*tokens, cwd_role=opened["workdir"])
     h.stop_delivered(opened["fq_key"])
     h.drain_merge_auto_confirm(iss, "3.1", 1)
 

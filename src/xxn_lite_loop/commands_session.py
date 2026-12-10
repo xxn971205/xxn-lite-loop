@@ -19,7 +19,7 @@ from .engine import (
     is_merge_unit, render_brief_body,
 )
 from .forge import ForgeError
-from .paths import is_cwd_within_brief_workdir
+from .paths import is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
     resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
@@ -123,6 +123,10 @@ def cmd_brief(
             session = args.session or unit_to_session_role(unit_id)
             refs = [r for r in (args.refs or "").split(",") if r]
             workdir = args.workdir or ""
+            if workdir:
+                work_ctx = parse_loop_workdir(workdir, allow_tilde_logical=True)
+                if work_ctx is None or not workdir_matches_attempt(work_ctx, unit_id, attempt):
+                    raise ValidationError(f"--workdir 的工作目录单元/尝试与简报（{unit_id}#{attempt}）不一致（I5）")
             key = args.key or f"brief:{unit_id}#{attempt}"
             title_override = args.title
 
@@ -135,6 +139,8 @@ def cmd_brief(
         # R5-R5 & R5-R8: Branch lineage & open PR carry-over
         lineage_round, should_carry_over, prev_att_num = compute_branch_lineage(folded, unit_id, attempt)
         branch = branch_override or default_work_branch(issue, unit_id, lineage_round)
+        previous = (folded.unit_attempts.get(unit_id) or {}).get(prev_att_num)
+        unverified_stop = previous if previous is not None and previous.stop_unverified else None
         carried_over_pr, target_repo, prev_branch = (
             resolve_carry_over_pr(forge, issue, issue_ref, folded, unit_id, prev_att_num, branch)
             if (is_merge_unit(unit_id) and should_carry_over and prev_att_num is not None)
@@ -151,6 +157,7 @@ def cmd_brief(
             problems=batch_problems,
             branch=branch,
             carried_over_pr=carried_over_pr,
+            unverified_stop=unverified_stop,
         )
         if title_override:
             title = title_override
@@ -241,7 +248,7 @@ def cmd_brief(
                     repo=str(carried_over_pr.get("repo") or target_repo or "") or None,
                     branch=str(carried_over_pr.get("head_branch") or prev_branch or branch or "") or None,
                 )
-            elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None:
+            elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None and unverified_stop is None:
                 try:
                     fresh_issue, fresh_folded = hydrate_and_fold_issue(
                         forge, forge.get_issue(issue_ref), owner, write_log=wl_store
@@ -696,6 +703,8 @@ def cmd_stop(
             "reason": reason,
             "refs": refs,
         }
+        if not host_snap.trusted:
+            stopped_fields["host_verified"] = False
         res = record_entry(
             forge,
             config,

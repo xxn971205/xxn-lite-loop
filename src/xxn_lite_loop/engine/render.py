@@ -19,6 +19,7 @@ from ..paths import (
 
 from .state import (
     FoldedIssue,
+    UnitAttempt,
     _expected_issue_base_branch,
     _latest_ruling_for_parent,
     default_workdir,
@@ -229,6 +230,8 @@ def render_brief_body(
     carried_over_pr: dict[str, Any] | None = None,
     loop_home: str | None = None,
     repo_dir: str | Path | None = None,
+    *,
+    unverified_stop: UnitAttempt | None = None,
 ) -> tuple[str, str, list[str]]:
     """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
     issue_title = folded.issue["title"]
@@ -378,6 +381,19 @@ def render_brief_body(
         ref_notes.append(
             f"沿用原分支与原 PR 接着改，保留既有审查意见（PR={carried_over_pr.get('pr')} @ {str(carried_over_pr.get('head', ''))[:8]}）"
         )
+    if unverified_stop is not None:
+        delivery = (unverified_stop.receipt or {}).get("delivery_pr")
+        if delivery:
+            ref_notes.append(
+                f"上一轮 PR {delivery['pr']} 交回时的提交为 `{delivery['head']}`。"
+                f"需要接着改时，从该提交创建 `{branch}`"
+            )
+        else:
+            previous_pr = (folded.issue.get("prs") or {}).get(f"{unit_id}#{unverified_stop.attempt}") or {}
+            if previous_pr.get("pr") and not previous_pr.get("error"):
+                ref_notes.append(f"上一轮 PR {previous_pr['pr']}")
+            ref_notes.append(f"上一轮未锁定交回提交，请从需求基线创建 `{branch}`")
+        ref_notes.append("请只推送到新分支，并逐条处理旧 PR 的审查意见")
     ref_detail = ("；" + "；".join(ref_notes)) if ref_notes else ""
 
     boundary_extra = (

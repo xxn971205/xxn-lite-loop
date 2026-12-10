@@ -23,7 +23,6 @@ from .receipt_bundle import (
     _collect_unit_attempt_comments,
     _compute_bundle_digest,
     _validate_existing_intent_and_partials,
-    _verify_delivery_head,
 )
 from .receipt_intent import (
     ReceiptIntentStore,
@@ -528,7 +527,6 @@ def cmd_receipt(
 
         if was_resumed:
             _recheck_stop_trigger_before_commit(sealing_terminal=False)
-            _verify_delivery_head(planned.comments[-1][0], brief_rec, base_folded, ctx)
 
         if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
             already_on_platform = (
