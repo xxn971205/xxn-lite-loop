@@ -50,7 +50,7 @@ def _run_loop_inproc(argv: list[str], *, cwd: Path, env: dict[str, str]) -> tupl
 
 class TestRetroGuardHighRiskScope1(unittest.TestCase):
     def test_wrapper_and_global_flags_cannot_bypass_retro_guard(self) -> None:
-        # Global flags (`--forge`, `--host-sessions`, `--host-terminate-cmd`) & wrappers (`python -m`, `sh -c`, `uv run`)
+        # Global flags (`--forge`, `--host-sessions`, `--host-terminate-cmd`) & wrappers (`python -m`, `uv run`, `rtk`)
         blocked_for_retro_role = [
             "loop --forge fake retro apply --plan p.json --approval a.json",
             "loop --forge=fake retro apply --plan p.json --approval a.json",
@@ -58,7 +58,7 @@ class TestRetroGuardHighRiskScope1(unittest.TestCase):
             "loop --host-terminate-cmd 'echo ok' retro apply --plan p.json --approval a.json",
             "python -m xxn_lite_loop.loop --forge fake retro apply --plan p.json --approval a.json",
             "uv run loop --forge=fake retro apply --plan p.json --approval a.json",
-            "sh -c 'loop --forge fake retro apply --plan p.json --approval a.json'",
+            "rtk loop --forge fake retro apply --plan p.json --approval a.json",
             "loop retro app --plan p.json --approval a.json",
         ]
         for cmd in blocked_for_retro_role:

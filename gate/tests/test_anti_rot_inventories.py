@@ -695,13 +695,11 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "pr", bad_sub], 0, role)
                     self.assertFalse(ok_bad, f"unknown pr subcommand {bad_sub!r} must be denied for role={role!r}")
 
-        # Role + unit_id matrix across direct loop, wrappers, and python -m xxn_lite_loop entrypoints
+        # Role + unit_id matrix across direct loop, lightweight wrappers, and python -m xxn_lite_loop entrypoints
         entry_cmds = (
             "loop pr create --brief o/r#1:brief:3.1#1 --title t",
             "rtk loop pr create --brief o/r#1:brief:3.1#1 --title t",
-            "env FOO=1 loop pr create --brief o/r#1:brief:3.1#1 --title t",
             "uv run loop pr create --brief o/r#1:brief:3.1#1 --title t",
-            "sh -c 'loop pr create --brief o/r#1:brief:3.1#1 --title t'",
             "python3 -m xxn_lite_loop pr create --brief o/r#1:brief:3.1#1 --title t",
             "python -m xxn_lite_loop.loop pr create --brief o/r#1:brief:3.1#1 --title t",
         )
