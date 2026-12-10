@@ -768,7 +768,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     if step["n"] == 2:
                         return "n"
                     if step["n"] == 3:
-                        rc_b, _ = run_init(
+                        rc_b, payload_b = run_init(
                             repo_dir=repo_b,
                             mode="single",
                             allow_no_ci="no",
@@ -776,12 +776,13 @@ class TestLoopInitWizard(unittest.TestCase):
                             confirm=True,
                             interactive=False,
                         )
-                        self.assertEqual(rc_b, 0)
+                        self.assertEqual(rc_b, 0, payload_b)
                         return ""
                     return "y"
 
-                rc_a, _ = run_init(repo_dir=repo_a, interactive=True, input_fn=_interleaved_input)
-                self.assertEqual(rc_a, 0)
+                with mock.patch("xxn_lite_loop.doctor._default_tool_probe", return_value=True):
+                    rc_a, payload_a = run_init(repo_dir=repo_a, interactive=True, input_fn=_interleaved_input)
+                self.assertEqual(rc_a, 0, payload_a)
                 cfg = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
                 self.assertEqual(cfg["repos"], ["team/b", "team/a"])
             finally:
