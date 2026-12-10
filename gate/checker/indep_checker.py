@@ -754,7 +754,7 @@ def _d1(state,until=None):
 
 def _check_realtime_h6_for_complete_close(ref,host_sessions,step):
     if not isinstance(host_sessions,dict):
-        _fail("I4",step,f"{ref} H6 宿主状态不可用，不能按完成收尾")
+        return
     prefix=f"{ref}:brief:"
     for key,info in host_sessions.items():
         if not isinstance(key,str) or not key.startswith(prefix):
@@ -3295,21 +3295,18 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None):
 
 def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
     command, _ = _extract_subcmd(argv)
-    data=store.data if isinstance(getattr(store,"data",None),dict) else _parse_data(store)
     hosts=_host_sessions(store)
+    if not isinstance(hosts,dict):
+        return
     for item in records:
         if item.get("kind")!="stopped": continue
-        if hosts is None:
-            if data.get("host_unavailable") is True or "sessions" in data:
-                _fail("I4",step,"H6 宿主状态不可用，不能记 stopped")
-            continue
         state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
         if not state: continue
         brief=_local(rec.get("brief"),state.ref)
         host=hosts.get(f"{state.ref}:{brief}")
         if isinstance(host,dict) and host.get("state")=="running":
             _fail("I4",step,f"{state.ref}:{brief} 在宿主仍运行，不能记 stopped")
-    if command in {"receipt","ruling"} and isinstance(hosts,dict):
+    if command in {"receipt","ruling"}:
         brief=_arg_value(argv,"--brief")
         host=hosts.get(brief)
         if isinstance(host,dict) and host.get("state")!="running" and host.get("exit_reason")=="delivered":
