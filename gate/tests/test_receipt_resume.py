@@ -385,6 +385,33 @@ class TestReceiptResumeD4A(unittest.TestCase):
         rc_freeze, _, _ = self._run_cli(argv1, cwd=wd1)
         self.assertEqual(rc_freeze, 1)
 
+        # 1b) If stop lands while terminal receipt is still unlogged, I4 forbids pure backfill -> rc=4 + loop void
+        ref1b, b1b, wd1b = self._setup_session(title="TerminalUnloggedThenStop", stages=[("3.1", "交付")], with_initial_design=True)
+        rf1b = wd1b / "receipt.md"
+        rf1b.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
+        argv1b = ["receipt", "--brief", b1b["fq_key"], "--file", str(rf1b)]
+        with mock.patch.object(JsonlWriteLogStore, "append", _fail_terminal):
+            rc_f1b, _, err_f1b = self._run_cli(argv1b, cwd=wd1b)
+        self.assertEqual(rc_f1b, 3, err_f1b)
+        self.forge.reload()
+        unlogged_rc_cid = self.forge.get_issue(ref1b)["comments"][-1]["id"]
+        rc_nx1b, out_nx1b, err_nx1b = self._run_cli(["next", "--issue", ref1b, "--json"], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_nx1b, 0, err_nx1b)
+        stop_act1b = next(a for a in json.loads(out_nx1b)["actions"] if a["type"] == "结束会话")
+        self.forge.set_session(b1b["fq_key"], state="exited")
+        rc_st1b, _, err_st1b = self._run_cli(["stop", "--action", stop_act1b["key"]], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_st1b, 0, err_st1b)
+        rc_after_stop, out_as, err_as = self._run_cli(argv1b, cwd=wd1b)
+        self.assertEqual(rc_after_stop, 4, err_as)
+        self.assertIn(f"--comment {unlogged_rc_cid}", out_as + err_as)
+        rc_v1b, _, err_v1b = self._run_cli(
+            ["void", "--issue", ref1b, "--comment", str(unlogged_rc_cid), "--reason", "未入账回执已停会话作废"],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_v1b, 0, err_v1b)
+        self.forge.reload()
+        self.assertEqual(reconcile_issue_write_log(self.forge.get_issue(ref1b), "alice", write_log=self.wl), [])
+
         # 2) Sub-comment landed unlogged (write-log OSError) -> rc=4 with loop void recovery
         ref2, b2, wd2 = self._setup_session(title="SubUnlogged", stages=[("3.1", "交付")], with_initial_design=True)
         rf2 = wd2 / "receipt.md"
@@ -426,6 +453,19 @@ class TestReceiptResumeD4A(unittest.TestCase):
         rc_chg, _, _ = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rf_changed)], cwd=wd)
         self.assertEqual(rc_chg, 1)
 
+        # 1b) Modifying ONLY unsent terminal receipt content (checks.evidence / body) must also reject rc=1
+        rf_term_changed = wd / "receipt_term_changed.md"
+        rf_term_changed.write_text(
+            rf.read_text(encoding="utf-8").replace("evidence: ok", "evidence: modified").replace("\n完成\n", "\n修改正文\n"),
+            encoding="utf-8",
+        )
+        self.forge.reload()
+        cnt_before_term_mod = len(self.forge.get_issue(ref)["comments"])
+        rc_term_chg, _, _ = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rf_term_changed)], cwd=wd)
+        self.assertEqual(rc_term_chg, 1)
+        self.forge.reload()
+        self.assertEqual(len(self.forge.get_issue(ref)["comments"]), cnt_before_term_mod)
+
         # Mid-interruption stop trigger (patrol 上下文过长) -> aborts rc=4, 0 terminal receipt
         self.forge.reload()
         self.forge.set_session(binfo["fq_key"], state="running", context_pct=90, turns=25)
@@ -446,7 +486,8 @@ class TestReceiptResumeD4A(unittest.TestCase):
         self.forge.reload()
         self.assertEqual(len(self.forge.get_issue(ref)["comments"]), pre_cnt)
 
-        # After stopped lands, derive_write_log_inflight MUST stop excluding the partial review!
+        # After stopped lands, derive_write_log_inflight MUST stop excluding the partial review,
+        # and retrying `loop receipt` MUST return rc=4 with loop void guidance (never rc=1)!
         stop_act = next(a for a in json.loads(out_nx)["actions"] if a["type"] == "结束会话")
         self.forge.set_session(binfo["fq_key"], state="exited")
         rc_st, _, err_st = self._run_cli(["stop", "--action", stop_act["key"]], cwd=self.home / "roles" / "调度")
@@ -454,6 +495,51 @@ class TestReceiptResumeD4A(unittest.TestCase):
         self.forge.reload()
         inf_after_stop = derive_write_log_inflight(self.forge.get_issue(ref), "alice", self.wl.load_all_entries())
         self.assertEqual(inf_after_stop.partial_cids, set())
+        cnt_after_stop = len(self.forge.get_issue(ref)["comments"])
+        rc_post_stop, out_ps, err_ps = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rf)], cwd=wd)
+        self.assertEqual(rc_post_stop, 4, err_ps)
+        self.assertIn("loop void", out_ps + err_ps)
+        self.forge.reload()
+        self.assertEqual(len(self.forge.get_issue(ref)["comments"]), cnt_after_stop)
+
+        # 1c) Logged sub-comment stripped of loop structure (plain text) or deleted -> rc=4, 0 new POSTs
+        ref_t, bt, wdt = self._setup_session(title="DeStructuredTamper", stages=[("3.1", "交付")], with_initial_design=True)
+        rft = wdt / "receipt.md"
+        rft.write_text(rf.read_text(encoding="utf-8"), encoding="utf-8")
+        self.forge.reload()
+        self.forge.inject_fault("add_comment", error="network", sent=False, match_issue=ref_t, match_key="review:3.1#1-r2")
+        rc_t1, _, err_t1 = self._run_cli(["receipt", "--brief", bt["fq_key"], "--file", str(rft)], cwd=wdt)
+        self.assertEqual(rc_t1, 3, err_t1)
+        self.forge.reload()
+        r1_comment = next(
+            c for c in self.forge.get_issue(ref_t)["comments"]
+            if (parse_comment_record(c) or {}).get("key") == "review:3.1#1-r1"
+        )
+        r1_cid = int(r1_comment["id"])
+        # Overwrite logged r1 comment into plain text (removing loop record block completely)
+        raw_iss_t = self.forge.get_issue(ref_t)
+        for c in raw_iss_t["comments"]:
+            if int(c["id"]) == r1_cid:
+                c["body"] = "被外部改成纯文本，已丢失 loop 记录块"
+        self.forge.save()
+        cnt_before_tamper = len(raw_iss_t["comments"])
+        rc_t2, out_t2, err_t2 = self._run_cli(["receipt", "--brief", bt["fq_key"], "--file", str(rft)], cwd=wdt)
+        self.assertEqual(rc_t2, 4, err_t2)
+        self.assertIn(f"--comment {r1_cid}", out_t2 + err_t2)
+        self.forge.reload()
+        self.assertEqual(len(self.forge.get_issue(ref_t)["comments"]), cnt_before_tamper)
+
+        # Also if logged r1 comment is deleted completely -> rc=4, 0 new POSTs
+        raw_iss_t2 = self.forge.get_issue(ref_t)
+        raw_iss_t2["comments"] = [
+            c for c in raw_iss_t2["comments"] if int(c["id"]) != r1_cid
+        ]
+        self.forge.save()
+        cnt_after_del = len(raw_iss_t2["comments"])
+        rc_t3, out_t3, err_t3 = self._run_cli(["receipt", "--brief", bt["fq_key"], "--file", str(rft)], cwd=wdt)
+        self.assertEqual(rc_t3, 4, err_t3)
+        self.forge.reload()
+        self.assertEqual(len(self.forge.get_issue(ref_t)["comments"]), cnt_after_del)
 
         # 2) Unlogged foreign orphan sub-comment -> rejected rc=1 (never laundered)
         ref_o, bo, wdo = self._setup_session(title="ForeignOrphan", stages=[("3.1", "交付")], with_initial_design=True)

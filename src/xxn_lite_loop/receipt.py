@@ -4,6 +4,7 @@ single immediate read-back, strict design->body->receipt ordering, and 3-stage c
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -68,6 +69,22 @@ def _format_receipt_retry_cmd(args: Any) -> str:
     if getattr(args, "refs", None):
         parts.extend(["--refs", shlex.quote(str(args.refs))])
     return " ".join(parts)
+
+
+def _compute_plan_hash(planned: _PlannedBundle) -> str:
+    """Compute a deterministic SHA-256 over the full planned bundle (keys, semantic hashes, body hash, late flag)."""
+    payload = json.dumps(
+        {
+            "planned_keys": list(planned.planned_keys),
+            "planned_semantic_hashes": dict(planned.planned_semantic_hashes),
+            "target_body_sha256": planned.target_body_sha256,
+            "is_late": bool(planned.is_late),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _logged_entry_matches_comment(
@@ -221,12 +238,80 @@ def cmd_receipt(
         fq_brief, receipt_key = f"{issue_ref}:{bkey}", f"receipt:{unit_id}#{attempt}"
 
         full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
-        if f"stopped:{bkey}" in full_folded.by_key:
-            raise ValidationError("该简报已记 stopped，不再收任何回执或记录（I4/I5/R5-H1）")
-
         existing_partials, existing_receipts = _collect_unit_attempt_comments(
             issue, owner, unit_id, attempt, voided_ids=voided_ids, verified_dups=verified_dups
         )
+
+        # Verify integrity of ALL non-voided write-log entries for this attempt BEFORE branching,
+        # catching deleted, de-structured (plain-text), or tampered logged comments even if
+        # `_collect_unit_attempt_comments` can no longer parse them.
+        comments_by_id = {
+            int(c["id"]): c
+            for c in issue.get("comments", [])
+            if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
+        }
+        for cid_log, entry_log in sorted(logged.items()):
+            if cid_log in voided_ids or entry_log.get("duplicate_delivery") is True:
+                continue
+            if not exact_brief_key_matches(entry_log.get("brief_key"), issue_ref, bkey):
+                continue
+            if entry_log.get("kind") not in {"design", "review", "problem", "receipt"}:
+                continue
+            c_log = comments_by_id.get(cid_log)
+            if c_log is None:
+                raise CommitStageError(
+                    f"已入账评论 #{cid_log}（{entry_log.get('key')}）已从平台丢失或删除，需人工介入核查需求 {issue_ref}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=[cid_log],
+                    recovery=f"请先核查需求 {issue_ref} 平台评论历史，由搭档确认后再处理",
+                )
+            rec_log = parse_comment_record(c_log)
+            if (
+                c_log.get("author") != owner
+                or not isinstance(rec_log, dict)
+                or not _logged_entry_matches_comment(
+                    entry_log, c_log, rec_log, issue_ref=issue_ref, bkey=bkey, owner=owner
+                )
+            ):
+                rec_msg = format_void_recovery(issue_ref, [cid_log])
+                raise CommitStageError(
+                    f"已入账评论 #{cid_log}（{entry_log.get('key')}）内容、结构或元数据遭篡改，需人工介入：{rec_msg}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=[cid_log],
+                    recovery=rec_msg,
+                )
+
+        has_logged_terminal = any(
+            (rc_e := logged.get(int(c_rc["id"]))) is not None
+            and rc_e.get("duplicate_delivery") is not True
+            and rc_e.get("digest") == content_digest(str(c_rc.get("body", "")))
+            for c_rc, _ in existing_receipts
+        )
+        if f"stopped:{bkey}" in full_folded.by_key:
+            if not has_logged_terminal:
+                logged_partial_cids = [int(c["id"]) for c, _ in existing_partials if int(c["id"]) in logged]
+                unlogged_receipt_cids = [int(c["id"]) for c, _ in existing_receipts if int(c["id"]) not in logged]
+                manual_cids = sorted(set(logged_partial_cids) | set(unlogged_receipt_cids))
+                if manual_cids:
+                    rec_msg = format_void_recovery(issue_ref, manual_cids)
+                    raise CommitStageError(
+                        f"简报 {bkey} 已记 stopped 且存在未封口/未入账已落盘评论 {manual_cids}，"
+                        f"I4 禁止单元会话继续写入或补账，需人工介入：{rec_msg}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=manual_cids,
+                        recovery=rec_msg,
+                        details={
+                            "aborted_by_stop_trigger": True,
+                            "unlogged_terminal": bool(unlogged_receipt_cids),
+                        },
+                    )
+            raise ValidationError("该简报已记 stopped，不再收任何回执或记录（I4/I5/R5-H1）")
 
         # Validate any existing partial sub-comments before branching:
         # unlogged foreign orphans reject rc=1; tampered logged sub-comments require manual intervention rc=4.
@@ -425,6 +510,7 @@ def cmd_receipt(
             observe_delivery=(not is_late and saved_delivery_fields is None),
         )
 
+        plan_hash = _compute_plan_hash(planned)
         logged_partials_by_key: dict[str, dict[str, Any]] = {}
         for c_part, rec_part in existing_partials:
             pkey = str(rec_part.get("key") or "")
@@ -437,6 +523,11 @@ def cmd_receipt(
             if comment_semantic_hash(c_part) != planned.planned_semantic_hashes[pkey]:
                 raise ValidationError(
                     f"重试输入与已入账子评论 #{c_part['id']}（{pkey}）语义哈希不一致，拒绝改输入续写（B3）"
+                )
+            p_entry = logged.get(int(c_part["id"]))
+            if isinstance(p_entry, dict) and isinstance(p_entry.get("plan_hash"), str) and p_entry["plan_hash"] != plan_hash:
+                raise ValidationError(
+                    f"重试输入（含待发回执内容）与中断前已入账子评论 #{c_part['id']}（{pkey}）的计划哈希不一致，拒绝改输入续写（B3）"
                 )
             logged_partials_by_key[pkey] = c_part
 
@@ -671,8 +762,10 @@ def cmd_receipt(
                 "semantic_hash": sem_hash,
                 "brief_key": fq_brief,
             }
-            if not is_terminal and "delivery_pr" in planned.comments[-1][0]:
-                extra["delivery_pr"] = planned.comments[-1][0]["delivery_pr"]
+            if not is_terminal:
+                extra["plan_hash"] = plan_hash
+                if "delivery_pr" in planned.comments[-1][0]:
+                    extra["delivery_pr"] = planned.comments[-1][0]["delivery_pr"]
             try:
                 _append_write_log(issue_ref, posted_comment, rec_obj, write_log=wl_store, extra=extra)
             except OSError as exc:
@@ -685,7 +778,7 @@ def cmd_receipt(
                         stage="B",
                         issue_ref=issue_ref,
                         landed_comment_ids=landed_cids,
-                        recovery=f"修复磁盘后请在原工作目录原样重跑 `{retry_cmd}` 补记日志",
+                        recovery=f"修复磁盘后请先在原工作目录原样重跑 `{retry_cmd}` 补记日志（请勿先执行 stop；若已记 stopped 需由搭档核查并作废）",
                         details={"key": key, "unlogged_terminal": True},
                         cause=exc,
                     ) from exc

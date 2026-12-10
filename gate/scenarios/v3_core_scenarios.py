@@ -1172,6 +1172,23 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
     )
     assert p_mod_d.returncode == 1, p_mod_d
 
+    # Keep design file identical, modify ONLY unsent receipt file -> plan_hash mismatch -> rc=1, 0 new comments
+    pre_mod_r_cnt = len(h.issue_data(iss1)["comments"])
+    r1_mod = h.write_md("b3_2_r1_mod", _receipt_done_md().replace("已完成", "偷偷改回执正文"))
+    p_mod_r = h.cli(
+        "receipt",
+        "--brief",
+        b1["fq_key"],
+        "--file",
+        str(r1_mod),
+        "--design-file",
+        str(d1_file),
+        cwd_role=b1["workdir"],
+        expect_ok=False,
+    )
+    assert p_mod_r.returncode == 1, p_mod_r
+    assert len(h.issue_data(iss1)["comments"]) == pre_mod_r_cnt
+
     # External body tamper on Stage 2 -> matches neither design:v1 nor in-flight design:v2 -> rc=4
     h.forge.reload()
     h.forge.update_issue(iss1, body=FULL_DESIGN_MD + "\n外部私改正文\n")
