@@ -1244,6 +1244,43 @@ class Counterexamples(unittest.TestCase):
                     ))
                     self.assertIn("只读或失败命令", error.detail)
 
+    def test_Checkup2_follow_send_dry_run_is_readonly(self):
+        f = self.fixture()
+        run = f.add("run", "run:on", state="on")
+        mutations = (
+            {"written_records": [dict(run, issue=f.ref)]},
+            {"body_changed_issues": [f.ref]},
+            {"log_delta": [{"key": run["key"]}]},
+            {"git_changed": True},
+        )
+        for options in ([], ["--idempotency-key", "loop-retry"], ["--idempotency-key=loop-retry"]):
+            with self.subTest(options=options):
+                argv = ["loop", "follow", "send", *options, "--dry-run"]
+                check_after_write(f.data, f.home, OWNER, argv, f.home.parent, {"rc": 0}, "test")
+                for mutation in mutations:
+                    error = self.violation("I5", lambda: check_after_write(
+                        f.data, f.home, OWNER, argv, f.home.parent, {"rc": 0, **mutation}, "test"
+                    ))
+                    self.assertIn("只读或失败命令", error.detail)
+
+    def test_Checkup2_follow_send_without_dry_run_requires_authorized_session(self):
+        f = self.fixture()
+        f.brief("跟进")
+        cwd = f.directory("跟进")
+        send = ["loop", "follow", "send", "--issue", f.ref]
+        for options in ([], ["--idempotency-key", "loop-retry"], ["--idempotency-key", "--dry-run"]):
+            with self.subTest(options=options):
+                argv = [*send, *options]
+                check_after_write(f.data, f.home, OWNER, argv, cwd, {"rc": 0}, "test")
+                error = self.violation("I5", lambda: check_after_write(
+                    f.data, f.home, OWNER, argv, f.home.parent, {"rc": 0}, "test"
+                ))
+                self.assertIn("群发送必须从跟进或搭档目录执行", error.detail)
+        f.stopped("跟进")
+        self.violation("I4", lambda: check_after_write(
+            f.data, f.home, OWNER, [*send, "--idempotency-key", "loop-retry"], cwd, {"rc": 0}, "test"
+        ))
+
     def test_Checkup2_prefixed_stop_checks_status_and_record_contracts(self):
         for prefix in (self.CLI_PREFIX, ["loop", "--"], [*self.CLI_PREFIX, "--"]):
             with self.subTest(prefix=prefix):
@@ -3849,6 +3886,60 @@ class PR3CHardeningContract(unittest.TestCase):
         f.stopped("1")
         self.bad("I4",lambda:retry(dup_entry))
 
+    def test_receipt_without_intent_can_only_append_the_first_terminal_log(self):
+        f = self.fixture()
+        f.plan(["3.1"])
+        brief = f.brief("3.1")
+        f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=0, **{"pass": True})
+        self._log_issue_comments(f)
+        prior = checker._write_log_entries(f.home)
+        receipt = f.receipt("3.1")
+        comment = f.issue["comments"][-1]
+        entry = {
+            "issue": f.ref, "comment_id": comment["id"],
+            "digest": hashlib.sha256(comment["body"].encode("utf-8")).hexdigest(),
+            "key": receipt["key"], "kind": "receipt", "author": OWNER,
+            "brief_key": f"{f.ref}:{brief['key']}",
+            "semantic_hash": checker._comment_semantic_hash(comment),
+        }
+        argv = ["loop", "receipt", "--brief", f"{f.ref}:{brief['key']}"]
+        cwd = f.directory("3.1")
+
+        def retry(delta, entries, **changes):
+            check_after_write(f.data, f.home, OWNER, argv, cwd, {
+                "rc": 0, "written_records": [], "log_delta": delta,
+                "stdout": json.dumps({"key": receipt["key"], "status": "已恢复"}), **changes,
+            }, "test", write_log_entries=entries, disk_intents=[])
+
+        post = [*prior, entry]
+        retry([entry], post)
+        minimal = {field: entry[field] for field in ("issue", "comment_id", "digest")}
+        retry([minimal], [*prior, minimal])
+        for delta, entries in (
+            ([], post), ([entry], [*post, entry]), ([entry, entry], [*post, entry]),
+            ([entry], prior), ([entry, prior[-1]], post), ([prior[-1]], post),
+        ):
+            with self.subTest(delta=delta, entry_count=len(entries)):
+                self.bad("I4", lambda: retry(delta, entries))
+        for bad_field in (
+            {"digest": "tampered"}, {"brief_key": "other/repo#9:brief:3.1#1"},
+            {"issue": "other/repo#9"}, {"key": "receipt:3.1#2"}, {"kind": "review"},
+            {"author": "other"}, {"semantic_hash": "wrong"}, {"duplicate_delivery": True},
+        ):
+            with self.subTest(bad_field=bad_field):
+                self.bad("I4", lambda: retry([dict(entry, **bad_field)], post))
+        for change in (
+            {"body_changed_issues": [f.ref]}, {"written_records": [dict(receipt, kind="review", key="review:extra")]},
+            {"status": "已存在"}, {"stdout": "url\t跳过"}, {"stdout": json.dumps({"status": "已失效"})},
+        ):
+            with self.subTest(change=change):
+                self.bad("I4", lambda: retry([entry], post, **change))
+        f.stopped("3.1")
+        self.bad("I4", lambda: retry([entry], post))
+        f.issue["comments"].pop()
+        f.add("void", f"void:{comment['id']}", comment=comment["id"])
+        self.bad("I4", lambda: retry([entry], post))
+
     def test_closed_issue_trusts_only_unfinished_retro_receipt_intents(self):
         for case in ("pending","external","non-retro","ended-label","stopped","voided-close","wrong-close-role",
                      "wrong-close-author","retro-paused","retro-abandoned"):
@@ -3947,6 +4038,110 @@ class PR3CHardeningContract(unittest.TestCase):
                            items={"review:3.1#1-r1":{"state":"landed_unlogged","comment_id":g_rev_cid},"receipt:3.1#1":{"state":"unsent"}})
         g.patrol("3.1",finding="上下文过长")
         self.bad("I4",lambda:g.next(g.out(waiting=[g.wait("brief:3.1#1","会话","3.1")])))
+
+    def _logged_receipt_child(self, kind, unit, *, role="阶段", refs=None):
+        f = self.fixture()
+        f.plan(["4" if role == "修复" else unit])
+        brief = f.brief(unit, role=role)
+        f.host(unit)
+        pre_max = f.i
+        fields = {
+            "design": {"hash": "design-hash"},
+            "review": {"round": 1, "blocking": 0, "pass": True},
+            "problem": {"pid": "UAT-1", "triage": "修", "state": "待修"},
+        }
+        child = f.add(kind, f"{kind}:{unit}#1-child", unit, 1, by=role,
+                      refs=refs if refs is not None else [f"{f.ref}:{brief['key']}"], **fields[kind])
+        comment = f.issue["comments"][-1]
+        self._log_issue_comments(f, extra_by_cid={comment["id"]: {
+            "author": OWNER, "brief_key": f"{f.ref}:{brief['key']}",
+            "semantic_hash": checker._comment_semantic_hash(comment), "pre_write_max_comment_id": pre_max,
+        }})
+        return f, child, comment, checker._write_log_entries(f.home)
+
+    def test_logged_receipt_children_let_next_wait_and_patrol_reconcile_without_intent(self):
+        for kind, unit, role in (("design", "1", "阶段"), ("design", "2", "阶段"),
+                                 ("review", "3.1", "阶段"), ("review", "3.修-B1", "修复"),
+                                 ("problem", "4", "阶段")):
+            with self.subTest(kind=kind, unit=unit):
+                f, _, _, _ = self._logged_receipt_child(kind, unit, role=role)
+                wait = f.out(waiting=[f.wait(f"brief:{unit}#1", "会话", unit)])
+                f.next(wait)
+                check_after_write(f.data, f.home, OWNER, ["loop", "patrol"], f.directory(role="巡检"),
+                                  {"rc": 0}, "test")
+                f.patrol(unit, finding="上下文过长")
+                self.bad("I4", lambda: f.next(wait))
+                f.next(f.out([f.stop_action(unit)]))
+                f.stopped(unit)
+                f.host(unit, state="exited")
+                self.bad("A1", lambda: f.next(f.out([f.action(unit, "记收尾")])))
+
+    def test_logged_receipt_child_uses_only_effective_terminal_records(self):
+        f, _, _, _ = self._logged_receipt_child("review", "3.1")
+        wait = f.out(waiting=[f.wait("brief:3.1#1", "会话", "3.1")])
+        f.receipt("3.1")
+        self.bad("I1", lambda: f.next(wait))
+        f.add("void", f"void:{f.i}", comment=f.i)
+        f.next(wait)
+        f.add("void", f"void:{f.i}", comment=f.i)
+        self.bad("I1", lambda: f.next(wait))
+
+    def test_logged_receipt_child_requires_a_matching_active_brief_and_verified_log(self):
+        f, _, comment, entries = self._logged_receipt_child("review", "3.1")
+        wait = f.out(waiting=[f.wait("brief:3.1#1", "会话", "3.1")])
+        entry = entries[-1]
+        without_brief = {key: value for key, value in entry.items() if key != "brief_key"}
+        for bad_entry in (
+            without_brief, dict(entry, brief_key=""), dict(entry, brief_key="brief:3.1#2"),
+            dict(entry, brief_key="other/repo#9:brief:3.1#1"), dict(entry, author="other"),
+            dict(entry, semantic_hash="wrong"), dict(entry, pre_write_max_comment_id=comment["id"]),
+            dict(entry, pre_write_max_comment_id=True), dict(entry, duplicate_delivery=True),
+            dict(entry, kind="design"), dict(entry, key="review:other"),
+        ):
+            with self.subTest(entry=bad_entry):
+                self.bad("I4", lambda: check_after_next(
+                    f.data, f.home, OWNER, f.ref, wait, "test", write_log_entries=[*entries[:-1], bad_entry]
+                ))
+
+        def reject_next_and_patrol(logs):
+            self.bad("I4", lambda: check_after_next(f.data, f.home, OWNER, f.ref, wait, "test",
+                                                       write_log_entries=logs))
+            self.bad("I1", lambda: check_after_write(
+                f.data, f.home, OWNER, ["loop", "patrol"], f.directory(role="巡检"), {"rc": 0}, "test",
+                write_log_entries=logs,
+            ))
+
+        reject_next_and_patrol(entries[:-1])
+        body = comment["body"]
+        comment["body"] = "edited\n" + body
+        reject_next_and_patrol(entries)
+        comment["body"] = body
+        comment["author"] = "other"
+        reject_next_and_patrol(entries)
+        for kind, unit, refs in (("review", "1", None), ("design", "3.1", None),
+                                 ("problem", "3.1", None), ("review", "3.1", ["brief:3.1#2"]),
+                                 ("review", "3.1", ["other/repo#9:brief:3.1#1"])):
+            with self.subTest(kind=kind, unit=unit, refs=refs):
+                invalid, _, _, _ = self._logged_receipt_child(kind, unit, refs=refs)
+                self.bad("I4", lambda: invalid.next(invalid.out(
+                    waiting=[invalid.wait(f"brief:{unit}#1", "会话", unit)]
+                )))
+
+    def test_receipt_can_finish_after_a_logged_child_without_intent(self):
+        f, child, comment, entries = self._logged_receipt_child("review", "3.1")
+        argv = ["loop", "receipt", "--brief", f"{f.ref}:brief:3.1#1"]
+        cwd = f.directory("3.1")
+        check_after_write(f.data, f.home, OWNER, argv, cwd, {
+            "rc": 3, "written_records": [{"issue": f.ref, "comment_id": comment["id"], "record": child}],
+        }, "test", write_log_entries=entries, disk_intents=[])
+        receipt = f.receipt("3.1")
+        terminal = f.issue["comments"][-1]
+        entry = {"issue": f.ref, "comment_id": terminal["id"], "key": receipt["key"],
+                 "digest": hashlib.sha256(terminal["body"].encode("utf-8")).hexdigest()}
+        check_after_write(f.data, f.home, OWNER, argv, cwd, {
+            "rc": 0, "written_records": [{"issue": f.ref, "comment_id": terminal["id"], "record": receipt}],
+            "log_delta": [entry],
+        }, "test", write_log_entries=[*entries, entry], disk_intents=[])
 
     def test_B3_delivery_pre_state_full_window_catches_mid_bundle_stop_trigger(self):
         f=self.fixture(); f.plan(["3.1"]); f.brief("3.1")
