@@ -3472,23 +3472,31 @@ class PR3CHardeningContract(unittest.TestCase):
         self.assertIn("尚未停止",err.detail)
 
     def test_B2_host_sessions_none_vs_empty_and_realtime_h6_on_close_complete(self):
+        # 1) H6 unavailable/missing/malformed falls back to ledger: unstopped mainline still blocks close(完成),
+        #    while loop stop and post-stop close(完成)/记收尾(完成)/loop:已结束 are allowed.
+        for bad_host in ({},{"sessions":None},{"sessions":{},"host_unavailable":True},{"sessions":"bad"}):
+            with self.subTest(bad_host=bad_host):
+                g=self.fixture()
+                g.plan(["4"]); g.brief("4"); g.receipt("4",result="通过",stop=False)
+                g.data.pop("sessions",None); g.data.pop("host_unavailable",None)
+                g.data.update(bad_host)
+                self.assertIsNone(checker._host_sessions(g.data))
+                close_act=g.action("4","记收尾",{"key":f"close:{g.ref}:完成","result":"完成"})
+                self.bad("I4",lambda:g.next(g.out([close_act])))
+                close_rec=g.add("close","close:1",result="完成")
+                err=self.bad("I2",lambda:g.write(close_rec,["loop","close","--issue",g.ref]))
+                self.assertIn("尚未停止",err.detail)
+                g.issue["comments"].pop()
+                stop_rec=g.stopped("4")
+                g.write(stop_rec,["loop","stop","--action",f"stop:{g.ref}:4#1"],g.directory(role="调度"))
+                g.next(g.out([close_act]))
+                close_ok=g.add("close","close:1",result="完成")
+                g.write(close_ok,["loop","close","--issue",g.ref])
+                g.issue["state"]="closed"; g.issue["labels"].append("loop:已结束")
+                g.next(g.out(idle=True,patrol=False))
+        # 2) H6 None with running follow session does NOT falsely demand patrol
         f=self.fixture()
         f.plan(["4"]); f.brief("4"); f.receipt("4",result="通过",stop=True)
-        # 1) H6 unavailable (sessions=None or host_unavailable=True or non-dict) rejects close(完成) & 记收尾(完成)
-        for bad_host in ({"sessions":None},{"sessions":{},"host_unavailable":True},{"sessions":"bad"}):
-            with self.subTest(bad_host=bad_host):
-                f.data["sessions"]=bad_host["sessions"]
-                if "host_unavailable" in bad_host:
-                    f.data["host_unavailable"]=bad_host["host_unavailable"]
-                else:
-                    f.data.pop("host_unavailable",None)
-                self.assertIsNone(checker._host_sessions(f.data))
-                close_rec=f.add("close","close:1",result="完成")
-                self.bad("I4",lambda:f.write(close_rec,["loop","close","--issue",f.ref]))
-                f.issue["comments"].pop()
-                close_act=f.action("4","记收尾",{"key":f"close:{f.ref}:完成","result":"完成"})
-                self.bad("I4",lambda:f.next(f.out([close_act])))
-        # 2) H6 None with running follow session does NOT falsely demand patrol
         f.data.pop("host_unavailable",None); f.data["sessions"]=None
         f.add("follow","follow:1",action="开始"); f.brief("跟进")
         f.next(f.out(waiting=[f.wait("brief:跟进#1","会话","跟进")]))
