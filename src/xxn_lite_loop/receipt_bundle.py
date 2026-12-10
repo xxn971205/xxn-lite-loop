@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,8 +14,10 @@ from typing import Any
 from .body_hash import issue_body_sha256
 from .design_convert import expected_repos_for_issue, prepare_design_submission
 from .design_validate import compute_design_hashes
-from .engine import evaluate_reviews_against_limit, is_merge_unit, review_limit_exceeded
+from .engine import FoldedIssue, evaluate_reviews_against_limit, is_merge_unit, review_limit_exceeded
 from .forge import now_iso
+from .paths import WorkdirContext, _extract_loop_rel_with_platform, active_loop_home, parse_loop_workdir
+from .pr_hydration import resolve_target_repo
 from .receipt_intent import verify_intent_body_integrity, verify_intent_bound_items
 from .schema import (
     ValidationError,
@@ -82,6 +86,72 @@ def _collect_unit_attempt_comments(
     return partials, receipts
 
 
+def _verify_delivery_head(receipt: dict[str, Any], brief: dict[str, Any], folded: FoldedIssue, ctx: WorkdirContext) -> None:
+    bound = receipt.get("delivery_pr")
+    if not bound or receipt.get("late") or not (
+        receipt["status"] == "完成" or (receipt["status"] == "待确认" and receipt.get("after_confirm") == "完成")
+    ):
+        return
+
+    unit_id, attempt = receipt["stage"], receipt["attempt"]
+    att = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
+    repo = resolve_target_repo(folded, unit_id, att)
+    workdir = brief.get("workdir")
+    if isinstance(workdir, dict):
+        candidates = [raw for name, raw in workdir.items() if os.path.normcase(name) == os.path.normcase(repo)]
+    else:
+        candidates = workdir if isinstance(workdir, list) else [workdir]
+    session_dir = os.path.normcase("/".join(ctx.rel_path.split("/")[:3]))
+    for raw in candidates:
+        if not isinstance(raw, str):
+            continue
+        extracted = _extract_loop_rel_with_platform(raw, allow_tilde_logical=True)
+        if extracted is None:
+            continue
+        path = Path(active_loop_home()).joinpath(*extracted[0].split("/"))
+        target_ctx = parse_loop_workdir(str(path))
+        if target_ctx is None or not target_ctx.part_repo:
+            continue
+        target_session = os.path.normcase("/".join(target_ctx.rel_path.split("/")[:3]))
+        if target_session == session_dir and os.path.normcase(target_ctx.part_repo) == os.path.normcase(repo):
+            break
+    else:
+        raise ValidationError(f"简报工作目录中找不到目标仓 {repo!r}，请在当前会话工作目录检出目标仓后重新交回")
+
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}
+    }
+    try:
+        if not (path / ".git").exists():
+            raise ValidationError(f"简报工作目录 {str(path)!r} 中找不到目标仓 {repo!r} 的 Git 检出，请检出后重新交回")
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"], cwd=path,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError(f"无法读取目标仓 {repo!r} 的 Git HEAD（{path}）：{exc}") from exc
+    top, _, head = result.stdout.strip().rpartition("\n")
+    if result.returncode or not head:
+        raise ValidationError(f"无法读取目标仓 {repo!r} 的 Git HEAD（{path}）：{result.stderr.strip()}")
+    if Path(top).resolve() != path.resolve():
+        raise ValidationError(f"简报工作目录 {str(path)!r} 中找不到目标仓 {repo!r} 的 Git 检出，请检出后重新交回")
+    if head != bound["head"]:
+        raise ValidationError(
+            f"目标仓 {repo!r} 的 Git HEAD {head} 与 PR {bound['pr']} 的提交 {bound['head']} 不一致，"
+            "请先拉取并核对远端新提交，重新审稿后再交回"
+        )
+
+
+def _observe_delivery_pr(issue: dict[str, Any], unit_id: str, attempt: int) -> dict[str, Any]:
+    if not is_merge_unit(unit_id):
+        return {}
+    pr = (issue.get("prs") or {}).get(f"{unit_id}#{attempt}")
+    if pr and not pr.get("error") and pr.get("pr") and pr.get("head"):
+        return {"delivery_pr": {"pr": str(pr["pr"]), "head": str(pr["head"])}}
+    return {"delivery_pr": None}
+
+
 def _build_planned_bundle(
     *,
     args: argparse.Namespace,
@@ -99,6 +169,7 @@ def _build_planned_bundle(
     render_title: str | None = None,
     legacy_raw_body_hash: bool = False,
     delivery_fields: dict[str, Any] | None = None,
+    observe_delivery: bool = False,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -257,6 +328,8 @@ def _build_planned_bundle(
     meta.pop("late", None)
     if is_late:
         meta["late"] = True
+    elif observe_delivery:
+        meta.update(_observe_delivery_pr(issue, unit_id, attempt))
     elif delivery_fields is not None:
         meta.update(delivery_fields)
     meta.update({"stage": unit_id, "attempt": attempt, "refs": base_refs})
@@ -282,6 +355,8 @@ def _build_planned_bundle(
             if st != "关闭" and ((tr == "修" and st == "待修") or tr in {"有争议", "改设计"})
         ]
         validate_receipt_against_context(receipt_rec, brief_rec, overlaid_pending, latest_review=latest_rev, review_limit_hit=rev_lim_hit)
+    if observe_delivery:
+        _verify_delivery_head(receipt_rec, brief_rec, base_folded, ctx)
 
     comments: list[tuple[dict[str, Any], str]] = []
     if not is_late:

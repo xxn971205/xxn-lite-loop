@@ -30,6 +30,7 @@ from gate.scenarios.run_scenarios import (
     _receipt_stuck_md,
     _run_md,
     _skip_indep_checker,
+    receipt_checkout,
 )
 from xxn_lite_loop.engine import fold_issue
 from xxn_lite_loop.schema import pr_token
@@ -478,10 +479,11 @@ def scenario_r4_batch_5_redesign_all_answered_before_batch(h: Harness) -> None:
 def scenario_r4_i2_sha_change_reconfirm(h: Harness) -> None:
     """R4-I2 合并确认绑定 pr 与 head SHA：确认后 PR 换提交→loop merge 拒合并→新一轮交回后才确认新 SHA"""
     iss, b32 = _open_stage32(h, "R4-I2确认绑定SHA", stages=[("3.1", "交付1"), ("3.2", "交付2")], confirm={"合并进基线": "开"}, retro=False)
-    sha_a = "aaaa1111bbbb2222"
-    h.ensure_pr(iss, "3.2#1", pr="PR #32", head=sha_a)
-    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
-    sha_b = "cccc3333dddd4444"
+    with receipt_checkout(Path(b32["workdir"])) as sha_a:
+        h.ensure_pr(iss, "3.2#1", pr="PR #32", head=sha_a)
+        h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"], prepare_pr=False)
+    with receipt_checkout(Path(b32["workdir"]), message="second delivery") as sha_b:
+        pass
 
     # B9 asks for pr_tok + sha_a[:8]
     pt32 = pr_token("PR #32")
@@ -508,7 +510,8 @@ def scenario_r4_i2_sha_change_reconfirm(h: Harness) -> None:
 
     b32_retry = h.drain_auto_open(iss)
     assert b32_retry["key"] == "brief:3.2#2", b32_retry
-    h.submit_receipt(b32_retry["fq_key"], _receipt_done_md(), workdir=b32_retry["workdir"])
+    with receipt_checkout(Path(b32_retry["workdir"]), message="second delivery"):
+        h.submit_receipt(b32_retry["fq_key"], _receipt_done_md(), workdir=b32_retry["workdir"], prepare_pr=False)
     a_ask2 = h.next(iss)["actions"][0]
     assert a_ask2["ask_key"] == f"{iss}:ask:合并进基线:3.2#2:{pt32}:{sha_b[:8]}", a_ask2
     ak2 = h.execute_action(a_ask2)["ask_key"]
@@ -865,8 +868,10 @@ def scenario_r3_a7_cross_repo_workdir_isolation(h: Harness) -> None:
 
     # Submitting receipt for iss_front from iss_cross's frontend workdir MUST be rejected!
     h.submit_receipt(b_front["fq_key"], _receipt_done_md(), workdir=wd_cross_fe, expect_ok=False)
-    # Submitting receipt for iss_cross from its own frontend workdir succeeds!
-    h.submit_receipt(b_cross["fq_key"], _receipt_done_md(), workdir=wd_cross_fe)
+    # A session can submit from its own frontend workdir while verifying the backend delivery checkout.
+    with receipt_checkout(Path(b_cross["workdir"]["org/backend"])) as head:
+        h.ensure_pr(iss_cross, "3.1#1", head=head)
+        h.submit_receipt(b_cross["fq_key"], _receipt_done_md(), workdir=wd_cross_fe, prepare_pr=False)
 
     # Also verify rev 1121 GitLab subgroup (a/b/c -> a+b+c) & hyphenated repo name (o/c-1 #5 -> o+c-1-5)
     from xxn_lite_loop.paths import parse_loop_workdir
