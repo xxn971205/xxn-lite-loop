@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### 变更
+- `paths.py` 务实收口：删除 `canonicalize_posix_path` 内 `os.scandir` 扫盘回退与零调用的 `probe_dir_case_sensitive` / `_probe_segment_in_parent`，合并重复 `%USERPROFILE%` 解析分支，并提取共享 `require_partner_or_outside_permission` 消除 `init_wizard.py` 与 `retro_preflight.py` 重复写权限校验；完整保留 Windows NTFS 物理子树判定、演练身份作用域、Darwin `F_GETPATH` 磁盘大小写识别及双平台工作目录解析。
 - `loop follow send` 删除两段式 `follow-precheck-cache.json` 预检票据缓存，改为内联内容预检与 `--dry-run` 零发送预览，`--expected-sha256` 改为可选兼容参数；幂等键升级为操作级内容绑定格式 `loop-<随机16位>-<摘要12位>`（≤50 字符，摘要绑定需求、群、正文、格式与回复目标），发送前先输出至 `stderr`，1 小时内两次同文正常发送互不吞并，超时或中断时可带原 `--idempotency-key` 重试（改内容复用旧键返 `rc=1`），超时须先核对群消息。
 - `loop retro apply` 删除逐条 `expected_item_sha256` 与双层 `reviewed_redacted_sha256`，改为审批单顶层单层 `plan_sha256`（覆盖规范化整份计划）；`--dry-run` 支持省略 `--approval` 并自动输出脱敏预览与审批单模板（`approved`、`user_reviewed_redacted`、`explicit_direct_edit_approved` 一律默认 `false`），`verify_redacted_for_outbound` 出仓硬拦截 `rc=2` 与整批零写入保持不变。
 - 删除 `receipt_intent.py` 本地四态事务机与 `loop sync` 的 `recovered_intents` 意图结算，不再落盘 `receipt-intents/*.json`；改为基于 `write-log.jsonl` 共享推导在途子评论（作者正确、摘要一致、`brief_key` 匹配且该尝试既无终结回执也无 `stopped`，由 `next`/`patrol`/`reconcile` 共用）、支持已入账子评论与重算计划（含 `plan_hash`）语义哈希一致时原样续写（改输入含未发回执内容返 `rc=1`，未入账外来孤儿子评论及语义不符的未入账终结回执继续拒收；无本地断点文件时，仅当未入账终结回执与重算计划语义哈希、全部前置已入账子评论及正文严格一致且尚未 `stopped` 时允许原工作目录严格单层纯补账）、锁定阶段 1/2 写入顺序为「先发设计评论 → 再改正文 → 最后发终结回执」（对账正文匹配当前有效设计或在途设计），并按可否原样续写区分 `rc=3` 与人工介入 `rc=4`；检测到旧版残留 `receipt-intents/*.json` 时显式报错提示先用旧版完成或由搭档处理，绝不静默忽略。

@@ -34,11 +34,9 @@ from .onboarding import (
     read_verify_hint,
 )
 from .paths import (
-    _is_valid_abs_session_root_syntax,
     active_loop_home,
-    classify_loop_workdir,
-    is_path_within_session_root,
     is_windows_style_path,
+    require_partner_or_outside_permission,
 )
 from .schema import ValidationError
 from .write_log import file_lock
@@ -696,47 +694,8 @@ def _check_init_write_permission(
     *, cwd: str | None = None, env: Mapping[str, str] | None = None
 ) -> None:
     """Enforce partner-or-outside-loop-home write permission for `loop init --confirm`."""
-    try:
-        active_loop_home(env=env)
-    except ValueError as exc:
-        raise ValidationError(str(exc)) from exc
-
-    env_map = os.environ if env is None else env
-    eff_cwd = os.getcwd() if cwd is None else cwd
-
-    if "XXN_LOOP_SESSION_ROOT" in env_map:
-        if env_map.get("XXN_LOOP_HOME") == "":
-            raise ValidationError("已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串，禁止执行 loop init 写入配置")
-        raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
-        if not _is_valid_abs_session_root_syntax(raw_sr):
-            raise ValidationError(
-                f"XXN_LOOP_SESSION_ROOT 必须为合法规范绝对路径且不能留空或含首尾空白，禁止写入配置，收到: {raw_sr!r}"
-            )
-        sr_cls = classify_loop_workdir(raw_sr)
-        if sr_cls.state != "outside_loop_home":
-            if sr_cls.state != "valid_role" or sr_cls.context is None or sr_cls.context.role != "搭档":
-                role_label = sr_cls.context.role if sr_cls.context is not None else "未识别角色"
-                raise ValidationError(
-                    f"受管会话（{role_label}）禁止执行 loop init 写入配置，仅搭档会话或 Loop 根目录外终端允许写入"
-                )
-            cwd_cls = classify_loop_workdir(eff_cwd)
-            if cwd_cls.state != "outside_loop_home":
-                if cwd_cls.state != "valid_role" or cwd_cls.context is None or cwd_cls.context.role != "搭档":
-                    cwd_role = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
-                    raise ValidationError(f"当前工作目录（{cwd_role}）不在搭档会话根目录下，禁止写入配置")
-                ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
-                if not ok_sub:
-                    raise ValidationError(err_msg)
-            return
-
-    cwd_cls = classify_loop_workdir(eff_cwd)
-    if cwd_cls.state == "outside_loop_home":
-        return
-    if cwd_cls.state == "valid_role" and cwd_cls.context is not None and cwd_cls.context.role == "搭档":
-        return
-    role_label = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
-    raise ValidationError(
-        f"{role_label}目录禁止执行 loop init 写入配置，仅搭档会话或 Loop 根目录外终端允许写入"
+    require_partner_or_outside_permission(
+        action_label="loop init 写入配置", cwd=cwd, env=env, error_cls=ValidationError
     )
 
 

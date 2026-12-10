@@ -8,7 +8,6 @@ import stat
 import sys
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 if sys.platform == "darwin":
@@ -396,8 +395,7 @@ def _darwin_f_getpath(probe: str, probe_parts: list[str]) -> list[str] | None:
 
 
 def canonicalize_posix_path(raw: str) -> str:
-    """R5-P4: Expand realpath and on macOS align existing path segments to actual on-disk casing
-    via Darwin F_GETPATH (falling back to os.scandir inode matching on EACCES)."""
+    """R5-P4: Expand realpath and on macOS align existing path segments to actual on-disk casing via Darwin F_GETPATH."""
     real = os.path.realpath(raw)
     if os.name == "nt":
         real = real.replace("\\", "/")
@@ -413,54 +411,14 @@ def canonicalize_posix_path(raw: str) -> str:
     existing = parts[:existing_len]
     tail = parts[existing_len:]
 
-    resolved: list[str] = []
-    cur = "/"
-    resolved_count = 0
     for probe_len in range(existing_len, 0, -1):
         probe_parts = existing[:probe_len]
         got_parts = _darwin_f_getpath("/" + "/".join(probe_parts), probe_parts)
         if got_parts is not None:
-            resolved = got_parts
-            cur = "/" + "/".join(resolved)
-            resolved_count = probe_len
-            break
+            resolved = [*got_parts, *existing[probe_len:], *tail]
+            return "/" + "/".join(resolved)
 
-    for seg in existing[resolved_count:]:
-        candidate = os.path.join(cur, seg)
-        try:
-            cand_st = os.lstat(candidate)
-            seg_low = seg.lower()
-            matched: str | None = None
-            deferred: list[os.DirEntry[str]] = []
-            with os.scandir(cur) as it:
-                for entry in it:
-                    try:
-                        if entry.inode() == cand_st.st_ino or entry.name.lower() == seg_low:
-                            if os.path.samestat(cand_st, entry.stat(follow_symlinks=False)):
-                                matched = entry.name
-                                break
-                        else:
-                            deferred.append(entry)
-                    except OSError:
-                        continue
-            if matched is None:
-                for entry in deferred:
-                    try:
-                        if os.path.samestat(cand_st, entry.stat(follow_symlinks=False)):
-                            matched = entry.name
-                            break
-                    except OSError:
-                        continue
-            if matched is None:
-                matched = seg
-            resolved.append(matched)
-            cur = os.path.join(cur, matched)
-        except OSError:
-            resolved.append(seg)
-            cur = candidate
-
-    resolved.extend(tail)
-    return ("/" + "/".join(resolved)) if resolved else "/"
+    return "/" + "/".join(parts)
 
 
 def _expand_home_prefix(raw_path: str, env_map: Mapping[str, str], *, custom_env: bool) -> str:
@@ -471,6 +429,45 @@ def _expand_home_prefix(raw_path: str, env_map: Mapping[str, str], *, custom_env
     return os.path.expanduser(raw_path)
 
 
+def _resolve_userprofile_path(raw: str, env_map: Mapping[str, str]) -> tuple[str, str, bool] | None:
+    """Resolve `%USERPROFILE%[/...]` using `USERPROFILE` env if present, else canonical logical form."""
+    sub = _normalize_userprofile_subpath(raw)
+    if sub is None:
+        return None
+    up_env = env_map.get("USERPROFILE")
+    if up_env:
+        base_win = normalize_windows_abs_path(up_env)
+        if base_win is None:
+            return None
+        joined = f"{base_win.rstrip('/')}/{sub}" if sub else base_win
+        norm_win = normalize_windows_abs_path(joined)
+        return (norm_win, sub, True) if norm_win is not None else None
+    logical = (f"%USERPROFILE%/{sub}" if sub else "%USERPROFILE%").rstrip("/")
+    return logical, sub, False
+
+
+def _finalize_rel(rel: str | None, *, is_win: bool, validate_segments: bool) -> tuple[str, bool] | None:
+    if rel is None:
+        return None
+    if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
+        return None
+    return rel, is_win
+
+
+def _resolve_non_root_path(path_str: str, *, is_win: bool) -> tuple[str, bool] | None:
+    if is_win:
+        norm_win = normalize_windows_abs_path(path_str)
+        if norm_win is None or _is_bare_root_path(norm_win, is_windows=True):
+            return None
+        return norm_win, True
+    if not path_str.startswith("/") or posixpath.normpath(path_str) in {"/", "//"}:
+        return None
+    norm_posix = canonicalize_posix_path(path_str).rstrip("/")
+    if _is_bare_root_path(norm_posix, is_windows=False):
+        return None
+    return norm_posix, False
+
+
 def _resolve_loop_home(env: Mapping[str, str] | None = None) -> tuple[str, bool] | None:
     custom_env = env is not None and env is not os.environ
     env_map: Mapping[str, str] = os.environ if env is None else env
@@ -479,60 +476,26 @@ def _resolve_loop_home(env: Mapping[str, str] | None = None) -> tuple[str, bool]
         if env_home != env_home.strip():
             return None
         if WIN_USERPROFILE_RE.match(env_home):
-            sub = _normalize_userprofile_subpath(env_home)
-            if sub is None:
+            up = _resolve_userprofile_path(env_home, env_map)
+            if up is None:
                 return None
-            up_env = env_map.get("USERPROFILE")
-            if up_env:
-                base_win = normalize_windows_abs_path(up_env)
-                if base_win is None:
-                    return None
-                joined = f"{base_win.rstrip('/')}/{sub}" if sub else base_win
-                norm_joined = normalize_windows_abs_path(joined)
-                if norm_joined is None or _is_bare_root_path(norm_joined, is_windows=True):
-                    return None
-                return norm_joined, True
-            logical_root = f"%USERPROFILE%/{sub}" if sub else "%USERPROFILE%"
-            return logical_root.rstrip("/"), True
+            resolved_up, _, expanded = up
+            if expanded and _is_bare_root_path(resolved_up, is_windows=True):
+                return None
+            return resolved_up, True
         if is_windows_style_path(env_home):
-            norm_win = normalize_windows_abs_path(env_home)
-            if norm_win is None or _is_bare_root_path(norm_win, is_windows=True):
-                return None
-            return norm_win, True
+            return _resolve_non_root_path(env_home, is_win=True)
         if _WIN_DEVICE_PREFIX_RE.match(env_home):
             return None
         if env_home == "~" or env_home.startswith("~/"):
             expanded = _expand_home_prefix(env_home, env_map, custom_env=custom_env)
-            if is_windows_style_path(expanded):
-                norm_win = normalize_windows_abs_path(expanded)
-                if norm_win is None or _is_bare_root_path(norm_win, is_windows=True):
-                    return None
-                return norm_win, True
-            if not expanded.startswith("/") or posixpath.normpath(expanded) in {"/", "//"}:
-                return None
-            norm_posix = canonicalize_posix_path(expanded).rstrip("/")
-            if _is_bare_root_path(norm_posix, is_windows=False):
-                return None
-            return norm_posix, False
+            return _resolve_non_root_path(expanded, is_win=is_windows_style_path(expanded))
         if env_home.startswith("/"):
-            if posixpath.normpath(env_home) in {"/", "//"}:
-                return None
-            norm_posix = canonicalize_posix_path(env_home).rstrip("/")
-            if _is_bare_root_path(norm_posix, is_windows=False):
-                return None
-            return norm_posix, False
+            return _resolve_non_root_path(env_home, is_win=False)
         return None
 
     expanded = _expand_home_prefix("~/.xxn-loop", env_map, custom_env=custom_env)
-    if os.name == "nt" or is_windows_style_path(expanded):
-        norm_win = normalize_windows_abs_path(expanded)
-        if norm_win is None or _is_bare_root_path(norm_win, is_windows=True):
-            return None
-        return norm_win, True
-    norm_posix = canonicalize_posix_path(expanded).rstrip("/")
-    if _is_bare_root_path(norm_posix, is_windows=False):
-        return None
-    return norm_posix, False
+    return _resolve_non_root_path(expanded, is_win=(os.name == "nt" or is_windows_style_path(expanded)))
 
 
 def active_loop_home(env: Mapping[str, str] | None = None) -> str:
@@ -561,66 +524,30 @@ def _extract_loop_rel_with_platform(
 
     # 1. Logical %USERPROFILE% prefix (case-insensitive)
     if WIN_USERPROFILE_RE.match(workdir):
-        sub = _normalize_userprofile_subpath(workdir)
-        if sub is None:
+        up = _resolve_userprofile_path(workdir, os.environ)
+        if up is None:
             return None
+        resolved_up, sub, expanded = up
         rel_from_default = _relative_path_segments(sub, ".xxn-loop", case_insensitive=True)
-        in_default_loop = rel_from_default is not None
-
-        if allow_tilde_logical and in_default_loop:
-            assert rel_from_default is not None
-            if validate_segments and rel_from_default and not all(_is_valid_fs_segment(s) for s in rel_from_default.split("/")):
-                return None
-            return rel_from_default, True
+        if allow_tilde_logical and rel_from_default is not None:
+            return _finalize_rel(rel_from_default, is_win=True, validate_segments=validate_segments)
 
         active_root = resolved_root if resolved_root is not None else _resolve_loop_home()
-        if active_root is None:
+        if active_root is None or not active_root[1]:
             return None
-        root, root_is_win = active_root
-        if not root_is_win:
-            return None
-
-        up_env = os.environ.get("USERPROFILE")
-        if up_env:
-            base_win = normalize_windows_abs_path(up_env)
-            if base_win is None:
-                return None
-            expanded_win = normalize_windows_abs_path(f"{base_win.rstrip('/')}/{sub}" if sub else base_win)
-            if expanded_win is None:
-                return None
-            rel = _relative_path_segments(expanded_win, root, case_insensitive=True)
-            if rel is None:
-                return None
-            if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-                return None
-            return rel, True
-
-        root_low = root.lower()
-        if in_default_loop and (root_low.endswith("/.xxn-loop") or root_low == "%userprofile%/.xxn-loop"):
-            assert rel_from_default is not None
-            if validate_segments and rel_from_default and not all(_is_valid_fs_segment(s) for s in rel_from_default.split("/")):
-                return None
-            return rel_from_default, True
-        if root_low.startswith("%userprofile%"):
-            w_logical = f"%USERPROFILE%/{sub}" if sub else "%USERPROFILE%"
-            rel = _relative_path_segments(w_logical, root, case_insensitive=True)
-            if rel is None:
-                return None
-            if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-                return None
-            return rel, True
+        root = active_root[0]
+        if expanded or root.lower().startswith("%userprofile%"):
+            rel = _relative_path_segments(resolved_up, root, case_insensitive=True)
+            return _finalize_rel(rel, is_win=True, validate_segments=validate_segments)
+        if rel_from_default is not None and root.lower().endswith("/.xxn-loop"):
+            return _finalize_rel(rel_from_default, is_win=True, validate_segments=validate_segments)
         return None
 
     # 2. Logical ~/.xxn-loop prefix (when allow_tilde_logical=True)
     raw_posix = workdir.replace("\\", "/").rstrip("/")
     if allow_tilde_logical and (raw_posix == "~/.xxn-loop" or raw_posix.startswith("~/.xxn-loop/")):
-        norm_tilde = posixpath.normpath(raw_posix)
-        rel = _relative_path_segments(norm_tilde, "~/.xxn-loop", case_insensitive=False)
-        if rel is None:
-            return None
-        if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-            return None
-        return rel, False
+        rel = _relative_path_segments(posixpath.normpath(raw_posix), "~/.xxn-loop", case_insensitive=False)
+        return _finalize_rel(rel, is_win=False, validate_segments=validate_segments)
 
     active_root = resolved_root if resolved_root is not None else _resolve_loop_home()
     if active_root is None:
@@ -632,31 +559,21 @@ def _extract_loop_rel_with_platform(
         if not root_is_win:
             return None
         norm_w = normalize_windows_abs_path(workdir)
-        if norm_w is None:
-            return None
-        rel = _relative_path_segments(norm_w, root, case_insensitive=True)
-        if rel is None:
-            return None
-        if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-            return None
-        return rel, True
+        rel = _relative_path_segments(norm_w, root, case_insensitive=True) if norm_w is not None else None
+        return _finalize_rel(rel, is_win=True, validate_segments=validate_segments)
 
     # 4. POSIX path (must be absolute '/' or '~/' expanding to absolute)
     if root_is_win:
         return None
     if workdir == "~" or workdir.startswith("~/"):
-        expanded = os.path.expanduser(workdir)
+        expanded_p = os.path.expanduser(workdir)
     elif workdir.startswith("/"):
-        expanded = workdir
+        expanded_p = workdir
     else:
         return None
-    real_w = canonicalize_posix_path(expanded).rstrip("/")
+    real_w = canonicalize_posix_path(expanded_p).rstrip("/")
     rel = _relative_path_segments(real_w, root, case_insensitive=False)
-    if rel is None:
-        return None
-    if validate_segments and rel and not all(_is_valid_fs_segment(s) for s in rel.split("/")):
-        return None
-    return rel, False
+    return _finalize_rel(rel, is_win=False, validate_segments=validate_segments)
 
 
 def _parse_rel_to_workdir_ctx(rel: str, is_win: bool) -> WorkdirContext | None:
@@ -881,64 +798,66 @@ def is_cwd_within_exact_loop_home(
     return True
 
 
-def _probe_segment_in_parent(parent: Path, name: str) -> bool | None:
-    if not any("a" <= ch <= "z" or "A" <= ch <= "Z" for ch in name):
-        return None
-    swapped = name.swapcase()
-    if swapped == name:
-        return None
-    orig_path = parent / name
-    swap_path = parent / swapped
+def require_partner_or_outside_permission(
+    *,
+    action_label: str,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> Literal["搭档", "outside_loop_home"]:
+    """Enforce double-layer `XXN_LOOP_SESSION_ROOT` + `cwd` lock allowing only `搭档` or terminals outside `<loop_home>`."""
+    use_patched = env is not None and env is not os.environ
+    prev_env = os.environ.copy() if use_patched else None
+    if use_patched:
+        assert env is not None
+        os.environ.clear()
+        os.environ.update(dict(env))
     try:
-        orig_st = os.lstat(orig_path)
-        if not os.path.lexists(swap_path):
-            return True
-        swap_st = os.lstat(swap_path)
-        return not os.path.samestat(orig_st, swap_st)
-    except OSError:
-        return None
+        env_map = os.environ
+        eff_cwd = os.getcwd() if cwd is None else cwd
 
+        if "XXN_LOOP_SESSION_ROOT" in env_map:
+            if env_map.get("XXN_LOOP_HOME") == "":
+                raise error_cls(f"已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串，禁止执行 {action_label}")
+            try:
+                active_loop_home()
+            except ValueError as exc:
+                raise error_cls(str(exc)) from exc
+            raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
+            if not _is_valid_abs_session_root_syntax(raw_sr):
+                raise error_cls(
+                    f"XXN_LOOP_SESSION_ROOT 语法非法（须为规范绝对路径且不含首尾空白），禁止执行 {action_label}：{raw_sr!r}"
+                )
+            sr_cls = classify_loop_workdir(raw_sr)
+            if sr_cls.state != "outside_loop_home":
+                if sr_cls.state != "valid_role" or sr_cls.context is None or sr_cls.context.role != "搭档":
+                    role_label = sr_cls.context.role if sr_cls.context is not None else "未识别角色"
+                    raise error_cls(
+                        f"受管会话（{role_label}）禁止执行 {action_label}（即便已切换外部目录），仅搭档会话或 Loop 根目录外终端允许"
+                    )
+                cwd_cls = classify_loop_workdir(eff_cwd)
+                if cwd_cls.state != "outside_loop_home":
+                    if cwd_cls.state != "valid_role" or cwd_cls.context is None or cwd_cls.context.role != "搭档":
+                        cwd_role = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
+                        raise error_cls(f"当前工作目录（{cwd_role}）不在搭档会话根目录下，禁止执行 {action_label}")
+                    ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
+                    if not ok_sub:
+                        raise error_cls(err_msg)
+                return "搭档"
+        else:
+            try:
+                active_loop_home()
+            except ValueError as exc:
+                raise error_cls(str(exc)) from exc
 
-def probe_dir_case_sensitive(path: Path) -> bool | None:
-    """Strictly read-only probe for whether an existing directory's filesystem is case-sensitive.
-    Returns True (case-sensitive), False (case-insensitive), or None (missing/inconclusive).
-    Never creates or deletes any file on disk."""
-    p = Path(path)
-    try:
-        if not p.exists() or not p.is_dir():
-            return None
-        real = Path(os.path.realpath(str(p)))
-        if not real.is_dir():
-            return None
-        base_dev = os.stat(real).st_dev
-    except OSError:
-        return None
-
-    try:
-        with os.scandir(real) as it:
-            for entry in it:
-                res = _probe_segment_in_parent(real, entry.name)
-                if res is not None:
-                    return res
-    except OSError:
-        pass
-
-    if sys.platform != "darwin":
-        return None
-
-    cur = real
-    while True:
-        parent = cur.parent
-        if parent == cur:
-            break
-        try:
-            if os.stat(parent).st_dev != base_dev:
-                break
-        except OSError:
-            break
-        res = _probe_segment_in_parent(parent, cur.name)
-        if res is not None:
-            return res
-        cur = parent
-
-    return None
+        cwd_cls = classify_loop_workdir(eff_cwd)
+        if cwd_cls.state == "outside_loop_home":
+            return "outside_loop_home"
+        if cwd_cls.state == "valid_role" and cwd_cls.context is not None and cwd_cls.context.role == "搭档":
+            return "搭档"
+        role_label = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
+        raise error_cls(f"{role_label}目录禁止执行 {action_label}，仅搭档会话或 Loop 根目录外终端允许")
+    finally:
+        if use_patched and prev_env is not None:
+            os.environ.clear()
+            os.environ.update(prev_env)
