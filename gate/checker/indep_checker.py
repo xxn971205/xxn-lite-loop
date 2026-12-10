@@ -440,6 +440,23 @@ def _policy(state,ruling_unit,until=None):
         return allowed,normal,None
     return None,None,None
 
+def _ruling_waive_evidence(state,session,until=None):
+    unit,attempt=session.unit,session.attempt
+    if _obsolete_delivery(state,session,until): return None
+    for ruling in state.records_of("ruling",until):
+        ru=str(ruling.get("stage") or ""); typ,target=_trigger(state,ru)
+        if typ!="unit" or _target_attempt(state,target)!=(unit,attempt): continue
+        if session.late_delivery and target is session.delivery: continue
+        ruling_session=state.session_for(ru,int(ruling.get("attempt") or 0))
+        if not ruling_session or ruling_session.end is not ruling or ruling_session.late_delivery: continue
+        allowed,_,_=_policy(state,ru,ruling["_id"])
+        if ruling.get("outcome")=="放行" and allowed and "放行" in allowed: return ruling
+        for ask in state.records_of("ask",until):
+            if str(ask.get("stage") or "")!=ru or ask.get("topic")!="待您裁决": continue
+            confirm=state.confirm_for(ask["key"],until)
+            if confirm and confirm.get("choice")=="放行": return confirm
+    return None
+
 def _completion_evidence(state,session,until=None):
     unit,attempt=session.unit,session.attempt
     if session.late_delivery or _obsolete_delivery(state,session,until): return None
@@ -467,17 +484,8 @@ def _completion_evidence(state,session,until=None):
         if reviews and (reviews[-1].get("pass") is not True or int(reviews[-1].get("blocking") or 0)>0): good=False
         if _review_locked(state,unit,attempt,r["_id"]): good=False
         if good: return evidence
-    for ruling in state.records_of("ruling",until):
-        ru=str(ruling.get("stage") or ""); typ,target=_trigger(state,ru)
-        if typ!="unit" or _target_attempt(state,target)!=(unit,attempt): continue
-        ruling_session=state.session_for(ru,int(ruling.get("attempt") or 0))
-        if not ruling_session or ruling_session.end is not ruling or ruling_session.late_delivery: continue
-        allowed,_,_=_policy(state,ru,ruling["_id"])
-        if ruling.get("outcome")=="放行" and allowed and "放行" in allowed: return ruling
-        for ask in state.records_of("ask",until):
-            if str(ask.get("stage") or "")!=ru or ask.get("topic")!="待您裁决": continue
-            confirm=state.confirm_for(ask["key"],until)
-            if confirm and confirm.get("choice")=="放行": return confirm
+    waive=_ruling_waive_evidence(state,session,until)
+    if waive: return waive
     if unit=="4":
         for ask in state.records_of("ask",until):
             if ask.get("topic")!="环境验证未过" or _unit_attempt(ask)!=(unit,attempt): continue
@@ -530,8 +538,11 @@ def _delivery_gate_confirmed(state,unit):
             return True
     return False
 
-def _platform_merge(state,session,confirm):
+def _platform_merge(state,session,confirm,until=None):
     key=f"{session.unit}#{session.attempt}"
+    if session.late_delivery: return False
+    if any(_unit_attempt(r)==(session.unit,session.attempt) for r in state.records_of("merge",until)):
+        return False
     pr=state.issue.get("prs",{}).get(key)
     info=state.issue.get("merged_prs",{}).get(key)
     if not isinstance(pr,dict) or pr.get("state")!="merged" or pr.get("merged") is not True: return False
@@ -542,9 +553,7 @@ def _platform_merge(state,session,confirm):
     if info_head and pr_head and str(info_head)!=str(pr_head): return False
     head=info_head or pr_head
     delivery_receipt=_session_delivery_receipt(session)
-    if delivery_receipt is None:
-        return False
-    if delivery_receipt.get("delivery_pr") is not None:
+    if delivery_receipt is not None and delivery_receipt.get("delivery_pr") is not None:
         pinned=_receipt_delivery_pr(delivery_receipt)
         if not pinned or pid is None or not head: return False
         if str(pid)!=pinned[0] or str(head)!=pinned[1]: return False
@@ -574,7 +583,7 @@ def _unit_done(state,unit,until=None):
         c=_confirm_node(state,node,unit,session.attempt,evidence,limit)
         if not c: return False,f"缺少 {node} 确认"
         confirmations[node]=c
-    if "合并进基线" in confirmations and not _platform_merge(state,session,confirmations["合并进基线"]):
+    if "合并进基线" in confirmations and not _platform_merge(state,session,confirmations["合并进基线"],until):
         return False,"平台上没有该次已确认 PR 的合并依据"
     if unit=="4":
         problems,_=_problem_snapshot(state,until)
@@ -759,7 +768,7 @@ def _obsolete_delivery(state,session,until=None):
     if (isinstance(info,dict) and isinstance(info.get("after_comment_id"),int) and
             info["after_comment_id"]<changes[0]["_id"] and
             session.brief["_id"]>state.cutoff(session.unit,until) and
-            (until is None or info["after_comment_id"]<=until) and _platform_merge(state,session,None)):
+            (until is None or info["after_comment_id"]<=until) and _platform_merge(state,session,None,until)):
         return False
     if _design_changes(state,until): return True
     return any(baseline.get(node) is not None and bound.get(field,bound.get("hash")) is not None and
@@ -1303,7 +1312,11 @@ def _check_i2(states,out,step):
             sessions=[s for s in state.sessions if s.unit==unit]
             if sessions:
                 session=_action_session(sessions,action,unit)
-                if session and session.late_delivery:
+                if session and session.late_delivery and not (
+                    action.get("type")=="合进基线"
+                    and _is_merge_failure_action(action)
+                    and _ruling_waive_evidence(state,session)
+                ):
                     _fail("I4",step,f"{ref}:{session.key} 的迟到交回不能触发确认或合并")
                 merge_action=(action.get("type")=="合进基线" or any(
                     "合并进基线" in str(action.get(field) or "")
@@ -1337,6 +1350,8 @@ def _check_i2(states,out,step):
             session=_action_session(sessions,action,unit)
             if not session: _fail("I2",step,f"{ref}:{unit} 合并动作没有对应尝试")
             evidence=_completion_evidence(state,session)
+            if not evidence and session.late_delivery and _is_merge_failure_action(action):
+                evidence=_ruling_waive_evidence(state,session)
             if not evidence: _fail("I2",step,f"{ref}:{unit} 合并前没有完成依据")
             pr=state.issue.get("prs",{}).get(f"{unit}#{session.attempt}")
             if not isinstance(pr,dict) or not pr:
@@ -3116,7 +3131,14 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
             session=state.session_for(unit,attempt)
             merge_record=kind=="merge" or any("合并进基线" in str(rec.get(name) or "") for name in ("key","topic","node"))
             terminal_record=merge_record or any("合并主分支" in str(rec.get(name) or "") for name in ("key","topic","node"))
-            if session and terminal_record and session.late_delivery:
+            is_waived_merge_failure=(
+                session is not None
+                and kind=="merge"
+                and str(rec.get("key") or "")==f"merge:{unit}#{attempt}:失败"
+                and bool(rec.get("reason"))
+                and _ruling_waive_evidence(state,session,rec.get("_id")) is not None
+            )
+            if session and terminal_record and session.late_delivery and not is_waived_merge_failure:
                 _fail("I4",step,f"{state.ref}:{session.key} 的迟到交回不能确认或合并")
             if session and merge_record and _obsolete_delivery(state,session,rec.get("_id")):
                 _fail("I2",step,f"{state.ref}:{session.key} 的旧设计尝试不能确认或合并")
