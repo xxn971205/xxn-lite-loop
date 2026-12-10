@@ -15,11 +15,10 @@
    - 离线或受限网络兜底：如果只有本地 `.whl` 文件（完全离线时需先有兼容的 Python `>=3.11` 运行时），经我同意后运行 `uv tool install --force --reinstall <本地.whl路径>`，再用 `loop-install --dry-run` 预览并在我同意后运行 `loop-install`；如果已有完整本地源码目录，则在源码目录内运行离线脚本预览：macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`（完全离线且 `uv` 缓存无构建依赖 `hatchling` 时，同时加上 `--wheel <本地.whl路径>` 或 `-Wheel <本地.whl路径>`），我同意后去掉预览参数正式安装。
 3. 运行 `loop doctor --format text`，逐项解释未通过的检查和修复方法，修好后再运行一次直到通过。
 4. 运行 `loop guard --print-hook-paths`，按你所在工具的命令前拦截协议选择 `--protocol exit-code`（退出码 0 放行、2 拦截）或 `--protocol decision-json`（退出码 0 输出决策 JSON），把与当前系统匹配的守门脚本挂为“命令执行前拦截”（Windows PowerShell 请使用 `-File` 传参，不要用 `-Command` 拼接）；建议先确认非交互环境可直接运行 `loop --version`（找不到 `loop` 时，Loop 根目录内或显式会话根仍按协议 fail-closed 拒绝，Loop 根目录外仓按协议放行），或按需改挂工作区级配置。告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
-5. 核验当前工具能力并落盘本机体检档案：对照 `loop doctor --format text` 列出的各项能力中文说明，逐项如实判断你所在工具是否支持，不确定的保持未知。向我汇报时必须用业务大白话讲清当前工具支持哪些能力、缺哪项会怎么降级，不要直接向我抛内部能力编号。经我确认后，再由你按已确认结果运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，则对该项显式传 `unknown` 清回未知）写入本机体检档案。
-6. 问我二选一：
-   A. 直接零配置启用（推荐）：什么都不用配，跳到第 7 步。
-   B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下各角色槽位（stage、fix、ruling、follow、retro、patrol、partner、scheduler）想用什么，我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
-7. 运行 `loop help`，用大白话告诉我现在的状态和下一步。
+5. 问我二选一：
+   A. 直接零配置启用（推荐）：什么都不用配，跳到第 6 步。
+   B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下各角色槽位（stage、fix、ruling、follow、retro、patrol、scheduler）想用什么，我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
+6. 运行 `loop help`，用大白话告诉我现在的状态和下一步。
 ```
 <!-- xxn-lite-loop:bootstrap-prompt:end -->
 
@@ -97,7 +96,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 安装完成后，无需提前编写个人偏好文件，可直接检查环境并开始使用：
 
 ```bash
-# 1. 环境体检（只读人读输出；加 --write-host-yaml 写入 ~/.xxn-loop/host.yaml）
+# 1. 纯只读环境体检（检查系统、命令行工具、配置与守门脚本）
 loop doctor --format text
 
 # 2. 引导式初始化与新仓库 3 问确认接入（单仓/多仓、无 CI 仓 allow_no_ci、本地验证命令）

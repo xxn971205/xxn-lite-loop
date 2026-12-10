@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from .action_recheck import collect_eval_inputs
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
+from .config_schema import LegacyJsonPreferenceError, reject_legacy_json_preferences
 from .doctor import run_doctor
 from .engine import loop_status
 from .forge import ForgeAuthError, ForgeError, ForgeNetworkError, ForgeRateLimitError, readonly_forge_guard
@@ -152,27 +153,21 @@ def _has_explicit_target(args: argparse.Namespace, env: Mapping[str, str]) -> bo
 
 def _collect_doctor_summary(*, cfg_path: Path, config_explicit: bool, cwd: Path, env: Mapping[str, str]) -> dict[str, Any]:
     try:
-        _, report = run_doctor(config_path=cfg_path, config_explicit=config_explicit, write_host_yaml=False, cwd=str(cwd), env=env)
+        _, report = run_doctor(config_path=cfg_path, config_explicit=config_explicit, cwd=str(cwd), env=env)
     except (ValidationError, ValueError, OSError) as exc:
         return {
-            "ok": False, "host_profiled": False, "host_status": "unknown", "error": str(exc), "cli_tools": {},
-            "hooks_ready": False, "degradations": [], "rejection_reasons": [],
-            "failed_checks": [{"name": "doctor", "error": str(exc)}],
+            "ok": False, "error": str(exc), "cli_tools": {},
+            "hooks_ready": False, "failed_checks": [{"name": "doctor", "error": str(exc)}],
         }
     failed_checks = [
         {"name": str(c.get("name") or ""), "error": str(c.get("error") or "检查未通过")}
         for c in (report.get("checks") or []) if isinstance(c, dict) and not c.get("ok")
     ]
-    host_yaml_path = report.get("host_yaml_path")
-    host_profiled = bool(host_yaml_path and Path(str(host_yaml_path)).is_file())
     return {
-        "ok": bool(report.get("ok")), "host_profiled": host_profiled,
-        "host_status": report.get("host_status"), "os": report.get("os"),
+        "ok": bool(report.get("ok")), "os": report.get("os"),
         "default_shell": report.get("default_shell"), "loop_home": report.get("loop_home"),
         "cli_tools": dict(report.get("cli_tools") or {}),
         "hooks_ready": bool((report.get("hooks") or {}).get("scripts_ready")),
-        "degradations": list(report.get("degradations") or []),
-        "rejection_reasons": list(report.get("rejection_reasons") or []),
         "failed_checks": failed_checks,
     }
 
@@ -234,28 +229,24 @@ def _config_err_summary(exc: BaseException, resolved_home: str | None, resolved_
 
 def _collect_config_summary(
     *, resolved_home: str | None, resolved_repo_dir: Path | None, cfg_path: Path,
-    config_explicit: bool, env: Mapping[str, str], runtime_config: Mapping[str, Any] | None = None,
+    config_explicit: bool, env: Mapping[str, str], local_home: Path | None = None,
 ) -> dict[str, Any]:
-    cfg_sources = runtime_config.get("config_sources") if (isinstance(runtime_config, Mapping) and isinstance(runtime_config.get("config_sources"), Mapping)) else None
-    if cfg_sources is not None:
-        exp_src = cfg_sources.get("explicit_config") if isinstance(cfg_sources.get("explicit_config"), Mapping) else {}
-        leg_src = cfg_sources.get("legacy_auto_json") if isinstance(cfg_sources.get("legacy_auto_json"), Mapping) else {}
-        exp_path = Path(str(exp_src["path"])) if (exp_src.get("applied") and exp_src.get("path")) else None
-        leg_path = Path(str(leg_src["path"])) if (leg_src.get("applied") and leg_src.get("path")) else None
-        if exp_path is not None:
-            layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, explicit_config_path=exp_path, include_hints=True, env=env)
-        else:
-            try:
-                layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, legacy_auto_path=leg_path, discover_legacy_home_json=False, include_hints=True, env=env)
-            except (ValidationError, ValueError, OSError) as exc:
-                return _config_err_summary(exc, resolved_home, resolved_repo_dir)
-    elif config_explicit:
-        layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, explicit_config_path=cfg_path, include_hints=True, env=env)
-    else:
+    active_json_path: Path | None = cfg_path if (config_explicit or cfg_path.is_file()) else None
+    if active_json_path is None and not config_explicit and local_home is not None:
+        cand = local_home / ".loop-config.json"
+        if cand.is_file():
+            active_json_path = cand
+    if active_json_path is not None and active_json_path.is_file():
         try:
-            layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, include_hints=True, env=env)
+            raw_json = load_config(active_json_path)
+            if isinstance(raw_json, dict):
+                reject_legacy_json_preferences(raw_json, source_label=str(active_json_path))
         except (ValidationError, ValueError, OSError) as exc:
             return _config_err_summary(exc, resolved_home, resolved_repo_dir)
+    try:
+        layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, include_hints=True, env=env)
+    except (ValidationError, ValueError, OSError) as exc:
+        return _config_err_summary(exc, resolved_home, resolved_repo_dir)
     return {
         "ok": not layered.hints_errors, "loop_home": layered.loop_home, "repo_dir": layered.repo_dir,
         "has_personal_preferences": layered.has_personal_preferences,
@@ -564,6 +555,8 @@ def format_help_text(payload: Mapping[str, Any]) -> str:
         f"现状说明：{payload.get('plain_summary', '')}",
         f"环境与配置：环境自检={doc_label} | 配置检查={'通过' if cfg.get('ok') else '异常'} | 需求状态={'已读取' if payload.get('status_available') else '未加载'}",
     ]
+    if cfg.get("error"):
+        lines.append(f"配置异常：{cfg['error']}")
     recs = list(payload.get("recommendations") or [])
     if recs:
         lines.append("建议动作与搭档话术：")
@@ -641,8 +634,8 @@ def run_help(
 
     if skill_only_mode:
         doctor_summary = {
-            "ok": None, "host_profiled": None, "skipped": True, "host_status": "skipped",
-            "cli_tools": {}, "hooks_ready": None, "degradations": [], "rejection_reasons": [], "failed_checks": [],
+            "ok": None, "skipped": True,
+            "cli_tools": {}, "hooks_ready": None, "failed_checks": [],
         }
     else:
         doctor_summary = _collect_doctor_summary(cfg_path=cfg_path, config_explicit=config_explicit, cwd=eff_cwd, env=eff_env)
@@ -667,7 +660,11 @@ def run_help(
             if probe_result.status == "no_remote":
                 cold_start = True
 
-        if not cold_start:
+        has_legacy_json_prefs = any(
+            isinstance(c, dict) and c.get("name") == "config" and "已移除的旧 JSON 偏好键" in str(c.get("error") or "")
+            for c in (doctor_summary.get("failed_checks") or [])
+        )
+        if not cold_start and not has_legacy_json_prefs:
             runtime_args = argparse.Namespace(
                 forge=getattr(args, "forge", None), store=str(store_path), config=str(cfg_path),
                 _store_explicit=store_flag_explicit, _config_explicit=config_explicit,
@@ -676,23 +673,27 @@ def run_help(
                 host_sessions=getattr(args, "host_sessions", None),
                 host_terminate_cmd=getattr(args, "host_terminate_cmd", None),
             )
-            runtime = build_cli_runtime(
-                runtime_args, env=eff_env, cwd=probe_cwd, runner=runner,
-                fake_forge_cls=lambda p: FakeForge(p, read_only=True), config_loader=load_config,
-            )
-            runtime_config = runtime.config
-            if runtime.mode == "fake" and not store_path.is_file():
-                if explicit_target:
-                    raise FileNotFoundError(f"指定的 store 文件不存在: {store_path}")
-            else:
-                status_payload = _load_status_readonly(
-                    runtime.forge, runtime.config, issue_ref=issue_ref,
-                    include_ended=bool(getattr(args, "include_ended", False)),
-                    write_log=runtime.write_log, host_store=runtime.host_store,
+            try:
+                runtime = build_cli_runtime(
+                    runtime_args, env=eff_env, cwd=probe_cwd, runner=runner,
+                    fake_forge_cls=lambda p: FakeForge(p, read_only=True), config_loader=load_config,
                 )
-                if issue_ref and not status_payload.get("issues"):
-                    raise ValidationError(f"未找到需求 {issue_ref}（不存在、未分配给当前 owner 或缺少 loop 标签）")
-                status_available = True
+            except LegacyJsonPreferenceError:
+                runtime = None
+            if runtime is not None:
+                runtime_config = runtime.config
+                if runtime.mode == "fake" and not store_path.is_file():
+                    if explicit_target:
+                        raise FileNotFoundError(f"指定的 store 文件不存在: {store_path}")
+                else:
+                    status_payload = _load_status_readonly(
+                        runtime.forge, runtime.config, issue_ref=issue_ref,
+                        include_ended=bool(getattr(args, "include_ended", False)),
+                        write_log=runtime.write_log, host_store=runtime.host_store,
+                    )
+                    if issue_ref and not status_payload.get("issues"):
+                        raise ValidationError(f"未找到需求 {issue_ref}（不存在、未分配给当前 owner 或缺少 loop 标签）")
+                    status_available = True
 
     if explicit_repo_dir is not None:
         resolved_repo_dir: Path | None = explicit_repo_dir
@@ -705,7 +706,7 @@ def run_help(
         cfg_path=cfg_path,
         config_explicit=(cfg_flag_explicit if skill_only_mode else config_explicit),
         env=eff_env,
-        runtime_config=runtime_config,
+        local_home=local_home,
     )
 
     buckets = _classify_issues(status_payload)
@@ -719,7 +720,7 @@ def run_help(
         registered_repos = _repo_names(trusted_cfg)
         retired_overrides = tuple(str(p) for p in find_retired_skill_overrides(resolved_home, env=eff_env))
         machine_facts = MachineFacts(
-            ready=bool(doctor_summary.get("ok")), profiled=bool(doctor_summary.get("host_profiled")),
+            ready=bool(doctor_summary.get("ok")),
             registered_repo_count=len(registered_repos), retired_skill_overrides=retired_overrides,
         )
         repo_facts = RepoFacts.not_applicable() if explicit_target else _build_repo_facts(

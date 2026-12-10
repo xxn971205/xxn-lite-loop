@@ -171,14 +171,14 @@ class TestOnboardingDocsContract(unittest.TestCase):
         self.assertIn("install.sh", block)
         self.assertIn("install.ps1", block)
 
+        self.assertEqual(
+            MODEL_ROLE_KEYS,
+            ("stage", "fix", "ruling", "follow", "retro", "patrol", "scheduler"),
+        )
         self.assertIn("loop doctor --format text", block)
-        self.assertIn("--write-host-yaml", block)
-        self.assertIn("--cap", block)
-        self.assertIn("unknown", block)
+        self.assertNotIn("--write-host-yaml", block)
+        self.assertNotIn("host.yaml", block)
         self.assertIn("大白话", block)
-        self.assertIn("降级", block)
-        self.assertIn("保持未知", block)
-        self.assertRegex(block, r"不要直接向(?:我|用户)抛.*内部.*编号")
 
     def test_te_c2_docs_pass_strong_host_and_model_binding_check(self) -> None:
         targets = (

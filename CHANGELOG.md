@@ -5,6 +5,9 @@
 ## [Unreleased]
 
 ### 变更
+- `loop doctor` 改为纯只读环境体检，移除 H1–H9 能力问答、`host.yaml` 读写与 `--capabilities`/`--cap`/`--strict-host`/`--write-host-yaml` 参数，同步清理 `guard.py`、`patrol*.py`、`onboarding.py`、`loop_help.py`、`init_wizard.py` 与冷启动文档。
+- 移除 `.loop-config.json` 旧 JSON 偏好兼容（`extract_legacy_json_preferences` / `legacy_auto_json`），`.loop-config.json` 严格只存基础设施字段；残留非空偏好键时业务命令返回 `rc=1` 并明确列出键名与应迁往的 `preferences.yaml`，`loop doctor`、`loop config check` 与 `loop help` 仍可运行并清晰报告。
+- 模型角色槽位仅删 `models.partner`，保留 7 个槽位（`stage`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler`）；老用户既有个人 `preferences.yaml` 中 `models.partner` 为 `null` 或空串时静默忽略，显式非空值给出废弃提示。
 - 守门与双平台 Hook（`loop-guard.sh`、`loop-guard.ps1`）彻底薄壳化，移除本地反越狱解析、HTTP 载荷嗅探、`guard_follow` 与 `guard_lark` 完整白名单，聚焦四条高频防手滑底线（含实仓 `@{push}` 隐式目标判定）与 `lark-cli im +messages-send` / `+messages-reply` 提醒。
 - 当 `loop` 缺失、崩溃或超出外层超时预算（默认 8 秒，强杀整棵进程树并丢弃残留输出）时，薄壳按 `exit-code` / `decision-json` / `cli` 三端协议对 Loop 根目录外仓放行，在 Loop 目录内或携带显式会话根时继续 fail-closed；正常路径仍透传 `XXN_LOOP_GUARD_HARD_DEADLINE=1` 并由 `guard_hook.py` 执行 C8 作用域解析。
 

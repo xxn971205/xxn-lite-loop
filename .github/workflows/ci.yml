@@ -5,6 +5,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: Detect Changes
@@ -35,6 +39,7 @@ jobs:
 
   fast-gate:
     name: Fast Gate (${{ matrix.os }})
+    needs: [wheel-cleanroom]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -248,7 +253,7 @@ jobs:
           loop config check --json | grep -Fq '"ok": true'
           HELP_OUT="$(loop help --json)"
           printf '%s\n' "$HELP_OUT" | grep -Fq '"ok": true'
-          printf '%s\n' "$HELP_OUT" | grep -Fq '"entry_mode": "bootstrap_machine"'
+          printf '%s\n' "$HELP_OUT" | grep -Fq '"entry_mode": "onboard_repo"'
           loop help --skills --json | grep -Fq 'xxn-lite-loop-help'
           loop help --skill xxn-lite-loop-help --json | grep -Fq 'xxn-lite-loop-help'
           if loop help --skill loop-help --json 2> "${CLEAN_ROOT}/tombstone.err"; then
@@ -402,7 +407,7 @@ jobs:
           $tplP = (& loop config template --scope personal | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplP.Contains('confirm:')) { throw "template personal failed" }
           $tplR = (& loop config template --scope repo | Out-String); if ($LASTEXITCODE -ne 0 -or -not $tplR.Contains('gates:')) { throw "template repo failed" }
           $chk0 = (& loop config check --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk0.Contains('"ok": true')) { throw "config check failed: $chk0" }
-          $hlp = (& loop help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $hlp.Contains('"ok": true') -or -not $hlp.Contains('"entry_mode": "bootstrap_machine"')) { throw "help failed: $hlp" }
+          $hlp = (& loop help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $hlp.Contains('"ok": true') -or -not $hlp.Contains('"entry_mode": "onboard_repo"')) { throw "help failed: $hlp" }
           $skl = (& loop help --skills --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $skl.Contains('xxn-lite-loop-help')) { throw "help --skills failed" }
           $skOne = (& loop help --skill xxn-lite-loop-help --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $skOne.Contains('xxn-lite-loop-help')) { throw "help --skill xxn-lite-loop-help failed" }
           $tombErrFile = Join-Path $cleanRoot "tombstone.err"
@@ -417,7 +422,7 @@ jobs:
 
   full-gate-scenarios:
     name: Full Gate - Scenarios (${{ matrix.os }})
-    needs: changes
+    needs: [changes, fast-gate]
     if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -445,15 +450,11 @@ jobs:
         run: uv run --locked python gate/run.py --lane scenarios
 
   full-gate-exhaustive:
-    name: Full Gate - Exhaustive (${{ matrix.os }})
+    name: Full Gate - Exhaustive (ubuntu-latest)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -480,11 +481,25 @@ jobs:
     needs: [changes, fast-gate, wheel-cleanroom, full-gate-scenarios, full-gate-exhaustive]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every needed job to pass or be skipped
+      - name: Require every needed job to succeed (or be skipped only when engine unchanged)
         shell: bash
         run: |
-          echo "changes=${{ needs.changes.result }} fast-gate=${{ needs.fast-gate.result }} wheel-cleanroom=${{ needs.wheel-cleanroom.result }}"
+          echo "engine=${{ needs.changes.outputs.engine }} changes=${{ needs.changes.result }} fast-gate=${{ needs.fast-gate.result }} wheel-cleanroom=${{ needs.wheel-cleanroom.result }}"
           echo "full-gate-scenarios=${{ needs.full-gate-scenarios.result }} full-gate-exhaustive=${{ needs.full-gate-exhaustive.result }}"
-          if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "true" ]; then
-            exit 1
-          fi
+          for r in "${{ needs.changes.result }}" "${{ needs.fast-gate.result }}" "${{ needs.wheel-cleanroom.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "ERROR: required core CI job did not succeed (result=$r)" >&2
+              exit 1
+            fi
+          done
+          for r in "${{ needs.full-gate-scenarios.result }}" "${{ needs.full-gate-exhaustive.result }}"; do
+            if [ "${{ needs.changes.outputs.engine }}" = "true" ]; then
+              if [ "$r" != "success" ]; then
+                echo "ERROR: engine changed so full-gate job must succeed (result=$r)" >&2
+                exit 1
+              fi
+            elif [ "$r" != "success" ] && [ "$r" != "skipped" ]; then
+              echo "ERROR: full-gate job ended in unexpected state (result=$r)" >&2
+              exit 1
+            fi
+          done

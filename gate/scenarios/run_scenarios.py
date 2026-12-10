@@ -47,8 +47,9 @@ from gate.cli_worker import (
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
+from xxn_lite_loop.config_layers import resolve_layered_config
 from xxn_lite_loop.engine import fold_issue, is_merge_unit
-from xxn_lite_loop.schema import parse_comment_record
+from xxn_lite_loop.schema import ValidationError, parse_comment_record
 from xxn_lite_loop.store import FakeForge
 
 ROOT = Path(__file__).resolve().parent
@@ -601,13 +602,6 @@ class Harness:
                 {
                     "owner": OWNER,
                     "repos": [REPO],
-                    "models": {
-                        "stage": "sonnet",
-                        "fix": "sonnet",
-                        "ruling": "opus",
-                        "follow": "haiku",
-                        "retro": "sonnet",
-                    },
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -619,6 +613,69 @@ class Harness:
         if not self.config.exists():
             return {}
         return json.loads(self.config.read_text(encoding="utf-8"))
+
+    def set_preferences(
+        self,
+        *,
+        yaml_text: str | None = None,
+        models: dict[str, str | None] | None = None,
+        concurrency: dict[str, int | None] | None = None,
+        patrol: dict[str, int] | None = None,
+    ) -> Path:
+        pref_path = self.loop_home / "preferences.yaml"
+        if yaml_text is not None:
+            pref_path.write_text(yaml_text, encoding="utf-8")
+            return pref_path
+        lines: list[str] = []
+        if models is not None:
+            if models:
+                lines.append("models:")
+                for k, v in models.items():
+                    lines.append(f"  {k}: {'null' if v is None else json.dumps(v, ensure_ascii=False)}")
+            else:
+                lines.append("models: {}")
+        if concurrency is not None:
+            if concurrency:
+                lines.append("concurrency:")
+                for k, v in concurrency.items():
+                    lines.append(f"  {k}: {'null' if v is None else v}")
+            else:
+                lines.append("concurrency: {}")
+        if patrol is not None:
+            if patrol:
+                lines.append("patrol:")
+                for k, v in patrol.items():
+                    lines.append(f"  {k}: {v}")
+            else:
+                lines.append("patrol: {}")
+        pref_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        return pref_path
+
+    def clear_preferences(self) -> None:
+        pref_path = self.loop_home / "preferences.yaml"
+        if pref_path.exists():
+            pref_path.unlink()
+
+    def _effective_config_for_checker(self, *, home_dir: str | Path | None = None) -> dict[str, Any]:
+        cfg = self._load_config()
+        try:
+            layered = resolve_layered_config(
+                loop_home=home_dir if home_dir is not None else self.loop_home,
+                include_hints=False,
+            )
+        except (ValidationError, ValueError, OSError):
+            return cfg
+        eff = layered.effective
+        cfg["models"] = {k: v for k, v in eff.models.items() if v is not None}
+        if eff.concurrency.max_mainline_sessions is not None:
+            cfg["max_mainline_sessions"] = eff.concurrency.max_mainline_sessions
+        else:
+            cfg.pop("max_mainline_sessions", None)
+        if eff.concurrency.max_follow_sessions is not None:
+            cfg["max_follow_sessions"] = eff.concurrency.max_follow_sessions
+        else:
+            cfg.pop("max_follow_sessions", None)
+        return cfg
 
     def update_config(self, **updates: Any) -> dict[str, Any]:
         cfg = self._load_config()
@@ -716,7 +773,7 @@ class Harness:
                     "log_delta": log_delta,
                 },
                 step,
-                config=self._load_config(),
+                config=self._effective_config_for_checker(home_dir=home_raw),
             )
 
         if expect_ok is True and proc.returncode != 0:
@@ -960,7 +1017,7 @@ class Harness:
                 issue,
                 out,
                 step,
-                config=self._load_config(),
+                config=self._effective_config_for_checker(),
             )
         return out
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-from .doctor import check_write_host_yaml_permission, run_doctor
+from .doctor import run_doctor
 from .forge_factory import _default_host_for, _normalize_real_forge_kind, _repo_config_map, _repo_names
 from .forge_http import validate_repo_slug
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
@@ -33,7 +33,13 @@ from .onboarding import (
     detect_ci_files,
     read_verify_hint,
 )
-from .paths import active_loop_home, is_windows_style_path
+from .paths import (
+    _is_valid_abs_session_root_syntax,
+    active_loop_home,
+    classify_loop_workdir,
+    is_path_within_session_root,
+    is_windows_style_path,
+)
 from .schema import ValidationError
 from .write_log import file_lock
 
@@ -499,7 +505,7 @@ def run_init(
     if dry_run:
         preview_cfg = _build_planned(existing_cfg)
         meta = _build_onboarding_meta(existing_cfg, preview_cfg)
-        doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
+        doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit)
         return 0, {
             "ok": True,
             "dry_run": True,
@@ -524,7 +530,7 @@ def run_init(
     if not confirm:
         preview_cfg = _build_planned(existing_cfg)
         meta = _build_onboarding_meta(existing_cfg, preview_cfg)
-        doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
+        doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit)
         return 1, {
             "ok": False,
             "dry_run": False,
@@ -545,7 +551,7 @@ def run_init(
             "wrote_files": [],
         }
 
-    check_write_host_yaml_permission(cwd=os.getcwd())
+    _check_init_write_permission(cwd=os.getcwd())
     preflight_planned = _build_planned(existing_cfg) if will_write_repo else None
     preflight_meta = _build_onboarding_meta(existing_cfg, preflight_planned)
 
@@ -556,7 +562,7 @@ def run_init(
         if hints_target.exists() and hints_target.is_dir():
             raise ValidationError(f"提示文件路径是目录，无法写入: {hints_target}")
 
-    pre_doc_rc, pre_doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=False)
+    pre_doc_rc, pre_doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit)
     if pre_doc_rc != 0:
         failed_names = [
             f"{c.get('name')}: {c.get('error', '未通过')}"
@@ -600,9 +606,7 @@ def run_init(
             if _upsert_verify_hint(hints_target, resolved_verify):
                 wrote_files.append(str(hints_target))
 
-        doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit, write_host_yaml=True)
-        if doc_report.get("host_yaml_written") and doc_report.get("host_yaml_path"):
-            wrote_files.append(str(doc_report["host_yaml_path"]))
+        doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit)
     except TimeoutError as exc:
         if wrote_files:
             return 4, _partial_failure_payload(
@@ -686,6 +690,54 @@ def run_init(
         "doctor": doc_report,
         "wrote_files": wrote_files,
     }
+
+
+def _check_init_write_permission(
+    *, cwd: str | None = None, env: Mapping[str, str] | None = None
+) -> None:
+    """Enforce partner-or-outside-loop-home write permission for `loop init --confirm`."""
+    try:
+        active_loop_home(env=env)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+
+    env_map = os.environ if env is None else env
+    eff_cwd = os.getcwd() if cwd is None else cwd
+
+    if "XXN_LOOP_SESSION_ROOT" in env_map:
+        if env_map.get("XXN_LOOP_HOME") == "":
+            raise ValidationError("已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串，禁止执行 loop init 写入配置")
+        raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
+        if not _is_valid_abs_session_root_syntax(raw_sr):
+            raise ValidationError(
+                f"XXN_LOOP_SESSION_ROOT 必须为合法规范绝对路径且不能留空或含首尾空白，禁止写入配置，收到: {raw_sr!r}"
+            )
+        sr_cls = classify_loop_workdir(raw_sr)
+        if sr_cls.state != "outside_loop_home":
+            if sr_cls.state != "valid_role" or sr_cls.context is None or sr_cls.context.role != "搭档":
+                role_label = sr_cls.context.role if sr_cls.context is not None else "未识别角色"
+                raise ValidationError(
+                    f"受管会话（{role_label}）禁止执行 loop init 写入配置，仅搭档会话或 Loop 根目录外终端允许写入"
+                )
+            cwd_cls = classify_loop_workdir(eff_cwd)
+            if cwd_cls.state != "outside_loop_home":
+                if cwd_cls.state != "valid_role" or cwd_cls.context is None or cwd_cls.context.role != "搭档":
+                    cwd_role = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
+                    raise ValidationError(f"当前工作目录（{cwd_role}）不在搭档会话根目录下，禁止写入配置")
+                ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
+                if not ok_sub:
+                    raise ValidationError(err_msg)
+            return
+
+    cwd_cls = classify_loop_workdir(eff_cwd)
+    if cwd_cls.state == "outside_loop_home":
+        return
+    if cwd_cls.state == "valid_role" and cwd_cls.context is not None and cwd_cls.context.role == "搭档":
+        return
+    role_label = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
+    raise ValidationError(
+        f"{role_label}目录禁止执行 loop init 写入配置，仅搭档会话或 Loop 根目录外终端允许写入"
+    )
 
 
 def _format_init_text(payload: Mapping[str, Any]) -> str:

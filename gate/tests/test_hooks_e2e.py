@@ -170,10 +170,10 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 for wr_cmd in ("git commit -m x", "git push origin loopwork/a", "lark-cli im +messages-send --chat-id oc_1 --text hi"):
                     self.assertEqual(run_posix_hook(shell_exe, POSIX_HOOK, ["--", wr_cmd], cwd=self.dirs["follow"], env=env).returncode, 2)
 
-                r_partner = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "loop doctor --write-host-yaml"], cwd=self.dirs["partner"], env=env)
+                r_partner = run_posix_hook(shell_exe, POSIX_HOOK, ["--", "loop init --env-only --confirm"], cwd=self.dirs["partner"], env=env)
                 self.assertEqual(r_partner.returncode, 0, decode_utf8(r_partner.stderr))
                 self.assertEqual(json.loads(decode_utf8(r_partner.stdout))["role"], "搭档")
-                self.assertEqual(run_posix_hook(shell_exe, POSIX_HOOK, ["--", "loop doctor --write-host-yaml"], cwd=self.dirs["stage"], env=env).returncode, 2)
+                self.assertEqual(run_posix_hook(shell_exe, POSIX_HOOK, ["--", "loop init --env-only --confirm"], cwd=self.dirs["stage"], env=env).returncode, 2)
 
     def test_argv_echo_forwarding_fidelity(self) -> None:
         stub = create_posix_argv_echo_stub(self.root / "posix-stub")

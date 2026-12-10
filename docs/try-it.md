@@ -46,7 +46,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 **隔离试跑与影响范围说明**：
 
-- `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、`host.yaml`、本地更新缓存与运行状态），**不会**隔离全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
+- `XXN_LOOP_HOME` 只隔离**运行期**的 Loop 根目录（本机配置、本地更新缓存与运行状态），**不会**隔离全局工具安装（`uv tool install --force --reinstall`）与默认技能目录写入。
 - **不触碰日常配置与全局安装目录的隔离试跑（推荐）**：不运行全局安装，在临时克隆目录内将 `XXN_LOOP_HOME` 指向 `<临时目录>` 并通过 `uv run loop ...` 试跑。`uv run` 会在该临时克隆目录内创建 `.venv/` 并使用本机 `uv` 缓存，试跑结束后直接删除该临时克隆目录与 `<临时目录>` 即可清掉试跑目录（本机 `uv` 缓存会照常保留）：
 
 ```bash
@@ -62,16 +62,16 @@ uv run loop doctor --format text
 
 - **单独预览或隔离技能目录写入**：如需检验技能注册效果而不改动默认技能目录，可对 `loop-install` 传 `--target <临时目录>` 并先加 `--dry-run` 预览（离线脚本对应为 `--target <临时目录>` / `-Target <临时目录>`，若同时不想改动全局 `uv` 工具，再配合 `--skip-tool-install` / `-SkipToolInstall`）。
 
-### 2. 环境体检、守门脚本与能力核验
+### 2. 环境体检与守门脚本
 
-先运行只读体检并获取守门脚本路径：
+先运行纯只读体检并获取守门脚本路径：
 
 ```bash
 loop doctor --format text
 loop guard --print-hook-paths
 ```
 
-预期结果：`loop doctor --format text` 输出本机环境检查项、各项能力的中文说明与末尾的 `下一步：` 提示；`loop guard --print-hook-paths` 输出与当前系统对应的 `loop-guard.sh` 或 `loop-guard.ps1` 路径以及支持的协议清单（`protocols`），供你按当前工具的命令前拦截协议挂载。
+预期结果：`loop doctor --format text` 输出本机环境检查项、命令行工具与守门脚本状态以及末尾的 `下一步：` 提示；`loop guard --print-hook-paths` 输出与当前系统对应的 `loop-guard.sh` 或 `loop-guard.ps1` 路径以及支持的协议清单（`protocols`），供你按当前工具的命令前拦截协议挂载。
 
 **守门协议选择与挂载建议**：
 
@@ -83,16 +83,10 @@ loop guard --print-hook-paths
 - **缺失 `loop` 时的降级兜底与挂载建议**：当非交互终端找不到可执行 `loop` 或其异常退出时，薄壳守门会先检查是否携带 `--session-root` / `XXN_LOOP_SESSION_ROOT` 或当前物理工作目录是否落入 Loop 根目录（默认 `~/.xxn-loop`）：在 Loop 根目录内或携带显式会话根时继续按协议 fail-closed（`exit-code` 返回退出码 `2`，`decision-json` 返回拒绝决策 JSON）；确认位于 Loop 根目录外仓时则按协议放行（`exit-code` 静默退出码 `0`，`decision-json` 返回 `{"decision":"allow"}`），不会误伤普通外仓。为确保正常路径始终走完整 C8 作用域解析，启用全局挂载前仍建议确认非交互终端可直接执行 `loop --version`（或按需挂载到对应工作区配置）。
 - **定位说明**：守门脚本的目标是防止协作会话在日常执行中跑偏（如误推受保护分支、越权直连写平台接口或偏离角色目录），并非替代操作系统沙箱隔离恶意对手。
 
-接下来需要核验当前工具支持哪些能力并写入本机体检档案（`<loop_home>/host.yaml`）：
-
-- 由 Agent 对照 `loop doctor --format text` 列出的能力中文说明逐项判断当前工具是否支持，不确定的项保持未知。
-- 面向用户沟通时，Agent 必须用业务大白话讲清“当前工具支持哪些能力、缺哪项会怎么降级”，不直接向用户抛内部能力编号。
-- 经用户确认后，由 Agent 运行 `loop doctor --cap <能力=true|false|unknown> --write-host-yaml --format text`（按已确认项重复传 `--cap`；首次未知的项可不传以保持未知，若本机已有旧档案且某项不再确定，对该项显式传 `unknown` 清回未知）原子写入 `host.yaml`。
-
 ### 3. 个人偏好：零配置启用或按模板选配
 
 - **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。
-- **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板，备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`（`models` 各角色留 `null` 即沿用默认），写完运行 `loop config check --json` 校验通过即可。
+- **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板（`models` 包含 `stage`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler` 共 7 个槽位，留 `null` 即沿用默认），备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`，写完运行 `loop config check --json` 校验通过即可。
 
 ## Day-1：仓库首次接入、重入幂等与多仓绑定
 
@@ -152,7 +146,7 @@ loop help --json
 ### 3. 日常速查与流程档位
 
 ```bash
-# 查看生效的五层配置与校验结果
+# 查看生效的分层配置与校验结果
 loop config show
 loop config check
 

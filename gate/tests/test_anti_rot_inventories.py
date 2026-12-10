@@ -400,11 +400,6 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 ok, _, _ = guard._evaluate_loop_cli([forb], 0, role)
                 self.assertFalse(ok, f"forbidden command `loop {forb}` must be denied for role={role}")
 
-        self.assertTrue(guard._evaluate_loop_cli(["doctor", "--write-host-yaml"], 0, "搭档")[0])
-        for role in ALL_GUARD_ROLES:
-            if role != "搭档":
-                self.assertFalse(guard._evaluate_loop_cli(["doctor", "--write-host-yaml"], 0, role)[0])
-
         for role in ALL_GUARD_ROLES:
             self.assertTrue(guard._evaluate_loop_cli(["follow", "cursor", "--issue", "o/r#1", "--json"], 0, role)[0])
             expected_cache_ok = role in {"跟进", "搭档"}

@@ -383,11 +383,6 @@ def _evaluate_loop_cli(
     rest = list(tokens[j + 1 :])
     subarg = rest[0] if rest else ""
 
-    if subcmd == "doctor":
-        if _has_flag_token(rest, "--write-host-yaml") and role != "搭档":
-            return False, f"{role or '未识别角色'}会话禁止执行 loop doctor --write-host-yaml", "仅搭档会话或 Loop 根目录外终端允许写入 host.yaml"
-        return True, "放行", ""
-
     if subcmd == "follow":
         return _evaluate_loop_follow_cli(rest, role)
 

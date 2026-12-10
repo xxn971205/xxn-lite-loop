@@ -1022,9 +1022,11 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         other_iss = self.forge.create_issue(REPO, "别人的需求", "body", "bob", ["loop"])
         non_loop = self.forge.create_issue(REPO, "非loop需求", "body", OWNER, ["bug"])
 
-        # Two owned active issues with max_mainline_sessions = 1
-        self.config["max_mainline_sessions"] = 1
-        self.config_path.write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
+        # Two owned active issues with max_mainline_sessions = 1 (via personal preferences.yaml)
+        (self.home_dir / "preferences.yaml").write_text(
+            "concurrency:\n  max_mainline_sessions: 1\n",
+            encoding="utf-8",
+        )
 
         iss1 = self.forge.create_issue(REPO, "需求1", "body", OWNER, ["loop"])
         iss2 = self.forge.create_issue(REPO, "需求2", "body", OWNER, ["loop"])

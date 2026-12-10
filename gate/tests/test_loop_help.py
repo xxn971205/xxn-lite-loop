@@ -635,21 +635,21 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertNotIn("https://alice:", err_c)
             self.assertIn("无法解析", err_c)
 
-            # R2 B2: default cwd `.fake-forge.json` + `.loop-config.json` (prod_verify=true) + cross-repo B (review_limit=9)
-            # must produce identical config_summary & runtime config.
+            # R2 B2: default cwd `.fake-forge.json` + `.loop-config.json` (infrastructure-only) + personal YAML (prod_verify=true)
+            # + cross-repo B (review_limit=9) must produce identical config_summary & runtime config.
             repo_a = root / "repo-a-default"
             repo_b = root / "repo-b-default"
             (repo_a / ".xxn-loop").mkdir(parents=True)
             (repo_b / ".xxn-loop").mkdir(parents=True)
             (repo_a / ".xxn-loop" / "preferences.yaml").write_text("review_limit: 4\n", encoding="utf-8")
             (repo_b / ".xxn-loop" / "preferences.yaml").write_text("review_limit: 9\n", encoding="utf-8")
+            (home / "preferences.yaml").write_text("prod_verify: true\n", encoding="utf-8")
 
             (repo_a / ".loop-config.json").write_text(
                 json.dumps(
                     {
                         "owner": "alice",
                         "repos": ["team/A", "team/B"],
-                        "prod_verify": True,
                         "repo_dirs": {"team/A": str(repo_a), "team/B": str(repo_b)},
                     },
                     ensure_ascii=False,
@@ -705,16 +705,16 @@ class TestLoopHelpWizard(unittest.TestCase):
             empty_dir.mkdir()
             env = {"XXN_LOOP_HOME": str(home)}
 
-            # 1. Cold start -> bootstrap_machine, zero writes, text has status line + single 下一步 block
+            # 1. Cold start (ready machine, non-git dir, 0 repos) -> onboard_repo directly (no host.yaml step), zero writes
             rc1, out1, err1 = _run_loop_cli(["help", "--json"], cwd=empty_dir, env_overrides=env)
             self.assertEqual(rc1, 0, err1)
             p1 = json.loads(out1)
             self.assertEqual(p1["schema_version"], 1)
-            self.assertEqual(p1["onboarding_state"], "machine_cold")
+            self.assertEqual(p1["onboarding_state"], "repo_unregistered")
             self.assertEqual(p1["work_state"], "unknown")
-            self.assertEqual(p1["entry_mode"], "bootstrap_machine")
+            self.assertEqual(p1["entry_mode"], "onboard_repo")
             self.assertEqual(p1["pending_setup"], [])
-            self.assertIs(p1["doctor_summary"]["host_profiled"], False)
+            self.assertNotIn("host_profiled", p1["doctor_summary"])
             self.assertEqual(p1["onboarding"]["repo"]["registration"], "not_applicable")
             self.assertIsNone(p1["onboarding"]["repo"]["slug"])
             self.assertIsNone(p1["onboarding"]["repo"]["in_git_repo"])
@@ -725,10 +725,30 @@ class TestLoopHelpWizard(unittest.TestCase):
             rc1_t, out1_t, err1_t = _run_loop_cli(["help"], cwd=empty_dir, env_overrides=env)
             self.assertEqual(rc1_t, 0, err1_t)
             lines1 = out1_t.splitlines()
-            self.assertTrue(lines1[1].startswith("当前状态：本机未就绪 ｜ 未读取 ｜ 入口：本机初始化"))
+            self.assertTrue(lines1[1].startswith("当前状态：本仓未登记 ｜ 未读取 ｜ 入口：仓库接入"))
             self.assertEqual(sum(1 for ln in lines1 if ln.startswith("下一步：")), 1)
-            self.assertIn("（会写入 host.yaml）", out1_t)
+            self.assertNotIn("host.yaml", out1_t)
             self.assertLess(out1_t.index("下一步："), out1_t.index(HELP_GUARDRAIL))
+
+            # 1b. Residual legacy JSON preference keys -> `loop help` still runs (rc=0) and reports keys + preferences.yaml
+            legacy_home = root / "legacy-pref-home"
+            legacy_home.mkdir()
+            (legacy_home / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["acme/legacy"], "models": {"stage": "old"}, "retro": False}),
+                encoding="utf-8",
+            )
+            rc_leg, out_leg, err_leg = _run_loop_cli(
+                ["help", "--json"], cwd=empty_dir, env_overrides={"XXN_LOOP_HOME": str(legacy_home)}
+            )
+            self.assertEqual(rc_leg, 0, err_leg)
+            p_leg = json.loads(out_leg)
+            self.assertFalse(p_leg["doctor_summary"]["ok"])
+            self.assertFalse(p_leg["config_summary"]["ok"])
+            self.assertIn("models", p_leg["config_summary"]["error"])
+            self.assertIn("retro", p_leg["config_summary"]["error"])
+            self.assertIn("preferences.yaml", p_leg["config_summary"]["error"])
+            self.assertEqual(p_leg["onboarding_state"], "machine_cold")
+            self.assertEqual(p_leg["entry_mode"], "bootstrap_machine")
 
             # 6. Skill-only -> onboarding_state=None, entry_mode=None, work_state="unknown"
             rc_sk, out_sk, err_sk = _run_loop_cli(["help", "--skill", "how", "--json"], cwd=empty_dir, env_overrides=env)
@@ -739,11 +759,7 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertEqual(p_sk["work_state"], "unknown")
             _assert_next_steps_parseable(p_sk, root)
 
-            # Profile host.yaml via doctor --write-host-yaml
-            rc_doc, _, err_doc = _run_loop_cli(["doctor", "--write-host-yaml"], cwd=empty_dir, env_overrides=env)
-            self.assertEqual(rc_doc, 0, err_doc)
-
-            # 2. Profiled + unregistered git repo + 0 issues (local .fake-forge.json, explicit_target=False) -> topic=setup, onboard_repo
+            # 2. Unregistered git repo + 0 issues (local .fake-forge.json, explicit_target=False) -> topic=setup, onboard_repo
             repo_unreg = root / "repo-unreg"
             _init_git(repo_unreg, "https://github.com/acme/unreg.git")
             FakeForge(repo_unreg / ".fake-forge.json").save()
@@ -757,7 +773,7 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertEqual(p2["onboarding_state"], "repo_unregistered")
             self.assertEqual(p2["work_state"], "idle")
             self.assertEqual(p2["entry_mode"], "onboard_repo")
-            self.assertIs(p2["doctor_summary"]["host_profiled"], True)
+            self.assertNotIn("host_profiled", p2["doctor_summary"])
             self.assertEqual(p2["onboarding"]["repo"]["registration"], "unregistered")
             self.assertIn("acme/unreg", p2["plain_summary"])
             _assert_next_steps_parseable(p2, root)
@@ -783,6 +799,7 @@ class TestLoopHelpWizard(unittest.TestCase):
             # 4. Registered in loop_home/.loop-config.json with different local_path -> unbound -> repo_half_configured
             other_clone = root / "elsewhere"
             other_clone.mkdir()
+            home.mkdir(parents=True, exist_ok=True)
             (home / ".loop-config.json").write_text(
                 json.dumps(
                     {
@@ -804,7 +821,7 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertIn("本地路径不是当前目录", p4["plain_summary"])
             _assert_next_steps_parseable(p4, root)
 
-            # 5. Zero-config (unprofiled, 0 repos) with waiting_user issue + retired override -> attend_work + pending_setup
+            # 5. Zero-config (0 repos) with waiting_user issue + retired override -> attend_work + pending_setup
             cold_home = root / "cold-wait-home"
             retired_name = next(iter(RETIRED_SKILL_NAMES))
             (cold_home / "skills" / retired_name).mkdir(parents=True)
@@ -840,10 +857,10 @@ class TestLoopHelpWizard(unittest.TestCase):
             )
             self.assertEqual(rc5, 0, err5)
             p5 = json.loads(out5)
-            self.assertEqual(p5["onboarding_state"], "machine_cold")
+            self.assertEqual(p5["onboarding_state"], "repo_unregistered")
             self.assertEqual(p5["work_state"], "waiting_user")
             self.assertEqual(p5["entry_mode"], "attend_work")
-            self.assertEqual(p5["pending_setup"], ["bootstrap_machine", "rename_skill_override"])
+            self.assertEqual(p5["pending_setup"], ["onboard_repo", "rename_skill_override"])
             self.assertEqual(len(p5["onboarding"]["machine"]["retired_skill_overrides"]), 1)
             _assert_next_steps_parseable(p5, root)
             _assert_no_internal_leaks_or_host_bindings(self, p5, root)

@@ -319,11 +319,12 @@ problems:
 
 def scenario_v3_status_2_zero_config_quota_blockers_and_isolation(h: Harness) -> None:
     """V3-STATUS-2: 零个人配置（最小 config+空 XXN_LOOP_HOME）+ 并发名额排队 + 坏记录/宿主矛盾/stop-fail 阻塞 + 隔离 + --include-ended"""
-    # Minimal config with ONLY owner, repos, max_mainline_sessions (zero models / personal prefs)
+    # Infrastructure-only config + personal preferences.yaml setting max_mainline_sessions=1
     h.config.write_text(
-        json.dumps({"owner": OWNER, "repos": [REPO], "max_mainline_sessions": 1}, ensure_ascii=False),
+        json.dumps({"owner": OWNER, "repos": [REPO]}, ensure_ascii=False),
         encoding="utf-8",
     )
+    h.set_preferences(concurrency={"max_mainline_sessions": 1})
 
     # Issue A & B: concurrency quota test (max_mainline_sessions=1)
     iss_a = h.new_issue("V3-STATUS-2-A-占用名额", with_design_record=True)
@@ -366,7 +367,7 @@ def scenario_v3_status_2_zero_config_quota_blockers_and_isolation(h: Harness) ->
 
     # Issue E: stop-fail blocker (start session then fail stop)
     iss_e = h.new_issue("V3-STATUS-2-E-停会话失败", with_design_record=True)
-    h.update_config(max_mainline_sessions=10)
+    h.set_preferences(concurrency={"max_mainline_sessions": 10})
     h.record(
         "plan",
         iss_e,
@@ -378,11 +379,8 @@ def scenario_v3_status_2_zero_config_quota_blockers_and_isolation(h: Harness) ->
     h.submit_receipt(be["fq_key"], _receipt_done_md(), workdir=be["workdir"], auto_stop=False)
     h.set_host_session(be["fq_key"], state="running", stop_fail=True)
     _drain_single(h, iss_e, "结束会话")
-    # Restore minimal config with max_mainline_sessions=1
-    h.config.write_text(
-        json.dumps({"owner": OWNER, "repos": [REPO], "max_mainline_sessions": 1}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    # Restore personal concurrency limit max_mainline_sessions=1
+    h.set_preferences(concurrency={"max_mainline_sessions": 1})
 
     # Issue F: ended issue (loop:已结束)
     iss_f = h.new_issue("V3-STATUS-2-F-已结束", with_design_record=True)
@@ -394,28 +392,31 @@ def scenario_v3_status_2_zero_config_quota_blockers_and_isolation(h: Harness) ->
     other_iss = h.forge.create_issue(REPO, "他人需求", "body", "other_user", ["loop"])["ref"]
     non_loop_iss = h.forge.create_issue(REPO, "普通Issue", "body", OWNER, ["enhancement"])["ref"]
 
-    # Run status --json under a completely empty, non-existent XXN_LOOP_HOME
-    empty_home = h.dir / "zero-personal-home"
-    assert not empty_home.exists()
-    env_zero = {"XXN_LOOP_HOME": str(empty_home)}
-
-    st_all = _status_json_verified(h, env_extra=env_zero)
-    assert not empty_home.exists(), "status --json must not create empty XXN_LOOP_HOME!"
-
-    by_ref = {it["issue"]: it for it in st_all["issues"]}
+    # Verify quota queueing on iss_b (both global and --issue) with personal preferences.yaml
+    st_quota = _status_json_verified(h)
+    by_ref = {it["issue"]: it for it in st_quota["issues"]}
     assert set(by_ref.keys()) == {iss_a, iss_b, iss_c, iss_d, iss_e}, by_ref.keys()
     assert iss_f not in by_ref
     assert other_iss not in by_ref and non_loop_iss not in by_ref
 
-    # Verify quota queueing on iss_b (both global and --issue)
     assert any(w["why"] == "等名额" for w in by_ref[iss_b]["waiting"]), by_ref[iss_b]["waiting"]
-    st_b_only = _status_json_verified(h, issue=iss_b, env_extra=env_zero)
+    st_b_only = _status_json_verified(h, issue=iss_b)
     assert any(w["why"] == "等名额" for w in st_b_only["issues"][0]["waiting"])
 
     # Verify blockers on C, D, E
     assert "corrupted_record" in [b["kind"] for b in by_ref[iss_c]["blockers"]]
     assert "host_contradiction" in [b["kind"] for b in by_ref[iss_d]["blockers"]]
     assert "stop_fail" in [b["kind"] for b in by_ref[iss_e]["blockers"]]
+    assert st_quota["summary"]["blocked_issues"] == 3
+
+    # Run status --json under a completely empty, non-existent XXN_LOOP_HOME (zero personal config)
+    empty_home = h.dir / "zero-personal-home"
+    assert not empty_home.exists()
+    env_zero = {"XXN_LOOP_HOME": str(empty_home)}
+
+    st_all = _status_json_verified(h, cross_check_next=False, env_extra=env_zero)
+    assert not empty_home.exists(), "status --json must not create empty XXN_LOOP_HOME!"
+    assert {it["issue"] for it in st_all["issues"]} == {iss_a, iss_b, iss_c, iss_d, iss_e}
     assert st_all["summary"]["blocked_issues"] == 3
 
     # Verify isolation on explicit --issue

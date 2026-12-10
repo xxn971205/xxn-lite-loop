@@ -24,8 +24,9 @@ from gate.tests.hooks_e2e_helpers import (  # noqa: E402
     run_posix_hook,
     setup_workspace_dirs,
 )
-from xxn_lite_loop.doctor import _default_tool_probe, check_write_host_yaml_permission  # noqa: E402
+from xxn_lite_loop.doctor import _default_tool_probe  # noqa: E402
 from xxn_lite_loop.guard import resolve_guard_scope  # noqa: E402
+from xxn_lite_loop.init_wizard import _check_init_write_permission  # noqa: E402
 from xxn_lite_loop.paths import active_loop_home  # noqa: E402
 from xxn_lite_loop.schema import ValidationError  # noqa: E402
 from xxn_lite_loop.write_ops import _require_workdir_ctx  # noqa: E402
@@ -99,13 +100,13 @@ class TestDefect1EmptyLoopHomeWithExplicitSessionRoot(unittest.TestCase):
             self.assertEqual(res_stdin.returncode, 2, res_stdin.stderr)
 
             with self.assertRaisesRegex(ValidationError, "XXN_LOOP_HOME"):
-                check_write_host_yaml_permission(
+                _check_init_write_permission(
                     cwd=str(outside_dir),
                     env={"XXN_LOOP_HOME": "", "XXN_LOOP_SESSION_ROOT": str(stage_dir)},
                 )
-            res_doc = _run_loop_cli(["doctor", "--write-host-yaml"], cwd=outside_dir, env=env_full)
-            self.assertEqual(res_doc.returncode, 1, res_doc.stderr)
-            self.assertFalse((fake_home / ".xxn-loop" / "host.yaml").exists())
+            res_init = _run_loop_cli(["init", "--env-only", "--confirm"], cwd=outside_dir, env=env_full)
+            self.assertEqual(res_init.returncode, 1, res_init.stderr)
+            self.assertFalse((fake_home / ".xxn-loop" / ".loop-config.json").exists())
 
             default_partner = fake_home / ".xxn-loop" / "roles" / "搭档"
             default_partner.mkdir(parents=True)
@@ -194,6 +195,43 @@ class TestDefect4DoctorToolProbeEnv(unittest.TestCase):
         self.assertEqual(probe_env["GH_PROMPT_DISABLED"], "1")
         self.assertEqual(probe_env["GLAB_CHECK_UPDATE"], "false")
         self.assertEqual(probe_env["GIT_TERMINAL_PROMPT"], "0")
+        isolated_dir = probe_env["GH_CONFIG_DIR"]
+        self.assertTrue(isolated_dir and "xxn-loop-probe-" in isolated_dir)
+        for key in (
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "GLAB_CONFIG_DIR",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ):
+            self.assertEqual(probe_env[key], isolated_dir)
+        self.assertFalse(Path(isolated_dir).exists())
+
+    def test_default_tool_probe_does_not_write_to_caller_home_or_xdg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_cfg = root / "xdg-config"
+            fake_state = root / "xdg-state"
+            fake_home.mkdir()
+            fake_cfg.mkdir()
+            fake_state.mkdir()
+            env_patch = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XDG_CONFIG_HOME": str(fake_cfg),
+                "XDG_STATE_HOME": str(fake_state),
+                "XDG_CACHE_HOME": str(root / "xdg-cache"),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                with mock.patch("xxn_lite_loop.doctor._TOOL_PROBE_CACHE", {}):
+                    for tool in ("git", "uv", "gh", "glab"):
+                        _default_tool_probe(tool)
+            created = [str(p.relative_to(root)) for p in sorted(root.rglob("*")) if p.is_file()]
+            self.assertEqual(created, [], f"Tool probe must not write into caller HOME/XDG dirs: {created}")
 
 
 if __name__ == "__main__":

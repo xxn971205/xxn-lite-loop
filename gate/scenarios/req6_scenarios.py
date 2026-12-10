@@ -77,7 +77,6 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     """REQ6-S1: 5.3 全类型简报渲染与校验（跨仓 workdir/阶段4 TE/修复冻结清单/hints/压缩重读/让位声明）、回执裁决模板与门铃单行守卫"""
     cfg = json.loads(h.config.read_text(encoding="utf-8"))
     cfg["repos"] = ["org/backend", "org/frontend"]
-    cfg["models"] = {}
     h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     cross_design = FULL_DESIGN_MD.replace(

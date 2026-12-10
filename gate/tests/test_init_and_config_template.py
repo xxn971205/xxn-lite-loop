@@ -512,7 +512,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertTrue(p1["ok"])
             cfg_path = loop_home / ".loop-config.json"
             self.assertTrue(cfg_path.is_file())
-            self.assertTrue((loop_home / "host.yaml").is_file())
+            self.assertFalse((loop_home / "host.yaml").exists())
             self.assertTrue((repo_a / ".xxn-loop" / "hints.md").is_file())
             self.assertIn("uv run pytest", (repo_a / ".xxn-loop" / "hints.md").read_text(encoding="utf-8"))
 

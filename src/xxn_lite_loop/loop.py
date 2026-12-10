@@ -223,10 +223,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     p_doc = _add_sub(sub, "doctor")
-    p_doc.add_argument("--capabilities", dest="capabilities", default=None)
-    p_doc.add_argument("--cap", dest="cap", action="append", default=[])
-    p_doc.add_argument("--strict-host", dest="strict_host", action="store_true")
-    p_doc.add_argument("--write-host-yaml", dest="write_host_yaml", action="store_true")
     p_doc.add_argument("--format", dest="format", choices=["json", "text"], default="json")
     p_doc.add_argument("--json", dest="json_flag", action="store_true")
 

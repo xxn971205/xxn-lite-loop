@@ -57,14 +57,12 @@ _INLINE_CODE_RE = re.compile(r"`([^`\r\n]+)`")
 @dataclass(frozen=True)
 class MachineFacts:
     ready: bool
-    profiled: bool
     registered_repo_count: int
     retired_skill_overrides: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ready": self.ready,
-            "profiled": self.profiled,
             "registered_repo_count": self.registered_repo_count,
             "retired_skill_overrides": list(self.retired_skill_overrides),
         }
@@ -145,8 +143,7 @@ def classify_repo_registration(
 
 def derive_entry(m: MachineFacts, r: RepoFacts, work: WorkState, *, explicit_target: bool) -> EntryDecision:
     """Derive `(onboarding_state, work_state, entry_mode, pending_setup)` from orthogonal facts."""
-    first_run = not m.profiled and m.registered_repo_count == 0 and not explicit_target
-    if not m.ready or first_run:
+    if not m.ready:
         ob: OnboardingState = "machine_cold"
     elif r.registration == "unbound" or (r.registration == "unregistered" and r.team_hints):
         ob = "repo_half_configured"
@@ -161,8 +158,6 @@ def derive_entry(m: MachineFacts, r: RepoFacts, work: WorkState, *, explicit_tar
         mode: EntryMode = "bootstrap_machine"
     elif work in ("waiting_user", "blocked"):
         mode = "attend_work"
-    elif ob == "machine_cold":
-        mode = "bootstrap_machine"
     elif ob in ("repo_unregistered", "repo_half_configured"):
         mode = "onboard_repo"
     else:
@@ -220,15 +215,15 @@ def detect_ci_files(repo_root: Path) -> list[str]:
 def bootstrap_machine_card(*, machine_ready: bool) -> tuple[str, dict[str, Any]]:
     """Return `(plain_summary, primary_recommendation)` for the cold-machine empty state."""
     summary = (
-        "这台电脑还没完成 Loop 本机初始化，先完成初始化，再接入仓库。"
+        "这台电脑的 Loop 环境已就绪，可以直接接入仓库。"
         if machine_ready
         else "这台电脑的 Loop 体检有未通过项，先修好再推进需求。"
     )
     rec = {
         "priority": "high",
-        "situation": "本机尚未完成初始化或体检未通过",
-        "action": "先只读体检，按提示补齐工具和登录，再记录本机体检档案",
-        "partner_prompt": "帮我完成 Loop 本机初始化：先体检并告诉我缺什么、怎么补；个人偏好先用默认，等我说要改再改。",
+        "situation": "本机体检存在未通过项",
+        "action": "先只读体检，按提示补齐缺失工具、登录或修复本机配置",
+        "partner_prompt": "帮我完成 Loop 本机体检与修复：先只读体检并告诉我缺什么、怎么修；个人偏好先用默认，等我说要改再改。",
         "readonly_cmd_hint": "loop doctor --format text",
     }
     return summary, rec
@@ -267,11 +262,7 @@ def next_steps_for(
     """Build structured `next_steps` entries whose `cmd` values all parse via `loop.build_parser()`."""
     steps: list[dict[str, Any]] = []
     if decision.entry_mode == "bootstrap_machine":
-        if not machine_ready:
-            steps.append({"cmd": "loop doctor --format text", "writes": False, "why": "只读体检并查看未通过项及修复提示"})
-        else:
-            steps.append({"cmd": "loop doctor --format text", "writes": False, "why": "只读核对本机环境与命令行工具是否齐全"})
-            steps.append({"cmd": "loop doctor --write-host-yaml --format text", "writes": True, "why": "记录本机体检档案，完成后即可接入仓库"})
+        steps.append({"cmd": "loop doctor --format text", "writes": False, "why": "只读体检并查看未通过项及修复提示"})
     elif decision.entry_mode == "onboard_repo":
         if repo.in_git_repo:
             steps.append({"cmd": "loop init --dry-run", "writes": False, "why": "预览接入本仓会写入哪些配置，不落盘"})
@@ -282,9 +273,7 @@ def next_steps_for(
             steps.append({"cmd": f"loop status --issue {primary_issue} --json", "writes": False, "why": "只读查看优先待处理需求的确认要点或阻塞详情"})
         else:
             steps.append({"cmd": "loop status --json", "writes": False, "why": "只读查看当前待你拍板或受阻的需求清单"})
-        if "bootstrap_machine" in decision.pending_setup:
-            steps.append({"cmd": "loop doctor --write-host-yaml --format text", "writes": True, "why": "处理完待办后补记本机体检档案"})
-        elif "onboard_repo" in decision.pending_setup and repo.in_git_repo:
+        if "onboard_repo" in decision.pending_setup and repo.in_git_repo:
             steps.append({"cmd": "loop init --dry-run", "writes": False, "why": "处理完待办后预览并将本仓登记到本机配置"})
     else:
         if decision.work_state == "idle":
@@ -312,20 +301,15 @@ def help_error_next_step(message: str, *, is_auth: bool = False) -> str:
     return "下一步：运行 loop doctor --format text 排查本机环境，或离线运行 loop init --dry-run"
 
 
-def machine_next_step_lines(ok: bool, profiled: bool) -> list[str]:
+def machine_next_step_lines(ok: bool) -> list[str]:
     """Return the single `下一步：` line for `loop doctor --format text`."""
     if not ok:
         return ["下一步：按上方异常项修复后重跑本命令"]
-    if not profiled:
-        return ["下一步：loop doctor --write-host-yaml --format text（会写入 host.yaml）"]
     return ["下一步：loop help"]
 
 
 def _write_tag(step: Mapping[str, Any]) -> str:
-    if not step.get("writes"):
-        return ""
-    cmd = str(step.get("cmd") or "")
-    return "（会写入 host.yaml）" if "write-host-yaml" in cmd else "（会写入本机配置）"
+    return "（会写入本机配置）" if step.get("writes") else ""
 
 
 def format_next_steps_lines(steps: Sequence[Mapping[str, Any]]) -> list[str]:

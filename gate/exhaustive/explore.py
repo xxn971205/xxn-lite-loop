@@ -580,13 +580,19 @@ class World:
         if capacity is not None:
             self.config["max_mainline_sessions"] = capacity
         self.home = path / "home"
+        self.home.mkdir(parents=True, exist_ok=True)
         self.forge = FakeForge(path / "forge.json")
         self.log = self.home / "write-log.jsonl"
         (path / "design.md").write_text(DESIGN, encoding="utf-8")
         (path / "late-design.md").write_text(DESIGN.replace("验证两阶段交付。", "验证两阶段交付与结果日志。"), encoding="utf-8")
         (path / "new-expectations.md").write_text(DESIGN.replace("期望：通过。", "期望：通过并记录结果。"),
                                                     encoding="utf-8")
-        (path / "config.json").write_text(dump(self.config), encoding="utf-8")
+        (path / "config.json").write_text(dump({"owner": OWNER, "repos": [REPO]}), encoding="utf-8")
+        if capacity is not None:
+            (self.home / "preferences.yaml").write_text(
+                f"concurrency:\n  max_mainline_sessions: {capacity}\n",
+                encoding="utf-8",
+            )
         self.deadline = deadline
         self.stats = Counter()
         self.alerts = []
