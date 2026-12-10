@@ -1,39 +1,82 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from subprocess import CompletedProcess
+from typing import Any
 from urllib.parse import quote
 from unittest.mock import patch
 
 from gate.scenarios.run_scenarios import FULL_DESIGN_MD, ROLE_PARTNER, ROLE_SCHED, Harness, _plan_md, _run_md
 from gate.tests.test_forge_github import _http_bytes
 from xxn_lite_loop.engine import default_baseline_branch
+from xxn_lite_loop.forge_factory import MultiRepoForge
 from xxn_lite_loop.forge_github import GitHubForge
 from xxn_lite_loop.forge_gitlab import GitLabForge
+from xxn_lite_loop.loop import main
+
+
+def _open_multi_repo_action(h: Harness, repos: list[str]) -> tuple[str, dict[str, Any]]:
+    h.update_config(repos=repos)
+    repo_lines = "\n".join([f"- 主仓：{repos[0]}", *(f"- 参与仓：{repo}" for repo in repos[1:])])
+    design = FULL_DESIGN_MD.replace("- 主仓：xiet0104/demo", repo_lines)
+    req = h.write_md("issue", f"---\nrepos: {json.dumps(repos)}\n---\n{design}")
+    issue = json.loads(h.cli("new", "--repo", repos[0], "--title", "多仓基线", "--file", str(req), cwd_role=ROLE_PARTNER).stdout)["issue"]
+    h.record_design(issue, design)
+    h.record("plan", issue, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
+    h.record("run", issue, _run_md("on"), cwd_role=ROLE_PARTNER)
+    action, = h.next(issue)["actions"]
+    if action["type"] == "记确认（自动通过）":
+        h.execute_action(action)
+        action, = h.next(issue)["actions"]
+    return issue, action
 
 
 class TestBaselineBranchCreation(unittest.TestCase):
+    def test_unregistered_repo_rejects_brief_before_creating_any_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp), "baseline-unregistered-repo")
+            main_repo, missing_repo = "team/api", "team/web"
+            issue, action = _open_multi_repo_action(h, [main_repo, missing_repo])
+            base = default_baseline_branch(h.issue_data(issue))
+            h.update_config(baseline_anchors={main_repo: "a" * 40})
+            h.forge.reload()
+            h.forge.data["repos"][main_repo].update(default_branch="trunk", branch_heads={"trunk": "a" * 40})
+            h.forge.save()
+            before = h.store.read_bytes()
+            router = MultiRepoForge(
+                main_repo=main_repo, default_adapter=h.forge, repo_adapters={main_repo: h.forge}, repo_targets={},
+            )
+            out, err = io.StringIO(), io.StringIO()
+            cwd = Path.cwd()
+            try:
+                os.chdir(h.loop_home / "roles" / "调度")
+                with (
+                    patch.dict(os.environ, {"XXN_LOOP_HOME": str(h.loop_home)}),
+                    patch("xxn_lite_loop.store.FakeForge", return_value=router),
+                    redirect_stdout(out), redirect_stderr(err),
+                ):
+                    rc = main(["--store", str(h.store), "--config", str(h.config), "brief", "--action", action["key"]])
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(rc, 1, out.getvalue() + err.getvalue())
+            self.assertIn(f"仓库 {missing_repo!r} 未在多仓配置中登记", err.getvalue())
+            self.assertEqual(h.store.read_bytes(), before)
+            self.assertFalse((h.loop_home / "state" / "baseline-anchors.json").exists())
+            h.forge.reload()
+            self.assertNotIn(base, h.forge.data["repos"][main_repo]["branch_heads"])
+
     def test_delivery_brief_creates_missing_baselines_and_preserves_existing_ones(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "baseline-before-brief")
             main_repo, sub_repo, retried_repo = "team/api", "team/web", "team/jobs"
             repos = [main_repo, sub_repo, retried_repo]
-            h.update_config(repos=repos)
-            repo_lines = "\n".join([f"- 主仓：{main_repo}", *(f"- 参与仓：{repo}" for repo in repos[1:])])
-            design = FULL_DESIGN_MD.replace("- 主仓：xiet0104/demo", repo_lines)
-            req = h.write_md("issue", f"---\nrepos: {json.dumps(repos)}\n---\n{design}")
-            issue = json.loads(h.cli("new", "--repo", main_repo, "--title", "多仓基线", "--file", str(req), cwd_role=ROLE_PARTNER).stdout)["issue"]
-            h.record_design(issue, design)
-            h.record("plan", issue, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
-            h.record("run", issue, _run_md("on"), cwd_role=ROLE_PARTNER)
-            action, = h.next(issue)["actions"]
-            if action["type"] == "记确认（自动通过）":
-                h.execute_action(action)
-                action, = h.next(issue)["actions"]
+            issue, action = _open_multi_repo_action(h, repos)
             self.assertEqual(action["type"], "开会话", action)
             base = default_baseline_branch(h.issue_data(issue))
 
