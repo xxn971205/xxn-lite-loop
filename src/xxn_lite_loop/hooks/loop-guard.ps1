@@ -13,7 +13,15 @@ try { [Console]::InputEncoding = $utf8NoBom } catch {}
 try { [Console]::OutputEncoding = $utf8NoBom } catch {}
 
 $isWinHost = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
-$pathCmp = if ($isWinHost) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+$isCaseInsensitive = $isWinHost
+if (-not $isWinHost) {
+    try {
+        $isCaseInsensitive = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+            [System.Runtime.InteropServices.OSPlatform]::OSX
+        )
+    } catch { $isCaseInsensitive = $false }
+}
+$pathCmp = if ($isCaseInsensitive) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
 
 $DECISION_JSON_ALLOW = '{"decision":"allow"}'
 $DECISION_JSON_DENY = '{"decision":"deny","reason":"LOOP GUARD FAIL-CLOSED: guard execution failed; check stderr"}'
@@ -89,19 +97,35 @@ function Normalize-PhysicalDir {
     param([string]$RawPath)
     if ([string]::IsNullOrEmpty($RawPath)) { return $null }
     try {
-        if (Test-Path -LiteralPath $RawPath) {
-            $item = Get-Item -LiteralPath $RawPath -Force -ErrorAction Stop
-            $full = $item.FullName
-            if ($item.PSObject.Properties['Target'] -and $item.Target) {
-                $t = if ($item.Target -is [array]) { [string]$item.Target[0] } else { [string]$item.Target }
-                if (-not [string]::IsNullOrEmpty($t)) {
-                    $full = if ([System.IO.Path]::IsPathRooted($t)) { $t } else { Join-Path (Split-Path -Parent $full) $t }
+        $full = [System.IO.Path]::GetFullPath($RawPath)
+        $root = [System.IO.Path]::GetPathRoot($full)
+        $rel = $full.Substring($root.Length)
+        $cur = $root
+        foreach ($seg in ($rel -split '[\\/]+')) {
+            if ([string]::IsNullOrEmpty($seg)) { continue }
+            $next = Join-Path $cur $seg
+            if (Test-Path -LiteralPath $next) {
+                $item = Get-Item -LiteralPath $next -Force -ErrorAction SilentlyContinue
+                if ($null -ne $item) {
+                    $resolved = $null
+                    if ($item.PSObject.Methods['ResolveLinkTarget']) {
+                        try {
+                            $tInfo = $item.ResolveLinkTarget($true)
+                            if ($null -ne $tInfo) { $resolved = $tInfo.FullName }
+                        } catch {}
+                    }
+                    if ([string]::IsNullOrEmpty($resolved) -and $item.PSObject.Properties['Target'] -and $item.Target) {
+                        $t = if ($item.Target -is [array]) { [string]$item.Target[0] } else { [string]$item.Target }
+                        if (-not [string]::IsNullOrEmpty($t)) {
+                            $resolved = if ([System.IO.Path]::IsPathRooted($t)) { $t } else { Join-Path $cur $t }
+                        }
+                    }
+                    $next = if (-not [string]::IsNullOrEmpty($resolved)) { [System.IO.Path]::GetFullPath($resolved) } else { $item.FullName }
                 }
             }
-            $full = [System.IO.Path]::GetFullPath($full)
-        } else {
-            $full = [System.IO.Path]::GetFullPath($RawPath)
+            $cur = $next
         }
+        $full = [System.IO.Path]::GetFullPath($cur)
     } catch {
         return $null
     }
@@ -193,6 +217,10 @@ function Fallback-Decide {
         $rawHome = Join-Path $userHome $rawHome.Substring(2)
     }
     if ([string]::IsNullOrEmpty($rawHome)) { Emit-FailClosed $fbProto ($Reason + " (empty loop home)") }
+    $homeItem = Get-Item -LiteralPath $rawHome -Force -ErrorAction SilentlyContinue
+    if ($null -ne $homeItem -and (-not (Test-Path -LiteralPath $rawHome))) {
+        Emit-FailClosed $fbProto ($Reason + " (dangling XXN_LOOP_HOME)")
+    }
     if (-not (Test-Path -LiteralPath $rawHome)) {
         Emit-Allow $fbProto
     }
