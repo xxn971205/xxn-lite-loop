@@ -226,11 +226,15 @@ def default_work_branch(issue: dict[str, Any], unit_id: str, lineage_round: int 
     return branch
 
 
-def _confirm_requests_reset(folded: FoldedIssue, conf: dict[str, Any] | None) -> bool:
-    """R5-R8 & P-4: Return True iff user confirm explicitly set structured `reset: true`."""
-    if not conf:
-        return False
-    return conf.get("reset") is True
+def _branch_reset_requested(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> bool:
+    if att.first_idx <= folded.cutoff_for(unit_id):
+        return True
+    ask_keys = list(att.asks)
+    ruling_info = _latest_ruling_for_parent(folded, unit_id, att.attempt)
+    if ruling_info is not None:
+        ru_id, ru_att_n, _ = ruling_info
+        ask_keys.extend(f"ask:{topic}:{ru_id}#{ru_att_n}" for topic in ("待您裁决", "改计划"))
+    return any((folded.confirms_by_ask.get(key) or {}).get("reset") is True for key in ask_keys)
 
 
 def compute_branch_lineage(
@@ -254,19 +258,8 @@ def compute_branch_lineage(
         m = re.search(r"-r(\d+)$", prev_att.brief["branch"])
         if m:
             prev_round = int(m.group(1))
-    if prev_att.stop_unverified or prev_att.first_idx <= folded.cutoff_for(unit_id):
+    if prev_att.stop_unverified or _branch_reset_requested(folded, unit_id, prev_att):
         return prev_round + 1, False, prev_num
-    for ask_rec in prev_att.asks.values():
-        conf = folded.confirms_by_ask.get(ask_rec["key"])
-        if _confirm_requests_reset(folded, conf):
-            return prev_round + 1, False, prev_num
-    ruling_info = _latest_ruling_for_parent(folded, unit_id, prev_num)
-    if ruling_info is not None:
-        ru_id, ru_att_n, _ = ruling_info
-        for topic in ("待您裁决", "改计划"):
-            conf = folded.confirms_by_ask.get(f"ask:{topic}:{ru_id}#{ru_att_n}")
-            if _confirm_requests_reset(folded, conf):
-                return prev_round + 1, False, prev_num
     return prev_round, True, prev_num
 
 

@@ -21,6 +21,7 @@ from .state import (
     MERGE_RELEASE_NOTICE,
     FoldedIssue,
     UnitAttempt,
+    _branch_reset_requested,
     _expected_issue_base_branch,
     _latest_ruling_for_parent,
     default_workdir,
@@ -388,17 +389,22 @@ def render_brief_body(
         )
     if unverified_stop is not None:
         delivery = (unverified_stop.receipt or {}).get("delivery_pr")
-        if delivery:
+        reset = _branch_reset_requested(folded, unit_id, unverified_stop)
+        if delivery and not reset:
             ref_notes.append(
                 f"上一轮 PR {delivery['pr']} 仅供查阅，交回时的提交为 `{delivery['head']}`。"
                 f"需要接着改时，从该提交创建 `{branch}`"
             )
         else:
-            previous_pr = (folded.issue.get("prs") or {}).get(f"{unit_id}#{unverified_stop.attempt}") or {}
+            previous_pr = delivery or (folded.issue.get("prs") or {}).get(f"{unit_id}#{unverified_stop.attempt}") or {}
             if previous_pr.get("pr") and not previous_pr.get("error"):
                 ref_notes.append(f"上一轮 PR {previous_pr['pr']} 仅供查阅")
-            ref_notes.append(f"上一轮未锁定交回提交，请从需求基线创建 `{branch}`")
-        ref_notes.append("请只推送到新分支，并逐条处理旧 PR 的审查意见")
+            reason = "已指定重做" if reset else "上一轮未锁定交回提交"
+            ref_notes.append(f"{reason}，请从需求基线创建 `{branch}`")
+        if reset:
+            ref_notes.append("请只推送到新分支")
+        else:
+            ref_notes.append("请只推送到新分支，并逐条处理旧 PR 的审查意见")
     ref_detail = ("；" + "；".join(ref_notes)) if ref_notes else ""
 
     boundary_extra = (

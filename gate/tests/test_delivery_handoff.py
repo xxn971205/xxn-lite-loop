@@ -8,7 +8,7 @@ from pathlib import Path
 from gate.scenarios.r4_scenarios import _open_stage4
 from gate.scenarios.r5_scenarios import _open_stage31
 from gate.scenarios.run_scenarios import (
-    OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, _confirm_md, _receipt_done_md, _receipt_fix_md,
+    OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, _confirm_md, _plan_md, _receipt_done_md, _receipt_fix_md,
     _receipt_stuck_md, _run_md,
 )
 from xxn_lite_loop.engine import default_baseline_branch, default_workdir, fold_issue, is_unit_done
@@ -295,6 +295,39 @@ class TestDeliveryHandoff(unittest.TestCase):
             self.assertNotIn("host_verified", self._record(h, issue, "stopped:brief:3.1#1"))
             self.assertEqual(next_brief["branch"], brief["branch"])
             self.assertEqual(next_brief["carried_over_pr"], pr["pr"])
+
+    def test_explicit_reset_after_unverified_stop_starts_from_baseline(self) -> None:
+        for reset in ("redo", "reset:true"):
+            with self.subTest(reset=reset), tempfile.TemporaryDirectory() as tmp:
+                h = Harness(Path(tmp), "unverified-stop-explicit-reset")
+                h.forge.data["host_unavailable"] = True
+                h.forge.save()
+                issue, first = _open_stage31(h, "无宿主停妥后重做", retro=False, confirm={"合并进基线": "开"})
+                pr = h.ensure_pr(issue, "3.1#1", head="a" * 40)
+                h.submit_receipt(first["fq_key"], _receipt_done_md(), workdir=first["workdir"], prepare_pr=False)
+                self.assertIs(self._record(h, issue, "stopped:brief:3.1#1")["host_verified"], False)
+                if reset == "redo":
+                    h.record(
+                        "plan", issue,
+                        _plan_md(2, [("3.1", "交付")], gates={"进入阶段交付": "自动"},
+                                 confirm={"确认开工": "关"}, retro=False, redo=["3.1"]),
+                        cwd_role=ROLE_PARTNER,
+                    )
+                else:
+                    ask, = h.next(issue)["actions"]
+                    self.assertEqual(ask["topic"], "合并进基线")
+                    result = h.execute_action(ask)
+                    h.record(
+                        "confirm", issue, _confirm_md(decision="拒绝", reset=True),
+                        refs=[result["ask_key"]], cwd_role=ROLE_PARTNER,
+                    )
+                second = h.drain_auto_open(issue)
+                self.assertEqual(second["key"], "brief:3.1#2")
+                self.assertEqual(second["branch"], first["branch"].removesuffix("-r1") + "-r2")
+                self.assertIn("从需求基线创建", second["brief"])
+                self.assertIn(f"上一轮 PR {pr['pr']} 仅供查阅", second["brief"])
+                self.assertNotIn(pr["head"], second["brief"])
+                self.assertNotIn("逐条处理旧 PR", second["brief"])
 
     def test_unverified_stop_starts_fresh_fix_batch_branch_without_a_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
