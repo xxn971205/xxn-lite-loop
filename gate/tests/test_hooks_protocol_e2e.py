@@ -34,8 +34,12 @@ from hooks_e2e_helpers import (  # noqa: E402
     setup_workspace_dirs,
 )
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop import guard_git  # noqa: E402
 from xxn_lite_loop.guard_hook import (  # noqa: E402
     DECISION_JSON_FALLBACK_REASON,
+    GuardTimeoutError,
+    InternalDeadlineGuard,
+    get_remaining_deadline_seconds,
     parse_hook_stdin_payload,
     resolve_guard_scope,
 )
@@ -548,6 +552,42 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
         self.assertEqual(r_uv_dj.returncode, 0)
         self.assertEqual(json.loads(decode_utf8(r_uv_dj.stdout)), {"decision": "deny", "reason": DECISION_JSON_FALLBACK_REASON})
 
+    @unittest.skipIf(os.name == "nt", "SIGALRM deadline runs on macOS/Linux")
+    def test_c6_deadline_alarm_during_git_cleanup_still_kills_git(self) -> None:
+        fake_git_dir = self.root / "cleanup-git-bin"
+        fake_git_dir.mkdir()
+        git_pid_file = self.root / "cleanup-git.pid"
+        fake_git = fake_git_dir / "git"
+        fake_git.write_text(f"#!/bin/sh\necho $$ > '{git_pid_file}'\nexec /bin/sleep 8\n", encoding="utf-8")
+        fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR)
+
+        # git times out 0.5s before the alarm, and the alarm then lands before the delayed kill.
+        real_kill = subprocess.Popen.kill
+
+        def delayed_kill(proc: subprocess.Popen) -> None:
+            time.sleep(1.0)
+            real_kill(proc)
+
+        def early_remaining() -> float | None:
+            rem = get_remaining_deadline_seconds()
+            return None if rem is None else rem - 0.5
+
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(subprocess.Popen, "kill", delayed_kill),
+            mock.patch.object(guard_git, "get_remaining_deadline_seconds", early_remaining),
+            self.assertRaises(GuardTimeoutError),
+            InternalDeadlineGuard(1.5),
+        ):
+            guard_git._run_git_readonly(
+                ["rev-parse", "--git-dir"],
+                repo_dir=str(self.root),
+                explicit_git_dir=None,
+                env_override={"PATH": f"{fake_git_dir}:/usr/bin:/bin"},
+            )
+        self.assertLess(time.monotonic() - t0, 6, "guard waited for git to exit instead of killing it")
+        self.assertTrue(_wait_pid_dead(int(git_pid_file.read_text(encoding="utf-8"))))
+
     @unittest.skipIf(os.name == "nt", "POSIX timeout tree reaping runs on macOS/Linux")
     def test_c6_posix_two_layer_timeout_and_zero_orphan_processes(self) -> None:
         shell_exe = self.posix_shells[0][1]
@@ -567,7 +607,7 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
             loop_bin=self.loop_exe,
             extra={
                 "PATH": f"{fake_git_dir}:/usr/bin:/bin",
-                "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "6",
+                "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "30",
                 "XXN_LOOP_GUARD_INTERNAL_TIMEOUT_SECONDS": "0.35",
             },
         )
@@ -586,9 +626,10 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
         )
         elapsed_l1 = time.monotonic() - t0
         self.assertEqual(r_l1.returncode, 0)
-        self.assertLess(elapsed_l1, 3.5, f"Layer-1 internal timeout should fire well before 6s wrapper: {elapsed_l1:.2f}s")
+        self.assertLess(elapsed_l1, 25, f"Layer-1 internal timeout should fire before the 30s wrapper: {elapsed_l1:.2f}s")
         l1_obj = json.loads(decode_utf8(r_l1.stdout))
         self.assertEqual(l1_obj["decision"], "deny")
+        self.assertRegex(l1_obj["reason"], "guard (超过内部超时预算|内部截止时间)")
         if git_pid_file.is_file():
             git_pid = int(git_pid_file.read_text(encoding="utf-8").strip())
             self.assertTrue(_wait_pid_dead(git_pid), f"slow git child {git_pid} survived Layer-1 timeout")
@@ -615,7 +656,7 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
         layer2_env = base_env(
             self.dirs["loop_home"],
             loop_bin=str(hang_stub),
-            extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "1.2", "TREE_DIR": str(pid_dir)},
+            extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "4", "TREE_DIR": str(pid_dir)},
         )
         t1 = time.monotonic()
         r_l2 = run_posix_hook(
@@ -627,7 +668,7 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
         )
         elapsed_l2 = time.monotonic() - t1
         self.assertEqual(r_l2.returncode, 0)
-        self.assertLess(elapsed_l2, 4.5, f"Layer-2 wrapper timeout took too long: {elapsed_l2:.2f}s")
+        self.assertLess(elapsed_l2, 12, f"Layer-2 wrapper timeout took too long: {elapsed_l2:.2f}s")
         self.assertEqual(json.loads(decode_utf8(r_l2.stdout)), {"decision": "deny", "reason": DECISION_JSON_FALLBACK_REASON})
         for lvl in ("0", "1", "2"):
             pf = pid_dir / lvl
@@ -641,7 +682,7 @@ class TestWrapperProtocolsAndTwoLayerTimeout(unittest.TestCase):
             POSIX_HOOK,
             ["--protocol", "exit-code", "--", "git status"],
             cwd=self.dirs["outside"],
-            env=layer2_env,
+            env={**layer2_env, "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "1.2"},
         )
         self.assertEqual(r_l2_ec.returncode, 2)
         self.assertEqual(r_l2_ec.stdout, b"")

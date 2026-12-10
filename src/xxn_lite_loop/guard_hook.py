@@ -12,7 +12,8 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, TextIO
 
@@ -39,6 +40,7 @@ __all__ = [
     "VALID_PROTOCOLS",
     "canonicalize_hook_dir",
     "check_deadline_exceeded",
+    "defer_deadline_alarm",
     "emit_guard_allow",
     "emit_guard_block",
     "emit_guard_fail_closed",
@@ -198,6 +200,20 @@ def check_deadline_exceeded() -> None:
         raise GuardTimeoutError("guard 内部截止时间已到，触发 fail-closed 拦截")
 
 
+@contextmanager
+def defer_deadline_alarm() -> Iterator[None]:
+    """Keep the alarm from interrupting child cleanup; re-check the deadline once the child is reaped.
+
+    Only for calls that already bound themselves by `get_remaining_deadline_seconds()`.
+    """
+    _DEADLINE_LOCAL.alarm_deferred = True
+    try:
+        yield
+    finally:
+        _DEADLINE_LOCAL.alarm_deferred = False
+    check_deadline_exceeded()
+
+
 class InternalDeadlineGuard:
     """Layer-1 internal timeout guard shorter than the wrapper's kill budget."""
 
@@ -226,6 +242,8 @@ class InternalDeadlineGuard:
             and threading.current_thread() is threading.main_thread()
         ):
             def _handle_alarm(_signum: int, _frame: Any) -> None:
+                if getattr(_DEADLINE_LOCAL, "alarm_deferred", False):
+                    return
                 raise GuardTimeoutError(f"guard 超过内部超时预算（{self._seconds:.2f}s）")
 
             self._prev_itimer = signal.getitimer(signal.ITIMER_REAL)
