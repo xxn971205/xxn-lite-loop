@@ -63,6 +63,32 @@ def _unit_role(unit):
     if unit.startswith("3.修-"): return "修复"
     return "阶段"
 
+def _is_delivery_pr_unit(unit):
+    return isinstance(unit, str) and bool(
+        re.fullmatch(r"3\.\d+", unit) or re.fullmatch(r"3\.修-B\d+", unit)
+    )
+
+def _receipt_delivery_pr(receipt):
+    if not isinstance(receipt, dict):
+        return None
+    dp = receipt.get("delivery_pr")
+    if not isinstance(dp, dict):
+        return None
+    pr = dp.get("pr")
+    head = dp.get("head")
+    if not isinstance(pr, str) or not pr.strip() or not isinstance(head, str) or not head.strip():
+        return None
+    return pr, head
+
+def _session_delivery_receipt(session):
+    if session and not session.late_delivery and session.delivery and session.delivery.get("kind") == "receipt":
+        return session.delivery
+    return None
+
+def _is_merge_failure_action(action):
+    then = str(action.get("then") or "")
+    return "记合并失败" in then or "记录合并失败" in then
+
 def _unit_attempt(rec):
     stage, attempt = str(rec.get("stage") or ""), rec.get("attempt")
     if stage and attempt is not None:
@@ -184,7 +210,8 @@ class _Issue:
                 invalid = invalid or (not unit or not attempt or key!="stopped:"+brief or
                     rec.get("brief")!=brief or not isinstance(rec.get("reason"),str) or
                     not rec["reason"].strip() or brief not in briefs or
-                    bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","_id"}))
+                    ("host_verified" in rec and rec["host_verified"] is not False) or
+                    bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","host_verified","_id"}))
             if kind=="bell" and isinstance(key,str) and key.startswith("bell:stop-fail:"):
                 action=f"stop-fail:{self.ref}:{unit}#{attempt}"
                 brief=f"brief:{unit}#{attempt}"
@@ -413,6 +440,23 @@ def _policy(state,ruling_unit,until=None):
         return allowed,normal,None
     return None,None,None
 
+def _ruling_waive_evidence(state,session,until=None):
+    unit,attempt=session.unit,session.attempt
+    if _obsolete_delivery(state,session,until): return None
+    for ruling in state.records_of("ruling",until):
+        ru=str(ruling.get("stage") or ""); typ,target=_trigger(state,ru)
+        if typ!="unit" or _target_attempt(state,target)!=(unit,attempt): continue
+        if session.late_delivery and target is session.delivery: continue
+        ruling_session=state.session_for(ru,int(ruling.get("attempt") or 0))
+        if not ruling_session or ruling_session.end is not ruling or ruling_session.late_delivery: continue
+        allowed,_,_=_policy(state,ru,ruling["_id"])
+        if ruling.get("outcome")=="放行" and allowed and "放行" in allowed: return ruling
+        for ask in state.records_of("ask",until):
+            if str(ask.get("stage") or "")!=ru or ask.get("topic")!="待您裁决": continue
+            confirm=state.confirm_for(ask["key"],until)
+            if confirm and confirm.get("choice")=="放行": return confirm
+    return None
+
 def _completion_evidence(state,session,until=None):
     unit,attempt=session.unit,session.attempt
     if session.late_delivery or _obsolete_delivery(state,session,until): return None
@@ -440,17 +484,8 @@ def _completion_evidence(state,session,until=None):
         if reviews and (reviews[-1].get("pass") is not True or int(reviews[-1].get("blocking") or 0)>0): good=False
         if _review_locked(state,unit,attempt,r["_id"]): good=False
         if good: return evidence
-    for ruling in state.records_of("ruling",until):
-        ru=str(ruling.get("stage") or ""); typ,target=_trigger(state,ru)
-        if typ!="unit" or _target_attempt(state,target)!=(unit,attempt): continue
-        ruling_session=state.session_for(ru,int(ruling.get("attempt") or 0))
-        if not ruling_session or ruling_session.end is not ruling or ruling_session.late_delivery: continue
-        allowed,_,_=_policy(state,ru,ruling["_id"])
-        if ruling.get("outcome")=="放行" and allowed and "放行" in allowed: return ruling
-        for ask in state.records_of("ask",until):
-            if str(ask.get("stage") or "")!=ru or ask.get("topic")!="待您裁决": continue
-            confirm=state.confirm_for(ask["key"],until)
-            if confirm and confirm.get("choice")=="放行": return confirm
+    waive=_ruling_waive_evidence(state,session,until)
+    if waive: return waive
     if unit=="4":
         for ask in state.records_of("ask",until):
             if ask.get("topic")!="环境验证未过" or _unit_attempt(ask)!=(unit,attempt): continue
@@ -503,16 +538,25 @@ def _delivery_gate_confirmed(state,unit):
             return True
     return False
 
-def _platform_merge(state,session,confirm):
+def _platform_merge(state,session,confirm,until=None):
     key=f"{session.unit}#{session.attempt}"
+    if session.late_delivery: return False
     pr=state.issue.get("prs",{}).get(key)
     info=state.issue.get("merged_prs",{}).get(key)
     if not isinstance(pr,dict) or pr.get("state")!="merged" or pr.get("merged") is not True: return False
     pid=pr.get("pr") or pr.get("id") or pr.get("number")
     if isinstance(info,dict) and info.get("pr") and pid and str(info["pr"])!=str(pid): return False
+    info_head=info.get("head") if isinstance(info,dict) else None
+    pr_head=pr.get("head") or pr.get("head_sha")
+    if info_head and pr_head and str(info_head)!=str(pr_head): return False
+    head=info_head or pr_head
+    delivery_receipt=_session_delivery_receipt(session)
+    if delivery_receipt is not None and delivery_receipt.get("delivery_pr") is not None:
+        pinned=_receipt_delivery_pr(delivery_receipt)
+        if not pinned or pid is None or not head: return False
+        if str(pid)!=pinned[0] or str(head)!=pinned[1]: return False
     if confirm:
         if pid is None or confirm.get("pr")!=str(pid): return False
-        head=(info.get("head") if isinstance(info,dict) else None) or pr.get("head") or pr.get("head_sha")
         if not head or confirm.get("head")!=str(head): return False
         if isinstance(info,dict) and confirm.get("_id",0)>info.get("after_comment_id",float("inf")): return False
     return True
@@ -537,7 +581,7 @@ def _unit_done(state,unit,until=None):
         c=_confirm_node(state,node,unit,session.attempt,evidence,limit)
         if not c: return False,f"缺少 {node} 确认"
         confirmations[node]=c
-    if "合并进基线" in confirmations and not _platform_merge(state,session,confirmations["合并进基线"]):
+    if "合并进基线" in confirmations and not _platform_merge(state,session,confirmations["合并进基线"],until):
         return False,"平台上没有该次已确认 PR 的合并依据"
     if unit=="4":
         problems,_=_problem_snapshot(state,until)
@@ -722,7 +766,7 @@ def _obsolete_delivery(state,session,until=None):
     if (isinstance(info,dict) and isinstance(info.get("after_comment_id"),int) and
             info["after_comment_id"]<changes[0]["_id"] and
             session.brief["_id"]>state.cutoff(session.unit,until) and
-            (until is None or info["after_comment_id"]<=until) and _platform_merge(state,session,None)):
+            (until is None or info["after_comment_id"]<=until) and _platform_merge(state,session,None,until)):
         return False
     if _design_changes(state,until): return True
     return any(baseline.get(node) is not None and bound.get(field,bound.get("hash")) is not None and
@@ -754,7 +798,7 @@ def _d1(state,until=None):
 
 def _check_realtime_h6_for_complete_close(ref,host_sessions,step):
     if not isinstance(host_sessions,dict):
-        _fail("I4",step,f"{ref} H6 宿主状态不可用，不能按完成收尾")
+        return
     prefix=f"{ref}:brief:"
     for key,info in host_sessions.items():
         if not isinstance(key,str) or not key.startswith(prefix):
@@ -773,6 +817,9 @@ def _merge_ask_stale(state,ask):
     if pid is None or head is None: return True
     if ask.get("pr") is not None and str(ask["pr"])!=str(pid): return True
     if ask.get("head") is not None and str(ask["head"])!=str(head): return True
+    delivery_receipt=_session_delivery_receipt(session)
+    pinned=_receipt_delivery_pr(delivery_receipt)
+    if not pinned or str(pid)!=pinned[0] or str(head)!=pinned[1]: return True
     key=str(ask.get("key") or "")
     token=hashlib.sha256(str(pid).encode()).hexdigest()[:8]
     return not key.endswith(f":{token}:{str(head)[:8]}")
@@ -1263,7 +1310,11 @@ def _check_i2(states,out,step):
             sessions=[s for s in state.sessions if s.unit==unit]
             if sessions:
                 session=_action_session(sessions,action,unit)
-                if session and session.late_delivery:
+                if session and session.late_delivery and not (
+                    action.get("type")=="合进基线"
+                    and _is_merge_failure_action(action)
+                    and _ruling_waive_evidence(state,session)
+                ):
                     _fail("I4",step,f"{ref}:{session.key} 的迟到交回不能触发确认或合并")
                 merge_action=(action.get("type")=="合进基线" or any(
                     "合并进基线" in str(action.get(field) or "")
@@ -1297,27 +1348,53 @@ def _check_i2(states,out,step):
             session=_action_session(sessions,action,unit)
             if not session: _fail("I2",step,f"{ref}:{unit} 合并动作没有对应尝试")
             evidence=_completion_evidence(state,session)
+            if not evidence and session.late_delivery and _is_merge_failure_action(action):
+                evidence=_ruling_waive_evidence(state,session)
+            if not evidence: _fail("I2",step,f"{ref}:{unit} 合并前没有完成依据")
             pr=state.issue.get("prs",{}).get(f"{unit}#{session.attempt}")
             if not isinstance(pr,dict) or not pr:
-                if not evidence: _fail("I2",step,f"{ref}:{unit} 合并前没有完成依据")
                 continue
-            confirm=_confirm_node(state,"合并进基线",unit,session.attempt,evidence) if evidence else None
-            if not confirm: _fail("I2",step,f"{ref}:{unit} 合并前没有完成依据和对应确认")
+            delivery_receipt=_session_delivery_receipt(session)
+            pinned=_receipt_delivery_pr(delivery_receipt)
+            pid=pr.get("pr")
             head=pr.get("head") or pr.get("head_sha")
-            if (pr.get("pr") is None or not head or confirm.get("head")!=str(head) or
-                    confirm.get("pr")!=str(pr.get("pr"))):
+            missing_pinned_receipt=pinned is None
+            drifted_from_receipt=pinned is not None and (pid is None or not head or str(pid)!=pinned[0] or str(head)!=pinned[1])
+            confirm=_confirm_node(state,"合并进基线",unit,session.attempt,evidence)
+            drifted_from_confirm=bool(confirm) and (pid is None or not head or confirm.get("pr")!=str(pid) or confirm.get("head")!=str(head))
+            if _is_merge_failure_action(action) and (missing_pinned_receipt or drifted_from_receipt or drifted_from_confirm):
+                continue
+            if delivery_receipt is None:
+                _fail("I2",step,f"{ref}:{unit} 缺少正式交回回执，不能合并")
+            if missing_pinned_receipt:
+                _fail("I2",step,f"{ref}:{unit} 回执缺少交回 PR/head 锁定信息，不能合并")
+            if drifted_from_receipt:
+                _fail("I2",step,f"{ref}:{unit} 平台 PR 或完整 head 与交回回执不一致，不能合并")
+            if not confirm: _fail("I2",step,f"{ref}:{unit} 合并前没有完成依据和对应确认")
+            if (pid is None or not head or confirm.get("head")!=str(head) or
+                    confirm.get("pr")!=str(pid)):
                 _fail("I2",step,f"{ref}:{unit} 确认的 PR 或完整 head 已改变")
+            if confirm.get("pr")!=pinned[0] or confirm.get("head")!=pinned[1]:
+                _fail("I2",step,f"{ref}:{unit} 确认的 PR 或完整 head 与交回回执不一致")
             continue
         if action.get("type") in {"记待您确认并敲搭档","记确认（自动通过）"} and (
                 re.fullmatch(r"3\.\d+",unit) or unit.startswith("3.修-")):
             fields=("key","topic","node","ask_key","confirm_key")
             if any("合并进基线" in str(action.get(name) or "") for name in fields):
                 sessions=[s for s in state.sessions if s.unit==unit]
-                if sessions:
-                    session=max(sessions,key=lambda s:s.attempt)
-                    pr=state.issue.get("prs",{}).get(f"{unit}#{session.attempt}")
-                    if not isinstance(pr,dict) or not pr:
-                        _fail("B9",step,f"{ref}:{unit} 找不到 PR，应直接记合并失败")
+                session=_action_session(sessions,action,unit) or (max(sessions,key=lambda s:s.attempt) if sessions else None)
+                delivery_receipt=_session_delivery_receipt(session)
+                pinned=_receipt_delivery_pr(delivery_receipt)
+                if delivery_receipt is None:
+                    _fail("I2",step,f"{ref}:{unit} 缺少正式交回回执，不能发起合并确认")
+                if not pinned:
+                    _fail("I2",step,f"{ref}:{unit} 回执缺少交回 PR/head 锁定信息，不能发起合并确认")
+                pr=state.issue.get("prs",{}).get(f"{unit}#{session.attempt}")
+                if not isinstance(pr,dict) or not pr:
+                    _fail("B9",step,f"{ref}:{unit} 找不到 PR，应直接记合并失败")
+                pid=pr.get("pr"); head=pr.get("head") or pr.get("head_sha")
+                if pid is None or not head or str(pid)!=pinned[0] or str(head)!=pinned[1]:
+                    _fail("I2",step,f"{ref}:{unit} 平台 PR 或完整 head 与交回回执不一致，不能发起合并确认")
         if action.get("type")=="开会话" and _unit_role(unit)=="修复":
             expected=_repairable(state)
             if expected and _problem_ids(action.get("problems"))!=expected:
@@ -1464,6 +1541,10 @@ def _lineage(state,unit,until=None):
         typ,target=_trigger(state,stage)
         if stage==unit or (typ in {"unit","merge"} and _target_attempt(state,target)[0]==unit):
             resets.append(c["_id"])
+    for s in sessions:
+        if (s.stop is not None and s.stop.get("host_verified") is False and
+                s.stop["_id"]>first and (until is None or s.stop["_id"]<=until)):
+            resets.append(s.stop["_id"])
     boundaries=sorted(s.brief["_id"] for s in sessions)
     epochs={sum(boundary<event for boundary in boundaries) for event in resets}
     return 1+len(epochs)
@@ -1821,7 +1902,7 @@ _GLOBAL_VALUE_OPTIONS = {
 }
 # Maintain these options independently. Do not import from src/.
 _CLI_VALUE_OPTIONS = {
-    "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--brief",
+    "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--body-file", "--brief",
     "--cap", "--capabilities", "--chat-id", "--comment", "--companion-out", "--design-file",
     "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--expected-sha256", "--file", "--finalized",
     "--format", "--group", "--issue", "--key", "--loop-repo", "--max-chars", "--obs-id",
@@ -2678,6 +2759,7 @@ def _receipt_recovery_logs_allowed(state,session,delivery,pre_matched,log_delta,
 def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None,disk_intents=None):
     command, rest = _extract_subcmd(argv)
     record_kind = _cli_action_and_flags(rest)[0] if command == "record" else None
+    pr_action = _cli_action_and_flags(rest)[0] if command == "pr" else None
     for arg in argv:
         if isinstance(arg, str) and (arg.split("=", 1)[0] in {"--cwd", "--author", "--by"}):
             _fail("I5", step, f"被接受的写命令含禁止的身份或目录参数: {arg}")
@@ -2690,6 +2772,8 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
     if context is None:
         _fail("I5", step, f"实际工作目录不在合法的 Loop 角色或单元目录: {cwd}")
     role = context["role"]
+    if command == "pr" and "unit" not in context:
+        _fail("I5", step, f"{role} 会话不能执行该写命令: pr")
     entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
     partner_rejection_batch=False
     if (role=="搭档" and record_kind=="confirm" and bool(argv) and
@@ -2776,10 +2860,20 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         if own_session is None: _fail("I5",step,"该目录没有对应的简报")
         allowed=(command=="ruling" if role=="裁决" else
                  record_kind=="follow" if role=="跟进" else
-                 command=="receipt")
+                 command=="receipt" or (command=="pr" and pr_action=="create" and _is_delivery_pr_unit(own_session.unit)))
         if not allowed: _fail("I5",step,f"{role} 会话不能执行该写命令: {command}")
-        if command in {"receipt","ruling"} and _arg_value(argv,"--brief")!=f"{own_session.state.ref}:{own_session.key}":
-            _fail("I5",step,"回执或裁决必须指定本会话的完整 --brief")
+        if (command in {"receipt","ruling"} or (command=="pr" and pr_action=="create")) and _arg_value(argv,"--brief")!=f"{own_session.state.ref}:{own_session.key}":
+            _fail("I5",step,"回执、裁决或创建 PR 必须指定本会话的完整 --brief")
+        if command=="pr":
+            if records:
+                _fail("I5",step,"loop pr create 不得写入台账记录")
+            workdir=own_session.brief.get("workdir")
+            if workdir is not None:
+                _check_workdirs(home,workdir,own_session.state.ref,own_session.unit,own_session.attempt,step)
+                candidates=_workdir_candidates(workdir)
+                if not any((repo is None or _same_path_value(repo,context["repo"],context["windows"])) and
+                           _relative_path(root,cwd) is not None for repo,root in candidates):
+                    _fail("I5",step,"实际工作目录不在该简报的 workdir 中")
         if command=="receipt" and context["unit"] not in {"1","2"} and _arg_value(argv,"--design-file") is not None:
             _fail("I5",step,"只有阶段 1、2 的回执可携带设计文件")
         if command in {"receipt","ruling"} and records:
@@ -2805,7 +2899,8 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
             if (command!="stop" or Path(str(argv[0])).name!="loop" or
                 _arg_value(argv,"--action")!=expected or rec.get("key")!="stopped:"+brief or
                 rec.get("brief")!=brief or not isinstance(rec.get("reason"),str) or not rec["reason"].strip() or
-                bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","_id","issue","issue_ref"})):
+                ("host_verified" in rec and rec["host_verified"] is not False) or
+                bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","host_verified","_id","issue","issue_ref"})):
                 _fail("I5",step,"stopped 必须由调度通过 loop stop 按动作写入，并填写简报与原因")
         if kind=="bell" and str(rec.get("key") or "").startswith("bell:stop-fail:"):
             stage,attempt=_unit_attempt(rec)
@@ -2947,13 +3042,22 @@ def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
             for ask in asks:
                 if ask and ask.get("kind")=="ask" and isinstance(ask.get("options"),list) and rec["choice"] not in ask["options"]:
                     _fail("I3",step,f"确认选项 {rec['choice']!r} 不在提问选项内")
-        if kind in {"ask","confirm"} and "合并进基线" in str(rec.get("key", "")):
+        is_merge_confirm_rec = kind in {"ask","confirm"} and (
+            "合并进基线" in str(rec.get("key", ""))
+            or rec.get("topic") == "合并进基线"
+            or rec.get("node") == "合并进基线"
+            or (kind == "confirm" and any(
+                (ask := state.record(ref)) and ask.get("topic") == "合并进基线"
+                for ref in _refs(rec)
+            ))
+        )
+        if is_merge_confirm_rec:
             key=str(rec["key"]); match=re.search(r"合并进基线:(.+#\d+):([0-9a-f]{8}):([^:]+)$",key)
-            if key.startswith("ask:") or key.startswith("confirm:自动:"):
+            unit,attempt=_unit_attempt(rec)
+            if "合并进基线" in key and (key.startswith("ask:") or key.startswith("confirm:自动:")):
                 if not match: _fail("I3",step,"合并确认 key 缺少 PR 和 head 摘要")
                 if key.startswith("confirm:自动:") and (rec.get("pr") is None or rec.get("head") is None):
                     _fail("I3",step,"自动合并确认缺少 PR 或完整 head")
-                unit,attempt=_unit_attempt(rec)
                 pr=state.issue.get("prs",{}).get(f"{unit}#{attempt}") or {}
                 pid=rec.get("pr",pr.get("pr")); head=rec.get("head",pr.get("head"))
                 if pid is not None and match.group(2)!=hashlib.sha256(str(pid).encode()).hexdigest()[:8]:
@@ -2967,6 +3071,20 @@ def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
                     if ask and ask.get("topic")=="合并进基线" and any(
                             ask.get(name) is not None and str(rec.get(name))!=str(ask.get(name)) for name in ("pr","head")):
                         _fail("I3",step,"确认必须绑定被回答提问中的 PR 和 head")
+            session=state.session_for(unit,attempt)
+            if (kind=="ask" or _approved(rec)) and (not session or not session.late_delivery):
+                delivery_receipt=_session_delivery_receipt(session)
+                pinned=_receipt_delivery_pr(delivery_receipt)
+                if delivery_receipt is None:
+                    _fail("I2",step,"缺少正式交回回执，不能发起或通过合并确认")
+                if not pinned:
+                    _fail("I2",step,"回执缺少交回 PR/head 锁定信息，不能发起或通过合并确认")
+                if kind=="ask":
+                    if ((rec.get("pr") is not None and str(rec.get("pr"))!=pinned[0]) or
+                            (rec.get("head") is not None and str(rec.get("head"))!=pinned[1])):
+                        _fail("I2",step,"合并提问的 PR 或完整 head 与交回回执不一致")
+                elif rec.get("pr")!=pinned[0] or rec.get("head")!=pinned[1]:
+                    _fail("I2",step,"合并确认的 PR 或完整 head 与交回回执不一致")
 
 
 def _reported_body_changed(result):
@@ -3011,7 +3129,14 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
             session=state.session_for(unit,attempt)
             merge_record=kind=="merge" or any("合并进基线" in str(rec.get(name) or "") for name in ("key","topic","node"))
             terminal_record=merge_record or any("合并主分支" in str(rec.get(name) or "") for name in ("key","topic","node"))
-            if session and terminal_record and session.late_delivery:
+            is_waived_merge_failure=(
+                session is not None
+                and kind=="merge"
+                and str(rec.get("key") or "")==f"merge:{unit}#{attempt}:失败"
+                and bool(rec.get("reason"))
+                and _ruling_waive_evidence(state,session,rec.get("_id")) is not None
+            )
+            if session and terminal_record and session.late_delivery and not is_waived_merge_failure:
                 _fail("I4",step,f"{state.ref}:{session.key} 的迟到交回不能确认或合并")
             if session and merge_record and _obsolete_delivery(state,session,rec.get("_id")):
                 _fail("I2",step,f"{state.ref}:{session.key} 的旧设计尝试不能确认或合并")
@@ -3051,15 +3176,30 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
             if attempt>1:
                 previous=state.issue.get("prs",{}).get(f"{unit}#{attempt-1}")
                 current=state.issue.get("prs",{}).get(f"{unit}#{attempt}")
+                cur_lineage=_lineage(state,unit,before)
                 if isinstance(previous,dict) and previous.get("state")=="open":
                     old_lineage=_lineage(state,unit,next((s.brief["_id"] for s in state.sessions if s.unit==unit and s.attempt==attempt-1),before))
-                    reset=_lineage(state,unit,before)>old_lineage
+                    reset=cur_lineage>old_lineage
                     if not reset and (not isinstance(current,dict) or any(
                             name in previous and current.get(name)!=previous.get(name)
                             for name in ("pr","head","ci","required_ci"))):
                         _fail("I5",step,"接着改必须沿用之前开放的 PR、head 和 CI 状态")
-                    if reset and isinstance(current,dict) and str(current.get("pr"))==str(previous.get("pr")):
-                        _fail("I5",step,"推倒重来不能沿用之前的 PR")
+                cur_pid=(current.get("pr") or current.get("id") or current.get("number")) if isinstance(current,dict) else None
+                if cur_pid is not None:
+                    default_repo=state.issue.get("repo") or (state.ref.rsplit("#",1)[0] if "#" in state.ref else state.ref.rsplit("!",1)[0])
+                    cur_key=_canonical_pr_key(current.get("repo") or default_repo,cur_pid)
+                    for prev_s in state.sessions:
+                        if prev_s.unit!=unit or prev_s.attempt>=attempt or prev_s.brief["_id"]>=rec["_id"]:
+                            continue
+                        if _lineage(state,unit,prev_s.brief["_id"])>=cur_lineage:
+                            continue
+                        for bucket in ("prs","merged_prs"):
+                            prev_pr=state.issue.get(bucket,{}).get(f"{unit}#{prev_s.attempt}")
+                            if not isinstance(prev_pr,dict):
+                                continue
+                            prev_pid=prev_pr.get("pr") or prev_pr.get("id") or prev_pr.get("number")
+                            if prev_pid is not None and _canonical_pr_key(prev_pr.get("repo") or default_repo,prev_pid)==cur_key:
+                                _fail("I5",step,"切新轮次不能沿用旧轮次的 PR")
             payload=_parse_stdout_json(result)
             is_replay=(
                 (isinstance(result,dict) and (result.get("status")=="已存在" or result.get("dedup") is True))
@@ -3075,11 +3215,11 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
                 ]
                 new_lineage=_lineage(state,unit,rec["_id"])
                 is_new_lineage=False
-                if new_branch and prev_sessions:
+                if prev_sessions and (new_branch or _is_delivery_pr_unit(unit)):
                     prev_latest=max(prev_sessions,key=lambda s:s.attempt)
                     prev_branch=prev_latest.brief.get("branch")
                     prev_lineage=_lineage(state,unit,prev_latest.brief["_id"])
-                    is_new_lineage=(bool(prev_branch) and new_branch!=prev_branch) or (new_lineage>prev_lineage)
+                    is_new_lineage=(bool(prev_branch) and bool(new_branch) and new_branch!=prev_branch) or (new_lineage>prev_lineage)
                 if is_new_lineage:
                     pre_issue_prs=_issue_prs_from_snapshot(pre_prs,state.ref)
                     post_issue_prs=_issue_prs_from_snapshot(post_prs,state.ref)
@@ -3262,7 +3402,122 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
                         _fail("I7",step,f"环境验证通过时仍有待处理问题: {sorted(pending)}")
 
 
-def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None):
+def _pr_is_merged(pr_obj):
+    return isinstance(pr_obj, dict) and (
+        pr_obj.get("state") == "merged" or pr_obj.get("merged") is True
+    )
+
+
+def _pr_identity(pr_obj):
+    if not isinstance(pr_obj, dict):
+        return None, None
+    pid = pr_obj.get("pr") or pr_obj.get("id") or pr_obj.get("number")
+    head = pr_obj.get("head") or pr_obj.get("head_sha")
+    return (str(pid) if pid is not None else None), (str(head) if head is not None else None)
+
+
+def _snapshot_prs_from_store(store):
+    data = _parse_data(store)
+    snap = {}
+    repo_prs = {}
+    for repo, r_obj in (data.get("repos") or {}).items():
+        if not isinstance(r_obj, dict):
+            continue
+        for num_str, iss in (r_obj.get("issues") or {}).items():
+            if not isinstance(iss, dict):
+                continue
+            ref = iss.get("ref") or f"{repo}#{num_str}"
+            prs = iss.get("prs")
+            snap[ref] = dict(prs) if isinstance(prs, dict) else {}
+        extra = r_obj.get("extra_prs")
+        if isinstance(extra, list) and extra:
+            repo_prs[repo] = [p for p in extra if isinstance(p, dict)]
+        raw_repo_prs = r_obj.get("prs")
+        if isinstance(raw_repo_prs, list) and raw_repo_prs:
+            repo_prs.setdefault(repo, []).extend(p for p in raw_repo_prs if isinstance(p, dict))
+        elif isinstance(raw_repo_prs, dict) and raw_repo_prs:
+            repo_prs.setdefault(repo, []).extend(p for p in raw_repo_prs.values() if isinstance(p, dict))
+    if repo_prs:
+        snap["__repo_prs__"] = repo_prs
+    return snap
+
+
+def _extract_snapshot_parts(snapshot, default_ref=None):
+    issue_maps = {}
+    repo_lists = {}
+    if not isinstance(snapshot, dict):
+        return issue_maps, repo_lists
+    if any("#" in k and "/" not in k for k in snapshot):
+        issue_maps[default_ref or ""] = {k: v for k, v in snapshot.items() if isinstance(v, dict)}
+        return issue_maps, repo_lists
+    for container_key in ("__repo_prs__", "repo_prs"):
+        container = snapshot.get(container_key)
+        if isinstance(container, dict):
+            for repo, plist in container.items():
+                if isinstance(plist, list):
+                    repo_lists.setdefault(repo, []).extend(p for p in plist if isinstance(p, dict))
+    for k, v in snapshot.items():
+        if k in {"__repo_prs__", "repo_prs"}:
+            continue
+        if isinstance(v, dict):
+            issue_maps[k] = v
+        elif isinstance(v, list):
+            repo_lists.setdefault(k, []).extend(p for p in v if isinstance(p, dict))
+    return issue_maps, repo_lists
+
+
+def _newly_merged_prs(pre_prs, post_prs, default_ref=None):
+    if not isinstance(pre_prs, dict) or not isinstance(post_prs, dict):
+        return [], []
+    pre_issues, pre_repos = _extract_snapshot_parts(pre_prs, default_ref)
+    post_issues, post_repos = _extract_snapshot_parts(post_prs, default_ref)
+    issue_merged = []
+    for issue_ref, post_map in post_issues.items():
+        pre_map = pre_issues.get(issue_ref) or {}
+        for ua, post_pr in post_map.items():
+            if not _pr_is_merged(post_pr):
+                continue
+            pre_pr = pre_map.get(ua)
+            if not _pr_is_merged(pre_pr) or _pr_identity(post_pr) != _pr_identity(pre_pr):
+                issue_merged.append((issue_ref, ua, post_pr))
+    repo_merged = []
+    for repo, post_list in post_repos.items():
+        pre_by_key = {}
+        for pre_pr in pre_repos.get(repo, []):
+            if not _pr_is_merged(pre_pr):
+                continue
+            pre_pid, pre_head = _pr_identity(pre_pr)
+            if pre_pid is None:
+                continue
+            gkey = _canonical_pr_key(str(pre_pr.get("repo") or repo), pre_pid)
+            pre_by_key.setdefault(gkey, set()).add(pre_head)
+        for post_pr in post_list:
+            if not _pr_is_merged(post_pr):
+                continue
+            post_pid, post_head = _pr_identity(post_pr)
+            if post_pid is None:
+                repo_merged.append((repo, None, post_pr))
+                continue
+            gkey = _canonical_pr_key(str(post_pr.get("repo") or repo), post_pid)
+            pre_heads = pre_by_key.get(gkey)
+            if not pre_heads or (post_head is not None and post_head not in pre_heads):
+                repo_merged.append((repo, gkey, post_pr))
+    return issue_merged, repo_merged
+
+
+def _result_newly_merged_prs(store, result, default_ref=None):
+    if not isinstance(result, dict):
+        return [], []
+    pre_prs = result.get("pre_prs")
+    if not isinstance(pre_prs, dict):
+        return [], []
+    post_prs = result.get("post_prs")
+    effective_post = post_prs if isinstance(post_prs, dict) else _snapshot_prs_from_store(store)
+    return _newly_merged_prs(pre_prs, effective_post, default_ref=default_ref)
+
+
+def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
+                        require_claimed_merged=True,require_unit_done=True):
     command, _ = _extract_subcmd(argv)
     if command!="merge" or not isinstance(result,dict): return
     payload=result
@@ -3272,44 +3527,117 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None):
             if isinstance(parsed,dict): payload=parsed
         except ValueError:
             pass
-    if payload.get("merged") is not True: return
     action=_arg_value(argv,"--action"); ref=_key_issue(action)
     match=re.match(r"^[^:]+:[^:#]+#\d+:(.*)#(\d+)$",str(action))
-    if not ref or not match: return
+    issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref)
+    platform_merged=bool(issue_merged or repo_merged)
+    claimed_merged=payload.get("merged") is True
+    if not claimed_merged and not platform_merged:
+        return
+    if not ref or not match:
+        if platform_merged:
+            _fail("I2",step,"合并命令在平台上合并了 PR，但缺少合法 --action")
+        return
     unit,attempt=match.group(1),int(match.group(2))
+    ua=f"{unit}#{attempt}"
     issues=_issues(store,owner,ref)
     if not issues: _fail("I2",step,"合并成功的结果找不到所属需求")
     state=_Issue(*issues[0],owner,write_log_entries=write_log_entries)
-    pr=state.issue.get("prs",{}).get(f"{unit}#{attempt}")
+    session=state.session_for(unit,attempt)
+    if not session:
+        _fail("I2",step,f"{ref}:{ua} 合并成功的结果找不到对应会话简报")
+    target_post_pr=next((p for m_ref,m_ua,p in issue_merged if (not m_ref or m_ref==ref) and m_ua==ua),None)
+    pr=state.issue.get("prs",{}).get(ua)
     if not isinstance(pr,dict) or pr.get("state")!="merged" or pr.get("merged") is not True:
-        _fail("I2",step,f"{ref}:{unit}#{attempt} 声称合并成功，但平台没有已合 PR")
+        _fail("I2",step,f"{ref}:{ua} 声称合并成功或触发平台合并，但平台没有已合 PR")
+    observed_prs=[p for p in (pr,target_post_pr) if isinstance(p,dict)]
+    delivery_receipt=_session_delivery_receipt(session)
+    if delivery_receipt is None:
+        _fail("I2",step,f"{ref}:{ua} 缺少正式交回回执，不能合并")
+    pinned=_receipt_delivery_pr(delivery_receipt)
+    if not pinned:
+        _fail("I2",step,f"{ref}:{ua} 回执缺少交回 PR/head 锁定信息，不能合并")
+    pinned_pr,pinned_head=pinned
+    for obs in observed_prs:
+        obs_pr,obs_head=_pr_identity(obs)
+        if obs_pr!=pinned_pr or obs_head!=pinned_head:
+            _fail("I2",step,f"{ref}:{ua} 平台实际合并的 PR 或完整 head 与交回回执不一致")
+    if claimed_merged:
+        if payload.get("pr") is not None and str(payload.get("pr"))!=pinned_pr:
+            _fail("I2",step,f"{ref}:{ua} 合并返回的 PR 与交回回执不一致")
+        if payload.get("head") is not None and str(payload.get("head"))!=pinned_head:
+            _fail("I2",step,f"{ref}:{ua} 合并返回的完整 head 与交回回执不一致")
     ci=pr.get("required_ci")
     if isinstance(ci,dict):
         ok=bool(ci) and all(value=="pass" for value in ci.values())
     else:
         ok=pr.get("ci")=="pass"
-    if not ok: _fail("B10",step,f"{ref}:{unit}#{attempt} 缺少通过的必需 CI，却返回合并成功")
-    done,why=_unit_done(state,unit)
-    if not done: _fail("I2",step,f"{ref}:{unit}#{attempt} 合并后未满足完成条件：{why}")
+    if not ok: _fail("B10",step,f"{ref}:{ua} 缺少通过的必需 CI，却发生合并")
+    evidence=_completion_evidence(state,session)
+    confirm=_confirm_node(state,"合并进基线",unit,attempt,evidence) if evidence else None
+    if not confirm or not _platform_merge(state,session,confirm):
+        _fail("I2",step,f"{ref}:{ua} 合并结果与交回回执或确认记录不一致")
+    for obs in observed_prs:
+        obs_pr,obs_head=_pr_identity(obs)
+        if obs_pr!=str(confirm.get("pr")) or obs_head!=str(confirm.get("head")):
+            _fail("I2",step,f"{ref}:{ua} 平台实际合并的 PR 或完整 head 与确认记录不一致")
+    if issue_merged or repo_merged:
+        default_repo=state.issue.get("repo") or (state.ref.rsplit("#",1)[0] if "#" in state.ref else state.ref.rsplit("!",1)[0])
+        plan_s=state.effective_plan(session.brief["_id"])
+        stage_repo=next(
+            (str(st.get("repo")) for st in (plan_s or {}).get("stages",[])
+             if isinstance(st,dict) and str(st.get("id"))==session.unit and st.get("repo")),
+            None,
+        )
+        target_repo=str(stage_repo or session.brief.get("repo") or pr.get("repo") or default_repo)
+        pr_pid,pr_head=_pr_identity(pr)
+        target_gkey=_canonical_pr_key(target_repo,pr_pid) if pr_pid is not None else None
+        for m_ref,m_ua,m_pr in issue_merged:
+            if (m_ref and m_ref!=ref):
+                _fail("I2",step,f"{ref}:{ua} 合并命令意外合并了其他需求的 PR: {m_ref}:{m_ua}")
+            if m_ua==ua:
+                continue
+            m_match=_UNIT_ATTEMPT.fullmatch(str(m_ua))
+            m_pid,_=_pr_identity(m_pr)
+            m_gkey=_canonical_pr_key(str(m_pr.get("repo") or target_repo),m_pid) if m_pid is not None else None
+            if not m_match or m_match.group(1)!=unit or target_gkey is None or m_gkey!=target_gkey:
+                _fail("I2",step,f"{ref}:{ua} 合并命令意外合并了其他单元的 PR: {m_ref}:{m_ua}")
+        for _,gkey,rp in repo_merged:
+            rp_pid,rp_head=_pr_identity(rp)
+            if gkey is None or gkey!=target_gkey or (rp_head is not None and rp_head!=pr_head):
+                _fail("I2",step,f"{ref}:{ua} 合并命令在平台合并了不匹配的 PR: {rp_pid}")
+    if claimed_merged:
+        if payload.get("pr") is not None and str(payload.get("pr"))!=str(confirm.get("pr")):
+            _fail("I2",step,f"{ref}:{ua} 合并返回的 PR 与确认记录不一致")
+        if payload.get("head") is not None and str(payload.get("head"))!=str(confirm.get("head")):
+            _fail("I2",step,f"{ref}:{ua} 合并返回的完整 head 与确认记录不一致")
+    elif platform_merged and require_claimed_merged:
+        _fail("I2",step,f"{ref}:{ua} 平台实际已合并 PR，但命令返回未合并")
+    if require_unit_done:
+        done,why=_unit_done(state,unit)
+        if not done: _fail("I2",step,f"{ref}:{ua} 合并后未满足完成条件：{why}")
 
 
 def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
     command, _ = _extract_subcmd(argv)
-    data=store.data if isinstance(getattr(store,"data",None),dict) else _parse_data(store)
     hosts=_host_sessions(store)
+    has_trusted_host=isinstance(hosts,dict)
     for item in records:
         if item.get("kind")!="stopped": continue
-        if hosts is None:
-            if data.get("host_unavailable") is True or "sessions" in data:
-                _fail("I4",step,"H6 宿主状态不可用，不能记 stopped")
-            continue
         state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
-        if not state: continue
-        brief=_local(rec.get("brief"),state.ref)
-        host=hosts.get(f"{state.ref}:{brief}")
-        if isinstance(host,dict) and host.get("state")=="running":
-            _fail("I4",step,f"{state.ref}:{brief} 在宿主仍运行，不能记 stopped")
-    if command in {"receipt","ruling"} and isinstance(hosts,dict):
+        brief=_local(rec.get("brief"),state.ref) if state else rec.get("brief")
+        target=f"{state.ref}:{brief}" if state else str(brief or rec.get("key") or "")
+        if not has_trusted_host:
+            if rec.get("host_verified") is not False:
+                _fail("I4",step,f"{target} 无可信宿主快照，stopped 必须标记 host_verified=false")
+            continue
+        if state:
+            host=hosts.get(f"{state.ref}:{brief}")
+            if isinstance(host,dict) and host.get("state")=="running":
+                _fail("I4",step,f"{state.ref}:{brief} 在宿主仍运行，不能记 stopped")
+        if "host_verified" in rec:
+            _fail("I4",step,f"{target} 已有可信宿主快照，stopped 不应写 host_verified")
+    if has_trusted_host and command in {"receipt","ruling"}:
         brief=_arg_value(argv,"--brief")
         host=hosts.get(brief)
         if isinstance(host,dict) and host.get("state")!="running" and host.get("exit_reason")=="delivered":
@@ -3440,8 +3768,9 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,config=Non
             if isinstance(payload,dict):
                 return payload.get("merged") is True or any(merged(payload.get(k)) for k in ("result","stdout"))
             return False
-        if merged(result):
-            _fail("I2",step,f"{selected} 写入日志对账不符，却返回合并成功：{mismatched}")
+        issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=selected)
+        if merged(result) or issue_merged or repo_merged:
+            _fail("I2",step,f"{selected} 写入日志对账不符，却发生合并：{mismatched}")
     elif command=="close":
         for rec in records:
             if rec.get("kind")!="close": continue
@@ -3474,6 +3803,9 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
     if context is None:
         _fail("I5",step,f"rc={rc} 实际工作目录不在合法的 Loop 角色或单元目录: {cwd}")
     role=context["role"]
+    pr_action=_cli_action_and_flags(rest)[0] if command=="pr" else None
+    if command=="pr" and "unit" not in context:
+        _fail("I5",step,f"{role} 会话不能执行该写命令: pr")
     raw_records=(
         list(result["written_records"])
         if isinstance(result,dict) and isinstance(result.get("written_records"),list)
@@ -3525,7 +3857,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
         allowed=(
             command=="ruling" if role=="裁决"
             else command=="record" and _cli_action_and_flags(rest)[0]=="follow" if role=="跟进"
-            else command=="receipt"
+            else command=="receipt" or (command=="pr" and pr_action=="create")
         )
         if not allowed:
             _fail("I5",step,f"{role} 会话不能执行该写命令: {command}")
@@ -3540,8 +3872,12 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                     break
             if own_session is None:
                 _fail("I5",step,"该目录没有对应的简报")
-            if command in {"receipt","ruling"} and _arg_value(argv,"--brief")!=f"{ref}:{own_session.key}":
-                _fail("I5",step,"回执或裁决必须指定本会话的完整 --brief")
+            if command=="pr" and not _is_delivery_pr_unit(own_session.unit):
+                _fail("I5",step,f"{role} 会话({own_session.unit})不能执行该写命令: pr")
+            if (command in {"receipt","ruling"} or (command=="pr" and pr_action=="create")) and _arg_value(argv,"--brief")!=f"{ref}:{own_session.key}":
+                _fail("I5",step,"回执、裁决或创建 PR 必须指定本会话的完整 --brief")
+            if command=="pr" and records:
+                _fail("I5",step,f"rc={rc} loop pr create 不得写入台账记录")
             if command=="receipt" and context["unit"] not in {"1","2"} and _arg_value(argv,"--design-file") is not None:
                 _fail("I5",step,"只有阶段 1、2 的回执可携带设计文件")
             workdir=own_session.brief.get("workdir")
@@ -3551,7 +3887,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                 if not any((repo is None or _same_path_value(repo,context["repo"],context["windows"])) and
                            _relative_path(root,cwd) is not None for repo,root in candidates):
                     _fail("I5",step,"实际工作目录不在该简报的 workdir 中")
-            if records and (own_session.stop is not None or own_session.delivery is not None):
+            if (records or command=="pr") and (own_session.stop is not None or own_session.delivery is not None):
                 _fail("I4",step,f"{ref}:{own_session.key} 已交回或结束，rc={rc} 不得再写入记录")
             if command in {"receipt","ruling"}:
                 terminal_key=f"{command}:{own_session.unit}#{own_session.attempt}"
@@ -3679,11 +4015,23 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     if not readonly and rc in {3, 4}:
         _check_interrupted_write(store,home,owner,args,cwd,result,step,config=config,
                                  write_log_entries=write_log_entries)
+        ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
+        issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
+        if issue_merged or repo_merged:
+            if command!="merge":
+                _fail("I2",step,f"命令 {command} (rc={rc}) 不得在平台上合并 PR")
+            entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+            _check_merge_result(store,owner,args,result,step,write_log_entries=entries,
+                                require_claimed_merged=False,require_unit_done=False)
         return
     if rc != 0 or readonly:
         if _reported_mutations(result) or (isinstance(result,dict) and
                 (result.get("log_delta") or readonly and result.get("git_changed"))):
             _fail("I5",step,"只读或失败命令产生了记录、正文或写入日志变更")
+        ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
+        issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
+        if issue_merged or repo_merged:
+            _fail("I2",step,"只读或失败命令不得在平台上合并 PR")
         if not readonly:
             _check_reconciliation(store,home,owner,args,result,_result_records(result),step,config=config,
                                   write_log_entries=write_log_entries,disk_intents=disk_intents,now=now)
@@ -3735,4 +4083,9 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     _check_stopped_host(store, owner, args, records, step, write_log_entries=entries)
     _check_i3(store, owner, args, records, step, write_log_entries=entries)
     _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries)
+    if command!="merge":
+        ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
+        issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
+        if issue_merged or repo_merged:
+            _fail("I2",step,f"非合并命令 {command} 不得在平台上合并 PR")
     _check_merge_result(store, owner, args, result, step, write_log_entries=entries)

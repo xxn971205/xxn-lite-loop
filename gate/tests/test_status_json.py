@@ -562,15 +562,16 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         )
         _add_rec(self.forge, ref, {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
         _add_rec(self.forge, ref, _brief_rec("3.1", 1, branch="loopwork/team+api-1-3.1-r1"))
-        _add_rec(self.forge, ref, {
-            "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
-            "refs": ["brief:3.1#1"], "status": "完成",
-            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
-        })
-        _add_rec(self.forge, ref, _stopped_rec("3.1", 1))
         pr_id = "team/api#99"
         head = "a1b2c3d4" + "0" * 32
         self.forge.set_pr(ref, "3.1#1", pr_id=pr_id, head=head, repo=REPO, base_branch=default_baseline_branch(iss))
+        _add_rec(self.forge, ref, {
+            "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+            "refs": ["brief:3.1#1"], "status": "完成",
+            "delivery_pr": {"pr": pr_id, "head": head},
+            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+        })
+        _add_rec(self.forge, ref, _stopped_rec("3.1", 1))
         ask_key = f"ask:合并进基线:3.1#1:{pr_token(pr_id)}:{head[:8]}"
         _add_rec(
             self.forge,

@@ -17,7 +17,7 @@ The CLI uses `--config` or `LOOP_CONFIG` when supplied. Otherwise it checks `$XX
 Once FakeForge is selected, an existing working-directory `.loop-config.json` overrides the Loop-home file when no explicit config path was supplied.
 An explicit FakeForge selection with no explicit config path reads the working-directory file directly.
 
-In real-forge mode (`github` / `gitlab`), the CLI wires a fail-closed `UnavailableHostSessionStore` instead of reusing the forge object as a host session registry. Whenever an active session requires host verification (H6), commands refuse to guess whether the session exited.
+Host session monitoring and termination are optional. Without a trusted snapshot, `loop stop` records the end of ledger write access and marks the host state as unchecked. A trusted snapshot showing a session still running keeps the stop pending. Reconciliation and closure use the ledger and check for contradictions whenever a trusted snapshot is available.
 
 ## 2. Zero-Personal-Config Cold Start
 

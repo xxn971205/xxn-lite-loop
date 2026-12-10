@@ -76,6 +76,7 @@ CLOSE_CHOICES = {"收尾（暂停）", "收尾（放弃）"}
 
 
 RULING_UNIT_OPTIONS = ["返工", "放行", "改计划", "收尾（暂停）", "收尾（放弃）"]
+MERGE_RELEASE_NOTICE = "合并只接受回执锁定的 PR 提交。若本轮没有锁定提交的回执，放行后会重新安排一轮交回。"
 
 
 RULING_MERGE_FAIL_OPTIONS = ["返工", "改计划", "收尾（暂停）", "收尾（放弃）"]
@@ -225,11 +226,15 @@ def default_work_branch(issue: dict[str, Any], unit_id: str, lineage_round: int 
     return branch
 
 
-def _confirm_requests_reset(folded: FoldedIssue, conf: dict[str, Any] | None) -> bool:
-    """R5-R8 & P-4: Return True iff user confirm explicitly set structured `reset: true`."""
-    if not conf:
-        return False
-    return conf.get("reset") is True
+def _branch_reset_requested(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> bool:
+    if att.first_idx <= folded.cutoff_for(unit_id):
+        return True
+    ask_keys = list(att.asks)
+    ruling_info = _latest_ruling_for_parent(folded, unit_id, att.attempt)
+    if ruling_info is not None:
+        ru_id, ru_att_n, _ = ruling_info
+        ask_keys.extend(f"ask:{topic}:{ru_id}#{ru_att_n}" for topic in ("待您裁决", "改计划"))
+    return any((folded.confirms_by_ask.get(key) or {}).get("reset") is True for key in ask_keys)
 
 
 def compute_branch_lineage(
@@ -239,7 +244,7 @@ def compute_branch_lineage(
 ) -> tuple[int, bool, int | None]:
     """R5-R8 & P-4: Compute (lineage_round, should_carry_over_pr, prev_attempt_num) for `unit_id#next_attempt`.
     Default rework/handover keeps `-r<k>` and carries over open PR.
-    Only redo cutoff or explicit structured `reset: true` increments `-r<k+1>` without carry-over."""
+    A stop without host verification, redo cutoff, or explicit reset starts a new branch."""
     if not is_merge_unit(unit_id):
         return 1, False, None
     atts = folded.unit_attempts.get(unit_id) or {}
@@ -253,21 +258,8 @@ def compute_branch_lineage(
         m = re.search(r"-r(\d+)$", prev_att.brief["branch"])
         if m:
             prev_round = int(m.group(1))
-    # 1. Redo cutoff voided previous attempt -> new lineage
-    if prev_att.first_idx <= folded.cutoff_for(unit_id):
+    if prev_att.stop_unverified or _branch_reset_requested(folded, unit_id, prev_att):
         return prev_round + 1, False, prev_num
-    # 2. Explicit reset requested on previous attempt's confirm or ruling confirm -> new lineage
-    for ask_rec in prev_att.asks.values():
-        conf = folded.confirms_by_ask.get(ask_rec["key"])
-        if _confirm_requests_reset(folded, conf):
-            return prev_round + 1, False, prev_num
-    ruling_info = _latest_ruling_for_parent(folded, unit_id, prev_num)
-    if ruling_info is not None:
-        ru_id, ru_att_n, _ = ruling_info
-        for topic in ("待您裁决", "改计划"):
-            conf = folded.confirms_by_ask.get(f"ask:{topic}:{ru_id}#{ru_att_n}")
-            if _confirm_requests_reset(folded, conf):
-                return prev_round + 1, False, prev_num
     return prev_round, True, prev_num
 
 
@@ -335,6 +327,10 @@ class UnitAttempt:
     merge_asks: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     auto_confirms: dict[str, dict[str, Any]] = field(default_factory=dict)
     merge_auto_confirms: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def stop_unverified(self) -> bool:
+        return self.stopped is not None and self.stopped.get("host_verified") is False
 
 
 @dataclass
@@ -866,6 +862,21 @@ def is_valid_issue_baseline_branch(issue: dict[str, Any], actual_base: str) -> b
     return bool(actual_base) and actual_base.startswith("loop/") and actual_base == expected_base
 
 
+def delivery_pr_problem(att: UnitAttempt, pr: dict[str, Any] | None) -> str | None:
+    receipt = att.receipt
+    already_merged = pr is not None and pr.get("merged") is True and pr.get("state") == "merged"
+    if not already_merged and (receipt is None or att.late_delivery):
+        return "本轮没有有效回执，请重新交回"
+    if receipt is None or "delivery_pr" not in receipt:
+        return None if already_merged else "回执未记录交回时的 PR 提交，请重新交回"
+    bound = receipt["delivery_pr"]
+    if bound is None:
+        return "交回时未找到 PR，请先创建 PR，再重新交回"
+    if pr and pr.get("head") and (pr.get("pr"), pr["head"]) != (bound["pr"], bound["head"]):
+        return f"PR 或提交与交回时绑定的 {bound['pr']} @ {bound['head']} 不一致，请重新交回"
+    return None
+
+
 def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
     """B1/B2: Collect merge evidence anomalies on each merge unit's active latest attempt only."""
     prs = folded.issue.get("prs") or {}
@@ -891,6 +902,10 @@ def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
             errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": reason})
             continue
         if pr_entry.get("state") == "merged" and bool(pr_entry.get("merged")):
+            delivery_problem = delivery_pr_problem(att, pr_entry)
+            if delivery_problem:
+                errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": delivery_problem})
+                continue
             info = folded.merged_prs.get(ua_key)
             actual_base = str(
                 pr_entry.get("base_branch")

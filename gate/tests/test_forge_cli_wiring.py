@@ -304,7 +304,7 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             self.assertTrue(all(c["author"] == "alice" for c in fetched["comments"]))
             self.assertTrue(any('"kind": "run"' in c["body"] or '"kind":"run"' in c["body"] for c in fetched["comments"]))
 
-    def test_real_forge_mode_h6_unavailable_blocks_running_session_fail_closed(self) -> None:
+    def test_real_forge_mode_h6_unavailable_still_blocks_unstopped_session(self) -> None:
         gh_srv = MockGitHubServer(active_token="ghp_alice_h6_1234", active_login="alice")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -327,7 +327,7 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "开工")
             _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "H6Demo·3.1", "session": "阶段", "workdir": str(home / "work/team+api-1/3.1#1/team+api"), "done_when": ["C1"], "branch": "loopwork/team+api-1-3.1"}, "简报")
 
-            # Run `loop patrol` and `loop close --result 完成` with UnavailableHostSessionStore -> H6 fail-closed!
+            # The ledger still has an unstopped delivery session.
             cfg_path = root / ".loop-config.json"
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
             patrol_dir = home / "roles" / "巡检"
@@ -364,9 +364,8 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             pat = json.loads(out_buf.getvalue())
             # Must NOT fabricate that session exited (zero `失联` rulings) when H6 is unavailable
             self.assertEqual(pat.get("findings"), [])
-            # `close --result 完成` MUST fail closed (rc=1) when host snapshot is untrusted
             self.assertEqual(rc_cl, 1)
-            self.assertIn("宿主", err_cl.getvalue())
+            self.assertIn("未记 stopped", err_cl.getvalue())
 
 
 class TestMultiRepoOwnerRoutingCh5Section510(unittest.TestCase):

@@ -1346,6 +1346,7 @@ class TestReceiptResume(unittest.TestCase):
         title: str,
         with_stage4: bool = False,
         retro: bool = False,
+        pr_number: int | None = None,
     ) -> tuple[str, dict[str, Any], Path, int, int]:
         """Helper: stage 3.1#1 review r2 dual-drop -> resend -> late identical-semantic duplicate arrives."""
         partner_dir = self.home / "roles" / "搭档"
@@ -1386,6 +1387,12 @@ class TestReceiptResume(unittest.TestCase):
         binfo = json.loads(out_b)
         work_dir = self._work_dir_for(binfo["workdir"])
         FakeForge(self.store_path).set_session(binfo["fq_key"], state="running")
+
+        if pr_number is not None:
+            FakeForge(self.store_path).set_pr(
+                issue_ref, "3.1#1", pr_id=f"o/r!{pr_number}", repo="o/r",
+                head=f"deadbeef{pr_number:04d}", required_ci={"build": "pass", "test": "pass"},
+            )
 
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
 
@@ -1439,7 +1446,7 @@ class TestReceiptResume(unittest.TestCase):
         partner_dir = self.home / "roles" / "搭档"
 
         issue_ref, binfo, _, primary_cid, dup_cid = self._inject_stage31_r2_verified_duplicate(
-            title="PR4B-B2Close", with_stage4=False
+            title="PR4B-B2Close", with_stage4=False, pr_number=101
         )
 
         # next must not report A1 corrupt; patrol must classify duplicate_delivery: true
@@ -1468,14 +1475,6 @@ class TestReceiptResume(unittest.TestCase):
         rc_stop, _, err_stop = self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)
         self.assertEqual(rc_stop, 0, err_stop)
 
-        FakeForge(self.store_path).set_pr(
-            issue_ref,
-            "3.1#1",
-            pr_id="o/r!101",
-            repo="o/r",
-            head="deadbeef0001",
-            required_ci={"build": "pass", "test": "pass"},
-        )
         rc_nx1, out_nx1, err_nx1 = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
         self.assertEqual(rc_nx1, 0, err_nx1)
         auto_conf = next(a for a in json.loads(out_nx1)["actions"] if a["type"] == "记确认（自动通过）")
@@ -1507,19 +1506,11 @@ class TestReceiptResume(unittest.TestCase):
 
         # Also verify `loop brief` & `loop record` on a multi-stage issue with verified late duplicate are unblocked
         issue2, binfo2, _, _, dup_cid2 = self._inject_stage31_r2_verified_duplicate(
-            title="PR4B-B2BriefRecord", with_stage4=True
+            title="PR4B-B2BriefRecord", with_stage4=True, pr_number=102
         )
         self.assertEqual(self._run_cli(["patrol", "--issue", issue2], cwd=patrol_dir)[0], 0)
         self.assertTrue(self.wl.load_issue_entries(issue2)[dup_cid2].get("duplicate_delivery"))
         self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue2}:3.1#1"], cwd=sched_dir)[0], 0)
-        FakeForge(self.store_path).set_pr(
-            issue2,
-            "3.1#1",
-            pr_id="o/r!102",
-            repo="o/r",
-            head="deadbeef0002",
-            required_ci={"build": "pass", "test": "pass"},
-        )
         nx_i2 = json.loads(self._run_cli(["next", "--issue", issue2, "--json"], cwd=sched_dir)[1])
         ac_i2 = next(a for a in nx_i2["actions"] if a["type"] == "记确认（自动通过）")
         self.assertEqual(self._run_cli(["record", "confirm", "--action", ac_i2["key"]], cwd=sched_dir)[0], 0)
@@ -1541,11 +1532,6 @@ class TestReceiptResume(unittest.TestCase):
             with self.subTest(mode=mode):
                 issue_ref, binfo, work_dir = self._setup_stage_session(title=f"PR4B-Neg-{mode}", stage="3.1")
                 # Use single-stage plan? No, remove stage 4 or finish 3.1 + 4; simpler: test close/merge/record directly!
-                rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
-                rc_r, _, err_r = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
-                self.assertEqual(rc_r, 0, err_r)
-                self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)[0], 0)
-
                 # Set up a genuinely valid PR + merge-confirm BEFORE injecting the bad duplicate,
                 # proving `next` emits `merge:<issue>:3.1#1` on clean state and A1 blocks it afterwards.
                 FakeForge(self.store_path).set_pr(
@@ -1556,6 +1542,11 @@ class TestReceiptResume(unittest.TestCase):
                     head="deadbeef0199",
                     required_ci={"build": "pass", "test": "pass"},
                 )
+                rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
+                rc_r, _, err_r = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+                self.assertEqual(rc_r, 0, err_r)
+                self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)[0], 0)
+
                 rc_nx_pre, out_nx_pre, err_nx_pre = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=sched_dir)
                 self.assertEqual(rc_nx_pre, 0, err_nx_pre)
                 auto_conf = next(a for a in json.loads(out_nx_pre)["actions"] if a["type"] == "记确认（自动通过）")

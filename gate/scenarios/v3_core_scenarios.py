@@ -220,7 +220,7 @@ problems:
 # ===========================================================================
 
 def scenario_v3_b2_close_completion_checks_mainline_and_h6(h: Harness) -> None:
-    """V3-B2: 末阶段未 stop 拒收完成；stop 后允许；Git stopped 但宿主仍在跑拒收；H6 不可用拒收并发 host-unavailable；跟进在跑允许完成；暂停/放弃允许主线在跑收尾；收尾后 void 不破坏历史 D1"""
+    """V3-B2: 末阶段未 stop 拒收完成；stop 后允许；Git stopped 但宿主仍在跑拒收；H6 不可用时按台账放行；跟进在跑允许完成；暂停/放弃允许主线在跑收尾；收尾后 void 不破坏历史 D1"""
     # --- Issue 1: Full D1 positive/negative matrix + follow allowed + post-close void ---
     iss1 = h.new_issue("V3-B2-完成收尾核对主线与H6", with_design_record=True)
     h.record(
@@ -300,47 +300,13 @@ def scenario_v3_b2_close_completion_checks_mainline_and_h6(h: Harness) -> None:
     h.forge.reload()
     h.forge.set_session(b4["fq_key"], state="exited")
 
-    # 3) H6 unavailable (sessions=None) -> close(result="完成") rejected (rc=1) AND next() emits host-unavailable bell (NOT 记收尾)
+    # A missing snapshot allows the completion action for a stopped mainline.
     h.forge.reload()
-    saved_sessions = dict(h.forge.data.get("sessions") or {})
+    saved_sessions = h.forge.data["sessions"]
     h.forge.data["sessions"] = None
     h.forge.save()
-
-    pre_count3 = len(h.issue_data(iss1)["comments"])
-    proc_h6_none = h.cli(
-        "close",
-        "--issue",
-        iss1,
-        "--result",
-        "完成",
-        "--reason",
-        "H6不可用尝试完成",
-        cwd_role=ROLE_PARTNER,
-        expect_ok=False,
-    )
-    assert proc_h6_none.returncode == 1, proc_h6_none
-    assert len(h.issue_data(iss1)["comments"]) == pre_count3
-
     out_h6_none = h.next(iss1)
-    assert not any(a.get("type") == "记收尾" for a in out_h6_none["actions"]), out_h6_none
-    h6_bells = [
-        a
-        for a in out_h6_none["actions"]
-        if a.get("type") == "记门铃并敲门铃" and str(a.get("for", "")).startswith("host-unavailable:")
-    ]
-    assert len(h6_bells) == 1, f"Expected host-unavailable bell when H6 is None, got: {out_h6_none}"
-    # Execute host-unavailable bell once (新记), then replay the exact same --action (must return 已存在, NOT 已失效)
-    bell_act_key = h6_bells[0]["key"]
-    proc_bell1 = h.cli("record", "bell", "--action", bell_act_key, cwd_role=ROLE_SCHED)
-    assert "\t新记" in proc_bell1.stdout, proc_bell1.stdout
-    proc_bell2 = h.cli("record", "bell", "--action", bell_act_key, cwd_role=ROLE_SCHED)
-    assert "\t已存在" in proc_bell2.stdout, proc_bell2.stdout
-    out_h6_wait = h.next(iss1)
-    assert out_h6_wait["actions"] == [], out_h6_wait
-    assert any(
-        w.get("on") == "搭档" and f"bell:{bell_act_key}" in str(w.get("ref", ""))
-        for w in out_h6_wait["waiting"]
-    ), out_h6_wait
+    assert [(a["type"], a.get("result")) for a in out_h6_none["actions"]] == [("记收尾", "完成")], out_h6_none
 
     # Restore trusted H6 snapshot, then start a follow session and keep it running across completion close
     h.forge.reload()
@@ -880,6 +846,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     h.stop_delivered(b1["fq_key"])
 
     iss2, b2 = _open_b3_stage31(h, "V3-B3-1-故障2345与在途协同")
+    h.ensure_pr(iss2, "3.1#1")
     rcpt2_file = h.write_md("b3_f2345_rcpt", _receipt_with_reviews_md(reviews=2))
 
     h.forge.reload()
@@ -1129,6 +1096,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
 
     # PR 4B: 迟到同语义副本经 patrol 归类后，stop -> merge -> close(完成) -> close_issue -> label_done 端到端闭环
     iss5, b5 = _open_b3_stage31(h, "V3-B3-1-迟到副本归类后完整闭环收尾", with_stage4=False, retro=False)
+    h.ensure_pr(iss5, "3.1#1")
     rcpt5_file = h.write_md("b3_dup_close_rcpt", _receipt_with_reviews_md(reviews=2))
     h.forge.reload()
     h.forge.inject_fault(

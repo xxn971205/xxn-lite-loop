@@ -692,15 +692,18 @@ class World:
                 self.flag("R5-S1", step, f"期望按 {expected} 拆包，实得 {[r['kind'] for r in written]}")
             else:
                 self.stats[f"证实/回执拆包/{'+'.join(expected)}"] += 1
-        if expect in {"新记", "确认作废"}:
+        if expect == "新记":
             payload = json.loads(result.stdout)
             actual = payload.get("status")
             self.stats[f"{step}/{actual}"] += 1
-            if actual != expect or (expect == "新记" and not any(r["kind"] == "stopped" for r in written)) or (
-                expect == "确认作废" and payload.get("merged")
-            ):
-                self.flag("R5-H4" if expect == "新记" else "R5-R6", step,
-                          f"期望 {expect}，实际 {payload}")
+            if actual != expect or not any(r["kind"] == "stopped" for r in written):
+                self.flag("R5-H4", step, f"期望 {expect}，实际 {payload}")
+        if expect == "PR 状态被改":
+            payload = json.loads(result.stdout)
+            self.stats[f"{step}/{payload.get('reason')}"] += 1
+            if (payload.get("merged") is not False or payload.get("reason") != expect
+                    or [r["kind"] for r in written] != ["merge"]):
+                self.flag("R5-R6", step, f"期望拒绝合并并记录 {expect}，实际 {payload}")
         if expect in {"拒并", "已存在"}:
             raw = result.stdout.strip()
             payload = json.loads(raw) if raw.startswith("{") else {}
@@ -1787,7 +1790,7 @@ def select(position, selector, retro):
                        expect="bind-old-pr")
     if kind == "stale-merge":
         return Event("调度/执行旧合并动作", ("merge", "--action", f"merge:{ISSUE}:{args[0]}"),
-                     cwd="roles/调度", expect="确认作废")
+                     cwd="roles/调度", expect="PR 状态被改")
     if kind == "design-stale-merge":
         return Event("调度/尝试合入旧设计 PR", ("merge", "--action", f"merge:{ISSUE}:3.1#1"),
                      cwd="roles/调度", expect="拒并")

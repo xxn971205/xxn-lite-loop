@@ -10,12 +10,13 @@ from urllib.parse import quote
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, validate_create_pr_args,
+    MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, validate_baseline_branch, validate_create_pr_args,
 )
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
     assert_authenticated_owner, classify_http_error, compute_loop_label_delta,
-    parse_server_date_second, redact_secrets, validate_repo_slug,
+    create_baseline_ref, parse_server_date_second, read_branch_head, read_default_branch_head,
+    redact_secrets, validate_repo_slug,
 )
 from .forge_merge import (
     assert_final_get_after_critical_second,
@@ -627,6 +628,20 @@ class GitLabForge:
                     seen_prs.add(pr_key)
                     matches.append(norm)
         return matches
+
+    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+        validate_baseline_branch(branch)
+        project = f"projects/{_encode_project(repo)}"
+        branches = f"{project}/repository/branches"
+        lookup = f"{branches}/{quote(branch, safe='')}"
+        if read_branch_head(self._client, lookup, "id") is not None:
+            return False
+        sha = read_default_branch_head(self._client, project, branches, "id")
+        self._ensure_write_owner()
+        return create_baseline_ref(
+            self._client, branches, {"branch": branch, "ref": sha},
+            lookup=lookup, sha_key="id", response_field="name", expected=branch,
+        )
 
     def create_pr(
         self,

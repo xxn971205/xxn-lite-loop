@@ -301,6 +301,10 @@ class MultiRepoForge:
             repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state
         )
 
+    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+        canonical_repo = self.assert_configured_write_repo(repo, "ensure_baseline_branch", case_insensitive=(os.name == "nt"))
+        return self._repo_adapters[canonical_repo].ensure_baseline_branch(canonical_repo, branch)
+
     def create_pr(
         self,
         repo: str,

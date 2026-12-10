@@ -593,8 +593,8 @@ def scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation(h: Harness) 
     # 3.1#1 completes and MERGES into baseline
     b31 = h.drain_auto_open(iss)
     assert b31["key"] == "brief:3.1#1"
-    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
     h.ensure_pr(iss, "3.1#1", pr="PR #11", head="1111aaaa2222bbbb")
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
     ak_m31 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_m31], cwd_role=ROLE_PARTNER)
     assert h.execute_action(h.next(iss)["actions"][0])["merged"] is True
@@ -602,12 +602,12 @@ def scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation(h: Harness) 
     # 3.2#1 completes (delivers receipt!) and holds open PR #20, NOT merged yet!
     b32_1 = h.execute_action(h.next(iss)["actions"][0])
     assert b32_1["key"] == "brief:3.2#1"
+    h.ensure_pr(iss, "3.2#1", pr="PR #20", head="2020cccc3030dddd")
     h.submit_receipt(
         b32_1["fq_key"],
         _receipt_done_md(reviews=[{"round": 1, "pass": True, "blocking": 0, "summary": "ok"}]),
         workdir=b32_1["workdir"],
     )
-    h.ensure_pr(iss, "3.2#1", pr="PR #20", head="2020cccc3030dddd")
 
     # 1) Change ONLY 测试期望 -> te_hash changes, design_hash UNCHANGED!
     te_only_v2 = FULL_DESIGN_MD.replace(
@@ -667,8 +667,8 @@ def scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation(h: Harness) 
     b32_3 = h.execute_action(open_32_3)
     assert b32_3["branch"] == "loopwork/xiet0104+demo-1-3.2-r1", b32_3
     assert b32_3.get("carried_over_pr") == "PR #20", b32_3
-    h.submit_receipt(b32_3["fq_key"], _receipt_done_md(), workdir=b32_3["workdir"])
     h.set_pr_state(iss, "3.2#3", pr="PR #20", head="3030eeee4040ffff")
+    h.submit_receipt(b32_3["fq_key"], _receipt_done_md(), workdir=b32_3["workdir"])
     ak_m32 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_m32], cwd_role=ROLE_PARTNER)
     assert h.execute_action(h.next(iss)["actions"][0])["merged"] is True
@@ -785,8 +785,8 @@ def scenario_req6_s5_r1_review_regressions_live_cli(h: Harness) -> None:
         h.record("confirm", iss_up, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
 
     b31_up = h.drain_auto_open(iss_up)
-    h.submit_receipt(b31_up["fq_key"], _receipt_done_md(), workdir=b31_up["workdir"])
     h.ensure_pr(iss_up, "3.1#1", pr="PR #88", head="8888aaaa9999bbbb")
+    h.submit_receipt(b31_up["fq_key"], _receipt_done_md(), workdir=b31_up["workdir"])
 
     # Re-record byte-identical design after upgrade -> MUST preserve legacy hashes, NOT ask re-review, NOT void 3.1#1!
     d_up2 = h.record_design(iss_up, fenced_doc)
@@ -919,8 +919,8 @@ def scenario_req6_s6_r2_review_regressions_live_cli(h: Harness) -> None:
         ak = h.execute_action(act)["ask_key"]
         h.record("confirm", iss_b3, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
     b31 = h.drain_auto_open(iss_b3)
-    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
     h.ensure_pr(iss_b3, "3.1#1", pr="PR #66", head="6666aaaa7777bbbb")
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
 
     folded_v1 = fold_issue(h.issue_data(iss_b3), OWNER)
     assert folded_v1.design is not None

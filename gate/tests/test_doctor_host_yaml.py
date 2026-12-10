@@ -223,7 +223,15 @@ class TestHostCapabilitiesAndH3Probe(unittest.TestCase):
         self.assertEqual(res_decl_false["host_status"], "ineligible")
         self.assertIs(res_decl_false["host_eligible"], False)
 
-    def test_each_required_capability_missing_and_h4_h5_both_missing_yield_ineligible(self) -> None:
+    def test_manual_host_can_pass_strict_doctor(self) -> None:
+        tools = {"git": True, "uv": True, "gh": True, "glab": False}
+        result = evaluate_host_capabilities(
+            _full_declared_caps(H4=False, H5=False, H6=False, H9=False), tools, strict_host=True
+        )
+        self.assertEqual(result["host_status"], "eligible")
+        self.assertCountEqual([d["missing"] for d in result["degradations"]], ["H4", "H5", "H6", "H9"])
+
+    def test_each_required_capability_missing_yields_ineligible(self) -> None:
         tools = {"git": True, "uv": True, "gh": True, "glab": False}
         for req in REQUIRED_CAPABILITIES:
             with self.subTest(missing_required=req):
@@ -232,15 +240,11 @@ class TestHostCapabilitiesAndH3Probe(unittest.TestCase):
                 self.assertIs(res["host_eligible"], False)
                 self.assertTrue(any(req in r for r in res["rejection_reasons"]))
 
-        res_h4_h5 = evaluate_host_capabilities(_full_declared_caps(H4=False, H5=False), tools)
-        self.assertEqual(res_h4_h5["host_status"], "ineligible")
-        self.assertIs(res_h4_h5["host_eligible"], False)
-        self.assertTrue(any("H4" in r and "H5" in r for r in res_h4_h5["rejection_reasons"]))
 
     def test_degradation_levels_a_to_d_and_unverified_optional_capabilities(self) -> None:
         tools = {"git": True, "uv": True, "gh": True, "glab": False}
         expected_map = {
-            "H4": ("A", "改为定时查 Git"),
+            "H4": ("A", "定期查 Git 台账并人工转告门铃"),
             "H5": ("B", "调度顺带巡检，群手动拉"),
             "H7": ("C", "查偏离只看 Git 与 PR"),
             "H8": ("D", "脚本校验+分支保护+对账"),
@@ -274,14 +278,14 @@ class TestHostCapabilitiesAndH3Probe(unittest.TestCase):
         self.assertIs(res_strict["host_eligible"], False)
         self.assertTrue(any("H1" in r for r in res_strict["rejection_reasons"]))
 
-        # All required true, H4=False, H5=unknown -> unverified in basic, ineligible in strict
+        # Unconfirmed optional H5 does not affect eligibility.
         res_h5_unk_basic = evaluate_host_capabilities(
             {"H1": True, "H2": True, "H6": True, "H9": True, "H4": False},
             tools,
             strict_host=False,
         )
-        self.assertEqual(res_h5_unk_basic["host_status"], "unverified")
-        self.assertIsNone(res_h5_unk_basic["host_eligible"])
+        self.assertEqual(res_h5_unk_basic["host_status"], "eligible")
+        self.assertTrue(res_h5_unk_basic["host_eligible"])
         self.assertEqual([d["level"] for d in res_h5_unk_basic["degradations"]], ["A"])
 
         res_h5_unk_strict = evaluate_host_capabilities(
@@ -289,8 +293,8 @@ class TestHostCapabilitiesAndH3Probe(unittest.TestCase):
             tools,
             strict_host=True,
         )
-        self.assertEqual(res_h5_unk_strict["host_status"], "ineligible")
-        self.assertIs(res_h5_unk_strict["host_eligible"], False)
+        self.assertEqual(res_h5_unk_strict["host_status"], "eligible")
+        self.assertTrue(res_h5_unk_strict["host_eligible"])
 
     def test_parse_cap_override_and_load_capabilities_file_validation(self) -> None:
         self.assertEqual(parse_cap_override("h1=TRUE"), ("H1", True))
@@ -966,10 +970,6 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
         all_true_caps = "\n".join(
             f"  {c}: {{ supported: true, source: declared }}" for c in ALL_CAPABILITIES
         )
-        h4_h5_false_caps = "\n".join(
-            f"  {c}: {{ supported: {'false' if c in {'H4', 'H5'} else 'true'}, source: declared }}"
-            for c in ALL_CAPABILITIES
-        )
         h1_false_caps = "\n".join(
             f"  {c}: {{ supported: {'false' if c == 'H1' else 'null'}, source: {'declared' if c == 'H1' else 'unknown'} }}"
             for c in ALL_CAPABILITIES
@@ -980,7 +980,6 @@ class TestDoctorExecutionAndWritePermissions(unittest.TestCase):
             ("supported_list", "v: 1\ncapabilities:\n  H1: { supported: [], source: declared }\nhost_status: unverified\nhost_eligible: null\n"),
             ("degradations_non_list", f"v: 1\ncapabilities:\n{all_unknown_caps}\nhost_status: unverified\nhost_eligible: null\ndegradations: bad\n"),
             ("all_unknown_claimed_eligible", f"v: 1\ncapabilities:\n{all_unknown_caps}\nhost_status: eligible\nhost_eligible: true\n"),
-            ("h4_h5_both_false_claimed_eligible", f"v: 1\ncapabilities:\n{h4_h5_false_caps}\nhost_status: eligible\nhost_eligible: true\n"),
             ("h1_false_claimed_unverified", f"v: 1\ncapabilities:\n{h1_false_caps}\nhost_status: unverified\nhost_eligible: null\n"),
             ("all_true_claimed_ineligible", f"v: 1\ncapabilities:\n{all_true_caps}\nhost_status: ineligible\nhost_eligible: false\n"),
             ("all_true_claimed_unverified", f"v: 1\ncapabilities:\n{all_true_caps}\nhost_status: unverified\nhost_eligible: null\n"),

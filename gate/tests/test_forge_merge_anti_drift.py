@@ -113,6 +113,7 @@ def _seed_merge_ready_on_real_forge(
         {
             "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
             "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            "delivery_pr": {"pr": pr_id, "head": head},
         },
         "回执",
         at="2026-12-06T11:59:00Z",

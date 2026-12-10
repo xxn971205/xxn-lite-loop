@@ -53,6 +53,11 @@ def find_pr_auto_close_match(text: str) -> str | None:
     return m.group(0) if m else None
 
 
+def validate_baseline_branch(branch: str) -> None:
+    if not is_valid_git_branch_name(branch) or not branch.startswith("loop/"):
+        raise ValueError(f"需求基线分支非法（须以 loop/ 开头）：{branch!r}")
+
+
 def validate_create_pr_args(
     *,
     head_branch: str,
@@ -366,6 +371,10 @@ class Forge(Protocol):
         pr_id: str | None = None,
         state: Literal["open", "closed", "merged", "all"] = "all",
     ) -> list[dict[str, Any]]: ...
+
+    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+        """Create a missing Loop branch from the default HEAD. Report whether a write landed."""
+        ...
 
     def create_pr(
         self,

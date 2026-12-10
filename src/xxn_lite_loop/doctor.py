@@ -50,15 +50,17 @@ __all__ = [
     "probe_cli_tools", "probe_windows_long_paths_enabled", "run_doctor",
 ]
 
-REQUIRED_CAPABILITIES: tuple[str, ...] = ("H1", "H2", "H3", "H6", "H9")
-OPTIONAL_CAPABILITIES: tuple[str, ...] = ("H4", "H5", "H7", "H8")
+REQUIRED_CAPABILITIES: tuple[str, ...] = ("H1", "H2", "H3")
+OPTIONAL_CAPABILITIES: tuple[str, ...] = ("H4", "H5", "H6", "H7", "H8", "H9")
 ALL_CAPABILITIES: tuple[str, ...] = ("H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9")
 
 DEGRADATION_RULES: tuple[tuple[str, str, str], ...] = (
-    ("A", "H4", "改为定时查 Git"),
+    ("A", "H4", "定期查 Git 台账并人工转告门铃"),
     ("B", "H5", "调度顺带巡检，群手动拉"),
     ("C", "H7", "查偏离只看 Git 与 PR"),
     ("D", "H8", "脚本校验+分支保护+对账"),
+    ("E", "H6", "按 Git 台账核对会话，宿主状态未查"),
+    ("F", "H9", "人工结束仍在运行的会话"),
 )
 
 CAPABILITY_LABELS: dict[str, str] = {
@@ -302,23 +304,17 @@ def evaluate_host_capabilities(
             else:
                 rejection_reasons.append(f"必须能力 {cap} 不可用：{CAPABILITY_LABELS[cap]}")
 
-    if capabilities["H4"]["supported"] is False and capabilities["H5"]["supported"] is False:
-        rejection_reasons.append("可选能力 H4（发门铃消息）与 H5（定时任务）不可同时缺失，至少须具备一项")
-
     all_req_true = all(capabilities[c]["supported"] is True for c in REQUIRED_CAPABILITIES)
-    h4_or_h5_true = capabilities["H4"]["supported"] is True or capabilities["H5"]["supported"] is True
 
     if rejection_reasons:
         host_status, host_eligible = "ineligible", False
-    elif all_req_true and h4_or_h5_true:
+    elif all_req_true:
         host_status, host_eligible = "eligible", True
     elif strict_host:
         host_status, host_eligible = "ineligible", False
         missing_req = [c for c in REQUIRED_CAPABILITIES if capabilities[c]["supported"] is None]
         if missing_req:
             rejection_reasons.append(f"严格验收模式（--strict-host）下存在未确认的必须能力：{', '.join(missing_req)}")
-        if not h4_or_h5_true:
-            rejection_reasons.append("严格验收模式（--strict-host）要求 H4 与 H5 至少确认一项为支持，当前尚未确认")
     else:
         host_status, host_eligible = "unverified", None
 
@@ -481,18 +477,20 @@ def _validate_host_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:
         raise ValidationError(f"{path} 格式非法：host_status={host_status!r} 与 host_eligible={host_eligible!r} 矛盾")
 
     has_req_false = any(norm_caps[c]["supported"] is False for c in REQUIRED_CAPABILITIES)
-    both_h4_h5_false = norm_caps["H4"]["supported"] is False and norm_caps["H5"]["supported"] is False
     all_req_true = all(norm_caps[c]["supported"] is True for c in REQUIRED_CAPABILITIES)
-    h4_or_h5_true = norm_caps["H4"]["supported"] is True or norm_caps["H5"]["supported"] is True
+    legacy_req = (*REQUIRED_CAPABILITIES, "H6", "H9")
+    legacy_optional = (norm_caps["H4"]["supported"], norm_caps["H5"]["supported"])
+    legacy_rejected = any(norm_caps[c]["supported"] is False for c in legacy_req) or legacy_optional == (False, False)
+    legacy_eligible = all(norm_caps[c]["supported"] is True for c in legacy_req) and True in legacy_optional
 
-    if host_status == "eligible" and not (all_req_true and h4_or_h5_true):
+    if host_status == "eligible" and not all_req_true:
         raise ValidationError(
-            f"{path} 格式非法：host_status='eligible' 与 capabilities 矛盾（必须能力需全为 true 且 H4/H5 至少一项为 true）"
+            f"{path} 格式非法：host_status='eligible' 与 capabilities 矛盾（必须能力需全为 true）"
         )
-    if host_status == "unverified" and (has_req_false or both_h4_h5_false or (all_req_true and h4_or_h5_true)):
+    if host_status == "unverified" and (has_req_false or (all_req_true and (legacy_rejected or legacy_eligible))):
         raise ValidationError(f"{path} 格式非法：host_status='unverified' 与 capabilities 矛盾")
-    if host_status == "ineligible" and (all_req_true and h4_or_h5_true):
-        raise ValidationError(f"{path} 格式非法：host_status='ineligible' 与 capabilities 矛盾（所有必须能力与 H4/H5 均已满足）")
+    if host_status == "ineligible" and all_req_true and legacy_eligible:
+        raise ValidationError(f"{path} 格式非法：host_status='ineligible' 与 capabilities 矛盾（所有必须能力均已满足）")
 
     rejections = data.get("rejection_reasons", [])
     if not isinstance(rejections, list) or not all(isinstance(r, str) for r in rejections):

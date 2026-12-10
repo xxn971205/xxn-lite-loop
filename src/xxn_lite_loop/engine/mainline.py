@@ -14,7 +14,6 @@ from .actions import (
     _open_unit_action,
 )
 from .lifecycle import (
-    _resolve_host_snapshot,
     _stage4_needs_fix_or_retest,
     _unresolved_reconcile_bell,
     check_d1_completion_conditions,
@@ -168,16 +167,7 @@ def _evaluate_mainline(
             if rec_bell is not None:
                 waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, rec_bell["key"]), "why": "本机写入日志对账不符，已敲搭档"})
                 return actions, waiting
-            trusted_h6, _ = _resolve_host_snapshot(host_sessions)
-            if not trusted_h6:
-                h6_key = f"host-unavailable:{ref}:d1"
-                existing_h6 = h6_key if folded.has_bell_for(h6_key) else (f"host-unavailable:{ref}" if folded.has_bell_for(f"host-unavailable:{ref}") else None)
-                if existing_h6 is not None:
-                    waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, f"bell:{existing_h6}"), "why": "宿主会话状态（H6）不可用，拿不准是否仍有运行中主线会话，已敲搭档"})
-                else:
-                    actions.append(_bell_action(folded, action_key=h6_key, to="搭档", unit_id="", refs=[], message="拿不准就停：宿主会话状态（H6）不可用，无法确认是否仍有运行中主线会话，请搭档排查宿主状态后再收尾"))
-                return actions, waiting
-            if not check_d1_completion_conditions(folded, host_sessions, require_host_snapshot=True):
+            if not check_d1_completion_conditions(folded, host_sessions):
                 actions.append(_close_record_action(folded, "完成", "路线里的阶段全部做完"))
             return actions, waiting
         plan_key = folded.plan["key"] if folded.plan else "plan"

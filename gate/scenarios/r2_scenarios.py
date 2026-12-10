@@ -189,8 +189,8 @@ def scenario_r2_a8_premerge_confirm(h: Harness) -> None:
     assert "PR 可合" in fb["done_when"] and "已合进基线" not in fb["done_when"], fb["done_when"]
 
     # Repair session submits ONLY receipt(完成) with fixes (no problem record, no self-merge!)
-    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
     h.ensure_pr(iss, "3.修-B1#1")
+    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
 
     # B9 asks 合并进基线:<head8> BEFORE merge (covers A8 single-action + B1b topic check)
     out_ask = h.next(iss)
@@ -572,8 +572,8 @@ def scenario_n3b_2(h: Harness) -> None:
     # Wrong unit workdir trying to submit receipt for b1 -> rejected
     h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=f"{h.loop_home}/work/xiet0104+demo-1/3.1#2/xiet0104+demo/", expect_ok=False)
     # Stage session trying loop merge -> rejected
-    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.ensure_pr(iss, "3.1#1")
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     ak = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
     m_act = h.next(iss)["actions"][0]
@@ -851,8 +851,8 @@ def scenario_r2_note4_stage_id_unrecognized(h: Harness) -> None:
 def scenario_r2_merge_1_retry_ok(h: Harness) -> None:
     """R2-Merge-1-retry-ok 合并失败 1 次（冲突）记 merge 失败记录 → 开 attempt+1 简报带原因 → 再次合并成功、单元做完"""
     iss, b1 = _auto_open_31(h, "R2-Merge1-失败一次换新成功", retro=False)
-    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.ensure_pr(iss, "3.1#1", pr="PR #101")
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 1, do_merge=False, ensure_pr=False)
 
     # Simulate conflict on 3.1#1 PR -> loop merge records merge:3.1#1:失败 (reason=冲突)
@@ -870,8 +870,8 @@ def scenario_r2_merge_1_retry_ok(h: Harness) -> None:
     assert "冲突" in b2["brief"] and "src/export.py 冲突" in b2["brief"], b2["brief"]
 
     # 3.1#2 carries over PR #101 (R5-R8), resolves conflict with new commit, and merges cleanly -> unit done -> 记收尾 完成!
-    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.set_pr_state(iss, "3.1#2", conflict=False, head="c1ea222233334444")
+    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 2, do_merge=True, ensure_pr=False)
     out_cl = h.next(iss)
     assert out_cl["actions"][0]["type"] == "记收尾" and out_cl["actions"][0]["result"] == "完成", out_cl
@@ -882,8 +882,8 @@ def scenario_r2_merge_1_retry_ok(h: Harness) -> None:
 def scenario_r2_merge_2_twice_ruling(h: Harness) -> None:
     """R2-Merge-2-twice-ruling 同一单元连续 2 次合并失败后不再开 attempt+1，改开裁决单元 裁决:merge:3.1#2:失败"""
     iss, b1 = _auto_open_31(h, "R2-Merge2-连续两次失败转裁决", retro=False)
-    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.ensure_pr(iss, "3.1#1", pr="PR #201")
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 1, do_merge=False, ensure_pr=False)
     h.set_pr_state(iss, "3.1#1", ci="fail", detail="单测超时")
     res_m1 = h.execute_action(h.next(iss)["actions"][0])
@@ -892,8 +892,8 @@ def scenario_r2_merge_2_twice_ruling(h: Harness) -> None:
     # 1st failure -> opens 3.1#2
     b2 = h.execute_action(h.next(iss)["actions"][0])
     assert b2["key"] == "brief:3.1#2"
-    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.ensure_pr(iss, "3.1#2", pr="PR #202")
+    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 2, do_merge=False, ensure_pr=False)
     h.set_pr_state(iss, "3.1#2", conflict=True, detail="基线再次冲突")
     res_m2 = h.execute_action(h.next(iss)["actions"][0])
@@ -913,8 +913,8 @@ def scenario_r2_merge_2_twice_ruling(h: Harness) -> None:
 def scenario_r2_merge_3_pr_altered(h: Harness) -> None:
     """R2-Merge-3-pr-altered PR 状态被改（如被关闭或改为 draft）导致合并被拒并记 merge(reason=PR 状态被改)"""
     iss, b1 = _auto_open_31(h, "R2-Merge3-PR状态被改拒合", retro=False)
-    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.ensure_pr(iss, "3.1#1", pr="PR #301")
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 1, do_merge=False, ensure_pr=False)
 
     # PR altered on platform (turned into draft / closed)
@@ -934,8 +934,8 @@ def scenario_r2_merge_3_pr_altered(h: Harness) -> None:
 def scenario_r2_merge_4(h: Harness) -> None:
     """R2-Merge-4 合进基线第 2 次失败转裁决：禁交放行；超出授权待您裁决严格 4 选项无放行；用户选返工开 attempt+1"""
     iss, b1 = _auto_open_31(h, "R2-Merge4-二次合入失败裁决禁放行", retro=False)
-    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.ensure_pr(iss, "3.1#1", pr="PR #401")
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 1, do_merge=False, ensure_pr=False)
     h.set_pr_state(iss, "3.1#1", conflict=True, detail="第 1 次合并冲突")
     res_m1 = h.execute_action(h.next(iss)["actions"][0])
@@ -943,8 +943,8 @@ def scenario_r2_merge_4(h: Harness) -> None:
 
     b2 = h.execute_action(h.next(iss)["actions"][0])
     assert b2["key"] == "brief:3.1#2"
-    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.ensure_pr(iss, "3.1#2", pr="PR #402")
+    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 2, do_merge=False, ensure_pr=False)
     h.set_pr_state(iss, "3.1#2", ci="fail", detail="第 2 次合并 CI 失败")
     res_m2 = h.execute_action(h.next(iss)["actions"][0])

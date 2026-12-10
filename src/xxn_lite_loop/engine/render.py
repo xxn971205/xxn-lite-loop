@@ -18,7 +18,11 @@ from ..paths import (
 )
 
 from .state import (
+    MERGE_RELEASE_NOTICE,
     FoldedIssue,
+    UnitAttempt,
+    _branch_reset_requested,
+    _expected_issue_base_branch,
     _latest_ruling_for_parent,
     default_workdir,
     is_merge_unit,
@@ -228,6 +232,8 @@ def render_brief_body(
     carried_over_pr: dict[str, Any] | None = None,
     loop_home: str | None = None,
     repo_dir: str | Path | None = None,
+    *,
+    unverified_stop: UnitAttempt | None = None,
 ) -> tuple[str, str, list[str]]:
     """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
     issue_title = folded.issue["title"]
@@ -258,6 +264,10 @@ def render_brief_body(
 
     if session == "裁决":
         policy = ruling_policy_for_unit(folded, unit_id)
+        parent = policy["parent"]
+        release_notice = (
+            MERGE_RELEASE_NOTICE if parent and is_merge_unit(parent[0]) and "放行" in policy["ask_options"] else ""
+        )
         allowed_str = "、".join(sorted(policy["allowed_outcomes"]))
         opts_str = " / ".join(policy["ask_options"])
         design_part = f"；设计版本 {design_info}" if folded.design else ""
@@ -265,7 +275,7 @@ def render_brief_body(
             [
                 f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
                 f"2. 要裁的事：refs={refs}{design_part}",
-                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。",
+                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。{release_notice}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --file 裁决.md`；"
@@ -371,14 +381,34 @@ def render_brief_body(
         ref_notes.append(f"群新承诺：{len(commitments)} 条")
     if branch:
         ref_notes.append(f"干活分支：{branch}")
+    if is_merge_unit(unit_id):
+        ref_notes.append(f"需求基线分支：{_expected_issue_base_branch(folded.issue)}")
     if carried_over_pr is not None:
         ref_notes.append(
             f"沿用原分支与原 PR 接着改，保留既有审查意见（PR={carried_over_pr.get('pr')} @ {str(carried_over_pr.get('head', ''))[:8]}）"
         )
+    if unverified_stop is not None:
+        delivery = (unverified_stop.receipt or {}).get("delivery_pr")
+        reset = _branch_reset_requested(folded, unit_id, unverified_stop)
+        if delivery and not reset:
+            ref_notes.append(
+                f"上一轮 PR {delivery['pr']} 仅供查阅，交回时的提交为 `{delivery['head']}`。"
+                f"需要接着改时，从该提交创建 `{branch}`"
+            )
+        else:
+            previous_pr = delivery or (folded.issue.get("prs") or {}).get(f"{unit_id}#{unverified_stop.attempt}") or {}
+            if previous_pr.get("pr") and not previous_pr.get("error"):
+                ref_notes.append(f"上一轮 PR {previous_pr['pr']} 仅供查阅")
+            reason = "已指定重做" if reset else "上一轮未锁定交回提交"
+            ref_notes.append(f"{reason}，请从需求基线创建 `{branch}`")
+        if reset:
+            ref_notes.append("请只推送到新分支")
+        else:
+            ref_notes.append("请只推送到新分支，并逐条处理旧 PR 的审查意见")
     ref_detail = ("；" + "；".join(ref_notes)) if ref_notes else ""
 
     boundary_extra = (
-        f"交付小阶段和修复会话不自己合基线：推完干活分支后用 `loop pr create --brief {fq_brief_key} --title <标题>` 创建或复用指向需求基线 `loop/*` 的 PR（禁止直调裸平台建 PR 命令）；完成判定只到 PR 可合（CI 过、评审无阻塞），合进基线由调度在确认后执行，算同一次 attempt。"
+        f"交付小阶段和修复会话先推送干活分支，再用 `loop pr create --brief {fq_brief_key} --title <标题>` 创建或复用指向需求基线 `loop/*` 的 PR（禁止直调裸平台建 PR 命令）。PR 可合（CI 过、评审无阻塞）后交回，由调度确认并合并交回时的提交，算同一次 attempt。"
         if is_merge_unit(unit_id)
         else ""
     )

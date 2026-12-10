@@ -9,6 +9,8 @@ from ..schema import is_fix_batch_unit, pr_token
 from ..forge import format_fq_key
 
 from .state import (
+    MERGE_RELEASE_NOTICE,
+    delivery_pr_problem,
     FoldedIssue,
     UNFIXED_PROBLEM_TRIGGER_RE,
     UnitAttempt,
@@ -639,6 +641,9 @@ def _evaluate_unit(
             policy = ruling_policy_for_unit(folded, ru_id)
             if ask_key not in folded.asks:
                 rec_choice = r_rec.get("recommendation") if r_rec.get("recommendation") in policy["ask_options"] else policy["ask_options"][0]
+                summary = r_rec["instructions"]
+                if is_merge_unit(unit_id) and "放行" in policy["ask_options"]:
+                    summary = f"{summary}\n\n{MERGE_RELEASE_NOTICE}"
                 actions.append(
                     _ask_action(
                         folded,
@@ -649,7 +654,7 @@ def _evaluate_unit(
                         options=policy["ask_options"],
                         recommendation=rec_choice,
                         refs=[r_rec["key"]],
-                        summary=r_rec["instructions"],
+                        summary=summary,
                     )
                 )
                 return actions, waiting
@@ -752,18 +757,19 @@ def _evaluate_unit(
         and not (unit_id == "4" and (att.receipt.get("result") == "有问题" or bool(folded.pending_problems())))
     )
 
+    ua_key = f"{unit_id}#{att.attempt}"
+    pr_info = (folded.issue.get("prs") or {}).get(ua_key)
+    pr_problem = delivery_pr_problem(att, pr_info) if is_merge_unit(unit_id) else None
+
     if need_unit_nodes or (att.receipt is not None and not att.late_delivery and att.receipt["status"] == "待确认"):
         b9_actions: list[dict[str, Any]] = []
         basis_ref = basis[1] if basis is not None else (att.receipt["key"] if att.receipt else (att.brief["key"] if att.brief else ""))
-        ua_key = f"{unit_id}#{att.attempt}"
         if need_unit_nodes:
             for node in unit_confirm_nodes(eff_plan, unit_id):
                 if node == "合并进基线":
                     if _valid_merge_confirm_for_attempt(folded, unit_id, att, eff_plan) is not None:
                         continue
-                    pr_info = (folded.issue.get("prs") or {}).get(ua_key)
-                    if not (isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head")):
-                        # 5.2 B9 (rev 1134 R4): 平台上查不到这次 attempt 的 PR 时，不问合并进基线确认，直接交 B10 按“找不到 PR”合并失败处理
+                    if pr_problem or not (isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head")):
                         continue
                     pr_id = str(pr_info["pr"])
                     head_full = str(pr_info["head"])
@@ -858,6 +864,7 @@ def _evaluate_unit(
             if a["key"] not in folded.confirms_by_ask
             and not folded.is_ask_voided_by_redo(a)
             and not folded.is_merge_ask_superseded(a["key"])
+            and not (pr_problem and a.get("topic") == "合并进基线")
         ]
         if unanswered_unit_asks:
             for a in unanswered_unit_asks:
@@ -883,9 +890,7 @@ def _evaluate_unit(
     # B10: 交付小阶段或修复单元：有完成依据，确认节点都过了，PR 还没合进基线；
     # 或平台上查不到这次 attempt 的 PR（rev 1134 B9：跳过合并确认直接按 B10 记“找不到 PR”失败）；
     # 或确认后新增阻塞评审（R4-N5 / 5.10 ④：由 loop merge 记“评审仍有阻塞”）。
-    ua_key_b10 = f"{unit_id}#{att.attempt}"
-    pr_info_b10 = (folded.issue.get("prs") or {}).get(ua_key_b10)
-    pr_missing_b10 = not (isinstance(pr_info_b10, dict) and pr_info_b10.get("pr") and pr_info_b10.get("head"))
+    pr_missing = not (isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head"))
     post_confirm_blocking_merge = (
         is_merge_unit(unit_id)
         and basis is None
@@ -899,7 +904,7 @@ def _evaluate_unit(
     if (
         is_merge_unit(unit_id)
         and (
-            (basis is not None and (_all_confirm_nodes_approved(folded, unit_id, att, eff_plan) or pr_missing_b10))
+            (basis is not None and (pr_problem or pr_missing or _all_confirm_nodes_approved(folded, unit_id, att, eff_plan)))
             or post_confirm_blocking_merge
         )
         and _merged_pr_order(folded, unit_id, att) is None
@@ -918,7 +923,10 @@ def _evaluate_unit(
             )
             return actions, waiting
         b_ref = basis[1] if basis is not None else (att.receipt["key"] if att.receipt else f"brief:{unit_id}#{att.attempt}")
-        actions.append(_merge_action(folded, unit_id, att.attempt, refs=[b_ref]))
+        action = _merge_action(folded, unit_id, att.attempt, refs=[b_ref])
+        if pr_problem:
+            action["then"] = f"记合并失败并安排新一轮交回：{pr_problem}"
+        actions.append(action)
         return actions, waiting
 
     # B15: 在跑 -> 等会话（或 R5-H3 宿主缺失/退出 -> 等巡检）

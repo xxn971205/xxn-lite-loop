@@ -85,6 +85,7 @@ def _seed_merge_ready_issue(
     base_branch: str | None = None,
     pr_kwargs: dict[str, Any] | None = None,
     with_confirm_at: str = "2026-01-01T00:05:00Z",
+    bound_delivery: bool = True,
 ) -> tuple[str, str, str, str]:
     """Create a merge-ready 3.1#1 issue with valid write-log entries and merge confirmation."""
     wl = JsonlWriteLogStore(home / "write-log.jsonl")
@@ -142,6 +143,7 @@ def _seed_merge_ready_issue(
         {
             "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
             "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            **({"delivery_pr": {"pr": pr_id, "head": head}} if bound_delivery else {}),
         },
         "交付完成",
         created_at="2026-01-01T00:04:00Z",
@@ -315,6 +317,15 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
             os.chdir(prev_cwd)
         payload = json.loads(out_buf.getvalue()) if out_buf.getvalue().strip() else {}
         return rc, payload, err_buf.getvalue()
+
+    def test_legacy_receipt_without_delivery_binding_requires_new_attempt(self) -> None:
+        issue_ref, _, _, action_key = _seed_merge_ready_issue(self.forge, self.home, bound_delivery=False)
+        rc, result, error = self._run_merge(action_key)
+        self.assertEqual(rc, 0, error)
+        self.assertFalse(result["merged"], result)
+        self.assertEqual(result["reason"], "PR 状态被改", result)
+        self.forge.reload()
+        self.assertFalse(self.forge.is_pr_merged(issue_ref, "3.1#1"))
 
     def test_cmd_merge_rejects_main_base_branch_precheck_and_race_override(self) -> None:
         # 1) Precheck rejects PR targeting main

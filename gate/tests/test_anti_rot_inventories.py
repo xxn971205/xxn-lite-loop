@@ -782,7 +782,6 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
         "design-missing": "design_missing",
         "placeholder-3": "placeholder_3",
         "plan-incomplete": "plan_incomplete",
-        "host-unavailable": "host_unavailable",
     }
 
     PREFIX_TO_DEDICATED_BLOCKER_KIND: dict[str, str] = {
@@ -813,7 +812,7 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
     def test_all_emitted_action_prefixes_covered_by_action_recheck(self) -> None:
         emitted, unresolved = _extract_emitted_action_prefixes()
         self.assertEqual(unresolved, [], f"unresolvable dynamic action key(s) found: {unresolved}")
-        self.assertGreaterEqual(len(emitted), 23, "action prefix extraction unexpectedly shrank")
+        self.assertGreaterEqual(len(emitted), 22, "action prefix extraction unexpectedly shrank")
 
         key_mapped: set[str] = set()
         for pref in sorted(emitted):
@@ -858,7 +857,7 @@ class TestEngineActionPrefixInventory(unittest.TestCase):
 
         expected_fn = _find_func(recheck_tree, "_expected_record_key_for_action")
         recheck_literals = _extract_compared_str_literals(expected_fn, var_names={"prefix"})
-        stale = (recheck_literals | special_in_code) - emitted
+        stale = (recheck_literals | special_in_code) - emitted - {"host-unavailable"}
         self.assertEqual(
             stale,
             set(),
@@ -1264,8 +1263,9 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
 
     def test_forge_protocol_methods_and_attributes_parity(self) -> None:
         proto_methods = self._protocol_methods(forge.Forge)
-        self.assertGreaterEqual(len(proto_methods), 16, "Forge Protocol method inventory unexpectedly shrank")
+        self.assertGreaterEqual(len(proto_methods), 17, "Forge Protocol method inventory unexpectedly shrank")
         self.assertIn("create_pr", proto_methods)
+        self.assertIn("ensure_baseline_branch", proto_methods)
         proto_attrs = sorted(name for name in forge.Forge.__annotations__ if not name.startswith("_"))
         self.assertEqual(proto_attrs, ["self_hydrated_prs"])
 

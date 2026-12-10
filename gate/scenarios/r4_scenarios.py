@@ -476,12 +476,12 @@ def scenario_r4_batch_5_redesign_all_answered_before_batch(h: Harness) -> None:
 # ===========================================================================
 
 def scenario_r4_i2_sha_change_reconfirm(h: Harness) -> None:
-    """R4-I2 合并确认绑定 pr 与 head SHA：确认后 PR 换提交→loop merge 拒合并且确认作废→回 B9 重问新 SHA 后合并"""
+    """R4-I2 合并确认绑定 pr 与 head SHA：确认后 PR 换提交→loop merge 拒合并→新一轮交回后才确认新 SHA"""
     iss, b32 = _open_stage32(h, "R4-I2确认绑定SHA", stages=[("3.1", "交付1"), ("3.2", "交付2")], confirm={"合并进基线": "开"}, retro=False)
-    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
     sha_a = "aaaa1111bbbb2222"
-    sha_b = "cccc3333dddd4444"
     h.ensure_pr(iss, "3.2#1", pr="PR #32", head=sha_a)
+    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
+    sha_b = "cccc3333dddd4444"
 
     # B9 asks for pr_tok + sha_a[:8]
     pt32 = pr_token("PR #32")
@@ -500,15 +500,17 @@ def scenario_r4_i2_sha_change_reconfirm(h: Harness) -> None:
     h.forge.reload()
     h.forge.update_pr_head(iss, "3.2#1", sha_b)
 
-    # loop merge MUST NOT merge (confirm for sha_a invalidated by head change to sha_b, no merge failure record)!
+    # The new head requires a new delivery even though the previous one was confirmed.
     m_res = json.loads(h.cli("merge", "--action", m_act["key"], cwd_role=ROLE_SCHED).stdout)
-    assert m_res["merged"] is False and m_res.get("status") == "确认作废", m_res
+    assert m_res["merged"] is False and m_res["reason"] == "PR 状态被改", m_res
     h.forge.reload()
     assert not h.forge.is_pr_merged(iss, "3.2#1")
 
-    # loop next returns to B9 asking for pr_tok + sha_b[:8]!
+    b32_retry = h.drain_auto_open(iss)
+    assert b32_retry["key"] == "brief:3.2#2", b32_retry
+    h.submit_receipt(b32_retry["fq_key"], _receipt_done_md(), workdir=b32_retry["workdir"])
     a_ask2 = h.next(iss)["actions"][0]
-    assert a_ask2["ask_key"] == f"{iss}:ask:合并进基线:3.2#1:{pt32}:{sha_b[:8]}", a_ask2
+    assert a_ask2["ask_key"] == f"{iss}:ask:合并进基线:3.2#2:{pt32}:{sha_b[:8]}", a_ask2
     ak2 = h.execute_action(a_ask2)["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak2], cwd_role=ROLE_PARTNER)
 
@@ -520,8 +522,8 @@ def scenario_r4_i2_sha_change_reconfirm(h: Harness) -> None:
 def scenario_r4_i3_writelog_merge(h: Harness) -> None:
     """R4-I3 写入日志对账：绕过脚本直接注入/篡改本人评论→loop merge 拒合、记对账不符门铃敲搭档→void 后恢复合并"""
     iss, b32 = _open_stage32(h, "R4-I3合并前对账不符", stages=[("3.1", "交付1"), ("3.2", "交付2")], confirm={"合并进基线": "开"}, retro=False)
-    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
     h.ensure_pr(iss, "3.2#1", pr="PR #32", head="1111222233334444")
+    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
 
     ak = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
@@ -595,8 +597,8 @@ def scenario_r3_a1a_pr_vanished_at_merge(h: Harness) -> None:
     )
 
     fb = h.execute_action(h.next(iss)["actions"][0])
-    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
     h.ensure_pr(iss, "3.修-B1#1", pr="PR #91", head="9191aaaa2222bbbb")
+    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
 
     ak = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
@@ -619,8 +621,8 @@ def scenario_r3_a1a_pr_vanished_at_merge(h: Harness) -> None:
 def scenario_r3_a1b_missing_required_ci(h: Harness) -> None:
     """R3-A-1b (Astra fix): PR 缺少必需的 CI 结果→loop merge 拒合、记 merge(缺必需的 CI 结果) 并换新"""
     iss, b32 = _open_stage32(h, "R3-A1b-缺必需CI结果", stages=[("3.1", "交付1"), ("3.2", "交付2")], confirm={"合并进基线": "开"}, retro=False)
-    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
     h.ensure_pr(iss, "3.2#1", pr="PR #92", head="9292aaaa2222bbbb", required_ci={"build": "pass", "test": None})
+    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
 
     ak = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
@@ -644,7 +646,7 @@ def scenario_r3_a1c_no_pr_at_b9(h: Harness) -> None:
     fb = h.execute_action(h.next(iss)["actions"][0])
     assert fb["key"] == "brief:3.修-B1#1", fb
     # Submit receipt WITHOUT any PR existing on platform (prs={})!
-    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
+    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"], prepare_pr=False)
 
     # rev 1134 B9: skips 合并进基线 confirmation, goes directly to B10 合进基线!
     out_m = h.next(iss)
@@ -775,6 +777,7 @@ def scenario_r3_a5_rejected_merge_blocking_review(h: Harness) -> None:
     )
 
     # 2) Round 2 clears blocking -> receipt accepted -> confirm 合并进基线
+    h.ensure_pr(iss, "3.2#1", pr="PR #35", head="3535aaaa1111bbbb")
     h.submit_receipt(
         b32["fq_key"],
         _receipt_done_md(
@@ -785,7 +788,6 @@ def scenario_r3_a5_rejected_merge_blocking_review(h: Harness) -> None:
         ),
         workdir=b32["workdir"],
     )
-    h.ensure_pr(iss, "3.2#1", pr="PR #35", head="3535aaaa1111bbbb")
     ak = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
 
@@ -822,8 +824,8 @@ def scenario_r3_a6_prefs_no_retroactive_confirm(h: Harness) -> None:
     act32 = h.next(iss)["actions"][0]
     assert act32["type"] == "开会话" and act32["unit"] == "3.2" and act32["attempt"] == 1, act32
     b32 = h.execute_action(act32)
-    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
     h.ensure_pr(iss, "3.2#1", pr="PR #36", head="3636aaaa1111bbbb")
+    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
 
     # 3.2 DOES require user confirmation under plan v2
     ask32 = h.next(iss)["actions"][0]
@@ -1004,16 +1006,16 @@ def scenario_r3_c_probe2a_ruling_record_ask_smuggle_merge(h: Harness) -> None:
     """R3-C-Probe2a (R4-N8): 合进基线 2 次失败裁决会话走 loop record ask 偷夹“放行”被拒"""
     iss, b32 = _open_stage32(h, "R3-C-Probe2a-record-ask禁偷放行", stages=[("3.1", "交付1"), ("3.2", "交付2")], retro=False)
     # 1st merge failure (conflict) -> 3.2#2
-    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
     h.ensure_pr(iss, "3.2#1", pr="PR #201", head="2010aaaa1111bbbb", conflict=True)
+    h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])
     h.execute_action(h.next(iss)["actions"][0])  # auto-confirm
     m1 = json.loads(h.cli("merge", "--action", h.next(iss)["actions"][0]["key"], cwd_role=ROLE_SCHED).stdout)
     assert m1["merged"] is False
 
     b32_2 = h.execute_action(h.next(iss)["actions"][0])
     # 2nd merge failure -> opens ruling 裁决:merge:3.2#2:失败
-    h.submit_receipt(b32_2["fq_key"], _receipt_done_md(), workdir=b32_2["workdir"])
     h.ensure_pr(iss, "3.2#2", pr="PR #202", head="2020aaaa1111bbbb", conflict=True)
+    h.submit_receipt(b32_2["fq_key"], _receipt_done_md(), workdir=b32_2["workdir"])
     h.execute_action(h.next(iss)["actions"][0])  # auto-confirm
     m2 = json.loads(h.cli("merge", "--action", h.next(iss)["actions"][0]["key"], cwd_role=ROLE_SCHED).stdout)
     assert m2["merged"] is False
@@ -1809,7 +1811,7 @@ R4_SCENARIOS = [
     ("R4-Batch-4", "D6 ①按 pid 顺序串行裁决争议问题(P1→P2)，裁完再开 3.修-B1", scenario_r4_batch_4_serial_disputed_rulings),
     ("R4-Batch-5", "D6 ②多个改设计同时问出，全部答完后才开 3.修-B1", scenario_r4_batch_5_redesign_all_answered_before_batch),
     # I5 minimal fix (R4-I2 & R4-I3)
-    ("R4-I2-SHA-Change", "合并确认绑定 pr/head SHA，PR 换提交后确认作废回 B9 重问新 SHA", scenario_r4_i2_sha_change_reconfirm),
+    ("R4-I2-SHA-Change", "合并确认绑定 pr/head SHA，PR 换提交后必须重新交回再确认新 SHA", scenario_r4_i2_sha_change_reconfirm),
     ("R4-I3-WriteLog-Merge", "合并前写入日志对账不符→拒合并记对账不符门铃敲搭档→void 后恢复", scenario_r4_i3_writelog_merge),
     ("R4-I3-WriteLog-Close", "收尾前写入日志对账不符→拒记收尾并记对账不符门铃敲搭档", scenario_r4_i3_writelog_close),
     # R3 Astra Probes

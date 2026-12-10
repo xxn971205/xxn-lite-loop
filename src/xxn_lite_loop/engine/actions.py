@@ -24,7 +24,6 @@ from .state import (
     session_title,
     stage_to_label,
 )
-from .lifecycle import _resolve_host_snapshot
 from .policies import (
     _host_running_briefs_for_issue,
     _session_waiting_item,

@@ -13,7 +13,7 @@ from .forge import (
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
     extract_pr_repo, format_fq_key, format_issue_ref, issue_assignees,
     issue_visible_to_owner, now_iso, parse_fq_key, parse_issue_ref, pr_identity,
-    validate_create_pr_args,
+    validate_baseline_branch, validate_create_pr_args,
 )
 from .forge_http import is_loop_label
 
@@ -505,6 +505,18 @@ class FakeForge:
         num = max(cur, existing_max + 1, 1)
         repo_obj["next_pr_number"] = num + 1
         return num
+
+    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+        validate_baseline_branch(branch)
+        self._raise_if_fault("ensure_baseline_branch", target=f"{repo}:{branch}")
+        project = self._ensure_repo(repo)
+        heads = project.setdefault("branch_heads", {})
+        if branch in heads:
+            return False
+        default = project.get("default_branch", "main")
+        heads[branch] = heads.get(default) or hashlib.sha1(f"{repo}:{default}".encode("utf-8")).hexdigest()
+        self.save()
+        return True
 
     def create_pr(
         self,

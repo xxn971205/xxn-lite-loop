@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +19,10 @@ from .engine import (
     is_merge_unit, render_brief_body,
 )
 from .forge import ForgeError
-from .paths import is_cwd_within_brief_workdir
+from .paths import is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
-    resolve_carry_over_pr,
+    resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
 )
 from .receipt_intent import ReceiptIntentStore
 from .reconcile import commit_pending_duplicates, reconcile_issue
@@ -38,6 +39,17 @@ __all__ = [
     "cmd_brief", "cmd_close",
     "cmd_forbidden_session_cmd", "cmd_ruling", "cmd_stop",
 ]
+
+
+def _brief_retry_command(args: argparse.Namespace) -> str:
+    command = ["loop", "brief"]
+    if args.action:
+        return shlex.join([*command, "--action", args.action])
+    for name in ("issue", "stage", "attempt", "session", "key", "refs", "title", "workdir"):
+        value = getattr(args, name, None)
+        if value is not None:
+            command.extend([f"--{name}", str(value)])
+    return shlex.join(command)
 
 
 def cmd_brief(
@@ -57,9 +69,6 @@ def cmd_brief(
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
-    from .host_sessions import require_full_scheduling_host_store
-
-    require_full_scheduling_host_store(hstore, command="brief")
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
@@ -119,6 +128,14 @@ def cmd_brief(
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         repos = (folded.intake or {}).get("repos")
+        if workdir and not args.action:
+            work_ctx = parse_loop_workdir(workdir, allow_tilde_logical=True)
+            if work_ctx is None or not workdir_matches_attempt(
+                work_ctx, unit_id, attempt, issue_ref=folded.ref, repos=repos or [issue["repo"]],
+            ):
+                raise ValidationError(
+                    f"--workdir 的工作目录单元/尝试、需求或参与仓与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
+                )
         if not workdir:
             workdir = default_workdir(issue, unit_id, attempt, repos=repos)
         batch_problems = _batch_problems_for_unit(folded, unit_id, problems_override) if is_fix_batch_unit(unit_id) else None
@@ -126,6 +143,8 @@ def cmd_brief(
         # R5-R5 & R5-R8: Branch lineage & open PR carry-over
         lineage_round, should_carry_over, prev_att_num = compute_branch_lineage(folded, unit_id, attempt)
         branch = branch_override or default_work_branch(issue, unit_id, lineage_round)
+        previous = (folded.unit_attempts.get(unit_id) or {}).get(prev_att_num)
+        unverified_stop = previous if previous is not None and previous.stop_unverified else None
         carried_over_pr, target_repo, prev_branch = (
             resolve_carry_over_pr(forge, issue, issue_ref, folded, unit_id, prev_att_num, branch)
             if (is_merge_unit(unit_id) and should_carry_over and prev_att_num is not None)
@@ -142,15 +161,25 @@ def cmd_brief(
             problems=batch_problems,
             branch=branch,
             carried_over_pr=carried_over_pr,
+            unverified_stop=unverified_stop,
         )
         if title_override:
             title = title_override
 
+        baseline = ""
+        baseline_repos: list[str] = []
+        if is_merge_unit(unit_id) and key not in folded.by_key:
+            baseline = resolve_expected_base_branch(issue)
+            planned_repo = resolve_target_repo(folded, unit_id, None)
+            baseline_repos = list(dict.fromkeys([*(repos or [issue["repo"]]), planned_repo]))
+            if hasattr(forge, "assert_configured_write_repo"):
+                for repo in baseline_repos:
+                    forge.assert_configured_write_repo(repo, "ensure_baseline_branch", case_insensitive=ctx.is_windows)
+
         if is_merge_unit(unit_id):
             from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore, extract_trusted_remote_anchors
-            from .engine import default_baseline_branch
 
-            bl_branch = default_baseline_branch(issue)
+            bl_branch = resolve_expected_base_branch(issue)
             a_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
             remote_anchors = extract_trusted_remote_anchors(issue, folded)
             cfg_anchors = config.get("baseline_anchors") if isinstance(config.get("baseline_anchors"), dict) else {}
@@ -179,7 +208,38 @@ def cmd_brief(
             fields["branch"] = branch
         if batch_problems is not None:
             fields["problems"] = batch_problems
-        res = record_entry(forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd, write_log=wl_store)
+        if baseline_repos:
+            record_entry(
+                forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,
+                write_log=wl_store, pre_folded=(issue, folded), dry_run=True,
+            )
+
+        created_repos: list[str] = []
+        current_repo = ""
+        try:
+            for current_repo in baseline_repos:
+                if forge.ensure_baseline_branch(current_repo, baseline):
+                    created_repos.append(current_repo)
+            res = record_entry(forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd, write_log=wl_store)
+        except (ForgeError, CommitStageError, OSError, ValidationError, ValueError) as exc:
+            unknown = isinstance(exc, ForgeError) and exc.code == "branch_create_unknown"
+            if not created_repos and not unknown:
+                raise
+            recovery = f"核对基线分支后重跑 `{_brief_retry_command(args)}`"
+            details = {"baseline_branch": baseline, "created_repos": created_repos}
+            if unknown:
+                details["unconfirmed_repo"] = current_repo
+            landed_ids = None
+            if isinstance(exc, CommitStageError):
+                details.update(exc.details)
+                landed_ids = exc.landed_comment_ids
+                if exc.recovery:
+                    recovery = f"{exc.recovery}。随后{recovery}"
+            raise CommitStageError(
+                f"阶段 B 准备需求基线或写入简报时中断：{exc}",
+                exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_ids,
+                recovery=recovery, details=details, cause=exc,
+            ) from exc
         closed_obsolete_prs: list[dict[str, Any]] = []
         obsolete_pr_close_warnings: list[dict[str, Any]] = []
         if not res["dedup"]:
@@ -221,6 +281,9 @@ def cmd_brief(
                         reason=f"新血统 {unit_id}#{attempt}（分支 {branch}）已开启，关闭废弃旧 PR",
                     )
                 emit_obsolete_pr_warnings(obsolete_pr_close_warnings, label="关闭废弃旧 PR 告警")
+        if unverified_stop is not None and closed_obsolete_prs:
+            closed_refs = "、".join(pr["pr"] for pr in closed_obsolete_prs)
+            brief_body += f"\n\n已关闭旧 PR {closed_refs}。"
         out_new: dict[str, Any] = {
             "status": res["status"],
             "url": res["url"],
@@ -402,7 +465,6 @@ def cmd_close(
                     host_store=hstore,
                     check_body=True,
                     check_host=is_mark_ended,
-                    fail_on_host_unavailable=is_mark_ended,
                     check_baseline=True,
                     check_worktrees=True,
                     require_all_worktrees_cleaned=is_mark_ended,
@@ -457,11 +519,11 @@ def cmd_close(
             refs = []
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
-        # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & trusted H6) BEFORE any reconciliation bell
+        # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & available H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
         if result_val == "完成":
             host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
-            d1_errs = check_d1_completion_conditions(folded, host_snapshot, require_host_snapshot=True)
+            d1_errs = check_d1_completion_conditions(folded, host_snapshot)
             if d1_errs:
                 raise ValidationError(
                     "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
@@ -566,9 +628,6 @@ def cmd_stop(
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
-    from .host_sessions import require_full_scheduling_host_store
-
-    require_full_scheduling_host_store(hstore, command="brief")
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
@@ -601,11 +660,11 @@ def cmd_stop(
         if local_brief_key not in refs:
             refs = [local_brief_key] + refs
 
-        # H9 结束会话 -> 重读并按 H6 查宿主会话状态确认已不在运行
-        terminated = hstore.terminate_session(fq_brief)
+        hstore.terminate_session(fq_brief)
         hstore.refresh()
         host_snap = hstore.query_sessions()
-        if not terminated or not host_snap.trusted or hstore.is_session_running_on_host(fq_brief):
+        session = host_snap.sessions.get(fq_brief) if host_snap.trusted else None
+        if session is not None and session.get("state") == "running":
             for_tag = f"stop-fail:{issue_ref}:{unit_id}#{attempt}"
             bell_fields = {
                 "key": f"bell:{for_tag}",
@@ -615,11 +674,7 @@ def cmd_stop(
                 "to": "搭档",
                 "for": for_tag,
             }
-            fail_msg = (
-                f"宿主不可用，无法确认结束会话 {fq_brief}（{host_snap.error or 'H6 不可用'}），请搭档排查处理后作废本门铃"
-                if not host_snap.trusted
-                else f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃"
-            )
+            fail_msg = f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃"
             res = record_entry(
                 forge,
                 config,
@@ -642,6 +697,11 @@ def cmd_stop(
             print(json.dumps(out_fail, ensure_ascii=False))
             return 0
 
+        stopped_body = (
+            f"调度已结束会话 {fq_brief} 并查宿主状态确认已不在运行：{reason}"
+            if host_snap.trusted
+            else f"调度已撤销会话 {fq_brief} 的写权限（宿主状态未查）：{reason}"
+        )
         stopped_fields = {
             "key": f"stopped:{local_brief_key}",
             "stage": unit_id,
@@ -650,13 +710,15 @@ def cmd_stop(
             "reason": reason,
             "refs": refs,
         }
+        if not host_snap.trusted:
+            stopped_fields["host_verified"] = False
         res = record_entry(
             forge,
             config,
             issue_ref,
             "stopped",
             stopped_fields,
-            f"调度已结束会话 {fq_brief} 并查宿主状态确认已不在运行：{reason}",
+            stopped_body,
             cwd=cwd,
             allow_stop_cmd=True,
             write_log=wl_store,

@@ -135,7 +135,7 @@ class TestOpusNote7ModelForRole(unittest.TestCase):
 
 
 class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
-    def test_check_d1_and_evaluate_mainline_enforce_trusted_h6_and_mainline_only(self) -> None:
+    def test_check_d1_uses_available_snapshot_for_mainline_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             forge = FakeForge(Path(td) / "forge.json", default_author="alice")
             ref = _seed_completed_issue(forge, stopped=True, with_follow=True)
@@ -149,12 +149,9 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             )
             self.assertEqual(check_d1_completion_conditions(folded, follow_only), [])
 
-            # Untrusted snapshot or None -> rejected when require_host_snapshot=True, bypassed only when False
             untrusted = HostSessionSnapshot(trusted=False, sessions={}, error="H6 down")
-            errs_untrusted = check_d1_completion_conditions(folded, untrusted, require_host_snapshot=True)
-            self.assertTrue(any("H6" in e for e in errs_untrusted), errs_untrusted)
-            self.assertTrue(any("H6" in e for e in check_d1_completion_conditions(folded, None)), "None must fail H6")
-            self.assertEqual(check_d1_completion_conditions(folded, None, require_host_snapshot=False), [])
+            self.assertEqual(check_d1_completion_conditions(folded, untrusted), [])
+            self.assertEqual(check_d1_completion_conditions(folded, None), [])
 
             # Mainline session still running on host -> rejected
             mainline_running = HostSessionSnapshot(
@@ -164,36 +161,14 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             errs_running = check_d1_completion_conditions(folded, mainline_running)
             self.assertTrue(any("主线会话" in e for e in errs_running), errs_running)
 
-            # evaluate_issue with H6 unavailable -> emits host-unavailable bell first, then waiting(on=搭档), never 记收尾
             cfg = {"owner": "alice", "repos": ["team/api"]}
-            acts1, wait1 = evaluate_issue(folded, cfg, host_sessions=None)
-            self.assertEqual(len(acts1), 1, acts1)
-            self.assertEqual(acts1[0]["type"], "记门铃并敲门铃")
-            self.assertEqual(acts1[0]["for"], f"host-unavailable:{ref}:d1")
+            acts, _ = evaluate_issue(folded, cfg, host_sessions=None)
+            self.assertEqual([(a["type"], a.get("result")) for a in acts], [("记收尾", "完成")])
 
-            # Record that bell -> subsequent evaluate_issue waits on 搭档 without emitting duplicate bell or 记收尾
-            bell_rec = {
-                "v": 1, "kind": "bell", "key": f"bell:host-unavailable:{ref}:d1", "by": "调度",
-                "stage": "", "refs": [], "to": "搭档", "for": f"host-unavailable:{ref}:d1",
-                "at": "2026-12-06T00:00:10Z",
-            }
-            forge.add_comment(ref, render_record_comment("d1-unit", bell_rec, "bell"), author="alice")
-            folded_with_bell = fold_issue(forge.get_issue(ref), "alice")
-            acts2, wait2 = evaluate_issue(folded_with_bell, cfg, host_sessions=None)
-            self.assertEqual(acts2, [], acts2)
-            self.assertTrue(
-                any(w.get("on") == "搭档" and f"bell:host-unavailable:{ref}:d1" in str(w.get("ref", "")) for w in wait2),
-                wait2,
+            bad_snap = HostSessionSnapshot(
+                trusted=True, sessions=None  # type: ignore[arg-type]
             )
-
-            # Once H6 recovers (even with follow still running), evaluate_issue emits 记收尾(完成)
-            acts3, _ = evaluate_issue(folded_with_bell, cfg, host_sessions={f"{ref}:brief:跟进#1": {"state": "running"}})
-            self.assertTrue(any(a.get("type") == "记收尾" and a.get("result") == "完成" for a in acts3), acts3)
-
-            # R1 Note 2: malformed HostSessionSnapshot(trusted=True, sessions=None) must be treated as untrusted
-            bad_snap = HostSessionSnapshot(trusted=True, sessions=None)  # type: ignore[arg-type]
-            errs_bad = check_d1_completion_conditions(folded, bad_snap, require_host_snapshot=True)
-            self.assertTrue(any("H6" in e for e in errs_bad), errs_bad)
+            self.assertEqual(check_d1_completion_conditions(folded, bad_snap), [])
 
     def test_check_d1_rejects_git_unstopped_mainline_even_when_host_empty(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -203,7 +178,7 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             errs = check_d1_completion_conditions(folded, HostSessionSnapshot(trusted=True, sessions={}))
             self.assertTrue(any("stopped" in e and "3.1#1" in e for e in errs), errs)
 
-    def test_r1_regressions_h6_bell_replay_log_mismatch_zero_write_and_post_close_pre_void(self) -> None:
+    def test_trusted_running_host_blocks_close_before_log_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             loop_home = root / "loop-home"
@@ -236,17 +211,16 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
 
             forge = FakeForge(store_path, default_author="alice")
             ref = _seed_completed_issue(forge, stopped=True, with_follow=False)
-            # Intentionally do NOT populate write-log.jsonl so local write-log has mismatches simultaneously with H6 down!
-            forge.data["sessions"] = None
-            forge.save()
+            # Leave the write log empty and simulate a stopped session still running on the host.
+            forge.set_session(f"{ref}:brief:3.1#1", state="running")
 
             pre_comments = len(forge.get_issue(ref)["comments"])
             wl_file = loop_home / "write-log.jsonl"
             pre_wl = wl_file.read_text(encoding="utf-8") if wl_file.exists() else ""
 
-            # R1 Blocker 2: Scheduler `loop close --result 完成` when BOTH H6 down & write-log missing -> rc=1, ZERO writes!
+            # Host contradiction takes precedence over writing a reconciliation bell.
             res_sched_close = _cli(
-                "close", "--issue", ref, "--result", "完成", "--reason", "H6失联且缺日志", cwd=sched_dir
+                "close", "--issue", ref, "--result", "完成", "--reason", "宿主仍在运行且缺日志", cwd=sched_dir
             )
             self.assertEqual(res_sched_close.returncode, 1, res_sched_close.stdout + res_sched_close.stderr)
             forge.reload()
@@ -261,21 +235,6 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             self.assertEqual(res_rec_close.returncode, 1, res_rec_close.stdout + res_rec_close.stderr)
             forge.reload()
             self.assertEqual(len(forge.get_issue(ref)["comments"]), pre_comments)
-
-            # R1 Blocker 1: `host-unavailable` bell replay returns 已存在 (NOT 已失效)
-            res_next = _cli("next", "--issue", ref, cwd=sched_dir)
-            self.assertEqual(res_next.returncode, 0, res_next.stderr)
-            next_data = json.loads(res_next.stdout)
-            bell_act = next_data["actions"][0]
-            self.assertEqual(bell_act["type"], "记门铃并敲门铃")
-            self.assertEqual(bell_act["for"], f"host-unavailable:{ref}:d1")
-
-            res_b1 = _cli("record", "bell", "--action", bell_act["key"], cwd=sched_dir)
-            self.assertEqual(res_b1.returncode, 0, res_b1.stderr)
-            self.assertIn("\t新记", res_b1.stdout)
-            res_b2 = _cli("record", "bell", "--action", bell_act["key"], cwd=sched_dir)
-            self.assertEqual(res_b2.returncode, 0, res_b2.stderr)
-            self.assertIn("\t已存在", res_b2.stdout)
 
             # Post-close void of a pre-close completion receipt does not break engine lifecycle progression
             # (PR 3C will upgrade indep_checker `_d1(state, until)` historical slicing and switch V3-B2 to this exact check)
@@ -323,7 +282,7 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             self.assertEqual(res_replay_close.returncode, 0, res_replay_close.stdout + res_replay_close.stderr)
             self.assertIn("\t已存在", res_replay_close.stdout)
 
-    def test_r2_legacy_two_segment_host_unavailable_bell_does_not_duplicate(self) -> None:
+    def test_legacy_host_unavailable_bell_does_not_block_completion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             forge = FakeForge(Path(td) / "forge.json", default_author="alice")
             ref = _seed_completed_issue(forge, stopped=True, with_follow=False)
@@ -334,12 +293,9 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             }
             forge.add_comment(ref, render_record_comment("d1-unit", legacy_bell, "bell"), author="alice")
             folded = fold_issue(forge.get_issue(ref), "alice")
-            acts, wait = evaluate_issue(folded, {"owner": "alice", "repos": ["team/api"]}, host_sessions=None)
-            self.assertEqual(acts, [], acts)
-            self.assertTrue(
-                any(w.get("on") == "搭档" and f"bell:host-unavailable:{ref}" in str(w.get("ref", "")) for w in wait),
-                wait,
-            )
+            acts, _ = evaluate_issue(folded, {"owner": "alice", "repos": ["team/api"]}, host_sessions=None)
+            self.assertEqual([(a["type"], a.get("result")) for a in acts], [("记收尾", "完成")])
+
 
 
 class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):

@@ -532,7 +532,7 @@ class TestForgeContract(unittest.TestCase):
         self.assertEqual(len(persisted), 1)
         self.assertEqual(persisted[0]["body"], f"Loop: {self.issue_ref}")
 
-    def test_r1_regressions_alias_consistency_legacy_archive_merged_order_and_host_unavailable_stop(self) -> None:
+    def test_r1_regressions_alias_consistency_legacy_archive_merged_order_and_ledger_only_stop(self) -> None:
         base = default_baseline_branch(self.forge.get_issue(self.issue_ref))
         sha_old = "a" * 40
         sha_new = "b" * 40
@@ -586,7 +586,7 @@ class TestForgeContract(unittest.TestCase):
         self.assertEqual(res_legacy_close.status, "already_merged")
         self.assertEqual(self.forge.get_issue(self.issue_ref)["prs"]["3.3#2"]["state"], "merged")
 
-        # R1 B05: host unavailable (sessions=None and host_unavailable=True) never writes stopped via CLI loop stop
+        # Missing host data still allows loop stop to revoke ledger write access.
         for mode in ("sessions_none", "host_unavailable"):
             with self.subTest(mode=mode):
                 with tempfile.TemporaryDirectory() as sub_tmp:
@@ -643,8 +643,7 @@ class TestForgeContract(unittest.TestCase):
                     )
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     payload = json.loads(proc.stdout)
-                    self.assertFalse(payload["stopped"])
-                    self.assertTrue(payload["stop_fail"])
+                    self.assertTrue(payload["stopped"])
                     f.refresh()
                     if mode == "sessions_none":
                         self.assertIsNone(f.data["sessions"])
@@ -652,7 +651,7 @@ class TestForgeContract(unittest.TestCase):
                         self.assertTrue(f.data["host_unavailable"])
                     self.assertFalse(f.query_sessions().trusted)
                     comment_bodies = [c["body"] for c in f.get_issue(iss_ref)["comments"]]
-                    self.assertFalse(any('"kind":"stopped"' in b for b in comment_bodies))
+                    self.assertTrue(any('"kind":"stopped"' in b and "宿主状态未查" in b for b in comment_bodies))
 
     def test_fork_binding_guards_for_merge_carry_over_and_issue_snapshot(self) -> None:
         base = "loop/team+api-1"

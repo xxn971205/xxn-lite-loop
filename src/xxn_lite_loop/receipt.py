@@ -254,10 +254,16 @@ def cmd_receipt(
             if planned.is_late and not pre_has_remote:
                 base_att = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
                 if not _is_late_before_delivery(forge, config, base_folded, unit_id, attempt, base_att, host_store=hstore):
+                    delivery_fields = (
+                        {"delivery_pr": existing_intent["delivery_pr"]}
+                        if "delivery_pr" in existing_intent
+                        else None
+                    )
                     migrated = _build_planned_bundle(
                         args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
                         brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=False,
-                        validate_live=True, render_title=frozen_title,
+                        validate_live=True, render_title=frozen_title, delivery_fields=delivery_fields,
+                        observe_delivery=delivery_fields is None,
                     )
                     saved_raw_sha = existing_intent.get("raw_input_sha256")
                     if isinstance(saved_raw_sha, str) and saved_raw_sha:
@@ -268,7 +274,10 @@ def cmd_receipt(
                             "旧版未发送晚到意图缺少附属项（design/reviews/problems）输入摘要，无法核验重试输入一致性，拒绝自动迁移（B3）"
                         )
                     planned = migrated
+                    receipt_record = migrated.comments[-1][0]
+                    delivery_fields = {"delivery_pr": receipt_record["delivery_pr"]} if "delivery_pr" in receipt_record else {}
                     existing_intent.update({
+                        **delivery_fields,
                         "bundle_digest": planned.bundle_digest,
                         "raw_input_sha256": planned.raw_input_sha256,
                         "expected_old_body_sha256": planned.expected_old_body_sha256,
@@ -354,6 +363,7 @@ def cmd_receipt(
             planned = _build_planned_bundle(
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=full_folded,
                 brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=is_late,
+                observe_delivery=True,
             )
             if not planned.is_late and planned.oversized_split is not None:
                 written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
