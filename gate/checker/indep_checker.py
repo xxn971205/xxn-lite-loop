@@ -210,7 +210,8 @@ class _Issue:
                 invalid = invalid or (not unit or not attempt or key!="stopped:"+brief or
                     rec.get("brief")!=brief or not isinstance(rec.get("reason"),str) or
                     not rec["reason"].strip() or brief not in briefs or
-                    bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","_id"}))
+                    ("host_verified" in rec and rec["host_verified"] is not False) or
+                    bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","host_verified","_id"}))
             if kind=="bell" and isinstance(key,str) and key.startswith("bell:stop-fail:"):
                 action=f"stop-fail:{self.ref}:{unit}#{attempt}"
                 brief=f"brief:{unit}#{attempt}"
@@ -1524,6 +1525,10 @@ def _lineage(state,unit,until=None):
         typ,target=_trigger(state,stage)
         if stage==unit or (typ in {"unit","merge"} and _target_attempt(state,target)[0]==unit):
             resets.append(c["_id"])
+    for s in sessions:
+        if (s.stop is not None and s.stop.get("host_verified") is False and
+                s.stop["_id"]>first and (until is None or s.stop["_id"]<=until)):
+            resets.append(s.stop["_id"])
     boundaries=sorted(s.brief["_id"] for s in sessions)
     epochs={sum(boundary<event for boundary in boundaries) for event in resets}
     return 1+len(epochs)
@@ -2878,7 +2883,8 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
             if (command!="stop" or Path(str(argv[0])).name!="loop" or
                 _arg_value(argv,"--action")!=expected or rec.get("key")!="stopped:"+brief or
                 rec.get("brief")!=brief or not isinstance(rec.get("reason"),str) or not rec["reason"].strip() or
-                bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","_id","issue","issue_ref"})):
+                ("host_verified" in rec and rec["host_verified"] is not False) or
+                bool(set(rec)-{"v","kind","key","by","stage","attempt","refs","at","brief","reason","host_verified","_id","issue","issue_ref"})):
                 _fail("I5",step,"stopped 必须由调度通过 loop stop 按动作写入，并填写简报与原因")
         if kind=="bell" and str(rec.get("key") or "").startswith("bell:stop-fail:"):
             stage,attempt=_unit_attempt(rec)
@@ -3136,15 +3142,30 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
             if attempt>1:
                 previous=state.issue.get("prs",{}).get(f"{unit}#{attempt-1}")
                 current=state.issue.get("prs",{}).get(f"{unit}#{attempt}")
+                cur_lineage=_lineage(state,unit,before)
                 if isinstance(previous,dict) and previous.get("state")=="open":
                     old_lineage=_lineage(state,unit,next((s.brief["_id"] for s in state.sessions if s.unit==unit and s.attempt==attempt-1),before))
-                    reset=_lineage(state,unit,before)>old_lineage
+                    reset=cur_lineage>old_lineage
                     if not reset and (not isinstance(current,dict) or any(
                             name in previous and current.get(name)!=previous.get(name)
                             for name in ("pr","head","ci","required_ci"))):
                         _fail("I5",step,"接着改必须沿用之前开放的 PR、head 和 CI 状态")
-                    if reset and isinstance(current,dict) and str(current.get("pr"))==str(previous.get("pr")):
-                        _fail("I5",step,"推倒重来不能沿用之前的 PR")
+                cur_pid=(current.get("pr") or current.get("id") or current.get("number")) if isinstance(current,dict) else None
+                if cur_pid is not None:
+                    default_repo=state.issue.get("repo") or (state.ref.rsplit("#",1)[0] if "#" in state.ref else state.ref.rsplit("!",1)[0])
+                    cur_key=_canonical_pr_key(current.get("repo") or default_repo,cur_pid)
+                    for prev_s in state.sessions:
+                        if prev_s.unit!=unit or prev_s.attempt>=attempt or prev_s.brief["_id"]>=rec["_id"]:
+                            continue
+                        if _lineage(state,unit,prev_s.brief["_id"])>=cur_lineage:
+                            continue
+                        for bucket in ("prs","merged_prs"):
+                            prev_pr=state.issue.get(bucket,{}).get(f"{unit}#{prev_s.attempt}")
+                            if not isinstance(prev_pr,dict):
+                                continue
+                            prev_pid=prev_pr.get("pr") or prev_pr.get("id") or prev_pr.get("number")
+                            if prev_pid is not None and _canonical_pr_key(prev_pr.get("repo") or default_repo,prev_pid)==cur_key:
+                                _fail("I5",step,"切新轮次不能沿用旧轮次的 PR")
             payload=_parse_stdout_json(result)
             is_replay=(
                 (isinstance(result,dict) and (result.get("status")=="已存在" or result.get("dedup") is True))
@@ -3160,11 +3181,11 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
                 ]
                 new_lineage=_lineage(state,unit,rec["_id"])
                 is_new_lineage=False
-                if new_branch and prev_sessions:
+                if prev_sessions and (new_branch or _is_delivery_pr_unit(unit)):
                     prev_latest=max(prev_sessions,key=lambda s:s.attempt)
                     prev_branch=prev_latest.brief.get("branch")
                     prev_lineage=_lineage(state,unit,prev_latest.brief["_id"])
-                    is_new_lineage=(bool(prev_branch) and new_branch!=prev_branch) or (new_lineage>prev_lineage)
+                    is_new_lineage=(bool(prev_branch) and bool(new_branch) and new_branch!=prev_branch) or (new_lineage>prev_lineage)
                 if is_new_lineage:
                     pre_issue_prs=_issue_prs_from_snapshot(pre_prs,state.ref)
                     post_issue_prs=_issue_prs_from_snapshot(post_prs,state.ref)
@@ -3565,17 +3586,23 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
 def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
     command, _ = _extract_subcmd(argv)
     hosts=_host_sessions(store)
-    if not isinstance(hosts,dict):
-        return
+    has_trusted_host=isinstance(hosts,dict)
     for item in records:
         if item.get("kind")!="stopped": continue
         state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
-        if not state: continue
-        brief=_local(rec.get("brief"),state.ref)
-        host=hosts.get(f"{state.ref}:{brief}")
-        if isinstance(host,dict) and host.get("state")=="running":
-            _fail("I4",step,f"{state.ref}:{brief} 在宿主仍运行，不能记 stopped")
-    if command in {"receipt","ruling"}:
+        brief=_local(rec.get("brief"),state.ref) if state else rec.get("brief")
+        target=f"{state.ref}:{brief}" if state else str(brief or rec.get("key") or "")
+        if not has_trusted_host:
+            if rec.get("host_verified") is not False:
+                _fail("I4",step,f"{target} 无可信宿主快照，stopped 必须标记 host_verified=false")
+            continue
+        if state:
+            host=hosts.get(f"{state.ref}:{brief}")
+            if isinstance(host,dict) and host.get("state")=="running":
+                _fail("I4",step,f"{state.ref}:{brief} 在宿主仍运行，不能记 stopped")
+        if "host_verified" in rec:
+            _fail("I4",step,f"{target} 已有可信宿主快照，stopped 不应写 host_verified")
+    if has_trusted_host and command in {"receipt","ruling"}:
         brief=_arg_value(argv,"--brief")
         host=hosts.get(brief)
         if isinstance(host,dict) and host.get("state")!="running" and host.get("exit_reason")=="delivered":

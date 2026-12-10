@@ -114,9 +114,9 @@ class Fixture:
         return self.add("bell",f"bell:{key}",unit,attempt,refs=[f"brief:{unit}#{attempt}"],
                         to=to or f"{unit} attempt {attempt}",**{"for":key})
 
-    def stopped(self,unit,attempt=1):
+    def stopped(self,unit,attempt=1,**fields):
         brief=f"brief:{unit}#{attempt}"
-        return self.add("stopped",f"stopped:{brief}",unit,attempt,refs=[brief],brief=brief,reason="已确认结束")
+        return self.add("stopped",f"stopped:{brief}",unit,attempt,refs=[brief],brief=brief,reason="已确认结束",**fields)
 
     def stop_fail(self,unit,attempt=1):
         key=f"stop-fail:{self.ref}:{unit}#{attempt}"
@@ -2114,7 +2114,7 @@ class R5Contract(unittest.TestCase):
         f.next(f.out([f.stop_action("1")]))
         cmd=["loop","stop","--action",f"stop:{f.ref}:1#1"]
         self.bad("I4",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"status":"已失效"},"test"))
-        r=f.stopped("1"); f.write(r,cmd,f.directory(role="调度"))
+        r=f.stopped("1",host_verified=False); f.write(r,cmd,f.directory(role="调度"))
 
     def test_H2_unnecessary_stop_is_not_an_action(self):
         f=self.fixture(); f.plan(["1"]); f.brief("1")
@@ -3499,7 +3499,10 @@ class PR3CHardeningContract(unittest.TestCase):
                 err=self.bad("I2",lambda:g.write(close_rec,["loop","close","--issue",g.ref]))
                 self.assertIn("尚未停止",err.detail)
                 g.issue["comments"].pop()
-                stop_rec=g.stopped("4")
+                stop_missing=g.stopped("4")
+                self.bad("I4",lambda:g.write(stop_missing,["loop","stop","--action",f"stop:{g.ref}:4#1"],g.directory(role="调度")))
+                g.issue["comments"].pop()
+                stop_rec=g.stopped("4",host_verified=False)
                 g.write(stop_rec,["loop","stop","--action",f"stop:{g.ref}:4#1"],g.directory(role="调度"))
                 g.next(g.out([close_act]))
                 close_ok=g.add("close","close:1",result="完成")
@@ -5251,6 +5254,237 @@ class DeliveryPinningAndPRContract(unittest.TestCase):
         fake_rec = f.add("receipt", "receipt:3.1#1", "3.1", 1, status="完成", checks=[{"id": "C1", "ok": True}])
         self.bad("I5", lambda: check_after_write(f.data, f.home, OWNER, own_cmd, f.directory("3.1"), {"rc": 0, "written_records": [fake_rec]}, "test"))
         self.bad("I4", lambda: check_after_write(f.data, f.home, OWNER, own_cmd, f.directory("3.1"), {"rc": 0, "written_records": []}, "test"))
+
+
+class HostVerifiedFreshLineageContract(unittest.TestCase):
+    def fixture(self):
+        return Fixture(self)
+
+    def bad(self, code, func):
+        with self.assertRaises(CheckerViolation) as caught:
+            func()
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        return caught.exception
+
+    def _set_brief_branch(self, f, brief, branch):
+        brief["branch"] = branch
+        for comment in reversed(f.issue["comments"]):
+            data = json.loads(comment["body"].split("<!-- loop:v1 ", 1)[1].split(" -->", 1)[0])
+            if data.get("key") == brief["key"]:
+                comment["body"] = "<!-- loop:v1 " + json.dumps(brief, ensure_ascii=False) + " -->"
+                return
+        raise AssertionError("brief not found")
+
+    def _setup_unit(self, unit):
+        f = self.fixture()
+        if unit.startswith("3.修-"):
+            f.plan(["4"])
+            f.brief("4")
+            f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修")
+            f.receipt("4", result="有问题", stop=True)
+            b1 = f.brief(unit, 1, problems=["P1"])
+            f.receipt(unit, 1, status="卡住", fixes={"P1": "没修好"})
+        else:
+            f.plan([unit])
+            f.add("design", "design:v1", hash="h", missing=[])
+            f.confirm("确认开工", unit)
+            b1 = f.brief(unit, 1)
+            f.receipt(unit, 1, status="卡住")
+        slug = unit.replace("3.修-B", "修B")
+        self._set_brief_branch(f, b1, f"loopwork/o+repo-1-{slug}-r1")
+        return f, slug
+
+    def test_rule1_stopped_host_verified_schema_and_legacy_compat(self):
+        for bad_host in ({}, {"sessions": None}, {"sessions": {}, "host_unavailable": True}, {"sessions": "bad"}):
+            with self.subTest(untrusted_host=bad_host):
+                f = self.fixture()
+                f.plan(["1"])
+                f.brief("1")
+                f.receipt("1")
+                f.data.pop("sessions", None)
+                f.data.pop("host_unavailable", None)
+                f.data.update(bad_host)
+                rec = f.stopped("1", host_verified=False)
+                f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:1#1"], f.directory(role="调度"))
+                state = _Issue(f.ref, f.issue, OWNER)
+                self.assertEqual(state.corrupt, [])
+                self.assertIs(state.session_for("1", 1).stop.get("host_verified"), False)
+
+        for trusted_host in ({"sessions": {}}, {"sessions": {f"{REF}:brief:1#1": {"state": "exited"}}}):
+            with self.subTest(trusted_host=trusted_host):
+                f = self.fixture()
+                f.plan(["1"])
+                f.brief("1")
+                f.receipt("1")
+                f.data.update(trusted_host)
+                rec = f.stopped("1")
+                f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:1#1"], f.directory(role="调度"))
+                state = _Issue(f.ref, f.issue, OWNER)
+                self.assertEqual(state.corrupt, [])
+                self.assertNotIn("host_verified", state.session_for("1", 1).stop)
+
+        for bad_value in (True, "false", None, 0):
+            with self.subTest(bad_value=bad_value):
+                f = self.fixture()
+                f.plan(["1"])
+                f.brief("1")
+                rec = f.stopped("1", host_verified=bad_value)
+                self.bad("I5", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:1#1"], f.directory(role="调度")))
+                state = _Issue(f.ref, f.issue, OWNER)
+                self.assertTrue(state.corrupt)
+
+    def test_rule2_unverified_stop_forces_fresh_branch_and_pr_for_delivery_and_repair(self):
+        for unit in ("3.1", "3.修-B1"):
+            with self.subTest(unit=unit):
+                f, slug = self._setup_unit(unit)
+                f.stopped(unit, 1, host_verified=False)
+                r1 = f"loopwork/o+repo-1-{slug}-r1"
+                r2 = f"loopwork/o+repo-1-{slug}-r2"
+                extra = {"key": f"open:{f.ref}:{unit}#2", "attempt": 2, "branch": r1}
+                if unit.startswith("3.修-"):
+                    extra["problems"] = ["P1"]
+
+                self.bad("I5", lambda: f.next(f.out([f.action(unit, extra=dict(extra))])))
+                f.next(f.out([f.action(unit, extra=dict(extra, branch=r2))]))
+
+                f.issue["prs"][f"{unit}#1"] = {
+                    "pr": "o/repo#11", "repo": "o/repo", "state": "open", "merged": False,
+                    "head": "1" * 40, "base_branch": "loop/o+repo-1-main",
+                }
+                pre_prs = {f.ref: {f"{unit}#1": dict(f.issue["prs"][f"{unit}#1"])}}
+                cmd = ["loop", "brief", "--action", f"open:{f.ref}:{unit}#2"]
+                scheduler = f.directory(role="调度")
+
+                b2 = f.brief(unit, 2, problems=["P1"] if unit.startswith("3.修-") else None)
+                self._set_brief_branch(f, b2, r1)
+                self.bad("I5", lambda: f.write(b2, cmd, scheduler))
+
+                self._set_brief_branch(f, b2, r2)
+                for reused_pr in ("o/repo#11", "11"):
+                    f.issue["prs"][f"{unit}#2"] = {"pr": reused_pr, "repo": "o/repo", "state": "open", "head": "1" * 40}
+                    self.bad("I5", lambda: f.write(b2, cmd, scheduler))
+
+                f.issue["prs"][f"{unit}#1"]["state"] = "closed"
+                f.issue["prs"][f"{unit}#2"] = {"pr": "o/repo#11", "repo": "o/repo", "state": "open", "head": "1" * 40}
+                self.bad("I5", lambda: f.write(b2, cmd, scheduler))
+                f.issue["prs"][f"{unit}#1"]["state"] = "open"
+                f.issue["prs"].pop(f"{unit}#2", None)
+
+                post_open = {f.ref: {f"{unit}#1": dict(f.issue["prs"][f"{unit}#1"])}}
+                self.bad("I5", lambda: f.write(b2, cmd, scheduler, {"pre_prs": pre_prs, "post_prs": post_open}))
+
+                post_closed = {f.ref: {f"{unit}#1": dict(f.issue["prs"][f"{unit}#1"], state="closed")}}
+                f.write(b2, cmd, scheduler, {"pre_prs": pre_prs, "post_prs": post_closed})
+
+                f.issue["prs"][f"{unit}#2"] = {"pr": "o/repo#12", "repo": "o/repo", "state": "open", "head": "2" * 40}
+                f.write(b2, cmd, scheduler, {"pre_prs": pre_prs, "post_prs": post_closed})
+
+                f.receipt(unit, 2, status="卡住", **({"fixes": {"P1": "没修好"}} if unit.startswith("3.修-") else {}))
+                f.stopped(unit, 2)
+                b3 = f.brief(unit, 3, problems=["P1"] if unit.startswith("3.修-") else None)
+                self._set_brief_branch(f, b3, r2)
+                f.issue["prs"][f"{unit}#2"] = {"pr": "o/repo#12", "repo": "o/repo", "state": "closed", "head": "2" * 40}
+                f.issue["prs"][f"{unit}#3"] = {"pr": "o/repo#11", "repo": "o/repo", "state": "open", "head": "1" * 40}
+                self.bad("I5", lambda: f.write(b3, ["loop", "brief", "--action", f"open:{f.ref}:{unit}#3"], scheduler))
+
+    def test_rule3_verified_stop_reuses_and_multi_cause_increments_once(self):
+        for unit in ("3.1", "3.修-B1"):
+            with self.subTest(verified_reuse=unit):
+                f, slug = self._setup_unit(unit)
+                f.stopped(unit, 1)
+                r1 = f"loopwork/o+repo-1-{slug}-r1"
+                r2 = f"loopwork/o+repo-1-{slug}-r2"
+                extra = {"key": f"open:{f.ref}:{unit}#2", "attempt": 2, "branch": r2}
+                if unit.startswith("3.修-"):
+                    extra["problems"] = ["P1"]
+
+                self.bad("I5", lambda: f.next(f.out([f.action(unit, extra=dict(extra))])))
+                f.next(f.out([f.action(unit, extra=dict(extra, branch=r1))]))
+
+                f.issue["prs"][f"{unit}#1"] = {"pr": "PR 1", "head": "sha1", "state": "open"}
+                b2 = f.brief(unit, 2, problems=["P1"] if unit.startswith("3.修-") else None)
+                self._set_brief_branch(f, b2, r1)
+                cmd = ["loop", "brief", "--action", f"open:{f.ref}:{unit}#2"]
+                self.bad("I5", lambda: f.write(b2, cmd, f.directory(role="调度")))
+                f.issue["prs"][f"{unit}#2"] = {"pr": "PR 1", "head": "sha1", "state": "open"}
+                f.write(b2, cmd, f.directory(role="调度"))
+
+        for combo in ("redo+unverified", "unverified+redo", "unverified+reset", "redo+unverified+reset"):
+            with self.subTest(combo=combo):
+                f, slug = self._setup_unit("3.1")
+                if combo.startswith("redo+"):
+                    f.plan(["3.1"], 2, redo=["3.1"])
+                    f.confirm("确认开工", "3.1", 2)
+                f.stopped("3.1", 1, host_verified=False)
+                if combo == "unverified+redo":
+                    f.plan(["3.1"], 2, redo=["3.1"])
+                    f.confirm("确认开工", "3.1", 2)
+                if "reset" in combo:
+                    f.add("confirm", "confirm:reset:3.1#1", "3.1", 1, decision="拒绝", reset=True)
+                r1 = f"loopwork/o+repo-1-{slug}-r1"
+                r2 = f"loopwork/o+repo-1-{slug}-r2"
+                r3 = f"loopwork/o+repo-1-{slug}-r3"
+                base_act = {"key": f"open:{f.ref}:3.1#2", "attempt": 2}
+                self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(base_act, branch=r1))])))
+                self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(base_act, branch=r3))])))
+                f.next(f.out([f.action("3.1", extra=dict(base_act, branch=r2))]))
+                b2 = f.brief("3.1", 2)
+                cmd = ["loop", "brief", "--action", f"open:{f.ref}:3.1#2"]
+                self._set_brief_branch(f, b2, r3)
+                self.bad("I5", lambda: f.write(b2, cmd, f.directory(role="调度")))
+                self._set_brief_branch(f, b2, r2)
+                f.write(b2, cmd, f.directory(role="调度"))
+
+        f, slug = self._setup_unit("3.1")
+        f.stopped("3.1", 1, host_verified=False)
+        b2 = f.brief("3.1", 2)
+        self._set_brief_branch(f, b2, f"loopwork/o+repo-1-{slug}-r2")
+        f.issue["prs"]["3.1#2"] = {"pr": "PR 2", "head": "sha2", "state": "open"}
+        f.receipt("3.1", 2, status="卡住", stop=True)
+        act3 = {"key": f"open:{f.ref}:3.1#3", "attempt": 3}
+        self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(act3, branch=f"loopwork/o+repo-1-{slug}-r3"))])))
+        f.next(f.out([f.action("3.1", extra=dict(act3, branch=f"loopwork/o+repo-1-{slug}-r2"))]))
+        b3 = f.brief("3.1", 3)
+        self._set_brief_branch(f, b3, f"loopwork/o+repo-1-{slug}-r2")
+        cmd3 = ["loop", "brief", "--action", f"open:{f.ref}:3.1#3"]
+        self.bad("I5", lambda: f.write(b3, cmd3, f.directory(role="调度")))
+        f.issue["prs"]["3.1#3"] = {"pr": "PR 2", "head": "sha2", "state": "open"}
+        f.write(b3, cmd3, f.directory(role="调度"))
+        f.receipt("3.1", 3, status="卡住")
+        f.stopped("3.1", 3, host_verified=False)
+        act4 = {"key": f"open:{f.ref}:3.1#4", "attempt": 4}
+        self.bad("I5", lambda: f.next(f.out([f.action("3.1", extra=dict(act4, branch=f"loopwork/o+repo-1-{slug}-r2"))])))
+        f.next(f.out([f.action("3.1", extra=dict(act4, branch=f"loopwork/o+repo-1-{slug}-r3"))]))
+
+    def test_rule4_stopped_host_verified_must_match_host_snapshot_trust(self):
+        for bad_host in ({}, {"sessions": None}, {"sessions": {}, "host_unavailable": True}, {"sessions": "bad"}):
+            with self.subTest(untrusted_missing_flag=bad_host):
+                f = self.fixture()
+                f.plan(["3.1"])
+                f.brief("3.1")
+                f.receipt("3.1")
+                f.data.pop("sessions", None)
+                f.data.pop("host_unavailable", None)
+                f.data.update(bad_host)
+                rec = f.stopped("3.1")
+                self.bad("I4", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:3.1#1"], f.directory(role="调度")))
+
+        for trusted_host in ({"sessions": {}}, {"sessions": {f"{REF}:brief:3.1#1": {"state": "exited"}}}):
+            with self.subTest(trusted_false_flag=trusted_host):
+                f = self.fixture()
+                f.plan(["3.1"])
+                f.brief("3.1")
+                f.receipt("3.1")
+                f.data.update(trusted_host)
+                rec = f.stopped("3.1", host_verified=False)
+                self.bad("I4", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:3.1#1"], f.directory(role="调度")))
+
+        f = self.fixture()
+        f.plan(["3.1"])
+        f.brief("3.1")
+        f.host("3.1", state="running")
+        rec = f.stopped("3.1", host_verified=False)
+        self.bad("I4", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:3.1#1"], f.directory(role="调度")))
 
 
 if __name__ == "__main__":
