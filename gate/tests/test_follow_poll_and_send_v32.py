@@ -378,7 +378,7 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
         self.assertFalse(nc_extra_bad["ok"])
         self.assertFalse(nc_extra_bad["checks"]["scenario_fallback"])
 
-    def test_eight_tuple_ticket_reply_to_chat_verification_and_idempotency_key(self) -> None:
+    def test_dry_run_reply_to_chat_verification_and_idempotency_key_binding(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / ".xxn-loop"
@@ -401,6 +401,7 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
 
             reply_file = root / "reply.md"
             reply_file.write_text('**联调进展**：已确认字段 `sku_id`，<at user_id="ou_u1">张三</at> 请复核。\n', encoding="utf-8")
+            ok_read = lambda _p: {"data": {"items": [{"message_id": "om_target_1", "chat_id": "oc_bound_01", "deleted": False}]}}
 
             prev_cwd = os.getcwd()
             try:
@@ -416,43 +417,37 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
                             file_lock_fn=file_lock, check_reply_fn=follow_reply.check_follow_reply, fold_issue_fn=fold_issue_for_command,
                         )
 
-                    # Precheck for markdown + reply-to om_target_1 + reply-in-thread
-                    out_chk = io.StringIO()
-                    with redirect_stdout(out_chk):
-                        rc_chk = follow_send.handle_follow_check_reply(
-                            SimpleNamespace(file=str(reply_file), group="联调群", scenario="tech-sync", markdown=True, reply_to="om_target_1", reply_in_thread=True, json=True),
-                            forge, config, issue=issue, canonical_ref="o/r#1",
-                            file_lock_fn=file_lock, check_reply_fn=follow_reply.check_follow_reply, fold_issue_fn=fold_issue_for_command,
-                        )
-                    self.assertEqual(rc_chk, 0)
-                    chk_data = json.loads(out_chk.getvalue())
-                    sha = chk_data["reply_sha256"]
-                    self.assertTrue(chk_data["precheck_cached"])
-                    self.assertEqual(chk_data["format"], "markdown")
-                    self.assertEqual(chk_data["reply_to"], "om_target_1")
-                    self.assertTrue(chk_data["reply_in_thread"])
-
-                    # 8-tuple anti-replay: changing markdown / reply_to / reply_in_thread fails BEFORE send
-                    for tampered in (
-                        SimpleNamespace(group="联调群", file=str(reply_file), scenario="tech-sync", expected_sha256=sha, markdown=False, reply_to="om_target_1", reply_in_thread=True, json=True),
-                        SimpleNamespace(group="联调群", file=str(reply_file), scenario="tech-sync", expected_sha256=sha, markdown=True, reply_to="om_target_2", reply_in_thread=True, json=True),
-                        SimpleNamespace(group="联调群", file=str(reply_file), scenario="tech-sync", expected_sha256=sha, markdown=True, reply_to="om_target_1", reply_in_thread=False, json=True),
-                    ):
-                        with self.assertRaises(ValidationError):
-                            follow_send.cmd_follow_send(
-                                tampered, forge, config, issue=issue, canonical_ref="o/r#1",
-                                file_lock_fn=file_lock, fold_issue_fn=fold_issue_for_command,
-                                check_reply_fn=follow_reply.check_follow_reply,
-                                transport_fn=lambda p: {"message_id": "should_not_send"},
-                                read_transport_fn=lambda p: {"data": {"items": [{"message_id": "om_target_1", "chat_id": "oc_bound_01", "deleted": False}]}},
-                            )
-
-                    # Cross-group reply-to -> Stage A rc=1, 0 sent, ticket NOT consumed!
+                    # --dry-run preview validates inline and invokes transport 0 times
                     sent_calls: list[dict[str, Any]] = []
+                    out_dry = io.StringIO()
+                    with redirect_stdout(out_dry):
+                        rc_dry = follow_send.cmd_follow_send(
+                            SimpleNamespace(
+                                group="联调群", file=str(reply_file), scenario="tech-sync",
+                                expected_sha256=None, idempotency_key=None, dry_run=True,
+                                markdown=True, reply_to="om_target_1", reply_in_thread=True, json=True,
+                            ),
+                            forge, config, issue=issue, canonical_ref="o/r#1",
+                            file_lock_fn=file_lock, fold_issue_fn=fold_issue_for_command,
+                            check_reply_fn=follow_reply.check_follow_reply,
+                            transport_fn=lambda p: sent_calls.append(dict(p)) or {"message_id": "bad"},
+                            read_transport_fn=ok_read,
+                        )
+                    self.assertEqual(rc_dry, 0)
+                    self.assertEqual(sent_calls, [])
+                    dry_data = json.loads(out_dry.getvalue())
+                    self.assertTrue(dry_data["dry_run"])
+                    self.assertEqual(dry_data["format"], "markdown")
+                    self.assertEqual(dry_data["reply_to"], "om_target_1")
+                    self.assertTrue(dry_data["reply_in_thread"])
+
                     valid_send_ns = SimpleNamespace(
-                        group="联调群", file=str(reply_file), scenario="tech-sync", expected_sha256=sha,
+                        group="联调群", file=str(reply_file), scenario="tech-sync",
+                        expected_sha256=dry_data["reply_sha256"], idempotency_key=None, dry_run=False,
                         markdown=True, reply_to="om_target_1", reply_in_thread=True, json=True,
                     )
+
+                    # Cross-group reply-to -> Stage A rc=1, 0 sent
                     with self.assertRaises(ValidationError) as ctx_cross:
                         follow_send.cmd_follow_send(
                             valid_send_ns, forge, config, issue=issue, canonical_ref="o/r#1",
@@ -463,14 +458,8 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
                         )
                     self.assertIn("不一致", str(ctx_cross.exception))
                     self.assertEqual(sent_calls, [])
-                    self.assertIsNotNone(
-                        follow_state.verify_follow_precheck_ticket(
-                            "o/r#1", "联调群", "tech-sync", sha, resolved_chat_id="oc_bound_01",
-                            reply_format="markdown", reply_to="om_target_1", reply_in_thread=True, loop_home=home,
-                        )
-                    )
 
-                    # Deleted/recalled target message -> Stage A rc=1, 0 sent, ticket NOT consumed!
+                    # Deleted/recalled target message -> Stage A rc=1, 0 sent
                     with self.assertRaises(ValidationError) as ctx_del:
                         follow_send.cmd_follow_send(
                             valid_send_ns, forge, config, issue=issue, canonical_ref="o/r#1",
@@ -482,7 +471,7 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
                     self.assertIn("撤回", str(ctx_del.exception))
                     self.assertEqual(sent_calls, [])
 
-                    # Network timeout during verify_message_in_chat -> ForgeNetworkError (rc=3), ticket NOT consumed!
+                    # Network timeout during verify_message_in_chat -> ForgeNetworkError (rc=3)
                     def _timeout_read(_p: Any) -> Any:
                         raise TimeoutError("lark api timeout")
 
@@ -496,19 +485,22 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
                         )
                     self.assertEqual(sent_calls, [])
 
-                    # Matching chat_id & not deleted -> succeeds, idempotency_key <= 50, receipt records mode
-                    out_snd = io.StringIO()
-                    with redirect_stdout(out_snd):
+                    # Matching chat_id & not deleted -> succeeds, idempotency_key matches loop-<16>-<12> <= 50, emitted to stderr
+                    out_snd, err_snd = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_snd), redirect_stderr(err_snd):
                         rc_snd = follow_send.cmd_follow_send(
                             valid_send_ns, forge, config, issue=issue, canonical_ref="o/r#1",
                             file_lock_fn=file_lock, fold_issue_fn=fold_issue_for_command,
                             check_reply_fn=follow_reply.check_follow_reply,
                             transport_fn=lambda p: sent_calls.append(dict(p)) or {"message_id": "om_sent_99"},
-                            read_transport_fn=lambda p: {"data": {"items": [{"message_id": "om_target_1", "chat_id": "oc_bound_01", "deleted": False}]}},
+                            read_transport_fn=ok_read,
                         )
                     self.assertEqual(rc_snd, 0)
                     self.assertEqual(len(sent_calls), 1)
-                    self.assertLessEqual(len(sent_calls[0]["idempotency_key"]), 50)
+                    first_key = sent_calls[0]["idempotency_key"]
+                    self.assertRegex(first_key, r"^loop-[0-9a-f]{16}-[0-9a-f]{12}$")
+                    self.assertLessEqual(len(first_key), 50)
+                    self.assertIn(first_key, err_snd.getvalue())
                     self.assertEqual(sent_calls[0]["format"], "markdown")
                     self.assertEqual(sent_calls[0]["reply_to"], "om_target_1")
                     self.assertTrue(sent_calls[0]["reply_in_thread"])
@@ -517,6 +509,22 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
                     self.assertEqual(snd_json["format"], "markdown")
                     self.assertEqual(snd_json["reply_to"], "om_target_1")
                     self.assertTrue(snd_json["reply_in_thread"])
+
+                    # Reusing `--idempotency-key` with altered markdown / reply_to / reply_in_thread fails rc=1 with 0 sends
+                    for tampered in (
+                        SimpleNamespace(group="联调群", file=str(reply_file), scenario="tech-sync", expected_sha256=None, idempotency_key=first_key, dry_run=False, markdown=False, reply_to="om_target_1", reply_in_thread=True, json=True),
+                        SimpleNamespace(group="联调群", file=str(reply_file), scenario="tech-sync", expected_sha256=None, idempotency_key=first_key, dry_run=False, markdown=True, reply_to="om_target_2", reply_in_thread=True, json=True),
+                        SimpleNamespace(group="联调群", file=str(reply_file), scenario="tech-sync", expected_sha256=None, idempotency_key=first_key, dry_run=False, markdown=True, reply_to="om_target_1", reply_in_thread=False, json=True),
+                    ):
+                        with self.assertRaisesRegex(ValidationError, "内容摘要失配"):
+                            follow_send.cmd_follow_send(
+                                tampered, forge, config, issue=issue, canonical_ref="o/r#1",
+                                file_lock_fn=file_lock, fold_issue_fn=fold_issue_for_command,
+                                check_reply_fn=follow_reply.check_follow_reply,
+                                transport_fn=lambda p: sent_calls.append(dict(p)) or {"message_id": "should_not_send"},
+                                read_transport_fn=lambda p: {"data": {"items": [{"message_id": p["message_id"], "chat_id": "oc_bound_01", "deleted": False}]}},
+                            )
+                    self.assertEqual(len(sent_calls), 1)
 
                     # Real lark-cli argv construction check for +messages-reply --reply-in-thread --markdown
                     with mock.patch("xxn_lite_loop.follow_send._resolve_executable_on_path", return_value="/usr/local/bin/lark-cli"):
