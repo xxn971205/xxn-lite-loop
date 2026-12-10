@@ -1,6 +1,6 @@
 # xxn-lite-loop
 
-`xxn-lite-loop` v3.2.1 是一个基于 GitHub / GitLab 需求单驱动的多会话协作引擎与命令行工具。纯 Python 标准库实现，通过 `uv` 跨平台安装运行（支持 macOS 与 Windows，不依赖系统自带 `python3`，无需 Node.js），零个人配置即可开箱使用。
+`xxn-lite-loop` v3.3.0 是一个基于 GitHub / GitLab 需求单驱动的多会话协作引擎与命令行工具。纯 Python 标准库实现，通过 `uv` 跨平台安装运行（支持 macOS 与 Windows，不依赖系统自带 `python3`，无需 Node.js），零个人配置即可开箱使用。
 
 ## 让 Agent 帮你装（可直接复制）
 
@@ -65,7 +65,7 @@ loop-install --upgrade
 #### 方式 A：仅有本地 `.whl` 文件（免源码目录，无需构建依赖，跨平台通用）
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-3.2.1-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-3.3.0-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -77,7 +77,7 @@ loop-install
 ##### macOS / Linux
 
 ```bash
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-3.2.1-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-3.3.0-py3-none-any.whl
 bash install.sh --dry-run
 bash install.sh
 ```
@@ -85,7 +85,7 @@ bash install.sh
 ##### Windows（PowerShell）
 
 ```powershell
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-3.2.1-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-3.3.0-py3-none-any.whl
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
