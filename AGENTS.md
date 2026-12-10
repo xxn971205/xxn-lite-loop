@@ -19,10 +19,9 @@
 | 档位 / 流水线 | 命令或触发时机 | 适用边界 |
 | --- | --- | --- |
 | 本地 `fast` | `uv run --locked python gate/run.py fast` | 日常开发快检（`boundary` + `unit` + `checker` + `core-scenarios`） |
-| 本地 `local` | `uv run --locked python gate/run.py local` | 非内核 PR 与交付前全场景验证（含全部黑盒场景） |
-| 本地 `full` | `uv run --locked python gate/run.py full` | 改动内核、状态账本、检查器或发布 PR 时，在终版 SHA 运行 **1 次**共享全量（含穷举） |
-| PR CI | `Fast Gate` + 双平台 wheel 洁净舱冷装 | 每次 PR 在 `macos-latest` 与 `windows-latest` 自动执行 |
-| 主干 CI | `Full Gate`（Scenarios + Exhaustive） | `push main` 自动执行；主干变红时立即停线修复 |
+| 本地 `local` / `full` | `uv run --locked python gate/run.py local` / `full` | 按需自查与排障，不作为合并前置 |
+| PR CI | 每次 PR：`Fast Gate` + 双平台 wheel 洁净舱冷装；改动引擎路径（`src/`、`gate/checker/`、`gate/scenarios/`、`gate/exhaustive/`、`gate/run.py`，仅改 `src/xxn_lite_loop/__init__.py` 版本号除外）时追加 `Full Gate`（Scenarios + Exhaustive） | 在 `macos-latest` 与 `windows-latest` 执行；`CI Result` 汇总为唯一必过检查，合并前分支须与 `main` 同步，PR 验证即主干验证，合入后不再重跑 |
+| 手动 CI | `workflow_dispatch` | 改动 CI 自身，或需在任意分支复核全量时手动触发 |
 
 ## 4. 5 类高危风险面
 

@@ -3,11 +3,36 @@ name: CI
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      engine: ${{ steps.detect.outputs.engine }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect engine changes
+        id: detect
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "engine=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(git diff --name-only HEAD^1 HEAD)"
+          printf '%s\n' "$files"
+          engine_files="$(grep -Ev '^src/xxn_lite_loop/__init__\.py$' <<< "$files" || true)"
+          if grep -Eq '^(src/|gate/checker/|gate/scenarios/|gate/exhaustive/|gate/run\.py$)' <<< "$engine_files"; then
+            echo "engine=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "engine=false" >> "$GITHUB_OUTPUT"
+          fi
+
   fast-gate:
     name: Fast Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -392,7 +417,8 @@ jobs:
 
   full-gate-scenarios:
     name: Full Gate - Scenarios (${{ matrix.os }})
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -416,11 +442,12 @@ jobs:
         run: uv sync --locked
 
       - name: Run full scenarios gate
-        run: uv run --locked python gate/run.py --lane boundary --lane unit --lane checker --lane scenarios
+        run: uv run --locked python gate/run.py --lane scenarios
 
   full-gate-exhaustive:
     name: Full Gate - Exhaustive (${{ matrix.os }})
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -446,3 +473,18 @@ jobs:
 
       - name: Run exhaustive gate
         run: uv run --locked python gate/run.py --lane exhaustive
+
+  ci-result:
+    name: CI Result
+    if: always()
+    needs: [changes, fast-gate, wheel-cleanroom, full-gate-scenarios, full-gate-exhaustive]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every needed job to pass or be skipped
+        shell: bash
+        run: |
+          echo "changes=${{ needs.changes.result }} fast-gate=${{ needs.fast-gate.result }} wheel-cleanroom=${{ needs.wheel-cleanroom.result }}"
+          echo "full-gate-scenarios=${{ needs.full-gate-scenarios.result }} full-gate-exhaustive=${{ needs.full-gate-exhaustive.result }}"
+          if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "true" ]; then
+            exit 1
+          fi
