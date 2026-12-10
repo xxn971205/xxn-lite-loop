@@ -609,8 +609,9 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             (self.home / "roles" / role).mkdir(parents=True, exist_ok=True)
         self.store_path = self.root / ".fake-forge.json"
         self.config_path = self.root / ".loop-config.json"
-        self.config = {"owner": OWNER, "repos": [REPO], "patrol_grace_seconds": 0}
+        self.config = {"owner": OWNER, "repos": [REPO]}
         self.config_path.write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
+        (self.home / "preferences.yaml").write_text("patrol:\n  grace_seconds: 0\n", encoding="utf-8")
         self.wl = JsonlWriteLogStore(fallback_dir=self.root)
         FakeForge(self.store_path)
 

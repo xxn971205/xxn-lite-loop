@@ -57,7 +57,7 @@ def _assert_role_model_matrix(
     Returns the positive-control action so the scenario can execute it.
     """
     # 1) Stage-only config (no fallback to models.stage for non-stage roles)
-    h.update_config(models={"stage": "only-stage-model"})
+    h.set_preferences(models={"stage": "only-stage-model"})
     out_stage_only = h.next(iss)
     act_stage_only = _find_open_action(out_stage_only, unit_prefix=unit_prefix, session=role)
     expected_stage_only = "only-stage-model" if is_stage_role else None
@@ -66,7 +66,7 @@ def _assert_role_model_matrix(
     )
 
     # 2) Blank / whitespace / None values -> None
-    h.update_config(
+    h.set_preferences(
         models={
             "stage": "   ",
             "fix": "",
@@ -80,7 +80,7 @@ def _assert_role_model_matrix(
     assert act_blank["model"] is None, f"role={role}: blank/None config expected model=None, got {act_blank['model']!r}"
 
     # 3) All five roles independently configured -> exact positive control
-    h.update_config(
+    h.set_preferences(
         models={
             "stage": "m-stage",
             "fix": "m-fix",

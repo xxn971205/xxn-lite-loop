@@ -327,7 +327,7 @@ def scenario_r5_h3_missing_host_session_and_grace(h: Harness) -> None:
     assert len(out["waiting"]) == 1 and out["waiting"][0]["on"] == "巡检" and out["waiting"][0]["brief"] == "brief:3.1#1", out
 
     # Configure grace window = 300s -> normal patrol respects grace (0 findings)
-    h.update_config(patrol_grace_seconds=300)
+    h.set_preferences(patrol={"grace_seconds": 300})
     p_grace = h.patrol(iss)
     assert p_grace["findings"] == [], p_grace
 
@@ -807,7 +807,7 @@ def scenario_r5_r9_user_acceptance_fix_loop(h: Harness) -> None:
 
 def scenario_r5_r10_global_concurrency_limits(h: Harness) -> None:
     """R5-R10: 跨全量可见需求限主线与跟进会话并发数（FIFO 排队与等名额），单需求 --issue 过滤同样服从全局上限，非法值报错"""
-    h.update_config(max_mainline_sessions=1, max_follow_sessions=1)
+    h.set_preferences(concurrency={"max_mainline_sessions": 1, "max_follow_sessions": 1})
     iss1 = h.new_issue("R5-R10-需求1", with_design_record=True)
     iss2 = h.new_issue("R5-R10-需求2", with_design_record=True)
     for iss in (iss1, iss2):
@@ -849,9 +849,9 @@ def scenario_r5_r10_global_concurrency_limits(h: Harness) -> None:
     assert len(out_iss2_open["actions"]) == 1 and out_iss2_open["actions"][0]["type"] == "开会话" and out_iss2_open["actions"][0]["issue"] == iss2, out_iss2_open
 
     # Invalid non-positive limit -> CLI error (rc=1)
-    h.update_config(max_mainline_sessions=0)
+    h.set_preferences(yaml_text="concurrency:\n  max_mainline_sessions: 0\n")
     h.cli("next", "--json", expect_ok=False)
-    h.update_config(max_mainline_sessions=None, max_follow_sessions=None)
+    h.clear_preferences()
 
 
 # ===========================================================================
@@ -935,7 +935,7 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
 
 def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
     """R5-P1: 默认方法论与用户覆盖生效、4 层优先级与让位声明写入简报；models 留空时 model=None 绝不输出假占位名"""
-    h.update_config(models={})
+    h.clear_preferences()
     iss = h.new_issue("R5-P1-方法论与空模型配置", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, tier="实证", retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
