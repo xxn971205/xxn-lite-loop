@@ -147,9 +147,13 @@ def _observe_delivery_pr(issue: dict[str, Any], unit_id: str, attempt: int) -> d
     if not is_merge_unit(unit_id):
         return {}
     pr = (issue.get("prs") or {}).get(f"{unit_id}#{attempt}")
-    if pr and not pr.get("error") and pr.get("pr") and pr.get("head"):
-        return {"delivery_pr": {"pr": str(pr["pr"]), "head": str(pr["head"])}}
-    return {"delivery_pr": None}
+    if pr is None:
+        return {"delivery_pr": None}
+    if pr.get("error"):
+        raise ValidationError(f"查询 {unit_id}#{attempt} 的 PR 失败：{pr['error']}。请解决后重新交回")
+    if not pr.get("pr") or not pr.get("head"):
+        raise ValidationError(f"查询 {unit_id}#{attempt} 的 PR 缺少编号或提交，请核对后重新交回")
+    return {"delivery_pr": {"pr": str(pr["pr"]), "head": str(pr["head"])}}
 
 
 def _build_planned_bundle(

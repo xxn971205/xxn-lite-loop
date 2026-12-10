@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gate.scenarios.r5_scenarios import _open_stage31
-from gate.scenarios.run_scenarios import ROLE_PARTNER, ROLE_SCHED, Harness, _confirm_md, _receipt_done_md, _run_md
+from gate.scenarios.run_scenarios import ROLE_PARTNER, ROLE_SCHED, Harness, _confirm_md, _receipt_done_md, _run_md, receipt_checkout
 from xxn_lite_loop.schema import parse_comment_record
 
 
@@ -139,3 +139,27 @@ class TestDeliveryHandoff(unittest.TestCase):
             result = h.execute_action(act)
             self.assertFalse(result["merged"], result)
             self.assertEqual(result["reason"], "PR 状态被改", result)
+
+    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
+    def test_receipt_rejects_ambiguous_pr_and_can_retry_after_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp), "ambiguous-delivery-pr")
+            issue, brief = _open_stage31(h, "交回前处理重复 PR", retro=False)
+            with receipt_checkout(Path(brief["workdir"])) as head:
+                pr = h.ensure_pr(issue, "3.1#1", head=head)
+                h.set_pr_state(issue, "3.1#1", error="找到多个匹配 PR，无法唯一确定")
+                before = h.issue_data(issue)
+                result = h.submit_receipt(
+                    brief["fq_key"], _receipt_done_md(), workdir=brief["workdir"], expect_ok=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("找到多个匹配 PR，无法唯一确定", result.stderr)
+                self.assertEqual(h.issue_data(issue), before)
+
+                h.mutate_issue(issue, lambda data: data["prs"].__setitem__("3.1#1", pr))
+                h.submit_receipt(
+                    brief["fq_key"], _receipt_done_md(), workdir=brief["workdir"], prepare_pr=False,
+                )
+            records = [parse_comment_record(c) for c in h.issue_data(issue)["comments"]]
+            receipt, = [r for r in records if r and r["key"] == "receipt:3.1#1"]
+            self.assertEqual(receipt["delivery_pr"]["head"], head)
