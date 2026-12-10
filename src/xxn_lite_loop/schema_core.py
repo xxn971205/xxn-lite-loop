@@ -105,6 +105,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
             "options",
             "after_confirm",
             "late",
+            "delivery_pr",
         },
     },
     "review": {

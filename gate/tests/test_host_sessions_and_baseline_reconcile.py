@@ -1282,6 +1282,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             "status": "完成",
             "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
             "outputs": [f"https://github.com/{REPO}/pull/801", f"commit: {head_sha}"],
+            "delivery_pr": {"pr": f"{REPO}#801", "head": head_sha},
             "at": "2026-01-01T00:01:00Z",
         }
         stopped_rec = {

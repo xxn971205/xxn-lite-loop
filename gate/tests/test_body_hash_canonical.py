@@ -713,7 +713,8 @@ class TestGitLab14BodyHashEndToEnd(unittest.TestCase):
                 wd = str(self.home / "work" / "org+app-1" / "3.1#1" / "org+app")
                 _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": f"{iss['title']}·3.1", "session": "阶段", "workdir": wd, "done_when": ["C1"], "branch": work_br}, "简报", "2026-04-01T00:04:00Z")
                 _add({"kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "round": 1, "pass": True, "blocking": 0}, "评审", "2026-04-01T00:05:00Z")
-                _add({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]}, "回执", "2026-04-01T00:06:00Z")
+                _add({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                      "delivery_pr": {"pr": pr_id, "head": head_sha}}, "回执", "2026-04-01T00:06:00Z")
                 _add({"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1", "receipt:3.1#1"], "brief": "brief:3.1#1", "reason": "已交回"}, "停会话", "2026-04-01T00:06:10Z")
                 ask_key = f"ask:合并进基线:3.1#1:{hashlib.sha256(pr_id.encode('utf-8')).hexdigest()[:8]}:{head_sha[:8]}"
                 _add({"kind": "ask", "key": ask_key, "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["receipt:3.1#1"], "topic": "合并进基线", "recommendation": "同意", "pr": pr_id, "head": head_sha}, "请确认合并", "2026-04-01T00:07:00Z")

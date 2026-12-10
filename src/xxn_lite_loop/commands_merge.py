@@ -18,6 +18,7 @@ from .engine import (
     is_attempt_invalidated_by_design,
     review_limit_exceeded,
 )
+from .engine.state import delivery_pr_problem
 from .forge import (
     ForgeConflictError,
     ForgeError,
@@ -125,7 +126,7 @@ def _check_stale_merge_confirm_invalidated(
             "unit": unit_id,
             "attempt": attempt,
             "pr": cur_pr,
-            "reason": "PR 标识或 head 已变更，确认作废，需重新确认",
+            "reason": delivery_pr_problem(att, pr_info) or "PR 或提交已变更，请运行 loop next 查看后续动作",
         }
     return None
 
@@ -538,12 +539,16 @@ def cmd_merge(
         pr_id = str(pr_info.get("pr") if isinstance(pr_info, dict) and pr_info.get("pr") else f"PR #{ua_key}")
         confirmed_head = ""
 
+        pr_problem = delivery_pr_problem(att, pr_info)
         if isinstance(pr_info, dict) and pr_info.get("error"):
             fail_reason = "其他"
             fail_detail = str(pr_info["error"])
         elif not (isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head")):
             fail_reason = "找不到 PR"
-            fail_detail = f"平台上找不到 {ua_key} 对应的目标 PR"
+            fail_detail = pr_problem or f"平台上找不到 {ua_key} 对应的目标 PR"
+        elif pr_problem:
+            fail_reason = "PR 状态被改"
+            fail_detail = pr_problem
         else:
             basis = _completion_basis_info(folded, unit_id, att)
             basis_idx = folded.record_index.get(basis[1], -1) if basis else -1
@@ -562,7 +567,7 @@ def cmd_merge(
                             "unit": unit_id,
                             "attempt": attempt,
                             "pr": pr_id,
-                            "reason": "PR 标识或 head 已变更，确认作废，需回到 B9 重新确认",
+                            "reason": "PR 或提交在确认后变更，请运行 loop next 查看后续动作",
                         },
                         ensure_ascii=False,
                     )
@@ -709,7 +714,7 @@ def cmd_merge(
                         "unit": unit_id,
                         "attempt": attempt,
                         "pr": pr_id,
-                        "reason": merge_res.detail or "PR 标识或 head 已变更，确认作废，需回到 B9 重新确认",
+                        "reason": f"{merge_res.detail or 'PR 或提交已变更'}。请运行 loop next 查看后续动作",
                     },
                     ensure_ascii=False,
                 )

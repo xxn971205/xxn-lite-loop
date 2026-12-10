@@ -98,6 +98,7 @@ def _build_planned_bundle(
     validate_live: bool = True,
     render_title: str | None = None,
     legacy_raw_body_hash: bool = False,
+    delivery_fields: dict[str, Any] | None = None,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -105,6 +106,8 @@ def _build_planned_bundle(
     meta, body = parse_markdown_frontmatter(raw_file_text)
     if "by" in meta:
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
+    if "delivery_pr" in meta:
+        raise ValidationError("receipt.delivery_pr 由 Loop 读取平台 PR 填写")
 
     design_obj = meta.pop("design", None)
     design_file_fm = meta.pop("design_file", None)
@@ -254,6 +257,8 @@ def _build_planned_bundle(
     meta.pop("late", None)
     if is_late:
         meta["late"] = True
+    elif delivery_fields is not None:
+        meta.update(delivery_fields)
     meta.update({"stage": unit_id, "attempt": attempt, "refs": base_refs})
     meta.setdefault("key", f"receipt:{unit_id}#{attempt}")
 
@@ -340,14 +345,15 @@ def _build_planned_bundle(
 def _build_planned_bundle_for_existing_intent(existing_intent: dict[str, Any], **kwargs: Any) -> _PlannedBundle:
     """Build planned bundle for an existing intent, falling back to pre-hotfix raw body hashing only when
     the legacy bundle_digest matches verbatim (preserves cross-version resume and cleanup verification)."""
-    planned = _build_planned_bundle(**kwargs)
+    delivery_fields = {"delivery_pr": existing_intent["delivery_pr"]} if "delivery_pr" in existing_intent else None
+    planned = _build_planned_bundle(**kwargs, delivery_fields=delivery_fields)
     if (
         planned.bundle_digest != existing_intent.get("bundle_digest")
         and planned.design_content is not None
         and isinstance(existing_intent.get("target_body_sha256"), str)
         and existing_intent["target_body_sha256"]
     ):
-        legacy_planned = _build_planned_bundle(**kwargs, legacy_raw_body_hash=True)
+        legacy_planned = _build_planned_bundle(**kwargs, legacy_raw_body_hash=True, delivery_fields=delivery_fields)
         if legacy_planned.bundle_digest == existing_intent.get("bundle_digest"):
             return legacy_planned
     return planned
@@ -407,7 +413,9 @@ def _build_new_intent(
     pre_max: int,
     planned: _PlannedBundle,
 ) -> dict[str, Any]:
+    receipt = planned.comments[-1][0]
     return {
+        **({"delivery_pr": receipt["delivery_pr"]} if "delivery_pr" in receipt else {}),
         "fq_brief": fq_brief, "issue": issue_ref, "issue_title": issue_title, "unit": unit_id, "attempt": attempt,
         "by": role, "workdir": workdir, "bundle_digest": planned.bundle_digest, "raw_input_sha256": planned.raw_input_sha256,
         "pre_write_max_comment_id": pre_max,

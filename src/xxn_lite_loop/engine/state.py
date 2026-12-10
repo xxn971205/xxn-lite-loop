@@ -866,6 +866,22 @@ def is_valid_issue_baseline_branch(issue: dict[str, Any], actual_base: str) -> b
     return bool(actual_base) and actual_base.startswith("loop/") and actual_base == expected_base
 
 
+def delivery_pr_problem(att: UnitAttempt, pr: dict[str, Any] | None) -> str | None:
+    receipt = att.receipt
+    if receipt is None:
+        return None
+    if "delivery_pr" not in receipt:
+        if pr and pr.get("merged") is True and pr.get("state") == "merged":
+            return None
+        return "回执未记录交回时的 PR 提交，请重新交回"
+    bound = receipt["delivery_pr"]
+    if bound is None:
+        return "交回时未找到 PR，请先创建 PR，再重新交回"
+    if pr and pr.get("head") and (pr.get("pr"), pr["head"]) != (bound["pr"], bound["head"]):
+        return f"PR 或提交与交回时绑定的 {bound['pr']} @ {bound['head']} 不一致，请重新交回"
+    return None
+
+
 def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
     """B1/B2: Collect merge evidence anomalies on each merge unit's active latest attempt only."""
     prs = folded.issue.get("prs") or {}
@@ -891,6 +907,10 @@ def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
             errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": reason})
             continue
         if pr_entry.get("state") == "merged" and bool(pr_entry.get("merged")):
+            delivery_problem = delivery_pr_problem(att, pr_entry)
+            if delivery_problem:
+                errors.append({"unit": unit_id, "attempt": att.attempt, "ua_key": ua_key, "reason": delivery_problem})
+                continue
             info = folded.merged_prs.get(ua_key)
             actual_base = str(
                 pr_entry.get("base_branch")

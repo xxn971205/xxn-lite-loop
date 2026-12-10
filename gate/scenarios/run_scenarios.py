@@ -47,7 +47,7 @@ from gate.cli_worker import (
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
-from xxn_lite_loop.engine import fold_issue
+from xxn_lite_loop.engine import fold_issue, is_merge_unit
 from xxn_lite_loop.schema import parse_comment_record
 from xxn_lite_loop.store import FakeForge
 
@@ -816,7 +816,12 @@ class Harness:
         design_file: Path | str | None = None,
         auto_stop: bool = True,
         expect_ok: bool = True,
+        prepare_pr: bool = True,
     ) -> subprocess.CompletedProcess[str]:
+        issue_ref, _, unit_attempt = fq_brief_key.rpartition(":brief:")
+        unit_id = unit_attempt.rsplit("#", 1)[0]
+        if expect_ok and prepare_pr and is_merge_unit(unit_id):
+            self.ensure_pr(issue_ref, unit_attempt)
         f = self.write_md("receipt", md_content)
         args = ["receipt", "--brief", fq_brief_key, "--file", str(f)]
         if design_file is not None:
@@ -2749,6 +2754,7 @@ def scenario_a22(h: Harness) -> None:
     tokens = shlex.split(m.group(1))[1:]
     rf = h.write_md("receipt", _receipt_done_md())
     tokens[tokens.index("回执.md")] = str(rf)
+    h.ensure_pr(iss, "3.1#1")
     h.cli(*tokens, cwd_role=opened["workdir"])
     h.stop_delivered(opened["fq_key"])
     h.drain_merge_auto_confirm(iss, "3.1", 1)

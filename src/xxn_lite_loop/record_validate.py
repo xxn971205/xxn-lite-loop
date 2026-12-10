@@ -341,6 +341,17 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
         if "late" in record and record["late"] is not None:
             if not isinstance(record["late"], bool):
                 raise ValidationError("receipt.late 必须为布尔值（P-1）")
+        if "delivery_pr" in record:
+            delivery = record["delivery_pr"]
+            if not (is_delivery_substage(stage) or is_fix_batch_unit(stage)) or (
+                delivery is not None
+                and (
+                    not isinstance(delivery, dict)
+                    or delivery.keys() != {"pr", "head"}
+                    or any(not isinstance(v, str) or not v.strip() for v in delivery.values())
+                )
+            ):
+                raise ValidationError("receipt.delivery_pr 仅用于交付或修复回执，须为 {pr, head} 或 null")
         status = record["status"]
         checks = record.get("checks")
         if checks is not None:

@@ -640,11 +640,11 @@ def scenario_r5_r5_r8_branch_isolation_and_pr_carryover(h: Harness) -> None:
 # ===========================================================================
 
 def scenario_r5_r6_merge_confirm_binds_pr_and_head(h: Harness) -> None:
-    """R5-R6: 同 SHA 换 PR 号也使旧合并确认作废并重问；答复旧 ask 绑定旧 PR 号，不会错绑当前新 PR"""
+    """R5-R6: 同 SHA 换 PR 号仍须重新交回；答复旧 ask 绑定旧 PR 号"""
     iss, b1 = _open_stage31(h, "R5-R6-合并确认同时绑定PR与SHA", confirm={"合并进基线": "开"}, retro=False)
-    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
     same_sha = "deadbeef12345678"
     h.ensure_pr(iss, "3.1#1", pr="PR #32", head=same_sha)
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
 
     # 1) Ask for PR #32 + same_sha
     act1 = h.next(iss)["actions"][0]
@@ -661,25 +661,15 @@ def scenario_r5_r6_merge_confirm_binds_pr_and_head(h: Harness) -> None:
     conf1 = fold_issue(h.issue_data(iss), OWNER).confirms_by_ask[ak1]
     assert conf1["pr"] == "PR #32" and conf1["head"] == same_sha, conf1
 
-    # loop next sees PR #33 has no valid confirm -> emits NEW ask for PR #33!
-    act2 = h.next(iss)["actions"][0]
-    assert act2["type"] == "记待您确认并敲搭档" and act2["ask_key"] == f"{iss}:ask:合并进基线:3.1#1:{pt33}:{same_sha[:8]}", act2
-    ak2 = h.execute_action(act2)["ask_key"]
+    rejected = h.execute_action(h.next(iss)["actions"][0])
+    assert rejected["merged"] is False and rejected["reason"] == "PR 状态被改", rejected
+
+    retry = h.drain_auto_open(iss)
+    assert retry["carried_over_pr"] == "PR #33", retry
+    h.submit_receipt(retry["fq_key"], _receipt_done_md(), workdir=retry["workdir"])
+    ak2 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
+    assert ak2 == f"ask:合并进基线:3.1#2:{pt33}:{same_sha[:8]}", ak2
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak2], cwd_role=ROLE_PARTNER)
-
-    # 2) Race: get 合进基线 action for PR #33, then swap PR to PR #34 (same SHA!) before running loop merge
-    m_act = h.next(iss)["actions"][0]
-    assert m_act["type"] == "合进基线", m_act
-    h.set_pr_state(iss, "3.1#1", pr="PR #34", head=same_sha)
-    m_res = json.loads(h.cli("merge", "--action", m_act["key"], cwd_role=ROLE_SCHED).stdout)
-    assert m_res["merged"] is False and m_res["status"] == "确认作废", m_res
-    h.forge.reload()
-    assert not h.forge.is_pr_merged(iss, "3.1#1")
-
-    # Re-confirm PR #34 -> merges cleanly!
-    ak3 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
-    assert pr_token("PR #34") in ak3, ak3
-    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak3], cwd_role=ROLE_PARTNER)
     assert h.execute_action(h.next(iss)["actions"][0])["merged"] is True
 
 
@@ -1156,13 +1146,13 @@ def scenario_r5_exhaustive_1_stop_fail_blocks_follow_open(h: Harness) -> None:
 
 
 def scenario_r5_exhaustive_2_stale_merge_pr_swap_status(h: Harness) -> None:
-    """R5-R6: PR 号或 head 变更后执行旧 loop merge --action 必须返回 status=确认作废；无关过时动作仍返回已失效"""
-    # Part A: Auto-confirm on (PR #1, headA), then swap to (PR #2, headA) -> stale loop merge returns 确认作废
+    """R5-R6: PR 号或 head 变更后执行旧 loop merge --action 记失败并要求重新交回；无关过时动作仍返回已失效"""
+    # Part A: Auto-confirm on (PR #1, headA), then swap to (PR #2, headA) -> stale loop merge records drift
     iss1, b1 = _open_stage31(h, "R5-Exhaustive-2A-自动确认换PR号", confirm={"合并进基线": "关"}, retro=False)
-    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"], auto_stop=False)
-    h.stop_delivered(b1["fq_key"])
     head_a = "aaaa1111bbbb2222"
     h.ensure_pr(iss1, "3.1#1", pr="PR #1", head=head_a)
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"], auto_stop=False)
+    h.stop_delivered(b1["fq_key"])
 
     ac1 = h.next(iss1)["actions"][0]
     assert ac1["type"] == "记确认（自动通过）", ac1
@@ -1174,25 +1164,21 @@ def scenario_r5_exhaustive_2_stale_merge_pr_swap_status(h: Harness) -> None:
     # Swap PR #1 -> PR #2 with identical head_a
     h.set_pr_state(iss1, "3.1#1", pr="PR #2", head=head_a)
     m_res1 = json.loads(h.cli("merge", "--action", m_act1["key"], cwd_role=ROLE_SCHED).stdout)
-    assert m_res1["status"] == "确认作废" and m_res1["merged"] is False, m_res1
+    assert m_res1["reason"] == "PR 状态被改" and m_res1["merged"] is False, m_res1
     assert m_res1["unit"] == "3.1" and m_res1["attempt"] == 1 and m_res1["pr"] == "PR #2", m_res1
     h.forge.reload()
     assert not h.forge.is_pr_merged(iss1, "3.1#1")
-    assert f"merge:3.1#1:失败" not in fold_issue(h.issue_data(iss1), OWNER).by_key
+    retry1 = h.drain_auto_open(iss1)
+    h.submit_receipt(retry1["fq_key"], _receipt_done_md(), workdir=retry1["workdir"])
+    h.drain_merge_auto_confirm(iss1, "3.1", 2, ensure_pr=False)
 
-    # Re-auto-confirm for PR #2 -> merges cleanly
-    ac2 = h.next(iss1)["actions"][0]
-    assert ac2["type"] == "记确认（自动通过）" and pr_token("PR #2") in ac2["confirm_key"], ac2
-    h.execute_action(ac2)
-    assert h.execute_action(h.next(iss1)["actions"][0])["merged"] is True
-
-    # Part B: Manual confirm + run=off returns 已失效 (unchanged PR), then head change returns 确认作废
+    # Part B: Manual confirm + run=off returns 已失效 (unchanged PR), then head change records drift
     iss2, b2 = _open_stage31(h, "R5-Exhaustive-2B-人工确认换head", confirm={"合并进基线": "开"}, retro=False)
+    head_1 = "1111aaaa2222bbbb"
+    h.ensure_pr(iss2, "3.1#1", pr="PR #10", head=head_1)
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"], auto_stop=False)
     h.stop_delivered(b2["fq_key"])
-    head_1 = "1111aaaa2222bbbb"
     head_2 = "3333cccc4444dddd"
-    h.ensure_pr(iss2, "3.1#1", pr="PR #10", head=head_1)
 
     ak1 = h.execute_action(h.next(iss2)["actions"][0])["ask_key"]
     h.record("confirm", iss2, _confirm_md(decision="同意"), refs=[ak1], cwd_role=ROLE_PARTNER)
@@ -1204,13 +1190,14 @@ def scenario_r5_exhaustive_2_stale_merge_pr_swap_status(h: Harness) -> None:
     m_off = json.loads(h.cli("merge", "--action", m_act2["key"], cwd_role=ROLE_SCHED).stdout)
     assert m_off["status"] == "已失效" and m_off["merged"] is False, m_off
 
-    # Resume run=on, change head to head_2 -> stale merge MUST return 确认作废
+    # Resume run=on, change head to head_2 -> stale merge must reject the changed head
     h.record("run", iss2, _run_md("on"), cwd_role=ROLE_PARTNER)
     h.set_pr_state(iss2, "3.1#1", pr="PR #10", head=head_2)
     m_res2 = json.loads(h.cli("merge", "--action", m_act2["key"], cwd_role=ROLE_SCHED).stdout)
-    assert m_res2["status"] == "确认作废" and m_res2["merged"] is False and m_res2["pr"] == "PR #10", m_res2
+    assert m_res2["reason"] == "PR 状态被改" and m_res2["merged"] is False and m_res2["pr"] == "PR #10", m_res2
 
-    # Re-confirm new head_2 -> merges cleanly
+    retry2 = h.drain_auto_open(iss2)
+    h.submit_receipt(retry2["fq_key"], _receipt_done_md(), workdir=retry2["workdir"])
     ak2 = h.execute_action(h.next(iss2)["actions"][0])["ask_key"]
     assert head_2[:8] in ak2, ak2
     h.record("confirm", iss2, _confirm_md(decision="同意"), refs=[ak2], cwd_role=ROLE_PARTNER)
@@ -1817,7 +1804,7 @@ R5_SCENARIOS = [
     ("R5-P3", "R5-P3: plan.tier 枚举校验、自动只升不降与 loop ask-downgrade 经用户同意降档", scenario_r5_p3_plan_tier_upgrade_and_downgrade),
     ("R5-P4", "R5-P4: macOS 大小写不敏感文件系统 XXN_LOOP_HOME 磁盘大小写规范化", scenario_r5_p4_macos_case_canonicalization),
     ("R5-Exhaustive-1-stop-fail-blocks-follow-open", "I4/R5-S2: 未解除 bell:stop-fail 暂停本需求一切推进动作（含禁开跟进），修复 void 且停完后恢复", scenario_r5_exhaustive_1_stop_fail_blocks_follow_open),
-    ("R5-Exhaustive-2-stale-merge-pr-swap-status", "R5-R6: PR 号或 head 变更后执行旧 loop merge --action 返回确认作废，无关过时仍返回已失效", scenario_r5_exhaustive_2_stale_merge_pr_swap_status),
+    ("R5-Exhaustive-2-stale-merge-pr-swap-status", "R5-R6: PR 号或 head 变更后旧合并动作记失败并要求重新交回，无关过时仍返回已失效", scenario_r5_exhaustive_2_stale_merge_pr_swap_status),
     ("R5-Patch-P1", "P-1: 单一迟到判定（改设计/阶段5代记问题竞态）与未合入交付单元遇改设计重审作废重开（沿用 -r1 与开放 PR）", scenario_r5_patch_p1_late_delivery_and_design_invalidation),
     ("R5-Patch-P2", "P-2: 阶段 5 运行中搭档代记验收问题（含/不含阶段 4 非竞态路径）正常停 5#1→3.修-B1→(4#2)→5#2→收尾", scenario_r5_patch_p2_stage5_running_partner_problem),
     ("R5-Patch-P3", "P-3: 新版路线省略 tier 自动继承上一版有效档位（CLI 与折叠对齐），初版省略默认定型后无确认降直行被拒", scenario_r5_patch_p3_plan_tier_inheritance),

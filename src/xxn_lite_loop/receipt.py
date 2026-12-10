@@ -11,7 +11,7 @@ from typing import Any, NoReturn
 
 from .body_hash import issue_body_matches_sha256
 from .design_convert import write_companion_file
-from .engine import fold_issue
+from .engine import fold_issue, is_merge_unit
 from .forge import ForgeAuthorMismatchError, ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso, parse_fq_key
 from .paths import is_cwd_within_brief_workdir
 from .pr_hydration import hydrate_issue_prs
@@ -64,6 +64,15 @@ from .write_ops import (
 )
 
 __all__ = ["cmd_receipt"]
+
+
+def _observe_delivery_pr(issue: dict[str, Any], unit_id: str, attempt: int) -> dict[str, Any]:
+    if not is_merge_unit(unit_id):
+        return {}
+    pr = (issue.get("prs") or {}).get(f"{unit_id}#{attempt}")
+    if pr and not pr.get("error") and pr.get("pr") and pr.get("head"):
+        return {"delivery_pr": {"pr": str(pr["pr"]), "head": str(pr["head"])}}
+    return {"delivery_pr": None}
 
 
 def cmd_receipt(
@@ -254,10 +263,15 @@ def cmd_receipt(
             if planned.is_late and not pre_has_remote:
                 base_att = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
                 if not _is_late_before_delivery(forge, config, base_folded, unit_id, attempt, base_att, host_store=hstore):
+                    delivery_fields = (
+                        {"delivery_pr": existing_intent["delivery_pr"]}
+                        if "delivery_pr" in existing_intent
+                        else _observe_delivery_pr(issue, unit_id, attempt)
+                    )
                     migrated = _build_planned_bundle(
                         args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
                         brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=False,
-                        validate_live=True, render_title=frozen_title,
+                        validate_live=True, render_title=frozen_title, delivery_fields=delivery_fields,
                     )
                     saved_raw_sha = existing_intent.get("raw_input_sha256")
                     if isinstance(saved_raw_sha, str) and saved_raw_sha:
@@ -269,6 +283,7 @@ def cmd_receipt(
                         )
                     planned = migrated
                     existing_intent.update({
+                        **delivery_fields,
                         "bundle_digest": planned.bundle_digest,
                         "raw_input_sha256": planned.raw_input_sha256,
                         "expected_old_body_sha256": planned.expected_old_body_sha256,
@@ -354,6 +369,7 @@ def cmd_receipt(
             planned = _build_planned_bundle(
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=full_folded,
                 brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=is_late,
+                delivery_fields=_observe_delivery_pr(issue, unit_id, attempt),
             )
             if not planned.is_late and planned.oversized_split is not None:
                 written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)

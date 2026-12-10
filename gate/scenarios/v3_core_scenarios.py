@@ -846,6 +846,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     h.stop_delivered(b1["fq_key"])
 
     iss2, b2 = _open_b3_stage31(h, "V3-B3-1-故障2345与在途协同")
+    h.ensure_pr(iss2, "3.1#1")
     rcpt2_file = h.write_md("b3_f2345_rcpt", _receipt_with_reviews_md(reviews=2))
 
     h.forge.reload()
@@ -1095,6 +1096,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
 
     # PR 4B: 迟到同语义副本经 patrol 归类后，stop -> merge -> close(完成) -> close_issue -> label_done 端到端闭环
     iss5, b5 = _open_b3_stage31(h, "V3-B3-1-迟到副本归类后完整闭环收尾", with_stage4=False, retro=False)
+    h.ensure_pr(iss5, "3.1#1")
     rcpt5_file = h.write_md("b3_dup_close_rcpt", _receipt_with_reviews_md(reviews=2))
     h.forge.reload()
     h.forge.inject_fault(

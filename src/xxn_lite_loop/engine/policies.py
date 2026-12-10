@@ -8,6 +8,7 @@ from ..forge import HostSessionSnapshot, format_fq_key
 from ..schema import expected_done_when_ids, is_fix_batch_unit, pr_token
 
 from .state import (
+    delivery_pr_problem,
     BRIEF_KEY_RE, FoldedIssue, MERGE_FAIL_KEY_RE,
     RULING_FOLLOW_OPTIONS, RULING_MERGE_FAIL_OPTIONS, RULING_PROBLEM_OPTIONS,
     RULING_UNIT_OPTIONS, RULING_UNRECOGNIZED_OPTIONS, UnitAttempt,
@@ -370,6 +371,8 @@ def _valid_merge_confirm_for_attempt(
         return None
     ua_key = f"{unit_id}#{att.attempt}"
     pr_info = (folded.issue.get("prs") or {}).get(ua_key)
+    if delivery_pr_problem(att, pr_info) is not None:
+        return None
     node_off = is_confirm_node_off(eff_plan, "合并进基线")
 
     if isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head"):
@@ -588,6 +591,8 @@ def _merged_pr_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tup
     if pr_entry.get("error") or pr_entry.get("merge_order_unknown") is True:
         return None
     if not (pr_entry.get("state") == "merged" and bool(pr_entry.get("merged"))):
+        return None
+    if delivery_pr_problem(att, pr_entry) is not None:
         return None
     if pr_entry.get("merged_by") and pr_entry.get("merged_by") != ua_key:
         return None
