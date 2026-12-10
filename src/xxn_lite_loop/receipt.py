@@ -265,7 +265,12 @@ def cmd_receipt(
                     stage="B",
                     issue_ref=issue_ref,
                     landed_comment_ids=[cid_log],
-                    recovery=f"请先核查需求 {issue_ref} 平台评论历史，由搭档确认后再处理",
+                    recovery=(
+                        f"已入账评论 #{cid_log} 已被平台删除，无法执行 loop void；"
+                        f"请先核查需求 {issue_ref} 平台评论历史，由搭档通过 "
+                        f"`loop close --issue {shlex.quote(issue_ref)} --result 暂停 --reason <原因>` "
+                        f"止损或人工核销本机 write-log.jsonl 后处理"
+                    ),
                 )
             rec_log = parse_comment_record(c_log)
             if (

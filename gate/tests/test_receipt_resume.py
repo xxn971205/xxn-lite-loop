@@ -538,6 +538,8 @@ class TestReceiptResumeD4A(unittest.TestCase):
         cnt_after_del = len(raw_iss_t2["comments"])
         rc_t3, out_t3, err_t3 = self._run_cli(["receipt", "--brief", bt["fq_key"], "--file", str(rft)], cwd=wdt)
         self.assertEqual(rc_t3, 4, err_t3)
+        self.assertIn("无法执行 loop void", out_t3 + err_t3)
+        self.assertIn("loop close", out_t3 + err_t3)
         self.forge.reload()
         self.assertEqual(len(self.forge.get_issue(ref_t)["comments"]), cnt_after_del)
 
