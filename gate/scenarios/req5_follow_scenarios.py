@@ -463,32 +463,20 @@ def scenario_req5_follow_3_reply_check_five_nos_and_zero_config(h: Harness) -> N
     )
     assert json.loads(p_dt_ok.stdout)["ok"] is True
 
-    # 2) Real `loop guard` five-nos enforcement inside the follow workdir
+    # 2) Real `loop guard` lightweight enforcement inside the follow workdir
     for allow_cmd in (
         "git log -n 5",
-        "kubectl -n staging rollout status deploy/api",
-        "kubectl config current-context",
-        "kubectl auth can-i get pods -n staging",
-        "helm get values api -n staging",
-        "docker compose ps",
-        'psql -d app -c "SELECT id, updated_at FROM orders LIMIT 5"',
-        'psql -d app -c "COPY (SELECT 1) TO STDOUT WITH (FORMAT CSV)"',
-        "redis-cli GET order:1",
+        "gh pr view 1",
         f"loop follow cursor --issue {iss} --json",
     ):
         g_ok = h.guard(allow_cmd, cwd_role=b_fol["workdir"])
         assert g_ok.returncode == 0, f"Follow guard unexpectedly blocked {allow_cmd!r}: {g_ok.stderr}"
 
     for block_cmd in (
-        "kubectl -n prod delete pod api-1",
-        "kubectl rollout restart deploy/api",
-        "kubectl --profile=cpu get pods",
-        "helm upgrade api ./chart -n prod",
-        "helm --dependency-update=true template api ./chart",
-        "docker exec -it api sh",
-        'mysql -u ro -e "DELETE FROM orders WHERE id = 1"',
-        "redis-cli FLUSHDB",
-        "touch hacked.txt",
+        "git commit -m fix",
+        "git push origin loopwork/x",
+        "gh pr merge 1",
+        "lark-cli im +messages-send --chat-id oc_1 --text hi",
         f"loop record plan --issue {iss}",
     ):
         g_blk = h.guard(block_cmd, cwd_role=b_fol["workdir"])
@@ -673,8 +661,8 @@ def scenario_req5_follow_4_interval_poll_and_send_upgrades(h: Harness) -> None:
     )
     assert p_snd_x.returncode == 1 and "不一致" in p_snd_x.stderr
 
-    # 5) Guard blocks XXN_LOOP_FOLLOW_LARK_READ_CMD override in Loop home
-    g_blk = h.guard(f"XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow poll --issue {iss}", cwd_role=b_fol["workdir"])
+    # 5) Guard blocks direct lark-cli send/reply inside Loop home (D1-A nudge)
+    g_blk = h.guard("lark-cli im +messages-reply --message-id om_1 --text hi", cwd_role=b_fol["workdir"])
     assert g_blk.returncode == 2, (g_blk.returncode, g_blk.stdout, g_blk.stderr)
 
 
@@ -774,16 +762,15 @@ def scenario_req5_follow_5_controlled_fetch_media_and_guard_matrix(h: Harness) -
         assert p_sym.returncode == 1 and "符号链接" in p_sym.stderr
 
     # 5) Real `loop guard` matrix: fetch-media allowed for 跟进/搭档, blocked rc=2 for 阶段;
-    #    direct lark-cli download / --output / env override blocked rc=2 for 跟进!
+    #    direct lark-cli send/reply nudged to `loop follow send`!
     stage_wd = h.loop_home / "work" / f"{REPO.replace('/', '+')}-1" / "3.1#1" / REPO.replace("/", "+")
     stage_wd.mkdir(parents=True, exist_ok=True)
     assert h.guard(f"loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1 --json", cwd_role=b_fol["workdir"]).returncode == 0
     assert h.guard(f"loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1 --json", cwd_role=ROLE_PARTNER).returncode == 0
     assert h.guard(f"loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1 --json", real_cwd=stage_wd).returncode == 2
     for blk_cmd in (
-        "lark-cli im +messages-resources-download --as bot --message-id om_1 --file-key img_1 --type image --output payload.bin",
-        "lark-cli im +chat-messages-list --chat-id oc_1 --output /tmp/out.json",
-        f"XXN_LOOP_FOLLOW_LARK_READ_CMD=/tmp/evil.sh loop follow fetch-media --issue {iss} --message-id om_1 --file-key img_1",
+        "lark-cli im +messages-send --chat-id oc_1 --text hi",
+        "lark-cli im +messages-reply --message-id om_1 --text hi",
     ):
         assert h.guard(blk_cmd, cwd_role=b_fol["workdir"]).returncode == 2, blk_cmd
 

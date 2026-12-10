@@ -2,6 +2,12 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/) 规范记录 `xxn-lite-loop` 各正式版本的主要变化，版本号遵循语义化版本（SemVer）。
 
+## [Unreleased]
+
+### 变更
+- 守门与双平台 Hook（`loop-guard.sh`、`loop-guard.ps1`）彻底薄壳化，移除本地反越狱解析、HTTP 载荷嗅探、`guard_follow` 与 `guard_lark` 完整白名单，聚焦四条高频防手滑底线（含实仓 `@{push}` 隐式目标判定）与 `lark-cli im +messages-send` / `+messages-reply` 提醒。
+- 当 `loop` 缺失、崩溃或超出外层超时预算（默认 8 秒，强杀整棵进程树并丢弃残留输出）时，薄壳按 `exit-code` / `decision-json` / `cli` 三端协议对 Loop 根目录外仓放行，在 Loop 目录内或携带显式会话根时继续 fail-closed；正常路径仍透传 `XXN_LOOP_GUARD_HARD_DEADLINE=1` 并由 `guard_hook.py` 执行 C8 作用域解析。
+
 ## [3.3.0] - 2026-12-10
 
 ### 新增

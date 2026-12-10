@@ -1,4 +1,4 @@
-"""Shared helpers and fixtures for 5.10 guard hook E2E tests."""
+"""Shared helpers and fixtures for 5.10 thin guard hook E2E tests."""
 
 from __future__ import annotations
 
@@ -29,14 +29,6 @@ B1_BLOCKED_COMMANDS: tuple[str, ...] = (
     'git commit -m "Closes #1"',
 )
 
-PS_OBFUSCATION_COMMANDS: tuple[str, ...] = (
-    "g`h issue comment 1",
-    'iex "git status"',
-    "& $tool pr merge 1",
-    "Start-Process gh -ArgumentList 'pr merge 1'",
-    "powershell -enc SQBFAFgA",
-)
-
 ARGV_ECHO_CASES: tuple[str, ...] = (
     "",
     'a "b" c',
@@ -44,35 +36,6 @@ ARGV_ECHO_CASES: tuple[str, ...] = (
     "中文 搭档",
     "C:\\foo\\",
     "C:\\foo bar\\",
-)
-
-FALSE_POSITIVE_PYPROJECT = (
-    "[project]\n"
-    'name = "other-app"\n'
-    'description = "integrates with xxn-lite-loop"\n'
-    'dependencies = ["xxn-lite-loop"]\n'
-    "\n"
-    "[tool.other]\n"
-    'name = "xxn-lite-loop"\n'
-)
-
-MULTILINE_FALSE_POSITIVE_PYPROJECT = (
-    "[project]\n"
-    'name = "integration-example"\n'
-    'readme = """\n'
-    "Example config:\n"
-    'name = "xxn-lite-loop"\n'
-    '"""\n'
-    "notes = '''\n"
-    "name = 'xxn-lite-loop'\n"
-    "'''\n"
-)
-
-SAME_LINE_MULTILINE_TRUE_PYPROJECT = (
-    "[project]\n"
-    'description = """one-line # triple quotes"""\n'
-    "summary = '''single-line # triple quotes'''\n"
-    'name = "xxn-lite-loop"\n'
 )
 
 _WIN_ARGV_ECHO_CS = r"""
@@ -171,7 +134,6 @@ def base_env(
         "XXN_LOOP_GUARD_TIMEOUT_SECONDS",
         "XXN_LOOP_GUARD_INTERNAL_TIMEOUT_SECONDS",
         "XXN_LOOP_GUARD_HARD_DEADLINE",
-        "XXN_LOOP_HOOK_STRICT",
         "LOOP_STORE",
         "LOOP_CONFIG",
     ):

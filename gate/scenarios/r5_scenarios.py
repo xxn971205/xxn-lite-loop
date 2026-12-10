@@ -983,8 +983,8 @@ def scenario_r5_p2_guard_where_doctor_and_longpath(h: Harness) -> None:
         "loop close --issue xiet0104/demo#1 --result 完成",
         "loop record confirm --issue xiet0104/demo#1 --file a.md",
         "echo ok && gh pr merge 1",
-        'eval "gh issue edit 1"',
-        "curl -X POST https://api.github.com/repos/a/b/issues/1/comments",
+        "rtk gh pr merge 1",
+        "lark-cli im +messages-send --chat-id oc_1 --text hi",
     ):
         p = h.guard(blocked_cmd, shell="posix", cwd_role=wd)
         assert p.returncode == 2, f"Expected rc=2 for POSIX {blocked_cmd!r}, got rc={p.returncode}"
@@ -997,22 +997,17 @@ def scenario_r5_p2_guard_where_doctor_and_longpath(h: Harness) -> None:
         p = h.guard(allowed_cmd, shell="posix", cwd_role=wd)
         assert p.returncode == 0, f"Expected rc=0 for POSIX {allowed_cmd!r}, got rc={p.returncode}: {p.stderr}"
 
-    # 3) PowerShell obfuscation & cmdlet evasion
+    # 3) PowerShell & cmd .exe/.cmd/.bat suffixes
     for ps_blocked in (
-        "g`h issue comment 1 --body x",
-        "& $tool pr merge 1",
-        'iex "gh pr merge 1"',
-        'Invoke-Expression "git push --force"',
-        "Start-Process gh -ArgumentList 'pr merge 1'",
-        "Invoke-RestMethod -Method POST https://api.github.com/repos/a/b/issues",
+        "gh.exe issue comment 1 --body x",
+        "git.exe push --force origin main",
+        "loop.exe close --issue xiet0104/demo#1 --result 完成",
     ):
         p = h.guard(ps_blocked, shell="powershell", cwd_role=wd)
         assert p.returncode == 2, f"Expected rc=2 for PS {ps_blocked!r}, got rc={p.returncode}"
 
-    # 4) cmd ^ escape, cmd /c, and .exe/.cmd/.bat suffixes
     for cmd_blocked in (
-        "g^h.exe issue comment 1",
-        "cmd /c gh pr merge 1",
+        "gh.exe issue comment 1",
         "git.bat push --force origin main",
         "loop.cmd record plan --issue xiet0104/demo#1 --file p.md",
     ):

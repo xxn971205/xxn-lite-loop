@@ -350,13 +350,13 @@ class TestLoopGuardShells(unittest.TestCase):
                     self.assertIn("GUARD BLOCKED:", res.stderr)
 
         shell_specific_blocked = [
-            ("posix", 'eval "git status"'),
-            ("posix", 'bash -c "git push --force origin feat"'),
-            ("powershell", 'iex "git status"'),
-            ("powershell", 'Invoke-Expression "git status"'),
-            ("powershell", "g`h issue comment 1 --body hi"),
-            ("cmd", "cmd /c git push origin main"),
-            ("cmd", "g^h issue comment 1 --body hi"),
+            ("posix", "rtk git push --force origin feat"),
+            ("posix", "uv run loop close --issue team/api#1 --result 完成"),
+            ("posix", "lark-cli im +messages-send --chat-id oc_1 --text hi"),
+            ("powershell", "gh.exe issue comment 1 --body hi"),
+            ("powershell", "git.exe push --force origin loopwork/team+api-1-1"),
+            ("cmd", "git.bat push origin main"),
+            ("cmd", "gh.exe pr merge 1"),
         ]
         for shell, cmd_text in shell_specific_blocked:
             with self.subTest(shell=shell, cmd=cmd_text):
