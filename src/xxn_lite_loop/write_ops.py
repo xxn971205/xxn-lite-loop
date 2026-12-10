@@ -69,6 +69,7 @@ from .schema import (
 from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
+    find_residual_receipt_intents,
     issue_lock,
     resolve_compat_fallback_dir,
     resolve_write_log_store,
@@ -89,6 +90,7 @@ __all__ = [
     "raise_stage_b_partial_remote_error",
     "raise_stage_b_write_log_error",
     "record_entry",
+    "require_no_residual_receipt_intents",
     "_append_write_log",
     "_deterministic_key",
     "_is_late_before_delivery",
@@ -118,6 +120,31 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
             '执行 `loop help` / `loop config check`，或提供最小配置 {"owner": "<账号>", "repos": ["<owner>/<repo>"]}）'
         )
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def require_no_residual_receipt_intents(
+    *,
+    fallback_dir: Path | None = None,
+    issue_ref: str | None = None,
+    write_log: WriteLogStore | None = None,
+) -> None:
+    """Fail closed when legacy `<loop_home>/receipt-intents/*.json` files remain from an older version."""
+    try:
+        residual = find_residual_receipt_intents(
+            fallback_dir=fallback_dir, issue_ref=issue_ref, write_log=write_log
+        )
+    except OSError as exc:
+        raise ValidationError(
+            f"检查旧版残留 receipt-intents 目录失败：{exc}。请先用旧版完成未结算回执或由搭档排查权限后处理，禁止静默忽略"
+        ) from exc
+    if not residual:
+        return
+    names = ", ".join(str(p) for p in residual)
+    scope = f"需求 {issue_ref} 的" if issue_ref else ""
+    raise ValidationError(
+        f"检测到{scope}旧版残留回执意图文件（{names}）：当前版本已移除 receipt-intents，"
+        "请先用旧版完成该回执，或由搭档核查平台评论后作废/清理残留文件再继续（禁止静默忽略）"
+    )
 
 
 def _require_workdir_ctx(cwd: str) -> WorkdirContext:

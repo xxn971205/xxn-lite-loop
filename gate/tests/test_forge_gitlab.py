@@ -29,7 +29,6 @@ from xxn_lite_loop.forge import (  # noqa: E402
     ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeNetworkError, ForgeNotFoundError,
 )
 from xxn_lite_loop.forge_gitlab import GitLabForge, evaluate_gitlab_ci, normalize_gitlab_mr  # noqa: E402
-from xxn_lite_loop.receipt_intent import ReceiptIntentStore  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 from xxn_lite_loop.write_ops import record_entry  # noqa: E402
 
@@ -1454,20 +1453,12 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
             self.assertIn("loop void", out1 + err1)
             post_notes_after_1 = sum(1 for c in server.calls if c["method"] == "POST" and "/notes" in c["endpoint"])
             self.assertEqual(post_notes_after_1 - post_notes_before, 1)
+            self.assertFalse((home / "receipt-intents").exists())
 
-            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
-                saved_intent = ReceiptIntentStore().load(fq_brief)
-            self.assertIsNotNone(saved_intent)
-            assert saved_intent is not None
-            item = saved_intent["items"]["receipt:3.1#1"]
-            self.assertEqual(item["state"], "landed_unlogged")
-            self.assertIsInstance(item["comment_id"], int)
-            self.assertEqual(item["attempt_outcome"], "author_mismatch")
-            self.assertTrue(item.get("resend_of"))
-
-            # Re-running receipt refuses blind resend (non-zero exit, still 1 POST total)
-            rc2, _, _ = _run_receipt()
-            self.assertNotEqual(rc2, 0)
+            # Re-running receipt refuses blind resend (rc=4, still 1 POST total)
+            rc2, out2, err2 = _run_receipt()
+            self.assertEqual(rc2, 4, err2 or out2)
+            self.assertIn("loop void", out2 + err2)
             post_notes_after_2 = sum(1 for c in server.calls if c["method"] == "POST" and "/notes" in c["endpoint"])
             self.assertEqual(post_notes_after_2 - post_notes_before, 1)
 

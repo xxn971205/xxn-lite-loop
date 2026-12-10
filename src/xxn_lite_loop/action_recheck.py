@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 
 from .engine import (
     FoldedIssue,
@@ -15,15 +15,14 @@ from .engine import (
 from .follow import deterministic_follow_key
 from .forge import is_owned_loop_issue
 from .pr_hydration import hydrate_issue_prs
-from .receipt_intent import ReceiptIntentStore, evaluate_trusted_inflight
 from .schema import ValidationError
 from .forge import issue_visible_to_owner, parse_fq_key
 from .write_log import (
     WriteLogStore,
+    derive_write_log_inflight,
     find_verified_duplicate_cids,
     iter_issue_entries,
     load_write_log_entries,
-    resolve_compat_fallback_dir,
     resolve_trusted_voided_ids,
     resolve_write_log_store,
 )
@@ -182,8 +181,6 @@ def collect_eval_inputs(
     owner = config["owner"]
     hstore = host_store if host_store is not None else forge
     wl_store = resolve_write_log_store(write_log, forge=forge)
-    fb = resolve_compat_fallback_dir(forge=forge, write_log=wl_store)
-    intent_store = ReceiptIntentStore(fallback_dir=fb)
     wl_entries = (
         write_log_entries
         if write_log_entries is not None
@@ -258,40 +255,11 @@ def collect_eval_inputs(
     inflight_by_issue: dict[str, dict[str, Any]] = {}
     for iss_item, dup_item, untrusted_voids in issue_pairs:
         ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
-        if ignore_corrupt_log:
-            try:
-                inf_info = evaluate_trusted_inflight(
-                    ref_item,
-                    iss_item,
-                    owner,
-                    intent_store,
-                    wl_store,
-                    config,
-                    write_log_entries=wl_entries,
-                    verified_dup_cids=dup_item,
-                )
-            except (OSError, ValidationError):
-                inflight_by_issue[ref_item] = {
-                    "exclude_cids": set(dup_item) | untrusted_voids,
-                    "inflight_briefs": set(),
-                    "tampered_cids": set(),
-                }
-                continue
-        else:
-            inf_info = evaluate_trusted_inflight(
-                ref_item,
-                iss_item,
-                owner,
-                intent_store,
-                wl_store,
-                config,
-                write_log_entries=wl_entries,
-                verified_dup_cids=dup_item,
-            )
+        wl_inflight = derive_write_log_inflight(iss_item, owner, wl_entries)
         inflight_by_issue[ref_item] = {
-            "exclude_cids": inf_info.partial_cids | inf_info.verified_dup_cids | untrusted_voids,
-            "inflight_briefs": inf_info.inflight_briefs,
-            "tampered_cids": inf_info.tampered_cids,
+            "exclude_cids": wl_inflight.partial_cids | set(dup_item) | untrusted_voids,
+            "inflight_briefs": set(),
+            "tampered_cids": set(),
         }
 
     host_sessions = query_host_sessions_for_eval(hstore)
@@ -476,8 +444,6 @@ def _recheck_action(
     issue_ref = _resolve_action_or_issue_ref(action_key, issue_hint)
 
     wl_store = resolve_write_log_store(write_log, forge=forge)
-    fb = resolve_compat_fallback_dir(forge=forge, write_log=wl_store)
-    intent_store = ReceiptIntentStore(fallback_dir=fb)
 
     # Read write-log once at recheck boundary (fail-closed on interior corruption) so PR hydration,
     # inflight evaluation, and command fold share one consistent duplicate-exclusion snapshot.
@@ -493,20 +459,8 @@ def _recheck_action(
         verified_dup_cids=dup_cids,
         untrusted_void_cids=untrusted_voids,
     )
-    try:
-        iss_inf = evaluate_trusted_inflight(
-            issue_ref,
-            issue,
-            owner,
-            intent_store,
-            wl_store,
-            config,
-            write_log_entries=wl_entries,
-            verified_dup_cids=dup_cids,
-        )
-        exclude_ids = iss_inf.partial_cids | iss_inf.verified_dup_cids | untrusted_voids
-    except (OSError, ValidationError):
-        exclude_ids = set(dup_cids) | untrusted_voids
+    wl_inflight = derive_write_log_inflight(issue, owner, wl_entries)
+    exclude_ids = wl_inflight.partial_cids | set(dup_cids) | untrusted_voids
     folded = fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
 
     # 1. Check if this action's record / platform effect ALREADY exists -> "已存在"

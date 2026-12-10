@@ -19,6 +19,7 @@ from .forge import now_iso
 from .paths import active_loop_home, is_windows_style_path
 from .write_log_reconcile import (
     WriteLogAnalysis,
+    WriteLogInflightInfo,
     _analyze_issue_write_log_entries,
     _brief_key_matches_record,
     _find_duplicate_delivery_primary,
@@ -28,6 +29,8 @@ from .write_log_reconcile import (
     canonicalize_issue_ref,
     comment_semantic_hash,
     content_digest,
+    derive_write_log_inflight,
+    exact_brief_key_matches,
     find_verified_duplicate_cids,
     index_issue_entries,
     iter_issue_entries,
@@ -57,6 +60,39 @@ def resolve_loop_storage_dir(*, fallback_dir: Path | None = None) -> Path:
 def write_log_path(*, fallback_dir: Path | None = None) -> Path:
     """Return path to `write-log.jsonl` without coupling to any Forge implementation."""
     return resolve_loop_storage_dir(fallback_dir=fallback_dir) / "write-log.jsonl"
+
+
+def find_residual_receipt_intents(
+    *,
+    fallback_dir: Path | None = None,
+    issue_ref: str | None = None,
+    write_log: WriteLogStore | None = None,
+) -> list[Path]:
+    """Detect legacy `<loop_home>/receipt-intents/*.json` files left from pre-D4-A versions."""
+    wl_path = getattr(write_log, "path", None)
+    storage_dir = wl_path.parent if isinstance(wl_path, Path) else resolve_loop_storage_dir(fallback_dir=fallback_dir)
+    intents_dir = storage_dir / "receipt-intents"
+    if not intents_dir.exists():
+        return []
+    if not intents_dir.is_dir():
+        return [intents_dir]
+    candidates = sorted(intents_dir.glob("*.json"))
+    if issue_ref is None:
+        return candidates
+    target = canonicalize_issue_ref(issue_ref)
+    matched: list[Path] = []
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            matched.append(path)
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("issue"), str) or not data["issue"].strip():
+            matched.append(path)
+            continue
+        if canonicalize_issue_ref(data["issue"]) == target:
+            matched.append(path)
+    return matched
 
 
 def issue_lock_path(issue_ref: str, *, fallback_dir: Path | None = None) -> Path:

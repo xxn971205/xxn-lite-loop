@@ -36,16 +36,10 @@ from xxn_lite_loop.design_validate import (  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, default_work_branch, default_workdir, fold_issue  # noqa: E402
 from xxn_lite_loop.forge import ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.ledger_sync import build_expected_ledger_view  # noqa: E402
-from xxn_lite_loop.receipt_bundle import _compute_bundle_digest  # noqa: E402
-from xxn_lite_loop.receipt_intent import (  # noqa: E402
-    ReceiptIntentStore,
-    intent_body_mutated,
-    verify_intent_body_integrity,
-)
 from xxn_lite_loop.reconcile import reconcile_issue  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.write_log import JsonlWriteLogStore, comment_semantic_hash  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
 OWNER = "alice"
 REPO = "org/app"
@@ -345,20 +339,20 @@ class TestGitLab14BodyHashEndToEnd(unittest.TestCase):
         )
         fq_brief = f"{ref}:brief:1#1"
 
-        # Inject network failure right after body update (when posting design:v2 comment)
-        self.forge.inject_fault("add_comment", error="network", sent=False, match_key="design:v2")
+        # Inject network failure right after design:v2 + body update (when posting terminal receipt:1#1)
+        self.forge.inject_fault("add_comment", error="network", sent=False, match_key="receipt:1#1")
         rc1, _, err1 = self._run_cli(
             ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
             cwd=work_dir,
         )
         self.assertEqual(rc1, 3, err1)
 
-        # Platform now stores stripped body while design:v2 has not landed yet
+        # Platform now stores stripped body alongside logged in-flight design:v2
         self.forge.refresh()
         mid_issue = self.forge.get_issue(ref)
         self.assertEqual(mid_issue["body"], VALID_DESIGN_POSIX.rstrip("\n"))
 
-        # In-flight reconcile with prior design:v1 must trust the stripped in-flight body
+        # In-flight reconcile with prior design:v1 must trust the stripped in-flight design:v2 body
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
             rep_inflight = reconcile_issue(
                 mid_issue,
@@ -366,25 +360,28 @@ class TestGitLab14BodyHashEndToEnd(unittest.TestCase):
                 write_log=self.wl,
                 forge=self.forge,
                 config=self.config,
-                intent_store=ReceiptIntentStore(fallback_dir=self.home),
                 check_body=True,
             )
-            intent_store = ReceiptIntentStore(fallback_dir=self.home)
-            intent = intent_store.load(fq_brief)
         self.assertTrue(rep_inflight.ok, rep_inflight.mismatches)
         self.assertEqual(rep_inflight.checks["body_hash"], "pass")
 
-        # Verify intent_body_mutated and verify_intent_body_integrity pass on stripped body
-        assert intent is not None
-        self.assertTrue(intent_body_mutated(intent, mid_issue))
-        ok_int, err_int = verify_intent_body_integrity(intent, mid_issue, require_target=True)
-        self.assertTrue(ok_int, err_int)
+        # Even if tampered by 1 space during interruption, reconcile MUST fail body_hash and receipt MUST abort rc=4
+        FakeForge(self.store_path).update_issue(ref, body=mid_issue["body"] + " ")
+        self.forge.refresh()
+        tampered_issue = self.forge.get_issue(ref)
+        rep_tampered = reconcile_issue(
+            tampered_issue, OWNER, write_log=self.wl, forge=self.forge, config=self.config, check_body=True
+        )
+        self.assertFalse(rep_tampered.ok)
+        self.assertEqual(rep_tampered.checks["body_hash"], "fail")
+        rc_tamper, _, _ = self._run_cli(
+            ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
+            cwd=work_dir,
+        )
+        self.assertEqual(rc_tamper, 4)
 
-        # Even if tampered by 1 space during interruption, verify_intent_body_integrity MUST fail
-        ok_bad, _ = verify_intent_body_integrity(intent, {**mid_issue, "body": mid_issue["body"] + " "}, require_target=True)
-        self.assertFalse(ok_bad)
-
-        # Resume completes cleanly with ZERO duplicate update_issue(body=...) calls!
+        # Restore stripped body; resume completes cleanly with ZERO duplicate update_issue(body=...) calls!
+        FakeForge(self.store_path).update_issue(ref, body=mid_issue["body"])
         body_updates = {"n": 0}
         orig_update = GitLab14StripForge.update_issue
 
@@ -401,8 +398,7 @@ class TestGitLab14BodyHashEndToEnd(unittest.TestCase):
         self.assertEqual(rc2, 0, err2)
         self.assertEqual(body_updates["n"], 0, "Resume must recognize GitLab-stripped body and avoid duplicate PUT")
         self.assertIn("新记", out2)
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-            self.assertIsNone(ReceiptIntentStore(fallback_dir=self.home).load(fq_brief))
+        self.assertFalse((self.home / "receipt-intents").exists())
 
         # Post-resume reconcile passes cleanly
         self.forge.refresh()
@@ -410,38 +406,6 @@ class TestGitLab14BodyHashEndToEnd(unittest.TestCase):
         rep = reconcile_issue(final_issue, OWNER, write_log=self.wl, forge=self.forge, config=self.config, check_body=True)
         self.assertTrue(rep.ok, rep.mismatches)
         self.assertEqual(rep.checks["body_hash"], "pass")
-
-    def test_legacy_intent_compatibility_and_no_false_mutated_on_trailing_lf_only_diff(self) -> None:
-        old_body = "# 旧正文\n"
-        new_body = "# 新正文\n"
-        legacy_old_sha = hashlib.sha256(old_body.encode("utf-8")).hexdigest()
-        legacy_new_sha = hashlib.sha256(new_body.encode("utf-8")).hexdigest()
-
-        legacy_intent = {
-            "body_updated": False,
-            "expected_old_body_sha256": legacy_old_sha,
-            "target_body_sha256": legacy_new_sha,
-            "design_short_hash": legacy_new_sha[:12],
-        }
-        # GitLab stripped trailing '\n' on platform -> still recognized as mutated & valid!
-        stripped_new_issue = {"body": new_body.rstrip("\n")}
-        self.assertTrue(intent_body_mutated(legacy_intent, stripped_new_issue))
-        ok_leg, err_leg = verify_intent_body_integrity(legacy_intent, stripped_new_issue, require_target=True)
-        self.assertTrue(ok_leg, err_leg)
-
-        # Tampered body fails closed on legacy intent too
-        ok_tamper, _ = verify_intent_body_integrity(legacy_intent, {"body": new_body.rstrip("\n") + " "}, require_target=True)
-        self.assertFalse(ok_tamper)
-
-        # If old_sha and target_sha differ ONLY by trailing newline while body_updated=False,
-        # intent_body_mutated must NOT falsely report mutation!
-        trailing_only_intent = {
-            "body_updated": False,
-            "expected_old_body_sha256": legacy_old_sha,
-            "target_body_sha256": issue_body_sha256(old_body),
-            "design_short_hash": issue_body_sha256(old_body)[:12],
-        }
-        self.assertFalse(intent_body_mutated(trailing_only_intent, {"body": old_body}))
 
     def _seed_stage1_for_receipt(self, title: str, initial_body: str) -> tuple[str, Path, Path, Path, str]:
         ref = self._seed_intake_issue(title, body=initial_body)
@@ -482,204 +446,6 @@ class TestGitLab14BodyHashEndToEnd(unittest.TestCase):
             encoding="utf-8",
         )
         return ref, work_dir, design_file, rcpt_file, f"{ref}:brief:1#1"
-
-    def test_r1_b1_cross_version_legacy_inflight_receipt_resume_and_cleanup(self) -> None:
-        """R1 B1: A pre-hotfix in-flight receipt intent (hashed with raw trailing LF) resumes and cleans up cleanly."""
-        for label, forge_cls, stored_body in (
-            ("gitlab14_stripped", GitLab14StripForge, VALID_DESIGN_POSIX.rstrip("\n")),
-            ("github_preserved_lf", FakeForge, VALID_DESIGN_POSIX),
-        ):
-            with self.subTest(platform=label):
-                title = f"LegacyResume-{label}"
-                ref, work_dir, design_file, rcpt_file, fq_brief = self._seed_stage1_for_receipt(title, "# 旧草稿\n")
-                iss_before = self.forge.get_issue(ref)
-                pre_max = max(int(c["id"]) for c in iss_before["comments"])
-
-                # Build exact pre-hotfix intent (raw SHA-256 with trailing LF)
-                raw_old_sha = hashlib.sha256("# 旧草稿\n".encode("utf-8")).hexdigest()
-                raw_target_sha = hashlib.sha256(VALID_DESIGN_POSIX.encode("utf-8")).hexdigest()
-                _, d_h, t_h = compute_design_hashes(VALID_DESIGN_POSIX)
-                legacy_short = raw_target_sha[:12]
-                legacy_design_rec = {
-                    "v": 1, "kind": "design", "by": "阶段", "at": "2026-04-01T00:04:00Z",
-                    "key": "design:v1", "stage": "1", "attempt": 1, "refs": ["brief:1#1"],
-                    "version": 1, "hash": legacy_short, "design_hash": d_h, "te_hash": t_h,
-                    "origin": str(design_file), "missing": [],
-                }
-                legacy_design_msg = f"随阶段 1 回执更新设计文档 v1（hash={legacy_short}，missing=[]）"
-                legacy_rcpt_rec = {
-                    "v": 1, "kind": "receipt", "by": "阶段", "at": "2026-04-01T00:04:00Z",
-                    "key": "receipt:1#1", "stage": "1", "attempt": 1, "refs": ["brief:1#1", "design:v1"],
-                    "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
-                }
-                legacy_comments = [(legacy_design_rec, legacy_design_msg), (legacy_rcpt_rec, "阶段 1 完成")]
-                legacy_sem = {
-                    rec["key"]: comment_semantic_hash({"body": render_record_comment(title, rec, msg)})
-                    for rec, msg in legacy_comments
-                }
-                legacy_bundle_digest = _compute_bundle_digest(
-                    comments=legacy_comments, target_body_sha256=raw_target_sha, extra_refs=[], is_late=False
-                )
-
-                FakeForge(self.store_path).update_issue(ref, body=stored_body)
-                legacy_intent = {
-                    "fq_brief": fq_brief, "issue": ref, "issue_title": title, "unit": "1", "attempt": 1,
-                    "by": "阶段", "workdir": str(work_dir), "bundle_digest": legacy_bundle_digest,
-                    "pre_write_max_comment_id": pre_max,
-                    "expected_old_body_sha256": raw_old_sha, "target_body_sha256": raw_target_sha,
-                    "design_short_hash": legacy_short, "body_updated": True,
-                    "planned_keys": ["design:v1", "receipt:1#1"],
-                    "planned_semantic_hashes": legacy_sem,
-                    "items": {
-                        "design:v1": {"state": "not_delivered", "attempted_at": None, "comment_id": None, "resend_of": None},
-                        "receipt:1#1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
-                    },
-                    "created_at": "2026-04-01T00:04:00Z", "aborted_by_stop_trigger": False, "is_late": False,
-                }
-                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-                    ReceiptIntentStore(fallback_dir=self.home).save(legacy_intent)
-
-                # Tampered design input MUST still fail rc=1 even on legacy fallback path
-                tampered_df = work_dir / "design_tampered.md"
-                tampered_df.write_text(VALID_DESIGN_POSIX + "\n篡改行\n", encoding="utf-8")
-                rc_bad, _, _ = self._run_cli(
-                    ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(tampered_df)],
-                    cwd=work_dir, forge_cls=forge_cls,
-                )
-                self.assertEqual(rc_bad, 1)
-
-                # Exact same input resumes with rc=0 and ZERO duplicate body PUT
-                body_puts = {"n": 0}
-                orig_upd = forge_cls.update_issue
-
-                def _spy_upd(self_f: FakeForge, issue_ref: str, *, body: str | None = None, **kw: Any) -> dict[str, Any]:
-                    if body is not None:
-                        body_puts["n"] += 1
-                    return orig_upd(self_f, issue_ref, body=body, **kw)
-
-                with mock.patch.object(forge_cls, "update_issue", new=_spy_upd):
-                    rc_ok, out_ok, err_ok = self._run_cli(
-                        ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
-                        cwd=work_dir, forge_cls=forge_cls,
-                    )
-                self.assertEqual(rc_ok, 0, err_ok)
-                self.assertEqual(body_puts["n"], 0)
-                self.assertIn("新记", out_ok)
-
-                # Reconcile passes on the completed legacy-resumed issue
-                self.forge.refresh()
-                rep = reconcile_issue(
-                    self.forge.get_issue(ref), OWNER, write_log=self.wl, forge=self.forge, config=self.config, check_body=True
-                )
-                self.assertTrue(rep.ok, rep.mismatches)
-                self.assertEqual(rep.checks["body_hash"], "pass")
-
-                # Terminal-receipt cleanup path also succeeds for a leftover legacy intent
-                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-                    ReceiptIntentStore(fallback_dir=self.home).save(legacy_intent)
-                rc_cln, out_cln, err_cln = self._run_cli(
-                    ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
-                    cwd=work_dir, forge_cls=forge_cls,
-                )
-                self.assertEqual(rc_cln, 0, err_cln)
-                self.assertIn("已恢复", out_cln)
-                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-                    self.assertIsNone(ReceiptIntentStore(fallback_dir=self.home).load(fq_brief))
-
-    def test_r1_b2_trailing_lf_only_body_update_with_save_failure_aborts_on_external_close(self) -> None:
-        """R1/R2 B2: Trailing-LF-only body update + failed body_updated save + external close MUST abort rc=4
-        for new intents (GitHub verbatim and GitLab 2-LF->1-LF->0-LF strip) and legacy pre-hotfix intents."""
-        for label, init_body, forge_cls, expected_stored in (
-            ("new_github_0lf_to_1lf", VALID_DESIGN_POSIX.rstrip("\n"), FakeForge, VALID_DESIGN_POSIX),
-            ("new_gitlab14_2lf_to_1lf_stripped", VALID_DESIGN_POSIX.rstrip("\n") + "\n\n", GitLab14StripForge, VALID_DESIGN_POSIX.rstrip("\n")),
-        ):
-            with self.subTest(case=label):
-                ref, work_dir, design_file, rcpt_file, fq_brief = self._seed_stage1_for_receipt(
-                    f"TrailingLFClose-{label}", init_body
-                )
-                orig_save = ReceiptIntentStore.save
-                failed_once = {"done": False}
-
-                def _fail_body_updated_save(self_s: ReceiptIntentStore, intent_obj: dict[str, Any]) -> Path:
-                    if not failed_once["done"] and intent_obj.get("body_updated") is True:
-                        failed_once["done"] = True
-                        raise OSError("disk full saving body_updated")
-                    return orig_save(self_s, intent_obj)
-
-                with mock.patch.object(ReceiptIntentStore, "save", new=_fail_body_updated_save):
-                    rc1, _, err1 = self._run_cli(
-                        ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
-                        cwd=work_dir, forge_cls=forge_cls,
-                    )
-                self.assertEqual(rc1, 4, err1)
-                self.forge.refresh()
-                self.assertEqual(self.forge.get_issue(ref)["body"], expected_stored)
-
-                # Externally close the issue, then retry: MUST abort rc=4 and post ZERO comments
-                FakeForge(self.store_path).update_issue(ref, state="closed")
-                self.forge.refresh()
-                pre_cnt = len(self.forge.get_issue(ref)["comments"])
-                rc2, _, err2 = self._run_cli(
-                    ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
-                    cwd=work_dir, forge_cls=forge_cls,
-                )
-                self.assertEqual(rc2, 4, err2)
-                self.forge.refresh()
-                self.assertEqual(len(self.forge.get_issue(ref)["comments"]), pre_cnt)
-
-        # Cross-version legacy pre-hotfix intent (no *_raw_sha256 fields) with 0-LF -> 1-LF + body_updated=False
-        title = "LegacyTrailingLFCloseAbort"
-        no_lf = VALID_DESIGN_POSIX.rstrip("\n")
-        ref, work_dir, design_file, rcpt_file, fq_brief = self._seed_stage1_for_receipt(title, no_lf)
-        iss_before = self.forge.get_issue(ref)
-        pre_max = max(int(c["id"]) for c in iss_before["comments"])
-        raw_old_sha = hashlib.sha256(no_lf.encode("utf-8")).hexdigest()
-        raw_target_sha = hashlib.sha256(VALID_DESIGN_POSIX.encode("utf-8")).hexdigest()
-        _, d_h, t_h = compute_design_hashes(VALID_DESIGN_POSIX)
-        legacy_short = raw_target_sha[:12]
-        legacy_design_rec = {
-            "v": 1, "kind": "design", "by": "阶段", "at": "2026-04-01T00:04:00Z",
-            "key": "design:v1", "stage": "1", "attempt": 1, "refs": ["brief:1#1"],
-            "version": 1, "hash": legacy_short, "design_hash": d_h, "te_hash": t_h,
-            "origin": str(design_file), "missing": [],
-        }
-        legacy_design_msg = f"随阶段 1 回执更新设计文档 v1（hash={legacy_short}，missing=[]）"
-        legacy_rcpt_rec = {
-            "v": 1, "kind": "receipt", "by": "阶段", "at": "2026-04-01T00:04:00Z",
-            "key": "receipt:1#1", "stage": "1", "attempt": 1, "refs": ["brief:1#1", "design:v1"],
-            "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
-        }
-        legacy_comments = [(legacy_design_rec, legacy_design_msg), (legacy_rcpt_rec, "阶段 1 完成")]
-        legacy_sem = {
-            rec["key"]: comment_semantic_hash({"body": render_record_comment(title, rec, msg)})
-            for rec, msg in legacy_comments
-        }
-        legacy_intent = {
-            "fq_brief": fq_brief, "issue": ref, "issue_title": title, "unit": "1", "attempt": 1,
-            "by": "阶段", "workdir": str(work_dir),
-            "bundle_digest": _compute_bundle_digest(comments=legacy_comments, target_body_sha256=raw_target_sha, extra_refs=[], is_late=False),
-            "pre_write_max_comment_id": pre_max,
-            "expected_old_body_sha256": raw_old_sha, "target_body_sha256": raw_target_sha,
-            "design_short_hash": legacy_short, "body_updated": False,
-            "planned_keys": ["design:v1", "receipt:1#1"], "planned_semantic_hashes": legacy_sem,
-            "items": {
-                "design:v1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
-                "receipt:1#1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
-            },
-            "created_at": "2026-04-01T00:04:00Z", "aborted_by_stop_trigger": False, "is_late": False,
-        }
-        FakeForge(self.store_path).update_issue(ref, body=VALID_DESIGN_POSIX, state="closed")
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
-            ReceiptIntentStore(fallback_dir=self.home).save(legacy_intent)
-        self.forge.refresh()
-        pre_cnt = len(self.forge.get_issue(ref)["comments"])
-        rc_leg, _, err_leg = self._run_cli(
-            ["receipt", "--brief", fq_brief, "--file", str(rcpt_file), "--design-file", str(design_file)],
-            cwd=work_dir, forge_cls=FakeForge,
-        )
-        self.assertEqual(rc_leg, 4, err_leg)
-        self.forge.refresh()
-        self.assertEqual(len(self.forge.get_issue(ref)["comments"]), pre_cnt)
 
     def test_r1_b3_legacy_double_lf_and_real_loop_merge_cli_under_gitlab14_strip(self) -> None:
         """R1 B3 + merge CLI: Legacy 2-LF design stripped by GitLab 14.0.12 merges cleanly; trailing space blocks merge."""

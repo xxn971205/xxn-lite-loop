@@ -36,7 +36,6 @@ from xxn_lite_loop.forge import AMBIGUOUS_PR_ERROR, ForgeNetworkError  # noqa: E
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.pr_hydration import MergePendingStore, hydrate_issue_prs  # noqa: E402
-from xxn_lite_loop.receipt_intent import ReceiptIntentStore  # noqa: E402
 from xxn_lite_loop.schema import ValidationError, parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.tooling import cmd_where  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -44,7 +43,7 @@ from xxn_lite_loop.write_ops import CommitStageError  # noqa: E402
 
 
 class TestHydrationRecoveryAndEdgeCases(NonHydratedTestBase):
-    def test_receipt_intent_resume_and_residual_cleanup_not_late(self) -> None:
+    def test_write_log_inflight_resume_not_late_and_residual_intent_guard(self) -> None:
         issue_ref, _, _ = seed_issue_after_3_1(self.inner_forge, self.wl, self.home, merge_3_1=True)
         wd_4 = self.make_workdir("4", 1, issue_ref=issue_ref)
         add_logged_comment(
@@ -74,195 +73,36 @@ class TestHydrationRecoveryAndEdgeCases(NonHydratedTestBase):
             with self.assertRaises(CommitStageError) as ctx_err:
                 self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
         self.assertEqual(ctx_err.exception.stage, "B")
+        self.assertEqual(ctx_err.exception.exit_code, 3)
         self.assertEqual(len(ctx_err.exception.landed_comment_ids), 1)
-
-        intent_store = ReceiptIntentStore(fallback_dir=self.home)
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            pending = intent_store.load(f"{issue_ref}:brief:4#1")
-        assert pending is not None
-        self.assertFalse(pending.get("is_late"))
+        landed_prob_cid = ctx_err.exception.landed_comment_ids[0]
+        self.assertFalse((self.home / "receipt-intents").exists())
 
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
             issues, inflight, host_sess = collect_eval_inputs(
                 self.forge, self.config, issue_ref=issue_ref, write_log=self.wl, host_store=self.inner_forge
             )
-        self.assertIn("brief:4#1", inflight[issue_ref]["inflight_briefs"])
+        self.assertIn(landed_prob_cid, inflight[issue_ref]["exclude_cids"])
         nxt_mid = loop_next(issues, self.config, issue_filter=issue_ref, host_sessions=host_sess, inflight_by_issue=inflight)
         self.assertFalse(any(a["key"].startswith(f"stop:{issue_ref}:4#1") for a in nxt_mid["actions"]))
+        self.assertFalse(any("corrupt" in str(a.get("key", "")) for a in nxt_mid["actions"]))
 
-        rc, out, _ = self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
-        self.assertEqual(rc, 0)
-        self.assertIn("新记", out)
-        rec4 = find_record_by_key(self.inner_forge.get_issue(issue_ref), "receipt:4#1")
-        assert rec4 is not None
-        self.assertNotIn("late", rec4)
-
-        # Residual committed intent cleanup path (receipt.py:151 pre_folded)
-        rc4_cid = next(
-            int(c["id"])
-            for c in self.inner_forge.get_issue(issue_ref)["comments"]
-            if (parse_comment_record(c) or {}).get("key") == "receipt:4#1"
-        )
-        committed_intent = dict(pending)
-        committed_intent["items"] = dict(pending["items"])
-        committed_intent["items"]["receipt:4#1"] = {
-            "state": "committed", "attempted_at": "2026-01-01T00:06:10Z", "comment_id": rc4_cid, "resend_of": None
-        }
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            intent_store.save(committed_intent)
-        before_count = len(self.inner_forge.get_issue(issue_ref)["comments"])
-        rc_clean, out_clean, _ = self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
-        self.assertEqual(rc_clean, 0)
-        self.assertIn("已恢复", out_clean)
-        self.assertEqual(len(self.inner_forge.get_issue(issue_ref)["comments"]), before_count)
-
-    def test_upgrade_resume_recomputes_unsent_stale_late_intent_to_not_late(self) -> None:
-        """R1 blocker 2: pre-upgrade not_delivered intent marked is_late=True with zero remote side effects
-        must recompute to is_late=False after upgrade instead of shipping late=True."""
-        issue_ref, _, _ = seed_issue_after_3_1(self.inner_forge, self.wl, self.home, merge_3_1=True)
-        wd_4 = self.make_workdir("4", 1, issue_ref=issue_ref)
-        add_logged_comment(
-            self.inner_forge, self.wl, issue_ref, "alice",
-            {"kind": "brief", "key": "brief:4#1", "by": "调度", "stage": "4", "attempt": 1, "refs": [], "title": "HydrationDemo·测试", "session": "阶段", "workdir": str(wd_4), "done_when": ["C1"]},
-            "简报 4", created_at="2026-01-01T00:06:00Z",
-        )
-        self.inner_forge.register_session(f"{issue_ref}:brief:4#1")
-        rc4_file = self.root / "receipt-4-upgrade.md"
-        rc4_file.write_text(
-            "---\nstatus: 完成\nresult: 通过\nchecks:\n  - id: C1\n    ok: true\n    evidence: green\n---\n测试通过\n",
-            encoding="utf-8",
-        )
-
-        # Simulate pre-upgrade run (unhydrated -> is_late=True) failing before connect (sent=False, 0 remote writes)
-        with (
-            mock.patch("xxn_lite_loop.receipt.hydrate_issue_prs", side_effect=lambda _f, iss, *_a, **_kw: iss),
-            mock.patch.object(
-                self.inner_forge, "add_comment", side_effect=ForgeNetworkError("pre-connect drop", sent=False)
-            ),
-        ):
-            with self.assertRaises(CommitStageError):
-                self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
-
-        intent_store = ReceiptIntentStore(fallback_dir=self.home)
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            stale_intent = intent_store.load(f"{issue_ref}:brief:4#1")
-        assert stale_intent is not None
-        self.assertIs(stale_intent.get("is_late"), True)
-        self.assertEqual(stale_intent["items"]["receipt:4#1"]["state"], "not_delivered")
-
-        # Post-upgrade rerun in the same workdir with unchanged input must land late=False
-        rc, out, _ = self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
-        self.assertEqual(rc, 0)
-        self.assertIn("新记", out)
-        rec4 = find_record_by_key(self.inner_forge.get_issue(issue_ref), "receipt:4#1")
-        assert rec4 is not None
-        self.assertNotIn("late", rec4)
-
-    def test_upgrade_resume_blocks_tampered_problems_and_allows_verified_raw_input(self) -> None:
-        """R2 sec blocker 1: unsent late intent migration must reject tampered problems (both legacy
-        without raw_input_sha256 and modern with mismatched raw_input_sha256) and allow unchanged modern input."""
-        issue_ref, _, _ = seed_issue_after_3_1(self.inner_forge, self.wl, self.home, merge_3_1=True)
-        wd_4 = self.make_workdir("4", 1, issue_ref=issue_ref)
-        add_logged_comment(
-            self.inner_forge, self.wl, issue_ref, "alice",
-            {"kind": "brief", "key": "brief:4#1", "by": "调度", "stage": "4", "attempt": 1, "refs": [], "title": "HydrationDemo·测试", "session": "阶段", "workdir": str(wd_4), "done_when": ["C1"]},
-            "简报 4", created_at="2026-01-01T00:06:00Z",
-        )
-        self.inner_forge.register_session(f"{issue_ref}:brief:4#1")
-        rc4_file = self.root / "receipt-4-prob-migrate.md"
-        p1_text = (
-            "---\nstatus: 完成\nresult: 有问题\nchecks:\n  - id: C1\n    ok: true\n    evidence: found\n"
-            "problems:\n  - pid: P1\n    triage: 修\n    state: 待修\n    baseline: main\n---\n发现问题\n"
-        )
-        p2_text = p1_text.replace("pid: P1", "pid: P2")
-        rc4_file.write_text(p1_text, encoding="utf-8")
-
-        with (
-            mock.patch("xxn_lite_loop.receipt.hydrate_issue_prs", side_effect=lambda _f, iss, *_a, **_kw: iss),
-            mock.patch.object(
-                self.inner_forge, "add_comment", side_effect=ForgeNetworkError("pre-connect drop", sent=False)
-            ),
-        ):
-            with self.assertRaises(CommitStageError):
-                self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
-
-        intent_store = ReceiptIntentStore(fallback_dir=self.home)
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            saved = intent_store.load(f"{issue_ref}:brief:4#1")
-        assert saved is not None
-        saved_raw_sha = saved.get("raw_input_sha256")
-        self.assertTrue(isinstance(saved_raw_sha, str) and len(saved_raw_sha) == 64)
-
-        # 1. Legacy intent (missing raw_input_sha256) with tampered P1 -> P2 must reject with zero posts
-        legacy = {k: v for k, v in saved.items() if k != "raw_input_sha256"}
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            intent_store.save(legacy)
-        before_cnt = len(self.inner_forge.get_issue(issue_ref)["comments"])
-        rc4_file.write_text(p2_text, encoding="utf-8")
-        with self.assertRaises(ValidationError):
+        # Residual legacy receipt-intents/*.json must fail closed with explicit guidance, never silently ignored
+        legacy_dir = self.home / "receipt-intents"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        legacy_file = legacy_dir / "legacy.json"
+        legacy_file.write_text(json.dumps({"issue": issue_ref, "fq_brief": f"{issue_ref}:brief:4#1"}), encoding="utf-8")
+        with self.assertRaises(ValidationError) as residual_err:
             self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
-        self.assertEqual(len(self.inner_forge.get_issue(issue_ref)["comments"]), before_cnt)
+        self.assertIn("receipt-intents", str(residual_err.exception))
+        legacy_file.unlink()
 
-        # 2. Modern intent (with raw_input_sha256) with tampered P1 -> P2 must also reject with zero posts
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            intent_store.save(saved)
-        with self.assertRaises(ValidationError):
-            self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
-        self.assertEqual(len(self.inner_forge.get_issue(issue_ref)["comments"]), before_cnt)
-
-        # 3. Unchanged modern input (P1 restored) succeeds and publishes P1 + receipt late=False
-        rc4_file.write_text(p1_text, encoding="utf-8")
         rc, out, _ = self.run_receipt(brief_fq=f"{issue_ref}:brief:4#1", file_path=rc4_file, cwd=wd_4)
         self.assertEqual(rc, 0)
         self.assertIn("新记", out)
         rec4 = find_record_by_key(self.inner_forge.get_issue(issue_ref), "receipt:4#1")
         assert rec4 is not None
         self.assertNotIn("late", rec4)
-        self.assertIsNotNone(find_record_by_key(self.inner_forge.get_issue(issue_ref), "problem:P1:1"))
-        self.assertIsNone(find_record_by_key(self.inner_forge.get_issue(issue_ref), "problem:P2:1"))
-
-    def test_initial_hydration_local_error_after_unacked_body_update_preserves_stage_b(self) -> None:
-        """R2 sec blocker 2: when platform body already matches target_body_sha256 despite body_updated=False,
-        an initial hydration local error must still raise Stage B CommitStageError(exit_code=4, mutated_body=True)."""
-        issue_ref, _, _ = seed_issue_after_3_1(self.inner_forge, self.wl, self.home, merge_3_1=True)
-        wd_2 = self.make_workdir("2", 1, issue_ref=issue_ref)
-        add_logged_comment(
-            self.inner_forge, self.wl, issue_ref, "alice",
-            {"kind": "brief", "key": "brief:2#1", "by": "调度", "stage": "2", "attempt": 1, "refs": [], "title": "HydrationDemo·设计", "session": "阶段", "workdir": str(wd_2), "done_when": ["C1"]},
-            "简报 2", created_at="2026-01-01T00:06:00Z",
-        )
-        new_body = "# 新设计正文\n已写入平台但客户端未收到响应\n"
-        import hashlib
-        old_sha = hashlib.sha256(str(self.inner_forge.get_issue(issue_ref).get("body") or "").encode("utf-8")).hexdigest()
-        target_sha = hashlib.sha256(new_body.encode("utf-8")).hexdigest()
-        self.inner_forge.update_issue(issue_ref, body=new_body)
-
-        intent_store = ReceiptIntentStore(fallback_dir=self.home)
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            intent_store.save({
-                "fq_brief": f"{issue_ref}:brief:2#1", "issue": issue_ref, "issue_title": "HydrationDemo",
-                "unit": "2", "attempt": 1, "by": "阶段", "workdir": str(wd_2),
-                "bundle_digest": "d" * 64, "pre_write_max_comment_id": 10,
-                "expected_old_body_sha256": old_sha, "target_body_sha256": target_sha,
-                "design_short_hash": target_sha[:12], "body_updated": False,
-                "planned_keys": ["design:v1", "receipt:2#1"],
-                "planned_semantic_hashes": {"design:v1": "a" * 64, "receipt:2#1": "b" * 64},
-                "items": {
-                    "design:v1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
-                    "receipt:2#1": {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None},
-                },
-                "created_at": "2026-01-01T00:06:10Z", "aborted_by_stop_trigger": False, "is_late": False,
-            })
-        rc2_file = self.root / "receipt-2.md"
-        rc2_file.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
-
-        with mock.patch.object(MergePendingStore, "load", side_effect=ValidationError("待决合并文件不可读")):
-            with self.assertRaises(CommitStageError) as ctx_err:
-                self.run_receipt(brief_fq=f"{issue_ref}:brief:2#1", file_path=rc2_file, cwd=wd_2)
-        self.assertEqual(ctx_err.exception.stage, "B")
-        self.assertEqual(ctx_err.exception.exit_code, 4)
-        self.assertTrue((ctx_err.exception.details or {}).get("mutated_body"))
-        self.assertIn("loop receipt", ctx_err.exception.recovery)
 
     def test_preseal_hydration_local_error_preserves_stage_b_recovery_metadata(self) -> None:
         """R1 blocker 5: local pending-merge read/corrupt error during pre-seal hydration after partial
@@ -525,7 +365,6 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
             ("action_recheck.py", "fold_issue_for_command"),
             ("engine/evaluate.py", "evaluate_all_issues"),
             ("pr_hydration.py", "_resolve_hydration_fold"),
-            ("receipt_intent.py", "evaluate_trusted_inflight"),
             ("reconcile.py", "reconcile_issue_with_state"),
         }
     )

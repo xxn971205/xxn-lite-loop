@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +15,6 @@ from gate.scenarios.run_scenarios import (
     OWNER,
     REPO,
     ROLE_PARTNER,
-    ROLE_PATROL,
     ROLE_SCHED,
     Harness,
     _plan_md,
@@ -819,10 +817,11 @@ def _open_b3_stage31(
 
 
 def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None:
-    """V3-B3-1: 真实 CLI 子进程走通 B3 全部 5 类故障夹具（含 POST+即时回读双失联、真实 landed_unlogged 原样重试与 sync 对照、迟到副本先 next 后 patrol、正常收尾复盘 6#1 在途恢复），验证 trusted_inflight 与 R5-H1 冻结"""
+    """V3-B3-1: D4-A 修订版黑盒契约 — 单次即时回读、write-log 在途推导（含阶段 2 设计→正文→回执各点中断后 next/patrol/原样续写）、终结回执落盘未入账纯补账、迟到副本先 next 后 patrol 与完整闭环收尾、R5-H1 冻结与零 receipt-intents 落盘"""
     wl_path = h.loop_home / "write-log.jsonl"
     wl = JsonlWriteLogStore(wl_path)
 
+    # 1) POST response dropped after persist -> immediate read-back converges in single call + R5-H1 freeze
     iss1, b1 = _open_b3_stage31(h, "V3-B3-1-故障1即时回读")
     rcpt1_file = h.write_md("b3_f1_rcpt", _receipt_with_reviews_md(reviews=0))
     h.forge.reload()
@@ -837,7 +836,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     )
     p1 = h.cli("receipt", "--brief", b1["fq_key"], "--file", str(rcpt1_file), cwd_role=b1["workdir"])
     assert p1.returncode == 0, p1
-    assert not _list_intents(h), f"Intent must be cleaned after Fault 1 recovery: {_list_intents(h)}"
+    assert not _list_intents(h)
     assert reconcile_issue_write_log(h.issue_data(iss1), OWNER, write_log=wl) == []
     p1_dup = h.cli(
         "receipt", "--brief", b1["fq_key"], "--file", str(rcpt1_file), cwd_role=b1["workdir"], expect_ok=False
@@ -845,7 +844,8 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     assert p1_dup.returncode == 1, p1_dup
     h.stop_delivered(b1["fq_key"])
 
-    iss2, b2 = _open_b3_stage31(h, "V3-B3-1-故障2345与在途协同")
+    # 2) Partial review logged -> r2 network drop -> patrol/next wait cleanly -> verbatim resume -> late duplicate
+    iss2, b2 = _open_b3_stage31(h, "V3-B3-1-子评论中断在途协同与迟到副本")
     h.ensure_pr(iss2, "3.1#1")
     rcpt2_file = h.write_md("b3_f2345_rcpt", _receipt_with_reviews_md(reviews=2))
 
@@ -870,31 +870,16 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     p2 = h.cli(
         "receipt", "--brief", b2["fq_key"], "--file", str(rcpt2_file), cwd_role=b2["workdir"], expect_ok=False
     )
-    assert p2.returncode == 3, f"Expected rc=3 on Fault 2 dual drop, got {p2.returncode}: {p2.stderr}"
+    assert p2.returncode == 3, f"Expected rc=3 on dual drop, got {p2.returncode}: {p2.stderr}"
     h.forge.reload()
     assert all(r.get("remaining", 0) == 0 for r in h.forge.data.get("faults", [])), h.forge.data.get("faults")
-    intents2 = _list_intents(h)
-    assert len(intents2) == 1, intents2
-    intent2_data = json.loads(intents2[0].read_text(encoding="utf-8"))
-    assert intent2_data["items"]["review:3.1#1-r1"]["state"] == "committed"
-    assert intent2_data["items"]["review:3.1#1-r2"]["state"] == "delivery_unknown"
+    assert not _list_intents(h), "D4-A must never persist receipt-intents files"
 
     pat2 = h.patrol(iss2)
-    assert pat2["findings"] == [], f"trusted_inflight partial sub-comment must not trigger patrol finding: {pat2}"
+    assert pat2["findings"] == [], f"write-log in-flight review must not trigger patrol finding: {pat2}"
     nx2 = h.next(iss2)
-    assert nx2["actions"] == [], f"trusted_inflight partial sub-comment must not emit stop/corrupt actions: {nx2}"
+    assert nx2["actions"] == [], f"write-log in-flight review must not emit stop/corrupt actions: {nx2}"
     assert nx2["patrol_needed"] is True and nx2["idle"] is False, nx2
-
-    pre_cids = [c["id"] for c in h.issue_data(iss2)["comments"]]
-    p3 = h.cli(
-        "receipt", "--brief", b2["fq_key"], "--file", str(rcpt2_file), cwd_role=b2["workdir"], expect_ok=False
-    )
-    assert p3.returncode == 3, p3
-    assert [c["id"] for c in h.issue_data(iss2)["comments"]] == pre_cids
-
-    past_ts = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat(timespec="seconds")
-    intent2_data["items"]["review:3.1#1-r2"]["attempted_at"] = past_ts
-    intents2[0].write_text(json.dumps(intent2_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     p4 = h.cli("receipt", "--brief", b2["fq_key"], "--file", str(rcpt2_file), cwd_role=b2["workdir"])
     assert p4.returncode == 0, p4
@@ -925,25 +910,27 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     assert entries2[dup_c["id"]].get("primary_comment_id") == r2_primary["id"]
     assert entries2[dup_c["id"]].get("semantic_hash") == comment_semantic_hash(r2_primary)
 
-    iss3 = h.new_issue("V3-B3-1-正文中断与原样重试补账", with_design_record=False)
+    # 3) Stage 2 strict write order (design:v2 -> update_issue body -> receipt:2#1):
+    # interrupt after design:v2+body before receipt:2#1 -> patrol/next pass without false body_hash mismatch -> verbatim resume
+    iss3 = h.new_issue("V3-B3-1-阶段2设计正文顺序中断与续写", with_design_record=True)
     h.record(
         "plan",
         iss3,
         _plan_md(
             1,
-            [("1", "需求承接"), ("3.1", "阶段交付 1/1")],
-            gates={"进入阶段交付": "自动"},
-            confirm={"承接": "关", "确认开工": "关", "合并进基线": "关"},
+            [("2", "需求设计"), ("3.1", "阶段交付 1/1")],
+            gates={"进入需求规划": "自动", "进入阶段交付": "自动"},
+            confirm={"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关"},
             retro=False,
         ),
         cwd_role=ROLE_PARTNER,
     )
     h.record("run", iss3, _run_md("on"), cwd_role=ROLE_PARTNER)
     b3 = h.drain_auto_open(iss3)
-    assert b3["key"] == "brief:1#1", b3
+    assert b3["key"] == "brief:2#1", b3
 
-    d3_file = h.write_md("b3_design", FULL_DESIGN_MD)
-    rcpt3_file = h.write_md("b3_s1_rcpt", _receipt_done_md())
+    d3_file = h.write_md("b3_design_v2", FULL_DESIGN_MD + "\n## 补充变更\n阶段 2 细化。\n")
+    rcpt3_file = h.write_md("b3_s2_rcpt", _receipt_done_md())
 
     h.forge.reload()
     h.forge.inject_fault(
@@ -952,7 +939,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
         sent=False,
         persist_before_raise=False,
         match_issue=iss3,
-        match_key="design:v1",
+        match_key="receipt:2#1",
     )
     p3_a = h.cli(
         "receipt",
@@ -966,6 +953,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
         expect_ok=False,
     )
     assert p3_a.returncode == 3, p3_a
+    assert not _list_intents(h)
     assert h.patrol(iss3)["findings"] == []
     nx3_body = h.next(iss3)
     assert nx3_body["actions"] == [] and nx3_body["patrol_needed"] is True and nx3_body["idle"] is False, nx3_body
@@ -982,8 +970,10 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     )
     assert p3_b.returncode == 0, p3_b
     assert not _list_intents(h)
+    assert reconcile_issue_write_log(h.issue_data(iss3), OWNER, write_log=wl) == []
 
-    iss3_retry, b3_retry = _open_b3_stage31(h, "V3-B3-1-真实landed_unlogged原样重试", with_stage4=False)
+    # 4) Terminal receipt landed unlogged (write-log read-only OSError) -> rc=3 -> verbatim retry pure backfill (0 new comments)
+    iss3_retry, b3_retry = _open_b3_stage31(h, "V3-B3-1-终结回执已落盘未入账纯补账", with_stage4=False)
     rcpt3_retry_file = h.write_md("b3_lu_retry_rcpt", _receipt_with_reviews_md(reviews=0))
     os.chmod(wl_path, 0o444)
     try:
@@ -994,14 +984,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     finally:
         os.chmod(wl_path, 0o644)
     assert p3_lu.returncode == 3, p3_lu
-    intents_lu = _list_intents(h)
-    assert len(intents_lu) == 1
-    assert json.loads(intents_lu[0].read_text(encoding="utf-8"))["items"]["receipt:3.1#1"]["state"] == "landed_unlogged"
-    assert h.patrol(iss3_retry)["findings"] == []
-    nx3_lu = h.next(iss3_retry)
-    assert nx3_lu["actions"] == [] and nx3_lu["patrol_needed"] is True and nx3_lu["idle"] is False, nx3_lu
-    lu_sess_waits = [w for w in nx3_lu["waiting"] if w.get("on") == "会话" and w.get("ref") == b3_retry["fq_key"]]
-    assert len(lu_sess_waits) == 1, f"Expected exactly 1 waiting entry for landed_unlogged brief, got {nx3_lu['waiting']}"
+    assert not _list_intents(h)
 
     pre_lu_cids = [c["id"] for c in h.issue_data(iss3_retry)["comments"]]
     p3_lu_ok = h.cli(
@@ -1010,7 +993,6 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     )
     assert p3_lu_ok.returncode == 0, p3_lu_ok
     assert "\t已恢复" in p3_lu_ok.stdout, p3_lu_ok.stdout
-    assert not _list_intents(h)
     post_lu_non_ledger = [
         c["id"] for c in h.issue_data(iss3_retry)["comments"]
         if not (isinstance(parse_comment_record(c), dict) and parse_comment_record(c).get("kind") == "ledger")  # type: ignore[union-attr]
@@ -1022,31 +1004,13 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     assert post_lu_non_ledger == pre_lu_non_ledger
     assert reconcile_issue_write_log(h.issue_data(iss3_retry), OWNER, write_log=wl) == []
 
-    iss3_sync, b3_sync = _open_b3_stage31(h, "V3-B3-1-真实landed_unlogged同步补账", with_stage4=False)
-    rcpt3_sync_file = h.write_md("b3_lu_sync_rcpt", _receipt_with_reviews_md(reviews=0))
-    os.chmod(wl_path, 0o444)
-    try:
-        p3_sy_lu = h.cli(
-            "receipt", "--brief", b3_sync["fq_key"], "--file", str(rcpt3_sync_file),
-            cwd_role=b3_sync["workdir"], expect_ok=False,
-        )
-    finally:
-        os.chmod(wl_path, 0o644)
-    assert p3_sy_lu.returncode == 3, p3_sy_lu
-    assert h.patrol(iss3_sync)["findings"] == []
-    assert h.next(iss3_sync)["actions"] == []
-
-    h.cli("sync", "--issue", iss3_sync, cwd_role=ROLE_SCHED)
-    assert not _list_intents(h)
-    assert reconcile_issue_write_log(h.issue_data(iss3_sync), OWNER, write_log=wl) == []
-    nx3_done = h.next(iss3_sync)
-    assert any(a.get("type") == "结束会话" and a.get("local_brief_key") == "brief:3.1#1" for a in nx3_done["actions"]), nx3_done
     p3_again = h.cli(
-        "receipt", "--brief", b3_sync["fq_key"], "--file", str(rcpt3_sync_file),
-        cwd_role=b3_sync["workdir"], expect_ok=False,
+        "receipt", "--brief", b3_retry["fq_key"], "--file", str(rcpt3_retry_file),
+        cwd_role=b3_retry["workdir"], expect_ok=False,
     )
     assert p3_again.returncode == 1, p3_again
 
+    # 5) Retro 6#1 POST+readback dual drop -> rc=3 -> verbatim retry pure backfill rc=0
     iss4, b4 = _open_b3_stage31(h, "V3-B3-1-正常收尾复盘6#1双失联恢复", with_stage4=False, retro=True)
     h.cli("close", "--issue", iss4, "--result", "暂停", "--reason", "进入复盘测试在途恢复", cwd_role=ROLE_PARTNER)
     h.stop_delivered(b4["fq_key"])
@@ -1082,19 +1046,13 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
     h.forge.reload()
     assert all(r.get("remaining", 0) == 0 for r in h.forge.data.get("faults", [])), h.forge.data.get("faults")
 
-    nx6_inf = h.next(iss4)
-    assert nx6_inf["actions"] == [], f"retro 6#1 trusted_inflight must defer stop/close actions: {nx6_inf}"
-    retro_sess_waits = [w for w in nx6_inf["waiting"] if w.get("on") == "会话" and w.get("ref") == b6["fq_key"]]
-    assert len(retro_sess_waits) == 1, f"Expected exactly 1 waiting entry for retro inflight brief, got {nx6_inf['waiting']}"
-    assert h.patrol(iss4)["findings"] == []
-
     p6_ok = h.cli("receipt", "--brief", b6["fq_key"], "--file", str(rcpt6_file), cwd_role=b6["workdir"])
     assert p6_ok.returncode == 0, p6_ok
     assert "\t已恢复" in p6_ok.stdout, p6_ok.stdout
     assert not _list_intents(h)
     assert reconcile_issue_write_log(h.issue_data(iss4), OWNER, write_log=wl) == []
 
-    # PR 4B: 迟到同语义副本经 patrol 归类后，stop -> merge -> close(完成) -> close_issue -> label_done 端到端闭环
+    # 6) 迟到同语义副本经 patrol 归类后，stop -> merge -> close(完成) -> close_issue -> label_done 端到端闭环
     iss5, b5 = _open_b3_stage31(h, "V3-B3-1-迟到副本归类后完整闭环收尾", with_stage4=False, retro=False)
     h.ensure_pr(iss5, "3.1#1")
     rcpt5_file = h.write_md("b3_dup_close_rcpt", _receipt_with_reviews_md(reviews=2))
@@ -1120,17 +1078,10 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
         "receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"], expect_ok=False
     )
     assert p5_drop.returncode == 3, p5_drop
-    intents5 = _list_intents(h)
-    assert len(intents5) == 1, intents5
-    intent5_data = json.loads(intents5[0].read_text(encoding="utf-8"))
-    intent5_data["items"]["review:3.1#1-r2"]["attempted_at"] = (
-        datetime.now(timezone.utc) - timedelta(seconds=150)
-    ).isoformat(timespec="seconds")
-    intents5[0].write_text(json.dumps(intent5_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    assert not _list_intents(h)
 
     p5_resend = h.cli("receipt", "--brief", b5["fq_key"], "--file", str(rcpt5_file), cwd_role=b5["workdir"])
     assert p5_resend.returncode == 0, p5_resend
-    assert not _list_intents(h)
 
     iss5_data = h.issue_data(iss5)
     r2_primary5 = next(
@@ -1171,27 +1122,28 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
 
 
 def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
-    """V3-B3-2: 中断后改输入（含已写正文零子评论）返 rc=1；外部改正文返 rc=1；外部私塞孤儿评论返 rc=1 不洗白；已写正文零子评论及拆包中断窗口夹入叫停/关单/redo 中止封口返 rc=4 零封口 POST；R5-H4 必跑回归；派生同步 403 返 rc=0+warning"""
-    iss1 = h.new_issue("V3-B3-2-改输入与改正文拒收", with_design_record=False)
+    """V3-B3-2: 中断后改输入返 rc=1；阶段 2 外部改正文返 rc=4；外部私塞孤儿评论返 rc=1 不洗白；在途子评论中断窗口夹入叫停/关单/redo 中止封口返 rc=4 零封口 POST；残留 receipt-intents/*.json 升级拦截；R5-H4 必跑回归；派生同步 403 返 rc=0+warning"""
+    iss1 = h.new_issue("V3-B3-2-改输入与改正文拒收", with_design_record=True)
     h.record(
         "plan",
         iss1,
         _plan_md(
             1,
-            [("1", "需求承接"), ("3.1", "阶段交付 1/1")],
-            gates={"进入阶段交付": "自动"},
-            confirm={"承接": "关", "确认开工": "关", "合并进基线": "关"},
+            [("2", "需求设计"), ("3.1", "阶段交付 1/1")],
+            gates={"进入需求规划": "自动", "进入阶段交付": "自动"},
+            confirm={"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关"},
             retro=False,
         ),
         cwd_role=ROLE_PARTNER,
     )
     h.record("run", iss1, _run_md("on"), cwd_role=ROLE_PARTNER)
     b1 = h.drain_auto_open(iss1)
-    d1_file = h.write_md("b3_2_d1", FULL_DESIGN_MD)
+    d1_file = h.write_md("b3_2_d1", FULL_DESIGN_MD + "\n## 补充设计\n阶段 2 新版\n")
     r1_file = h.write_md("b3_2_r1", _receipt_done_md())
 
+    # Interrupt after design:v2 + body update, before receipt:2#1
     h.forge.reload()
-    h.forge.inject_fault("add_comment", error="network", sent=False, match_issue=iss1, match_key="design:v1")
+    h.forge.inject_fault("add_comment", error="network", sent=False, match_issue=iss1, match_key="receipt:2#1")
     p_int = h.cli(
         "receipt",
         "--brief",
@@ -1205,21 +1157,8 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
     )
     assert p_int.returncode == 3, p_int
 
-    r1_mod = h.write_md("b3_2_r1_mod", _receipt_done_md() + "\n篡改补充内容\n")
-    p_mod_r = h.cli(
-        "receipt",
-        "--brief",
-        b1["fq_key"],
-        "--file",
-        str(r1_mod),
-        "--design-file",
-        str(d1_file),
-        cwd_role=b1["workdir"],
-        expect_ok=False,
-    )
-    assert p_mod_r.returncode == 1, p_mod_r
-
-    d1_mod = h.write_md("b3_2_d1_mod", FULL_DESIGN_MD + "\n额外修改设计\n")
+    # Modify design file -> semantic hash mismatch with logged design:v2 -> rc=1
+    d1_mod = h.write_md("b3_2_d1_mod", FULL_DESIGN_MD + "\n## 补充设计\n额外修改设计\n")
     p_mod_d = h.cli(
         "receipt",
         "--brief",
@@ -1233,6 +1172,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
     )
     assert p_mod_d.returncode == 1, p_mod_d
 
+    # External body tamper on Stage 2 -> matches neither design:v1 nor in-flight design:v2 -> rc=4
     h.forge.reload()
     h.forge.update_issue(iss1, body=FULL_DESIGN_MD + "\n外部私改正文\n")
     p_ext_body = h.cli(
@@ -1246,18 +1186,38 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
         cwd_role=b1["workdir"],
         expect_ok=False,
     )
-    assert p_ext_body.returncode == 1, p_ext_body
+    assert p_ext_body.returncode == 4, p_ext_body
 
-    for body_stop_label, body_stop_kind in (("已写正文零子评论外部关单", "external_close"), ("已写正文零子评论巡检叫停", "patrol")):
-        iss_bs = h.new_issue(f"V3-B3-2-{body_stop_label}", with_design_record=False)
+    # Residual receipt-intents/*.json upgrade guard -> explicit rc=1
+    legacy_dir = h.loop_home / "receipt-intents"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_file = legacy_dir / "legacy-b3.json"
+    legacy_file.write_text(json.dumps({"issue": iss1, "fq_brief": b1["fq_key"]}), encoding="utf-8")
+    p_legacy = h.cli(
+        "receipt",
+        "--brief",
+        b1["fq_key"],
+        "--file",
+        str(r1_file),
+        "--design-file",
+        str(d1_file),
+        cwd_role=b1["workdir"],
+        expect_ok=False,
+    )
+    assert p_legacy.returncode == 1 and "receipt-intents" in p_legacy.stderr, p_legacy
+    legacy_file.unlink()
+
+    # Design+body landed then external_close / patrol stop -> abort rc=4, 0 terminal receipt
+    for body_stop_label, body_stop_kind in (("已写设计正文外部关单", "external_close"), ("已写设计正文巡检叫停", "patrol")):
+        iss_bs = h.new_issue(f"V3-B3-2-{body_stop_label}", with_design_record=True)
         h.record(
             "plan",
             iss_bs,
             _plan_md(
                 1,
-                [("1", "需求承接"), ("3.1", "阶段交付 1/1")],
-                gates={"进入阶段交付": "自动"},
-                confirm={"承接": "关", "确认开工": "关", "合并进基线": "关"},
+                [("2", "需求设计"), ("3.1", "阶段交付 1/1")],
+                gates={"进入需求规划": "自动", "进入阶段交付": "自动"},
+                confirm={"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关"},
                 retro=False,
             ),
             cwd_role=ROLE_PARTNER,
@@ -1265,7 +1225,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
         h.record("run", iss_bs, _run_md("on"), cwd_role=ROLE_PARTNER)
         b_bs = h.drain_auto_open(iss_bs)
         h.forge.reload()
-        h.forge.inject_fault("add_comment", error="network", sent=False, match_issue=iss_bs, match_key="design:v1")
+        h.forge.inject_fault("add_comment", error="network", sent=False, match_issue=iss_bs, match_key="receipt:2#1")
         p_bs_int = h.cli(
             "receipt", "--brief", b_bs["fq_key"], "--file", str(r1_file), "--design-file", str(d1_file),
             cwd_role=b_bs["workdir"], expect_ok=False,
@@ -1286,8 +1246,9 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
         )
         assert p_bs_abort.returncode == 4, p_bs_abort
         assert len(h.issue_data(iss_bs)["comments"]) == pre_bs_cnt
-        assert "receipt:1#1" not in fold_issue(h.issue_data(iss_bs), OWNER).by_key
+        assert "receipt:2#1" not in fold_issue(h.issue_data(iss_bs), OWNER).by_key
 
+    # Foreign unlogged orphan review comment -> rejected rc=1
     iss_orp, b_orp = _open_b3_stage31(h, "V3-B3-2-外部孤儿评论拒收", with_stage4=False)
     orphan_rec = {
         "v": 1,
@@ -1314,6 +1275,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
     )
     assert p_orp.returncode == 1, p_orp
 
+    # Review sub-comment logged then patrol/external_close/redo -> abort rc=4, 0 terminal receipt
     for label, trigger_kind in (("patrol上下文过长", "patrol"), ("外部关单", "external_close"), ("plan_redo", "redo")):
         iss_s, b_s = _open_b3_stage31(h, f"V3-B3-2-中断叫停-{label}", with_stage4=False)
         rcpt_s = h.write_md(f"b3_2_stop_{trigger_kind}", _receipt_with_reviews_md(reviews=2))
@@ -1361,6 +1323,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
         assert len(h.issue_data(iss_s)["comments"]) == pre_comments
         assert "receipt:3.1#1" not in fold_issue(h.issue_data(iss_s), OWNER).by_key
 
+    # R5-H4 late delivery regression (0 partials -> late=True, rc=0)
     iss_h4, b_h4 = _open_b3_stage31(h, "V3-B3-2-R5H4迟到回执回归", with_stage4=False)
     h.forge.reload()
     h.forge.set_session(b_h4["fq_key"], state="running", context_pct=90, turns=30)
@@ -1373,6 +1336,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
     assert att_h4.receipt is not None and att_h4.receipt.get("late") is True
     assert att_h4.reviews == []
 
+    # Stage C derived sync 403 -> rc=0 + WARNING
     iss_c, b_c = _open_b3_stage31(h, "V3-B3-2-派生同步403告警", with_stage4=False)
     rcpt_c = h.write_md("b3_2_c_rcpt", _receipt_with_reviews_md(reviews=1))
     h.forge.reload()

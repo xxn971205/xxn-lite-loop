@@ -1472,14 +1472,10 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         self.assertEqual(st_trail["issues"][0]["current_unit"]["status"], "delivered_unstopped")
         self.assertEqual([a["type"] for a in st_trail["issues"][0]["pending_actions"]], ["结束会话"])
 
-        # 2b) Healthy write-log + unreadable receipt-intents (OSError) still degrades cleanly in status --json
-        from unittest.mock import patch
+        # 2b) Healthy write-log does not touch receipt-intents in status --json
         wl_path.write_text(primary_entry + "\n", encoding="utf-8")
         buf_perm = io.StringIO()
-        with (
-            patch("xxn_lite_loop.action_recheck.evaluate_trusted_inflight", side_effect=PermissionError("denied")),
-            redirect_stdout(buf_perm),
-        ):
+        with redirect_stdout(buf_perm):
             rc_perm = cmd_status(
                 argparse.Namespace(issue=ref, json=True, include_ended=False),
                 FakeForge(self.store_path),

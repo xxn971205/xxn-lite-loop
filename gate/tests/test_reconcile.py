@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
@@ -18,20 +17,16 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
-from xxn_lite_loop import reconcile as reconcile_mod  # noqa: E402
 from xxn_lite_loop import write_log as wl_mod  # noqa: E402
 from xxn_lite_loop import write_ops as write_ops_mod  # noqa: E402
 from xxn_lite_loop.action_recheck import fold_issue_for_command  # noqa: E402
-from xxn_lite_loop.design_doc import compute_design_hashes  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, evaluate_void_chain, fold_issue  # noqa: E402
 from xxn_lite_loop.guard import evaluate_guard_command  # noqa: E402
-from xxn_lite_loop.receipt_intent import ReceiptIntentStore, TrustedInflightInfo, owner_voided_ids  # noqa: E402
-from xxn_lite_loop.reconcile import ReconcileReport, commit_pending_duplicates, reconcile_issue  # noqa: E402
+from xxn_lite_loop.reconcile import commit_pending_duplicates, reconcile_issue  # noqa: E402
 from xxn_lite_loop.schema import LOOP_BLOCK_RE, parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import (  # noqa: E402
     JsonlWriteLogStore,
-    analyze_issue_write_log,
     comment_semantic_hash,
     resolve_trusted_voided_ids,
 )
@@ -167,7 +162,7 @@ class TestVoidChainAndTrustedVoid(unittest.TestCase):
         self.assertEqual(folded_3hop.voided_comment_ids, {1, 3})
         self.assertNotIn("run:1", folded_3hop.by_key)
 
-    def test_resolve_trusted_voided_ids_and_owner_voided_ids(self) -> None:
+    def test_resolve_trusted_voided_ids(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             wl = JsonlWriteLogStore(Path(td) / "write-log.jsonl")
             rec1 = {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on", "at": "t1"}
@@ -181,8 +176,9 @@ class TestVoidChainAndTrustedVoid(unittest.TestCase):
             trusted_voided, untrusted = resolve_trusted_voided_ids(issue, OWNER, logged, require_logged=True)
             self.assertEqual(trusted_voided, set())
             self.assertEqual(untrusted, {2})
-            self.assertEqual(owner_voided_ids(issue, OWNER, logged), set())
-            self.assertEqual(owner_voided_ids(issue, OWNER), {1})
+            raw_voided, raw_untrusted = resolve_trusted_voided_ids(issue, OWNER, require_logged=False)
+            self.assertEqual(raw_voided, {1})
+            self.assertEqual(raw_untrusted, set())
 
 
 class ReconcileFixture(unittest.TestCase):
@@ -585,43 +581,33 @@ class TestReconcileEndToEnd(ReconcileFixture):
         unlogged_cid = int(unlogged_c["id"])
         forge.save()
 
-        intent_store = ReceiptIntentStore(fallback_dir=self.home)
-        fake_inf = TrustedInflightInfo(
-            reconcile_cids={run_cid, unlogged_cid},
-            tampered_cids=set(),
+        # Unlogged foreign sub-comment and tampered logged run comment are BOTH reported (no intent exemption)
+        report = reconcile_issue(
+            FakeForge(self.store_path).get_issue(issue_ref),
+            OWNER,
+            write_log=self.wl,
+            forge=forge,
+            config=self.config,
+            check_body=True,
         )
-        with mock.patch.object(reconcile_mod, "evaluate_trusted_inflight", return_value=fake_inf):
-            report = reconcile_issue(
-                FakeForge(self.store_path).get_issue(issue_ref),
-                OWNER,
-                write_log=self.wl,
-                forge=forge,
-                config=self.config,
-                intent_store=intent_store,
-                check_body=True,
-            )
-        # Valid unlogged in-flight item IS exempted; tampered logged comment is NOT exempted!
         self.assertFalse(report.ok)
         bad_cids = {m.get("comment_id") for m in report.mismatches}
         self.assertIn(run_cid, bad_cids)
-        self.assertNotIn(unlogged_cid, bad_cids)
+        self.assertIn(unlogged_cid, bad_cids)
 
-        # Even an unlogged comment in tampered_cids is NEVER exempted
-        fake_inf_tampered = TrustedInflightInfo(
-            reconcile_cids={unlogged_cid},
-            tampered_cids={unlogged_cid},
+        # Residual legacy receipt-intents/*.json is also reported explicitly by reconcile_issue
+        legacy_dir = self.home / "receipt-intents"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "old.json").write_text(json.dumps({"issue": issue_ref}), encoding="utf-8")
+        report_res = reconcile_issue(
+            FakeForge(self.store_path).get_issue(issue_ref),
+            OWNER,
+            write_log=self.wl,
+            forge=forge,
+            config=self.config,
+            check_body=True,
         )
-        with mock.patch.object(reconcile_mod, "evaluate_trusted_inflight", return_value=fake_inf_tampered):
-            report_t = reconcile_issue(
-                FakeForge(self.store_path).get_issue(issue_ref),
-                OWNER,
-                write_log=self.wl,
-                forge=forge,
-                config=self.config,
-                intent_store=intent_store,
-                check_body=True,
-            )
-        self.assertTrue(any(m.get("comment_id") == unlogged_cid for m in report_t.mismatches), report_t.mismatches)
+        self.assertTrue(any(m.get("category") == "residual_receipt_intent" for m in report_res.mismatches), report_res.mismatches)
 
     def test_forged_void_recovery_and_r4_i3_void_unlogged_comment(self) -> None:
         partner = self.home / "roles" / "搭档"

@@ -1,6 +1,6 @@
 # `loop status --json` 状态接口参考（Schema v1）
 
-`loop status --json` 提供版本化、纯只读的需求状态快照，以 Git 事实为主源，并结合只读 H6 宿主会话快照与本机可信在途回执证据经状态机折叠模型推算（与 `loop next` 保持一致），不依赖任何个人偏好配置，也不对 Git 远端或本机磁盘产生任何写入副作用。
+`loop status --json` 提供版本化、纯只读的需求状态快照，以 Git 事实为主源，并结合只读 H6 宿主会话快照与基于 `write-log.jsonl` 推导的在途子评论证据经状态机折叠模型推算（与 `loop next` 保持一致），不依赖任何个人偏好配置，也不对 Git 远端或本机磁盘产生任何写入副作用。
 
 机器可校验的 JSON Schema Draft 2020-12 定义位于 [`src/xxn_lite_loop/schemas/status.v1.schema.json`](../src/xxn_lite_loop/schemas/status.v1.schema.json)，所有顶层与子对象均启用 `additionalProperties: false`（`Workdir` 的多仓路径字典分支除外，该字段支持字符串、字符串列表、仓库路径映射或 `null`）。
 
@@ -22,7 +22,7 @@ loop status --json --include-ended
 ## 一致性、只读与零个人配置保证
 
 1. **与 `loop next` 100% 同源**：`loop status --json` 与 `loop next` 共用 `evaluate_all_issues(...)` 折叠与全局并发名额排队（`max_mainline_sessions` / `max_follow_sessions`）。对于所有非 `已结束` 目标需求，两者输出的 `waiting`、`pending_actions`、`summary.idle` 与 `summary.patrol_needed` 逐条等价。即使传 `--issue`，仍先按全局活跃需求计算并发名额排队（`why: "等名额"`）。
-2. **绝对只读、零写入**：命令不创建或修改任何 Git Issue、评论、标签、PR、本机存储目录、`write-log.jsonl` 或 `receipt-intents`。批量查询仅读取一次 `write-log.jsonl`；与 `loop next` 一致，尾部半行残缺自动容错跳过，若 `write-log.jsonl` 中间行损坏则 fail-closed 返回退出码 `1` 并输出错误信息（不输出误导性 JSON，避免缺失本机去重证据后将正常重复回执误报为 `corrupted_record`）。
+2. **绝对只读、零写入**：命令不创建或修改任何 Git Issue、评论、标签、PR、本机存储目录或 `write-log.jsonl`。批量查询仅读取一次 `write-log.jsonl`；与 `loop next` 一致，尾部半行残缺自动容错跳过，若 `write-log.jsonl` 中间行损坏则 fail-closed 返回退出码 `1` 并输出错误信息（不输出误导性 JSON，避免缺失本机去重证据后将正常重复回执误报为 `corrupted_record`）。
 3. **零个人配置依赖**：最小配置仅需 `{"owner": "<账号>", "repos": ["<owner>/<repo>"]}`，在空或不存在的 `XXN_LOOP_HOME` 下可直接运行。
 4. **权限隔离**：仅返回 `assignees` 包含当前 `owner` 且带 `loop` 标签的需求；他人需求或非 `loop` 需求不会出现在列表或 `--issue` 结果中。
 

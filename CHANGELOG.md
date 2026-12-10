@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### 变更
+- 删除 `receipt_intent.py` 本地四态事务机与 `loop sync` 的 `recovered_intents` 意图结算，不再落盘 `receipt-intents/*.json`；改为基于 `write-log.jsonl` 共享推导在途子评论（作者正确、摘要一致、`brief_key` 匹配且该尝试既无终结回执也无 `stopped`，由 `next`/`patrol`/`reconcile` 共用）、支持已入账子评论与重算计划语义哈希一致时原样续写（改输入返 `rc=1`，未入账外来孤儿继续拒收）、锁定阶段 1/2 写入顺序为「先发设计评论 → 再改正文 → 最后发终结回执」（对账正文匹配当前有效设计或在途设计），并按可否原样续写区分 `rc=3` 与人工介入 `rc=4`；检测到旧版残留 `receipt-intents/*.json` 时显式报错提示先用旧版完成或由搭档处理，绝不静默忽略。
 - `loop doctor` 改为纯只读环境体检，移除 H1–H9 能力问答、`host.yaml` 读写与 `--capabilities`/`--cap`/`--strict-host`/`--write-host-yaml` 参数，同步清理 `guard.py`、`patrol*.py`、`onboarding.py`、`loop_help.py`、`init_wizard.py` 与冷启动文档。
 - 移除 `.loop-config.json` 旧 JSON 偏好兼容（`extract_legacy_json_preferences` / `legacy_auto_json`），`.loop-config.json` 严格只存基础设施字段；残留非空偏好键时业务命令返回 `rc=1` 并明确列出键名与应迁往的 `preferences.yaml`，`loop doctor`、`loop config check` 与 `loop help` 仍可运行并清晰报告。
 - 模型角色槽位仅删 `models.partner`，保留 7 个槽位（`stage`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler`）；老用户既有个人 `preferences.yaml` 中 `models.partner` 为 `null` 或空串时静默忽略，显式非空值给出废弃提示。

@@ -1,5 +1,5 @@
-"""Receipt submission command (`loop receipt`) with Astra B3 4-state resume engine,
-B4 per-issue locking, 3-stage commit boundaries, and shlex-quoted recovery guidance."""
+"""Receipt submission command (`loop receipt`) with write-log-derived resume,
+single immediate read-back, strict design->body->receipt ordering, and 3-stage commit boundaries."""
 
 from __future__ import annotations
 
@@ -9,33 +9,19 @@ import os
 import shlex
 from typing import Any, NoReturn
 
-from .body_hash import issue_body_matches_sha256
+from .body_hash import issue_body_matches_hash, issue_body_matches_sha256
 from .design_convert import write_companion_file
 from .engine import fold_issue
-from .forge import ForgeAuthorMismatchError, ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso, parse_fq_key
+from .forge import (
+    ForgeAuthorMismatchError,
+    ForgeError,
+    ForgeNetworkError,
+    ForgeRateLimitError,
+    parse_fq_key,
+)
 from .paths import is_cwd_within_brief_workdir
 from .pr_hydration import hydrate_issue_prs
-from .receipt_bundle import (
-    _PlannedBundle,
-    _build_new_intent,
-    _build_planned_bundle,
-    _build_planned_bundle_for_existing_intent,
-    _collect_unit_attempt_comments,
-    _compute_bundle_digest,
-    _validate_existing_intent_and_partials,
-)
-from .receipt_intent import (
-    ReceiptIntentStore,
-    _format_receipt_retry_cmd,
-    find_logged_terminal_receipt,
-    immediate_readback_match,
-    intent_body_mutated,
-    mark_author_mismatch_on_intent,
-    resolve_post_settle_seconds,
-    settle_pending_intent,
-    verify_intent_body_integrity,
-    verify_intent_bound_items,
-)
+from .receipt_bundle import _PlannedBundle, _build_planned_bundle, _collect_unit_attempt_comments
 from .schema import (
     ValidationError,
     parse_comment_record,
@@ -44,6 +30,8 @@ from .schema import (
 from .write_log import (
     WriteLogStore,
     comment_semantic_hash,
+    content_digest,
+    exact_brief_key_matches,
     find_verified_duplicate_cids,
     index_issue_entries,
     resolve_trusted_voided_ids,
@@ -60,10 +48,116 @@ from .write_ops import (
     _try_nonfatal_sync,
     format_void_recovery,
     raise_stage_b_author_mismatch_error,
-    raise_stage_b_partial_remote_error,
+    require_no_residual_receipt_intents,
 )
 
 __all__ = ["cmd_receipt"]
+
+
+def _format_receipt_retry_cmd(args: Any) -> str:
+    """Format a POSIX shell-quoted `loop receipt` retry command with `--refs` passthrough."""
+    parts = ["loop", "receipt", "--brief", shlex.quote(str(args.brief)), "--file", shlex.quote(str(args.file))]
+    if getattr(args, "design_file", None):
+        parts.extend(["--design-file", shlex.quote(str(args.design_file))])
+    if getattr(args, "max_chars", None) is not None:
+        parts.extend(["--max-chars", str(args.max_chars)])
+    if getattr(args, "detail_link", None):
+        parts.extend(["--detail-link", shlex.quote(str(args.detail_link))])
+    if getattr(args, "companion_out", None):
+        parts.extend(["--companion-out", shlex.quote(str(args.companion_out))])
+    if getattr(args, "refs", None):
+        parts.extend(["--refs", shlex.quote(str(args.refs))])
+    return " ".join(parts)
+
+
+def _logged_entry_matches_comment(
+    entry: dict[str, Any] | None,
+    comment: dict[str, Any],
+    rec: dict[str, Any],
+    *,
+    issue_ref: str,
+    bkey: str,
+    owner: str,
+) -> bool:
+    if not isinstance(entry, dict) or entry.get("duplicate_delivery") is True:
+        return False
+    if entry.get("digest") != content_digest(str(comment.get("body", ""))):
+        return False
+    if not exact_brief_key_matches(entry.get("brief_key"), issue_ref, bkey):
+        return False
+    if "author" in entry and entry["author"] != owner:
+        return False
+    if "key" in entry and entry["key"] != rec.get("key"):
+        return False
+    if "kind" in entry and entry["kind"] != rec.get("kind"):
+        return False
+    if "semantic_hash" in entry and entry["semantic_hash"] != comment_semantic_hash(comment):
+        return False
+    return True
+
+
+def _immediate_readback_match(
+    forge: Any,
+    issue_ref: str,
+    owner: str,
+    *,
+    key: str,
+    sem_hash: str,
+    pre_max: int,
+    logged_entries: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[int]]:
+    """Single read-back after uncertain POST timeout or rate-limit.
+
+    Returns `(matched_owner_comment, author_mismatch_cids)`.
+    Retryable network/rate-limit read-back errors return `(None, [])`; non-retryable ForgeError propagates.
+    """
+    try:
+        forge.refresh()
+        fresh = forge.get_issue(issue_ref)
+    except (ForgeNetworkError, ForgeRateLimitError):
+        return None, []
+
+    voided, _ = resolve_trusted_voided_ids(fresh, owner, logged_entries, require_logged=True)
+    owner_matches: list[dict[str, Any]] = []
+    mismatch_cids: list[int] = []
+    for c in sorted(fresh.get("comments", []), key=lambda x: int(x.get("id", 0))):
+        cid = c.get("id")
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid <= pre_max or cid in voided:
+            continue
+        rec = parse_comment_record(c)
+        if not isinstance(rec, dict) or rec.get("key") != key:
+            continue
+        if comment_semantic_hash(c) != sem_hash:
+            continue
+        if c.get("author") == owner:
+            owner_matches.append(c)
+        else:
+            mismatch_cids.append(cid)
+    if owner_matches:
+        return owner_matches[0], []
+    return None, mismatch_cids
+
+
+def _print_receipt_output(
+    url: str,
+    *,
+    status_label: str,
+    planned: _PlannedBundle,
+    written_comp: str | None,
+) -> None:
+    if not planned.is_late and planned.oversized_split is not None:
+        print(
+            json.dumps(
+                {
+                    "url": url,
+                    "status": status_label,
+                    "oversized_split": {**planned.oversized_split, "companion_out": written_comp},
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"{url}\t{status_label}")
 
 
 def cmd_receipt(
@@ -74,12 +168,12 @@ def cmd_receipt(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    """Astra B3 4-state resumable `loop receipt` with B4 per-issue lock and 3-stage commit boundaries."""
+    """`loop receipt` with write-log-derived in-flight resume, single immediate read-back,
+    strict design -> body -> receipt write order, and 3-stage commit exit codes (0/1/3/4)."""
     cwd = os.getcwd()
     ctx = _require_workdir_ctx(cwd)
     if ctx.role not in {"阶段", "修复", "复盘"}:
         raise ValidationError(f"loop receipt 只能由阶段/修复/复盘会话执行，当前目录角色为 {ctx.role!r}（I5/R5-S1）")
-    resolve_post_settle_seconds(config)
     try:
         lock_issue_ref, _ = parse_fq_key(args.brief)
     except ValueError as exc:
@@ -87,124 +181,44 @@ def cmd_receipt(
 
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
-    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+    fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
     retry_cmd = _format_receipt_retry_cmd(args)
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
-        pre_intent = intent_store.load(args.brief)
-        pre_intent_has_remote = False
-        pre_intent_body_mutated = False
-        pre_intent_landed: list[int] = []
-        if isinstance(pre_intent, dict) and is_cwd_within_brief_workdir(cwd, pre_intent.get("workdir")):
-            pre_intent_body_mutated = bool(pre_intent.get("body_updated") is True)
-            pre_items = pre_intent.get("items") or {}
-            if isinstance(pre_items, dict):
-                for k in pre_intent.get("planned_keys") or []:
-                    it = pre_items.get(k)
-                    if isinstance(it, dict):
-                        cid_v = it.get("comment_id")
-                        if isinstance(cid_v, int) and not isinstance(cid_v, bool):
-                            pre_intent_landed.append(cid_v)
-                        if it.get("state") in {"committed", "landed_unlogged", "delivery_unknown"} or bool(it.get("resend_of")):
-                            pre_intent_has_remote = True
-            if pre_intent_body_mutated or pre_intent_landed:
-                pre_intent_has_remote = True
-
+        require_no_residual_receipt_intents(fallback_dir=fb_dir, issue_ref=lock_issue_ref, write_log=wl_store)
         all_entries = wl_store.load_all_entries()
-        try:
-            forge.refresh()
-            if hstore is not forge and hasattr(hstore, "refresh"):
-                hstore.refresh()
 
-            issue_ref, brief_rec = _resolve_fq_record(
-                forge, config, args.brief, write_log=wl_store, write_log_entries=all_entries
-            )
-            if brief_rec["kind"] != "brief":
-                raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
-            if ctx.issue_ref and (ctx.issue_ref.lower() != issue_ref.lower() if ctx.is_windows else ctx.issue_ref != issue_ref):
-                raise ValidationError(f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）")
-            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
-                raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
+        forge.refresh()
+        if hstore is not forge and hasattr(hstore, "refresh"):
+            hstore.refresh()
 
-            owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
-            if isinstance(pre_intent, dict) and is_cwd_within_brief_workdir(cwd, pre_intent.get("workdir")):
-                if intent_body_mutated(pre_intent, raw_issue):
-                    pre_intent_body_mutated = True
-                    pre_intent_has_remote = True
-            logged = index_issue_entries(issue_ref, all_entries)
-            voided_ids, untrusted_voids = resolve_trusted_voided_ids(raw_issue, owner, logged, require_logged=True)
-            verified_dups = find_verified_duplicate_cids(raw_issue, owner, all_entries, voided_ids=voided_ids)
-            try:
-                issue = hydrate_issue_prs(
-                    forge,
-                    raw_issue,
-                    owner,
-                    write_log=wl_store,
-                    verified_dup_cids=verified_dups,
-                    untrusted_void_cids=untrusted_voids,
-                )
-            except (ValidationError, OSError) as exc:
-                if pre_intent_has_remote:
-                    raise CommitStageError(
-                        f"阶段 B 恢复在途回执前读取本地待决合并状态失败：{exc}",
-                        exit_code=4,
-                        stage="B",
-                        issue_ref=lock_issue_ref,
-                        landed_comment_ids=pre_intent_landed,
-                        recovery=(
-                            f"修复本地待决合并或磁盘权限状态后请在原工作目录重跑 `{retry_cmd}` "
-                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(lock_issue_ref)}`"
-                        ),
-                        details={"mutated_body": True} if pre_intent_body_mutated else None,
-                        cause=exc,
-                    ) from exc
-                raise
-        except ForgeError as exc:
-            if pre_intent_has_remote and not isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
-                entry_recovery = (
-                    f"需求 {lock_issue_ref} 已有在途回执写入，排查权限或平台状态后请在原工作目录重跑 `{retry_cmd}` "
-                    f"或由搭档或调度执行 `loop sync --issue {shlex.quote(lock_issue_ref)}`"
-                )
-                raise_stage_b_partial_remote_error(
-                    lock_issue_ref, pre_intent_landed, exc, mutated_body=pre_intent_body_mutated, recovery_override=entry_recovery
-                )
-            raise
+        issue_ref, brief_rec = _resolve_fq_record(
+            forge, config, args.brief, write_log=wl_store, write_log_entries=all_entries
+        )
+        if brief_rec["kind"] != "brief":
+            raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
+        if ctx.issue_ref and (
+            ctx.issue_ref.lower() != issue_ref.lower() if ctx.is_windows else ctx.issue_ref != issue_ref
+        ):
+            raise ValidationError(f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）")
+        if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
+            raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
+
+        owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
+        logged = index_issue_entries(issue_ref, all_entries)
+        voided_ids, untrusted_voids = resolve_trusted_voided_ids(raw_issue, owner, logged, require_logged=True)
+        verified_dups = find_verified_duplicate_cids(raw_issue, owner, all_entries, voided_ids=voided_ids)
+        issue = hydrate_issue_prs(
+            forge,
+            raw_issue,
+            owner,
+            write_log=wl_store,
+            verified_dup_cids=verified_dups,
+            untrusted_void_cids=untrusted_voids,
+        )
+
         unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
         fq_brief, receipt_key = f"{issue_ref}:{bkey}", f"receipt:{unit_id}#{attempt}"
-
-        existing_intent = intent_store.load(fq_brief)
-
-        if existing_intent is not None and existing_intent.get("aborted_by_stop_trigger") is not True:
-            logged_rc = find_logged_terminal_receipt(issue, owner, receipt_key, existing_intent, logged, voided_ids)
-            if logged_rc is not None:
-                pre_max = int(existing_intent.get("pre_write_max_comment_id", 0))
-                pre_issue = {**issue, "comments": [c for c in issue.get("comments", []) if isinstance(c.get("id"), int) and c["id"] <= pre_max]}
-                pre_folded = fold_issue(pre_issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
-                was_late = bool(existing_intent.get("is_late")) or bool((parse_comment_record(logged_rc) or {}).get("late") is True)
-                cleanup_bundle = _build_planned_bundle_for_existing_intent(
-                    existing_intent,
-                    args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=pre_folded,
-                    brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=was_late, validate_live=False,
-                    render_title=existing_intent.get("issue_title") or str(issue.get("title") or ""),
-                )
-                if existing_intent.get("workdir") != brief_rec.get("workdir") or cleanup_bundle.bundle_digest != existing_intent.get("bundle_digest"):
-                    raise ValidationError("清理残留回执意图时核对原输入或 workdir 不符，拒绝清理（I5/B3）")
-                ok_clean_body, clean_body_err = verify_intent_body_integrity(
-                    existing_intent, issue, require_target=bool(existing_intent.get("target_body_sha256"))
-                )
-                if not ok_clean_body:
-                    raise ValidationError(f"清理残留回执意图时核对正文摘要失败（{clean_body_err}），拒绝清理（B3/B5）")
-                w_comp = (
-                    write_companion_file(cleanup_bundle.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
-                    if (not cleanup_bundle.is_late and cleanup_bundle.oversized_split is not None)
-                    else None
-                )
-                intent_store.delete(fq_brief)
-                if not cleanup_bundle.is_late and cleanup_bundle.oversized_split is not None:
-                    print(json.dumps({"url": logged_rc["url"], "status": "已恢复", "oversized_split": {**cleanup_bundle.oversized_split, "companion_out": w_comp}}, ensure_ascii=False))
-                else:
-                    print(f"{logged_rc['url']}\t已恢复")
-                return 0
 
         full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
         if f"stopped:{bkey}" in full_folded.by_key:
@@ -213,227 +227,486 @@ def cmd_receipt(
         existing_partials, existing_receipts = _collect_unit_attempt_comments(
             issue, owner, unit_id, attempt, voided_ids=voided_ids, verified_dups=verified_dups
         )
-        if existing_intent is None:
-            if receipt_key in full_folded.by_key:
-                raise ValidationError(f"简报 {bkey} 已提交过回执，写权限已冻结，禁止二次提交（R5-H1/R5-S1）")
-            if existing_partials:
-                raise ValidationError(f"检测到无在途意图的孤儿工作会话子评论 {[int(c['id']) for c, _ in existing_partials]}，拒绝洗白写入（B3/R5-S1）")
 
-        resend_ready_keys: set[str] = set()
-        written_comp: str | None = None
-        if existing_intent is not None:
+        # Validate any existing partial sub-comments before branching:
+        # unlogged foreign orphans reject rc=1; tampered logged sub-comments require manual intervention rc=4.
+        for c_part, rec_part in existing_partials:
+            p_cid = int(c_part["id"])
+            p_entry = logged.get(p_cid)
+            if p_entry is None:
+                raise ValidationError(
+                    f"检测到未入账的外来孤儿评论 #{p_cid}（{rec_part.get('key')}），拒绝洗白写入（B3/R5-S1）"
+                )
+            if not _logged_entry_matches_comment(p_entry, c_part, rec_part, issue_ref=issue_ref, bkey=bkey, owner=owner):
+                rec_msg = format_void_recovery(issue_ref, [p_cid])
+                raise CommitStageError(
+                    f"已入账子评论 #{p_cid}（{rec_part.get('key')}）内容或元数据遭篡改，需人工介入：{rec_msg}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=[p_cid],
+                    recovery=rec_msg,
+                )
+
+        # Case 1: Terminal receipt comment already exists on platform.
+        # - Already logged -> R5-H1 freeze (rc=1, zero writes).
+        # - Unlogged -> strict single-layer pure log backfill (0 remote comments, 0 body changes).
+        if existing_receipts:
+            for c_rc, _ in existing_receipts:
+                rc_cid = int(c_rc["id"])
+                rc_entry = logged.get(rc_cid)
+                if (
+                    rc_entry is not None
+                    and rc_entry.get("duplicate_delivery") is not True
+                    and rc_entry.get("digest") == content_digest(str(c_rc.get("body", "")))
+                ):
+                    raise ValidationError(f"简报 {bkey} 已提交过回执，写权限已冻结，禁止二次提交（R5-H1/R5-S1）")
+
+            if len(existing_receipts) != 1:
+                bad_ids = [int(c["id"]) for c, _ in existing_receipts]
+                rec_msg = format_void_recovery(issue_ref, bad_ids)
+                raise CommitStageError(
+                    f"简报 {bkey} 存在多条未入账终结回执 {bad_ids}，需人工介入：{rec_msg}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=bad_ids,
+                    recovery=rec_msg,
+                )
+
+            rc_comment, rc_rec = existing_receipts[0]
+            rc_cid = int(rc_comment["id"])
+            if rc_cid in logged:
+                rec_msg = format_void_recovery(issue_ref, [rc_cid])
+                raise CommitStageError(
+                    f"终结回执 #{rc_cid}（{receipt_key}）与本机 write-log.jsonl 摘要不符，需人工介入：{rec_msg}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=[rc_cid],
+                    recovery=rec_msg,
+                )
+
             own_cids = {int(c["id"]) for c, _ in [*existing_partials, *existing_receipts]}
             base_folded = fold_issue(issue, owner, exclude_comment_ids=(own_cids | verified_dups | untrusted_voids) or None)
-            frozen_title = str(existing_intent.get("issue_title") or issue.get("title") or "")
-            planned = _build_planned_bundle_for_existing_intent(
-                existing_intent,
-                args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
-                brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=bool(existing_intent.get("is_late")),
-                validate_live=not bool(existing_receipts), render_title=frozen_title,
+            was_late = bool(rc_rec.get("late") is True)
+            delivery_fields = {"delivery_pr": rc_rec["delivery_pr"]} if "delivery_pr" in rc_rec else None
+            planned_bf = _build_planned_bundle(
+                args=args,
+                forge=forge,
+                config=config,
+                issue=issue,
+                issue_ref=issue_ref,
+                base_folded=base_folded,
+                brief_rec=brief_rec,
+                ctx=ctx,
+                cwd=cwd,
+                wl_store=wl_store,
+                is_late=was_late,
+                validate_live=False,
+                delivery_fields=delivery_fields,
+                observe_delivery=False,
             )
-            _validate_existing_intent_and_partials(
-                intent=existing_intent, planned=planned, issue=issue, owner=owner, brief_rec=brief_rec,
-                partials=existing_partials, receipts=existing_receipts, logged=logged, voided_ids=voided_ids,
+
+            expected_sub_keys = set(planned_bf.planned_keys[:-1])
+            seen_sub_keys: set[str] = set()
+            for c_part, rec_part in existing_partials:
+                pkey = str(rec_part.get("key") or "")
+                if pkey not in expected_sub_keys or pkey in seen_sub_keys:
+                    raise ValidationError(f"纯补账核对已入账子评论 #{c_part['id']}（{pkey}）与重算计划不符，拒绝补账（rc=1）")
+                if comment_semantic_hash(c_part) != planned_bf.planned_semantic_hashes.get(pkey):
+                    raise ValidationError(f"纯补账核对已入账子评论 #{c_part['id']}（{pkey}）语义哈希不符，拒绝补账（rc=1）")
+                seen_sub_keys.add(pkey)
+            if seen_sub_keys != expected_sub_keys:
+                raise ValidationError("纯补账核对缺失计划内前置子评论，拒绝补账（rc=1）")
+
+            rc_sem = comment_semantic_hash(rc_comment)
+            if not rc_sem or rc_sem != planned_bf.planned_semantic_hashes.get(receipt_key):
+                raise ValidationError(f"未入账终结回执 #{rc_cid}（{receipt_key}）与当前输入语义哈希不一致，拒绝补账（rc=1）")
+            if not planned_bf.is_late and planned_bf.target_body_sha256 is not None:
+                if not issue_body_matches_sha256(issue.get("body"), planned_bf.target_body_sha256):
+                    raise ValidationError("未入账终结回执对应的需求正文摘要与设计文档不符，拒绝补账（rc=1）")
+
+            written_comp_bf = (
+                write_companion_file(planned_bf.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
+                if (not planned_bf.is_late and planned_bf.oversized_split is not None)
+                else None
             )
-            pre_body_mutated = intent_body_mutated(existing_intent, issue)
-            pre_landed = [
-                int(it["comment_id"]) for k in planned.planned_keys
-                if isinstance(it := (existing_intent.get("items") or {}).get(k), dict) and isinstance(it.get("comment_id"), int)
+
+            part_pre_maxes = [
+                logged[int(c["id"])]["pre_write_max_comment_id"]
+                for c, _ in existing_partials
+                if isinstance(logged[int(c["id"])].get("pre_write_max_comment_id"), int)
+                and not isinstance(logged[int(c["id"])].get("pre_write_max_comment_id"), bool)
+                and int(logged[int(c["id"])]["pre_write_max_comment_id"]) < rc_cid
             ]
-            pre_has_remote = bool(
-                pre_body_mutated
-                or pre_landed
-                or existing_partials
-                or existing_receipts
-                or any(
-                    isinstance(it := (existing_intent.get("items") or {}).get(k), dict)
-                    and (it.get("state") in {"committed", "landed_unlogged", "delivery_unknown"} or bool(it.get("resend_of")))
-                    for k in planned.planned_keys
+            pre_max_bf = (
+                min(part_pre_maxes)
+                if part_pre_maxes
+                else max(
+                    (
+                        int(c["id"])
+                        for c in issue.get("comments", [])
+                        if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool) and int(c["id"]) < rc_cid
+                    ),
+                    default=0,
                 )
             )
-            if planned.is_late and not pre_has_remote:
-                base_att = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
-                if not _is_late_before_delivery(forge, config, base_folded, unit_id, attempt, base_att, host_store=hstore):
-                    delivery_fields = (
-                        {"delivery_pr": existing_intent["delivery_pr"]}
-                        if "delivery_pr" in existing_intent
-                        else None
-                    )
-                    migrated = _build_planned_bundle(
-                        args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
-                        brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=False,
-                        validate_live=True, render_title=frozen_title, delivery_fields=delivery_fields,
-                        observe_delivery=delivery_fields is None,
-                    )
-                    saved_raw_sha = existing_intent.get("raw_input_sha256")
-                    if isinstance(saved_raw_sha, str) and saved_raw_sha:
-                        if saved_raw_sha != migrated.raw_input_sha256:
-                            raise ValidationError("重试输入与首次中断时记录的完整输入不一致，拒绝迁移未发送的晚到意图（B3）")
-                    elif len(migrated.planned_keys) > 1 or migrated.design_content is not None:
-                        raise ValidationError(
-                            "旧版未发送晚到意图缺少附属项（design/reviews/problems）输入摘要，无法核验重试输入一致性，拒绝自动迁移（B3）"
-                        )
-                    planned = migrated
-                    receipt_record = migrated.comments[-1][0]
-                    delivery_fields = {"delivery_pr": receipt_record["delivery_pr"]} if "delivery_pr" in receipt_record else {}
-                    existing_intent.update({
-                        **delivery_fields,
-                        "bundle_digest": planned.bundle_digest,
-                        "raw_input_sha256": planned.raw_input_sha256,
-                        "expected_old_body_sha256": planned.expected_old_body_sha256,
-                        "target_body_sha256": planned.target_body_sha256,
-                        "expected_old_body_raw_sha256": planned.expected_old_body_raw_sha256,
-                        "target_body_raw_sha256": planned.target_body_raw_sha256,
-                        "design_short_hash": planned.design_short_hash,
-                        "planned_keys": list(planned.planned_keys),
-                        "planned_semantic_hashes": dict(planned.planned_semantic_hashes),
-                        "items": {
-                            k: {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None}
-                            for k in planned.planned_keys
-                        },
-                        "is_late": False,
-                    })
-                    try:
-                        intent_store.save(existing_intent)
-                    except OSError as exc:
-                        raise CommitStageError(
-                            f"阶段 B 重算在途回执意图后持久化失败：{exc}", exit_code=4, stage="B", issue_ref=issue_ref,
-                            recovery=f"请修复本机磁盘权限或空间后在原工作目录重试 `{retry_cmd}`", cause=exc,
-                        ) from exc
-            # Settlement can write both the log and the intent.
-            if not planned.is_late and planned.oversized_split is not None:
-                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
+            extra_bf = {
+                "pre_write_max_comment_id": pre_max_bf,
+                "semantic_hash": rc_sem,
+                "brief_key": fq_brief,
+            }
             try:
-                settle_res = settle_pending_intent(forge, wl_store, intent_store, existing_intent, issue, owner, config, allow_resend=True)
+                _append_write_log(issue_ref, rc_comment, rc_rec, write_log=wl_store, extra=extra_bf)
             except OSError as exc:
-                cur_landed = [
-                    int(it["comment_id"]) for k in planned.planned_keys
-                    if isinstance(it := (existing_intent.get("items") or {}).get(k), dict) and isinstance(it.get("comment_id"), int)
-                ]
                 raise CommitStageError(
-                    f"阶段 B 结算在途回执补记 write-log.jsonl 失败：{exc}", exit_code=3, stage="B", issue_ref=issue_ref,
-                    landed_comment_ids=cur_landed,
-                    recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账",
+                    f"阶段 B 终结回执 #{rc_cid} 补记 write-log.jsonl 失败：{exc}",
+                    exit_code=3,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=[rc_cid],
+                    recovery=f"修复磁盘后请在原工作目录原样重跑 `{retry_cmd}` 补记日志",
                     cause=exc,
                 ) from exc
-            except ForgeError as exc:
-                if not pre_has_remote:
-                    raise
-                body_rec = (
-                    f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
-                    if (pre_body_mutated and not pre_landed)
-                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
-                )
-                raise_stage_b_partial_remote_error(issue_ref, pre_landed, exc, mutated_body=pre_body_mutated, recovery_override=body_rec)
-            issue, intent = settle_res.issue, settle_res.intent
-            resend_ready_keys = set(settle_res.resend_allowed_keys)
-            if settle_res.author_mismatch_items:
-                bad_cids = sorted({int(x["comment_id"]) for x in settle_res.author_mismatch_items})
-                raise_stage_b_author_mismatch_error(
-                    issue_ref, f"阶段 B 结算在途回执检测到作者不符的已落盘评论 {bad_cids}，拒绝重发，请先作废后重试",
-                    bad_comment_ids=bad_cids, details={"author_mismatch_items": settle_res.author_mismatch_items},
-                )
-            if settle_res.exhausted_resend_keys:
-                raise CommitStageError(
-                    f"在途回执项 {settle_res.exhausted_resend_keys} 已重发一次仍未在平台确认，停止自动重发，请人工核查平台评论",
-                    exit_code=4, stage="B", issue_ref=issue_ref,
-                    recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
-                    details={"exhausted_resend_keys": settle_res.exhausted_resend_keys},
-                )
-            if settle_res.network_retry_keys or settle_res.settle_wait_keys:
-                raise CommitStageError(
-                    f"在途回执项尚未超过确认等待窗口或回读暂不可用（settle_wait={settle_res.settle_wait_keys}, retry={settle_res.network_retry_keys}），本次零 POST",
-                    exit_code=3, stage="B", issue_ref=issue_ref, recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`",
-                    details={"settle_wait_keys": settle_res.settle_wait_keys, "network_retry_keys": settle_res.network_retry_keys},
-                )
-            if settle_res.all_committed:
-                rc_cid = int(intent["items"][receipt_key]["comment_id"])
-                rc_url = next((str(c.get("url", "")) for c in issue.get("comments", []) if c.get("id") == rc_cid), "")
-                intent_store.delete(fq_brief)
-                _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
-                if not planned.is_late and planned.oversized_split is not None:
-                    print(json.dumps({"url": rc_url, "status": "已恢复", "oversized_split": {**planned.oversized_split, "companion_out": written_comp}}, ensure_ascii=False))
-                else:
-                    print(f"{rc_url}\t已恢复")
-                return 0
-            was_resumed = True
-        else:
-            att_obj = (full_folded.unit_attempts.get(unit_id) or {}).get(attempt)
-            is_late = _is_late_before_delivery(forge, config, full_folded, unit_id, attempt, att_obj, host_store=hstore)
-            planned = _build_planned_bundle(
-                args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=full_folded,
-                brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=is_late,
-                observe_delivery=True,
-            )
-            if not planned.is_late and planned.oversized_split is not None:
-                written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
-            pre_max = max((int(c["id"]) for c in issue.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)), default=0)
-            intent = _build_new_intent(
-                fq_brief=fq_brief, issue_ref=issue_ref, issue_title=str(issue.get("title") or ""), unit_id=unit_id,
-                attempt=attempt, role=ctx.role, workdir=brief_rec.get("workdir"), pre_max=pre_max, planned=planned,
-            )
-            try:
-                intent_store.save(intent)
-            except OSError as exc:
-                raise CommitStageError(
-                    f"阶段 B 持久化回执在途意图文件失败：{exc}", exit_code=4, stage="B", issue_ref=issue_ref,
-                    recovery=f"请修复本机磁盘权限或空间后在原工作目录重试 `{retry_cmd}`", cause=exc,
-                ) from exc
-            was_resumed = False
 
-        mutated_body = intent_body_mutated(existing_intent, issue) if was_resumed else False
-        landed_cids: list[int] = [
-            int(it["comment_id"]) for k in planned.planned_keys
-            if isinstance(it := intent["items"].get(k), dict) and isinstance(it.get("comment_id"), int)
+            _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+            _print_receipt_output(
+                str(rc_comment.get("url", "")),
+                status_label="已恢复",
+                planned=planned_bf,
+                written_comp=written_comp_bf,
+            )
+            return 0
+
+        # Case 2: Fresh submission or verbatim resume from logged in-flight sub-comments.
+        own_partial_cids = {int(c["id"]) for c, _ in existing_partials}
+        base_folded = fold_issue(issue, owner, exclude_comment_ids=(own_partial_cids | verified_dups | untrusted_voids) or None)
+        att_obj = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
+        stop_triggered = (
+            att_obj is None
+            or att_obj.stopped is not None
+            or _is_late_before_delivery(forge, config, base_folded, unit_id, attempt, att_obj, host_store=hstore)
+        )
+        if stop_triggered and existing_partials:
+            landed_sorted = sorted(own_partial_cids)
+            rec_msg = format_void_recovery(issue_ref, landed_sorted)
+            raise CommitStageError(
+                f"在途回执续写前检测到叫停/坏记录/外部关单/状态变更，已中止封口（禁止补写 late=True）：{rec_msg}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_sorted,
+                recovery=rec_msg,
+                details={"aborted_by_stop_trigger": True},
+            )
+
+        saved_delivery_fields: dict[str, Any] | None = None
+        for c_part, _ in existing_partials:
+            p_entry = logged.get(int(c_part["id"]))
+            if isinstance(p_entry, dict) and "delivery_pr" in p_entry:
+                saved_delivery_fields = {"delivery_pr": p_entry["delivery_pr"]}
+                break
+
+        is_late = stop_triggered
+        planned = _build_planned_bundle(
+            args=args,
+            forge=forge,
+            config=config,
+            issue=issue,
+            issue_ref=issue_ref,
+            base_folded=base_folded,
+            brief_rec=brief_rec,
+            ctx=ctx,
+            cwd=cwd,
+            wl_store=wl_store,
+            is_late=is_late,
+            delivery_fields=None if is_late else saved_delivery_fields,
+            observe_delivery=(not is_late and saved_delivery_fields is None),
+        )
+
+        logged_partials_by_key: dict[str, dict[str, Any]] = {}
+        for c_part, rec_part in existing_partials:
+            pkey = str(rec_part.get("key") or "")
+            if pkey not in planned.planned_semantic_hashes or pkey == receipt_key:
+                raise ValidationError(
+                    f"已入账子评论 #{c_part['id']}（{pkey}）不在当前重算回执计划中，输入与中断前不一致，拒绝续写（B3）"
+                )
+            if pkey in logged_partials_by_key:
+                raise ValidationError(f"检测到重复的已入账子评论 {pkey}，拒绝续写（B3）")
+            if comment_semantic_hash(c_part) != planned.planned_semantic_hashes[pkey]:
+                raise ValidationError(
+                    f"重试输入与已入账子评论 #{c_part['id']}（{pkey}）语义哈希不一致，拒绝改输入续写（B3）"
+                )
+            logged_partials_by_key[pkey] = c_part
+
+        brief_cid = int(base_folded.comment_id_by_key.get(bkey, 0))
+        wrong_author_cids: list[int] = []
+        for c_any in sorted(issue.get("comments", []), key=lambda x: int(x.get("id", 0))):
+            cid_any = c_any.get("id")
+            if (
+                not isinstance(cid_any, int)
+                or isinstance(cid_any, bool)
+                or cid_any <= brief_cid
+                or cid_any in voided_ids
+                or c_any.get("author") == owner
+            ):
+                continue
+            rec_any = parse_comment_record(c_any)
+            if not isinstance(rec_any, dict):
+                continue
+            key_any = str(rec_any.get("key") or "")
+            if key_any in planned.planned_semantic_hashes and comment_semantic_hash(c_any) == planned.planned_semantic_hashes[key_any]:
+                wrong_author_cids.append(cid_any)
+        if wrong_author_cids:
+            raise_stage_b_author_mismatch_error(
+                issue_ref,
+                f"检测到作者与负责人不符的已落盘回执评论 {wrong_author_cids}，拒绝盲目重发，请先作废后重试",
+                bad_comment_ids=wrong_author_cids,
+                landed_comment_ids=sorted(own_partial_cids | set(wrong_author_cids)),
+                details={"author_mismatch_comment_ids": wrong_author_cids},
+            )
+
+        if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
+            if base_folded.design is not None:
+                raw_body = str(issue.get("body") or "")
+                matches_old = issue_body_matches_hash(raw_body, base_folded.design.get("hash"))
+                matches_new = issue_body_matches_sha256(raw_body, planned.target_body_sha256)
+                if not matches_old and not matches_new:
+                    if existing_partials:
+                        landed_sorted = sorted(own_partial_cids)
+                        rec_msg = format_void_recovery(issue_ref, landed_sorted)
+                        raise CommitStageError(
+                            f"续写设计回执前检测到需求正文被外部篡改（与当前有效设计及在途设计均不符）：{rec_msg}",
+                            exit_code=4,
+                            stage="B",
+                            issue_ref=issue_ref,
+                            landed_comment_ids=landed_sorted,
+                            recovery=rec_msg,
+                        )
+                    raise ValidationError("提交设计回执前检测到需求正文与当前有效设计不符，拒绝覆写（B3/B5）")
+
+        written_comp = (
+            write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
+            if (not planned.is_late and planned.oversized_split is not None)
+            else None
+        )
+
+        part_pre_maxes = [
+            logged[int(c["id"])]["pre_write_max_comment_id"]
+            for c, _ in existing_partials
+            if isinstance(logged[int(c["id"])].get("pre_write_max_comment_id"), int)
+            and not isinstance(logged[int(c["id"])].get("pre_write_max_comment_id"), bool)
         ]
-
-        def _has_any_side_effect_or_inflight() -> bool:
-            return bool(
-                mutated_body
-                or intent_body_mutated(intent, issue)
-                or landed_cids
-                or any(
-                    isinstance(it := intent["items"].get(k), dict)
-                    and (it.get("state") in {"committed", "landed_unlogged", "delivery_unknown"} or bool(it.get("resend_of")))
-                    for k in planned.planned_keys
-                )
+        pre_max = (
+            min(part_pre_maxes)
+            if part_pre_maxes
+            else max(
+                (int(c["id"]) for c in issue.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)),
+                default=0,
             )
+        )
+
+        landed_cids: list[int] = [int(c["id"]) for c, _ in existing_partials]
+        landed_by_key: dict[str, int] = {k: int(c["id"]) for k, c in logged_partials_by_key.items()}
+        mutated_body = bool(
+            not planned.is_late
+            and planned.target_body_sha256 is not None
+            and any(k.startswith("design:") for k in logged_partials_by_key)
+            and issue_body_matches_sha256(issue.get("body"), planned.target_body_sha256)
+        )
+        render_title = str(issue.get("title") or "")
 
         def _raise_stage_b_forge_error(exc: ForgeError, *, context_msg: str) -> NoReturn:
-            body_rec = (
-                f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
-                if (mutated_body and not landed_cids)
-                else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
-            )
             if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
                 raise CommitStageError(
                     f"阶段 B {context_msg}遇到可重试平台错误：{exc}",
-                    exit_code=3, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
+                    exit_code=3,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=landed_cids,
                     recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`",
                     details={"mutated_body": mutated_body} if mutated_body else None,
                     cause=exc,
                 ) from exc
-            raise_stage_b_partial_remote_error(
-                issue_ref, landed_cids, exc, mutated_body=mutated_body, recovery_override=body_rec
+            body_rec = (
+                f"请先核查需求 {issue_ref} 平台状态，再由搭档介入处理（原命令：`{retry_cmd}`）"
+                if not landed_cids
+                else f"请排查需求 {issue_ref} 平台状态后在原工作目录重跑 `{retry_cmd}`，或 {format_void_recovery(issue_ref, landed_cids)}"
             )
-
-        def _abort_with_stop_trigger(reason_msg: str) -> NoReturn:
-            intent["aborted_by_stop_trigger"] = True
-            try:
-                intent_store.save(intent)
-            except OSError:
-                pass
-            recovery_msg = (
-                format_void_recovery(issue_ref, landed_cids) if landed_cids
-                else f"需求 {issue_ref} 正文已更新或在途项已发出期间发生叫停/状态变更，请核对平台状态并由搭档介入处理"
-            )
+            landed_parts = []
+            if mutated_body:
+                landed_parts.append("已更新需求正文")
+            if landed_cids:
+                landed_parts.append("已落盘评论 " + ", ".join(f"#{c}" for c in landed_cids))
+            landed_suffix = f"（{'、'.join(landed_parts)}）" if landed_parts else ""
             raise CommitStageError(
-                f"{reason_msg}：{recovery_msg}",
-                exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids, recovery=recovery_msg,
-                details={"aborted_by_stop_trigger": True, "mutated_body": mutated_body},
-            )
+                f"阶段 B {context_msg}遇到不可重试平台错误{landed_suffix}：{exc}。补救路径：{body_rec}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_cids,
+                recovery=body_rec,
+                details={"mutated_body": mutated_body} if mutated_body else None,
+                cause=exc,
+            ) from exc
 
-        def _recheck_stop_trigger_before_commit(*, sealing_terminal: bool = False) -> None:
+        def _post_and_log_comment(rec_obj: dict[str, Any], rec_body: str, *, is_terminal: bool) -> dict[str, Any]:
+            key = rec_obj["key"]
+            sem_hash = planned.planned_semantic_hashes[key]
+            rendered = render_record_comment(render_title, rec_obj, rec_body)
+
+            def _readback(trigger_exc: ForgeError) -> dict[str, Any] | None:
+                try:
+                    cur_entries = wl_store.load_all_entries()
+                except OSError as log_exc:
+                    raise CommitStageError(
+                        f"阶段 B 发送 {key} 后响应未确认且读取本机 write-log.jsonl 失败：{log_exc}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=f"修复磁盘或权限后请核查平台状态再由搭档处理（原命令：`{retry_cmd}`）",
+                        details={"key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
+                        cause=log_exc,
+                    ) from log_exc
+                try:
+                    matched_c, mismatch_cids = _immediate_readback_match(
+                        forge,
+                        issue_ref,
+                        owner,
+                        key=key,
+                        sem_hash=sem_hash,
+                        pre_max=pre_max,
+                        logged_entries=cur_entries,
+                    )
+                except ForgeError as read_exc:
+                    raise CommitStageError(
+                        f"阶段 B 发送 {key} 后响应未确认且即时回读遭遇不可重试平台错误：{read_exc}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=f"请排查需求 {issue_ref} 权限或平台状态后人工介入（原命令：`{retry_cmd}`）",
+                        details={"key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
+                        cause=read_exc,
+                    ) from read_exc
+                if mismatch_cids:
+                    for bad_cid in mismatch_cids:
+                        if bad_cid not in landed_cids:
+                            landed_cids.append(bad_cid)
+                    raise_stage_b_author_mismatch_error(
+                        issue_ref,
+                        f"阶段 B 即时回读 {key} 检测到作者与负责人不符的评论 {mismatch_cids}",
+                        bad_comment_ids=mismatch_cids,
+                        landed_comment_ids=landed_cids,
+                        details={"key": key, "author_mismatch_comment_ids": mismatch_cids, "mutated_body": mutated_body},
+                    )
+                return matched_c
+
+            posted_comment: dict[str, Any] | None = None
+            try:
+                posted_comment = forge.add_comment(issue_ref, rendered, author=owner)
+            except ForgeAuthorMismatchError as exc:
+                cid_bad = exc.landed_comment_id
+                bad_cids: list[int] = []
+                if isinstance(cid_bad, int) and not isinstance(cid_bad, bool):
+                    bad_cids.append(cid_bad)
+                    if cid_bad not in landed_cids:
+                        landed_cids.append(cid_bad)
+                raise_stage_b_author_mismatch_error(
+                    issue_ref,
+                    f"阶段 B 发送 {key} 后检测到平台返回作者与 owner 不符：{exc}",
+                    bad_comment_ids=bad_cids,
+                    landed_comment_ids=landed_cids,
+                    details={"key": key, "author_mismatch_comment_ids": bad_cids, "mutated_body": mutated_body},
+                    cause=exc,
+                )
+            except ForgeNetworkError as exc:
+                if exc.sent is False:
+                    raise CommitStageError(
+                        f"阶段 B 连接前传输失败（{key} 未发出）：{exc}",
+                        exit_code=3,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=f"网络恢复后可在原工作目录原样重跑 `{retry_cmd}`",
+                        details={"key": key, "mutated_body": mutated_body},
+                        cause=exc,
+                    ) from exc
+                posted_comment = _readback(exc)
+                if posted_comment is None:
+                    raise CommitStageError(
+                        f"阶段 B 发送 {key} 后响应未确认（单次即时回读未见已落盘评论）：{exc}",
+                        exit_code=3,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`（勿修改输入文件）",
+                        details={"key": key, "mutated_body": mutated_body},
+                        cause=exc,
+                    ) from exc
+            except ForgeRateLimitError as exc:
+                posted_comment = _readback(exc)
+                if posted_comment is None:
+                    raise CommitStageError(
+                        f"阶段 B 发送 {key} 触发限流（单次即时回读未见已落盘评论）：{exc}",
+                        exit_code=3,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`",
+                        details={"key": key, "mutated_body": mutated_body},
+                        cause=exc,
+                    ) from exc
+            except ForgeError as exc:
+                if not landed_cids and not mutated_body:
+                    raise
+                _raise_stage_b_forge_error(exc, context_msg=f"发送 {key}")
+
+            assert posted_comment is not None
+            cid = int(posted_comment["id"])
+            extra: dict[str, Any] = {
+                "pre_write_max_comment_id": pre_max,
+                "semantic_hash": sem_hash,
+                "brief_key": fq_brief,
+            }
+            if not is_terminal and "delivery_pr" in planned.comments[-1][0]:
+                extra["delivery_pr"] = planned.comments[-1][0]["delivery_pr"]
+            try:
+                _append_write_log(issue_ref, posted_comment, rec_obj, write_log=wl_store, extra=extra)
+            except OSError as exc:
+                if cid not in landed_cids:
+                    landed_cids.append(cid)
+                if is_terminal:
+                    raise CommitStageError(
+                        f"阶段 B 终结回执 #{cid} 已落盘但写入本机 write-log.jsonl 失败：{exc}",
+                        exit_code=3,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=f"修复磁盘后请在原工作目录原样重跑 `{retry_cmd}` 补记日志",
+                        details={"key": key, "unlogged_terminal": True},
+                        cause=exc,
+                    ) from exc
+                rec_msg = format_void_recovery(issue_ref, landed_cids)
+                raise CommitStageError(
+                    f"阶段 B 子评论 #{cid}（{key}）已落盘但写入本机 write-log.jsonl 失败，无法自动续写：{exc}；{rec_msg}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=landed_cids,
+                    recovery=rec_msg,
+                    details={"key": key, "unlogged_subcomment": True},
+                    cause=exc,
+                ) from exc
+
+            if cid not in landed_cids:
+                landed_cids.append(cid)
+            landed_by_key[key] = cid
+            return posted_comment
+
+        def _recheck_before_seal() -> None:
             nonlocal issue, planned
             if planned.is_late:
                 return
@@ -443,28 +716,58 @@ def cmd_receipt(
                     hstore.refresh()
                 issue = forge.get_issue(issue_ref)
             except ForgeError as exc:
-                if _has_any_side_effect_or_inflight():
+                if landed_cids or mutated_body:
                     _raise_stage_b_forge_error(exc, context_msg="封口前复核")
                 raise
-            require_target = bool(sealing_terminal or mutated_body or intent_body_mutated(intent, issue))
-            ok_body, body_err = verify_intent_body_integrity(intent, issue, require_target=require_target)
-            if not ok_body:
-                if _has_any_side_effect_or_inflight():
-                    _abort_with_stop_trigger(f"在途回执封口前检测到需求正文被外部篡改（{body_err}），已中止封口")
-                raise ValidationError(f"{body_err}，拒绝提交（B3/B5）")
+
+            if planned.target_body_sha256 is not None:
+                if not issue_body_matches_sha256(issue.get("body"), planned.target_body_sha256):
+                    rec_msg = format_void_recovery(issue_ref, landed_cids) if landed_cids else f"请核对需求 {issue_ref} 正文并由搭档处理"
+                    raise CommitStageError(
+                        f"在途回执封口前检测到需求正文被外部篡改，已中止封口：{rec_msg}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=rec_msg,
+                        details={"mutated_body": mutated_body},
+                    )
+
             cur_all_entries = wl_store.load_all_entries()
             cur_logged = index_issue_entries(issue_ref, cur_all_entries)
             fresh_voided, fresh_untrusted_voids = resolve_trusted_voided_ids(issue, owner, cur_logged, require_logged=True)
-            try:
-                verify_intent_bound_items(
-                    intent, issue, owner,
-                    logged=cur_logged,
-                    voided_ids=fresh_voided,
-                )
-            except ValidationError as exc:
-                if _has_any_side_effect_or_inflight():
-                    _abort_with_stop_trigger(f"在途回执封口前检测到已绑定评论被外部修改或作废（{exc}），已中止封口")
-                raise
+            comments_by_id = {
+                int(c["id"]): c
+                for c in issue.get("comments", [])
+                if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
+            }
+            for s_key, s_cid in landed_by_key.items():
+                if s_key == receipt_key:
+                    continue
+                c_obj = comments_by_id.get(s_cid)
+                s_rec = parse_comment_record(c_obj) if c_obj is not None else None
+                if (
+                    c_obj is None
+                    or s_cid in fresh_voided
+                    or c_obj.get("author") != owner
+                    or not isinstance(s_rec, dict)
+                    or s_rec.get("key") != s_key
+                    or not _logged_entry_matches_comment(
+                        cur_logged.get(s_cid), c_obj, s_rec, issue_ref=issue_ref, bkey=bkey, owner=owner
+                    )
+                    or comment_semantic_hash(c_obj) != planned.planned_semantic_hashes.get(s_key)
+                ):
+                    rec_msg = format_void_recovery(issue_ref, landed_cids)
+                    raise CommitStageError(
+                        f"在途回执封口前检测到已入账子评论 #{s_cid}（{s_key}）被外部修改、删除或作废，已中止封口：{rec_msg}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=rec_msg,
+                        details={"mutated_body": mutated_body},
+                    )
+
             cur_dups = find_verified_duplicate_cids(issue, owner, cur_all_entries, voided_ids=fresh_voided)
             try:
                 issue = hydrate_issue_prs(
@@ -476,11 +779,11 @@ def cmd_receipt(
                     untrusted_void_cids=fresh_untrusted_voids,
                 )
             except ForgeError as exc:
-                if _has_any_side_effect_or_inflight():
+                if landed_cids or mutated_body:
                     _raise_stage_b_forge_error(exc, context_msg="封口前复核")
                 raise
             except (ValidationError, OSError) as exc:
-                if _has_any_side_effect_or_inflight():
+                if landed_cids or mutated_body:
                     raise CommitStageError(
                         f"阶段 B 封口前复核读取本地待决合并状态失败：{exc}",
                         exit_code=4,
@@ -495,291 +798,78 @@ def cmd_receipt(
                         cause=exc,
                     ) from exc
                 raise
-            p_list, r_list = _collect_unit_attempt_comments(issue, owner, unit_id, attempt, voided_ids=fresh_voided, verified_dups=cur_dups)
-            own_cids = {int(c["id"]) for c, _ in [*p_list, *r_list] if int(c["id"]) > int(intent["pre_write_max_comment_id"])}
-            fresh_base = fold_issue(issue, owner, exclude_comment_ids=(own_cids | cur_dups | fresh_untrusted_voids) or None)
+
+            fresh_base = fold_issue(issue, owner, exclude_comment_ids=(set(landed_cids) | cur_dups | fresh_untrusted_voids) or None)
             fresh_att = (fresh_base.unit_attempts.get(unit_id) or {}).get(attempt)
             try:
-                stop_triggered = fresh_att is None or fresh_att.stopped is not None or _is_late_before_delivery(forge, config, fresh_base, unit_id, attempt, fresh_att, host_store=hstore)
+                seal_stopped = (
+                    fresh_att is None
+                    or fresh_att.stopped is not None
+                    or _is_late_before_delivery(forge, config, fresh_base, unit_id, attempt, fresh_att, host_store=hstore)
+                )
             except ForgeError as exc:
-                if _has_any_side_effect_or_inflight():
+                if landed_cids or mutated_body:
                     _raise_stage_b_forge_error(exc, context_msg="封口前复核叫停状态")
                 raise
-            if not stop_triggered:
+            if not seal_stopped:
                 return
-            if not _has_any_side_effect_or_inflight():
-                late_planned = _build_planned_bundle(
-                    args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=fresh_base,
-                    brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=True,
-                    render_title=str(intent.get("issue_title") or issue.get("title") or ""),
+            if not landed_cids and not mutated_body:
+                planned = _build_planned_bundle(
+                    args=args,
+                    forge=forge,
+                    config=config,
+                    issue=issue,
+                    issue_ref=issue_ref,
+                    base_folded=fresh_base,
+                    brief_rec=brief_rec,
+                    ctx=ctx,
+                    cwd=cwd,
+                    wl_store=wl_store,
+                    is_late=True,
+                    render_title=render_title,
                 )
-                planned = late_planned
-                intent.update({
-                    "bundle_digest": late_planned.bundle_digest, "target_body_sha256": None,
-                    "target_body_raw_sha256": None, "design_short_hash": None,
-                    "planned_keys": list(late_planned.planned_keys), "planned_semantic_hashes": dict(late_planned.planned_semantic_hashes),
-                    "items": {k: {"state": "unsent", "attempted_at": None, "comment_id": None, "resend_of": None} for k in late_planned.planned_keys},
-                    "is_late": True,
-                })
-                intent_store.save(intent)
                 return
-            _abort_with_stop_trigger("在途回执封口前检测到叫停/坏记录/外部关单/状态变更，已中止封口（解除 trusted_inflight，禁止补写 late=True）")
-
-        if was_resumed:
-            _recheck_stop_trigger_before_commit(sealing_terminal=False)
-
-        if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
-            already_on_platform = (
-                intent.get("body_updated") is True
-                or (was_resumed and issue_body_matches_sha256(issue.get("body"), planned.target_body_sha256))
-                or str(issue.get("body") or "") == planned.design_content
+            rec_msg = format_void_recovery(issue_ref, landed_cids) if landed_cids else f"需求 {issue_ref} 封口前发生叫停，请由搭档介入处理"
+            raise CommitStageError(
+                f"在途回执封口前检测到叫停/坏记录/外部关单/状态变更，已中止封口（禁止补写 late=True）：{rec_msg}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_cids,
+                recovery=rec_msg,
+                details={"aborted_by_stop_trigger": True, "mutated_body": mutated_body},
             )
-            if not already_on_platform:
+
+        # Step B1: Write sub-comments first (design -> reviews -> problems), skipping already-logged matches.
+        for rec_obj, rec_body in planned.comments[:-1]:
+            if rec_obj["key"] in logged_partials_by_key:
+                continue
+            _post_and_log_comment(rec_obj, rec_body, is_terminal=False)
+
+        # Step B2: Update issue body AFTER design comment is posted & logged (D4-A #3).
+        if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
+            if issue_body_matches_sha256(issue.get("body"), planned.target_body_sha256):
+                mutated_body = True
+            else:
                 try:
                     forge.update_issue(issue_ref, body=planned.design_content)
-                except (ForgeNetworkError, ForgeRateLimitError) as exc:
-                    raise CommitStageError(
-                        f"阶段 B 更新需求正文时遇到可重试错误：{exc}", exit_code=3, stage="B", issue_ref=issue_ref,
-                        landed_comment_ids=landed_cids, recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`", cause=exc,
-                    ) from exc
                 except ForgeError as exc:
-                    if not _has_any_side_effect_or_inflight():
-                        intent_store.delete(fq_brief)
-                        raise
                     _raise_stage_b_forge_error(exc, context_msg="更新需求正文")
                 mutated_body = True
-                intent["body_updated"] = True
-                try:
-                    intent_store.save(intent)
-                except OSError as exc:
-                    raise CommitStageError(
-                        f"阶段 B 更新需求正文后落盘在途意图失败：{exc}", exit_code=4, stage="B", issue_ref=issue_ref,
-                        landed_comment_ids=landed_cids,
-                        recovery=f"需求 {issue_ref} 正文已更新，请修复磁盘后在原工作目录重跑 `{retry_cmd}`",
-                        details={"mutated_body": True}, cause=exc,
-                    ) from exc
-                try:
-                    issue = forge.get_issue(issue_ref)
-                except ForgeError as exc:
-                    _raise_stage_b_forge_error(exc, context_msg="更新需求正文后回读需求")
 
-        terminal_comment: dict[str, Any] | None = None
-        for rec_obj, rec_body in planned.comments:
-            key = rec_obj["key"]
-            item, sem_hash = intent["items"][key], intent["planned_semantic_hashes"][key]
-            state = item.get("state")
-            if state == "committed":
-                if key == receipt_key and isinstance(item.get("comment_id"), int):
-                    terminal_comment = next((c for c in issue.get("comments", []) if c.get("id") == item["comment_id"]), None)
-                continue
+        # Step B3: Re-check stop triggers, body integrity, and sub-comments right before terminal receipt.
+        _recheck_before_seal()
 
-            is_sendable = (
-                state == "unsent"
-                or (state == "not_delivered" and not item.get("resend_of"))
-                or (state == "delivery_unknown" and key in resend_ready_keys and not item.get("resend_of"))
-            )
-            if not is_sendable:
-                raise CommitStageError(
-                    f"在途回执项 {key} 当前状态为 {state!r}（resend_of={item.get('resend_of')!r}），禁止再次发送 POST，请核查平台状态",
-                    exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                    recovery=f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 或人工介入",
-                    details={"state": state, "key": key, "resend_of": item.get("resend_of")},
-                )
+        # Step B4: Post terminal receipt comment last.
+        term_rec, term_body = planned.comments[-1]
+        terminal_comment = _post_and_log_comment(term_rec, term_body, is_terminal=True)
 
-            if key == receipt_key:
-                _recheck_stop_trigger_before_commit(sealing_terminal=True)
-                if planned.is_late:
-                    rec_obj, rec_body = planned.comments[-1]
-                    item, sem_hash = intent["items"][key], intent["planned_semantic_hashes"][key]
-
-            render_title = str(intent.get("issue_title") or issue.get("title") or "")
-            rendered = render_record_comment(render_title, rec_obj, rec_body)
-            actual_render_sem = comment_semantic_hash({"body": rendered})
-            if actual_render_sem != sem_hash:
-                if _has_any_side_effect_or_inflight():
-                    raise CommitStageError(
-                        f"发送 {key} 前核对渲染语义哈希与在途意图不一致（expected={sem_hash}, actual={actual_render_sem}），拒绝发送",
-                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=f"请核对需求 {issue_ref} 平台状态与原输入后人工处理",
-                    )
-                raise ValidationError(f"发送 {key} 前核对渲染语义哈希与在途意图不一致，拒绝发送（B3）")
-
-            orig_state = item.get("state")
-            orig_attempted = item.get("attempted_at")
-            orig_resend_of = item.get("resend_of")
-            orig_outcome = item.get("attempt_outcome")
-            if orig_state == "delivery_unknown" and orig_attempted and orig_outcome != "rejected":
-                item["resend_of"] = orig_attempted
-            item.pop("nonretryable_error", None)
-            item.pop("attempt_outcome", None)
-            item["state"], item["attempted_at"] = "delivery_unknown", now_iso()
-            try:
-                intent_store.save(intent)
-            except OSError as exc:
-                raise CommitStageError(
-                    f"阶段 B 发送 {key} 前落盘在途意图失败：{exc}", exit_code=4, stage="B", issue_ref=issue_ref,
-                    landed_comment_ids=landed_cids, recovery=f"修复磁盘后在原工作目录重跑 `{retry_cmd}`", cause=exc,
-                ) from exc
-
-            def _readback_after_uncertain(trigger_exc: ForgeError) -> dict[str, Any] | None:
-                try:
-                    cur_entries = wl_store.load_all_entries()
-                except OSError as log_exc:
-                    raise CommitStageError(
-                        f"阶段 B 发送 {key} 后响应未确认且读取本机 write-log.jsonl 失败：{log_exc}",
-                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=(
-                            f"修复磁盘或权限后请在原工作目录重跑 `{retry_cmd}` "
-                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
-                        ),
-                        details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
-                        cause=log_exc,
-                    ) from log_exc
-                try:
-                    return immediate_readback_match(
-                        forge, issue_ref, owner, key=key, sem_hash=sem_hash,
-                        pre_max=int(intent["pre_write_max_comment_id"]), logged_entries=cur_entries,
-                    )
-                except ForgeError as read_exc:
-                    raise CommitStageError(
-                        f"阶段 B 发送 {key} 后响应未确认且即时回读遭遇不可重试平台错误：{read_exc}",
-                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=(
-                            f"请排查需求 {issue_ref} 权限或平台状态后在原工作目录重跑 `{retry_cmd}` "
-                            f"或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
-                        ),
-                        details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body, "trigger_error": str(trigger_exc)},
-                        cause=read_exc,
-                    ) from read_exc
-
-            posted_comment: dict[str, Any] | None = None
-            try:
-                posted_comment = forge.add_comment(issue_ref, rendered, author=owner)
-            except ForgeAuthorMismatchError as exc:
-                cid = mark_author_mismatch_on_intent(intent_store, intent, item, landed_comment_id=exc.landed_comment_id, error_text=str(exc))
-                if cid is not None and cid not in landed_cids:
-                    landed_cids.append(cid)
-                bad_cids = [cid] if cid is not None else []
-                raise_stage_b_author_mismatch_error(
-                    issue_ref, f"阶段 B 发送 {key} 后检测到平台返回作者与 owner 不符：{exc}",
-                    bad_comment_ids=bad_cids, landed_comment_ids=landed_cids,
-                    details={"state": item["state"], "key": key, "author_mismatch_comment_ids": bad_cids, "mutated_body": mutated_body}, cause=exc,
-                )
-            except ForgeNetworkError as exc:
-                if exc.sent is False:
-                    if orig_state == "delivery_unknown":
-                        item["state"], item["attempted_at"], item["resend_of"] = "delivery_unknown", orig_attempted, orig_resend_of
-                        if orig_outcome:
-                            item["attempt_outcome"] = orig_outcome
-                    else:
-                        item["state"], item["attempted_at"], item["resend_of"] = "not_delivered", None, None
-                    try:
-                        intent_store.save(intent)
-                    except OSError:
-                        pass
-                    raise CommitStageError(
-                        f"阶段 B 连接前传输失败（{key} 未发出，已标记 {item['state']}）：{exc}", exit_code=3, stage="B",
-                        issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=f"网络恢复后可在原工作目录立即重跑 `{retry_cmd}`",
-                        details={"state": item["state"], "key": key, "mutated_body": mutated_body}, cause=exc,
-                    ) from exc
-                posted_comment = _readback_after_uncertain(exc)
-                if posted_comment is None:
-                    raise CommitStageError(
-                        f"阶段 B 发送 {key} 后响应未确认（已持久化 delivery_unknown）：{exc}", exit_code=3, stage="B",
-                        issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`（勿修改输入文件）",
-                        details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body}, cause=exc,
-                    ) from exc
-            except ForgeRateLimitError as exc:
-                posted_comment = _readback_after_uncertain(exc)
-                if posted_comment is None:
-                    raise CommitStageError(
-                        f"阶段 B 发送 {key} 触发限流（已持久化 delivery_unknown）：{exc}", exit_code=3, stage="B",
-                        issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=f"请稍后在原工作目录原样重跑 `{retry_cmd}`",
-                        details={"state": "delivery_unknown", "key": key, "mutated_body": mutated_body}, cause=exc,
-                    ) from exc
-            except ForgeError as exc:
-                if not mutated_body and not landed_cids and not was_resumed and orig_state == "unsent" and not orig_resend_of:
-                    intent_store.delete(fq_brief)
-                    raise
-                item["nonretryable_error"] = str(exc)
-                if not item.get("resend_of"):
-                    item["attempt_outcome"] = "rejected"
-                try:
-                    intent_store.save(intent)
-                except OSError:
-                    pass
-                if item.get("resend_of"):
-                    raise CommitStageError(
-                        f"在途回执项 {key} 唯一一次重发遭遇不可重试平台错误：{exc}，停止自动重发，请人工核查平台评论",
-                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=(
-                            f"请先核查需求 {issue_ref} 平台评论是否已落盘，再按需由搭档或调度执行 "
-                            f"`loop sync --issue {shlex.quote(issue_ref)}` 或人工介入（原命令：`{retry_cmd}`）"
-                        ),
-                        details={"state": "delivery_unknown", "key": key, "resend_of": item["resend_of"], "mutated_body": mutated_body},
-                        cause=exc,
-                    ) from exc
-                body_recovery = (
-                    f"需求 {issue_ref} 正文已更新但回执/设计评论未落盘，请核对正文后在原工作目录重跑 `{retry_cmd}`"
-                    if (mutated_body and not landed_cids)
-                    else f"请先核查需求 {issue_ref} 平台状态，再按需在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}`"
-                )
-                raise_stage_b_partial_remote_error(issue_ref, landed_cids, exc, mutated_body=mutated_body, recovery_override=body_recovery)
-
-            assert posted_comment is not None
-            cid = int(posted_comment["id"])
-            extra: dict[str, Any] = {
-                "pre_write_max_comment_id": int(intent["pre_write_max_comment_id"]),
-                "semantic_hash": sem_hash,
-                "brief_key": fq_brief,
-            }
-            if item.get("resend_of"):
-                extra["resend_of"] = item["resend_of"]
-            try:
-                _append_write_log(issue_ref, posted_comment, rec_obj, write_log=wl_store, extra=extra)
-            except OSError as exc:
-                if cid not in landed_cids:
-                    landed_cids.append(cid)
-                item["state"], item["comment_id"] = "landed_unlogged", cid
-                try:
-                    intent_store.save(intent)
-                except OSError:
-                    raise CommitStageError(
-                        f"阶段 B 本机 write-log.jsonl 与意图文件均持久化失败（远端评论 #{cid} 已落盘于 {issue_ref}）：{exc}",
-                        exit_code=4, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                        recovery=f"修复磁盘后请在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补账；若无法恢复则 {format_void_recovery(issue_ref, landed_cids)}",
-                        details={"state": "landed_unlogged", "key": key}, cause=exc,
-                    ) from exc
-                raise CommitStageError(
-                    f"阶段 B 本机 write-log.jsonl 持久化失败（远端评论 #{cid} 已落盘并记入在途意图）：{exc}",
-                    exit_code=3, stage="B", issue_ref=issue_ref, landed_comment_ids=landed_cids,
-                    recovery=f"修复磁盘后请在原工作目录重跑 `{retry_cmd}` 或由搭档或调度执行 `loop sync --issue {shlex.quote(issue_ref)}` 补记日志",
-                    details={"state": "landed_unlogged", "key": key}, cause=exc,
-                ) from exc
-
-            if cid not in landed_cids:
-                landed_cids.append(cid)
-            item["state"], item["comment_id"] = "committed", cid
-            if key == receipt_key:
-                terminal_comment = posted_comment
-            try:
-                intent_store.save(intent)
-            except OSError as exc:
-                if key != receipt_key:
-                    raise CommitStageError(
-                        f"阶段 B 评论 #{cid} 已入账但更新意图文件失败：{exc}", exit_code=4, stage="B",
-                        issue_ref=issue_ref, landed_comment_ids=landed_cids, recovery=f"请修复磁盘后在原工作目录重跑 `{retry_cmd}`", cause=exc,
-                    ) from exc
-
-
-        intent_store.delete(fq_brief)
+        # Step C: Non-fatal derived sync (labels + ledger view).
         _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
-        rc_url_final = str(terminal_comment["url"]) if terminal_comment is not None else ""
-        if not planned.is_late and planned.oversized_split is not None:
-            print(json.dumps({"url": rc_url_final, "status": "新记", "oversized_split": {**planned.oversized_split, "companion_out": written_comp}}, ensure_ascii=False))
-        else:
-            print(f"{rc_url_final}\t新记")
+        _print_receipt_output(
+            str(terminal_comment.get("url", "")),
+            status_label="新记",
+            planned=planned,
+            written_comp=written_comp,
+        )
         return 0

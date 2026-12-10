@@ -16,7 +16,6 @@ from .baseline_integrity import (
 )
 from .body_hash import (
     issue_body_matches_hash,
-    issue_body_matches_sha256,
     issue_body_sha256,
 )
 from .engine import (
@@ -31,11 +30,12 @@ from .engine import (
 from .forge import is_owned_loop_issue, readonly_forge_guard
 from .paths import active_loop_home, encode_repo_path, encode_unit_dir_segment
 from .pr_hydration import hydrate_issue_prs
-from .receipt_intent import ReceiptIntentStore, TrustedInflightInfo, evaluate_trusted_inflight
 from .write_log import (
     WriteLogStore,
     analyze_issue_write_log,
     canonicalize_issue_ref,
+    derive_write_log_inflight,
+    find_residual_receipt_intents,
     find_verified_duplicate_cids,
     resolve_write_log_store,
 )
@@ -275,7 +275,6 @@ def reconcile_issue_with_state(
     write_log: WriteLogStore | None = None,
     forge: Any | None = None,
     config: dict[str, Any] | None = None,
-    intent_store: ReceiptIntentStore | None = None,
     host_sessions: dict[str, Any] | None = None,
     host_store: Any | None = None,
     check_body: bool = True,
@@ -307,55 +306,49 @@ def reconcile_issue_with_state(
         if verified_dup_cids is not None
         else find_verified_duplicate_cids(issue, owner, all_entries, voided_ids=analysis.trusted_voided_ids)
     )
-
-    if intent_store is not None:
-        inf_info = evaluate_trusted_inflight(
-            issue_ref,
-            issue,
-            owner,
-            intent_store,
-            wl_store,
-            config,
-            write_log_entries=all_entries,
-            verified_dup_cids=resolved_dups,
-        )
-    else:
-        inf_info = TrustedInflightInfo(verified_dup_cids=resolved_dups)
+    wl_inflight = derive_write_log_inflight(
+        issue,
+        owner,
+        all_entries,
+        voided_ids=analysis.trusted_voided_ids,
+    )
 
     mismatches: list[dict[str, Any]] = []
     write_log_failed = False
-    seen_bad_cids: set[int] = set()
 
     for m in analysis.mismatches:
-        cid = m.get("comment_id")
-        is_int_cid = isinstance(cid, int) and not isinstance(cid, bool)
-        if (
-            is_int_cid
-            and cid in analysis.unlogged_cids
-            and cid in inf_info.reconcile_cids
-            and cid not in inf_info.tampered_cids
-        ):
-            continue
         item = dict(m)
         item["category"] = "write_log"
         mismatches.append(item)
         write_log_failed = True
-        if is_int_cid:
-            seen_bad_cids.add(cid)
 
-    for bad_cid in sorted(inf_info.tampered_cids):
-        if bad_cid not in seen_bad_cids:
-            mismatches.append(
-                {
-                    "category": "inflight_tamper",
-                    "comment_id": bad_cid,
-                    "reason": "在途评论标记或语义内容被篡改",
-                }
-            )
-            write_log_failed = True
-            seen_bad_cids.add(bad_cid)
+    resolved_fb = _resolve_fallback_dir(wl_store, forge=forge, fallback_dir=fallback_dir)
+    try:
+        residual_intents = find_residual_receipt_intents(
+            fallback_dir=resolved_fb, issue_ref=issue_ref, write_log=wl_store
+        )
+    except OSError as exc:
+        mismatches.append(
+            {
+                "category": "residual_receipt_intent",
+                "target": "receipt-intents",
+                "reason": f"检查旧版残留 receipt-intents 目录失败：{exc}；请先用旧版完成或由搭档处理（禁止静默忽略）",
+            }
+        )
+        write_log_failed = True
+        residual_intents = []
+    if residual_intents:
+        names = ", ".join(str(p) for p in residual_intents)
+        mismatches.append(
+            {
+                "category": "residual_receipt_intent",
+                "target": "receipt-intents",
+                "reason": f"检测到旧版残留回执意图文件（{names}），请先用旧版完成或由搭档核查平台评论后清理再继续",
+            }
+        )
+        write_log_failed = True
 
-    exclude_cids = inf_info.partial_cids | inf_info.verified_dup_cids | analysis.untrusted_void_cids
+    exclude_cids = wl_inflight.partial_cids | resolved_dups | analysis.untrusted_void_cids
     folded = fold_issue(issue, owner, exclude_comment_ids=exclude_cids or None)
 
     body_check = "skipped"
@@ -366,7 +359,7 @@ def reconcile_issue_with_state(
             actual_body_hash = issue_body_sha256(raw_body)[:12]
             matches_design = issue_body_matches_hash(raw_body, folded.design.get("hash"))
             matches_inflight = any(
-                issue_body_matches_sha256(raw_body, h) for h in inf_info.inflight_body_hashes
+                issue_body_matches_hash(raw_body, h) for h in wl_inflight.inflight_design_hashes
             )
             if not matches_design and not matches_inflight:
                 body_check = "fail"
@@ -412,7 +405,6 @@ def reconcile_issue_with_state(
                     }
                 )
 
-    resolved_fb = _resolve_fallback_dir(wl_store, forge=forge, fallback_dir=fallback_dir)
     baseline_check = "skipped"
     run_baseline = (forge is not None) if check_baseline is None else bool(check_baseline)
     if run_baseline:
@@ -468,7 +460,6 @@ def reconcile_issue(
     write_log: WriteLogStore | None = None,
     forge: Any | None = None,
     config: dict[str, Any] | None = None,
-    intent_store: ReceiptIntentStore | None = None,
     host_sessions: dict[str, Any] | None = None,
     host_store: Any | None = None,
     check_body: bool = True,
@@ -488,7 +479,6 @@ def reconcile_issue(
         write_log=write_log,
         forge=forge,
         config=config,
-        intent_store=intent_store,
         host_sessions=host_sessions,
         host_store=host_store,
         check_body=check_body,
@@ -586,7 +576,6 @@ def cmd_reconcile(
     owner = config["owner"]
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_store.verify_writable()
-    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
     hstore = host_store if host_store is not None else forge
     if hstore is not forge and hasattr(hstore, "refresh"):
         hstore.refresh()
@@ -625,7 +614,6 @@ def cmd_reconcile(
                     write_log=wl_store,
                     forge=forge,
                     config=config,
-                    intent_store=intent_store,
                     host_sessions=host_sessions,
                     host_store=hstore,
                     check_body=True,

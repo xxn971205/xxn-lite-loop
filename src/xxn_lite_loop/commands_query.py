@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from typing import Any
 
 from .action_recheck import collect_eval_inputs
@@ -20,7 +19,6 @@ from .forge import (
     readonly_forge_guard,
 )
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings
-from .receipt_intent import ReceiptIntentStore, settle_pending_intent, verify_intent_body_integrity
 from .schema import ValidationError
 from .write_log import WriteLogStore, load_write_log_entries, reconcile_issue_write_log
 from .write_ops import (
@@ -33,6 +31,7 @@ from .write_ops import (
     _try_nonfatal_sync_detail,
     fold_issue_for_command,
     hydrate_and_fold_issue,
+    require_no_residual_receipt_intents,
 )
 
 __all__ = [
@@ -89,7 +88,6 @@ def cmd_sync(
 
     synced: list[str] = []
     skipped_anomaly: list[dict[str, Any]] = []
-    recovered_intents: list[str] = []
     logged_duplicates: list[dict[str, Any]] = []
     sync_warnings: list[str] = []
     closed_obsolete_prs: list[dict[str, Any]] = []
@@ -112,60 +110,12 @@ def cmd_sync(
                     synced.append(ref)
                 else:
                     wl_store = _resolve_write_log(write_log, forge=forge)
-                    intent_store = ReceiptIntentStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
+                    require_no_residual_receipt_intents(
+                        fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
+                        issue_ref=ref,
+                        write_log=wl_store,
+                    )
                     issue_had_local_recovery = False
-                    for intent in intent_store.list_for_issue(ref):
-                        if intent.get("aborted_by_stop_trigger") is True:
-                            continue
-                        fq_brief = str(intent.get("fq_brief") or "")
-                        has_design_or_receipt = bool(
-                            intent.get("body_updated") is True
-                            or any(
-                                (k.startswith("design:") or k.startswith("receipt:"))
-                                and (intent.get("items") or {}).get(k, {}).get("state") in {"committed", "landed_unlogged"}
-                                for k in (intent.get("planned_keys") or [])
-                            )
-                        )
-                        ok_body, body_err = verify_intent_body_integrity(intent, fresh, require_target=has_design_or_receipt)
-                        if not ok_body:
-                            warn_msg = f"拒绝为在途回执 {fq_brief} 补账或清理意图：{body_err}"
-                            print(f"WARNING: {warn_msg}", file=sys.stderr)
-                            sync_warnings.append(warn_msg)
-                            continue
-                        try:
-                            sres = settle_pending_intent(
-                                forge, wl_store, intent_store, intent, fresh, owner, config, allow_resend=False
-                            )
-                        except ValidationError as exc:
-                            warn_msg = f"拒绝为在途回执 {fq_brief} 补账或清理意图：{exc}"
-                            print(f"WARNING: {warn_msg}", file=sys.stderr)
-                            sync_warnings.append(warn_msg)
-                            continue
-                        except OSError as exc:
-                            raise CommitStageError(
-                                f"sync 结算在途回执补记 write-log.jsonl 失败（{ref}）：{exc}",
-                                exit_code=4,
-                                stage="B",
-                                issue_ref=ref,
-                                recovery=f"请修复磁盘后由搭档或调度重试 `loop sync --issue {ref}`",
-                                cause=exc,
-                            ) from exc
-                        fresh = sres.issue
-                        if sres.changed:
-                            issue_had_local_recovery = True
-                        if sres.all_committed:
-                            ok_done_body, done_body_err = verify_intent_body_integrity(intent, fresh, require_target=True)
-                            if not ok_done_body:
-                                warn_msg = f"拒绝清理在途回执 {fq_brief} 意图：{done_body_err}"
-                                print(f"WARNING: {warn_msg}", file=sys.stderr)
-                                sync_warnings.append(warn_msg)
-                                continue
-                            intent_store.delete(fq_brief)
-                            issue_had_local_recovery = True
-                            if fq_brief not in recovered_intents:
-                                recovered_intents.append(fq_brief)
-                        elif sres.changed and fq_brief not in recovered_intents:
-                            recovered_intents.append(fq_brief)
                     before_cids = set(wl_store.load_issue_entries(ref).keys())
                     reconcile_issue_write_log(fresh, owner, write_log=wl_store, record_duplicates=True)
                     after_entries = wl_store.load_issue_entries(ref)
@@ -184,7 +134,7 @@ def cmd_sync(
                     else:
                         synced.append(ref)
         except (TimeoutError, ForgeNetworkError, ForgeRateLimitError, ForgeError) as exc:
-            if not (synced or recovered_intents or logged_duplicates):
+            if not (synced or logged_duplicates):
                 raise
             is_timeout = isinstance(exc, TimeoutError)
             is_retryable = is_timeout or isinstance(exc, (ForgeNetworkError, ForgeRateLimitError))
@@ -194,8 +144,6 @@ def cmd_sync(
                 if cleanup_obsolete
                 else {}
             )
-            if recovered_intents:
-                details["recovered_intents"] = list(recovered_intents)
             if logged_duplicates:
                 details["logged_duplicates"] = list(logged_duplicates)
             role_hint = "调度" if cleanup_obsolete else "搭档或调度"
@@ -222,8 +170,6 @@ def cmd_sync(
     if skipped_anomaly:
         out_sync["view_sync_skipped_due_to_anomaly"] = True
         out_sync["skipped_due_to_anomaly"] = skipped_anomaly
-    if recovered_intents:
-        out_sync["recovered_intents"] = recovered_intents
     if logged_duplicates:
         out_sync["logged_duplicates"] = logged_duplicates
     if sync_warnings:

@@ -393,3 +393,161 @@ def _analyze_issue_write_log_entries(
         untrusted_void_cids=untrusted_void_cids,
         unlogged_cids=unlogged_cids,
     )
+
+
+@dataclass(frozen=True)
+class WriteLogInflightInfo:
+    """In-flight receipt sub-comments derived strictly from verified write-log entries."""
+
+    partial_cids: set[int]
+    inflight_design_hashes: set[str]
+
+
+_DELIVERY_UNIT_RE = re.compile(r"^3\.\d+$")
+
+
+def exact_brief_key_matches(raw_ref: Any, issue_ref: str, local_brief_key: str) -> bool:
+    """Return True iff `raw_ref` refers to `local_brief_key` on `issue_ref` (rejects cross-issue refs)."""
+    if not isinstance(raw_ref, str):
+        return False
+    text = raw_ref.strip()
+    if not text:
+        return False
+    if text == local_brief_key:
+        return True
+    if ":brief:" in text:
+        ref_issue, rest = text.split(":brief:", 1)
+        return canonicalize_issue_ref(ref_issue) == canonicalize_issue_ref(issue_ref) and f"brief:{rest}" == local_brief_key
+    return False
+
+
+def _subcomment_unit_valid(kind: str, unit: str) -> bool:
+    if kind == "design":
+        return unit in {"1", "2"}
+    if kind == "review":
+        return bool(_DELIVERY_UNIT_RE.fullmatch(unit) or unit.startswith("3.修-"))
+    if kind == "problem":
+        return unit == "4"
+    return False
+
+
+def derive_write_log_inflight(
+    issue: Mapping[str, Any],
+    owner: str,
+    logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]],
+    *,
+    voided_ids: set[int] | None = None,
+) -> WriteLogInflightInfo:
+    """Derive in-flight receipt sub-comments (`design`/`review`/`problem`) purely from `write-log`.
+
+    Shared single source of truth for `next`, `patrol`, and `reconcile`:
+    a sub-comment is in-flight iff author == owner, write-log digest matches, `brief_key` matches,
+    and that attempt has neither an effective terminal receipt/ruling nor an effective `stopped`.
+    """
+    issue_ref = canonicalize_issue_ref(str(issue.get("ref") or f"{issue['repo']}#{issue['number']}"))
+    nondup_logs: dict[int, list[dict[str, Any]]] = {}
+    if isinstance(logged_entries, Mapping):
+        for raw_cid, entry in logged_entries.items():
+            if (
+                isinstance(raw_cid, int)
+                and not isinstance(raw_cid, bool)
+                and isinstance(entry, dict)
+                and entry.get("duplicate_delivery") is not True
+            ):
+                nondup_logs.setdefault(raw_cid, []).append(entry)
+    else:
+        for entry in iter_issue_entries(issue_ref, logged_entries):
+            raw_cid = entry.get("comment_id")
+            if (
+                isinstance(raw_cid, int)
+                and not isinstance(raw_cid, bool)
+                and entry.get("duplicate_delivery") is not True
+            ):
+                nondup_logs.setdefault(raw_cid, []).append(entry)
+    if not nondup_logs:
+        return WriteLogInflightInfo(partial_cids=set(), inflight_design_hashes=set())
+
+    if voided_ids is not None:
+        trusted_voided = set(voided_ids)
+    else:
+        trusted_voided, _ = resolve_trusted_voided_ids(dict(issue), owner, logged_entries, require_logged=True)
+
+    active: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    for c in issue.get("comments", []):
+        cid = c.get("id")
+        if (
+            not isinstance(cid, int)
+            or isinstance(cid, bool)
+            or cid in trusted_voided
+            or c.get("author") != owner
+        ):
+            continue
+        rec = parse_comment_record(c)
+        if isinstance(rec, dict):
+            active.append((cid, c, rec))
+    active.sort(key=lambda item: item[0])
+
+    briefs: dict[tuple[str, int], int] = {}
+    terminal_attempts: set[tuple[str, int]] = set()
+    for cid, _, rec in active:
+        unit = str(rec.get("stage") or "")
+        attempt = rec.get("attempt")
+        if not unit or type(attempt) is not int or attempt < 1:
+            continue
+        kind = rec.get("kind")
+        key = rec.get("key")
+        bkey = f"brief:{unit}#{attempt}"
+        if kind == "brief" and key == bkey and rec.get("by") == "调度":
+            briefs.setdefault((unit, attempt), cid)
+        if (kind == "stopped" and key == f"stopped:{bkey}") or (
+            kind in {"receipt", "ruling"} and key == f"{kind}:{unit}#{attempt}"
+        ):
+            terminal_attempts.add((unit, attempt))
+
+    partial_cids: set[int] = set()
+    inflight_design_hashes: set[str] = set()
+    for cid, comment, rec in active:
+        candidates = nondup_logs.get(cid)
+        if not candidates or rec.get("by") not in {"阶段", "修复"}:
+            continue
+        kind = rec.get("kind")
+        if kind not in {"design", "review", "problem"}:
+            continue
+        unit = str(rec.get("stage") or "")
+        attempt = rec.get("attempt")
+        if not unit or type(attempt) is not int or attempt < 1 or not _subcomment_unit_valid(kind, unit):
+            continue
+        brief_id = briefs.get((unit, attempt))
+        bkey = f"brief:{unit}#{attempt}"
+        if brief_id is None or brief_id >= cid or (unit, attempt) in terminal_attempts:
+            continue
+        refs = rec.get("refs") or []
+        if not isinstance(refs, list) or not any(exact_brief_key_matches(r, issue_ref, bkey) for r in refs):
+            continue
+        body_digest = content_digest(str(comment.get("body", "")))
+        sem_hash = comment_semantic_hash(comment)
+        for entry in candidates:
+            if entry.get("digest") != body_digest:
+                continue
+            if "author" in entry and entry["author"] != owner:
+                continue
+            if not exact_brief_key_matches(entry.get("brief_key"), issue_ref, bkey):
+                continue
+            if "key" in entry and entry["key"] != rec.get("key"):
+                continue
+            if "kind" in entry and entry["kind"] != kind:
+                continue
+            if "semantic_hash" in entry and entry["semantic_hash"] != sem_hash:
+                continue
+            if "pre_write_max_comment_id" in entry:
+                pre_max = entry["pre_write_max_comment_id"]
+                if type(pre_max) is not int or not (0 <= pre_max < cid):
+                    continue
+            partial_cids.add(cid)
+            if kind == "design":
+                dhash = rec.get("hash")
+                if isinstance(dhash, str) and dhash.strip():
+                    inflight_design_hashes.add(dhash.strip())
+            break
+
+    return WriteLogInflightInfo(partial_cids=partial_cids, inflight_design_hashes=inflight_design_hashes)
