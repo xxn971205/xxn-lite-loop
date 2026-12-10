@@ -11,7 +11,7 @@ from typing import Any, NoReturn
 
 from .body_hash import issue_body_matches_sha256
 from .design_convert import write_companion_file
-from .engine import fold_issue, is_merge_unit
+from .engine import fold_issue
 from .forge import ForgeAuthorMismatchError, ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso, parse_fq_key
 from .paths import is_cwd_within_brief_workdir
 from .pr_hydration import hydrate_issue_prs
@@ -23,6 +23,7 @@ from .receipt_bundle import (
     _collect_unit_attempt_comments,
     _compute_bundle_digest,
     _validate_existing_intent_and_partials,
+    _verify_delivery_head,
 )
 from .receipt_intent import (
     ReceiptIntentStore,
@@ -64,15 +65,6 @@ from .write_ops import (
 )
 
 __all__ = ["cmd_receipt"]
-
-
-def _observe_delivery_pr(issue: dict[str, Any], unit_id: str, attempt: int) -> dict[str, Any]:
-    if not is_merge_unit(unit_id):
-        return {}
-    pr = (issue.get("prs") or {}).get(f"{unit_id}#{attempt}")
-    if pr and not pr.get("error") and pr.get("pr") and pr.get("head"):
-        return {"delivery_pr": {"pr": str(pr["pr"]), "head": str(pr["head"])}}
-    return {"delivery_pr": None}
 
 
 def cmd_receipt(
@@ -266,12 +258,13 @@ def cmd_receipt(
                     delivery_fields = (
                         {"delivery_pr": existing_intent["delivery_pr"]}
                         if "delivery_pr" in existing_intent
-                        else _observe_delivery_pr(issue, unit_id, attempt)
+                        else None
                     )
                     migrated = _build_planned_bundle(
                         args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=base_folded,
                         brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=False,
                         validate_live=True, render_title=frozen_title, delivery_fields=delivery_fields,
+                        observe_delivery=delivery_fields is None,
                     )
                     saved_raw_sha = existing_intent.get("raw_input_sha256")
                     if isinstance(saved_raw_sha, str) and saved_raw_sha:
@@ -282,6 +275,8 @@ def cmd_receipt(
                             "旧版未发送晚到意图缺少附属项（design/reviews/problems）输入摘要，无法核验重试输入一致性，拒绝自动迁移（B3）"
                         )
                     planned = migrated
+                    receipt_record = migrated.comments[-1][0]
+                    delivery_fields = {"delivery_pr": receipt_record["delivery_pr"]} if "delivery_pr" in receipt_record else {}
                     existing_intent.update({
                         **delivery_fields,
                         "bundle_digest": planned.bundle_digest,
@@ -369,7 +364,7 @@ def cmd_receipt(
             planned = _build_planned_bundle(
                 args=args, forge=forge, config=config, issue=issue, issue_ref=issue_ref, base_folded=full_folded,
                 brief_rec=brief_rec, ctx=ctx, cwd=cwd, wl_store=wl_store, is_late=is_late,
-                delivery_fields=_observe_delivery_pr(issue, unit_id, attempt),
+                observe_delivery=True,
             )
             if not planned.is_late and planned.oversized_split is not None:
                 written_comp = write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
@@ -533,6 +528,7 @@ def cmd_receipt(
 
         if was_resumed:
             _recheck_stop_trigger_before_commit(sealing_terminal=False)
+            _verify_delivery_head(planned.comments[-1][0], brief_rec, base_folded, ctx)
 
         if not planned.is_late and planned.design_content is not None and planned.target_body_sha256 is not None:
             already_on_platform = (

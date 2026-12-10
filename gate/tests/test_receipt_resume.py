@@ -21,6 +21,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.scenarios.run_scenarios import receipt_checkout  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import receipt_intent as ri_mod  # noqa: E402
 from xxn_lite_loop.engine import fold_issue  # noqa: E402
@@ -1388,12 +1389,6 @@ class TestReceiptResume(unittest.TestCase):
         work_dir = self._work_dir_for(binfo["workdir"])
         FakeForge(self.store_path).set_session(binfo["fq_key"], state="running")
 
-        if pr_number is not None:
-            FakeForge(self.store_path).set_pr(
-                issue_ref, "3.1#1", pr_id=f"o/r!{pr_number}", repo="o/r",
-                head=f"deadbeef{pr_number:04d}", required_ci={"build": "pass", "test": "pass"},
-            )
-
         rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
 
         def _dual_drop_r2(live: FakeForge, stack: ExitStack) -> None:
@@ -1415,7 +1410,13 @@ class TestReceiptResume(unittest.TestCase):
             stack.enter_context(mock.patch.object(live, "add_comment", side_effect=_add))
             stack.enter_context(mock.patch.object(live, "get_issue", side_effect=_get))
 
-        rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir, patch_forge=_dual_drop_r2)
+        with receipt_checkout(work_dir) as head:
+            if pr_number is not None:
+                FakeForge(self.store_path).set_pr(
+                    issue_ref, "3.1#1", pr_id=f"o/r!{pr_number}", repo="o/r",
+                    head=head, required_ci={"build": "pass", "test": "pass"},
+                )
+            rc1, _, err1 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir, patch_forge=_dual_drop_r2)
         self.assertEqual(rc1, 3, err1)
 
         intent_path = self._intent_path(binfo["fq_key"])
@@ -1425,7 +1426,8 @@ class TestReceiptResume(unittest.TestCase):
         ).isoformat(timespec="seconds")
         intent_path.write_text(json.dumps(intent, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        rc2, _, err2 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+        with receipt_checkout(work_dir):
+            rc2, _, err2 = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
         self.assertEqual(rc2, 0, err2)
 
         iss_data = FakeForge(self.store_path).get_issue(issue_ref)
@@ -1531,19 +1533,15 @@ class TestReceiptResume(unittest.TestCase):
         for mode in ("unlogged_no_primary_evidence", "tampered_semantic_body"):
             with self.subTest(mode=mode):
                 issue_ref, binfo, work_dir = self._setup_stage_session(title=f"PR4B-Neg-{mode}", stage="3.1")
-                # Use single-stage plan? No, remove stage 4 or finish 3.1 + 4; simpler: test close/merge/record directly!
                 # Set up a genuinely valid PR + merge-confirm BEFORE injecting the bad duplicate,
                 # proving `next` emits `merge:<issue>:3.1#1` on clean state and A1 blocks it afterwards.
-                FakeForge(self.store_path).set_pr(
-                    issue_ref,
-                    "3.1#1",
-                    pr_id="o/r!199",
-                    repo="o/r",
-                    head="deadbeef0199",
-                    required_ci={"build": "pass", "test": "pass"},
-                )
                 rcpt_md = self._write_stage31_receipt(work_dir, binfo, reviews=2)
-                rc_r, _, err_r = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
+                with receipt_checkout(work_dir) as head:
+                    FakeForge(self.store_path).set_pr(
+                        issue_ref, "3.1#1", pr_id="o/r!199", repo="o/r",
+                        head=head, required_ci={"build": "pass", "test": "pass"},
+                    )
+                    rc_r, _, err_r = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rcpt_md)], cwd=work_dir)
                 self.assertEqual(rc_r, 0, err_r)
                 self.assertEqual(self._run_cli(["stop", "--action", f"stop:{issue_ref}:3.1#1"], cwd=sched_dir)[0], 0)
 

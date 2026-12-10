@@ -155,6 +155,16 @@ def cmd_brief(
         if title_override:
             title = title_override
 
+        baseline = ""
+        baseline_repos: list[str] = []
+        if is_merge_unit(unit_id) and key not in folded.by_key:
+            baseline = resolve_expected_base_branch(issue)
+            planned_repo = resolve_target_repo(folded, unit_id, None)
+            baseline_repos = list(dict.fromkeys([*(repos or [issue["repo"]]), planned_repo]))
+            if hasattr(forge, "assert_configured_write_repo"):
+                for repo in baseline_repos:
+                    forge.assert_configured_write_repo(repo, "ensure_baseline_branch", case_insensitive=ctx.is_windows)
+
         if is_merge_unit(unit_id):
             from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore, extract_trusted_remote_anchors
 
@@ -187,16 +197,11 @@ def cmd_brief(
             fields["branch"] = branch
         if batch_problems is not None:
             fields["problems"] = batch_problems
-        baseline = ""
-        baseline_repos: list[str] = []
-        if is_merge_unit(unit_id) and key not in folded.by_key:
+        if baseline_repos:
             record_entry(
                 forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,
                 write_log=wl_store, pre_folded=(issue, folded), dry_run=True,
             )
-            baseline = resolve_expected_base_branch(issue)
-            planned_repo = resolve_target_repo(folded, unit_id, None)
-            baseline_repos = list(dict.fromkeys([*(repos or [issue["repo"]]), planned_repo]))
 
         created_repos: list[str] = []
         current_repo = ""
