@@ -27,7 +27,7 @@ from xxn_lite_loop.paths import (  # noqa: E402
     is_path_within_session_root,
     normalize_windows_abs_path,
     parse_loop_workdir,
-    probe_dir_case_sensitive,
+    require_partner_or_outside_permission,
     to_windows_extended_path,
 )
 from xxn_lite_loop.schema import ValidationError  # noqa: E402
@@ -95,8 +95,9 @@ class TestSchemaReexports(unittest.TestCase):
             "parse_loop_workdir",
             "classify_loop_workdir",
             "is_cwd_within_brief_workdir",
-            "probe_dir_case_sensitive",
+            "is_cwd_within_exact_loop_home",
             "is_path_within_session_root",
+            "require_partner_or_outside_permission",
         )
         for name in required:
             self.assertTrue(hasattr(paths_mod, name), f"paths.py missing {name}")
@@ -270,37 +271,55 @@ class TestPosixAndMacOSPaths(unittest.TestCase):
                 self.assertEqual(ctx_w.rel_path, "work/team+api-1/3.1#1/team+api")
                 self.assertEqual(ctx_w.issue_ref, "team/api#1")
 
-    def test_probe_dir_case_sensitive_readonly(self) -> None:
+    def test_require_partner_or_outside_permission_shared_helper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            missing = root / "does-not-exist"
-            self.assertIsNone(probe_dir_case_sensitive(missing))
+            home = root / "LoopHome"
+            partner_dir = home / "roles" / "搭档"
+            stage_dir = home / "work" / "team+api-1" / "3.1#1" / "team+api"
+            outside_dir = root / "outside"
+            for d in (partner_dir, stage_dir, outside_dir):
+                d.mkdir(parents=True)
 
-            probe_dir = root / "ProbeMixedCase"
-            probe_dir.mkdir()
-            (probe_dir / "AsciiChild").mkdir()
-            sub_zh = probe_dir / "搭档"
-            sub_zh.mkdir()
-            before_entries = sorted(os.listdir(probe_dir))
+            base_env = {k: v for k, v in os.environ.items() if k != "XXN_LOOP_SESSION_ROOT"}
+            base_env["XXN_LOOP_HOME"] = str(home)
+            self.assertEqual(
+                require_partner_or_outside_permission(action_label="demo", cwd=str(outside_dir), env=base_env),
+                "outside_loop_home",
+            )
+            self.assertEqual(
+                require_partner_or_outside_permission(action_label="demo", cwd=str(partner_dir), env=base_env),
+                "搭档",
+            )
+            with self.assertRaises(ValidationError):
+                require_partner_or_outside_permission(
+                    action_label="demo", cwd=str(stage_dir), env=base_env, error_cls=ValidationError
+                )
+            with self.assertRaises(ValidationError):
+                require_partner_or_outside_permission(
+                    action_label="demo",
+                    cwd=str(outside_dir),
+                    env={**base_env, "XXN_LOOP_SESSION_ROOT": str(stage_dir)},
+                    error_cls=ValidationError,
+                )
+            with self.assertRaisesRegex(ValidationError, "XXN_LOOP_HOME"):
+                require_partner_or_outside_permission(
+                    action_label="demo",
+                    cwd=str(outside_dir),
+                    env={"XXN_LOOP_HOME": "", "XXN_LOOP_SESSION_ROOT": str(stage_dir)},
+                    error_cls=ValidationError,
+                )
 
-            res = probe_dir_case_sensitive(probe_dir)
-            self.assertIsInstance(res, bool)
-            self.assertEqual(sorted(os.listdir(probe_dir)), before_entries)
-
-            res_zh = probe_dir_case_sensitive(sub_zh)
-            self.assertEqual(os.listdir(sub_zh), [])
-            if sys.platform == "darwin":
-                self.assertEqual(res_zh, res)
-            else:
-                self.assertIsNone(res_zh)
-
-            swapped_exists = os.path.lexists(probe_dir / "asciichild")
-            expected_case_sensitive = not swapped_exists
-            self.assertEqual(res, expected_case_sensitive)
-
-            with mock.patch.object(paths_mod.sys, "platform", "win32"):
-                self.assertIsNone(probe_dir_case_sensitive(sub_zh))
-                self.assertEqual(probe_dir_case_sensitive(probe_dir), expected_case_sensitive)
+            with mock.patch.dict(
+                os.environ,
+                {"XXN_LOOP_HOME": r"C:\Users\Alice\.xxn-loop", "USERPROFILE": "relative/bad/path"},
+                clear=False,
+            ):
+                logical = parse_loop_workdir(r"%USERPROFILE%\.xxn-loop\roles\搭档", allow_tilde_logical=True)
+                self.assertIsNotNone(logical)
+                assert logical is not None
+                self.assertEqual(logical.role, "搭档")
+                self.assertIsNone(parse_loop_workdir(r"%USERPROFILE%\.xxn-loop\roles\搭档", allow_tilde_logical=False))
 
 
 class TestWindowsPathsCrossPlatformAndNative(unittest.TestCase):
@@ -827,13 +846,13 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
             self.assertIn("搭档或调度", warn_msg)
             self.assertIn(f"`loop sync --issue {self.issue_ref}`", warn_msg)
 
-    @unittest.skipIf(sys.platform != "darwin", "macOS F_GETPATH + scandir canonicalize_posix_path parity")
-    def test_macos_canonicalize_posix_path_f_getpath_and_eacces_fallback(self) -> None:
+    @unittest.skipIf(sys.platform != "darwin", "macOS F_GETPATH canonicalize_posix_path parity")
+    def test_macos_canonicalize_posix_path_f_getpath(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            case_sensitive = paths_mod.probe_dir_case_sensitive(str(root))
             mixed = root / "MiXeD_Dir" / "SubDir"
             mixed.mkdir(parents=True)
+            case_sensitive = not os.path.lexists(root / "mixed_dir")
             real_mixed = paths_mod.canonicalize_posix_path(str(mixed))
             self.assertTrue(real_mixed.endswith("/MiXeD_Dir/SubDir"), real_mixed)
 
@@ -857,23 +876,6 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
                 f"{real_mixed}/CaMeL.txt",
             )
 
-            # chmod 000 leaf triggers EACCES on open -> parent F_GETPATH + scandir fallback
-            locked = mixed / "NoPermFile.txt"
-            locked.write_text("secret", encoding="utf-8")
-            os.chmod(locked, 0)
-            try:
-                locked_probe = (
-                    str(locked)
-                    if case_sensitive
-                    else str(root / "mixed_dir" / "subdir" / "nopermfile.txt")
-                )
-                self.assertEqual(
-                    paths_mod.canonicalize_posix_path(locked_probe),
-                    f"{real_mixed}/NoPermFile.txt",
-                )
-            finally:
-                os.chmod(locked, 0o644)
-
             # FIFO does not block (O_NONBLOCK)
             fifo_path = mixed / "NamedPipe"
             os.mkfifo(fifo_path)
@@ -882,14 +884,6 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
                 paths_mod.canonicalize_posix_path(fifo_probe),
                 f"{real_mixed}/NamedPipe",
             )
-
-            # Mount-point / APFS firmlink fallback when F_GETPATH fails and DirEntry.inode() != lstat().st_ino
-            with mock.patch.object(paths_mod, "_darwin_f_getpath", return_value=None):
-                root_case_sensitive = paths_mod.probe_dir_case_sensitive("/")
-                users_probe = "/Users" if root_case_sensitive else "/users"
-                self.assertEqual(paths_mod.canonicalize_posix_path(users_probe), "/Users")
-                dev_probe = "/dev" if root_case_sensitive else "/DEV"
-                self.assertEqual(paths_mod.canonicalize_posix_path(dev_probe), "/dev")
 
             # Zero stale cross-call caching: recreate directory with different casing
             recreate = root / "ReCreate_A"
@@ -903,6 +897,47 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
             second_probe = str(recreate_b) if case_sensitive else str(root / "RECREATE_A")
             second = paths_mod.canonicalize_posix_path(second_probe)
             self.assertTrue(second.endswith("/recreate_A"), second)
+
+            # Traverse-only (0o111) and unreadable (0o000) Loop home with mismatched casing stays fail-closed
+            if not case_sensitive:
+                loop_home = root / "loop-home"
+                stage_dir = loop_home / "work" / "team+api-1" / "3.1#1" / "team+api"
+                stage_dir.mkdir(parents=True)
+                alias_home = root / "LOOP-HOME"
+                self.assertTrue(os.path.samefile(loop_home, alias_home))
+                real_loop_home = paths_mod.canonicalize_posix_path(str(loop_home))
+
+                os.chmod(loop_home, 0o111)
+                try:
+                    self.assertEqual(paths_mod.canonicalize_posix_path(str(alias_home)), real_loop_home)
+                    env_111 = {
+                        **os.environ,
+                        "XXN_LOOP_HOME": str(alias_home),
+                        "XXN_LOOP_SESSION_ROOT": str(stage_dir),
+                    }
+                    with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(alias_home)}, clear=False):
+                        cls_stage = classify_loop_workdir(str(stage_dir))
+                    self.assertEqual(cls_stage.state, "valid_role")
+                    self.assertIsNotNone(cls_stage.context)
+                    assert cls_stage.context is not None
+                    self.assertEqual(cls_stage.context.role, "阶段")
+                    with self.assertRaises(ValidationError):
+                        require_partner_or_outside_permission(
+                            action_label="demo",
+                            cwd=str(stage_dir),
+                            env=env_111,
+                            error_cls=ValidationError,
+                        )
+                finally:
+                    os.chmod(loop_home, 0o700)
+
+                os.chmod(loop_home, 0o000)
+                try:
+                    with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(alias_home)}, clear=False):
+                        cls_zero = classify_loop_workdir(str(loop_home))
+                    self.assertEqual(cls_zero.state, "in_loop_home_invalid_role")
+                finally:
+                    os.chmod(loop_home, 0o700)
 
 
 if __name__ == "__main__":

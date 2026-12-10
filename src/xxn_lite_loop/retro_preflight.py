@@ -19,12 +19,7 @@ from .forge_factory import MultiRepoForge, _scope_env_for_host, parse_git_remote
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import _normalize_github_cli_host
-from .paths import (
-    _is_valid_abs_session_root_syntax,
-    active_loop_home,
-    classify_loop_workdir,
-    is_path_within_session_root,
-)
+from .paths import require_partner_or_outside_permission
 from .retro_domains import forge_private_hosts
 from .retro_redact import (
     RedactConfig,
@@ -66,45 +61,9 @@ def check_retro_apply_permission(
     """Enforce double-layer `XXN_LOOP_SESSION_ROOT` + `cwd` lock for `loop retro apply`.
     Returns effective caller role (`"搭档"` or `"outside_loop_home"`).
     """
-    with _patched_env(env):
-        try:
-            active_loop_home()
-        except ValueError as exc:
-            raise ValidationError(str(exc)) from exc
-
-        env_map = os.environ
-        eff_cwd = os.getcwd() if cwd is None else cwd
-
-        if "XXN_LOOP_SESSION_ROOT" in env_map:
-            if env_map.get("XXN_LOOP_HOME") == "":
-                raise ValidationError("已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串，禁止执行 loop retro apply")
-            raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
-            if not _is_valid_abs_session_root_syntax(raw_sr):
-                raise ValidationError(f"XXN_LOOP_SESSION_ROOT 语法非法，禁止执行 loop retro apply：{raw_sr!r}")
-            sr_cls = classify_loop_workdir(raw_sr)
-            if sr_cls.state != "outside_loop_home":
-                if sr_cls.state != "valid_role" or sr_cls.context is None or sr_cls.context.role != "搭档":
-                    role_label = sr_cls.context.role if sr_cls.context is not None else "未识别角色"
-                    raise ValidationError(
-                        f"受管会话（{role_label}）禁止执行 loop retro apply（即便已切换外部目录），仅搭档会话或 Loop 根目录外终端允许"
-                    )
-                cwd_cls = classify_loop_workdir(eff_cwd)
-                if cwd_cls.state != "outside_loop_home":
-                    if cwd_cls.state != "valid_role" or cwd_cls.context is None or cwd_cls.context.role != "搭档":
-                        cwd_role = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
-                        raise ValidationError(f"当前工作目录（{cwd_role}）不在搭档会话根目录下，禁止执行 loop retro apply")
-                    ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
-                    if not ok_sub:
-                        raise ValidationError(err_msg)
-                return "搭档"
-
-        cwd_cls = classify_loop_workdir(eff_cwd)
-        if cwd_cls.state == "outside_loop_home":
-            return "outside_loop_home"
-        if cwd_cls.state == "valid_role" and cwd_cls.context is not None and cwd_cls.context.role == "搭档":
-            return "搭档"
-        role_label = cwd_cls.context.role if cwd_cls.context is not None else "未识别角色"
-        raise ValidationError(f"{role_label}目录禁止执行 loop retro apply，仅搭档会话或 Loop 根目录外终端允许")
+    return require_partner_or_outside_permission(
+        action_label="loop retro apply", cwd=cwd, env=env, error_cls=ValidationError
+    )
 
 
 def compute_plan_sha256(plan: Mapping[str, Any]) -> str:
