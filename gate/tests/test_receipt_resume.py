@@ -538,7 +538,8 @@ class TestReceiptResumeD4A(unittest.TestCase):
         cnt_after_del = len(raw_iss_t2["comments"])
         rc_t3, out_t3, err_t3 = self._run_cli(["receipt", "--brief", bt["fq_key"], "--file", str(rft)], cwd=wdt)
         self.assertEqual(rc_t3, 4, err_t3)
-        self.assertIn("无法执行 loop void", out_t3 + err_t3)
+        self.assertIn("无法对其执行 loop void", out_t3 + err_t3)
+        self.assertNotIn(f"--comment {r1_cid}", out_t3 + err_t3)
         self.assertIn("loop close", out_t3 + err_t3)
         self.forge.reload()
         self.assertEqual(len(self.forge.get_issue(ref_t)["comments"]), cnt_after_del)
@@ -559,6 +560,179 @@ class TestReceiptResumeD4A(unittest.TestCase):
         )
         rc_o, _, _ = self._run_cli(["receipt", "--brief", bo["fq_key"], "--file", str(rfo)], cwd=wdo)
         self.assertEqual(rc_o, 1)
+
+    def _remove_write_log_entry(self, issue_ref: str, comment_id: int) -> None:
+        wl_path = self.home / "write-log.jsonl"
+        kept: list[str] = []
+        removed = 0
+        for line in wl_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if obj.get("issue") == issue_ref and int(obj.get("comment_id", -1)) == comment_id:
+                removed += 1
+                continue
+            kept.append(line)
+        self.assertEqual(removed, 1, f"expected 1 write-log entry for {issue_ref}#{comment_id}, removed {removed}")
+        wl_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+
+    def test_deleted_logged_comment_recovery_paths_end_to_end(self) -> None:
+        """End-to-end execution of all 3 deleted-comment recovery paths required by Ruling 7598215973:
+        1) Deleted review comment: rc=4 -> direct loop close rc=1 -> clean write-log -> loop close rc=0;
+        2) Deleted design comment with updated body: clean write-log alone still rc=1 -> fix body
+           (both restoring previous valid design body AND partner `loop design`) -> loop close rc=0;
+        3) Pre-seal deleted sub-comment: rc=4, recovery must not instruct `loop void` on deleted cid, 0 terminal receipt.
+        """
+        partner = self.home / "roles" / "搭档"
+
+        # 1) Deleted review comment end-to-end recovery
+        ref1, b1, wd1 = self._setup_session(title="DeletedReviewE2E", stages=[("3.1", "交付")], with_initial_design=True)
+        rf1 = wd1 / "receipt.md"
+        rf1.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: false\n    blocking: 1\n    summary: r1\n"
+            "  - round: 2\n    pass: true\n    blocking: 0\n    summary: r2\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
+        self.forge.reload()
+        self.forge.inject_fault("add_comment", error="network", sent=False, match_issue=ref1, match_key="review:3.1#1-r2")
+        rc_int1, _, err_int1 = self._run_cli(["receipt", "--brief", b1["fq_key"], "--file", str(rf1)], cwd=wd1)
+        self.assertEqual(rc_int1, 3, err_int1)
+        self.forge.reload()
+        iss1 = self.forge.get_issue(ref1)
+        r1_cid = next(
+            int(c["id"]) for c in iss1["comments"] if (parse_comment_record(c) or {}).get("key") == "review:3.1#1-r1"
+        )
+        iss1["comments"] = [c for c in iss1["comments"] if int(c["id"]) != r1_cid]
+        self.forge.save()
+
+        rc_del1, out_del1, err_del1 = self._run_cli(["receipt", "--brief", b1["fq_key"], "--file", str(rf1)], cwd=wd1)
+        self.assertEqual(rc_del1, 4, err_del1)
+        msg1 = out_del1 + err_del1
+        self.assertIn("无法对其执行 loop void", msg1)
+        self.assertNotIn(f"--comment {r1_cid}", msg1)
+        self.assertIn("write-log.jsonl", msg1)
+        self.assertIn("loop close", msg1)
+
+        # Direct loop close BEFORE removing write-log entry fails rc=1
+        rc_close_pre, _, err_close_pre = self._run_cli(
+            ["close", "--issue", ref1, "--result", "暂停", "--reason", "平台误删评论止损"], cwd=partner
+        )
+        self.assertEqual(rc_close_pre, 1, err_close_pre)
+        self.assertIn("对账不符", err_close_pre)
+
+        # Clean write-log entry -> loop close succeeds rc=0
+        self._remove_write_log_entry(ref1, r1_cid)
+        rc_close_ok1, _, err_close_ok1 = self._run_cli(
+            ["close", "--issue", ref1, "--result", "暂停", "--reason", "平台误删评论止损"], cwd=partner
+        )
+        self.assertEqual(rc_close_ok1, 0, err_close_ok1)
+
+        # 2) Deleted Stage 2 design comment after body updated -> clean write-log alone still rc=1;
+        #    fixing body (a: restore previous design body; b: partner `loop design`) -> loop close rc=0
+        for mode in ("restore_body", "partner_design"):
+            with self.subTest(design_recovery_mode=mode):
+                ref2, b2, wd2 = self._setup_session(
+                    title=f"DeletedDesignE2E-{mode}",
+                    stages=[("2", "需求设计"), ("3.1", "交付")],
+                    with_initial_design=True,
+                )
+                d2_file = wd2 / "design_v2.md"
+                d2_file.write_text(DESIGN_V2_MD, encoding="utf-8")
+                rf2 = wd2 / "receipt.md"
+                rf2.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
+                self.forge.reload()
+                self.forge.inject_fault("add_comment", error="network", sent=False, match_issue=ref2, match_key="receipt:2#1")
+                rc_int2, _, err_int2 = self._run_cli(
+                    ["receipt", "--brief", b2["fq_key"], "--file", str(rf2), "--design-file", str(d2_file)], cwd=wd2
+                )
+                self.assertEqual(rc_int2, 3, err_int2)
+                self.forge.reload()
+                iss2 = self.forge.get_issue(ref2)
+                self.assertIn("测试设计 v2", iss2["body"])
+                d2_cid = next(
+                    int(c["id"]) for c in iss2["comments"] if (parse_comment_record(c) or {}).get("key") == "design:v2"
+                )
+                iss2["comments"] = [c for c in iss2["comments"] if int(c["id"]) != d2_cid]
+                self.forge.save()
+
+                rc_del2, out_del2, err_del2 = self._run_cli(
+                    ["receipt", "--brief", b2["fq_key"], "--file", str(rf2), "--design-file", str(d2_file)], cwd=wd2
+                )
+                self.assertEqual(rc_del2, 4, err_del2)
+                msg2 = out_del2 + err_del2
+                self.assertIn("无法对其执行 loop void", msg2)
+                self.assertNotIn(f"--comment {d2_cid}", msg2)
+                self.assertIn("loop design", msg2)
+
+                # Clean write-log entry ONLY -> loop close MUST STILL fail rc=1 (body_hash mismatch!)
+                self._remove_write_log_entry(ref2, d2_cid)
+                rc_close_body_fail, _, err_body_fail = self._run_cli(
+                    ["close", "--issue", ref2, "--result", "暂停", "--reason", "删设计后止损"], cwd=partner
+                )
+                self.assertEqual(rc_close_body_fail, 1, err_body_fail)
+
+                # Fix body via restore_body or partner `loop design` -> loop close succeeds rc=0
+                if mode == "restore_body":
+                    self.forge.reload()
+                    self.forge.update_issue(ref2, body=DESIGN_V1_MD)
+                else:
+                    rc_redesign, _, err_redesign = self._run_cli(
+                        ["design", "--issue", ref2, "--file", str(d2_file)], cwd=partner
+                    )
+                    self.assertEqual(rc_redesign, 0, err_redesign)
+
+                rc_close_ok2, _, err_close_ok2 = self._run_cli(
+                    ["close", "--issue", ref2, "--result", "暂停", "--reason", "删设计后止损"], cwd=partner
+                )
+                self.assertEqual(rc_close_ok2, 0, err_close_ok2)
+
+        # 3) Pre-seal deletion right after review:3.1#1-r1 lands & before receipt:3.1#1 posts ->
+        #    rc=4, recovery must NOT instruct `loop void` on deleted cid, 0 terminal receipt posted
+        ref3, b3, wd3 = self._setup_session(title="PreSealDeleteE2E", stages=[("3.1", "交付")], with_initial_design=True)
+        rf3 = wd3 / "receipt.md"
+        rf3.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: r1\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
+        deleted_preseal_cid: dict[str, int] = {}
+
+        def _delete_review_before_seal(live: FakeForge, _stack: ExitStack) -> None:
+            orig_get = live.get_issue
+
+            def _wrapped_get(iref: str) -> dict[str, Any]:
+                iss = orig_get(iref)
+                if iref == ref3 and "cid" not in deleted_preseal_cid:
+                    r1 = next(
+                        (c for c in iss["comments"] if (parse_comment_record(c) or {}).get("key") == "review:3.1#1-r1"),
+                        None,
+                    )
+                    if r1 is not None:
+                        deleted_preseal_cid["cid"] = int(r1["id"])
+                        iss["comments"] = [c for c in iss["comments"] if int(c["id"]) != deleted_preseal_cid["cid"]]
+                        live.save()
+                return iss
+
+            live.get_issue = _wrapped_get  # type: ignore[method-assign]
+
+        rc_ps, out_ps, err_ps = self._run_cli(
+            ["receipt", "--brief", b3["fq_key"], "--file", str(rf3)],
+            cwd=wd3,
+            patch_forge=_delete_review_before_seal,
+        )
+        self.assertEqual(rc_ps, 4, err_ps)
+        self.assertIn("cid", deleted_preseal_cid)
+        ps_cid = deleted_preseal_cid["cid"]
+        ps_payload = json.loads(out_ps.strip())
+        self.assertIn("无法对其执行 loop void", ps_payload["recovery"])
+        self.assertNotIn(f"--comment {ps_cid}", ps_payload["recovery"])
+        self.assertIn("write-log.jsonl", ps_payload["recovery"])
+        self.assertIn("loop close", ps_payload["recovery"])
+        self.forge.reload()
+        self.assertFalse(
+            any((parse_comment_record(c) or {}).get("key") == "receipt:3.1#1" for c in self.forge.get_issue(ref3)["comments"])
+        )
 
     def test_late_duplicate_delivery_tolerated_by_next_and_logged_by_patrol_and_sync(self) -> None:
         ref, binfo, wd = self._setup_session(title="LateDuplicate", stages=[("3.1", "交付")], with_initial_design=True)

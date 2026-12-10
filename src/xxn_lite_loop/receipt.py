@@ -87,6 +87,27 @@ def _compute_plan_hash(planned: _PlannedBundle) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _format_deleted_comment_recovery(
+    issue_ref: str,
+    deleted_cids: list[int],
+    *,
+    remaining_cids: list[int] | None = None,
+) -> str:
+    """Format the ordered manual recovery steps when logged comment(s) were deleted from the platform."""
+    q_ref = shlex.quote(issue_ref)
+    del_sorted = sorted(set(deleted_cids))
+    cids_label = "、".join(f"#{c}" for c in del_sorted)
+    rem = sorted(set(remaining_cids or []) - set(del_sorted))
+    extra_void = f"（其余仍在平台的已落盘评论请先 {format_void_recovery(issue_ref, rem)}）" if rem else ""
+    return (
+        f"已入账评论 {cids_label} 已被平台删除，无法对其执行 loop void；请按以下顺序处理："
+        f"(1) 核查需求 {issue_ref} 平台评论历史并经用户确认；"
+        f"(2) 备份本机 write-log.jsonl，只移除需求 {issue_ref} 下评论 {cids_label} 的记录；"
+        f"(3) 若删的是设计评论且正文已更新，先恢复到上一版有效设计的正文，或由搭档用 `loop design --issue {q_ref} --file <设计文件>` 重记当前正文；"
+        f"(4) 最后执行 `loop close --issue {q_ref} --result 暂停 --reason <原因>`{extra_void}"
+    )
+
+
 def _logged_entry_matches_comment(
     entry: dict[str, Any] | None,
     comment: dict[str, Any],
@@ -259,18 +280,14 @@ def cmd_receipt(
                 continue
             c_log = comments_by_id.get(cid_log)
             if c_log is None:
+                rec_msg = _format_deleted_comment_recovery(issue_ref, [cid_log])
                 raise CommitStageError(
-                    f"已入账评论 #{cid_log}（{entry_log.get('key')}）已从平台丢失或删除，需人工介入核查需求 {issue_ref}",
+                    f"已入账评论 #{cid_log}（{entry_log.get('key')}）已从平台丢失或删除，需人工介入核查需求 {issue_ref}：{rec_msg}",
                     exit_code=4,
                     stage="B",
                     issue_ref=issue_ref,
                     landed_comment_ids=[cid_log],
-                    recovery=(
-                        f"已入账评论 #{cid_log} 已被平台删除，无法执行 loop void；"
-                        f"请先核查需求 {issue_ref} 平台评论历史，由搭档通过 "
-                        f"`loop close --issue {shlex.quote(issue_ref)} --result 暂停 --reason <原因>` "
-                        f"止损或人工核销本机 write-log.jsonl 后处理"
-                    ),
+                    recovery=rec_msg,
                 )
             rec_log = parse_comment_record(c_log)
             if (
@@ -844,9 +861,27 @@ def cmd_receipt(
                     continue
                 c_obj = comments_by_id.get(s_cid)
                 s_rec = parse_comment_record(c_obj) if c_obj is not None else None
+                if c_obj is None:
+                    deleted_cids = sorted(
+                        cid for k, cid in landed_by_key.items() if k != receipt_key and comments_by_id.get(cid) is None
+                    )
+                    remaining_cids = sorted(
+                        cid for cid in landed_cids if cid not in set(deleted_cids) and comments_by_id.get(cid) is not None
+                    )
+                    rec_msg = _format_deleted_comment_recovery(
+                        issue_ref, deleted_cids, remaining_cids=remaining_cids
+                    )
+                    raise CommitStageError(
+                        f"在途回执封口前检测到已入账子评论 #{s_cid}（{s_key}）已被平台删除，已中止封口：{rec_msg}",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        landed_comment_ids=landed_cids,
+                        recovery=rec_msg,
+                        details={"mutated_body": mutated_body, "deleted_comment_ids": deleted_cids},
+                    )
                 if (
-                    c_obj is None
-                    or s_cid in fresh_voided
+                    s_cid in fresh_voided
                     or c_obj.get("author") != owner
                     or not isinstance(s_rec, dict)
                     or s_rec.get("key") != s_key
