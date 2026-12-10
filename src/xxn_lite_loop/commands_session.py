@@ -57,9 +57,6 @@ def cmd_brief(
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
-    from .host_sessions import require_full_scheduling_host_store
-
-    require_full_scheduling_host_store(hstore, command="brief")
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
@@ -402,7 +399,6 @@ def cmd_close(
                     host_store=hstore,
                     check_body=True,
                     check_host=is_mark_ended,
-                    fail_on_host_unavailable=is_mark_ended,
                     check_baseline=True,
                     check_worktrees=True,
                     require_all_worktrees_cleaned=is_mark_ended,
@@ -457,11 +453,11 @@ def cmd_close(
             refs = []
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
-        # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & trusted H6) BEFORE any reconciliation bell
+        # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & available H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
         if result_val == "完成":
             host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
-            d1_errs = check_d1_completion_conditions(folded, host_snapshot, require_host_snapshot=True)
+            d1_errs = check_d1_completion_conditions(folded, host_snapshot)
             if d1_errs:
                 raise ValidationError(
                     "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
@@ -566,9 +562,6 @@ def cmd_stop(
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
-    from .host_sessions import require_full_scheduling_host_store
-
-    require_full_scheduling_host_store(hstore, command="brief")
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
@@ -601,11 +594,11 @@ def cmd_stop(
         if local_brief_key not in refs:
             refs = [local_brief_key] + refs
 
-        # H9 结束会话 -> 重读并按 H6 查宿主会话状态确认已不在运行
-        terminated = hstore.terminate_session(fq_brief)
+        hstore.terminate_session(fq_brief)
         hstore.refresh()
         host_snap = hstore.query_sessions()
-        if not terminated or not host_snap.trusted or hstore.is_session_running_on_host(fq_brief):
+        session = host_snap.sessions.get(fq_brief) if host_snap.trusted else None
+        if session is not None and session.get("state") == "running":
             for_tag = f"stop-fail:{issue_ref}:{unit_id}#{attempt}"
             bell_fields = {
                 "key": f"bell:{for_tag}",
@@ -615,11 +608,7 @@ def cmd_stop(
                 "to": "搭档",
                 "for": for_tag,
             }
-            fail_msg = (
-                f"宿主不可用，无法确认结束会话 {fq_brief}（{host_snap.error or 'H6 不可用'}），请搭档排查处理后作废本门铃"
-                if not host_snap.trusted
-                else f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃"
-            )
+            fail_msg = f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃"
             res = record_entry(
                 forge,
                 config,
@@ -642,6 +631,11 @@ def cmd_stop(
             print(json.dumps(out_fail, ensure_ascii=False))
             return 0
 
+        stopped_body = (
+            f"调度已结束会话 {fq_brief} 并查宿主状态确认已不在运行：{reason}"
+            if host_snap.trusted
+            else f"调度已撤销会话 {fq_brief} 的写权限（宿主状态未查）：{reason}"
+        )
         stopped_fields = {
             "key": f"stopped:{local_brief_key}",
             "stage": unit_id,
@@ -656,7 +650,7 @@ def cmd_stop(
             issue_ref,
             "stopped",
             stopped_fields,
-            f"调度已结束会话 {fq_brief} 并查宿主状态确认已不在运行：{reason}",
+            stopped_body,
             cwd=cwd,
             allow_stop_cmd=True,
             write_log=wl_store,

@@ -41,7 +41,6 @@ from xxn_lite_loop.host_sessions import (  # noqa: E402
     FileHostSessionStore,
     _normalize_terminate_cmd,
     is_readonly_h6_only,
-    require_full_scheduling_host_store,
     resolve_host_session_store,
 )
 from xxn_lite_loop.schema import ValidationError, pr_token, render_record_comment  # noqa: E402
@@ -171,17 +170,13 @@ class TestFileHostSessionStore(unittest.TestCase):
         self.assertFalse(snap_stale.trusted)
         self.assertIn("已过期", snap_stale.error)
 
-        # 4) Active session in readonly H6 mode: terminate_session MUST return False and scheduling guard rejects
+        # 4) Active session in readonly H6 mode: terminate_session returns False
         fq = f"{REPO}#1:brief:3.1#1"
         _write_snapshot(self.snap_path, sessions={fq: {"state": "running", "turns": 5}})
         store.refresh()
         self.assertTrue(store.is_session_running_on_host(fq))
         self.assertFalse(store.terminate_session(fq))
         self.assertTrue(store.is_session_running_on_host(fq))
-        with self.assertRaises(ValidationError) as ctx_err:
-            require_full_scheduling_host_store(store, command="next")
-        self.assertIn("只读 H6", str(ctx_err.exception))
-        self.assertIn("H9", str(ctx_err.exception))
 
     def test_full_h6_h9_terminate_cmd_verifies_h6_exit(self) -> None:
         fq = f"{REPO}#1:brief:3.1#1"
@@ -198,7 +193,6 @@ class TestFileHostSessionStore(unittest.TestCase):
         self.assertTrue(store.supports_termination)
         self.assertEqual(store.mode, "full_h6_h9")
         self.assertFalse(is_readonly_h6_only(store))
-        require_full_scheduling_host_store(store, command="next")  # does not raise
 
         self.assertTrue(store.terminate_session(fq))
         self.assertEqual(received_payloads, [{"v": 1, "op": "terminate", "brief_key": fq}])
@@ -863,15 +857,9 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         self.assertEqual(rc_end, 1)
         self.assertEqual(json.loads(out_end)["issues"][0]["checks"]["worktrees"], "fail")
 
-    def test_readonly_h6_refuses_next_and_brief_but_allows_reconcile(self) -> None:
+    def test_runtime_wires_readonly_h6_and_optional_h9(self) -> None:
         snap_path = self.root / "ro-host-sessions.json"
         _write_snapshot(snap_path, sessions={})
-        ro_store = FileHostSessionStore(snap_path)
-        self.assertTrue(is_readonly_h6_only(ro_store))
-        with self.assertRaises(ValidationError):
-            require_full_scheduling_host_store(ro_store, command="next")
-        with self.assertRaises(ValidationError):
-            require_full_scheduling_host_store(ro_store, command="brief")
 
         # Real-forge CLI runtime wiring with XXN_LOOP_HOST_SESSIONS (no H9) -> FileHostSessionStore(readonly_h6)
         args = loop_cli.build_parser().parse_args(["--forge", "github", "reconcile"])
@@ -907,7 +895,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         assert isinstance(rt_full.host_store, FileHostSessionStore)
         self.assertTrue(rt_full.host_store.supports_termination)
 
-    def test_r1_regressions_h6_strict_state_utf16_windows_cmd_and_readonly_patrol_guard(self) -> None:
+    def test_r1_regressions_h6_strict_state_utf16_windows_cmd_and_readonly_patrol(self) -> None:
         # R1-B7a: Missing or invalid `state` field -> untrusted fail-closed (never treated as exited!)
         snap_missing_state = self.root / "bad-state.json"
         fq = f"{REPO}#1:brief:3.1#1"
@@ -931,7 +919,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         rebuilt = subprocess.list2cmdline(list(parsed))
         self.assertEqual(_normalize_terminate_cmd(rebuilt, is_windows=True), parsed)
 
-        # R1-B8: Read-only H6 refuses write-mode `loop patrol`
+        # Write-mode patrol can use read-only H6.
         snap_ro = self.root / "ro-patrol.json"
         _write_snapshot(snap_ro, sessions={})
         ro_store = FileHostSessionStore(snap_ro)
@@ -942,11 +930,11 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
             os.chdir(self.home / "roles" / "巡检")
             try:
-                with self.assertRaises(ValidationError) as ctx_p:
-                    cmd_patrol(pat_args, FakeForge(self.store_path), self.config, write_log=self.wl, host_store=ro_store)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cmd_patrol(pat_args, FakeForge(self.store_path), self.config, write_log=self.wl, host_store=ro_store)
             finally:
                 os.chdir(prev_cwd)
-        self.assertIn("只读 H6", str(ctx_p.exception))
+        self.assertEqual(rc, 0)
 
     def test_r1_regressions_concurrent_anchor_lock_receipt_outputs_real_git_worktree_and_real_forge_reconcile(self) -> None:
         # R1-B3: Concurrent writes from 2 issues to shared BaselineAnchorStore lose zero entries

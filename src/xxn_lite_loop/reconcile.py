@@ -280,7 +280,6 @@ def reconcile_issue_with_state(
     host_store: Any | None = None,
     check_body: bool = True,
     check_host: bool = False,
-    fail_on_host_unavailable: bool = False,
     check_baseline: bool | None = None,
     check_worktrees: bool = True,
     require_all_worktrees_cleaned: bool = False,
@@ -382,27 +381,14 @@ def reconcile_issue_with_state(
     host_check = "skipped"
     if check_host:
         eff_host_sessions = host_sessions
-        host_unavail_error = ""
         if eff_host_sessions is None:
             resolved_hstore = host_store if host_store is not None else forge
             if resolved_hstore is not None and hasattr(resolved_hstore, "query_sessions"):
                 snap = resolved_hstore.query_sessions()
                 if snap.trusted:
-                    eff_host_sessions = dict(snap.sessions)
-                else:
-                    host_unavail_error = str(snap.error or "宿主会话快照不可信或不可用（H6 fail-closed）")
-            else:
-                host_unavail_error = "未提供可信宿主会话快照（H6 fail-closed）"
+                    eff_host_sessions = snap.sessions
         if eff_host_sessions is None:
             host_check = "unavailable"
-            if fail_on_host_unavailable:
-                mismatches.append(
-                    {
-                        "category": "host_contradiction",
-                        "target": "host",
-                        "reason": host_unavail_error or "宿主会话快照不可用（H6 fail-closed）",
-                    }
-                )
         else:
             host_check = "pass"
             host_running = _host_running_briefs_for_issue(folded, eff_host_sessions)
@@ -487,7 +473,6 @@ def reconcile_issue(
     host_store: Any | None = None,
     check_body: bool = True,
     check_host: bool = False,
-    fail_on_host_unavailable: bool = False,
     check_baseline: bool | None = None,
     check_worktrees: bool = True,
     require_all_worktrees_cleaned: bool = False,
@@ -508,7 +493,6 @@ def reconcile_issue(
         host_store=host_store,
         check_body=check_body,
         check_host=check_host,
-        fail_on_host_unavailable=fail_on_host_unavailable,
         check_baseline=check_baseline,
         check_worktrees=check_worktrees,
         require_all_worktrees_cleaned=require_all_worktrees_cleaned,
@@ -646,7 +630,6 @@ def cmd_reconcile(
                     host_store=hstore,
                     check_body=True,
                     check_host=True,
-                    fail_on_host_unavailable=True,
                     check_baseline=True,
                     check_worktrees=True,
                     write_log_entries=wl_entries,

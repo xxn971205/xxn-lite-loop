@@ -49,8 +49,6 @@ def _unresolved_reconcile_bell(folded: FoldedIssue) -> dict[str, Any] | None:
 def check_d1_completion_conditions(
     folded: FoldedIssue,
     host_snapshot: HostSessionSnapshot | dict[str, Any] | None = None,
-    *,
-    require_host_snapshot: bool = True,
 ) -> list[str]:
     """R5-R1 / Astra B2: Unified D1 completion check shared by `cmd_close(result='完成')` and `_evaluate_mainline`."""
     errors: list[str] = []
@@ -82,9 +80,7 @@ def check_d1_completion_conditions(
     if unstopped_mainline:
         errors.append(f"存在尚未停妥（未记 stopped）的主线会话：{unstopped_mainline}")
     trusted, sessions = _resolve_host_snapshot(host_snapshot)
-    if require_host_snapshot and not trusted:
-        errors.append("宿主会话状态（H6）不可用，拿不准是否仍有运行中主线会话")
-    elif trusted:
+    if trusted:
         host_mainline = [fq for fq, h_u, _ in _host_running_briefs_for_issue(folded, sessions) if is_mainline_unit(h_u)]
         if host_mainline:
             errors.append(f"宿主上仍有运行中的主线会话：{host_mainline}")

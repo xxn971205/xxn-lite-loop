@@ -246,7 +246,6 @@ def _collect_blockers(
         ("design-missing:", "design_missing", "进入阶段交付前缺少设计或设计缺失必填项"),
         ("placeholder-3:", "placeholder_3", "阶段 3 仍为占位，需补第二版路线展开子阶段"),
         ("plan-incomplete:", "plan_incomplete", "路线缺少阶段 3 及之后内容，需补充新版路线"),
-        ("host-unavailable:", "host_unavailable", "宿主会话状态（H6）不可用，暂停推进待排查"),
     )
     seen_bell_blockers: set[tuple[str, str]] = set()
     for act in actions:

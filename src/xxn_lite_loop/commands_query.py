@@ -322,9 +322,6 @@ def cmd_next(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    from .host_sessions import require_full_scheduling_host_store
-
-    require_full_scheduling_host_store(host_store if host_store is not None else forge, command="next")
     issues, inflight_by_issue, host_sessions = collect_eval_inputs(
         forge,
         config,

@@ -34,7 +34,6 @@ __all__ = [
     "ENV_HOST_TERMINATE_CMD",
     "FileHostSessionStore",
     "is_readonly_h6_only",
-    "require_full_scheduling_host_store",
     "resolve_host_session_store",
 ]
 
@@ -360,15 +359,6 @@ class FileHostSessionStore:
 def is_readonly_h6_only(host_store: Any) -> bool:
     """Return True if `host_store` is configured for read-only H6 diagnostics without H9 termination."""
     return isinstance(host_store, FileHostSessionStore) and not host_store.supports_termination
-
-
-def require_full_scheduling_host_store(host_store: Any, *, command: str) -> None:
-    """Fail-closed guard refusing full scheduling (`next`/`brief`) when only read-only H6 is configured."""
-    if is_readonly_h6_only(host_store):
-        raise ValidationError(
-            f"已接入只读 H6 快照（{host_store.snapshot_path}），未配置 H9 停机委托（{ENV_HOST_TERMINATE_CMD} / --host-terminate-cmd），"
-            f"仅开放诊断模式（reconcile / status / patrol --dry-run），拒绝开放完整调度（loop {command}）"
-        )
 
 
 def resolve_host_session_store(

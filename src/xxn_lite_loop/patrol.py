@@ -25,7 +25,6 @@ from .engine import (
     running_session_stop_reason,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
-from .host_sessions import require_full_scheduling_host_store
 from .paths import active_loop_home
 from .patrol_runtime import (
     PatrolRuntimeStore,
@@ -312,8 +311,6 @@ def cmd_patrol(
 
     dry_run = bool(getattr(args, "dry_run", False))
     hstore = host_store if host_store is not None else forge
-    if not dry_run:
-        require_full_scheduling_host_store(hstore, command="patrol")
     wl_store = _resolve_write_log(write_log, forge=forge)
 
     if getattr(args, "record_finding", None):
