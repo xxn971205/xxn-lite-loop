@@ -1771,6 +1771,56 @@ def scenario_r5_patch_p6_review_limit_stuck_history_and_anchor(h: Harness) -> No
     assert is_unit_done(fold_issue(h.issue_data(iss2), OWNER), "3.1") is True
 
 
+def scenario_r5_no_host_late_push(h: Harness) -> None:
+    """无宿主交回后拒绝迟到推送，新分支合并并收尾。"""
+    h.forge.data["host_unavailable"] = True
+    h.forge.save()
+    iss, first = _open_stage31(h, "无宿主交付后重做", retro=False)
+    old = h.ensure_pr(iss, "3.1#1", head="a" * 40)
+    h.set_pr_state(iss, "3.1#1", head_branch=first["branch"])
+    h.submit_receipt(first["fq_key"], _receipt_done_md(), workdir=first["workdir"], auto_stop=False)
+    stopped = h.stop_delivered(first["fq_key"])
+    assert stopped["stopped"], stopped
+    h.set_pr_state(iss, "3.1#1", head="b" * 40)
+    merge, = h.next(iss)["actions"]
+    assert merge["type"] == "合进基线", merge
+    rejected = h.execute_action(merge)
+    assert rejected["merged"] is False and rejected["reason"] == "PR 状态被改", rejected
+
+    second = h.drain_auto_open(iss)
+    assert second["branch"] == first["branch"].removesuffix("-r1") + "-r2", second
+    assert "carried_over_pr" not in second, second
+    assert old["pr"] in second["brief"] and old["head"] in second["brief"], second
+    assert "已关闭旧 PR" in second["brief"] and "逐条处理" in second["brief"], second
+    assert h.issue_data(iss)["prs"]["3.1#1"]["state"] == "closed"
+
+    new = h.ensure_pr(iss, "3.1#2", head="c" * 40)
+    assert new["pr"] != old["pr"]
+    h.set_pr_state(iss, "3.1#2", head_branch=second["branch"])
+    h.set_pr_state(iss, "3.1#1", head="d" * 40)
+    h.submit_receipt(second["fq_key"], _receipt_done_md(), workdir=second["workdir"])
+    h.set_pr_state(iss, "3.1#1", state="open")
+    confirm, = h.next(iss)["actions"]
+    assert confirm["type"] == "记确认（自动通过）", confirm
+    assert (confirm["pr"], confirm["head"]) == (new["pr"], new["head"]), confirm
+    h.execute_action(confirm)
+    h.set_pr_state(iss, "3.1#1", head="e" * 40)
+    merge, = h.next(iss)["actions"]
+    assert merge["type"] == "合进基线" and merge["attempt"] == 2, merge
+    merged = h.execute_action(merge)
+    assert merged["merged"], merged
+    data = h.issue_data(iss)
+    assert data["prs"]["3.1#1"]["state"] == "open", data["prs"]
+    entry = data["merged_prs"]["3.1#2"]
+    assert (entry["pr"], entry["head"]) == (new["pr"], new["head"]), entry
+
+    h.cli("sync", "--issue", iss, "--cleanup-obsolete-prs", cwd_role=ROLE_SCHED)
+    assert h.issue_data(iss)["prs"]["3.1#1"]["state"] == "closed"
+    h.drain_actions(iss)
+    data = h.issue_data(iss)
+    assert data["state"] == "closed" and "loop:已结束" in data["labels"], data
+
+
 def scenario_r5_patch_p7_brief_four_layer_priority(h: Harness) -> None:
     """P-7: 逐字断言简报四层规则优先级为 Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论，保留冲突让位声明且不含旧第四层文案"""
     iss, b1 = _open_stage31(h, "P7-四层规则优先级文案", retro=False)
@@ -1783,6 +1833,7 @@ def scenario_r5_patch_p7_brief_four_layer_priority(h: Harness) -> None:
 
 
 R5_SCENARIOS = [
+    ("R5-No-Host-Late-Push", "无宿主交回、停会话、拒绝迟到推送、关旧 PR 并换新分支、合并、收尾", scenario_r5_no_host_late_push),
     ("R5-S1", "R5-S1: 单一交回入口原子拆出 design/reviews/problems、禁私调独立写命令与折叠 Pass 2b 拦截孤儿/裁决 ask", scenario_r5_s1_single_delivery_and_fold_pass2b),
     ("R5-S2", "R5-S2: 宿主与Git矛盾立即停下敲搭档；run=off不掩盖强制结束；强制结束>偏离提醒；停跟无活锁", scenario_r5_s2_contradiction_and_exhaustive_fixes),
     ("R5-H1", "R5-H1: 交回即冻结（二次交回拒收 rc=1）与校验失败零半截写入（含 issue body 原子性）", scenario_r5_h1_atomic_and_freeze),

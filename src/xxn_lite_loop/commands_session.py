@@ -248,7 +248,7 @@ def cmd_brief(
                     repo=str(carried_over_pr.get("repo") or target_repo or "") or None,
                     branch=str(carried_over_pr.get("head_branch") or prev_branch or branch or "") or None,
                 )
-            elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None and unverified_stop is None:
+            elif is_merge_unit(unit_id) and not should_carry_over and prev_att_num is not None:
                 try:
                     fresh_issue, fresh_folded = hydrate_and_fold_issue(
                         forge, forge.get_issue(issue_ref), owner, write_log=wl_store
@@ -277,6 +277,9 @@ def cmd_brief(
                         reason=f"新血统 {unit_id}#{attempt}（分支 {branch}）已开启，关闭废弃旧 PR",
                     )
                 emit_obsolete_pr_warnings(obsolete_pr_close_warnings, label="关闭废弃旧 PR 告警")
+        if unverified_stop is not None and closed_obsolete_prs:
+            closed_refs = "、".join(pr["pr"] for pr in closed_obsolete_prs)
+            brief_body += f"\n\n已关闭旧 PR {closed_refs}。"
         out_new: dict[str, Any] = {
             "status": res["status"],
             "url": res["url"],

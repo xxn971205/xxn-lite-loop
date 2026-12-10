@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from gate.scenarios.r4_scenarios import _open_stage4
 from gate.scenarios.r5_scenarios import _open_stage31
@@ -32,7 +30,7 @@ def _commit(workdir: Path, message: str) -> str:
 
 class TestDeliveryHandoff(unittest.TestCase):
     def test_no_host_can_stop_merge_reconcile_and_close(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"}):
+        with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "no-host-handoff")
             h.forge.data["host_unavailable"] = True
             h.forge.save()
@@ -85,7 +83,6 @@ class TestDeliveryHandoff(unittest.TestCase):
         result = h.execute_action(ask)
         h.record("confirm", issue, _confirm_md(choice="放行"), refs=[result["ask_key"]], cwd_role=ROLE_PARTNER)
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_unverified_stop_isolates_late_pushes_from_new_delivery(self) -> None:
         for status in ("完成", "卡住"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
@@ -109,18 +106,30 @@ class TestDeliveryHandoff(unittest.TestCase):
                     self.assertIn("请重新交回", result.stdout)
                     h.record("run", issue, _run_md("on"), cwd_role=ROLE_PARTNER)
                 self._reject_changed_delivery(h, issue)
+                if status == "卡住":
+                    h.set_pr_state(issue, "3.1#1", close_fail=True)
                 next_brief = h.drain_auto_open(issue)
                 self.assertEqual(next_brief["branch"], first["branch"].removesuffix("-r1") + "-r2")
                 self.assertIs(self._record(h, issue, "stopped:brief:3.1#1").get("host_verified"), False)
                 self.assertNotIn("carried_over_pr", next_brief)
                 self.assertIn(original["pr"], next_brief["brief"])
                 self.assertIn(original["head"], next_brief["brief"])
+                self.assertIn("仅供查阅", next_brief["brief"])
                 self.assertIn("逐条处理", next_brief["brief"])
                 self.assertNotIn("b" * 40, next_brief["brief"])
+                if status == "卡住":
+                    warning, = next_brief["obsolete_pr_close_warnings"]
+                    self.assertEqual((warning["stage"], warning["pr"]), ("close", original["pr"]))
+                    self.assertNotIn("已关闭旧 PR", next_brief["brief"])
+                    self.assertEqual(h.issue_data(issue)["prs"]["3.1#1"]["state"], "open")
+                    h.set_pr_state(issue, "3.1#1", close_fail=False)
+                else:
+                    self.assertIn(f"已关闭旧 PR {original['pr']}", next_brief["brief"])
+                    self.assertEqual(h.issue_data(issue)["prs"]["3.1#1"]["state"], "closed")
 
                 self.assertNotIn("3.1#2", h.issue_data(issue)["prs"])
                 h.cli("sync", "--issue", issue, "--cleanup-obsolete-prs", cwd_role=ROLE_SCHED)
-                self.assertEqual(h.issue_data(issue)["prs"]["3.1#1"]["state"], "open")
+                self.assertEqual(h.issue_data(issue)["prs"]["3.1#1"]["state"], "closed")
                 current = h.ensure_pr(issue, "3.1#2", head="c" * 40)
                 h.set_pr_state(issue, "3.1#2", head_branch=next_brief["branch"])
                 h.forge.reload()
@@ -140,12 +149,11 @@ class TestDeliveryHandoff(unittest.TestCase):
                 h.drain_merge_auto_confirm(issue, "3.1", attempt=2, ensure_pr=False)
                 data = h.issue_data(issue)
                 prs = data["prs"]
-                self.assertEqual(prs["3.1#1"]["state"], "open")
+                self.assertEqual(prs["3.1#1"]["state"], "closed")
                 self.assertEqual(prs["3.1#1"]["head"], "e" * 40)
                 self.assertEqual(prs["3.1#2"]["state"], "merged")
                 self.assertEqual(data["merged_prs"]["3.1#2"]["head"], current["head"])
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_host_confirmed_stop_keeps_branch_and_pr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "trusted-stop")
@@ -160,7 +168,6 @@ class TestDeliveryHandoff(unittest.TestCase):
             self.assertEqual(next_brief["branch"], brief["branch"])
             self.assertEqual(next_brief["carried_over_pr"], pr["pr"])
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_unverified_stop_starts_fresh_fix_batch_branch_without_a_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "fix-batch-no-host")
@@ -188,9 +195,8 @@ class TestDeliveryHandoff(unittest.TestCase):
             self.assertIn(pr["pr"], second["brief"])
             self.assertIn("从需求基线创建", second["brief"])
             self.assertNotIn(pr["head"], second["brief"])
-            self.assertEqual(h.issue_data(issue)["prs"]["3.修-B1#1"]["state"], "open")
+            self.assertEqual(h.issue_data(issue)["prs"]["3.修-B1#1"]["state"], "closed")
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_receipt_accepts_checkout_in_workdir_subdirectory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "nested-checkout")
@@ -210,7 +216,6 @@ class TestDeliveryHandoff(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(self._record(h, issue, "receipt:3.1#1")["delivery_pr"], {"pr": pr["pr"], "head": head})
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_partial_receipt_resumes_with_original_delivery_after_push(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "resume-after-push")
@@ -238,7 +243,6 @@ class TestDeliveryHandoff(unittest.TestCase):
             self._reject_changed_delivery(h, issue)
             self.assertFalse(h.issue_data(issue)["prs"]["3.1#1"]["merged"])
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_manual_brief_rejects_other_unit_or_attempt_workdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "manual-brief-workdir")
@@ -255,7 +259,6 @@ class TestDeliveryHandoff(unittest.TestCase):
                     self.assertIn("工作目录单元/尝试", result.stderr)
                     self.assertEqual(h.issue_data(issue), before)
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_pr_created_after_handoff_requires_a_new_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "pr-after-handoff")
@@ -268,7 +271,6 @@ class TestDeliveryHandoff(unittest.TestCase):
             self.assertFalse(result["merged"], result)
             self.assertEqual(result["reason"], "PR 状态被改", result)
 
-    @patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"})
     def test_ambiguous_pr_blocks_completion_only(self) -> None:
         for retry_as_stuck in (True, False):
             with self.subTest(retry_as_stuck=retry_as_stuck), tempfile.TemporaryDirectory() as tmp:
