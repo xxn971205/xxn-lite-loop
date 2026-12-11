@@ -547,11 +547,19 @@ def brief_legacy_workdir(
     recorded = brief_rec.get("workdir")
     if recorded is not None:
         return recorded
+    raw_repos = brief_rec.get("repos")
+    if isinstance(raw_repos, list) and len(raw_repos) == 1 and isinstance(raw_repos[0], str) and raw_repos[0].strip():
+        only_repo = raw_repos[0].strip()
+        if only_repo != issue["repo"]:
+            root = active_loop_home() if os.environ.get("XXN_LOOP_HOME") else "~/.xxn-loop"
+            main_slug = encode_repo_path(issue["repo"])
+            unit_dir = encode_unit_dir_segment(str(brief_rec.get("stage") or ""))
+            return f"{root}/work/{main_slug}-{issue['number']}/{unit_dir}#{int(brief_rec['attempt'])}/{encode_repo_path(only_repo)}/"
     return default_workdir(
         issue,
         str(brief_rec.get("stage") or ""),
         int(brief_rec["attempt"]),
-        repos=brief_rec.get("repos"),
+        repos=raw_repos,
     )
 
 

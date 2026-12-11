@@ -185,6 +185,7 @@ class TestBriefLegacyWorkdirAndSchema(unittest.TestCase):
         self.assertIsNone(validate_record_core_schema(base_brief, strict=True))
 
         invalid_values: tuple[Any, ...] = (
+            None,
             [],
             MAIN_REPO,
             123,
@@ -206,6 +207,21 @@ class TestBriefLegacyWorkdirAndSchema(unittest.TestCase):
                     validate_record(rec)
                 self.assertIsNotNone(validate_record_core_schema(rec, strict=False))
                 self.assertIsNotNone(validate_record_core_schema(rec, strict=True))
+
+    def test_brief_legacy_workdir_singleton_sub_repo_only_authorizes_participating_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "loop-home"
+            home.mkdir(parents=True)
+            issue = {"repo": MAIN_REPO, "number": 1}
+            brief = {"kind": "brief", "key": "brief:1#1", "stage": "1", "attempt": 1, "repos": [SUB_REPO]}
+            sub_dir = home / "work" / f"{encode_repo_path(MAIN_REPO)}-1" / "1#1" / encode_repo_path(SUB_REPO)
+            main_dir = home / "work" / f"{encode_repo_path(MAIN_REPO)}-1" / "1#1" / encode_repo_path(MAIN_REPO)
+            sub_dir.mkdir(parents=True)
+            main_dir.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                expected = brief_legacy_workdir(issue, brief)
+                self.assertTrue(is_cwd_within_brief_workdir(str(sub_dir), expected))
+                self.assertFalse(is_cwd_within_brief_workdir(str(main_dir), expected))
 
     def test_brief_legacy_workdir_is_cwd_within_matrix_single_and_cross_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
