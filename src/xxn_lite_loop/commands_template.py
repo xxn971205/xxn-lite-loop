@@ -31,7 +31,7 @@ from .messages import (
     validate_receipt_markdown,
     validate_ruling_markdown,
 )
-from .paths import parse_loop_workdir
+from .session_context import format_worktree_refusal, resolve_session_context
 
 __all__ = [
     "cmd_design_check",
@@ -48,14 +48,16 @@ def _split_csv(raw: str | None) -> list[str]:
 
 
 def _forbid_follow_role_file_write(subcmd: str, write_paths: Sequence[str | None]) -> None:
-    """Defense-in-depth (Blocker 1): reject local file writes from 跟进 role workdir."""
+    """Defense-in-depth (Blocker 1): reject local file writes from 跟进 role workdir or corrupt claim markers."""
     if not any(bool(p) for p in write_paths):
         return
     try:
-        ctx = parse_loop_workdir(os.getcwd())
+        ctx = resolve_session_context(cwd=os.getcwd(), require_cwd_in_session_root=False)
     except ValueError:
-        ctx = None
-    if ctx is not None and ctx.role == "跟进":
+        return
+    if ctx.kind == "corrupt_claim_marker":
+        raise ValidationError(format_worktree_refusal(ctx, action_label=f"loop {subcmd} 写本地文件"))
+    if ctx.role == "跟进":
         raise ValidationError(f"跟进会话禁止通过 loop {subcmd} 写本地文件（I5）")
 
 

@@ -23,13 +23,11 @@ from .design_validate import ValidationError
 from .file_locks import atomic_write_text
 from .paths import (
     WorkdirContext,
-    _is_valid_abs_session_root_syntax,
     active_loop_home,
-    classify_loop_workdir,
     is_cwd_within_brief_workdir,
-    is_path_within_session_root,
     is_windows_style_path,
 )
+from .session_context import resolve_follow_session
 from .yaml_frontmatter import parse_yaml_document
 
 __all__ = [
@@ -128,30 +126,10 @@ def resolve_follow_interval_minutes(folded: Any) -> tuple[int, str]:
     return DEFAULT_FOLLOW_INTERVAL_MINUTES, "default"
 
 
-def _resolve_caller_context(*, cwd: str | None = None, env: Mapping[str, str] | None = None) -> tuple[str, WorkdirContext | None, str]:
-    env_map = os.environ if env is None else env
-    eff_cwd = os.getcwd() if cwd is None else cwd
-    if "XXN_LOOP_SESSION_ROOT" in env_map:
-        if env_map.get("XXN_LOOP_HOME") == "":
-            return "invalid", None, "已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串（I5）"
-        raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
-        if not _is_valid_abs_session_root_syntax(raw_sr):
-            return "invalid", None, f"XXN_LOOP_SESSION_ROOT 语法非法：{raw_sr!r}（I5）"
-        sr_cls = classify_loop_workdir(raw_sr)
-        if sr_cls.state != "outside_loop_home":
-            if sr_cls.state != "valid_role" or sr_cls.context is None:
-                return "invalid", None, "XXN_LOOP_SESSION_ROOT 位于 Loop 根目录内但非合法角色目录（I5）"
-            cwd_cls = classify_loop_workdir(eff_cwd)
-            if cwd_cls.state != "valid_role" or cwd_cls.context is None:
-                return "invalid", None, "当前工作目录不在会话启动根对应的合法角色目录内（I5）"
-            ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
-            return ("valid_role", cwd_cls.context, "") if ok_sub else ("invalid", None, err_msg)
-    cls = classify_loop_workdir(eff_cwd)
-    if cls.state == "outside_loop_home":
-        return "outside_loop_home", None, ""
-    if cls.state == "valid_role" and cls.context is not None:
-        return "valid_role", cls.context, ""
-    return "invalid", None, "当前目录位于 Loop 根目录内但非合法角色目录（I5）"
+def _resolve_caller_context(
+    *, cwd: str | None = None, env: Mapping[str, str] | None = None, action_label: str = "loop follow"
+) -> tuple[str, WorkdirContext | None, str]:
+    return resolve_follow_session(cwd=cwd, env=env, action_label=action_label)
 
 
 def _check_follow_writer_permission(
@@ -162,9 +140,9 @@ def _check_follow_writer_permission(
     action_label: str = "loop follow send",
 ) -> tuple[bool, str]:
     eff_cwd = os.getcwd() if cwd is None else cwd
-    state, ctx, err = _resolve_caller_context(cwd=eff_cwd)
+    state, ctx, err = _resolve_caller_context(cwd=eff_cwd, action_label=action_label)
     if state == "invalid":
-        return False, f"{err}，禁止执行 {action_label}"
+        return False, err if action_label in err else f"{err}，禁止执行 {action_label}"
     if state == "outside_loop_home":
         return True, ""
     assert ctx is not None

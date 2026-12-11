@@ -19,8 +19,8 @@ from .forge_factory import MultiRepoForge, _scope_env_for_host, parse_git_remote
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import _normalize_github_cli_host
-from .paths import require_partner_or_outside_permission
 from .retro_domains import forge_private_hosts
+from .session_context import require_partner_or_outside_session
 from .retro_redact import (
     RedactConfig,
     RedactionBlockedError,
@@ -61,7 +61,7 @@ def check_retro_apply_permission(
     """Enforce double-layer `XXN_LOOP_SESSION_ROOT` + `cwd` lock for `loop retro apply`.
     Returns effective caller role (`"搭档"` or `"outside_loop_home"`).
     """
-    return require_partner_or_outside_permission(
+    return require_partner_or_outside_session(
         action_label="loop retro apply", cwd=cwd, env=env, error_cls=ValidationError
     )
 

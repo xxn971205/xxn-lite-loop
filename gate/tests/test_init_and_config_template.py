@@ -303,7 +303,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     for dry_run in (True, False):
                         rc, report = run_init(
                             repo_dir=repo, config_path=config, config_explicit=True,
-                            dry_run=dry_run, confirm=not dry_run, interactive=False,
+                            dry_run=dry_run, confirm=not dry_run, interactive=False, cwd=repo,
                         )
                         self.assertEqual(rc, 0, report)
                         if dry_run:
@@ -355,7 +355,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     before = build_cli_runtime(args, env=env, cwd=repo).forge
                     rc, payload = run_init(
                         repo_dir=repo, config_path=config, config_explicit=True,
-                        owner_override="bob", confirm=True, interactive=False,
+                        owner_override="bob", confirm=True, interactive=False, cwd=repo,
                     )
                     self.assertEqual(rc, 0, payload)
                     after = build_cli_runtime(args, env=env, cwd=repo).forge
@@ -381,7 +381,7 @@ class TestLoopInitWizard(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(root / "loop-home")}):
                 rc, report = run_init(
                     repo_dir=root, config_path=config, config_explicit=True,
-                    owner_override="bob", confirm=True, interactive=False,
+                    owner_override="bob", confirm=True, interactive=False, cwd=root,
                 )
             self.assertEqual(rc, 0, report)
             saved = json.loads(config.read_text(encoding="utf-8"))
@@ -428,7 +428,7 @@ class TestLoopInitWizard(unittest.TestCase):
             ):
                 run_init(
                     repo_dir=root, repo_override="team/app", confirm=True, interactive=False,
-                    config_path=config, config_explicit=True,
+                    config_path=config, config_explicit=True, cwd=root,
                 )
             self.assertEqual(config.read_text(encoding="utf-8"), competing_config)
             self.assertFalse(loop_home.exists())
@@ -619,6 +619,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     repo_dir=repo_dir,
                     interactive=True,
                     input_fn=lambda _p: next(answers_ok),
+                    cwd=repo_dir,
                 )
                 self.assertEqual(rc_ok, 0, payload_ok)
                 self.assertTrue(payload_ok["confirmed"])
@@ -801,13 +802,14 @@ class TestLoopInitWizard(unittest.TestCase):
                             verify_cmd="",
                             confirm=True,
                             interactive=False,
+                            cwd=repo_b,
                         )
                         self.assertEqual(rc_b, 0, payload_b)
                         return ""
                     return "y"
 
                 with mock.patch("xxn_lite_loop.doctor._default_tool_probe", return_value=True):
-                    rc_a, payload_a = run_init(repo_dir=repo_a, interactive=True, input_fn=_interleaved_input)
+                    rc_a, payload_a = run_init(repo_dir=repo_a, interactive=True, input_fn=_interleaved_input, cwd=repo_a)
                 self.assertEqual(rc_a, 0, payload_a)
                 cfg = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
                 self.assertEqual(cfg["repos"], ["team/b", "team/a"])
@@ -835,6 +837,7 @@ class TestLoopInitWizard(unittest.TestCase):
                         verify_cmd="pytest",
                         confirm=True,
                         interactive=False,
+                        cwd=repo_dir,
                     )
                 self.assertEqual(rc, 4)
                 self.assertEqual(payload["exit_code"], 4)
@@ -892,6 +895,7 @@ class TestLoopInitWizard(unittest.TestCase):
                         verify_cmd="",
                         confirm=True,
                         interactive=False,
+                        cwd=repo,
                     )
                 self.assertEqual(rc_lock, 3)
                 self.assertEqual(p_lock["exit_code"], 3)
@@ -935,6 +939,7 @@ class TestLoopInitWizard(unittest.TestCase):
                         verify_cmd="",
                         confirm=True,
                         interactive=False,
+                        cwd=repo_gl_same,
                     )
                 self.assertIn("拒绝跨平台/跨主机覆盖", str(ctx_col.exception))
 
@@ -947,6 +952,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     verify_cmd="",
                     confirm=True,
                     interactive=False,
+                    cwd=repo_gl_other,
                 )
                 self.assertEqual(rc_other, 0)
                 cfg_other = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -979,6 +985,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     config_path=cfg_http_top,
                     config_explicit=True,
                     interactive=False,
+                    cwd=repo_https,
                 )
                 self.assertEqual(rc_https, 0)
                 cfg_https = json.loads(cfg_http_top.read_text(encoding="utf-8"))
@@ -1142,7 +1149,7 @@ class TestLoopInitWizard(unittest.TestCase):
             os.environ["XXN_LOOP_HOME"] = str(loop_home)
             try:
                 with self.assertRaisesRegex(ValidationError, "allow_no_ci"):
-                    run_init(repo_dir=repo_a, interactive=True, input_fn=_capture_prompt)
+                    run_init(repo_dir=repo_a, interactive=True, input_fn=_capture_prompt, cwd=repo_a)
             finally:
                 if prev_home is None:
                     os.environ.pop("XXN_LOOP_HOME", None)
@@ -1330,6 +1337,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     dry_run=bool(parsed.dry_run),
                     interactive=True,
                     input_fn=_forbid_prompt,
+                    cwd=repo_a,
                 )
             self.assertEqual(prompt_calls, [])
             self.assertEqual(rc_tty, 0, p_tty)
@@ -1367,6 +1375,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     confirm=bool(ev_parsed.confirm),
                     interactive=True,
                     input_fn=_forbid_prompt,
+                    cwd=repo_empty_v,
                 )
             self.assertEqual(prompt_calls, [])
             self.assertEqual(rc_ev, 0, p_ev)
