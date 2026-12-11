@@ -418,12 +418,6 @@ def scenario_v3_status_2_zero_config_quota_blockers_and_isolation(h: Harness) ->
     assert not empty_home.exists(), "status --json must not create empty XXN_LOOP_HOME!"
     assert {it["issue"] for it in st_all["issues"]} == {iss_a, iss_b, iss_c, iss_d, iss_e}
     assert st_all["summary"]["blocked_issues"] == 3
-    cold_by_ref = {it["issue"]: it for it in st_all["issues"]}
-    for cold_ref in (iss_a, iss_b):
-        assert cold_by_ref[cold_ref]["pending_actions"] == [], cold_by_ref[cold_ref]["pending_actions"]
-        assert len(cold_by_ref[cold_ref]["waiting"]) == 1, cold_by_ref[cold_ref]["waiting"]
-        w_cold = cold_by_ref[cold_ref]["waiting"][0]
-        assert w_cold["on"] == "搭档" and w_cold["ref"] == f"{cold_ref}:intake" and "待接管" in (w_cold["why"] or ""), w_cold
 
     # Verify isolation on explicit --issue
     st_other = _status_json_verified(h, issue=other_iss, cross_check_next=False, env_extra=env_zero)
@@ -434,10 +428,8 @@ def scenario_v3_status_2_zero_config_quota_blockers_and_isolation(h: Harness) ->
     # Verify --include-ended surfaces iss_f cleanly without creating empty_home
     st_inc = _status_json_verified(h, include_ended=True, cross_check_next=False, env_extra=env_zero)
     assert not empty_home.exists()
-    inc_by_ref = {it["issue"]: it for it in st_inc["issues"]}
-    assert inc_by_ref[iss_f]["lifecycle"] == "已结束"
-    assert inc_by_ref[iss_f]["pending_actions"] == []
-    assert inc_by_ref[iss_f]["waiting"] == []
+    inc_refs = {it["issue"]: it["lifecycle"] for it in st_inc["issues"]}
+    assert inc_refs[iss_f] == "已结束"
     assert st_inc["summary"]["by_lifecycle"]["已结束"] == 1
 
 

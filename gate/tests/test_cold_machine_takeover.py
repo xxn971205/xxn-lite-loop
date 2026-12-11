@@ -1496,6 +1496,38 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertNotIn("write-log.jsonl", err4)
         self.assertNotIn("编辑历史", err4)
 
+    def test_cold_empty_home_status_json_waiting_and_ended_without_creating_home(self) -> None:
+        ref_run, _, _ = self._create_running_issue("ColdStatusRunning")
+        iss_end = self.h.forge.create_issue(REPO, "ColdStatusEnded", "body", OWNER, ["loop", "loop:已结束"])
+        ref_end = iss_end["ref"]
+        self.h.seed_comment(ref_end, _intake_rec(), home=self.h.old_home)
+        self.h.seed_comment(
+            ref_end,
+            {"v": 1, "kind": "close", "key": "close:1", "by": "搭档", "stage": "", "refs": [], "at": TS, "result": "放弃", "reason": "done", "at_stage": ""},
+            home=self.h.old_home,
+        )
+        self.h.forge.update_issue(ref_end, state="closed")
+
+        empty_home = self.h.root / "never-created-empty-home"
+        self.assertFalse(empty_home.exists())
+        rc, out, err, _ = self.h.run_cli(
+            ["status", "--json", "--include-ended"],
+            home=empty_home,
+            cwd=self.h.root,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(empty_home.exists(), "status --json must not create empty XXN_LOOP_HOME")
+        by_ref = {it["issue"]: it for it in json.loads(out)["issues"]}
+        self.assertEqual(by_ref[ref_run]["pending_actions"], [])
+        self.assertEqual(len(by_ref[ref_run]["waiting"]), 1)
+        w_cold = by_ref[ref_run]["waiting"][0]
+        self.assertEqual(w_cold["on"], "搭档")
+        self.assertEqual(w_cold["ref"], f"{ref_run}:intake")
+        self.assertIn("待接管", w_cold["why"])
+        self.assertEqual(by_ref[ref_end]["lifecycle"], "已结束")
+        self.assertEqual(by_ref[ref_end]["pending_actions"], [])
+        self.assertEqual(by_ref[ref_end]["waiting"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
