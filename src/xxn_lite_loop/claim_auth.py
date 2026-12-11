@@ -62,6 +62,7 @@ def resolve_unit_caller_context(
     *,
     claim_arg: str | None = None,
     env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
     action_label: str = "写命令",
 ) -> tuple[SessionContext, str | None]:
     """Resolve caller SessionContext and effective local claim ID (without loosening outside/main-checkout)."""
@@ -69,6 +70,7 @@ def resolve_unit_caller_context(
         ctx = resolve_session_context(
             cwd=cwd,
             env=env,
+            config=config,
             require_cwd_in_session_root=False,
             require_session_root_in_loop=False,
         )
@@ -111,7 +113,7 @@ def resolve_unit_caller_context(
             return ctx, (f"{arg_issue}:{arg_local}" if arg_issue else arg_local)
         return ctx, None
 
-    # unclaimed_outside
+    # unclaimed_outside / registered_main_checkout
     if claim_arg is not None:
         arg_issue, arg_local = normalize_claim_arg(claim_arg)
         assert arg_local is not None

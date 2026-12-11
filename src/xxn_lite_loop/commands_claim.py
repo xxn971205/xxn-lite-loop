@@ -42,7 +42,7 @@ from .forge_remote import parse_git_remote_url
 from .paths import is_merge_unit, unit_to_session_role
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
 from .schema import render_record_comment, validate_record
-from .session_context import classify_path_context, resolve_session_context
+from .session_context import classify_path_context, resolve_management_caller_ctx, resolve_session_context
 from .write_log import WriteLogStore, canonicalize_issue_ref, load_write_log_entries
 from .write_ops import (
     _append_write_log,
@@ -338,8 +338,22 @@ def _handle_release(
     wl_store: WriteLogStore,
     as_json: bool,
 ) -> int:
-    if ctx.role in {"调度", "巡检"}:
-        raise ValidationError(f"{ctx.role}目录禁止执行 loop claim --release（I5）")
+    if ctx.kind in {"unclaimed_outside", "registered_main_checkout"}:
+        mgmt_wctx, _ = resolve_management_caller_ctx(
+            cwd,
+            config=config,
+            command="claim",
+            release=True,
+            action_label="loop claim --release",
+            error_cls=ValidationError,
+        )
+        if mgmt_wctx.role != "搭档":
+            raise ValidationError(f"{mgmt_wctx.role}目录禁止执行 loop claim --release（I5）")
+    elif ctx.kind == "legacy_role":
+        if ctx.role != "搭档":
+            raise ValidationError(f"{ctx.role}目录禁止执行 loop claim --release（I5）")
+    elif ctx.kind != "claimed_worktree":
+        raise ValidationError(f"当前目录状态（{ctx.kind}）禁止执行 loop claim --release，仅搭档、已登记主检出或已停止的对应 worktree 允许（I5）")
 
     issue_ref, local_brief, local_claim = _resolve_issue_and_brief_key_from_args(args, insp)
     if not local_brief:

@@ -47,6 +47,7 @@ from .write_log import (
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
+    _require_management_ctx,
     _require_workdir_ctx,
     _resolve_fallback_dir,
     _resolve_write_log,
@@ -272,6 +273,7 @@ def _run_step2_record_finding(
             f"巡检复核确认 {folded.ref}:{target} 存在「{finding}」：{json.dumps(evidence_obj, ensure_ascii=False)}",
             cwd=cwd,
             write_log=wl_store,
+            management_command=("patrol", None),
         )
         out_rec: dict[str, Any] = {
             "status": res["status"],
@@ -310,7 +312,7 @@ def cmd_patrol(
     """5.4 H6, 5.5, D1=A, B4: loop patrol [--issue <仓#号>] [--ignore-grace] [--dry-run] [--record-finding ...] (只有巡检能跑)."""
     owner = config["owner"]
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="patrol", action_label="loop patrol")
     if ctx.role != "巡检":
         raise ValidationError(f"loop patrol 只能由巡检执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -388,7 +390,15 @@ def cmd_patrol(
     def _record_patrol(target_ref: str, fields: dict[str, Any], body_msg: str) -> dict[str, Any]:
         try:
             res = record_entry(
-                forge, config, target_ref, "patrol", fields, body_msg, cwd=cwd, write_log=wl_store
+                forge,
+                config,
+                target_ref,
+                "patrol",
+                fields,
+                body_msg,
+                cwd=cwd,
+                write_log=wl_store,
+                management_command=("patrol", None),
             )
         except CommitStageError:
             raise

@@ -654,6 +654,7 @@ def cmd_follow_fetch_media(
     can_access, deny_reason = _check_follow_writer_permission(
         canonical_ref=canonical_ref,
         folded=folded,
+        config=config,
         action_label="loop follow fetch-media",
         claim_id=claim_arg,
         write_log=write_log,

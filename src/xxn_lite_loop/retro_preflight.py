@@ -37,7 +37,7 @@ from .retro_report import ALLOWED_PERSONAL_TARGET_FILES
 from .schema import ValidationError, parse_markdown_frontmatter, validate_record
 from .store import FakeForge
 from .write_log import WriteLogStore, resolve_write_log_store
-from .write_ops import _require_workdir_ctx
+from .write_ops import _require_management_ctx, _require_workdir_ctx
 
 PROTECTED_BRANCH_NAMES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
 PROTECTED_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "hotfix/")
@@ -56,13 +56,16 @@ def _canonical_sha256(payload: Any) -> str:
 
 
 def check_retro_apply_permission(
-    *, cwd: str | None = None, env: Mapping[str, str] | None = None
+    *,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> str:
     """Enforce double-layer `XXN_LOOP_SESSION_ROOT` + `cwd` lock for `loop retro apply`.
-    Returns effective caller role (`"搭档"` or `"outside_loop_home"`).
+    Returns effective caller context (`"搭档"`, `"registered_main_checkout"`, or `"outside_loop_home"`).
     """
     return require_partner_or_outside_session(
-        action_label="loop retro apply", cwd=cwd, env=env, error_cls=ValidationError
+        action_label="loop retro apply", cwd=cwd, env=env, config=config, error_cls=ValidationError
     )
 
 
@@ -388,9 +391,9 @@ def _preflight_engineering_item(
         }
 
     if mode == "new_loop_demand":
-        if caller_role != "搭档":
+        if caller_role not in {"搭档", "registered_main_checkout"}:
             raise ValidationError(
-                f"工程 new_loop_demand 项 {iid!r} 需写 intake，强制要求在搭档角色目录下执行，当前角色为 {caller_role!r}（I5）"
+                f"工程 new_loop_demand 项 {iid!r} 需写 intake，强制要求在搭档角色目录或已登记主检出下执行，当前角色为 {caller_role!r}（I5）"
             )
         title = str(item.get("title") or "").strip()
         body = str(item.get("body") or "").strip()
@@ -409,10 +412,15 @@ def _preflight_engineering_item(
             )
         _validate_new_loop_demand_intake(body, repo, main_owner)
         with _new_loop_demand_workdir(cwd, env):
-            cwd_ctx = _require_workdir_ctx(os.getcwd())
+            cwd_ctx, _ = _require_management_ctx(
+                os.getcwd(),
+                config=config,
+                command="new",
+                action_label=f"loop retro apply ({iid})",
+            )
             if cwd_ctx.role != "搭档":
                 raise ValidationError(
-                    f"工程 new_loop_demand 项 {iid!r} 要求当前工作目录位于搭档角色目录内（I5），收到：{cwd_ctx.role!r}"
+                    f"工程 new_loop_demand 项 {iid!r} 要求当前工作目录位于搭档角色目录或已登记主检出内（I5），收到：{cwd_ctx.role!r}"
                 )
             resolve_write_log_store(write_log, forge=forge).verify_writable()
         return {"repo": repo, "title": title, "body": body, "effective_config": {**config, "owner": main_owner}}

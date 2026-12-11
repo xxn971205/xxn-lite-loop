@@ -34,6 +34,7 @@ __all__ = [
     "claims_dir",
     "compute_claim_high_water_seq",
     "find_claim_indices_for_brief",
+    "find_local_light_claims_for_issue_and_dir",
     "format_eperm_guidance",
     "is_claim_logged_in_entries",
     "is_permission_oserror",
@@ -355,6 +356,68 @@ def find_claim_indices_for_brief(
             found.append((p, data))
     found.sort(key=lambda item: int(item[1].get("seq") or 0))
     return found
+
+
+def find_local_light_claims_for_issue_and_dir(
+    issue_ref: str,
+    cwd: str | Path,
+    *,
+    checkout_root: str | Path | None = None,
+    fallback_dir: Path | None = None,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+) -> list[dict[str, Any]]:
+    """D2.2: Return unreleased non-follow `mode='light'` claim index records for `issue_ref` in `cwd` (or `checkout_root`)."""
+    cdir = claims_dir(fallback_dir=fallback_dir, write_log=write_log, forge=forge)
+    if not cdir.is_dir():
+        return []
+    canon_issue = canonicalize_issue_ref(issue_ref).lower()
+
+    def _canon_dir(raw: str | Path) -> str:
+        try:
+            resolved = os.path.realpath(str(raw))
+        except OSError:
+            resolved = os.path.abspath(str(raw))
+        return os.path.normcase(resolved)
+
+    def _is_within(path_str: str, root_str: str) -> bool:
+        if path_str == root_str:
+            return True
+        sep = os.sep
+        prefix = root_str if root_str.endswith(sep) else root_str + sep
+        return path_str.startswith(prefix)
+
+    target_cwd = _canon_dir(cwd)
+    target_root = _canon_dir(checkout_root) if checkout_root else None
+
+    matches: list[dict[str, Any]] = []
+    for p in sorted(cdir.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("released_at"):
+            continue
+        if data.get("mode") != "light":
+            continue
+        if str(data.get("unit_id") or "") == "跟进" or str(data.get("role") or "") == "跟进":
+            continue
+        raw_iss = str(data.get("issue_ref") or "")
+        if not raw_iss or canonicalize_issue_ref(raw_iss).lower() != canon_issue:
+            continue
+        raw_cwd = data.get("cwd")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            continue
+        claim_cwd = _canon_dir(raw_cwd)
+        same_dir = claim_cwd == target_cwd or (
+            target_root is not None and _is_within(claim_cwd, target_root) and _is_within(target_cwd, target_root)
+        )
+        if same_dir:
+            matches.append(data)
+    matches.sort(key=lambda item: int(item.get("seq") or 0))
+    return matches
 
 
 def release_claim_local(

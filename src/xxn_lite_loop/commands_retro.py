@@ -293,6 +293,35 @@ def cmd_retro_validate(args: argparse.Namespace) -> int:
     return 0 if res.ok else 1
 
 
+def _load_optional_explicit_config(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Load explicit CLI/env/Loop-home config offline (without building a Forge) for `retro redact --out` checks."""
+    config_explicit = bool(getattr(args, "_config_explicit", False) or (os.environ.get("LOOP_CONFIG") or "").strip())
+    cand: Path | None = None
+    if config_explicit:
+        raw_cfg = getattr(args, "config", None) or os.environ.get("LOOP_CONFIG")
+        if raw_cfg:
+            cand = Path(str(raw_cfg))
+    else:
+        try:
+            home_cfg = Path(active_loop_home()) / ".loop-config.json"
+        except ValueError:
+            home_cfg = None
+        if home_cfg is not None and home_cfg.is_file():
+            cand = home_cfg
+    if cand is None or not cand.is_file():
+        return None
+    loaded = load_config(cand)
+    if not isinstance(loaded, dict):
+        return None
+    cfg = dict(loaded)
+    repos_cfg = cfg.get("repos_config")
+    if cfg.get("repos") or (isinstance(repos_cfg, dict) and repos_cfg):
+        cfg.setdefault("_repos_source", "explicit")
+    else:
+        cfg.setdefault("_repos_source", "empty")
+    return cfg
+
+
 def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[argparse.Namespace], Any]) -> int:
     check_only = bool(getattr(args, "check", False))
     raw_out = getattr(args, "out", None)
@@ -300,9 +329,10 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
     if check_only and raw_out is not None:
         raise ValidationError("--check 只读复检模式不允许同时指定 --out，请分开执行")
 
+    pre_config = _load_optional_explicit_config(args)
     out_target: Path | None = None
     if raw_out is not None:
-        out_target = validate_redact_out_path(raw_out)
+        out_target = validate_redact_out_path(raw_out, config=pre_config)
 
     raw_text = _read_text_file(args.file, label="待脱敏")
     raw_issues = _clean_issue_args(getattr(args, "issue", None))
@@ -315,7 +345,7 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
     claim_sess_ctx: Any = None
     if claim_arg is not None:
         claim_sess_ctx, claim_local_id = resolve_unit_caller_context(
-            str(cwd), claim_arg=claim_arg, action_label="loop retro redact"
+            str(cwd), claim_arg=claim_arg, config=pre_config, action_label="loop retro redact"
         )
         if claim_sess_ctx.kind == "claimed_worktree":
             raise ValidationError("已认领的 worktree 禁止执行 loop retro redact --out/--claim（复盘须走 light 认领，I5）")
@@ -339,6 +369,8 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
     if raw_issues:
         rt = runtime_builder(args)
         forge, config, write_log = rt.forge, rt.config, rt.write_log
+        if raw_out is not None:
+            out_target = validate_redact_out_path(raw_out, config=config)
         extra_hosts = forge_private_hosts(forge)
         owner = str(config["owner"])
         folded_by_ref: dict[str, Any] = {}
@@ -360,7 +392,7 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
                 attempt=ck[1],
                 claim_id=claim_local_id,
                 ctx=claim_sess_ctx,
-                require_mode="light" if claim_sess_ctx.kind == "unclaimed_outside" else None,
+                require_mode="light" if claim_sess_ctx.kind in {"unclaimed_outside", "registered_main_checkout"} else None,
                 write_log=write_log,
                 forge=forge,
             )
