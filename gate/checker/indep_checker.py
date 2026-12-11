@@ -9,6 +9,7 @@ import re
 import shlex
 import sys
 from collections import Counter
+from collections.abc import Collection, Mapping
 from pathlib import Path, PurePosixPath
 
 __all__ = ["CheckerViolation", "check_after_next", "check_after_write"]
@@ -21,6 +22,8 @@ class CheckerViolation(Exception):
 _FQ = re.compile(r"^[^\s:#]+#\d+:.+$", re.S)
 _BLOCK = re.compile(r"<!--\s*loop:v1\s*(.*?)-->", re.S)
 _UNIT_ATTEMPT = re.compile(r"^(.*)#(\d+)$")
+_CLAIM_KEY = re.compile(r"claim:(.+)#([1-9][0-9]*):([1-9][0-9]*)")
+_SUPPORTED_FEATURES = frozenset({"claim", "no_workdir", "wakeup"})
 _MAIN = {"阶段", "修复", "裁决", "复盘"}
 _UNIT_ROLES = _MAIN | {"跟进"}
 _UNIT_WRITES = {"receipt", "ruling", "review", "problem", "ask", "design", "follow"}
@@ -33,9 +36,18 @@ _WRITERS = {
  "patrol":{"巡检"}, "bell":{"调度"}, "merge":{"调度"},
  "stopped":{"调度"}, "void":{"搭档"},
  "close":{"搭档","调度"}, "ledger":{"脚本"}}
+_WRITERS_WITH_CLAIM = {**_WRITERS, "claim": _UNIT_ROLES}
 
 def _fail(code, step, detail):
     raise CheckerViolation(code, step, detail)
+
+def _normalize_features(features):
+    if features is None:
+        return frozenset()
+    if (not isinstance(features, Collection) or isinstance(features, (str, bytes, bytearray, Mapping)) or
+            any(not isinstance(name, str) or name not in _SUPPORTED_FEATURES for name in features)):
+        raise ValueError(f"invalid checker features: {features!r}")
+    return frozenset(features)
 
 def _local(value, issue):
     if isinstance(value, str) and value.startswith(issue+":"):
@@ -149,7 +161,10 @@ def _has_host_sessions(store):
 
 class _Issue:
     def __init__(self, issue_ref, issue, owner, _history_cache=None, exclude_comment_ids=None,
-                 inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False):
+                 inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False,
+                 features=()):
+        self.features = _normalize_features(features)
+        self.writers = _WRITERS_WITH_CLAIM if "claim" in self.features else _WRITERS
         self.ref,self.issue,self.owner=issue_ref,issue,owner
         self._history_cache={} if _history_cache is None else _history_cache
         self._write_log_entries=None if write_log_entries is None else list(write_log_entries)
@@ -174,7 +189,9 @@ class _Issue:
             m=_BLOCK.search(body)
             try:
                 rec=json.loads(m.group(1)) if m else None
-                if not isinstance(rec,dict) or rec.get("v")!=1: raise ValueError()
+                if not isinstance(rec,dict) or (rec.get("v")!=1 and
+                        not ("claim" in self.features and rec.get("kind")=="claim")):
+                    raise ValueError()
             except (ValueError,TypeError):
                 malformed.append(int(comment.get("id",0))); continue
             rec=dict(rec); rec["_id"]=int(comment.get("id",0)); raw.append(rec)
@@ -200,7 +217,11 @@ class _Issue:
             if str(rec["_id"]) in voids: continue
             key,kind,role=rec.get("key"),rec.get("kind"),rec.get("by")
             if kind=="ledger": continue
-            invalid=(not isinstance(key,str) or not key or role not in _WRITERS.get(kind,set()) or
+            if kind=="claim" and "claim" in self.features:
+                if isinstance(key,str):
+                    self.observed.setdefault(key,[]).append(rec)
+                continue
+            invalid=(not isinstance(key,str) or not key or role not in self.writers.get(kind,set()) or
                      (kind=="design" and role=="阶段" and str(rec.get("stage")) not in {"1","2"}) or
                      (kind=="problem" and role=="阶段" and str(rec.get("stage"))!="4") or
                      (kind=="problem" and role=="搭档" and
@@ -264,6 +285,8 @@ class _Issue:
                     self.corrupt.append(rec["_id"]); bad_refs.add(rec["_id"])
         self.records=[r for r in self.records if r["_id"] not in bad_refs]
         self.by_key={r["key"]:r for r in self.records}
+        if "claim" in self.features:
+            _fold_claims(self, voids)
         self.has_intake=bool(self.records_of("intake"))
         self.briefs=[r for r in self.records if r["kind"]=="brief"]
         self.sessions=[_Session(self,r) for r in self.briefs]
@@ -327,7 +350,7 @@ class _Issue:
                     issue["merged_prs"][key]=info
             self._history_cache[cache_key]=_Issue(
                 self.ref,issue,self.owner,self._history_cache,write_log_entries=self._write_log_entries,
-                allow_unlogged_duplicates=self._allow_unlogged_duplicates,
+                allow_unlogged_duplicates=self._allow_unlogged_duplicates,features=self.features,
             )
         return self._history_cache[cache_key]
 
@@ -507,7 +530,7 @@ def _nodes(unit):
 def _confirm_node(state,node,unit,attempt,evidence,until=None):
     plan=state.effective_plan(evidence["_id"])
     default="关" if node=="合并进基线" else "开"
-    setting=(plan.get("confirm",{}) if plan else {}).get(node,default)
+    setting=((plan or {}).get("confirm") or {}).get(node,default)
     allowed={"偏好"} if setting=="关" and node!="合并主分支" else {"用户","模拟用户"}
     for c in reversed(state.records_of("confirm",until)):
         if c["_id"]<evidence["_id"]: continue
@@ -1843,13 +1866,15 @@ def _check_capacity(states,out,config,step,issue_filter=None):
             _fail("I1",step,f"开会话动作将超过 {key}={limit}")
 
 def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None,
-                     write_log_entries=None,incomplete_repos=None):
+                     write_log_entries=None,incomplete_repos=None,features=()):
+    features=_normalize_features(features)
     cfg=_load_config(store,config)
     entries=_read_write_log(home,step) if write_log_entries is None else write_log_entries
     all_states={}
     for ref,issue in _issues(store,owner):
         inflight_cids=_write_log_inflight_cids(ref,issue,owner,entries or ())
-        st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries,allow_unlogged_duplicates=True)
+        st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries,
+                  allow_unlogged_duplicates=True,features=features)
         all_states[ref]=st
     wanted={ref for ref,_ in _issues(store,owner,issue_filter)}
     states={ref:state for ref,state in all_states.items() if ref in wanted}
@@ -1862,7 +1887,7 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
                                       if w.get("issue") in active or w.get("issue") not in states])
     for state in states.values():
         for brief in state.briefs:
-            if "workdir" in brief:
+            if _has_workdir(brief,features):
                 unit,attempt=_unit_attempt(brief)
                 _check_workdirs(home,brief["workdir"],state.ref,unit,attempt,step)
     role_map={"阶段":"stage","修复":"fix","裁决":"ruling","跟进":"follow","复盘":"retro"}
@@ -1884,7 +1909,7 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
         if branch is not None and branch != "":
             state=states.get(_action_issue(action))
             if state: _check_branch(state,unit,branch,step)
-        if "workdir" in action:
+        if _has_workdir(action,features):
             match=_UNIT_ATTEMPT.search(str(action.get("key") or ""))
             attempt=action.get("attempt") or (int(match.group(2)) if match else None)
             _check_workdirs(home,action["workdir"],_action_issue(action),unit,attempt,step)
@@ -1948,12 +1973,12 @@ _GLOBAL_VALUE_OPTIONS = {
 # Maintain these options independently. Do not import from src/.
 _CLI_VALUE_OPTIONS = {
     "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--body-file", "--brief",
-    "--cap", "--capabilities", "--chat-id", "--comment", "--companion-out", "--design-file",
+    "--cap", "--capabilities", "--chat-id", "--claim", "--comment", "--companion-out", "--design-file",
     "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--expected-sha256", "--file", "--finalized",
-    "--format", "--group", "--idempotency-key", "--issue", "--key", "--loop-repo", "--max-chars", "--obs-id",
+    "--format", "--group", "--idempotency-key", "--issue", "--join", "--key", "--loop-repo", "--max-chars", "--obs-id",
     "--observed-at", "--origin", "--out", "--out-body", "--out-companion", "--out-dir",
-    "--plan", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
-    "--repo", "--repo-dir", "--repos", "--result", "--save-poll-cursor", "--scenario",
+    "--path", "--plan", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
+    "--repo", "--repo-dir", "--repos", "--result", "--resume-claim", "--save-poll-cursor", "--scenario",
     "--session", "--session-root", "--shell", "--skill", "--source-link", "--stage",
     "--target", "--title", "--to", "--topic", "--unit", "--workdir",
 }
@@ -2120,6 +2145,9 @@ def _workdir_candidates(workdir):
     if isinstance(workdir, list): return [(None, path) for path in workdir]
     return [(None, workdir)]
 
+def _has_workdir(record, features):
+    return "workdir" in record and ("no_workdir" not in features or record["workdir"] is not None)
+
 def _check_workdirs(home, workdir, issue, unit, attempt, step):
     candidates = _workdir_candidates(workdir)
     if not candidates: _fail("I5", step, "简报或动作的 workdir 为空")
@@ -2135,6 +2163,19 @@ def _check_workdirs(home, workdir, issue, unit, attempt, step):
             (repo is not None and not _same_path_value(repo, context["repo"], windows))):
             _fail("I5", step, f"workdir 与所属需求、单元或参与仓不符: {path!r}")
 
+def _check_unit_workdir(home, cwd, context, session, step, *, required=False):
+    workdir = session.brief.get("workdir")
+    if workdir is None and (not required or "no_workdir" in session.state.features):
+        return
+    _check_workdirs(home, workdir, session.state.ref, session.unit, session.attempt, step)
+    if context.get("claim_id") and not context["legacy"]:
+        return
+    windows = context["windows"]
+    if not any((repo is None or _same_path_value(repo, context["repo"], windows)) and
+               _relative_path(root,cwd) is not None for repo,root in _workdir_candidates(workdir)):
+        brief = "跟进简报" if required else "该简报"
+        _fail("I5",step,f"实际工作目录不在{brief}的 workdir 中")
+
 def _valid_branch(branch):
     if not isinstance(branch, str) or not branch: return False
     if (re.search(r'[\x00-\x20\x7f~^:?*\[\\]', branch) or ".." in branch or "@{" in branch or
@@ -2148,7 +2189,7 @@ def _repo_from_dir(name):
     return "/".join(parts) if len(parts) >= 2 and all(parts) else None
 
 
-def _record_state(store, owner, record, argv, *, write_log_entries=None):
+def _record_state(store, owner, record, argv, *, write_log_entries=None, features=()):
     record = _unpack_observed_record(record)
     if not isinstance(record, dict):
         return None, record
@@ -2163,7 +2204,7 @@ def _record_state(store, owner, record, argv, *, write_log_entries=None):
     for ref, issue in _issues(store, owner, issue_ref):
         if issue_ref and ref != issue_ref:
             continue
-        state = _Issue(ref, issue, owner, write_log_entries=write_log_entries)
+        state = _Issue(ref, issue, owner, write_log_entries=write_log_entries,features=features)
         existing = state.record(record.get("key"))
         observed = state.observed.get(record.get("key"), [])
         if cid is not None and observed:
@@ -2555,19 +2596,20 @@ def _terminal_receipt_log_recovery_allowed(state,session,comment,digest,log_delt
             _log_metadata_matches_comment(entry,comment,rec,session.key,state.ref) and
             sum(matches(e) for e in entries)==len(log_delta))
 
-def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None):
+def _check_write_identity(argv, result, step, rc=None):
+    prefix = f"rc={rc} 写命令" if rc is not None else "被接受的写命令"
+    for arg in argv:
+        if isinstance(arg, str) and (arg.split("=", 1)[0] in {"--cwd", "--author", "--by"}):
+            _fail("I5", step, f"{prefix}含禁止的身份或目录参数: {arg}")
+    if isinstance(result, dict) and result.get("loop_cwd_used"):
+        _fail("I5", step, f"{prefix if rc is not None else '写命令'}使用 LOOP_CWD 推断身份")
+
+def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None, features=(), context=None):
     command, rest = _extract_subcmd(argv)
     record_kind = _cli_action_and_flags(rest)[0] if command == "record" else None
     pr_action = _cli_action_and_flags(rest)[0] if command == "pr" else None
-    for arg in argv:
-        if isinstance(arg, str) and (arg.split("=", 1)[0] in {"--cwd", "--author", "--by"}):
-            _fail("I5", step, f"被接受的写命令含禁止的身份或目录参数: {arg}")
-    if isinstance(result, dict) and result.get("loop_cwd_used"):
-        _fail("I5", step, "写命令使用 LOOP_CWD 推断身份")
-    # Presence in an environment is not proof the program used it.  When it
-    # changes the resulting role, the actual-cwd/record checks below catch it;
-    # otherwise the caller needs to report loop_cwd_used in the result.
-    context = _path_context(home, cwd)
+    _check_write_identity(argv,result,step)
+    context = _path_context(home, cwd) if context is None else context
     if context is None:
         _fail("I5", step, f"实际工作目录不在合法的 Loop 角色或单元目录: {cwd}")
     role = context["role"]
@@ -2578,7 +2620,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
     if (role=="搭档" and record_kind=="confirm" and bool(argv) and
             Path(str(argv[0])).name=="loop" and len(records)>1 and
             not any(isinstance(arg,str) and (arg=="--action" or arg.startswith("--action=")) for arg in argv)):
-        batch=[_record_state(store,owner,item,argv,write_log_entries=entries)[1] for item in records]
+        batch=[_record_state(store,owner,item,argv,write_log_entries=entries,features=features)[1] for item in records]
         last=batch[-1]
         partner_rejection_batch=(last.get("kind")=="confirm" and last.get("by") in {"用户","模拟用户"} and
                                  last.get("decision")=="拒绝" and all(
@@ -2597,7 +2639,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         log_delta=result.get("log_delta") if isinstance(result,dict) else None
         for ref,issue in _issues(store,owner):
             if not _same_path_value(ref,context["issue_ref"],context["windows"]): continue
-            state=_Issue(ref,issue,owner,write_log_entries=entries)
+            state=_Issue(ref,issue,owner,write_log_entries=entries,features=features)
             for session in state.sessions:
                 if not (_same_path_value(session.unit,context["unit"],context["windows"]) and
                         session.attempt==context["attempt"]): continue
@@ -2661,13 +2703,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         if command=="pr":
             if records:
                 _fail("I5",step,"loop pr create 不得写入台账记录")
-            workdir=own_session.brief.get("workdir")
-            if workdir is not None:
-                _check_workdirs(home,workdir,own_session.state.ref,own_session.unit,own_session.attempt,step)
-                candidates=_workdir_candidates(workdir)
-                if not any((repo is None or _same_path_value(repo,context["repo"],context["windows"])) and
-                           _relative_path(root,cwd) is not None for repo,root in candidates):
-                    _fail("I5",step,"实际工作目录不在该简报的 workdir 中")
+            _check_unit_workdir(home,cwd,context,own_session,step)
         if command=="receipt" and context["unit"] not in {"1","2"} and _arg_value(argv,"--design-file") is not None:
             _fail("I5",step,"只有阶段 1、2 的回执可携带设计文件")
         if command in {"receipt","ruling"} and records:
@@ -2677,14 +2713,14 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                     sum(r.get("kind")==terminal for r in returned)!=1):
                 _fail("I5",step,"同批拆出的单元记录必须以唯一回执或裁决结尾")
     for item in records:
-        state, rec = _record_state(store, owner, item, argv, write_log_entries=entries)
+        state, rec = _record_state(store, owner, item, argv, write_log_entries=entries,features=features)
         kind, by = rec.get("kind"), rec.get("by")
         actor = by
         if kind == "confirm" and by in {"用户", "模拟用户"}:
             actor = "搭档"
         elif kind == "confirm" and by == "偏好":
             actor = "调度"
-        if actor != role or by not in _WRITERS.get(kind, set()):
+        if actor != role or by not in _WRITERS.get(kind, set()) or kind == "claim":
             _fail("I5", step, f"目录角色 {role} 不能写 {kind}（by={by}）")
         if kind=="stopped":
             stage,attempt=_unit_attempt(rec)
@@ -2714,7 +2750,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         if stage and not _valid_unit(stage): _fail("I5",step,f"非法逻辑单元 ID: {stage!r}")
         if kind=="problem" and not _valid_pid(rec.get("pid")):
             _fail("I5",step,f"非法问题编号: {rec.get('pid')!r}")
-        if kind=="brief" and "workdir" in rec:
+        if kind=="brief" and _has_workdir(rec,features):
             ref=state.ref if state else rec.get("issue") or rec.get("issue_ref")
             _check_workdirs(home,rec["workdir"],ref,stage,attempt,step)
         unit = context.get("unit")
@@ -2737,13 +2773,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                 brief_arg = _arg_value(argv, "--brief")
                 if brief_arg and not _same_ref(brief_arg, own, state.ref):
                     _fail("I5", step, "--brief 指向其他会话")
-                workdir = session.brief.get("workdir")
-                if workdir is not None:
-                    _check_workdirs(home,workdir,state.ref,stage,attempt,step)
-                    candidates=_workdir_candidates(workdir)
-                    if not any((repo is None or _same_path_value(repo,context["repo"],context["windows"])) and
-                               _relative_path(root,cwd) is not None for repo,root in candidates):
-                        _fail("I5", step, "实际工作目录不在该简报的 workdir 中")
+                _check_unit_workdir(home,cwd,context,session,step)
             context["unit"]=stage
         if kind == "design" and role == "阶段" and context.get("unit") not in {"1", "2"}:
             _fail("I5", step, "只有阶段 1、2 会话能写 design")
@@ -2799,9 +2829,9 @@ def _ask_ruling_unit(rec):
     return ""
 
 
-def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
+def _check_i3(store, owner, argv, records, step, *, write_log_entries=None, features=()):
     for item in records:
-        state, rec = _record_state(store, owner, item, argv, write_log_entries=write_log_entries)
+        state, rec = _record_state(store, owner, item, argv, write_log_entries=write_log_entries,features=features)
         if not state:
             continue
         kind = rec.get("kind")
@@ -2890,9 +2920,9 @@ def _reported_body_changed(result):
     return bool(result.get("body_changed") or result.get("body_changed_issues")) or any(
         _reported_body_changed(result.get(key)) for key in ("result","stdout"))
 
-def _check_write_transitions(store, owner, argv, records, result, step, *, write_log_entries=None):
+def _check_write_transitions(store, owner, argv, records, result, step, *, write_log_entries=None, features=()):
     for item in records:
-        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
+        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries,features=features)
         if not state: continue
         kind=rec.get("kind")
         if kind in {"receipt","ruling"}:
@@ -3311,7 +3341,7 @@ def _result_newly_merged_prs(store, result, default_ref=None):
 
 
 def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
-                        require_claimed_merged=True,require_unit_done=True):
+                        require_claimed_merged=True,require_unit_done=True, features=()):
     command, _ = _extract_subcmd(argv)
     if command!="merge" or not isinstance(result,dict): return
     payload=result
@@ -3336,7 +3366,7 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
     ua=f"{unit}#{attempt}"
     issues=_issues(store,owner,ref)
     if not issues: _fail("I2",step,"合并成功的结果找不到所属需求")
-    state=_Issue(*issues[0],owner,write_log_entries=write_log_entries)
+    state=_Issue(*issues[0],owner,write_log_entries=write_log_entries,features=features)
     session=state.session_for(unit,attempt)
     if not session:
         _fail("I2",step,f"{ref}:{ua} 合并成功的结果找不到对应会话简报")
@@ -3412,13 +3442,13 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
         if not done: _fail("I2",step,f"{ref}:{ua} 合并后未满足完成条件：{why}")
 
 
-def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
+def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None, features=()):
     command, _ = _extract_subcmd(argv)
     hosts=_host_sessions(store)
     has_trusted_host=isinstance(hosts,dict)
     for item in records:
         if item.get("kind")!="stopped": continue
-        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
+        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries,features=features)
         brief=_local(rec.get("brief"),state.ref) if state else rec.get("brief")
         target=f"{state.ref}:{brief}" if state else str(brief or rec.get("key") or "")
         if not has_trusted_host:
@@ -3498,6 +3528,340 @@ def _platform_changed(result):
         for name in ("comments","bodies","labels","prs")
     )
 
+def _check_wakeup(argv, result, config, context, step):
+    command, rest = _extract_subcmd(argv)
+    _, flags = _cli_action_and_flags(rest)
+    if (command not in {"new", "design", "reask", "ask-downgrade", "record", "void", "close", "sync", "help"} or
+            (context or {}).get("role") in _UNIT_ROLES | {"调度", "巡检"} or
+            (command in {"record", "close"} and _arg_value(rest, "--action") is not None) or
+            (command == "sync" and "--adopt-log" not in flags) or
+            (command == "help" and "--json" not in flags)):
+        return
+    payloads = [_parse_stdout_json(result)]
+    payloads.extend(result.get(field) for field in ("stdout", "result", "payload", "json"))
+    if "wakeup" in result or ("status" in result and not any(isinstance(p, dict) for p in payloads)):
+        payloads.append(result)
+    models = config.get("models") if isinstance(config, dict) else None
+    roles = {"scheduler", "patrol"}
+    fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
+    for payload in payloads:
+        if not isinstance(payload, dict):
+            continue
+        if command == "record" and "--json" not in flags and "wakeup" not in payload:
+            continue
+        wakeup = payload.get("wakeup")
+        if not isinstance(wakeup, dict) or set(wakeup) != roles:
+            _fail("I5", step, "wakeup 必须包含 scheduler 和 patrol")
+        for role, signal in wakeup.items():
+            if not isinstance(signal, dict) or set(signal) != fields:
+                _fail("I5", step, f"wakeup.{role} 字段不符合契约")
+            needed, reason, model = signal["needed"], signal["reason"], signal["model"]
+            if not isinstance(needed, bool) or not isinstance(reason, str) or (needed and not reason.strip()):
+                _fail("I5", step, f"wakeup.{role} 的 needed 或 reason 无效")
+            if model is not None and (not isinstance(model, str) or not model.strip() or
+                    model.strip() in {"default-scheduler-model", "default-patrol-model"}):
+                _fail("I5", step, f"wakeup.{role}.model 无效")
+            if isinstance(models, dict):
+                configured = models.get(role)
+                expected = (configured.strip() or None) if isinstance(configured, str) else None
+                if model != expected:
+                    _fail("I5", step, f"wakeup.{role}.model 应为 {expected!r}，实际为 {model!r}")
+            for field in ("title", "run_dir", "first_message"):
+                value = signal[field]
+                if ((value is not None and not isinstance(value, str)) or
+                        (needed and (value is None or not value.strip()))):
+                    _fail("I5", step, f"wakeup.{role}.{field} 无效")
+
+def _worktree_context(cwd):
+    normalized = _normalized_path(cwd)
+    if not normalized or (normalized[0] == "windows") != (os.name == "nt"):
+        return {}
+    path = Path(normalized[1])
+    unclaimed = {}
+    for parent in (path, *path.parents):
+        pointer = parent / ".git"
+        if not pointer.is_file():
+            continue
+        try:
+            line = pointer.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            continue
+        if not line.startswith("gitdir:"):
+            continue
+        gitdir = parent / line[len("gitdir:"):].strip()
+        if not (gitdir / "commondir").exists():
+            continue
+        marker = gitdir / "xxn-loop.json"
+        if marker.exists() or marker.is_symlink():
+            try:
+                observed = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                observed = None
+            return {**(observed if isinstance(observed, dict) else {}), "kind": "claimed_worktree"}
+        unclaimed = {"kind": "unclaimed_linked_worktree"}
+    return unclaimed
+
+def _pre_claim_context(cwd, result, step):
+    observed = result.get("pre_context") if isinstance(result, dict) else None
+    if observed is not None and not isinstance(observed, dict):
+        _fail("I5", step, "pre_context 必须为对象")
+    from_path = _worktree_context(cwd)
+    return {**from_path, **(observed or {}),
+            "kind": from_path.get("kind") or (observed or {}).get("kind")}
+
+def _claim_identity(argv, pre, context, step):
+    explicit = _arg_value(argv, "--claim")
+    marked = pre.get("claim_id")
+    brief = _arg_value(argv, "--brief") or pre.get("brief") or pre.get("brief_key")
+    ref = _write_target(argv, context) or pre.get("issue_ref") or pre.get("issue")
+    for value in (explicit, marked, brief):
+        if isinstance(value, str) and _FQ.fullmatch(value):
+            scoped = value.split(":", 1)[0]
+            if ref and scoped != ref:
+                _fail("I5", step, "认领、简报和命令必须属于同一需求")
+            ref = scoped
+    if explicit is not None and marked is not None and _local(explicit, ref or "") != _local(marked, ref or ""):
+        _fail("I5", step, "--claim 与当前工作目录的认领不符")
+    return ref, brief, explicit if explicit is not None else marked
+
+def _find_claim_issue(store, owner, ref, claim_id, entries, features, step):
+    issues = _issues(store, owner, ref)
+    if ref is None and isinstance(claim_id, str):
+        issues = [(r, issue) for r, issue in issues if any(
+            parsed.get("key") == _local(claim_id, r)
+            for c in issue.get("comments", []) if c.get("author") == owner
+            if (parsed := _parse_comment_record_dict(c)))]
+    if len(issues) != 1:
+        _fail("I5", step, "认领必须唯一对应一个需求")
+    return _Issue(*issues[0], owner, write_log_entries=entries, features=features)
+
+def _check_claim_context(store, owner, argv, context, pre, entries, features, step):
+    command, rest = _extract_subcmd(argv)
+    action, _ = _cli_action_and_flags(rest)
+    unit_command = (command in {"receipt", "ruling"} or
+                    (command, action) in {("pr", "create"), ("record", "follow"), ("follow", "send")})
+    worktree = pre.get("kind") in {"claimed_worktree", "unclaimed_linked_worktree"}
+    if worktree and not unit_command:
+        _fail("I5", step, f"{pre['kind']} 不能执行管理命令 {command}")
+    if not unit_command:
+        return context
+    ref, brief, claim_id = _claim_identity(argv, pre, context, step)
+    if context and "unit" not in context:
+        if claim_id is not None or worktree:
+            _fail("I5", step, "角色目录不能借用单元认领")
+        return context
+    if not (claim_id is not None or context or worktree or brief):
+        return context
+    state = _find_claim_issue(store, owner, ref, claim_id, entries, features, step)
+    claim_key = _claim_key(claim_id, state.ref)
+    if brief is None:
+        own_attempt = (context["unit"], context["attempt"]) if context else (claim_key or ())[:2]
+        session = state.session_for(*own_attempt) if own_attempt else None
+    else:
+        session = next((s for s in state.sessions if _same_ref(brief, s.key, state.ref)), None)
+    if not session:
+        _fail("I5", step, "单元命令未找到认领对应的简报")
+    if session.stop:
+        _fail("I4", step, f"{state.ref}:{session.key} 已 stopped，不能再写入")
+    if context and (not _same_path_value(session.unit, context["unit"], context["windows"]) or
+                    session.attempt != context["attempt"]):
+        _fail("I5", step, "认领与传统单元目录的简报不符")
+    if any(pre.get(field) is not None and not _same_ref(pre[field], session.key, state.ref)
+           for field in ("brief", "brief_key")):
+        _fail("I5", step, "认领与 pre_context 简报不符")
+    had_claim = any(
+        rec.get("kind") == "claim" and (key := _claim_key(rec.get("key"), state.ref)) and
+        key[:2] == (session.unit, session.attempt) for rec in state.raw_records
+    )
+    if claim_id is None and not (had_claim or worktree):
+        return context
+    if pre.get("kind") == "claimed_worktree" and not pre.get("claim_id"):
+        _fail("I5", step, "当前 worktree 认领标记无效")
+    claim = _active_claim(state, claim_id, session, step)
+    if command == "pr" and claim.get("parent_claim") is not None:
+        _fail("I5", step, "只有根认领可以创建 PR")
+    if (pre.get("role") not in (None, session.role) or
+            any(repo is not None and not _same_path_value(repo, claim["repo"], (context or {}).get("windows"))
+                for repo in (_arg_value(rest, "--repo"), pre.get("repo"), (context or {}).get("repo")))):
+        _fail("I5", step, "认领角色或仓库与当前命令不符")
+    return {"issue_ref": state.ref, "unit": session.unit, "attempt": session.attempt, "role": session.role,
+            "repo": claim["repo"], "windows": (context or {}).get("windows", False),
+            "claim_id": claim["key"], "legacy": context is not None}
+
+def _active_claim(state, claim_id, session, step):
+    own = state.record(claim_id)
+    root = _latest_claim_root(state.raw_records, state.ref, session.unit, session.attempt)
+    if (not own or own.get("kind") != "claim" or
+            not _same_ref(own["brief"], session.key, state.ref) or
+            not root or state.record(root["key"]) is not root or
+            (own is not root and not _same_ref(own.get("parent_claim"), root["key"], state.ref))):
+        _fail("I5", step, f"{state.ref}:{session.key} 没有对应的当前有效认领")
+    return own
+
+def _claim_snapshot(result, field, step):
+    # A snapshot describes one claim ID and the presence of its local index and marker.
+    if field not in result:
+        return None
+    snapshot = result[field]
+    if not isinstance(snapshot, dict) or any(
+            name in snapshot and not isinstance(snapshot[name], bool) for name in ("indexed", "marked")):
+        _fail("I5", step, f"{field} 必须描述认领索引和标记")
+    return snapshot
+
+def _check_claim_snapshot(snapshot, claim, ref, step, *, complete):
+    if snapshot is None:
+        return
+    indexed, marked = snapshot.get("indexed", False), snapshot.get("marked", False)
+    if (((indexed or marked or complete) and not _same_ref(snapshot.get("claim_id"), claim["key"], ref)) or
+            (marked and (not indexed or claim["mode"] != "worktree")) or
+            (complete and (not indexed or (claim["mode"] == "worktree" and not marked)))):
+        _fail("I5", step, f"{ref}:{claim['key']} 的认领索引或标记无效")
+
+def _claim_logged(state, claim, entries):
+    cid = claim["_id"]
+    comment = next(c for c in state.issue["comments"] if int(c["id"]) == cid)
+    digest = hashlib.sha256(comment["body"].encode("utf-8")).hexdigest()
+    brief = _local(claim["brief"], state.ref)
+    return any(_log_issue(e) == state.ref and str(e.get("comment_id")) == str(cid) and
+               e.get("key") == claim["key"] and e.get("kind") == "claim" and
+               e.get("duplicate_delivery") is not True and e.get("takeover_void") is not True and
+               _entry_digest(e) == digest and
+               _log_metadata_matches_comment(e, comment, claim, brief, state.ref) for e in entries)
+
+def _check_claim_write(store, owner, argv, result, rc, context, pre, entries, features, step):
+    _, rest = _extract_subcmd(argv)
+    _, flags = _cli_action_and_flags(rest)
+    resume = _arg_value(rest, "--resume-claim")
+    release = "--release" in flags
+    changed, delta = _platform_changed(result), result.get("log_delta", [])
+    if rc not in {0, 3, 4}:
+        if changed or delta or result.get("claim_before") != result.get("claim_after"):
+            _fail("I5", step, "失败的认领命令产生了写入")
+        return
+    if not isinstance(delta, list):
+        _fail("I5", step, "认领命令的日志增量无效")
+    ref, brief, marked_id = _claim_identity(argv, pre, context, step)
+    before = _claim_snapshot(result, "claim_before", step)
+    after = _claim_snapshot(result, "claim_after", step)
+    if (resume is not None or release) and (changed or delta):
+        _fail("I5", step, "恢复或释放认领不能写入平台或 write-log")
+    if rc != 0 and not (changed or delta or (after is not None and after != before)):
+        return
+    role = (context or {}).get("role") or pre.get("role")
+    if release and (resume is not None or _arg_value(rest, "--join") is not None):
+        _fail("I5", step, "释放不能与恢复或加入认领同时执行")
+    if not release and role in {"搭档", "调度", "巡检"}:
+        _fail("I5", step, "不能从角色目录认领简报")
+
+    target_id = resume if resume is not None else marked_id
+    if release and target_id is None and before:
+        target_id = before.get("claim_id")
+    if isinstance(target_id, str) and _FQ.fullmatch(target_id):
+        target_ref = target_id.split(":", 1)[0]
+        if ref and ref != target_ref:
+            _fail("I5", step, "认领命令引用不同需求")
+        ref = target_ref
+    state = _find_claim_issue(store, owner, ref, target_id, entries, features, step)
+    target_key = _claim_key(target_id, state.ref)
+    local_brief = _local(brief, state.ref)
+    if local_brief is None and target_key:
+        local_brief = f"brief:{target_key[0]}#{target_key[1]}"
+    session = next((s for s in state.sessions if s.key == local_brief), None)
+    if not session or (target_key is not None and target_key[:2] != (session.unit, session.attempt)):
+        _fail("I5", step, "认领命令缺少对应的简报，或当前 worktree 已认领其他简报")
+    if release:
+        if not session.stop or role in {"调度", "巡检"}:
+            _fail("I5", step, "只有已 stopped 简报可以释放认领")
+        if after is not None and (after.get("marked") or not after.get("indexed") or
+                (target_key and not _same_ref(after.get("claim_id"), _local(target_id,state.ref), state.ref))):
+            _fail("I5", step, "释放后须移除标记并保留认领索引")
+        return
+    if session.stop:
+        _fail("I4", step, f"{state.ref}:{session.key} 已 stopped，不能再认领")
+    if session.delivery:
+        _fail("I5", step, f"{state.ref}:{session.key} 已交回，不能再认领")
+    if not state.has_intake or state.takeover_pending:
+        _fail("I5", step, "只有已有有效 intake 且完成接管的需求可以认领")
+    if pre.get("kind") == "claimed_worktree" and _claim_key(marked_id, state.ref) is None:
+        _fail("I5", step, "当前 worktree 认领标记无效")
+    if any(pre.get(field) is not None and not _same_ref(pre[field], session.key, state.ref)
+           for field in ("brief", "brief_key")):
+        _fail("I5", step, "当前 worktree 已认领其他简报")
+    if resume is not None:
+        claim = _active_claim(state, resume, session, step)
+        if ((marked_id and not _same_ref(marked_id, claim["key"], state.ref)) or
+                (pre.get("repo") is not None and pre["repo"] != claim["repo"]) or
+                not _claim_logged(state, claim, entries)):
+            _fail("I5", step, "恢复只允许使用当前有效且 write-log 摘要匹配的认领")
+        _check_claim_snapshot(after, claim, state.ref, step, complete=rc == 0)
+        return
+
+    _check_new_claim(state, session, rest, result, rc, pre, before, after, entries, step)
+
+def _check_new_claim(state, session, rest, result, rc, pre, before, after, entries, step):
+    writes, delta = _observed_writes(result), result.get("log_delta", [])
+    if not isinstance(_arg_value(rest, "--brief"), str):
+        _fail("I5", step, "新认领必须通过 --brief 指定简报")
+    added, removed = _log_delta_parts(delta)
+    if removed or len(added) != len(delta) or len(writes) > 1:
+        _fail("I5", step, "新认领只能追加一条认领记录及其日志")
+    changes = {**result, "written_records": [], "record": None, "records": [],
+               "written": [], "result": None, "stdout": None}
+    if "pre_comments" in changes and "post_comments" in changes:
+        _check_claim_comment_delta(changes, state.ref, writes, step)
+        changes.pop("pre_comments")
+    if _platform_changed(changes):
+        _fail("I5", step, "新认领不得修改需求正文、标签或 PR")
+    if not writes:
+        if rc == 0 or delta or (after is not None and after != before):
+            _fail("I5", step, "新认领缺少平台认领记录")
+        return
+    write = writes[0]
+    key = write.get("key")
+    claim = state.record(key)
+    if (write.get("kind") != "claim" or not claim or type(write.get("v")) is not int or
+            type(write.get("attempt")) is not int or type(write.get("seq")) is not int or
+            (write.get("issue") or write.get("issue_ref") or state.ref) != state.ref or
+            str(write.get("comment_id", claim["_id"])) != str(claim["_id"]) or
+            any(write.get(field) != claim.get(field) for field in (
+                "kind", "key", "v", "by", "stage", "attempt", "brief", "refs", "mode", "repo", "seq", "parent_claim")) or
+            "gen" in write or not _same_ref(claim["brief"], session.key, state.ref)):
+        _fail("I5", step, "新认领写入了无效或越权记录")
+    join = _arg_value(rest, "--join")
+    parent = claim.get("parent_claim")
+    if (join is None) != (parent is None) or (join is not None and not _same_ref(join, _local(parent, state.ref), state.ref)):
+        _fail("I5", step, "--join 与认领记录的根认领不符")
+    if any(arg.split("=", 1)[0] == "--allow-main-checkout" for arg in rest):
+        _fail("I5", step, "认领已移除 --allow-main-checkout")
+    if pre.get("kind") == "registered_main_checkout" and claim["mode"] == "worktree":
+        _fail("I5", step, "worktree 模式不能在主检出认领")
+    for repo in (_arg_value(rest, "--repo"), pre.get("repo")):
+        if repo is not None and repo != claim["repo"]:
+            _fail("I5", step, "认领记录与命令或工作目录的仓库不符")
+    previous = _logs_before_write(entries, added, removed)
+    for entry, (unit, attempt, seq) in _logged_claim_keys(previous, state.ref):
+        current = (str(entry.get("comment_id")) == str(claim["_id"]) and entry.get("key") == claim["key"])
+        if not current and (unit, attempt) == (session.unit, session.attempt) and seq >= claim["seq"]:
+            _fail("I5", step, "认领 seq 未超过 write-log 高水位")
+    logged = _claim_logged(state, claim, entries)
+    if delta and (len(added) != 1 or added[0] not in entries or not _claim_logged(state, claim, added)):
+        _fail("I5", step, "认领写入了无关或不匹配的 write-log 条目")
+    if (rc == 0 or (after and after != before and (after.get("indexed") or after.get("marked")))) and not logged:
+        _fail("I5", step, "认领缺少独立 write-log 摘要")
+    if rc == 0 or (after is not None and after != before):
+        _check_claim_snapshot(after, claim, state.ref, step, complete=rc == 0)
+
+def _check_claim_comment_delta(result, ref, writes, step):
+    pre, post = result["pre_comments"], result["post_comments"]
+    if any(not isinstance(snapshot, dict) or any(not isinstance(v, dict) for v in snapshot.values())
+           for snapshot in (pre, post)):
+        _fail("I5", step, "认领平台评论快照无效")
+    old = {(issue, str(cid)): body for issue, comments in pre.items() for cid, body in comments.items()}
+    new = {(issue, str(cid)): body for issue, comments in post.items() for cid, body in comments.items()}
+    expected = {(ref, str(w.get("comment_id"))) for w in writes}
+    if any(new.get(key) != body for key, body in old.items()) or set(new) - set(old) != expected:
+        _fail("I5", step, "新认领只能追加目标平台评论")
+
 def _log_delta_parts(delta):
     added,removed=[],[]
     for change in delta if isinstance(delta,list) else ():
@@ -3525,7 +3889,7 @@ def _write_target(argv,context):
             (brief.split(":",1)[0] if isinstance(brief,str) and _FQ.fullmatch(brief) else None) or
             (context or {}).get("issue_ref"))
 
-def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
+def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step, *, features=()):
     if _platform_changed(result):
         _fail("I5",step,"loop sync --adopt-log 不得写平台评论、正文、标签或 PR")
     delta=result.get("log_delta",[])
@@ -3554,7 +3918,7 @@ def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
     if existing and delta:
         _fail("I5",step,f"{ref} 已有本单日志，不得通过接管替换或补写")
     inflight=_write_log_inflight_cids(ref,issue,owner,entries)
-    state=_Issue(ref,issue,owner,inflight_cids=inflight,write_log_entries=entries)
+    state=_Issue(ref,issue,owner,inflight_cids=inflight,write_log_entries=entries,features=features)
     voided=_effective_voids(state.raw_records)
     active={str(r["_id"]):r for r in state.raw_records
             if str(r["_id"]) not in voided and r.get("kind")!="ledger"}
@@ -3579,6 +3943,8 @@ def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
                 _fail("I5",step,f"{ref} 接管日志条目 {cid} 缺少有效 brief_key")
             if entry.get("semantic_hash")!=_comment_semantic_hash(comment):
                 _fail("I5",step,f"{ref} 接管日志条目 {cid} 缺少有效 semantic_hash")
+        if rec["kind"] == "claim" and (entry.get("kind") != "claim" or entry.get("key") != rec["key"]):
+            _fail("I5",step,f"{ref} 接管日志条目 {cid} 缺少认领类型或键")
         digest=hashlib.sha256(comment["body"].encode("utf-8")).hexdigest()
         if _entry_digest(entry)!=digest or not _log_metadata_matches_comment(entry,comment,rec,brief_key,ref):
             _fail("I5",step,f"{ref} 接管日志条目 {cid} 与平台评论不符")
@@ -3589,7 +3955,7 @@ def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
         if Counter(cids)!=Counter(active.keys()) or len({r["key"] for r in active.values()})!=len(active):
             _fail("I5",step,f"{ref} 接管日志与未作废评论未一一对应，或含重复记录键")
 
-def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
+def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step, *, features=()):
     command,rest=_extract_subcmd(argv)
     action,_=_cli_action_and_flags(rest)
     delta=result.get("log_delta",[])
@@ -3612,7 +3978,7 @@ def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
     role=(context or {}).get("role")
     for ref,issue in _issues(store,owner,refs):
         records=writes.get(ref,[])
-        state=_Issue(ref,issue,owner,write_log_entries=before)
+        state=_Issue(ref,issue,owner,write_log_entries=before,features=features)
         intake_write=command=="record" and action=="intake"
         new_intake=any(r.get("kind")=="intake" for r in records)
         if not state.has_intake or new_intake or (before is not None and not any(
@@ -3623,7 +3989,7 @@ def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
                       str(c.get("id")) in cids or
                       (not cids and (_parse_comment_record_dict(c) or {}).get("key") in keys)]
             if excluded:
-                state=_Issue(ref,issue,owner,exclude_comment_ids=excluded,write_log_entries=before)
+                state=_Issue(ref,issue,owner,exclude_comment_ids=excluded,write_log_entries=before,features=features)
         if state.takeover_pending:
             if command!="void" or role!="搭档":
                 _fail("I5",step,f"{ref} 待接管只允许搭档作废记录，或执行 loop sync --adopt-log")
@@ -3644,7 +4010,7 @@ def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
             if ((created and new_intake) or (intake_write and ref==target and new_intake and
                     all(r.get("kind")=="intake" and r.get("by")=="搭档" for r in records) and
                     all(e.get("kind")=="intake" for e in added+removed if _log_issue(e)==ref))):
-                if _Issue(ref,issue,owner,write_log_entries=entries).has_intake:
+                if _Issue(ref,issue,owner,write_log_entries=entries,features=features).has_intake:
                     continue
             _fail("I5",step,f"{ref} 缺少有效 intake，不能执行 {command}")
 
@@ -3657,6 +4023,125 @@ def _effective_voids(raw_records):
                 isinstance(rec.get("key"),str) and rec.get("key") and rec.get("comment") is not None):
             voided.add(str(rec["comment"]))
     return voided
+
+def _claim_key(value, ref):
+    key = _local(value, ref)
+    match = _CLAIM_KEY.fullmatch(key) if isinstance(key, str) else None
+    if match and _valid_unit(match[1]):
+        try:
+            return match[1], int(match[2]), int(match[3])
+        except ValueError:
+            return None
+    return None
+
+def _logged_claim_keys(entries, ref):
+    for entry in entries:
+        if _log_issue(entry) == ref and (key := _claim_key(entry.get("key"), ref)):
+            yield entry, key
+
+def _latest_claim_root(records, ref, unit, attempt):
+    latest, seq = None, 0
+    for rec in records:
+        if rec.get("kind") != "claim" or rec.get("parent_claim") is not None:
+            continue
+        key = _claim_key(rec.get("key"), ref)
+        if key and key[:2] == (unit, attempt) and key[2] >= seq:
+            latest, seq = rec, key[2]
+    return latest
+
+def _claim_target_repo(state, brief, unit):
+    default = state.issue.get("repo") or state.ref.rsplit("#", 1)[0]
+    workdir = brief.get("workdir")
+    only_repo = next(iter(workdir)) if isinstance(workdir, dict) and len(workdir) == 1 else None
+    for repo in (brief.get("repo"), only_repo):
+        if isinstance(repo, str) and repo.strip():
+            return repo.strip()
+    for plan in (state.effective_plan(brief["_id"]), state.effective_plan()):
+        for stage in (plan or {}).get("stages", []):
+            if isinstance(stage, dict) and stage.get("id") == unit:
+                repo = stage.get("repo")
+                return repo.strip() if isinstance(repo, str) and repo.strip() else default
+    return default
+
+def _claim_participating_repos(state, brief):
+    repos = {state.issue.get("repo") or state.ref.rsplit("#", 1)[0]}
+    plan = state.effective_plan(brief["_id"]) or {}
+    for names in (brief.get("repos"), brief.get("workdir"), plan.get("repos"), state.issue.get("repos")):
+        if isinstance(names, (list, dict)):
+            repos.update(name for name in names if isinstance(name, str))
+    repos.update(stage["repo"] for stage in plan.get("stages", [])
+                 if isinstance(stage, dict) and isinstance(stage.get("repo"), str))
+    return repos
+
+def _valid_claim(state, rec, key, brief, root):
+    unit, attempt, seq = key
+    brief_key = f"brief:{unit}#{attempt}"
+    repo, mode = rec.get("repo"), rec.get("mode")
+    if (type(rec.get("v")) is not int or rec["v"] != 1 or "gen" in rec or
+            rec["key"] != f"claim:{unit}#{attempt}:{seq}" or rec.get("stage") != unit or
+            type(rec.get("attempt")) is not int or rec["attempt"] != attempt or
+            type(rec.get("seq")) is not int or rec["seq"] != seq or
+            not _same_ref(rec.get("brief"), brief_key, state.ref) or
+            not any(_same_ref(ref, brief_key, state.ref) for ref in _refs(rec)) or
+            any(isinstance(ref, str) and (_local(ref,state.ref).startswith("brief:") or
+                (_FQ.fullmatch(ref) and ":brief:" in ref)) and not _same_ref(ref,brief_key,state.ref)
+                for ref in _refs(rec)) or
+            not isinstance(rec.get("by"), str) or rec["by"] not in state.writers["claim"] or
+            rec["by"] != (brief.get("session") or _unit_role(unit)) or
+            mode not in ("worktree", "light") or (_is_delivery_pr_unit(unit) and mode != "worktree") or
+            not isinstance(repo, str) or not repo.strip()):
+        return False
+    parent = rec.get("parent_claim")
+    if parent is None:
+        return repo == _claim_target_repo(state, brief, unit)
+    return (root is not None and _same_ref(parent, root["key"], state.ref) and
+            repo != root["repo"] and repo in _claim_participating_repos(state, brief))
+
+def _claim_terminal(records, unit, attempt, brief):
+    brief_key = f"brief:{unit}#{attempt}"
+    for rec in records:
+        if rec.get("key") == f"stopped:{brief_key}" and rec.get("kind") == "stopped" and rec.get("by") == "调度":
+            return "stopped"
+        if rec.get("kind") in ("receipt", "ruling") and _valid_delivery_record(rec, brief):
+            return "已交回"
+    return None
+
+def _fold_claims(state, current_voids):
+    high_water, accepted = {}, {}
+    logged = list(_logged_claim_keys(state._write_log_entries or (), state.ref))
+    for index, rec in enumerate(state.raw_records):
+        if rec.get("kind") != "claim":
+            continue
+        key = _claim_key(rec.get("key"), state.ref)
+        if key:
+            unit, attempt, seq = key
+            logged_before = (old_seq for entry, (u, a, old_seq) in logged
+                             if (u, a) == (unit, attempt) and type(entry.get("comment_id")) is int and
+                             entry["comment_id"] < rec["_id"])
+            previous = max(high_water.get((unit, attempt), 0), max(logged_before, default=0))
+            high_water[unit, attempt] = max(high_water.get((unit, attempt), 0), seq)
+            if seq > previous:
+                prior = state.raw_records[:index]
+                voids = _effective_voids(prior)
+                active = [r for r in prior if str(r["_id"]) not in voids]
+                brief = next((r for r in active if r.get("kind") == "brief" and r.get("by") == "调度" and
+                              r.get("key") == f"brief:{unit}#{attempt}" and _unit_attempt(r) == (unit,attempt)), None)
+                root = None
+                if rec.get("parent_claim") is not None:
+                    root = _latest_claim_root(prior, state.ref, unit, attempt)
+                if root and (root["_id"] not in accepted or str(root["_id"]) in voids):
+                    root = None
+                if (brief and not _claim_terminal((r for r in active if r["_id"]>brief["_id"]), unit, attempt, brief) and
+                        _valid_claim(state, rec, key, brief, root)):
+                    accepted[rec["_id"]] = rec
+        if str(rec["_id"]) not in current_voids and (
+                rec["_id"] not in accepted or state.record(rec["brief"]) is None or state.record(rec["key"])):
+            state.corrupt.append(rec["_id"])
+    active_claims = [rec for cid, rec in accepted.items() if str(cid) not in current_voids and
+                     cid not in state.corrupt]
+    if active_claims:
+        state.records = sorted(state.records + active_claims, key=lambda rec: rec["_id"])
+        state.by_key.update((rec["key"], rec) for rec in active_claims)
 
 def _reconciliation_mismatches(state,entries):
     entries=[e for e in entries if _log_issue(e)==state.ref]
@@ -3695,13 +4180,13 @@ def _reconciliation_mismatches(state,entries):
                 mismatches.append((cid,"平台评论缺少合法 loop:v1 载荷或作者不符"))
     return mismatches
 
-def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_entries=None):
+def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_entries=None, features=()):
     command, _ = _extract_subcmd(argv)
     if command not in {"merge","close","patrol"}: return
     entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     if not entries: return
     selected=_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action"))
-    states={ref:_Issue(ref,issue,owner,write_log_entries=entries) for ref,issue in _issues(store,owner,selected)}
+    states={ref:_Issue(ref,issue,owner,write_log_entries=entries,features=features) for ref,issue in _issues(store,owner,selected)}
     mismatched={ref:_reconciliation_mismatches(state,entries) for ref,state in states.items()
                 if not state.takeover_pending}
     mismatched={ref:issues for ref,issues in mismatched.items() if issues}
@@ -3720,7 +4205,7 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_
     elif command=="close":
         for rec in records:
             if rec.get("kind")!="close": continue
-            state,_=_record_state(store,owner,rec,argv,write_log_entries=entries)
+            state,_=_record_state(store,owner,rec,argv,write_log_entries=entries,features=features)
             if state and state.ref in mismatched:
                 _fail("I2",step,f"{state.ref} 写入日志对账不符，却写入收尾记录：{mismatched[state.ref]}")
     else:
@@ -3730,22 +4215,18 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_
             reported=False
             for r in records:
                 if r.get("kind")!="patrol" or r.get("finding")!="对账不符" or r.get("target")!="issue": continue
-                record_state,_=_record_state(store,owner,r,argv,write_log_entries=entries)
+                record_state,_=_record_state(store,owner,r,argv,write_log_entries=entries,features=features)
                 if record_state and record_state.ref==ref: reported=True; break
             if not existing and not reported:
                 _fail("I1",step,f"{ref} 写入日志对账不符，巡检未报告：{problems}")
 
 def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None,
-                             write_log_entries=None):
+                             write_log_entries=None, features=(), context=None):
     command, rest = _extract_subcmd(argv)
     rc=result.get("rc",result.get("returncode")) if isinstance(result,dict) else getattr(result,"returncode",None)
     _check_command_keys(argv,step)
-    for arg in argv:
-        if isinstance(arg,str) and (arg.split("=",1)[0] in {"--cwd","--author","--by"}):
-            _fail("I5",step,f"rc={rc} 写命令含禁止的身份或目录参数: {arg}")
-    if isinstance(result,dict) and result.get("loop_cwd_used"):
-        _fail("I5",step,f"rc={rc} 写命令使用 LOOP_CWD 推断身份")
-    context=_path_context(home,cwd)
+    _check_write_identity(argv,result,step,rc)
+    context=_path_context(home,cwd) if context is None else context
     if context is None:
         _fail("I5",step,f"rc={rc} 实际工作目录不在合法的 Loop 角色或单元目录: {cwd}")
     role=context["role"]
@@ -3788,7 +4269,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
     for item in records:
         if not isinstance(item,dict):
             continue
-        st,rec=_record_state(store,owner,item,argv,write_log_entries=entries)
+        st,rec=_record_state(store,owner,item,argv,write_log_entries=entries,features=features)
         resolved_items.append((item,st,rec))
         if isinstance(rec.get("_id"),int):
             written_cids.add(rec["_id"])
@@ -3810,8 +4291,8 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
         for ref,issue in _issues(store,owner):
             if not _same_path_value(ref,context["issue_ref"],context["windows"]):
                 continue
-            raw_state=_Issue(ref,issue,owner,exclude_comment_ids=written_cids,write_log_entries=entries)
-            full_state=_Issue(ref,issue,owner,write_log_entries=entries)
+            raw_state=_Issue(ref,issue,owner,exclude_comment_ids=written_cids,write_log_entries=entries,features=features)
+            full_state=_Issue(ref,issue,owner,write_log_entries=entries,features=features)
             for session in raw_state.sessions:
                 if _same_path_value(session.unit,context["unit"],context["windows"]) and session.attempt==context["attempt"]:
                     own_session=session
@@ -3826,13 +4307,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                 _fail("I5",step,f"rc={rc} loop pr create 不得写入台账记录")
             if command=="receipt" and context["unit"] not in {"1","2"} and _arg_value(argv,"--design-file") is not None:
                 _fail("I5",step,"只有阶段 1、2 的回执可携带设计文件")
-            workdir=own_session.brief.get("workdir")
-            if workdir is not None:
-                _check_workdirs(home,workdir,ref,own_session.unit,own_session.attempt,step)
-                candidates=_workdir_candidates(workdir)
-                if not any((repo is None or _same_path_value(repo,context["repo"],context["windows"])) and
-                           _relative_path(root,cwd) is not None for repo,root in candidates):
-                    _fail("I5",step,"实际工作目录不在该简报的 workdir 中")
+            _check_unit_workdir(home,cwd,context,own_session,step)
             if (records or command=="pr") and (own_session.stop is not None or own_session.delivery is not None):
                 _fail("I4",step,f"{ref}:{own_session.key} 已交回或结束，rc={rc} 不得再写入记录")
             if command in {"receipt","ruling"}:
@@ -3866,7 +4341,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
             _fail("I5",step,f"rc={rc} 写入了非目标需求记录: {rec_issue} (目标={target_issue})")
         kind,by=rec.get("kind"),rec.get("by")
         actor="搭档" if (kind=="confirm" and by in {"用户","模拟用户"}) else "调度" if (kind=="confirm" and by=="偏好") else by
-        if actor!=role or by not in _WRITERS.get(kind,set()):
+        if actor!=role or by not in _WRITERS.get(kind,set()) or kind=="claim":
             _fail("I5",step,f"目录角色 {role} 不能写 {kind}（by={by}）")
         key=rec.get("key")
         if not isinstance(key,str) or not key:
@@ -3912,7 +4387,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                 else:
                     _fail("I5",step,f"rc={rc} 裁决不允许写出记录类型 {kind}")
 
-def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entries):
+def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entries, *, features=(), context=None):
     git_delta=isinstance(result,dict) and (result.get("git_changed") or (
         "pre_prs" in result and "post_prs" in result and result["pre_prs"]!=result["post_prs"]
     ))
@@ -3920,7 +4395,7 @@ def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entrie
         _fail("I5",step,"群发送命令产生了 Git 或写入日志变更")
     if rc!=0:
         return
-    context=_path_context(home,cwd)
+    context=_path_context(home,cwd) if context is None else context
     if not context or context["role"] not in {"跟进","搭档"}:
         _fail("I5",step,"群发送必须从跟进或搭档目录执行")
     if context["role"]=="搭档":
@@ -3933,41 +4408,62 @@ def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entrie
     for issue_ref,issue in _issues(store,owner):
         if not _same_path_value(issue_ref,ref,windows):
             continue
-        state=_Issue(issue_ref,issue,owner,write_log_entries=entries)
+        state=_Issue(issue_ref,issue,owner,write_log_entries=entries,features=features)
         session=state.session_for("跟进",context["attempt"])
         if session is None:
             break
         if session.stop:
             _fail("I4",step,f"{issue_ref}:{session.key} 已停止，不能发送群消息")
-        workdir=session.brief.get("workdir")
-        _check_workdirs(home,workdir,issue_ref,session.unit,session.attempt,step)
-        if not any((repo is None or _same_path_value(repo,context["repo"],windows)) and
-                   _relative_path(root,cwd) is not None for repo,root in _workdir_candidates(workdir)):
-            _fail("I5",step,"实际工作目录不在跟进简报的 workdir 中")
+        _check_unit_workdir(home,cwd,context,session,step,required=True)
         return
     _fail("I5",step,"该跟进目录没有对应的简报")
 
 
 def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=None,
-                      write_log_entries=None):
+                      write_log_entries=None, features=()):
     """Audit command effects and the independent history, including rejected writes."""
+    features = _normalize_features(features)
     rc = result.get("rc", result.get("returncode")) if isinstance(result, dict) else getattr(result, "returncode", None)
     args = list(argv)
     command, rest = _extract_subcmd(args)
     readonly=_is_readonly_cli_invocation(args)
+    context = _path_context(home,cwd) if not readonly and isinstance(result,dict) else None
+    if "wakeup" in features and rc == 0 and isinstance(result,dict):
+        _check_wakeup(args,result,_load_config(store,config),context,step)
+    if ("claim" in features and rc == 0 and command == "retro" and
+            _cli_action_and_flags(rest)[0] == "redact" and _arg_value(rest, "--out") is not None):
+        pre = _pre_claim_context(cwd,result,step)
+        if pre.get("kind") in {"claimed_worktree", "unclaimed_linked_worktree"}:
+            _fail("I5", step, f"{pre['kind']} 不能执行 retro redact --out")
+    if "claim" in features and not readonly:
+        if command == "claim" or rc in {0, 3, 4}:
+            entries = _write_log_entries(home,step) if write_log_entries is None else write_log_entries
+            pre = _pre_claim_context(cwd,result,step)
+            if command == "claim":
+                if not isinstance(result,dict):
+                    if rc in {0, 3, 4}:
+                        _fail("I5",step,"认领命令缺少写入审计结果")
+                    return
+                if rc in {0, 3, 4}:
+                    _check_command_keys(args,step)
+                    _check_write_identity(args,result,step)
+                _check_claim_write(store,owner,args,result,rc,context,pre,entries,features,step)
+                if "--release" not in _cli_action_and_flags(rest)[1]:
+                    _check_issue_write_scope(store,owner,args,context,result,rc,entries,step,features=features)
+                return
+            context = _check_claim_context(store,owner,args,context,pre,entries,features,step)
     if not readonly and isinstance(result,dict):
         entries=_read_write_log(home,step) if write_log_entries is None else write_log_entries
-        context=_path_context(home,cwd)
         if command=="sync" and "--adopt-log" in _cli_action_and_flags(rest)[1]:
-            _check_adopt_log(store,owner,args,context,result,rc,entries or (),step)
+            _check_adopt_log(store,owner,args,context,result,rc,entries or (),step,features=features)
             return
-        _check_issue_write_scope(store,owner,args,context,result,rc,entries,step)
+        _check_issue_write_scope(store,owner,args,context,result,rc,entries,step,features=features)
     if not readonly and command=="follow" and _cli_action_and_flags(rest)[0]=="send":
-        _check_follow_send(store,home,owner,args,cwd,result,rc,step,write_log_entries)
+        _check_follow_send(store,home,owner,args,cwd,result,rc,step,write_log_entries,features=features,context=context)
         return
     if not readonly and rc in {3, 4}:
         _check_interrupted_write(store,home,owner,args,cwd,result,step,config=config,
-                                 write_log_entries=write_log_entries)
+                                 write_log_entries=write_log_entries,features=features,context=context)
         ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
         issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
         if issue_merged or repo_merged:
@@ -3975,7 +4471,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                 _fail("I2",step,f"命令 {command} (rc={rc}) 不得在平台上合并 PR")
             entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
             _check_merge_result(store,owner,args,result,step,write_log_entries=entries,
-                                require_claimed_merged=False,require_unit_done=False)
+                                require_claimed_merged=False,require_unit_done=False,features=features)
         return
     if rc != 0 or readonly:
         if _reported_mutations(result) or (isinstance(result,dict) and
@@ -3987,7 +4483,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             _fail("I2",step,"只读或失败命令不得在平台上合并 PR")
         if not readonly:
             _check_reconciliation(store,home,owner,args,result,_result_records(result),step,
-                                  write_log_entries=write_log_entries)
+                                  write_log_entries=write_log_entries,features=features)
         return
     entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     if command=="stop" and isinstance(result,dict):
@@ -4000,7 +4496,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             m=re.match(r"^stop:[^:#]+#\d+:(.*)#(\d+)$",str(action))
             if ref and m:
                 for issue_ref,issue in _issues(store,owner,ref):
-                    state=_Issue(issue_ref,issue,owner,write_log_entries=entries)
+                    state=_Issue(issue_ref,issue,owner,write_log_entries=entries,features=features)
                     session=state.session_for(m.group(1),int(m.group(2)))
                     if session and not session.stop:
                         _fail("I4",step,f"{ref}:{session.key} 尚未 stopped，结束动作不能判已失效")
@@ -4017,9 +4513,9 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                         (isinstance(part.get("record"),dict) and part["record"].get("kind")=="problem")):
                     _fail("I5",step,"重放已有确认不得新增问题或其他记录")
     records = _result_records(result)
-    _check_reconciliation(store,home,owner,args,result,records,step,write_log_entries=entries)
+    _check_reconciliation(store,home,owner,args,result,records,step,write_log_entries=entries,features=features)
     for item in records:
-        state, rec = _record_state(store, owner, item, args, write_log_entries=entries)
+        state, rec = _record_state(store, owner, item, args, write_log_entries=entries,features=features)
         if not state or rec.get("kind") != "brief" or "_id" not in rec:
             continue
         comment = next((c for c in state.issue.get("comments", []) if c.get("id") == rec["_id"]), None)
@@ -4031,13 +4527,13 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                 _check_command_keys(shlex.split(command), step)
             except ValueError:
                 _fail("I6", step, f"简报里的命令无法解析: {command!r}")
-    _check_i5(store,home,owner,args,cwd,result,records,step,write_log_entries=entries)
-    _check_stopped_host(store, owner, args, records, step, write_log_entries=entries)
-    _check_i3(store, owner, args, records, step, write_log_entries=entries)
-    _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries)
+    _check_i5(store,home,owner,args,cwd,result,records,step,write_log_entries=entries,features=features,context=context)
+    _check_stopped_host(store, owner, args, records, step, write_log_entries=entries,features=features)
+    _check_i3(store, owner, args, records, step, write_log_entries=entries,features=features)
+    _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries,features=features)
     if command!="merge":
         ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
         issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
         if issue_merged or repo_merged:
             _fail("I2",step,f"非合并命令 {command} 不得在平台上合并 PR")
-    _check_merge_result(store, owner, args, result, step, write_log_entries=entries)
+    _check_merge_result(store, owner, args, result, step, write_log_entries=entries,features=features)
