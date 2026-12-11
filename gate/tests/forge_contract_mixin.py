@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Sequence, get_args
 
 from xxn_lite_loop.forge import (
     AMBIGUOUS_PR_ERROR,
+    CI_PENDING_REASON,
     ClosePrResult,
     Forge,
     ForgeConflictError,
@@ -399,8 +400,9 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
             ("3.1#1", 21, {"ci": "pass", "lint": "pass"}, True, None),
             ("3.2#1", 22, None, False, "缺必需的 CI 结果"),
             ("3.3#1", 23, {}, False, "缺必需的 CI 结果"),
-            ("3.4#1", 24, {"ci": "pending"}, False, "缺必需的 CI 结果"),
+            ("3.4#1", 24, {"ci": "pending"}, False, CI_PENDING_REASON),
             ("3.5#1", 25, {"ci": "pass", "lint": "fail"}, False, "CI 不过"),
+            ("3.6#1", 26, {"ci": "pending", "lint": "fail"}, False, "CI 不过"),
         )
         for ua_key, num, req_ci, exp_ok, exp_reason in cases:
             with self.subTest(ua_key=ua_key, required_ci=req_ci):

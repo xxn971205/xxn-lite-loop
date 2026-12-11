@@ -24,6 +24,7 @@ from xxn_lite_loop import receipt as receipt_mod  # noqa: E402
 from xxn_lite_loop.engine import default_workdir  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
     ALLOW_NO_CI_DETAIL_MARKER,
+    CI_PENDING_REASON,
     ClosePrResult,
     ForgeAuthError,
     ForgeAuthorMismatchError,
@@ -284,8 +285,10 @@ class MockGitHubServer:
             for idx, (name, val) in enumerate(required_ci.items(), start=1):
                 if val == "pass":
                     status, conclusion = "completed", "success"
-                elif val in (None, "", "missing", "pending"):
+                elif val == "pending":
                     status, conclusion = "in_progress", None
+                elif val in (None, "", "missing"):
+                    continue
                 else:
                     status, conclusion = "completed", "failure"
                 runs.append({
@@ -955,7 +958,7 @@ class TestGitHubForgeCiIsolationAndD1(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "CI 不过")
 
-        # 3. Pinned app_id: passing check_run + PENDING same-name commit_status -> 缺必需的 CI 结果
+        # 3. Pinned app_id: passing check_run + PENDING same-name commit_status -> CI 运行中
         ok, reason, _ = evaluate_github_ci(
             "o/r#1",
             [{"id": 10, "name": "ci", "status": "completed", "conclusion": "success", "app": {"id": 15368}}],
@@ -963,7 +966,7 @@ class TestGitHubForgeCiIsolationAndD1(unittest.TestCase):
             required_checks=[RequiredCheckSpec("ci", 15368)],
         )
         self.assertFalse(ok)
-        self.assertEqual(reason, "缺必需的 CI 结果")
+        self.assertEqual(reason, CI_PENDING_REASON)
 
         # 4. Pinned app_id: status-only (no matching check_run) -> fail-closed 缺必需的 CI 结果
         ok, reason, detail = evaluate_github_ci(
@@ -1032,6 +1035,89 @@ class TestGitHubForgeCiIsolationAndD1(unittest.TestCase):
         )
         self.assertTrue(ok_rev)
         self.assertIsNone(reason_rev)
+
+    def test_evaluate_github_ci_priority_aggregator_and_head_sha_isolation(self) -> None:
+        head_a = "a" * 40
+        head_old = "0" * 40
+
+        # 1. Priority: failed > pending > missing when required_checks are mixed
+        ok, reason, _ = evaluate_github_ci(
+            "o/r#1",
+            [
+                {"id": 1, "name": "lint", "status": "in_progress", "conclusion": None, "head_sha": head_a},
+                {"id": 2, "name": "test", "status": "completed", "conclusion": "failure", "head_sha": head_a},
+            ],
+            [],
+            required_checks=[
+                RequiredCheckSpec("lint", None),
+                RequiredCheckSpec("test", None),
+                RequiredCheckSpec("summary", None),
+            ],
+            head_sha=head_a,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "CI 不过")
+
+        # 2. Aggregator required check (e.g. CI Result) missing while sibling job on same head is running -> CI 运行中
+        ok_agg, reason_agg, _ = evaluate_github_ci(
+            "o/r#1",
+            [
+                {"id": 10, "name": "Fast Gate", "status": "in_progress", "conclusion": None, "head_sha": head_a},
+                {"id": 11, "name": "Build", "status": "completed", "conclusion": "success", "head_sha": head_a},
+            ],
+            [],
+            required_checks=[RequiredCheckSpec("CI Result", None)],
+            head_sha=head_a,
+        )
+        self.assertFalse(ok_agg)
+        self.assertEqual(reason_agg, CI_PENDING_REASON)
+
+        # 3. Once all sibling jobs finish and CI Result is still missing -> 缺必需的 CI 结果
+        ok_done_miss, reason_done_miss, _ = evaluate_github_ci(
+            "o/r#1",
+            [
+                {"id": 10, "name": "Fast Gate", "status": "completed", "conclusion": "success", "head_sha": head_a},
+                {"id": 11, "name": "Build", "status": "completed", "conclusion": "success", "head_sha": head_a},
+            ],
+            [],
+            required_checks=[RequiredCheckSpec("CI Result", None)],
+            head_sha=head_a,
+        )
+        self.assertFalse(ok_done_miss)
+        self.assertEqual(reason_done_miss, "缺必需的 CI 结果")
+
+        # 4. Stale head_sha check_runs and commit_statuses are ignored (never mask missing or pending)
+        ok_stale, reason_stale, _ = evaluate_github_ci(
+            "o/r#1",
+            [
+                {"id": 1, "name": "CI Result", "status": "completed", "conclusion": "success", "head_sha": head_old},
+                {"id": 2, "name": "Other", "status": "in_progress", "conclusion": None, "head_sha": head_old},
+            ],
+            [{"id": 3, "context": "CI Result", "state": "success", "sha": head_old}],
+            required_checks=[RequiredCheckSpec("CI Result", None)],
+            head_sha=head_a,
+        )
+        self.assertFalse(ok_stale)
+        self.assertEqual(reason_stale, "缺必需的 CI 结果")
+
+        # 5. Through GitHubForge.check_pr_required_ci: stale check_run with mismatched head_sha is ignored
+        server = MockGitHubServer()
+        pr_id = server.seed_pr("o/r", number=88, head=head_a, head_branch="feat-88", base_branch="loop/o+r-1")
+        server.branches[("o/r", "loop/o+r-1")] = {"name": "loop/o+r-1", "protected": False}
+        server.branch_rules[("o/r", "loop/o+r-1")] = []
+        server.check_runs[("o/r", head_a)] = [
+            {"id": 1, "name": "CI Result", "status": "completed", "conclusion": "success", "head_sha": head_old, "app": {"id": 15368}},
+        ]
+        forge = GitHubForge(
+            owner="alice",
+            repos_config={"o/r": {"required_ci": ["CI Result"]}},
+            runner=server,
+            base_env={},
+            retry_sleep=lambda _: None,
+        )
+        ok_f, reason_f, _ = forge.check_pr_required_ci("o/r#1", "3.1#1", repo="o/r", pr_id=pr_id)
+        self.assertFalse(ok_f)
+        self.assertEqual(reason_f, "缺必需的 CI 结果")
 
     def test_paginated_page2_commit_status_and_branch_protection_d1_controls(self) -> None:
         server = MockGitHubServer()
@@ -1246,7 +1332,7 @@ class TestGitHubForgeCiIsolationAndD1(unittest.TestCase):
         for case, runs, exp_reason in (
             ("ci_fail", fail_run, "CI 不过"),
             ("ci_missing", [], "缺必需的 CI 结果"),
-            ("ci_pending", pending_run, "缺必需的 CI 结果"),
+            ("ci_pending", pending_run, CI_PENDING_REASON),
         ):
             with self.subTest(case=case):
                 srv, fg, pid = _make_env(private=True, rules_resp=plan_resp, check_runs=runs)

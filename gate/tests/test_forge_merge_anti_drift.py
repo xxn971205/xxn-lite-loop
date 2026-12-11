@@ -39,7 +39,7 @@ from xxn_lite_loop.forge import (  # noqa: E402
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.host_sessions import FileHostSessionStore  # noqa: E402
-from xxn_lite_loop.pr_hydration import MergePendingStore, hydrate_issue_prs  # noqa: E402
+from xxn_lite_loop.pr_hydration import MergePendingStore, MergeWitnessStore, hydrate_issue_prs  # noqa: E402
 from xxn_lite_loop.reconcile import cmd_reconcile  # noqa: E402
 from xxn_lite_loop.schema import parse_comment_record, pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore, comment_semantic_hash  # noqa: E402
@@ -912,8 +912,10 @@ class TestStage3WrappedRereadAndAntiDriftEndToEnd(unittest.TestCase):
                         self.assertTrue(hydrated["prs"]["3.1#1"].get("merge_order_unknown"))
                         self.assertNotIn("3.1#1", hydrated["merged_prs"])
 
-    def test_b2_plus_b1_settle_blocks_when_merged_at_same_second_as_confirm(self) -> None:
+    def test_b2_plus_b1_same_second_confirm_causal_witness_vs_unwitnessed_block(self) -> None:
         sha = "2" * 40
+        # Subcase A (0.5): loop merge itself issues PUT and platform returns merged=True in same second as confirm
+        # -> local witness anchors causal order cleanly, settles to rc=0, and backfills merged_at.
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             srv = MockGitHubServer()
@@ -926,12 +928,13 @@ class TestStage3WrappedRereadAndAntiDriftEndToEnd(unittest.TestCase):
                     repo, number=60, head=sha, head_branch=br, base_branch=base, required_ci={"ci": "pass"}
                 ),
             )
-            # Align confirm comment's server created_at to exact confirm_ts
+            confirm_cid = 0
             for c_obj in srv.comments[(repo, 1)]:
                 if "同意合并" in c_obj["body"]:
                     c_obj["created_at"] = confirm_ts
+                    confirm_cid = int(c_obj["id"])
+            self.assertGreater(confirm_cid, 0)
 
-            # Force platform to return merged_at == confirm_ts (same second -> B1 order unknown!)
             def _same_sec_put(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
                 del b, env
                 if m == "PUT" and ep == "repos/team/api/pulls/60/merge":
@@ -944,6 +947,50 @@ class TestStage3WrappedRereadAndAntiDriftEndToEnd(unittest.TestCase):
 
             srv.custom_handler = _same_sec_put
             rc, out, _ = _run_cmd_merge(forge, home, {"owner": "alice", "repos": [repo]}, action_key)
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(out.get("merged"), out)
+
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                witness = MergeWitnessStore().load(issue_ref, "3.1#1")
+                hydrated = hydrate_issue_prs(forge, forge.get_issue(issue_ref), "alice")
+            self.assertIsNotNone(witness)
+            assert witness is not None
+            self.assertEqual(witness["confirm_cid"], confirm_cid)
+            self.assertEqual(witness["merged_at"], confirm_ts)
+            self.assertFalse(hydrated["prs"]["3.1#1"].get("merge_order_unknown"))
+            self.assertGreaterEqual(hydrated["merged_prs"]["3.1#1"]["after_comment_id"], confirm_cid)
+
+        # Subcase B: Same-second merge WITHOUT local witness (e.g. unknown_outcome / pre-merged not_open)
+        # -> STILL blocks with rc=3, merge_order_unknown, persists MergePendingStore, zero extra PUTs on retry!
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            srv = MockGitHubServer()
+            forge = GitHubForge(owner="alice", runner=srv, base_env={}, retry_sleep=lambda _: None)
+            repo, pr_id = "team/api", "team/api#61"
+            confirm_ts = "2026-12-06T11:59:55Z"
+            issue_ref, _, _, action_key = _seed_merge_ready_on_real_forge(
+                forge, home, repo=repo, pr_id=pr_id, head=sha, confirm_at=confirm_ts,
+                server_seed_pr=lambda base, br: srv.seed_pr(
+                    repo, number=61, head=sha, head_branch=br, base_branch=base, required_ci={"ci": "pass"}
+                ),
+            )
+            for c_obj in srv.comments[(repo, 1)]:
+                if "同意合并" in c_obj["body"]:
+                    c_obj["created_at"] = confirm_ts
+
+            # Simulate platform returning 502/unknown_outcome after external/uncertain same-second merge (no witness!)
+            def _same_sec_uncertain(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+                del b, env
+                if m == "PUT" and ep == "repos/team/api/pulls/61/merge":
+                    pr_obj = srv.prs[repo][61]
+                    pr_obj["state"] = "closed"
+                    pr_obj["merged"] = True
+                    pr_obj["merged_at"] = confirm_ts
+                    return _proc(["gh"], stdout=_gh_http(502, "Bad Gateway", {"message": "bad gateway"}), rc=1)
+                return None
+
+            srv.custom_handler = _same_sec_uncertain
+            rc, out, _ = _run_cmd_merge(forge, home, {"owner": "alice", "repos": [repo]}, action_key)
             self.assertEqual(rc, 3)
             self.assertEqual(out.get("status"), "待确认")
             self.assertFalse(out.get("merged"))
@@ -951,6 +998,7 @@ class TestStage3WrappedRereadAndAntiDriftEndToEnd(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
                 pending = MergePendingStore().load(issue_ref, "3.1#1")
+                self.assertIsNone(MergeWitnessStore().load(issue_ref, "3.1#1"))
             self.assertIsNotNone(pending)
             assert pending is not None
             self.assertEqual(pending["status"], "merge_order_unknown")

@@ -47,6 +47,7 @@ __all__ = [
     "format_config_show_text",
     "hydrate_runtime_config",
     "maybe_apply_plan_preferences",
+    "resolve_ci_pending_grace_seconds_for_issue",
     "resolve_layered_config",
     "resolve_patrol_grace_seconds_for_issue",
     "resolve_patrol_grace_seconds_map",
@@ -104,6 +105,7 @@ class LayeredConfigResult:
     rule_isolation: str = GENERIC_RULE_ISOLATION_GUIDANCE
     loop_home: str | None = None
     repo_dir: str | None = None
+    explicit_patrol_ci_pending_grace_seconds: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -115,6 +117,7 @@ class LayeredConfigResult:
             "has_personal_preferences": self.has_personal_preferences,
             "has_repo_preferences": self.has_repo_preferences,
             "explicit_patrol_grace_seconds": self.explicit_patrol_grace_seconds,
+            "explicit_patrol_ci_pending_grace_seconds": self.explicit_patrol_ci_pending_grace_seconds,
             "hints": [dict(h) for h in self.hints],
             "hints_errors": list(self.hints_errors),
             "hints_notice": self.hints_notice,
@@ -303,6 +306,7 @@ def resolve_layered_config(
     }
 
     has_explicit_grace = False
+    has_explicit_ci_grace = False
     sources: dict[str, dict[str, Any]] = {
         "defaults": {"path": None, "exists": True, "applied": True},
         "personal_yaml": {"path": None, "exists": False, "applied": False},
@@ -320,8 +324,11 @@ def resolve_layered_config(
             patch_personal = load_preferences_file(personal_path, scope="personal")
             personal_declared = _flatten_patch(patch_personal)
             _apply_patch(state, patch_personal)
-            if "patrol" in patch_personal and "grace_seconds" in patch_personal["patrol"]:
-                has_explicit_grace = True
+            if "patrol" in patch_personal:
+                if "grace_seconds" in patch_personal["patrol"]:
+                    has_explicit_grace = True
+                if "ci_pending_grace_seconds" in patch_personal["patrol"]:
+                    has_explicit_ci_grace = True
 
     # Tier 3: Repo `<repo_dir>/.xxn-loop/preferences.yaml` (repo beats personal)
     repo_declared: dict[str, Any] = {}
@@ -334,8 +341,11 @@ def resolve_layered_config(
             patch_repo = load_preferences_file(repo_path, scope="repo")
             repo_declared = _flatten_patch(patch_repo)
             _apply_patch(state, patch_repo)
-            if "patrol" in patch_repo and "grace_seconds" in patch_repo["patrol"]:
-                has_explicit_grace = True
+            if "patrol" in patch_repo:
+                if "grace_seconds" in patch_repo["patrol"]:
+                    has_explicit_grace = True
+                if "ci_pending_grace_seconds" in patch_repo["patrol"]:
+                    has_explicit_ci_grace = True
 
     effective = EffectivePreferences(
         confirm=dict(state["confirm"]),
@@ -386,6 +396,9 @@ def resolve_layered_config(
         has_personal_preferences=has_personal,
         has_repo_preferences=has_repo,
         explicit_patrol_grace_seconds=(effective.patrol.grace_seconds if has_explicit_grace else None),
+        explicit_patrol_ci_pending_grace_seconds=(
+            effective.patrol.ci_pending_grace_seconds if has_explicit_ci_grace else None
+        ),
         hints=hints,
         hints_errors=hints_errors,
         hints_notice=HINTS_ADVISORY_NOTICE,
@@ -447,6 +460,31 @@ def hydrate_runtime_config(
     config["config_conflicts"] = [c.to_dict() for c in result.conflicts]
     config["config_sources"] = {k: dict(v) for k, v in result.sources.items()}
     return result
+
+
+def resolve_ci_pending_grace_seconds_for_issue(
+    config: Mapping[str, Any],
+    issue_ref: str,
+    *,
+    loop_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve effective `patrol.ci_pending_grace_seconds` for a specific issue's repository."""
+    patrol_cfg = config.get("patrol") if isinstance(config.get("patrol"), Mapping) else {}
+    raw_grace = patrol_cfg.get("ci_pending_grace_seconds")
+    fallback = (
+        int(raw_grace)
+        if isinstance(raw_grace, int) and not isinstance(raw_grace, bool) and 0 <= raw_grace <= 3600
+        else PatrolPreferences.ci_pending_grace_seconds
+    )
+    resolved_home = str(loop_home) if loop_home is not None else active_loop_home(env=env)
+    resolved_repo = resolve_repo_dir_for_issue(config, issue_ref, loop_home=resolved_home, discover_from_cwd=False)
+    layered = resolve_layered_config(
+        loop_home=resolved_home, repo_dir=resolved_repo, include_hints=False, env=env,
+    )
+    if layered.explicit_patrol_ci_pending_grace_seconds is not None:
+        return layered.explicit_patrol_ci_pending_grace_seconds
+    return fallback
 
 
 def resolve_patrol_grace_seconds_for_issue(

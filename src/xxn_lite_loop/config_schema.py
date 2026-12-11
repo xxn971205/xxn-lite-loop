@@ -103,6 +103,7 @@ DEFAULT_GATES: dict[str, str] = {
 PATROL_FIELDS: frozenset[str] = frozenset(
     {
         "grace_seconds",
+        "ci_pending_grace_seconds",
         "context_pct",
         "max_turns",
         "stale_minutes",
@@ -182,10 +183,12 @@ class PatrolPreferences:
     stale_minutes: int = 60
     bell_reminder_minutes: int = 15
     user_wait_reminder_hours: int = 24
+    ci_pending_grace_seconds: int = 300
 
     def to_dict(self) -> dict[str, int]:
         return {
             "grace_seconds": self.grace_seconds,
+            "ci_pending_grace_seconds": self.ci_pending_grace_seconds,
             "context_pct": self.context_pct,
             "max_turns": self.max_turns,
             "stale_minutes": self.stale_minutes,
@@ -425,6 +428,8 @@ def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int]:
         fpath = f"{source_label}:patrol.{k}"
         if k == "grace_seconds":
             out[k] = _require_int(v, fpath, min_value=0)
+        elif k == "ci_pending_grace_seconds":
+            out[k] = _require_int(v, fpath, min_value=0, max_value=3600)
         elif k == "context_pct":
             out[k] = _require_int(v, fpath, min_value=1, max_value=100)
         else:

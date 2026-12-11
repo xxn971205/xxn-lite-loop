@@ -8,8 +8,8 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 
 from .forge import (
-    ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
-    ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
+    ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError,
+    ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, pr_identity,
     validate_baseline_branch, validate_create_pr_args,
 )
@@ -268,11 +268,16 @@ def evaluate_github_ci(
     *,
     required_checks: Sequence[RequiredCheckSpec] = (),
     allow_no_ci: bool = False,
+    head_sha: str | None = None,
 ) -> tuple[bool, str | None, str]:
     """Evaluate GitHub PR CI with strict source (check_run vs commit_status) & App ID isolation (B4 + D1=A)."""
+    target_sha = head_sha.strip() if isinstance(head_sha, str) and head_sha.strip() else ""
     latest_cr: dict[tuple[str, int | None], tuple[int, str, bool]] = {}
     for cr in check_runs:
         if not isinstance(cr, Mapping) or not (name := str(cr.get("name") or "").strip()):
+            continue
+        cr_sha = str(cr.get("head_sha") or "").strip()
+        if target_sha and cr_sha and cr_sha != target_sha:
             continue
         app_id = _normalize_app_id(cr["app"].get("id") if isinstance(cr.get("app"), Mapping) else None)
         cr_id = cr["id"] if (isinstance(cr.get("id"), int) and not isinstance(cr.get("id"), bool)) else 0
@@ -285,12 +290,27 @@ def evaluate_github_ci(
     for cs in commit_statuses:
         if not isinstance(cs, Mapping) or not (ctx := str(cs.get("context") or "").strip()):
             continue
+        cs_sha = str(cs.get("head_sha") or cs.get("sha") or "").strip()
+        if target_sha and cs_sha and cs_sha != target_sha:
+            continue
         cs_id = cs["id"] if (isinstance(cs.get("id"), int) and not isinstance(cs.get("id"), bool)) else 0
         if ctx not in latest_cs or cs_id >= latest_cs[ctx][0]:
             latest_cs[ctx] = (cs_id, _classify_commit_status_state(cs))
 
+    all_pending = [
+        f"check_run({n}, app_id={aid})=pending"
+        for (n, aid), (_, st, _) in latest_cr.items()
+        if st == "pending"
+    ]
+    all_pending.extend(
+        f"commit_status({ctx})=pending"
+        for ctx, (_, st) in latest_cs.items()
+        if st == "pending"
+    )
+
     if dedup_specs := list(dict.fromkeys(required_checks)):
         failed: list[str] = []
+        pending: list[str] = []
         missing: list[str] = []
         for spec in dedup_specs:
             same_cs = latest_cs.get(spec.context)
@@ -301,19 +321,34 @@ def evaluate_github_ci(
                 if not signals:
                     missing.append(f"{spec.context}=missing")
                 for lbl, st in signals:
-                    if st != "pass":
-                        (failed if st == "fail" else missing).append(f"{lbl}={st}")
+                    if st == "fail":
+                        failed.append(f"{lbl}={st}")
+                    elif st == "pending":
+                        pending.append(f"{lbl}={st}")
+                    elif st != "pass":
+                        missing.append(f"{lbl}={st}")
             else:
-                if same_cs is not None and same_cs[1] in ("fail", "pending"):
-                    (failed if same_cs[1] == "fail" else missing).append(f"commit_status({spec.context})={same_cs[1]}")
+                if same_cs is not None:
+                    if same_cs[1] == "fail":
+                        failed.append(f"commit_status({spec.context})=fail")
+                    elif same_cs[1] == "pending":
+                        pending.append(f"commit_status({spec.context})=pending")
                 matched_cr = latest_cr.get((spec.context, spec.app_id))
                 if matched_cr is None:
                     suffix = "missing(commit_status_only)" if same_cs is not None else "missing"
                     missing.append(f"check_run({spec.context}, app_id={spec.app_id})={suffix}")
+                elif matched_cr[1] == "fail":
+                    failed.append(f"check_run({spec.context}, app_id={spec.app_id})=fail")
+                elif matched_cr[1] == "pending":
+                    pending.append(f"check_run({spec.context}, app_id={spec.app_id})=pending")
                 elif matched_cr[1] != "pass":
-                    (failed if matched_cr[1] == "fail" else missing).append(f"check_run({spec.context}, app_id={spec.app_id})={matched_cr[1]}")
+                    missing.append(f"check_run({spec.context}, app_id={spec.app_id})={matched_cr[1]}")
         if failed:
             return False, "CI 不过", f"{pr_id} 必需 CI 未通过：{failed}"
+        if pending:
+            return False, CI_PENDING_REASON, f"{pr_id} 必需 CI 运行中：{pending}"
+        if missing and all_pending:
+            return False, CI_PENDING_REASON, f"{pr_id} 必需 CI 尚未上报（{missing}），当前提交仍有检查运行中：{all_pending}"
         if missing:
             return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需的 CI 结果：{missing}"
         return True, None, ""
@@ -327,7 +362,7 @@ def evaluate_github_ci(
     if failed := [f"{lbl}=fail" for lbl, st, _ in all_signals if st == "fail"]:
         return False, "CI 不过", f"{pr_id} CI 检查未通过：{failed}"
     if pending := [f"{lbl}=pending" for lbl, st, _ in all_signals if st == "pending"]:
-        return False, "缺必需的 CI 结果", f"{pr_id} 仍有未完成的 CI 检查：{pending}"
+        return False, CI_PENDING_REASON, f"{pr_id} 仍有未完成的 CI 检查：{pending}"
     if not any(st == "pass" and not sk for _, st, sk in all_signals):
         return False, "缺必需的 CI 结果", f"{pr_id} 所有 CI 检查均为 skipped，无有效通过结果"
     return True, None, ""
@@ -939,7 +974,7 @@ class GitHubForge:
         )
         return evaluate_github_ci(
             resolved_pr_id, check_runs, commit_statuses,
-            required_checks=required_specs, allow_no_ci=effective_allow_no_ci,
+            required_checks=required_specs, allow_no_ci=effective_allow_no_ci, head_sha=head_sha,
         )
 
     def _resolve_merge_method(self, repo: str) -> str:

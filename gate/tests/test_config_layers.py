@@ -118,6 +118,7 @@ class TestConfigSchemaValidation(unittest.TestCase):
         as_dict = eff.to_dict()
         self.assertEqual(as_dict["follow"]["readonly_probe_hints"], [])
         self.assertEqual(as_dict["patrol"]["grace_seconds"], 120)
+        self.assertEqual(as_dict["patrol"]["ci_pending_grace_seconds"], 300)
 
     def test_hard_block_merge_main_branch_confirm_off(self) -> None:
         with self.assertRaises(ValidationError) as ctx:
@@ -187,6 +188,7 @@ class TestConfigSchemaValidation(unittest.TestCase):
         ok_patrol = parse_preferences_yaml(
             "patrol:\n"
             "  grace_seconds: 0\n"
+            "  ci_pending_grace_seconds: 0\n"
             "  context_pct: 100\n"
             "  max_turns: 1\n"
             "  stale_minutes: 1\n"
@@ -201,6 +203,11 @@ class TestConfigSchemaValidation(unittest.TestCase):
             scope="personal",
         )
         self.assertEqual(ok_patrol["patrol"]["grace_seconds"], 0)
+        self.assertEqual(ok_patrol["patrol"]["ci_pending_grace_seconds"], 0)
+        self.assertEqual(
+            parse_preferences_yaml("patrol:\n  ci_pending_grace_seconds: 3600\n", scope="personal")["patrol"]["ci_pending_grace_seconds"],
+            3600,
+        )
         self.assertEqual(ok_patrol["follow"]["work_hours"], "00:00-23:59")
         self.assertEqual(ok_patrol["follow"]["readonly_probe_hints"], ("kubectl get pods",))
 
@@ -208,6 +215,10 @@ class TestConfigSchemaValidation(unittest.TestCase):
             "patrol:\n  grace_seconds: -1\n",
             "patrol:\n  grace_seconds: true\n",
             "patrol:\n  grace_seconds: false\n",
+            "patrol:\n  ci_pending_grace_seconds: -1\n",
+            "patrol:\n  ci_pending_grace_seconds: 3601\n",
+            "patrol:\n  ci_pending_grace_seconds: true\n",
+            "patrol:\n  ci_pending_grace_seconds: false\n",
             "patrol:\n  context_pct: 0\n",
             "patrol:\n  context_pct: 101\n",
             "patrol:\n  max_turns: 0\n",
@@ -384,6 +395,41 @@ class TestFiveTierPriorityAndConflicts(unittest.TestCase):
             self.assertEqual(conflict_map["gates.进入阶段交付"].repo, "自动")
             self.assertEqual(conflict_map["gates.进入阶段交付"].effective, "自动")
             self.assertEqual(conflict_map["gates.进入阶段交付"].winner, "repo")
+
+    def test_ci_pending_grace_seconds_layered_and_per_repo_resolution(self) -> None:
+        from xxn_lite_loop.config_layers import resolve_ci_pending_grace_seconds_for_issue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            home.mkdir()
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            (repo_a / ".xxn-loop").mkdir(parents=True)
+            (repo_b / ".xxn-loop").mkdir(parents=True)
+
+            cfg = {
+                "owner": "alice",
+                "repos": ["team/A", "team/B"],
+                "repo_dirs": {"team/A": str(repo_a), "team/B": str(repo_b)},
+            }
+            # Default 300 when unset anywhere
+            self.assertEqual(resolve_ci_pending_grace_seconds_for_issue(cfg, "team/A#1", loop_home=home), 300)
+            # Falls back to config["patrol"]["ci_pending_grace_seconds"] when no YAML overrides it
+            cfg_inline = {**cfg, "patrol": {"ci_pending_grace_seconds": 120}}
+            self.assertEqual(resolve_ci_pending_grace_seconds_for_issue(cfg_inline, "team/A#1", loop_home=home), 120)
+
+            # Personal sets 180; repo B overrides to 60; repo A inherits personal 180
+            (home / "preferences.yaml").write_text("patrol:\n  ci_pending_grace_seconds: 180\n", encoding="utf-8")
+            (repo_b / ".xxn-loop" / "preferences.yaml").write_text("patrol:\n  ci_pending_grace_seconds: 60\n", encoding="utf-8")
+
+            layered_b = resolve_layered_config(loop_home=home, repo_dir=repo_b)
+            self.assertEqual(layered_b.effective.patrol.ci_pending_grace_seconds, 60)
+            self.assertEqual(layered_b.explicit_patrol_ci_pending_grace_seconds, 60)
+            self.assertTrue(any(c.key == "patrol.ci_pending_grace_seconds" and c.winner == "repo" for c in layered_b.conflicts))
+
+            self.assertEqual(resolve_ci_pending_grace_seconds_for_issue(cfg_inline, "team/A#1", loop_home=home), 180)
+            self.assertEqual(resolve_ci_pending_grace_seconds_for_issue(cfg_inline, "team/B#1", loop_home=home), 60)
 
     def test_residual_legacy_json_preference_keys_rejected_with_migration_hint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

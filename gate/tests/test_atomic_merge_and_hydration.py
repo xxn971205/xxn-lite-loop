@@ -27,7 +27,8 @@ from xxn_lite_loop.engine import (  # noqa: E402
     evaluate_issue,
     fold_issue,
 )
-from xxn_lite_loop.forge import AMBIGUOUS_PR_ERROR, MergeResult  # noqa: E402
+from xxn_lite_loop.forge import AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, MergeResult  # noqa: E402
+from xxn_lite_loop.pr_hydration import MergePendingStore, MergeWitnessStore, _derive_merge_order, hydrate_issue_prs  # noqa: E402
 from xxn_lite_loop.schema import pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -834,6 +835,524 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
                     os.chdir(prev_cwd)
                 self.forge.reload()
                 self.assertIsNone(fold_issue(self.forge.get_issue(issue_ref), "alice").close)
+
+
+class TestPhase3SameSecondWitnessAndCiWait(unittest.TestCase):
+    """Tests for 0.5 local causal merge witness & 0.6 CI pending/grace wait."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "loop-home"
+        self.sched_dir = self.home / "roles" / "调度"
+        self.sched_dir.mkdir(parents=True)
+        self.store_path = self.root / ".fake-forge.json"
+        self.config_path = self.root / ".loop-config.json"
+        self.config_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
+        self.forge = FakeForge(self.store_path)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_merge(
+        self,
+        action_key: str,
+        *,
+        forge: Any = None,
+        config_override: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any], str]:
+        cfg = dict(config_override) if config_override is not None else json.loads(self.config_path.read_text(encoding="utf-8"))
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.config_path), "merge", "--action", action_key]
+        )
+        prev_cwd = os.getcwd()
+        target_forge = forge if forge is not None else FakeForge(self.store_path)
+        wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
+        try:
+            os.chdir(self.sched_dir)
+            from xxn_lite_loop.commands_merge import cmd_merge
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with mock.patch("sys.stdout", out_buf), redirect_stderr(err_buf):
+                    rc = cmd_merge(args, target_forge, cfg, write_log=wl)
+        finally:
+            os.chdir(prev_cwd)
+        payload = json.loads(out_buf.getvalue()) if out_buf.getvalue().strip() else {}
+        return rc, payload, err_buf.getvalue()
+
+    def test_same_second_causal_witness_anchors_backfills_merged_at_and_excludes_ledger_refs(self) -> None:
+        confirm_ts = "2026-01-01T00:05:00Z"
+        issue_ref, expected_base, _, action_key = _seed_merge_ready_issue(
+            self.forge, self.home, with_confirm_at=confirm_ts
+        )
+        folded_pre = fold_issue(self.forge.get_issue(issue_ref), "alice")
+        confirm_key = next(k for k in folded_pre.by_key if k.startswith("confirm:ask:合并进基线:3.1#1:"))
+        confirm_cid = folded_pre.comment_id_by_key[confirm_key]
+
+        live = FakeForge(self.store_path)
+        proxy = _ExternalForgeProxy(live)
+        orig_mark = live.mark_pr_merged
+
+        def _same_sec_mark(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            kwargs["merged_at"] = confirm_ts
+            return orig_mark(*args, **kwargs)
+
+        with mock.patch.object(live, "mark_pr_merged", side_effect=_same_sec_mark):
+            rc, out, err = self._run_merge(action_key, forge=proxy)
+
+        self.assertEqual(rc, 0, f"out={out} err={err}")
+        self.assertTrue(out["merged"], out)
+
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            w_store = MergeWitnessStore()
+            witness = w_store.load(issue_ref, "3.1#1")
+            hydrated = hydrate_issue_prs(proxy, proxy.get_issue(issue_ref), "alice")
+        self.assertIsNotNone(witness)
+        assert witness is not None
+        self.assertEqual(witness["confirm_cid"], confirm_cid)
+        self.assertEqual(witness["merged_at"], confirm_ts)
+        self.assertEqual(witness["base_branch"], expected_base)
+        self.assertFalse(hydrated["prs"]["3.1#1"].get("merge_order_unknown"))
+        self.assertEqual(hydrated["merged_prs"]["3.1#1"]["after_comment_id"], confirm_cid)
+
+        # Ledger comments MUST NOT reference local merge witness
+        self.forge.reload()
+        for c in self.forge.get_issue(issue_ref)["comments"]:
+            self.assertNotIn("merge-witness", c.get("body", ""))
+            self.assertNotIn("witness", c.get("body", ""))
+
+    def test_witness_write_and_backfill_oserror_degrade_and_corrupt_load_returns_none(self) -> None:
+        issue_ref, expected_base, _, action_key = _seed_merge_ready_issue(
+            self.forge, self.home, with_confirm_at="2026-01-01T00:05:00Z"
+        )
+        # 1) Save OSError degrades with WARNING and does NOT fail merge when merged_at is strictly later
+        live = FakeForge(self.store_path)
+        proxy = _ExternalForgeProxy(live)
+        with mock.patch.object(MergeWitnessStore, "save", side_effect=OSError("disk full")):
+            rc, out, err = self._run_merge(action_key, forge=proxy)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out["merged"], out)
+        self.assertIn("WARNING:", err)
+
+        # 2) Backfill update_merged_at OSError degrades with WARNING and still settles rc=0
+        forge2 = FakeForge(self.root / ".fake-forge-bf.json")
+        home2 = self.root / "loop-home-bf"
+        (home2 / "roles" / "调度").mkdir(parents=True)
+        self.store_path = self.root / ".fake-forge-bf.json"
+        self.home = home2
+        self.sched_dir = home2 / "roles" / "调度"
+        _, _, _, act2 = _seed_merge_ready_issue(forge2, home2, with_confirm_at="2026-01-01T00:05:00Z")
+        live2 = FakeForge(self.store_path)
+        proxy2 = _ExternalForgeProxy(live2)
+        with mock.patch.object(MergeWitnessStore, "update_merged_at", side_effect=OSError("readonly fs")):
+            rc2, out2, err2 = self._run_merge(act2, forge=proxy2)
+        self.assertEqual(rc2, 0, out2)
+        self.assertTrue(out2["merged"], out2)
+        self.assertIn("WARNING:", err2)
+
+        # 3) Corrupt / incomplete witness JSON degrades to None and falls back to merge_order_unknown
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home2)}):
+            w_store = MergeWitnessStore()
+            w_path = w_store.path_for(issue_ref, "3.1#1")
+            w_path.parent.mkdir(parents=True, exist_ok=True)
+            w_path.write_text("{corrupt json", encoding="utf-8")
+            self.assertIsNone(w_store.load(issue_ref, "3.1#1"))
+            w_path.write_text(json.dumps({"issue": issue_ref, "unit_attempt": "3.1#1"}), encoding="utf-8")
+            self.assertIsNone(w_store.load(issue_ref, "3.1#1"))
+
+    def test_same_second_unwitnessed_external_merge_and_not_open_pending_remain_unknown(self) -> None:
+        confirm_ts = "2026-01-01T00:05:00Z"
+        issue_ref, expected_base, _, action_key = _seed_merge_ready_issue(
+            self.forge, self.home, with_confirm_at=confirm_ts
+        )
+        # Case A: External manual merge at exact confirm second (no witness) -> merge_order_unknown
+        self.forge.mark_pr_merged(
+            issue_ref, "3.1#1", pr_id="o/r#31", head="a" * 40, repo="o/r",
+            base_branch=expected_base, merged_at=confirm_ts,
+        )
+        proxy = _ExternalForgeProxy(FakeForge(self.store_path))
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            hydrated = hydrate_issue_prs(proxy, proxy.get_issue(issue_ref), "alice")
+        self.assertTrue(hydrated["prs"]["3.1#1"].get("merge_order_unknown"))
+        self.assertNotIn("3.1#1", hydrated["merged_prs"])
+
+        # Case B: Pending record exists / platform returns not_open (never merged by this call) -> no witness -> rc=3
+        forge_b = FakeForge(self.root / ".fake-forge-notopen.json")
+        home_b = self.root / "loop-home-notopen"
+        (home_b / "roles" / "调度").mkdir(parents=True)
+        self.store_path = self.root / ".fake-forge-notopen.json"
+        self.home = home_b
+        self.sched_dir = home_b / "roles" / "调度"
+        ref_b, exp_base_b, _, act_b = _seed_merge_ready_issue(forge_b, home_b, with_confirm_at=confirm_ts)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home_b)}):
+            MergePendingStore().save(
+                ref_b, "3.1#1", unit="3.1", attempt=1, repo="o/r", pr_id="o/r#31",
+                expected_head="a" * 40, expected_base_branch=exp_base_b, status="queued_or_deferred",
+            )
+        forge_b.mark_pr_merged(
+            ref_b, "3.1#1", pr_id="o/r#31", head="a" * 40, repo="o/r",
+            base_branch=exp_base_b, merged_at=confirm_ts,
+        )
+        proxy_b = _ExternalForgeProxy(FakeForge(self.store_path))
+        with mock.patch.object(proxy_b, "merge_pr", side_effect=AssertionError("must not call merge_pr")):
+            rc_b, out_b, _ = self._run_merge(act_b, forge=proxy_b)
+        self.assertEqual(rc_b, 3)
+        self.assertEqual(out_b.get("merge_status"), "merge_order_unknown")
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home_b)}):
+            self.assertIsNone(MergeWitnessStore().load(ref_b, "3.1#1"))
+
+        # Case C: merge_pr itself returns status="not_open" when already merged in same second -> no witness -> rc=3
+        forge_c = FakeForge(self.root / ".fake-forge-notopen2.json")
+        home_c = self.root / "loop-home-notopen2"
+        (home_c / "roles" / "调度").mkdir(parents=True)
+        self.store_path = self.root / ".fake-forge-notopen2.json"
+        self.home = home_c
+        self.sched_dir = home_c / "roles" / "调度"
+        ref_c, exp_base_c, _, act_c = _seed_merge_ready_issue(forge_c, home_c, with_confirm_at=confirm_ts)
+        live_c = FakeForge(self.store_path)
+        proxy_c = _ExternalForgeProxy(live_c)
+
+        def _not_open_merge(*args: Any, **kwargs: Any) -> MergeResult:
+            live_c.mark_pr_merged(
+                ref_c, "3.1#1", pr_id="o/r#31", head="a" * 40, repo="o/r",
+                base_branch=exp_base_c, merged_at=confirm_ts,
+            )
+            return MergeResult(
+                merged=False, status="not_open", pr_id="o/r#31", repo="o/r",
+                head="a" * 40, base_branch=exp_base_c, detail="already merged externally",
+            )
+
+        with mock.patch.object(live_c, "merge_pr", side_effect=_not_open_merge):
+            rc_c, out_c, _ = self._run_merge(act_c, forge=proxy_c)
+        self.assertEqual(rc_c, 3)
+        self.assertEqual(out_c.get("merge_status"), "merge_order_unknown")
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home_c)}):
+            self.assertIsNone(MergeWitnessStore().load(ref_c, "3.1#1"))
+
+    def test_same_second_confirm_plus_other_critical_record_both_orders_remain_unknown(self) -> None:
+        confirm_ts = "2026-01-01T00:05:00Z"
+        for order in (
+            "design_after_confirm",
+            "design_before_confirm",
+            "brief_same_second",
+            "receipt_same_second",
+            "second_confirm_same_second",
+        ):
+            with self.subTest(order=order):
+                f = FakeForge(self.root / f".fake-{order}.json")
+                h_dir = self.root / f"home-{order}"
+                h_dir.mkdir(parents=True)
+                issue_ref, expected_base, _, _ = _seed_merge_ready_issue(f, h_dir, with_confirm_at=confirm_ts)
+                raw_iss = f.data["repos"]["o/r"]["issues"]["1"]
+                confirm_comment = raw_iss["comments"][-1]
+                confirm_cid = int(confirm_comment["id"])
+
+                if order == "design_after_confirm":
+                    des_rec = {
+                        "v": 1, "kind": "design", "key": "design:v2", "by": "搭档", "stage": "", "refs": [],
+                        "version": 2, "hash": "1234567890ab", "design_hash": "1234567890ab", "te_hash": "1234567890ab",
+                        "origin": "design.md", "missing": [], "at": confirm_ts,
+                    }
+                    f.add_comment(issue_ref, render_record_comment("MergeDemo", des_rec, "设计更新"), author="alice", created_at=confirm_ts)
+                elif order == "design_before_confirm":
+                    des_rec = {
+                        "v": 1, "kind": "design", "key": "design:v2", "by": "搭档", "stage": "", "refs": [],
+                        "version": 2, "hash": "1234567890ab", "design_hash": "1234567890ab", "te_hash": "1234567890ab",
+                        "origin": "design.md", "missing": [], "at": confirm_ts,
+                    }
+                    max_id = max(c["id"] for c in raw_iss["comments"])
+                    raw_iss["comments"].insert(
+                        -1,
+                        {
+                            "id": max_id + 1,
+                            "author": "alice",
+                            "body": render_record_comment("MergeDemo", des_rec, "设计更新"),
+                            "created_at": confirm_ts,
+                            "updated_at": confirm_ts,
+                            "url": "https://fake.git/o/r/issues/1#design-before",
+                        },
+                    )
+                    f.save()
+                elif order == "brief_same_second":
+                    from xxn_lite_loop.schema import parse_comment_record
+                    for c in raw_iss["comments"]:
+                        rec = parse_comment_record(c)
+                        if isinstance(rec, dict) and rec.get("key") == "brief:3.1#1":
+                            c["created_at"] = confirm_ts
+                    f.save()
+                elif order == "receipt_same_second":
+                    from xxn_lite_loop.schema import parse_comment_record
+                    for c in raw_iss["comments"]:
+                        rec = parse_comment_record(c)
+                        if isinstance(rec, dict) and rec.get("key") == "receipt:3.1#1":
+                            c["created_at"] = confirm_ts
+                    f.save()
+                elif order == "second_confirm_same_second":
+                    other_conf = {
+                        "v": 1, "kind": "confirm", "key": f"confirm:自动:合并进基线:3.1#1:{pr_token('o/r#31')}:{'a'*8}",
+                        "by": "偏好", "stage": "3.1", "attempt": 1, "refs": ["receipt:3.1#1"],
+                        "decision": "同意", "answer": "自动同意", "pr": "o/r#31", "head": "a" * 40, "at": confirm_ts,
+                    }
+                    f.add_comment(issue_ref, render_record_comment("MergeDemo", other_conf, "二次确认"), author="alice", created_at=confirm_ts)
+
+                f.mark_pr_merged(
+                    issue_ref, "3.1#1", pr_id="o/r#31", head="a" * 40, repo="o/r",
+                    base_branch=expected_base, merged_at=confirm_ts,
+                )
+                witness = {
+                    "issue": issue_ref, "unit_attempt": "3.1#1", "repo": "o/r", "pr_id": "o/r#31",
+                    "head": "a" * 40, "base_branch": expected_base, "confirm_cid": confirm_cid,
+                    "merged_at": None, "recorded_at": confirm_ts,
+                }
+                pr_entry = f.get_pr(issue_ref, "3.1#1")
+                assert pr_entry is not None
+                after_cid, unknown_reason = _derive_merge_order(
+                    f.get_issue(issue_ref), "alice", "3.1", 1, "3.1#1", pr_entry, expected_base,
+                    witness=witness, expected_repo="o/r",
+                )
+                self.assertIsNone(after_cid, f"expected unknown for {order}")
+                self.assertIsNotNone(unknown_reason)
+
+    def test_mixed_second_and_millisecond_timestamps_with_and_without_witness(self) -> None:
+        issue_ref, expected_base, _, _ = _seed_merge_ready_issue(
+            self.forge, self.home, with_confirm_at="2026-01-01T00:05:00Z"
+        )
+        folded_pre = fold_issue(self.forge.get_issue(issue_ref), "alice")
+        confirm_key = next(k for k in folded_pre.by_key if k.startswith("confirm:ask:合并进基线:3.1#1:"))
+        confirm_cid = folded_pre.comment_id_by_key[confirm_key]
+
+        # Confirm second-only, merged_at subsecond in same second:
+        self.forge.mark_pr_merged(
+            issue_ref, "3.1#1", pr_id="o/r#31", head="a" * 40, repo="o/r",
+            base_branch=expected_base, merged_at="2026-01-01T00:05:00.500Z",
+        )
+        pr_entry = self.forge.get_pr(issue_ref, "3.1#1")
+        assert pr_entry is not None
+        # Without witness -> unknown
+        cid_no_w, reason_no_w = _derive_merge_order(
+            self.forge.get_issue(issue_ref), "alice", "3.1", 1, "3.1#1", pr_entry, expected_base,
+            witness=None, expected_repo="o/r",
+        )
+        self.assertIsNone(cid_no_w)
+        self.assertIsNotNone(reason_no_w)
+
+        # With valid witness -> anchors at confirm_cid
+        witness = {
+            "issue": issue_ref, "unit_attempt": "3.1#1", "repo": "o/r", "pr_id": "o/r#31",
+            "head": "a" * 40, "base_branch": expected_base, "confirm_cid": confirm_cid,
+            "merged_at": None, "recorded_at": "2026-01-01T00:05:00Z",
+        }
+        cid_with_w, reason_with_w = _derive_merge_order(
+            self.forge.get_issue(issue_ref), "alice", "3.1", 1, "3.1#1", pr_entry, expected_base,
+            witness=witness, expected_repo="o/r",
+        )
+        self.assertEqual(cid_with_w, confirm_cid)
+        self.assertIsNone(reason_with_w)
+
+    def test_fake_forge_ci_priority_ci_head_and_sibling_pending_checks(self) -> None:
+        iss = self.forge.create_issue("o/r", "CiFake", "body", "alice", labels=["loop"])
+        ref = iss["ref"]
+        head_a = "a" * 40
+
+        # 1) ci_head mismatch -> missing
+        self.forge.set_pr(ref, "3.1#1", pr_id="o/r#10", head=head_a, repo="o/r", required_ci={"ci": "pass"}, ci_head="0" * 40)
+        ok, reason, _ = self.forge.check_pr_required_ci(ref, "3.1#1", repo="o/r", pr_id="o/r#10")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "缺必需的 CI 结果")
+
+        # 2) required_ci priority: fail > pending > missing
+        self.forge.set_pr(ref, "3.2#1", pr_id="o/r#11", head=head_a, repo="o/r", required_ci={"a": None, "b": "running", "c": "fail"})
+        ok, reason, _ = self.forge.check_pr_required_ci(ref, "3.2#1", repo="o/r", pr_id="o/r#11")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "CI 不过")
+
+        # 3) missing required_ci + sibling pending check -> CI 运行中
+        self.forge.set_pr(
+            ref, "3.3#1", pr_id="o/r#12", head=head_a, repo="o/r",
+            required_ci={"CI Result": None}, other_checks={"Fast Gate": "in_progress"},
+        )
+        ok, reason, _ = self.forge.check_pr_required_ci(ref, "3.3#1", repo="o/r", pr_id="o/r#12")
+        self.assertFalse(ok)
+        self.assertEqual(reason, CI_PENDING_REASON)
+
+        # 4) ci branch supports pending/running/in_progress/queued
+        for idx, state in enumerate(("pending", "running", "in_progress", "queued"), start=20):
+            ua = f"3.{idx}#1"
+            pid = f"o/r#{idx}"
+            self.forge.set_pr(ref, ua, pr_id=pid, head=head_a, repo="o/r", ci=state)
+            ok_s, r_s, _ = self.forge.check_pr_required_ci(ref, ua, repo="o/r", pr_id=pid)
+            self.assertFalse(ok_s)
+            self.assertEqual(r_s, CI_PENDING_REASON)
+
+    def test_cmd_merge_checks_conflict_and_review_before_ci_wait(self) -> None:
+        # 1) conflict=True short-circuits BEFORE check_pr_required_ci
+        issue_ref, _, _, act1 = _seed_merge_ready_issue(
+            self.forge, self.home, pr_kwargs={"conflict": True, "required_ci": {"fast": "pending"}}
+        )
+        live = FakeForge(self.store_path)
+        with mock.patch.object(live, "check_pr_required_ci", side_effect=AssertionError("must check conflict before CI")):
+            rc, out, _ = self._run_merge(act1, forge=live)
+        self.assertEqual(rc, 0)
+        self.assertFalse(out["merged"])
+        self.assertEqual(out["reason"], "冲突")
+
+        # 2) Blocking review does NOT enter CI wait even when CI is pending
+        forge2 = FakeForge(self.root / ".fake-forge-rev.json")
+        home2 = self.root / "loop-home-rev"
+        (home2 / "roles" / "调度").mkdir(parents=True)
+        self.store_path = self.root / ".fake-forge-rev.json"
+        self.home = home2
+        self.sched_dir = home2 / "roles" / "调度"
+        ref2, _, _, act2 = _seed_merge_ready_issue(
+            forge2, home2, pr_kwargs={"required_ci": {"fast": "pending"}}
+        )
+        # Mutate the review comment in-place (preserving write-log digest? Better: use _latest_review_has_blocking patch or valid blocking review before merge)
+        live2 = FakeForge(self.store_path)
+        with mock.patch("xxn_lite_loop.commands_merge._latest_review_has_blocking", return_value=True):
+            rc2, out2, _ = self._run_merge(act2, forge=live2)
+        self.assertEqual(rc2, 0)
+        self.assertFalse(out2["merged"])
+        self.assertEqual(out2["reason"], "评审仍有阻塞")
+
+    def test_cmd_merge_ci_pending_and_missing_grace_period_zero_write_wait(self) -> None:
+        from datetime import datetime, timezone
+
+        # 1) CI 运行中 -> rc=3, zero platform writes, zero write-log entries, no merge:失败
+        ref1, _, _, act1 = _seed_merge_ready_issue(
+            self.forge, self.home, pr_kwargs={"required_ci": {"fast": "pending"}}
+        )
+        comments_before = len(self.forge.get_issue(ref1)["comments"])
+        wl_before = (self.home / "write-log.jsonl").read_text(encoding="utf-8")
+        rc1, out1, _ = self._run_merge(act1)
+        self.assertEqual(rc1, 3, out1)
+        self.assertEqual(out1["status"], "等待CI")
+        self.assertFalse(out1["merged"])
+        self.assertTrue(out1["ci_pending"])
+        self.assertTrue(out1["retryable"])
+        self.assertEqual(out1["reason"], CI_PENDING_REASON)
+        self.forge.reload()
+        self.assertEqual(len(self.forge.get_issue(ref1)["comments"]), comments_before)
+        self.assertEqual((self.home / "write-log.jsonl").read_text(encoding="utf-8"), wl_before)
+        self.assertNotIn("merge:3.1#1:失败", fold_issue(self.forge.get_issue(ref1), "alice").by_key)
+
+        # 2) Missing CI within default 300s grace -> rc=3, ci_grace_wait=True, zero platform writes
+        forge2 = FakeForge(self.root / ".fake-forge-grace.json")
+        home2 = self.root / "loop-home-grace"
+        (home2 / "roles" / "调度").mkdir(parents=True)
+        self.store_path = self.root / ".fake-forge-grace.json"
+        self.home = home2
+        self.sched_dir = home2 / "roles" / "调度"
+        ref2, _, _, act2 = _seed_merge_ready_issue(
+            forge2, home2, pr_kwargs={"required_ci": {"fast": None}}
+        )
+        # Receipt in _seed_merge_ready_issue is at 2026-01-01T00:04:00Z -> test with clock 120s later (within 300s)
+        within_grace = datetime(2026, 1, 1, 0, 6, 0, tzinfo=timezone.utc)
+        comments_b2 = len(forge2.get_issue(ref2)["comments"])
+        with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=within_grace):
+            rc2, out2, _ = self._run_merge(act2)
+        self.assertEqual(rc2, 3, out2)
+        self.assertEqual(out2["status"], "等待CI")
+        self.assertTrue(out2["ci_pending"])
+        self.assertTrue(out2["ci_grace_wait"])
+        self.assertEqual(out2["grace_seconds"], 300)
+        self.assertEqual(out2["reason"], "缺必需的 CI 结果")
+        forge2.reload()
+        self.assertEqual(len(forge2.get_issue(ref2)["comments"]), comments_b2)
+
+        # 3) Missing CI after 300s grace expires -> writes merge:失败 (rc=0)
+        after_grace = datetime(2026, 1, 1, 0, 9, 1, tzinfo=timezone.utc)
+        with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=after_grace):
+            rc3, out3, _ = self._run_merge(act2)
+        self.assertEqual(rc3, 0, out3)
+        self.assertFalse(out3["merged"])
+        self.assertEqual(out3["reason"], "缺必需的 CI 结果")
+        forge2.reload()
+        self.assertIn("merge:3.1#1:失败", fold_issue(forge2.get_issue(ref2), "alice").by_key)
+
+        # 4) ci_pending_grace_seconds=0 via preferences.yaml -> immediate merge:失败 even 1s after receipt
+        forge4 = FakeForge(self.root / ".fake-forge-grace0.json")
+        home4 = self.root / "loop-home-grace0"
+        (home4 / "roles" / "调度").mkdir(parents=True)
+        (home4 / "preferences.yaml").write_text("patrol:\n  ci_pending_grace_seconds: 0\n", encoding="utf-8")
+        self.store_path = self.root / ".fake-forge-grace0.json"
+        self.home = home4
+        self.sched_dir = home4 / "roles" / "调度"
+        ref4, _, _, act4 = _seed_merge_ready_issue(
+            forge4, home4, pr_kwargs={"required_ci": {"fast": None}}
+        )
+        one_sec_later = datetime(2026, 1, 1, 0, 4, 1, tzinfo=timezone.utc)
+        with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=one_sec_later):
+            rc4, out4, _ = self._run_merge(act4)
+        self.assertEqual(rc4, 0, out4)
+        self.assertFalse(out4["merged"])
+        self.assertEqual(out4["reason"], "缺必需的 CI 结果")
+
+        # 5) Empty required_ci={} with another check running -> CI 运行中 (rc=3, zero writes even with grace=0)
+        forge5 = FakeForge(self.root / ".fake-forge-emptyreq.json")
+        home5 = self.root / "loop-home-emptyreq"
+        (home5 / "roles" / "调度").mkdir(parents=True)
+        (home5 / "preferences.yaml").write_text("patrol:\n  ci_pending_grace_seconds: 0\n", encoding="utf-8")
+        self.store_path = self.root / ".fake-forge-emptyreq.json"
+        self.home = home5
+        self.sched_dir = home5 / "roles" / "调度"
+        ref5, _, _, act5 = _seed_merge_ready_issue(
+            forge5, home5, pr_kwargs={"required_ci": {}, "other_checks": {"fast-macos": "running"}}
+        )
+        comments_b5 = len(forge5.get_issue(ref5)["comments"])
+        wl_b5 = (home5 / "write-log.jsonl").read_text(encoding="utf-8")
+        rc5, out5, _ = self._run_merge(act5)
+        self.assertEqual(rc5, 3, out5)
+        self.assertEqual(out5["reason"], CI_PENDING_REASON)
+        forge5.reload()
+        self.assertEqual(len(forge5.get_issue(ref5)["comments"]), comments_b5)
+        self.assertEqual((home5 / "write-log.jsonl").read_text(encoding="utf-8"), wl_b5)
+
+        # 6) Pending duplicate delivery on platform + CI wait / grace wait -> rc=3 with ZERO write-log & platform delta
+        from xxn_lite_loop.reconcile import reconcile_issue
+        from xxn_lite_loop.write_log import comment_semantic_hash
+
+        for mode, pr_kw, now_ts in (
+            ("ci_running", {"required_ci": {"fast": "pending"}}, datetime(2026, 1, 1, 0, 10, 0, tzinfo=timezone.utc)),
+            ("grace_wait", {"required_ci": {"fast": None}}, datetime(2026, 1, 1, 0, 6, 0, tzinfo=timezone.utc)),
+        ):
+            with self.subTest(dup_wait_mode=mode):
+                fd = FakeForge(self.root / f".fake-forge-dup-{mode}.json")
+                hd = self.root / f"home-dup-{mode}"
+                (hd / "roles" / "调度").mkdir(parents=True)
+                self.store_path = self.root / f".fake-forge-dup-{mode}.json"
+                self.home = hd
+                self.sched_dir = hd / "roles" / "调度"
+                refd, _, _, actd = _seed_merge_ready_issue(fd, hd, pr_kwargs=pr_kw)
+                # Enrich the review write-log entry with semantic_hash + pre_write_max_comment_id + brief_key,
+                # then append a provable duplicate delivery comment for review:3.1#1-r1
+                raw_comments = fd.data["repos"]["o/r"]["issues"]["1"]["comments"]
+                wl_path = hd / "write-log.jsonl"
+                wl_lines = [json.loads(ln) for ln in wl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                review_entry = next(e for e in wl_lines if e.get("kind") == "review")
+                review_cid = int(review_entry["comment_id"])
+                primary_c = next(c for c in raw_comments if int(c["id"]) == review_cid)
+                review_entry["semantic_hash"] = comment_semantic_hash(primary_c)
+                review_entry["pre_write_max_comment_id"] = review_cid - 1
+                review_entry["brief_key"] = f"{refd}:brief:3.1#1"
+                wl_path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in wl_lines) + "\n", encoding="utf-8")
+                dup_src = dict(primary_c)
+                dup_src["id"] = max(int(c["id"]) for c in raw_comments) + 1
+                raw_comments.append(dup_src)
+                fd.save()
+                # Confirm reconcile_issue actually sees pending_duplicates before running merge
+                rec_rep = reconcile_issue(fd.get_issue(refd), "alice", write_log=JsonlWriteLogStore(wl_path), forge=fd)
+                self.assertTrue(rec_rep.ok)
+                self.assertTrue(rec_rep.pending_duplicates)
+                wl_before_d = wl_path.read_text(encoding="utf-8")
+                comments_before_d = len(fd.get_issue(refd)["comments"])
+                with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=now_ts):
+                    rcd, outd, _ = self._run_merge(actd)
+                self.assertEqual(rcd, 3, outd)
+                self.assertEqual(outd["status"], "等待CI")
+                fd.reload()
+                self.assertEqual(len(fd.get_issue(refd)["comments"]), comments_before_d)
+                self.assertEqual(wl_path.read_text(encoding="utf-8"), wl_before_d)
 
 
 if __name__ == "__main__":

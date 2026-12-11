@@ -620,6 +620,7 @@ def scenario_r3_a1a_pr_vanished_at_merge(h: Harness) -> None:
 
 def scenario_r3_a1b_missing_required_ci(h: Harness) -> None:
     """R3-A-1b (Astra fix): PR 缺少必需的 CI 结果→loop merge 拒合、记 merge(缺必需的 CI 结果) 并换新"""
+    h.set_preferences(patrol={"ci_pending_grace_seconds": 0})
     iss, b32 = _open_stage32(h, "R3-A1b-缺必需CI结果", stages=[("3.1", "交付1"), ("3.2", "交付2")], confirm={"合并进基线": "开"}, retro=False)
     h.ensure_pr(iss, "3.2#1", pr="PR #92", head="9292aaaa2222bbbb", required_ci={"build": "pass", "test": None})
     h.submit_receipt(b32["fq_key"], _receipt_done_md(), workdir=b32["workdir"])

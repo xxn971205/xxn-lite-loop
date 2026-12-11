@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+from datetime import datetime, timezone
 from typing import Any
 
 from .action_recheck import _recheck_action, _resolve_action_or_issue_ref
+from .config_layers import resolve_ci_pending_grace_seconds_for_issue
 from .engine import (
     _completion_basis_info,
     _latest_review_has_blocking,
@@ -21,15 +24,18 @@ from .engine import (
 )
 from .engine.state import delivery_pr_problem
 from .forge import (
+    CI_PENDING_REASON,
     ForgeConflictError,
     ForgeError,
     ForgeNetworkError,
     ForgeNotFoundError,
     ForgeRateLimitError,
     extract_pr_repo,
+    issue_visible_to_owner,
 )
 from .pr_hydration import (
     _derive_merge_order,
+    _parse_iso_with_precision,
     _resolve_hydration_fold,
     hydrate_issue_prs,
     resolve_expected_base_branch,
@@ -38,7 +44,6 @@ from .pr_hydration import (
 from .pr_ownership import verify_pr_ownership
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
-from .forge import issue_visible_to_owner
 from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
@@ -47,6 +52,7 @@ from .write_ops import (
     _require_workdir_ctx,
     _resolve_fallback_dir,
     _resolve_pending_store,
+    _resolve_witness_store,
     _resolve_write_log,
     _sync_labels_and_ledger,
     _try_nonfatal_sync,
@@ -142,6 +148,29 @@ def _base_branch_matches(forge: Any, actual_base: str, expected_base: str) -> bo
     return getattr(forge, "self_hydrated_prs", False) is True
 
 
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _resolve_receipt_timestamp_utc(issue: dict[str, Any], folded: Any, att: Any) -> datetime | None:
+    receipt = getattr(att, "receipt", None)
+    if not isinstance(receipt, dict):
+        return None
+    ts = _parse_iso_with_precision(receipt.get("at"))
+    if ts is not None:
+        return ts[0]
+    rkey = receipt.get("key")
+    rcid = folded.comment_id_by_key.get(rkey) if isinstance(rkey, str) else None
+    if isinstance(rcid, int) and not isinstance(rcid, bool):
+        for c in issue.get("comments", []):
+            if c.get("id") == rcid:
+                cts = _parse_iso_with_precision(c.get("created_at"))
+                if cts is not None:
+                    return cts[0]
+                break
+    return None
+
+
 def cmd_merge(
     args: argparse.Namespace,
     forge: Any,
@@ -159,6 +188,7 @@ def cmd_merge(
 
     wl_store = _resolve_write_log(write_log, forge=forge)
     pending_store = _resolve_pending_store(write_log, forge=forge)
+    witness_store = _resolve_witness_store(write_log, forge=forge)
 
     # Parse issue_ref & ua_key up front before acquiring per-issue lock (B4) and running Step 0 (B2)
     hinted_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
@@ -336,6 +366,8 @@ def cmd_merge(
                                 reread,
                                 expected_base,
                                 voided_ids=folded_for_check.voided_comment_ids | dup_cids,
+                                witness=witness_store.load(target_issue_ref, target_ua_key),
+                                expected_repo=repo,
                             )
                             if after_cid is None or unknown_reason is not None:
                                 order_err = unknown_reason or f"{target_ua_key} 缺少可信合并顺序证据，拿不准就停"
@@ -347,6 +379,23 @@ def cmd_merge(
                                 order_err,
                                 err_prefix="阶段 B 待决合并顺序不明记录持久化失败",
                                 recovery=f"修复本机磁盘/权限后核对平台 PR {pr_id} 合并时间顺序，勿重复合并，再重跑 `loop merge --action {args.action}`",
+                            )
+                    reread_merged_at = reread.get("merged_at")
+                    if isinstance(reread_merged_at, str) and reread_merged_at.strip():
+                        try:
+                            witness_store.update_merged_at(
+                                target_issue_ref,
+                                target_ua_key,
+                                repo=repo,
+                                pr_id=pr_id,
+                                head=expected_head,
+                                base_branch=expected_base,
+                                merged_at=reread_merged_at.strip(),
+                            )
+                        except OSError as exc:
+                            print(
+                                f"WARNING: 补写本机合并见证 merged_at 失败（不影响已确认合并）：{exc}",
+                                file=sys.stderr,
                             )
                     pending_store.clear(target_issue_ref, target_ua_key)
                     sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, write_log=wl_store)
@@ -431,6 +480,10 @@ def cmd_merge(
                 and not reread.get("queued")
                 and not reread.get("auto_merge")
             ):
+                try:
+                    witness_store.clear(target_issue_ref, target_ua_key)
+                except OSError:
+                    pass
                 return _write_merge_failure_for(
                     target_issue_ref,
                     target_unit_id,
@@ -556,8 +609,6 @@ def cmd_merge(
                 )
             )
             return 0
-        if report.pending_duplicates:
-            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
         if getattr(forge, "self_hydrated_prs", False):
             pr_info = forge.get_pr(issue_ref, ua_key)
@@ -653,13 +704,7 @@ def cmd_merge(
                 )
                 if not own.ok:
                     raise ValidationError(f"PR 归属核验失败，拒绝合并：{own.reason}")
-                ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
-                    issue_ref, ua_key, repo=target_repo, pr_id=pr_id
-                )
-                if not ci_ok:
-                    fail_reason = ci_reason
-                    fail_detail = str(pr_info.get("detail") or ci_detail)
-                elif pr_info.get("conflict") is True:
+                if pr_info.get("conflict") is True:
                     fail_reason = "冲突"
                     fail_detail = str(pr_info.get("detail") or f"{pr_id} 与基线分支存在冲突")
 
@@ -670,6 +715,63 @@ def cmd_merge(
                 elif _latest_review_has_blocking(att):
                     fail_reason = "评审仍有阻塞"
                     fail_detail = f"单元 {ua_key} 评审记录存在未结阻塞项或未通过"
+
+            if fail_reason is None:
+                ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
+                    issue_ref, ua_key, repo=target_repo, pr_id=pr_id
+                )
+                if not ci_ok:
+                    effective_detail = str(pr_info.get("detail") or ci_detail)
+                    if ci_reason == CI_PENDING_REASON:
+                        print(
+                            json.dumps(
+                                {
+                                    "status": "等待CI",
+                                    "merged": False,
+                                    "ci_pending": True,
+                                    "retryable": True,
+                                    "unit": unit_id,
+                                    "attempt": attempt,
+                                    "pr": pr_id,
+                                    "reason": ci_reason,
+                                    "detail": effective_detail,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 3
+                    if ci_reason == "缺必需的 CI 结果":
+                        grace = resolve_ci_pending_grace_seconds_for_issue(config, issue_ref)
+                        receipt_dt = _resolve_receipt_timestamp_utc(issue, folded, att) if grace > 0 else None
+                        if (
+                            grace > 0
+                            and receipt_dt is not None
+                            and (_now_utc() - receipt_dt).total_seconds() < grace
+                        ):
+                            print(
+                                json.dumps(
+                                    {
+                                        "status": "等待CI",
+                                        "merged": False,
+                                        "ci_pending": True,
+                                        "ci_grace_wait": True,
+                                        "retryable": True,
+                                        "grace_seconds": grace,
+                                        "unit": unit_id,
+                                        "attempt": attempt,
+                                        "pr": pr_id,
+                                        "reason": ci_reason,
+                                        "detail": effective_detail,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            )
+                            return 3
+                    fail_reason = ci_reason
+                    fail_detail = effective_detail
+
+        if report.pending_duplicates:
+            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
         if fail_reason is not None:
             return _write_merge_failure_for(
@@ -803,7 +905,26 @@ def cmd_merge(
                 from_pending=False,
             )
 
-        # m_status == "merged": unified locked read-back verification (R4-N1 & B2)
+        # m_status == "merged": persist local causal witness ONLY when merge_pr actually merged (D3.2)
+        if m_status == "merged" and merge_res.merged is True:
+            confirm_cid = folded.comment_id_by_key.get(valid_conf["key"])
+            if isinstance(confirm_cid, int) and not isinstance(confirm_cid, bool) and confirm_cid > 0:
+                try:
+                    witness_store.save(
+                        issue_ref,
+                        ua_key,
+                        repo=target_repo,
+                        pr_id=pr_id,
+                        head=confirmed_head,
+                        base_branch=expected_base,
+                        confirm_cid=confirm_cid,
+                    )
+                except OSError as exc:
+                    print(
+                        f"WARNING: 本机合并见证落盘失败（不影响已发送合并）：{exc}",
+                        file=sys.stderr,
+                    )
+
         return _settle_locked_merge_outcome(
             issue_ref,
             unit_id,
