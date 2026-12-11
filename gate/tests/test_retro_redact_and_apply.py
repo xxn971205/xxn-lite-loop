@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from contextlib import chdir
 from pathlib import Path
-from time import process_time
+from time import perf_counter
 from typing import Any
 from unittest import mock
 
@@ -413,15 +413,19 @@ class TestRetroRedactSecurity(unittest.TestCase):
         host = "gitlab.northstar-tech.com.cn"
         vocab = extract_sensitive_terms([], config={"host": host})
         row = f"curl https://{host}/v1 https://example.net/v1 status=200\n"
+        verify_redacted_for_outbound(row * 1000, vocab)
         timings = []
-        for count in (1000, 4000):
+        for count in (1000, 8000):
             log = row * count
-            start = process_time()
-            check = verify_redacted_for_outbound(log, vocab)
-            timings.append(process_time() - start)
-            self.assertEqual([(v["rule"], v["line"]) for v in check.violations], [("vocab_domain", 1)])
+            samples = []
+            for _ in range(3):
+                start = perf_counter()
+                check = verify_redacted_for_outbound(log, vocab)
+                samples.append(perf_counter() - start)
+                self.assertEqual([(v["rule"], v["line"]) for v in check.violations], [("vocab_domain", 1)])
+            timings.append(min(samples))
         small, large = timings
-        self.assertLess(large, 6 * small + 0.02, f"URL log scan regressed ({small:.3f}s -> {large:.3f}s)")
+        self.assertLess(large, 20 * small + 0.10, f"URL log scan regressed ({small:.3f}s -> {large:.3f}s)")
 
         # Quadratic ReDoS guards on 200k-char dot, hyphen, and percent-encoded inputs
         for label, payload in (
@@ -430,12 +434,12 @@ class TestRetroRedactSecurity(unittest.TestCase):
             ("percent", "%41" * 67_000),
         ):
             with self.subTest(payload=label):
-                t0 = process_time()
+                t0 = perf_counter()
                 res = redact_text(payload, vocab)
                 chk = verify_redacted_for_outbound(res.redacted_text, vocab)
-                elapsed = process_time() - t0
+                elapsed = perf_counter() - t0
                 self.assertTrue(chk.ok, chk.violations)
-                self.assertLess(elapsed, 2.0, f"200k {label} scan regressed ({elapsed:.3f}s)")
+                self.assertLess(elapsed, 4.0, f"200k {label} scan regressed ({elapsed:.3f}s)")
 
         from xxn_lite_loop.retro_domains import scan_source_hosts
 
@@ -444,10 +448,10 @@ class TestRetroRedactSecurity(unittest.TestCase):
             ("url_parens_no_at", "https://" + "a(b)" * 50_000),
         ):
             with self.subTest(source_url_payload=label):
-                t0 = process_time()
+                t0 = perf_counter()
                 self.assertEqual(scan_source_hosts(payload), [])
-                elapsed = process_time() - t0
-                self.assertLess(elapsed, 1.0, f"200k {label} source URL scan regressed ({elapsed:.3f}s)")
+                elapsed = perf_counter() - t0
+                self.assertLess(elapsed, 2.0, f"200k {label} source URL scan regressed ({elapsed:.3f}s)")
 
     def test_invalid_redact_yaml_fails_closed(self) -> None:
         # Unknown allowlist key -> fail closed

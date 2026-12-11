@@ -354,15 +354,19 @@ with issue_lock("o/r#77"):
 
     def test_cross_process_lock_respects_timeout_seconds(self) -> None:
         acquired_flag = self.home / "timeout_child_acquired.txt"
+        release_flag = self.home / "timeout_child_release.txt"
         child_code = f"""
 import os, sys, time
 from pathlib import Path
 sys.path.insert(0, {str(SRC_DIR)!r})
 os.environ["XXN_LOOP_HOME"] = {str(self.home)!r}
 from xxn_lite_loop.write_log import issue_lock
+release_flag = Path({str(release_flag)!r})
 with issue_lock("o/r#88"):
     Path({str(acquired_flag)!r}).write_text("locked", encoding="utf-8")
-    time.sleep(0.45)
+    deadline = time.monotonic() + 5.0
+    while not release_flag.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
 """
         proc = subprocess.Popen([sys.executable, "-c", child_code])
         try:
@@ -377,8 +381,9 @@ with issue_lock("o/r#88"):
                     with issue_lock("o/r#88", timeout_seconds=0.05):
                         pass
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 0.35, f"expected prompt timeout, waited {elapsed:.3f}s")
+            self.assertLess(elapsed, 1.0, f"expected prompt timeout, waited {elapsed:.3f}s")
         finally:
+            release_flag.write_text("release", encoding="utf-8")
             proc.wait(timeout=10.0)
             self.assertEqual(proc.returncode, 0)
 

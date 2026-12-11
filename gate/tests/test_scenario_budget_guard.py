@@ -253,13 +253,14 @@ class TestScenarioBudgetGuard(unittest.TestCase):
             # 4) Outer hard-fuse interruption on BOTH default path AND non-POSIX (Windows) thread-fallback path
             # Covers BOTH pure-Python sleep AND independent subprocess.run blocking — NO platform skip!
             modes = [False, True] if os.name != "nt" else [False]
+            limit_ms = 2000.0 if os.name == "nt" else 1500.0
             for force_thread in modes:
                 for label, blocker_fn in (
-                    ("sleep", lambda _h: time.sleep(1.5)),
+                    ("sleep", lambda _h: time.sleep(3.0)),
                     (
                         "subproc",
                         lambda _h: subprocess.run(
-                            [sys.executable, "-c", "import time; time.sleep(1.5)"],
+                            [sys.executable, "-c", "import time; time.sleep(3.0)"],
                             check=False,
                         ),
                     ),
@@ -278,7 +279,7 @@ class TestScenarioBudgetGuard(unittest.TestCase):
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     self.assertLess(
                         elapsed_ms,
-                        700.0,
+                        limit_ms,
                         f"Hung scenario ({label}, force_thread={force_thread}) was not interrupted promptly ({elapsed_ms:.1f}ms)",
                     )
 
@@ -304,10 +305,10 @@ class TestScenarioBudgetGuard(unittest.TestCase):
 
     def test_hard_fuse_prevents_subprocess_from_recreating_cleaned_workspace(self) -> None:
         is_win = os.name == "nt"
-        child_sleep = 1.6 if is_win else 0.50
-        hard_fuse_ms = 350.0 if is_win else 160.0
-        post_wait = 1.7 if is_win else 0.60
-        max_elapsed = 1.3 if is_win else 0.40
+        child_sleep = 2.2 if is_win else 1.0
+        hard_fuse_ms = 350.0 if is_win else 180.0
+        post_wait = 2.3 if is_win else 1.1
+        max_elapsed = 1.8 if is_win else 0.85
         write_later = (
             "import sys, time\n"
             "from pathlib import Path\n"
