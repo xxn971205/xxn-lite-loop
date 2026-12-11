@@ -105,6 +105,7 @@ def cmd_brief(
                     "title": rec.get("title", ""),
                     "workdir": rec.get("workdir", ""),
                     "done_when": rec.get("done_when", []),
+                    "brief": info.get("body", ""),
                 }
                 if rec.get("branch"):
                     out_exist["branch"] = rec["branch"]
@@ -290,9 +291,16 @@ def cmd_brief(
                         reason=f"新血统 {unit_id}#{attempt}（分支 {branch}）已开启，关闭废弃旧 PR",
                     )
                 emit_obsolete_pr_warnings(obsolete_pr_close_warnings, label="关闭废弃旧 PR 告警")
-        if unverified_stop is not None and closed_obsolete_prs:
-            closed_refs = "、".join(pr["pr"] for pr in closed_obsolete_prs)
-            brief_body += f"\n\n已关闭旧 PR {closed_refs}。"
+        persisted_brief = brief_body.strip()
+        if res["dedup"]:
+            if res["key"] in folded.comment_body_by_key:
+                persisted_brief = folded.comment_body_by_key[res["key"]]
+            else:
+                _, post_folded = hydrate_and_fold_issue(
+                    forge, forge.get_issue(issue_ref), owner, write_log=wl_store
+                )
+                if res["key"] in post_folded.comment_body_by_key:
+                    persisted_brief = post_folded.comment_body_by_key[res["key"]]
         out_new: dict[str, Any] = {
             "status": res["status"],
             "url": res["url"],
@@ -302,7 +310,7 @@ def cmd_brief(
             "title": title,
             "workdir": workdir,
             "done_when": done_when,
-            "brief": brief_body,
+            "brief": persisted_brief,
         }
         if branch:
             out_new["branch"] = branch
