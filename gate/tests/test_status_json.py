@@ -227,6 +227,18 @@ def _plan_rec(
     return rec
 
 
+def _intake_rec() -> dict[str, Any]:
+    return {
+        "kind": "intake",
+        "key": "intake",
+        "by": "搭档",
+        "owner": OWNER,
+        "source": "用户",
+        "repos": [REPO],
+        "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+    }
+
+
 def _design_rec(
     version: int = 1,
     *,
@@ -554,6 +566,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     def test_waiting_confirm_with_options_recommendation_and_merge_pr_head(self) -> None:
         iss = self.forge.create_issue(REPO, "合并确认", "body", OWNER, ["loop"])
         ref = iss["ref"]
+        _add_rec(self.forge, ref, _intake_rec())
         _add_rec(self.forge, ref, _design_rec(1))
         _add_rec(
             self.forge,
@@ -606,6 +619,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     def test_design_reconfirm_invalidation_and_redo_and_ineffective_plan(self) -> None:
         iss = self.forge.create_issue(REPO, "设计变更与redo", "body", OWNER, ["loop"])
         ref = iss["ref"]
+        _add_rec(self.forge, ref, _intake_rec())
         _add_rec(self.forge, ref, _design_rec(1, dhash="d111", thash="t111"))
         _add_rec(
             self.forge,
@@ -725,6 +739,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     def test_all_blocker_kinds(self) -> None:
         # 4a. corrupted_record
         i_cor = self.forge.create_issue(REPO, "坏记录", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_cor["ref"], _intake_rec())
         self.forge.add_comment(i_cor["ref"], "<!-- loop:v1\n{not json}\n-->", author=OWNER)
         st = self._cli_status_json("--issue", i_cor["ref"])
         nx = self._cli_next_json("--issue", i_cor["ref"])
@@ -733,6 +748,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4b. external_close
         i_ext = self.forge.create_issue(REPO, "外部关单", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_ext["ref"], _intake_rec())
         self.forge.update_issue(i_ext["ref"], state="closed", closed_at=TS)
         st = self._cli_status_json("--issue", i_ext["ref"])
         nx = self._cli_next_json("--issue", i_ext["ref"])
@@ -742,6 +758,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4c. host_contradiction
         i_hc = self.forge.create_issue(REPO, "宿主矛盾", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_hc["ref"], _intake_rec())
         _add_rec(self.forge, i_hc["ref"], _plan_rec(1))
         _add_rec(self.forge, i_hc["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
         self.forge.set_session(f"{i_hc['ref']}:brief:3.1#1", state="running")
@@ -753,6 +770,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4d. reconcile_mismatch (patrol & bell)
         i_rm = self.forge.create_issue(REPO, "对账不符", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_rm["ref"], _intake_rec())
         _add_rec(self.forge, i_rm["ref"], _plan_rec(1))
         _add_rec(self.forge, i_rm["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
         _add_rec(self.forge, i_rm["ref"], {
@@ -766,6 +784,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4e. merge_evidence
         i_me = self.forge.create_issue(REPO, "合并证据异常", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_me["ref"], _intake_rec())
         _add_rec(self.forge, i_me["ref"], _design_rec(1))
         _add_rec(self.forge, i_me["ref"], _plan_rec(1))
         _add_rec(self.forge, i_me["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
@@ -783,6 +802,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4f. stop_fail
         i_sf = self.forge.create_issue(REPO, "停会话失败", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_sf["ref"], _intake_rec())
         _add_rec(self.forge, i_sf["ref"], _design_rec(1))
         _add_rec(self.forge, i_sf["ref"], _plan_rec(1))
         _add_rec(self.forge, i_sf["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
@@ -802,6 +822,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4g. missing_plan
         i_mp = self.forge.create_issue(REPO, "缺路线", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_mp["ref"], _intake_rec())
         _add_rec(self.forge, i_mp["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
         st = self._cli_status_json("--issue", i_mp["ref"])
         nx = self._cli_next_json("--issue", i_mp["ref"])
@@ -810,6 +831,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4h. review_limit_locked
         i_rl = self.forge.create_issue(REPO, "评审上限锁死", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_rl["ref"], _intake_rec())
         _add_rec(self.forge, i_rl["ref"], _design_rec(1))
         _add_rec(self.forge, i_rl["ref"], _plan_rec(1, review_limit=1))
         _add_rec(self.forge, i_rl["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
@@ -833,6 +855,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4i. unit_stuck
         i_sk = self.forge.create_issue(REPO, "单元卡住", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_sk["ref"], _intake_rec())
         _add_rec(self.forge, i_sk["ref"], _design_rec(1))
         _add_rec(self.forge, i_sk["ref"], _plan_rec(1))
         _add_rec(self.forge, i_sk["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
@@ -849,6 +872,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         # 4j. unrecognized_state (simulate an active unrecognized ruling unit)
         i_ur = self.forge.create_issue(REPO, "认不出状态", "body", OWNER, ["loop"])
+        _add_rec(self.forge, i_ur["ref"], _intake_rec())
         _add_rec(self.forge, i_ur["ref"], _design_rec(1))
         _add_rec(self.forge, i_ur["ref"], _plan_rec(1))
         _add_rec(self.forge, i_ur["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
@@ -869,6 +893,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     def test_fix_batch_problems_closing_retro_and_ended_queries(self) -> None:
         iss = self.forge.create_issue(REPO, "修复与复盘", "body", OWNER, ["loop"])
         ref = iss["ref"]
+        _add_rec(self.forge, ref, _intake_rec())
         _add_rec(self.forge, ref, _design_rec(1))
         _add_rec(
             self.forge,
@@ -1031,6 +1056,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         iss1 = self.forge.create_issue(REPO, "需求1", "body", OWNER, ["loop"])
         iss2 = self.forge.create_issue(REPO, "需求2", "body", OWNER, ["loop"])
         for iss in (iss1, iss2):
+            _add_rec(self.forge, iss["ref"], _intake_rec())
             _add_rec(self.forge, iss["ref"], _design_rec(1))
             _add_rec(self.forge, iss["ref"], _plan_rec(1))
             _add_rec(self.forge, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
@@ -1068,6 +1094,8 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     def test_corrupt_write_log_single_read_zero_personal_config_zero_writes_legacy_and_protocol(self) -> None:
         iss1 = self.forge.create_issue(REPO, "只读测试1", "body", OWNER, ["loop"])
         iss2 = self.forge.create_issue(REPO, "只读测试2", "body", OWNER, ["loop"])
+        _add_rec(self.forge, iss1["ref"], _intake_rec())
+        _add_rec(self.forge, iss2["ref"], _intake_rec())
         _add_rec(self.forge, iss1["ref"], _plan_rec(1))
         _add_rec(self.forge, iss2["ref"], _plan_rec(1))
         self.forge.update_issue(iss2["ref"], state="closed", closed_at=TS, labels=["loop", "loop:已结束"])
@@ -1196,6 +1224,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         # --- R1-B1: Legacy brief with list-typed workdir validates against Schema v1 ---
         iss_wd = self.forge.create_issue(REPO, "R1-B1-列表目录", "body", OWNER, ["loop"])
         ref_wd = iss_wd["ref"]
+        _add_rec(self.forge, ref_wd, _intake_rec())
         _add_rec(self.forge, ref_wd, _design_rec(1))
         _add_rec(
             self.forge,
@@ -1231,6 +1260,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         # --- R1-B2: Paused (run=off) or external_close after merge confirm must NOT report ready_to_merge ---
         iss_mg = self.forge.create_issue(REPO, "R1-B2-暂停与外部关单不报可合并", "body", OWNER, ["loop"])
         ref_mg = iss_mg["ref"]
+        _add_rec(self.forge, ref_mg, _intake_rec())
         _add_rec(self.forge, ref_mg, _design_rec(1))
         _add_rec(
             self.forge,
@@ -1340,6 +1370,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         # --- R1-B3: Missing design & placeholder stage 3 count as blocked both BEFORE and AFTER bell ---
         iss_dm = self.forge.create_issue(REPO, "R1-B3-缺设计阻塞", "body", OWNER, ["loop"])
         ref_dm = iss_dm["ref"]
+        _add_rec(self.forge, ref_dm, _intake_rec())
         _add_rec(
             self.forge,
             ref_dm,
@@ -1412,6 +1443,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         when write-log.jsonl has a corrupted interior line; status --json must fail closed (rc=1) just like loop next."""
         iss = self.forge.create_issue(REPO, "重复回执坏日志回归", "body", OWNER, ["loop"])
         ref = iss["ref"]
+        _add_rec(self.forge, ref, _intake_rec())
         _add_rec(self.forge, ref, _design_rec(1))
         _add_rec(
             self.forge,

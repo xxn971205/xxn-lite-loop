@@ -306,6 +306,11 @@ class TestUntrustedVoidAndHttpRoundTripParity(unittest.TestCase):
         assert work_b is not None
         add_logged_comment(
             gh_forge, self.wl, issue_ref, "alice",
+            {"kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"}},
+            "需求登记", created_at="2026-12-06T10:59:00Z", title="SingleListGH",
+        )
+        add_logged_comment(
+            gh_forge, self.wl, issue_ref, "alice",
             {"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "SingleListGH·3.1", "session": "阶段", "workdir": str(self.home / "work/o+r-1/3.1#1/o+r"), "done_when": ["C1"], "branch": work_b},
             "简报", created_at="2026-12-06T11:00:00Z", title="SingleListGH",
         )
@@ -339,6 +344,11 @@ class TestUntrustedVoidAndHttpRoundTripParity(unittest.TestCase):
         gl_base = default_baseline_branch(iss_gl)
         gl_work = default_work_branch(iss_gl, "3.1", 1)
         assert gl_work is not None
+        add_logged_comment(
+            gl_forge, gl_wl, gl_ref, "alice",
+            {"kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": "alice", "source": "用户", "repos": ["o/r"], "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"}},
+            "需求登记", created_at="2026-12-06T10:59:00Z", title="SingleListGL",
+        )
         add_logged_comment(
             gl_forge, gl_wl, gl_ref, "alice",
             {"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "SingleListGL·3.1", "session": "阶段", "workdir": str(self.home / "work/o+r-1/3.1#1/o+r"), "done_when": ["C1"], "branch": gl_work},

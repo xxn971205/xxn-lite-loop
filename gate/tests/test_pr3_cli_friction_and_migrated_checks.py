@@ -104,6 +104,14 @@ class TestMigratedMicroScenarios(unittest.TestCase):
             cfg = {"owner": "alice", "repos": ["o/r"]}
             wl = JsonlWriteLogStore(home / "write-log.jsonl")
             iss = forge.create_issue("o/r", "Probe1b", "body", "alice", labels=["loop"])
+            intake1b = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": "alice", "source": "用户", "repos": ["o/r"],
+                "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                "at": "2026-01-01T00:00:00Z",
+            }
+            c_in1b = forge.add_comment(iss["ref"], "alice", render_record_comment("Probe1b", intake1b, "需求登记"))
+            wl.append(iss["ref"], c_in1b, intake1b)
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
                 b4_dir = Path(default_workdir(iss, "4", 1))
                 b4_dir.mkdir(parents=True, exist_ok=True)
@@ -330,6 +338,14 @@ class TestPr3CliAndAiFrictionFixes(unittest.TestCase):
             cfg = {"owner": "alice", "repos": ["acme/app"]}
             wl = JsonlWriteLogStore(home / "write-log.jsonl")
             iss = forge.create_issue("acme/app", "DraftDesign", "old", "alice", labels=["loop"])
+            intake_dd = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": "alice", "source": "用户", "repos": ["acme/app"],
+                "brought": {"需求说明": "old", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                "at": "2026-01-01T00:00:00Z",
+            }
+            c_in_dd = forge.add_comment(iss["ref"], "alice", render_record_comment("DraftDesign", intake_dd, "需求登记"))
+            wl.append(iss["ref"], c_in_dd, intake_dd)
             draft_file = root / "draft.md"
             draft_file.write_text("# 草稿\n\n## 需求目标\n目标说明\n", encoding="utf-8")
             args = loop_mod.build_parser().parse_args(

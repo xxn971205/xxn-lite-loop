@@ -233,6 +233,19 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
         )
         iss = setup_forge.create_issue("team/api", "WiringDemo", "## 目标\nDemo\n", "alice", labels=["loop"])
         issue_ref = iss["ref"]
+        setup_forge.add_comment(
+            issue_ref,
+            render_record_comment(
+                "WiringDemo",
+                {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                    "owner": "alice", "source": "用户", "repos": ["team/api"],
+                    "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                },
+                "需求登记",
+            ),
+            author="alice",
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -944,6 +957,20 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
         iss_active = gh_adapter.create_issue("team/main", "Active GH", "body", "alice", labels=["loop"])
         iss_ended_gh = gh_adapter.create_issue("team/main", "Ended GH", "body", "alice", labels=["loop", "loop:已结束"])
         iss_ended_gl = gl_adapter.create_issue("group/sub", "Ended GL", "body", "alice", labels=["loop", "loop:已结束"])
+        for adp, iss_item in ((gh_adapter, iss_active), (gh_adapter, iss_ended_gh), (gl_adapter, iss_ended_gl)):
+            adp.add_comment(
+                iss_item["ref"],
+                render_record_comment(
+                    iss_item["title"],
+                    {
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                        "owner": "alice", "source": "用户", "repos": [iss_item["repo"]],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                    "需求登记",
+                ),
+                author="alice",
+            )
 
         def _combined_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             if cmd[0] == "gh":

@@ -102,6 +102,9 @@ def evaluate_issue(
     actions: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []
 
+    if folded.intake is None:
+        return actions, waiting
+
     # A1: 有没被作废的坏记录；I4 先逐个结束所有未 stopped 会话，全部结束后再记门铃敲搭档
     if folded.corrupted:
         first_bad = folded.corrupted[0]
@@ -827,6 +830,8 @@ def evaluate_all_issues(
             if lc_map[ref] == "已结束":
                 continue
             folded = folded_map[ref]
+            if folded.intake is None:
+                continue
             for u_id, att in all_unstopped_briefs(folded):
                 if is_mainline_unit(u_id):
                     used_mainline_keys.add((ref, u_id, att.attempt))
@@ -920,7 +925,7 @@ def loop_next(
         iss_waiting = eval_waiting[ref]
         actions.extend(iss_actions)
         waiting.extend(iss_waiting)
-        if lc != "已结束":
+        if lc != "已结束" and folded.intake is not None:
             if iss_actions:
                 any_non_ended_has_action = True
             if all_unstopped_briefs(folded):

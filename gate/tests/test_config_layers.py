@@ -522,6 +522,20 @@ class TestRuntimeWiringAndPlanAutoTranscription(unittest.TestCase):
             ff = FakeForge(store_path)
             iss = ff.create_issue("team/api", "ConfigDemo", "## 需求目标\nDemo\n", "alice", labels=["loop"])
             issue_ref = iss["ref"]
+            ff.add_comment(
+                issue_ref,
+                render_record_comment(
+                    "ConfigDemo",
+                    {
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                        "owner": "alice", "source": "用户", "repos": ["team/api"],
+                        "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                        "at": now_iso(),
+                    },
+                    "需求登记",
+                ),
+                author="alice",
+            )
 
             plan_minimal = root / "plan-minimal.md"
             plan_minimal.write_text(
@@ -885,6 +899,15 @@ class TestR1BlockerRegressions(unittest.TestCase):
             cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
             ff = FakeForge(store_path)
             iss = ff.create_issue("team/api", "ConfirmNullDemo", "## 需求目标\nDemo\n", "alice", labels=["loop"])
+            self._seed_comment(
+                ff,
+                iss["ref"],
+                {
+                    "kind": "intake", "key": "intake", "by": "搭档", "owner": "alice",
+                    "source": "用户", "repos": ["team/api"],
+                    "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                },
+            )
 
             plan_file = root / "plan-confirm-null.md"
             plan_file.write_text(
@@ -953,6 +976,16 @@ class TestR1BlockerRegressions(unittest.TestCase):
             iss_a = ff.create_issue("team/A", "RepoA", "body", "alice", labels=["loop"])
             iss_b = ff.create_issue("team/B", "RepoB", "body", "alice", labels=["loop"])
             for iss in (iss_a, iss_b):
+                self._seed_comment(
+                    ff,
+                    iss["ref"],
+                    {
+                        "kind": "intake", "key": "intake", "by": "搭档", "owner": "alice",
+                        "source": "用户", "repos": [iss["repo"]],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                    wl=wl_seed,
+                )
                 self._seed_comment(
                     ff,
                     iss["ref"],
@@ -1052,6 +1085,15 @@ class TestR1BlockerRegressions(unittest.TestCase):
             iss1 = ff.create_issue("team/api", "需求1", "body", "alice", labels=["loop"])
             iss2 = ff.create_issue("team/api", "需求2", "body", "alice", labels=["loop"])
             for iss in (iss1, iss2):
+                self._seed_comment(
+                    ff,
+                    iss["ref"],
+                    {
+                        "kind": "intake", "key": "intake", "by": "搭档", "owner": "alice",
+                        "source": "用户", "repos": ["team/api"],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                )
                 self._seed_comment(
                     ff,
                     iss["ref"],
@@ -1359,6 +1401,15 @@ class TestR1BlockerRegressions(unittest.TestCase):
                 ff,
                 iss["ref"],
                 {
+                    "kind": "intake", "key": "intake", "by": "搭档", "owner": "alice",
+                    "source": "用户", "repos": ["team/api"],
+                    "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                },
+            )
+            self._seed_comment(
+                ff,
+                iss["ref"],
+                {
                     "kind": "design",
                     "key": "design:v1",
                     "by": "搭档",
@@ -1471,6 +1522,15 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     ff,
                     iss["ref"],
                     {
+                        "kind": "intake", "key": "intake", "by": "搭档", "owner": "alice",
+                        "source": "用户", "repos": [iss["repo"]],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                )
+                self._seed_comment(
+                    ff,
+                    iss["ref"],
+                    {
                         "kind": "plan",
                         "key": "plan:v1",
                         "by": "搭档",
@@ -1540,6 +1600,15 @@ class TestR1BlockerRegressions(unittest.TestCase):
             iss_a2 = ff2.create_issue("team/A", "RepoA2", "body", "alice", labels=["loop"])
             iss_b2 = ff2.create_issue("team/B", "RepoB2", "body", "alice", labels=["loop"])
             for iss in (iss_a2, iss_b2):
+                self._seed_comment(
+                    ff2,
+                    iss["ref"],
+                    {
+                        "kind": "intake", "key": "intake", "by": "搭档", "owner": "alice",
+                        "source": "用户", "repos": [iss["repo"]],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                )
                 self._seed_comment(
                     ff2,
                     iss["ref"],

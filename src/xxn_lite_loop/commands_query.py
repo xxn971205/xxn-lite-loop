@@ -31,6 +31,7 @@ from .write_ops import (
     _try_nonfatal_sync_detail,
     fold_issue_for_command,
     hydrate_and_fold_issue,
+    require_issue_has_intake,
     require_no_residual_receipt_intents,
 )
 
@@ -88,6 +89,7 @@ def cmd_sync(
 
     synced: list[str] = []
     skipped_anomaly: list[dict[str, Any]] = []
+    skipped_without_intake: list[str] = []
     logged_duplicates: list[dict[str, Any]] = []
     sync_warnings: list[str] = []
     closed_obsolete_prs: list[dict[str, Any]] = []
@@ -101,8 +103,14 @@ def cmd_sync(
                     fresh, owner, cleanup_obsolete=cleanup_obsolete, explicit_issue=explicit_issue
                 ):
                     continue
+                folded_gate = fold_issue_for_command(fresh, owner, write_log=write_log, forge=forge)
+                if folded_gate.intake is None:
+                    if explicit_issue:
+                        require_issue_has_intake(ref, folded_gate, action_label="同步")
+                    skipped_without_intake.append(ref)
+                    continue
                 if cleanup_obsolete:
-                    folded = fold_issue_for_command(fresh, owner, write_log=write_log, forge=forge)
+                    folded = folded_gate
                     c_prs, c_warns = cleanup_obsolete_prs_for_issue(forge, fresh, folded)
                     closed_obsolete_prs.extend(c_prs)
                     obsolete_pr_close_warnings.extend(c_warns)
@@ -167,6 +175,8 @@ def cmd_sync(
             ) from exc
 
     out_sync: dict[str, Any] = {"synced": synced}
+    if skipped_without_intake:
+        out_sync["skipped_without_intake"] = skipped_without_intake
     if skipped_anomaly:
         out_sync["view_sync_skipped_due_to_anomaly"] = True
         out_sync["skipped_due_to_anomaly"] = skipped_anomaly
@@ -236,6 +246,8 @@ def cmd_status(
                 write_log_entries=wl_entries,
                 ignore_corrupt_log=True,
             )
+            if folded.intake is None:
+                continue
             st = current_stage_obj(folded)
             out.append(
                 {

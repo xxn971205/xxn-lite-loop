@@ -619,6 +619,13 @@ class TestForgeContract(unittest.TestCase):
                         "attempt": 1, "refs": ["brief:1#1"], "status": "卡住", "reason": "缺信息",
                         "at": "2026-12-06T00:00:01+08:00",
                     }
+                    intake_rec = {
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                        "owner": "alice", "source": "用户", "repos": ["team/api"],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                        "at": "2026-12-06T00:00:00+08:00",
+                    }
+                    f.add_comment(iss_ref, render_record_comment("stop-unavail", intake_rec, "intake"), author="alice")
                     f.add_comment(iss_ref, render_record_comment("stop-unavail", brief_rec, "brief"), author="alice")
                     f.add_comment(iss_ref, render_record_comment("stop-unavail", receipt_rec, "receipt"), author="alice")
                     f.register_session(f"{iss_ref}:brief:1#1")

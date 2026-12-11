@@ -32,6 +32,7 @@ from .write_ops import (
     CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,
     _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
     _try_nonfatal_sync, hydrate_and_fold_issue, record_entry,
+    require_issue_has_intake,
 )
 
 __all__ = [
@@ -74,6 +75,10 @@ def cmd_brief(
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
+        _, pre_brief_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(lock_issue_ref), owner, write_log=wl_store
+        )
+        require_issue_has_intake(lock_issue_ref, pre_brief_folded, action_label="开会话")
         issue_ref = lock_issue_ref
         problems_override: list[str] | None = None
         branch_override: str | None = None
@@ -126,6 +131,7 @@ def cmd_brief(
             title_override = args.title
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+        require_issue_has_intake(issue_ref, folded, action_label="创建简报")
         repos = (folded.intake or {}).get("repos")
         if workdir and not args.action:
             work_ctx = parse_loop_workdir(workdir, allow_tilde_logical=True)
@@ -380,6 +386,7 @@ def cmd_ruling(
         _, pre_folded = hydrate_and_fold_issue(
             forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
         )
+        require_issue_has_intake(issue_ref, pre_folded, action_label="提交裁决")
         pre_att = (pre_folded.unit_attempts.get(unit_id) or {}).get(attempt)
         if _is_late_before_delivery(forge, config, pre_folded, unit_id, attempt, pre_att, host_store=hstore):
             meta["late"] = True
@@ -435,6 +442,10 @@ def cmd_close(
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
+        _, pre_close_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(lock_issue_ref), owner, write_log=wl_store
+        )
+        require_issue_has_intake(lock_issue_ref, pre_close_folded, action_label="收尾关闭")
         issue_ref = lock_issue_ref
         if args.action:
             st, resolved_issue, act = _recheck_action(
@@ -451,7 +462,8 @@ def cmd_close(
 
             if act["type"] == "收尾步骤":
                 step = act["step"]
-                issue, _ = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+                issue, folded_step = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+                require_issue_has_intake(issue_ref, folded_step, action_label="执行收尾步骤")
                 is_mark_ended = step == "label_done" or act.get("label_add") == "loop:已结束"
                 report_step = reconcile_issue(
                     issue,
@@ -516,6 +528,7 @@ def cmd_close(
             refs = []
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+        require_issue_has_intake(issue_ref, folded, action_label="记收尾")
         # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & available H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
         if result_val == "完成":
@@ -627,6 +640,11 @@ def cmd_stop(
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
+        forge.refresh()
+        _, stop_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(lock_issue_ref), config["owner"], write_log=wl_store
+        )
+        require_issue_has_intake(lock_issue_ref, stop_folded, action_label="结束会话")
         st, issue_ref, info = _recheck_action(
             forge, config, args.action, args.issue, host_store=hstore, write_log=wl_store
         )

@@ -9,8 +9,16 @@ from typing import Any
 
 from .body_hash import issue_body_sha256
 from .design_convert import expected_repos_for_issue, prepare_design_submission
-from .engine import evaluate_reviews_against_limit, is_merge_unit, review_limit_exceeded
+from .engine import (
+    compute_branch_lineage,
+    default_work_branch,
+    evaluate_reviews_against_limit,
+    is_merge_unit,
+    review_limit_exceeded,
+)
 from .forge import now_iso
+from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
+from .pr_ownership import verify_pr_ownership
 from .schema import (
     ValidationError,
     is_valid_pid,
@@ -59,19 +67,50 @@ def _collect_unit_attempt_comments(
 
 
 def _observe_delivery_pr(
-    issue: dict[str, Any], unit_id: str, attempt: int, *, completing: bool
+    issue: dict[str, Any],
+    unit_id: str,
+    attempt: int,
+    *,
+    completing: bool,
+    folded: Any | None = None,
+    issue_ref: str = "",
 ) -> dict[str, Any]:
     if not is_merge_unit(unit_id):
         return {}
     pr = (issue.get("prs") or {}).get(f"{unit_id}#{attempt}")
     if pr is None:
         return {"delivery_pr": None}
+    if pr.get("ownership_error"):
+        raise ValidationError(f"核验 {unit_id}#{attempt} 的 PR 归属失败：{pr['ownership_error']}")
     error = pr.get("error")
     if error or not pr.get("pr") or not pr.get("head"):
         if completing:
             detail = f"失败：{error}" if error else "缺少编号或提交"
             raise ValidationError(f"查询 {unit_id}#{attempt} 的 PR {detail}。请核对后重新交回")
         return {"delivery_pr": None}
+    if folded is not None:
+        ref = issue_ref or str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+        att_obj = (folded.unit_attempts.get(unit_id) or {}).get(attempt)
+        target_repo = resolve_target_repo(folded, unit_id, att_obj)
+        expected_base = resolve_expected_base_branch(issue)
+        work_branch = str((att_obj.brief or {}).get("branch") or "") if att_obj is not None else ""
+        if not work_branch:
+            lineage_round, _, _ = compute_branch_lineage(folded, unit_id, attempt)
+            work_branch = default_work_branch(issue, unit_id, lineage_round)
+        own = verify_pr_ownership(
+            pr,
+            issue=issue,
+            issue_ref=ref,
+            folded=folded,
+            unit_id=unit_id,
+            attempt=attempt,
+            expected_repo=target_repo,
+            expected_head_branch=work_branch or None,
+            expected_base_branch=expected_base or None,
+            require_exact_head=False,
+        )
+        if not own.ok:
+            raise ValidationError(f"核验 {unit_id}#{attempt} 的 PR 归属失败：{own.reason}")
     return {"delivery_pr": {"pr": str(pr["pr"]), "head": str(pr["head"])}}
 
 
@@ -240,7 +279,16 @@ def _build_planned_bundle(
     elif observe_delivery:
         status = meta.get("status")
         completing = status == "完成" or (status == "待确认" and meta.get("after_confirm") == "完成")
-        meta.update(_observe_delivery_pr(issue, unit_id, attempt, completing=completing))
+        meta.update(
+            _observe_delivery_pr(
+                issue,
+                unit_id,
+                attempt,
+                completing=completing,
+                folded=base_folded,
+                issue_ref=issue_ref,
+            )
+        )
     elif delivery_fields is not None:
         meta.update(delivery_fields)
     meta.update({"stage": unit_id, "attempt": attempt, "refs": base_refs})

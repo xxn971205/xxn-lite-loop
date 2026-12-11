@@ -267,6 +267,13 @@ class TestB1HydrationAndMergeEvidence(unittest.TestCase):
         wb2 = default_work_branch(iss2, "3.1", 1)
         eb2 = default_baseline_branch(iss2)
         assert wb2 is not None
+        intake2_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["o/r"],
+            "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            "at": "2026-01-01T00:00:00Z",
+        }
+        forge2.add_comment(ref2, render_record_comment("Amb", intake2_rec, "需求登记"), author="alice", created_at="2026-01-01T00:00:00Z")
         br_rec = {
             "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
             "refs": [], "title": "Amb·3.1", "session": "阶段", "workdir": str(home2 / "work/o+r-1/3.1#1/o+r"),

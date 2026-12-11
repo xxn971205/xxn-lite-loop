@@ -453,8 +453,8 @@ def _evaluate_loop_cli(
             return False, f"搭档禁止执行 loop {subcmd}", "请由调度或对应工作会话执行该命令"
         if subcmd == "sync" and _has_flag_token(rest, "--cleanup-obsolete-prs"):
             return False, "搭档禁止执行 loop sync --cleanup-obsolete-prs（I5）", "废弃旧 PR 清理补偿仅允许由调度执行"
-        if subcmd == "record" and subarg not in ("plan", "run", "confirm", "follow", "problem"):
-            return False, f"搭档禁止执行 loop record {subarg}", "搭档只允许记 plan/run/confirm/follow/problem"
+        if subcmd == "record" and subarg not in ("intake", "plan", "run", "confirm", "follow", "problem"):
+            return False, f"搭档禁止执行 loop record {subarg}", "搭档只允许记 intake/plan/run/confirm/follow/problem"
     else:
         return False, f"未识别的 Loop 角色目录，禁止执行 loop {subcmd}", "请在合法角色或工作目录下运行"
     return True, "放行", ""

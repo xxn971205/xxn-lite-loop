@@ -745,6 +745,10 @@ def cmd_follow(
         save_cursor = getattr(args, "save_poll_cursor", None)
         poll_cache_updated = False
         if save_cursor is not None:
+            if getattr(folded, "intake", None) is None:
+                raise ValidationError(
+                    f"需求 {canonical_ref} 缺少有效 intake 记录，拒绝更新本地拉取水位缓存（请先由搭档运行 `loop record intake --issue {canonical_ref}` 纳管）"
+                )
             if not isinstance(explicit_group, str) or not explicit_group.strip():
                 raise ValidationError("更新本地拉取水位缓存必须显式传入 --group <群名>，禁止隐式切换目标群")
             target_group = explicit_group.strip()

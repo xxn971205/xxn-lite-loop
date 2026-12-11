@@ -483,6 +483,23 @@ def evaluate_issue_baseline_integrity(
     )
     is_fake = bool(getattr(forge, "self_hydrated_prs", False))
 
+    raw_prs_map = issue.get("prs")
+    if isinstance(raw_prs_map, Mapping):
+        for ua_key, raw_pr in raw_prs_map.items():
+            if not isinstance(raw_pr, Mapping):
+                continue
+            own_err = str(raw_pr.get("ownership_error") or "").strip()
+            if own_err and (raw_pr.get("state") == "merged" or raw_pr.get("merged") is True):
+                pr_repo = str(raw_pr.get("repo") or extract_pr_repo(str(raw_pr.get("pr") or "")) or issue.get("repo") or "")
+                repo_statuses.append("fail")
+                mismatches.append(
+                    {
+                        "category": "baseline_commits",
+                        "target": f"{pr_repo}:{ua_key}",
+                        "reason": own_err,
+                    }
+                )
+
     for repo in repos:
         exp_commits = expected_by_repo.get(repo, [])
         claimed_prs = claimed_prs_by_repo.get(repo, [])

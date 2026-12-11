@@ -346,7 +346,21 @@ class TestFollowCLIRegressions(unittest.TestCase):
         self.home = self.root / "loop-home"
         store_path = self.root / "forge.json"
         cfg_path = self.root / "cfg.json"
-        FakeForge(store_path).create_issue("o/r", "门店盘点导出", "body", "alice", labels=["loop"])
+        f_init = FakeForge(store_path)
+        f_init.create_issue("o/r", "门店盘点导出", "body", "alice", labels=["loop"])
+        f_init.add_comment(
+            "o/r#1",
+            schema_mod.render_record_comment(
+                "门店盘点导出",
+                {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                    "owner": "alice", "source": "用户", "repos": ["o/r"],
+                    "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                },
+                "需求登记",
+            ),
+            author="alice",
+        )
         cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
         self.options = ["--store", str(store_path), "--config", str(cfg_path), "follow"]
         self.env = {
@@ -646,6 +660,19 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
             store_path = tmp_path / "forge.json"
             forge = FakeForge(store_path)
             forge.create_issue(repo="team/api", title="需求1", body="body", assignee="alice", labels=["loop"])
+            forge.add_comment(
+                "team/api#1",
+                schema_mod.render_record_comment(
+                    "需求1",
+                    {
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                        "owner": "alice", "source": "用户", "repos": ["team/api"],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                    "需求登记",
+                ),
+                author="alice",
+            )
             cfg_path = tmp_path / "cfg.json"
             cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
             env = {**os.environ, "XXN_LOOP_HOME": str(home), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
@@ -816,6 +843,14 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
 
         self.forge = FakeForge(self.store_path)
         self.forge.create_issue("team/api", "门店盘点导出", "body", "alice", labels=["loop"])
+        self._add_record(
+            {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": "alice", "source": "用户", "repos": ["team/api"],
+                "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            },
+            "需求登记",
+        )
         self._add_record(
             {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "state": "on"},
             "开工",

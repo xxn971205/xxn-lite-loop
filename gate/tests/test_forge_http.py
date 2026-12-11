@@ -676,6 +676,14 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
         strict = _StrictProtocolForge(self.forge)
         partner_dir = self.home / "roles" / "搭档"
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            record_entry(
+                strict, self.config, self.issue_ref, "intake",
+                {
+                    "key": "intake", "owner": "alice", "source": "用户", "repos": ["o/r"],
+                    "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                },
+                "需求登记", cwd=str(partner_dir), skip_sync=True, write_log=self.wl,
+            )
             res = record_entry(
                 strict, self.config, self.issue_ref, "run",
                 {"key": "run:1", "stage": "", "refs": [], "state": "on"},

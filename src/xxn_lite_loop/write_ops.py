@@ -33,6 +33,7 @@ from .follow import find_voided_follow_commitment_dedup
 from .forge import (
     ForgeAuthorMismatchError,
     ForgeError,
+    is_owned_loop_issue,
     now_iso,
     parse_issue_ref,
 )
@@ -90,6 +91,7 @@ __all__ = [
     "raise_stage_b_partial_remote_error",
     "raise_stage_b_write_log_error",
     "record_entry",
+    "require_issue_has_intake",
     "require_no_residual_receipt_intents",
     "_append_write_log",
     "_deterministic_key",
@@ -120,6 +122,42 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
             '执行 `loop help` / `loop config check`，或提供最小配置 {"owner": "<账号>", "repos": ["<owner>/<repo>"]}）'
         )
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def require_issue_has_intake(
+    issue_ref: str,
+    folded: Any,
+    *,
+    action_label: str = "",
+) -> None:
+    """Enforce 0.2 intake gate at write boundaries (Ruling D2.4)."""
+    if getattr(folded, "intake", None) is None:
+        action = action_label or "执行写入"
+        raise ValidationError(
+            f"需求 {issue_ref} 缺少有效 intake 记录，拒绝{action}（请先由搭档运行 `loop record intake --issue {issue_ref}` 纳管）"
+        )
+
+
+def _validate_intake_admission(
+    issue: Mapping[str, Any],
+    folded: Any,
+    *,
+    issue_ref: str,
+    owner: str,
+    role: str,
+    rec_key: str,
+) -> None:
+    if role != "搭档":
+        raise ValidationError(f"intake 只能由搭档写入，当前目录角色为 {role!r}（I5）")
+    if not is_owned_loop_issue(dict(issue), owner):
+        raise ValidationError(
+            f"需求 {issue_ref} 未同时具备 `loop` 标签与负责人 {owner!r}，拒绝写入 intake 纳管普通 Issue"
+        )
+    existing_intake = getattr(folded, "intake", None)
+    if isinstance(existing_intake, dict) and existing_intake.get("key") != rec_key:
+        raise ValidationError(
+            f"需求 {issue_ref} 已存在有效 intake 记录（{existing_intake.get('key')!r}），拒绝重复纳管"
+        )
 
 
 def require_no_residual_receipt_intents(
@@ -315,6 +353,9 @@ def record_entry(
         issue = forge.get_issue(issue_ref)
         owner_folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
 
+    if kind != "intake":
+        require_issue_has_intake(issue_ref, owner_folded, action_label=f"写入 {kind}")
+
     rec: dict[str, Any] = dict(fields)
     rec["v"] = 1
     rec["kind"] = kind
@@ -421,6 +462,11 @@ def record_entry(
 
     if not rec.get("key"):
         rec["key"] = _deterministic_key(kind, rec, owner_folded)
+
+    if kind == "intake":
+        _validate_intake_admission(
+            issue, owner_folded, issue_ref=issue_ref, owner=owner, role=ctx.role, rec_key=str(rec["key"])
+        )
 
     # Inherit stage & attempt from referenced ask on user confirm (so unit/attempt linkage is preserved)
     if kind == "confirm":
@@ -569,6 +615,12 @@ def record_entry(
         forge.refresh()
         fresh_issue = forge.get_issue(issue_ref)
         fresh_folded = fold_issue_for_command(fresh_issue, owner, write_log=wl_store, forge=forge)
+        if kind == "intake":
+            _validate_intake_admission(
+                fresh_issue, fresh_folded, issue_ref=issue_ref, owner=owner, role=ctx.role, rec_key=str(rec["key"])
+            )
+        else:
+            require_issue_has_intake(issue_ref, fresh_folded, action_label=f"写入 {kind}")
         if rec["key"] in fresh_folded.by_key:
             existing_url = fresh_folded.comment_url_by_key[rec["key"]]
             return {

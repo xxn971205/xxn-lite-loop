@@ -57,9 +57,28 @@ def _seed_issue_with_ask(
     )
     issue_ref = issue["ref"]
     ask_key = "ask:开干:1"
+    partner_dir = loop_home / "roles" / "搭档"
+    partner_dir.mkdir(parents=True, exist_ok=True)
     with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(loop_home)}, clear=False):
         os.environ.pop("XXN_LOOP_SESSION_ROOT", None)
         os.environ.pop("XXN_LOOP_DRILL_SCOPE", None)
+        record_entry(
+            forge,
+            dict(config),
+            issue_ref,
+            "intake",
+            {
+                "key": "intake",
+                "owner": str(config["owner"]),
+                "source": "用户",
+                "repos": [repo],
+                "brought": {"需求说明": "test demand", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            },
+            "需求登记",
+            cwd=str(partner_dir),
+            skip_sync=True,
+            write_log=wl,
+        )
         record_entry(
             forge,
             dict(config),

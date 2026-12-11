@@ -758,6 +758,7 @@ def loop_status(
         ref
         for ref in ordered_refs
         if (issue_filter is None or ref == issue_filter)
+        and folded_map[ref].intake is not None
         and (include_ended or issue_filter is not None or lc_map[ref] != "已结束")
     ]
 
@@ -779,7 +780,7 @@ def loop_status(
             by_lifecycle[lc] += 1
         total_actions += len(iss_actions)
         all_target_waiting.extend(iss_waiting)
-        if lc != "已结束":
+        if lc != "已结束" and folded.intake is not None:
             if iss_actions:
                 any_non_ended_has_action = True
             if all_unstopped_briefs(folded):
