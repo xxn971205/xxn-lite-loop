@@ -210,6 +210,7 @@ AUTO_CLOSE_RE = re.compile(
 )
 
 LOOP_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
+LOOP_BLOCK_OPEN_RE = re.compile(r"<!--\s*loop:v1\b")
 
 
 @dataclass
@@ -304,8 +305,16 @@ def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedR
     """Extract loop:v1 JSON from a comment.
     Returns None if not a loop comment, CorruptedRecord if malformed."""
     body = comment.get("body", "")
+    if not isinstance(body, str):
+        return None
     m = LOOP_BLOCK_RE.search(body)
     if not m:
+        if LOOP_BLOCK_OPEN_RE.search(body):
+            return CorruptedRecord(
+                comment_id=comment.get("id", -1),
+                url=comment.get("url", ""),
+                error="unclosed loop:v1 block (missing closing -->)",
+            )
         return None
     raw_json = m.group(1).strip()
     try:

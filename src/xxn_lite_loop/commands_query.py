@@ -20,7 +20,13 @@ from .forge import (
     readonly_forge_guard,
 )
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings, hydrate_issue_prs
-from .schema import CorruptedRecord, ValidationError, parse_comment_record
+from .schema import (
+    CorruptedRecord,
+    ValidationError,
+    check_record_role_authorization,
+    is_valid_pid,
+    parse_comment_record,
+)
 from .write_log import (
     WriteLogStore,
     _analyze_issue_write_log_entries,
@@ -287,6 +293,7 @@ def _run_adopt_log(
                 else set()
             )
 
+            active_by_key = {rec["key"]: rec for _, _, rec in active_items}
             now_ts = now_iso()
             new_entries: list[dict[str, Any]] = []
             for cid, comment, rec in active_items:
@@ -302,6 +309,13 @@ def _run_adopt_log(
                     "at": now_ts,
                 }
                 if rec.get("by") in {"阶段", "修复"} and rec.get("kind") in {"design", "review", "problem"}:
+                    role_err = check_record_role_authorization(rec, active_by_key)
+                    if role_err or (rec.get("kind") == "problem" and not is_valid_pid(rec.get("pid"))):
+                        err_detail = role_err or f"problem 缺少合法 pid: {rec.get('pid')!r}"
+                        raise ValidationError(
+                            f"需求 {canonical_ref} 的子评论 #{cid}（{rec['key']}）未通过权限或格式校验：{err_detail}；"
+                            + _format_adopt_void_guidance(canonical_ref, [cid])
+                        )
                     unit = str(rec.get("stage") or "")
                     attempt = rec.get("attempt")
                     local_bkey = f"brief:{unit}#{attempt}" if (unit and type(attempt) is int and attempt >= 1) else ""

@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Mapping
 
 from .forge import format_issue_ref, now_iso, parse_issue_ref
-from .schema_core import LOOP_BLOCK_RE, CorruptedRecord, evaluate_void_chain, parse_comment_record
+from .paths import is_delivery_substage, is_fix_batch_unit
+from .schema_core import LOOP_BLOCK_RE, CorruptedRecord, evaluate_void_chain, is_valid_pid, parse_comment_record
 
 
 def content_digest(body: str) -> str:
@@ -467,9 +468,6 @@ class WriteLogInflightInfo:
     inflight_design_hashes: set[str]
 
 
-_DELIVERY_UNIT_RE = re.compile(r"^3\.\d+$")
-
-
 def exact_brief_key_matches(raw_ref: Any, issue_ref: str, local_brief_key: str) -> bool:
     """Return True iff `raw_ref` refers to `local_brief_key` on `issue_ref` (rejects cross-issue refs)."""
     if not isinstance(raw_ref, str):
@@ -485,13 +483,17 @@ def exact_brief_key_matches(raw_ref: Any, issue_ref: str, local_brief_key: str) 
     return False
 
 
-def _subcomment_unit_valid(kind: str, unit: str) -> bool:
+def _subcomment_role_and_unit_valid(by: Any, kind: str, unit: str) -> bool:
     if kind == "design":
-        return unit in {"1", "2"}
+        return by == "阶段" and unit in {"1", "2"}
     if kind == "review":
-        return bool(_DELIVERY_UNIT_RE.fullmatch(unit) or unit.startswith("3.修-"))
+        if by == "阶段":
+            return is_delivery_substage(unit)
+        if by == "修复":
+            return is_fix_batch_unit(unit)
+        return False
     if kind == "problem":
-        return unit == "4"
+        return by == "阶段" and unit == "4"
     return False
 
 
@@ -579,7 +581,9 @@ def derive_write_log_inflight(
             continue
         unit = str(rec.get("stage") or "")
         attempt = rec.get("attempt")
-        if not unit or type(attempt) is not int or attempt < 1 or not _subcomment_unit_valid(kind, unit):
+        if not unit or type(attempt) is not int or attempt < 1 or not _subcomment_role_and_unit_valid(rec.get("by"), kind, unit):
+            continue
+        if kind == "problem" and not is_valid_pid(rec.get("pid")):
             continue
         brief_id = briefs.get((unit, attempt))
         bkey = f"brief:{unit}#{attempt}"

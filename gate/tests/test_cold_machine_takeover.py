@@ -850,6 +850,60 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(rc_in2, 0, err_in2)
         self.assertIn("新记", out_in2)
 
+    def test_unauthorized_inflight_subcomment_and_unclosed_loop_block_rejected(self) -> None:
+        # Case 1: Unauthorized in-flight sub-comment (`by=修复` writing stage 1 `design`) must NOT bypass `--adopt-log`
+        iss1 = self.h.forge.create_issue(REPO, "UnauthorizedInflight", "body", OWNER, ["loop"])
+        ref1 = iss1["ref"]
+        self.h.seed_comment(ref1, _intake_rec(), home=self.h.old_home)
+        wd1 = self.h.unit_dir(self.h.cold_home, int(iss1["number"]), "1", 1)
+        self.h.seed_comment(ref1, _brief_rec("1", 1, str(wd1)), home=self.h.old_home)
+        bad_design = self.h.seed_comment(
+            ref1,
+            _design_rec("body", by="修复", stage="1", attempt=1, refs=["brief:1#1"]),
+            home=self.h.old_home,
+        )
+        wl_path = self.h.cold_home / "write-log.jsonl"
+        rc1, _, err1, delta1 = self.h.run_cli(["sync", "--adopt-log", "--issue", ref1], home=self.h.cold_home)
+        self.assertEqual(rc1, 1)
+        self.assertEqual(delta1, [])
+        self.assertFalse(wl_path.exists())
+        self.assertIn(str(bad_design["id"]), err1)
+        self.assertIn("loop void", err1)
+        # Even if logged directly, derive_write_log_inflight must NOT hide unauthorized sub-comments
+        old_entries = JsonlWriteLogStore(path=self.h.old_home / "write-log.jsonl").load_all_entries()
+        self.assertNotIn(
+            bad_design["id"],
+            derive_write_log_inflight(self.h.forge.get_issue(ref1), OWNER, old_entries).partial_cids,
+        )
+
+        # Case 2: Unclosed `<!-- loop:v1` block alongside valid intake -> `--adopt-log` MUST reject with rc=1, zero writes
+        iss2 = self.h.forge.create_issue(REPO, "UnclosedBlockWithIntake", "body", OWNER, ["loop"])
+        ref2 = iss2["ref"]
+        self.h.seed_comment(ref2, _intake_rec(), home=self.h.old_home)
+        bad_unclosed = self.h.forge.add_comment(ref2, '<!-- loop:v1\n{"v":1,"kind":"plan"', author=OWNER)
+        rc2, _, err2, delta2 = self.h.run_cli(["sync", "--adopt-log", "--issue", ref2], home=self.h.cold_home)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(delta2, [])
+        self.assertFalse(wl_path.exists())
+        self.assertIn(str(bad_unclosed["id"]), err2)
+        self.assertIn("loop void", err2)
+
+        # Case 3: Issue with ONLY an unclosed `<!-- loop:v1` block -> cold `loop next` MUST emit takeover waiting
+        iss3 = self.h.forge.create_issue(REPO, "OnlyUnclosedBlock", "body", OWNER, ["loop"])
+        ref3 = iss3["ref"]
+        self.h.forge.add_comment(ref3, '<!-- loop:v1\n{"v":1,"kind":"plan"', author=OWNER)
+        rc3, out3, err3, _ = self.h.run_cli(["next", "--issue", ref3], home=self.h.cold_home)
+        self.assertEqual(rc3, 0, err3)
+        nx3 = json.loads(out3)
+        self.assertEqual(nx3["actions"], [])
+        self.assertEqual(len(nx3["waiting"]), 1)
+        self.assertEqual(nx3["waiting"][0]["on"], "搭档")
+        self.assertEqual(nx3["waiting"][0]["ref"], f"{ref3}:intake")
+        self.assertIn("待接管", nx3["waiting"][0]["why"])
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, ref3, nx3, step="only-unclosed-loop-block"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
