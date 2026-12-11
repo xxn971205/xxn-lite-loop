@@ -1005,7 +1005,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             "key": "plan:v1",
             "by": "搭档",
             "version": 1,
-            "tier": "L2",
+            "tier": "定型",
             "repos": [self.repo_a, self.repo_b],
             "stages": [
                 {"id": "1", "name": "设计", "repo": self.repo_a},
@@ -1031,7 +1031,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         )
         wt1 = _add_worktree(main_a, self.root / "wt-plan-v2", "feat/plan-v2", baseline)
 
-        # Append plan v2 changing unit 3.1's repo from `team/api` to `team/web` AFTER brief:3.1#1 was issued
+        # Append effective plan v2 changing unit 3.1's repo from `team/api` to `team/web` AFTER brief:3.1#1 was issued
         self.forge.reload()
         plan_v2 = {
             "v": 1,
@@ -1039,7 +1039,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             "key": "plan:v2",
             "by": "搭档",
             "version": 2,
-            "tier": "L2",
+            "tier": "定型",
             "repos": [self.repo_a, self.repo_b],
             "stages": [
                 {"id": "1", "name": "设计", "repo": self.repo_a},
@@ -1062,6 +1062,8 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             OWNER,
             write_log_entries=JsonlWriteLogStore(self.home / "write-log.jsonl").load_all_entries(),
         )
+        self.assertIsNotNone(folded.plan)
+        self.assertEqual(folded.plan["version"], 2, "plan v2 must actually be effective")
         self.assertEqual(folded.corrupted, [], f"claim must not be corrupted after plan v2: {folded.corrupted}")
         ua = folded.unit_attempts["3.1"][1]
         self.assertIsNotNone(ua.active_root_claim)
@@ -1095,6 +1097,309 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         rc_md.write_text("---\nstatus: 卡住\nreason: 卡住\n---\n卡点描述\n", encoding="utf-8")
         rc_r, _, err_r = self._run_cli(["receipt", "--brief", fq_brief, "--file", str(rc_md)], cwd=wt1)
         self.assertEqual(rc_r, 0, f"receipt after plan v2 claim failed: {err_r}")
+
+    def test_pending_unconfirmed_plan_v2_ignored_for_claim_and_receipt(self) -> None:
+        """Ruling #7632677542 (a): pending/unconfirmed plan v2 changing repo MUST NOT affect claim validation."""
+        intake_md = self.root / "intake-pending-v2.md"
+        intake_md.write_text(
+            f"---\nsource: 用户\nrepos:\n  - {self.repo_a}\n  - {self.repo_b}\n---\n## 需求说明\n待确认计划回归\n",
+            encoding="utf-8",
+        )
+        rc_new, out_new, err_new = self._run_cli(
+            ["new", "--repo", self.repo_a, "--title", "Pending Plan v2 Demo", "--file", str(intake_md)],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_new, 0, err_new)
+        issue_ref = json.loads(out_new)["issue"]
+        baseline = f"loop/{self.repo_a.replace('/', '+')}-{issue_ref.rsplit('#', 1)[1]}-main"
+
+        self.forge.reload()
+        wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
+        plan_v1 = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v1",
+            "by": "搭档",
+            "version": 1,
+            "tier": "定型",
+            "repos": [self.repo_a, self.repo_b],
+            "stages": [
+                {"id": "1", "name": "设计", "repo": self.repo_a},
+                {"id": "2", "name": "规划", "repo": self.repo_a},
+                {"id": "3.1", "name": "后端", "repo": self.repo_a, "done_when": ["单测通过"]},
+                {"id": "4", "name": "验证", "repo": self.repo_a},
+                {"id": "5", "name": "上线", "repo": self.repo_a},
+            ],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        pv1_c = self.forge.add_comment(issue_ref, render_record_comment("Pending Plan v2 Demo", plan_v1, "计划v1"), author=OWNER)
+        wl.append(issue_ref, pv1_c, plan_v1)
+
+        # Unanswered ask + pending plan v2 targeting team/web (NOT yet confirmed -> ineffective!)
+        ask_rec = {
+            "v": 1,
+            "kind": "ask",
+            "key": "ask:改计划:2#1",
+            "by": "调度",
+            "stage": "2",
+            "attempt": 1,
+            "topic": "改计划",
+            "options": ["改计划", "继续"],
+            "at": "2026-01-01T00:02:00Z",
+        }
+        ask_c = self.forge.add_comment(issue_ref, render_record_comment("Pending Plan v2 Demo", ask_rec, "请确认"), author=OWNER)
+        wl.append(issue_ref, ask_c, ask_rec)
+
+        plan_v2_pending = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v2",
+            "by": "搭档",
+            "version": 2,
+            "tier": "定型",
+            "refs": ["ask:改计划:2#1"],
+            "repos": [self.repo_a, self.repo_b],
+            "stages": [
+                {"id": "1", "name": "设计", "repo": self.repo_a},
+                {"id": "2", "name": "规划", "repo": self.repo_a},
+                {"id": "3.1", "name": "切前端", "repo": self.repo_b, "done_when": ["单测通过"]},
+                {"id": "4", "name": "验证", "repo": self.repo_a},
+                {"id": "5", "name": "上线", "repo": self.repo_a},
+            ],
+            "at": "2026-01-01T00:03:00Z",
+        }
+        pv2_c = self.forge.add_comment(
+            issue_ref, render_record_comment("Pending Plan v2 Demo", plan_v2_pending, "待确认计划v2"), author=OWNER
+        )
+        wl.append(issue_ref, pv2_c, plan_v2_pending)
+
+        # Issue brief while plan v2 is pending (v1 is still the sole effective plan!)
+        rc_b, out_b, err_b = self._run_cli(
+            ["brief", "--issue", issue_ref, "--stage", "3.1", "--attempt", "1"],
+            cwd=self.home / "roles" / "调度",
+        )
+        self.assertEqual(rc_b, 0, err_b)
+        fq_brief = json.loads(out_b)["fq_key"]
+
+        main_a, _ = _init_repo_with_bare_origin(
+            self.root, "repo-pending-v2", remote_url="https://github.com/team/api.git", baseline_branch=baseline
+        )
+        wt1 = _add_worktree(main_a, self.root / "wt-pending-v2", "feat/pending-v2", baseline)
+
+        rc_c, out_c, err_c = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=wt1)
+        self.assertEqual(rc_c, 0, f"claim failed with pending plan v2: {err_c}")
+
+        self.forge.reload()
+        folded = fold_issue(self.forge.get_issue(issue_ref), OWNER, write_log_entries=wl.load_all_entries())
+        self.assertEqual(folded.plan["version"], 1)
+        self.assertEqual(len(folded.ineffective_plans), 1)
+        self.assertEqual(folded.corrupted, [], f"pending plan v2 must NOT corrupt claim: {folded.corrupted}")
+        ua = folded.unit_attempts["3.1"][1]
+        self.assertIsNotNone(ua.active_root_claim)
+        self.assertEqual(ua.active_root_claim["repo"], self.repo_a)
+
+        check_after_write(
+            self.forge,
+            str(self.home),
+            OWNER,
+            ["loop", "claim", "--brief", fq_brief, "--json"],
+            str(wt1),
+            {
+                "rc": rc_c,
+                "stdout": out_c,
+                "stderr": err_c,
+                "written_records": [
+                    {**ua.active_root_claim, "issue": issue_ref, "comment_id": json.loads(out_c)["comment_id"]}
+                ],
+                "pre_context": {"kind": "unclaimed_linked_worktree", "repo": self.repo_a},
+                "claim_before": {"indexed": False, "marked": False},
+                "claim_after": {"claim_id": json.loads(out_c)["claim_id"], "indexed": True, "marked": True},
+            },
+            "claim-with-pending-plan-v2",
+            config=self.config,
+            features=("claim",),
+        )
+
+        # Receipt from wt1 MUST succeed
+        rc_md = self.root / "pending_v2_receipt.md"
+        rc_md.write_text("---\nstatus: 卡住\nreason: 卡住\n---\n待确认计划期间交回\n", encoding="utf-8")
+        rc_r, _, err_r = self._run_cli(["receipt", "--brief", fq_brief, "--file", str(rc_md)], cwd=wt1)
+        self.assertEqual(rc_r, 0, f"receipt failed under pending plan v2: {err_r}")
+
+    def test_confirmed_plan_v2_before_brief_enforces_v2_repo_and_corrupts_wrong_repo_claim(self) -> None:
+        """Ruling #7632677542 (b): confirmed plan v2 effective BEFORE brief enforces v2 repo and corrupts wrong-repo claim + child."""
+        intake_md = self.root / "intake-confirmed-v2.md"
+        intake_md.write_text(
+            f"---\nsource: 用户\nrepos:\n  - {self.repo_a}\n  - {self.repo_b}\n---\n## 需求说明\n已确认计划v2回归\n",
+            encoding="utf-8",
+        )
+        rc_new, out_new, err_new = self._run_cli(
+            ["new", "--repo", self.repo_a, "--title", "Confirmed Plan v2 Demo", "--file", str(intake_md)],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_new, 0, err_new)
+        issue_ref = json.loads(out_new)["issue"]
+        baseline = f"loop/{self.repo_a.replace('/', '+')}-{issue_ref.rsplit('#', 1)[1]}-main"
+
+        self.forge.reload()
+        wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
+        plan_v1 = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v1",
+            "by": "搭档",
+            "version": 1,
+            "tier": "定型",
+            "repos": [self.repo_a, self.repo_b],
+            "stages": [
+                {"id": "1", "name": "设计", "repo": self.repo_a},
+                {"id": "2", "name": "规划", "repo": self.repo_a},
+                {"id": "3.1", "name": "后端", "repo": self.repo_a, "done_when": ["单测通过"]},
+                {"id": "4", "name": "验证", "repo": self.repo_a},
+                {"id": "5", "name": "上线", "repo": self.repo_a},
+            ],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        pv1_c = self.forge.add_comment(issue_ref, render_record_comment("Confirmed Plan v2 Demo", plan_v1, "计划v1"), author=OWNER)
+        wl.append(issue_ref, pv1_c, plan_v1)
+
+        ask_rec = {
+            "v": 1,
+            "kind": "ask",
+            "key": "ask:改计划:2#1",
+            "by": "调度",
+            "stage": "2",
+            "attempt": 1,
+            "topic": "改计划",
+            "options": ["改计划", "继续"],
+            "at": "2026-01-01T00:02:00Z",
+        }
+        ask_c = self.forge.add_comment(issue_ref, render_record_comment("Confirmed Plan v2 Demo", ask_rec, "提问"), author=OWNER)
+        wl.append(issue_ref, ask_c, ask_rec)
+
+        conf_rec = {
+            "v": 1,
+            "kind": "confirm",
+            "key": "confirm:ask:改计划:2#1",
+            "by": "用户",
+            "refs": ["ask:改计划:2#1"],
+            "choice": "改计划",
+            "at": "2026-01-01T00:03:00Z",
+        }
+        conf_c = self.forge.add_comment(issue_ref, render_record_comment("Confirmed Plan v2 Demo", conf_rec, "同意"), author=OWNER)
+        wl.append(issue_ref, conf_c, conf_rec)
+
+        plan_v2 = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v2",
+            "by": "搭档",
+            "version": 2,
+            "tier": "定型",
+            "refs": ["ask:改计划:2#1"],
+            "repos": [self.repo_a, self.repo_b],
+            "stages": [
+                {"id": "1", "name": "设计", "repo": self.repo_a},
+                {"id": "2", "name": "规划", "repo": self.repo_a},
+                {"id": "3.1", "name": "切前端", "repo": self.repo_b, "done_when": ["单测通过"]},
+                {"id": "4", "name": "验证", "repo": self.repo_a},
+                {"id": "5", "name": "上线", "repo": self.repo_a},
+            ],
+            "at": "2026-01-01T00:04:00Z",
+        }
+        pv2_c = self.forge.add_comment(issue_ref, render_record_comment("Confirmed Plan v2 Demo", plan_v2, "计划v2"), author=OWNER)
+        wl.append(issue_ref, pv2_c, plan_v2)
+
+        # Issue brief AFTER confirmed plan v2 is effective
+        rc_b, out_b, err_b = self._run_cli(
+            ["brief", "--issue", issue_ref, "--stage", "3.1", "--attempt", "1"],
+            cwd=self.home / "roles" / "调度",
+        )
+        self.assertEqual(rc_b, 0, err_b)
+        fq_brief = json.loads(out_b)["fq_key"]
+
+        # CLI `loop claim` from old v1 repo `team/api` MUST be rejected
+        main_a, _ = _init_repo_with_bare_origin(
+            self.root, "repo-conf-v2-a", remote_url="https://github.com/team/api.git", baseline_branch=baseline
+        )
+        wt_a = _add_worktree(main_a, self.root / "wt-conf-v2-a", "feat/conf-v2-a", baseline)
+        rc_bad, _, err_bad = self._run_cli(["claim", "--brief", fq_brief], cwd=wt_a)
+        self.assertEqual(rc_bad, 1)
+        self.assertIn(self.repo_b, err_bad)
+
+        # Inject a raw wrong-repo root claim (`team/api`) + a child claim hanging under it -> BOTH MUST be folded corrupted!
+        self.forge.reload()
+        bad_root = {
+            "v": 1,
+            "kind": "claim",
+            "key": "claim:3.1#1:1",
+            "by": "阶段",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1"],
+            "brief": "brief:3.1#1",
+            "mode": "worktree",
+            "repo": self.repo_a,
+            "seq": 1,
+            "at": "2026-01-01T00:05:00Z",
+        }
+        c_bad_root = self.forge.add_comment(
+            issue_ref, render_record_comment("Confirmed Plan v2 Demo", bad_root, "错仓根认领"), author=OWNER
+        )
+        wl.append(issue_ref, c_bad_root, bad_root)
+
+        bad_child = {
+            "v": 1,
+            "kind": "claim",
+            "key": "claim:3.1#1:2",
+            "by": "阶段",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1"],
+            "brief": "brief:3.1#1",
+            "mode": "worktree",
+            "repo": self.repo_b,
+            "seq": 2,
+            "parent_claim": "claim:3.1#1:1",
+            "at": "2026-01-01T00:06:00Z",
+        }
+        c_bad_child = self.forge.add_comment(
+            issue_ref, render_record_comment("Confirmed Plan v2 Demo", bad_child, "挂在损坏根下的子认领"), author=OWNER
+        )
+        wl.append(issue_ref, c_bad_child, bad_child)
+
+        folded = fold_issue(self.forge.get_issue(issue_ref), OWNER, write_log_entries=wl.load_all_entries())
+        self.assertEqual(folded.plan["version"], 2)
+        self.assertEqual(len(folded.corrupted), 2, f"expected both wrong-repo root and its child corrupted: {folded.corrupted}")
+        self.assertIn("与目标仓 'team/web' 不符", folded.corrupted[0].error)
+        self.assertIn("不是当前有效根认领", folded.corrupted[1].error)
+        self.assertNotIn("claim:3.1#1:1", folded.by_key)
+        self.assertNotIn("claim:3.1#1:2", folded.by_key)
+        ua = folded.unit_attempts["3.1"][1]
+        self.assertIsNone(ua.active_root_claim)
+        self.assertEqual(ua.active_claims, {})
+
+        # Valid claim on v2 target repo `team/web` (seq=3) succeeds cleanly once bad comments are voided
+        for bad_c in (c_bad_root, c_bad_child):
+            rc_v, _, err_v = self._run_cli(
+                ["void", "--issue", issue_ref, "--comment", str(bad_c["id"]), "--reason", "清理错仓认领"],
+                cwd=self.home / "roles" / "搭档",
+            )
+            self.assertEqual(rc_v, 0, err_v)
+
+        main_b, _ = _init_repo_with_bare_origin(
+            self.root, "repo-conf-v2-b", remote_url="https://github.com/team/web.git", baseline_branch=baseline
+        )
+        wt_b = _add_worktree(main_b, self.root / "wt-conf-v2-b", "feat/conf-v2-b", baseline)
+        rc_ok, out_ok, err_ok = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=wt_b)
+        self.assertEqual(rc_ok, 0, f"valid v2 repo claim failed: {err_ok}")
+        d_ok = json.loads(out_ok)
+        self.assertEqual(d_ok["seq"], 3)
+        self.assertEqual(d_ok["repo"], self.repo_b)
+        self.forge.reload()
+        folded_ok = fold_issue(self.forge.get_issue(issue_ref), OWNER, write_log_entries=wl.load_all_entries())
+        self.assertEqual(folded_ok.corrupted, [])
+        self.assertEqual(folded_ok.unit_attempts["3.1"][1].active_root_claim["repo"], self.repo_b)
 
 
 if __name__ == "__main__":

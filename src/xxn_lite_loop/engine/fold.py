@@ -303,8 +303,6 @@ def fold_issue(
     latest_root_claim_all: dict[tuple[str, int], tuple[int, int, str, dict[str, Any]]] = {}
     accepted_claim_cids: set[int] = set()
     attempts_with_any_claim: set[tuple[str, int]] = set()
-    prior_plans_seen: list[tuple[int, dict[str, Any]]] = []
-    prior_intake_seen: dict[str, Any] | None = None
     logged_claim_seqs = _logged_claim_seqs_for_issue(ref, write_log_entries)
     prior_void_pairs: list[tuple[int, int]] = []
 
@@ -428,26 +426,8 @@ def fold_issue(
                         f"认领 {parsed['key']} 的 seq={c_seq} 未严格高于历史高水位 {max(prior_hw, logged_prior_hw)}"
                     )
                 else:
-                    brief_cid = folded.comment_id_by_key.get(bkey, -1)
-                    plan_at_brief = next(
-                        (
-                            p
-                            for pid, p in reversed(prior_plans_seen)
-                            if (brief_cid <= 0 or pid <= brief_cid)
-                        ),
-                        None,
-                    )
-                    latest_prior_plan = prior_plans_seen[-1][1] if prior_plans_seen else None
                     parent_claim = parsed.get("parent_claim")
-                    if parent_claim is None:
-                        expected_repo = _claim_target_repo_from_context(
-                            issue, ref, brief_rec, c_u, plan_at_brief, latest_prior_plan
-                        )
-                        if parsed.get("repo") != expected_repo:
-                            prior_claim_err = (
-                                f"根认领 {parsed['key']} 的 repo={parsed.get('repo')!r} 与目标仓 {expected_repo!r} 不符"
-                            )
-                    else:
+                    if parent_claim is not None:
                         prior_voided_now, _ = evaluate_void_chain(prior_void_pairs)
                         # Find latest root claim strictly before this comment
                         prior_root_seq = 0
@@ -485,18 +465,10 @@ def fold_issue(
                             or local_parent != prior_root_rec.get("key")
                         ):
                             prior_claim_err = f"加入认领 {parsed['key']} 的 parent_claim={parent_claim!r} 不是当前有效根认领"
-                        else:
-                            part_repos = _claim_participating_repos_from_context(
-                                issue, ref, brief_rec, plan_at_brief, prior_intake_seen
+                        elif parsed.get("repo") == prior_root_rec.get("repo"):
+                            prior_claim_err = (
+                                f"加入认领 {parsed['key']} 的 repo={parsed.get('repo')!r} 不能与根认领仓重复"
                             )
-                            if parsed.get("repo") == prior_root_rec.get("repo"):
-                                prior_claim_err = (
-                                    f"加入认领 {parsed['key']} 的 repo={parsed.get('repo')!r} 不能与根认领仓重复"
-                                )
-                            elif parsed.get("repo") not in part_repos:
-                                prior_claim_err = (
-                                    f"加入认领 {parsed['key']} 的 repo={parsed.get('repo')!r} 不在参与仓集合 {sorted(part_repos)} 中"
-                                )
             if prior_claim_err is not None:
                 folded.corrupted.append(
                     CorruptedRecord(
@@ -536,11 +508,7 @@ def fold_issue(
         key = parsed["key"]
         if key in folded.by_key:
             continue
-        if parsed["kind"] == "intake":
-            prior_intake_seen = parsed
-        elif parsed["kind"] == "plan":
-            prior_plans_seen.append((c_id_int, parsed))
-        elif parsed["kind"] == "stopped" and isinstance(parsed.get("brief"), str):
+        if parsed["kind"] == "stopped" and isinstance(parsed.get("brief"), str):
             stopped_briefs_seen.add(parsed["brief"])
         elif parsed["kind"] in {"receipt", "ruling"}:
             tb = _unit_record_target_brief(parsed)
@@ -746,6 +714,17 @@ def _fold_clean_records(
         pre_ua = (pre_state.unit_attempts.get(u_id) or {}).get(att_n)
         return has_stop_trigger_before_delivery(pre_state, u_id, pre_ua)
 
+    def _effective_plan_up_to(at_idx: int) -> dict[str, Any] | None:
+        """Return the latest *effective* plan with `eff_idx <= at_idx` (never falling back to future `folded.plan`
+        and never including `ineffective_plans`)."""
+        chosen: dict[str, Any] | None = None
+        for eff_idx, pl in folded.plans:
+            if eff_idx <= at_idx:
+                chosen = pl
+        return chosen
+
+    invalid_claim_keys: set[str] = set()
+
     # Pass 3: Fold chronologically
     for idx, rec in enumerate(folded.records):
         kind = rec["kind"]
@@ -844,6 +823,49 @@ def _fold_clean_records(
             u_id = stage or (ck[0] if ck else "")
             att_n = attempt if attempt is not None else (ck[1] if ck else 1)
             if u_id:
+                bkey = f"brief:{u_id}#{att_n}"
+                brief_idx = folded.record_index.get(bkey, -1)
+                brief_rec = folded.by_key.get(bkey)
+                claim_repo_err: str | None = None
+                if brief_rec is not None and brief_rec.get("kind") == "brief":
+                    plan_at_brief = _effective_plan_up_to(brief_idx) if brief_idx >= 0 else None
+                    plan_at_claim = _effective_plan_up_to(idx)
+                    parent_claim = rec.get("parent_claim")
+                    if parent_claim is None:
+                        expected_repo = _claim_target_repo_from_context(
+                            eff_issue, ref, brief_rec, u_id, plan_at_brief, plan_at_claim
+                        )
+                        if rec.get("repo") != expected_repo:
+                            claim_repo_err = (
+                                f"根认领 {key} 的 repo={rec.get('repo')!r} 与目标仓 {expected_repo!r} 不符"
+                            )
+                    else:
+                        prefix = f"{ref}:"
+                        local_parent = (
+                            parent_claim[len(prefix) :]
+                            if isinstance(parent_claim, str) and parent_claim.startswith(prefix)
+                            else parent_claim
+                        )
+                        if not isinstance(local_parent, str) or local_parent in invalid_claim_keys:
+                            claim_repo_err = f"加入认领 {key} 的 parent_claim={parent_claim!r} 不是当前有效根认领"
+                        else:
+                            part_repos = _claim_participating_repos_from_context(
+                                eff_issue, ref, brief_rec, plan_at_brief or plan_at_claim, folded.intake
+                            )
+                            if rec.get("repo") not in part_repos:
+                                claim_repo_err = (
+                                    f"加入认领 {key} 的 repo={rec.get('repo')!r} 不在参与仓集合 {sorted(part_repos)} 中"
+                                )
+                if claim_repo_err is not None:
+                    invalid_claim_keys.add(key)
+                    folded.corrupted.append(
+                        CorruptedRecord(
+                            comment_id=cid,
+                            url=folded.comment_url_by_key.get(key, ""),
+                            error=f"认领校验失败（I5）：{claim_repo_err}",
+                        )
+                    )
+                    continue
                 ua = _ensure_attempt(u_id, att_n, idx)
                 ua.claims.append(rec)
                 ua.had_any_claim = True
@@ -1008,6 +1030,27 @@ def _fold_clean_records(
                                 if u_part == "2" and rec.get("decision") == "同意" and folded.design is not None:
                                     if node_name in {"需求设计", "测试期望"}:
                                         _lock_confirmed_design(node_name, folded.design, idx)
+
+    if invalid_claim_keys:
+        clean_after_claims = [r for r in records if r["key"] not in invalid_claim_keys]
+        if len(clean_after_claims) < len(records):
+            return _fold_clean_records(
+                issue=issue,
+                owner=owner,
+                records=clean_after_claims,
+                comment_url_by_key=comment_url_by_key,
+                comment_id_by_key=comment_id_by_key,
+                comment_body_by_key=comment_body_by_key,
+                voided_comment_ids=voided_comment_ids,
+                ledger_comment_id=ledger_comment_id,
+                corrupted=list(folded.corrupted),
+                voided_corrupted=voided_corrupted,
+                precomputed_late=precomputed_late,
+                as_of_max_cid=as_of_max_cid,
+                claim_high_water=claim_high_water,
+                claim_latest_root_key=claim_latest_root_key,
+                attempts_with_any_claim=attempts_with_any_claim,
+            )
 
     # R5-H4: Ignore any bundled design/reviews/problems from late_delivery attempts
     if late_delivery_attempts:

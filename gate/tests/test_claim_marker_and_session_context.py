@@ -175,10 +175,8 @@ class TestClaimMarkerDetection(unittest.TestCase):
             self.assertEqual(insp_sep_wt.state, "unclaimed_linked_worktree")
             self.assertIsNone(insp_sep_wt.main_checkout)
 
-            # With `core.worktree` explicitly set in `<sep_gitdir>/config`, resolve true main checkout
-            cfg_file = sep_gitdir / "config"
-            cfg_orig = cfg_file.read_text(encoding="utf-8")
-            cfg_file.write_text(cfg_orig.replace("bare = false", f"bare = false\n\tworktree = {sep_repo}"), encoding="utf-8")
+            # With `core.worktree` explicitly set via `git config`, resolve true main checkout
+            _git(sep_repo, "config", "core.worktree", str(sep_repo))
             insp_sep_wt_cfg = inspect_linked_worktree(sep_wt)
             self.assertEqual(insp_sep_wt_cfg.state, "unclaimed_linked_worktree")
             self.assertEqual(Path(insp_sep_wt_cfg.main_checkout or "").resolve(), sep_repo.resolve())
@@ -198,12 +196,7 @@ class TestClaimMarkerDetection(unittest.TestCase):
             (actual_repo / "README.md").write_text("# sep dot-git\n", encoding="utf-8")
             _git(actual_repo, "add", "README.md")
             _git(actual_repo, "commit", "-m", "init")
-            cfg_file = sep_dot_git / "config"
-            cfg_orig = cfg_file.read_text(encoding="utf-8")
-            cfg_file.write_text(
-                cfg_orig.replace("bare = false", f"bare = false\n\tworktree = {actual_repo}"),
-                encoding="utf-8",
-            )
+            _git(actual_repo, "config", "core.worktree", str(actual_repo))
             sep_wt = _add_worktree(actual_repo, root / "sep-dot-git-wt", "feat/sep-dot-git")
             insp_sep = inspect_linked_worktree(sep_wt)
             self.assertEqual(insp_sep.state, "unclaimed_linked_worktree")
@@ -232,12 +225,16 @@ class TestClaimMarkerDetection(unittest.TestCase):
                 "`bare = true` repo named `.git` must report main_checkout=None, never its parent dir",
             )
 
-            # Case 3: Git-escaped quotes in `core.worktree` decode cleanly
+            # Case 3: Git-escaped quotes & Windows double-backslash paths in `core.worktree` decode cleanly
             from xxn_lite_loop.claim_marker import _parse_git_config_value
 
             self.assertEqual(
                 _parse_git_config_value(r'"/tmp/repo \"quoted\" \\dir" # trailing comment'),
                 '/tmp/repo "quoted" \\dir',
+            )
+            self.assertEqual(
+                _parse_git_config_value(r'"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmph95\\sep-repo"'),
+                r"C:\Users\runneradmin\AppData\Local\Temp\tmph95\sep-repo",
             )
 
     def test_claimed_worktree_ancestor_walk_and_nearest_marker_wins(self) -> None:
