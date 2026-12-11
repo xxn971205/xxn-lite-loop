@@ -19,8 +19,9 @@ from . import __version__
 from .paths import active_loop_home, is_windows_style_path
 from .skills_catalog import BUNDLED_MIT_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO_DIR
 from .update_check import (
-    DEFAULT_RELEASE_REPO, ReleaseEntry, bundled_asset_path, default_skill_roots,
-    expand_user_path, fetch_github_releases, filter_releases_range, load_bundled_changelog,
+    DEFAULT_RELEASE_REPO, LEGACY_V2_SUBDIRS as _LEGACY_V2_SUBDIRS, ReleaseEntry,
+    bundled_asset_path, default_skill_roots, expand_user_path, fetch_github_releases,
+    filter_releases_range, format_install_target_command, load_bundled_changelog,
     parse_version, refresh_update_cache, update_cache_path, write_update_cache,
 )
 
@@ -33,7 +34,6 @@ MAIN_SKILL_NAME = "xxn-lite-loop"
 HELP_SKILL_NAME = "xxn-lite-loop-help"
 LEGACY_HELP_SKILL_SHA256 = "187e417108e7c7f2bb02c683216b448947dae8c615d35d413db5a91965299989"
 DEFAULT_UPGRADE_SOURCE = f"git+https://github.com/{DEFAULT_RELEASE_REPO}.git"
-_LEGACY_V2_SUBDIRS: tuple[str, ...] = ("references", "scripts", "hooks")
 _LEGACY_HELP_SKILL_NAME = next(old for old, new in RETIRED_SKILL_NAMES.items() if new == HELP_SKILL_NAME)
 
 
@@ -362,10 +362,21 @@ def _run_check_mode(
     if warning:
         print(f"WARNING: {warning}", file=sys.stderr)
 
+    manual_labels = {"symlink": "符号链接", "git_checkout": "Git 检出"}
     next_steps: list[str] = []
     if summary.update_available:
         next_steps.extend(("loop-install --changelog", "loop-install --upgrade --dry-run"))
-    next_steps.extend(f"loop-install --target {d.root}" for d in summary.skill_drifts if d.status in {"drift", "missing"})
+    for d in summary.skill_drifts:
+        if d.status in {"drift", "missing"}:
+            next_steps.append(format_install_target_command(d.root))
+        elif d.status == "legacy":
+            reason_label = manual_labels.get(d.manual_cleanup_reason or "")
+            if reason_label:
+                next_steps.append(
+                    f"手动清理 {Path(d.root) / MAIN_SKILL_NAME} 内的旧版 v2 目录（目标主技能目录是{reason_label}，安装器不会自动清理）"
+                )
+            else:
+                next_steps.append(format_install_target_command(d.root))
     next_steps = list(dict.fromkeys(next_steps))
 
     if args.json:
@@ -383,11 +394,24 @@ def _run_check_mode(
     if summary.release_url:
         lines.append(f"发布地址：{summary.release_url}")
     if summary.skill_drifts:
-        status_cn = {"ok": "一致", "drift": "版本不一致", "missing": "未安装", "unknown": "未标注版本"}
+        status_cn = {
+            "ok": "一致",
+            "drift": "版本不一致",
+            "missing": "未安装",
+            "unknown": "未标注版本",
+            "legacy": "旧版 v2 残留",
+        }
         lines.append("技能目录状态：")
         for d in summary.skill_drifts:
             ver_txt = f"v{d.installed_version}" if d.installed_version else "无"
-            lines.append(f"  - {d.root}：{status_cn[d.status]}（技能={ver_txt}，命令行=v{d.cli_version}）")
+            extra_parts: list[str] = []
+            if d.legacy_entries:
+                extra_parts.append(f"残留={'、'.join(d.legacy_entries)}")
+            reason_label = manual_labels.get(d.manual_cleanup_reason or "")
+            if reason_label:
+                extra_parts.append(f"{reason_label}，安装器不会自动清理，需手动处理")
+            extra_txt = f"，{'，'.join(extra_parts)}" if extra_parts else ""
+            lines.append(f"  - {d.root}：{status_cn[d.status]}（技能={ver_txt}，命令行=v{d.cli_version}{extra_txt}）")
     if next_steps:
         lines.append("建议下一步：")
         lines.extend(f"  - {cmd}" for cmd in next_steps)
@@ -669,7 +693,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--changelog", action="store_true", help="查看发布说明（断网或 --offline 时读取随包更新日志）")
     mode.add_argument("--upgrade", action="store_true", help="通过 uv 原地升级命令行工具并同步技能目录")
 
-    p.add_argument("--target", action="append", default=[], help="指定技能安装根目录（可多次传入；默认 ~/.agents/skills）")
+    p.add_argument("--target", action="append", default=[], help="指定技能安装根目录（可多次传入；默认 ~/.agents/skills，若检测到已有兼容技能父目录则一并同步，也可用 XXN_LOOP_SKILL_ROOTS 覆盖）")
     p.add_argument("--with-helper-skills", dest="with_helper_skills", action="store_true", help="额外注册随包 21 个辅助技能（不覆盖已有目录）")
     p.add_argument("--dry-run", dest="dry_run", action="store_true", help="仅预览计划动作，不写入磁盘、不调用升级命令")
     p.add_argument("--from", dest="from_version", default=None, help="配合 --changelog 指定起始版本（严格大于该版本）")

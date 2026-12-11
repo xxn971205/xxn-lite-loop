@@ -28,6 +28,7 @@ from xxn_lite_loop.loop_help import HELP_GUARDRAIL, HELP_SCHEMA_VERSION, probe_o
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.skills_catalog import ALL_BUNDLED_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO_DIR, check_no_host_or_model_binding  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.update_check import default_skill_roots  # noqa: E402
 
 _INTERNAL_CODE_LEAK_RE = re.compile(
     r"(?:brief|ask|bell|confirm|ruling|patrol|receipt|stopped|void|plan|design):[^\s]+|loopwork/[^\s]+|\brun=(?:on|off)\b",
@@ -36,9 +37,27 @@ _INTERNAL_CODE_LEAK_RE = re.compile(
 _ALL_ROLES: tuple[str | None, ...] = ("搭档", "调度", "巡检", "阶段", "修复", "裁决", "跟进", "复盘", None)
 
 
+def _scrub_dynamic_skill_roots(text: str, roots: tuple[Path, ...]) -> str:
+    tokens: list[str] = []
+    for root in roots:
+        for candidate in (str(root), str(root.resolve())):
+            tokens.append(candidate)
+            json_escaped = json.dumps(candidate, ensure_ascii=False)[1:-1]
+            if json_escaped != candidate:
+                tokens.append(json_escaped)
+    cleaned = text
+    for tok in sorted(set(tokens), key=len, reverse=True):
+        cleaned = cleaned.replace(tok, "<SKILL_ROOT>")
+    return cleaned
+
+
 def _run_loop_cli(argv: list[str], *, cwd: Path, env_overrides: dict[str, str]) -> tuple[int, str, str]:
     out_buf, err_buf = io.StringIO(), io.StringIO()
-    clean_env = {k: v for k, v in os.environ.items() if k not in {"LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "XXN_LOOP_SESSION_ROOT"}}
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "XXN_LOOP_SESSION_ROOT", "XXN_LOOP_SKILL_ROOTS"}
+    }
     clean_env.update(env_overrides)
     prev_cwd = os.getcwd()
     try:
@@ -877,6 +896,80 @@ class TestLoopHelpWizard(unittest.TestCase):
                 self.assertIn("下一步：", err_e)
                 self.assertIn(exp_snippet, err_e)
                 self.assertEqual(check_no_host_or_model_binding(err_e), [])
+
+    def test_loop_help_surfaces_dual_root_legacy_and_protected_notices_with_contract_18(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            loop_home = root / "loop-home"
+            work = root / "work"
+            work.mkdir()
+
+            agents_root = fake_home / ".agents" / "skills"
+            compat_root = fake_home / ".claude" / "skills"
+            (agents_root / "xxn-lite-loop" / "references").mkdir(parents=True)
+            (agents_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+            (compat_root / "xxn-lite-loop" / ".git").mkdir(parents=True)
+            (compat_root / "xxn-lite-loop" / "scripts").mkdir(parents=True)
+            (compat_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+
+            env = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(loop_home),
+            }
+            dyn_roots = default_skill_roots(env=env)
+            self.assertEqual(dyn_roots, (agents_root, compat_root))
+
+            rc_j, out_j, err_j = _run_loop_cli(["help", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_j, 0, err_j)
+            payload = json.loads(out_j)
+            drifts = payload["update_summary"]["skill_drifts"]
+            self.assertEqual(len(drifts), 2)
+            self.assertEqual(drifts[0]["status"], "legacy")
+            self.assertEqual(drifts[0]["legacy_entries"], ["references"])
+            self.assertNotIn("manual_cleanup_reason", drifts[0])
+            self.assertEqual(drifts[1]["status"], "legacy")
+            self.assertEqual(drifts[1]["legacy_entries"], ["scripts"])
+            self.assertEqual(drifts[1]["manual_cleanup_reason"], "git_checkout")
+            self.assertFalse(loop_home.exists())
+
+            rc_t, out_t, err_t = _run_loop_cli(["help"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_t, 0, err_t)
+            self.assertIn("旧版 v2 残留目录（检测到 references）", out_t)
+            self.assertIn(f"loop-install --target {agents_root}", out_t)
+            self.assertIn("旧版 v2 残留目录（检测到 scripts）", out_t)
+            self.assertIn("安装器不会自动覆盖或清理", out_t)
+            self.assertIn("手动", out_t)
+            self.assertNotEqual(check_no_host_or_model_binding(out_t), [])
+            scrubbed_t = _scrub_dynamic_skill_roots(out_t, dyn_roots)
+            self.assertEqual(check_no_host_or_model_binding(scrubbed_t, label="loop help legacy text"), [])
+
+            scrubbed_j = _scrub_dynamic_skill_roots(out_j, dyn_roots)
+            self.assertEqual(check_no_host_or_model_binding(scrubbed_j, label="loop help legacy json"), [])
+
+            if os.name != "nt":
+                sym_root = root / "sym-skill-root"
+                sym_root.mkdir()
+                sym_target = root / "sym-v2-target"
+                (sym_target / "hooks").mkdir(parents=True)
+                (sym_target / "SKILL.md").write_text("# xxn-lite-loop\n", encoding="utf-8")
+                (sym_root / "xxn-lite-loop").symlink_to(sym_target, target_is_directory=True)
+                env_sym = {**env, "XXN_LOOP_SKILL_ROOTS": str(sym_root)}
+
+                rc_sj, out_sj, err_sj = _run_loop_cli(["help", "--json"], cwd=work, env_overrides=env_sym)
+                self.assertEqual(rc_sj, 0, err_sj)
+                sym_drift = json.loads(out_sj)["update_summary"]["skill_drifts"][0]
+                self.assertEqual(sym_drift["status"], "legacy")
+                self.assertEqual(sym_drift["manual_cleanup_reason"], "symlink")
+                self.assertEqual(sym_drift["legacy_entries"], ["hooks"])
+
+                rc_st, out_st, err_st = _run_loop_cli(["help"], cwd=work, env_overrides=env_sym)
+                self.assertEqual(rc_st, 0, err_st)
+                self.assertIn("符号链接", out_st)
+                self.assertIn("安装器不会自动覆盖或清理", out_st)
+                self.assertIn("手动", out_st)
+                self.assertEqual(check_no_host_or_model_binding(out_st, label="loop help symlink text"), [])
 
 
 if __name__ == "__main__":

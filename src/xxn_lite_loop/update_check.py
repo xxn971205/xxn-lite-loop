@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -22,19 +24,22 @@ from .paths import active_loop_home, is_windows_style_path
 
 __all__ = [
     "DEFAULT_RELEASE_REPO", "ENV_NO_UPDATE_CHECK", "ENV_SKILL_ROOTS", "ENV_UPDATE_API_URL",
-    "UPDATE_CACHE_FILENAME", "UPDATE_CACHE_TTL_SECONDS", "ReleaseEntry", "SemVer", "SkillDrift",
-    "UpdateSummary", "bundled_asset_path", "default_skill_roots", "detect_installed_skill_version",
-    "expand_user_path", "fetch_github_releases", "filter_releases_range", "format_update_notice_lines",
-    "inspect_skill_drifts", "is_newer_version", "load_bundled_changelog", "parse_changelog_md",
-    "parse_version", "read_update_summary", "refresh_update_cache", "update_cache_path", "write_update_cache",
+    "LEGACY_V2_SUBDIRS", "UPDATE_CACHE_FILENAME", "UPDATE_CACHE_TTL_SECONDS", "ReleaseEntry",
+    "SemVer", "SkillDrift", "UpdateSummary", "bundled_asset_path", "default_skill_roots",
+    "detect_installed_skill_version", "expand_user_path", "fetch_github_releases",
+    "filter_releases_range", "format_install_target_command", "format_update_notice_lines", "inspect_skill_drifts",
+    "is_newer_version", "load_bundled_changelog", "parse_changelog_md", "parse_version",
+    "read_update_summary", "refresh_update_cache", "update_cache_path", "write_update_cache",
 ]
 
 DEFAULT_RELEASE_REPO = "xxn971205/xxn-lite-loop"
 ENV_NO_UPDATE_CHECK = "XXN_LOOP_NO_UPDATE_CHECK"
 ENV_UPDATE_API_URL = "XXN_LOOP_UPDATE_API_URL"
 ENV_SKILL_ROOTS = "XXN_LOOP_SKILL_ROOTS"
+LEGACY_V2_SUBDIRS: tuple[str, ...] = ("references", "scripts", "hooks")
 UPDATE_CACHE_FILENAME = "update-check.json"
 UPDATE_CACHE_TTL_SECONDS = 86400
+_COMPAT_SKILL_PARENT_DIRS: tuple[str, ...] = (".claude",)
 
 _SEMVER_RE = re.compile(
     r"^[vV]?(\d+)\.(\d+)\.(\d+)"
@@ -118,10 +123,22 @@ class SkillDrift:
     root: str
     installed_version: str | None
     cli_version: str
-    status: Literal["ok", "drift", "missing", "unknown"]
+    status: Literal["ok", "drift", "missing", "unknown", "legacy"]
+    legacy_entries: tuple[str, ...] = ()
+    manual_cleanup_reason: Literal["symlink", "git_checkout"] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"root": self.root, "installed_version": self.installed_version, "cli_version": self.cli_version, "status": self.status}
+        payload: dict[str, Any] = {
+            "root": self.root,
+            "installed_version": self.installed_version,
+            "cli_version": self.cli_version,
+            "status": self.status,
+        }
+        if self.legacy_entries:
+            payload["legacy_entries"] = list(self.legacy_entries)
+        if self.manual_cleanup_reason is not None:
+            payload["manual_cleanup_reason"] = self.manual_cleanup_reason
+        return payload
 
 
 @dataclass(frozen=True)
@@ -272,7 +289,25 @@ def default_skill_roots(*, env: Mapping[str, str] | None = None) -> tuple[Path, 
                 roots.append(resolved)
         if roots:
             return tuple(roots)
-    return (_resolve_home_dir(env_map) / ".agents" / "skills",)
+    home = _resolve_home_dir(env_map)
+    default_roots: list[Path] = [home / ".agents" / "skills"]
+    seen_default: set[str] = {str(default_roots[0])}
+    for parent_name in _COMPAT_SKILL_PARENT_DIRS:
+        parent_dir = home / parent_name
+        if parent_dir.is_dir():
+            candidate = parent_dir / "skills"
+            if str(candidate) not in seen_default:
+                seen_default.add(str(candidate))
+                default_roots.append(candidate)
+    return tuple(default_roots)
+
+
+def _detect_protected_main_skill_reason(main_dir: Path) -> Literal["symlink", "git_checkout"] | None:
+    if main_dir.is_symlink():
+        return "symlink"
+    if os.path.lexists(main_dir / ".git"):
+        return "git_checkout"
+    return None
 
 
 def inspect_skill_drifts(skill_roots: Sequence[Path], *, cli_version: str = __version__) -> tuple[SkillDrift, ...]:
@@ -280,7 +315,24 @@ def inspect_skill_drifts(skill_roots: Sequence[Path], *, cli_version: str = __ve
     drifts: list[SkillDrift] = []
     for root in skill_roots:
         root_path = Path(root)
-        skill_md = root_path / "xxn-lite-loop" / "SKILL.md"
+        main_dir = root_path / "xxn-lite-loop"
+        skill_md = main_dir / "SKILL.md"
+        legacy_entries = (
+            tuple(sub for sub in LEGACY_V2_SUBDIRS if os.path.lexists(main_dir / sub))
+            if main_dir.is_dir()
+            else ()
+        )
+        if legacy_entries:
+            installed = detect_installed_skill_version(skill_md) if skill_md.is_file() else None
+            drifts.append(SkillDrift(
+                str(root_path),
+                installed,
+                cli_norm,
+                "legacy",
+                legacy_entries=legacy_entries,
+                manual_cleanup_reason=_detect_protected_main_skill_reason(main_dir),
+            ))
+            continue
         if not skill_md.is_file():
             drifts.append(SkillDrift(str(root_path), None, cli_norm, "missing"))
             continue
@@ -411,6 +463,11 @@ def read_update_summary(
     )
 
 
+def format_install_target_command(root: str) -> str:
+    quoted = subprocess.list2cmdline([root]) if os.name == "nt" else shlex.quote(root)
+    return f"loop-install --target {quoted}"
+
+
 def format_update_notice_lines(summary: UpdateSummary | Mapping[str, Any] | None) -> list[str]:
     if summary is None:
         return []
@@ -430,13 +487,35 @@ def format_update_notice_lines(summary: UpdateSummary | Mapping[str, Any] | None
             f"提示：发现新版本 v{latest}（当前 v{current}），可运行 loop-install --changelog 查看更新，或 loop-install --upgrade --dry-run 预览升级。"
         )
     for drift in drifts:
-        if drift.get("status") == "drift":
-            root = str(drift.get("root") or "")
+        status = drift.get("status")
+        root = str(drift.get("root") or "")
+        if status == "drift":
             inst = str(drift.get("installed_version") or "")
             cli_v = str(drift.get("cli_version") or current)
             lines.append(
-                f"提示：技能目录 {root} 中的主技能版本（v{inst}）与当前命令行版本（v{cli_v}）不一致，可运行 loop-install --target {root} 同步技能。"
+                f"提示：技能目录 {root} 中的主技能版本（v{inst}）与当前命令行版本（v{cli_v}）不一致，可运行 {format_install_target_command(root)} 同步技能。"
             )
+        elif status == "legacy":
+            raw_entries = drift.get("legacy_entries")
+            entries_txt = (
+                "、".join(str(x) for x in raw_entries if isinstance(x, str) and x)
+                if isinstance(raw_entries, (list, tuple))
+                else ""
+            )
+            entries_hint = f"（检测到 {entries_txt}）" if entries_txt else ""
+            manual_reason = drift.get("manual_cleanup_reason")
+            if manual_reason == "symlink":
+                lines.append(
+                    f"提示：技能目录 {root} 中的主技能仍含旧版 v2 残留目录{entries_hint}，且目标主技能目录是符号链接，安装器不会自动覆盖或清理，请手动清理旧目录并更新指向内容。"
+                )
+            elif manual_reason == "git_checkout":
+                lines.append(
+                    f"提示：技能目录 {root} 中的主技能仍含旧版 v2 残留目录{entries_hint}，且目标主技能目录是 Git 检出，安装器不会自动覆盖或清理，请手动清理旧目录或更新该仓库。"
+                )
+            else:
+                lines.append(
+                    f"提示：技能目录 {root} 中的主技能仍含旧版 v2 残留目录{entries_hint}，可运行 {format_install_target_command(root)} 清理旧目录并同步技能。"
+                )
     return lines
 
 
