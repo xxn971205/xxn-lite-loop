@@ -21,8 +21,8 @@ from .skills_catalog import BUNDLED_MIT_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO
 from .update_check import (
     DEFAULT_RELEASE_REPO, LEGACY_V2_SUBDIRS as _LEGACY_V2_SUBDIRS, ReleaseEntry,
     bundled_asset_path, default_skill_roots, expand_user_path, fetch_github_releases,
-    filter_releases_range, load_bundled_changelog, parse_version, refresh_update_cache,
-    update_cache_path, write_update_cache,
+    filter_releases_range, format_install_target_command, load_bundled_changelog,
+    parse_version, refresh_update_cache, update_cache_path, write_update_cache,
 )
 
 __all__ = [
@@ -368,7 +368,7 @@ def _run_check_mode(
         next_steps.extend(("loop-install --changelog", "loop-install --upgrade --dry-run"))
     for d in summary.skill_drifts:
         if d.status in {"drift", "missing"}:
-            next_steps.append(f"loop-install --target {d.root}")
+            next_steps.append(format_install_target_command(d.root))
         elif d.status == "legacy":
             reason_label = manual_labels.get(d.manual_cleanup_reason or "")
             if reason_label:
@@ -376,7 +376,7 @@ def _run_check_mode(
                     f"手动清理 {Path(d.root) / MAIN_SKILL_NAME} 内的旧版 v2 目录（目标主技能目录是{reason_label}，安装器不会自动清理）"
                 )
             else:
-                next_steps.append(f"loop-install --target {d.root}")
+                next_steps.append(format_install_target_command(d.root))
     next_steps = list(dict.fromkeys(next_steps))
 
     if args.json:

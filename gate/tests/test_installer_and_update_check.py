@@ -1113,6 +1113,55 @@ class TestLoopVersionAndHelpUpdateSummary(unittest.TestCase):
             self.assertEqual(sorted(p.relative_to(loop_home).as_posix() for p in loop_home.rglob("*")), before_files)
             self.assertEqual(list(work.iterdir()), [])
 
+    def test_check_and_notice_quote_target_paths_with_spaces(self) -> None:
+        import shlex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spaced_root = root / "Application Support" / "my skills"
+            legacy_main = spaced_root / "xxn-lite-loop"
+            (legacy_main / "references").mkdir(parents=True)
+            (legacy_main / "SKILL.md").write_text("# xxn-lite-loop\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "HOME": str(root / "home"),
+                "USERPROFILE": str(root / "home"),
+                "XXN_LOOP_HOME": str(root / ".xxn-loop"),
+                "XXN_LOOP_NO_UPDATE_CHECK": "1",
+            }
+            expected_cmd = update_check.format_install_target_command(str(spaced_root))
+            self.assertNotEqual(expected_cmd, f"loop-install --target {spaced_root}")
+
+            rc_chk, out_chk, err_chk = _run_installer(
+                ["--check", "--no-cache", "--json", "--target", str(spaced_root)],
+                env=env,
+            )
+            self.assertEqual(rc_chk, 0, err_chk)
+            payload = json.loads(out_chk)
+            self.assertEqual(payload["update_summary"]["skill_drifts"][0]["status"], "legacy")
+            self.assertIn(expected_cmd, payload["next_steps"])
+
+            notices = update_check.format_update_notice_lines(payload["update_summary"])
+            self.assertTrue(any(expected_cmd in line for line in notices), notices)
+
+            if os.name == "nt":
+                self.assertEqual(expected_cmd, f'loop-install --target "{spaced_root}"')
+                cli_args = ["--target", str(spaced_root)]
+            else:
+                tokens = shlex.split(expected_cmd, posix=True)
+                self.assertEqual(tokens[0], "loop-install")
+                cli_args = tokens[1:]
+            rc_fix, out_fix, err_fix = _run_installer(cli_args, env=env)
+            self.assertEqual(rc_fix, 0, err_fix + out_fix)
+            self.assertFalse((legacy_main / "references").exists())
+
+            rc_after, out_after, err_after = _run_installer(
+                ["--check", "--no-cache", "--json", "--target", str(spaced_root)],
+                env=env,
+            )
+            self.assertEqual(rc_after, 0, err_after)
+            self.assertEqual(json.loads(out_after)["update_summary"]["skill_drifts"][0]["status"], "ok")
+
     def test_wheel_installed_loop_install_and_loop_version_work_without_repo(self) -> None:
         uv_bin = shutil.which("uv")
         if uv_bin is None:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -25,7 +27,7 @@ __all__ = [
     "LEGACY_V2_SUBDIRS", "UPDATE_CACHE_FILENAME", "UPDATE_CACHE_TTL_SECONDS", "ReleaseEntry",
     "SemVer", "SkillDrift", "UpdateSummary", "bundled_asset_path", "default_skill_roots",
     "detect_installed_skill_version", "expand_user_path", "fetch_github_releases",
-    "filter_releases_range", "format_update_notice_lines", "inspect_skill_drifts",
+    "filter_releases_range", "format_install_target_command", "format_update_notice_lines", "inspect_skill_drifts",
     "is_newer_version", "load_bundled_changelog", "parse_changelog_md", "parse_version",
     "read_update_summary", "refresh_update_cache", "update_cache_path", "write_update_cache",
 ]
@@ -461,6 +463,11 @@ def read_update_summary(
     )
 
 
+def format_install_target_command(root: str) -> str:
+    quoted = subprocess.list2cmdline([root]) if os.name == "nt" else shlex.quote(root)
+    return f"loop-install --target {quoted}"
+
+
 def format_update_notice_lines(summary: UpdateSummary | Mapping[str, Any] | None) -> list[str]:
     if summary is None:
         return []
@@ -486,7 +493,7 @@ def format_update_notice_lines(summary: UpdateSummary | Mapping[str, Any] | None
             inst = str(drift.get("installed_version") or "")
             cli_v = str(drift.get("cli_version") or current)
             lines.append(
-                f"提示：技能目录 {root} 中的主技能版本（v{inst}）与当前命令行版本（v{cli_v}）不一致，可运行 loop-install --target {root} 同步技能。"
+                f"提示：技能目录 {root} 中的主技能版本（v{inst}）与当前命令行版本（v{cli_v}）不一致，可运行 {format_install_target_command(root)} 同步技能。"
             )
         elif status == "legacy":
             raw_entries = drift.get("legacy_entries")
@@ -507,7 +514,7 @@ def format_update_notice_lines(summary: UpdateSummary | Mapping[str, Any] | None
                 )
             else:
                 lines.append(
-                    f"提示：技能目录 {root} 中的主技能仍含旧版 v2 残留目录{entries_hint}，可运行 loop-install --target {root} 清理旧目录并同步技能。"
+                    f"提示：技能目录 {root} 中的主技能仍含旧版 v2 残留目录{entries_hint}，可运行 {format_install_target_command(root)} 清理旧目录并同步技能。"
                 )
     return lines
 
