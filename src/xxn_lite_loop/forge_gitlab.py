@@ -314,8 +314,8 @@ def evaluate_gitlab_ci(
         return False, "CI 不过", f"{pr_id} 流水线作业未通过：{failed}"
     if any_pending_jobs:
         return False, CI_PENDING_REASON, f"{pr_id} 流水线 #{p_id} 仍有运行中作业：{any_pending_jobs}"
-    only_blocked_manual = bool(missing_or_blocked) and all(item.endswith("=manual") for item in missing_or_blocked)
-    if p_status in _PENDING_STATUSES and not only_blocked_manual:
+    has_blocked_manual = any(item.endswith("=manual") for item in missing_or_blocked)
+    if p_status in _PENDING_STATUSES and not has_blocked_manual:
         return False, CI_PENDING_REASON, f"{pr_id} 流水线 #{p_id} 仍在执行（status={p_status!r}）"
     if missing_or_blocked:
         return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需或存在阻塞性 CI 结果：{missing_or_blocked}"

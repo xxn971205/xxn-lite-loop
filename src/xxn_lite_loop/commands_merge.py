@@ -609,8 +609,6 @@ def cmd_merge(
                 )
             )
             return 0
-        if report.pending_duplicates:
-            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
         if getattr(forge, "self_hydrated_prs", False):
             pr_info = forge.get_pr(issue_ref, ua_key)
@@ -771,6 +769,9 @@ def cmd_merge(
                             return 3
                     fail_reason = ci_reason
                     fail_detail = effective_detail
+
+        if report.pending_duplicates:
+            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
         if fail_reason is not None:
             return _write_merge_failure_for(

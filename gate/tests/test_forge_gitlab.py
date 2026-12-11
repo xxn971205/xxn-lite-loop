@@ -1023,18 +1023,20 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
         self.assertFalse(ok1)
         self.assertEqual(r1, CI_PENDING_REASON)
 
-        # 2. All running jobs done, only blocking manual remains -> 缺必需的 CI 结果
+        # 2. All running jobs done, only blocking manual remains -> 缺必需的 CI 结果 (even with missing required_ci)
         for pipe in (p_ok, p_run, {"id": 22, "sha": sha, "status": "manual", "source": "push"}):
-            with self.subTest(pipe_status=pipe["status"]):
-                ok2, r2, _ = evaluate_gitlab_ci(
-                    pr_id="g/r!2", head_sha=sha, head_pipeline=pipe,
-                    jobs=[
-                        {"id": 1, "name": "unit", "status": "success"},
-                        {"id": 2, "name": "gate", "status": "manual", "allow_failure": False},
-                    ],
-                )
-                self.assertFalse(ok2)
-                self.assertEqual(r2, "缺必需的 CI 结果")
+            for req in ((), ("summary",)):
+                with self.subTest(pipe_status=pipe["status"], required_ci=req):
+                    ok2, r2, _ = evaluate_gitlab_ci(
+                        pr_id="g/r!2", head_sha=sha, head_pipeline=pipe,
+                        jobs=[
+                            {"id": 1, "name": "unit", "status": "success"},
+                            {"id": 2, "name": "gate", "status": "manual", "allow_failure": False},
+                        ],
+                        required_ci=req,
+                    )
+                    self.assertFalse(ok2)
+                    self.assertEqual(r2, "缺必需的 CI 结果")
 
         # 3. Success pipeline missing required job BUT having a failed non-allow-failure job -> CI 不过
         ok3, r3, _ = evaluate_gitlab_ci(

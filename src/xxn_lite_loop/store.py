@@ -950,6 +950,8 @@ class FakeForge:
         if "required_ci" in pr:
             req = pr.get("required_ci")
             if not isinstance(req, dict) or not req:
+                if _fake_pr_has_other_pending(pr):
+                    return False, CI_PENDING_REASON, f"{resolved_pr_id} 必需 CI 尚未上报，当前提交仍有其他检查运行中"
                 return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少必需的 CI 检查结果"
             failed: list[str] = []
             pending: list[str] = []

@@ -1288,6 +1288,72 @@ class TestPhase3SameSecondWitnessAndCiWait(unittest.TestCase):
         self.assertFalse(out4["merged"])
         self.assertEqual(out4["reason"], "缺必需的 CI 结果")
 
+        # 5) Empty required_ci={} with another check running -> CI 运行中 (rc=3, zero writes even with grace=0)
+        forge5 = FakeForge(self.root / ".fake-forge-emptyreq.json")
+        home5 = self.root / "loop-home-emptyreq"
+        (home5 / "roles" / "调度").mkdir(parents=True)
+        (home5 / "preferences.yaml").write_text("patrol:\n  ci_pending_grace_seconds: 0\n", encoding="utf-8")
+        self.store_path = self.root / ".fake-forge-emptyreq.json"
+        self.home = home5
+        self.sched_dir = home5 / "roles" / "调度"
+        ref5, _, _, act5 = _seed_merge_ready_issue(
+            forge5, home5, pr_kwargs={"required_ci": {}, "other_checks": {"fast-macos": "running"}}
+        )
+        comments_b5 = len(forge5.get_issue(ref5)["comments"])
+        wl_b5 = (home5 / "write-log.jsonl").read_text(encoding="utf-8")
+        rc5, out5, _ = self._run_merge(act5)
+        self.assertEqual(rc5, 3, out5)
+        self.assertEqual(out5["reason"], CI_PENDING_REASON)
+        forge5.reload()
+        self.assertEqual(len(forge5.get_issue(ref5)["comments"]), comments_b5)
+        self.assertEqual((home5 / "write-log.jsonl").read_text(encoding="utf-8"), wl_b5)
+
+        # 6) Pending duplicate delivery on platform + CI wait / grace wait -> rc=3 with ZERO write-log & platform delta
+        from xxn_lite_loop.reconcile import reconcile_issue
+        from xxn_lite_loop.write_log import comment_semantic_hash
+
+        for mode, pr_kw, now_ts in (
+            ("ci_running", {"required_ci": {"fast": "pending"}}, datetime(2026, 1, 1, 0, 10, 0, tzinfo=timezone.utc)),
+            ("grace_wait", {"required_ci": {"fast": None}}, datetime(2026, 1, 1, 0, 6, 0, tzinfo=timezone.utc)),
+        ):
+            with self.subTest(dup_wait_mode=mode):
+                fd = FakeForge(self.root / f".fake-forge-dup-{mode}.json")
+                hd = self.root / f"home-dup-{mode}"
+                (hd / "roles" / "调度").mkdir(parents=True)
+                self.store_path = self.root / f".fake-forge-dup-{mode}.json"
+                self.home = hd
+                self.sched_dir = hd / "roles" / "调度"
+                refd, _, _, actd = _seed_merge_ready_issue(fd, hd, pr_kwargs=pr_kw)
+                # Enrich the review write-log entry with semantic_hash + pre_write_max_comment_id + brief_key,
+                # then append a provable duplicate delivery comment for review:3.1#1-r1
+                raw_comments = fd.data["repos"]["o/r"]["issues"]["1"]["comments"]
+                wl_path = hd / "write-log.jsonl"
+                wl_lines = [json.loads(ln) for ln in wl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                review_entry = next(e for e in wl_lines if e.get("kind") == "review")
+                review_cid = int(review_entry["comment_id"])
+                primary_c = next(c for c in raw_comments if int(c["id"]) == review_cid)
+                review_entry["semantic_hash"] = comment_semantic_hash(primary_c)
+                review_entry["pre_write_max_comment_id"] = review_cid - 1
+                review_entry["brief_key"] = f"{refd}:brief:3.1#1"
+                wl_path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in wl_lines) + "\n", encoding="utf-8")
+                dup_src = dict(primary_c)
+                dup_src["id"] = max(int(c["id"]) for c in raw_comments) + 1
+                raw_comments.append(dup_src)
+                fd.save()
+                # Confirm reconcile_issue actually sees pending_duplicates before running merge
+                rec_rep = reconcile_issue(fd.get_issue(refd), "alice", write_log=JsonlWriteLogStore(wl_path), forge=fd)
+                self.assertTrue(rec_rep.ok)
+                self.assertTrue(rec_rep.pending_duplicates)
+                wl_before_d = wl_path.read_text(encoding="utf-8")
+                comments_before_d = len(fd.get_issue(refd)["comments"])
+                with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=now_ts):
+                    rcd, outd, _ = self._run_merge(actd)
+                self.assertEqual(rcd, 3, outd)
+                self.assertEqual(outd["status"], "等待CI")
+                fd.reload()
+                self.assertEqual(len(fd.get_issue(refd)["comments"]), comments_before_d)
+                self.assertEqual(wl_path.read_text(encoding="utf-8"), wl_before_d)
+
 
 if __name__ == "__main__":
     unittest.main()
