@@ -382,10 +382,17 @@ with issue_lock("o/r#88"):
                         pass
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 1.0, f"expected prompt timeout, waited {elapsed:.3f}s")
-        finally:
+            t_release = time.monotonic()
             release_flag.write_text("release", encoding="utf-8")
-            proc.wait(timeout=10.0)
+            proc.wait(timeout=5.0)
+            release_elapsed = time.monotonic() - t_release
+            self.assertLess(release_elapsed, 1.5, f"child did not release lock promptly after signal ({release_elapsed:.3f}s)")
             self.assertEqual(proc.returncode, 0)
+        finally:
+            if not release_flag.exists():
+                release_flag.write_text("release", encoding="utf-8")
+            if proc.poll() is None:
+                proc.wait(timeout=10.0)
 
     def test_windows_msvcrt_lock_retry_and_unlock_contract(self) -> None:
         calls: list[tuple[int, int, int]] = []

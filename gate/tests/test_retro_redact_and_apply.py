@@ -425,7 +425,7 @@ class TestRetroRedactSecurity(unittest.TestCase):
                 self.assertEqual([(v["rule"], v["line"]) for v in check.violations], [("vocab_domain", 1)])
             timings.append(min(samples))
         small, large = timings
-        self.assertLess(large, 20 * small + 0.10, f"URL log scan regressed ({small:.3f}s -> {large:.3f}s)")
+        self.assertLess(large, 14 * small + 0.04, f"URL log scan regressed ({small:.3f}s -> {large:.3f}s)")
 
         # Quadratic ReDoS guards on 200k-char dot, hyphen, and percent-encoded inputs
         for label, payload in (
