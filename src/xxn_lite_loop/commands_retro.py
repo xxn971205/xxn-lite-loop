@@ -339,6 +339,8 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
     if raw_issues:
         rt = runtime_builder(args)
         forge, config, write_log = rt.forge, rt.config, rt.write_log
+        if raw_out is not None:
+            out_target = validate_redact_out_path(raw_out, config=config)
         extra_hosts = forge_private_hosts(forge)
         owner = str(config["owner"])
         folded_by_ref: dict[str, Any] = {}

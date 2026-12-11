@@ -406,6 +406,7 @@ def cmd_follow_send(
     can_send, deny_reason = _check_follow_writer_permission(
         canonical_ref=canonical_ref,
         folded=folded,
+        config=config,
         action_label="loop follow send",
         claim_id=getattr(args, "claim", None),
         write_log=write_log,

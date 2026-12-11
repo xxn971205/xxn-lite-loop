@@ -189,10 +189,8 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
                 "unclaimed_linked_worktree",
             )
             env_out_sr = {**os.environ, "XXN_LOOP_HOME": str(self.home), "XXN_LOOP_SESSION_ROOT": str(non_git)}
-            self.assertEqual(
-                resolve_session_context(cwd=str(main_a), env=env_out_sr, config=explicit_cfg).kind,
-                "unclaimed_outside",
-            )
+            with self.assertRaises(ValueError):
+                resolve_session_context(cwd=str(main_a), env=env_out_sr, config=explicit_cfg)
 
         # CLI refusal in unregistered external repo & non-Git dir
         intake_md = self.root / "intake-ext.md"
@@ -471,23 +469,124 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
             )
         self.assertIn("plan_sha256", str(ctx_sha.exception))
 
-        # 4) Valid `plan_sha256` approval after `复盘` claim delivered -> SUCCEEDS!
+        # 4) External `XXN_LOOP_SESSION_ROOT` MUST be rejected even when cwd is `registered_main_checkout` or `roles/搭档`
+        #    and even for a personal-item approval with valid `plan_sha256` and no active `复盘` claim!
+        personal_plan = {
+            **plan,
+            "plan_id": "retro-20261212-personal",
+            "items": [
+                {
+                    "id": "R-P1",
+                    "destination": "个人",
+                    "delivery_mode": "file",
+                    "target": {"file": "hints.md"},
+                    "proposal": "记录个人提示",
+                    "metric_evidence": ["人工等待 1 次"],
+                    "root_cause_category": "流程摩擦",
+                    "fix_layer": "个人",
+                    "content": "# 个人提示\n- 保持简洁\n",
+                }
+            ],
+        }
+        p_sha = compute_plan_sha256(personal_plan)
+        p_approval = {
+            "v": 1,
+            "plan_id": personal_plan["plan_id"],
+            "plan_sha256": p_sha,
+            "items": [{"id": "R-P1", "approved": True}],
+        }
+        ext_outside = self.root / "ext-unregistered"
+        ext_outside.mkdir(exist_ok=True)
+        partner_dir = self.home / "roles" / "搭档"
+        env_ext_sr = {**env, "XXN_LOOP_SESSION_ROOT": str(ext_outside)}
+        for bad_cwd in (main_a, partner_dir):
+            with self.assertRaises(ValidationError):
+                apply_retro_plan(
+                    personal_plan,
+                    p_approval,
+                    forge=self.forge,
+                    config=cfg_explicit,
+                    write_log=wl,
+                    cwd=str(bad_cwd),
+                    env=env_ext_sr,
+                    dry_run=False,
+                )
+        self.assertFalse((self.home / "hints.md").exists())
+
+        # 5) Valid `plan_sha256` approval after `复盘` claim delivered -> SUCCEEDS!
         res = apply_retro_plan(
             plan, approval, forge=self.forge, config=cfg_explicit, write_log=wl, cwd=str(main_a), env=env, dry_run=False
         )
         self.assertEqual(res["plan_sha256"], sha)
         self.assertEqual(len(res["results"]), 1)
 
+    def test_follow_cursor_save_boundary_for_external_session_and_unregistered_repo(self) -> None:
+        """PR-1.1c regression: `loop follow cursor --save-poll-cursor` blocks external session root & unregistered repos."""
+        main_a = _init_main_checkout(self.root / "follow-main-a", origin_url="https://github.com/team/api.git")
+        unreg_repo = _init_main_checkout(self.root / "follow-unreg", origin_url="https://github.com/other/unreg.git")
+        ext_outside = self.root / "follow-ext-outside"
+        ext_outside.mkdir(exist_ok=True)
+        partner_dir = self.home / "roles" / "搭档"
+
+        intake_md = self.root / "follow-intake.md"
+        intake_md.write_text("---\nsource: 用户\nrepos:\n  - team/api\n---\n跟进测试\n", encoding="utf-8")
+        rc_new, out_new, err_new = self._run_cli(
+            ["new", "--repo", self.repo_a, "--title", "Follow Cursor Boundary", "--file", str(intake_md)],
+            cwd=main_a,
+        )
+        self.assertEqual(rc_new, 0, err_new)
+        ref = json.loads(out_new)["issue"]
+        poll_cache = self.home / "state" / "follow-poll-cache.json"
+
+        cmd = [
+            "follow",
+            "cursor",
+            "--issue",
+            ref,
+            "--group",
+            "G",
+            "--expected-cursor",
+            "",
+            "--save-poll-cursor",
+            "test-msg-1",
+            "--json",
+        ]
+
+        # 1) External XXN_LOOP_SESSION_ROOT + cwd in registered_main_checkout or roles/搭档 -> REJECTED (0 writes)
+        for bad_cwd in (main_a, partner_dir):
+            rc_sr, _, err_sr = self._run_cli(cmd, cwd=bad_cwd, extra_env={"XXN_LOOP_SESSION_ROOT": str(ext_outside)})
+            self.assertEqual(rc_sr, 1, f"external session root cd into {bad_cwd} must be blocked: {err_sr}")
+        self.assertFalse(poll_cache.exists())
+
+        # 2) Directly in unregistered external repo (explicit config) -> REJECTED (0 writes)
+        rc_unreg, _, err_unreg = self._run_cli(cmd, cwd=unreg_repo)
+        self.assertEqual(rc_unreg, 1, f"unregistered external repo must be blocked: {err_unreg}")
+        self.assertFalse(poll_cache.exists())
+
+        # 3) Directly in registered_main_checkout (no external session root) -> SUCCEEDS
+        rc_ok, out_ok, err_ok = self._run_cli(cmd, cwd=main_a)
+        self.assertEqual(rc_ok, 0, f"registered_main_checkout follow cursor save must succeed: {err_ok}")
+        self.assertIn("test-msg-1", out_ok)
+        self.assertTrue(poll_cache.exists())
+
     def test_gitlab_multi_subgroup_and_port_offline_registered_vs_unregistered(self) -> None:
-        """Ruling #7623626194: Offline GitLab multi-subgroup/port matching for registered_main_checkout & external refusal."""
+        """Ruling #7623626194: Offline GitLab multi-subgroup/port matching (HTTPS & SSH ports) & external refusal."""
         gl_slug = "corp/sub/group/api"
         gl_https_repo = _init_main_checkout(
             self.root / "gl-https",
             origin_url="https://gitlab.internal.example:8443/corp/sub/group/api.git",
         )
-        gl_ssh_repo = _init_main_checkout(
-            self.root / "gl-ssh",
+        gl_ssh_scp_repo = _init_main_checkout(
+            self.root / "gl-ssh-scp",
+            origin_url="git@gitlab.internal.example:corp/sub/group/api.git",
+        )
+        gl_ssh_2222_repo = _init_main_checkout(
+            self.root / "gl-ssh-2222",
             origin_url="ssh://git@gitlab.internal.example:2222/corp/sub/group/api.git",
+        )
+        gl_ssh_2223_repo = _init_main_checkout(
+            self.root / "gl-ssh-2223",
+            origin_url="ssh://git@gitlab.internal.example:2223/corp/sub/group/api.git",
         )
         gl_wrong_port = _init_main_checkout(
             self.root / "gl-wrong-port",
@@ -514,6 +613,19 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
                 }
             },
         }
+        gl_cfg_ssh_2222 = {
+            "owner": OWNER,
+            "repos": [gl_slug],
+            "_repos_source": "explicit",
+            "repos_config": {
+                gl_slug: {
+                    "forge": "gitlab",
+                    "host": "gitlab.internal.example:8443",
+                    "ssh_port": 2222,
+                    "scheme": "https",
+                }
+            },
+        }
         gl_cfg_inferred = {**gl_cfg, "_repos_source": "inferred_cwd"}
 
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=False):
@@ -522,9 +634,21 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
             self.assertEqual(c_https.part_repo, gl_slug)
             self.assertFalse(c_https.user_authorized)
 
-            c_ssh = classify_path_context(str(gl_ssh_repo), config=gl_cfg)
-            self.assertEqual(c_ssh.kind, "registered_main_checkout")
-            self.assertEqual(c_ssh.part_repo, gl_slug)
+            # Standard SCP SSH (port 22) matches when no custom ssh_port is configured.
+            c_scp = classify_path_context(str(gl_ssh_scp_repo), config=gl_cfg)
+            self.assertEqual(c_scp.kind, "registered_main_checkout")
+            self.assertEqual(c_scp.part_repo, gl_slug)
+
+            # Unconfigured custom SSH ports (:2222 / :2223) fail closed when only HTTPS :8443 is configured.
+            self.assertEqual(classify_path_context(str(gl_ssh_2222_repo), config=gl_cfg).kind, "unclaimed_outside")
+            self.assertEqual(classify_path_context(str(gl_ssh_2223_repo), config=gl_cfg).kind, "unclaimed_outside")
+
+            # Explicit ssh_port=2222 matches ONLY :2222 and rejects :2223 and default port 22!
+            c_ssh_ok = classify_path_context(str(gl_ssh_2222_repo), config=gl_cfg_ssh_2222)
+            self.assertEqual(c_ssh_ok.kind, "registered_main_checkout")
+            self.assertEqual(c_ssh_ok.part_repo, gl_slug)
+            self.assertEqual(classify_path_context(str(gl_ssh_2223_repo), config=gl_cfg_ssh_2222).kind, "unclaimed_outside")
+            self.assertEqual(classify_path_context(str(gl_ssh_scp_repo), config=gl_cfg_ssh_2222).kind, "unclaimed_outside")
 
             # Wrong HTTP port, wrong host, unregistered slug, and inferred config MUST all stay unclaimed_outside!
             self.assertEqual(classify_path_context(str(gl_wrong_port), config=gl_cfg).kind, "unclaimed_outside")
@@ -539,7 +663,7 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
                 {
                     "owner": OWNER,
                     "repos": [gl_slug],
-                    "repos_config": {gl_slug: {"forge": "gitlab", "host": "gitlab.internal.example:8443"}},
+                    "repos_config": {gl_slug: {"forge": "gitlab", "host": "gitlab.internal.example:8443", "ssh_port": 2222}},
                 },
                 ensure_ascii=False,
             ),
@@ -548,15 +672,16 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
         gl_intake = self.root / "gl_intake.md"
         gl_intake.write_text(f"---\nsource: 用户\nrepos:\n  - {gl_slug}\n---\nGitLab 离线主检出\n", encoding="utf-8")
 
-        rc_ok, out_ok, err_ok = self._run_cli(
-            ["new", "--repo", gl_slug, "--title", "GitLab Registered", "--file", str(gl_intake)],
-            cwd=gl_https_repo,
-            config_path=gl_cfg_path,
-        )
-        self.assertEqual(rc_ok, 0, f"GitLab registered_main_checkout `loop new` failed: {err_ok}")
-        self.assertTrue(json.loads(out_ok)["issue"].startswith(f"{gl_slug}#"))
+        for ok_gl_dir in (gl_https_repo, gl_ssh_2222_repo):
+            rc_ok, out_ok, err_ok = self._run_cli(
+                ["new", "--repo", gl_slug, "--title", "GitLab Registered", "--file", str(gl_intake)],
+                cwd=ok_gl_dir,
+                config_path=gl_cfg_path,
+            )
+            self.assertEqual(rc_ok, 0, f"GitLab registered_main_checkout {ok_gl_dir} `loop new` failed: {err_ok}")
+            self.assertTrue(json.loads(out_ok)["issue"].startswith(f"{gl_slug}#"))
 
-        for bad_gl_dir in (gl_wrong_port, gl_wrong_host, gl_unreg_slug):
+        for bad_gl_dir in (gl_wrong_port, gl_wrong_host, gl_unreg_slug, gl_ssh_2223_repo):
             rc_no, _, _ = self._run_cli(
                 ["new", "--repo", gl_slug, "--title", "GitLab Unregistered", "--file", str(gl_intake)],
                 cwd=bad_gl_dir,

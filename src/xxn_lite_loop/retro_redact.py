@@ -821,10 +821,10 @@ def validate_out_dir_path(
 
 
 def _resolve_caller_role_and_root(
-    *, cwd: str | None = None, env: Mapping[str, str] | None = None
+    *, cwd: str | None = None, env: Mapping[str, str] | None = None, config: Mapping[str, Any] | None = None
 ) -> tuple[str, Path | None]:
     """Resolve caller role (`复盘`, `搭档`, `outside_loop_home`, or other) with double-layer session root check."""
-    return resolve_retro_redact_session(cwd=cwd, env=env, error_cls=ValidationError)
+    return resolve_retro_redact_session(cwd=cwd, env=env, config=config, error_cls=ValidationError)
 
 
 def _has_git_or_hidden_component(rel_parts: Sequence[str], *, check_all_hidden: bool = False) -> bool:
@@ -843,9 +843,10 @@ def validate_redact_out_path(
     *,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> Path:
     """Whitelist-based validation for `loop retro redact --out` draft path (fail-closed against symlink/.git/case-alias/loop_home writes)."""
-    caller_role, session_root_real = _resolve_caller_role_and_root(cwd=cwd, env=env)
+    caller_role, session_root_real = _resolve_caller_role_and_root(cwd=cwd, env=env, config=config)
     if caller_role not in {"复盘", "搭档", "outside_loop_home"}:
         raise ValidationError(f"受管角色 {caller_role!r} 禁止执行 loop retro redact --out")
 

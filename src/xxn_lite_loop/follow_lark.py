@@ -566,6 +566,7 @@ def cmd_follow_poll(
         can_write, deny_reason = _check_follow_writer_permission(
             canonical_ref=canonical_ref,
             folded=folded,
+            config=config,
             action_label="loop follow poll --save-empty-cursor",
             claim_id=claim_arg,
             write_log=write_log,

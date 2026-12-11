@@ -29,7 +29,7 @@ from .paths import (
     is_cwd_within_brief_workdir,
     is_windows_style_path,
 )
-from .session_context import format_worktree_refusal, resolve_follow_session
+from .session_context import _find_non_worktree_git_root, format_worktree_refusal, resolve_follow_session
 from .yaml_frontmatter import parse_yaml_document
 
 __all__ = [
@@ -139,6 +139,7 @@ def _check_follow_writer_permission(
     canonical_ref: str,
     folded: Any | None,
     cwd: str | None = None,
+    config: Mapping[str, Any] | None = None,
     action_label: str = "loop follow send",
     claim_id: str | None = None,
     write_log: Any | None = None,
@@ -146,13 +147,15 @@ def _check_follow_writer_permission(
 ) -> tuple[bool, str]:
     eff_cwd = os.getcwd() if cwd is None else cwd
     try:
-        sess_ctx, eff_claim_id = resolve_unit_caller_context(eff_cwd, claim_arg=claim_id, action_label=action_label)
+        sess_ctx, eff_claim_id = resolve_unit_caller_context(
+            eff_cwd, claim_arg=claim_id, config=config, action_label=action_label
+        )
     except ValidationError as exc:
         err = str(exc)
         return False, err if action_label in err else f"{err}，禁止执行 {action_label}"
 
     using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
-        sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
+        sess_ctx.kind in {"unclaimed_outside", "registered_main_checkout"} and eff_claim_id is not None
     )
     if using_claim_ctx:
         assert eff_claim_id is not None
@@ -180,7 +183,19 @@ def _check_follow_writer_permission(
             return False, f"{claim_rec.get('by')!r} 认领禁止执行 {action_label}（仅跟进或搭档允许，I5）"
         return True, ""
 
+    if sess_ctx.kind == "registered_main_checkout":
+        return True, ""
+
     if sess_ctx.kind == "unclaimed_outside":
+        if (
+            isinstance(config, Mapping)
+            and config.get("_repos_source") == "explicit"
+            and _find_non_worktree_git_root(eff_cwd) is not None
+        ):
+            return (
+                False,
+                f"当前目录 {eff_cwd!r} 位于未登记外部 Git 仓库（非已登记主检出），且未提供有效跟进 --claim，禁止执行 {action_label}（I5）",
+            )
         return True, ""
 
     ctx = sess_ctx.workdir_ctx

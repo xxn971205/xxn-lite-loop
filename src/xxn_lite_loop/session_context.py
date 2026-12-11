@@ -151,7 +151,39 @@ def _normalize_http_host(raw_host: str, *, scheme: str = "https") -> str:
     return text
 
 
-def _origin_host_matches(raw_url: str, parsed_host: str, parsed_scheme: str, expected_host: str | None) -> bool:
+def _split_host_port(host_text: str, *, default_port: int) -> tuple[str, int] | None:
+    text = host_text.strip().lower()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0]
+    if not text:
+        return None
+    if ":" in text and not text.endswith("]"):
+        h, p = text.rsplit(":", 1)
+        if not p.isdigit():
+            return None
+        return h, int(p)
+    return text, default_port
+
+
+def _parse_optional_port(raw_port: Any) -> int | None:
+    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and raw_port > 0:
+        return raw_port
+    if isinstance(raw_port, str) and raw_port.strip().isdigit():
+        val = int(raw_port.strip())
+        return val if val > 0 else None
+    return None
+
+
+def _origin_host_matches(
+    raw_url: str,
+    parsed_host: str,
+    parsed_scheme: str,
+    expected_host: str | None,
+    *,
+    expected_ssh_host: str | None = None,
+    expected_ssh_port: int | None = None,
+) -> bool:
     if not expected_host or not expected_host.strip():
         return True
     exp = _normalize_http_host(expected_host, scheme=parsed_scheme)
@@ -160,7 +192,24 @@ def _origin_host_matches(raw_url: str, parsed_host: str, parsed_scheme: str, exp
     url_low = raw_url.strip().lower()
     is_ssh = url_low.startswith("ssh://") or "://" not in url_low
     if is_ssh:
-        return parsed_host.strip().lower().split(":", 1)[0] == exp.split(":", 1)[0]
+        origin_hp = _split_host_port(parsed_host, default_port=22)
+        if origin_hp is None:
+            return False
+        origin_hostname, origin_port = origin_hp
+        exp_hostname = exp.split(":", 1)[0]
+        exp_http_port = int(exp.split(":", 1)[1]) if ":" in exp and exp.split(":", 1)[1].isdigit() else None
+        if expected_ssh_host and expected_ssh_host.strip():
+            ssh_hp = _split_host_port(expected_ssh_host, default_port=expected_ssh_port or 22)
+            if ssh_hp is None:
+                return False
+            return origin_hostname == ssh_hp[0] and origin_port == ssh_hp[1]
+        if expected_ssh_port is not None:
+            return origin_hostname == exp_hostname and origin_port == expected_ssh_port
+        if origin_hostname != exp_hostname:
+            return False
+        # Without explicit ssh_host/ssh_port, allow standard SSH port 22 (SCP or ssh://...:22)
+        # or an explicit port matching expected_host; fail-closed on unconfigured custom SSH ports.
+        return origin_port == 22 or (exp_http_port is not None and origin_port == exp_http_port)
     return _normalize_http_host(parsed_host, scheme=parsed_scheme) == exp
 
 
@@ -221,6 +270,8 @@ def detect_registered_main_checkout(
         return None
 
     expected_host: str | None = None
+    expected_ssh_host: str | None = None
+    expected_ssh_port: int | None = None
     if isinstance(repos_cfg, Mapping):
         rc_entry = repos_cfg.get(matched_slug)
         if not isinstance(rc_entry, Mapping):
@@ -228,12 +279,27 @@ def detect_registered_main_checkout(
                 (v for k, v in repos_cfg.items() if isinstance(k, str) and k.strip().lower() == matched_slug.lower() and isinstance(v, Mapping)),
                 None,
             )
-        if isinstance(rc_entry, Mapping) and isinstance(rc_entry.get("host"), str) and rc_entry["host"].strip():
-            expected_host = rc_entry["host"].strip()
+        if isinstance(rc_entry, Mapping):
+            if isinstance(rc_entry.get("host"), str) and rc_entry["host"].strip():
+                expected_host = rc_entry["host"].strip()
+            if isinstance(rc_entry.get("ssh_host"), str) and rc_entry["ssh_host"].strip():
+                expected_ssh_host = rc_entry["ssh_host"].strip()
+            expected_ssh_port = _parse_optional_port(rc_entry.get("ssh_port"))
     if expected_host is None and isinstance(config.get("host"), str) and config["host"].strip():
         expected_host = config["host"].strip()
+    if expected_ssh_host is None and isinstance(config.get("ssh_host"), str) and config["ssh_host"].strip():
+        expected_ssh_host = config["ssh_host"].strip()
+    if expected_ssh_port is None:
+        expected_ssh_port = _parse_optional_port(config.get("ssh_port"))
 
-    if not _origin_host_matches(raw_origin, parsed.host, parsed.scheme, expected_host):
+    if not _origin_host_matches(
+        raw_origin,
+        parsed.host,
+        parsed.scheme,
+        expected_host,
+        expected_ssh_host=expected_ssh_host,
+        expected_ssh_port=expected_ssh_port,
+    ):
         return None
     return matched_slug, str(repo_root)
 
@@ -432,7 +498,7 @@ def resolve_session_context(
                 return cwd_ctx
             if require_session_root_in_loop:
                 raise ValueError(f"XXN_LOOP_SESSION_ROOT={raw_sr!r} 不在合法 Loop 角色或单元目录下，拒绝写入（I5）")
-            if require_cwd_in_session_root and cwd_ctx.kind in {
+            if cwd_ctx.kind in {
                 "legacy_role",
                 "legacy_unit",
                 "in_loop_home_invalid_role",
@@ -441,8 +507,6 @@ def resolve_session_context(
                 raise ValueError(
                     f"XXN_LOOP_SESSION_ROOT={raw_sr!r} 不在合法 Loop 角色目录或已登记主检出目录下，禁止切入 {eff_cwd!r} 写入（I5）"
                 )
-            if cwd_ctx.kind == "registered_main_checkout":
-                return SessionContext(**{**sr_ctx.__dict__, "session_root_path": raw_sr})
             return cwd_ctx
 
         active_loop_home()
