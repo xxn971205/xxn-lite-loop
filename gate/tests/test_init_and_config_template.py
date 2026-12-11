@@ -133,6 +133,31 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
 
 
 class TestLoopInitWizard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._stub_bin_tmp = tempfile.TemporaryDirectory(prefix="loop-init-gh-stub-")
+        stub_dir = Path(cls._stub_bin_tmp.name)
+        if os.name == "nt":
+            (stub_dir / "gh.cmd").write_text("@echo off\r\necho gh version 2.0.0\r\nexit /b 0\r\n", encoding="utf-8")
+        else:
+            gh = stub_dir / "gh"
+            gh.write_text("#!/bin/sh\necho 'gh version 2.0.0'\nexit 0\n", encoding="utf-8")
+            gh.chmod(0o755)
+        cls._orig_path = os.environ.get("PATH")
+        os.environ["PATH"] = f"{stub_dir}{os.pathsep}{cls._orig_path or ''}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            if cls._orig_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = cls._orig_path
+        finally:
+            cls._stub_bin_tmp.cleanup()
+            super().tearDownClass()
+
     def test_parse_git_remote_urls(self) -> None:
         self.assertEqual(
             parse_git_remote_url("https://github.com/xxn971205/xxn-lite-loop.git"),

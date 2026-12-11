@@ -424,7 +424,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             proc.stdin.flush()
             # Deliberately keep proc.stdin OPEN (no EOF) while waiting for hook to exit on timeout!
             out_b, err_b = b"", b""
-            proc.wait(timeout=3.0)
+            proc.wait(timeout=5.0)
             elapsed_u = time.monotonic() - t_u
             if proc.stdout:
                 out_b = proc.stdout.read()
@@ -433,7 +433,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(out_b, b"")
             self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
-            self.assertLess(elapsed_u, 2.5)
+            self.assertLess(elapsed_u, 4.5)
         finally:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream:

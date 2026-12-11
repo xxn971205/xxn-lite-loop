@@ -253,16 +253,28 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 )
                 self.assertEqual(r_dang.returncode, 2)
 
-        # 5. Performance: outside thin-shell fallback dry-run < 50ms (measured after 1 warmup)
+        # 5. Performance & zero-Python proof: outside thin-shell fallback never invokes python and stays fast
         sh_exe = self.shells[0][1]
-        run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["outside"], env=miss_env, stdin_bytes=ec_in)
+        spy_dir = self.root / "spy-python-bin"
+        spy_dir.mkdir(exist_ok=True)
+        spy_marker = self.root / "outside-python-invoked.marker"
+        for py_name in ("python", "python3"):
+            spy_py = spy_dir / py_name
+            spy_py.write_text(f"#!/bin/sh\necho invoked > '{spy_marker}'\nexit 99\n", encoding="utf-8")
+            spy_py.chmod(0o755)
+        spy_env = {**miss_env, "PATH": f"{spy_dir}{os.pathsep}{miss_env.get('PATH', '')}"}
+        run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["outside"], env=spy_env, stdin_bytes=ec_in)
+        self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback must not invoke python")
         runs = 5
-        t0 = time.perf_counter()
+        samples: list[float] = []
         for _ in range(runs):
-            r_perf = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["outside"], env=miss_env, stdin_bytes=ec_in)
+            t0 = time.perf_counter()
+            r_perf = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["outside"], env=spy_env, stdin_bytes=ec_in)
+            samples.append((time.perf_counter() - t0) * 1000.0)
             self.assertEqual(r_perf.returncode, 0)
-        avg_ms = ((time.perf_counter() - t0) / runs) * 1000.0
-        self.assertLess(avg_ms, 50.0, f"Outside thin-shell dry-run averaged {avg_ms:.1f}ms (budget < 50ms)")
+        self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback invoked python")
+        median_ms = sorted(samples)[len(samples) // 2]
+        self.assertLess(median_ms, 50.0, f"Outside thin-shell dry-run median {median_ms:.1f}ms (budget < 50ms)")
 
 
 if __name__ == "__main__":
