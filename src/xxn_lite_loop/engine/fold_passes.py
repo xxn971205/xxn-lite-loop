@@ -10,6 +10,8 @@ from ..schema import (
     check_record_role_authorization,
     expected_done_when_ids,
     is_fix_batch_unit,
+    validate_record_core_schema,
+    validate_unit_brief_refs,
 )
 from .policies import (
     _attempt_done_order,
@@ -33,12 +35,28 @@ def _prevalidate_pass2_record(
     cid = comment.get("id", -1)
     url = comment.get("url", "")
 
+    schema_err = validate_record_core_schema(parsed)
+    if schema_err:
+        return CorruptedRecord(
+            comment_id=cid,
+            url=url,
+            error=f"记录结构校验失败：{schema_err}",
+        )
+
     role_err = check_record_role_authorization(parsed, folded.by_key)
     if role_err:
         return CorruptedRecord(
             comment_id=cid,
             url=url,
             error=f"权限校验失败（I5）：{role_err}",
+        )
+
+    brief_ref_err = validate_unit_brief_refs(parsed, folded.ref, folded.by_key)
+    if brief_ref_err:
+        return CorruptedRecord(
+            comment_id=cid,
+            url=url,
+            error=f"简报引用校验失败（I5/I6）：{brief_ref_err}",
         )
 
     target_bkey = _unit_record_target_brief(parsed)

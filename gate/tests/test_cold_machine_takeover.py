@@ -904,6 +904,70 @@ class TestColdMachineTakeover(unittest.TestCase):
             self.h.store_path, self.h.cold_home, OWNER, ref3, nx3, step="only-unclosed-loop-block"
         )
 
+    def test_cross_issue_brief_ref_and_malformed_run_state_rejected_without_crashing_queries(self) -> None:
+        # Case A: In-flight review carrying both own brief ref and a cross-issue `:brief:` ref MUST be rejected
+        iss_a = self.h.forge.create_issue(REPO, "CrossIssueBriefRef", "body", OWNER, ["loop"])
+        ref_a = iss_a["ref"]
+        self.h.seed_comment(ref_a, _intake_rec(), home=self.h.old_home)
+        wd_a = self.h.unit_dir(self.h.cold_home, int(iss_a["number"]), "3.1", 1)
+        self.h.seed_comment(ref_a, _brief_rec("3.1", 1, str(wd_a)), home=self.h.old_home)
+        cross_rev = {
+            "v": 1, "kind": "review", "key": "review:3.1#1-r1", "by": "阶段",
+            "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1", "other/repo#99:brief:3.1#1"],
+            "round": 1, "pass": True, "blocking": 0, "at": TS,
+        }
+        bad_rev = self.h.seed_comment(ref_a, cross_rev, body="cross-ref review", home=self.h.old_home)
+        wl_path = self.h.cold_home / "write-log.jsonl"
+        rc_a, _, err_a, delta_a = self.h.run_cli(["sync", "--adopt-log", "--issue", ref_a], home=self.h.cold_home)
+        self.assertEqual(rc_a, 1)
+        self.assertEqual(delta_a, [])
+        self.assertFalse(wl_path.exists())
+        self.assertIn(str(bad_rev["id"]), err_a)
+        self.assertIn("跨需求", err_a)
+        old_entries = JsonlWriteLogStore(path=self.h.old_home / "write-log.jsonl").load_all_entries()
+        self.assertNotIn(
+            bad_rev["id"],
+            derive_write_log_inflight(self.h.forge.get_issue(ref_a), OWNER, old_entries).partial_cids,
+        )
+
+        # Case B: Cold issue with `run` missing required `state` MUST NOT crash next/status (own or sibling hot issue),
+        # MUST emit takeover waiting on cold machine, and MUST be rejected by `--adopt-log`
+        iss_b, _, _ = self._create_running_issue("MalformedRunState")
+        run_c = next(
+            c for c in self.h.forge.get_issue(iss_b)["comments"]
+            if '"kind":"run"' in str(c.get("body", ""))
+        )
+        self.h.forge.update_comment(iss_b, run_c["id"], str(run_c["body"]).replace(',"state":"on"', ""))
+
+        hot = self.h.forge.create_issue(REPO, "SiblingHotIssue", "body", OWNER, ["loop"])
+        ref_hot = hot["ref"]
+        self.h.seed_comment(ref_hot, _intake_rec(), home=self.h.cold_home)
+
+        rc_nb, out_nb, err_nb, _ = self.h.run_cli(["next", "--issue", iss_b], home=self.h.cold_home)
+        self.assertEqual(rc_nb, 0, err_nb)
+        nb = json.loads(out_nb)
+        self.assertEqual(nb["actions"], [])
+        self.assertEqual(len(nb["waiting"]), 1)
+        self.assertEqual(nb["waiting"][0]["on"], "搭档")
+        self.assertIn("待接管", nb["waiting"][0]["why"])
+        self.assertIn("坏记录", nb["waiting"][0]["why"])
+        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, iss_b, nb, step="bad-run-cold-next")
+
+        rc_hot_n, out_hot_n, err_hot_n, _ = self.h.run_cli(["next", "--issue", ref_hot], home=self.h.cold_home)
+        self.assertEqual(rc_hot_n, 0, err_hot_n)
+        self.assertIsInstance(json.loads(out_hot_n)["actions"], list)
+        rc_hot_s, out_hot_s, err_hot_s, _ = self.h.run_cli(["status", "--json", "--issue", ref_hot], home=self.h.cold_home)
+        self.assertEqual(rc_hot_s, 0, err_hot_s)
+        self.assertEqual(json.loads(out_hot_s)["issues"][0]["issue"], ref_hot)
+
+        wl_before = wl_path.read_bytes()
+        rc_ab, _, err_ab, delta_ab = self.h.run_cli(["sync", "--adopt-log", "--issue", iss_b], home=self.h.cold_home)
+        self.assertEqual(rc_ab, 1)
+        self.assertEqual(delta_ab, [])
+        self.assertEqual(wl_path.read_bytes(), wl_before)
+        self.assertIn(str(run_c["id"]), err_ab)
+        self.assertIn("state", err_ab)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,15 @@ from typing import Any, Iterable, Iterator, Mapping
 
 from .forge import format_issue_ref, now_iso, parse_issue_ref
 from .paths import is_delivery_substage, is_fix_batch_unit
-from .schema_core import LOOP_BLOCK_RE, CorruptedRecord, evaluate_void_chain, is_valid_pid, parse_comment_record
+from .schema_core import (
+    LOOP_BLOCK_RE,
+    CorruptedRecord,
+    evaluate_void_chain,
+    is_valid_pid,
+    parse_comment_record,
+    validate_record_core_schema,
+    validate_unit_brief_refs,
+)
 
 
 def content_digest(body: str) -> str:
@@ -585,12 +593,16 @@ def derive_write_log_inflight(
             continue
         if kind == "problem" and not is_valid_pid(rec.get("pid")):
             continue
+        if validate_record_core_schema(rec) is not None:
+            continue
         brief_id = briefs.get((unit, attempt))
         bkey = f"brief:{unit}#{attempt}"
         if brief_id is None or brief_id >= cid or (unit, attempt) in terminal_attempts:
             continue
         refs = rec.get("refs") or []
         if not isinstance(refs, list) or not any(exact_brief_key_matches(r, issue_ref, bkey) for r in refs):
+            continue
+        if validate_unit_brief_refs(rec, issue_ref, {f"brief:{u}#{a}": True for (u, a) in briefs}) is not None:
             continue
         body_digest = content_digest(str(comment.get("body", "")))
         sem_hash = comment_semantic_hash(comment)

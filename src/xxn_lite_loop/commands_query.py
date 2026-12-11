@@ -26,6 +26,8 @@ from .schema import (
     check_record_role_authorization,
     is_valid_pid,
     parse_comment_record,
+    validate_record_core_schema,
+    validate_unit_brief_refs,
 )
 from .write_log import (
     WriteLogStore,
@@ -294,11 +296,24 @@ def _run_adopt_log(
             )
 
             active_by_key = {rec["key"]: rec for _, _, rec in active_items}
+            active_briefs_by_key = {f"brief:{u}#{a}": True for (u, a) in active_briefs}
             now_ts = now_iso()
             new_entries: list[dict[str, Any]] = []
             for cid, comment, rec in active_items:
                 if cid in keep_issue_comment_ids:
                     continue
+                schema_err = validate_record_core_schema(rec, strict=True)
+                if schema_err:
+                    raise ValidationError(
+                        f"需求 {canonical_ref} 的评论 #{cid}（{rec['key']}）未通过记录结构校验：{schema_err}；"
+                        + _format_adopt_void_guidance(canonical_ref, [cid])
+                    )
+                brief_ref_err = validate_unit_brief_refs(rec, canonical_ref, active_briefs_by_key)
+                if brief_ref_err:
+                    raise ValidationError(
+                        f"需求 {canonical_ref} 的评论 #{cid}（{rec['key']}）简报引用非法：{brief_ref_err}；"
+                        + _format_adopt_void_guidance(canonical_ref, [cid])
+                    )
                 entry: dict[str, Any] = {
                     "issue": canonical_ref,
                     "comment_id": cid,

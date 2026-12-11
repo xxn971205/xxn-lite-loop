@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -357,3 +357,168 @@ def evaluate_void_chain(
         if prev is None or v_cid < prev:
             voided_at_cid[target_cid] = v_cid
     return active_voided, voided_at_cid
+
+
+_UNIT_ROLES_WITH_BRIEF_REFS = {"阶段", "修复", "裁决", "跟进", "复盘"}
+_INVALID_UNIT_CHARS_RE = re.compile(r'[/+\\*?"<>|]')
+_FQ_REF_RE = re.compile(r"^[^\s:#]+#\d+:.+$", re.DOTALL)
+_KEY_ATTEMPT_RE = re.compile(r"^(?:brief|receipt|ruling|review):(.+)#(\d+)(?:-r\d+)?$")
+
+
+def _normalize_issue_ref_simple(ref: str) -> str:
+    text = re.sub(r"\s+", "", ref.strip()).lower()
+    if "#" in text:
+        repo, _, num = text.rpartition("#")
+        if repo and num.isdecimal():
+            return f"{repo}#{int(num)}"
+    return text
+
+
+def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = False) -> str | None:
+    """Validate structural load-bearing fields and types so malformed records become CorruptedRecord instead of crashing fold/evaluate."""
+    kind = record.get("kind")
+    if not isinstance(kind, str) or kind not in KIND_SCHEMAS:
+        return f"未知的记录类型 kind={kind!r}"
+    if kind == "ledger":
+        return None
+    key = record.get("key")
+    if not isinstance(key, str) or not key.strip():
+        return "缺少合法公共字段 key"
+    by = record.get("by")
+    if by not in VALID_BY:
+        return f"非法的公共字段 by={by!r}"
+    stage = record.get("stage", "")
+    if stage is not None and not isinstance(stage, str):
+        return f"stage 必须为字符串，收到 {stage!r}"
+    if isinstance(stage, str) and stage:
+        if _INVALID_UNIT_CHARS_RE.search(stage) or (":" in stage and not stage.startswith("裁决:")):
+            return f"非法的逻辑单元 ID stage={stage!r}"
+    attempt = record.get("attempt")
+    if attempt is not None and (not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0):
+        return f"attempt 必须为非负整数，收到 {attempt!r}"
+    refs = record.get("refs")
+    if refs is not None and (not isinstance(refs, list) or not all(isinstance(r, str) for r in refs)):
+        return "refs 必须为字符串列表"
+
+    if kind == "run":
+        if record.get("state") not in ENUM_RULES[("run", "state")]:
+            return f"run 缺少合法必填字段 state={record.get('state')!r}"
+    elif kind == "plan":
+        if not isinstance(record.get("version"), int) or isinstance(record.get("version"), bool):
+            return f"plan.version 必须为整数，收到 {record.get('version')!r}"
+        if not isinstance(record.get("stages"), list) or not record["stages"]:
+            return "plan.stages 必须为非空列表"
+    elif kind == "design":
+        if not isinstance(record.get("version"), int) or isinstance(record.get("version"), bool):
+            return f"design.version 必须为整数，收到 {record.get('version')!r}"
+        if not isinstance(record.get("hash"), str) or not record["hash"]:
+            return "design.hash 必须为非空字符串"
+    elif kind == "receipt":
+        if not isinstance(record.get("status"), str) or not record["status"].strip():
+            return "receipt 缺少必填字段 status"
+        if strict and record["status"] not in ENUM_RULES[("receipt", "status")]:
+            return f"receipt.status 非法：{record['status']!r}"
+    elif kind == "review":
+        if (
+            not isinstance(record.get("round"), int)
+            or isinstance(record.get("round"), bool)
+            or not isinstance(record.get("pass"), bool)
+            or not isinstance(record.get("blocking"), int)
+            or isinstance(record.get("blocking"), bool)
+        ):
+            return "review 必填字段 round/pass/blocking 缺失或类型非法"
+    elif kind == "problem":
+        if not is_valid_pid(record.get("pid")):
+            return f"problem.pid 非法：{record.get('pid')!r}"
+        if record.get("triage") not in ENUM_RULES[("problem", "triage")]:
+            return f"problem 缺少合法必填字段 triage={record.get('triage')!r}"
+        if record.get("state") not in ENUM_RULES[("problem", "state")]:
+            return f"problem 缺少合法必填字段 state={record.get('state')!r}"
+        if not isinstance(record.get("baseline"), str) or not record["baseline"]:
+            return "problem.baseline 必须为非空字符串"
+    elif kind == "ruling":
+        if strict and record.get("outcome") not in ENUM_RULES[("ruling", "outcome")]:
+            return f"ruling 缺少合法必填字段 outcome={record.get('outcome')!r}"
+    elif kind == "follow":
+        if strict and record.get("action") not in ENUM_RULES[("follow", "action")]:
+            return f"follow 缺少合法必填字段 action={record.get('action')!r}"
+    elif kind == "patrol":
+        if strict and record.get("finding") not in ENUM_RULES[("patrol", "finding")]:
+            return f"patrol 缺少合法必填字段 finding={record.get('finding')!r}"
+    elif kind == "merge":
+        if strict and record.get("reason") not in ENUM_RULES[("merge", "reason")]:
+            return f"merge 缺少合法必填字段 reason={record.get('reason')!r}"
+    elif kind == "close":
+        if not isinstance(record.get("result"), str) or not record["result"].strip():
+            return "close 缺少必填字段 result"
+        if strict and record["result"] not in ENUM_RULES[("close", "result")]:
+            return f"close.result 非法：{record['result']!r}"
+    elif kind == "void":
+        if not isinstance(record.get("comment"), int) or isinstance(record.get("comment"), bool):
+            return f"void.comment 必须为整数，收到 {record.get('comment')!r}"
+    elif kind == "stopped":
+        if not isinstance(record.get("brief"), str) or not record["brief"].strip():
+            return "stopped.brief 必须为非空字符串"
+        if strict and (not isinstance(record.get("reason"), str) or not record["reason"].strip()):
+            return "stopped.reason 必须为非空字符串"
+        if "host_verified" in record and record["host_verified"] is not False:
+            return f"stopped.host_verified 只能为 False，收到 {record['host_verified']!r}"
+    elif kind == "bell":
+        if not isinstance(record.get("for"), str) or not record["for"].strip():
+            return "bell.for 必须为非空字符串"
+    return None
+
+
+def validate_unit_brief_refs(
+    record: Mapping[str, Any],
+    issue_ref: str,
+    briefs_by_key: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Reject cross-issue or mismatched `brief:` references on unit-session records (matches indep_checker I5/I6)."""
+    if record.get("by") not in _UNIT_ROLES_WITH_BRIEF_REFS:
+        return None
+    raw_refs: list[Any] = []
+    if isinstance(record.get("refs"), list):
+        raw_refs.extend(record["refs"])
+    if isinstance(record.get("brief"), str):
+        raw_refs.append(record["brief"])
+    if not raw_refs:
+        return None
+
+    norm_self = _normalize_issue_ref_simple(issue_ref)
+    unit = str(record.get("stage") or "")
+    attempt = record.get("attempt")
+    if (not unit or attempt is None) and isinstance(record.get("key"), str):
+        m_ka = _KEY_ATTEMPT_RE.fullmatch(record["key"])
+        if m_ka:
+            if not unit:
+                unit = m_ka.group(1)
+            if attempt is None:
+                attempt = int(m_ka.group(2))
+    expected_bkey = (
+        f"brief:{unit}#{attempt}"
+        if (unit and isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 1)
+        else ""
+    )
+
+    for raw in raw_refs:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if _FQ_REF_RE.fullmatch(text):
+            ref_issue, rest = text.split(":", 1)
+            if _normalize_issue_ref_simple(ref_issue) == norm_self:
+                local_key = rest
+            else:
+                if rest.startswith("brief:") or ":brief:" in text:
+                    return f"禁止跨需求引用简报 {text!r}（当前需求 {issue_ref}）"
+                continue
+        else:
+            local_key = text
+        if not local_key.startswith("brief:"):
+            continue
+        if not expected_bkey or local_key != expected_bkey:
+            return f"简报引用 {text!r} 与当前记录单元 {unit}#{attempt} 不匹配"
+        if briefs_by_key is not None and local_key not in briefs_by_key:
+            return f"引用的简报 {local_key!r} 不存在"
+    return None
