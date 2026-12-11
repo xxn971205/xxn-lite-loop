@@ -132,6 +132,55 @@ def _parse_gitdir_pointer(dot_git: Path) -> Path | None:
         return None
 
 
+def _read_core_worktree_from_config(common_dir: Path) -> str | None:
+    """Resolve `core.worktree` from `<common_dir>/config` for non-bare separate git dirs."""
+    config_file = common_dir / "config"
+    if not config_file.is_file():
+        return None
+    try:
+        lines = config_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    in_core = False
+    is_bare = False
+    worktree_val: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and "]" in stripped:
+            header = stripped[1 : stripped.index("]")].strip()
+            in_core = header.lower() == "core"
+            continue
+        if not in_core or "=" not in stripped:
+            continue
+        key, raw_val = stripped.split("=", 1)
+        key_low = key.strip().lower()
+        val = raw_val.strip()
+        if val.startswith('"') and len(val) >= 2 and val.endswith('"'):
+            val = val[1:-1]
+        else:
+            for comment_ch in ("#", ";"):
+                if comment_ch in val:
+                    val = val.split(comment_ch, 1)[0].strip()
+        if key_low == "bare":
+            is_bare = val.lower() == "true"
+        elif key_low == "worktree" and val:
+            worktree_val = val
+    if is_bare or not worktree_val:
+        return None
+    wt_path = Path(worktree_val)
+    if not wt_path.is_absolute():
+        wt_path = common_dir / wt_path
+    try:
+        resolved = Path(os.path.realpath(wt_path))
+    except OSError:
+        return None
+    if resolved == common_dir:
+        return None
+    return str(resolved)
+
+
 def _resolve_common_and_main(git_dir: Path) -> tuple[Path, str | None] | None:
     """D2.1: Linked worktree criterion is existence of `<gitdir>/commondir`."""
     commondir_file = git_dir / "commondir"
@@ -150,7 +199,10 @@ def _resolve_common_and_main(git_dir: Path) -> tuple[Path, str | None] | None:
         common_dir = Path(os.path.realpath(common_target))
     except OSError:
         return None
-    main_checkout = str(common_dir.parent) if common_dir.name.lower() == ".git" else str(common_dir)
+    if common_dir.name.lower() == ".git":
+        main_checkout: str | None = str(common_dir.parent)
+    else:
+        main_checkout = _read_core_worktree_from_config(common_dir)
     return common_dir, main_checkout
 
 
@@ -237,8 +289,16 @@ def _validate_marker_payload(
             return None, f"认领标记 parent_claim 非法: {parent_claim!r}"
         if ":" in parent_claim and "#" in parent_claim.split(":", 1)[0] and not parent_claim.startswith(f"{issue_ref}:"):
             return None, f"认领标记 parent_claim 与 issue_ref 不一致: {parent_claim!r}"
-        if not _CLAIM_KEY_RE.fullmatch(_strip_issue_prefix(parent_claim, issue_ref)):
+        local_parent = _strip_issue_prefix(parent_claim, issue_ref)
+        parent_match = _CLAIM_KEY_RE.fullmatch(local_parent)
+        if not parent_match:
             return None, f"认领标记 parent_claim 格式非法: {parent_claim!r}"
+        p_unit, p_att_s, p_seq_s = parent_match.groups()
+        p_att, p_seq = int(p_att_s), int(p_seq_s)
+        if p_unit != unit_id or p_att != attempt:
+            return None, f"认领标记 parent_claim ({local_parent}) 与当前单元 ({unit_id}#{attempt}) 不一致"
+        if p_seq >= claim_seq:
+            return None, f"认领标记 parent_claim ({local_parent}) 序号必须小于当前认领序号 ({claim_seq})"
 
     return (
         ClaimMarker(
@@ -370,19 +430,27 @@ def format_worktree_refusal_message(
     action_label: str,
     fallback_path: str = "",
 ) -> str:
-    """Format an actionable Chinese refusal message; always include `main_checkout` per D2.4."""
+    """Format an actionable Chinese refusal message; always include `main_checkout` when known per D2.4."""
     wt_root = insp.worktree_root or fallback_path
     if insp.state == "corrupt_claim_marker":
         detail = insp.error or insp.marker_path or MARKER_FILENAME
-        main_hint = f"；请排查标记或在主检出目录 {insp.main_checkout} 执行管理操作" if insp.main_checkout else ""
+        main_hint = (
+            f"；请排查标记或在主检出目录 {insp.main_checkout} 执行管理操作"
+            if insp.main_checkout
+            else "；无法从独立或裸 Git 数据目录确定主检出路径，请排查标记并手动切回仓库主检出目录执行管理操作"
+        )
         return f"当前目录存在损坏的认领标记（{detail}），fail-closed 拒绝执行 {action_label}{main_hint}（I5）"
     if insp.state == "claimed_worktree" and insp.marker is not None:
         m = insp.marker
         main_hint = (
             f"请切回主检出目录 {insp.main_checkout} 或搭档/调度角色目录"
             if insp.main_checkout
-            else "请切回主检出目录或搭档/调度角色目录"
+            else "无法从独立或裸 Git 数据目录确定主检出路径，请手动切回仓库主检出目录或搭档/调度角色目录"
         )
         return f"已认领的单元 worktree（角色={m.role}，认领={m.claim_id}，目录={wt_root}）禁止执行 {action_label}；{main_hint}（I5）"
-    main_hint = f"请切回主检出目录 {insp.main_checkout} 后重试" if insp.main_checkout else "请切回仓库主检出目录后重试"
+    main_hint = (
+        f"请切回主检出目录 {insp.main_checkout} 后重试"
+        if insp.main_checkout
+        else "无法从独立或裸 Git 数据目录确定主检出路径，请手动切回对应仓库主检出目录后重试"
+    )
     return f"当前目录位于未认领的 Git linked worktree（{wt_root}），禁止执行 {action_label}；{main_hint}（I5）"

@@ -182,11 +182,15 @@ def resolve_session_context(
                 return cwd_ctx
 
             if sr_ctx.kind == "claimed_worktree":
+                main_checkout = sr_ctx.main_checkout or cwd_ctx.main_checkout
+                main_hint = f"（主检出目录：{main_checkout}）" if main_checkout else ""
                 if cwd_ctx.kind in {"legacy_role", "legacy_unit", "in_loop_home_invalid_role"}:
-                    raise ValueError("当前工作目录落入 Loop 根目录内，与已认领 worktree 会话启动根冲突，拒绝操作（I5）")
+                    raise ValueError(
+                        f"当前工作目录落入 Loop 根目录内，与已认领 worktree 会话启动根冲突{main_hint}，拒绝操作（I5）"
+                    )
                 if cwd_ctx.kind == "claimed_worktree" and cwd_ctx.claim_id != sr_ctx.claim_id:
                     raise ValueError(
-                        f"当前工作目录认领（{cwd_ctx.claim_id}）与会话启动根认领（{sr_ctx.claim_id}）不一致，拒绝操作（I5）"
+                        f"当前工作目录认领（{cwd_ctx.claim_id}）与会话启动根认领（{sr_ctx.claim_id}）不一致{main_hint}，拒绝操作（I5）"
                     )
                 return SessionContext(**{**sr_ctx.__dict__, "session_root_path": raw_sr})
 

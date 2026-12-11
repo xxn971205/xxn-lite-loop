@@ -48,14 +48,14 @@ def _split_csv(raw: str | None) -> list[str]:
 
 
 def _forbid_follow_role_file_write(subcmd: str, write_paths: Sequence[str | None]) -> None:
-    """Defense-in-depth (Blocker 1): reject local file writes from 跟进 role, conflicting session roots, or corrupt claim markers."""
+    """Defense-in-depth (Blocker 1 / PR-1.1a): reject local file writes from linked worktrees, 跟进 role, or conflicting session roots."""
     if not any(bool(p) for p in write_paths):
         return
     try:
         ctx = resolve_session_context(cwd=os.getcwd(), require_cwd_in_session_root=False)
     except ValueError as exc:
         raise ValidationError(f"{exc}，禁止通过 loop {subcmd} 写本地文件（I5）") from exc
-    if ctx.kind == "corrupt_claim_marker":
+    if ctx.kind in {"unclaimed_linked_worktree", "claimed_worktree", "corrupt_claim_marker"}:
         raise ValidationError(format_worktree_refusal(ctx, action_label=f"loop {subcmd} 写本地文件"))
     if ctx.kind == "in_loop_home_invalid_role":
         raise ValidationError(f"当前目录位于 Loop 根目录内但非合法角色目录，禁止通过 loop {subcmd} 写本地文件（I5）")

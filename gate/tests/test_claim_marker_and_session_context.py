@@ -160,10 +160,28 @@ class TestClaimMarkerDetection(unittest.TestCase):
             sep_repo = root / "sep-repo"
             sep_gitdir = root / "sep-gitdir"
             sep_repo.mkdir()
-            _git(sep_repo, "init", "--separate-git-dir", str(sep_gitdir))
+            _git(sep_repo, "init", "-b", "main", "--separate-git-dir", str(sep_gitdir))
+            (sep_repo / "README.md").write_text("# sep\n", encoding="utf-8")
+            _git(sep_repo, "add", "README.md")
+            _git(sep_repo, "commit", "-m", "init")
             self.assertTrue((sep_repo / ".git").is_file())
             self.assertFalse((sep_gitdir / "commondir").exists())
             self.assertEqual(inspect_linked_worktree(sep_repo).state, "not_linked_worktree")
+
+            # Linked worktree created from `--separate-git-dir` repo:
+            # without `core.worktree`, NEVER report the Git data dir (`sep_gitdir`) as `main_checkout`
+            sep_wt = _add_worktree(sep_repo, root / "sep-wt", "feat/sep-wt")
+            insp_sep_wt = inspect_linked_worktree(sep_wt)
+            self.assertEqual(insp_sep_wt.state, "unclaimed_linked_worktree")
+            self.assertIsNone(insp_sep_wt.main_checkout)
+
+            # With `core.worktree` explicitly set in `<sep_gitdir>/config`, resolve true main checkout
+            cfg_file = sep_gitdir / "config"
+            cfg_orig = cfg_file.read_text(encoding="utf-8")
+            cfg_file.write_text(cfg_orig.replace("bare = false", f"bare = false\n\tworktree = {sep_repo}"), encoding="utf-8")
+            insp_sep_wt_cfg = inspect_linked_worktree(sep_wt)
+            self.assertEqual(insp_sep_wt_cfg.state, "unclaimed_linked_worktree")
+            self.assertEqual(Path(insp_sep_wt_cfg.main_checkout or "").resolve(), sep_repo.resolve())
 
     def test_claimed_worktree_ancestor_walk_and_nearest_marker_wins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -221,6 +239,10 @@ class TestClaimMarkerDetection(unittest.TestCase):
                 ("unit-whitespace", {**_valid_marker_dict(), "unit_id": " 3.1 "}),
                 ("repo-whitespace", {**_valid_marker_dict(), "repo": " team/api "}),
                 ("bad-parent-claim", {**_valid_marker_dict(), "parent_claim": "not-a-claim"}),
+                ("parent-claim-unit-mismatch", _valid_marker_dict(unit_id="3.1", attempt=1, seq=2, parent_claim="claim:3.2#1:1")),
+                ("parent-claim-attempt-mismatch", _valid_marker_dict(unit_id="3.1", attempt=1, seq=2, parent_claim="claim:3.1#2:1")),
+                ("parent-claim-self-ref", _valid_marker_dict(unit_id="3.1", attempt=1, seq=2, parent_claim="claim:3.1#1:2")),
+                ("parent-claim-future-seq", _valid_marker_dict(unit_id="3.1", attempt=1, seq=2, parent_claim="claim:3.1#1:3")),
                 ("bad-mode", {**_valid_marker_dict(), "mode": "light"}),
                 ("bad-repo-no-slash", {**_valid_marker_dict(), "repo": "onlyname"}),
                 ("bad-repo-dotdot", {**_valid_marker_dict(), "repo": "team/../api"}),
@@ -402,7 +424,40 @@ class TestCLITighteningAndLegacyPrecedence(unittest.TestCase):
                     _require_workdir_ctx(str(legacy_unit_dir))
                 self.assertIn(main_real, str(exc_sr5.exception))
 
-    def test_commands_template_forbids_claimed_follow_and_corrupt_marker(self) -> None:
+            # Regression (Finding 5): claimed worktree session root cd'ing into legacy unit dir MUST include main_checkout!
+            with mock.patch.dict(os.environ, {**base_env, "XXN_LOOP_SESSION_ROOT": str(claimed_wt)}, clear=True):
+                with self.assertRaises(ValidationError) as exc_cl_init:
+                    run_init(
+                        repo_dir=main_repo, mode="single", allow_no_ci="no", verify_cmd="",
+                        confirm=True, interactive=False, cwd=legacy_unit_dir,
+                    )
+                self.assertIn(main_real, str(exc_cl_init.exception))
+                with self.assertRaises(ValidationError) as exc_cl_wd:
+                    _require_workdir_ctx(str(legacy_unit_dir))
+                self.assertIn(main_real, str(exc_cl_wd.exception))
+                with chdir(legacy_unit_dir), self.assertRaises(ValidationError) as exc_cl_tmpl:
+                    _forbid_follow_role_file_write("design-convert", ["out.md"])
+                self.assertIn(main_real, str(exc_cl_tmpl.exception))
+
+            # Regression (Finding 4): separate-git-dir linked worktree refusal MUST NOT point to git data dir!
+            sep_repo = root / "sep-main"
+            sep_gitdir = root / "sep-gitdata"
+            sep_repo.mkdir()
+            _git(sep_repo, "init", "-b", "main", "--separate-git-dir", str(sep_gitdir))
+            (sep_repo / "README.md").write_text("# sep\n", encoding="utf-8")
+            _git(sep_repo, "add", "README.md")
+            _git(sep_repo, "commit", "-m", "init")
+            sep_wt = _add_worktree(sep_repo, root / "sep-wt", "feat/sep")
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                with self.assertRaises(ValidationError) as exc_sep:
+                    run_init(
+                        repo_dir=sep_repo, mode="single", allow_no_ci="no", verify_cmd="",
+                        confirm=True, interactive=False, cwd=sep_wt,
+                    )
+                self.assertNotIn(str(sep_gitdir.resolve()), str(exc_sep.exception))
+                self.assertIn("无法从独立或裸 Git 数据目录确定主检出路径", str(exc_sep.exception))
+
+    def test_commands_template_forbids_all_linked_worktrees_follow_and_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "loop-home"
@@ -415,18 +470,21 @@ class TestCLITighteningAndLegacyPrecedence(unittest.TestCase):
             _write_marker(stage_wt, _valid_marker_dict(unit_id="3.1", role="阶段"))
             corrupt_wt = _add_worktree(main_repo, root / "wt-corrupt", "feat/corrupt")
             _write_marker(corrupt_wt, "{bad")
+            main_real = str(main_repo.resolve())
 
             env = {**os.environ, "XXN_LOOP_HOME": str(home)}
             env.pop("XXN_LOOP_SESSION_ROOT", None)
             with mock.patch.dict(os.environ, env, clear=True):
-                with chdir(unclaimed_wt):
+                # Main checkout remains allowed for offline design file writes
+                with chdir(main_repo):
                     _forbid_follow_role_file_write("design-convert", ["out.md"])
-                with chdir(stage_wt):
-                    _forbid_follow_role_file_write("design-convert", ["out.md"])
-                with chdir(follow_wt), self.assertRaises(ValidationError):
-                    _forbid_follow_role_file_write("design-convert", ["out.md"])
-                with chdir(corrupt_wt), self.assertRaises(ValidationError):
-                    _forbid_follow_role_file_write("design-convert", ["out.md"])
+                    _forbid_follow_role_file_write("design-split", ["body.md"])
+                # All 3 worktree states (unclaimed, claimed stage/follow, corrupt) MUST be rejected with main_checkout
+                for wt in (unclaimed_wt, stage_wt, follow_wt, corrupt_wt):
+                    for subcmd in ("design-convert", "design-split"):
+                        with chdir(wt), self.assertRaises(ValidationError) as exc_wt:
+                            _forbid_follow_role_file_write(subcmd, ["out.md"])
+                        self.assertIn(main_real, str(exc_wt.exception))
                 # Regression: conflicting XXN_LOOP_SESSION_ROOT vs legacy 跟进 dir MUST fail closed (never swallow ValueError)
                 partner_dir = home / "roles" / "搭档"
                 legacy_follow = home / "work" / "team+api-12" / "跟进#1" / "team+api"
@@ -628,6 +686,25 @@ class TestPythonGuardClaimedWorktrees(unittest.TestCase):
             dj_data = json.loads(out_dj)
             self.assertEqual(dj_data["decision"], "deny")
             self.assertIn("损坏的认领标记", dj_data["reason"])
+
+            # Regression (Finding 2): workspacePaths fallback MUST treat corrupt marker identically regardless of order
+            claimed_wt = _add_worktree(main_repo, root / "wt-claimed-wp", "feat/wp-claimed")
+            _write_marker(claimed_wt, _valid_marker_dict(unit_id="3.1", attempt=1, seq=1, role="阶段"))
+            for order in ([str(claimed_wt), str(corrupt_wt)], [str(corrupt_wt), str(claimed_wt)]):
+                with self.subTest(workspace_paths=order):
+                    rc_wp, out_wp, _err_wp = self._run_cmd_guard(
+                        cwd=main_repo,
+                        env=env,
+                        stdin_payload={
+                            "hookEventName": "pre_run_command",
+                            "workspacePaths": order,
+                            "toolCall": {"args": {"CommandLine": "echo hi"}},
+                        },
+                    )
+                    self.assertEqual(rc_wp, 0)
+                    wp_data = json.loads(out_wp)
+                    self.assertEqual(wp_data["decision"], "deny")
+                    self.assertIn("损坏的认领标记", wp_data["reason"])
 
             # Non-command tool call remains allowed so user/agent can inspect the corrupt file
             rc_nc, out_nc, err_nc = self._run_cmd_guard(

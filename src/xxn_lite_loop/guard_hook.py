@@ -611,13 +611,19 @@ def resolve_guard_scope(
     if not _is_guard_outside(cwd_ctx):
         return _scope_from_context(cwd_ctx, effective_root=fallback_cwd, source="cwd_fallback")
 
+    first_corrupt: tuple[str, SessionContext] | None = None
+    first_managed: str | None = None
     for idx, wp in enumerate(workspace_paths or ()):
         canon_wp = canonicalize_hook_dir(wp, label=f"workspacePaths[{idx}]")
         wp_ctx = classify_path_context(canon_wp)
-        if wp_ctx.kind == "corrupt_claim_marker":
-            return _scope_from_context(wp_ctx, effective_root=canon_wp, source="cwd_fallback")
-        if not _is_guard_outside(wp_ctx):
-            return GuardScope(canon_wp, "cwd_fallback", False, None, None, state="in_loop_home_invalid_role")
+        if wp_ctx.kind == "corrupt_claim_marker" and first_corrupt is None:
+            first_corrupt = (canon_wp, wp_ctx)
+        elif not _is_guard_outside(wp_ctx) and first_managed is None:
+            first_managed = canon_wp
+    if first_corrupt is not None:
+        return _scope_from_context(first_corrupt[1], effective_root=first_corrupt[0], source="cwd_fallback")
+    if first_managed is not None:
+        return GuardScope(first_managed, "cwd_fallback", False, None, None, state="in_loop_home_invalid_role")
 
     return GuardScope(fallback_cwd, "cwd_fallback", True, state="outside_loop_home")
 
