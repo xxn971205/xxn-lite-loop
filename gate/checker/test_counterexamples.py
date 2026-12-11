@@ -6374,5 +6374,504 @@ class HostVerifiedFreshLineageContract(unittest.TestCase):
         self.bad("I4", lambda: f.write(rec, ["loop", "stop", "--action", f"stop:{f.ref}:3.1#1"], f.directory(role="调度")))
 
 
+class Issue125ConfirmNullContract(unittest.TestCase):
+    def test_default_merge_into_baseline_approval(self):
+        f = Fixture(self)
+        f.add("plan", "plan:v1", stages=[{"id": "3.1"}, {"id": "3.2"}], confirm=None)
+        f.brief("3.1")
+        f.receipt("3.1", stop=True)
+        rec = f.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+        f.write(rec, ["loop", "record", "confirm", "--issue", f.ref], f.directory(role="调度"))
+        f.merged("3.1")
+        f.next(f.out([f.action("3.2")]))
+
+    def test_default_user_approvals(self):
+        for unit, node, following in (("1", "承接", "2"), ("2", "需求设计", "4")):
+            for by in ("用户", "模拟用户"):
+                with self.subTest(node=node, by=by):
+                    f = Fixture(self)
+                    f.add("plan", "plan:v1", stages=[{"id": unit}, {"id": following}], confirm=None)
+                    f.brief(unit)
+                    f.receipt(unit, stop=True)
+                    rec = f.confirm(node, unit, by=by)
+                    f.write(rec, ["loop", "record", "confirm", "--issue", f.ref])
+                    if unit == "2":
+                        f.confirm("测试期望", unit, by=by)
+                    f.next(f.out([f.action(following)]))
+
+    def test_user_approval_nodes_reject_preference(self):
+        for unit, node in (("1", "承接"), ("2", "需求设计"), ("5", "合并主分支")):
+            with self.subTest(node=node):
+                f = Fixture(self)
+                f.add("plan", "plan:v1", stages=[{"id": unit}], confirm=None)
+                f.brief(unit)
+                f.receipt(unit, stop=True)
+                rec = f.confirm(node, unit, by="偏好")
+                with self.assertRaisesRegex(CheckerViolation, rf"I5.*{node}"):
+                    f.write(rec, ["loop", "record", "confirm", "--issue", f.ref], f.directory(role="调度"))
+
+
+class V4CheckerContract(unittest.TestCase):
+    def fixture(self, unit=None, **brief_fields):
+        tmp = tempfile.TemporaryDirectory(prefix="loop-checker-")
+        self.addCleanup(tmp.cleanup)
+        f = Fixture(self, home=Path(tmp.name) / "home")
+        if unit:
+            role = {"跟进": "跟进", "6": "复盘", "裁决:1#1": "裁决", "3.修-B1": "修复"}.get(unit, "阶段")
+            f.add("brief", f"brief:{unit}#1", unit, 1, session=role, done_when=["one"],
+                  **brief_fields)
+        return f
+
+    def claim(self, f, unit="3.1", seq=1, **fields):
+        brief = f"brief:{unit}#1"
+        role = {"跟进": "跟进", "6": "复盘", "裁决:1#1": "裁决", "3.修-B1": "修复"}.get(unit, "阶段")
+        fields = {"brief": brief, "mode": "worktree", "repo": f.repo, "seq": seq, **fields}
+        key = fields.pop("key", f"claim:{unit}#1:{seq}")
+        refs = fields.pop("refs", [brief])
+        return f.add("claim", key, fields.pop("stage", unit), fields.pop("attempt", 1),
+                     by=fields.pop("by", role), refs=refs, **fields)
+
+    def write(self, f, args, *, features=("claim",), cwd=None, rec=None, **overrides):
+        result = {"rc": 0, "written_records": []}
+        if rec is not None:
+            result["written_records"].append({"issue": f.ref, "comment_id": f.i, "record": rec})
+        config = overrides.pop("config", None)
+        entries = overrides.pop("write_log_entries", None)
+        result.update(overrides)
+        check_after_write(f.data, f.home, OWNER, ["loop", *args], f.home if cwd is None else cwd,
+                          result, "test", features=features, config=config, write_log_entries=entries)
+
+    def new_claim(self, f, rec, *, unit="3.1", join=None, **overrides):
+        args = ["claim", "--brief", f"{f.ref}:brief:{unit}#1"]
+        if join is not None:
+            args += ["--join", join]
+        self.write(f, args, rec=rec, **overrides)
+
+    def unit_write(self, f, command, key=None, *, unit="3.1", **overrides):
+        args = list(command)
+        if command[0] in {"record", "follow"}:
+            args += ["--issue", f.ref]
+        else:
+            args += ["--brief", f"{f.ref}:brief:{unit}#1"]
+        if key is not None:
+            args += ["--claim", key]
+        self.write(f, args, **overrides)
+
+    def void_claim(self, f, rec):
+        f.add("void", f"void:{rec['key']}", comment=f.i)
+
+    def snapshot(self, rec, *, indexed=True, marked=True):
+        return {"claim_id": rec["key"], "indexed": indexed, "marked": marked}
+
+    def test_invalid_features_raise_before_reading_any_evidence(self):
+        for features in ("claim", b"claim", 42, {"unknown"}, [["claim"]], {1}):
+            with self.subTest(features=features):
+                with self.assertRaises(ValueError):
+                    check_after_next(None, None, None, None, None, features=features)
+                with self.assertRaises(ValueError):
+                    check_after_write(None, None, None, None, None, None, features=features)
+        self.write(Fixture(self), ["help", "--json"], features=None, stdout="{}")
+
+    def test_features_are_opt_in_and_independent(self):
+        f = self.fixture("3.1")
+        rec = self.claim(f)
+        args = ["sync", "--adopt-log", "--issue", f.ref]
+        for features in ((), ("no_workdir",), ("wakeup",)):
+            with self.subTest(features=features):
+                with self.assertRaisesRegex(CheckerViolation, "I5.*坏记录"):
+                    self.write(f, args, cwd=f.directory(role="搭档"), features=features)
+        self.write(f, args, cwd=f.directory(role="搭档"))
+        for features in ((), ("claim", "no_workdir")):
+            self.write(f, ["help", "--json"], features=features, stdout="{}")
+
+    def test_claim_fields_and_brief_binding(self):
+        bad_fields = (
+            {"gen": None}, {"v": True}, {"stage": "2"}, {"attempt": True}, {"attempt": 0},
+            {"seq": True}, {"seq": "1"}, {"seq": 0}, {"key": "claim:3.1#1:2"},
+            {"by": "修复"}, {"brief": "other/repo#1:brief:3.1#1"}, {"refs": []},
+            {"mode": "light"}, {"mode": []}, {"repo": " "}, {"repo": "other/repo"},
+            {"parent_claim": ""}, {"parent_claim": []},
+        )
+        for fields in bad_fields:
+            with self.subTest(fields=fields):
+                f = self.fixture("3.1")
+                rec = self.claim(f, **({"key": "claim:3.1#1:1", **fields} if "seq" in fields else fields))
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    self.new_claim(f, rec)
+        f = self.fixture()
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.new_claim(f, self.claim(f))
+        f = self.fixture("3.修-B1")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.new_claim(f, self.claim(f, unit="3.修-B1", mode="light"), unit="3.修-B1")
+
+    def test_claim_requires_platform_and_matching_log_then_index_and_marker(self):
+        f = self.fixture("3.1")
+        rec = self.claim(f, brief=f"{f.ref}:brief:3.1#1", refs=[f"{f.ref}:brief:3.1#1"])
+        good = self.snapshot(rec)
+        self.new_claim(f, rec, claim_after=good)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, ["claim", "--brief", f"{f.ref}:brief:3.1#1"])
+        for snapshot in ({"claim_id": rec["key"], "indexed": True},
+                         {**good, "indexed": False}, {**good, "claim_id": "claim:3.1#1:99"}):
+            with self.subTest(snapshot=snapshot), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.new_claim(f, rec, claim_after=snapshot)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.new_claim(f, rec, write_log_entries=checker._write_log_entries(f.home)[:-1])
+        last = f.issue["comments"][-1]
+        f.issue["comments"][-1] = dict(last, author="someone else")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.new_claim(f, rec)
+
+    def test_only_latest_root_can_create_pr_or_deliver(self):
+        for command in (("pr", "create"), ("receipt",)):
+            with self.subTest(command=command):
+                f = self.fixture("3.1")
+                old = self.claim(f)
+                new = self.claim(f, seq=2)
+                with self.assertRaisesRegex(CheckerViolation, "I5.*认领"):
+                    self.unit_write(f, command, old["key"])
+                with self.assertRaisesRegex(CheckerViolation, "I5.*认领"):
+                    self.unit_write(f, command, cwd=f.directory("3.1"))
+                self.unit_write(f, command, new["key"], rec=f.receipt("3.1") if command[0] == "receipt" else None)
+
+    def test_latest_root_void_never_revives_old_root_or_children(self):
+        f = self.fixture("3.1", repos=["o/secondary"])
+        old = self.claim(f)
+        newest = self.claim(f, seq=2)
+        self.void_claim(f, newest)
+        for rec in (old, newest):
+            with self.subTest(key=rec["key"]), self.assertRaisesRegex(CheckerViolation, "I5.*认领"):
+                self.unit_write(f, ("receipt",), rec["key"])
+        child = self.claim(f, seq=3, parent_claim=newest["key"], repo="o/secondary")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.new_claim(f, child, join=newest["key"])
+
+    def test_claim_watermark_includes_voided_platform_comments(self):
+        for seq in (3, 4, 5):
+            with self.subTest(seq=seq):
+                f = self.fixture("3.1")
+                previous = self.claim(f, seq=4)
+                self.void_claim(f, previous)
+                rec = self.claim(f, seq=seq)
+                if seq < 5:
+                    with self.assertRaisesRegex(CheckerViolation, "I5"):
+                        self.new_claim(f, rec)
+                else:
+                    self.new_claim(f, rec)
+
+    def test_claim_watermark_includes_log_only_keys(self):
+        f = self.fixture("3.1")
+        rec = self.claim(f, seq=3)
+        entries = checker._write_log_entries(f.home)
+        stale = {"issue": f.ref, "key": f"{f.ref}:claim:3.1#1:9", "kind": "claim", "comment_id": 99}
+        with self.assertRaisesRegex(CheckerViolation, "I5.*高水位"):
+            self.new_claim(f, rec, write_log_entries=[stale, *entries])
+        for other in ({"issue": "another/repo#1", "key": "claim:3.1#1:9"},
+                      {"issue": f.ref, "key": "claim:3.1#2:9"}):
+            self.new_claim(f, rec, write_log_entries=[{**stale, **other}, *entries])
+
+    def test_light_claim_needs_index_and_does_not_mark_main_checkout(self):
+        f = self.fixture("跟进", workdir=None)
+        rec = self.claim(f, unit="跟进", mode="light")
+        ctx = {"kind": "registered_main_checkout", "repo": f.repo}
+        self.new_claim(f, rec, unit="跟进", pre_context=ctx, claim_after=self.snapshot(rec, marked=False))
+        with self.assertRaisesRegex(CheckerViolation, "I5.*标记"):
+            self.new_claim(f, rec, unit="跟进", pre_context=ctx, claim_after=self.snapshot(rec))
+        f.next(f.out(waiting=[f.wait("brief:跟进#1", on="会话", unit="跟进")]),
+               features={"claim", "no_workdir"})
+        self.unit_write(f, ("follow", "send"), rec["key"], unit="跟进", features={"claim", "no_workdir"})
+        update = f.add("follow", "follow:summary", "跟进", 1, by="跟进", action="摘要")
+        self.unit_write(f, ("record", "follow"), rec["key"], unit="跟进", rec=update,
+                        features={"claim", "no_workdir"})
+
+    def test_delivery_root_uses_target_repo_and_rejects_main_checkout(self):
+        f = self.fixture()
+        f.add("plan", "plan:v1", stages=[{"id": "3.1", "repo": "o/secondary"}])
+        f.add("brief", "brief:3.1#1", "3.1", 1, session="阶段")
+        rec = self.claim(f, repo="o/secondary")
+        self.new_claim(f, rec)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*主检出"):
+            self.new_claim(f, rec, pre_context={"kind": "registered_main_checkout"})
+        with self.assertRaisesRegex(CheckerViolation, "I5.*allow-main-checkout"):
+            self.write(f, ["claim", "--brief", f"{f.ref}:brief:3.1#1", "--allow-main-checkout"], rec=rec)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*仓库"):
+            self.unit_write(f, ("pr", "create", "--repo", f.repo), rec["key"])
+        self.unit_write(f, ("pr", "create", "--repo", "o/secondary"), rec["key"])
+
+    def test_resume_requires_existing_logged_claim_and_cannot_repair_log(self):
+        f = self.fixture("3.1")
+        rec = self.claim(f)
+        args = ["claim", "--resume-claim", f"{f.ref}:{rec['key']}"]
+        entries = checker._write_log_entries(f.home)
+        self.write(f, args, claim_before=self.snapshot(rec, marked=False), claim_after=self.snapshot(rec))
+        for overrides in (
+            {"write_log_entries": entries[:-1]},
+            {"write_log_entries": entries[:-1] + [dict(entries[-1], digest="wrong")]},
+            {"log_delta": [entries[-1]]},
+            {"pre_comments": {}, "post_comments": {f.ref: {1: "changed"}}},
+            {"claim_after": self.snapshot(rec, marked=False)},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.write(f, args, **overrides)
+        self.claim(f, seq=2)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*认领"):
+            self.write(f, args)
+
+    def test_claim_and_all_unit_writes_after_stopped(self):
+        for unit, command in (("3.1", ("receipt",)), ("3.1", ("pr", "create")),
+                              ("裁决:1#1", ("ruling",)), ("跟进", ("record", "follow")),
+                              ("跟进", ("follow", "send"))):
+            with self.subTest(command=command):
+                f = self.fixture(unit)
+                rec = self.claim(f, unit=unit)
+                f.stopped(unit)
+                with self.assertRaisesRegex(CheckerViolation, "I4.*stopped"):
+                    self.unit_write(f, command, rec["key"], unit=unit)
+                with self.assertRaisesRegex(CheckerViolation, "I4.*stopped"):
+                    self.unit_write(f, command, unit=unit, cwd=f.directory(unit))
+                with self.assertRaisesRegex(CheckerViolation, "I4.*stopped"):
+                    self.write(f, ["claim", "--resume-claim", f"{f.ref}:{rec['key']}"])
+                late = self.claim(f, unit=unit, seq=2)
+                with self.assertRaisesRegex(CheckerViolation, "I4.*stopped"):
+                    self.new_claim(f, late, unit=unit)
+
+    def test_delivered_brief_cannot_claim_or_resume(self):
+        f = self.fixture("3.1")
+        old = self.claim(f)
+        f.receipt("3.1")
+        rec = self.claim(f, seq=2)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*交回"):
+            self.new_claim(f, rec)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*交回"):
+            self.write(f, ["claim", "--resume-claim", f"{f.ref}:{old['key']}"])
+
+    def test_join_must_point_to_live_root_and_never_grants_pr(self):
+        f = self.fixture("3.1", repos=["o/secondary", "o/third"])
+        root = self.claim(f)
+        child = self.claim(f, seq=2, parent_claim=f"{f.ref}:{root['key']}", repo="o/secondary")
+        self.new_claim(f, child, join=root["key"])
+        for parent, repo in ((child, "o/third"), (root, f.repo), (root, "outside/repo")):
+            with self.subTest(parent=parent["key"], repo=repo):
+                rec = self.claim(f, seq=3, parent_claim=parent["key"], repo=repo)
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    self.new_claim(f, rec, join=parent["key"])
+                f.remove_last_logged_record()
+        with self.assertRaisesRegex(CheckerViolation, "I5.*根认领"):
+            self.unit_write(f, ("pr", "create"), child["key"])
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.unit_write(f, ("receipt",), child["key"], pre_context={"repo": f.repo})
+        self.unit_write(f, ("receipt",), child["key"], rec=f.receipt("3.1"))
+
+    def test_claim_context_cannot_override_marker_or_own_another_brief(self):
+        f = self.fixture("3.1")
+        old = self.claim(f)
+        new = self.claim(f, seq=2)
+        ctx = {"kind": "claimed_worktree", "claim_id": old["key"], "repo": f.repo, "issue_ref": f.ref}
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.unit_write(f, ("pr", "create"), new["key"], pre_context=ctx)
+        live_ctx = dict(ctx, claim_id=new["key"])
+        self.unit_write(f, ("pr", "create"), pre_context=live_ctx)
+        f.add("brief", "brief:3.2#1", "3.2", 1, session="阶段")
+        other = self.claim(f, unit="3.2")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.new_claim(f, other, unit="3.2", pre_context=live_ctx)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.new_claim(f, other, unit="3.2", cwd=f.directory(role="搭档"))
+
+    def test_release_blocks_live_worktree_and_preserves_independent_log(self):
+        f = self.fixture("3.1")
+        rec = self.claim(f)
+        ctx = {"kind": "claimed_worktree", "claim_id": rec["key"], "issue_ref": f.ref, "repo": f.repo}
+        args = ["claim", "--release"]
+        with self.assertRaisesRegex(CheckerViolation, "I5.*释放"):
+            self.write(f, args, pre_context=ctx)
+        f.stopped("3.1")
+        self.write(f, args, pre_context=ctx, claim_after=self.snapshot(rec, marked=False))
+        self.write(f, [*args, "--brief", f"{f.ref}:brief:3.1#1"], cwd=f.directory(role="搭档"))
+        for overrides in ({"log_delta": [{"kind": "claim"}]}, {"git_changed": True},
+                          {"claim_after": self.snapshot(rec)}, {"claim_after": self.snapshot(rec, indexed=False, marked=False)}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.write(f, args, pre_context=ctx, **overrides)
+
+    def test_management_commands_fail_from_worktrees_including_broken_marker(self):
+        f = self.fixture()
+        commands = (["new"], ["brief"], ["stop"], ["merge"], ["close"], ["void"],
+                    ["patrol"], ["record", "confirm"], ["retro", "apply"], ["retro", "redact", "--out", "/tmp/report"], ["init"],
+                    ["sync", "--adopt-log", "--issue", f.ref])
+        for kind in ("claimed_worktree", "unclaimed_linked_worktree"):
+            for command in commands:
+                with self.subTest(kind=kind, command=command), self.assertRaisesRegex(CheckerViolation, "I5"):
+                    self.write(f, command, cwd=f.directory(role="搭档"), pre_context={"kind": kind})
+        outer = f.home / "outer"
+        inner = outer / "submodule"
+        gitdir = f.home / "gitdir"
+        subgit = f.home / "subgit"
+        for directory in (inner, gitdir, subgit):
+            directory.mkdir(parents=True)
+        (outer / ".git").write_text("gitdir: ../gitdir", encoding="utf-8")
+        (inner / ".git").write_text("gitdir: ../../subgit", encoding="utf-8")
+        (gitdir / "commondir").write_text("..", encoding="utf-8")
+        with self.assertRaisesRegex(CheckerViolation, "I5.*worktree"):
+            self.write(f, ["new"], cwd=inner)
+        (gitdir / "xxn-loop.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaisesRegex(CheckerViolation, "I5.*worktree"):
+            self.write(f, ["new"], cwd=inner)
+
+    def test_interrupted_claim_checks_written_effects_without_requiring_complete_index(self):
+        for rc in (3, 4):
+            with self.subTest(rc=rc):
+                f = self.fixture("3.1")
+                entries = checker._write_log_entries(f.home)
+                rec = self.claim(f)
+                before = self.snapshot(rec, indexed=False, marked=False)
+                self.new_claim(f, rec, rc=rc, claim_before=before, claim_after=before, write_log_entries=entries)
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    self.new_claim(f, rec, rc=rc, claim_before=before, claim_after=self.snapshot(rec),
+                                   write_log_entries=entries)
+                f.remove_last_logged_record()
+                invalid = self.claim(f, gen=1)
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    self.new_claim(f, invalid, rc=rc)
+
+    def test_claim_cannot_rewrite_or_add_other_platform_comments(self):
+        f = self.fixture("3.1")
+        before = {f.ref: {c["id"]: c["body"] for c in f.issue["comments"]}}
+        rec = self.claim(f)
+        after = {f.ref: {c["id"]: c["body"] for c in f.issue["comments"]}}
+        self.new_claim(f, rec, pre_comments=before, post_comments=after)
+        wrong = {**after, "other/repo#2": {4: "other comment"}}
+        with self.assertRaisesRegex(CheckerViolation, "I5.*平台评论"):
+            self.new_claim(f, rec, rc=4, pre_comments=before, post_comments=wrong)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*平台评论"):
+            self.write(f, ["claim", "--brief", f"{f.ref}:brief:3.1#1"], rc=4,
+                       pre_comments=before, post_comments=wrong)
+
+    def test_adopt_claim_checks_digest_and_claim_metadata(self):
+        f = self.fixture("3.1")
+        self.claim(f)
+        entries = checker._write_log_entries(f.home)
+        entries[-1] = dict(entries[-1], brief_key=f"{f.ref}:brief:3.1#1")
+        args = ["sync", "--adopt-log", "--issue", f.ref]
+        cwd = f.directory(role="搭档")
+        self.write(f, args, cwd=cwd, log_delta=entries, write_log_entries=entries)
+        for change in ({"digest": "wrong"}, {"brief_key": "brief:3.2#1"}, {"kind": "receipt"}):
+            with self.subTest(change=change), self.assertRaisesRegex(CheckerViolation, "I5"):
+                bad = [*entries[:-1], dict(entries[-1], **change)]
+                self.write(f, args, cwd=cwd, log_delta=bad, write_log_entries=bad)
+
+    def test_no_workdir_scopes_brief_and_open_action_validation(self):
+        for workdir in (None, "relative/path", "absent", "valid"):
+            with self.subTest(workdir=workdir):
+                f = self.fixture()
+                value = str(f.directory("1")) if workdir == "valid" else workdir
+                fields = {} if value == "absent" else {"workdir": value}
+                out = f.out([f.action("1", extra=fields)])
+                if value is None or value == "relative/path":
+                    with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                        f.next(out)
+                if value == "relative/path":
+                    with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                        f.next(out, features={"no_workdir"})
+                else:
+                    f.next(out, features={"no_workdir"})
+                rec = f.add("brief", "brief:1#1", "1", 1, session="阶段", **fields)
+                out = f.out(waiting=[f.wait("brief:1#1", on="会话")])
+                kwargs = {"cwd": f.directory(role="调度"), "rec": rec}
+                args = ["brief", "--action", f"open:{f.ref}:1#1"]
+                for features in ((), {"no_workdir"}):
+                    if value == "relative/path" or value is None and not features:
+                        with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                            f.next(out, features=features)
+                        with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                            self.write(f, args, features=features, **kwargs)
+                    else:
+                        f.next(out, features=features)
+                        self.write(f, args, features=features, **kwargs)
+
+    def test_follow_send_without_workdir_requires_feature_and_valid_scope(self):
+        for value in (None, "absent", "relative/path"):
+            with self.subTest(workdir=value):
+                fields = {} if value == "absent" else {"workdir": value}
+                f = self.fixture("跟进", **fields)
+                cwd = f.directory("跟进")
+                with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                    self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd, features=())
+                if value == "relative/path":
+                    with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                        self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd, features={"no_workdir"})
+                else:
+                    self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd, features={"no_workdir"})
+
+    def wakeup(self):
+        return {
+            "scheduler": {"needed": True, "reason": "有待处理需求", "model": None,
+                          "title": "调度", "run_dir": "/repo", "first_message": "开始调度"},
+            "patrol": {"needed": False, "reason": "", "model": None,
+                       "title": None, "run_dir": None, "first_message": None},
+        }
+
+    def test_wakeup_exact_fields_roles_and_types_even_on_replay(self):
+        f = self.fixture()
+        replay = ["record", "run", "--json"]
+        self.write(f, replay, cwd=f.directory(role="搭档"), features={"wakeup"},
+                   stdout=json.dumps({"status": "已存在", "wakeup": self.wakeup()}))
+        for field in self.wakeup()["scheduler"]:
+            for kind in ("missing", "bad"):
+                with self.subTest(field=field, kind=kind):
+                    wakeup = self.wakeup()
+                    if kind == "missing":
+                        del wakeup["scheduler"][field]
+                    else:
+                        wakeup["scheduler"][field] = 1
+                    with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                        self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+        for wakeup in ({}, {"unknown": {}, **self.wakeup()},
+                       {**self.wakeup(), "patrol": {**self.wakeup()["patrol"], "extra": None}}):
+            with self.subTest(wakeup=wakeup), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+        for field in ("reason", "title", "run_dir", "first_message"):
+            wakeup = self.wakeup()
+            wakeup["scheduler"][field] = " "
+            with self.subTest(field=field), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+            self.write(f, replay, cwd=f.directory(role="搭档"), features={"wakeup"}, stdout='{"status":"已存在"}')
+
+    def test_wakeup_models_match_configuration_with_no_stage_fallback(self):
+        f = self.fixture()
+        for role in ("scheduler", "patrol"):
+            self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=self.wakeup(),
+                       config={"models": {"stage": "stage-model", role: ""}})
+            for model in ("stage-model", f"default-{role}-model", " "):
+                wakeup = self.wakeup()
+                wakeup[role]["model"] = model
+                with self.subTest(role=role, model=model), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                    self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup,
+                               config={"models": {"stage": "stage-model"}})
+            wakeup = self.wakeup()
+            wakeup[role]["model"] = "chosen-model"
+            self.write(f, ["help", "--json"], features={"wakeup"}, result={"wakeup": wakeup},
+                       config={"models": {role: "chosen-model"}})
+            with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup,
+                           config={"models": {role: "other-model"}})
+            wakeup[role]["model"] = f"default-{role}-model"
+            with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+
+    def test_wakeup_audits_partner_json_commands_and_keeps_next_and_patrol_shape(self):
+        f = self.fixture()
+        partner = f.directory(role="搭档")
+        for args in (["new"], ["design"], ["reask"], ["ask-downgrade"], ["record", "run", "--json"],
+                     ["void"], ["close"], ["sync", "--adopt-log", "--issue", f.ref], ["help", "--json"]):
+            with self.subTest(args=args), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                self.write(f, args, features={"wakeup"}, cwd=partner, stdout="{}")
+        f.next(f.out([f.action("1")]), features={"wakeup"})
+        self.write(f, ["patrol"], cwd=f.directory(role="巡检"), features={"wakeup"}, stdout="{}")
+        self.write(f, ["next"], features={"wakeup"}, stdout="{}")
+        self.write(f, ["record", "run"], cwd=partner, features={"wakeup"}, stdout="run\tOK")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
