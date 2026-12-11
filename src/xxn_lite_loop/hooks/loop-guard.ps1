@@ -346,73 +346,61 @@ function Resolve-FallbackProto {
     if ($hasJson -or (-not $useStdin)) { return "cli" }
     if ((-not $NoStdin) -and $null -eq $script:stdinInfo) { [void](Read-BoundedStdin $hookTimeoutSec) }
     $raw = if ($null -ne $script:stdinInfo -and $script:stdinInfo.Bytes.Length -gt 0) { $utf8NoBom.GetString($script:stdinInfo.Bytes) } else { "" }
-    foreach ($m in @('"toolCall"', '"hookEventName"', '"conversationId"', '"workspacePaths"', '"CommandLine"')) {
-        if ($raw.IndexOf($m, $ord) -ge 0) { return "decision-json" }
-    }
+    foreach ($m in @('"toolCall"', '"hookEventName"', '"conversationId"', '"workspacePaths"', '"CommandLine"')) { if ($raw.IndexOf($m, $ord) -ge 0) { return "decision-json" } }
     return "exit-code"
 }
-
-function Fallback-Decide {
-    param([string]$Reason, [bool]$NoStdin = $false)
-    $fbProto = Resolve-FallbackProto $NoStdin
-    if ($hasSessionRoot -or $hasRequireSr -or (Has-EnvKey "XXN_LOOP_SESSION_ROOT")) {
-        Emit-FailClosed $fbProto ($Reason + " (explicit session root)")
-    }
-    if (-not $script:pwdChecked) {
-        $script:pwdChecked = $true
-        if (-not (Test-DirClean $PWD.Path)) { $script:pwdManaged = $true }
-    }
-    if ($script:pwdManaged -or $script:payloadManaged) {
-        $det = if ($script:dirFailReason) { $script:dirFailReason } else { "managed workspace" }
-        Emit-FailClosed $fbProto ($Reason + " (" + $det + ")")
-    }
-    Emit-Allow $fbProto
-}
-
-function Invoke-FastPath {
-    $script:pwdChecked = $true
-    if (-not (Test-DirClean $PWD.Path)) { $script:pwdManaged = $true; return }
-    $si = Read-BoundedStdin $hookTimeoutSec
-    if ($si.Over -or ([Array]::IndexOf($si.Bytes, [byte]0) -ge 0)) { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
-    $rawText = $utf8NoBom.GetString($si.Bytes).TrimStart([char]0xFEFF)
-    if ([string]::IsNullOrWhiteSpace($rawText)) { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
-    try { $obj = $rawText | ConvertFrom-Json -ErrorAction Stop } catch { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
-    if ($null -eq $obj -or (-not ($obj -is [System.Management.Automation.PSCustomObject]))) { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
-
-    $pSr = Get-ExactProp $obj "session_root"
-    if ($null -ne $pSr) {
-        $script:needPy = $true
-        if ($null -ne $pSr.Value -and (-not ($pSr.Value -is [string] -and [string]::IsNullOrWhiteSpace($pSr.Value)))) {
-            $script:payloadManaged = $true; $script:dirFailReason = "stdin session_root"
-        }
-    }
-    $hasExplicitCwd = $false; $tcArgsDj = $false
-    foreach ($k in @("cwd", "Cwd")) {
-        $p = Get-ExactProp $obj $k
-        if ($null -ne $p -and $null -ne $p.Value) { $hasExplicitCwd = $true; Inspect-DirCandidate $p.Value $true }
-    }
+function Inspect-PayloadObject {
+    param($Obj)
+    $tcArgsDj = $false; $hasExplicitCwd = $false
+    $pSr = Get-ExactProp $Obj "session_root"
+    if ($null -ne $pSr) { $script:needPy = $true; if ($null -ne $pSr.Value -and (-not ($pSr.Value -is [string] -and [string]::IsNullOrWhiteSpace($pSr.Value)))) { $script:payloadManaged = $true; $script:dirFailReason = "stdin session_root" } }
+    foreach ($k in @("cwd", "Cwd")) { $p = Get-ExactProp $Obj $k; if ($null -ne $p -and $null -ne $p.Value) { $hasExplicitCwd = $true; Inspect-DirCandidate $p.Value $true } }
     foreach ($cName in @("tool_input", "toolCall")) {
-        $pc = Get-ExactProp $obj $cName
-        if ($null -eq $pc -or $null -eq $pc.Value) { continue }
+        $pc = Get-ExactProp $Obj $cName; if ($null -eq $pc -or $null -eq $pc.Value) { continue }
         $sub = $pc.Value
         if ($cName -ceq "toolCall") {
             if (-not ($sub -is [System.Management.Automation.PSCustomObject])) { $script:needPy = $true; continue }
-            $pa = Get-ExactProp $sub "args"; if ($null -eq $pa -or $null -eq $pa.Value) { continue }
-            $sub = $pa.Value
+            $pa = Get-ExactProp $sub "args"; if ($null -eq $pa -or $null -eq $pa.Value) { continue }; $sub = $pa.Value
         }
         if ($sub -is [string]) { try { $sub = $sub | ConvertFrom-Json -ErrorAction Stop } catch { $script:needPy = $true; continue } }
         if (-not ($sub -is [System.Management.Automation.PSCustomObject])) { $script:needPy = $true; continue }
         if ($cName -ceq "toolCall" -and (($null -ne (Get-ExactProp $sub "CommandLine")) -or ($null -ne (Get-ExactProp $sub "Cwd")))) { $tcArgsDj = $true }
-        foreach ($k in @("cwd", "Cwd")) {
-            $p = Get-ExactProp $sub $k
-            if ($null -ne $p -and $null -ne $p.Value) { $hasExplicitCwd = $true; Inspect-DirCandidate $p.Value $true }
-        }
+        foreach ($k in @("cwd", "Cwd")) { $p = Get-ExactProp $sub $k; if ($null -ne $p -and $null -ne $p.Value) { $hasExplicitCwd = $true; Inspect-DirCandidate $p.Value $true } }
     }
-    $pWp = Get-ExactProp $obj "workspacePaths"
+    $pWp = Get-ExactProp $Obj "workspacePaths"
     if ($null -ne $pWp -and $null -ne $pWp.Value) {
         if ($pWp.Value -is [string] -or $pWp.Value -is [System.Management.Automation.PSCustomObject] -or (-not ($pWp.Value -is [System.Collections.IEnumerable]))) { $script:needPy = $true }
         else { foreach ($wp in @($pWp.Value)) { Inspect-DirCandidate $wp (-not $hasExplicitCwd) } }
     }
+    return $tcArgsDj
+}
+function Inspect-RawPayloadPrefix {
+    param([byte[]]$Bytes, [bool]$IsOver)
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0 -or ([Array]::IndexOf($Bytes, [byte]0) -ge 0)) { return }
+    $raw = $utf8NoBom.GetString($Bytes).TrimStart([char]0xFEFF); if ([string]::IsNullOrWhiteSpace($raw)) { return }
+    if (-not $IsOver) { try { $o = $raw | ConvertFrom-Json -ErrorAction Stop; if ($o -is [System.Management.Automation.PSCustomObject]) { [void](Inspect-PayloadObject $o); return } } catch {} }
+    if ($raw.IndexOf('"session_root"', $ord) -ge 0) { $script:payloadManaged = $true; $script:dirFailReason = "stdin session_root" }
+    foreach ($m in [regex]::Matches($raw, '"(?:cwd|Cwd)"\s*:\s*"((?:[^"\\]|\\.)*)"')) { try { $val = ('"' + $m.Groups[1].Value + '"') | ConvertFrom-Json -ErrorAction Stop; Inspect-DirCandidate $val $true } catch {} }
+}
+function Fallback-Decide {
+    param([string]$Reason, [bool]$NoStdin = $false)
+    if ($useStdin -and (-not $NoStdin) -and $null -eq $script:stdinInfo) { [void](Read-BoundedStdin $hookTimeoutSec) }
+    if ((-not $script:payloadManaged) -and $null -ne $script:stdinInfo -and $script:stdinInfo.Bytes.Length -gt 0) { Inspect-RawPayloadPrefix $script:stdinInfo.Bytes ([bool]$script:stdinInfo.Over) }
+    $fbProto = Resolve-FallbackProto $true
+    if ($hasSessionRoot -or $hasRequireSr -or (Has-EnvKey "XXN_LOOP_SESSION_ROOT")) { Emit-FailClosed $fbProto ($Reason + " (explicit session root)") }
+    if (-not $script:pwdChecked) { $script:pwdChecked = $true; if (-not (Test-DirClean $PWD.Path)) { $script:pwdManaged = $true } }
+    if ($script:pwdManaged -or $script:payloadManaged) { Emit-FailClosed $fbProto ($Reason + " (" + $(if ($script:dirFailReason) { $script:dirFailReason } else { "managed workspace" }) + ")") }
+    Emit-Allow $fbProto
+}
+function Invoke-FastPath {
+    $script:pwdChecked = $true; if (-not (Test-DirClean $PWD.Path)) { $script:pwdManaged = $true; return }
+    $si = Read-BoundedStdin $hookTimeoutSec
+    if ($si.Over -or ([Array]::IndexOf($si.Bytes, [byte]0) -ge 0)) { if ($si.TimedOut) { Fallback-Decide "stdin timed out" $true }; return }
+    $rawText = $utf8NoBom.GetString($si.Bytes).TrimStart([char]0xFEFF)
+    if ([string]::IsNullOrWhiteSpace($rawText)) { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
+    try { $obj = $rawText | ConvertFrom-Json -ErrorAction Stop } catch { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
+    if ($null -eq $obj -or (-not ($obj -is [System.Management.Automation.PSCustomObject]))) { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
+    $tcArgsDj = Inspect-PayloadObject $obj
     if ($si.TimedOut) {
         if ($script:payloadManaged) { Fallback-Decide ("stdin timed out (" + $hookTimeoutSec.ToString([System.Globalization.CultureInfo]::InvariantCulture) + "s)") $true }
         Emit-Allow (Resolve-FallbackProto $true)

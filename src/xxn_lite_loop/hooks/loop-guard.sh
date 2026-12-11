@@ -229,7 +229,7 @@ init_loop_home() {
 
 check_dir_clean() {
     _DIR_FAIL_REASON=""
-    [ -n "$_PWD_REAL" ] && [ "$1" = "$_PWD_REAL" ] && return 0
+    if [ -n "$_PWD_REAL" ] && { [ "$1" = "$_PWD_REAL" ] || [ "$1" = "${PWD:-}" ]; }; then return 0; fi
     init_loop_home || { _DIR_FAIL_REASON=$_LOOP_HOME_ERR; return 1; }
     if [ "$1" = "." ]; then _d=$(pwd -P 2>/dev/null) || { _DIR_FAIL_REASON="cannot resolve pwd"; return 1; }
     else _d=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || { _DIR_FAIL_REASON="cannot resolve dir"; return 1; }; fi
@@ -268,9 +268,9 @@ read_stdin_bounded() {
     [ "$_STDIN_READ" -eq 1 ] && return 0
     if [ -t 0 ]; then _STDIN_READ=1; _RAW_IN=""; return 0; fi
     [ -n "$_DD_BIN" ] && [ -n "$_CAT_BIN" ] && [ -n "$_WC_BIN" ] && ensure_tmp_dir || return 1
-    _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"
+    _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"; _in_st="$_tmp_dir/in.st"
     exec 3<&0
-    "$_DD_BIN" bs=1 count=65537 of="$_in_file" <&3 2>/dev/null &
+    "$_DD_BIN" bs=1 count=65537 of="$_in_file" <&3 2>"$_in_st" &
     _rp=$!
     exec 3<&-
     _rwp=""
@@ -291,9 +291,17 @@ read_stdin_bounded() {
     _STDIN_READ=1
     [ -f "$_in_to" ] && _STDIN_TO=1
     [ -f "$_in_file" ] || { _RAW_IN=""; return 0; }
-    _sz=$("$_WC_BIN" -c < "$_in_file" 2>/dev/null || echo 65537); _sz=$((_sz + 0))
-    if [ "$_sz" -gt 65536 ]; then _STDIN_OVER=1; return 0; fi
-    _RAW_IN=$("$_CAT_BIN" "$_in_file" 2>/dev/null; printf x); _RAW_IN=${_RAW_IN%x}
+    _dd_r=""
+    [ -f "$_in_st" ] && IFS= read -r _dd_r < "$_in_st" 2>/dev/null || true
+    case "$_dd_r" in
+        [0-9]*+*) _sz=${_dd_r%%+*} ;;
+        *) _sz=$("$_WC_BIN" -c < "$_in_file" 2>/dev/null || echo 65537) ;;
+    esac
+    _sz=$((_sz + 0))
+    [ "$_sz" -gt 65536 ] && _STDIN_OVER=1
+    _RAW_IN=""; _ln=""
+    while IFS= read -r _ln; do _RAW_IN="${_RAW_IN}${_ln}${LF}"; done < "$_in_file"
+    [ -n "$_ln" ] && _RAW_IN="${_RAW_IN}${_ln}"
     if [ "$_sz" -gt 0 ]; then
         if [ -n "${ZSH_VERSION:-}" ]; then
             if [ -n "$_TR_BIN" ]; then
@@ -352,8 +360,11 @@ inspect_payload_fast() {
 fallback_decide() {
     _fb_reason=$1
     _fb_no_stdin=${2:-0}
-    if [ "$REQ_PROTO" = "auto" ] && [ "$HAS_JSON" -eq 0 ] && [ "$USE_STDIN" -eq 1 ] && [ "$_fb_no_stdin" -eq 0 ] && [ "$_STDIN_READ" -eq 0 ]; then
+    if [ "$USE_STDIN" -eq 1 ] && [ "$_fb_no_stdin" -eq 0 ] && [ "$_STDIN_READ" -eq 0 ]; then
         read_stdin_bounded || true
+    fi
+    if [ "$_STDIN_READ" -eq 1 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ]; then
+        inspect_payload_fast || true
     fi
     infer_proto 0
     _fb_proto=$RESOLVED_PROTO
@@ -381,11 +392,9 @@ if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SESSION_ROO
         _PWD_MANAGED=1
     elif read_stdin_bounded; then
         if [ "$_STDIN_TO" -eq 1 ]; then
-            if [ "$_STDIN_OVER" -eq 0 ] && [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ]; then
+            if [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ]; then
                 inspect_payload_fast || true
-                if [ "$_PAYLOAD_MANAGED" -eq 1 ]; then
-                    fallback_decide "stdin timed out (${HOOK_TIMEOUT_SECONDS}s)" 1
-                fi
+                [ "$_PAYLOAD_MANAGED" -eq 1 ] && fallback_decide "stdin timed out (${HOOK_TIMEOUT_SECONDS}s)" 1
             fi
             infer_proto 0
             emit_allow "$RESOLVED_PROTO"

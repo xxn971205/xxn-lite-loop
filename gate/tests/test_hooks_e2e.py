@@ -451,6 +451,36 @@ class TestPosixHookEndToEnd(unittest.TestCase):
         r_big_blk = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=big_payload)
         self.assertEqual(r_big_blk.returncode, 2, decode_utf8(r_big_blk.stderr))
 
+        # Regression (verifier FF1): >64KB claimed-cwd payload under missing/crash/timeout/invalid-timeout AND small payload under invalid-timeout MUST fail closed
+        small_dj = json.dumps({
+            "hookEventName": "PreToolUse", "cwd": str(wt["claimed_wt"]),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push -f"}},
+        }).encode("utf-8")
+        big_dj = json.dumps({
+            "hookEventName": "PreToolUse", "cwd": str(wt["claimed_wt"]),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push -f", "note": pad}},
+        }).encode("utf-8")
+        self.assertGreater(len(big_dj), 65536)
+        crash_stub = self.root / "crash-loop"
+        crash_stub.write_text("#!/bin/sh\nexit 17\n", encoding="utf-8")
+        crash_stub.chmod(0o755)
+        hang_stub = self.root / "hang-loop"
+        hang_stub.write_text("#!/bin/sh\n/bin/sleep 5\n", encoding="utf-8")
+        hang_stub.chmod(0o755)
+        miss_env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop-missing", clear_path=True)
+        for label, pay, env_override in (
+            ("small_invalid_timeout", small_dj, {**live_env, "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0"}),
+            ("big_missing", big_dj, miss_env),
+            ("big_invalid_timeout", big_dj, {**live_env, "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0"}),
+            ("big_crash", big_dj, base_env(self.dirs["loop_home"], loop_bin=str(crash_stub))),
+            ("big_timeout", big_dj, base_env(self.dirs["loop_home"], loop_bin=str(hang_stub), extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0.3"})),
+        ):
+            with self.subTest(fallback_fail_closed=label):
+                r_fc = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=outside, env=env_override, stdin_bytes=pay)
+                self.assertEqual(r_fc.returncode, 0, decode_utf8(r_fc.stderr))
+                self.assertEqual(json.loads(decode_utf8(r_fc.stdout))["decision"], "deny")
+                self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_fc.stderr))
+
     def test_unclosed_stdin_bounded_timeout_outside_and_managed_live_and_missing_loop(self) -> None:
         wt = setup_worktree_fixtures(self.root)
         counter = self.root / "spy-unclosed.count"
