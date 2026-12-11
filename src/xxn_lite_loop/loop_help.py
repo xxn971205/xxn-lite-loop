@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from .action_recheck import collect_eval_inputs
+from .action_recheck import collect_eval_inputs_with_faults
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .config_schema import LegacyJsonPreferenceError, reject_legacy_json_preferences
 from .doctor import run_doctor
@@ -269,13 +269,14 @@ def _load_status_readonly(
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
     with readonly_forge_guard(forge):
-        issues, inflight_by_issue, host_sessions = collect_eval_inputs(
+        issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
             forge, config, issue_ref=issue_ref, include_ended=include_ended, allow_ended_explicit=True,
             write_log=wl_store, write_log_entries=wl_entries, host_store=host_store, ignore_corrupt_log=True,
         )
         return loop_status(
             issues, config, issue_filter=issue_ref, host_sessions=host_sessions,
             inflight_by_issue=inflight_by_issue, include_ended=include_ended,
+            incomplete_repos=incomplete_repos,
         )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import hashlib
 from typing import Any
 
@@ -809,12 +810,30 @@ def evaluate_issue(
     return actions, waiting
 
 
+def _is_open_session_action(act: dict[str, Any]) -> bool:
+    return act.get("type") == "开会话" or str(act.get("key", "")).startswith("open:")
+
+
+def _resolve_valid_record_key(folded: FoldedIssue, act: dict[str, Any]) -> str:
+    _, trig_key = _open_action_readiness(folded, act)
+    if trig_key in folded.by_key:
+        return trig_key
+    if folded.intake is not None:
+        intake_key = str(folded.intake.get("key") or "")
+        if intake_key in folded.by_key:
+            return intake_key
+    if folded.records:
+        return str(folded.records[-1]["key"])
+    return trig_key
+
+
 def evaluate_all_issues(
     issues: list[dict[str, Any]],
     config: dict[str, Any],
     *,
     host_sessions: dict[str, Any] | None = None,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
+    incomplete_repos: Collection[str] | None = None,
 ) -> tuple[
     list[str],
     dict[str, FoldedIssue],
@@ -864,76 +883,106 @@ def evaluate_all_issues(
         eval_actions[ref] = iss_actions
         eval_waiting[ref] = iss_waiting
 
-    # R5-R10: Enforce max_mainline_sessions & max_follow_sessions globally across all non-ended issues
+    # R5-R10 & D4.1/D4.2: Enforce max_mainline_sessions & max_follow_sessions globally across all non-ended issues
+    norm_incomplete = sorted({str(r).strip() for r in (incomplete_repos or ()) if str(r).strip()})
     if max_mainline is not None or max_follow is not None:
-        used_mainline_keys: set[tuple[str, str, int]] = set()
-        used_follow_keys: set[tuple[str, str, int]] = set()
-        for ref in ordered_refs:
-            if lc_map[ref] == "已结束":
-                continue
-            folded = folded_map[ref]
-            if folded.intake is None:
-                continue
-            for u_id, att in all_unstopped_briefs(folded):
-                if is_mainline_unit(u_id):
-                    used_mainline_keys.add((ref, u_id, att.attempt))
-                else:
-                    used_follow_keys.add((ref, u_id, att.attempt))
-            if host_sessions is not None:
-                for _, h_u, h_a in _host_running_briefs_for_issue(folded, host_sessions):
-                    if is_mainline_unit(h_u):
-                        used_mainline_keys.add((ref, h_u, h_a))
-                    else:
-                        used_follow_keys.add((ref, h_u, h_a))
-
-        mainline_candidates: list[tuple[int, str, str, int, str, dict[str, Any]]] = []
-        follow_candidates: list[tuple[int, str, str, int, str, dict[str, Any]]] = []
-        for ref in ordered_refs:
-            folded = folded_map[ref]
-            for act in eval_actions[ref]:
-                if act.get("type") != "开会话":
-                    continue
-                ready_cid, trig_key = _open_action_readiness(folded, act)
-                item = (ready_cid, ref, str(act.get("unit", "")), int(act.get("attempt", 1)), trig_key, act)
-                if is_mainline_unit(str(act.get("unit", ""))):
-                    mainline_candidates.append(item)
-                else:
-                    follow_candidates.append(item)
-
-        queued_info: dict[str, tuple[str, dict[str, Any]]] = {}
-
-        if max_mainline is not None:
-            rem_main = max(0, max_mainline - len(used_mainline_keys))
-            mainline_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-            for _, ref, _, _, trig_key, act in mainline_candidates[rem_main:]:
-                queued_info[act["key"]] = (trig_key, act)
-
-        if max_follow is not None:
-            rem_fol = max(0, max_follow - len(used_follow_keys))
-            follow_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-            for _, ref, _, _, trig_key, act in follow_candidates[rem_fol:]:
-                queued_info[act["key"]] = (trig_key, act)
-
-        if queued_info:
+        if norm_incomplete:
             for ref in ordered_refs:
+                folded = folded_map[ref]
+                own_repo = ref.rsplit("#", 1)[0]
+                sibling_faults = [r for r in norm_incomplete if r != own_repo]
+                effective_faults = sibling_faults + ([own_repo] if own_repo in norm_incomplete else [])
+                scope_label = "兄弟仓" if (sibling_faults and own_repo not in norm_incomplete) else "仓库"
+                why_msg = (
+                    f"{scope_label}（{'、'.join(effective_faults)}）查询失败，"
+                    "并发名额暂不可核实，已暂停开会话，请搭档排查故障仓后重试"
+                )
                 kept_actions: list[dict[str, Any]] = []
                 for act in eval_actions[ref]:
-                    if act["key"] in queued_info:
-                        trig_key, _ = queued_info[act["key"]]
+                    if _is_open_session_action(act):
+                        valid_rec_key = _resolve_valid_record_key(folded, act)
                         eval_waiting[ref].append(
                             {
                                 "issue": ref,
                                 "unit": act["unit"],
                                 "attempt": act["attempt"],
-                                "on": "会话",
-                                "session": act["session"],
-                                "ref": format_fq_key(ref, trig_key),
-                                "why": "等名额",
+                                "on": "搭档",
+                                "ref": format_fq_key(ref, valid_rec_key),
+                                "why": why_msg,
                             }
                         )
                     else:
                         kept_actions.append(act)
                 eval_actions[ref] = kept_actions
+        else:
+            used_mainline_keys: set[tuple[str, str, int]] = set()
+            used_follow_keys: set[tuple[str, str, int]] = set()
+            for ref in ordered_refs:
+                if lc_map[ref] == "已结束":
+                    continue
+                folded = folded_map[ref]
+                if folded.intake is None:
+                    continue
+                for u_id, att in all_unstopped_briefs(folded):
+                    if is_mainline_unit(u_id):
+                        used_mainline_keys.add((ref, u_id, att.attempt))
+                    else:
+                        used_follow_keys.add((ref, u_id, att.attempt))
+                if host_sessions is not None:
+                    for _, h_u, h_a in _host_running_briefs_for_issue(folded, host_sessions):
+                        if is_mainline_unit(h_u):
+                            used_mainline_keys.add((ref, h_u, h_a))
+                        else:
+                            used_follow_keys.add((ref, h_u, h_a))
+
+            mainline_candidates: list[tuple[int, str, str, int, str, dict[str, Any]]] = []
+            follow_candidates: list[tuple[int, str, str, int, str, dict[str, Any]]] = []
+            for ref in ordered_refs:
+                folded = folded_map[ref]
+                for act in eval_actions[ref]:
+                    if act.get("type") != "开会话":
+                        continue
+                    ready_cid, trig_key = _open_action_readiness(folded, act)
+                    item = (ready_cid, ref, str(act.get("unit", "")), int(act.get("attempt", 1)), trig_key, act)
+                    if is_mainline_unit(str(act.get("unit", ""))):
+                        mainline_candidates.append(item)
+                    else:
+                        follow_candidates.append(item)
+
+            queued_info: dict[str, tuple[str, dict[str, Any]]] = {}
+
+            if max_mainline is not None:
+                rem_main = max(0, max_mainline - len(used_mainline_keys))
+                mainline_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+                for _, ref, _, _, trig_key, act in mainline_candidates[rem_main:]:
+                    queued_info[act["key"]] = (trig_key, act)
+
+            if max_follow is not None:
+                rem_fol = max(0, max_follow - len(used_follow_keys))
+                follow_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+                for _, ref, _, _, trig_key, act in follow_candidates[rem_fol:]:
+                    queued_info[act["key"]] = (trig_key, act)
+
+            if queued_info:
+                for ref in ordered_refs:
+                    kept_actions = []
+                    for act in eval_actions[ref]:
+                        if act["key"] in queued_info:
+                            trig_key, _ = queued_info[act["key"]]
+                            eval_waiting[ref].append(
+                                {
+                                    "issue": ref,
+                                    "unit": act["unit"],
+                                    "attempt": act["attempt"],
+                                    "on": "会话",
+                                    "session": act["session"],
+                                    "ref": format_fq_key(ref, trig_key),
+                                    "why": "等名额",
+                                }
+                            )
+                        else:
+                            kept_actions.append(act)
+                    eval_actions[ref] = kept_actions
 
     return ordered_refs, folded_map, lc_map, eval_actions, eval_waiting
 
@@ -944,6 +993,8 @@ def loop_next(
     issue_filter: str | None = None,
     host_sessions: dict[str, Any] | None = None,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
+    *,
+    incomplete_repos: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> 5.2 JSON output (with R5-R10 concurrency limits)."""
     ordered_refs, folded_map, lc_map, eval_actions, eval_waiting = evaluate_all_issues(
@@ -951,6 +1002,7 @@ def loop_next(
         config,
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
+        incomplete_repos=incomplete_repos,
     )
 
     target_refs = [ref for ref in ordered_refs if issue_filter is None or ref == issue_filter]

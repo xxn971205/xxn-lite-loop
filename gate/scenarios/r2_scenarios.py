@@ -70,7 +70,7 @@ def scenario_r2_a1_stage5(h: Harness) -> None:
 
 
 def scenario_r2_a2_a3_first_id(h: Harness) -> None:
-    """R2-A-2-a3-first-id 占位 3 缺测试期望时改写 3.2 跳号路线被拒；合法 3.1 仍被 D3 拦下"""
+    """R2-A-2-a3-first-id 占位 3 缺测试期望时 D3 先于 D2 拦下；改写 3.2 跳号路线被拒；合法 3.1 仍被 D3 拦下，补齐设计后再走 D2 开会话"""
     no_te = FULL_DESIGN_MD.replace("## 测试期望", "## 未提供")
     iss = h.new_issue("R2-A2-跳号与D3拦截", design_body=no_te)
     d = h.record_design(iss, no_te)
@@ -78,8 +78,7 @@ def scenario_r2_a2_a3_first_id(h: Harness) -> None:
     h.record("plan", iss, _plan_md(1, [("3", "阶段交付")], retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
 
-    ak = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
-    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+    # D3 blocks BEFORE D2 ask
     out_d3 = h.next(iss)
     assert out_d3["actions"][0]["type"] == "记门铃并敲门铃" and "测试期望" in out_d3["actions"][0]["message"], out_d3
     h.execute_action(out_d3["actions"][0])
@@ -92,6 +91,17 @@ def scenario_r2_a2_a3_first_id(h: Harness) -> None:
     h.record("plan", iss, _plan_md(2, [("3.1", "阶段交付 1/1")], retro=False), cwd_role=ROLE_PARTNER)
     out_d3_2 = h.next(iss)
     assert out_d3_2["actions"][0]["type"] == "记门铃并敲门铃" and "测试期望" in out_d3_2["actions"][0]["message"], out_d3_2
+    h.execute_action(out_d3_2["actions"][0])
+
+    # Complete design -> normal D2 human confirm -> open 3.1#1
+    d2 = h.record_design(iss, FULL_DESIGN_MD)
+    assert d2["missing"] == [], d2
+    out_d2 = h.next(iss)
+    assert out_d2["actions"][0]["type"] == "记待您确认并敲搭档", out_d2
+    ak = h.execute_action(out_d2["actions"][0])["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+    out_open = h.next(iss)
+    assert out_open["actions"][0]["type"] == "开会话" and out_open["actions"][0]["unit"] == "3.1", out_open
 
 
 def scenario_r2_a3_a24_multi(h: Harness) -> None:

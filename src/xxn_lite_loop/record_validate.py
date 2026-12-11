@@ -275,8 +275,18 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
                 m_sub = DELIVERY_SUBSTAGE_RE.match(sid)
                 if m_sub:
                     delivery_nums.append(int(m_sub.group(1)))
-            if not isinstance(s["done_when"], list):
+            done_when = s["done_when"]
+            if not isinstance(done_when, list):
                 raise ValidationError("plan.stages[].done_when 必须为列表")
+            for idx, item in enumerate(done_when):
+                if not isinstance(item, str) or not item.strip():
+                    raise ValidationError(
+                        f"plan.stages[{sid}].done_when[{idx}] 必须为非空字符串，收到 {item!r}"
+                    )
+            if sid != "3" and not done_when:
+                raise ValidationError(
+                    f"plan.stages[{sid}].done_when 不能为空，非占位阶段至少需 1 条完成判定"
+                )
         if has_placeholder_3 and delivery_nums:
             raise ValidationError("plan.stages 中占位 3 不能和 3.k 同时出现")
         if delivery_nums:

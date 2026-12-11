@@ -268,6 +268,36 @@ def _evaluate_mainline(
         return actions, waiting
 
     gate, confirm_node, requires_design = stage_entry_spec(st_id, folded.plan)
+
+    # D3: 第一个交付单元（占位 3 或 3.1），先校验设计记录完整再进入 D2「确认开工」与入口卡点
+    if requires_design:
+        if folded.design is None or bool(folded.design.get("missing")):
+            missing_list = folded.design.get("missing") if folded.design else ["设计记录"]
+            design_tag = folded.design["key"] if folded.design else "no-design"
+            act_key = f"design-missing:{ref}:{st_id}:{design_tag}"
+            if folded.has_bell_for(act_key):
+                waiting.append(
+                    {
+                        "issue": ref,
+                        "unit": st_id,
+                        "on": "搭档",
+                        "ref": format_fq_key(ref, f"bell:{act_key}"),
+                        "why": f"进入阶段交付前设计缺失必填项 {missing_list}，已敲搭档",
+                    }
+                )
+            else:
+                actions.append(
+                    _bell_action(
+                        folded,
+                        action_key=act_key,
+                        to="搭档",
+                        unit_id=st_id,
+                        refs=[folded.design["key"]] if folded.design else [],
+                        message=f"进入阶段交付前设计缺失必填项：{missing_list}，请先询问用户「自己补还是让 Loop 补」，补齐后记新版 design",
+                    )
+                )
+            return actions, waiting
+
     gate_stop = bool(gate and plan_gate_value(folded.plan, gate) == "停")
     confirm_open = bool(confirm_node and not is_confirm_node_off(folded.plan, confirm_node))
     confirm_off = bool(confirm_node and is_confirm_node_off(folded.plan, confirm_node))
@@ -367,35 +397,6 @@ def _evaluate_mainline(
 
     if not entry_passed:
         return actions, waiting
-
-    # D3: 第一个交付单元（占位 3 或 3.1），但没有设计记录，或最新设计记录的 missing 里有必填项
-    if requires_design:
-        if folded.design is None or bool(folded.design.get("missing")):
-            missing_list = folded.design.get("missing") if folded.design else ["设计记录"]
-            design_tag = folded.design["key"] if folded.design else "no-design"
-            act_key = f"design-missing:{ref}:{st_id}:{design_tag}"
-            if folded.has_bell_for(act_key):
-                waiting.append(
-                    {
-                        "issue": ref,
-                        "unit": st_id,
-                        "on": "搭档",
-                        "ref": format_fq_key(ref, f"bell:{act_key}"),
-                        "why": f"进入阶段交付前设计缺失必填项 {missing_list}，已敲搭档",
-                    }
-                )
-            else:
-                actions.append(
-                    _bell_action(
-                        folded,
-                        action_key=act_key,
-                        to="搭档",
-                        unit_id=st_id,
-                        refs=[folded.design["key"]] if folded.design else [],
-                        message=f"进入阶段交付前设计缺失必填项：{missing_list}，请先询问用户「自己补还是让 Loop 补」，补齐后记新版 design",
-                    )
-                )
-            return actions, waiting
 
     # D4: 卡点和确认都过了，当前阶段仍是占位的“3”
     if st_id == "3":

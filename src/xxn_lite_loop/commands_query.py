@@ -7,7 +7,7 @@ import json
 import os
 from typing import Any
 
-from .action_recheck import collect_eval_inputs
+from .action_recheck import collect_eval_inputs_with_faults
 from .commit_errors import format_takeover_recovery_guidance
 from .engine import current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
 from .forge import (
@@ -624,7 +624,7 @@ def cmd_status(
 
     with readonly_forge_guard(forge):
         if as_json:
-            issues, inflight_by_issue, host_sessions = collect_eval_inputs(
+            issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
                 forge,
                 config,
                 issue_ref=args.issue,
@@ -642,6 +642,7 @@ def cmd_status(
                 host_sessions=host_sessions,
                 inflight_by_issue=inflight_by_issue,
                 include_ended=include_ended,
+                incomplete_repos=incomplete_repos,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
@@ -696,7 +697,7 @@ def cmd_next(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    issues, inflight_by_issue, host_sessions = collect_eval_inputs(
+    issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
         forge,
         config,
         issue_ref=args.issue,
@@ -712,6 +713,7 @@ def cmd_next(
         issue_filter=args.issue,
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
+        incomplete_repos=incomplete_repos,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
