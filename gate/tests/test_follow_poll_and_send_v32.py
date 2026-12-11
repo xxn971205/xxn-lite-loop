@@ -187,6 +187,19 @@ class TestFollowPollPreFilter(unittest.TestCase):
             cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
             forge = FakeForge(store_path)
             forge.create_issue(repo="o/r", title="门店盘点导出", body="body", assignee="alice", labels=["loop"])
+            forge.add_comment(
+                "o/r#1",
+                "alice",
+                render_record_comment(
+                    "门店盘点导出",
+                    {
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                        "at": "2026-12-09T09:59:00Z", "owner": "alice", "source": "用户", "repos": ["o/r"],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                    "",
+                ),
+            )
             forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_plan_record(1, follow_interval_minutes=10), ""))
             forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_follow_record("开始", key="follow:开始:1", interval_minutes=5), ""))
             brief_rec = {

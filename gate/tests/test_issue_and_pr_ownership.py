@@ -244,10 +244,13 @@ class TestIssueIntakeGate(unittest.TestCase):
             ["--store", str(self.store_path), "--config", str(self.cfg_path), "patrol", "--issue", ref]
         )
         out_p = io.StringIO()
-        self._run_in_dir(
-            self.patrol_dir,
-            lambda: redirect_stdout(out_p).__enter__() or cmd_patrol(patrol_args, self.forge, self.cfg, write_log=self.wl),
-        )
+        with redirect_stdout(out_p):
+            rc_patrol = self._run_in_dir(
+                self.patrol_dir,
+                lambda: cmd_patrol(patrol_args, self.forge, self.cfg, write_log=self.wl),
+            )
+        self.assertEqual(rc_patrol, 0)
+        self.assertEqual(json.loads(out_p.getvalue())["findings"], [])
         self.forge.reload()
         self.assertEqual(self.forge.get_issue(ref)["comments"], [])
         self.assertEqual(self.forge.get_issue(ref)["labels"], ["loop"])
@@ -384,10 +387,81 @@ class TestIssueIntakeGate(unittest.TestCase):
             )
         self.assertIn("intake", str(ctx_fc.exception))
         self.assertFalse((self.home / "follow-poll-cache.json").exists())
+        self.assertFalse((self.home / "state" / "follow-poll-cache.json").exists())
 
-        # 10) cmd_receipt, cmd_pr_create, cmd_ruling reject when an unmanaged issue somehow has a brief comment
+        # 9b) cmd_follow poll --save-empty-cursor & cmd_follow fetch-media reject Stage A with zero local cache writes
+        poll_args = loop_mod.build_parser().parse_args(
+            [
+                "--store", str(self.store_path), "--config", str(self.cfg_path),
+                "follow", "poll", "--issue", ref, "--group", "oc_test", "--save-empty-cursor", "--json",
+            ]
+        )
+        read_called = False
+
+        def _fake_read(_: Any) -> Any:
+            nonlocal read_called
+            read_called = True
+            return {"data": {"items": []}}
+
+        with self.assertRaises(ValidationError) as ctx_fp:
+            self._run_in_dir(
+                self.partner_dir,
+                lambda: cmd_follow(
+                    poll_args, self.forge, self.cfg,
+                    file_lock_fn=lambda p: mock.MagicMock(__enter__=lambda s: p, __exit__=lambda *a: False),
+                    fold_issue_fn=lambda i, o, **kw: fold_issue(i, o),
+                    write_log=self.wl,
+                    read_transport_fn=_fake_read,
+                ),
+            )
+        self.assertIn("intake", str(ctx_fp.exception))
+        self.assertFalse(read_called)
+        self.assertFalse((self.home / "state" / "follow-poll-cache.json").exists())
+
+        # Voided intake + follow group still rejects fetch-media and poll --save-empty-cursor with zero cache writes
+        ref_voided = self.forge.create_issue(REPO, "作废纳管单", "正文", OWNER, labels=["loop"])["ref"]
+        c_in = _add_logged(self.forge, self.wl, ref_voided, _intake_rec([REPO]))
+        _add_logged(self.forge, self.wl, ref_voided, {**_plan_rec([{"id": "3.1", "name": "交付", "repo": REPO, "done_when": ["C1"]}]), "follow_group": "oc_test"})
+        _add_logged(self.forge, self.wl, ref_voided, {"kind": "void", "key": f"void:{c_in['id']}", "by": "搭档", "stage": "", "refs": [], "comment": c_in["id"], "reason": "误纳管"})
+        media_args = loop_mod.build_parser().parse_args(
+            [
+                "--store", str(self.store_path), "--config", str(self.cfg_path),
+                "follow", "fetch-media", "--issue", ref_voided, "--message-id", "om_1", "--file-key", "img_1", "--json",
+            ]
+        )
+        with self.assertRaises(ValidationError) as ctx_fm:
+            self._run_in_dir(
+                self.partner_dir,
+                lambda: cmd_follow(
+                    media_args, self.forge, self.cfg,
+                    file_lock_fn=lambda p: mock.MagicMock(__enter__=lambda s: p, __exit__=lambda *a: False),
+                    fold_issue_fn=lambda i, o, **kw: fold_issue(i, o),
+                    write_log=self.wl,
+                    read_transport_fn=_fake_read,
+                ),
+            )
+        self.assertIn("intake", str(ctx_fm.exception))
+        self.assertFalse(read_called)
+        self.assertFalse((self.home / "cache" / "follow-media").exists())
+
+        # 10) cmd_receipt, cmd_pr_create, cmd_ruling, cmd_stop --action, cmd_brief --action reject Stage A
         b_rec, b_wd = _brief_rec(ref, self.home, "3.1", 1, branch=work_br)
         _add_logged(self.forge, self.wl, ref, b_rec, "未纳管简报")
+        self.forge.set_session(f"{ref}:brief:3.1#1", state="running")
+        stop_args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.cfg_path), "stop", "--action", f"stop:{ref}:3.1#1"]
+        )
+        with self.assertRaises(ValidationError) as ctx_st:
+            self._run_in_dir(self.sched_dir, lambda: cmd_stop(stop_args, self.forge, self.cfg, write_log=self.wl))
+        self.assertIn("intake", str(ctx_st.exception))
+        self.assertEqual(self.forge.query_sessions().sessions[f"{ref}:brief:3.1#1"]["state"], "running")
+
+        brief_act_args = loop_mod.build_parser().parse_args(
+            ["--store", str(self.store_path), "--config", str(self.cfg_path), "brief", "--action", f"open:{ref}:3.1#2"]
+        )
+        with self.assertRaises(ValidationError) as ctx_ba:
+            self._run_in_dir(self.sched_dir, lambda: cmd_brief(brief_act_args, self.forge, self.cfg, write_log=self.wl))
+        self.assertIn("intake", str(ctx_ba.exception))
         pr_args = loop_mod.build_parser().parse_args(
             ["--store", str(self.store_path), "--config", str(self.cfg_path), "pr", "create", "--brief", f"{ref}:brief:3.1#1", "--title", "T"]
         )

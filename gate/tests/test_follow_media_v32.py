@@ -80,6 +80,11 @@ def _seed_follow_issue(
     wl = JsonlWriteLogStore(home / "write-log.jsonl")
     records: list[dict[str, Any]] = [
         {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "at": "2026-12-09T09:59:00Z", "owner": "alice", "source": "用户", "repos": [repo],
+            "brought": {"需求说明": "内容", "设计": "内容", "测试期望": "内容", "阶段拆分": "无"},
+        },
+        {
             "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
             "at": "2026-12-09T10:00:00Z", "version": 1,
             "stages": [{"id": "3.1", "name": "实现", "task": "编码", "done_when": ["通过"]}],

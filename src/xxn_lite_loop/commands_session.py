@@ -75,6 +75,10 @@ def cmd_brief(
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
+        _, pre_brief_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(lock_issue_ref), owner, write_log=wl_store
+        )
+        require_issue_has_intake(lock_issue_ref, pre_brief_folded, action_label="开会话")
         issue_ref = lock_issue_ref
         problems_override: list[str] | None = None
         branch_override: str | None = None
@@ -438,6 +442,10 @@ def cmd_close(
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
+        _, pre_close_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(lock_issue_ref), owner, write_log=wl_store
+        )
+        require_issue_has_intake(lock_issue_ref, pre_close_folded, action_label="收尾关闭")
         issue_ref = lock_issue_ref
         if args.action:
             st, resolved_issue, act = _recheck_action(
@@ -632,6 +640,11 @@ def cmd_stop(
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
+        forge.refresh()
+        _, stop_folded = hydrate_and_fold_issue(
+            forge, forge.get_issue(lock_issue_ref), config["owner"], write_log=wl_store
+        )
+        require_issue_has_intake(lock_issue_ref, stop_folded, action_label="结束会话")
         st, issue_ref, info = _recheck_action(
             forge, config, args.action, args.issue, host_store=hstore, write_log=wl_store
         )
@@ -660,11 +673,6 @@ def cmd_stop(
         refs = list(info.get("refs") or [local_brief_key])
         if local_brief_key not in refs:
             refs = [local_brief_key] + refs
-
-        _, stop_folded = hydrate_and_fold_issue(
-            forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
-        )
-        require_issue_has_intake(issue_ref, stop_folded, action_label="结束会话")
 
         hstore.terminate_session(fq_brief)
         hstore.refresh()

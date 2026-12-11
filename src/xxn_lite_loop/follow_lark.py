@@ -529,6 +529,10 @@ def cmd_follow_poll(
         limit = raw_limit
 
     folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
+    if getattr(folded, "intake", None) is None:
+        raise ValidationError(
+            f"需求 {canonical_ref} 缺少有效 intake 记录，拒绝执行 loop follow poll（请先由搭档运行 `loop record intake --issue {canonical_ref}` 纳管）"
+        )
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
 
     raw_group = getattr(args, "group", None)

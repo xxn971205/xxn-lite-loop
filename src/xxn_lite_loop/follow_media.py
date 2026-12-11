@@ -644,6 +644,10 @@ def cmd_follow_fetch_media(
             raise ValidationError("--group 不能为空白字符串")
 
     folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
+    if getattr(folded, "intake", None) is None:
+        raise ValidationError(
+            f"需求 {canonical_ref} 缺少有效 intake 记录，拒绝执行 loop follow fetch-media（请先由搭档运行 `loop record intake --issue {canonical_ref}` 纳管）"
+        )
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
 
     can_access, deny_reason = _check_follow_writer_permission(
