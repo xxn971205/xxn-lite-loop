@@ -21,7 +21,7 @@ from .forge import (
     ForgeRateLimitError,
     parse_fq_key,
 )
-from .paths import is_cwd_within_brief_workdir
+from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir
 from .pr_hydration import hydrate_issue_prs
 from .receipt_bundle import _PlannedBundle, _build_planned_bundle, _collect_unit_attempt_comments
 from .schema import (
@@ -249,6 +249,7 @@ def cmd_receipt(
         )
         if brief_rec["kind"] != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
+        owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
         if legacy_ctx is not None:
             if legacy_ctx.issue_ref and (
                 legacy_ctx.issue_ref.lower() != issue_ref.lower()
@@ -258,10 +259,10 @@ def cmd_receipt(
                 raise ValidationError(
                     f"单元会话工作目录所属需求为 {legacy_ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
                 )
-            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
-                raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
+            expected_workdir = brief_legacy_workdir(raw_issue, brief_rec)
+            if not is_cwd_within_brief_workdir(cwd, expected_workdir):
+                raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {expected_workdir!r} 内（I5）")
 
-        owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
             raw_issue,
             owner,

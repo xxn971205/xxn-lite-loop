@@ -374,6 +374,10 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
         if probs is not None:
             if not isinstance(probs, list) or not probs or not all(isinstance(p, str) and p.strip() for p in probs):
                 raise ValidationError("brief.problems 必须为非空问题 pid 字符串列表")
+        b_repos = record.get("repos")
+        if b_repos is not None:
+            if not isinstance(b_repos, list) or not b_repos or not all(isinstance(r, str) and r.strip() for r in b_repos):
+                raise ValidationError("brief.repos 必须为非空仓名字符串列表")
         if is_fix_batch_unit(stage) and not probs:
             raise ValidationError("修复批次（3.修-B<k>）简报必须包含冻结的问题清单 problems（R4-S2）")
 

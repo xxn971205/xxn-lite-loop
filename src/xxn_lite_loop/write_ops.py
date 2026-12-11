@@ -51,6 +51,7 @@ from .ledger_sync import (
 from .pr_hydration import MergePendingStore, MergeWitnessStore
 from .paths import (
     WorkdirContext,
+    brief_legacy_workdir,
     is_cwd_within_brief_workdir,
     is_cwd_within_exact_loop_home,
     resolve_ctx_unit_against_briefs,
@@ -644,19 +645,25 @@ def record_entry(
                 if verified_brief_rec is None or verified_brief_rec.get("kind") != "brief":
                     bkey = f"brief:{canonical_unit}#{caller_attempt}"
                     raise ValidationError(f"在 {issue_ref} 中未找到对应简报 {bkey}，拒绝写入（I5）")
-            if not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, verified_brief_rec.get("workdir")):
-                raise ValidationError(
-                    f"当前工作目录 {cwd!r} 不在简报 {verified_brief_rec['key']} 的 workdir {verified_brief_rec.get('workdir')!r} 内（I5）"
-                )
+            if not using_claim_ctx:
+                expected_workdir = brief_legacy_workdir(issue, verified_brief_rec)
+                if not is_cwd_within_brief_workdir(cwd, expected_workdir):
+                    raise ValidationError(
+                        f"当前工作目录 {cwd!r} 不在简报 {verified_brief_rec['key']} 的 workdir {expected_workdir!r} 内（I5）"
+                    )
         elif kind == "design" and caller_role == "阶段":
             bkey = f"brief:{canonical_unit}#{caller_attempt}"
             b_rec = verified_brief_rec or matched_brief or owner_folded.by_key.get(bkey)
-            if b_rec is None or (not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir"))):
+            if b_rec is None or (
+                not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, brief_legacy_workdir(issue, b_rec))
+            ):
                 raise ValidationError(f"阶段会话写 design 时工作目录必须在自己简报 {bkey} 的 workdir 内（I5）")
         elif kind == "follow" and caller_role == "跟进":
             bkey = f"brief:跟进#{caller_attempt}"
             b_rec = matched_brief or owner_folded.by_key.get(bkey)
-            if b_rec is None or (not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir"))):
+            if b_rec is None or (
+                not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, brief_legacy_workdir(issue, b_rec))
+            ):
                 raise ValidationError(f"跟进会话写 follow 时工作目录必须在自己简报 {bkey} 的 workdir 内（I5）")
 
     if not rec.get("key"):

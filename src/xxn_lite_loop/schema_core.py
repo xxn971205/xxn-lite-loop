@@ -94,7 +94,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "brief": {
         "required": {"title", "session", "done_when"},
-        "optional": {"workdir", "problems", "branch"},
+        "optional": {"workdir", "problems", "branch", "repos"},
     },
     "receipt": {
         "required": {"status"},
@@ -514,6 +514,9 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
         probs = record.get("problems")
         if probs is not None and not _is_str_list(probs):
             return "brief.problems 必须为字符串列表"
+        b_repos = record.get("repos")
+        if b_repos is not None and (not _is_str_list(b_repos) or not b_repos or not all(r.strip() for r in b_repos)):
+            return "brief.repos 必须为非空字符串列表"
         dw = record.get("done_when")
         if dw is not None and not isinstance(dw, (list, str)):
             return "brief.done_when 必须为列表或字符串"
