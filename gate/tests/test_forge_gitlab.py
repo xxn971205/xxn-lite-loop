@@ -1050,7 +1050,7 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertEqual(r3, "CI 不过")
 
-        # 4. Pending pipeline with already-failed job -> CI 不过
+        # 4. Pending or manual pipeline with already-failed job -> CI 不过 (even if allow_failure=True for required_ci)
         ok4, r4, _ = evaluate_gitlab_ci(
             pr_id="g/r!2", head_sha=sha, head_pipeline=p_run,
             jobs=[
@@ -1060,6 +1060,47 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
         )
         self.assertFalse(ok4)
         self.assertEqual(r4, "CI 不过")
+
+        p_manual = {"id": 23, "sha": sha, "status": "manual", "source": "push"}
+        ok4m, r4m, _ = evaluate_gitlab_ci(
+            pr_id="g/r!2", head_sha=sha, head_pipeline=p_manual,
+            jobs=[
+                {"id": 1, "name": "lint", "status": "failed", "allow_failure": True},
+                {"id": 2, "name": "approval", "status": "manual", "allow_failure": False},
+            ],
+            required_ci=["lint"],
+        )
+        self.assertFalse(ok4m)
+        self.assertEqual(r4m, "CI 不过")
+
+        ok4m_run, r4m_run, _ = evaluate_gitlab_ci(
+            pr_id="g/r!2", head_sha=sha, head_pipeline=p_manual,
+            jobs=[
+                {"id": 1, "name": "build", "status": "running", "allow_failure": False},
+                {"id": 2, "name": "approval", "status": "manual", "allow_failure": False},
+            ],
+        )
+        self.assertFalse(ok4m_run)
+        self.assertEqual(r4m_run, CI_PENDING_REASON)
+
+        # HTTP integration: manual pipeline fetches /jobs & /bridges so failed required job returns CI 不过
+        srv_m = _OfflineGitLabServer(auth_user="alice")
+        srv_m.seed_mr("g/r", number=7, head=sha, head_branch="loopwork/1-3-1", base_branch="loop/1", required_ci={"lint": "pass"})
+        mr_m = srv_m.mrs["g/r"][7]
+        mr_m["head_pipeline"]["status"] = "manual"
+        srv_m.pipeline_jobs[("g/r", mr_m["head_pipeline"]["id"])] = [
+            {"id": 10, "name": "lint", "status": "failed", "allow_failure": True},
+            {"id": 11, "name": "approval", "status": "manual", "allow_failure": False},
+        ]
+        forge_m = GitLabForge(
+            host="gitlab.example.com", owner="alice", pinned_token="tok",
+            runner=srv_m.runner, base_env={}, repos_config={"g/r": {"required_ci": ["lint"]}},
+        )
+        ok_hm, r_hm, _ = forge_m.check_pr_required_ci("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!7")
+        self.assertFalse(ok_hm)
+        self.assertEqual(r_hm, "CI 不过")
+        self.assertTrue(any("/jobs" in c["endpoint"] for c in srv_m.calls))
+        self.assertTrue(any("/bridges" in c["endpoint"] for c in srv_m.calls))
 
         # 5. Pending pipeline with empty jobs (not yet created) -> CI 运行中
         ok5, r5, _ = evaluate_gitlab_ci(

@@ -266,8 +266,6 @@ def evaluate_gitlab_ci(
         return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} SHA {p_sha!r} 与 MR HEAD {head_sha!r} 不匹配（source={p_source!r}）"
     if p_status in _FAILED_STATUSES:
         return False, "CI 不过", f"{pr_id} 流水线 #{p_id} 整体未通过（status={p_status!r}）"
-    if p_status not in ({"success"} | _PENDING_STATUSES):
-        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 未达到成功状态（status={p_status!r}）"
 
     latest_jobs = _dedup_latest_by_name(jobs, bridges)
     req_set = set(req_names)
@@ -317,6 +315,8 @@ def evaluate_gitlab_ci(
     has_blocked_manual = any(item.endswith("=manual") for item in missing_or_blocked)
     if p_status in _PENDING_STATUSES and not has_blocked_manual:
         return False, CI_PENDING_REASON, f"{pr_id} 流水线 #{p_id} 仍在执行（status={p_status!r}）"
+    if p_status != "success":
+        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 未达到成功状态（status={p_status!r}）"
     if missing_or_blocked:
         return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需或存在阻塞性 CI 结果：{missing_or_blocked}"
     if not latest_jobs:
@@ -820,7 +820,7 @@ class GitLabForge:
                 commit_parents = [str(x) for x in commit_obj["parent_ids"] if isinstance(x, str)]
 
         jobs, bridges = [], []
-        if _pipeline_sha_matches(head_sha, p_sha, p_source, commit_parents, pipeline_ref=p_ref, mr_iid=iid) and p_status in ({"success"} | _PENDING_STATUSES):
+        if _pipeline_sha_matches(head_sha, p_sha, p_source, commit_parents, pipeline_ref=p_ref, mr_iid=iid) and p_status not in _FAILED_STATUSES:
             jobs = self._client.paginate_list(f"projects/{enc}/pipelines/{pid_int}/jobs?per_page=100", max_pages=self._max_pages)
             try:
                 bridges = self._client.paginate_list(f"projects/{enc}/pipelines/{pid_int}/bridges?per_page=100", max_pages=self._max_pages)
