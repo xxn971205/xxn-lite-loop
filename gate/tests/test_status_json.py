@@ -1554,14 +1554,24 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
 
         iss = self.forge.create_issue(REPO, "NoDupGetIssue", "body", OWNER, ["loop"])
         get_calls: list[str] = []
+        list_calls: list[Any] = []
         orig_get = self.forge.get_issue
+        orig_list = self.forge.list_loop_issues
 
         def _counting_get(issue_ref: str) -> dict[str, Any]:
             get_calls.append(issue_ref)
             return orig_get(issue_ref)
 
-        with patch.object(self.forge, "get_issue", side_effect=_counting_get):
-            issues, _, _ = collect_eval_inputs(
+        def _counting_list(repos: Any, owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
+            list_calls.append((list(repos), owner, include_ended))
+            return orig_list(repos, owner, include_ended=include_ended)
+
+        # D4.3: without concurrency limits, single-issue query skips list_loop_issues and fetches target directly
+        with (
+            patch.object(self.forge, "get_issue", side_effect=_counting_get),
+            patch.object(self.forge, "list_loop_issues", side_effect=_counting_list),
+        ):
+            issues_iso, _, _ = collect_eval_inputs(
                 self.forge,
                 self.config,
                 issue_ref=iss["ref"],
@@ -1569,7 +1579,28 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
                 write_log=JsonlWriteLogStore(path=self.home_dir / "write-log.jsonl"),
                 ignore_corrupt_log=True,
             )
+        self.assertEqual([i["ref"] for i in issues_iso], [iss["ref"]])
+        self.assertEqual(list_calls, [], f"Expected zero list_loop_issues calls without concurrency limit, got {list_calls}")
+        self.assertEqual(get_calls, [iss["ref"]])
+
+        # With concurrency limit configured, repo scan runs and skips redundant get_issue when already listed
+        get_calls.clear()
+        list_calls.clear()
+        cfg_limited = {**self.config, "max_mainline_sessions": 2}
+        with (
+            patch.object(self.forge, "get_issue", side_effect=_counting_get),
+            patch.object(self.forge, "list_loop_issues", side_effect=_counting_list),
+        ):
+            issues, _, _ = collect_eval_inputs(
+                self.forge,
+                cfg_limited,
+                issue_ref=iss["ref"],
+                allow_ended_explicit=True,
+                write_log=JsonlWriteLogStore(path=self.home_dir / "write-log.jsonl"),
+                ignore_corrupt_log=True,
+            )
         self.assertEqual([i["ref"] for i in issues], [iss["ref"]])
+        self.assertEqual(len(list_calls), 1)
         self.assertEqual(get_calls, [], f"Expected zero redundant get_issue calls, got {get_calls}")
 
         # Ended issue absent from default list_loop_issues still falls back to get_issue once
@@ -1577,7 +1608,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         with patch.object(self.forge, "get_issue", side_effect=_counting_get):
             issues_end, _, _ = collect_eval_inputs(
                 self.forge,
-                self.config,
+                cfg_limited,
                 issue_ref=ended["ref"],
                 allow_ended_explicit=True,
                 write_log=JsonlWriteLogStore(path=self.home_dir / "write-log.jsonl"),
@@ -1585,6 +1616,68 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             )
         self.assertIn(ended["ref"], [i["ref"] for i in issues_end])
         self.assertEqual(get_calls, [ended["ref"]])
+
+    def test_single_issue_status_json_isolation_and_sibling_fault_schema_v1(self) -> None:
+        from unittest.mock import patch
+        from xxn_lite_loop.forge import ForgeNetworkError
+
+        sibling_repo = "team/sibling"
+        iss = self.forge.create_issue(REPO, "SiblingFaultStatus", "body", OWNER, ["loop"])
+        ref = iss["ref"]
+        _add_rec(self.forge, ref, _intake_rec())
+        _add_rec(self.forge, ref, _plan_rec(1, stages=[{"id": "1", "name": "承接", "task": "需求承接", "done_when": ["C1"]}]))
+        _add_rec(self.forge, ref, _run_rec("on"))
+        wl_store = JsonlWriteLogStore(path=self.home_dir / "write-log.jsonl")
+        orig_list = self.forge.list_loop_issues
+
+        def _failing_sibling_list(repos: Any, owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
+            if sibling_repo in list(repos):
+                raise ForgeNetworkError(f"{sibling_repo} unreachable")
+            return orig_list(repos, owner, include_ended=include_ended)
+
+        # 1) No concurrency limit: zero sibling scan, open: emitted normally
+        cfg_unlimited = {"owner": OWNER, "repos": [REPO, sibling_repo]}
+        buf_u = io.StringIO()
+        with (
+            patch.object(self.forge, "list_loop_issues", side_effect=AssertionError("must not call list_loop_issues")),
+            redirect_stdout(buf_u),
+        ):
+            rc_u = cmd_status(
+                argparse.Namespace(issue=ref, json=True, include_ended=False),
+                self.forge,
+                cfg_unlimited,
+                write_log=wl_store,
+            )
+        self.assertEqual(rc_u, 0)
+        st_u = json.loads(buf_u.getvalue())
+        assert_valid_status_v1(st_u)
+        self.assertEqual([a["type"] for a in st_u["issues"][0]["pending_actions"]], ["开会话"])
+
+        # 2) Concurrency limit configured + sibling repo down: suppress open:, emit valid Schema v1 partner wait
+        cfg_limited = {"owner": OWNER, "repos": [REPO, sibling_repo], "max_mainline_sessions": 2}
+        buf_l = io.StringIO()
+        with (
+            patch.object(self.forge, "list_loop_issues", side_effect=_failing_sibling_list),
+            redirect_stdout(buf_l),
+        ):
+            rc_l = cmd_status(
+                argparse.Namespace(issue=ref, json=True, include_ended=False),
+                self.forge,
+                cfg_limited,
+                write_log=wl_store,
+            )
+        self.assertEqual(rc_l, 0)
+        st_l = json.loads(buf_l.getvalue())
+        assert_valid_status_v1(st_l)
+        item = st_l["issues"][0]
+        self.assertEqual(item["pending_actions"], [])
+        self.assertEqual(item["blockers"], [])
+        self.assertEqual(len(item["waiting"]), 1)
+        w = item["waiting"][0]
+        self.assertEqual(w["on"], "搭档")
+        self.assertIn("名额暂不可核实", w["why"])
+        self.assertIn(sibling_repo, w["why"])
+        self.assertNotIn("等名额", w["why"])
 
     def test_cold_machine_takeover_pending_status_json_schema_v1_and_no_new_blocker_kind(self) -> None:
         iss = self.forge.create_issue(REPO, "ColdStatusDemo", "body", OWNER, ["loop"])

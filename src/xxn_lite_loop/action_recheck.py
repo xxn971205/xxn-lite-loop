@@ -11,14 +11,15 @@ from .engine import (
     fold_issue,
     has_stop_trigger_before_delivery,
     loop_next,
+    parse_session_limit,
 )
 from .follow import deterministic_follow_key
-from .forge import is_owned_loop_issue
+from .forge import ForgeError, is_owned_loop_issue, issue_visible_to_owner, parse_fq_key
 from .pr_hydration import hydrate_issue_prs
 from .schema import ValidationError
-from .forge import issue_visible_to_owner, parse_fq_key
 from .write_log import (
     WriteLogStore,
+    canonicalize_issue_ref,
     derive_write_log_inflight,
     find_verified_duplicate_cids,
     has_non_takeover_void_issue_log,
@@ -38,6 +39,7 @@ __all__ = [
     "_resolve_action_or_issue_ref",
     "_resolve_fq_record",
     "collect_eval_inputs",
+    "collect_eval_inputs_with_faults",
     "fold_issue_for_command",
     "hydrate_and_fold_issue",
     "query_host_sessions_for_eval",
@@ -166,6 +168,156 @@ def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
     return snap.sessions if getattr(snap, "trusted", False) else None
 
 
+def _issue_ref_of(issue: dict[str, Any]) -> str:
+    return str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+
+
+def _is_target_issue_eligible(issue: dict[str, Any], owner: str, *, allow_ended_explicit: bool) -> bool:
+    return is_owned_loop_issue(issue, owner) if allow_ended_explicit else issue_visible_to_owner(issue, owner)
+
+
+def _hydrate_issue_pair(
+    forge: Any,
+    raw_issue: dict[str, Any],
+    owner: str,
+    *,
+    wl_store: WriteLogStore | None,
+    wl_entries: list[dict[str, Any]],
+    ignore_corrupt_log: bool,
+) -> tuple[dict[str, Any], set[int], set[int]]:
+    dup_i = find_verified_duplicate_cids(raw_issue, owner, wl_entries)
+    untrusted_i = _untrusted_void_cids_if_logged(raw_issue, owner, wl_entries)
+    hydrated_i = hydrate_issue_prs(
+        forge,
+        raw_issue,
+        owner,
+        write_log=wl_store,
+        verified_dup_cids=dup_i,
+        untrusted_void_cids=untrusted_i,
+        ignore_corrupt_log=ignore_corrupt_log,
+    )
+    return hydrated_i, dup_i, untrusted_i
+
+
+def collect_eval_inputs_with_faults(
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    issue_ref: str | None = None,
+    include_ended: bool = False,
+    allow_ended_explicit: bool = False,
+    write_log: WriteLogStore | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
+    host_store: Any | None = None,
+    ignore_corrupt_log: bool = False,
+    prefetched_issue: tuple[dict[str, Any], set[int]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, set[str]]:
+    """Read-only collection of hydrated issues, trusted in-flight info, H6 host sessions, and faulted repos."""
+    owner = config["owner"]
+    hstore = host_store if host_store is not None else forge
+    wl_store = resolve_write_log_store(write_log, forge=forge)
+    wl_entries = (
+        write_log_entries
+        if write_log_entries is not None
+        else load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
+    )
+    max_mainline = parse_session_limit(config, "max_mainline_sessions")
+    max_follow = parse_session_limit(config, "max_follow_sessions")
+    has_session_limit = (max_mainline is not None) or (max_follow is not None)
+
+    issue_pairs: list[tuple[dict[str, Any], set[int], set[int]]] = []
+    incomplete_repos: set[str] = set()
+
+    def _append_target_issue(raw_iss: dict[str, Any] | None = None) -> None:
+        if prefetched_issue is not None:
+            iss_pref, dup_pref = prefetched_issue
+            if _is_target_issue_eligible(iss_pref, owner, allow_ended_explicit=allow_ended_explicit):
+                untrusted_pref = _untrusted_void_cids_if_logged(iss_pref, owner, wl_entries)
+                issue_pairs.append((iss_pref, dup_pref, untrusted_pref))
+            return
+        if raw_iss is None:
+            assert issue_ref is not None
+            raw_iss = forge.get_issue(issue_ref)
+        if _is_target_issue_eligible(raw_iss, owner, allow_ended_explicit=allow_ended_explicit):
+            issue_pairs.append(
+                _hydrate_issue_pair(
+                    forge,
+                    raw_iss,
+                    owner,
+                    wl_store=wl_store,
+                    wl_entries=wl_entries,
+                    ignore_corrupt_log=ignore_corrupt_log,
+                )
+            )
+
+    if issue_ref and not has_session_limit:
+        _append_target_issue()
+    elif issue_ref and has_session_limit:
+        canon_target = canonicalize_issue_ref(issue_ref)
+        target_seen = False
+        for repo in dict.fromkeys(config.get("repos", [])):
+            try:
+                repo_issues = list(forge.list_loop_issues([repo], owner, include_ended=False))
+            except ForgeError:
+                incomplete_repos.add(str(repo))
+                continue
+            for raw_i in repo_issues:
+                raw_ref = _issue_ref_of(raw_i)
+                if raw_ref == issue_ref or canonicalize_issue_ref(raw_ref) == canon_target:
+                    target_seen = True
+                    _append_target_issue(raw_i)
+                else:
+                    try:
+                        issue_pairs.append(
+                            _hydrate_issue_pair(
+                                forge,
+                                raw_i,
+                                owner,
+                                wl_store=wl_store,
+                                wl_entries=wl_entries,
+                                ignore_corrupt_log=ignore_corrupt_log,
+                            )
+                        )
+                    except (ForgeError, ValidationError):
+                        incomplete_repos.add(str(raw_i.get("repo") or repo))
+        if not target_seen:
+            _append_target_issue()
+    else:
+        raw_issues = list(
+            forge.list_loop_issues(
+                config.get("repos", []),
+                owner,
+                include_ended=include_ended,
+            )
+        )
+        for raw_i in raw_issues:
+            issue_pairs.append(
+                _hydrate_issue_pair(
+                    forge,
+                    raw_i,
+                    owner,
+                    wl_store=wl_store,
+                    wl_entries=wl_entries,
+                    ignore_corrupt_log=ignore_corrupt_log,
+                )
+            )
+
+    issues = [i for i, _, _ in issue_pairs]
+    inflight_by_issue: dict[str, dict[str, Any]] = {}
+    for iss_item, dup_item, untrusted_voids in issue_pairs:
+        ref_item = _issue_ref_of(iss_item)
+        wl_inflight = derive_write_log_inflight(iss_item, owner, wl_entries)
+        inflight_by_issue[ref_item] = {
+            "exclude_cids": wl_inflight.partial_cids | set(dup_item) | untrusted_voids,
+            "inflight_briefs": set(),
+            "tampered_cids": set(),
+            "takeover_pending": is_issue_takeover_pending(iss_item, owner, wl_entries),
+        }
+
+    host_sessions = query_host_sessions_for_eval(hstore)
+    return issues, inflight_by_issue, host_sessions, incomplete_repos
+
+
 def collect_eval_inputs(
     forge: Any,
     config: dict[str, Any],
@@ -179,93 +331,19 @@ def collect_eval_inputs(
     ignore_corrupt_log: bool = False,
     prefetched_issue: tuple[dict[str, Any], set[int]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None]:
-    """Read-only collection of hydrated issues, trusted in-flight info, and H6 host sessions."""
-    owner = config["owner"]
-    hstore = host_store if host_store is not None else forge
-    wl_store = resolve_write_log_store(write_log, forge=forge)
-    wl_entries = (
-        write_log_entries
-        if write_log_entries is not None
-        else load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
+    """Backward-compatible 3-tuple wrapper over `collect_eval_inputs_with_faults`."""
+    issues, inflight_by_issue, host_sessions, _ = collect_eval_inputs_with_faults(
+        forge,
+        config,
+        issue_ref=issue_ref,
+        include_ended=include_ended,
+        allow_ended_explicit=allow_ended_explicit,
+        write_log=write_log,
+        write_log_entries=write_log_entries,
+        host_store=host_store,
+        ignore_corrupt_log=ignore_corrupt_log,
+        prefetched_issue=prefetched_issue,
     )
-
-    raw_issues = list(
-        forge.list_loop_issues(
-            config.get("repos", []),
-            owner,
-            include_ended=(include_ended and not issue_ref),
-        )
-    )
-    issue_pairs: list[tuple[dict[str, Any], set[int], set[int]]] = []
-    for raw_i in raw_issues:
-        dup_i = find_verified_duplicate_cids(raw_i, owner, wl_entries)
-        untrusted_i = _untrusted_void_cids_if_logged(raw_i, owner, wl_entries)
-        hydrated_i = hydrate_issue_prs(
-            forge,
-            raw_i,
-            owner,
-            write_log=wl_store,
-            verified_dup_cids=dup_i,
-            untrusted_void_cids=untrusted_i,
-            ignore_corrupt_log=ignore_corrupt_log,
-        )
-        issue_pairs.append((hydrated_i, dup_i, untrusted_i))
-
-    if issue_ref:
-        existing_pair = next(
-            (pair for pair in issue_pairs if (pair[0].get("ref") or f"{pair[0]['repo']}#{pair[0]['number']}") == issue_ref),
-            None,
-        )
-        if existing_pair is not None:
-            eligible = (
-                is_owned_loop_issue(existing_pair[0], owner)
-                if allow_ended_explicit
-                else issue_visible_to_owner(existing_pair[0], owner)
-            )
-            if not eligible:
-                issue_pairs = [
-                    (i, d, u) for i, d, u in issue_pairs if (i.get("ref") or f"{i['repo']}#{i['number']}") != issue_ref
-                ]
-        elif prefetched_issue is not None:
-            iss_pref, dup_pref = prefetched_issue
-            eligible = (
-                is_owned_loop_issue(iss_pref, owner)
-                if allow_ended_explicit
-                else issue_visible_to_owner(iss_pref, owner)
-            )
-            if eligible:
-                untrusted_pref = _untrusted_void_cids_if_logged(iss_pref, owner, wl_entries)
-                issue_pairs.append((iss_pref, dup_pref, untrusted_pref))
-        else:
-            raw_iss = forge.get_issue(issue_ref)
-            eligible = is_owned_loop_issue(raw_iss, owner) if allow_ended_explicit else issue_visible_to_owner(raw_iss, owner)
-            if eligible:
-                dup_arg = find_verified_duplicate_cids(raw_iss, owner, wl_entries)
-                untrusted_arg = _untrusted_void_cids_if_logged(raw_iss, owner, wl_entries)
-                iss = hydrate_issue_prs(
-                    forge,
-                    raw_iss,
-                    owner,
-                    write_log=wl_store,
-                    verified_dup_cids=dup_arg,
-                    untrusted_void_cids=untrusted_arg,
-                    ignore_corrupt_log=ignore_corrupt_log,
-                )
-                issue_pairs.append((iss, dup_arg, untrusted_arg))
-
-    issues = [i for i, _, _ in issue_pairs]
-    inflight_by_issue: dict[str, dict[str, Any]] = {}
-    for iss_item, dup_item, untrusted_voids in issue_pairs:
-        ref_item = iss_item.get("ref") or f"{iss_item['repo']}#{iss_item['number']}"
-        wl_inflight = derive_write_log_inflight(iss_item, owner, wl_entries)
-        inflight_by_issue[ref_item] = {
-            "exclude_cids": wl_inflight.partial_cids | set(dup_item) | untrusted_voids,
-            "inflight_briefs": set(),
-            "tampered_cids": set(),
-            "takeover_pending": is_issue_takeover_pending(iss_item, owner, wl_entries),
-        }
-
-    host_sessions = query_host_sessions_for_eval(hstore)
     return issues, inflight_by_issue, host_sessions
 
 
@@ -540,7 +618,7 @@ def _recheck_action(
     if not issue_visible_to_owner(issue, owner):
         return "已失效", issue_ref, None
 
-    all_issues, inflight_by_issue, host_sessions = collect_eval_inputs(
+    all_issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
         forge,
         config,
         issue_ref=issue_ref,
@@ -557,6 +635,7 @@ def _recheck_action(
         issue_filter=issue_ref,
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
+        incomplete_repos=incomplete_repos,
     )
     for act in next_out["actions"]:
         if act["key"] == action_key:
