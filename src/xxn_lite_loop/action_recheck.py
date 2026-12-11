@@ -21,6 +21,8 @@ from .write_log import (
     WriteLogStore,
     derive_write_log_inflight,
     find_verified_duplicate_cids,
+    has_non_takeover_void_issue_log,
+    is_issue_takeover_pending,
     iter_issue_entries,
     load_write_log_entries,
     resolve_trusted_voided_ids,
@@ -49,7 +51,7 @@ def _untrusted_void_cids_if_logged(
 ) -> set[int]:
     issue_ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
     issue_entries = list(iter_issue_entries(issue_ref, entries))
-    if not issue_entries:
+    if not has_non_takeover_void_issue_log(issue_ref, issue_entries):
         return set()
     _, untrusted = resolve_trusted_voided_ids(issue, owner, issue_entries, require_logged=True)
     return untrusted
@@ -260,6 +262,7 @@ def collect_eval_inputs(
             "exclude_cids": wl_inflight.partial_cids | set(dup_item) | untrusted_voids,
             "inflight_briefs": set(),
             "tampered_cids": set(),
+            "takeover_pending": is_issue_takeover_pending(iss_item, owner, wl_entries),
         }
 
     host_sessions = query_host_sessions_for_eval(hstore)

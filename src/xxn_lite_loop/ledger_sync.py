@@ -19,6 +19,7 @@ from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
     index_issue_entries,
+    is_issue_takeover_pending,
     resolve_compat_fallback_dir,
     resolve_write_log_store,
 )
@@ -171,6 +172,13 @@ def _sync_labels_and_ledger(
                 exit_code=4, stage="B", issue_ref=canonical_ref, recovery=recovery, cause=exc,
             ) from exc
     logged_issue = index_issue_entries(canonical_ref, all_entries)
+    if is_issue_takeover_pending(raw_issue, owner, all_entries):
+        return {
+            "synced": False,
+            "view_sync_skipped_due_to_anomaly": True,
+            "skipped_takeover_pending": True,
+            "reason": f"需求 {canonical_ref} 处于待接管状态，禁止覆盖派生标签与台账评论",
+        }
     issue, folded = hydrate_and_fold_issue(forge, raw_issue, owner, write_log=wl_store, write_log_entries=all_entries)
 
     if anchor_to_publish is None:

@@ -26,7 +26,7 @@ from xxn_lite_loop import schema as schema_mod  # noqa: E402
 from xxn_lite_loop.design_validate import ValidationError, check_no_host_call_table  # noqa: E402
 from xxn_lite_loop.engine import METHODS_REPO_DIR, fold_issue, render_brief_body  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.write_log import file_lock  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore, file_lock  # noqa: E402
 
 
 class TestFollowValidationAndKeys(unittest.TestCase):
@@ -348,19 +348,17 @@ class TestFollowCLIRegressions(unittest.TestCase):
         cfg_path = self.root / "cfg.json"
         f_init = FakeForge(store_path)
         f_init.create_issue("o/r", "门店盘点导出", "body", "alice", labels=["loop"])
-        f_init.add_comment(
+        intake_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["o/r"],
+            "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        }
+        c_init = f_init.add_comment(
             "o/r#1",
-            schema_mod.render_record_comment(
-                "门店盘点导出",
-                {
-                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
-                    "owner": "alice", "source": "用户", "repos": ["o/r"],
-                    "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                },
-                "需求登记",
-            ),
+            schema_mod.render_record_comment("门店盘点导出", intake_rec, "需求登记"),
             author="alice",
         )
+        JsonlWriteLogStore(path=self.home / "write-log.jsonl").append("o/r#1", c_init, intake_rec)
         cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
         self.options = ["--store", str(store_path), "--config", str(cfg_path), "follow"]
         self.env = {
@@ -660,19 +658,17 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
             store_path = tmp_path / "forge.json"
             forge = FakeForge(store_path)
             forge.create_issue(repo="team/api", title="需求1", body="body", assignee="alice", labels=["loop"])
-            forge.add_comment(
+            intake_rec = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": "alice", "source": "用户", "repos": ["team/api"],
+                "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            }
+            c_intake = forge.add_comment(
                 "team/api#1",
-                schema_mod.render_record_comment(
-                    "需求1",
-                    {
-                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
-                        "owner": "alice", "source": "用户", "repos": ["team/api"],
-                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                    },
-                    "需求登记",
-                ),
+                schema_mod.render_record_comment("需求1", intake_rec, "需求登记"),
                 author="alice",
             )
+            JsonlWriteLogStore(path=home / "write-log.jsonl").append("team/api#1", c_intake, intake_rec)
             cfg_path = tmp_path / "cfg.json"
             cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
             env = {**os.environ, "XXN_LOOP_HOME": str(home), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
@@ -900,11 +896,13 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         )
 
     def _add_record(self, rec: dict[str, object], body: str) -> None:
-        self.forge.add_comment(
+        comment = self.forge.add_comment(
             "team/api#1",
             schema_mod.render_record_comment("门店盘点导出", rec, body),
             author="alice",
         )
+        if rec.get("kind") != "ledger":
+            JsonlWriteLogStore(path=self.home / "write-log.jsonl").append("team/api#1", comment, dict(rec))
 
     def _run_cli(
         self,
@@ -1031,6 +1029,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         sha = hashlib.sha256(self.reply_file.read_bytes()).hexdigest()
         comments_before = len(FakeForge(self.store_path).get_issue("team/api#1")["comments"])
         write_log_path = self.home / "write-log.jsonl"
+        write_log_before = write_log_path.read_bytes() if write_log_path.exists() else None
         capture_path = self.root / "captured.json"
         count_path = self.root / "send_count.log"
         transport_cmd = f'"{sys.executable}" "{self.transport_script}"' if os.name == "nt" else f"{sys.executable} {self.transport_script}"
@@ -1155,7 +1154,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         )
         self.assertEqual(log_lines[0]["msg_id"], "msg_mock_001")
         self.assertEqual(len(FakeForge(self.store_path).get_issue("team/api#1")["comments"]), comments_before)
-        self.assertFalse(write_log_path.exists())
+        self.assertEqual(write_log_path.read_bytes() if write_log_path.exists() else None, write_log_before)
 
         # Direct Python `transport_fn` path (from `搭档` role)
         seen: list[dict[str, object]] = []

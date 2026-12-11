@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from ..body_hash import issue_body_matches_hash, issue_body_sha256
 from ..schema import CorruptedRecord, is_fix_batch_unit
 from ..forge import format_fq_key, issue_assignees
 
@@ -96,11 +97,50 @@ def evaluate_issue(
     folded: FoldedIssue,
     config: dict[str, Any],
     host_sessions: dict[str, Any] | None = None,
+    *,
+    takeover_pending: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Evaluate a single issue strictly following 5.2 Table A (A1–A9) & Invariants I1–I8 & R5 rules."""
     ref = folded.ref
     actions: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []
+
+    lifecycle = issue_lifecycle(folded)
+
+    # Ruling D1.1: 除「已结束」外，takeover_pending 高于一切（包括坏记录、外部关单、正文摘要不符和宿主矛盾）
+    if lifecycle != "已结束" and (takeover_pending or getattr(folded, "takeover_pending", False)):
+        intake_key = folded.intake["key"] if isinstance(folded.intake, dict) and folded.intake.get("key") else "intake"
+        why_parts = [
+            f"本机写入日志无该单记录（待接管），请确认旧机已停止写入并由搭档执行 `loop sync --adopt-log --issue {ref}`"
+            "（或从旧机 write-log.jsonl 整体拷入该需求的全部条目）"
+        ]
+        anomalies: list[str] = []
+        if folded.corrupted:
+            anomalies.append(f"存在 {len(folded.corrupted)} 条未作废坏记录（首条评论 #{folded.corrupted[0].comment_id}）")
+        if lifecycle == "被外部关闭":
+            anomalies.append("issue 已被外部关闭")
+        if folded.design is not None:
+            raw_body = str(folded.issue.get("body") or "")
+            if not issue_body_matches_hash(raw_body, folded.design.get("hash")):
+                anomalies.append(
+                    f"正文摘要（{issue_body_sha256(raw_body)[:12]}）与设计记录（{folded.design.get('hash')}）不符"
+                )
+        contradictions = _host_contradictions_for_issue(folded, host_sessions)
+        if contradictions:
+            anomalies.append(f"宿主状态矛盾（{contradictions[0][2]}）")
+        if folded.intake is None:
+            anomalies.append("缺少有效 intake（接管后再由搭档补录）")
+        if anomalies:
+            why_parts.append("；检测到异常（接管后再处理）：" + "；".join(anomalies))
+        waiting.append(
+            {
+                "issue": ref,
+                "on": "搭档",
+                "ref": format_fq_key(ref, intake_key),
+                "why": "".join(why_parts),
+            }
+        )
+        return actions, waiting
 
     if folded.intake is None:
         return actions, waiting
@@ -125,8 +165,6 @@ def evaluate_issue(
             ))
         _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
         return actions, waiting
-
-    lifecycle = issue_lifecycle(folded)
 
     # A6: 已结束 -> 无
     if lifecycle == "已结束":
@@ -803,6 +841,7 @@ def evaluate_all_issues(
         folded = fold_issue(issue, owner, exclude_comment_ids=exclude_cids)
         if isinstance(inf_entry, dict):
             folded.inflight_briefs = set(inf_entry.get("inflight_briefs") or ())
+            folded.takeover_pending = bool(inf_entry.get("takeover_pending", False))
             existing_bad = {c.comment_id for c in folded.corrupted}
             comments_by_cid = {c.get("id"): c for c in issue.get("comments", []) if isinstance(c.get("id"), int)}
             for bad_cid in sorted(inf_entry.get("tampered_cids") or ()):

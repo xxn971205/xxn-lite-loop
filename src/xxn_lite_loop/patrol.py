@@ -52,6 +52,7 @@ from .write_ops import (
     _resolve_write_log,
     issue_anomaly_view_freeze_reason,
     record_entry,
+    require_issue_not_takeover_pending,
 )
 
 __all__ = [
@@ -174,6 +175,15 @@ def _run_step2_record_finding(
         if not issue_visible_to_owner(iss, owner):
             return {"status": "已失效", "recorded": False, "reason": f"需求 {issue_ref} 不可见或非本负责人需求"}
         wl_entries = wl_store.load_all_entries()
+        require_issue_not_takeover_pending(
+            iss,
+            owner,
+            issue_ref=issue_ref,
+            write_log=wl_store,
+            forge=forge,
+            write_log_entries=wl_entries,
+            action_label="记录巡检发现",
+        )
         dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
         untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
         iss = hydrate_issue_prs(
@@ -347,6 +357,8 @@ def cmd_patrol(
     sync_warnings: list[str] = []
     hydrated_issues: list[dict[str, Any]] = []
     folded_by_ref: dict[str, FoldedIssue] = {}
+    inflight_by_issue: dict[str, dict[str, Any]] = {}
+    takeover_pending_issues: list[dict[str, Any]] = []
     rt_issue_updates: dict[str, dict[str, Any]] = {}
     latest_host_sessions: dict[str, Any] | None = None
 
@@ -429,8 +441,33 @@ def cmd_patrol(
         )
         if not explicit_issue and _is_genuinely_ended_issue(iss, folded, host_sessions):
             return
+        if report.takeover_pending:
+            takeover_item: dict[str, Any] = {
+                "issue": folded.ref,
+                "reason": (
+                    f"本机写入日志无该单非 takeover_void 记录（待接管），已跳过对账不符/失联判定与视图覆盖；"
+                    f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {folded.ref}`"
+                ),
+            }
+            if report.mismatches:
+                takeover_item["anomalies"] = list(report.mismatches)
+            takeover_pending_issues.append(takeover_item)
+            inflight_by_issue[folded.ref] = {
+                "exclude_cids": exclude_cids,
+                "inflight_briefs": set(),
+                "tampered_cids": set(),
+                "takeover_pending": True,
+            }
+            hydrated_issues.append(iss)
+            return
         if folded.intake is None:
             return
+        inflight_by_issue[folded.ref] = {
+            "exclude_cids": exclude_cids,
+            "inflight_briefs": set(),
+            "tampered_cids": set(),
+            "takeover_pending": False,
+        }
         if not dry_run and report.ok and report.pending_duplicates:
             commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
@@ -695,6 +732,7 @@ def cmd_patrol(
             now_dt=now_dt,
             scope=scope,
             has_active_findings_or_suspects=has_active_work,
+            inflight_by_issue=inflight_by_issue,
         )
     )
     reminders.extend(time_reminders)
@@ -719,6 +757,8 @@ def cmd_patrol(
     }
     if dry_run:
         out_patrol["would_record"] = would_record
+    if takeover_pending_issues:
+        out_patrol["takeover_pending"] = takeover_pending_issues
     if session_diagnostics:
         out_patrol["session_diagnostics"] = session_diagnostics
     if sync_warnings:

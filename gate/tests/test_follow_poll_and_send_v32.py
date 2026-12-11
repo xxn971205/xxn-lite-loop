@@ -33,7 +33,7 @@ from xxn_lite_loop.forge import ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.record_validate import validate_record  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.write_log import file_lock  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore, file_lock  # noqa: E402
 
 
 def _make_plan_record(version: int = 1, *, follow_group: str = "联调群", follow_interval_minutes: Any = None) -> dict[str, Any]:
@@ -186,28 +186,23 @@ class TestFollowPollPreFilter(unittest.TestCase):
             cfg_path = root / "cfg.json"
             cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
             forge = FakeForge(store_path)
+            wl_seed = JsonlWriteLogStore(path=home / "write-log.jsonl")
             forge.create_issue(repo="o/r", title="门店盘点导出", body="body", assignee="alice", labels=["loop"])
-            forge.add_comment(
-                "o/r#1",
-                "alice",
-                render_record_comment(
-                    "门店盘点导出",
-                    {
-                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
-                        "at": "2026-12-09T09:59:00Z", "owner": "alice", "source": "用户", "repos": ["o/r"],
-                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                    },
-                    "",
-                ),
-            )
-            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_plan_record(1, follow_interval_minutes=10), ""))
-            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_follow_record("开始", key="follow:开始:1", interval_minutes=5), ""))
+            intake_rec = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-09T09:59:00Z", "owner": "alice", "source": "用户", "repos": ["o/r"],
+                "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            }
+            plan_rec = _make_plan_record(1, follow_interval_minutes=10)
+            follow_rec = _make_follow_record("开始", key="follow:开始:1", interval_minutes=5)
             brief_rec = {
                 "v": 1, "kind": "brief", "key": "brief:跟进#1", "by": "调度", "stage": "跟进", "attempt": 1,
                 "refs": [], "at": "2026-12-09T10:06:00Z", "title": "跟进", "session": "跟进",
                 "done_when": ["跟进"], "workdir": str(follow_dir),
             }
-            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", brief_rec, ""))
+            for rec_item in (intake_rec, plan_rec, follow_rec, brief_rec):
+                c_item = forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", rec_item, ""))
+                wl_seed.append("o/r#1", c_item, rec_item)
 
             stub_script = root / "read_stub.py"
             stub_resp_file = root / "stub_resp.json"
@@ -400,21 +395,23 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
             (home / follow_state.GROUP_ALIASES_FILENAME).write_text("aliases:\n  联调群: oc_bound_01\n", encoding="utf-8")
 
             forge = FakeForge(root / "forge.json")
+            wl_send = JsonlWriteLogStore(path=home / "write-log.jsonl")
             forge.create_issue(repo="o/r", title="门店盘点导出", body="body", assignee="alice", labels=["loop"])
             intake_rec = {
                 "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
                 "at": "2026-12-09T10:00:00Z", "owner": "alice", "source": "用户", "repos": ["o/r"],
                 "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
             }
-            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", intake_rec, ""))
-            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_plan_record(1), ""))
-            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_follow_record("开始", key="follow:开始:1"), ""))
+            plan_rec = _make_plan_record(1)
+            follow_rec = _make_follow_record("开始", key="follow:开始:1")
             brief_rec = {
                 "v": 1, "kind": "brief", "key": "brief:跟进#1", "by": "调度", "stage": "跟进", "attempt": 1,
                 "refs": [], "at": "2026-12-09T10:06:00Z", "title": "跟进", "session": "跟进",
                 "done_when": ["跟进"], "workdir": str(follow_dir),
             }
-            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", brief_rec, ""))
+            for rec_item in (intake_rec, plan_rec, follow_rec, brief_rec):
+                c_item = forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", rec_item, ""))
+                wl_send.append("o/r#1", c_item, rec_item)
             issue = forge.get_issue("o/r#1")
             config = {"owner": "alice", "repos": ["o/r"]}
 

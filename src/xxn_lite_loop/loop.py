@@ -193,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sy = _add_sub(sub, "sync")
     p_sy.add_argument("--issue")
     p_sy.add_argument("--cleanup-obsolete-prs", action="store_true")
+    p_sy.add_argument("--adopt-log", dest="adopt_log", action="store_true")
     p_sy.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     p_st = _add_sub(sub, "status")

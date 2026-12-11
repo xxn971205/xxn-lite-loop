@@ -528,14 +528,18 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
             "owner": "alice", "source": "用户", "repos": ["team/api"],
             "brought": {"需求说明": "测试 GitHub 合并队列拦截", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
         }
-        gh_forge.add_comment(issue_ref, render_record_comment("Queued GH PR Test", intake_rec, "需求登记"), author="alice")
+        from xxn_lite_loop.write_log import JsonlWriteLogStore
+        wl_q = JsonlWriteLogStore(path=self.home / "write-log.jsonl")
+        c_intake = gh_forge.add_comment(issue_ref, render_record_comment("Queued GH PR Test", intake_rec, "需求登记"), author="alice")
+        wl_q.append(issue_ref, c_intake, intake_rec)
         brief_rec = {
             "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度",
             "stage": "3.1", "attempt": 1, "refs": [], "title": "Queued GH PR Test·3.1",
             "session": "阶段", "workdir": str(work_dir), "done_when": ["C1"],
             "branch": head_br, "repo": "team/api",
         }
-        gh_forge.add_comment(issue_ref, render_record_comment("Queued GH PR Test", brief_rec, "简报正文"), author="alice")
+        c_brief = gh_forge.add_comment(issue_ref, render_record_comment("Queued GH PR Test", brief_rec, "简报正文"), author="alice")
+        wl_q.append(issue_ref, c_brief, brief_rec)
         fq_brief = f"{issue_ref}:brief:3.1#1"
 
         # Seed a queued GitHub PR with REST auto_merge=None (GraphQL mergeQueueEntry.state=QUEUED)

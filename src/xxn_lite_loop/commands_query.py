@@ -8,7 +8,7 @@ import os
 from typing import Any
 
 from .action_recheck import collect_eval_inputs
-from .engine import current_stage_obj, issue_lifecycle, loop_next, loop_status
+from .engine import current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
 from .forge import (
     ForgeError,
     ForgeNetworkError,
@@ -16,11 +16,28 @@ from .forge import (
     is_owned_loop_issue,
     issue_assignees,
     issue_visible_to_owner,
+    now_iso,
     readonly_forge_guard,
 )
-from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings
-from .schema import ValidationError
-from .write_log import WriteLogStore, load_write_log_entries, reconcile_issue_write_log
+from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings, hydrate_issue_prs
+from .schema import CorruptedRecord, ValidationError, parse_comment_record
+from .write_log import (
+    WriteLogStore,
+    _analyze_issue_write_log_entries,
+    canonicalize_issue_ref,
+    comment_semantic_hash,
+    content_digest,
+    derive_write_log_inflight,
+    exact_brief_key_matches,
+    find_verified_duplicate_cids,
+    index_issue_entries,
+    is_issue_takeover_pending,
+    is_takeover_void_entry,
+    iter_issue_entries,
+    load_write_log_entries,
+    reconcile_issue_write_log,
+    resolve_trusted_voided_ids,
+)
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
@@ -32,6 +49,7 @@ from .write_ops import (
     fold_issue_for_command,
     hydrate_and_fold_issue,
     require_issue_has_intake,
+    require_issue_not_takeover_pending,
     require_no_residual_receipt_intents,
 )
 
@@ -57,6 +75,343 @@ def _issue_eligible_for_sync(
     return issue_visible_to_owner(issue, owner)
 
 
+def _format_adopt_void_guidance(issue_ref: str, cids: list[int]) -> str:
+    cmds = "；".join(
+        f"`loop void --issue {issue_ref} --comment {cid} --reason <原因>`"
+        for cid in sorted(set(cids))
+    )
+    return (
+        f"请先经用户确认后由搭档作废异常评论（{cmds}）再重跑 `loop sync --adopt-log --issue {issue_ref}`，"
+        "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+    )
+
+
+def _run_adopt_log(
+    issue_arg: str,
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+) -> int:
+    """Atomic cold-machine write-log adoption for one issue under `issue_lock` -> `write_session()` (Ruling D1.2-D1.6)."""
+    owner = config["owner"]
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    lock_ref = canonicalize_issue_ref(issue_arg)
+
+    with _issue_lock_for(lock_ref, write_log=wl_store, forge=forge):
+        with wl_store.write_session():
+            forge.refresh()
+            fresh = forge.get_issue(lock_ref)
+            canonical_ref = canonicalize_issue_ref(str(fresh.get("ref") or f"{fresh['repo']}#{fresh['number']}"))
+            if not is_owned_loop_issue(fresh, owner):
+                raise ValidationError(
+                    f"需求 {canonical_ref} 未同时具备 `loop` 标签与负责人 {owner!r}，拒绝执行 --adopt-log"
+                )
+            if "loop:已结束" in (fresh.get("labels") or []):
+                raise ValidationError(f"需求 {canonical_ref} 已结束（loop:已结束），无需执行 --adopt-log")
+
+            require_no_residual_receipt_intents(
+                fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
+                issue_ref=canonical_ref,
+                write_log=wl_store,
+            )
+
+            all_entries = wl_store.load_all_entries()
+            issue_entries_list = list(iter_issue_entries(canonical_ref, all_entries))
+            issue_logged = index_issue_entries(canonical_ref, all_entries)
+            non_tv_entries = [e for e in issue_entries_list if not is_takeover_void_entry(e)]
+
+            if non_tv_entries:
+                cur_analysis = _analyze_issue_write_log_entries(fresh, owner, issue_logged)
+                cur_inflight = derive_write_log_inflight(
+                    fresh, owner, issue_entries_list, voided_ids=cur_analysis.trusted_voided_ids
+                )
+                cur_dups = find_verified_duplicate_cids(
+                    fresh, owner, issue_entries_list, voided_ids=cur_analysis.trusted_voided_ids
+                )
+                hydrated_cur = hydrate_issue_prs(
+                    forge,
+                    fresh,
+                    owner,
+                    write_log=wl_store,
+                    verified_dup_cids=cur_dups,
+                    untrusted_void_cids=cur_analysis.untrusted_void_cids,
+                )
+                cur_exclude = cur_inflight.partial_cids | cur_dups | cur_analysis.untrusted_void_cids
+                cur_folded = fold_issue(hydrated_cur, owner, exclude_comment_ids=cur_exclude or None)
+                if (
+                    not cur_analysis.mismatches
+                    and not cur_analysis.untrusted_void_cids
+                    and not cur_analysis.pending_duplicates
+                    and not cur_folded.corrupted
+                ):
+                    print(
+                        json.dumps(
+                            {
+                                "status": "已存在",
+                                "issue": canonical_ref,
+                                "adopted": 0,
+                                "adopted_comment_ids": [],
+                                "total_issue_entries": len(issue_entries_list),
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 0
+                raise ValidationError(
+                    f"需求 {canonical_ref} 已有本机写入日志但对账不符或存在未处理异常，禁止用 --adopt-log 覆盖或洗白；"
+                    "请排查平台改动，或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+                )
+
+            cold_voided_ids, _ = resolve_trusted_voided_ids(fresh, owner, None, require_logged=False)
+            malformed_cids: list[int] = []
+            active_items: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+            for comment in sorted(
+                (c for c in fresh.get("comments", []) if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)),
+                key=lambda c: int(c["id"]),
+            ):
+                if comment.get("author") != owner:
+                    continue
+                cid = int(comment["id"])
+                if cid in cold_voided_ids:
+                    continue
+                parsed = parse_comment_record(comment)
+                if parsed is None:
+                    continue
+                if isinstance(parsed, CorruptedRecord):
+                    malformed_cids.append(cid)
+                    continue
+                if parsed.get("kind") == "ledger":
+                    continue
+                active_items.append((cid, comment, parsed))
+
+            if not active_items and not malformed_cids:
+                raise ValidationError(f"需求 {canonical_ref} 平台上没有可接管的本负责人 Loop 记录")
+
+            if malformed_cids:
+                raise ValidationError(
+                    f"需求 {canonical_ref} 存在未作废坏记录评论 {malformed_cids}，拒绝接管；"
+                    + _format_adopt_void_guidance(canonical_ref, malformed_cids)
+                )
+
+            # Pre-construction explicit duplicate-key gate (Ruling D1.4: rejects duplicate review/sub-comments without old-log proof)
+            cids_by_key: dict[str, list[int]] = {}
+            for cid, _, rec in active_items:
+                rec_key = rec.get("key")
+                if not isinstance(rec_key, str) or not rec_key:
+                    malformed_cids.append(cid)
+                    continue
+                cids_by_key.setdefault(rec_key, []).append(cid)
+            if malformed_cids:
+                raise ValidationError(
+                    f"需求 {canonical_ref} 存在缺少合法 key 的评论 {malformed_cids}，拒绝接管；"
+                    + _format_adopt_void_guidance(canonical_ref, malformed_cids)
+                )
+            dup_keys = {k: cids for k, cids in cids_by_key.items() if len(cids) > 1}
+            if dup_keys:
+                dup_cids = [cid for cids in dup_keys.values() for cid in cids[1:]]
+                detail = "；".join(f"{k}: {cids}" for k, cids in sorted(dup_keys.items()))
+                raise ValidationError(
+                    f"需求 {canonical_ref} 存在未作废的重复记录键（缺少旧机日志证明，可能为回执前重复投递）：{detail}；"
+                    + _format_adopt_void_guidance(canonical_ref, dup_cids)
+                )
+
+            active_briefs: dict[tuple[str, int], int] = {}
+            for cid, _, rec in active_items:
+                unit = str(rec.get("stage") or "")
+                attempt = rec.get("attempt")
+                if (
+                    rec.get("kind") == "brief"
+                    and rec.get("by") == "调度"
+                    and unit
+                    and type(attempt) is int
+                    and attempt >= 1
+                    and rec.get("key") == f"brief:{unit}#{attempt}"
+                ):
+                    active_briefs.setdefault((unit, attempt), cid)
+
+            comments_by_cid = {
+                int(c["id"]): c
+                for c in fresh.get("comments", [])
+                if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
+            }
+            for tv_entry in issue_entries_list:
+                if not is_takeover_void_entry(tv_entry):
+                    continue
+                tv_cid = tv_entry.get("comment_id")
+                if not isinstance(tv_cid, int) or isinstance(tv_cid, bool):
+                    raise ValidationError(
+                        f"需求 {canonical_ref} 本机存在异常 takeover_void 日志条目（缺少合法 comment_id），拒绝接管"
+                    )
+                tv_comment = comments_by_cid.get(tv_cid)
+                if (
+                    tv_comment is None
+                    or tv_comment.get("author") != owner
+                    or tv_entry.get("digest") != content_digest(str(tv_comment.get("body", "")))
+                ):
+                    raise ValidationError(
+                        f"需求 {canonical_ref} 本机已记录的 takeover_void 评论 #{tv_cid} 在平台上缺失或内容被篡改，拒绝接管；"
+                        "请排查平台改动，或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+                    )
+                if tv_cid not in cold_voided_ids:
+                    tv_parsed = parse_comment_record(tv_comment)
+                    if (
+                        not isinstance(tv_parsed, dict)
+                        or tv_parsed.get("kind") != "void"
+                        or tv_entry.get("kind") != "void"
+                        or tv_entry.get("key") != tv_parsed.get("key")
+                    ):
+                        raise ValidationError(
+                            f"需求 {canonical_ref} 本机已记录的 takeover_void 评论 #{tv_cid} 与平台记录不符，拒绝接管"
+                        )
+
+            existing_tv_by_cid: dict[int, dict[str, Any]] = {}
+            for cid, comment, rec in active_items:
+                prev = issue_logged.get(cid)
+                if (
+                    prev is not None
+                    and is_takeover_void_entry(prev)
+                    and rec.get("kind") == "void"
+                    and prev.get("kind") == "void"
+                    and prev.get("key") == rec.get("key")
+                    and prev.get("digest") == content_digest(str(comment.get("body", "")))
+                ):
+                    existing_tv_by_cid[cid] = prev
+
+            # Keep valid existing `takeover_void` entries in place whenever at least one other active comment
+            # will be adopted as a non-`takeover_void` entry; if ALL active comments are `takeover_void`,
+            # promote them to adopted entries so the issue leaves `takeover_pending` cleanly.
+            keep_issue_comment_ids: set[int] = (
+                set(existing_tv_by_cid.keys())
+                if len(existing_tv_by_cid) < len(active_items)
+                else set()
+            )
+
+            now_ts = now_iso()
+            new_entries: list[dict[str, Any]] = []
+            for cid, comment, rec in active_items:
+                if cid in keep_issue_comment_ids:
+                    continue
+                entry: dict[str, Any] = {
+                    "issue": canonical_ref,
+                    "comment_id": cid,
+                    "key": rec["key"],
+                    "kind": rec["kind"],
+                    "digest": content_digest(str(comment.get("body", ""))),
+                    "adopted": True,
+                    "at": now_ts,
+                }
+                if rec.get("by") in {"阶段", "修复"} and rec.get("kind") in {"design", "review", "problem"}:
+                    unit = str(rec.get("stage") or "")
+                    attempt = rec.get("attempt")
+                    local_bkey = f"brief:{unit}#{attempt}" if (unit and type(attempt) is int and attempt >= 1) else ""
+                    brief_cid = active_briefs.get((unit, attempt)) if local_bkey else None
+                    refs = rec.get("refs") or []
+                    has_brief_ref = (
+                        bool(local_bkey)
+                        and isinstance(refs, list)
+                        and any(exact_brief_key_matches(r, canonical_ref, local_bkey) for r in refs)
+                    )
+                    if not local_bkey or brief_cid is None or brief_cid >= cid or not has_brief_ref:
+                        raise ValidationError(
+                            f"需求 {canonical_ref} 的子评论 #{cid}（{rec['key']}）缺少有效前置简报或 refs 未指向 {local_bkey or 'brief'}，"
+                            "无法重建 brief_key；"
+                            + _format_adopt_void_guidance(canonical_ref, [cid])
+                        )
+                    sem_hash = comment_semantic_hash(comment)
+                    if not sem_hash:
+                        raise ValidationError(
+                            f"需求 {canonical_ref} 的子评论 #{cid}（{rec['key']}）无法计算 semantic_hash，拒绝接管；"
+                            + _format_adopt_void_guidance(canonical_ref, [cid])
+                        )
+                    entry["brief_key"] = f"{canonical_ref}:{local_bkey}"
+                    entry["semantic_hash"] = sem_hash
+                new_entries.append(entry)
+
+            # Three mandatory pre-commit in-memory rehearsals (Ruling D1.4)
+            candidate_issue_entries = [
+                existing_tv_by_cid[cid] for cid in sorted(keep_issue_comment_ids)
+            ] + new_entries
+            candidate_logged = index_issue_entries(canonical_ref, candidate_issue_entries)
+
+            # 1) Strict require_logged=True reconciliation: 0 mismatches, not takeover_pending
+            sim_analysis = _analyze_issue_write_log_entries(fresh, owner, candidate_logged)
+            if sim_analysis.takeover_pending or sim_analysis.mismatches or sim_analysis.untrusted_void_cids:
+                bad_cids = [
+                    int(m["comment_id"])
+                    for m in sim_analysis.mismatches
+                    if isinstance(m.get("comment_id"), int) and not isinstance(m.get("comment_id"), bool)
+                ] + sorted(sim_analysis.untrusted_void_cids)
+                guidance = (
+                    _format_adopt_void_guidance(canonical_ref, bad_cids)
+                    if bad_cids
+                    else "请从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+                )
+                raise ValidationError(
+                    f"接管提交前预演失败（严格对账未通过）：{sim_analysis.mismatches or sorted(sim_analysis.untrusted_void_cids)}；{guidance}"
+                )
+
+            # 2) Folded corrupted MUST be strictly 0 (Ruling D1.4)
+            sim_inflight = derive_write_log_inflight(
+                fresh, owner, candidate_issue_entries, voided_ids=sim_analysis.trusted_voided_ids
+            )
+            sim_dups = find_verified_duplicate_cids(
+                fresh, owner, candidate_issue_entries, voided_ids=sim_analysis.trusted_voided_ids
+            )
+            hydrated_sim = hydrate_issue_prs(
+                forge,
+                fresh,
+                owner,
+                write_log=wl_store,
+                verified_dup_cids=sim_dups,
+                untrusted_void_cids=sim_analysis.untrusted_void_cids,
+            )
+            sim_exclude = sim_inflight.partial_cids | sim_dups | sim_analysis.untrusted_void_cids
+            sim_folded = fold_issue(hydrated_sim, owner, exclude_comment_ids=sim_exclude or None)
+            if sim_folded.corrupted:
+                bad_cids = [int(c.comment_id) for c in sim_folded.corrupted]
+                detail = "；".join(f"#{c.comment_id}({c.error})" for c in sim_folded.corrupted)
+                raise ValidationError(
+                    f"接管提交前预演失败（折叠后存在 {len(sim_folded.corrupted)} 条未作废坏记录）：{detail}；"
+                    + _format_adopt_void_guidance(canonical_ref, bad_cids)
+                )
+
+            # 3) Effective void set MUST match cold-machine void set
+            if sim_analysis.trusted_voided_ids != cold_voided_ids:
+                raise ValidationError(
+                    f"接管提交前预演失败（有效作废集合与冷机不一致：pre={sorted(cold_voided_ids)}, post={sorted(sim_analysis.trusted_voided_ids)}）；"
+                    "请从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+                )
+
+            try:
+                adopted_entries = wl_store.atomic_adopt_issue_entries(
+                    canonical_ref,
+                    new_entries,
+                    keep_issue_comment_ids=keep_issue_comment_ids,
+                )
+            except OSError as exc:
+                recovery = f"关闭占用进程或修复磁盘权限后重试 `loop sync --adopt-log --issue {canonical_ref}`"
+                raise CommitStageError(
+                    f"阶段 B 原子替换 write-log.jsonl 失败（原文件未变）：{exc}。补救路径：{recovery}",
+                    exit_code=3,
+                    stage="B",
+                    issue_ref=canonical_ref,
+                    recovery=recovery,
+                    cause=exc,
+                ) from exc
+
+    out_adopt: dict[str, Any] = {
+        "status": "新记",
+        "issue": canonical_ref,
+        "adopted": len(adopted_entries),
+        "adopted_comment_ids": [int(e["comment_id"]) for e in adopted_entries],
+        "kept_takeover_void_ids": sorted(keep_issue_comment_ids),
+        "total_issue_entries": len(keep_issue_comment_ids) + len(adopted_entries),
+    }
+    print(json.dumps(out_adopt, ensure_ascii=False))
+    return 0
+
+
 def cmd_sync(
     args: argparse.Namespace,
     forge: Any,
@@ -66,8 +421,17 @@ def cmd_sync(
 ) -> int:
     owner = config["owner"]
     cleanup_obsolete = bool(getattr(args, "cleanup_obsolete_prs", False))
+    adopt_log = bool(getattr(args, "adopt_log", False))
     explicit_issue = bool(args.issue)
     ctx = _require_workdir_ctx(os.getcwd())
+    if adopt_log and cleanup_obsolete:
+        raise ValidationError("loop sync --adopt-log 与 --cleanup-obsolete-prs 互斥，禁止同时指定")
+    if adopt_log:
+        if ctx.role != "搭档":
+            raise ValidationError(f"loop sync --adopt-log 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
+        if not explicit_issue:
+            raise ValidationError("loop sync --adopt-log 必须显式指定 --issue <仓#号>，禁止批量接管")
+        return _run_adopt_log(str(args.issue), forge, config, write_log=write_log)
     if cleanup_obsolete:
         if ctx.role != "调度":
             raise ValidationError(f"loop sync --cleanup-obsolete-prs 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
@@ -90,6 +454,7 @@ def cmd_sync(
     synced: list[str] = []
     skipped_anomaly: list[dict[str, Any]] = []
     skipped_without_intake: list[str] = []
+    skipped_takeover_pending: list[str] = []
     logged_duplicates: list[dict[str, Any]] = []
     sync_warnings: list[str] = []
     closed_obsolete_prs: list[dict[str, Any]] = []
@@ -103,7 +468,24 @@ def cmd_sync(
                     fresh, owner, cleanup_obsolete=cleanup_obsolete, explicit_issue=explicit_issue
                 ):
                     continue
-                folded_gate = fold_issue_for_command(fresh, owner, write_log=write_log, forge=forge)
+                wl_store = _resolve_write_log(write_log, forge=forge)
+                wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+                if is_issue_takeover_pending(fresh, owner, wl_entries):
+                    if explicit_issue:
+                        require_issue_not_takeover_pending(
+                            fresh,
+                            owner,
+                            issue_ref=ref,
+                            write_log=wl_store,
+                            forge=forge,
+                            write_log_entries=wl_entries,
+                            action_label="清理废弃 PR" if cleanup_obsolete else "同步",
+                        )
+                    skipped_takeover_pending.append(ref)
+                    continue
+                folded_gate = fold_issue_for_command(
+                    fresh, owner, write_log=wl_store, forge=forge, write_log_entries=wl_entries
+                )
                 if folded_gate.intake is None:
                     if explicit_issue:
                         require_issue_has_intake(ref, folded_gate, action_label="同步")
@@ -117,7 +499,6 @@ def cmd_sync(
                     emit_obsolete_pr_warnings(c_warns, label="补偿清理废弃旧 PR 告警")
                     synced.append(ref)
                 else:
-                    wl_store = _resolve_write_log(write_log, forge=forge)
                     require_no_residual_receipt_intents(
                         fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
                         issue_ref=ref,
@@ -177,6 +558,8 @@ def cmd_sync(
     out_sync: dict[str, Any] = {"synced": synced}
     if skipped_without_intake:
         out_sync["skipped_without_intake"] = skipped_without_intake
+    if skipped_takeover_pending:
+        out_sync["skipped_takeover_pending"] = skipped_takeover_pending
     if skipped_anomaly:
         out_sync["view_sync_skipped_due_to_anomaly"] = True
         out_sync["skipped_due_to_anomaly"] = skipped_anomaly

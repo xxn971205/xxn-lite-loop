@@ -625,9 +625,19 @@ class TestForgeContract(unittest.TestCase):
                         "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
                         "at": "2026-12-06T00:00:00+08:00",
                     }
-                    f.add_comment(iss_ref, render_record_comment("stop-unavail", intake_rec, "intake"), author="alice")
-                    f.add_comment(iss_ref, render_record_comment("stop-unavail", brief_rec, "brief"), author="alice")
-                    f.add_comment(iss_ref, render_record_comment("stop-unavail", receipt_rec, "receipt"), author="alice")
+                    from xxn_lite_loop.write_log import JsonlWriteLogStore
+                    wl_sub = JsonlWriteLogStore(path=loop_home / "write-log.jsonl")
+                    for seeded_rec, seeded_label in (
+                        (intake_rec, "intake"),
+                        (brief_rec, "brief"),
+                        (receipt_rec, "receipt"),
+                    ):
+                        c_sub = f.add_comment(
+                            iss_ref,
+                            render_record_comment("stop-unavail", seeded_rec, seeded_label),
+                            author="alice",
+                        )
+                        wl_sub.append(iss_ref, c_sub, seeded_rec)
                     f.register_session(f"{iss_ref}:brief:1#1")
                     if mode == "sessions_none":
                         f.data["sessions"] = None

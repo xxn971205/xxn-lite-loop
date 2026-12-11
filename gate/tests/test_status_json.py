@@ -189,9 +189,21 @@ def assert_status_matches_next(status_payload: dict[str, Any], next_payload: dic
         assert st_w["session"] == nx_w.get("session"), (st_w, nx_w)
 
 
-def _add_rec(forge: FakeForge, ref: str, rec: dict[str, Any], body: str = "") -> dict[str, Any]:
+def _add_rec(
+    forge: FakeForge,
+    ref: str,
+    rec: dict[str, Any],
+    body: str = "",
+    *,
+    log: bool = True,
+) -> dict[str, Any]:
     full = {"v": 1, "at": TS, "stage": "", "refs": [], **rec}
-    return forge.add_comment(ref, render_record_comment(body or full["key"], full, full["kind"]), author=OWNER)
+    comment = forge.add_comment(ref, render_record_comment(body or full["key"], full, full["kind"]), author=OWNER)
+    if log and full.get("kind") != "ledger":
+        loop_home = forge.path.parent / "loop-home"
+        if loop_home.is_dir():
+            JsonlWriteLogStore(path=loop_home / "write-log.jsonl").append(ref, comment, full)
+    return comment
 
 
 def _plan_rec(
@@ -1573,6 +1585,31 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             )
         self.assertIn(ended["ref"], [i["ref"] for i in issues_end])
         self.assertEqual(get_calls, [ended["ref"]])
+
+    def test_cold_machine_takeover_pending_status_json_schema_v1_and_no_new_blocker_kind(self) -> None:
+        iss = self.forge.create_issue(REPO, "ColdStatusDemo", "body", OWNER, ["loop"])
+        ref = iss["ref"]
+        _add_rec(self.forge, ref, _intake_rec(), log=False)
+        _add_rec(self.forge, ref, _plan_rec(), log=False)
+        _add_rec(self.forge, ref, {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"}, log=False)
+        empty_home = self.root / "cold-empty-home"
+        self.assertFalse(empty_home.exists())
+
+        rc, out, err = self._run_cli(["status", "--json", "--issue", ref], home_dir=empty_home)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(empty_home.exists(), "status --json must remain read-only on cold machine")
+        payload = json.loads(out)
+        assert_valid_status_v1(payload)
+        self.assertEqual(len(payload["issues"]), 1)
+        item = payload["issues"][0]
+        self.assertEqual(item["pending_actions"], [])
+        self.assertEqual(item["blockers"], [])
+        self.assertFalse(item["blocked"])
+        self.assertEqual(len(item["waiting"]), 1)
+        w = item["waiting"][0]
+        self.assertEqual(w["on"], "搭档")
+        self.assertEqual(w["ref"], f"{ref}:intake")
+        self.assertIn("待接管", w["why"])
 
 
 if __name__ == "__main__":

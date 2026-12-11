@@ -57,6 +57,7 @@ from .write_ops import (
     _resolve_write_log,
     hydrate_and_fold_issue,
     require_issue_has_intake,
+    require_issue_not_takeover_pending,
 )
 
 __all__ = [
@@ -494,6 +495,9 @@ def cmd_pr_create(
 
         owner = str(config["owner"])
         raw_issue = forge.get_issue(issue_ref)
+        require_issue_not_takeover_pending(
+            raw_issue, owner, issue_ref=issue_ref, write_log=wl_store, forge=forge, action_label="创建 PR"
+        )
         issue, folded = hydrate_and_fold_issue(forge, raw_issue, owner, write_log=wl_store)
         require_issue_has_intake(issue_ref, folded, action_label="创建 PR")
 

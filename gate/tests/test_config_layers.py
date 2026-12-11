@@ -522,20 +522,19 @@ class TestRuntimeWiringAndPlanAutoTranscription(unittest.TestCase):
             ff = FakeForge(store_path)
             iss = ff.create_issue("team/api", "ConfigDemo", "## 需求目标\nDemo\n", "alice", labels=["loop"])
             issue_ref = iss["ref"]
-            ff.add_comment(
+            intake_rec = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": "alice", "source": "用户", "repos": ["team/api"],
+                "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                "at": now_iso(),
+            }
+            c_intake = ff.add_comment(
                 issue_ref,
-                render_record_comment(
-                    "ConfigDemo",
-                    {
-                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
-                        "owner": "alice", "source": "用户", "repos": ["team/api"],
-                        "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                        "at": now_iso(),
-                    },
-                    "需求登记",
-                ),
+                render_record_comment("ConfigDemo", intake_rec, "需求登记"),
                 author="alice",
             )
+            from xxn_lite_loop.write_log import JsonlWriteLogStore
+            JsonlWriteLogStore(path=home / "write-log.jsonl").append(issue_ref, c_intake, intake_rec)
 
             plan_minimal = root / "plan-minimal.md"
             plan_minimal.write_text(
@@ -853,6 +852,11 @@ class TestR1BlockerRegressions(unittest.TestCase):
         c = ff.add_comment(ref, render_record_comment(full["key"], full, full["kind"]), author=author)
         if wl is not None:
             wl.append(ref, c, full)
+        elif full.get("kind") != "ledger":
+            loop_home = ff.path.parent / "loop-home"
+            if loop_home.is_dir():
+                from xxn_lite_loop.write_log import JsonlWriteLogStore
+                JsonlWriteLogStore(path=loop_home / "write-log.jsonl").append(ref, c, full)
 
     def test_blocker1_explicit_confirm_null_preserved_in_apply_plan_defaults_and_record_plan(self) -> None:
         eff = EffectivePreferences(
@@ -1082,6 +1086,8 @@ class TestR1BlockerRegressions(unittest.TestCase):
                 encoding="utf-8",
             )
             ff = FakeForge(store_path)
+            from xxn_lite_loop.write_log import JsonlWriteLogStore
+            wl_b3 = JsonlWriteLogStore(path=home / "write-log.jsonl")
             iss1 = ff.create_issue("team/api", "需求1", "body", "alice", labels=["loop"])
             iss2 = ff.create_issue("team/api", "需求2", "body", "alice", labels=["loop"])
             for iss in (iss1, iss2):
@@ -1093,6 +1099,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "source": "用户", "repos": ["team/api"],
                         "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
                     },
+                    wl=wl_b3,
                 )
                 self._seed_comment(
                     ff,
@@ -1108,6 +1115,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "origin": "issue",
                         "missing": [],
                     },
+                    wl=wl_b3,
                 )
                 self._seed_comment(
                     ff,
@@ -1126,8 +1134,9 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "confirm": {"确认开工": "关", "合并进基线": "关"},
                         "stages": [{"id": "3.1", "name": "交付 1", "task": "实现", "done_when": ["C1"]}],
                     },
+                    wl=wl_b3,
                 )
-                self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"}, wl=wl_b3)
             self._seed_comment(
                 ff,
                 iss2["ref"],
@@ -1139,11 +1148,13 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     "decision": "同意",
                     "refs": ["plan:v1"],
                 },
+                wl=wl_b3,
             )
             self._seed_comment(
                 ff,
                 iss1["ref"],
                 {"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "session": "阶段", "done_when": ["C1"]},
+                wl=wl_b3,
             )
             ff.set_session(f"{iss1['ref']}:brief:3.1#1", state="running")
 
@@ -1396,6 +1407,8 @@ class TestR1BlockerRegressions(unittest.TestCase):
                 encoding="utf-8",
             )
             ff = FakeForge(store_path)
+            from xxn_lite_loop.write_log import JsonlWriteLogStore
+            wl_utf16 = JsonlWriteLogStore(path=home / "write-log.jsonl")
             iss = ff.create_issue("team/api", "简报 UTF-16 提示词回归", "body", "alice", labels=["loop"])
             self._seed_comment(
                 ff,
@@ -1405,6 +1418,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     "source": "用户", "repos": ["team/api"],
                     "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
                 },
+                wl=wl_utf16,
             )
             self._seed_comment(
                 ff,
@@ -1420,6 +1434,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     "origin": "issue",
                     "missing": [],
                 },
+                wl=wl_utf16,
             )
             self._seed_comment(
                 ff,
@@ -1438,8 +1453,9 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     "confirm": {"确认开工": "关", "合并进基线": "关"},
                     "stages": [{"id": "3.1", "name": "交付 1", "task": "实现", "done_when": ["C1"]}],
                 },
+                wl=wl_utf16,
             )
-            self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+            self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"}, wl=wl_utf16)
             self._seed_comment(
                 ff,
                 iss["ref"],
@@ -1451,6 +1467,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     "decision": "同意",
                     "refs": ["plan:v1"],
                 },
+                wl=wl_utf16,
             )
 
             env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
@@ -1515,6 +1532,8 @@ class TestR1BlockerRegressions(unittest.TestCase):
                 encoding="utf-8",
             )
             ff = FakeForge(store_path)
+            from xxn_lite_loop.write_log import JsonlWriteLogStore
+            wl_pat = JsonlWriteLogStore(path=home / "write-log.jsonl")
             iss_a = ff.create_issue("team/A", "RepoA", "body", "alice", labels=["loop"])
             iss_b = ff.create_issue("team/B", "RepoB", "body", "alice", labels=["loop"])
             for iss in (iss_a, iss_b):
@@ -1526,6 +1545,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "source": "用户", "repos": [iss["repo"]],
                         "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
                     },
+                    wl=wl_pat,
                 )
                 self._seed_comment(
                     ff,
@@ -1538,12 +1558,14 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "stages": [{"id": "1", "name": "承接", "task": "承接", "done_when": ["C1"]}],
                         "gates": {"进入需求规划": "自动"},
                     },
+                    wl=wl_pat,
                 )
-                self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                self._seed_comment(ff, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"}, wl=wl_pat)
                 self._seed_comment(
                     ff,
                     iss["ref"],
                     {"kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1, "session": "阶段", "done_when": ["C1"]},
+                    wl=wl_pat,
                 )
 
             env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
@@ -1597,6 +1619,8 @@ class TestR1BlockerRegressions(unittest.TestCase):
 
             # Direct `cmd_patrol` check: raises CommitStageError(exit_code=4) with committed_entries and recovery.
             ff2 = FakeForge(root / ".fake-forge-2.json")
+            (home / "write-log.jsonl").unlink(missing_ok=True)
+            wl_pat2 = JsonlWriteLogStore(path=home / "write-log.jsonl")
             iss_a2 = ff2.create_issue("team/A", "RepoA2", "body", "alice", labels=["loop"])
             iss_b2 = ff2.create_issue("team/B", "RepoB2", "body", "alice", labels=["loop"])
             for iss in (iss_a2, iss_b2):
@@ -1608,6 +1632,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "source": "用户", "repos": [iss["repo"]],
                         "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
                     },
+                    wl=wl_pat2,
                 )
                 self._seed_comment(
                     ff2,
@@ -1620,12 +1645,14 @@ class TestR1BlockerRegressions(unittest.TestCase):
                         "stages": [{"id": "1", "name": "承接", "task": "承接", "done_when": ["C1"]}],
                         "gates": {"进入需求规划": "自动"},
                     },
+                    wl=wl_pat2,
                 )
-                self._seed_comment(ff2, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                self._seed_comment(ff2, iss["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"}, wl=wl_pat2)
                 self._seed_comment(
                     ff2,
                     iss["ref"],
                     {"kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1, "session": "阶段", "done_when": ["C1"]},
+                    wl=wl_pat2,
                 )
             args_p = loop_mod.build_parser().parse_args(["--store", str(root / ".fake-forge-2.json"), "--config", str(cfg_path), "patrol"])
             rt = build_cli_runtime(args_p, env=env, cwd=patrol_dir)

@@ -50,6 +50,7 @@ from .write_ops import (
     format_void_recovery,
     raise_stage_b_author_mismatch_error,
     require_issue_has_intake,
+    require_issue_not_takeover_pending,
     require_no_residual_receipt_intents,
 )
 
@@ -244,6 +245,15 @@ def cmd_receipt(
             raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
 
         owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
+        require_issue_not_takeover_pending(
+            raw_issue,
+            owner,
+            issue_ref=issue_ref,
+            write_log=wl_store,
+            forge=forge,
+            write_log_entries=all_entries,
+            action_label="提交回执",
+        )
         logged = index_issue_entries(issue_ref, all_entries)
         voided_ids, untrusted_voids = resolve_trusted_voided_ids(raw_issue, owner, logged, require_logged=True)
         verified_dups = find_verified_duplicate_cids(raw_issue, owner, all_entries, voided_ids=voided_ids)

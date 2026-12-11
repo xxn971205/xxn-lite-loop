@@ -414,6 +414,7 @@ class FoldedIssue:
     ruling_units_by_problem: dict[str, list[str]] = field(default_factory=dict)
     unrecognized_ruling_units: list[str] = field(default_factory=list)
     inflight_briefs: set[str] = field(default_factory=set)
+    takeover_pending: bool = False
 
     def record_order(self, key: str) -> tuple[int, int]:
         return (self.comment_id_by_key.get(key, -1), 0)

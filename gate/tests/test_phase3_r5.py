@@ -490,6 +490,8 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             ref = iss["ref"]
             base = default_baseline_branch(iss)
 
+            from xxn_lite_loop.write_log import JsonlWriteLogStore
+            wl_p12 = JsonlWriteLogStore(path=loop_home / "write-log.jsonl")
             for rec in (
                 {
                     "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
@@ -517,7 +519,8 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
                     "at": "2026-12-06T00:00:02Z",
                 },
             ):
-                forge.add_comment(ref, render_record_comment("p12-b1", rec, rec["kind"]), author="alice")
+                c_seeded = forge.add_comment(ref, render_record_comment("p12-b1", rec, rec["kind"]), author="alice")
+                wl_p12.append(ref, c_seeded, rec)
             forge.set_pr(ref, "3.1#1", pr_id="team/api#10", head="1" * 40, repo="team/api", branch="loopwork/team+api-1-3.1", base_branch=base)
 
             orig_get_issue = forge.get_issue
