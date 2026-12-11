@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 
 from .forge import (
-    ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, ClosePrResult, ClosePrStatus, ForgeAuthError,
+    ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ClosePrStatus, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, validate_baseline_branch, validate_create_pr_args,
 )
@@ -264,39 +264,33 @@ def evaluate_gitlab_ci(
     resolved_iid = _resolve_mr_iid(pr_id, mr_iid)
     if not _pipeline_sha_matches(head_sha, p_sha, p_source, pipeline_commit_parents, pipeline_ref=p_ref, mr_iid=resolved_iid):
         return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} SHA {p_sha!r} 与 MR HEAD {head_sha!r} 不匹配（source={p_source!r}）"
-    if p_status in _PENDING_STATUSES:
-        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 仍在执行（status={p_status!r}）"
     if p_status in _FAILED_STATUSES:
         return False, "CI 不过", f"{pr_id} 流水线 #{p_id} 整体未通过（status={p_status!r}）"
-    if p_status != "success":
+    if p_status not in ({"success"} | _PENDING_STATUSES):
         return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 未达到成功状态（status={p_status!r}）"
 
     latest_jobs = _dedup_latest_by_name(jobs, bridges)
+    req_set = set(req_names)
+    failed: list[str] = []
+    any_pending_jobs: list[str] = []
+    missing_or_blocked: list[str] = []
+    success_count = 0
 
-    # Layer 2: Explicit required_ci jobs must exist and strictly have status == "success"
-    failed_req: list[str] = []
-    missing_req: list[str] = []
     for name in req_names:
         job = latest_jobs.get(name)
         if job is None:
-            missing_req.append(f"{name}=missing")
+            missing_or_blocked.append(f"{name}=missing")
             continue
         st = str(job.get("status") or "").strip().lower()
-        if st != "success":
-            (failed_req if st in _FAILED_STATUSES else missing_req).append(f"{name}={st or 'unknown'}")
-    if failed_req:
-        return False, "CI 不过", f"{pr_id} 必需 CI 未通过：{failed_req}"
-    if missing_req:
-        return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需的 CI 结果：{missing_req}"
+        if st == "success":
+            continue
+        if st in _FAILED_STATUSES:
+            failed.append(f"{name}={st}")
+        elif st in _PENDING_STATUSES:
+            any_pending_jobs.append(f"{name}={st}")
+        else:
+            missing_or_blocked.append(f"{name}={st or 'unknown'}")
 
-    # Layer 3: Remaining/optional jobs + strict ban on empty jobs / zero success jobs
-    if not latest_jobs:
-        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 作业列表为空，拒绝空 jobs 放行"
-
-    req_set = set(req_names)
-    failed_opt: list[str] = []
-    pending_opt: list[str] = []
-    success_count = 0
     for name, job in latest_jobs.items():
         st = str(job.get("status") or "").strip().lower()
         if st == "success":
@@ -307,17 +301,26 @@ def evaluate_gitlab_ci(
         allow_fail = job.get("allow_failure") is True
         if st in _FAILED_STATUSES:
             if not allow_fail:
-                failed_opt.append(f"{name}={st}")
+                failed.append(f"{name}={st}")
+        elif st in _PENDING_STATUSES:
+            any_pending_jobs.append(f"{name}={st}")
         elif st == "manual":
             if not allow_fail:
-                pending_opt.append(f"{name}=manual")
-        elif st in _PENDING_STATUSES or not allow_fail:
-            pending_opt.append(f"{name}={st or 'unknown'}")
+                missing_or_blocked.append(f"{name}=manual")
+        elif not allow_fail:
+            missing_or_blocked.append(f"{name}={st or 'unknown'}")
 
-    if failed_opt:
-        return False, "CI 不过", f"{pr_id} 流水线作业未通过：{failed_opt}"
-    if pending_opt:
-        return False, "缺必需的 CI 结果", f"{pr_id} 存在未完成或阻塞性手动作业：{pending_opt}"
+    if failed:
+        return False, "CI 不过", f"{pr_id} 流水线作业未通过：{failed}"
+    if any_pending_jobs:
+        return False, CI_PENDING_REASON, f"{pr_id} 流水线 #{p_id} 仍有运行中作业：{any_pending_jobs}"
+    only_blocked_manual = bool(missing_or_blocked) and all(item.endswith("=manual") for item in missing_or_blocked)
+    if p_status in _PENDING_STATUSES and not only_blocked_manual:
+        return False, CI_PENDING_REASON, f"{pr_id} 流水线 #{p_id} 仍在执行（status={p_status!r}）"
+    if missing_or_blocked:
+        return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需或存在阻塞性 CI 结果：{missing_or_blocked}"
+    if not latest_jobs:
+        return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 作业列表为空，拒绝空 jobs 放行"
     if success_count < 1:
         return False, "缺必需的 CI 结果", f"{pr_id} 流水线 #{p_id} 无任何成功作业（status=success）"
     return True, None, ""
@@ -817,7 +820,7 @@ class GitLabForge:
                 commit_parents = [str(x) for x in commit_obj["parent_ids"] if isinstance(x, str)]
 
         jobs, bridges = [], []
-        if _pipeline_sha_matches(head_sha, p_sha, p_source, commit_parents, pipeline_ref=p_ref, mr_iid=iid) and p_status == "success":
+        if _pipeline_sha_matches(head_sha, p_sha, p_source, commit_parents, pipeline_ref=p_ref, mr_iid=iid) and p_status in ({"success"} | _PENDING_STATUSES):
             jobs = self._client.paginate_list(f"projects/{enc}/pipelines/{pid_int}/jobs?per_page=100", max_pages=self._max_pages)
             try:
                 bridges = self._client.paginate_list(f"projects/{enc}/pipelines/{pid_int}/bridges?per_page=100", max_pages=self._max_pages)

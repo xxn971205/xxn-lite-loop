@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Sequence
 
 from .forge import (
-    AMBIGUOUS_PR_ERROR, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
+    AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
     extract_pr_repo, format_fq_key, format_issue_ref, issue_assignees,
@@ -36,10 +36,35 @@ def _default_session(*, state: str = "running", exit_reason: str | None = None) 
     return {"state": state, "stop_fail": False, "turns": 0, "context_pct": 0, "exit_reason": exit_reason}
 
 
+_FAKE_CI_PENDING: frozenset[str] = frozenset({"pending", "running", "in_progress", "queued"})
+_FAKE_CI_MISSING: frozenset[Any] = frozenset({None, "", "missing"})
+
+
+def _fake_pr_has_other_pending(pr: dict[str, Any]) -> bool:
+    ci_val = pr.get("ci")
+    if isinstance(ci_val, str) and ci_val.strip().lower() in _FAKE_CI_PENDING:
+        return True
+    for field in ("other_checks", "checks"):
+        raw = pr.get(field)
+        if isinstance(raw, dict):
+            if any(isinstance(v, str) and v.strip().lower() in _FAKE_CI_PENDING for v in raw.values()):
+                return True
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, str) and item.strip().lower() in _FAKE_CI_PENDING:
+                    return True
+                if isinstance(item, dict):
+                    st = str(item.get("status") or item.get("state") or "").strip().lower()
+                    if st in _FAKE_CI_PENDING:
+                        return True
+    return False
+
+
 def _copy_pr(entry: dict[str, Any], *, default_repo: str = "") -> dict[str, Any]:
     copied = dict(entry)
-    if isinstance(entry.get("required_ci"), dict):
-        copied["required_ci"] = dict(entry["required_ci"])
+    for map_field in ("required_ci", "other_checks", "checks"):
+        if isinstance(entry.get(map_field), dict):
+            copied[map_field] = dict(entry[map_field])
     if not copied.get("repo"):
         copied["repo"] = extract_pr_repo(str(copied.get("pr") or "")) or default_repo
     copied.setdefault("merged", copied.get("state") == "merged")
@@ -58,6 +83,9 @@ def _build_pr_entry(
     base_branch: str = "",
     required_ci: dict[str, str | None] | None = None,
     ci: str | None = None,
+    ci_head: str | None = None,
+    other_checks: dict[str, str | None] | list[Any] | None = None,
+    checks: dict[str, str | None] | list[Any] | None = None,
     conflict: bool = False,
     draft: bool = False,
     altered: bool = False,
@@ -88,8 +116,12 @@ def _build_pr_entry(
         entry["title"] = title
     if required_ci is not None:
         entry["required_ci"] = dict(required_ci)
+    if other_checks is not None:
+        entry["other_checks"] = dict(other_checks) if isinstance(other_checks, dict) else list(other_checks)
+    if checks is not None:
+        entry["checks"] = dict(checks) if isinstance(checks, dict) else list(checks)
     for opt_k, opt_v in (
-        ("ci", ci), ("error", error), ("detail", detail), ("merge_base_override", merge_base_override),
+        ("ci", ci), ("ci_head", ci_head), ("error", error), ("detail", detail), ("merge_base_override", merge_base_override),
         ("merge_commit_sha", merge_commit_sha), ("squash_commit_sha", squash_commit_sha),
     ):
         if opt_v is not None:
@@ -912,24 +944,49 @@ class FakeForge:
         if pr.get("error"):
             return False, "找不到 PR", str(pr["error"])
         resolved_pr_id = str(pr.get("pr") or f"PR #{unit_attempt_key}")
+        ci_head = pr.get("ci_head")
+        if isinstance(ci_head, str) and ci_head.strip() and ci_head.strip() != str(pr.get("head") or ""):
+            return False, "缺必需的 CI 结果", f"{resolved_pr_id} CI 结果属于旧提交 {ci_head!r}，与当前 HEAD {pr.get('head')!r} 不符"
         if "required_ci" in pr:
             req = pr.get("required_ci")
             if not isinstance(req, dict) or not req:
                 return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少必需的 CI 检查结果"
-            missing = [name for name, val in req.items() if val in (None, "", "missing", "pending")]
-            if missing:
-                return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少必需的 CI 结果：{missing}"
-            failed = [f"{name}={val}" for name, val in req.items() if val != "pass"]
+            failed: list[str] = []
+            pending: list[str] = []
+            missing: list[str] = []
+            for name, val in req.items():
+                norm = val.strip().lower() if isinstance(val, str) else val
+                if norm == "pass":
+                    continue
+                if norm in _FAKE_CI_MISSING:
+                    missing.append(f"{name}={val}")
+                elif isinstance(norm, str) and norm in _FAKE_CI_PENDING:
+                    pending.append(f"{name}={val}")
+                else:
+                    failed.append(f"{name}={val}")
             if failed:
                 return False, "CI 不过", f"{resolved_pr_id} 必需 CI 未通过：{failed}"
+            if pending:
+                return False, CI_PENDING_REASON, f"{resolved_pr_id} 必需 CI 运行中：{pending}"
+            if missing and _fake_pr_has_other_pending(pr):
+                return False, CI_PENDING_REASON, f"{resolved_pr_id} 必需 CI 尚未上报（{missing}），当前提交仍有其他检查运行中"
+            if missing:
+                return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少必需的 CI 结果：{missing}"
             return True, None, ""
         if "ci" in pr:
             ci_val = pr.get("ci")
-            if ci_val in (None, "", "missing", "pending"):
+            norm = ci_val.strip().lower() if isinstance(ci_val, str) else ci_val
+            if norm == "pass":
+                return True, None, ""
+            if norm in _FAKE_CI_MISSING:
+                if _fake_pr_has_other_pending(pr):
+                    return False, CI_PENDING_REASON, f"{resolved_pr_id} CI 尚未上报（ci={ci_val!r}），当前提交仍有其他检查运行中"
                 return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少必需的 CI 结果（ci={ci_val!r}）"
-            if ci_val != "pass":
-                return False, "CI 不过", f"{resolved_pr_id} CI 检查未通过（ci={ci_val!r}）"
-            return True, None, ""
+            if isinstance(norm, str) and norm in _FAKE_CI_PENDING:
+                return False, CI_PENDING_REASON, f"{resolved_pr_id} CI 运行中（ci={ci_val!r}）"
+            return False, "CI 不过", f"{resolved_pr_id} CI 检查未通过（ci={ci_val!r}）"
+        if _fake_pr_has_other_pending(pr):
+            return False, CI_PENDING_REASON, f"{resolved_pr_id} 当前提交仍有检查运行中"
         return False, "缺必需的 CI 结果", f"{resolved_pr_id} 未上报任何必需的 CI 检查结果"
 
     def inspect_baseline_integrity(

@@ -120,7 +120,7 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("")
 
     if "patrol" in expected_keys:
-        lines.append("# 巡检阈值与提醒间隔")
+        lines.append("# 巡检阈值、提醒间隔与 CI 首次上报宽限期（ci_pending_grace_seconds: 0..3600，默认 300）")
         lines.append("patrol:")
         patrol_map = patrol.to_dict()
         for field_name in sorted(PATROL_FIELDS):

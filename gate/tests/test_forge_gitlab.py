@@ -26,7 +26,7 @@ from forge_contract_mixin import ForgeContractMixin  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.engine import default_workdir  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
-    ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeNetworkError, ForgeNotFoundError,
+    CI_PENDING_REASON, ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeNetworkError, ForgeNotFoundError,
 )
 from xxn_lite_loop.forge_gitlab import GitLabForge, evaluate_gitlab_ci, normalize_gitlab_mr  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -234,7 +234,7 @@ class _OfflineGitLabServer:
                 if val == "pass":
                     jobs.append({"id": jid, "name": name, "status": "success", "allow_failure": False})
                 elif val in (None, "", "missing"):
-                    has_pending = True
+                    continue
                 elif val == "pending":
                     has_pending = True
                     jobs.append({"id": jid, "name": name, "status": "running", "allow_failure": False})
@@ -915,7 +915,7 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "CI 不过")
 
-        # Overall pending pipeline -> missing CI
+        # Overall pending pipeline -> CI 运行中
         for pending_st in ("created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"):
             with self.subTest(pending_st=pending_st):
                 ok_p, r_p, _ = evaluate_gitlab_ci(
@@ -924,7 +924,7 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
                     jobs=[{"id": 1, "name": "unit", "status": "success"}],
                 )
                 self.assertFalse(ok_p)
-                self.assertEqual(r_p, "缺必需的 CI 结果")
+                self.assertEqual(r_p, CI_PENDING_REASON)
 
         # Required job failed even with allow_failure=True -> CI 不过
         ok, reason, _ = evaluate_gitlab_ci(
@@ -1006,6 +1006,107 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
         )
         self.assertTrue(ok_dedup)
         self.assertIsNone(r_dedup)
+
+    def test_evaluate_gitlab_ci_aggregation_priority_and_pending_jobs_fetch(self) -> None:
+        sha = "b" * 40
+        p_ok = {"id": 20, "sha": sha, "status": "success", "source": "push"}
+        p_run = {"id": 21, "sha": sha, "status": "running", "source": "push"}
+
+        # 1. Blocking manual + running job -> CI 运行中
+        ok1, r1, _ = evaluate_gitlab_ci(
+            pr_id="g/r!2", head_sha=sha, head_pipeline=p_run,
+            jobs=[
+                {"id": 1, "name": "gate", "status": "manual", "allow_failure": False},
+                {"id": 2, "name": "build", "status": "running", "allow_failure": False},
+            ],
+        )
+        self.assertFalse(ok1)
+        self.assertEqual(r1, CI_PENDING_REASON)
+
+        # 2. All running jobs done, only blocking manual remains -> 缺必需的 CI 结果
+        for pipe in (p_ok, p_run, {"id": 22, "sha": sha, "status": "manual", "source": "push"}):
+            with self.subTest(pipe_status=pipe["status"]):
+                ok2, r2, _ = evaluate_gitlab_ci(
+                    pr_id="g/r!2", head_sha=sha, head_pipeline=pipe,
+                    jobs=[
+                        {"id": 1, "name": "unit", "status": "success"},
+                        {"id": 2, "name": "gate", "status": "manual", "allow_failure": False},
+                    ],
+                )
+                self.assertFalse(ok2)
+                self.assertEqual(r2, "缺必需的 CI 结果")
+
+        # 3. Success pipeline missing required job BUT having a failed non-allow-failure job -> CI 不过
+        ok3, r3, _ = evaluate_gitlab_ci(
+            pr_id="g/r!2", head_sha=sha, head_pipeline=p_ok,
+            jobs=[
+                {"id": 1, "name": "unit", "status": "success"},
+                {"id": 2, "name": "lint", "status": "failed", "allow_failure": False},
+            ],
+            required_ci=["unit", "e2e"],
+        )
+        self.assertFalse(ok3)
+        self.assertEqual(r3, "CI 不过")
+
+        # 4. Pending pipeline with already-failed job -> CI 不过
+        ok4, r4, _ = evaluate_gitlab_ci(
+            pr_id="g/r!2", head_sha=sha, head_pipeline=p_run,
+            jobs=[
+                {"id": 1, "name": "unit", "status": "failed", "allow_failure": False},
+                {"id": 2, "name": "e2e", "status": "running", "allow_failure": False},
+            ],
+        )
+        self.assertFalse(ok4)
+        self.assertEqual(r4, "CI 不过")
+
+        # 5. Pending pipeline with empty jobs (not yet created) -> CI 运行中
+        ok5, r5, _ = evaluate_gitlab_ci(
+            pr_id="g/r!2", head_sha=sha, head_pipeline=p_run, jobs=[], bridges=[],
+        )
+        self.assertFalse(ok5)
+        self.assertEqual(r5, CI_PENDING_REASON)
+
+        # 6. Pending pipeline in GitLabForge.check_pr_required_ci synchronously fetches /jobs & /bridges
+        called_eps: list[str] = []
+        jobs_payload: list[dict[str, Any]] = [
+            {"id": 1, "name": "unit", "status": "failed", "allow_failure": False},
+            {"id": 2, "name": "e2e", "status": "running", "allow_failure": False},
+        ]
+
+        def pending_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            called_eps.append(f"{method} {ep}")
+            if ep == "projects/g%2Fr/merge_requests/9":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "iid": 9, "state": "opened", "sha": sha,
+                        "source_project_id": 1, "target_project_id": 1,
+                        "source_branch": "loopwork/9", "target_branch": "loop/base",
+                        "head_pipeline": {"id": 901, "sha": sha, "status": "running", "source": "push"},
+                    }), stderr=b""
+                )
+            if ep == "projects/g%2Fr/pipelines/901/jobs?per_page=100":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", jobs_payload), stderr=b""
+                )
+            if ep == "projects/g%2Fr/pipelines/901/bridges?per_page=100":
+                return subprocess.CompletedProcess(
+                    list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Not Found"}), stderr=b""
+                )
+            raise AssertionError(f"unexpected: {method} {ep}")
+
+        forge = GitLabForge(host="gitlab.example.com", pinned_token="tok", runner=pending_runner, base_env={})
+        ok6, r6, _ = forge.check_pr_required_ci("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!9")
+        self.assertFalse(ok6)
+        self.assertEqual(r6, "CI 不过")
+        self.assertIn("GET projects/g%2Fr/pipelines/901/jobs?per_page=100", called_eps)
+        self.assertIn("GET projects/g%2Fr/pipelines/901/bridges?per_page=100", called_eps)
+
+        # When all jobs are still running -> CI 运行中
+        jobs_payload[:] = [{"id": 2, "name": "e2e", "status": "running", "allow_failure": False}]
+        ok7, r7, _ = forge.check_pr_required_ci("g/r#1", "3.1#1", repo="g/r", pr_id="g/r!9")
+        self.assertFalse(ok7)
+        self.assertEqual(r7, CI_PENDING_REASON)
 
     def test_source_hydration_merged_results_parent_sha_and_bridges_404_fallback(self) -> None:
         head_sha = "1" * 40

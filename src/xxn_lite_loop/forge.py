@@ -10,6 +10,7 @@ from typing import Any, Iterator, Literal, Protocol, Sequence, runtime_checkable
 
 AMBIGUOUS_PR_ERROR = "找到多个匹配 PR，无法唯一确定"
 ALLOW_NO_CI_DETAIL_MARKER = "allow_no_ci"
+CI_PENDING_REASON = "CI 运行中"
 
 _GITHUB_PR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+$")
 _GITLAB_MR_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+!\d+$")

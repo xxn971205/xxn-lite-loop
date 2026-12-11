@@ -89,6 +89,7 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 self.assertEqual(validated["review_limit"], eff["review_limit"])
                 self.assertEqual(set(validated["patrol"].keys()), PATROL_FIELDS)
                 self.assertEqual(validated["patrol"], eff["patrol"])
+                self.assertEqual(validated["patrol"]["ci_pending_grace_seconds"], 300)
                 self.assertEqual(set(validated["follow"].keys()), FOLLOW_FIELDS)
                 follow_norm = dict(validated["follow"])
                 follow_norm["readonly_probe_hints"] = list(follow_norm["readonly_probe_hints"])

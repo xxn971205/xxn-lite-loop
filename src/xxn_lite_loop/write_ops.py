@@ -48,7 +48,7 @@ from .ledger_sync import (
     canonical_ledger_view_digest,
     issue_anomaly_view_freeze_reason,
 )
-from .pr_hydration import MergePendingStore
+from .pr_hydration import MergePendingStore, MergeWitnessStore
 from .paths import (
     WorkdirContext,
     is_cwd_within_brief_workdir,
@@ -82,6 +82,7 @@ from .write_log import (
 __all__ = [
     "CommitStageError",
     "MergePendingStore",
+    "MergeWitnessStore",
     "build_expected_ledger_view",
     "canonical_ledger_view_digest",
     "create_demand_issue_with_intake",
@@ -107,6 +108,7 @@ __all__ = [
     "_resolve_fq_record",
     "_resolve_partner_confirm_by",
     "_resolve_pending_store",
+    "_resolve_witness_store",
     "_resolve_write_log",
     "_sync_labels_and_ledger",
     "_try_nonfatal_sync",
@@ -302,6 +304,17 @@ def _resolve_pending_store(
     fallback_dir: Path | None = None,
 ) -> MergePendingStore:
     return MergePendingStore(
+        fallback_dir=_resolve_fallback_dir(write_log, forge=forge, fallback_dir=fallback_dir)
+    )
+
+
+def _resolve_witness_store(
+    write_log: WriteLogStore | None = None,
+    *,
+    forge: Any | None = None,
+    fallback_dir: Path | None = None,
+) -> MergeWitnessStore:
+    return MergeWitnessStore(
         fallback_dir=_resolve_fallback_dir(write_log, forge=forge, fallback_dir=fallback_dir)
     )
 

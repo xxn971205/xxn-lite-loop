@@ -6,9 +6,10 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .engine import (
     FoldedIssue,
@@ -202,6 +203,63 @@ def _is_order_critical_comment_for_attempt(
     return False
 
 
+def _is_approved_merge_confirm_for_attempt(
+    parsed: dict[str, Any],
+    ua_key: str,
+    pr_id: str,
+    head: str,
+) -> bool:
+    if parsed.get("kind") != "confirm" or parsed.get("decision") != "同意":
+        return False
+    key = str(parsed.get("key") or "")
+    if not (
+        key.startswith(f"confirm:ask:合并进基线:{ua_key}:")
+        or key.startswith(f"confirm:自动:合并进基线:{ua_key}:")
+    ):
+        return False
+    return str(parsed.get("pr") or "") == pr_id and str(parsed.get("head") or "") == head
+
+
+def _witness_matches_pr(
+    witness: Mapping[str, Any] | None,
+    *,
+    issue_ref: str,
+    ua_key: str,
+    repo: str,
+    pr_id: str,
+    head: str,
+    base_branch: str,
+    pr_merged_at: Any,
+) -> int | None:
+    """Return witness `confirm_cid` iff local witness matches every locked PR field and optional `merged_at`."""
+    if not isinstance(witness, Mapping):
+        return None
+    w_issue = witness.get("issue")
+    w_ua = witness.get("unit_attempt")
+    w_repo = witness.get("repo")
+    w_pr = witness.get("pr_id")
+    w_head = witness.get("head")
+    w_base = witness.get("base_branch")
+    w_cid = witness.get("confirm_cid")
+    if not all(isinstance(v, str) and v for v in (w_issue, w_ua, w_repo, w_pr, w_head, w_base)):
+        return None
+    if isinstance(w_cid, bool) or not isinstance(w_cid, int) or w_cid <= 0:
+        return None
+    if canonical_issue_lock_key(str(w_issue)) != canonical_issue_lock_key(issue_ref):
+        return None
+    if str(w_ua).strip() != ua_key.strip():
+        return None
+    if str(w_repo) != repo or str(w_pr) != pr_id or str(w_head) != head or str(w_base) != base_branch:
+        return None
+    w_merged_at = witness.get("merged_at")
+    if w_merged_at is not None:
+        if not isinstance(w_merged_at, str) or not w_merged_at:
+            return None
+        if str(pr_merged_at or "") != w_merged_at:
+            return None
+    return w_cid
+
+
 def _derive_merge_order(
     issue: dict[str, Any],
     owner: str,
@@ -212,6 +270,8 @@ def _derive_merge_order(
     expected_base: str,
     *,
     voided_ids: set[int] | None = None,
+    witness: Mapping[str, Any] | None = None,
+    expected_repo: str | None = None,
 ) -> tuple[int | None, str | None]:
     """Derive `after_comment_id` for a merged PR without guessing on missing/same-second timestamps.
 
@@ -230,7 +290,8 @@ def _derive_merge_order(
         return None, f"{ua_key} 已合并 PR 缺少可解析的 merged_at，无法确定相对评论顺序"
 
     skip_voided = voided_ids or set()
-    after_cid = 0
+    strictly_before_cid = 0
+    same_second_critical: list[tuple[int, dict[str, Any]]] = []
     for c in issue.get("comments", []):
         cid = c.get("id")
         if not isinstance(cid, int) or isinstance(cid, bool):
@@ -246,15 +307,51 @@ def _derive_merge_order(
             continue
         if _timestamps_same_second_ambiguous(c_ts, merged_ts):
             if isinstance(parsed, dict) and _is_order_critical_comment_for_attempt(parsed, unit_id, attempt, ua_key):
-                return (
-                    None,
-                    f"{ua_key} 合并时间 {pr_entry.get('merged_at')!r} 与关键评论 #{cid} 处于同一秒且无更细顺序证据，拿不准就停",
-                )
+                same_second_critical.append((cid, parsed))
             continue
-        if c_ts[0] < merged_ts[0] and cid > after_cid:
-            after_cid = cid
+        if c_ts[0] < merged_ts[0] and cid > strictly_before_cid:
+            strictly_before_cid = cid
 
-    return after_cid, None
+    if not same_second_critical:
+        return strictly_before_cid, None
+
+    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+    pr_id = str(pr_entry.get("pr") or "")
+    pr_head = str(pr_entry.get("head") or "")
+    pr_repo = str(pr_entry.get("repo") or extract_pr_repo(pr_id) or expected_repo or issue.get("repo") or "")
+    witness_confirm_cid = _witness_matches_pr(
+        witness,
+        issue_ref=issue_ref,
+        ua_key=ua_key,
+        repo=pr_repo,
+        pr_id=pr_id,
+        head=pr_head,
+        base_branch=pr_base,
+        pr_merged_at=pr_entry.get("merged_at"),
+    )
+    if witness_confirm_cid is None:
+        first_cid = same_second_critical[0][0]
+        return (
+            None,
+            f"{ua_key} 合并时间 {pr_entry.get('merged_at')!r} 与关键评论 #{first_cid} 处于同一秒且无更细顺序证据，拿不准就停",
+        )
+
+    matched_confirm_cid: int | None = None
+    for cid, parsed in same_second_critical:
+        if cid == witness_confirm_cid and _is_approved_merge_confirm_for_attempt(parsed, ua_key, pr_id, pr_head):
+            matched_confirm_cid = cid
+        else:
+            return (
+                None,
+                f"{ua_key} 合并时间 {pr_entry.get('merged_at')!r} 与关键评论 #{cid} 处于同一秒且无更细顺序证据，拿不准就停",
+            )
+    if matched_confirm_cid is None:
+        first_cid = same_second_critical[0][0]
+        return (
+            None,
+            f"{ua_key} 合并时间 {pr_entry.get('merged_at')!r} 与关键评论 #{first_cid} 处于同一秒且无更细顺序证据，拿不准就停",
+        )
+    return max(strictly_before_cid, matched_confirm_cid), None
 
 
 def _apply_pending_merge_guards(
@@ -409,6 +506,7 @@ def hydrate_issue_prs(
     owner: str,
     *,
     pending_store: MergePendingStore | None = None,
+    witness_store: MergeWitnessStore | None = None,
     write_log: WriteLogStore | None = None,
     verified_dup_cids: Iterable[int] | None = None,
     untrusted_void_cids: Iterable[int] | None = None,
@@ -444,6 +542,12 @@ def hydrate_issue_prs(
         hydrated["prs"] = prs
         hydrated["merged_prs"] = merged_prs
         return hydrated
+
+    w_store = (
+        witness_store
+        if witness_store is not None
+        else MergeWitnessStore(fallback_dir=resolve_compat_fallback_dir(forge=forge, write_log=write_log))
+    )
 
     for unit_id in sorted(base_folded.unit_attempts.keys()):
         if not is_merge_unit(unit_id):
@@ -533,6 +637,8 @@ def hydrate_issue_prs(
                         entry_copy,
                         expected_base,
                         voided_ids=base_folded.voided_comment_ids | excluded_cids,
+                        witness=w_store.load(issue_ref, ua_key),
+                        expected_repo=target_repo,
                     )
                     if unknown_reason is not None or after_cid is None:
                         entry_copy["merge_order_unknown"] = True
@@ -627,6 +733,126 @@ class MergePendingStore:
             trailing_newline=True,
         )
         return payload
+
+    def clear(self, issue_ref: str, ua_key: str) -> bool:
+        target = self.path_for(issue_ref, ua_key)
+        try:
+            target.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+
+
+class MergeWitnessStore:
+    """Local-only causal merge witness store (`<loop_storage_dir>/merge-witness/<digest>.json`).
+
+    Never written to ledger `refs`; read errors degrade to `None` so hydration/merge never crashes.
+    """
+
+    def __init__(self, *, fallback_dir: Path | None = None) -> None:
+        self.fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
+
+    def path_for(self, issue_ref: str, ua_key: str) -> Path:
+        canonical = f"{canonical_issue_lock_key(issue_ref)}:{ua_key.strip()}"
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        return resolve_loop_storage_dir(fallback_dir=self.fallback_dir) / "merge-witness" / f"{digest}.json"
+
+    def load(self, issue_ref: str, ua_key: str) -> dict[str, Any] | None:
+        target = self.path_for(issue_ref, ua_key)
+        try:
+            if not target.is_file():
+                return None
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        for req in ("issue", "unit_attempt", "repo", "pr_id", "head", "base_branch"):
+            if not isinstance(raw.get(req), str) or not raw[req]:
+                return None
+        cid = raw.get("confirm_cid")
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+            return None
+        merged_at = raw.get("merged_at")
+        if merged_at is not None and (not isinstance(merged_at, str) or not merged_at):
+            return None
+        if canonical_issue_lock_key(raw["issue"]) != canonical_issue_lock_key(issue_ref):
+            return None
+        if raw["unit_attempt"].strip() != ua_key.strip():
+            return None
+        return raw
+
+    def save(
+        self,
+        issue_ref: str,
+        ua_key: str,
+        *,
+        repo: str,
+        pr_id: str,
+        head: str,
+        base_branch: str,
+        confirm_cid: int,
+        merged_at: str | None = None,
+        recorded_at: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(confirm_cid, bool) or not isinstance(confirm_cid, int) or confirm_cid <= 0:
+            raise ValueError(f"confirm_cid must be a positive int, got {confirm_cid!r}")
+        target = self.path_for(issue_ref, ua_key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {
+            "issue": issue_ref,
+            "unit_attempt": ua_key,
+            "repo": repo,
+            "pr_id": pr_id,
+            "head": head,
+            "base_branch": base_branch,
+            "confirm_cid": confirm_cid,
+            "merged_at": merged_at,
+            "recorded_at": recorded_at or now_iso(),
+        }
+        atomic_write_json(
+            target,
+            payload,
+            prefix=".merge-witness-",
+            sort_keys=False,
+            trailing_newline=True,
+        )
+        return payload
+
+    def update_merged_at(
+        self,
+        issue_ref: str,
+        ua_key: str,
+        *,
+        repo: str,
+        pr_id: str,
+        head: str,
+        base_branch: str,
+        merged_at: str,
+    ) -> dict[str, Any] | None:
+        existing = self.load(issue_ref, ua_key)
+        if existing is None:
+            return None
+        if (
+            existing["repo"] != repo
+            or existing["pr_id"] != pr_id
+            or existing["head"] != head
+            or existing["base_branch"] != base_branch
+        ):
+            return None
+        if existing.get("merged_at") == merged_at:
+            return existing
+        return self.save(
+            issue_ref,
+            ua_key,
+            repo=repo,
+            pr_id=pr_id,
+            head=head,
+            base_branch=base_branch,
+            confirm_cid=int(existing["confirm_cid"]),
+            merged_at=merged_at,
+            recorded_at=str(existing.get("recorded_at") or "") or None,
+        )
 
     def clear(self, issue_ref: str, ua_key: str) -> bool:
         target = self.path_for(issue_ref, ua_key)
