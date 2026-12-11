@@ -46,6 +46,13 @@ from xxn_lite_loop.design_doc import ValidationError  # noqa: E402
 from xxn_lite_loop.engine import fold as engine_fold  # noqa: E402
 from xxn_lite_loop.engine import status as engine_status  # noqa: E402
 from xxn_lite_loop.engine.state import FoldedIssue  # noqa: E402
+from xxn_lite_loop.role_table import (  # noqa: E402
+    MAIN_CHECKOUT_COMMAND_ROLE_TABLE,
+    MAIN_CHECKOUT_FORBIDDEN_COMMANDS,
+    MAIN_CHECKOUT_RECORD_ACTION_KINDS,
+    MAIN_CHECKOUT_UNIT_ONLY_COMMANDS,
+    resolve_main_checkout_command_role,
+)
 from xxn_lite_loop.write_ops import record_entry  # noqa: E402
 
 ALL_GUARD_ROLES: tuple[str, ...] = ("搭档", "调度", "阶段", "修复", "复盘", "裁决", "跟进", "巡检")
@@ -495,6 +502,110 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 ):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, *bad_cmd], 0, role)
                     self.assertFalse(ok_bad, f"forbidden claim combo {bad_cmd!r} must be denied for role={role!r}")
+
+    def test_main_checkout_static_command_role_table_inventory(self) -> None:
+        """PR-1.1c (D2.3): Lock static `(command + args) -> role` table across all CLI subcommands and record kinds."""
+        parser_subcmds = _extract_parser_subcommands()
+        readonly_subcmds = set(guard._LOOP_READONLY_CMDS) - self.HELP_TOKENS
+        table_cmds = {cmd for cmd, _ in MAIN_CHECKOUT_COMMAND_ROLE_TABLE}
+
+        # Every parser subcommand must be explicitly classified (zero unmapped subcommands)
+        accounted = readonly_subcmds | MAIN_CHECKOUT_FORBIDDEN_COMMANDS | MAIN_CHECKOUT_UNIT_ONLY_COMMANDS | table_cmds
+        self.assertEqual(
+            parser_subcmds - accounted,
+            set(),
+            f"CLI subcommands missing from D2.3 static main-checkout role table/classification: {sorted(parser_subcmds - accounted)}",
+        )
+        self.assertEqual(
+            accounted - parser_subcmds,
+            set(),
+            f"stale subcommands in D2.3 static main-checkout role table/classification: {sorted(accounted - parser_subcmds)}",
+        )
+
+        # Every value in the static table must be one of the 3 management roles
+        self.assertEqual(set(MAIN_CHECKOUT_COMMAND_ROLE_TABLE.values()), {"搭档", "调度", "巡检"})
+
+        # Exact D2.3 role assertions: 调度
+        self.assertEqual(resolve_main_checkout_command_role("brief"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("stop"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("merge"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("close", action="close:o/r#1:label_done"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("record", kind="ask"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("record", kind="bell"), "调度")
+        for act_kind in sorted(MAIN_CHECKOUT_RECORD_ACTION_KINDS):
+            self.assertEqual(
+                resolve_main_checkout_command_role("record", kind=act_kind, action="act:o/r#1"),
+                "调度",
+                f"record {act_kind} --action must map to 调度",
+            )
+        self.assertEqual(resolve_main_checkout_command_role("sync", cleanup_obsolete_prs=True), "调度")
+
+        # Exact D2.3 role assertions: 巡检
+        self.assertEqual(resolve_main_checkout_command_role("patrol"), "巡检")
+        self.assertEqual(resolve_main_checkout_command_role("record", kind="patrol"), "巡检")
+
+        # Exact D2.3 role assertions: 搭档
+        for partner_cmd in ("new", "design", "reask", "ask-downgrade", "void", "init"):
+            self.assertEqual(resolve_main_checkout_command_role(partner_cmd), "搭档")
+        self.assertEqual(resolve_main_checkout_command_role("claim", release=True), "搭档")
+        self.assertEqual(resolve_main_checkout_command_role("close", result="暂停"), "搭档")
+        self.assertEqual(resolve_main_checkout_command_role("sync"), "搭档")
+        self.assertEqual(resolve_main_checkout_command_role("sync", adopt_log=True), "搭档")
+        for partner_kind in ("intake", "plan", "run", "confirm", "follow", "problem"):
+            self.assertEqual(resolve_main_checkout_command_role("record", kind=partner_kind), "搭档")
+        for follow_act in ("send", "cursor", "poll", "fetch-media"):
+            self.assertEqual(resolve_main_checkout_command_role("follow", variant=follow_act), "搭档")
+        for retro_act in ("redact", "apply"):
+            self.assertEqual(resolve_main_checkout_command_role("retro", variant=retro_act), "搭档")
+
+        # Every schema record kind must be cleanly partitioned between `record <kind>` in table vs dedicated/unit kinds
+        table_record_kinds = {
+            var for cmd, var in MAIN_CHECKOUT_COMMAND_ROLE_TABLE if cmd == "record" and var not in {None, "action"}
+        }
+        non_table_record_kinds = set(schema.KIND_SCHEMAS.keys()) - table_record_kinds
+        self.assertEqual(
+            non_table_record_kinds,
+            {"brief", "claim", "close", "design", "ledger", "merge", "receipt", "review", "ruling", "stopped", "void"},
+        )
+        for bad_kind in sorted(non_table_record_kinds):
+            self.assertIsNone(
+                resolve_main_checkout_command_role("record", kind=bad_kind),
+                f"non-management kind={bad_kind!r} must NOT be in static record table",
+            )
+            self.assertIsNone(
+                resolve_main_checkout_command_role("record", kind=bad_kind, action="act:o/r#1"),
+                f"non-action kind={bad_kind!r} with --action must be rejected",
+            )
+
+        # Table-outside, unit-only, forbidden, and conflicting flag combinations MUST all be rejected (None)
+        rejected_cases = [
+            ("receipt", {}),
+            ("ruling", {}),
+            ("pr", {}),
+            ("pr", {"variant": "create"}),
+            ("claim", {}),
+            ("claim", {"release": True, "join": "claim:3.1#1:1"}),
+            ("claim", {"release": True, "resume_claim": "claim:3.1#1:1"}),
+            ("ask", {}),
+            ("problem", {}),
+            ("close", {}),
+            ("close", {"action": "a", "result": "暂停"}),
+            ("sync", {"cleanup_obsolete_prs": True, "adopt_log": True}),
+            ("record", {}),
+            ("record", {"kind": "plan", "action": "act:o/r#1"}),
+            ("record", {"kind": "patrol", "action": "act:o/r#1"}),
+            ("record", {"kind": "confirm", "claim": "o/r#1:claim:2#1:1"}),
+            ("follow", {}),
+            ("follow", {"variant": "unknown"}),
+            ("retro", {}),
+            ("retro", {"variant": "metrics"}),
+            ("unknown-subcmd", {}),
+        ]
+        for cmd_name, kwargs in rejected_cases:
+            self.assertIsNone(
+                resolve_main_checkout_command_role(cmd_name, **kwargs),
+                f"unlisted/conflicting combo ({cmd_name!r}, {kwargs!r}) must be rejected under D2.3",
+            )
 
     def test_retro_four_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()

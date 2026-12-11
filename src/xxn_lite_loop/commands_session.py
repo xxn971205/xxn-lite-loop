@@ -31,7 +31,7 @@ from .forge import parse_fq_key
 from .write_log import WriteLogStore, canonicalize_issue_ref
 from .write_ops import (
     CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,
-    _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
+    _require_management_ctx, _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
     _try_nonfatal_sync, hydrate_and_fold_issue, record_entry,
     require_issue_has_intake, require_issue_not_takeover_pending,
 )
@@ -63,7 +63,7 @@ def cmd_brief(
 ) -> int:
     owner = config["owner"]
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="brief", action_label="loop brief")
     if ctx.role != "调度":
         raise ValidationError(f"loop brief 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -223,6 +223,7 @@ def cmd_brief(
             record_entry(
                 forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,
                 write_log=wl_store, pre_folded=(issue, folded), dry_run=True,
+                management_command=("brief", None),
             )
 
         created_repos: list[str] = []
@@ -231,7 +232,10 @@ def cmd_brief(
             for current_repo in baseline_repos:
                 if forge.ensure_baseline_branch(current_repo, baseline):
                     created_repos.append(current_repo)
-            res = record_entry(forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd, write_log=wl_store)
+            res = record_entry(
+                forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,
+                write_log=wl_store, management_command=("brief", None),
+            )
         except (ForgeError, CommitStageError, OSError, ValidationError, ValueError) as exc:
             unknown = isinstance(exc, ForgeError) and exc.code == "branch_create_unknown"
             if not created_repos and not unknown:
@@ -481,7 +485,15 @@ def cmd_close(
     """5.1 & B4: loop close 只记收尾一条记录；带 --action 时也可执行表 A4 的单个收尾步骤（关 issue / 打标签）。"""
     owner = config["owner"]
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(
+        cwd,
+        config=config,
+        command="close",
+        action=args.action,
+        result=args.result,
+        action_label="loop close",
+    )
+    close_mgmt_cmd: tuple[str, str | None] = ("close", "action" if args.action else "result")
     if ctx.role not in {"搭档", "调度"}:
         raise ValidationError(f"loop close 只能由搭档或调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -657,6 +669,7 @@ def cmd_close(
                 cwd=cwd,
                 skip_sync=True,
                 write_log=wl_store,
+                management_command=close_mgmt_cmd,
             )
         except CommitStageError as exc:
             if committed_duplicates:
@@ -691,7 +704,7 @@ def cmd_stop(
 ) -> int:
     """5.1, 5.2 I4, 5.4 H6/H9 & B4: loop stop --action <动作 key> (只有调度能跑)."""
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="stop", action_label="loop stop")
     if ctx.role != "调度":
         raise ValidationError(f"loop stop 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -763,6 +776,7 @@ def cmd_stop(
                 fail_msg,
                 cwd=cwd,
                 write_log=wl_store,
+                management_command=("stop", None),
             )
             out_fail: dict[str, Any] = {
                 "status": res["status"],
@@ -801,6 +815,7 @@ def cmd_stop(
             cwd=cwd,
             allow_stop_cmd=True,
             write_log=wl_store,
+            management_command=("stop", None),
         )
         out_ok: dict[str, Any] = {
             "status": res["status"],

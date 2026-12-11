@@ -49,6 +49,7 @@ from .write_ops import (
     CommitStageError,
     _issue_lock_for,
     _record_reconcile_mismatch_bell,
+    _require_management_ctx,
     _require_workdir_ctx,
     _resolve_fallback_dir,
     _resolve_pending_store,
@@ -182,7 +183,7 @@ def cmd_merge(
     """5.1, 5.2 B10, 5.10, B2 & B4: Atomic loop merge with locked 4-tuple pending settlement (只有调度能跑)."""
     owner = config["owner"]
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="merge", action_label="loop merge")
     if ctx.role != "调度":
         raise ValidationError(f"loop merge 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -227,6 +228,7 @@ def cmd_merge(
             allow_merge_cmd=True,
             skip_sync=True,
             write_log=wl_store,
+            management_command=("merge", None),
         )
         if clear_pending:
             pending_store.clear(target_issue_ref, target_ua_key)

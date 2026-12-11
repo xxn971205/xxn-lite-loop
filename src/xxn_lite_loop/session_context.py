@@ -1,14 +1,27 @@
-"""Unified session context resolution (PR-1.1a: tighten-only over legacy roles/work + linked worktrees)."""
+"""Unified session context resolution (PR-1.1a..PR-1.1c).
+
+Residual-risk boundary (D2.5):
+- This module seals the "unit worktree treated as an external terminal" gap by rejecting
+  management writes from any linked worktree (`claimed_worktree` / `unclaimed_linked_worktree` /
+  `corrupt_claim_marker`) and by requiring explicit repository registration (`_repos_source == "explicit"`)
+  plus the static `(command + args) -> role` table (`role_table.py`) under `registered_main_checkout`
+  (where `user_authorized=False`).
+- It does NOT claim to completely seal a session that manually `cd`s back into a registered main
+  checkout directory; that residual risk is backstopped by remote branch protection, exact head SHA
+  merge verification, and explicit user confirmation records (`confirm` / `plan_sha256` approval).
+"""
 
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from .claim_marker import WorktreeInspection, format_worktree_refusal_message, inspect_linked_worktree
+from .forge_remote import parse_git_remote_url
 from .paths import (
     WorkdirContext,
     _is_valid_abs_session_root_syntax,
@@ -16,15 +29,18 @@ from .paths import (
     classify_loop_workdir,
     is_path_within_session_root,
 )
+from .role_table import resolve_main_checkout_command_role
 
 __all__ = [
     "SessionContext",
     "SessionContextKind",
     "classify_path_context",
+    "detect_registered_main_checkout",
     "format_worktree_refusal",
     "require_legacy_workdir_session",
     "require_partner_or_outside_session",
     "resolve_follow_session",
+    "resolve_management_caller_ctx",
     "resolve_retro_redact_session",
     "resolve_session_context",
 ]
@@ -36,6 +52,7 @@ SessionContextKind = Literal[
     "claimed_worktree",
     "corrupt_claim_marker",
     "unclaimed_linked_worktree",
+    "registered_main_checkout",
     "unclaimed_outside",
 ]
 
@@ -60,9 +77,172 @@ class SessionContext:
     error: str | None = None
     is_windows: bool = False
     session_root_path: str | None = None
+    user_authorized: bool = False
 
 
-def classify_path_context(path: str | None) -> SessionContext:
+def _canon_fs_str(raw: str | Path) -> str:
+    try:
+        resolved = os.path.realpath(str(raw))
+    except OSError:
+        resolved = os.path.abspath(str(raw))
+    return os.path.normcase(resolved)
+
+
+def _find_non_worktree_git_root(path: str | Path) -> Path | None:
+    """Walk upward from `path` to the nearest non-worktree Git checkout root (`.git` dir or non-commondir `.git` file)."""
+    try:
+        cur = Path(os.path.realpath(str(path)))
+    except OSError:
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    for candidate in (cur, *cur.parents):
+        dot_git = candidate / ".git"
+        if dot_git.is_dir():
+            return candidate
+        if dot_git.is_file():
+            try:
+                first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            except (OSError, IndexError):
+                return None
+            if not first_line.lower().startswith("gitdir:"):
+                return None
+            target_raw = first_line.split(":", 1)[1].strip()
+            if not target_raw:
+                return None
+            gd = Path(target_raw)
+            if not gd.is_absolute():
+                gd = candidate / gd
+            if (gd / "commondir").exists():
+                return None
+            return candidate
+    return None
+
+
+def _read_raw_origin_url(repo_root: Path) -> str | None:
+    """Read raw configured `remote.origin.url` without `insteadOf` rewriting (supports offline GitLab tests)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    return url or None
+
+
+def _normalize_http_host(raw_host: str, *, scheme: str = "https") -> str:
+    text = raw_host.strip().lower()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0]
+    if scheme == "https" and text.endswith(":443"):
+        return text[:-4]
+    if scheme == "http" and text.endswith(":80"):
+        return text[:-3]
+    return text
+
+
+def _origin_host_matches(raw_url: str, parsed_host: str, parsed_scheme: str, expected_host: str | None) -> bool:
+    if not expected_host or not expected_host.strip():
+        return True
+    exp = _normalize_http_host(expected_host, scheme=parsed_scheme)
+    if not exp:
+        return True
+    url_low = raw_url.strip().lower()
+    is_ssh = url_low.startswith("ssh://") or "://" not in url_low
+    if is_ssh:
+        return parsed_host.strip().lower().split(":", 1)[0] == exp.split(":", 1)[0]
+    return _normalize_http_host(parsed_host, scheme=parsed_scheme) == exp
+
+
+def detect_registered_main_checkout(
+    path: str | Path,
+    config: Mapping[str, Any] | None,
+) -> tuple[str, str] | None:
+    """D2.2: Return `(repo_slug, checkout_root)` iff `config['_repos_source'] == 'explicit'` AND `path`
+    resides inside a non-worktree Git checkout matching configured `local_path`/`repo_dirs` or `repos`."""
+    if not isinstance(config, Mapping) or config.get("_repos_source") != "explicit":
+        return None
+    repo_root = _find_non_worktree_git_root(path)
+    if repo_root is None:
+        return None
+    canon_root = _canon_fs_str(repo_root)
+
+    explicit_repos: dict[str, str] = {}
+    raw_repos = config.get("repos")
+    if isinstance(raw_repos, list):
+        for r in raw_repos:
+            if isinstance(r, str) and r.strip():
+                slug = r.strip()
+                explicit_repos[slug.lower()] = slug
+    repos_cfg = config.get("repos_config")
+    if isinstance(repos_cfg, Mapping):
+        for r in repos_cfg:
+            if isinstance(r, str) and r.strip():
+                slug = r.strip()
+                explicit_repos.setdefault(slug.lower(), slug)
+    if not explicit_repos:
+        return None
+
+    # Match 1: explicit `repos_config[slug].(local_path|path|dir)` or `repo_dirs[slug]`
+    if isinstance(repos_cfg, Mapping):
+        for slug, entry in repos_cfg.items():
+            if not isinstance(slug, str) or not slug.strip() or not isinstance(entry, Mapping):
+                continue
+            for key in ("local_path", "path", "dir"):
+                lp = entry.get(key)
+                if isinstance(lp, str) and lp.strip() and _canon_fs_str(lp.strip()) == canon_root:
+                    return explicit_repos.get(slug.strip().lower(), slug.strip()), str(repo_root)
+    repo_dirs = config.get("repo_dirs")
+    if isinstance(repo_dirs, Mapping):
+        for slug, lp in repo_dirs.items():
+            if isinstance(slug, str) and slug.strip() and isinstance(lp, str) and lp.strip():
+                if _canon_fs_str(lp.strip()) == canon_root:
+                    return explicit_repos.get(slug.strip().lower(), slug.strip()), str(repo_root)
+
+    # Match 2: raw `remote.origin.url` repo slug (and configured host when present)
+    raw_origin = _read_raw_origin_url(repo_root)
+    if not raw_origin:
+        return None
+    parsed = parse_git_remote_url(raw_origin, require_repo=True)
+    if parsed is None or not parsed.repo:
+        return None
+    matched_slug = explicit_repos.get(parsed.repo.strip().lower())
+    if matched_slug is None:
+        return None
+
+    expected_host: str | None = None
+    if isinstance(repos_cfg, Mapping):
+        rc_entry = repos_cfg.get(matched_slug)
+        if not isinstance(rc_entry, Mapping):
+            rc_entry = next(
+                (v for k, v in repos_cfg.items() if isinstance(k, str) and k.strip().lower() == matched_slug.lower() and isinstance(v, Mapping)),
+                None,
+            )
+        if isinstance(rc_entry, Mapping) and isinstance(rc_entry.get("host"), str) and rc_entry["host"].strip():
+            expected_host = rc_entry["host"].strip()
+    if expected_host is None and isinstance(config.get("host"), str) and config["host"].strip():
+        expected_host = config["host"].strip()
+
+    if not _origin_host_matches(raw_origin, parsed.host, parsed.scheme, expected_host):
+        return None
+    return matched_slug, str(repo_root)
+
+
+def classify_path_context(
+    path: str | None,
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> SessionContext:
     """Classify a single directory path without loosening legacy `<loop_home>` boundaries.
 
     Legacy `<loop_home>/roles/*` and `<loop_home>/work/*` take precedence so existing v3
@@ -85,6 +265,7 @@ def classify_path_context(path: str | None) -> SessionContext:
             part_repo=wctx.part_repo,
             workdir_ctx=wctx,
             is_windows=wctx.is_windows,
+            user_authorized=(kind == "legacy_role" and wctx.role == "搭档"),
         )
     if cls.state == "in_loop_home_invalid_role":
         return SessionContext(
@@ -126,10 +307,23 @@ def classify_path_context(path: str | None) -> SessionContext:
             main_checkout=insp.main_checkout,
             is_windows=(os.name == "nt"),
         )
+    if config is not None and raw_path:
+        reg = detect_registered_main_checkout(raw_path, config)
+        if reg is not None:
+            reg_repo, reg_root = reg
+            return SessionContext(
+                kind="registered_main_checkout",
+                path=raw_path,
+                part_repo=reg_repo,
+                main_checkout=reg_root,
+                is_windows=(os.name == "nt"),
+                user_authorized=False,
+            )
     return SessionContext(
         kind="unclaimed_outside",
         path=raw_path,
         is_windows=(os.name == "nt"),
+        user_authorized=False,
     )
 
 
@@ -150,6 +344,7 @@ def resolve_session_context(
     *,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
     require_cwd_in_session_root: bool = False,
     require_session_root_in_loop: bool = False,
 ) -> SessionContext:
@@ -173,8 +368,8 @@ def resolve_session_context(
                 raise ValueError(
                     f"XXN_LOOP_SESSION_ROOT 语法非法（须为规范绝对路径且不含首尾空白）：{raw_sr!r}（I5）"
                 )
-            sr_ctx = classify_path_context(raw_sr)
-            cwd_ctx = classify_path_context(eff_cwd)
+            sr_ctx = classify_path_context(raw_sr, config=config)
+            cwd_ctx = classify_path_context(eff_cwd, config=config)
 
             if sr_ctx.kind == "corrupt_claim_marker":
                 return sr_ctx
@@ -221,13 +416,37 @@ def resolve_session_context(
                     )
                 return SessionContext(**{**sr_ctx.__dict__, "session_root_path": raw_sr})
 
-            # sr_ctx is unclaimed_outside: tighten with cwd_ctx
-            if require_session_root_in_loop and cwd_ctx.kind not in _WORKTREE_KINDS:
+            if sr_ctx.kind == "registered_main_checkout":
+                if cwd_ctx.kind in _WORKTREE_KINDS:
+                    return cwd_ctx
+                if cwd_ctx.kind in {"legacy_role", "legacy_unit", "in_loop_home_invalid_role"}:
+                    raise ValueError("会话启动根位于已登记主检出目录，禁止切入 Loop 根目录内目录操作（I5）")
+                if cwd_ctx.kind == "registered_main_checkout":
+                    return SessionContext(**{**cwd_ctx.__dict__, "session_root_path": raw_sr})
+                if require_cwd_in_session_root:
+                    return cwd_ctx
+                return SessionContext(**{**sr_ctx.__dict__, "session_root_path": raw_sr})
+
+            # sr_ctx is unclaimed_outside: tighten with cwd_ctx (never escalate into Loop home or registered_main_checkout)
+            if cwd_ctx.kind in _WORKTREE_KINDS:
+                return cwd_ctx
+            if require_session_root_in_loop:
                 raise ValueError(f"XXN_LOOP_SESSION_ROOT={raw_sr!r} 不在合法 Loop 角色或单元目录下，拒绝写入（I5）")
+            if require_cwd_in_session_root and cwd_ctx.kind in {
+                "legacy_role",
+                "legacy_unit",
+                "in_loop_home_invalid_role",
+                "registered_main_checkout",
+            }:
+                raise ValueError(
+                    f"XXN_LOOP_SESSION_ROOT={raw_sr!r} 不在合法 Loop 角色目录或已登记主检出目录下，禁止切入 {eff_cwd!r} 写入（I5）"
+                )
+            if cwd_ctx.kind == "registered_main_checkout":
+                return SessionContext(**{**sr_ctx.__dict__, "session_root_path": raw_sr})
             return cwd_ctx
 
         active_loop_home()
-        return classify_path_context(eff_cwd)
+        return classify_path_context(eff_cwd, config=config)
     finally:
         if use_patched and prev_env is not None:
             os.environ.clear()
@@ -239,16 +458,19 @@ def require_partner_or_outside_session(
     action_label: str,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
     error_cls: type[Exception] = ValueError,
-) -> Literal["搭档", "outside_loop_home"]:
-    """Allow only legacy `搭档` or non-worktree `unclaimed_outside`; reject all linked worktrees."""
+) -> Literal["搭档", "registered_main_checkout", "outside_loop_home"]:
+    """Allow legacy `搭档`, `registered_main_checkout` (with `user_authorized=False`), or non-worktree `unclaimed_outside`."""
     try:
-        ctx = resolve_session_context(cwd=cwd, env=env, require_cwd_in_session_root=False)
+        ctx = resolve_session_context(cwd=cwd, env=env, config=config, require_cwd_in_session_root=False)
     except ValueError as exc:
         raise error_cls(f"{exc}，禁止执行 {action_label}") from exc
 
     if ctx.kind in _WORKTREE_KINDS:
         raise error_cls(format_worktree_refusal(ctx, action_label=action_label))
+    if ctx.kind == "registered_main_checkout":
+        return "registered_main_checkout"
     if ctx.kind == "unclaimed_outside":
         return "outside_loop_home"
     if ctx.kind == "legacy_role" and ctx.role == "搭档":
@@ -261,16 +483,19 @@ def resolve_retro_redact_session(
     *,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
     error_cls: type[Exception] = ValueError,
 ) -> tuple[str, Path | None]:
     """Resolve caller role & session root for `loop retro redact --out`; reject linked worktrees."""
     try:
-        ctx = resolve_session_context(cwd=cwd, env=env, require_cwd_in_session_root=False)
+        ctx = resolve_session_context(cwd=cwd, env=env, config=config, require_cwd_in_session_root=False)
     except ValueError as exc:
         raise error_cls(str(exc)) from exc
 
     if ctx.kind in _WORKTREE_KINDS:
         raise error_cls(format_worktree_refusal(ctx, action_label="loop retro redact --out"))
+    if ctx.kind == "registered_main_checkout":
+        return "搭档", None
     if ctx.kind == "unclaimed_outside":
         return "outside_loop_home", None
     if ctx.kind in {"legacy_role", "legacy_unit"} and ctx.role is not None:
@@ -283,6 +508,7 @@ def resolve_follow_session(
     *,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
     action_label: str = "loop follow",
 ) -> tuple[str, WorkdirContext | None, str]:
     """Resolve caller context for `loop follow` write/send/media operations; reject linked worktrees."""
@@ -290,6 +516,7 @@ def resolve_follow_session(
         ctx = resolve_session_context(
             cwd=cwd,
             env=env,
+            config=config,
             require_cwd_in_session_root=True,
             require_session_root_in_loop=False,
         )
@@ -298,11 +525,97 @@ def resolve_follow_session(
 
     if ctx.kind in _WORKTREE_KINDS:
         return "invalid", None, format_worktree_refusal(ctx, action_label=action_label)
+    if ctx.kind == "registered_main_checkout":
+        return (
+            "valid_role",
+            WorkdirContext(
+                role="搭档",
+                rel_path="",
+                unit_id=None,
+                attempt=None,
+                issue_ref=None,
+                part_repo=ctx.part_repo,
+                is_windows=ctx.is_windows,
+            ),
+            "",
+        )
     if ctx.kind == "unclaimed_outside":
         return "outside_loop_home", None, ""
     if ctx.kind in {"legacy_role", "legacy_unit"} and ctx.workdir_ctx is not None:
         return "valid_role", ctx.workdir_ctx, ""
     return "invalid", None, "当前目录位于 Loop 根目录内但非合法角色目录（I5）"
+
+
+def resolve_management_caller_ctx(
+    cwd: str,
+    *,
+    config: Mapping[str, Any] | None,
+    command: str,
+    variant: str | None = None,
+    action: str | None = None,
+    kind: str | None = None,
+    result: str | None = None,
+    cleanup_obsolete_prs: bool = False,
+    adopt_log: bool = False,
+    release: bool = False,
+    claim: str | None = None,
+    action_label: str = "管理命令",
+    env: Mapping[str, str] | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> tuple[WorkdirContext, SessionContext]:
+    """D2.2 & D2.3: Resolve management caller context across legacy roles AND `registered_main_checkout`.
+
+    - Legacy `<loop_home>/roles/*` and `<loop_home>/work/*` keep exact existing semantics.
+    - Linked worktrees are ALWAYS refused with main-checkout guidance.
+    - `registered_main_checkout` (`_repos_source == 'explicit'` + registered `repos`/`local_path`)
+      infers its management role ONLY from the static `MAIN_CHECKOUT_COMMAND_ROLE_TABLE` (D2.3),
+      rejecting any unlisted combination, with `user_authorized=False`.
+    - `unclaimed_outside` ALWAYS refuses writes.
+    """
+    try:
+        ctx = resolve_session_context(
+            cwd=cwd,
+            env=env,
+            config=config,
+            require_cwd_in_session_root=True,
+            require_session_root_in_loop=False,
+        )
+    except ValueError as exc:
+        raise error_cls(str(exc)) from exc
+
+    if ctx.kind in _WORKTREE_KINDS:
+        raise error_cls(format_worktree_refusal(ctx, action_label=action_label))
+    if ctx.kind in {"legacy_role", "legacy_unit"} and ctx.workdir_ctx is not None:
+        return ctx.workdir_ctx, ctx
+    if ctx.kind == "registered_main_checkout":
+        inferred = resolve_main_checkout_command_role(
+            command,
+            variant=variant,
+            action=action,
+            kind=kind,
+            result=result,
+            cleanup_obsolete_prs=cleanup_obsolete_prs,
+            adopt_log=adopt_log,
+            release=release,
+            claim=claim,
+        )
+        if inferred is None:
+            raise error_cls(
+                f"命令 `{command}` 的当前参数组合不在已登记主检出静态角色表中，拒绝执行 {action_label}（D2.3/I5）"
+            )
+        wctx = WorkdirContext(
+            role=inferred,
+            rel_path="",
+            unit_id=None,
+            attempt=None,
+            issue_ref=None,
+            part_repo=ctx.part_repo,
+            is_windows=ctx.is_windows,
+        )
+        return wctx, ctx
+    raise error_cls(
+        f"工作目录 {cwd!r} 既不在 ~/.xxn-loop/ 合法角色目录下，也不是已显式登记的主检出目录（_repos_source='explicit'），拒绝写入（I5/D2.2）"
+    )
 
 
 def require_legacy_workdir_session(

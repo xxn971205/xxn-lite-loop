@@ -38,6 +38,7 @@ from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
+    _require_management_ctx,
     _require_workdir_ctx,
     _resolve_write_log,
     _try_nonfatal_sync,
@@ -105,7 +106,18 @@ def cmd_record(
     )
     legacy_ctx = sess_ctx.workdir_ctx if sess_ctx.kind in {"legacy_role", "legacy_unit"} else None
     if not using_claim_ctx and legacy_ctx is None:
-        legacy_ctx = _require_workdir_ctx(cwd)
+        legacy_ctx, _ = _require_management_ctx(
+            cwd,
+            config=config,
+            command="record",
+            kind=args.kind,
+            action=args.action,
+            claim=claim_arg,
+            action_label=f"loop record {args.kind}",
+        )
+    record_mgmt_cmd: tuple[str, str | None] | None = (
+        None if using_claim_ctx else ("record", "action" if args.action else args.kind)
+    )
 
     if using_claim_ctx:
         assert eff_claim_id is not None
@@ -335,7 +347,18 @@ def cmd_record(
                     if repro_v is not None:
                         p_fields["repro"] = str(repro_v)
                     p_body = str(repro_v or f"用户验收发现问题 {pid}")
-                    record_entry(forge, config, issue_ref, "problem", p_fields, p_body, cwd=cwd, dry_run=True, write_log=wl_store)
+                    record_entry(
+                        forge,
+                        config,
+                        issue_ref,
+                        "problem",
+                        p_fields,
+                        p_body,
+                        cwd=cwd,
+                        dry_run=True,
+                        write_log=wl_store,
+                        management_command=("record", "problem"),
+                    )
                     bundled_problems.append((p_fields, p_body))
 
                 record_entry(
@@ -349,6 +372,7 @@ def cmd_record(
                     allow_auto_pref=allow_auto_pref,
                     dry_run=True,
                     write_log=wl_store,
+                    management_command=record_mgmt_cmd,
                 )
 
         if bundled_problems:
@@ -366,6 +390,7 @@ def cmd_record(
                             cwd=cwd,
                             skip_sync=True,
                             write_log=wl_store,
+                            management_command=("record", "problem"),
                         )
                     except CommitStageError as exc:
                         merged_cids = landed_cids + [c for c in exc.landed_comment_ids if c not in landed_cids]
@@ -390,6 +415,7 @@ def cmd_record(
                         allow_auto_pref=allow_auto_pref,
                         skip_sync=True,
                         write_log=wl_store,
+                        management_command=record_mgmt_cmd,
                     )
                 except CommitStageError as exc:
                     merged_cids = landed_cids + [c for c in exc.landed_comment_ids if c not in landed_cids]
@@ -413,6 +439,7 @@ def cmd_record(
                 allow_auto_pref=allow_auto_pref,
                 claim_id=eff_claim_id,
                 write_log=wl_store,
+                management_command=record_mgmt_cmd,
             )
         print(f"{res['url']}\t{res['status']}")
         return 0
@@ -427,7 +454,7 @@ def cmd_reask(
 ) -> int:
     """5.1 I5/I6, 5.2 Table C & B4: loop reask --ask <全限定 ask key> (仅搭档)."""
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="reask", action_label="loop reask")
     if ctx.role != "搭档":
         raise ValidationError(f"loop reask 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -482,6 +509,7 @@ def cmd_reask(
             cwd=cwd,
             allow_reask_cmd=True,
             write_log=wl_store,
+            management_command=("reask", None),
         )
         out: dict[str, Any] = {
             "url": res["url"],
@@ -504,7 +532,7 @@ def cmd_ask_downgrade(
 ) -> int:
     """R5-P3 & B4: loop ask-downgrade --issue <仓#号> --to <直行|定型|实证> (仅搭档)."""
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="ask-downgrade", action_label="loop ask-downgrade")
     if ctx.role != "搭档":
         raise ValidationError(f"loop ask-downgrade 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -549,6 +577,7 @@ def cmd_ask_downgrade(
             cwd=cwd,
             allow_downgrade_ask_cmd=True,
             write_log=wl_store,
+            management_command=("ask-downgrade", None),
         )
         out: dict[str, Any] = {
             "url": res["url"],
@@ -571,7 +600,7 @@ def cmd_void(
 ) -> int:
     """5.1 I5 & B4: loop void --issue <ref> --comment <ID> --reason <reason> (仅搭档)."""
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="void", action_label="loop void")
     if ctx.role != "搭档":
         raise ValidationError(f"loop void 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -598,6 +627,7 @@ def cmd_void(
             f"经用户确认作废评论 #{cid}：{args.reason}",
             cwd=cwd,
             write_log=wl_store,
+            management_command=("void", None),
         )
         print(f"{res['url']}\t{res['status']}")
         return 0
@@ -613,7 +643,7 @@ def cmd_design(
     """R5-S1, R5-R11 & B4: `loop design` is ONLY for 搭档; validates atomically BEFORE mutating issue body."""
     owner = config["owner"]
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="design", action_label="loop design")
     if ctx.role != "搭档":
         raise ValidationError(
             f"loop design 只能由搭档执行（阶段 1/2 会话请随 loop receipt 携带 design 或 --design-file 提交），当前目录角色={ctx.role!r}（R5-S1/I5）"
@@ -659,14 +689,34 @@ def cmd_design(
         body_msg = f"更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
 
         # Atomicity: dry-run validate + write companion file BEFORE mutating issue["body"]!
-        record_entry(forge, config, args.issue, "design", fields, body_msg, cwd=cwd, dry_run=True, write_log=wl_store)
+        record_entry(
+            forge,
+            config,
+            args.issue,
+            "design",
+            fields,
+            body_msg,
+            cwd=cwd,
+            dry_run=True,
+            write_log=wl_store,
+            management_command=("design", None),
+        )
         written_comp = write_companion_file(prep.companion_doc, companion_out, cwd=cwd)
 
         with wl_store.write_session():
             forge.update_issue(args.issue, body=prep.content)
             try:
                 res = record_entry(
-                    forge, config, args.issue, "design", fields, body_msg, cwd=cwd, skip_sync=True, write_log=wl_store,
+                    forge,
+                    config,
+                    args.issue,
+                    "design",
+                    fields,
+                    body_msg,
+                    cwd=cwd,
+                    skip_sync=True,
+                    write_log=wl_store,
+                    management_command=("design", None),
                 )
             except ForgeError as exc:
                 raise_stage_b_partial_remote_error(args.issue, [], exc, mutated_body=True)

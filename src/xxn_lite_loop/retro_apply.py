@@ -36,8 +36,9 @@ from .retro_preflight import (
 from .retro_redact import _canonical_fs_path, _patched_env
 from .retro_report import validate_retro_report
 from .schema import ValidationError
+from .session_context import classify_path_context
 from .write_log import WriteLogStore
-from .write_ops import CommitStageError, create_demand_issue_with_intake
+from .write_ops import CommitStageError, create_demand_issue_with_intake, hydrate_and_fold_issue
 
 __all__ = [
     "PROTECTED_BRANCH_NAMES",
@@ -72,7 +73,7 @@ def apply_retro_plan(
     loop_forge_factory: Callable[[str, str], Any] | None = None,
 ) -> dict[str, Any]:
     """Validate and apply user-approved retrospective recommendations with All-or-Nothing preflight."""
-    caller_role = check_retro_apply_permission(cwd=cwd, env=env)
+    caller_role = check_retro_apply_permission(cwd=cwd, env=env, config=config)
     _config_repos(config)
     with _patched_env(env):
         home_canon = _canonical_fs_path(active_loop_home())
@@ -86,6 +87,34 @@ def apply_retro_plan(
     approval_template = build_approval_template(plan, plan_sha256)
     plan_items_by_id = {str(it["id"]).strip(): it for it in plan["items"]}
     source_issues = [str(s) for s in plan["source_issues"]]
+
+    with _patched_env(env):
+        eff_cwd = os.getcwd() if cwd is None else cwd
+        in_registered_main = (
+            caller_role == "registered_main_checkout"
+            or classify_path_context(eff_cwd, config=config).kind == "registered_main_checkout"
+        )
+        if in_registered_main:
+            # D2.2: Under `registered_main_checkout` (`user_authorized=False`), forbid `retro apply` while
+            # any source issue has an active (unstopped, undelivered) `复盘` (`stage="6"`) claim.
+            owner = str(config.get("owner") or "")
+            check_refs = list(
+                dict.fromkeys([*source_issues, *(str(i).strip() for i in (cli_issues or ()) if str(i).strip())])
+            )
+            for src_ref in check_refs:
+                raw_src = forge.get_issue(src_ref)
+                _, folded_src = hydrate_and_fold_issue(forge, raw_src, owner, write_log=write_log)
+                for att_n, ua_obj in sorted((folded_src.unit_attempts.get("6") or {}).items()):
+                    if (
+                        ua_obj.active_root_claim is not None
+                        and ua_obj.stopped is None
+                        and ua_obj.receipt is None
+                        and ua_obj.ruling is None
+                    ):
+                        raise ValidationError(
+                            f"同源需求 {src_ref} 当前存在活跃的复盘（stage=6#{att_n}）认领 {ua_obj.active_root_claim['key']}，"
+                            f"已登记主检出（user_authorized=False）禁止在此期间执行 loop retro apply（D2.2/I5）"
+                        )
 
     approved_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
     skipped_ids: list[str] = []

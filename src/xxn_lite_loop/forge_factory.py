@@ -868,6 +868,10 @@ def build_cli_runtime(
                 raise ValidationError(f"配置文件 {config_path} 根节点必须是 JSON 对象")
             config = dict(loaded_fake)
             loaded_config_path = config_path
+        if config.get("repos") or _repo_config_map(config):
+            config.setdefault("_repos_source", "explicit")
+        else:
+            config.setdefault("_repos_source", "empty")
         from .config_layers import hydrate_runtime_config
 
         hydrate_runtime_config(

@@ -67,8 +67,12 @@ from .schema import (
     validate_record,
 )
 from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
-from .claim_store import parse_local_claim_key
-from .session_context import require_legacy_workdir_session
+from .claim_store import find_local_light_claims_for_issue_and_dir, parse_local_claim_key
+from .session_context import (
+    SessionContext,
+    require_legacy_workdir_session,
+    resolve_management_caller_ctx,
+)
 from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
@@ -104,6 +108,7 @@ __all__ = [
     "_is_late_before_delivery",
     "_issue_lock_for",
     "_record_reconcile_mismatch_bell",
+    "_require_management_ctx",
     "_require_workdir_ctx",
     "_resolve_fallback_dir",
     "_resolve_fq_record",
@@ -221,6 +226,39 @@ def _require_workdir_ctx(cwd: str) -> WorkdirContext:
     """5.1 I5 & 5.10 (R4-N9/N11): 工作目录只取真实 os.getcwd()（先 realpath），必须在 Loop 根目录内，
     且在设置 XXN_LOOP_SESSION_ROOT 时严格收紧在其子树与同一角色/单元上下文内（只收紧、绝不放宽）。"""
     return require_legacy_workdir_session(cwd, action_label="写命令", error_cls=ValidationError)
+
+
+def _require_management_ctx(
+    cwd: str,
+    *,
+    config: Mapping[str, Any] | None,
+    command: str,
+    variant: str | None = None,
+    action: str | None = None,
+    kind: str | None = None,
+    result: str | None = None,
+    cleanup_obsolete_prs: bool = False,
+    adopt_log: bool = False,
+    release: bool = False,
+    claim: str | None = None,
+    action_label: str = "管理命令",
+) -> tuple[WorkdirContext, SessionContext]:
+    """D2.2 & D2.3: Resolve management caller context across legacy `<loop_home>` roles and `registered_main_checkout`."""
+    return resolve_management_caller_ctx(
+        cwd,
+        config=config,
+        command=command,
+        variant=variant,
+        action=action,
+        kind=kind,
+        result=result,
+        cleanup_obsolete_prs=cleanup_obsolete_prs,
+        adopt_log=adopt_log,
+        release=release,
+        claim=claim,
+        action_label=action_label,
+        error_cls=ValidationError,
+    )
 
 
 def _normalize_drill_repo(raw: str) -> str | None:
@@ -365,6 +403,7 @@ def record_entry(
     dry_run: bool = False,
     write_log: WriteLogStore | None = None,
     pre_folded: tuple[dict[str, Any], Any] | None = None,
+    management_command: tuple[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Validate (I3, I5, R5-S1/H1, schema + contextual), dedup by key, append comment, log digest, nonfatal sync."""
     if kind == "ledger":
@@ -378,11 +417,21 @@ def record_entry(
 
     sess_ctx, eff_claim_id = resolve_unit_caller_context(cwd, claim_arg=claim_id, action_label=f"写入 {kind}")
     ctx: WorkdirContext | None = sess_ctx.workdir_ctx if sess_ctx.kind in {"legacy_role", "legacy_unit"} else None
+    mgmt_sess_ctx: SessionContext | None = None
     using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
         sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
     )
     if not using_claim_ctx and ctx is None:
-        ctx = _require_workdir_ctx(cwd)
+        if management_command is not None:
+            ctx, mgmt_sess_ctx = _require_management_ctx(
+                cwd,
+                config=config,
+                command=management_command[0],
+                variant=management_command[1],
+                action_label=f"写入 {kind}",
+            )
+        else:
+            ctx = _require_workdir_ctx(cwd)
     if "by" in fields and fields["by"] is not None:
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
 
@@ -457,6 +506,34 @@ def record_entry(
     # Resolve `by` strictly from workdir/claim role (5.1 I5)
     if kind == "confirm":
         if caller_role == "搭档":
+            if mgmt_sess_ctx is not None and mgmt_sess_ctx.kind == "registered_main_checkout":
+                # D2.2: Under `registered_main_checkout` (`user_authorized=False`), forbid `confirm` while the
+                # same issue & same directory has an undelivered/unstopped non-follow `mode='light'` claim.
+                local_lights = find_local_light_claims_for_issue_and_dir(
+                    issue_ref,
+                    cwd,
+                    checkout_root=mgmt_sess_ctx.main_checkout,
+                    write_log=wl_store,
+                    forge=forge,
+                )
+                for lc in local_lights:
+                    lc_u = str(lc.get("unit_id") or "")
+                    lc_att = lc.get("attempt")
+                    lc_key = str(lc.get("claim_id") or "")
+                    if not lc_u or not isinstance(lc_att, int):
+                        continue
+                    ua_lc = (getattr(owner_folded, "unit_attempts", None) or {}).get(lc_u, {}).get(lc_att)
+                    if (
+                        ua_lc is not None
+                        and ua_lc.stopped is None
+                        and ua_lc.receipt is None
+                        and ua_lc.ruling is None
+                        and lc_key in (getattr(ua_lc, "active_claims", None) or {})
+                    ):
+                        raise ValidationError(
+                            f"当前目录在需求 {issue_ref} 下存在未交回的非跟进轻缓存认领（{lc_key}，单元 {lc_u}#{lc_att}），"
+                            f"已登记主检出（user_authorized=False）禁止在此期间代记 confirm（D2.2/I5）"
+                        )
             rec["by"] = _resolve_partner_confirm_by(cwd, issue_ref, issue=issue)
         elif caller_role == "调度" and allow_auto_pref:
             rec["by"] = "偏好"
@@ -866,6 +943,7 @@ def _record_reconcile_mismatch_bell(
         f"对账不符（{scope}）：{detail}，已中止执行并敲搭档处理",
         cwd=cwd,
         write_log=write_log,
+        management_command=("record", "bell"),
     )
 
 
@@ -881,7 +959,7 @@ def create_demand_issue_with_intake(
 ) -> dict[str, Any]:
     """Create a new Loop demand issue and record its initial intake comment with 3-stage boundaries."""
     owner = config["owner"]
-    ctx = _require_workdir_ctx(cwd)
+    ctx, _ = _require_management_ctx(cwd, config=config, command="new", action_label="loop new")
     if ctx.role != "搭档":
         raise ValidationError(f"loop new 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
 
@@ -934,6 +1012,7 @@ def create_demand_issue_with_intake(
                 cwd=cwd,
                 skip_sync=True,
                 write_log=wl_store,
+                management_command=("new", None),
             )
         except ForgeError as exc:
             raise_stage_b_partial_remote_error(issue["ref"], [], exc, created_issue=True)

@@ -50,6 +50,7 @@ from .write_log import (
 from .write_ops import (
     CommitStageError,
     _issue_lock_for,
+    _require_management_ctx,
     _require_workdir_ctx,
     _resolve_fallback_dir,
     _resolve_write_log,
@@ -466,9 +467,16 @@ def cmd_sync(
     cleanup_obsolete = bool(getattr(args, "cleanup_obsolete_prs", False))
     adopt_log = bool(getattr(args, "adopt_log", False))
     explicit_issue = bool(args.issue)
-    ctx = _require_workdir_ctx(os.getcwd())
     if adopt_log and cleanup_obsolete:
         raise ValidationError("loop sync --adopt-log 与 --cleanup-obsolete-prs 互斥，禁止同时指定")
+    ctx, _ = _require_management_ctx(
+        os.getcwd(),
+        config=config,
+        command="sync",
+        cleanup_obsolete_prs=cleanup_obsolete,
+        adopt_log=adopt_log,
+        action_label="loop sync",
+    )
     if adopt_log:
         if ctx.role != "搭档":
             raise ValidationError(f"loop sync --adopt-log 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
