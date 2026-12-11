@@ -183,6 +183,55 @@ class TestClaimMarkerDetection(unittest.TestCase):
             self.assertEqual(insp_sep_wt_cfg.state, "unclaimed_linked_worktree")
             self.assertEqual(Path(insp_sep_wt_cfg.main_checkout or "").resolve(), sep_repo.resolve())
 
+    def test_ruling_7630176066_separate_dot_git_with_core_worktree_and_bare_dot_git(self) -> None:
+        """Ruling #7630176066 item 4: read `core.worktree` and `bare = true` BEFORE `.git` parent fallback."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Case 1: `--separate-git-dir=<x>/.git` with explicit `core.worktree = <actual_repo>`
+            actual_repo = root / "actual-repo"
+            sep_data_parent = root / "external-data"
+            sep_dot_git = sep_data_parent / ".git"
+            actual_repo.mkdir()
+            sep_data_parent.mkdir()
+            _git(actual_repo, "init", "-b", "main", "--separate-git-dir", str(sep_dot_git))
+            (actual_repo / "README.md").write_text("# sep dot-git\n", encoding="utf-8")
+            _git(actual_repo, "add", "README.md")
+            _git(actual_repo, "commit", "-m", "init")
+            cfg_file = sep_dot_git / "config"
+            cfg_orig = cfg_file.read_text(encoding="utf-8")
+            cfg_file.write_text(
+                cfg_orig.replace("bare = false", f"bare = false\n\tworktree = {actual_repo}"),
+                encoding="utf-8",
+            )
+            sep_wt = _add_worktree(actual_repo, root / "sep-dot-git-wt", "feat/sep-dot-git")
+            insp_sep = inspect_linked_worktree(sep_wt)
+            self.assertEqual(insp_sep.state, "unclaimed_linked_worktree")
+            self.assertEqual(
+                Path(insp_sep.main_checkout or "").resolve(),
+                actual_repo.resolve(),
+                "must resolve `core.worktree` instead of `sep_dot_git.parent`",
+            )
+            self.assertNotEqual(Path(insp_sep.main_checkout or "").resolve(), sep_data_parent.resolve())
+
+            # Case 2: `bare = true` repository whose directory is literally named `.git`
+            bare_parent = root / "bare-holder"
+            bare_dot_git = bare_parent / ".git"
+            bare_dot_git.mkdir(parents=True)
+            _git(bare_dot_git, "init", "--bare", "-b", "main")
+            # Seed a commit via a temporary clone so `git worktree add` can attach a linked worktree
+            seed_repo = root / "seed-repo"
+            _init_main_repo(seed_repo, remote_url=str(bare_dot_git))
+            _git(seed_repo, "push", "origin", "main")
+            bare_wt = root / "bare-dot-git-wt"
+            _git(bare_dot_git, "worktree", "add", "-b", "feat/bare-wt", str(bare_wt), "main")
+            insp_bare = inspect_linked_worktree(bare_wt)
+            self.assertEqual(insp_bare.state, "unclaimed_linked_worktree")
+            self.assertIsNone(
+                insp_bare.main_checkout,
+                "`bare = true` repo named `.git` must report main_checkout=None, never its parent dir",
+            )
+
     def test_claimed_worktree_ancestor_walk_and_nearest_marker_wins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
