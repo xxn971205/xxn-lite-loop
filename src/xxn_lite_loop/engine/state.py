@@ -19,6 +19,7 @@ from ..paths import (
 from ..schema import (
     CorruptedRecord,
     DOWNGRADE_ASK_KEY_RE,
+    LOOP_BLOCK_RE,
     MERGE_ASK_KEY_RE,
     TIER_ORDER,
     pr_token,
@@ -299,11 +300,27 @@ def _entry_stage_group(stage_id: str, plan: dict[str, Any] | None = None) -> set
 
 
 def _extract_comment_human_body(raw_body: str) -> str:
-    """Extract human-readable text from a rendered record comment."""
-    idx = raw_body.find("<!--")
-    text = raw_body[:idx] if idx >= 0 else raw_body
-    lines = [ln for ln in text.strip().splitlines() if not ln.startswith("**【Loop】")]
-    return "\n".join(lines).strip()
+    """Extract persisted human-readable text from a comment rendered by `render_record_comment`.
+
+    Strips only the generated header line (`**【Loop】...**`) and the trailing
+    `<!-- loop:v1 ... -->` protocol block so ordinary HTML comments and in-body
+    lines starting with `**【Loop】` stay intact.
+    """
+    text = raw_body.strip()
+    matches = list(LOOP_BLOCK_RE.finditer(text))
+    if matches:
+        last = matches[-1]
+        if last.end() == len(text):
+            text = text[:last.start()].rstrip()
+        else:
+            before = text[:last.start()].rstrip()
+            after = text[last.end():].lstrip()
+            text = f"{before}\n\n{after}".strip() if (before and after) else (before or after)
+    head, sep, rest = text.partition("\n")
+    head_clean = head.rstrip("\r")
+    if head_clean.startswith("**【Loop】") and head_clean.endswith("**"):
+        return rest.strip() if sep else ""
+    return text.strip()
 
 
 @dataclass

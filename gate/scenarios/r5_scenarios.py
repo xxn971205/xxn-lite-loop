@@ -1786,7 +1786,8 @@ def scenario_r5_no_host_late_push(h: Harness) -> None:
     assert second["branch"] == first["branch"].removesuffix("-r1") + "-r2", second
     assert "carried_over_pr" not in second, second
     assert old["pr"] in second["brief"] and old["head"] in second["brief"], second
-    assert "已关闭旧 PR" in second["brief"] and "逐条处理" in second["brief"], second
+    assert any(c.get("pr") == old["pr"] for c in (second.get("closed_obsolete_prs") or [])), second
+    assert "已关闭旧 PR" not in second["brief"] and "逐条处理" in second["brief"], second
     assert h.issue_data(iss)["prs"]["3.1#1"]["state"] == "closed"
 
     new = h.ensure_pr(iss, "3.1#2", head="c" * 40)

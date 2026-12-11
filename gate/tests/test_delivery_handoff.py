@@ -248,11 +248,16 @@ class TestDeliveryHandoff(unittest.TestCase):
                 if status == "卡住":
                     warning, = next_brief["obsolete_pr_close_warnings"]
                     self.assertEqual((warning["stage"], warning["pr"]), ("close", original["pr"]))
+                    self.assertNotIn("closed_obsolete_prs", next_brief)
                     self.assertNotIn("已关闭旧 PR", next_brief["brief"])
                     self.assertEqual(h.issue_data(issue)["prs"]["3.1#1"]["state"], "open")
                     h.set_pr_state(issue, "3.1#1", close_fail=False)
                 else:
-                    self.assertIn(f"已关闭旧 PR {original['pr']}", next_brief["brief"])
+                    self.assertEqual(
+                        [c["pr"] for c in (next_brief.get("closed_obsolete_prs") or [])],
+                        [original["pr"]],
+                    )
+                    self.assertNotIn("已关闭旧 PR", next_brief["brief"])
                     self.assertEqual(h.issue_data(issue)["prs"]["3.1#1"]["state"], "closed")
 
                 self.assertNotIn("3.1#2", h.issue_data(issue)["prs"])

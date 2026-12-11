@@ -472,7 +472,12 @@ def _recheck_action(
         return (
             "已存在",
             issue_ref,
-            {"url": folded.comment_url_by_key[rec_key], "key": rec_key, "record": folded.by_key[rec_key]},
+            {
+                "url": folded.comment_url_by_key[rec_key],
+                "key": rec_key,
+                "record": folded.by_key[rec_key],
+                "body": folded.comment_body_by_key.get(rec_key, ""),
+            },
         )
 
     if action_key.startswith(f"merge:{issue_ref}:"):
