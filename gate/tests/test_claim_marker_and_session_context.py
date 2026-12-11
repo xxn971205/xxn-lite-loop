@@ -395,6 +395,12 @@ class TestCLITighteningAndLegacyPrecedence(unittest.TestCase):
                 with self.assertRaises(ValidationError) as exc_sr4:
                     require_partner_or_outside_permission(action_label="demo", cwd=str(main_repo), error_cls=ValidationError)
                 self.assertIn(main_real, str(exc_sr4.exception))
+                # Regression: unclaimed worktree session root cd'ing into a legacy unit dir MUST NOT escalate to legacy_unit!
+                legacy_unit_dir = home / "work" / "team+api-12" / "3.1#1" / "team+api"
+                legacy_unit_dir.mkdir(parents=True)
+                with self.assertRaises(ValidationError) as exc_sr5:
+                    _require_workdir_ctx(str(legacy_unit_dir))
+                self.assertIn(main_real, str(exc_sr5.exception))
 
     def test_commands_template_forbids_claimed_follow_and_corrupt_marker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,6 +427,23 @@ class TestCLITighteningAndLegacyPrecedence(unittest.TestCase):
                     _forbid_follow_role_file_write("design-convert", ["out.md"])
                 with chdir(corrupt_wt), self.assertRaises(ValidationError):
                     _forbid_follow_role_file_write("design-convert", ["out.md"])
+                # Regression: conflicting XXN_LOOP_SESSION_ROOT vs legacy 跟进 dir MUST fail closed (never swallow ValueError)
+                partner_dir = home / "roles" / "搭档"
+                legacy_follow = home / "work" / "team+api-12" / "跟进#1" / "team+api"
+                partner_dir.mkdir(parents=True)
+                legacy_follow.mkdir(parents=True)
+                with (
+                    mock.patch.dict(os.environ, {**env, "XXN_LOOP_SESSION_ROOT": str(partner_dir)}, clear=True),
+                    chdir(legacy_follow),
+                    self.assertRaises(ValidationError),
+                ):
+                    _forbid_follow_role_file_write("design-split", ["body.md"])
+                with (
+                    mock.patch.dict(os.environ, {**env, "XXN_LOOP_SESSION_ROOT": str(unclaimed_wt)}, clear=True),
+                    chdir(legacy_follow),
+                    self.assertRaises(ValidationError),
+                ):
+                    _forbid_follow_role_file_write("design-split", ["body.md"])
 
 
 class TestPythonGuardClaimedWorktrees(unittest.TestCase):

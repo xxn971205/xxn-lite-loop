@@ -208,8 +208,13 @@ def resolve_session_context(
                 return SessionContext(**{**sr_ctx.__dict__, "session_root_path": raw_sr})
 
             if sr_ctx.kind == "unclaimed_linked_worktree":
-                if cwd_ctx.kind in {"claimed_worktree", "in_loop_home_invalid_role", "legacy_unit"}:
+                if cwd_ctx.kind == "claimed_worktree":
                     return cwd_ctx
+                if cwd_ctx.kind in {"legacy_role", "legacy_unit", "in_loop_home_invalid_role"}:
+                    main_hint = f"（主检出目录：{sr_ctx.main_checkout}）" if sr_ctx.main_checkout else ""
+                    raise ValueError(
+                        f"会话启动根位于未认领的 Git linked worktree{main_hint}，禁止切入 Loop 根目录内目录操作（I5）"
+                    )
                 return SessionContext(**{**sr_ctx.__dict__, "session_root_path": raw_sr})
 
             # sr_ctx is unclaimed_outside: tighten with cwd_ctx
