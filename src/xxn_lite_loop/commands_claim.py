@@ -398,7 +398,15 @@ def _handle_release(
                         marker_path=insp.marker_path,
                         cwd=cwd,
                     )
-                marker_p = Path(insp.marker_path) if insp.marker_path else None
+                marker_p: Path | None = None
+                if insp.marker_path and insp.marker is not None:
+                    _, insp_m_local = normalize_claim_arg(insp.marker.claim_id, issue_ref=insp.marker.issue_ref)
+                    if (
+                        canonicalize_issue_ref(insp.marker.issue_ref).lower()
+                        == canonicalize_issue_ref(issue_ref).lower()
+                        and insp_m_local == local_claim
+                    ):
+                        marker_p = Path(insp.marker_path)
                 targets.append((idx_p, existing_idx, marker_p))
             else:
                 for idx_p, data in find_claim_indices_for_brief(
@@ -514,14 +522,46 @@ def _handle_resume(
             role = str(claim_rec["by"])
             parent_claim = claim_rec.get("parent_claim")
 
+            fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
+            existing_idx = load_claim_index(
+                issue_ref, local_claim, fallback_dir=fb_dir, write_log=wl_store, forge=forge
+            )
+            if isinstance(existing_idx, dict) and existing_idx.get("released_at"):
+                raise ValidationError(
+                    f"认领 {issue_ref}:{local_claim} 在本机已释放（released_at={existing_idx['released_at']}），禁止恢复（I5）"
+                )
+
             if mode == "worktree":
                 if insp.state not in {"unclaimed_linked_worktree", "claimed_worktree"} or not insp.git_dir or not insp.worktree_root:
                     raise ValidationError("worktree 模式认领的 --resume-claim 必须在对应的 Git linked worktree 目录中执行")
                 if insp.marker is not None:
+                    if canonicalize_issue_ref(insp.marker.issue_ref).lower() != canonicalize_issue_ref(issue_ref).lower():
+                        raise ValidationError(
+                            f"当前 worktree 已存在其他需求的认领标记 {insp.marker.issue_ref}:{insp.marker.claim_id}，与恢复目标 {issue_ref}:{local_claim} 冲突（I5）"
+                        )
                     _, existing_local = normalize_claim_arg(insp.marker.claim_id, issue_ref=issue_ref)
                     if existing_local != local_claim:
                         raise ValidationError(
                             f"当前 worktree 已存在其他认领标记 {insp.marker.claim_id!r}，与恢复目标 {local_claim!r} 冲突（I5）"
+                        )
+                if isinstance(existing_idx, dict):
+                    def _norm_path(p: Any) -> str:
+                        if not isinstance(p, str) or not p.strip():
+                            return ""
+                        return os.path.normcase(os.path.realpath(p))
+
+                    prev_git_dir = _norm_path(existing_idx.get("git_dir"))
+                    prev_wt_root = _norm_path(existing_idx.get("worktree_root"))
+                    cur_git_dir = _norm_path(insp.git_dir)
+                    cur_wt_root = _norm_path(insp.worktree_root)
+                    if (prev_git_dir and prev_git_dir != cur_git_dir) or (
+                        prev_wt_root and prev_wt_root != cur_wt_root
+                    ):
+                        prev_loc = existing_idx.get("worktree_root") or existing_idx.get("git_dir")
+                        raise ValidationError(
+                            f"认领 {issue_ref}:{local_claim} 已绑定到原 worktree（{prev_loc}），"
+                            f"禁止在另一个 worktree 中通过 --resume-claim 覆盖本机索引（I5）；"
+                            f"如需在新 worktree 接手，请执行 `loop claim --brief {issue_ref}:{bkey}`"
                         )
                 probe_worktree_git_origin_and_baseline(
                     Path(insp.worktree_root),
@@ -534,7 +574,6 @@ def _handle_resume(
             elif insp.state in {"unclaimed_linked_worktree", "claimed_worktree"}:
                 raise ValidationError("light 模式认领不能在 linked worktree 中打标记，请在主检出/非 worktree 目录恢复")
 
-            fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
             idx_path = claim_index_path(issue_ref, local_claim, fallback_dir=fb_dir, write_log=wl_store, forge=forge)
             marker_path_str = str(Path(insp.git_dir) / MARKER_FILENAME) if (mode == "worktree" and insp.git_dir) else None
             idx_payload = build_claim_index_payload(

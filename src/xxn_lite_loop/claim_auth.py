@@ -101,18 +101,20 @@ def resolve_unit_caller_context(
                 raise ValidationError(
                     f"--claim ({arg_local}) 与当前 worktree 认领标记 ({marked_local}) 不一致（I5）"
                 )
-        return ctx, marked_local
+        return ctx, f"{marker.issue_ref}:{marked_local}"
 
     if ctx.kind == "legacy_unit":
         if claim_arg is not None:
-            _, arg_local = normalize_claim_arg(claim_arg, issue_ref=ctx.issue_ref)
-            return ctx, arg_local
+            arg_issue, arg_local = normalize_claim_arg(claim_arg, issue_ref=ctx.issue_ref)
+            assert arg_local is not None
+            return ctx, (f"{arg_issue}:{arg_local}" if arg_issue else arg_local)
         return ctx, None
 
     # unclaimed_outside
     if claim_arg is not None:
-        _, arg_local = normalize_claim_arg(claim_arg)
-        return ctx, arg_local
+        arg_issue, arg_local = normalize_claim_arg(claim_arg)
+        assert arg_local is not None
+        return ctx, (f"{arg_issue}:{arg_local}" if arg_issue else arg_local)
     return ctx, None
 
 

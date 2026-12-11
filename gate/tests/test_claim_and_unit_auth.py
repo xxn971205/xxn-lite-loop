@@ -792,6 +792,117 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         self.assertEqual(rc_st, 1)
         self.assertIn("已记 stopped", err_st)
 
+    def test_cross_issue_claim_prefix_is_never_stripped(self) -> None:
+        """Verifier regression: same local claim ID on two issues must NEVER authorize cross-issue writes."""
+        iss1, fq_b1, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="2")
+        iss2, fq_b2, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="2")
+        outside = self.root / "outside-cross"
+        outside.mkdir()
+
+        rc1, out1, err1 = self._run_cli(["claim", "--brief", fq_b1, "--json"], cwd=outside)
+        self.assertEqual(rc1, 0, err1)
+        rc2, out2, err2 = self._run_cli(["claim", "--brief", fq_b2, "--json"], cwd=outside)
+        self.assertEqual(rc2, 0, err2)
+        d1 = json.loads(out1)
+        d2 = json.loads(out2)
+        self.assertEqual(d1["claim_id"], d2["claim_id"])  # both are `claim:2#1:1`
+        self.assertNotEqual(d1["fq_claim_id"], d2["fq_claim_id"])
+
+        receipt_md = self.root / "cross_receipt.md"
+        receipt_md.write_text(
+            "---\nstatus: 完成\nresult: 方案完成\n---\n交付内容\n",
+            encoding="utf-8",
+        )
+        # Passing issue #2's fq claim to issue #1's brief MUST be rejected!
+        rc_x, _, err_x = self._run_cli(
+            ["receipt", "--brief", fq_b1, "--claim", d2["fq_claim_id"], "--file", str(receipt_md)],
+            cwd=outside,
+        )
+        self.assertEqual(rc_x, 1)
+        self.assertIn("所属需求", err_x)
+
+        # Also test cross-issue --claim on `loop retro redact --issue <iss1> --claim <iss2>:claim:6#1:1`
+        iss_r1, fq_r1, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="6")
+        iss_r2, fq_r2, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="6")
+        rc_c2, out_c2, err_c2 = self._run_cli(["claim", "--brief", fq_r2, "--json"], cwd=outside)
+        self.assertEqual(rc_c2, 0, err_c2)
+        fq_r2_claim = json.loads(out_c2)["fq_claim_id"]
+        in_f = self.root / "retro_cross.md"
+        in_f.write_text("# clean\n", encoding="utf-8")
+        out_f = self.root / "retro_cross_out.md"
+        rc_rr, _, err_rr = self._run_cli(
+            [
+                "retro",
+                "redact",
+                "--issue",
+                iss_r1,
+                "--claim",
+                fq_r2_claim,
+                "--file",
+                str(in_f),
+                "--out",
+                str(out_f),
+            ],
+            cwd=outside,
+        )
+        self.assertEqual(rc_rr, 1)
+        self.assertIn("不一致", err_rr)
+
+    def test_resume_claim_in_second_worktree_rejected_preserves_index_and_release(self) -> None:
+        """Verifier regression: `--resume-claim` in a second worktree MUST NOT overwrite index or strand wt1."""
+        issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
+        main_a, _ = _init_repo_with_bare_origin(
+            self.root, "repo-resume-wt", remote_url="https://github.com/team/api.git", baseline_branch=baseline
+        )
+        wt1 = _add_worktree(main_a, self.root / "wt-res-1", "feat/res1", baseline)
+        wt2 = _add_worktree(main_a, self.root / "wt-res-2", "feat/res2", baseline)
+
+        rc1, out1, err1 = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=wt1)
+        self.assertEqual(rc1, 0, err1)
+        d1 = json.loads(out1)
+        marker1 = Path(d1["marker_path"])
+        idx_path = Path(d1["index_path"])
+        self.assertTrue(marker1.is_file())
+        self.assertTrue(idx_path.is_file())
+
+        # Attempting `--resume-claim` from wt2 MUST be rejected and MUST NOT touch index or write marker in wt2
+        rc_res2, _, err_res2 = self._run_cli(
+            ["claim", "--resume-claim", d1["fq_claim_id"]],
+            cwd=wt2,
+        )
+        self.assertEqual(rc_res2, 1)
+        self.assertIn("已绑定到原 worktree", err_res2)
+        idx_after = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertEqual(Path(idx_after["marker_path"]).resolve(), marker1.resolve())
+        wt2_git_dir = Path(_git(wt2, "rev-parse", "--git-dir").stdout.strip())
+        if not wt2_git_dir.is_absolute():
+            wt2_git_dir = (wt2 / wt2_git_dir).resolve()
+        self.assertFalse((wt2_git_dir / "xxn-loop.json").exists())
+
+        # Mark stopped -> `loop claim --release --brief` cleans wt1's marker cleanly
+        self.forge.reload()
+        stopped_rec = {
+            "v": 1,
+            "kind": "stopped",
+            "key": "stopped:brief:3.1#1",
+            "by": "调度",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1"],
+            "brief": "brief:3.1#1",
+            "reason": "收尾",
+            "at": "2026-01-01T00:00:00Z",
+        }
+        st_c = self.forge.add_comment(issue_ref, render_record_comment("Claim Demo", stopped_rec, "停"), author=OWNER)
+        JsonlWriteLogStore(self.home / "write-log.jsonl").append(issue_ref, st_c, stopped_rec)
+
+        rc_rel, _, err_rel = self._run_cli(
+            ["claim", "--release", "--brief", fq_brief],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_rel, 0, err_rel)
+        self.assertFalse(marker1.exists(), "wt1 marker must be cleanly removed on release")
+
 
 if __name__ == "__main__":
     unittest.main()

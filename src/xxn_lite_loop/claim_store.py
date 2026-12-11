@@ -366,6 +366,7 @@ def release_claim_local(
 ) -> dict[str, Any]:
     """D4.2/D4.3: Remove `<gitdir>/xxn-loop.json` marker if owned by this claim, and keep index with `released_at`."""
     expected_claim_id = str(index_payload.get("claim_id") or "")
+    expected_issue_ref = str(index_payload.get("issue_ref") or "")
     target_marker = marker_path
     if target_marker is None and isinstance(index_payload.get("marker_path"), str) and index_payload["marker_path"]:
         target_marker = Path(index_payload["marker_path"])
@@ -388,7 +389,12 @@ def release_claim_local(
                     if ":claim:" in parsed_m.claim_id and "#" in parsed_m.claim_id.split(":", 1)[0]
                     else parsed_m.claim_id
                 )
-                if m_local != expected_claim_id:
+                same_issue = (
+                    not expected_issue_ref
+                    or canonicalize_issue_ref(parsed_m.issue_ref).lower()
+                    == canonicalize_issue_ref(expected_issue_ref).lower()
+                )
+                if not same_issue or m_local != expected_claim_id:
                     should_remove = False
         if should_remove:
             try:

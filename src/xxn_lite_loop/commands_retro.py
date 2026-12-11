@@ -31,6 +31,7 @@ from .retro_report import load_retro_report, validate_retro_report
 from .paths import active_loop_home
 from .schema import ValidationError
 from .store import FakeForge
+from .write_log import canonicalize_issue_ref
 from .write_ops import load_config
 
 __all__ = [
@@ -320,6 +321,10 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
             raise ValidationError("已认领的 worktree 禁止执行 loop retro redact --out/--claim（复盘须走 light 认领，I5）")
         scoped_iss, _ = normalize_claim_arg(claim_arg)
         if scoped_iss:
+            if raw_issues and canonicalize_issue_ref(scoped_iss).lower() not in {
+                canonicalize_issue_ref(r).lower() for r in raw_issues
+            }:
+                raise ValidationError(f"--claim 所属需求 {scoped_iss!r} 与 --issue 参数 {raw_issues!r} 不一致（I5）")
             claim_issue_ref = scoped_iss
         elif len(raw_issues) == 1:
             claim_issue_ref = raw_issues[0]
