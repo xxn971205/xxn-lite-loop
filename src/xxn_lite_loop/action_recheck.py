@@ -278,7 +278,7 @@ def collect_eval_inputs_with_faults(
                                 ignore_corrupt_log=ignore_corrupt_log,
                             )
                         )
-                    except ForgeError:
+                    except (ForgeError, ValidationError):
                         incomplete_repos.add(str(raw_i.get("repo") or repo))
         if not target_seen:
             _append_target_issue()

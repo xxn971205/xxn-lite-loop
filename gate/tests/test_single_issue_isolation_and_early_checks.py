@@ -608,14 +608,112 @@ class TestPlanDoneWhenEarlyValidation(unittest.TestCase):
             "gates": {},
         }
 
-    def test_non_placeholder_stages_reject_empty_blank_or_non_string_done_when(self) -> None:
+    def test_non_placeholder_stages_reject_empty_blank_or_invalid_done_when(self) -> None:
         for sid in ("1", "2", "3.1", "4", "5"):
-            for bad_dw in ([], [""], ["   "], ["ok", ""], ["ok", "  \t "], [123], [None]):
+            for bad_dw in (
+                [],
+                [""],
+                ["   "],
+                ["ok", ""],
+                ["ok", "  \t "],
+                [123],
+                [None],
+                [{}],
+                [{"id": "C1"}],
+                [{"id": "C1", "text": "   "}],
+                [{"id": "", "text": "ok"}],
+            ):
                 with self.subTest(sid=sid, bad_dw=bad_dw):
                     rec = self._make_plan([{"id": sid, "name": "阶段", "task": "任务", "done_when": bad_dw}])
                     with self.assertRaises(ValidationError) as ctx:
                         validate_record(rec, "路线")
                     self.assertIn(sid, str(ctx.exception))
+
+    def test_structured_done_when_objects_accepted(self) -> None:
+        rec = self._make_plan(
+            [
+                {"id": "1", "name": "承接", "task": "承接", "done_when": [{"id": "C1", "text": "证据齐全"}]},
+                {"id": "3.1", "name": "交付 1", "task": "交付", "done_when": [{"id": "C1", "check": "单测通过"}]},
+            ]
+        )
+        validated = validate_record(rec, "路线")
+        self.assertEqual(len(validated["stages"]), 2)
+
+    def test_sibling_corrupt_pending_merge_validation_error_isolated(self) -> None:
+        from unittest import mock
+        from xxn_lite_loop.pr_hydration import MergePendingStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(root)}):
+                forge = FakeForge(root / "store.json")
+                wl = JsonlWriteLogStore(root / "write-log.jsonl")
+                iss_target = forge.create_issue(REPO_A, "Target", "body", OWNER, ["loop"])
+                ref_target = iss_target["ref"]
+                _add_rec(forge, ref_target, _intake_rec(), wl=wl)
+                _add_rec(
+                    forge,
+                    ref_target,
+                    _plan_rec(1, [{"id": "1", "name": "承接", "task": "承接", "done_when": ["C1"]}]),
+                    wl=wl,
+                )
+                _add_rec(forge, ref_target, {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"}, wl=wl)
+
+                iss_other = forge.create_issue(REPO_B, "CorruptSibling", "body", OWNER, ["loop"])
+                ref_other = iss_other["ref"]
+                _add_rec(forge, ref_other, _intake_rec(), wl=wl)
+                _add_rec(
+                    forge,
+                    ref_other,
+                    _plan_rec(1, [{"id": "3.1", "name": "交付 1", "task": "交付", "done_when": ["C1"]}]),
+                    wl=wl,
+                )
+                _add_rec(
+                    forge,
+                    ref_other,
+                    {
+                        "kind": "brief",
+                        "key": "brief:3.1#1",
+                        "by": "调度",
+                        "stage": "3.1",
+                        "attempt": 1,
+                        "title": "t",
+                        "session": "阶段",
+                        "done_when": ["C1"],
+                        "branch": "loopwork/1-3-1",
+                    },
+                    wl=wl,
+                )
+
+                pstore = MergePendingStore(fallback_dir=root)
+                corrupt_path = pstore.path_for(ref_other, "3.1#1")
+                corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+                corrupt_path.write_text("{corrupt-json", encoding="utf-8")
+
+                cfg = {"owner": OWNER, "repos": [REPO_A, REPO_B], "max_mainline_sessions": 2}
+                issues, inf, hs, incomplete = collect_eval_inputs_with_faults(
+                    forge, cfg, issue_ref=ref_target, write_log=wl
+                )
+                self.assertEqual(incomplete, {REPO_B})
+                out = loop_next(
+                    issues,
+                    cfg,
+                    issue_filter=ref_target,
+                    host_sessions=hs,
+                    inflight_by_issue=inf,
+                    incomplete_repos=incomplete,
+                )
+                self.assertEqual(out["actions"], [])
+                self.assertEqual(len(out["waiting"]), 1)
+                self.assertEqual(out["waiting"][0]["on"], "搭档")
+                self.assertIn("名额暂不可核实", out["waiting"][0]["why"])
+                self.assertIn(REPO_B, out["waiting"][0]["why"])
+                self.assertNotIn("等名额", out["waiting"][0]["why"])
+
+                st, _, _ = _recheck_action(
+                    forge, cfg, f"open:{ref_target}:1#1", ref_target, host_store=forge, write_log=wl
+                )
+                self.assertEqual(st, "已失效")
 
     def test_placeholder_stage_3_allows_empty_done_when_but_rejects_invalid_elements(self) -> None:
         ok_rec = self._make_plan([{"id": "3", "name": "阶段交付", "task": "待展开", "done_when": []}])
