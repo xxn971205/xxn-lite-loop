@@ -53,8 +53,6 @@ from .paths import (
     WorkdirContext,
     is_cwd_within_brief_workdir,
     is_cwd_within_exact_loop_home,
-    is_path_within_session_root,
-    parse_loop_workdir,
     resolve_ctx_unit_against_briefs,
 )
 from .schema import (
@@ -68,6 +66,7 @@ from .schema import (
     validate_receipt_against_context,
     validate_record,
 )
+from .session_context import require_legacy_workdir_session
 from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
@@ -219,19 +218,7 @@ def require_no_residual_receipt_intents(
 def _require_workdir_ctx(cwd: str) -> WorkdirContext:
     """5.1 I5 & 5.10 (R4-N9/N11): 工作目录只取真实 os.getcwd()（先 realpath），必须在 Loop 根目录内，
     且在设置 XXN_LOOP_SESSION_ROOT 时严格收紧在其子树与同一角色/单元上下文内（只收紧、绝不放宽）。"""
-    if "XXN_LOOP_SESSION_ROOT" in os.environ and os.environ.get("XXN_LOOP_HOME") == "":
-        raise ValidationError("已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串，拒绝写入（I5）")
-    ctx = parse_loop_workdir(cwd)
-    if ctx is None:
-        raise ValidationError(
-            f"工作目录 {cwd!r} 不在 ~/.xxn-loop/ 合法角色（roles/搭档、roles/调度、roles/巡检）或单元（work/...）目录下，拒绝写入（I5）"
-        )
-    raw_session_root = os.environ.get("XXN_LOOP_SESSION_ROOT")
-    if raw_session_root is not None:
-        ok, _, _, reason = is_path_within_session_root(cwd, raw_session_root, cwd_ctx=ctx)
-        if not ok:
-            raise ValidationError(reason)
-    return ctx
+    return require_legacy_workdir_session(cwd, action_label="写命令", error_cls=ValidationError)
 
 
 def _normalize_drill_repo(raw: str) -> str | None:

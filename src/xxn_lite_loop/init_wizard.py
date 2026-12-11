@@ -36,9 +36,9 @@ from .onboarding import (
 from .paths import (
     active_loop_home,
     is_windows_style_path,
-    require_partner_or_outside_permission,
 )
 from .schema import ValidationError
+from .session_context import require_partner_or_outside_session
 from .write_log import file_lock
 
 __all__ = [
@@ -335,6 +335,7 @@ def run_init(
     interactive: bool | None = None,
     input_fn: Callable[[str], str] = input,
     out_stream: Any = None,
+    cwd: str | Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run local environment checkup and optional 3-question confirmed repo onboarding."""
     stream = sys.stderr if out_stream is None else out_stream
@@ -549,7 +550,7 @@ def run_init(
             "wrote_files": [],
         }
 
-    _check_init_write_permission(cwd=os.getcwd())
+    _check_init_write_permission(cwd=os.fspath(cwd) if cwd is not None else os.getcwd())
     preflight_planned = _build_planned(existing_cfg) if will_write_repo else None
     preflight_meta = _build_onboarding_meta(existing_cfg, preflight_planned)
 
@@ -694,7 +695,7 @@ def _check_init_write_permission(
     *, cwd: str | None = None, env: Mapping[str, str] | None = None
 ) -> None:
     """Enforce partner-or-outside-loop-home write permission for `loop init --confirm`."""
-    require_partner_or_outside_permission(
+    require_partner_or_outside_session(
         action_label="loop init 写入配置", cwd=cwd, env=env, error_cls=ValidationError
     )
 

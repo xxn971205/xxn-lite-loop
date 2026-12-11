@@ -13,17 +13,12 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from .engine import FoldedIssue
-from .paths import (
-    _is_valid_abs_session_root_syntax,
-    canonicalize_posix_path,
-    classify_loop_workdir,
-    is_path_within_session_root,
-)
-from .paths import active_loop_home
+from .paths import active_loop_home, canonicalize_posix_path
 from .retro_domains import (
     domain_spellings, iter_internal_host_spans, normalize_host, private_host, replace_internal_hosts, scan_source_hosts,
 )
 from .schema import ValidationError, parse_yaml_document
+from .session_context import resolve_retro_redact_session
 
 ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset(
     {"v", "terms", "regex", "domains", "people", "replacements"}
@@ -829,41 +824,7 @@ def _resolve_caller_role_and_root(
     *, cwd: str | None = None, env: Mapping[str, str] | None = None
 ) -> tuple[str, Path | None]:
     """Resolve caller role (`复盘`, `搭档`, `outside_loop_home`, or other) with double-layer session root check."""
-    with _patched_env(env):
-        try:
-            active_loop_home()
-        except ValueError as exc:
-            raise ValidationError(str(exc)) from exc
-
-        env_map = os.environ
-        eff_cwd = os.getcwd() if cwd is None else cwd
-
-        if "XXN_LOOP_SESSION_ROOT" in env_map:
-            if env_map.get("XXN_LOOP_HOME") == "":
-                raise ValidationError("已设置 XXN_LOOP_SESSION_ROOT 时，XXN_LOOP_HOME 不得为空字符串")
-            raw_sr = env_map["XXN_LOOP_SESSION_ROOT"]
-            if not _is_valid_abs_session_root_syntax(raw_sr):
-                raise ValidationError(f"XXN_LOOP_SESSION_ROOT 语法非法：{raw_sr!r}")
-            sr_cls = classify_loop_workdir(raw_sr)
-            if sr_cls.state != "outside_loop_home":
-                if sr_cls.state != "valid_role" or sr_cls.context is None:
-                    raise ValidationError("XXN_LOOP_SESSION_ROOT 位于 Loop 根目录内但非合法角色目录，拒绝操作")
-                role = sr_cls.context.role
-                cwd_cls = classify_loop_workdir(eff_cwd)
-                if cwd_cls.state != "outside_loop_home":
-                    if cwd_cls.state != "valid_role" or cwd_cls.context is None or cwd_cls.context.role != role:
-                        raise ValidationError(f"当前工作目录与会话启动根角色（{role}）不一致，拒绝操作")
-                    ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
-                    if not ok_sub:
-                        raise ValidationError(err_msg)
-                return role, Path(os.path.realpath(raw_sr))
-
-        cwd_cls = classify_loop_workdir(eff_cwd)
-        if cwd_cls.state == "outside_loop_home":
-            return "outside_loop_home", None
-        if cwd_cls.state == "valid_role" and cwd_cls.context is not None:
-            return cwd_cls.context.role, Path(os.path.realpath(eff_cwd))
-        raise ValidationError("当前目录位于 Loop 根目录内但非合法角色目录，拒绝操作")
+    return resolve_retro_redact_session(cwd=cwd, env=env, error_cls=ValidationError)
 
 
 def _has_git_or_hidden_component(rel_parts: Sequence[str], *, check_all_hidden: bool = False) -> bool:

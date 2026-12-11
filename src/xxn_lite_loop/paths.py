@@ -10,6 +10,8 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .claim_marker import format_worktree_refusal_message, inspect_linked_worktree
+
 if sys.platform == "darwin":
     import fcntl
     _DARWIN_F_GETPATH = getattr(fcntl, "F_GETPATH", 50)
@@ -864,7 +866,18 @@ def require_partner_or_outside_permission(
                     ok_sub, _, _, err_msg = is_path_within_session_root(eff_cwd, raw_sr, cwd_ctx=cwd_cls.context)
                     if not ok_sub:
                         raise error_cls(err_msg)
+                else:
+                    cwd_wt = inspect_linked_worktree(eff_cwd)
+                    if cwd_wt.state != "not_linked_worktree":
+                        raise error_cls(
+                            format_worktree_refusal_message(cwd_wt, action_label=action_label, fallback_path=eff_cwd)
+                        )
                 return "搭档"
+            sr_wt = inspect_linked_worktree(raw_sr)
+            if sr_wt.state != "not_linked_worktree":
+                raise error_cls(
+                    format_worktree_refusal_message(sr_wt, action_label=action_label, fallback_path=raw_sr)
+                )
         else:
             try:
                 active_loop_home()
@@ -873,6 +886,11 @@ def require_partner_or_outside_permission(
 
         cwd_cls = classify_loop_workdir(eff_cwd)
         if cwd_cls.state == "outside_loop_home":
+            cwd_wt = inspect_linked_worktree(eff_cwd)
+            if cwd_wt.state != "not_linked_worktree":
+                raise error_cls(
+                    format_worktree_refusal_message(cwd_wt, action_label=action_label, fallback_path=eff_cwd)
+                )
             return "outside_loop_home"
         if cwd_cls.state == "valid_role" and cwd_cls.context is not None and cwd_cls.context.role == "搭档":
             return "搭档"

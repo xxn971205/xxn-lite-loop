@@ -17,14 +17,13 @@ from dataclasses import dataclass
 from typing import Any, Literal, TextIO
 
 from .paths import (
-    WorkdirClassification,
     _is_valid_abs_session_root_syntax,
     active_loop_home,
     canonicalize_posix_path,
-    classify_loop_workdir,
     is_windows_style_path,
     normalize_windows_abs_path,
 )
+from .session_context import SessionContext, classify_path_context
 
 __all__ = [
     "DECISION_JSON_FALLBACK_REASON",
@@ -122,7 +121,15 @@ class GuardScope:
     unit_id: str | None = None
     attempt: int | None = None
     issue_ref: str | None = None
-    state: Literal["outside_loop_home", "in_loop_home_invalid_role", "valid_role"] = "outside_loop_home"
+    state: Literal[
+        "outside_loop_home",
+        "in_loop_home_invalid_role",
+        "valid_role",
+        "claimed_worktree",
+        "corrupt_claim_marker",
+    ] = "outside_loop_home"
+    claim_id: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -468,22 +475,52 @@ def _normalize_explicit_session_root(raw: Any, label: str) -> tuple[str, str]:
     return norm, norm
 
 
-def _ctx_identity(cls: WorkdirClassification) -> tuple[Any, ...] | None:
-    if cls.state != "valid_role" or cls.context is None:
-        return None
-    ctx = cls.context
-    ci = ctx.is_windows
-    norm = (lambda v: None if v is None else (v.lower() if ci else v))
-    return (ctx.role, norm(ctx.issue_ref), norm(ctx.unit_id), ctx.attempt, norm(ctx.part_repo))
+def _is_guard_outside(ctx: SessionContext) -> bool:
+    return ctx.kind in {"unclaimed_outside", "unclaimed_linked_worktree"}
 
 
-def _scope_from_classification(
-    cls: WorkdirClassification, *, effective_root: str, source: Literal["arg", "env", "stdin", "cwd_fallback"]
+def _is_guard_valid_role(ctx: SessionContext) -> bool:
+    return ctx.kind in {"legacy_role", "legacy_unit", "claimed_worktree"}
+
+
+def _ctx_identity(ctx: SessionContext) -> tuple[Any, ...] | None:
+    if ctx.kind in {"legacy_role", "legacy_unit"}:
+        ci = ctx.is_windows
+        norm = (lambda v: None if v is None else (v.lower() if ci else v))
+        return ("legacy", ctx.role, norm(ctx.issue_ref), norm(ctx.unit_id), ctx.attempt, norm(ctx.part_repo))
+    if ctx.kind == "claimed_worktree":
+        return ("claimed", ctx.claim_id, ctx.role, ctx.issue_ref, ctx.unit_id, ctx.attempt, ctx.part_repo)
+    return None
+
+
+def _scope_from_context(
+    ctx: SessionContext, *, effective_root: str, source: Literal["arg", "env", "stdin", "cwd_fallback"]
 ) -> GuardScope:
-    if cls.state == "outside_loop_home":
+    if _is_guard_outside(ctx):
         return GuardScope(effective_root, source, True, state="outside_loop_home")
-    if cls.state == "valid_role" and cls.context is not None:
-        ctx = cls.context
+    if ctx.kind == "claimed_worktree":
+        return GuardScope(
+            effective_root,
+            source,
+            False,
+            ctx.role,
+            ctx.unit_id,
+            ctx.attempt,
+            ctx.issue_ref,
+            state="claimed_worktree",
+            claim_id=ctx.claim_id,
+        )
+    if ctx.kind == "corrupt_claim_marker":
+        return GuardScope(
+            effective_root,
+            source,
+            False,
+            None,
+            None,
+            state="corrupt_claim_marker",
+            error=ctx.error,
+        )
+    if ctx.kind in {"legacy_role", "legacy_unit"}:
         return GuardScope(effective_root, source, False, ctx.role, ctx.unit_id, ctx.attempt, ctx.issue_ref, "valid_role")
     return GuardScope(effective_root, source, False, None, None, state="in_loop_home_invalid_role")
 
@@ -500,7 +537,7 @@ def resolve_guard_scope(
     require_session_root: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> GuardScope:
-    """Resolve effective session root & Loop role scope per C8 priority."""
+    """Resolve effective session root & Loop role scope per C8 priority (with claimed worktree support)."""
     active_loop_home()
     env_map = os.environ if env is None else env
 
@@ -527,47 +564,66 @@ def resolve_guard_scope(
 
     if explicit:
         source, effective_root, _ = explicit[0]
-        sr_cls = classify_loop_workdir(effective_root)
-        sr_id = _ctx_identity(sr_cls)
+        sr_ctx = classify_path_context(effective_root)
+        if sr_ctx.kind == "corrupt_claim_marker":
+            return _scope_from_context(sr_ctx, effective_root=effective_root, source=source)
+        sr_id = _ctx_identity(sr_ctx)
         for label, d_path in (("stdin.cwd", canon_top), ("args.Cwd", canon_args)):
             if d_path is None:
                 continue
-            d_cls = classify_loop_workdir(d_path)
-            if d_cls.state == "outside_loop_home":
+            d_ctx = classify_path_context(d_path)
+            if d_ctx.kind == "corrupt_claim_marker":
+                return _scope_from_context(d_ctx, effective_root=d_path, source=source)
+            if _is_guard_outside(d_ctx):
                 continue
-            if sr_cls.state == "outside_loop_home":
-                raise ValueError(f"显式会话根在 Loop 外，但 {label} 落入 Loop 目录内，拒绝执行")
-            if sr_cls.state == "valid_role" and (d_cls.state != "valid_role" or _ctx_identity(d_cls) != sr_id):
+            if _is_guard_outside(sr_ctx):
+                raise ValueError(f"显式会话根在 Loop 外，但 {label} 落入受管目录内，拒绝执行")
+            if _is_guard_valid_role(sr_ctx) and (not _is_guard_valid_role(d_ctx) or _ctx_identity(d_ctx) != sr_id):
                 raise ValueError(f"{label} 指向与显式会话根冲突的 Loop 角色或单元目录，拒绝执行")
-        return _scope_from_classification(sr_cls, effective_root=effective_root, source=source)
+        return _scope_from_context(sr_ctx, effective_root=effective_root, source=source)
 
     if require_session_root:
         raise ValueError("启用了 --require-session-root 但未提供显式会话启动根目录（--session-root / XXN_LOOP_SESSION_ROOT / stdin.session_root）")
 
     if canon_top is not None or canon_args is not None:
-        top_cls = classify_loop_workdir(canon_top) if canon_top is not None else None
-        args_cls = classify_loop_workdir(canon_args) if canon_args is not None else None
-        if top_cls is not None and top_cls.state != "outside_loop_home":
+        top_ctx = classify_path_context(canon_top) if canon_top is not None else None
+        args_ctx = classify_path_context(canon_args) if canon_args is not None else None
+        if top_ctx is not None and top_ctx.kind == "corrupt_claim_marker":
             assert canon_top is not None
-            if top_cls.state == "valid_role" and args_cls is not None and args_cls.state != "outside_loop_home":
-                if args_cls.state != "valid_role" or _ctx_identity(args_cls) != _ctx_identity(top_cls):
-                    return GuardScope(canon_top, "cwd_fallback", False, None, None, state="in_loop_home_invalid_role")
-            return _scope_from_classification(top_cls, effective_root=canon_top, source="cwd_fallback")
-        if args_cls is not None and args_cls.state != "outside_loop_home":
+            return _scope_from_context(top_ctx, effective_root=canon_top, source="cwd_fallback")
+        if args_ctx is not None and args_ctx.kind == "corrupt_claim_marker":
             assert canon_args is not None
-            return _scope_from_classification(args_cls, effective_root=canon_args, source="cwd_fallback")
+            return _scope_from_context(args_ctx, effective_root=canon_args, source="cwd_fallback")
+        if top_ctx is not None and not _is_guard_outside(top_ctx):
+            assert canon_top is not None
+            if _is_guard_valid_role(top_ctx) and args_ctx is not None and not _is_guard_outside(args_ctx):
+                if not _is_guard_valid_role(args_ctx) or _ctx_identity(args_ctx) != _ctx_identity(top_ctx):
+                    return GuardScope(canon_top, "cwd_fallback", False, None, None, state="in_loop_home_invalid_role")
+            return _scope_from_context(top_ctx, effective_root=canon_top, source="cwd_fallback")
+        if args_ctx is not None and not _is_guard_outside(args_ctx):
+            assert canon_args is not None
+            return _scope_from_context(args_ctx, effective_root=canon_args, source="cwd_fallback")
         eff = canon_args if canon_args is not None else (canon_top if canon_top is not None else os.getcwd())
         return GuardScope(eff, "cwd_fallback", True, state="outside_loop_home")
 
     fallback_cwd = cwd if cwd is not None else os.getcwd()
-    cwd_cls = classify_loop_workdir(fallback_cwd)
-    if cwd_cls.state != "outside_loop_home":
-        return _scope_from_classification(cwd_cls, effective_root=fallback_cwd, source="cwd_fallback")
+    cwd_ctx = classify_path_context(fallback_cwd)
+    if not _is_guard_outside(cwd_ctx):
+        return _scope_from_context(cwd_ctx, effective_root=fallback_cwd, source="cwd_fallback")
 
+    first_corrupt: tuple[str, SessionContext] | None = None
+    first_managed: str | None = None
     for idx, wp in enumerate(workspace_paths or ()):
         canon_wp = canonicalize_hook_dir(wp, label=f"workspacePaths[{idx}]")
-        if classify_loop_workdir(canon_wp).state != "outside_loop_home":
-            return GuardScope(canon_wp, "cwd_fallback", False, None, None, state="in_loop_home_invalid_role")
+        wp_ctx = classify_path_context(canon_wp)
+        if wp_ctx.kind == "corrupt_claim_marker" and first_corrupt is None:
+            first_corrupt = (canon_wp, wp_ctx)
+        elif not _is_guard_outside(wp_ctx) and first_managed is None:
+            first_managed = canon_wp
+    if first_corrupt is not None:
+        return _scope_from_context(first_corrupt[1], effective_root=first_corrupt[0], source="cwd_fallback")
+    if first_managed is not None:
+        return GuardScope(first_managed, "cwd_fallback", False, None, None, state="in_loop_home_invalid_role")
 
     return GuardScope(fallback_cwd, "cwd_fallback", True, state="outside_loop_home")
 

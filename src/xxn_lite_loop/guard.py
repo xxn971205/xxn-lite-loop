@@ -818,6 +818,19 @@ def cmd_guard(args: argparse.Namespace) -> int:
                     GuardDecision(True, "非命令工具调用放行", outside_loop_home=scope.outside_loop_home, session_root_source=scope.session_root_source, non_command_tool=True),
                 )
 
+            if scope.state == "corrupt_claim_marker":
+                decision = GuardDecision(
+                    allowed=False,
+                    reason=f"检测到损坏的认领标记，fail-closed 拦截：{scope.error or 'xxn-loop.json 无效'}",
+                    hint="请排查或清理该 worktree 的 <gitdir>/xxn-loop.json 后重试",
+                    role=None,
+                    unit_id=None,
+                    shell=eff_shell,
+                    outside_loop_home=False,
+                    session_root_source=scope.session_root_source,
+                )
+                return emit_guard_block(eff_protocol, decision)
+
             if scope.outside_loop_home:
                 return emit_guard_allow(
                     eff_protocol,

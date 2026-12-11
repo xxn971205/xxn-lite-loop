@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -442,7 +442,7 @@ raise SystemExit(main(sys.argv[3:]))
                         with file_lock(lock_path):
                             self._wait_for_marker(ready, stale)
                             self.assertTrue(ready.exists(), "stale CLI exited before attempting to save")
-                            with patch.dict(os.environ, self.env), redirect_stdout(io.StringIO()):
+                            with chdir(self.root), patch.dict(os.environ, self.env), redirect_stdout(io.StringIO()):
                                 if not expected:
                                     self.assertEqual(loop_mod.main([*self.options, *page1]), 0)
                                 self.assertEqual(loop_mod.main([*self.options, *page2]), 0)
