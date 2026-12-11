@@ -596,6 +596,80 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
         self.assertEqual(rc_ok, 0, f"registered_main_checkout retro redact --out must succeed: {err_ok}")
         self.assertTrue(out_md.exists())
 
+    def test_retro_redact_out_loop_home_default_config_blocks_external_session_root(self) -> None:
+        """PR-1.1c FF3 regression (Ruling #7635905324): `$XXN_LOOP_HOME/.loop-config.json` without `--config`/`LOOP_CONFIG`."""
+        import argparse
+        from xxn_lite_loop.commands_retro import _load_optional_explicit_config
+
+        main_a = _init_main_checkout(self.root / "redact-home-cfg-main", origin_url="https://github.com/team/api.git")
+        ext_outside = self.root / "redact-home-cfg-ext"
+        ext_outside.mkdir(exist_ok=True)
+        handoff_dir = self.home / "handoff"
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        (self.home / ".loop-config.json").write_text(
+            json.dumps({"owner": OWNER, "repos": [self.repo_a]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        draft_md = self.root / "draft-home-cfg.md"
+        draft_md.write_text("# 复盘草案\n仅依赖 Loop 根目录默认配置。\n", encoding="utf-8")
+        out_md = handoff_dir / "home-cfg-out.md"
+
+        base_env = {
+            **os.environ,
+            "XXN_LOOP_HOME": str(self.home),
+            "LOOP_STORE": str(self.store_path),
+        }
+        base_env.pop("LOOP_CONFIG", None)
+        base_env.pop("XXN_LOOP_SESSION_ROOT", None)
+        base_env.pop("XXN_LOOP_DRILL_SCOPE", None)
+
+        # Positive control: `_load_optional_explicit_config` reads `$XXN_LOOP_HOME/.loop-config.json` with `_repos_source == 'explicit'`
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            loaded_cfg = _load_optional_explicit_config(argparse.Namespace(_config_explicit=False))
+        self.assertIsInstance(loaded_cfg, dict)
+        assert loaded_cfg is not None
+        self.assertEqual(loaded_cfg.get("repos"), [self.repo_a])
+        self.assertEqual(loaded_cfg.get("_repos_source"), "explicit")
+
+        # Negative CLI case: no `--config`, no `LOOP_CONFIG`, no `--issue`; external session root cd into registered main checkout -> rc=1, 0 writes
+        argv = [
+            "--forge",
+            "fake",
+            "--store",
+            str(self.store_path),
+            "retro",
+            "redact",
+            "--file",
+            str(draft_md),
+            "--out",
+            str(out_md),
+            "--json",
+        ]
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(str(main_a))
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {**base_env, "XXN_LOOP_SESSION_ROOT": str(ext_outside)}, clear=True):
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc_blocked = loop.main(argv)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(rc_blocked, 1, f"expected rc=1 for external session root via $XXN_LOOP_HOME/.loop-config.json, stderr={err_buf.getvalue()!r}")
+        self.assertFalse(out_md.exists())
+
+        # Positive CLI control: same `$XXN_LOOP_HOME/.loop-config.json` without external session root -> rc=0, file created
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(str(main_a))
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc_ok = loop.main(argv)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(rc_ok, 0, f"expected rc=0 in registered main checkout without external session root, stderr={err_buf.getvalue()!r}")
+        self.assertTrue(out_md.exists())
+
     def test_gitlab_multi_subgroup_and_port_offline_registered_vs_unregistered(self) -> None:
         """Ruling #7623626194: Offline GitLab multi-subgroup/port matching (HTTPS & SSH ports) & external refusal."""
         gl_slug = "corp/sub/group/api"

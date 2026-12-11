@@ -303,8 +303,8 @@ def _load_optional_explicit_config(args: argparse.Namespace) -> dict[str, Any] |
             cand = Path(str(raw_cfg))
     else:
         try:
-            home_cfg = active_loop_home() / ".loop-config.json"
-        except Exception:
+            home_cfg = Path(active_loop_home()) / ".loop-config.json"
+        except ValueError:
             home_cfg = None
         if home_cfg is not None and home_cfg.is_file():
             cand = home_cfg
