@@ -1,12 +1,13 @@
 #!/bin/sh
 # 5.10 Thin POSIX shell guard hook for xxn-lite-loop.
-# Normal path delegates directly to `loop guard` with outer process-tree timeout
-# and buffered stdout/stderr. Fallback path (missing/crashed/timed-out `loop`)
-# allows outside-Loop workspaces by `pwd -P` prefix and fails closed inside Loop
-# home or when an explicit session root is present.
+# Fast-path checks pwd, bounded stdin (<=64KB), and literal cwd/Cwd dirs before
+# spawning `loop guard` (zero Python for clean outside-Loop workspaces).
+# Fallback path (missing/crashed/timed-out `loop`) fails closed inside Loop home,
+# claimed worktrees (`<gitdir>/xxn-loop.json`), or explicit session roots.
 
 CR=$(printf '\r')
-TAB=$(printf '\t')
+TAB='	'
+BOM=""
 LF='
 '
 
@@ -15,17 +16,14 @@ DECISION_JSON_DENY='{"decision":"deny","reason":"LOOP GUARD FAIL-CLOSED: guard e
 CLI_ALLOW='{"allowed":true,"outside_loop_home":true,"reason":"loop unavailable outside loop home"}'
 CLI_DENY='{"allowed":false,"reason":"LOOP GUARD FAIL-CLOSED: guard execution failed; check stderr"}'
 
-REQ_PROTO="auto"
-HOOK_TIMEOUT_SECONDS="8"
-TIMEOUT_INVALID=0
-HAS_JSON=0
-HAS_STDIN_JSON=0
-HAS_SHELL=0
-HAS_SESSION_ROOT=0
-HAS_REQUIRE_SR=0
-HAS_PRINT_PATHS=0
-HAS_CMD_ARGS=0
-NEED_DDASH=0
+REQ_PROTO="auto"; HOOK_TIMEOUT_SECONDS="8"; TIMEOUT_INVALID=0
+HAS_JSON=0; HAS_STDIN_JSON=0; HAS_SHELL=0; HAS_SESSION_ROOT=0
+HAS_REQUIRE_SR=0; HAS_PRINT_PATHS=0; HAS_CMD_ARGS=0; NEED_DDASH=0
+
+_LOOP_HOME_INIT=0; _LOOP_HOME_REAL=""; _LOOP_HOME_ERR=""; _DIR_FAIL_REASON=""
+_PWD_CHECKED=0; _PWD_MANAGED=0; _PWD_REAL=""; _PAYLOAD_MANAGED=0
+_STDIN_READ=0; _STDIN_OVER=0; _STDIN_NUL=0; _STDIN_TO=0; _RAW_IN=""
+_tmp_dir=""; _child_pid=""; _wd_pid=""
 
 is_valid_protocol() {
     case "$1" in
@@ -44,6 +42,17 @@ is_valid_timeout_seconds() {
     esac
 }
 
+sys_bin() {
+    _sb=""
+    if [ -x "/bin/$1" ]; then _sb="/bin/$1"
+    elif [ -x "/usr/bin/$1" ]; then _sb="/usr/bin/$1"
+    else _sb=$(command -v "$1" 2>/dev/null || true); fi
+}
+
+sys_bin cat; _CAT_BIN=$_sb; sys_bin rm; _RM_BIN=$_sb; sys_bin mktemp; _MKTEMP_BIN=$_sb
+sys_bin sleep; _SLEEP_BIN=$_sb; sys_bin dd; _DD_BIN=$_sb; sys_bin pgrep; _PGREP_BIN=$_sb
+sys_bin ps; _PS_BIN=$_sb; sys_bin tr; _TR_BIN=$_sb; sys_bin wc; _WC_BIN=$_sb
+
 emit_allow() {
     case "$1" in
         decision-json) printf '%s\n' "$DECISION_JSON_ALLOW" ;;
@@ -54,45 +63,20 @@ emit_allow() {
 }
 
 emit_fail_closed() {
-    _fc_proto=$1
-    _fc_msg=$2
-    printf 'LOOP GUARD FAIL-CLOSED: %s\n' "$_fc_msg" >&2
-    case "$_fc_proto" in
-        decision-json)
-            printf '%s\n' "$DECISION_JSON_DENY"
-            exit 0
-            ;;
-        cli)
-            printf '%s\n' "$CLI_DENY"
-            exit 2
-            ;;
-        *)
-            exit 2
-            ;;
+    printf 'LOOP GUARD FAIL-CLOSED: %s\n' "$2" >&2
+    case "$1" in
+        decision-json) printf '%s\n' "$DECISION_JSON_DENY"; exit 0 ;;
+        cli) printf '%s\n' "$CLI_DENY"; exit 2 ;;
+        *) exit 2 ;;
     esac
 }
 
 # 1. Inspect leading guard options (preserving original "$@" untouched).
-_proto_err=""
-_skip_next=0
-_after_ddash=0
-_opt_count=0
+_proto_err=""; _skip_next=0; _after_ddash=0; _opt_count=0
 for _arg in "$@"; do
-    if [ "$_after_ddash" -eq 1 ]; then
-        HAS_CMD_ARGS=1
-        break
-    fi
-    if [ "$_skip_next" -eq 1 ]; then
-        _skip_next=0
-        _opt_count=$((_opt_count + 1))
-        continue
-    fi
-    if [ "$_skip_next" -eq 2 ]; then
-        REQ_PROTO=$_arg
-        _skip_next=0
-        _opt_count=$((_opt_count + 1))
-        continue
-    fi
+    if [ "$_after_ddash" -eq 1 ]; then HAS_CMD_ARGS=1; break; fi
+    if [ "$_skip_next" -eq 1 ]; then _skip_next=0; _opt_count=$((_opt_count + 1)); continue; fi
+    if [ "$_skip_next" -eq 2 ]; then REQ_PROTO=$_arg; _skip_next=0; _opt_count=$((_opt_count + 1)); continue; fi
     case "$_arg" in
         --) _after_ddash=1 ;;
         --protocol) _skip_next=2; _opt_count=$((_opt_count + 1)) ;;
@@ -107,152 +91,25 @@ for _arg in "$@"; do
         --json) HAS_JSON=1; _opt_count=$((_opt_count + 1)) ;;
         --stdin-json) HAS_STDIN_JSON=1; _opt_count=$((_opt_count + 1)) ;;
         --print-hook-paths) HAS_PRINT_PATHS=1; _opt_count=$((_opt_count + 1)) ;;
-        *)
-            HAS_CMD_ARGS=1
-            NEED_DDASH=1
-            break
-            ;;
+        *) HAS_CMD_ARGS=1; NEED_DDASH=1; break ;;
     esac
 done
-if [ "$_skip_next" -eq 2 ]; then
-    _proto_err="missing value for --protocol"
-fi
-if [ "$REQ_PROTO" = "auto" ] && [ "${XXN_LOOP_GUARD_PROTOCOL+x}" = "x" ]; then
-    REQ_PROTO=$XXN_LOOP_GUARD_PROTOCOL
-fi
+[ "$_skip_next" -eq 2 ] && _proto_err="missing value for --protocol"
+[ "$REQ_PROTO" = "auto" ] && [ "${XXN_LOOP_GUARD_PROTOCOL+x}" = "x" ] && REQ_PROTO=$XXN_LOOP_GUARD_PROTOCOL
 if [ -n "$_proto_err" ] || ! is_valid_protocol "$REQ_PROTO"; then
     emit_fail_closed "exit-code" "${_proto_err:-invalid guard protocol: $REQ_PROTO}"
 fi
-
 if [ "${XXN_LOOP_GUARD_TIMEOUT_SECONDS+x}" = "x" ]; then
-    if is_valid_timeout_seconds "$XXN_LOOP_GUARD_TIMEOUT_SECONDS"; then
-        HOOK_TIMEOUT_SECONDS=$XXN_LOOP_GUARD_TIMEOUT_SECONDS
-    else
-        TIMEOUT_INVALID=1
-    fi
+    if is_valid_timeout_seconds "$XXN_LOOP_GUARD_TIMEOUT_SECONDS"; then HOOK_TIMEOUT_SECONDS=$XXN_LOOP_GUARD_TIMEOUT_SECONDS
+    else TIMEOUT_INVALID=1; fi
 fi
 
-USE_STDIN=0
-USE_ENV_CMD=0
+USE_STDIN=0; USE_ENV_CMD=0
 if [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_CMD_ARGS" -eq 0 ] && [ "$_after_ddash" -eq 0 ]; then
-    if [ "$HAS_STDIN_JSON" -eq 1 ]; then
-        USE_STDIN=1
-    elif [ -n "${XXN_LOOP_GUARD_COMMAND:-}" ]; then
-        USE_ENV_CMD=1
-    else
-        USE_STDIN=1
-    fi
+    if [ "$HAS_STDIN_JSON" -eq 1 ]; then USE_STDIN=1
+    elif [ -n "${XXN_LOOP_GUARD_COMMAND:-}" ]; then USE_ENV_CMD=1
+    else USE_STDIN=1; fi
 fi
-
-resolve_fallback_proto() {
-    _rfp_no_stdin=${1:-0}
-    if [ "$REQ_PROTO" != "auto" ]; then
-        printf '%s' "$REQ_PROTO"
-        return 0
-    fi
-    if [ "$HAS_JSON" -eq 1 ] || [ "$USE_STDIN" -eq 0 ]; then
-        printf '%s' "cli"
-        return 0
-    fi
-    if [ "$_rfp_no_stdin" -eq 1 ]; then
-        printf '%s' "exit-code"
-        return 0
-    fi
-    _raw_in=""
-    if [ ! -t 0 ]; then
-        _raw_in=$(cat 2>/dev/null || true)
-    fi
-    case "$_raw_in" in
-        *'"toolCall"'*|*'"hookEventName"'*|*'"conversationId"'*|*'"workspacePaths"'*|*'"CommandLine"'*)
-            printf '%s' "decision-json"
-            ;;
-        *)
-            printf '%s' "exit-code"
-            ;;
-    esac
-}
-
-fallback_decide() {
-    _fb_reason=$1
-    _fb_no_stdin=${2:-0}
-    _fb_proto=$(resolve_fallback_proto "$_fb_no_stdin")
-    if [ "$HAS_SESSION_ROOT" -eq 1 ] || [ "$HAS_REQUIRE_SR" -eq 1 ] || [ "${XXN_LOOP_SESSION_ROOT+x}" = "x" ]; then
-        emit_fail_closed "$_fb_proto" "$_fb_reason (explicit session root)"
-    fi
-    _raw_home=${XXN_LOOP_HOME:-}
-    if [ -z "$_raw_home" ]; then
-        if [ -z "${HOME:-}" ]; then
-            emit_fail_closed "$_fb_proto" "$_fb_reason (HOME unset)"
-        fi
-        _raw_home="${HOME%/}/.xxn-loop"
-    fi
-    case "$_raw_home" in
-        "~") _raw_home=${HOME:-} ;;
-        "~/"*) _raw_home="${HOME%/}/${_raw_home#"~/"}" ;;
-    esac
-    if [ -z "$_raw_home" ]; then
-        emit_fail_closed "$_fb_proto" "$_fb_reason (empty loop home)"
-    fi
-    if [ -L "$_raw_home" ] && [ ! -d "$_raw_home" ]; then
-        emit_fail_closed "$_fb_proto" "$_fb_reason (dangling XXN_LOOP_HOME)"
-    fi
-    if [ ! -e "$_raw_home" ]; then
-        emit_allow "$_fb_proto"
-    fi
-    _real_home=$(cd -P "$_raw_home" 2>/dev/null && pwd -P) || emit_fail_closed "$_fb_proto" "$_fb_reason (cannot resolve XXN_LOOP_HOME)"
-    _real_pwd=$(pwd -P 2>/dev/null) || emit_fail_closed "$_fb_proto" "$_fb_reason (cannot resolve pwd)"
-    [ "$_real_home" != "/" ] && _real_home=${_real_home%/}
-    [ "$_real_pwd" != "/" ] && _real_pwd=${_real_pwd%/}
-    case "$_real_pwd" in
-        "$_real_home"|"$_real_home"/*)
-            emit_fail_closed "$_fb_proto" "$_fb_reason (inside Loop home)"
-            ;;
-        *)
-            emit_allow "$_fb_proto"
-            ;;
-    esac
-}
-
-if [ "$TIMEOUT_INVALID" -eq 1 ]; then
-    fallback_decide "invalid XXN_LOOP_GUARD_TIMEOUT_SECONDS" 0
-fi
-
-# 2. Locate `loop` executable (XXN_LOOP_BIN > PATH > sibling repo .venv).
-LOOP_BIN=""
-if [ "${XXN_LOOP_BIN+x}" = "x" ]; then
-    if [ -n "$XXN_LOOP_BIN" ] && [ -x "$XXN_LOOP_BIN" ] && [ ! -d "$XXN_LOOP_BIN" ]; then
-        LOOP_BIN=$XXN_LOOP_BIN
-    else
-        fallback_decide "XXN_LOOP_BIN is not executable" 0
-    fi
-else
-    LOOP_BIN=$(command -v loop 2>/dev/null || true)
-    if [ -z "$LOOP_BIN" ] || [ ! -x "$LOOP_BIN" ] || [ -d "$LOOP_BIN" ]; then
-        _script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
-        _venv_bin="${_script_dir}/../../../.venv/bin/loop"
-        if [ -n "$_script_dir" ] && [ -x "$_venv_bin" ] && [ ! -d "$_venv_bin" ]; then
-            LOOP_BIN=$_venv_bin
-        else
-            fallback_decide "loop CLI not found" 0
-        fi
-    fi
-fi
-
-# 3. System utilities & process-tree helpers (only resolved when running `loop`).
-find_sys_bin() {
-    if [ -x "/bin/$1" ]; then printf '%s' "/bin/$1"; return 0; fi
-    if [ -x "/usr/bin/$1" ]; then printf '%s' "/usr/bin/$1"; return 0; fi
-    command -v "$1" 2>/dev/null || true
-}
-
-_CAT_BIN=$(find_sys_bin cat)
-_RM_BIN=$(find_sys_bin rm)
-_MKTEMP_BIN=$(find_sys_bin mktemp)
-_SLEEP_BIN=$(find_sys_bin sleep)
-_PGREP_BIN=$(find_sys_bin pgrep)
-_PS_BIN=$(find_sys_bin ps)
-_TR_BIN=$(find_sys_bin tr)
-_WC_BIN=$(find_sys_bin wc)
 
 collect_tree_pids() {
     _kt_root=$1
@@ -324,6 +181,243 @@ kill_tree() {
     kill_pid_list "$TREE_PIDS" "$2"
 }
 
+_cleanup_run_tmp() {
+    if [ -n "$_wd_pid" ]; then
+        kill_tree "$_wd_pid" TERM
+        wait "$_wd_pid" 2>/dev/null || true
+    fi
+    if [ -n "$_child_pid" ]; then
+        collect_tree_pids "$_child_pid"
+        kill_pid_list "$TREE_PIDS" TERM
+        kill_pid_list "$TREE_PIDS" KILL
+    fi
+    [ -n "$_tmp_dir" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -rf "$_tmp_dir" 2>/dev/null || true
+    _wd_pid=""; _child_pid=""; _tmp_dir=""
+}
+trap '_cleanup_run_tmp' EXIT
+trap '_cleanup_run_tmp; trap - HUP; kill -HUP $$' HUP
+trap '_cleanup_run_tmp; trap - INT; kill -INT $$' INT
+trap '_cleanup_run_tmp; trap - TERM; kill -TERM $$' TERM
+
+ensure_tmp_dir() {
+    [ -n "$_tmp_dir" ] && return 0
+    [ -n "$_MKTEMP_BIN" ] || return 1
+    _tmp_dir=$("$_MKTEMP_BIN" -d "${TMPDIR:-/tmp}/xxn-lg.XXXXXX" 2>/dev/null || true)
+    [ -n "$_tmp_dir" ]
+}
+
+init_loop_home() {
+    [ "$_LOOP_HOME_INIT" -eq 1 ] && { [ -z "$_LOOP_HOME_ERR" ]; return $?; }
+    _LOOP_HOME_INIT=1
+    _raw_home=${XXN_LOOP_HOME:-}
+    if [ -z "$_raw_home" ]; then
+        [ -n "${HOME:-}" ] || { _LOOP_HOME_ERR="HOME unset"; return 1; }
+        _raw_home="${HOME%/}/.xxn-loop"
+    fi
+    case "$_raw_home" in
+        "~") _raw_home=${HOME:-} ;;
+        "~/"*) _raw_home="${HOME%/}/${_raw_home#"~/"}" ;;
+    esac
+    [ -n "$_raw_home" ] || { _LOOP_HOME_ERR="empty loop home"; return 1; }
+    if [ -L "$_raw_home" ] && [ ! -d "$_raw_home" ]; then _LOOP_HOME_ERR="dangling XXN_LOOP_HOME"; return 1; fi
+    if [ -e "$_raw_home" ]; then
+        _LOOP_HOME_REAL=$(CDPATH='' cd -P -- "$_raw_home" 2>/dev/null && pwd -P) || { _LOOP_HOME_ERR="cannot resolve XXN_LOOP_HOME"; return 1; }
+        [ "$_LOOP_HOME_REAL" != "/" ] && _LOOP_HOME_REAL=${_LOOP_HOME_REAL%/}
+    fi
+    return 0
+}
+
+check_dir_clean() {
+    _DIR_FAIL_REASON=""
+    [ -n "$_PWD_REAL" ] && [ "$1" = "$_PWD_REAL" ] && return 0
+    init_loop_home || { _DIR_FAIL_REASON=$_LOOP_HOME_ERR; return 1; }
+    if [ "$1" = "." ]; then _d=$(pwd -P 2>/dev/null) || { _DIR_FAIL_REASON="cannot resolve pwd"; return 1; }
+    else _d=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || { _DIR_FAIL_REASON="cannot resolve dir"; return 1; }; fi
+    [ "$_d" != "/" ] && _d=${_d%/}
+    _d_orig=$_d
+    if [ -n "$_LOOP_HOME_REAL" ]; then
+        case "$_d" in "$_LOOP_HOME_REAL"|"${_LOOP_HOME_REAL%/}"/*) _DIR_FAIL_REASON="inside Loop home"; return 1 ;; esac
+    fi
+    while :; do
+        _dg="${_d%/}/.git"
+        if [ ! -d "$_dg" ] && { [ -e "$_dg" ] || [ -L "$_dg" ]; }; then
+            [ -f "$_dg" ] && [ -r "$_dg" ] || { _DIR_FAIL_REASON="unreadable .git file"; return 1; }
+            _gl=""
+            IFS= read -r _gl < "$_dg" 2>/dev/null || [ -n "$_gl" ] || { _DIR_FAIL_REASON="empty .git file"; return 1; }
+            [ -n "$BOM" ] || BOM=$(printf '\357\273\277')
+            _gl=${_gl%"$CR"}; _gl=${_gl#"$BOM"}
+            while :; do case "$_gl" in " "*|"$TAB"*) _gl=${_gl#?} ;; *) break ;; esac; done
+            case "$_gl" in gitdir:*) _gd=${_gl#gitdir:} ;; *) _DIR_FAIL_REASON="invalid .git gitdir"; return 1 ;; esac
+            while :; do case "$_gd" in " "*|"$TAB"*) _gd=${_gd#?} ;; *) break ;; esac; done
+            while :; do case "$_gd" in *" "|*"$TAB") _gd=${_gd%?} ;; *) break ;; esac; done
+            [ -n "$_gd" ] || { _DIR_FAIL_REASON="empty .git gitdir"; return 1; }
+            case "$_gd" in /*) ;; *) _gd="${_d%/}/$_gd" ;; esac
+            [ -d "$_gd" ] && [ -x "$_gd" ] || { _DIR_FAIL_REASON="unresolvable .git gitdir"; return 1; }
+            if [ -e "$_gd/xxn-loop.json" ] || [ -L "$_gd/xxn-loop.json" ]; then
+                _DIR_FAIL_REASON="claimed worktree marker"; return 1
+            fi
+        fi
+        [ "$_d" = "/" ] && break
+        _p=${_d%/*}; _d=${_p:-/}
+    done
+    [ "$1" = "." ] && _PWD_REAL=$_d_orig
+    return 0
+}
+
+read_stdin_bounded() {
+    [ "$_STDIN_READ" -eq 1 ] && return 0
+    if [ -t 0 ]; then _STDIN_READ=1; _RAW_IN=""; return 0; fi
+    [ -n "$_DD_BIN" ] && [ -n "$_CAT_BIN" ] && [ -n "$_WC_BIN" ] && ensure_tmp_dir || return 1
+    _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"
+    exec 3<&0
+    "$_DD_BIN" bs=1 count=65537 of="$_in_file" <&3 2>/dev/null &
+    _rp=$!
+    exec 3<&-
+    _rwp=""
+    if [ -n "$_SLEEP_BIN" ]; then
+        (
+            _sp=""
+            trap '[ -n "$_sp" ] && kill -TERM "$_sp" 2>/dev/null || true; exit 0' TERM INT HUP
+            "$_SLEEP_BIN" "$HOOK_TIMEOUT_SECONDS" </dev/null >/dev/null 2>&1 &
+            _sp=$!
+            wait "$_sp" 2>/dev/null || exit 0
+            : >"$_in_to" 2>/dev/null || true
+            kill -TERM "$_rp" 2>/dev/null || true; kill -KILL "$_rp" 2>/dev/null || true
+        ) </dev/null >/dev/null 2>&1 &
+        _rwp=$!
+    fi
+    wait "$_rp" 2>/dev/null || true
+    if [ -n "$_rwp" ]; then kill -TERM "$_rwp" 2>/dev/null || true; wait "$_rwp" 2>/dev/null || true; fi
+    _STDIN_READ=1
+    [ -f "$_in_to" ] && _STDIN_TO=1
+    [ -f "$_in_file" ] || { _RAW_IN=""; return 0; }
+    _sz=$("$_WC_BIN" -c < "$_in_file" 2>/dev/null || echo 65537); _sz=$((_sz + 0))
+    if [ "$_sz" -gt 65536 ]; then _STDIN_OVER=1; return 0; fi
+    _RAW_IN=$("$_CAT_BIN" "$_in_file" 2>/dev/null; printf x); _RAW_IN=${_RAW_IN%x}
+    if [ "$_sz" -gt 0 ]; then
+        if [ -n "${ZSH_VERSION:-}" ]; then
+            if [ -n "$_TR_BIN" ]; then
+                _nuls=$(LC_ALL=C "$_TR_BIN" -cd '\000' < "$_in_file" 2>/dev/null | "$_WC_BIN" -c 2>/dev/null || echo 1)
+                case "$_nuls" in *[!0\ ]*) _STDIN_NUL=1; return 0 ;; esac
+            fi
+        else
+            _had_lc=0; _old_lc=""
+            if [ "${LC_ALL+x}" = "x" ]; then _had_lc=1; _old_lc=$LC_ALL; fi
+            LC_ALL=C; _blen=${#_RAW_IN}
+            if [ "$_had_lc" -eq 1 ]; then LC_ALL=$_old_lc; else unset LC_ALL; fi
+            [ "$_blen" -eq "$_sz" ] || { _STDIN_NUL=1; return 0; }
+        fi
+    fi
+    return 0
+}
+
+infer_proto() {
+    if [ "$REQ_PROTO" != "auto" ]; then RESOLVED_PROTO=$REQ_PROTO; return 0; fi
+    if [ "$HAS_JSON" -eq 1 ] || [ "$USE_STDIN" -eq 0 ]; then RESOLVED_PROTO="cli"; return 0; fi
+    case "$_RAW_IN" in
+        *'"toolCall"'*|*'"hookEventName"'*|*'"conversationId"'*|*'"workspacePaths"'*|*'"CommandLine"'*)
+            RESOLVED_PROTO="decision-json"; return 0 ;;
+        *'"hook_event_name"'*|*'"tool_name"'*)
+            RESOLVED_PROTO="exit-code"; return 0 ;;
+    esac
+    if [ "$1" -eq 1 ]; then RESOLVED_PROTO="cli"; else RESOLVED_PROTO="exit-code"; fi
+}
+
+inspect_payload_fast() {
+    _need_py=0
+    case "$_RAW_IN" in *'session_root'*) _need_py=1; _PAYLOAD_MANAGED=1; _DIR_FAIL_REASON="stdin session_root" ;; esac
+    case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'workspacePaths'*) _need_py=1 ;; esac
+    for _k in '"cwd"' '"Cwd"'; do
+        _scan=$_RAW_IN
+        while :; do
+            case "$_scan" in *"$_k"*) ;; *) break ;; esac
+            _after=${_scan#*"$_k"}; _scan=$_after
+            while :; do case "$_after" in " "*|"$TAB"*|"$CR"*|"$LF"*) _after=${_after#?} ;; *) break ;; esac; done
+            case "$_after" in :*) _after=${_after#:} ;; *) continue ;; esac
+            while :; do case "$_after" in " "*|"$TAB"*|"$CR"*|"$LF"*) _after=${_after#?} ;; *) break ;; esac; done
+            case "$_after" in '"'*) _after=${_after#'"'} ;; *) _need_py=1; continue ;; esac
+            case "$_after" in *'"'*) _val=${_after%%'"'*} ;; *) _need_py=1; continue ;; esac
+            case "$_val" in
+                ""|*'\'*|*"$LF"*|*"$CR"*|*"$TAB"*|*" ") _need_py=1; continue ;;
+                /*) ;;
+                *) _need_py=1; continue ;;
+            esac
+            [ -d "$_val" ] || { _need_py=1; continue; }
+            check_dir_clean "$_val" || { _PAYLOAD_MANAGED=1; return 1; }
+        done
+    done
+    [ "$_need_py" -eq 0 ]
+}
+
+fallback_decide() {
+    _fb_reason=$1
+    _fb_no_stdin=${2:-0}
+    if [ "$REQ_PROTO" = "auto" ] && [ "$HAS_JSON" -eq 0 ] && [ "$USE_STDIN" -eq 1 ] && [ "$_fb_no_stdin" -eq 0 ] && [ "$_STDIN_READ" -eq 0 ]; then
+        read_stdin_bounded || true
+    fi
+    infer_proto 0
+    _fb_proto=$RESOLVED_PROTO
+    if [ "$HAS_SESSION_ROOT" -eq 1 ] || [ "$HAS_REQUIRE_SR" -eq 1 ] || [ "${XXN_LOOP_SESSION_ROOT+x}" = "x" ]; then
+        emit_fail_closed "$_fb_proto" "$_fb_reason (explicit session root)"
+    fi
+    if [ "$_PWD_CHECKED" -eq 0 ]; then
+        _PWD_CHECKED=1
+        check_dir_clean "." || _PWD_MANAGED=1
+    fi
+    if [ "$_PWD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ]; then
+        emit_fail_closed "$_fb_proto" "$_fb_reason (${_DIR_FAIL_REASON:-managed workspace})"
+    fi
+    emit_allow "$_fb_proto"
+}
+
+if [ "$TIMEOUT_INVALID" -eq 1 ]; then
+    fallback_decide "invalid XXN_LOOP_GUARD_TIMEOUT_SECONDS" 0
+fi
+
+# 2. Fast-path: (1) pwd -> (2) bounded stdin -> (3) payload dirs, before locating `loop`.
+if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SESSION_ROOT" -eq 0 ] && [ "$HAS_REQUIRE_SR" -eq 0 ] && [ "${XXN_LOOP_SESSION_ROOT+x}" != "x" ]; then
+    _PWD_CHECKED=1
+    if ! check_dir_clean "."; then
+        _PWD_MANAGED=1
+    elif read_stdin_bounded; then
+        if [ "$_STDIN_TO" -eq 1 ]; then
+            if [ "$_STDIN_OVER" -eq 0 ] && [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ]; then
+                inspect_payload_fast || true
+                if [ "$_PAYLOAD_MANAGED" -eq 1 ]; then
+                    fallback_decide "stdin timed out (${HOOK_TIMEOUT_SECONDS}s)" 1
+                fi
+            fi
+            infer_proto 0
+            emit_allow "$RESOLVED_PROTO"
+        fi
+        if [ "$_STDIN_OVER" -eq 0 ] && [ "$_STDIN_NUL" -eq 0 ] && inspect_payload_fast; then
+            infer_proto 1
+            emit_allow "$RESOLVED_PROTO"
+        fi
+    fi
+fi
+
+# 3. Locate `loop` executable (XXN_LOOP_BIN > PATH > sibling repo .venv).
+LOOP_BIN=""
+if [ "${XXN_LOOP_BIN+x}" = "x" ]; then
+    if [ -n "$XXN_LOOP_BIN" ] && [ -x "$XXN_LOOP_BIN" ] && [ ! -d "$XXN_LOOP_BIN" ]; then
+        LOOP_BIN=$XXN_LOOP_BIN
+    else
+        fallback_decide "XXN_LOOP_BIN is not executable" 0
+    fi
+else
+    LOOP_BIN=$(command -v loop 2>/dev/null || true)
+    if [ -z "$LOOP_BIN" ] || [ ! -x "$LOOP_BIN" ] || [ -d "$LOOP_BIN" ]; then
+        _script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
+        _venv_bin="${_script_dir}/../../../.venv/bin/loop"
+        if [ -n "$_script_dir" ] && [ -x "$_venv_bin" ] && [ ! -d "$_venv_bin" ]; then
+            LOOP_BIN=$_venv_bin
+        else
+            fallback_decide "loop CLI not found" 0
+        fi
+    fi
+fi
+
 is_valid_json_string_body() {
     _js_rest=$1
     if [ -n "$_TR_BIN" ]; then
@@ -390,72 +484,38 @@ is_valid_decision_json_file() {
 
 # 4. Build pass-through args (insert `--` before bare command args so argparse never consumes flags).
 if [ "$NEED_DDASH" -eq 1 ]; then
-    _total=$#
-    _idx=0
+    _total=$#; _idx=0
     while [ "$_idx" -lt "$_total" ]; do
-        _cur=$1
-        shift
-        if [ "$_idx" -eq "$_opt_count" ]; then
-            set -- "$@" -- "$_cur"
-        else
-            set -- "$@" "$_cur"
-        fi
+        _cur=$1; shift
+        if [ "$_idx" -eq "$_opt_count" ]; then set -- "$@" -- "$_cur"; else set -- "$@" "$_cur"; fi
         _idx=$((_idx + 1))
     done
 fi
-if [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SHELL" -eq 0 ]; then
-    set -- --shell posix "$@"
-fi
-if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_STDIN_JSON" -eq 0 ]; then
-    set -- --stdin-json "$@"
-elif [ "$USE_ENV_CMD" -eq 1 ]; then
-    set -- "$@" -- "$XXN_LOOP_GUARD_COMMAND"
-fi
+[ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SHELL" -eq 0 ] && set -- --shell posix "$@"
+if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_STDIN_JSON" -eq 0 ]; then set -- --stdin-json "$@"
+elif [ "$USE_ENV_CMD" -eq 1 ]; then set -- "$@" -- "$XXN_LOOP_GUARD_COMMAND"; fi
 set -- guard "$@"
 
 # 5. Supervised execution with buffered stdout/stderr and outer process-tree timeout.
-_tmp_out=""
-_tmp_err=""
-_tmp_to=""
-_child_pid=""
-_wd_pid=""
+ensure_tmp_dir || fallback_decide "cannot allocate temp buffers for loop guard" 0
+_tmp_out="$_tmp_dir/out"
+_tmp_err="$_tmp_dir/err"
+_tmp_to="$_tmp_dir/to"
 
-_cleanup_run_tmp() {
-    if [ -n "$_wd_pid" ]; then
-        kill_tree "$_wd_pid" TERM
-        wait "$_wd_pid" 2>/dev/null || true
+if [ "$USE_STDIN" -eq 1 ] && [ "$_STDIN_READ" -eq 1 ]; then
+    if [ "$_STDIN_OVER" -eq 1 ]; then
+        exec 3<&0
+        ( "$_CAT_BIN" "$_tmp_dir/in" - <&3 | XXN_LOOP_GUARD_HARD_DEADLINE=1 "$LOOP_BIN" "$@" ) >"$_tmp_out" 2>"$_tmp_err" &
+        _child_pid=$!
+        exec 3<&-
+    elif [ -f "$_tmp_dir/in" ]; then
+        XXN_LOOP_GUARD_HARD_DEADLINE=1 "$LOOP_BIN" "$@" <"$_tmp_dir/in" >"$_tmp_out" 2>"$_tmp_err" &
+        _child_pid=$!
+    else
+        XXN_LOOP_GUARD_HARD_DEADLINE=1 "$LOOP_BIN" "$@" </dev/null >"$_tmp_out" 2>"$_tmp_err" &
+        _child_pid=$!
     fi
-    if [ -n "$_child_pid" ]; then
-        collect_tree_pids "$_child_pid"
-        kill_pid_list "$TREE_PIDS" TERM
-        kill_pid_list "$TREE_PIDS" KILL
-    fi
-    [ -n "$_tmp_out" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_out" 2>/dev/null || true
-    [ -n "$_tmp_err" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_err" 2>/dev/null || true
-    [ -n "$_tmp_to" ] && [ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_to" 2>/dev/null || true
-    _wd_pid=""
-    _child_pid=""
-    _tmp_out=""
-    _tmp_err=""
-    _tmp_to=""
-}
-trap '_cleanup_run_tmp' EXIT
-trap '_cleanup_run_tmp; trap - HUP; kill -HUP $$' HUP
-trap '_cleanup_run_tmp; trap - INT; kill -INT $$' INT
-trap '_cleanup_run_tmp; trap - TERM; kill -TERM $$' TERM
-
-if [ -n "$_MKTEMP_BIN" ]; then
-    _tmp_out=$("$_MKTEMP_BIN" "${TMPDIR:-/tmp}/xxn-loop-guard-out.XXXXXX" 2>/dev/null || true)
-    _tmp_err=$("$_MKTEMP_BIN" "${TMPDIR:-/tmp}/xxn-loop-guard-err.XXXXXX" 2>/dev/null || true)
-    _tmp_to=$("$_MKTEMP_BIN" "${TMPDIR:-/tmp}/xxn-loop-guard-to.XXXXXX" 2>/dev/null || true)
-fi
-if [ -z "$_tmp_out" ] || [ -z "$_tmp_err" ] || [ -z "$_tmp_to" ]; then
-    _cleanup_run_tmp
-    fallback_decide "cannot allocate temp buffers for loop guard" 0
-fi
-[ -n "$_RM_BIN" ] && "$_RM_BIN" -f "$_tmp_to" 2>/dev/null || true
-
-if [ "$USE_STDIN" -eq 1 ]; then
+elif [ "$USE_STDIN" -eq 1 ]; then
     exec 3<&0
     XXN_LOOP_GUARD_HARD_DEADLINE=1 "$LOOP_BIN" "$@" <&3 >"$_tmp_out" 2>"$_tmp_err" &
     _child_pid=$!

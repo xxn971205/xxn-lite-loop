@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -275,3 +277,150 @@ def create_windows_argv_echo_stub(target_dir: Path) -> Path | None:
             f"stderr={res.stderr.decode('utf-8', errors='replace')}"
         )
     return exe_file
+
+
+def read_spy_count(counter_file: Path) -> int:
+    if not counter_file.is_file():
+        return 0
+    return len(counter_file.read_text(encoding="utf-8").splitlines())
+
+
+def create_counting_loop_spy(
+    target_dir: Path,
+    counter_file: Path,
+    *,
+    delegate_to: str | None = None,
+    dump_stdin_to: Path | None = None,
+) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    py_file = target_dir / "loop_spy.py"
+    py_file.write_text(
+        "import pathlib, subprocess, sys\n"
+        f"COUNTER = pathlib.Path({str(counter_file)!r})\n"
+        f"DELEGATE = {delegate_to!r}\n"
+        f"DUMP = {str(dump_stdin_to) if dump_stdin_to else None!r}\n"
+        "with COUNTER.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('1\\n')\n"
+        "raw = sys.stdin.buffer.read() if not sys.stdin.isatty() else b''\n"
+        "if DUMP:\n"
+        "    pathlib.Path(DUMP).write_bytes(raw)\n"
+        "if DELEGATE:\n"
+        "    p = subprocess.run([DELEGATE, *sys.argv[1:]], input=raw, capture_output=True, check=False)\n"
+        "    sys.stdout.buffer.write(p.stdout)\n"
+        "    sys.stderr.buffer.write(p.stderr)\n"
+        "    sys.exit(p.returncode)\n"
+        "if 'decision-json' in sys.argv:\n"
+        "    sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        "elif 'exit-code' not in sys.argv:\n"
+        "    sys.stdout.write('{\"allowed\":true,\"outside_loop_home\":true}\\n')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        wrapper = target_dir / "loop-spy.cmd"
+        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n', encoding="utf-8")
+        return wrapper
+    wrapper = target_dir / "loop-spy"
+    wrapper.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(py_file))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return wrapper
+
+
+def setup_worktree_fixtures(root: Path) -> dict[str, Path]:
+    main_repo = root / "main-repo"
+    main_git = main_repo / ".git"
+    worktrees_dir = main_git / "worktrees"
+    main_git.mkdir(parents=True, exist_ok=True)
+    (main_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (main_git / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = false\n", encoding="utf-8")
+
+    valid_marker = json.dumps({
+        "v": 1,
+        "claim_id": "claim:3.1#1:1",
+        "issue_ref": "team/api#1",
+        "brief_key": "brief:3.1#1",
+        "unit_id": "3.1",
+        "attempt": 1,
+        "role": "阶段",
+        "repo": "team/api",
+        "seq": 1,
+        "mode": "worktree",
+    }, ensure_ascii=False)
+
+    def _mk_wt(name: str, *, marker_text: str | None = None, relative_gitdir: bool = False) -> Path:
+        wt_dir = root / name
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        gd = worktrees_dir / name
+        gd.mkdir(parents=True, exist_ok=True)
+        (gd / "commondir").write_text("../..\n", encoding="utf-8")
+        (gd / "HEAD").write_text("ref: refs/heads/loopwork/test\n", encoding="utf-8")
+        (gd / "gitdir").write_text(str(wt_dir / ".git") + "\n", encoding="utf-8")
+        ptr = os.path.relpath(gd, wt_dir).replace("\\", "/") if relative_gitdir else str(gd).replace("\\", "/")
+        (wt_dir / ".git").write_text(f"gitdir: {ptr}\n", encoding="utf-8")
+        if marker_text is not None:
+            (gd / "xxn-loop.json").write_text(marker_text, encoding="utf-8")
+        return wt_dir
+
+    unclaimed_wt = _mk_wt("unclaimed-wt")
+    claimed_wt = _mk_wt("claimed-wt", marker_text=valid_marker)
+    claimed_sub = claimed_wt / "sub" / "deep"
+    claimed_sub.mkdir(parents=True, exist_ok=True)
+    claimed_nested_repo = claimed_wt / "nested-repo"
+    (claimed_nested_repo / ".git").mkdir(parents=True, exist_ok=True)
+    claimed_nested_sub = claimed_nested_repo / "inner"
+    claimed_nested_sub.mkdir(parents=True, exist_ok=True)
+    claimed_rel_wt = _mk_wt("claimed-rel-wt", marker_text=valid_marker, relative_gitdir=True)
+    corrupt_wt = _mk_wt("corrupt-wt", marker_text="{corrupt marker")
+    bad_dotgit_dir = root / "bad-dotgit"
+    bad_dotgit_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dotgit_dir / ".git").write_text("not-a-gitdir-pointer\n", encoding="utf-8")
+
+    return {
+        "main_repo": main_repo,
+        "unclaimed_wt": unclaimed_wt,
+        "claimed_wt": claimed_wt,
+        "claimed_sub": claimed_sub,
+        "claimed_nested_sub": claimed_nested_sub,
+        "claimed_rel_wt": claimed_rel_wt,
+        "corrupt_wt": corrupt_wt,
+        "bad_dotgit_dir": bad_dotgit_dir,
+    }
+
+
+def run_hook_unclosed_stdin(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    partial_bytes: bytes,
+    wait_timeout: float = 5.0,
+) -> tuple[int, bytes, bytes, float]:
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdin is not None
+        if partial_bytes:
+            proc.stdin.write(partial_bytes)
+            proc.stdin.flush()
+        proc.wait(timeout=wait_timeout)
+        elapsed = time.monotonic() - t0
+        out_b = proc.stdout.read() if proc.stdout else b""
+        err_b = proc.stderr.read() if proc.stderr else b""
+        return proc.returncode, out_b, err_b, elapsed
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

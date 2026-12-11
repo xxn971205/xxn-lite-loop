@@ -19,11 +19,15 @@ from hooks_e2e_helpers import (  # noqa: E402
     PS_HOOK,
     available_powershell_shells,
     base_env,
+    create_counting_loop_spy,
     create_windows_argv_echo_stub,
     decode_utf8,
+    read_spy_count,
     resolve_loop_exe,
+    run_hook_unclosed_stdin,
     run_ps_hook,
     setup_workspace_dirs,
+    setup_worktree_fixtures,
 )
 
 
@@ -171,6 +175,176 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                     env={**miss_env, "XXN_LOOP_SESSION_ROOT": str(self.dirs["stage"])}, stdin_bytes=ec_in,
                 )
                 self.assertEqual(r_sr.returncode, 2)
+
+    def test_fastpath_unmarked_dirs_zero_loop_invocations_across_protocols(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        counter = self.root / "ps-spy-zero.count"
+        spy = create_counting_loop_spy(self.root / "ps-spy-zero", counter)
+        env = base_env(self.dirs["loop_home"], loop_bin=str(spy))
+
+        for name, ps_exe in self.shells:
+            for dir_label, work_dir in (
+                ("outside", self.dirs["outside"]),
+                ("main_repo", wt["main_repo"]),
+                ("unclaimed_wt", wt["unclaimed_wt"]),
+            ):
+                ec_in = json.dumps({
+                    "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                    "cwd": str(work_dir), "tool_input": {"command": "gh pr merge 1"},
+                }).encode("utf-8")
+                dj_in = json.dumps({
+                    "hookEventName": "PreToolUse", "cwd": str(work_dir),
+                    "workspacePaths": [str(work_dir)],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1", "Cwd": str(work_dir)}},
+                }).encode("utf-8")
+                cli_in = json.dumps({"command": "gh pr merge 1", "cwd": str(work_dir)}).encode("utf-8")
+
+                with self.subTest(shell=name, dir=dir_label):
+                    r_ec = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=work_dir, env=env, stdin_bytes=ec_in)
+                    self.assertEqual((r_ec.returncode, r_ec.stdout, r_ec.stderr), (0, b"", b""))
+
+                    r_dj = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=work_dir, env=env, stdin_bytes=dj_in)
+                    self.assertEqual((r_dj.returncode, decode_utf8(r_dj.stdout).strip(), r_dj.stderr), (0, '{"decision":"allow"}', b""))
+
+                    r_cli = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli"], cwd=work_dir, env=env, stdin_bytes=cli_in)
+                    self.assertEqual((r_cli.returncode, r_cli.stderr), (0, b""))
+                    self.assertTrue(json.loads(decode_utf8(r_cli.stdout))["outside_loop_home"])
+
+                    r_auto_ec = run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=ec_in)
+                    self.assertEqual((r_auto_ec.returncode, r_auto_ec.stdout, r_auto_ec.stderr), (0, b"", b""))
+
+                    r_auto_dj = run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=dj_in)
+                    self.assertEqual((r_auto_dj.returncode, decode_utf8(r_auto_dj.stdout).strip(), r_auto_dj.stderr), (0, '{"decision":"allow"}', b""))
+
+                    r_auto_cli = run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=cli_in)
+                    self.assertEqual((r_auto_cli.returncode, r_auto_cli.stderr), (0, b""))
+                    self.assertTrue(json.loads(decode_utf8(r_auto_cli.stdout))["outside_loop_home"])
+
+        self.assertEqual(read_spy_count(counter), 0, "Unmarked external dirs must never invoke XXN_LOOP_BIN on PowerShell")
+
+    def test_claimed_worktrees_payload_dirs_fallback_matrix_and_over_64kb(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        outside = self.dirs["outside"]
+        ps_exe = self.shells[0][1]
+        counter = self.root / "ps-spy-claimed.count"
+        spy_live = create_counting_loop_spy(self.root / "ps-spy-live", counter, delegate_to=self.loop_exe)
+        live_env = base_env(self.dirs["loop_home"], loop_bin=str(spy_live))
+        miss_env = base_env(self.dirs["loop_home"], loop_bin=str(self.root / "missing-loop.exe"), clear_path=True)
+
+        ec_cmd = json.dumps({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "gh pr merge 1"},
+        }).encode("utf-8")
+
+        for label in ("claimed_wt", "corrupt_wt", "claimed_sub", "claimed_rel_wt", "claimed_nested_sub"):
+            target = wt[label]
+            before = read_spy_count(counter)
+            with self.subTest(marker_dir=label):
+                r_live = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=target, env=live_env, stdin_bytes=ec_cmd)
+                self.assertEqual(r_live.returncode, 2, decode_utf8(r_live.stderr))
+                self.assertEqual(read_spy_count(counter), before + 1)
+
+                r_miss = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=target, env=miss_env, stdin_bytes=ec_cmd)
+                self.assertEqual(r_miss.returncode, 2)
+                self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_miss.stderr))
+
+        # Payload cwd, stringified toolCall.args.Cwd, and workspacePaths pointing to claimed worktree
+        payload_cases = (
+            ("cwd_claimed", ["--protocol", "exit-code"], json.dumps({
+                "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "cwd": str(wt["claimed_wt"]), "tool_input": {"command": "gh pr merge 1"},
+            }).encode("utf-8"), True),
+            ("stringified_args_cwd", ["--protocol", "decision-json"], json.dumps({
+                "hookEventName": "PreToolUse", "cwd": str(outside),
+                "toolCall": {"name": "run_command", "args": json.dumps({"Cwd": str(wt["claimed_wt"]), "CommandLine": "gh pr merge 1"})},
+            }).encode("utf-8"), False),
+            ("workspace_paths_only", ["--protocol", "decision-json"], json.dumps({
+                "hookEventName": "PreToolUse", "workspacePaths": [str(wt["claimed_wt"])],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1"}},
+            }).encode("utf-8"), False),
+        )
+        for label, proto_args, payload, is_ec in payload_cases:
+            with self.subTest(payload_case=label):
+                r_live = run_ps_hook(ps_exe, PS_HOOK, proto_args, cwd=outside, env=live_env, stdin_bytes=payload)
+                r_miss = run_ps_hook(ps_exe, PS_HOOK, proto_args, cwd=outside, env=miss_env, stdin_bytes=payload)
+                if is_ec:
+                    self.assertEqual(r_live.returncode, 2)
+                    self.assertEqual(r_miss.returncode, 2)
+                else:
+                    self.assertEqual(json.loads(decode_utf8(r_live.stdout))["decision"], "deny")
+                    self.assertEqual(json.loads(decode_utf8(r_miss.stdout))["decision"], "deny")
+
+        # Malformed JSON: live loop fails closed (Python authoritative); missing loop outside allows (D3 #6)
+        r_bad_miss = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=miss_env, stdin_bytes=b"{broken")
+        self.assertEqual((r_bad_miss.returncode, r_bad_miss.stdout, r_bad_miss.stderr), (0, b"", b""))
+        r_bad_live = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=b"{broken")
+        self.assertEqual(r_bad_live.returncode, 2)
+
+        # > 64KB payload: verbatim untruncated forwarding + real Python block on tail claimed cwd
+        dump_file = self.root / "ps-big-stdin.bin"
+        dump_counter = self.root / "ps-dump.count"
+        dump_spy = create_counting_loop_spy(self.root / "ps-dump-spy", dump_counter, dump_stdin_to=dump_file)
+        dump_env = base_env(self.dirs["loop_home"], loop_bin=str(dump_spy))
+        big_payload = json.dumps({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "gh pr merge 1", "note": "x" * 70000},
+            "cwd": str(wt["claimed_wt"]),
+        }).encode("utf-8")
+        self.assertGreater(len(big_payload), 65536)
+        r_dump = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=dump_env, stdin_bytes=big_payload)
+        self.assertEqual(r_dump.returncode, 0, decode_utf8(r_dump.stderr))
+        self.assertEqual(dump_file.read_bytes(), big_payload, "PowerShell over-64KB stdin was truncated")
+
+        r_big_live = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=big_payload)
+        self.assertEqual(r_big_live.returncode, 2, decode_utf8(r_big_live.stderr))
+
+    def test_unclosed_stdin_bounded_timeout_outside_and_managed_live_and_missing_loop(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        ps_exe = self.shells[0][1]
+        counter = self.root / "ps-unclosed.count"
+        spy = create_counting_loop_spy(self.root / "ps-unclosed-spy", counter, delegate_to=self.loop_exe)
+        live_env = base_env(self.dirs["loop_home"], loop_bin=str(spy), extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0.5"})
+        miss_env = base_env(self.dirs["loop_home"], loop_bin=str(self.root / "missing-loop.exe"), clear_path=True, extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0.5"})
+        ps_cmd = [ps_exe, "-NoProfile"]
+        if os.name == "nt":
+            ps_cmd.extend(["-ExecutionPolicy", "Bypass"])
+        ps_cmd.extend(["-File", str(PS_HOOK)])
+        partial = b'{"hook_event_name":"PreToolUse"'
+
+        for label, env in (("live", live_env), ("missing", miss_env)):
+            with self.subTest(scope="outside", mode=label):
+                rc, out_b, err_b, elapsed = run_hook_unclosed_stdin(
+                    ps_cmd, cwd=self.dirs["outside"], env=env, partial_bytes=partial, wait_timeout=8.0,
+                )
+                self.assertEqual((rc, out_b, err_b), (0, b"", b""))
+                self.assertLess(elapsed, 7.0)
+        self.assertEqual(read_spy_count(counter), 0)
+
+        # Unclosed stdin from outside pwd carrying a complete JSON payload with claimed cwd MUST fail closed on timeout
+        partial_claimed = json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(wt["claimed_wt"]),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push -f"}},
+        }).encode("utf-8")
+        for env_label, env in (("live", live_env), ("missing", miss_env)):
+            with self.subTest(scope="outside_partial_claimed_cwd", mode=env_label):
+                rc, out_b, err_b, elapsed = run_hook_unclosed_stdin(
+                    ps_cmd, cwd=self.dirs["outside"], env=env, partial_bytes=partial_claimed, wait_timeout=8.0,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(decode_utf8(out_b))["decision"], "deny")
+                self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
+                self.assertLess(elapsed, 7.0)
+
+        for scope_label, target_dir in (("claimed_wt", wt["claimed_wt"]), ("stage", self.dirs["stage"])):
+            for env_label, env in (("live", live_env), ("missing", miss_env)):
+                with self.subTest(scope=scope_label, mode=env_label):
+                    rc, out_b, err_b, elapsed = run_hook_unclosed_stdin(
+                        ps_cmd, cwd=target_dir, env=env, partial_bytes=partial, wait_timeout=8.0,
+                    )
+                    self.assertEqual((rc, out_b), (2, b""))
+                    self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
+                    self.assertLess(elapsed, 7.0)
 
 
 if __name__ == "__main__":

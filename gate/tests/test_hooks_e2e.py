@@ -26,11 +26,15 @@ from hooks_e2e_helpers import (  # noqa: E402
     REPO_ROOT,
     available_posix_shells,
     base_env,
+    create_counting_loop_spy,
     create_posix_argv_echo_stub,
     decode_utf8,
+    read_spy_count,
     resolve_loop_exe,
+    run_hook_unclosed_stdin,
     run_posix_hook,
     setup_workspace_dirs,
+    setup_worktree_fixtures,
 )
 from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
 from xxn_lite_loop.guard import hook_script_paths  # noqa: E402
@@ -77,6 +81,8 @@ class TestHooksStaticAndPackaging(unittest.TestCase):
         ps_text = ps_raw.decode("utf-8")
         for label, text in (("loop-guard.sh", sh_text), ("loop-guard.ps1", ps_text)):
             self.assertEqual(check_no_host_call_table(text), [], f"Forbidden host reference in {label}")
+        self.assertLessEqual(len(sh_text.splitlines()), 615, "loop-guard.sh exceeded D3 line budget (<= 615)")
+        self.assertLessEqual(len(ps_text.splitlines()), 571, "loop-guard.ps1 exceeded D3 line budget (<= 571)")
 
         # PowerShell script must NOT declare a top-level param(...) block before its first function.
         top_code = "\n".join(line for line in ps_text.split("function ", 1)[0].splitlines() if not line.lstrip().startswith("#"))
@@ -275,6 +281,221 @@ class TestPosixHookEndToEnd(unittest.TestCase):
         self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback invoked python")
         median_ms = sorted(samples)[len(samples) // 2]
         self.assertLess(median_ms, 50.0, f"Outside thin-shell dry-run median {median_ms:.1f}ms (budget < 50ms)")
+
+    def test_fastpath_unmarked_dirs_zero_loop_invocations_across_protocols(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        counter = self.root / "spy-zero.count"
+        spy = create_counting_loop_spy(self.root / "spy-zero", counter)
+        env = base_env(self.dirs["loop_home"], loop_bin=str(spy))
+
+        for name, shell_exe in self.shells:
+            for dir_label, work_dir in (
+                ("outside", self.dirs["outside"]),
+                ("main_repo", wt["main_repo"]),
+                ("unclaimed_wt", wt["unclaimed_wt"]),
+            ):
+                ec_in = json.dumps({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "cwd": str(work_dir),
+                    "tool_input": {"command": "gh pr merge 1"},
+                }).encode("utf-8")
+                dj_in = json.dumps({
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(work_dir),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1", "Cwd": str(work_dir)}},
+                }).encode("utf-8")
+                cli_in = json.dumps({"command": "gh pr merge 1", "cwd": str(work_dir)}).encode("utf-8")
+
+                with self.subTest(shell=name, dir=dir_label):
+                    r_ec = run_posix_hook(shell_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=work_dir, env=env, stdin_bytes=ec_in)
+                    self.assertEqual((r_ec.returncode, r_ec.stdout, r_ec.stderr), (0, b"", b""))
+
+                    r_dj = run_posix_hook(shell_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=work_dir, env=env, stdin_bytes=dj_in)
+                    self.assertEqual((r_dj.returncode, decode_utf8(r_dj.stdout).strip(), r_dj.stderr), (0, '{"decision":"allow"}', b""))
+
+                    r_cli = run_posix_hook(shell_exe, POSIX_HOOK, ["--protocol", "cli"], cwd=work_dir, env=env, stdin_bytes=cli_in)
+                    self.assertEqual((r_cli.returncode, r_cli.stderr), (0, b""))
+                    self.assertTrue(json.loads(decode_utf8(r_cli.stdout))["outside_loop_home"])
+
+                    r_auto_ec = run_posix_hook(shell_exe, POSIX_HOOK, [], cwd=work_dir, env=env, stdin_bytes=ec_in)
+                    self.assertEqual((r_auto_ec.returncode, r_auto_ec.stdout, r_auto_ec.stderr), (0, b"", b""))
+
+                    r_auto_dj = run_posix_hook(shell_exe, POSIX_HOOK, [], cwd=work_dir, env=env, stdin_bytes=dj_in)
+                    self.assertEqual((r_auto_dj.returncode, decode_utf8(r_auto_dj.stdout).strip(), r_auto_dj.stderr), (0, '{"decision":"allow"}', b""))
+
+                    r_auto_cli = run_posix_hook(shell_exe, POSIX_HOOK, [], cwd=work_dir, env=env, stdin_bytes=cli_in)
+                    self.assertEqual((r_auto_cli.returncode, r_auto_cli.stderr), (0, b""))
+                    self.assertTrue(json.loads(decode_utf8(r_auto_cli.stdout))["outside_loop_home"])
+
+        self.assertEqual(read_spy_count(counter), 0, "Unmarked external dirs must never invoke XXN_LOOP_BIN")
+
+    def test_claimed_worktree_markers_and_payload_cwd_fall_back_and_fail_closed(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        counter = self.root / "spy-claimed.count"
+        spy = create_counting_loop_spy(self.root / "spy-claimed", counter, delegate_to=self.loop_exe)
+        live_env = base_env(self.dirs["loop_home"], loop_bin=str(spy))
+        miss_env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop-missing", clear_path=True)
+        sh_exe = self.shells[0][1]
+
+        ec_cmd = json.dumps({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "gh pr merge 1"},
+        }).encode("utf-8")
+        dj_cmd = json.dumps({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1"}},
+        }).encode("utf-8")
+
+        for label in ("claimed_wt", "corrupt_wt", "claimed_sub", "claimed_rel_wt", "claimed_nested_sub"):
+            target = wt[label]
+            before = read_spy_count(counter)
+            with self.subTest(marker_dir=label):
+                r_live = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=target, env=live_env, stdin_bytes=ec_cmd)
+                self.assertEqual(r_live.returncode, 2, decode_utf8(r_live.stderr))
+                self.assertEqual(read_spy_count(counter), before + 1)
+
+                r_miss_ec = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=target, env=miss_env, stdin_bytes=ec_cmd)
+                self.assertEqual(r_miss_ec.returncode, 2)
+                self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_miss_ec.stderr))
+
+                r_miss_dj = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=target, env=miss_env, stdin_bytes=dj_cmd)
+                self.assertEqual(r_miss_dj.returncode, 0)
+                self.assertEqual(json.loads(decode_utf8(r_miss_dj.stdout))["decision"], "deny")
+
+        # Unparseable `.git` file cannot be proven clean -> fails closed when `loop` is missing
+        r_bad_dg = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=wt["bad_dotgit_dir"], env=miss_env, stdin_bytes=ec_cmd)
+        self.assertEqual(r_bad_dg.returncode, 2)
+
+        # Payload `cwd` / `Cwd` pointing into claimed worktree while process pwd is outside
+        outside = self.dirs["outside"]
+        for label, target in (("claimed_cwd", wt["claimed_wt"]), ("corrupt_cwd", wt["corrupt_wt"])):
+            ec_payload = json.dumps({
+                "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "cwd": str(target), "tool_input": {"command": "gh pr merge 1"},
+            }).encode("utf-8")
+            dj_payload = json.dumps({
+                "hookEventName": "PreToolUse", "cwd": str(outside),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1", "Cwd": str(target)}},
+            }).encode("utf-8")
+            with self.subTest(payload_target=label):
+                before = read_spy_count(counter)
+                r_ec = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=ec_payload)
+                self.assertEqual(r_ec.returncode, 2, decode_utf8(r_ec.stderr))
+                r_dj = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=outside, env=live_env, stdin_bytes=dj_payload)
+                self.assertEqual(r_dj.returncode, 0)
+                self.assertEqual(json.loads(decode_utf8(r_dj.stdout))["decision"], "deny")
+                self.assertEqual(read_spy_count(counter), before + 2)
+
+                r_miss_ec = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=outside, env=miss_env, stdin_bytes=ec_payload)
+                self.assertEqual(r_miss_ec.returncode, 2)
+                r_miss_dj = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=outside, env=miss_env, stdin_bytes=dj_payload)
+                self.assertEqual(r_miss_dj.returncode, 0)
+                self.assertEqual(json.loads(decode_utf8(r_miss_dj.stdout))["decision"], "deny")
+
+    def test_posix_mandatory_fallback_matrix_and_over_64kb_untruncated_forwarding(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        outside = self.dirs["outside"]
+        counter = self.root / "spy-fb.count"
+        dump_file = self.root / "spy-stdin.bin"
+        spy = create_counting_loop_spy(self.root / "spy-fb", counter, dump_stdin_to=dump_file)
+        spy_env = base_env(self.dirs["loop_home"], loop_bin=str(spy))
+        live_env = base_env(self.dirs["loop_home"], loop_bin=self.loop_exe)
+        sh_exe = self.shells[0][1]
+
+        cases: list[tuple[str, bytes]] = [
+            ("backslash_cwd", json.dumps({"cwd": f"{outside}\\sub", "command": "git status"}).encode("utf-8")),
+            ("relative_cwd", json.dumps({"cwd": "relative/sub", "command": "git status"}).encode("utf-8")),
+            ("missing_cwd", json.dumps({"cwd": str(self.root / "no-such-dir"), "command": "git status"}).encode("utf-8")),
+            ("unicode_escape", b'{"\\u0063wd":"/tmp","command":"git status"}'),
+            ("escaped_cwd_key", json.dumps({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": json.dumps({"cwd": str(wt["claimed_wt"]), "CommandLine": "gh pr merge 1"})},
+            }).encode("utf-8")),
+            ("session_root", json.dumps({"cwd": str(outside), "session_root": str(self.dirs["stage"]), "command": "git status"}).encode("utf-8")),
+            ("workspace_paths", json.dumps({"cwd": str(outside), "workspacePaths": [str(outside)], "command": "git status"}).encode("utf-8")),
+            ("nul_byte", b'{"cwd":"' + str(outside).encode("utf-8") + b'","command":"git\x00status"}'),
+        ]
+        for label, payload in cases:
+            before = read_spy_count(counter)
+            with self.subTest(fallback_case=label):
+                r = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=outside, env=spy_env, stdin_bytes=payload)
+                self.assertEqual(r.returncode, 0, decode_utf8(r.stderr))
+                self.assertEqual(read_spy_count(counter), before + 1, f"{label} must fall back to Python")
+                self.assertEqual(dump_file.read_bytes(), payload, f"{label} stdin bytes must be forwarded verbatim")
+
+        # Escaped `\"cwd\"` pointing to claimed worktree inside stringified args MUST be blocked by real Python
+        escaped_claimed = cases[4][1]
+        r_esc_blk = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=outside, env=live_env, stdin_bytes=escaped_claimed)
+        self.assertEqual(r_esc_blk.returncode, 0)
+        self.assertEqual(json.loads(decode_utf8(r_esc_blk.stdout))["decision"], "deny")
+
+        # > 64KB payload (72KB) with claimed worktree cwd past byte 65536: verbatim forwarding + real Python block
+        pad = "x" * 70000
+        big_payload = json.dumps({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "gh pr merge 1", "note": pad},
+            "cwd": str(wt["claimed_wt"]),
+        }).encode("utf-8")
+        self.assertGreater(len(big_payload), 65536)
+
+        for name, shell_exe in self.shells:
+            with self.subTest(over_64kb_shell=name):
+                before = read_spy_count(counter)
+                r_spy = run_posix_hook(shell_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=outside, env=spy_env, stdin_bytes=big_payload)
+                self.assertEqual(r_spy.returncode, 0, decode_utf8(r_spy.stderr))
+                self.assertEqual(read_spy_count(counter), before + 1)
+                self.assertEqual(dump_file.read_bytes(), big_payload, "Over-64KB stdin was truncated or corrupted")
+
+        r_big_blk = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=big_payload)
+        self.assertEqual(r_big_blk.returncode, 2, decode_utf8(r_big_blk.stderr))
+
+    def test_unclosed_stdin_bounded_timeout_outside_and_managed_live_and_missing_loop(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        counter = self.root / "spy-unclosed.count"
+        spy = create_counting_loop_spy(self.root / "spy-unclosed", counter, delegate_to=self.loop_exe)
+        live_env = base_env(self.dirs["loop_home"], loop_bin=str(spy), extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0.3"})
+        miss_env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop-missing", clear_path=True, extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0.3"})
+        sh_exe = self.shells[0][1]
+        partial = b'{"hook_event_name":"PreToolUse"'
+
+        # Outside unmarked dir + unclosed stdin: allows timely under both live & missing loop, 0 spy calls
+        for label, env in (("live", live_env), ("missing", miss_env)):
+            with self.subTest(scope="outside", mode=label):
+                rc, out_b, err_b, elapsed = run_hook_unclosed_stdin(
+                    [sh_exe, str(POSIX_HOOK)], cwd=self.dirs["outside"], env=env, partial_bytes=partial,
+                )
+                self.assertEqual((rc, out_b, err_b), (0, b"", b""))
+                self.assertLess(elapsed, 3.5)
+        self.assertEqual(read_spy_count(counter), 0)
+
+        # Unclosed stdin from outside pwd carrying an extractable claimed worktree cwd MUST fail closed on timeout
+        partial_claimed = json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(wt["claimed_wt"]),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push -f"}},
+        }).encode("utf-8")
+        for env_label, env in (("live", live_env), ("missing", miss_env)):
+            with self.subTest(scope="outside_partial_claimed_cwd", mode=env_label):
+                rc, out_b, err_b, elapsed = run_hook_unclosed_stdin(
+                    [sh_exe, str(POSIX_HOOK)], cwd=self.dirs["outside"], env=env, partial_bytes=partial_claimed,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(decode_utf8(out_b))["decision"], "deny")
+                self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
+                self.assertLess(elapsed, 3.5)
+
+        # Claimed worktree & Loop home + unclosed stdin: fail-closed timely under both live & missing loop
+        for scope_label, target_dir in (("claimed_wt", wt["claimed_wt"]), ("stage", self.dirs["stage"])):
+            for env_label, env in (("live", live_env), ("missing", miss_env)):
+                with self.subTest(scope=scope_label, mode=env_label):
+                    rc, out_b, err_b, elapsed = run_hook_unclosed_stdin(
+                        [sh_exe, str(POSIX_HOOK)], cwd=target_dir, env=env, partial_bytes=partial,
+                    )
+                    self.assertEqual((rc, out_b), (2, b""))
+                    self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
+                    self.assertLess(elapsed, 3.5)
 
 
 if __name__ == "__main__":
