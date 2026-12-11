@@ -12,6 +12,8 @@ from typing import Any, Callable
 
 from . import forge_factory
 from .action_recheck import fold_issue_for_command
+from .claim_auth import normalize_claim_arg, resolve_unit_caller_context, verify_active_claim_for_attempt
+from .claim_store import parse_local_claim_key
 from .engine import issue_lifecycle
 from .host_sessions import FileHostSessionStore
 from .retro_apply import _atomic_write_text, apply_retro_plan
@@ -293,6 +295,7 @@ def cmd_retro_validate(args: argparse.Namespace) -> int:
 def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[argparse.Namespace], Any]) -> int:
     check_only = bool(getattr(args, "check", False))
     raw_out = getattr(args, "out", None)
+    claim_arg = getattr(args, "claim", None)
     if check_only and raw_out is not None:
         raise ValidationError("--check 只读复检模式不允许同时指定 --out，请分开执行")
 
@@ -306,6 +309,25 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
     repo_dirs = _parse_repo_dirs_for_redact(list(getattr(args, "repo_dirs", None) or []), cwd=cwd)
     redact_configs = list(getattr(args, "redact_config", None) or [])
 
+    claim_issue_ref: str | None = None
+    claim_local_id: str | None = None
+    claim_sess_ctx: Any = None
+    if claim_arg is not None:
+        claim_sess_ctx, claim_local_id = resolve_unit_caller_context(
+            str(cwd), claim_arg=claim_arg, action_label="loop retro redact"
+        )
+        if claim_sess_ctx.kind == "claimed_worktree":
+            raise ValidationError("已认领的 worktree 禁止执行 loop retro redact --out/--claim（复盘须走 light 认领，I5）")
+        scoped_iss, _ = normalize_claim_arg(claim_arg)
+        if scoped_iss:
+            claim_issue_ref = scoped_iss
+        elif len(raw_issues) == 1:
+            claim_issue_ref = raw_issues[0]
+        else:
+            raise ValidationError("使用 --claim 时请传全限定认领 ID（<仓#号>:claim:...）或同时指定唯一 --issue")
+        if claim_issue_ref not in raw_issues:
+            raw_issues = [*raw_issues, claim_issue_ref]
+
     folded_issues = []
     config: dict[str, Any] | None = None
     extra_hosts: tuple[str, ...] = ()
@@ -314,12 +336,31 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
         forge, config, write_log = rt.forge, rt.config, rt.write_log
         extra_hosts = forge_private_hosts(forge)
         owner = str(config["owner"])
+        folded_by_ref: dict[str, Any] = {}
         with _readonly_forge_guard(forge):
             for ref in dict.fromkeys(raw_issues):
                 raw_iss = forge.get_issue(ref)
-                folded_issues.append(
-                    fold_issue_for_command(raw_iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
-                )
+                f_iss = fold_issue_for_command(raw_iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
+                folded_issues.append(f_iss)
+                folded_by_ref[ref] = f_iss
+        if claim_arg is not None:
+            assert claim_issue_ref is not None and claim_local_id is not None and claim_sess_ctx is not None
+            ck = parse_local_claim_key(claim_local_id, claim_issue_ref)
+            if ck is None or ck[0] != "6":
+                raise ValidationError(f"loop retro redact --claim 仅接受复盘单元（stage='6'）认领，收到 {claim_arg!r}（I5）")
+            c_rec = verify_active_claim_for_attempt(
+                folded_by_ref[claim_issue_ref],
+                issue_ref=claim_issue_ref,
+                unit_id=ck[0],
+                attempt=ck[1],
+                claim_id=claim_local_id,
+                ctx=claim_sess_ctx,
+                require_mode="light" if claim_sess_ctx.kind == "unclaimed_outside" else None,
+                write_log=write_log,
+                forge=forge,
+            )
+            if c_rec.get("by") != "复盘":
+                raise ValidationError(f"loop retro redact --claim 仅允许复盘认领，收到角色 {c_rec.get('by')!r}（I5）")
 
     redact_union = load_redact_yaml_union(
         loop_home=active_loop_home(),

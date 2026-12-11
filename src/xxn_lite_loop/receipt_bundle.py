@@ -131,6 +131,7 @@ def _build_planned_bundle(
     render_title: str | None = None,
     delivery_fields: dict[str, Any] | None = None,
     observe_delivery: bool = False,
+    claim_id: str | None = None,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -205,7 +206,7 @@ def _build_planned_bundle(
         if validate_live:
             record_entry(
                 forge, config, issue_ref, "design", design_fields, design_body_msg,
-                cwd=cwd, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
+                cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
             )
         else:
             validate_record({"v": 1, "kind": "design", "by": ctx.role, "at": now_iso(), **design_fields}, design_body_msg)
@@ -231,7 +232,7 @@ def _build_planned_bundle(
                 record_entry(
                     forge, config, issue_ref, "review",
                     {k: v for k, v in r_fields.items() if k not in {"v", "kind", "by", "at"}},
-                    r_summary, cwd=cwd, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
+                    r_summary, cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
                 )
             else:
                 validate_record(r_fields, r_summary)
@@ -262,7 +263,7 @@ def _build_planned_bundle(
                 record_entry(
                     forge, config, issue_ref, "problem",
                     {k: v for k, v in p_fields.items() if k not in {"v", "kind", "by", "at"}},
-                    p_body, cwd=cwd, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
+                    p_body, cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
                 )
             else:
                 validate_record(p_fields, p_body)

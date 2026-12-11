@@ -95,6 +95,14 @@ def make_mutation_base_records(home: Path, *, number: int = 1) -> list[tuple[str
             },
         ),
         (
+            "claim",
+            {
+                "v": 1, "kind": "claim", "key": "claim:3.1#1:1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                "refs": ["brief:3.1#1"], "at": TS, "brief": "brief:3.1#1", "mode": "worktree",
+                "repo": REPO, "seq": 1,
+            },
+        ),
+        (
             "review",
             {
                 "v": 1, "kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1,

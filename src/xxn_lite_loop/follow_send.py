@@ -403,7 +403,14 @@ def cmd_follow_send(
     folded = fold_issue_fn(issue, owner, write_log=write_log, forge=forge, write_log_entries=wl_entries)
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
 
-    can_send, deny_reason = _check_follow_writer_permission(canonical_ref=canonical_ref, folded=folded, action_label="loop follow send")
+    can_send, deny_reason = _check_follow_writer_permission(
+        canonical_ref=canonical_ref,
+        folded=folded,
+        action_label="loop follow send",
+        claim_id=getattr(args, "claim", None),
+        write_log=write_log,
+        forge=forge,
+    )
     if not can_send:
         raise ValidationError(deny_reason)
     if is_issue_takeover_pending(issue, owner, wl_entries):

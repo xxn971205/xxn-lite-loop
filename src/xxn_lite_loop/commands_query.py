@@ -140,7 +140,12 @@ def _run_adopt_log(
                     untrusted_void_cids=cur_analysis.untrusted_void_cids,
                 )
                 cur_exclude = cur_inflight.partial_cids | cur_dups | cur_analysis.untrusted_void_cids
-                cur_folded = fold_issue(hydrated_cur, owner, exclude_comment_ids=cur_exclude or None)
+                cur_folded = fold_issue(
+                    hydrated_cur,
+                    owner,
+                    exclude_comment_ids=cur_exclude or None,
+                    write_log_entries=issue_entries_list,
+                )
                 if (
                     not cur_analysis.mismatches
                     and not cur_analysis.untrusted_void_cids
@@ -400,7 +405,12 @@ def _run_adopt_log(
                 untrusted_void_cids=sim_analysis.untrusted_void_cids,
             )
             sim_exclude = sim_inflight.partial_cids | sim_dups | sim_analysis.untrusted_void_cids
-            sim_folded = fold_issue(hydrated_sim, owner, exclude_comment_ids=sim_exclude or None)
+            sim_folded = fold_issue(
+                hydrated_sim,
+                owner,
+                exclude_comment_ids=sim_exclude or None,
+                write_log_entries=candidate_issue_entries,
+            )
             if sim_folded.corrupted:
                 bad_cids = [int(c.comment_id) for c in sim_folded.corrupted]
                 detail = "；".join(f"#{c.comment_id}({c.error})" for c in sim_folded.corrupted)

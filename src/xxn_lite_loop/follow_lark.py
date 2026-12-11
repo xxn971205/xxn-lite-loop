@@ -562,10 +562,14 @@ def cmd_follow_poll(
     save_empty_cursor = bool(getattr(args, "save_empty_cursor", False))
     quiet_if_empty = bool(getattr(args, "quiet_if_empty", False))
     if save_empty_cursor:
+        claim_arg = getattr(args, "claim", None)
         can_write, deny_reason = _check_follow_writer_permission(
             canonical_ref=canonical_ref,
             folded=folded,
             action_label="loop follow poll --save-empty-cursor",
+            claim_id=claim_arg,
+            write_log=write_log,
+            forge=forge,
         )
         if not can_write:
             raise ValidationError(deny_reason)
@@ -577,7 +581,12 @@ def cmd_follow_poll(
                 "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
             )
         caller_state, caller_ctx, _ = _resolve_caller_context()
-        if caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进":
+        is_follow_caller = (
+            (caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进")
+            or claim_arg is not None
+            or caller_state == "invalid"
+        )
+        if is_follow_caller:
             if not state.get("active"):
                 raise ValidationError("当前需求群跟进已停止，禁止写入新的本地拉取水位缓存")
             active_group = str(compute_cursor_state_fn(folded, fallback_dir=fb_dir).get("group") or "").strip()

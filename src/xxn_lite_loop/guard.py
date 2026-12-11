@@ -386,6 +386,35 @@ def _evaluate_loop_cli(
     if subcmd == "follow":
         return _evaluate_loop_follow_cli(rest, role)
 
+    if subcmd == "claim":
+        if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
+            return True, "放行", ""
+        if _has_flag_token(rest, "--allow-main-checkout"):
+            return False, "loop claim 已移除 --allow-main-checkout（D1.4）", "交付和修复只认 Git linked worktree"
+        has_release = _has_flag_token(rest, "--release")
+        has_resume = _has_flag_token(rest, "--resume-claim")
+        has_join = _has_flag_token(rest, "--join")
+        has_brief = _has_flag_token(rest, "--brief")
+        if has_release:
+            if has_resume or has_join:
+                return False, "loop claim --release 不能与 --resume-claim 或 --join 组合使用", "请分开执行"
+            if role == "搭档":
+                return True, "放行", ""
+            return (
+                False,
+                f"{role or '未识别角色'}会话禁止执行 loop claim --release（I5）",
+                "已认领单元与调度/巡检禁止释放认领标记，请切回主检出或搭档目录处理",
+            )
+        if not (has_brief or has_resume):
+            return False, "loop claim 缺少 --brief / --resume-claim / --release", "请提供完整认领参数"
+        if role in {"阶段", "修复", "复盘", "裁决", "跟进"}:
+            return True, "放行", ""
+        return (
+            False,
+            f"{role or '未识别角色'}会话禁止执行 loop claim（I5）",
+            "不能从角色目录认领单元简报，请在单元工作区目录执行",
+        )
+
     if subcmd == "pr":
         if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
             return True, "放行", ""

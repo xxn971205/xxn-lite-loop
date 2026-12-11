@@ -18,6 +18,7 @@ from .record_validate import (
 )
 from .schema_core import (
     AUTO_CLOSE_RE,
+    CLAIM_KEY_RE,
     COMMON_FIELDS,
     DESIGN_RECONFIRM_ASK_KEY_RE,
     DESIGN_RECONFIRM_AUTO_KEY_RE,
@@ -32,6 +33,7 @@ from .schema_core import (
     PID_RE,
     TIER_ORDER,
     VALID_BY,
+    VALID_CLAIM_MODES,
     VALID_CONFIRM_NODES,
     VALID_CONFIRM_SWITCH_VALUES,
     VALID_FIX_VALUES,
@@ -64,6 +66,7 @@ from .yaml_frontmatter import (
 
 __all__ = [
     "AUTO_CLOSE_RE",
+    "CLAIM_KEY_RE",
     "COMMON_FIELDS",
     "CorruptedRecord",
     "DELIVERY_SUBSTAGE_RE",
@@ -80,6 +83,7 @@ __all__ = [
     "PID_RE",
     "TIER_ORDER",
     "VALID_BY",
+    "VALID_CLAIM_MODES",
     "VALID_CONFIRM_NODES",
     "VALID_CONFIRM_SWITCH_VALUES",
     "VALID_FIX_VALUES",

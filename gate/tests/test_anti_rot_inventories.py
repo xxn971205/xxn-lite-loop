@@ -328,6 +328,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "record": (["record", "plan", "--issue", "o/r#1"], "xxn_lite_loop.commands_partner.cmd_record"),
         "receipt": (["receipt", "--brief", "o/r#1:brief:1#1", "--file", "f.md"], "xxn_lite_loop.receipt.cmd_receipt"),
         "ruling": (["ruling", "--brief", "o/r#1:brief:裁决:1#1#1", "--file", "f.md"], "xxn_lite_loop.commands_session.cmd_ruling"),
+        "claim": (["claim", "--brief", "o/r#1:brief:3.1#1"], "xxn_lite_loop.commands_claim.cmd_claim"),
         "problem": (["problem"], "xxn_lite_loop.commands_session.cmd_forbidden_session_cmd"),
         "ask": (["ask"], "xxn_lite_loop.commands_session.cmd_forbidden_session_cmd"),
         "stop": (["stop", "--action", "stop:o/r#1:1#1"], "xxn_lite_loop.commands_session.cmd_stop"),
@@ -372,6 +373,8 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 probe_tokens = ["record", "plan"]
             elif subcmd == "pr":
                 probe_tokens = ["pr", "create"]
+            elif subcmd == "claim":
+                probe_tokens = ["claim", "--brief", "o/r#1:brief:3.1#1"]
             else:
                 probe_tokens = [subcmd]
             ok_none, _, _ = guard._evaluate_loop_cli(probe_tokens, 0, None)
@@ -431,6 +434,67 @@ class TestCliSubcommandInventory(unittest.TestCase):
         for role in ALL_GUARD_ROLES:
             if role != "搭档":
                 self.assertFalse(guard._evaluate_loop_cli(["init", "--env-only", "--confirm"], 0, role)[0])
+
+    def test_claim_parser_dispatch_and_guard_full_matrix(self) -> None:
+        parser = loop.build_parser()
+        top_sub_action = next(
+            a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict) and "claim" in a.choices
+        )
+        claim_parser = top_sub_action.choices["claim"]
+        self.assertFalse(claim_parser.allow_abbrev, "`loop claim` parser must disable flag abbreviation")
+        claim_opts = {opt for act in claim_parser._actions for opt in act.option_strings}
+        self.assertNotIn(
+            "--allow-main-checkout",
+            claim_opts,
+            "`loop claim` must NOT expose removed --allow-main-checkout (D1.4)",
+        )
+        self.assertTrue({"--brief", "--join", "--resume-claim", "--release", "--json"}.issubset(claim_opts))
+
+        all_roles: tuple[str | None, ...] = (*ALL_GUARD_ROLES, None)
+        unit_roles = {"阶段", "修复", "复盘", "裁决", "跟进"}
+        global_prefixes: tuple[list[str], ...] = (
+            [],
+            ["--forge", "fake"],
+            ["--store", "s.json", "--config", "c.json"],
+        )
+        for role in all_roles:
+            for prefix in global_prefixes:
+                for ro_cmd in (["claim"], ["claim", "-h"], ["claim", "--help"]):
+                    ok, reason, _ = guard._evaluate_loop_cli([*prefix, *ro_cmd], 0, role)
+                    self.assertTrue(ok, f"expected allow for role={role!r} cmd={prefix + ro_cmd}: {reason}")
+
+                for rel_cmd in (
+                    ["claim", "--release"],
+                    ["claim", "--release", "--brief", "o/r#1:brief:3.1#1"],
+                    ["claim", "--release", "--claim", "o/r#1:claim:3.1#1:1"],
+                ):
+                    ok_rel, reason_rel, _ = guard._evaluate_loop_cli([*prefix, *rel_cmd], 0, role)
+                    self.assertEqual(
+                        ok_rel,
+                        role == "搭档",
+                        f"unexpected guard decision for role={role!r} cmd={prefix + rel_cmd}: {reason_rel}",
+                    )
+
+                for claim_cmd in (
+                    ["claim", "--brief", "o/r#1:brief:3.1#1"],
+                    ["claim", "--brief", "o/r#1:brief:3.1#1", "--join", "claim:3.1#1:1"],
+                    ["claim", "--resume-claim", "o/r#1:claim:3.1#1:1"],
+                ):
+                    ok_clm, reason_clm, _ = guard._evaluate_loop_cli([*prefix, *claim_cmd], 0, role)
+                    self.assertEqual(
+                        ok_clm,
+                        role in unit_roles,
+                        f"unexpected guard decision for role={role!r} cmd={prefix + claim_cmd}: {reason_clm}",
+                    )
+
+                for bad_cmd in (
+                    ["claim", "--brief", "o/r#1:brief:3.1#1", "--allow-main-checkout"],
+                    ["claim", "--release", "--resume-claim", "claim:3.1#1:1"],
+                    ["claim", "--release", "--join", "claim:3.1#1:1"],
+                    ["claim", "--json"],
+                ):
+                    ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, *bad_cmd], 0, role)
+                    self.assertFalse(ok_bad, f"forbidden claim combo {bad_cmd!r} must be denied for role={role!r}")
 
     def test_retro_four_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()
@@ -982,6 +1046,7 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
 
     DEDICATED_OR_SYSTEM_RECORD_KINDS: dict[str, str] = {
         "brief": "dedicated `loop brief`",
+        "claim": "dedicated `loop claim` (allow_claim_cmd=True)",
         "close": "dedicated `loop close`",
         "design": "dedicated `loop design` (or bundled in `loop receipt`)",
         "ledger": "system-derived via `loop sync`, forbidden for all callers",
@@ -1142,6 +1207,7 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
             "stopped": {"brief": "brief:1#1", "reason": "完成"},
             "void": {"comment": 1, "reason": "误记"},
             "close": {"result": "完成", "reason": "done"},
+            "claim": {"stage": "3.1", "attempt": 1, "brief": "brief:3.1#1", "mode": "worktree", "repo": "o/r", "seq": 1},
         }
         for k in sorted(all_kinds - self.SEPARATE_RENDER_KINDS):
             rec = {"v": 1, "kind": k, "key": f"{k}:1", "by": "搭档", **sample_fields[k]}
@@ -1175,6 +1241,7 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
             ("ledger", "ledger 由脚本自动重建"),
             ("merge", "loop merge"),
             ("stopped", "loop stop"),
+            ("claim", "loop claim"),
         ):
             with self.assertRaises(ValidationError) as ctx:
                 record_entry(None, {"owner": "u"}, "o/r#1", blocked_kind, {}, "", cwd="/tmp")
