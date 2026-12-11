@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### 变更
+- 记录结构校验硬化：新增分层结构校验 `validate_record_core_schema`（折叠路径拒收类型/结构损坏并保留历史缺 `task`/`done_when`/`session` 兼容，接管路径 `strict=True` 补齐必填与枚举检查；明确 `plan.gates` 缺失/对象接受、`null` 拒绝，`plan.confirm` 缺失/`null`/对象接受）与 `validate_unit_brief_refs`（拦截跨需求与错配 `brief:` 引用），覆盖 `parse_comment_record` 未闭合/非法公共键、折叠有效与已作废分支、`derive_write_log_inflight` 角色/单元/`pid`/简报引用前置校验，以及 `actions`/`status`/`lifecycle` 历史缺字段容错。
 - 普通 Issue 与 PR 归属收口：仅存在有效 `intake` 记录的需求才纳入 Loop 托管，`next`/`status`/`patrol`/`reconcile`/批量 `sync` 跳过未纳管单，所有写入口（含 `brief` 锚点前、`merge` 待决回读前、`receipt`/`ruling`/`close`/`stop`/`follow send`/本地水位游标与单单 `sync`）在 Stage A 拒写，仅允许搭档执行 `loop record intake` 校验标签、负责人与唯一性后纳管；新增 `pr_ownership.py` 统一收口水合、返工沿用、`loop pr create`、`receipt` 观察、`loop merge` 与废弃 PR 清理 6 处归属校验（拒收 fork、校验目标仓与分支、要求 `Loop: <issue_ref>` 或含 `receipt.delivery_pr` 在内的可信台账绑定且不再采信 `issue["prs"]`；仅合并路径强制精确 head，归属不符一律显式报错并提示补写 `Loop: <issue_ref>`，无归属已合并 PR 在水合与对账均显式停机报错）。
 - `loop-install` 与更新检查对齐安装脚本的双默认技能根目录探测（始终包含 `~/.agents/skills`，检测到已有兼容技能父目录时同步纳入，仍优先遵守 `--target` 与 `XXN_LOOP_SKILL_ROOTS`），并复用旧版 v2 目录清单（`references`、`scripts`、`hooks`）将含旧目录残留的主技能识别为 `legacy` 状态；`loop-install --check` 与 `loop help` 同步输出旧版残留提示，对符号链接与 Git 检出目录明确提示安装器不会自动清理、需手动处理。
 - `paths.py` 务实收口：删除 `canonicalize_posix_path` 内 `os.scandir` 扫盘回退与零调用的 `probe_dir_case_sensitive` / `_probe_segment_in_parent`，合并重复 `%USERPROFILE%` 解析分支，并提取共享 `require_partner_or_outside_permission` 消除 `init_wizard.py` 与 `retro_preflight.py` 重复写权限校验；完整保留 Windows NTFS 物理子树判定、演练身份作用域、Darwin `F_GETPATH` 磁盘大小写识别及双平台工作目录解析。

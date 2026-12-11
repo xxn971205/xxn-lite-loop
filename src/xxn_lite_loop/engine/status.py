@@ -567,7 +567,7 @@ def build_issue_status(
             {
                 "unit": u_id,
                 "attempt": int(att.attempt),
-                "session": str(att.brief["session"]),
+                "session": str(att.brief.get("session") or ""),
                 "brief_key": bkey,
                 "fq_brief_key": fq_bkey,
                 "git_state": git_state,
