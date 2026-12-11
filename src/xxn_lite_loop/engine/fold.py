@@ -15,6 +15,7 @@ from ..schema import (
     check_record_role_authorization,
     evaluate_void_chain,
     parse_comment_record,
+    validate_record_core_schema,
 )
 
 from .fold_passes import (
@@ -213,8 +214,8 @@ def fold_issue(
                 if isinstance(v_parsed, CorruptedRecord):
                     voided_corrupted.append((c_id, voided_at_cid[c_id], v_parsed))
                 elif isinstance(v_parsed, dict) and v_parsed.get("kind") != "ledger":
-                    v_role_err = check_record_role_authorization(v_parsed, folded.by_key)
-                    if v_role_err:
+                    v_schema_err = validate_record_core_schema(v_parsed)
+                    if v_schema_err:
                         voided_corrupted.append(
                             (
                                 c_id,
@@ -222,10 +223,24 @@ def fold_issue(
                                 CorruptedRecord(
                                     comment_id=c_id,
                                     url=comment.get("url", ""),
-                                    error=f"权限校验失败（I5）：{v_role_err}",
+                                    error=f"记录结构校验失败：{v_schema_err}",
                                 ),
                             )
                         )
+                    else:
+                        v_role_err = check_record_role_authorization(v_parsed, folded.by_key)
+                        if v_role_err:
+                            voided_corrupted.append(
+                                (
+                                    c_id,
+                                    voided_at_cid[c_id],
+                                    CorruptedRecord(
+                                        comment_id=c_id,
+                                        url=comment.get("url", ""),
+                                        error=f"权限校验失败（I5）：{v_role_err}",
+                                    ),
+                                )
+                            )
             continue
         parsed = parse_comment_record(comment)
         if parsed is None:
@@ -531,7 +546,7 @@ def _fold_clean_records(
             att_n = attempt if attempt is not None else (int(m_b.group(2)) if m_b else 1)
             if u_id:
                 ua = _ensure_attempt(u_id, att_n, idx)
-                ua.brief = rec
+                ua.brief = rec if isinstance(rec.get("session"), str) else {**rec, "session": ""}
                 if folded.design is not None:
                     ua.brief_design_hash = _design_hash_of(folded.design)
                     ua.brief_te_hash = _te_hash_of(folded.design)

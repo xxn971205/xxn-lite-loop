@@ -55,7 +55,12 @@ def _unit_task_and_done_when(
     if folded.plan:
         for st in folded.plan["stages"]:
             if st["id"] == unit_id:
-                return st["task"], list(st["done_when"]), st["name"]
+                dw = st.get("done_when")
+                return (
+                    str(st.get("task") or ""),
+                    list(dw) if isinstance(dw, list) else [],
+                    str(st.get("name") or ""),
+                )
     if is_fix_batch_unit(unit_id):
         batch_tag = unit_id.split("3.修-", 1)[1]
         pids = _batch_problems_for_unit(folded, unit_id, problems_override)

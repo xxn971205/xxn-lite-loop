@@ -49,6 +49,8 @@ from .schema_core import (
     parse_comment_record,
     pr_token,
     render_record_comment,
+    validate_record_core_schema,
+    validate_unit_brief_refs,
 )
 from .yaml_frontmatter import (
     _find_colon,
@@ -104,4 +106,6 @@ __all__ = [
     "validate_confirm_against_ask",
     "validate_receipt_against_context",
     "validate_record",
+    "validate_record_core_schema",
+    "validate_unit_brief_refs",
 ]

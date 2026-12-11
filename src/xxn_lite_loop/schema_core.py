@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -210,6 +210,7 @@ AUTO_CLOSE_RE = re.compile(
 )
 
 LOOP_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
+LOOP_BLOCK_OPEN_RE = re.compile(r"<!--\s*loop:v1\b")
 
 
 @dataclass
@@ -304,8 +305,16 @@ def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedR
     """Extract loop:v1 JSON from a comment.
     Returns None if not a loop comment, CorruptedRecord if malformed."""
     body = comment.get("body", "")
+    if not isinstance(body, str):
+        return None
     m = LOOP_BLOCK_RE.search(body)
     if not m:
+        if LOOP_BLOCK_OPEN_RE.search(body):
+            return CorruptedRecord(
+                comment_id=comment.get("id", -1),
+                url=comment.get("url", ""),
+                error="unclosed loop:v1 block (missing closing -->)",
+            )
         return None
     raw_json = m.group(1).strip()
     try:
@@ -316,7 +325,18 @@ def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedR
             url=comment.get("url", ""),
             error=f"invalid JSON in loop:v1 block: {exc}",
         )
-    if not isinstance(data, dict) or data.get("v") != 1 or not data.get("kind") or not data.get("key"):
+    v_val = data.get("v") if isinstance(data, dict) else None
+    kind_val = data.get("kind") if isinstance(data, dict) else None
+    key_val = data.get("key") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or type(v_val) is not int
+        or v_val != 1
+        or not isinstance(kind_val, str)
+        or not kind_val.strip()
+        or not isinstance(key_val, str)
+        or not key_val.strip()
+    ):
         return CorruptedRecord(
             comment_id=comment.get("id", -1),
             url=comment.get("url", ""),
@@ -348,3 +368,323 @@ def evaluate_void_chain(
         if prev is None or v_cid < prev:
             voided_at_cid[target_cid] = v_cid
     return active_voided, voided_at_cid
+
+
+_UNIT_ROLES_WITH_BRIEF_REFS = {"阶段", "修复", "裁决", "跟进", "复盘"}
+_INVALID_UNIT_CHARS_RE = re.compile(r'[/+\\*?"<>|]')
+_FQ_REF_RE = re.compile(r"^[^\s:#]+#\d+:.+$", re.DOTALL)
+_KEY_ATTEMPT_RE = re.compile(r"^(?:brief|receipt|ruling|review):(.+)#(\d+)(?:-r\d+)?$")
+
+
+def _normalize_issue_ref_simple(ref: str) -> str:
+    text = re.sub(r"\s+", "", ref.strip()).lower()
+    if "#" in text:
+        repo, _, num = text.rpartition("#")
+        if repo and num.isdecimal():
+            return f"{repo}#{int(num)}"
+    return text
+
+
+def _is_strict_int(val: Any) -> bool:
+    return type(val) is int
+
+
+def _is_str_list(val: Any) -> bool:
+    return isinstance(val, list) and all(isinstance(x, str) for x in val)
+
+
+def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = False) -> str | None:
+    """Validate structural load-bearing fields and types without raising on any JSON input.
+
+    - Fold path (`strict=False`): rejects type errors and structurally broken fields without misclassifying
+      legacy records missing historical fields (`plan.stages[*].task/done_when`, `brief.done_when`).
+    - Adopt path (`strict=True`): additionally enforces required fields and enum values.
+    """
+    if not isinstance(record, Mapping):
+        return "记录载荷必须为对象"
+    kind = record.get("kind")
+    if not isinstance(kind, str) or kind not in KIND_SCHEMAS:
+        return f"未知的记录类型 kind={kind!r}"
+    if kind == "ledger":
+        return None
+    key = record.get("key")
+    if not isinstance(key, str) or not key.strip():
+        return "缺少合法公共字段 key"
+    by = record.get("by")
+    if not isinstance(by, str) or by not in VALID_BY:
+        return f"非法的公共字段 by={by!r}"
+    stage = record.get("stage", "")
+    if stage is not None and not isinstance(stage, str):
+        return f"stage 必须为字符串，收到 {stage!r}"
+    if isinstance(stage, str) and stage:
+        if _INVALID_UNIT_CHARS_RE.search(stage) or (":" in stage and not stage.startswith("裁决:")):
+            return f"非法的逻辑单元 ID stage={stage!r}"
+    attempt = record.get("attempt")
+    if attempt is not None and (not _is_strict_int(attempt) or attempt < 0):
+        return f"attempt 必须为非负整数，收到 {attempt!r}"
+    refs = record.get("refs")
+    if refs is not None and not _is_str_list(refs):
+        return "refs 必须为字符串列表"
+
+    if kind == "intake":
+        repos = record.get("repos")
+        if repos is not None and not _is_str_list(repos):
+            return "intake.repos 必须为字符串列表"
+        if strict and (not _is_str_list(repos) or not repos or not all(r.strip() for r in repos)):
+            return "intake 缺少非空字符串列表 repos"
+    elif kind == "run":
+        st_val = record.get("state")
+        if not isinstance(st_val, str):
+            return f"run.state 必须为字符串，收到 {st_val!r}"
+    elif kind == "plan":
+        if not _is_strict_int(record.get("version")):
+            return f"plan.version 必须为整数，收到 {record.get('version')!r}"
+        stages = record.get("stages")
+        if not isinstance(stages, list) or not stages:
+            return "plan.stages 必须为非空列表"
+        seen_sids: set[str] = set()
+        for idx, st in enumerate(stages):
+            if not isinstance(st, dict):
+                return f"plan.stages[{idx}] 必须为对象"
+            sid = st.get("id")
+            if not isinstance(sid, str) or not sid or not is_valid_stage_id(sid):
+                return f"plan.stages[{idx}].id 非法：{sid!r}"
+            if sid in seen_sids:
+                return f"plan.stages 包含重复阶段 id={sid!r}"
+            seen_sids.add(sid)
+            if "done_when" in st and st["done_when"] is not None and not isinstance(st["done_when"], list):
+                return f"plan.stages[{idx}].done_when 必须为列表"
+            if "name" in st and st["name"] is not None and not isinstance(st["name"], str):
+                return f"plan.stages[{idx}].name 必须为字符串"
+            if "task" in st and st["task"] is not None and not isinstance(st["task"], str):
+                return f"plan.stages[{idx}].task 必须为字符串"
+            if strict:
+                if not isinstance(st.get("name"), str) or not st["name"].strip():
+                    return f"plan.stages[{idx}] 缺少非空字符串 name"
+                if not isinstance(st.get("task"), str) or not st["task"].strip():
+                    return f"plan.stages[{idx}] 缺少非空字符串 task"
+                if not isinstance(st.get("done_when"), list):
+                    return f"plan.stages[{idx}] 缺少列表 done_when"
+        if "gates" in record and not isinstance(record["gates"], dict):
+            return "plan.gates 必须为对象"
+        confirm_val = record.get("confirm")
+        if confirm_val is not None and not isinstance(confirm_val, dict):
+            return "plan.confirm 必须为对象"
+        rl = record.get("review_limit")
+        if rl is not None and (not _is_strict_int(rl) or rl < 1):
+            return f"plan.review_limit 必须为正整数，收到 {rl!r}"
+        redo = record.get("redo")
+        if redo is not None and not _is_str_list(redo):
+            return "plan.redo 必须为字符串列表"
+        tier = record.get("tier")
+        if tier is not None:
+            if not isinstance(tier, str):
+                return f"plan.tier 必须为字符串，收到 {tier!r}"
+            if strict and tier not in ENUM_RULES[("plan", "tier")]:
+                return f"plan.tier 非法：{tier!r}"
+    elif kind == "design":
+        if not _is_strict_int(record.get("version")):
+            return f"design.version 必须为整数，收到 {record.get('version')!r}"
+        if not isinstance(record.get("hash"), str) or not record["hash"]:
+            return "design.hash 必须为非空字符串"
+        if "missing" in record and record["missing"] is not None and not isinstance(record["missing"], list):
+            return "design.missing 必须为列表"
+    elif kind == "brief":
+        sess = record.get("session")
+        if sess is not None and not isinstance(sess, str):
+            return f"brief.session 必须为字符串，收到 {sess!r}"
+        if strict and (not isinstance(sess, str) or sess not in ENUM_RULES[("brief", "session")]):
+            return f"brief 缺少合法必填字段 session={sess!r}"
+        probs = record.get("problems")
+        if probs is not None and not _is_str_list(probs):
+            return "brief.problems 必须为字符串列表"
+        dw = record.get("done_when")
+        if dw is not None and not isinstance(dw, (list, str)):
+            return "brief.done_when 必须为列表或字符串"
+        if strict and not isinstance(dw, list):
+            return "brief 缺少列表字段 done_when"
+    elif kind == "receipt":
+        r_status = record.get("status")
+        if not isinstance(r_status, str) or not r_status.strip():
+            return "receipt 缺少必填字段 status"
+        if strict and r_status not in ENUM_RULES[("receipt", "status")]:
+            return f"receipt.status 非法：{r_status!r}"
+        for opt_s in ("reason", "result", "after_confirm"):
+            ov = record.get(opt_s)
+            if ov is not None:
+                if not isinstance(ov, str):
+                    return f"receipt.{opt_s} 必须为字符串"
+                if strict and ov not in ENUM_RULES[("receipt", opt_s)]:
+                    return f"receipt.{opt_s} 非法：{ov!r}"
+        checks = record.get("checks")
+        if checks is not None:
+            if not isinstance(checks, list):
+                return "receipt.checks 必须为列表"
+            for idx, item in enumerate(checks):
+                if isinstance(item, dict) and "id" in item:
+                    cid_val = item["id"]
+                    if not (isinstance(cid_val, str) or _is_strict_int(cid_val)):
+                        return f"receipt.checks[{idx}].id 必须为字符串或整数"
+        fixes = record.get("fixes")
+        if fixes is not None and not isinstance(fixes, dict):
+            return "receipt.fixes 必须为对象"
+    elif kind == "review":
+        if (
+            not _is_strict_int(record.get("round"))
+            or not isinstance(record.get("pass"), bool)
+            or not _is_strict_int(record.get("blocking"))
+        ):
+            return "review 必填字段 round/pass/blocking 缺失或类型非法"
+    elif kind == "problem":
+        if not is_valid_pid(record.get("pid")):
+            return f"problem.pid 非法：{record.get('pid')!r}"
+        triage = record.get("triage")
+        if not isinstance(triage, str):
+            return f"problem.triage 必须为字符串，收到 {triage!r}"
+        p_state = record.get("state")
+        if not isinstance(p_state, str):
+            return f"problem.state 必须为字符串，收到 {p_state!r}"
+        if not isinstance(record.get("baseline"), str) or not record["baseline"]:
+            return "problem.baseline 必须为非空字符串"
+    elif kind == "ruling":
+        outcome = record.get("outcome")
+        if not isinstance(outcome, str) or not outcome.strip():
+            return f"ruling 缺少必填字段 outcome={outcome!r}"
+        if strict and outcome not in ENUM_RULES[("ruling", "outcome")]:
+            return f"ruling.outcome 非法：{outcome!r}"
+        triage = record.get("triage")
+        if triage is not None and not isinstance(triage, dict):
+            return "ruling.triage 必须为对象"
+    elif kind == "ask":
+        topic = record.get("topic")
+        if topic is not None and not isinstance(topic, str):
+            return "ask.topic 必须为字符串"
+        if strict and (not isinstance(topic, str) or not topic.strip()):
+            return "ask 缺少非空字符串 topic"
+        options = record.get("options")
+        if options is not None and not isinstance(options, list):
+            return "ask.options 必须为列表"
+    elif kind == "follow":
+        f_act = record.get("action")
+        if f_act is not None and not isinstance(f_act, str):
+            return f"follow.action 必须为字符串，收到 {f_act!r}"
+        f_group = record.get("group")
+        if f_group is not None and not isinstance(f_group, str):
+            return f"follow.group 必须为字符串，收到 {f_group!r}"
+        f_prio = record.get("priority")
+        if f_prio is not None and not isinstance(f_prio, str):
+            return f"follow.priority 必须为字符串，收到 {f_prio!r}"
+        if strict and (not isinstance(f_group, str) or not f_group.strip()):
+            return "follow 缺少非空字符串 group"
+    elif kind == "patrol":
+        finding = record.get("finding")
+        if not isinstance(finding, str) or not finding.strip():
+            return f"patrol 缺少必填字段 finding={finding!r}"
+        if strict and finding not in ENUM_RULES[("patrol", "finding")]:
+            return f"patrol.finding 非法：{finding!r}"
+        target = record.get("target")
+        if target is not None and not isinstance(target, str):
+            return "patrol.target 必须为字符串"
+    elif kind == "merge":
+        for opt_s in ("unit", "reason", "pr"):
+            ov = record.get(opt_s)
+            if ov is not None and not isinstance(ov, str):
+                return f"merge.{opt_s} 必须为字符串"
+        if strict:
+            if not isinstance(record.get("unit"), str) or not record["unit"].strip():
+                return "merge 缺少必填字段 unit"
+            m_reason = record.get("reason")
+            if not isinstance(m_reason, str) or m_reason not in ENUM_RULES[("merge", "reason")]:
+                return f"merge 缺少合法必填字段 reason={m_reason!r}"
+    elif kind == "close":
+        c_res = record.get("result")
+        if not isinstance(c_res, str) or not c_res.strip():
+            return "close 缺少必填字段 result"
+        if strict and c_res not in ENUM_RULES[("close", "result")]:
+            return f"close.result 非法：{c_res!r}"
+    elif kind == "void":
+        if not _is_strict_int(record.get("comment")):
+            return f"void.comment 必须为整数，收到 {record.get('comment')!r}"
+    elif kind == "stopped":
+        if not isinstance(record.get("brief"), str) or not record["brief"].strip():
+            return "stopped.brief 必须为非空字符串"
+        s_reason = record.get("reason")
+        if s_reason is not None and not isinstance(s_reason, str):
+            return "stopped.reason 必须为字符串"
+        if strict and (not isinstance(s_reason, str) or not s_reason.strip()):
+            return "stopped.reason 必须为非空字符串"
+        if "host_verified" in record and record["host_verified"] is not False:
+            return f"stopped.host_verified 只能为 False，收到 {record['host_verified']!r}"
+    elif kind == "bell":
+        if not isinstance(record.get("for"), str) or not record["for"].strip():
+            return "bell.for 必须为非空字符串"
+
+    if strict:
+        schema = KIND_SCHEMAS[kind]
+        for req_f in sorted(schema["required"]):
+            if kind == "plan" and req_f == "gates":
+                continue
+            val = record.get(req_f)
+            if req_f not in record or val is None or (val == "" and req_f != "missing"):
+                return f"{kind} 缺少必填字段 {req_f}"
+        for (ekind, efield), valid_vals in ENUM_RULES.items():
+            if kind == ekind and efield in record and record[efield] is not None:
+                val = record[efield]
+                if not isinstance(val, str) or val not in valid_vals:
+                    return f"{kind}.{efield} 非法：{val!r}"
+    return None
+
+
+def validate_unit_brief_refs(
+    record: Mapping[str, Any],
+    issue_ref: str,
+    briefs_by_key: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Reject cross-issue or mismatched `brief:` references on unit-session records."""
+    if record.get("by") not in _UNIT_ROLES_WITH_BRIEF_REFS:
+        return None
+    raw_refs: list[Any] = []
+    if isinstance(record.get("refs"), list):
+        raw_refs.extend(record["refs"])
+    if isinstance(record.get("brief"), str):
+        raw_refs.append(record["brief"])
+    if not raw_refs:
+        return None
+
+    norm_self = _normalize_issue_ref_simple(issue_ref)
+    unit = str(record.get("stage") or "")
+    attempt = record.get("attempt")
+    if (not unit or attempt is None) and isinstance(record.get("key"), str):
+        m_ka = _KEY_ATTEMPT_RE.fullmatch(record["key"])
+        if m_ka:
+            if not unit:
+                unit = m_ka.group(1)
+            if attempt is None:
+                attempt = int(m_ka.group(2))
+    expected_bkey = (
+        f"brief:{unit}#{attempt}"
+        if (unit and isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 1)
+        else ""
+    )
+
+    for raw in raw_refs:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if _FQ_REF_RE.fullmatch(text):
+            ref_issue, rest = text.split(":", 1)
+            if _normalize_issue_ref_simple(ref_issue) == norm_self:
+                local_key = rest
+            else:
+                if rest.startswith("brief:") or ":brief:" in text:
+                    return f"禁止跨需求引用简报 {text!r}（当前需求 {issue_ref}）"
+                continue
+        else:
+            local_key = text
+        if not local_key.startswith("brief:"):
+            continue
+        if not expected_bkey or local_key != expected_bkey:
+            return f"简报引用 {text!r} 与当前记录单元 {unit}#{attempt} 不匹配"
+        if briefs_by_key is not None and local_key not in briefs_by_key:
+            return f"引用的简报 {local_key!r} 不存在"
+    return None

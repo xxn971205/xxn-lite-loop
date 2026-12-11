@@ -198,7 +198,7 @@ def issue_lifecycle(folded: FoldedIssue) -> str:
         return "被外部关闭"
 
     # 5. 未开工 / 已停
-    if folded.run is None or folded.run["state"] == "off":
+    if folded.run is None or folded.run.get("state") == "off":
         return "未开工/已停"
 
     # 6. 在跑
