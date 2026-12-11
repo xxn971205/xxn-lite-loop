@@ -1092,9 +1092,12 @@ class Harness:
             "conflict": False,
             "draft": False,
             "altered": False,
+            "body": f"Loop: {issue_ref}",
         }
         if "ci" in kwargs and "required_ci" not in kwargs:
             cur.pop("required_ci", None)
+        if "body" in kwargs and kwargs["body"] is None:
+            kwargs = {k: v for k, v in kwargs.items() if k != "body"}
         cur.update(kwargs)
         self.mutate_issue(issue_ref, lambda d: d.setdefault("prs", {}).__setitem__(unit_attempt_key, cur))
 

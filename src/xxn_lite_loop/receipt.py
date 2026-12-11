@@ -49,6 +49,7 @@ from .write_ops import (
     _try_nonfatal_sync,
     format_void_recovery,
     raise_stage_b_author_mismatch_error,
+    require_issue_has_intake,
     require_no_residual_receipt_intents,
 )
 
@@ -259,6 +260,7 @@ def cmd_receipt(
         fq_brief, receipt_key = f"{issue_ref}:{bkey}", f"receipt:{unit_id}#{attempt}"
 
         full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
+        require_issue_has_intake(issue_ref, full_folded, action_label="提交回执")
         existing_partials, existing_receipts = _collect_unit_attempt_comments(
             issue, owner, unit_id, attempt, voided_ids=voided_ids, verified_dups=verified_dups
         )

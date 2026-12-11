@@ -46,6 +46,7 @@ from .write_ops import (
     raise_stage_b_partial_remote_error,
     raise_stage_b_write_log_error,
     record_entry,
+    require_issue_has_intake,
 )
 
 __all__ = [
@@ -225,6 +226,7 @@ def cmd_record(
             hydrated_iss, folded_close = hydrate_and_fold_issue(
                 forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
             )
+            require_issue_has_intake(issue_ref, folded_close, action_label="记收尾")
             replay_key = meta.get("key")
             if not (isinstance(replay_key, str) and replay_key in folded_close.by_key):
                 host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
@@ -241,6 +243,7 @@ def cmd_record(
         if ctx.role == "搭档" and args.kind == "confirm" and "problems" in meta:
             raw_probs = meta.pop("problems")
             owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
+            require_issue_has_intake(issue_ref, owner_folded, action_label="记确认")
             target_confirm_key = meta.get("key")
             if not target_confirm_key:
                 for rk in meta.get("refs") or []:
@@ -399,6 +402,7 @@ def cmd_reask(
             raise ValidationError(f"loop reask 仅适用于入口卡点 ask（ask:入口:<阶段>:p<版本>:r<轮次>），收到 {old_ask['key']!r}")
 
         owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
+        require_issue_has_intake(issue_ref, owner_folded, action_label="重问入口卡点")
         conf = owner_folded.confirms_by_ask.get(old_ask["key"])
         if conf is None or conf.get("decision") != "拒绝":
             raise ValidationError(f"入口卡点 {old_ask['key']} 尚未被拒绝，无需 reask")
@@ -459,6 +463,7 @@ def cmd_ask_downgrade(
         forge.refresh()
         issue = forge.get_issue(args.issue)
         folded = fold_issue_for_command(issue, config["owner"], write_log=wl_store, forge=forge)
+        require_issue_has_intake(args.issue, folded, action_label="发起降档确认")
         existing_seq = sum(
             1 for k in folded.asks.keys() if k.startswith(f"ask:降档:{to_tier}:")
         )
@@ -562,6 +567,7 @@ def cmd_design(
         forge.refresh()
         issue = forge.get_issue(args.issue)
         folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
+        require_issue_has_intake(args.issue, folded, action_label="更新设计")
         next_ver = (folded.design["version"] + 1) if folded.design else 1
         prep = prepare_design_submission(
             content,

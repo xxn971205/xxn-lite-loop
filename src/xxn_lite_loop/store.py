@@ -692,7 +692,20 @@ class FakeForge:
         flags = {k: kwargs.pop(k) for k in _OPTIONAL_PR_FLAGS if k in kwargs}
         if branch is not None:
             kwargs.setdefault("head_branch", branch)
-        entry = _build_pr_entry(repo=resolved_repo, pr_id=pr_id, head=head, flags=flags, **kwargs)
+        existing_entry = (issue.get("prs") or {}).get(unit_attempt_key)
+        existing_alias = existing_entry if isinstance(existing_entry, dict) else self._find_pr_entry_by_id(
+            issue, resolved_repo, pr_id
+        )
+        raw_body = kwargs.pop("body", None)
+        if raw_body is not None:
+            resolved_body = str(raw_body)
+        elif isinstance(existing_alias, dict) and "body" in existing_alias:
+            resolved_body = str(existing_alias.get("body") or "")
+        else:
+            resolved_body = f"Loop: {issue_ref}"
+        entry = _build_pr_entry(
+            repo=resolved_repo, pr_id=pr_id, head=head, body=resolved_body, flags=flags, **kwargs
+        )
         issue.setdefault("prs", {})[unit_attempt_key] = entry
 
         def _sync_other(other: dict[str, Any]) -> None:

@@ -523,6 +523,12 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
         assert head_br is not None
         work_dir = self.home / "work" / "team+api-1" / "3.1#1" / "team+api"
         work_dir.mkdir(parents=True, exist_ok=True)
+        intake_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["team/api"],
+            "brought": {"需求说明": "测试 GitHub 合并队列拦截", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        }
+        gh_forge.add_comment(issue_ref, render_record_comment("Queued GH PR Test", intake_rec, "需求登记"), author="alice")
         brief_rec = {
             "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度",
             "stage": "3.1", "attempt": 1, "refs": [], "title": "Queued GH PR Test·3.1",
@@ -763,6 +769,13 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
             issue_ref_co, "3.1#1", repo="team/api", pr_id="team/api#55",
             head="e" * 40, branch=head_co, base_branch=base_co, state="open", body="legacy PR without Loop line",
         )
+        r1_rec = {
+            "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+            "refs": ["brief:3.1#1"], "status": "阻塞", "checks": [{"id": "C1", "ok": False, "evidence": "rework"}],
+            "delivery_pr": {"pr": "team/api#55", "head": "e" * 40}, "at": "2026-12-09T00:01:00Z",
+        }
+        c_r1 = f.add_comment(issue_ref_co, render_record_comment("Demo 3.1", r1_rec, "receipt"), author="alice")
+        self.wl.append(issue_ref_co, c_r1, r1_rec)
         wd_a2 = self.home / "work" / f"team+api-{issue_ref_co.split('#')[1]}" / "3.1#2" / "team+api"
         wd_a2.mkdir(parents=True, exist_ok=True)
         b2_rec = {

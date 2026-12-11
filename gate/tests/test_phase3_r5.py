@@ -28,6 +28,12 @@ def _seed_completed_issue(forge: FakeForge, *, stopped: bool = True, with_follow
     ref = iss["ref"]
     records: list[dict[str, Any]] = [
         {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["team/api"],
+            "brought": {"需求说明": "design body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            "at": "2026-12-05T23:59:59Z",
+        },
+        {
             "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
             "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
             "follow_group": "g1", "redo": [],
@@ -486,6 +492,12 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
 
             for rec in (
                 {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                    "owner": "alice", "source": "用户", "repos": ["team/api"],
+                    "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    "at": "2026-12-05T23:59:59Z",
+                },
+                {
                     "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
                     "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,
                     "follow_group": "", "redo": [], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关"},
@@ -598,6 +610,7 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             forge.add_repo_pr(
                 "team/backend", pr_id="team/backend#77", head="7" * 40,
                 head_branch="loopwork/team+api-1-3.1", base_branch=base, state="open",
+                body=f"Loop: {ref}",
             )
             fresh = forge.get_issue(ref)
             folded = fold_issue(fresh, "alice")
@@ -643,6 +656,7 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             forge.add_repo_pr(
                 "team/api", pr_id="team/api#78", head="8" * 40,
                 head_branch="loopwork/team+api-2-3.1", base_branch=base2, state="open",
+                body=f"Loop: {ref2}",
             )
             fresh2 = forge.get_issue(ref2)
             folded2 = fold_issue(fresh2, "alice")
@@ -684,6 +698,12 @@ class TestOpusNote12ObsoletePrCleanup(unittest.TestCase):
             ref_done = iss_done["ref"]
             base_done = default_baseline_branch(iss_done)
             for rec in (
+                {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                    "owner": "alice", "source": "用户", "repos": ["team/api"],
+                    "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    "at": "2026-12-05T23:59:59Z",
+                },
                 {
                     "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
                     "version": 1, "retro": False, "prod_verify": False, "review_limit": 2,

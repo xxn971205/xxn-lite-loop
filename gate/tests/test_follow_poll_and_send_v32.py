@@ -388,6 +388,12 @@ class TestFollowSendExpressionUpgrades(unittest.TestCase):
 
             forge = FakeForge(root / "forge.json")
             forge.create_issue(repo="o/r", title="门店盘点导出", body="body", assignee="alice", labels=["loop"])
+            intake_rec = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-09T10:00:00Z", "owner": "alice", "source": "用户", "repos": ["o/r"],
+                "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            }
+            forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", intake_rec, ""))
             forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_plan_record(1), ""))
             forge.add_comment("o/r#1", "alice", render_record_comment("门店盘点导出", _make_follow_record("开始", key="follow:开始:1"), ""))
             brief_rec = {

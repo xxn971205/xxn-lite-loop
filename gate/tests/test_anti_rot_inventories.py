@@ -974,7 +974,6 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
         "brief": "dedicated `loop brief`",
         "close": "dedicated `loop close`",
         "design": "dedicated `loop design` (or bundled in `loop receipt`)",
-        "intake": "dedicated `loop new` (cmd_record fallback only for Stage B recovery)",
         "ledger": "system-derived via `loop sync`, forbidden for all callers",
         "merge": "dedicated `loop merge` (allow_merge_cmd=True)",
         "receipt": "dedicated `loop receipt`",

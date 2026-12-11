@@ -677,6 +677,25 @@ class TestWriteLogCliRegressions(unittest.TestCase):
         iss = forge.create_issue("o/r", "LockTimeout", "body", "alice", labels=["loop"])
         cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
         log_path = self.home / "write-log.jsonl"
+        from xxn_lite_loop.write_ops import record_entry
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            record_entry(
+                forge,
+                cfg,
+                iss["ref"],
+                "intake",
+                {
+                    "key": "intake",
+                    "owner": "alice",
+                    "source": "用户",
+                    "repos": ["o/r"],
+                    "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                },
+                "需求登记",
+                cwd=str(self.partner_dir),
+                skip_sync=True,
+                write_log=JsonlWriteLogStore(log_path),
+            )
         lock_path = log_path.parent / f"{log_path.name}.lock"
         acquired_flag = self.root / "wl_lock_held.txt"
         child_code = f"""

@@ -429,6 +429,8 @@ def cmd_patrol(
         )
         if not explicit_issue and _is_genuinely_ended_issue(iss, folded, host_sessions):
             return
+        if folded.intake is None:
+            return
         if not dry_run and report.ok and report.pending_duplicates:
             commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 

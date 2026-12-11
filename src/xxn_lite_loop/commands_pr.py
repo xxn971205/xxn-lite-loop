@@ -28,7 +28,6 @@ from .forge import (
     format_fq_key,
     is_valid_git_branch_name,
     parse_fq_key,
-    pr_identity,
     validate_create_pr_args,
 )
 from .paths import (
@@ -40,9 +39,13 @@ from .paths import (
     workdir_matches_attempt,
 )
 from .pr_hydration import (
-    resolve_carry_over_pr,
     resolve_expected_base_branch,
     resolve_target_repo,
+)
+from .pr_ownership import (
+    body_has_provenance as _body_has_provenance,
+    provenance_line as _provenance_line,
+    verify_pr_ownership,
 )
 from .schema import ValidationError
 from .write_log import WriteLogStore
@@ -53,6 +56,7 @@ from .write_ops import (
     _resolve_fq_record,
     _resolve_write_log,
     hydrate_and_fold_issue,
+    require_issue_has_intake,
 )
 
 __all__ = [
@@ -293,17 +297,6 @@ def _read_safe_body_file(
         raise ValidationError(f"--body-file 不是合法 UTF-8 文本：{exc}") from exc
 
 
-def _provenance_line(issue_ref: str) -> str:
-    return f"Loop: {issue_ref}"
-
-
-def _body_has_provenance(body: str | None, issue_ref: str) -> bool:
-    if not isinstance(body, str) or not body:
-        return False
-    pattern = re.compile(rf"(?m)^[ \t]*Loop:[ \t]*{re.escape(issue_ref)}[ \t]*$")
-    return bool(pattern.search(body))
-
-
 def _assemble_pr_body(raw_body: str | None, issue_ref: str) -> str:
     prov = _provenance_line(issue_ref)
     if raw_body is None or not raw_body.strip():
@@ -339,72 +332,6 @@ def _pr_state_error(
     if pr.get("queued") is True:
         return "PR 已进入合并队列（queued），违反 Loop 原子合并约束"
     return None
-
-
-def _collect_prior_lineage_bound_pr_ids(
-    forge: Any,
-    issue: dict[str, Any],
-    issue_ref: str,
-    folded: FoldedIssue,
-    unit_id: str,
-    current_attempt: int,
-    head_branch: str,
-    target_repo: str,
-) -> set[tuple[str, str]]:
-    """Collect `(repo, pr_id)` identities explicitly bound to prior attempts on the same carry-over lineage."""
-    bound: set[tuple[str, str]] = set()
-    atts = folded.unit_attempts.get(unit_id) or {}
-    cur_att_num = current_attempt
-    visited: set[int] = set()
-    while cur_att_num not in visited:
-        visited.add(cur_att_num)
-        _, should_carry, prev_num = compute_branch_lineage(folded, unit_id, cur_att_num)
-        if not should_carry or prev_num is None or prev_num not in atts:
-            break
-        prev_att = atts[prev_num]
-        prev_ua = f"{unit_id}#{prev_num}"
-        for ask_rec in prev_att.merge_asks.values():
-            if isinstance(ask_rec, dict) and ask_rec.get("pr"):
-                bound.add(pr_identity(target_repo, str(ask_rec["pr"])))
-        for conf_rec in prev_att.merge_auto_confirms.values():
-            if isinstance(conf_rec, dict) and conf_rec.get("pr"):
-                bound.add(pr_identity(target_repo, str(conf_rec["pr"])))
-        if isinstance(prev_att.merge_failure, dict) and prev_att.merge_failure.get("pr"):
-            bound.add(pr_identity(target_repo, str(prev_att.merge_failure["pr"])))
-        issue_pr = (issue.get("prs") or {}).get(prev_ua)
-        if isinstance(issue_pr, dict) and issue_pr.get("pr") and not issue_pr.get("error"):
-            bound.add(pr_identity(str(issue_pr.get("repo") or target_repo), str(issue_pr["pr"])))
-        if getattr(forge, "self_hydrated_prs", False):
-            prev_pr, _, _ = resolve_carry_over_pr(forge, issue, issue_ref, folded, unit_id, prev_num, head_branch)
-            if isinstance(prev_pr, dict) and prev_pr.get("pr"):
-                bound.add(pr_identity(str(prev_pr.get("repo") or target_repo), str(prev_pr["pr"])))
-        cur_att_num = prev_num
-    return bound
-
-
-def _verify_pr_ownership(
-    pr: Mapping[str, Any],
-    *,
-    forge: Any,
-    issue: dict[str, Any],
-    issue_ref: str,
-    folded: FoldedIssue,
-    unit_id: str,
-    attempt: int,
-    target_repo: str,
-    head_branch: str,
-) -> bool:
-    """Prove `pr` belongs to `issue_ref` via canonical `Loop: <issue_ref>` provenance or prior carry-over binding."""
-    if _body_has_provenance(pr.get("body"), issue_ref):
-        return True
-    pr_id = str(pr.get("pr") or "")
-    if not pr_id:
-        return False
-    pr_repo = str(pr.get("repo") or target_repo)
-    bound_ids = _collect_prior_lineage_bound_pr_ids(
-        forge, issue, issue_ref, folded, unit_id, attempt, head_branch, target_repo
-    )
-    return pr_identity(pr_repo, pr_id) in bound_ids
 
 
 def _format_pr_result(
@@ -568,6 +495,7 @@ def cmd_pr_create(
         owner = str(config["owner"])
         raw_issue = forge.get_issue(issue_ref)
         issue, folded = hydrate_and_fold_issue(forge, raw_issue, owner, write_log=wl_store)
+        require_issue_has_intake(issue_ref, folded, action_label="创建 PR")
 
         if str(issue.get("state") or "").lower() != "open":
             raise ValidationError(f"需求 {issue_ref} 当前状态为 {issue.get('state')!r}（非 open），禁止创建 PR")
@@ -662,20 +590,21 @@ def cmd_pr_create(
             )
             if state_err is not None:
                 raise ValidationError(f"已存在的 open PR {cand.get('pr')!r} 状态不合规，拒绝复用：{state_err}")
-            if not _verify_pr_ownership(
+            own = verify_pr_ownership(
                 cand,
-                forge=forge,
                 issue=issue,
                 issue_ref=issue_ref,
                 folded=folded,
                 unit_id=unit_id,
                 attempt=int(attempt),
-                target_repo=target_repo,
-                head_branch=head_branch,
-            ):
-                raise ValidationError(
-                    f"已存在的 open PR {cand.get('pr')!r} 缺少规范溯源行 `Loop: {issue_ref}` 且无法由前序尝试证明沿用，拒绝复用"
-                )
+                expected_repo=target_repo,
+                expected_head_branch=head_branch,
+                expected_base_branch=base_branch,
+                require_exact_head=False,
+                case_insensitive_repo=ctx.is_windows,
+            )
+            if not own.ok:
+                raise ValidationError(f"已存在的 open PR {cand.get('pr')!r} 归属核验失败，拒绝复用：{own.reason}")
             res = _format_pr_result(
                 cand,
                 status="已存在",
@@ -759,19 +688,21 @@ def cmd_pr_create(
                 expected_base_branch=base_branch,
                 case_insensitive_repo=ctx.is_windows,
             )
-            owned = _verify_pr_ownership(
+            own = verify_pr_ownership(
                 cand,
-                forge=forge,
                 issue=issue,
                 issue_ref=issue_ref,
                 folded=folded,
                 unit_id=unit_id,
                 attempt=int(attempt),
-                target_repo=target_repo,
-                head_branch=head_branch,
+                expected_repo=target_repo,
+                expected_head_branch=head_branch,
+                expected_base_branch=base_branch,
+                require_exact_head=False,
+                case_insensitive_repo=ctx.is_windows,
             )
-            if state_err is not None or not owned:
-                reason = state_err or f"缺少规范溯源行 `Loop: {issue_ref}` 且无法证明沿用归属"
+            if state_err is not None or not own.ok:
+                reason = state_err or own.reason
                 raise CommitStageError(
                     f"创建 PR 请求已发出，但回读到的 PR {cand.get('pr')!r} 状态或归属异常：{reason}",
                     exit_code=4,

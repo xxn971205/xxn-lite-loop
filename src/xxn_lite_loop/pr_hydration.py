@@ -22,6 +22,7 @@ from .engine import (
 )
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, now_iso, pr_identity
+from .pr_ownership import provenance_line, resolve_unit_target_repo, verify_pr_ownership
 from .schema import ValidationError, parse_comment_record
 from .write_log import (
     WriteLogStore,
@@ -79,30 +80,7 @@ def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
 
 def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:
     """Determine target repository for a merge unit attempt using brief metadata or the plan effective at `att`."""
-    if att is not None and isinstance(att.brief, dict):
-        brief_repo = att.brief.get("repo")
-        if isinstance(brief_repo, str) and brief_repo.strip():
-            return brief_repo.strip()
-        workdir = att.brief.get("workdir")
-        if isinstance(workdir, dict) and len(workdir) == 1:
-            only_repo = next(iter(workdir.keys()))
-            if isinstance(only_repo, str) and only_repo.strip():
-                return only_repo.strip()
-    eff_plan = folded.plan_effective_at(att.first_idx) if att is not None else folded.plan
-    if eff_plan and isinstance(eff_plan.get("stages"), list):
-        for st in eff_plan["stages"]:
-            if isinstance(st, dict) and st.get("id") == unit_id:
-                st_repo = st.get("repo")
-                if isinstance(st_repo, str) and st_repo.strip():
-                    return st_repo.strip()
-                return str(folded.issue["repo"])
-    if eff_plan is not folded.plan and folded.plan and isinstance(folded.plan.get("stages"), list):
-        for st in folded.plan["stages"]:
-            if isinstance(st, dict) and st.get("id") == unit_id:
-                st_repo = st.get("repo")
-                if isinstance(st_repo, str) and st_repo.strip():
-                    return st_repo.strip()
-    return str(folded.issue["repo"])
+    return resolve_unit_target_repo(folded, unit_id, att)
 
 
 def resolve_carry_over_pr(
@@ -114,7 +92,7 @@ def resolve_carry_over_pr(
     prev_att_num: int,
     fallback_branch: str,
 ) -> tuple[dict[str, Any] | None, str, str]:
-    """Look up an open PR from `prev_att_num` with explicit repo, branch, and expected base_branch."""
+    """Look up an open PR from `prev_att_num` with explicit repo, branch, expected base_branch, and ownership check."""
     prev_att = (folded.unit_attempts.get(unit_id) or {}).get(prev_att_num)
     target_repo = resolve_target_repo(folded, unit_id, prev_att)
     expected_base = resolve_expected_base_branch(issue)
@@ -132,6 +110,20 @@ def resolve_carry_over_pr(
         base_branch=expected_base or None,
     )
     if isinstance(prev_pr, dict) and not prev_pr.get("error") and prev_pr.get("state") == "open":
+        own = verify_pr_ownership(
+            prev_pr,
+            issue=issue,
+            issue_ref=issue_ref,
+            folded=folded,
+            unit_id=unit_id,
+            attempt=prev_att_num,
+            expected_repo=target_repo,
+            expected_head_branch=prev_branch or None,
+            expected_base_branch=expected_base or None,
+            require_exact_head=False,
+        )
+        if not own.ok:
+            raise ValidationError(f"返工沿用旧 PR 归属核验失败（{unit_id}#{prev_att_num}）：{own.reason}")
         return prev_pr, target_repo, prev_branch
     return None, target_repo, prev_branch
 
@@ -343,6 +335,74 @@ def _apply_pending_merge_guards(
     return guarded
 
 
+def _apply_self_hydrated_ownership_checks(
+    issue: dict[str, Any],
+    base_folded: FoldedIssue,
+) -> dict[str, Any]:
+    """Enforce PR ownership on self-hydrated test doubles without silently dropping unowned or merged PRs."""
+    raw_prs = issue.get("prs")
+    if not isinstance(raw_prs, dict) or not raw_prs or base_folded.intake is None:
+        return issue
+
+    issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+    expected_base = resolve_expected_base_branch(issue)
+    mutated_prs: dict[str, Any] | None = None
+    mutated_merged: dict[str, Any] | None = None
+
+    for unit_id in sorted(base_folded.unit_attempts.keys()):
+        if not is_merge_unit(unit_id):
+            continue
+        for attempt, att in sorted(base_folded.unit_attempts[unit_id].items()):
+            ua_key = f"{unit_id}#{attempt}"
+            pr_entry = raw_prs.get(ua_key)
+            if not isinstance(pr_entry, dict) or pr_entry.get("error"):
+                continue
+            merged_by_other = bool(pr_entry.get("merged_by")) and pr_entry.get("merged_by") != ua_key
+            if merged_by_other:
+                continue
+            target_repo = resolve_target_repo(base_folded, unit_id, att)
+            work_branch = str((att.brief or {}).get("branch") or "")
+            if not work_branch:
+                lineage_round, _, _ = compute_branch_lineage(base_folded, unit_id, attempt)
+                work_branch = default_work_branch(issue, unit_id, lineage_round)
+            is_merged = pr_entry.get("state") == "merged" and bool(pr_entry.get("merged"))
+            _, bound_head = _latest_bound_merge_confirm(base_folded, att)
+            own = verify_pr_ownership(
+                pr_entry,
+                issue=issue,
+                issue_ref=issue_ref,
+                folded=base_folded,
+                unit_id=unit_id,
+                attempt=attempt,
+                expected_repo=target_repo,
+                expected_head_branch=work_branch,
+                expected_base_branch=expected_base,
+                check_base_branch=is_merged,
+                require_exact_head=is_merged,
+                expected_head=bound_head if is_merged else None,
+            )
+            if not own.ok:
+                if mutated_prs is None:
+                    mutated_prs = {k: dict(v) if isinstance(v, dict) else v for k, v in raw_prs.items()}
+                if mutated_merged is None:
+                    mutated_merged = dict(issue.get("merged_prs") or {})
+                entry_copy = dict(mutated_prs[ua_key])
+                entry_copy["error"] = own.reason
+                entry_copy["ownership_error"] = own.reason
+                if is_merged:
+                    entry_copy["merge_order_unknown"] = True
+                    entry_copy["detail"] = own.reason
+                    mutated_merged.pop(ua_key, None)
+                mutated_prs[ua_key] = entry_copy
+
+    if mutated_prs is None:
+        return issue
+    guarded = dict(issue)
+    guarded["prs"] = mutated_prs
+    guarded["merged_prs"] = mutated_merged if mutated_merged is not None else dict(issue.get("merged_prs") or {})
+    return guarded
+
+
 def hydrate_issue_prs(
     forge: Any,
     issue: dict[str, Any],
@@ -356,11 +416,11 @@ def hydrate_issue_prs(
 ) -> dict[str, Any]:
     """B1/B2: Assemble `prs` and `merged_prs` snapshot at command boundary and apply pending-merge drift guards.
 
-    - Self-hydrated test doubles (`forge.self_hydrated_prs is True`, e.g. FakeForge) keep their snapshots and
-      only apply unresolved local pending-merge drift guards so next/close match cmd_merge.
-    - Non-self-hydrated adapters resolve bound `(repo, pr_id)` first, skip stale superseded/failed attempts when
-      checking merge attribution, refuse to guess on unbound multi-candidates or same-second timestamps, and
-      never fabricate `(0, 1)` fallback ordering.
+    - Self-hydrated test doubles (`forge.self_hydrated_prs is True`, e.g. FakeForge) keep their snapshots,
+      enforce unified PR ownership checks, and apply unresolved local pending-merge drift guards.
+    - Non-self-hydrated adapters resolve bound `(repo, pr_id)` first, enforce unified PR ownership checks,
+      skip stale superseded/failed attempts when checking merge attribution, refuse to guess on unbound
+      multi-candidates or same-second timestamps, and never fabricate `(0, 1)` fallback ordering.
     """
     base_folded, excluded_cids = _resolve_hydration_fold(
         issue, owner, forge=forge, write_log=write_log,
@@ -368,8 +428,9 @@ def hydrate_issue_prs(
         ignore_corrupt_log=ignore_corrupt_log,
     )
     if getattr(forge, "self_hydrated_prs", False) is True:
+        checked_issue = _apply_self_hydrated_ownership_checks(issue, base_folded)
         return _apply_pending_merge_guards(
-            forge, issue, owner, pending_store=pending_store, write_log=write_log, base_folded=base_folded,
+            forge, checked_issue, owner, pending_store=pending_store, write_log=write_log, base_folded=base_folded,
         )
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
@@ -378,6 +439,11 @@ def hydrate_issue_prs(
     hydrated = dict(issue)
     prs: dict[str, dict[str, Any]] = {}
     merged_prs: dict[str, dict[str, Any]] = {}
+
+    if base_folded.intake is None:
+        hydrated["prs"] = prs
+        hydrated["merged_prs"] = merged_prs
+        return hydrated
 
     for unit_id in sorted(base_folded.unit_attempts.keys()):
         if not is_merge_unit(unit_id):
@@ -417,6 +483,32 @@ def hydrate_issue_prs(
 
             entry_copy = dict(pr_entry)
             merged_by_other = bool(entry_copy.get("merged_by")) and entry_copy.get("merged_by") != ua_key
+            is_merged = (
+                not entry_copy.get("error")
+                and entry_copy.get("state") == "merged"
+                and bool(entry_copy.get("merged"))
+                and not merged_by_other
+            )
+            if not entry_copy.get("error") and not merged_by_other:
+                own = verify_pr_ownership(
+                    entry_copy,
+                    issue=issue,
+                    issue_ref=issue_ref,
+                    folded=base_folded,
+                    unit_id=unit_id,
+                    attempt=attempt,
+                    expected_repo=target_repo,
+                    expected_head_branch=work_branch,
+                    expected_base_branch=expected_base,
+                    require_exact_head=is_merged,
+                    expected_head=bound_head if is_merged else None,
+                )
+                if not own.ok:
+                    entry_copy["error"] = own.reason
+                    entry_copy["ownership_error"] = own.reason
+                    if is_merged:
+                        entry_copy["merge_order_unknown"] = True
+                        entry_copy["detail"] = own.reason
             if (
                 not entry_copy.get("error")
                 and entry_copy.get("state") == "merged"
@@ -726,6 +818,33 @@ def cleanup_obsolete_prs_for_unit(
         if pr.get("state") == "merged" or pr.get("merged") is True:
             continue
         if pr.get("state") != "open":
+            continue
+
+        own = verify_pr_ownership(
+            pr,
+            issue=issue,
+            issue_ref=issue_ref,
+            folded=folded,
+            unit_id=unit_id,
+            attempt=old_num,
+            expected_repo=target_repo,
+            expected_head_branch=old_branch or None,
+            expected_base_branch=expected_base,
+            require_exact_head=False,
+        )
+        if not own.ok:
+            warnings.append(
+                {
+                    "issue": issue_ref,
+                    "stage": "ownership_mismatch",
+                    "unit_attempt": ua_key,
+                    "repo": pr_repo,
+                    "branch": old_branch,
+                    "pr": resolved_pr_id,
+                    "error": own.reason,
+                    "recovery": f"请核对 PR 归属；如确属本需求请在 PR 正文补一行 `{provenance_line(issue_ref)}` 后再运行 `{recovery_cmd}`",
+                }
+            )
             continue
 
         try:

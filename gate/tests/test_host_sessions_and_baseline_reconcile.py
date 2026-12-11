@@ -1149,6 +1149,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             "merge_commit_sha": "c" * 40,
             "head": {"sha": "b" * 40, "ref": "loopwork/org+app-77-3.1-r1", "repo": {"full_name": REPO}},
             "base": {"ref": baseline_77, "sha": "a" * 40, "repo": {"full_name": REPO}},
+            "body": f"Loop: {REPO}#77",
             "html_url": "https://gh/pull/88",
         }
         gh_routes = {
@@ -1166,7 +1167,25 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             ),
             f"repos/{REPO}/issues/77/comments?per_page=100": (
                 200,
-                [{"id": 101, "user": {"login": OWNER}, "body": brief_body, "created_at": "2026-01-01T00:00:00Z", "html_url": "https://gh/101"}],
+                [
+                    {
+                        "id": 100,
+                        "user": {"login": OWNER},
+                        "body": render_record_comment(
+                            "LegacyNoAnchor",
+                            {
+                                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                                "owner": OWNER, "source": "用户", "repos": [REPO],
+                                "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                                "at": "2026-01-01T00:00:00Z",
+                            },
+                            "需求登记",
+                        ),
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "html_url": "https://gh/100",
+                    },
+                    {"id": 101, "user": {"login": OWNER}, "body": brief_body, "created_at": "2026-01-01T00:00:01Z", "html_url": "https://gh/101"},
+                ],
                 {},
             ),
             f"repos/{REPO}/pulls?state=all&per_page=100&head=org%3Aloopwork%2Forg%2Bapp-77-3.1-r1&base=loop%2Forg%2Bapp-77-main": (
@@ -1185,6 +1204,13 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         rec_args = loop_cli.build_parser().parse_args(["reconcile", "--issue", f"{REPO}#77"])
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.root / "legacy-home")}, clear=False):
             wl_legacy = JsonlWriteLogStore(fallback_dir=self.root / "legacy-home")
+            legacy_intake_rec = {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": OWNER, "source": "用户", "repos": [REPO],
+                "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                "at": "2026-01-01T00:00:00Z",
+            }
+            wl_legacy.append(f"{REPO}#77", {"id": 100, "body": render_record_comment("LegacyNoAnchor", legacy_intake_rec, "需求登记"), "author": OWNER}, legacy_intake_rec)
             wl_legacy.append(f"{REPO}#77", {"id": 101, "body": brief_body, "author": OWNER}, brief_rec)
             with contextlib.redirect_stdout(out_rec):
                 rc_leg = cmd_reconcile(rec_args, gh_forge, {"owner": OWNER, "repos": [REPO]}, write_log=wl_legacy, host_store=h6_store)
@@ -1522,6 +1548,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             f"repos/{REPO}/issues/81/comments?per_page=100": (
                 200,
                 [
+                    {"id": 0, "user": {"login": OWNER}, "body": render_record_comment("PoisonTest", intake_rec, "需求登记"), "created_at": "2025-12-31T23:59:59Z", "html_url": "https://gh/p0"},
                     {"id": 1, "user": {"login": OWNER}, "body": render_record_comment("PoisonTest", brief_rec, "简报"), "created_at": "2026-01-01T00:00:00Z", "html_url": "https://gh/p1"},
                     {"id": 2, "user": {"login": OWNER}, "body": render_record_comment("PoisonTest", poisoned_rcpt, "回执"), "created_at": "2026-01-01T00:01:00Z", "html_url": "https://gh/p2"},
                 ],
@@ -1547,6 +1574,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         gh_poison = GitHubForge(owner=OWNER, pinned_token="tok", runner=p_runner)
         poison_home = self.root / "poison-home"
         wl_p = JsonlWriteLogStore(path=poison_home / "write-log.jsonl")
+        wl_p.append(f"{REPO}#81", {"id": 0, "body": render_record_comment("PoisonTest", intake_rec, "需求登记"), "author": OWNER}, intake_rec)
         wl_p.append(f"{REPO}#81", {"id": 1, "body": render_record_comment("PoisonTest", brief_rec, "简报"), "author": OWNER}, brief_rec)
         wl_p.append(f"{REPO}#81", {"id": 2, "body": render_record_comment("PoisonTest", poisoned_rcpt, "回执"), "author": OWNER}, poisoned_rcpt)
         out_p = io.StringIO()
@@ -1703,7 +1731,10 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
             ),
             f"repos/{REPO}/issues/84/comments?per_page=100": (
                 200,
-                [{"id": 1, "user": {"login": OWNER}, "body": amb_brief_body, "created_at": "2026-01-01T00:00:00Z", "html_url": "https://gh/a1"}],
+                [
+                    {"id": 0, "user": {"login": OWNER}, "body": render_record_comment("AmbiguousLegacy", intake_rec, "需求登记"), "created_at": "2025-12-31T23:59:59Z", "html_url": "https://gh/a0"},
+                    {"id": 1, "user": {"login": OWNER}, "body": amb_brief_body, "created_at": "2026-01-01T00:00:00Z", "html_url": "https://gh/a1"},
+                ],
                 {},
             ),
             f"repos/{REPO}/pulls?state=all&per_page=100&head=org%3Aloopwork%2Forg%2Bapp-84-3.1-r1&base=loop%2Forg%2Bapp-84-main": (
@@ -1718,6 +1749,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         gh_amb = GitHubForge(owner=OWNER, pinned_token="tok", runner=amb_runner)
         amb_home = self.root / "amb-home"
         wl_amb = JsonlWriteLogStore(path=amb_home / "write-log.jsonl")
+        wl_amb.append(f"{REPO}#84", {"id": 0, "body": render_record_comment("AmbiguousLegacy", intake_rec, "需求登记"), "author": OWNER}, intake_rec)
         wl_amb.append(f"{REPO}#84", {"id": 1, "body": amb_brief_body, "author": OWNER}, amb_brief)
         out_amb = io.StringIO()
         rec_amb_args = loop_cli.build_parser().parse_args(["reconcile", "--issue", f"{REPO}#84"])

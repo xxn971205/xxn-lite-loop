@@ -607,6 +607,27 @@ def cmd_reconcile(
             hydrated = hydrate_issue_prs(
                 forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
             )
+            wl_inflight = derive_write_log_inflight(hydrated, owner, wl_entries)
+            probe_folded = fold_issue(
+                hydrated,
+                owner,
+                exclude_comment_ids=wl_inflight.partial_cids | dup_cids | untrusted_voids,
+            )
+            if probe_folded.intake is None:
+                if explicit_issue:
+                    reason = (
+                        f"需求 {explicit_issue} 缺少有效 intake 记录，未正式纳入 Loop 托管，"
+                        f"无法执行对账；请先由搭档核实并执行 `loop record intake --issue {explicit_issue}`"
+                    )
+                    print(
+                        json.dumps(
+                            {"ok": False, "issues": [], "error": reason, "skipped_issue": explicit_issue},
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                    return 1
+                continue
             reports.append(
                 reconcile_issue(
                     hydrated,

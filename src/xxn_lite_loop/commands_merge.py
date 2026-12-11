@@ -35,6 +35,7 @@ from .pr_hydration import (
     resolve_expected_base_branch,
     resolve_target_repo,
 )
+from .pr_ownership import verify_pr_ownership
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
 from .forge import issue_visible_to_owner
@@ -51,6 +52,7 @@ from .write_ops import (
     _try_nonfatal_sync,
     hydrate_and_fold_issue,
     record_entry,
+    require_issue_has_intake,
 )
 
 __all__ = [
@@ -291,22 +293,48 @@ def cmd_merge(
             r_base = str(reread.get("base_branch") or "")
             if r_state == "merged" and r_merged:
                 if r_head == expected_head and _base_branch_matches(forge, r_base, expected_base):
+                    issue_for_check = forge.get_issue(target_issue_ref)
+                    folded_for_check, dup_cids = _resolve_hydration_fold(
+                        issue_for_check, owner, forge=forge, write_log=wl_store
+                    )
+                    require_issue_has_intake(target_issue_ref, folded_for_check, action_label="结算待决合并")
+                    att_for_check = (folded_for_check.unit_attempts.get(target_unit_id) or {}).get(target_attempt)
+                    exp_branch_check = str((att_for_check.brief or {}).get("branch") or "") if att_for_check else ""
+                    if not exp_branch_check:
+                        lr_chk, _, _ = compute_branch_lineage(folded_for_check, target_unit_id, target_attempt)
+                        exp_branch_check = default_work_branch(issue_for_check, target_unit_id, lr_chk)
+                    own_reread = verify_pr_ownership(
+                        reread,
+                        issue=issue_for_check,
+                        issue_ref=target_issue_ref,
+                        folded=folded_for_check,
+                        unit_id=target_unit_id,
+                        attempt=target_attempt,
+                        expected_repo=repo,
+                        expected_head_branch=exp_branch_check or None,
+                        expected_base_branch=expected_base,
+                        require_exact_head=True,
+                        expected_head=expected_head,
+                    )
+                    if not own_reread.ok:
+                        return _persist_pending_and_return(
+                            "merged_drift",
+                            f"{pr_id} 待决回读归属核验失败：{own_reread.reason}",
+                            err_prefix="阶段 B 待决合并归属漂移记录持久化失败",
+                            recovery=f"请核查平台 PR {pr_id} 归属并按提示补齐溯源标记后重跑 `loop merge --action {args.action}`",
+                        )
                     if not getattr(forge, "self_hydrated_prs", False):
                         order_err: str | None = None
                         try:
-                            issue_for_order = forge.get_issue(target_issue_ref)
-                            folded_for_order, dup_cids = _resolve_hydration_fold(
-                                issue_for_order, owner, forge=forge, write_log=wl_store
-                            )
                             after_cid, unknown_reason = _derive_merge_order(
-                                issue_for_order,
+                                issue_for_check,
                                 owner,
                                 target_unit_id,
                                 target_attempt,
                                 target_ua_key,
                                 reread,
                                 expected_base,
-                                voided_ids=folded_for_order.voided_comment_ids | dup_cids,
+                                voided_ids=folded_for_check.voided_comment_ids | dup_cids,
                             )
                             if after_cid is None or unknown_reason is not None:
                                 order_err = unknown_reason or f"{target_ua_key} 缺少可信合并顺序证据，拿不准就停"
@@ -435,6 +463,10 @@ def cmd_merge(
     with _issue_lock_for(hinted_issue_ref, write_log=wl_store, forge=forge):
         # Fail closed on interior write-log corruption BEFORE pending-merge settlement or any state mutation.
         wl_store.verify_writable()
+        forge.refresh()
+        pre_raw_issue = forge.get_issue(hinted_issue_ref)
+        _, pre_folded_gate = hydrate_and_fold_issue(forge, pre_raw_issue, owner, write_log=wl_store)
+        require_issue_has_intake(hinted_issue_ref, pre_folded_gate, action_label="合并 PR")
         # Step 0 (B2): Settle persisted pending 4-tuple read-only BEFORE regular open prechecks or new merge_pr
         if hinted_ua_key and "#" in hinted_ua_key:
             pending_rec = pending_store.load(hinted_issue_ref, hinted_ua_key)
@@ -538,6 +570,8 @@ def cmd_merge(
         confirmed_head = ""
 
         pr_problem = delivery_pr_problem(att, pr_info)
+        if isinstance(pr_info, dict) and pr_info.get("ownership_error"):
+            raise ValidationError(f"PR 归属核验失败，拒绝合并：{pr_info['ownership_error']}")
         if isinstance(pr_info, dict) and pr_info.get("error"):
             fail_reason = "其他"
             fail_detail = str(pr_info["error"])
@@ -595,6 +629,26 @@ def cmd_merge(
                     f"auto_merge={pr_info.get('auto_merge', False)}, queued={pr_info.get('queued', False)}）"
                 )
             else:
+                lineage_round_own, _, _ = compute_branch_lineage(folded, unit_id, attempt)
+                expected_branch_own = (
+                    str((att.brief or {}).get("branch") or "")
+                    or default_work_branch(issue, unit_id, lineage_round_own)
+                )
+                own = verify_pr_ownership(
+                    pr_info,
+                    issue=issue,
+                    issue_ref=issue_ref,
+                    folded=folded,
+                    unit_id=unit_id,
+                    attempt=attempt,
+                    expected_repo=target_repo,
+                    expected_head_branch=expected_branch_own or None,
+                    expected_base_branch=expected_base,
+                    require_exact_head=True,
+                    expected_head=confirmed_head,
+                )
+                if not own.ok:
+                    raise ValidationError(f"PR 归属核验失败，拒绝合并：{own.reason}")
                 ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
                     issue_ref, ua_key, repo=target_repo, pr_id=pr_id
                 )
