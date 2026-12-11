@@ -569,6 +569,33 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
         self.assertIn("test-msg-1", out_ok)
         self.assertTrue(poll_cache.exists())
 
+    def test_retro_redact_out_without_issue_blocks_external_session_root_into_main_checkout(self) -> None:
+        """PR-1.1c FF2 regression: `loop retro redact --out` WITHOUT `--issue` still loads explicit config and blocks external session root."""
+        main_a = _init_main_checkout(self.root / "redact-main-a", origin_url="https://github.com/team/api.git")
+        ext_outside = self.root / "redact-ext-outside"
+        ext_outside.mkdir(exist_ok=True)
+        partner_dir = self.home / "roles" / "搭档"
+        handoff_dir = self.home / "handoff"
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        draft_md = self.root / "draft.md"
+        draft_md.write_text("# 复盘草案\n这是一份普通脱敏草案。\n", encoding="utf-8")
+        out_md = handoff_dir / "out.md"
+
+        cmd_no_issue = ["retro", "redact", "--file", str(draft_md), "--out", str(out_md), "--json"]
+
+        # 1) External XXN_LOOP_SESSION_ROOT + cwd in registered_main_checkout or roles/搭档 -> REJECTED (0 writes)
+        for bad_cwd in (main_a, partner_dir):
+            rc_sr, _, err_sr = self._run_cli(
+                cmd_no_issue, cwd=bad_cwd, extra_env={"XXN_LOOP_SESSION_ROOT": str(ext_outside)}
+            )
+            self.assertEqual(rc_sr, 1, f"external session root cd into {bad_cwd} must be blocked: {err_sr}")
+        self.assertFalse(out_md.exists())
+
+        # 2) Directly in registered_main_checkout (no external session root) -> SUCCEEDS
+        rc_ok, _, err_ok = self._run_cli(cmd_no_issue, cwd=main_a)
+        self.assertEqual(rc_ok, 0, f"registered_main_checkout retro redact --out must succeed: {err_ok}")
+        self.assertTrue(out_md.exists())
+
     def test_gitlab_multi_subgroup_and_port_offline_registered_vs_unregistered(self) -> None:
         """Ruling #7623626194: Offline GitLab multi-subgroup/port matching (HTTPS & SSH ports) & external refusal."""
         gl_slug = "corp/sub/group/api"
