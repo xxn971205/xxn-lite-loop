@@ -302,6 +302,7 @@ def _run_offline_cli(
                 },
                 step_label,
                 config=config,
+                features=("claim",),
             )
         else:
             assert subcmd == "config", f"[{step_label}] Unexpected offline command bypassing check_after_write: {stripped_args}"
@@ -1047,6 +1048,7 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
             out_cap1,
             "REQ5-CFG-3:personal-cap-1",
             config=cap1_cfg,
+            features=("claim",),
         )
     assert not any(a["type"] == "开会话" and a["issue"] == iss2 for a in out_cap1["actions"]), out_cap1
     assert any(w.get("issue") == iss2 and w.get("why") == "等名额" for w in out_cap1["waiting"]), out_cap1
@@ -1077,6 +1079,7 @@ def scenario_req5_cfg_3_five_tiers_baselines_and_hints(h: Harness) -> None:
             out_cap_null,
             "REQ5-CFG-3:personal-null-cap",
             config=cap_null_cfg,
+            features=("claim",),
         )
     assert any(a["type"] == "开会话" and a["issue"] == iss2 and a["unit"] == "3.1" for a in out_cap_null["actions"]), out_cap_null
     assert not any(w.get("issue") == iss2 and w.get("why") == "等名额" for w in out_cap_null["waiting"]), out_cap_null
