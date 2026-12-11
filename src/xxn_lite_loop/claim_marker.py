@@ -132,6 +132,36 @@ def _parse_gitdir_pointer(dot_git: Path) -> Path | None:
         return None
 
 
+def _parse_git_config_value(raw_val: str) -> str:
+    """Decode a Git config value (handling quoted segments, escapes `\"`/`\\`/`\n`/`\t`/`\b`, and unquoted comments)."""
+    out: list[str] = []
+    in_quotes = False
+    i = 0
+    s = raw_val.strip()
+    n = len(s)
+    escapes = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "b": "\b"}
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = s[i + 1]
+                if nxt in escapes:
+                    out.append(escapes[nxt])
+                    i += 2
+                    continue
+            out.append(ch)
+            i += 1
+        elif ch == '"':
+            in_quotes = not in_quotes
+            i += 1
+        elif not in_quotes and ch in ("#", ";"):
+            break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out).rstrip() if not in_quotes else "".join(out)
+
+
 def _inspect_common_dir_config(common_dir: Path) -> tuple[str | None, bool]:
     """Inspect `<common_dir>/config` `[core]` for `worktree` and `bare` before falling back to `.git` parent."""
     config_file = common_dir / "config"
@@ -156,13 +186,7 @@ def _inspect_common_dir_config(common_dir: Path) -> tuple[str | None, bool]:
             continue
         key, raw_val = stripped.split("=", 1)
         key_low = key.strip().lower()
-        val = raw_val.strip()
-        if val.startswith('"') and len(val) >= 2 and val.endswith('"'):
-            val = val[1:-1]
-        else:
-            for comment_ch in ("#", ";"):
-                if comment_ch in val:
-                    val = val.split(comment_ch, 1)[0].strip()
+        val = _parse_git_config_value(raw_val)
         if key_low == "bare":
             is_bare = val.lower() in {"true", "yes", "on", "1"}
         elif key_low == "worktree" and val:

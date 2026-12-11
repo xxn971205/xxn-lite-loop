@@ -289,6 +289,14 @@ def cmd_receipt(
         full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None, write_log_entries=all_entries)
         require_issue_has_intake(issue_ref, full_folded, action_label="提交回执")
 
+        existing_partials, existing_receipts = _collect_unit_attempt_comments(
+            issue, owner, unit_id, attempt, voided_ids=voided_ids, verified_dups=verified_dups
+        )
+        # Allow Case-1 pure write-log backfill & rc=4 stopped-with-landed-comments paths below
+        # to enforce their exact freeze/backfill/rc=4 semantics after claim ownership is verified.
+        allow_recovery_delivered = bool(existing_receipts)
+        allow_recovery_stopped = bool(existing_receipts or existing_partials)
+
         ctx: Any
         if using_claim_ctx:
             assert eff_claim_id is not None and attempt is not None
@@ -299,6 +307,8 @@ def cmd_receipt(
                 attempt=int(attempt),
                 claim_id=eff_claim_id,
                 ctx=sess_ctx,
+                allow_delivered=allow_recovery_delivered,
+                allow_stopped=allow_recovery_stopped,
                 write_log=wl_store,
                 forge=forge,
             )
@@ -330,6 +340,8 @@ def cmd_receipt(
                     attempt=int(attempt),
                     claim_id=eff_claim_id,
                     ctx=sess_ctx,
+                    allow_delivered=allow_recovery_delivered,
+                    allow_stopped=allow_recovery_stopped,
                     write_log=wl_store,
                     forge=forge,
                 )
@@ -338,9 +350,6 @@ def cmd_receipt(
                     f"简报 {bkey} 已有认领记录，必须通过当前有效认领（--claim 或已标记 worktree）提交回执（I5）"
                 )
             ctx = legacy_ctx
-        existing_partials, existing_receipts = _collect_unit_attempt_comments(
-            issue, owner, unit_id, attempt, voided_ids=voided_ids, verified_dups=verified_dups
-        )
 
         # Verify integrity of ALL non-voided write-log entries for this attempt BEFORE branching,
         # catching deleted, de-structured (plain-text), or tampered logged comments even if

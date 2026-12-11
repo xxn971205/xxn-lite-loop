@@ -184,8 +184,10 @@ def _claim_target_repo_from_context(
     ref: str,
     brief: dict[str, Any],
     unit_id: str,
-    prior_plans: list[dict[str, Any]],
+    plan_at_brief: dict[str, Any] | None,
+    latest_plan: dict[str, Any] | None,
 ) -> str:
+    """Resolve expected target repo matching `resolve_unit_target_repo` and `indep_checker._claim_target_repo`."""
     default = str(issue.get("repo") or ref.rsplit("#", 1)[0])
     b_repo = brief.get("repo")
     if isinstance(b_repo, str) and b_repo.strip():
@@ -195,7 +197,9 @@ def _claim_target_repo_from_context(
         only_repo = next(iter(workdir))
         if isinstance(only_repo, str) and only_repo.strip():
             return only_repo.strip()
-    for plan in reversed(prior_plans):
+    for plan in (plan_at_brief, latest_plan):
+        if not isinstance(plan, dict):
+            continue
         for stage in plan.get("stages") or ():
             if isinstance(stage, dict) and str(stage.get("id") or "") == unit_id:
                 s_repo = stage.get("repo")
@@ -207,24 +211,23 @@ def _claim_participating_repos_from_context(
     issue: dict[str, Any],
     ref: str,
     brief: dict[str, Any],
-    prior_plans: list[dict[str, Any]],
+    plan_at_brief: dict[str, Any] | None,
     intake: dict[str, Any] | None,
 ) -> set[str]:
     repos: set[str] = {str(issue.get("repo") or ref.rsplit("#", 1)[0])}
-    latest_plan = prior_plans[-1] if prior_plans else {}
+    eff_plan = plan_at_brief if isinstance(plan_at_brief, dict) else {}
     for container in (
         brief.get("repos"),
         brief.get("workdir"),
-        latest_plan.get("repos") if isinstance(latest_plan, dict) else None,
+        eff_plan.get("repos"),
         intake.get("repos") if isinstance(intake, dict) else None,
         issue.get("repos"),
     ):
         if isinstance(container, (list, dict)):
             repos.update(name.strip() for name in container if isinstance(name, str) and name.strip())
-    if isinstance(latest_plan, dict):
-        for stage in latest_plan.get("stages") or ():
-            if isinstance(stage, dict) and isinstance(stage.get("repo"), str) and stage["repo"].strip():
-                repos.add(stage["repo"].strip())
+    for stage in eff_plan.get("stages") or ():
+        if isinstance(stage, dict) and isinstance(stage.get("repo"), str) and stage["repo"].strip():
+            repos.add(stage["repo"].strip())
     return repos
 
 
@@ -300,7 +303,7 @@ def fold_issue(
     latest_root_claim_all: dict[tuple[str, int], tuple[int, int, str, dict[str, Any]]] = {}
     accepted_claim_cids: set[int] = set()
     attempts_with_any_claim: set[tuple[str, int]] = set()
-    prior_plans_seen: list[dict[str, Any]] = []
+    prior_plans_seen: list[tuple[int, dict[str, Any]]] = []
     prior_intake_seen: dict[str, Any] | None = None
     logged_claim_seqs = _logged_claim_seqs_for_issue(ref, write_log_entries)
     prior_void_pairs: list[tuple[int, int]] = []
@@ -425,9 +428,21 @@ def fold_issue(
                         f"认领 {parsed['key']} 的 seq={c_seq} 未严格高于历史高水位 {max(prior_hw, logged_prior_hw)}"
                     )
                 else:
+                    brief_cid = folded.comment_id_by_key.get(bkey, -1)
+                    plan_at_brief = next(
+                        (
+                            p
+                            for pid, p in reversed(prior_plans_seen)
+                            if (brief_cid <= 0 or pid <= brief_cid)
+                        ),
+                        None,
+                    )
+                    latest_prior_plan = prior_plans_seen[-1][1] if prior_plans_seen else None
                     parent_claim = parsed.get("parent_claim")
                     if parent_claim is None:
-                        expected_repo = _claim_target_repo_from_context(issue, ref, brief_rec, c_u, prior_plans_seen)
+                        expected_repo = _claim_target_repo_from_context(
+                            issue, ref, brief_rec, c_u, plan_at_brief, latest_prior_plan
+                        )
                         if parsed.get("repo") != expected_repo:
                             prior_claim_err = (
                                 f"根认领 {parsed['key']} 的 repo={parsed.get('repo')!r} 与目标仓 {expected_repo!r} 不符"
@@ -472,7 +487,7 @@ def fold_issue(
                             prior_claim_err = f"加入认领 {parsed['key']} 的 parent_claim={parent_claim!r} 不是当前有效根认领"
                         else:
                             part_repos = _claim_participating_repos_from_context(
-                                issue, ref, brief_rec, prior_plans_seen, prior_intake_seen
+                                issue, ref, brief_rec, plan_at_brief, prior_intake_seen
                             )
                             if parsed.get("repo") == prior_root_rec.get("repo"):
                                 prior_claim_err = (
@@ -524,7 +539,7 @@ def fold_issue(
         if parsed["kind"] == "intake":
             prior_intake_seen = parsed
         elif parsed["kind"] == "plan":
-            prior_plans_seen.append(parsed)
+            prior_plans_seen.append((c_id_int, parsed))
         elif parsed["kind"] == "stopped" and isinstance(parsed.get("brief"), str):
             stopped_briefs_seen.add(parsed["brief"])
         elif parsed["kind"] in {"receipt", "ruling"}:

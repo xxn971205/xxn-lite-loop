@@ -232,6 +232,14 @@ class TestClaimMarkerDetection(unittest.TestCase):
                 "`bare = true` repo named `.git` must report main_checkout=None, never its parent dir",
             )
 
+            # Case 3: Git-escaped quotes in `core.worktree` decode cleanly
+            from xxn_lite_loop.claim_marker import _parse_git_config_value
+
+            self.assertEqual(
+                _parse_git_config_value(r'"/tmp/repo \"quoted\" \\dir" # trailing comment'),
+                '/tmp/repo "quoted" \\dir',
+            )
+
     def test_claimed_worktree_ancestor_walk_and_nearest_marker_wins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

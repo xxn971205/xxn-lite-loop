@@ -903,6 +903,199 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         self.assertEqual(rc_rel, 0, err_rel)
         self.assertFalse(marker1.exists(), "wt1 marker must be cleanly removed on release")
 
+    def test_legacy_unit_cannot_borrow_worktree_claim_for_pr_create(self) -> None:
+        """Verifier blocker #1: non-Git legacy_unit dir MUST NOT borrow a mode='worktree' claim."""
+        issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
+        main_a, _ = _init_repo_with_bare_origin(
+            self.root, "repo-legacy-borrow", remote_url="https://github.com/team/api.git", baseline_branch=baseline
+        )
+        wt1 = _add_worktree(main_a, self.root / "wt-borrow-1", "feat/borrow1", baseline)
+
+        rc1, out1, err1 = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=wt1)
+        self.assertEqual(rc1, 0, err1)
+        fq_claim = json.loads(out1)["fq_claim_id"]
+
+        # Non-Git legacy unit dir under `<loop_home>/work/`
+        issue_num = issue_ref.rsplit("#", 1)[1]
+        legacy_dir = self.home / "work" / f"team+api-{issue_num}" / "3.1#1" / "team+api"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+
+        rc_pr, _, err_pr = self._run_cli(
+            ["pr", "create", "--brief", fq_brief, "--claim", fq_claim, "--title", "hijacked pr"],
+            cwd=legacy_dir,
+        )
+        self.assertEqual(rc_pr, 1)
+        self.assertIn("已标记对应 xxn-loop.json", err_pr)
+
+    def test_receipt_write_log_failure_retry_succeeds_with_active_claim(self) -> None:
+        """Verifier blocker #2: `loop receipt` retry after write-log failure must enter pure backfill and succeed."""
+        issue_ref, fq_brief, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="2")
+        outside = self.root / "outside-receipt-retry"
+        outside.mkdir()
+
+        rc_c, out_c, err_c = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=outside)
+        self.assertEqual(rc_c, 0, err_c)
+        fq_claim = json.loads(out_c)["fq_claim_id"]
+
+        receipt_md = self.root / "retry_receipt.md"
+        receipt_md.write_text(
+            "---\nstatus: 完成\nchecks:\n  - id: 1\n    ok: true\n    evidence: 方案检查通过\n---\n交付内容\n",
+            encoding="utf-8",
+        )
+
+        # Simulate receipt comment landed on platform while write-log append failed
+        wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
+        orig_append = JsonlWriteLogStore.append
+        failed_once = {"flag": False}
+
+        def _flaky_append(store_self: JsonlWriteLogStore, *a: Any, **kw: Any) -> Any:
+            if not failed_once["flag"]:
+                failed_once["flag"] = True
+                raise OSError("simulated disk full during receipt write-log")
+            return orig_append(store_self, *a, **kw)
+
+        with mock.patch.object(JsonlWriteLogStore, "append", _flaky_append):
+            rc_fail, _, err_fail = self._run_cli(
+                ["receipt", "--brief", fq_brief, "--claim", fq_claim, "--file", str(receipt_md)],
+                cwd=outside,
+            )
+        self.assertEqual(rc_fail, 3, f"expected rc=3 on write-log failure, got {rc_fail}: {err_fail}")
+        self.forge.reload()
+        comments_after_first = len(self.forge.get_issue(issue_ref)["comments"])
+
+        # Exact retry as instructed MUST succeed (rc=0) with 0 extra remote comments & backfill write-log
+        rc_retry, out_retry, err_retry = self._run_cli(
+            ["receipt", "--brief", fq_brief, "--claim", fq_claim, "--file", str(receipt_md)],
+            cwd=outside,
+        )
+        self.assertEqual(rc_retry, 0, f"retry receipt failed: {err_retry}")
+        self.assertIn("已恢复", out_retry)
+        self.forge.reload()
+        self.assertEqual(len(self.forge.get_issue(issue_ref)["comments"]), comments_after_first)
+        entries = wl.load_all_entries()
+        self.assertTrue(any(e.get("kind") == "receipt" and e.get("key") == "receipt:2#1" for e in entries))
+
+        # A subsequent submission after backfill MUST still be frozen (rc=1)
+        rc_dup, _, err_dup = self._run_cli(
+            ["receipt", "--brief", fq_brief, "--claim", fq_claim, "--file", str(receipt_md)],
+            cwd=outside,
+        )
+        self.assertEqual(rc_dup, 1)
+        self.assertIn("已提交过回执", err_dup)
+
+    def test_plan_v2_after_brief_does_not_corrupt_claim_or_block_receipt(self) -> None:
+        """Verifier blocker #3: plan v1 -> brief -> plan v2 changing unit repo must NOT corrupt claim or block receipt."""
+        intake_md = self.root / "intake-plan-v2.md"
+        intake_md.write_text(
+            f"---\nsource: 用户\nrepos:\n  - {self.repo_a}\n  - {self.repo_b}\n---\n## 需求说明\n多仓测试\n",
+            encoding="utf-8",
+        )
+        rc_new, out_new, err_new = self._run_cli(
+            ["new", "--repo", self.repo_a, "--title", "Plan v2 Claim Demo", "--file", str(intake_md)],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_new, 0, err_new)
+        issue_ref = json.loads(out_new)["issue"]
+        baseline = f"loop/{self.repo_a.replace('/', '+')}-{issue_ref.rsplit('#', 1)[1]}-main"
+
+        self.forge.reload()
+        plan_v1 = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v1",
+            "by": "搭档",
+            "version": 1,
+            "tier": "L2",
+            "repos": [self.repo_a, self.repo_b],
+            "stages": [
+                {"id": "1", "name": "设计", "repo": self.repo_a},
+                {"id": "2", "name": "规划", "repo": self.repo_a},
+                {"id": "3.1", "name": "后端", "repo": self.repo_a, "done_when": ["单测通过"]},
+                {"id": "4", "name": "验证", "repo": self.repo_a},
+                {"id": "5", "name": "上线", "repo": self.repo_a},
+            ],
+            "at": "2026-01-01T00:01:00Z",
+        }
+        pv1_c = self.forge.add_comment(issue_ref, render_record_comment("Plan v2 Claim Demo", plan_v1, "计划v1"), author=OWNER)
+        JsonlWriteLogStore(self.home / "write-log.jsonl").append(issue_ref, pv1_c, plan_v1)
+
+        rc_b, out_b, err_b = self._run_cli(
+            ["brief", "--issue", issue_ref, "--stage", "3.1", "--attempt", "1"],
+            cwd=self.home / "roles" / "调度",
+        )
+        self.assertEqual(rc_b, 0, err_b)
+        fq_brief = json.loads(out_b)["fq_key"]
+
+        main_a, _ = _init_repo_with_bare_origin(
+            self.root, "repo-plan-v2", remote_url="https://github.com/team/api.git", baseline_branch=baseline
+        )
+        wt1 = _add_worktree(main_a, self.root / "wt-plan-v2", "feat/plan-v2", baseline)
+
+        # Append plan v2 changing unit 3.1's repo from `team/api` to `team/web` AFTER brief:3.1#1 was issued
+        self.forge.reload()
+        plan_v2 = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v2",
+            "by": "搭档",
+            "version": 2,
+            "tier": "L2",
+            "repos": [self.repo_a, self.repo_b],
+            "stages": [
+                {"id": "1", "name": "设计", "repo": self.repo_a},
+                {"id": "2", "name": "规划", "repo": self.repo_a},
+                {"id": "3.1", "name": "后端改为前端", "repo": self.repo_b, "done_when": ["单测通过"]},
+                {"id": "4", "name": "验证", "repo": self.repo_a},
+                {"id": "5", "name": "上线", "repo": self.repo_a},
+            ],
+            "at": "2026-01-01T00:05:00Z",
+        }
+        pv2_c = self.forge.add_comment(issue_ref, render_record_comment("Plan v2 Claim Demo", plan_v2, "计划v2"), author=OWNER)
+        JsonlWriteLogStore(self.home / "write-log.jsonl").append(issue_ref, pv2_c, plan_v2)
+
+        # Claim on brief:3.1#1 (which was issued under plan v1 targeting team/api) MUST succeed and NOT be corrupted!
+        rc_c, out_c, err_c = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=wt1)
+        self.assertEqual(rc_c, 0, f"claim failed after plan v2: {err_c}")
+        self.forge.reload()
+        folded = fold_issue(
+            self.forge.get_issue(issue_ref),
+            OWNER,
+            write_log_entries=JsonlWriteLogStore(self.home / "write-log.jsonl").load_all_entries(),
+        )
+        self.assertEqual(folded.corrupted, [], f"claim must not be corrupted after plan v2: {folded.corrupted}")
+        ua = folded.unit_attempts["3.1"][1]
+        self.assertIsNotNone(ua.active_root_claim)
+        self.assertEqual(ua.active_root_claim["repo"], self.repo_a)
+
+        # Independent checker with `features=("claim",)` MUST also accept this exact state
+        check_after_write(
+            self.forge,
+            str(self.home),
+            OWNER,
+            ["loop", "claim", "--brief", fq_brief, "--json"],
+            str(wt1),
+            {
+                "rc": rc_c,
+                "stdout": out_c,
+                "stderr": err_c,
+                "written_records": [
+                    {**ua.active_root_claim, "issue": issue_ref, "comment_id": json.loads(out_c)["comment_id"]}
+                ],
+                "pre_context": {"kind": "unclaimed_linked_worktree", "repo": self.repo_a},
+                "claim_before": {"indexed": False, "marked": False},
+                "claim_after": {"claim_id": json.loads(out_c)["claim_id"], "indexed": True, "marked": True},
+            },
+            "claim-after-plan-v2",
+            config=self.config,
+            features=("claim",),
+        )
+
+        # Subsequent `loop receipt` from wt1 MUST also succeed (not blocked by a corrupted claim)
+        rc_md = self.root / "plan_v2_receipt.md"
+        rc_md.write_text("---\nstatus: 卡住\nreason: 卡住\n---\n卡点描述\n", encoding="utf-8")
+        rc_r, _, err_r = self._run_cli(["receipt", "--brief", fq_brief, "--file", str(rc_md)], cwd=wt1)
+        self.assertEqual(rc_r, 0, f"receipt after plan v2 claim failed: {err_r}")
+
 
 if __name__ == "__main__":
     unittest.main()

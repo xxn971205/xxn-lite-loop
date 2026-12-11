@@ -92,9 +92,14 @@ def _norm_repo(repo: str, *, case_insensitive: bool) -> str:
     return cleaned.lower() if case_insensitive else cleaned
 
 
-def _collect_participating_repos(issue: Mapping[str, Any], folded: Any, brief_rec: Mapping[str, Any]) -> set[str]:
+def _collect_participating_repos(
+    issue: Mapping[str, Any], folded: Any, brief_rec: Mapping[str, Any], ua: Any = None
+) -> set[str]:
     repos: set[str] = {str(issue.get("repo") or folded.ref.rsplit("#", 1)[0])}
-    plan = getattr(folded, "plan", None) or {}
+    if ua is not None and hasattr(folded, "plan_effective_at"):
+        plan = folded.plan_effective_at(ua.first_idx) or {}
+    else:
+        plan = getattr(folded, "plan", None) or {}
     intake = getattr(folded, "intake", None) or {}
     for container in (
         brief_rec.get("repos"),
@@ -806,7 +811,7 @@ def cmd_claim(
 
             # Resolve target repo & parent_claim (D1.4)
             root_repo = resolve_target_repo(folded, unit_id, ua)
-            participating_repos = _collect_participating_repos(issue, folded, brief_rec)
+            participating_repos = _collect_participating_repos(issue, folded, brief_rec, ua)
             parent_local: str | None = None
             if join_arg is not None:
                 _, join_local = normalize_claim_arg(join_arg, issue_ref=issue_ref)

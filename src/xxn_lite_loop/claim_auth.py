@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from .claim_marker import inspect_linked_worktree
 from .claim_store import load_claim_index, parse_local_claim_key
 from .design_validate import ValidationError
 from .paths import WorkdirContext
@@ -128,6 +129,8 @@ def verify_active_claim_for_attempt(
     ctx: SessionContext,
     require_root: bool = False,
     require_mode: str | None = None,
+    allow_delivered: bool = False,
+    allow_stopped: bool = False,
     write_log: WriteLogStore | None = None,
     fallback_dir: Path | None = None,
     forge: Any | None = None,
@@ -146,9 +149,9 @@ def verify_active_claim_for_attempt(
     ua = (getattr(folded, "unit_attempts", None) or {}).get(unit_id, {}).get(attempt)
     if ua is None or ua.brief is None:
         raise ValidationError(f"在 {issue_ref} 中未找到认领 {local_cid} 对应的有效简报 {bkey}（I5）")
-    if ua.stopped is not None or f"stopped:{bkey}" in (getattr(folded, "by_key", None) or {}):
+    if not allow_stopped and (ua.stopped is not None or f"stopped:{bkey}" in (getattr(folded, "by_key", None) or {})):
         raise ValidationError(f"简报 {issue_ref}:{bkey} 已记 stopped，认领 {local_cid} 已失效（I4/I5）")
-    if unit_id != "跟进" and (ua.receipt is not None or ua.ruling is not None):
+    if not allow_delivered and unit_id != "跟进" and (ua.receipt is not None or ua.ruling is not None):
         raise ValidationError(f"简报 {issue_ref}:{bkey} 已交回执/裁决，写权限已冻结（I5）")
 
     active_root = getattr(ua, "active_root_claim", None)
@@ -204,5 +207,39 @@ def verify_active_claim_for_attempt(
             raise ValidationError(
                 f"传统单元目录 ({ctx.unit_id}#{ctx.attempt}) 与认领简报 ({unit_id}#{attempt}) 不一致（I5）"
             )
+        if ctx.part_repo:
+            same_repo = (
+                ctx.part_repo.lower() == str(claim_rec.get("repo") or "").lower()
+                if ctx.is_windows
+                else ctx.part_repo == claim_rec.get("repo")
+            )
+            if not same_repo:
+                raise ValidationError(
+                    f"传统单元目录所属仓库 ({ctx.part_repo!r}) 与认领仓库 ({claim_rec.get('repo')!r}) 不一致（I5）"
+                )
+        if mode == "worktree":
+            insp = inspect_linked_worktree(ctx.path)
+            if insp.state != "claimed_worktree" or insp.marker is None:
+                raise ValidationError(
+                    f"认领 {local_cid} 为 worktree 模式，必须在已标记对应 xxn-loop.json 的 Git linked worktree 内执行，"
+                    f"禁止在未标记目录仅凭 --claim 借用（I5）"
+                )
+            m = insp.marker
+            _, m_local = normalize_claim_arg(m.claim_id, issue_ref=m.issue_ref)
+            if (
+                canonicalize_issue_ref(m.issue_ref).lower() != canonicalize_issue_ref(issue_ref).lower()
+                or m_local != local_cid
+                or m.unit_id != unit_id
+                or m.attempt != attempt
+                or m.repo != claim_rec.get("repo")
+                or m.role != claim_rec.get("by")
+            ):
+                raise ValidationError(
+                    f"当前目录认领标记 ({m.issue_ref}:{m.claim_id}) 与目标认领 ({issue_ref}:{local_cid}) 不一致（I5）"
+                )
+        else:
+            idx_data = load_claim_index(issue_ref, local_cid, fallback_dir=fallback_dir, write_log=write_log, forge=forge)
+            if isinstance(idx_data, dict) and idx_data.get("released_at"):
+                raise ValidationError(f"认领 {local_cid} 在本机已释放（released_at={idx_data['released_at']}），拒绝写入（I5）")
 
     return claim_rec
