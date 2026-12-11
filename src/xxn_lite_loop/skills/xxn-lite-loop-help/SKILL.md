@@ -50,7 +50,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 3. **非阻塞 `pending_setup` 提醒**：若 `pending_setup` 非空（例如 `bootstrap_machine`、`onboard_repo`、`rename_skill_override`），在答复末尾用一句话提醒一次，不打断当前主线；出现 `rename_skill_override` 时，提示用户把个人目录 `<loop_home>/skills/` 下的旧名覆盖目录手动改名为 `xxn-lite-loop-help`。
 4. **非阻塞版本与漂移提醒（`update_summary`）**：读取 `loop help --json` 中只读、零网络、零写入的 `update_summary`，不打断当前主线。
    - 若 `update_summary.update_available` 为 `true`，在答复末尾用一句话提醒发现新版本（对照 `current_version` 与 `latest_version`），给出 `loop-install --changelog` 查看发布内容与 `loop-install --upgrade --dry-run` 预览升级。
-   - 若 `update_summary.skill_drifts` 中存在 `status` 为 `drift` 或 `missing` 的目录项，用一句话说明对应技能目录与当前命令行版本不一致（或未安装），并提示可交由搭档运行 `loop-install --target <目录>`（会写入）同步技能；若给出 `loop-install` 或 `loop-install --upgrade` 等写入命令，必须标明“会写入”并留给用户决定。
+   - 若 `update_summary.skill_drifts` 中存在 `status` 为 `drift`、`missing` 或 `legacy` 的目录项，用一句话说明对应技能目录与当前命令行版本不一致、未安装或残留旧版 v2 目录；普通目录可提示交由搭档运行 `loop-install --target <目录>`（会写入）同步或清理，若该项带 `manual_cleanup_reason`（符号链接或 Git 检出）则明确说明安装器不会自动清理、需手动处理；若给出 `loop-install` 或 `loop-install --upgrade` 等写入命令，必须标明“会写入”并留给用户决定。
    - 若用户追问新版改了什么或发布内容，运行 `loop-install --changelog --no-cache`（离线场景用 `loop-install --changelog --offline`）读取真实发布说明后用大白话转述，不猜测未查到的改动。
 
 ## 3. 硬边界（只读零副作用）

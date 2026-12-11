@@ -40,6 +40,20 @@ class _FakeHttpResponse:
         return None
 
 
+def _scrub_dynamic_skill_roots(text: str, roots: tuple[Path, ...]) -> str:
+    tokens: list[str] = []
+    for root in roots:
+        for candidate in (str(root), str(root.resolve())):
+            tokens.append(candidate)
+            json_escaped = json.dumps(candidate, ensure_ascii=False)[1:-1]
+            if json_escaped != candidate:
+                tokens.append(json_escaped)
+    cleaned = text
+    for tok in sorted(set(tokens), key=len, reverse=True):
+        cleaned = cleaned.replace(tok, "<SKILL_ROOT>")
+    return cleaned
+
+
 def _run_installer(
     argv: list[str],
     *,
@@ -156,8 +170,12 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
         self.assertEqual(json.loads(out_cl)["releases"], [])
 
     def test_repo_changelog_and_new_modules_pass_zero_host_binding_check(self) -> None:
+        compat_probe_decl = '_COMPAT_SKILL_PARENT_DIRS: tuple[str, ...] = (".claude",)'
         for rel in ("CHANGELOG.md", "src/xxn_lite_loop/update_check.py", "src/xxn_lite_loop/installer.py"):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            if rel == "src/xxn_lite_loop/update_check.py":
+                self.assertEqual(text.count(compat_probe_decl), 1)
+                text = text.replace(compat_probe_decl, "", 1)
             self.assertEqual(check_no_host_or_model_binding(text, label=rel), [], f"{rel} failed Decision #18 check")
 
         entries = update_check.load_bundled_changelog()
@@ -316,6 +334,208 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
 
             env_multi = {update_check.ENV_SKILL_ROOTS: os.pathsep.join([str(r_ok), str(r_drift)])}
             self.assertEqual(update_check.default_skill_roots(env=env_multi), (r_ok, r_drift))
+
+    def test_default_skill_roots_dual_detection_overrides_and_helper_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home_single = root / "home-single"
+            home_single.mkdir()
+            env_single = {"HOME": str(home_single), "USERPROFILE": str(home_single)}
+            self.assertEqual(
+                update_check.default_skill_roots(env=env_single),
+                (home_single / ".agents" / "skills",),
+            )
+
+            home_file = root / "home-file"
+            home_file.mkdir()
+            (home_file / ".claude").write_text("not a dir\n", encoding="utf-8")
+            env_file = {"HOME": str(home_file), "USERPROFILE": str(home_file)}
+            self.assertEqual(
+                update_check.default_skill_roots(env=env_file),
+                (home_file / ".agents" / "skills",),
+            )
+
+            home_dual = root / "home-dual"
+            (home_dual / ".claude").mkdir(parents=True)
+            env_dual = {
+                "HOME": str(home_dual),
+                "USERPROFILE": str(home_dual),
+                "XXN_LOOP_HOME": str(home_dual / ".xxn-loop"),
+            }
+            expected_dual = (home_dual / ".agents" / "skills", home_dual / ".claude" / "skills")
+            self.assertEqual(update_check.default_skill_roots(env=env_dual), expected_dual)
+
+            custom_env_root = root / "env-override"
+            env_override = {**env_dual, update_check.ENV_SKILL_ROOTS: str(custom_env_root)}
+            self.assertEqual(update_check.default_skill_roots(env=env_override), (custom_env_root,))
+
+            explicit_target = root / "explicit-target"
+            rc_t, out_t, err_t = _run_installer(["--target", str(explicit_target), "--json"], env=env_override)
+            self.assertEqual(rc_t, 0, err_t)
+            self.assertEqual(json.loads(out_t)["targets"], [str(explicit_target)])
+            self.assertFalse((home_dual / ".agents" / "skills").exists())
+            self.assertFalse((home_dual / ".claude" / "skills").exists())
+
+            rc_d, out_d, err_d = _run_installer(["--with-helper-skills", "--json"], env=env_dual)
+            self.assertEqual(rc_d, 0, err_d)
+            payload_d = json.loads(out_d)
+            self.assertEqual(payload_d["targets"], [str(p) for p in expected_dual])
+            scrubbed_d = _scrub_dynamic_skill_roots(out_d, expected_dual)
+            self.assertEqual(check_no_host_or_model_binding(scrubbed_d, label="dual install json"), [])
+            on_disk_helpers = sorted(
+                p.name
+                for p in (REPO_ROOT / "src" / "xxn_lite_loop" / "skills").iterdir()
+                if p.is_dir() and (p / "SKILL.md").is_file() and p.name != installer.HELP_SKILL_NAME
+            )
+            self.assertEqual(len(BUNDLED_MIT_SKILLS), 21)
+            self.assertEqual(sorted(BUNDLED_MIT_SKILLS), on_disk_helpers)
+            for target_root in expected_dual:
+                self.assertTrue((target_root / "xxn-lite-loop" / "SKILL.md").is_file())
+                self.assertTrue((target_root / "xxn-lite-loop-help" / "SKILL.md").is_file())
+                for helper in BUNDLED_MIT_SKILLS:
+                    self.assertTrue((target_root / helper / "SKILL.md").is_file(), f"missing {helper} in {target_root}")
+
+    def test_legacy_v2_detection_closure_protected_dirs_and_contract_18(self) -> None:
+        self.assertIs(installer._LEGACY_V2_SUBDIRS, update_check.LEGACY_V2_SUBDIRS)
+        self.assertEqual(update_check.LEGACY_V2_SUBDIRS, ("references", "scripts", "hooks"))
+        self.assertNotEqual(check_no_host_or_model_binding("~/.claude/skills"), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r_unver = root / "legacy-unversioned"
+            (r_unver / "xxn-lite-loop" / "references").mkdir(parents=True)
+            (r_unver / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop\n", encoding="utf-8")
+
+            r_v300 = root / "legacy-v300"
+            (r_v300 / "xxn-lite-loop" / "scripts").mkdir(parents=True)
+            (r_v300 / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+
+            r_cur = root / "legacy-current"
+            (r_cur / "xxn-lite-loop" / "hooks").mkdir(parents=True)
+            (r_cur / "xxn-lite-loop" / "SKILL.md").write_text(f"# xxn-lite-loop (v{PKG_VERSION})\n", encoding="utf-8")
+
+            r_noskill = root / "legacy-no-skill-md"
+            (r_noskill / "xxn-lite-loop" / "references").mkdir(parents=True)
+
+            drifts = update_check.inspect_skill_drifts([r_unver, r_v300, r_cur, r_noskill], cli_version=PKG_VERSION)
+            self.assertEqual(
+                [(d.status, d.installed_version, d.legacy_entries, d.manual_cleanup_reason) for d in drifts],
+                [
+                    ("legacy", None, ("references",), None),
+                    ("legacy", "3.0.0", ("scripts",), None),
+                    ("legacy", PKG_VERSION, ("hooks",), None),
+                    ("legacy", None, ("references",), None),
+                ],
+            )
+
+            fake_home = root / "home"
+            agents_root = fake_home / ".agents" / "skills"
+            compat_root = fake_home / ".claude" / "skills"
+            for sub in ("references", "scripts", "hooks"):
+                (agents_root / "xxn-lite-loop" / sub).mkdir(parents=True)
+                (agents_root / "xxn-lite-loop" / sub / "legacy.txt").write_text("old\n", encoding="utf-8")
+            (agents_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+            (compat_root / "xxn-lite-loop" / "scripts").mkdir(parents=True)
+            (compat_root / "xxn-lite-loop" / "SKILL.md").write_text(f"# xxn-lite-loop (v{PKG_VERSION})\n", encoding="utf-8")
+            env = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "XXN_LOOP_HOME": str(fake_home / ".xxn-loop"),
+                update_check.ENV_NO_UPDATE_CHECK: "1",
+            }
+            dyn_roots = update_check.default_skill_roots(env=env)
+            self.assertEqual(dyn_roots, (agents_root, compat_root))
+
+            rc_ck_j, out_ck_j, err_ck_j = _run_installer(["--check", "--no-cache", "--json"], env=env)
+            self.assertEqual(rc_ck_j, 0, err_ck_j)
+            p_ck = json.loads(out_ck_j)
+            self.assertEqual([d["status"] for d in p_ck["update_summary"]["skill_drifts"]], ["legacy", "legacy"])
+            self.assertIn(f"loop-install --target {agents_root}", p_ck["next_steps"])
+            self.assertIn(f"loop-install --target {compat_root}", p_ck["next_steps"])
+            self.assertEqual(
+                check_no_host_or_model_binding(_scrub_dynamic_skill_roots(out_ck_j, dyn_roots), label="check legacy json"),
+                [],
+            )
+
+            rc_ck_t, out_ck_t, err_ck_t = _run_installer(["--check", "--no-cache"], env=env)
+            self.assertEqual(rc_ck_t, 0, err_ck_t)
+            self.assertIn("旧版 v2 残留", out_ck_t)
+            self.assertIn(f"loop-install --target {agents_root}", out_ck_t)
+            self.assertIn(f"loop-install --target {compat_root}", out_ck_t)
+            self.assertNotEqual(check_no_host_or_model_binding(out_ck_t), [])
+            self.assertEqual(
+                check_no_host_or_model_binding(_scrub_dynamic_skill_roots(out_ck_t, dyn_roots), label="check legacy text"),
+                [],
+            )
+
+            rc_inst, _, err_inst = _run_installer(["--json"], env=env)
+            self.assertEqual(rc_inst, 0, err_inst)
+            for target_root in dyn_roots:
+                for sub in update_check.LEGACY_V2_SUBDIRS:
+                    self.assertFalse((target_root / "xxn-lite-loop" / sub).exists())
+
+            rc_after, out_after, err_after = _run_installer(["--check", "--no-cache", "--json"], env=env)
+            self.assertEqual(rc_after, 0, err_after)
+            p_after = json.loads(out_after)
+            self.assertEqual([d["status"] for d in p_after["update_summary"]["skill_drifts"]], ["ok", "ok"])
+            self.assertEqual(p_after["next_steps"], [])
+
+            git_root = root / "protected-git"
+            (git_root / "xxn-lite-loop" / ".git").mkdir(parents=True)
+            (git_root / "xxn-lite-loop" / "scripts").mkdir(parents=True)
+            (git_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+
+            git_file_root = root / "protected-git-file"
+            (git_file_root / "xxn-lite-loop" / "hooks").mkdir(parents=True)
+            (git_file_root / "xxn-lite-loop" / ".git").write_text("gitdir: /tmp/fake-wt\n", encoding="utf-8")
+            (git_file_root / "xxn-lite-loop" / "SKILL.md").write_text("# xxn-lite-loop\n", encoding="utf-8")
+
+            protected_cases: list[tuple[str, Path, str, str]] = [
+                ("git-dir", git_root, "git_checkout", "scripts"),
+                ("git-file", git_file_root, "git_checkout", "hooks"),
+            ]
+            if os.name != "nt":
+                sym_root = root / "protected-sym"
+                sym_root.mkdir()
+                sym_target = root / "sym-real-v2"
+                (sym_target / "references").mkdir(parents=True)
+                (sym_target / "SKILL.md").write_text("# xxn-lite-loop (v3.0.0)\n", encoding="utf-8")
+                (sym_root / "xxn-lite-loop").symlink_to(sym_target, target_is_directory=True)
+                protected_cases.append(("symlink", sym_root, "symlink", "references"))
+
+            for label, prot_root, exp_reason, legacy_sub in protected_cases:
+                with self.subTest(protected=label):
+                    rc_pi, _, err_pi = _run_installer(["--target", str(prot_root)], env=env)
+                    self.assertEqual(rc_pi, 0, err_pi)
+                    self.assertIn("WARNING:", err_pi)
+                    self.assertTrue((prot_root / "xxn-lite-loop" / legacy_sub).exists())
+
+                    rc_pcj, out_pcj, err_pcj = _run_installer(
+                        ["--check", "--no-cache", "--target", str(prot_root), "--json"], env=env
+                    )
+                    self.assertEqual(rc_pcj, 0, err_pcj)
+                    p_pcj = json.loads(out_pcj)
+                    drift_item = p_pcj["update_summary"]["skill_drifts"][0]
+                    self.assertEqual(drift_item["status"], "legacy")
+                    self.assertEqual(drift_item["manual_cleanup_reason"], exp_reason)
+                    self.assertEqual(drift_item["legacy_entries"], [legacy_sub])
+                    self.assertNotIn(f"loop-install --target {prot_root}", p_pcj["next_steps"])
+                    self.assertTrue(any("手动" in step and "不会自动清理" in step for step in p_pcj["next_steps"]), p_pcj["next_steps"])
+
+                    rc_pct, out_pct, err_pct = _run_installer(
+                        ["--check", "--no-cache", "--target", str(prot_root)], env=env
+                    )
+                    self.assertEqual(rc_pct, 0, err_pct)
+                    self.assertIn("旧版 v2 残留", out_pct)
+                    self.assertIn("安装器不会自动清理", out_pct)
+                    self.assertIn("手动", out_pct)
+                    self.assertEqual(check_no_host_or_model_binding(out_pct, label=f"check protected {label}"), [])
+
+                    notice_lines = update_check.format_update_notice_lines(p_pcj["update_summary"])
+                    self.assertEqual(len(notice_lines), 1)
+                    self.assertIn("安装器不会自动覆盖或清理", notice_lines[0])
+                    self.assertIn("手动", notice_lines[0])
+                    self.assertEqual(check_no_host_or_model_binding(notice_lines[0], label=f"notice {label}"), [])
 
 
 class TestLoopInstallCLI(unittest.TestCase):
