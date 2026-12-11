@@ -152,7 +152,7 @@ class _Issue:
                  inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False):
         self.ref,self.issue,self.owner=issue_ref,issue,owner
         self._history_cache={} if _history_cache is None else _history_cache
-        self._write_log_entries=list(write_log_entries) if write_log_entries else []
+        self._write_log_entries=None if write_log_entries is None else list(write_log_entries)
         self._allow_unlogged_duplicates=allow_unlogged_duplicates
         exclude_ids={int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
         inflight_ids={int(x) for x in inflight_cids} if inflight_cids else set()
@@ -181,7 +181,12 @@ class _Issue:
         self.raw_records=sorted(raw,key=lambda r:r["_id"])
         voids=_effective_voids(self.raw_records)
         self.corrupt=[n for n in malformed if str(n) not in voids]
-        has_issue_log=any(_log_issue(e)==self.ref for e in self._write_log_entries)
+        issue_logs=[e for e in self._write_log_entries or () if _log_issue(e)==self.ref]
+        self.takeover_pending=(self._write_log_entries is not None and
+            "loop:已结束" not in self.issue.get("labels",[]) and
+            not any(e.get("takeover_void") is not True for e in issue_logs) and
+            bool(malformed or any(r.get("kind")!="ledger" for r in raw)))
+        has_issue_log=bool(issue_logs)
         if has_issue_log:
             for bad_cid in sorted(_invalid_logged_cids(self.ref,self.issue,self.owner,raw_comments_by_cid,voids,self._write_log_entries,exclude_ids)):
                 if bad_cid not in self.corrupt:
@@ -259,6 +264,7 @@ class _Issue:
                     self.corrupt.append(rec["_id"]); bad_refs.add(rec["_id"])
         self.records=[r for r in self.records if r["_id"] not in bad_refs]
         self.by_key={r["key"]:r for r in self.records}
+        self.has_intake=bool(self.records_of("intake"))
         self.briefs=[r for r in self.records if r["kind"]=="brief"]
         self.sessions=[_Session(self,r) for r in self.briefs]
 
@@ -921,6 +927,10 @@ def _check_i1(states,out,step):
             _fail("I1",step,f"等待记录未限定到自己的需求: {w!r}")
         state=states.get(issue)
         if not state or not state.record(ref): _fail("I1",step,f"等待记录不存在: {ref!r}")
+        if ("loop:已结束" in state.issue.get("labels",[]) and
+                not any(_running(state,s) for s in state.sessions) and
+                not _orphan_host_sessions(state)):
+            _fail("I1",step,f"{issue} 已结束，不能返回等待")
         record=state.record(ref)
         if w.get("on")=="搭档" and record.get("kind")=="confirm" and record.get("choice")=="交搭档处理":
             plan=state.effective_plan()
@@ -957,6 +967,30 @@ def _check_i1(states,out,step):
                 _fail("I1",step,f"{ref} 等待巡检时必须保持巡检且不能 idle")
         if not any(_action_issue(a)==issue for a in actions) and not any(w.get("issue")==issue for w in waiting):
             _fail("I1",step,f"{issue} 未结束，却没有动作或等待")
+
+def _check_inactive_issues(states,out,step):
+    active={}
+    for ref,state in states.items():
+        if state.has_intake and not state.takeover_pending:
+            active[ref]=state
+            continue
+        actions=[a for a in out.get("actions",[]) if _action_issue(a)==ref]
+        waiting=[w for w in out.get("waiting",[]) if w.get("issue")==ref]
+        if "loop:已结束" in state.issue.get("labels",[]):
+            _check_closed_label(state,step)
+            if actions or waiting:
+                _fail("I1",step,f"{ref} 已结束，不能返回动作或等待")
+        elif state.takeover_pending:
+            if actions:
+                _fail("I4",step,f"{ref} 待接管，不能结束会话或返回其他动作")
+            intake=next(iter(state.records_of("intake")),None)
+            expected=f"{ref}:{intake['key'] if intake else 'intake'}"
+            if (len(waiting)!=1 or waiting[0].get("on")!="搭档" or waiting[0].get("ref")!=expected or
+                    "待接管" not in str(waiting[0].get("why") or "")):
+                _fail("I1",step,f"{ref} 必须等待搭档接管，等待记录为 {expected}")
+        elif actions or waiting:
+            _fail("I1",step,f"{ref} 缺少有效 intake，不能返回动作或等待")
+    return active
 
 def _stop_action_for(action,state,session):
     return (action.get("type")=="结束会话" and _action_issue(action)==state.ref and
@@ -1208,7 +1242,7 @@ def _unit_rulings(state,unit):
             result.append(rec)
     return result
 
-def _check_lost_recovery(states,out,step):
+def _check_lost_recovery(states,out,step,incomplete_repos=frozenset()):
     actions=out.get("actions",[]); waiting=out.get("waiting",[])
     for ref,state in states.items():
         own=[a for a in actions if _action_issue(a)==ref]
@@ -1238,6 +1272,20 @@ def _check_lost_recovery(states,out,step):
             if consecutive and session.role=="跟进" and any(
                     _running(state,s) and s.role in _MAIN for s in state.sessions):
                 continue
+            if not consecutive or session.role!="裁决":
+                faults=incomplete_repos-{ref.rsplit("#",1)[0]}
+                unverified=[w for w in waiting if w.get("issue")==ref and
+                            isinstance(w.get("why"),str) and "名额暂不可核实" in w["why"]]
+                if faults:
+                    if any(str(a.get("key","")).startswith("open:") or a.get("type")=="开会话" for a in own):
+                        _fail("B2",step,f"{ref} 兄弟仓故障，名额未核实，不能开会话")
+                    if not any(w.get("on")=="搭档" and state.record(w.get("ref")) and
+                               "等名额" not in w["why"] and any(repo in w["why"] for repo in faults)
+                               for w in unverified):
+                        _fail("B2",step,f"{ref} 失联恢复名额暂不可核实，须向搭档说明故障仓")
+                    continue
+                if unverified:
+                    _fail("B2",step,f"{ref} 失联恢复缺少兄弟仓故障证据，不能等待名额核实")
             if not consecutive:
                 expected=f"open:{ref}:{session.unit}#{session.attempt+1}"
                 if not any(a.get("type")=="开会话" and a.get("key")==expected for a in own):
@@ -1792,12 +1840,12 @@ def _check_capacity(states,out,config,step,issue_filter=None):
             _fail("I1",step,f"开会话动作将超过 {key}={limit}")
 
 def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None,
-                     write_log_entries=None):
+                     write_log_entries=None,incomplete_repos=None):
     cfg=_load_config(store,config)
-    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+    entries=_read_write_log(home) if write_log_entries is None else write_log_entries
     all_states={}
     for ref,issue in _issues(store,owner):
-        inflight_cids=_write_log_inflight_cids(ref,issue,owner,entries)
+        inflight_cids=_write_log_inflight_cids(ref,issue,owner,entries or ())
         st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries,allow_unlogged_duplicates=True)
         all_states[ref]=st
     wanted={ref for ref,_ in _issues(store,owner,issue_filter)}
@@ -1806,6 +1854,9 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
     for state in all_states.values():
         state.host_sessions=host_sessions; state.has_host_sessions=_has_host_sessions(store)
     _check_capacity(all_states,next_out,cfg,step,issue_filter)
+    active=_check_inactive_issues(states,next_out,step)
+    active_out=dict(next_out, waiting=[w for w in next_out.get("waiting",[])
+                                      if w.get("issue") in active or w.get("issue") not in states])
     for state in states.values():
         for brief in state.briefs:
             if "workdir" in brief:
@@ -1834,10 +1885,12 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
             match=_UNIT_ATTEMPT.search(str(action.get("key") or ""))
             attempt=action.get("attempt") or (int(match.group(2)) if match else None)
             _check_workdirs(home,action["workdir"],_action_issue(action),unit,attempt,step)
-    _check_i6_next(states,next_out,step); _check_i8(states,next_out,step); _check_i1(states,next_out,step)
-    _check_i4(states,next_out,step); _check_scan_scope(states,next_out,step)
-    _check_lost_recovery(states,next_out,step); _check_late_recovery(states,next_out,step); _check_i2(states,next_out,step)
-    _check_known_exits(states,next_out,step)
+    _check_i6_next(active,active_out,step); _check_i8(active,active_out,step); _check_i1(active,active_out,step)
+    _check_i4(active,active_out,step); _check_scan_scope(states,next_out,step)
+    faults=incomplete_repos if incomplete_repos is not None else _parse_data(store).get("incomplete_repos")
+    _check_lost_recovery(active,active_out,step,set(faults or ()))
+    _check_late_recovery(active,active_out,step); _check_i2(active,active_out,step)
+    _check_known_exits(active,active_out,step)
 def _unpack_observed_record(entry):
     if not isinstance(entry, dict):
         return entry
@@ -3394,15 +3447,14 @@ def _reported_mutations(result):
     if _result_records(result): return True
     return any(_reported_mutations(result.get(k)) for k in ("result","stdout"))
 
-def _write_log_entries(home):
+def _read_write_log(home):
     normalized=_normalized_path(home)
-    if not normalized or (normalized[0]=="windows")!=(os.name=="nt"): return []
+    if not normalized or (normalized[0]=="windows")!=(os.name=="nt"): return None
     path=Path(normalized[1])/"write-log.jsonl"
-    if not path.is_file(): return []
     try:
         raw_bytes=path.read_bytes()
     except OSError:
-        return []
+        return None
     entries=[]
     for raw_line in raw_bytes.splitlines(keepends=True):
         if not raw_line.endswith(b"\n"):
@@ -3417,11 +3469,177 @@ def _write_log_entries(home):
         if isinstance(entry,dict): entries.append(entry)
     return entries
 
+def _write_log_entries(home):
+    return _read_write_log(home) or []
+
 def _log_issue(entry):
     ref=entry.get("issue") or entry.get("issue_ref") or entry.get("ref")
     if isinstance(ref,str): return ref
     repo,number=entry.get("repo"),entry.get("number") or entry.get("issue_number") or ref
     return f"{repo}#{number}" if repo and number else None
+
+def _observed_writes(result):
+    if isinstance(result,dict) and isinstance(result.get("written_records"),list):
+        return [_unpack_observed_record(item) for item in result["written_records"]]
+    return _result_records(result)
+
+def _platform_changed(result):
+    return _reported_mutations(result) or any(result.get(key) for key in (
+        "written_records", "git_changed", "labels_changed", "labels_changed_issues", "prs_changed",
+    )) or any(
+        f"pre_{name}" in result and f"post_{name}" in result and result[f"pre_{name}"]!=result[f"post_{name}"]
+        for name in ("comments","bodies","labels","prs")
+    )
+
+def _log_delta_parts(delta):
+    added,removed=[],[]
+    for change in delta if isinstance(delta,list) else ():
+        if not isinstance(change,dict):
+            continue
+        if change.get("op") in {"added","removed"}:
+            if isinstance(change.get("entry"),dict):
+                (added if change["op"]=="added" else removed).append(change["entry"])
+        elif change.get("op")!="reordered":
+            added.append(change)
+    return added,removed
+
+def _logs_before_write(entries,added,removed):
+    before=list(entries)
+    for entry in added:
+        if entry in before:
+            before.remove(entry)
+    return before+removed
+
+def _write_target(argv,context):
+    if _extract_subcmd(argv)[0]=="retro":
+        return None
+    brief=_arg_value(argv,"--brief")
+    return (_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action")) or
+            (brief.split(":",1)[0] if isinstance(brief,str) and _FQ.fullmatch(brief) else None) or
+            (context or {}).get("issue_ref"))
+
+def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
+    if _platform_changed(result):
+        _fail("I5",step,"loop sync --adopt-log 不得写平台评论、正文、标签或 PR")
+    delta=result.get("log_delta",[])
+    if rc==0 or delta:
+        if (cwd_context or {}).get("role")!="搭档":
+            _fail("I5",step,"loop sync --adopt-log 仅限搭档执行")
+    if rc!=0:
+        if delta:
+            _fail("I5",step,"失败的 loop sync --adopt-log 不得修改本机写入日志")
+        return
+    ref=_arg_value(argv,"--issue")
+    flags=_cli_action_and_flags(_extract_subcmd(argv)[1])[1]
+    owned=_issues(store,owner,ref) if ref else []
+    if len(owned)!=1 or "--cleanup-obsolete-prs" in flags:
+        _fail("I5",step,"loop sync --adopt-log 必须指定一个归属搭档的需求，且不能同时清理 PR")
+    _,issue=owned[0]
+    added,removed=_log_delta_parts(delta)
+    if not isinstance(delta,list) or len(added)+len(removed)!=len(delta):
+        _fail("I5",step,f"{ref} 接管日志增量无效或改变已有条目顺序")
+    if any(_log_issue(e)!=ref for e in added+removed):
+        _fail("I5",step,f"{ref} 接管日志混入其他需求或改变已有条目顺序")
+    if any(e not in entries for e in added):
+        _fail("I5",step,f"{ref} 接管增量没有写入本机日志")
+    before=_logs_before_write(entries,added,removed)
+    existing=[e for e in before if _log_issue(e)==ref and e.get("takeover_void") is not True]
+    if existing and delta:
+        _fail("I5",step,f"{ref} 已有本单日志，不得通过接管替换或补写")
+    inflight=_write_log_inflight_cids(ref,issue,owner,entries)
+    state=_Issue(ref,issue,owner,inflight_cids=inflight,write_log_entries=entries)
+    voided=_effective_voids(state.raw_records)
+    active={str(r["_id"]):r for r in state.raw_records
+            if str(r["_id"]) not in voided and r.get("kind")!="ledger"}
+    if not active:
+        _fail("I5",step,f"{ref} 没有可接管的 Loop 记录")
+    comments={str(c.get("id")):c for c in issue.get("comments",[])}
+    for entry in added:
+        cid=str(entry.get("comment_id"))
+        rec=active.get(cid)
+        if (not rec or "pre_write_max_comment_id" in entry or "plan_hash" in entry or
+                entry.get("duplicate_delivery") is True or
+                (entry.get("takeover_void") is True and rec.get("kind")!="void")):
+            _fail("I5",step,f"{ref} 接管日志含无效条目 {cid}")
+        comment=comments[cid]
+        unit,attempt=_unit_attempt(rec)
+        brief_key=f"brief:{unit}#{attempt}"
+        if rec.get("by") in {"阶段","修复"} and rec["kind"] in {"design","review","problem"}:
+            brief=state.record(brief_key)
+            if (not brief or brief["_id"]>=rec["_id"] or
+                    not _same_ref(entry.get("brief_key"),brief_key,ref) or
+                    not any(_same_ref(x,brief_key,ref) for x in _refs(rec))):
+                _fail("I5",step,f"{ref} 接管日志条目 {cid} 缺少有效 brief_key")
+            if entry.get("semantic_hash")!=_comment_semantic_hash(comment):
+                _fail("I5",step,f"{ref} 接管日志条目 {cid} 缺少有效 semantic_hash")
+        digest=hashlib.sha256(comment["body"].encode("utf-8")).hexdigest()
+        if _entry_digest(entry)!=digest or not _log_metadata_matches_comment(entry,comment,rec,brief_key,ref):
+            _fail("I5",step,f"{ref} 接管日志条目 {cid} 与平台评论不符")
+    if state.takeover_pending or state.corrupt or _reconciliation_mismatches(state,entries):
+        _fail("I5",step,f"{ref} 接管后仍有坏记录、缺失日志或摘要不一致")
+    if not existing:
+        cids=[str(e.get("comment_id")) for e in entries if _log_issue(e)==ref]
+        if Counter(cids)!=Counter(active.keys()) or len({r["key"] for r in active.values()})!=len(active):
+            _fail("I5",step,f"{ref} 接管日志与未作废评论未一一对应，或含重复记录键")
+
+def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
+    command,rest=_extract_subcmd(argv)
+    action,_=_cli_action_and_flags(rest)
+    delta=result.get("log_delta",[])
+    if rc!=0 and not _platform_changed(result) and not delta:
+        return
+    target=_write_target(argv,context)
+    added,removed=_log_delta_parts(delta)
+    writes={}
+    for rec in _observed_writes(result):
+        ref=rec.get("issue") or rec.get("issue_ref") or target
+        if ref:
+            writes.setdefault(ref,[]).append(rec)
+    refs=set(writes)|set(result.get("body_changed_issues") or ())|set(result.get("labels_changed_issues") or ())
+    refs.update(ref for entry in added+removed if (ref:=_log_issue(entry)))
+    if target:
+        refs.add(target)
+    if not refs:
+        return
+    before=_logs_before_write(entries or (),added,removed) if entries is not None else None
+    role=(context or {}).get("role")
+    for ref,issue in _issues(store,owner,refs):
+        records=writes.get(ref,[])
+        state=_Issue(ref,issue,owner,write_log_entries=before)
+        intake_write=command=="record" and action=="intake"
+        new_intake=any(r.get("kind")=="intake" for r in records)
+        if not state.has_intake or new_intake or (before is not None and not any(
+                _log_issue(e)==ref and e.get("takeover_void") is not True for e in before)):
+            cids={str(cid) for r in records if (cid:=r.get("comment_id",r.get("_id"))) is not None}
+            keys={r.get("key") for r in records if r.get("key")}
+            excluded=[int(c["id"]) for c in issue.get("comments",[]) if
+                      str(c.get("id")) in cids or
+                      (not cids and (_parse_comment_record_dict(c) or {}).get("key") in keys)]
+            if excluded:
+                state=_Issue(ref,issue,owner,exclude_comment_ids=excluded,write_log_entries=before)
+        if state.takeover_pending:
+            if command!="void" or role!="搭档":
+                _fail("I5",step,f"{ref} 待接管只允许搭档作废记录，或执行 loop sync --adopt-log")
+            if not state.has_intake:
+                _fail("I5",step,f"{ref} 缺少有效 intake，不能作废记录")
+            logs=[e for e in added if _log_issue(e)==ref]
+            if (len(records)!=1 or records[0].get("by")!="搭档" or records[0].get("kind")!="void" or
+                    len(logs)!=1 or logs[0].get("takeover_void") is not True or
+                    logs[0].get("key")!=records[0].get("key") or logs[0] not in (entries or ())):
+                _fail("I5",step,f"{ref} 待接管作废必须写入有效 takeover_void 日志")
+        elif not state.has_intake:
+            if intake_write and role!="搭档":
+                _fail("I5",step,f"目录角色 {role} 不能写 intake")
+            # The pre-command PR snapshot includes issues without PRs.
+            pre_prs=result.get("pre_prs")
+            created=command=="new" or (command=="retro" and action=="apply" and
+                ref!=_arg_value(argv,"--issue") and isinstance(pre_prs,dict) and ref not in pre_prs)
+            if ((created and new_intake) or (intake_write and ref==target and new_intake and
+                    all(r.get("kind")=="intake" and r.get("by")=="搭档" for r in records) and
+                    all(e.get("kind")=="intake" for e in added+removed if _log_issue(e)==ref))):
+                if _Issue(ref,issue,owner,write_log_entries=entries).has_intake:
+                    continue
+            _fail("I5",step,f"{ref} 缺少有效 intake，不能执行 {command}")
 
 def _effective_voids(raw_records):
     # A void can itself be voided. Only an effective owner-authored void exempts its target.
@@ -3477,7 +3695,8 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_
     if not entries: return
     selected=_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action"))
     states={ref:_Issue(ref,issue,owner,write_log_entries=entries) for ref,issue in _issues(store,owner,selected)}
-    mismatched={ref:_reconciliation_mismatches(state,entries) for ref,state in states.items()}
+    mismatched={ref:_reconciliation_mismatches(state,entries) for ref,state in states.items()
+                if not state.takeover_pending}
     mismatched={ref:issues for ref,issues in mismatched.items() if issues}
     if not mismatched: return
     if command=="merge":
@@ -3729,6 +3948,15 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     args = list(argv)
     command, rest = _extract_subcmd(args)
     readonly=_is_readonly_cli_invocation(args)
+    if not readonly and isinstance(result,dict):
+        entries=_read_write_log(home) if write_log_entries is None else write_log_entries
+        if entries is None and "log_delta" in result:
+            entries=[]
+        context=_path_context(home,cwd)
+        if command=="sync" and "--adopt-log" in _cli_action_and_flags(rest)[1]:
+            _check_adopt_log(store,owner,args,context,result,rc,entries or (),step)
+            return
+        _check_issue_write_scope(store,owner,args,context,result,rc,entries,step)
     if not readonly and command=="follow" and _cli_action_and_flags(rest)[0]=="send":
         _check_follow_send(store,home,owner,args,cwd,result,rc,step,write_log_entries)
         return
