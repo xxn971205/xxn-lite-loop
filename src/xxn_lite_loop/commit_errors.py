@@ -43,6 +43,41 @@ def format_void_recovery(issue_ref: str, comment_ids: Sequence[int]) -> str:
     return "由搭档经用户确认执行 " + " ; ".join(cmds) + " 作废缺账评论后重记"
 
 
+def format_takeover_recovery_guidance(
+    issue_ref: str,
+    comment_ids: Sequence[int] = (),
+    *,
+    has_intake: bool,
+) -> str:
+    """Shared recovery guidance for cold-machine takeover rejections, branched strictly by valid `intake` (Ruling 7610805999 §三)."""
+    cids = sorted({int(c) for c in comment_ids})
+    if has_intake:
+        if cids:
+            cmds = "；".join(
+                f"`loop void --issue {issue_ref} --comment {cid} --reason <原因>`"
+                for cid in cids
+            )
+            return (
+                f"请先经用户确认后由搭档作废异常评论（{cmds}）再重跑 `loop sync --adopt-log --issue {issue_ref}`，"
+                "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+            )
+        return (
+            f"请从旧机 write-log.jsonl 整体拷入该需求的全部条目，"
+            f"或先处理异常评论后再重跑 `loop sync --adopt-log --issue {issue_ref}`"
+        )
+    cids_note = f"（涉及评论 {', '.join(f'#{cid}' for cid in cids)}）" if cids else ""
+    return (
+        f"当前需求缺少有效 intake，无法直接作废异常评论{cids_note}，请按以下顺序恢复"
+        "（顺序不可颠倒：先改平台评论再拷旧日志会因摘要不符对账失败）："
+        f"1）先从旧机 write-log.jsonl 整体拷入该需求的全部条目，再执行 `loop record intake --issue {issue_ref}`，之后才可作废坏评论；"
+        "2）确认旧机日志无法取得后，由用户本人在平台编辑异常评论（若 intake 被改坏请按编辑历史恢复原文；"
+        "其他异常评论请删掉整段 `<!-- loop:v1 ... -->` 并保留其余文字，请勿删除整条评论）；"
+        f"3）重跑 `loop sync --adopt-log --issue {issue_ref}`，成功后执行 `loop record intake --issue {issue_ref}`"
+        f"（若提示没有可接管记录，直接执行 `loop record intake --issue {issue_ref}`）；"
+        "4）注意顺序不可颠倒：先改平台评论再拷旧日志会因摘要不符对账失败"
+    )
+
+
 def raise_stage_b_author_mismatch_error(
     issue_ref: str,
     message: str,

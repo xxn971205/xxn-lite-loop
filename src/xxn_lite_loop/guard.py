@@ -446,6 +446,8 @@ def _evaluate_loop_cli(
     elif role == "调度":
         if subcmd not in ("brief", "stop", "merge", "close", "sync", "record"):
             return False, f"调度禁止执行 loop {subcmd}", "请由对应角色执行该命令"
+        if subcmd == "sync" and _has_flag_token(rest, "--adopt-log"):
+            return False, "调度禁止执行 loop sync --adopt-log（I5）", "冷机写入日志接管仅允许由搭档执行"
         if subcmd == "record" and subarg not in ("ask", "confirm", "bell", "follow"):
             return False, f"调度禁止执行 loop record {subarg}", "调度只允许记 ask/confirm/bell/follow"
     elif role == "搭档":

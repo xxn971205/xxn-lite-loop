@@ -47,6 +47,7 @@ from .write_ops import (
     raise_stage_b_write_log_error,
     record_entry,
     require_issue_has_intake,
+    require_issue_not_takeover_pending,
 )
 
 __all__ = [
@@ -117,6 +118,15 @@ def cmd_record(
         forge.refresh()
         issue_ref = lock_issue_ref
         allow_auto_pref = False
+        pre_issue_gate = forge.get_issue(issue_ref)
+        require_issue_not_takeover_pending(
+            pre_issue_gate,
+            config["owner"],
+            issue_ref=issue_ref,
+            write_log=wl_store,
+            forge=forge,
+            action_label=f"写入 {args.kind}",
+        )
 
         if args.action:
             st, resolved_issue, act = _recheck_action(
@@ -401,7 +411,16 @@ def cmd_reask(
         if not m:
             raise ValidationError(f"loop reask 仅适用于入口卡点 ask（ask:入口:<阶段>:p<版本>:r<轮次>），收到 {old_ask['key']!r}")
 
-        owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
+        reask_issue = forge.get_issue(issue_ref)
+        require_issue_not_takeover_pending(
+            reask_issue,
+            config["owner"],
+            issue_ref=issue_ref,
+            write_log=wl_store,
+            forge=forge,
+            action_label="重问入口卡点",
+        )
+        owner_folded = fold_issue_for_command(reask_issue, config["owner"], write_log=wl_store, forge=forge)
         require_issue_has_intake(issue_ref, owner_folded, action_label="重问入口卡点")
         conf = owner_folded.confirms_by_ask.get(old_ask["key"])
         if conf is None or conf.get("decision") != "拒绝":
@@ -462,6 +481,14 @@ def cmd_ask_downgrade(
     with _issue_lock_for(args.issue, write_log=wl_store, forge=forge):
         forge.refresh()
         issue = forge.get_issue(args.issue)
+        require_issue_not_takeover_pending(
+            issue,
+            config["owner"],
+            issue_ref=args.issue,
+            write_log=wl_store,
+            forge=forge,
+            action_label="发起降档确认",
+        )
         folded = fold_issue_for_command(issue, config["owner"], write_log=wl_store, forge=forge)
         require_issue_has_intake(args.issue, folded, action_label="发起降档确认")
         existing_seq = sum(
@@ -566,6 +593,14 @@ def cmd_design(
     with _issue_lock_for(args.issue, write_log=wl_store, forge=forge):
         forge.refresh()
         issue = forge.get_issue(args.issue)
+        require_issue_not_takeover_pending(
+            issue,
+            owner,
+            issue_ref=args.issue,
+            write_log=wl_store,
+            forge=forge,
+            action_label="更新设计",
+        )
         folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         require_issue_has_intake(args.issue, folded, action_label="更新设计")
         next_ver = (folded.design["version"] + 1) if folded.design else 1

@@ -37,6 +37,7 @@ from .write_log import (
     derive_write_log_inflight,
     find_residual_receipt_intents,
     find_verified_duplicate_cids,
+    is_issue_takeover_pending,
     resolve_write_log_store,
 )
 from .write_ops import CommitStageError, _resolve_fallback_dir
@@ -256,11 +257,13 @@ class ReconcileReport:
     mismatches: list[dict[str, Any]]
     pending_duplicates: list[dict[str, Any]]
     checks: dict[str, str]
+    takeover_pending: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "issue": self.issue,
             "ok": self.ok,
+            "takeover_pending": self.takeover_pending,
             "snapshot_max_comment_id": self.snapshot_max_comment_id,
             "mismatches": [dict(m) for m in self.mismatches],
             "pending_duplicates": [dict(d) for d in self.pending_duplicates],
@@ -436,7 +439,7 @@ def reconcile_issue_with_state(
         default=0,
     )
     checks: dict[str, str] = {
-        "write_log": "fail" if write_log_failed else "pass",
+        "write_log": "takeover_pending" if analysis.takeover_pending else ("fail" if write_log_failed else "pass"),
         "body_hash": body_check,
         "host_contradiction": host_check,
         "baseline_commits": baseline_check,
@@ -449,6 +452,7 @@ def reconcile_issue_with_state(
         mismatches=mismatches,
         pending_duplicates=analysis.pending_duplicates,
         checks=checks,
+        takeover_pending=analysis.takeover_pending,
     )
     return report, folded, exclude_cids
 
@@ -613,7 +617,8 @@ def cmd_reconcile(
                 owner,
                 exclude_comment_ids=wl_inflight.partial_cids | dup_cids | untrusted_voids,
             )
-            if probe_folded.intake is None:
+            takeover_pending = is_issue_takeover_pending(hydrated, owner, wl_entries)
+            if probe_folded.intake is None and not takeover_pending:
                 if explicit_issue:
                     reason = (
                         f"需求 {explicit_issue} 缺少有效 intake 记录，未正式纳入 Loop 托管，"

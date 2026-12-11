@@ -32,7 +32,7 @@ from .write_ops import (
     CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,
     _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
     _try_nonfatal_sync, hydrate_and_fold_issue, record_entry,
-    require_issue_has_intake,
+    require_issue_has_intake, require_issue_not_takeover_pending,
 )
 
 __all__ = [
@@ -75,8 +75,12 @@ def cmd_brief(
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
+        pre_brief_raw = forge.get_issue(lock_issue_ref)
+        require_issue_not_takeover_pending(
+            pre_brief_raw, owner, issue_ref=lock_issue_ref, write_log=wl_store, forge=forge, action_label="开会话"
+        )
         _, pre_brief_folded = hydrate_and_fold_issue(
-            forge, forge.get_issue(lock_issue_ref), owner, write_log=wl_store
+            forge, pre_brief_raw, owner, write_log=wl_store
         )
         require_issue_has_intake(lock_issue_ref, pre_brief_folded, action_label="开会话")
         issue_ref = lock_issue_ref
@@ -383,8 +387,12 @@ def cmd_ruling(
         meta["refs"] = base_refs
 
         # P-1: Pre-write late-delivery check shares the same single predicate as cmd_receipt / fold_issue / evaluate_issue
+        pre_ruling_raw = forge.get_issue(issue_ref)
+        require_issue_not_takeover_pending(
+            pre_ruling_raw, config["owner"], issue_ref=issue_ref, write_log=wl_store, forge=forge, action_label="提交裁决"
+        )
         _, pre_folded = hydrate_and_fold_issue(
-            forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
+            forge, pre_ruling_raw, config["owner"], write_log=wl_store
         )
         require_issue_has_intake(issue_ref, pre_folded, action_label="提交裁决")
         pre_att = (pre_folded.unit_attempts.get(unit_id) or {}).get(attempt)
@@ -442,8 +450,12 @@ def cmd_close(
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
+        pre_close_raw = forge.get_issue(lock_issue_ref)
+        require_issue_not_takeover_pending(
+            pre_close_raw, owner, issue_ref=lock_issue_ref, write_log=wl_store, forge=forge, action_label="收尾关闭"
+        )
         _, pre_close_folded = hydrate_and_fold_issue(
-            forge, forge.get_issue(lock_issue_ref), owner, write_log=wl_store
+            forge, pre_close_raw, owner, write_log=wl_store
         )
         require_issue_has_intake(lock_issue_ref, pre_close_folded, action_label="收尾关闭")
         issue_ref = lock_issue_ref
@@ -641,8 +653,12 @@ def cmd_stop(
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
         wl_store.verify_writable()
         forge.refresh()
+        pre_stop_raw = forge.get_issue(lock_issue_ref)
+        require_issue_not_takeover_pending(
+            pre_stop_raw, config["owner"], issue_ref=lock_issue_ref, write_log=wl_store, forge=forge, action_label="结束会话"
+        )
         _, stop_folded = hydrate_and_fold_issue(
-            forge, forge.get_issue(lock_issue_ref), config["owner"], write_log=wl_store
+            forge, pre_stop_raw, config["owner"], write_log=wl_store
         )
         require_issue_has_intake(lock_issue_ref, stop_folded, action_label="结束会话")
         st, issue_ref, info = _recheck_action(

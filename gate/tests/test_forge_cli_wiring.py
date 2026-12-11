@@ -233,17 +233,14 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
         )
         iss = setup_forge.create_issue("team/api", "WiringDemo", "## 目标\nDemo\n", "alice", labels=["loop"])
         issue_ref = iss["ref"]
-        setup_forge.add_comment(
+        intake_rec = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice", "source": "用户", "repos": ["team/api"],
+            "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        }
+        c_intake = setup_forge.add_comment(
             issue_ref,
-            render_record_comment(
-                "WiringDemo",
-                {
-                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
-                    "owner": "alice", "source": "用户", "repos": ["team/api"],
-                    "brought": {"需求说明": "Demo", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                },
-                "需求登记",
-            ),
+            render_record_comment("WiringDemo", intake_rec, "需求登记"),
             author="alice",
         )
 
@@ -252,6 +249,8 @@ class TestZeroConfigColdStartAndRealForgeRuntime(unittest.TestCase):
             home = root / "loop-home"
             partner_dir = home / "roles" / "搭档"
             partner_dir.mkdir(parents=True)
+            from xxn_lite_loop.write_log import JsonlWriteLogStore
+            JsonlWriteLogStore(path=home / "write-log.jsonl").append(issue_ref, c_intake, intake_rec)
             cfg_path = root / ".loop-config.json"
             cfg_path.write_text(json.dumps({"forge": "github", "owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
 

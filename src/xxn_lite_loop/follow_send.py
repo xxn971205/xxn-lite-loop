@@ -23,6 +23,7 @@ from typing import Any
 from .commit_errors import CommitStageError
 from .design_validate import ValidationError
 from .file_locks import resolve_compat_fallback_dir
+from .write_log import is_issue_takeover_pending, load_write_log_entries
 from .follow_lark import (
     decode_stream as _decode_stream,
     resolve_executable_on_path as _resolve_executable_on_path,
@@ -397,16 +398,24 @@ def cmd_follow_send(
     raw_idempotency_key = getattr(args, "idempotency_key", None)
     dry_run = bool(getattr(args, "dry_run", False))
 
-    folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
-    if getattr(folded, "intake", None) is None:
-        raise ValidationError(
-            f"需求 {canonical_ref} 缺少有效 intake 记录，拒绝执行 loop follow send（请先由搭档运行 `loop record intake --issue {canonical_ref}` 纳管）"
-        )
+    owner = str(config["owner"])
+    wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=False)
+    folded = fold_issue_fn(issue, owner, write_log=write_log, forge=forge, write_log_entries=wl_entries)
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
 
     can_send, deny_reason = _check_follow_writer_permission(canonical_ref=canonical_ref, folded=folded, action_label="loop follow send")
     if not can_send:
         raise ValidationError(deny_reason)
+    if is_issue_takeover_pending(issue, owner, wl_entries):
+        raise ValidationError(
+            f"需求 {canonical_ref} 处于换机待接管状态，拒绝执行 loop follow send；"
+            f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {canonical_ref}` 接管，"
+            "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+        )
+    if getattr(folded, "intake", None) is None:
+        raise ValidationError(
+            f"需求 {canonical_ref} 缺少有效 intake 记录，拒绝执行 loop follow send（请先由搭档运行 `loop record intake --issue {canonical_ref}` 纳管）"
+        )
 
     active_ok, active_reason = is_follow_active_for_send(folded)
     if not active_ok:

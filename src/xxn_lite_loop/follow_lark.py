@@ -27,6 +27,7 @@ from .follow_state import (
     validate_follow_message_id,
 )
 from .forge import ForgeNetworkError
+from .write_log import is_issue_takeover_pending, load_write_log_entries
 
 __all__ = [
     "DEFAULT_POLL_LIMIT",
@@ -568,6 +569,13 @@ def cmd_follow_poll(
         )
         if not can_write:
             raise ValidationError(deny_reason)
+        wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=False)
+        if is_issue_takeover_pending(issue, str(config["owner"]), wl_entries):
+            raise ValidationError(
+                f"需求 {canonical_ref} 处于换机待接管状态，拒绝更新本地拉取水位缓存；"
+                f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {canonical_ref}` 接管，"
+                "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+            )
         caller_state, caller_ctx, _ = _resolve_caller_context()
         if caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进":
             if not state.get("active"):

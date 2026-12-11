@@ -416,6 +416,16 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
         self.assertTrue(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "调度")[0])
         self.assertFalse(guard._evaluate_loop_cli(["sync", "--cleanup-obsolete-prs"], 0, "搭档")[0])
+        self.assertTrue(guard._evaluate_loop_cli(["sync", "--adopt-log", "--issue", "o/r#1"], 0, "搭档")[0])
+        self.assertFalse(guard._evaluate_loop_cli(["sync", "--adopt-log", "--issue", "o/r#1"], 0, "调度")[0])
+        self.assertFalse(
+            guard._evaluate_loop_cli(
+                ["sync", "--adopt-log", "--cleanup-obsolete-prs", "--issue", "o/r#1"], 0, "搭档"
+            )[0]
+        )
+        for role in ALL_GUARD_ROLES:
+            if role != "搭档":
+                self.assertFalse(guard._evaluate_loop_cli(["sync", "--adopt-log", "--issue", "o/r#1"], 0, role)[0])
 
         self.assertTrue(guard._evaluate_loop_cli(["init", "--env-only", "--confirm"], 0, "搭档")[0])
         for role in ALL_GUARD_ROLES:

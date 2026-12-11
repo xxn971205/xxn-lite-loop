@@ -22,6 +22,7 @@ from typing import Any
 
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
+from .write_log import is_issue_takeover_pending, load_write_log_entries
 from .follow_lark import FOLLOW_LARK_READ_CMD_ENV, cmd_follow_poll
 from .follow_media import cmd_follow_fetch_media
 from .follow_reply import (
@@ -766,6 +767,13 @@ def cmd_follow(
             )
             if not can_write:
                 raise ValidationError(deny_reason)
+            wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=False)
+            if is_issue_takeover_pending(issue, owner, wl_entries):
+                raise ValidationError(
+                    f"需求 {canonical_ref} 处于换机待接管状态，拒绝更新本地拉取水位缓存；"
+                    f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {canonical_ref}` 接管，"
+                    "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+                )
             caller_state, caller_ctx, _ = _resolve_caller_context()
             if caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进":
                 if not state.get("active"):

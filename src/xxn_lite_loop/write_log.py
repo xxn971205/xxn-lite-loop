@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
 import sys
 import tempfile
 import threading
+import time
+from collections.abc import Collection
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +35,11 @@ from .write_log_reconcile import (
     derive_write_log_inflight,
     exact_brief_key_matches,
     find_verified_duplicate_cids,
+    has_non_takeover_void_issue_log,
     index_issue_entries,
+    is_issue_takeover_pending,
+    is_takeover_void_entry,
+    issue_has_owner_non_ledger_records,
     iter_issue_entries,
     resolve_trusted_voided_ids,
 )
@@ -196,6 +203,104 @@ def _inspect_jsonl_bytes(
     return entries, truncate_offset, warning
 
 
+def _split_jsonl_raw_lines(raw: bytes) -> tuple[list[tuple[bytes, dict[str, Any] | None]], str | None]:
+    """Split raw JSONL bytes into complete raw lines preserving exact bytes for other issues under B6 rules."""
+    if not raw:
+        return [], None
+
+    lines: list[tuple[bytes, dict[str, Any] | None]] = []
+    pos = 0
+    raw_len = len(raw)
+    line_no = 0
+    warning: str | None = None
+    pending_bad: tuple[int, str] | None = None
+
+    while pos < raw_len:
+        line_no += 1
+        nl = raw.find(b"\n", pos)
+        if nl == -1:
+            end = raw_len
+            raw_line = raw[pos:]
+            content = raw_line
+            has_nl = False
+        else:
+            end = nl + 1
+            raw_line = raw[pos:end]
+            content = raw[pos:nl]
+            has_nl = True
+        pos = end
+
+        if not content.strip():
+            if pending_bad is None and has_nl:
+                lines.append((raw_line, None))
+            continue
+
+        if pending_bad is not None:
+            bad_lno, bad_reason = pending_bad
+            raise WriteLogCorruptedError(
+                f"write-log.jsonl 中间第 {bad_lno} 行已损坏，无法解析：{bad_reason}"
+            )
+
+        try:
+            obj = _parse_jsonl_line(content)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            pending_bad = (line_no, str(exc))
+            continue
+
+        if not has_nl:
+            warning = f"write-log.jsonl 末尾第 {line_no} 行缺少换行符，已视为未写入并将在下次替换前截断"
+            break
+
+        lines.append((raw_line, obj))
+
+    if pending_bad is not None:
+        bad_lno, bad_reason = pending_bad
+        warning = f"write-log.jsonl 末尾第 {bad_lno} 行不完整，已视为未写入并将在下次替换前截断：{bad_reason}"
+
+    return lines, warning
+
+
+_REPLACE_RETRY_DELAYS: tuple[float, ...] = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25)
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror in {5, 32, 33}:
+        return True
+    return exc.errno in {errno.EACCES, errno.EPERM, errno.EBUSY}
+
+
+def _replace_with_retries(src: Path, dst: Path, *, delays: Sequence[float] = _REPLACE_RETRY_DELAYS) -> None:
+    attempt = 0
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not _is_retryable_replace_error(exc) or attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+            attempt += 1
+
+
+def _best_effort_fsync_dir(dir_path: Path) -> None:
+    if os.name == "nt":
+        return
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY | o_dir)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
 def resolve_write_log_store(
     write_log: WriteLogStore | None = None,
     *,
@@ -253,6 +358,14 @@ class WriteLogStore(Protocol):
     ) -> dict[str, Any]: ...
 
     def append_entry(self, entry: dict[str, Any]) -> dict[str, Any]: ...
+
+    def atomic_adopt_issue_entries(
+        self,
+        issue_ref: str,
+        entries: Sequence[dict[str, Any]],
+        *,
+        keep_issue_comment_ids: Collection[int] = (),
+    ) -> list[dict[str, Any]]: ...
 
     def load_issue_entries(self, issue_ref: str) -> dict[int, dict[str, Any]]: ...
 
@@ -591,6 +704,76 @@ class JsonlWriteLogStore:
                 if k not in ("issue", "comment_id", "key", "kind", "digest", "at") and v is not None:
                     entry[k] = v
         return self.append_entry(entry)
+
+    def atomic_adopt_issue_entries(
+        self,
+        issue_ref: str,
+        entries: Sequence[dict[str, Any]],
+        *,
+        keep_issue_comment_ids: Collection[int] = (),
+    ) -> list[dict[str, Any]]:
+        """Atomically append adopted entries for `issue_ref` while preserving all other issues' raw bytes."""
+        canonical_ref = canonicalize_issue_ref(issue_ref)
+        keep_cids = {int(cid) for cid in keep_issue_comment_ids}
+        normalized_new: list[dict[str, Any]] = []
+        serialized_new: list[bytes] = []
+        for raw_entry in entries:
+            entry = copy.deepcopy(raw_entry)
+            entry["issue"] = canonical_ref
+            normalized_new.append(entry)
+            serialized_new.append((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+
+        target = self.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_file_path(target), timeout_seconds=self.lock_timeout_seconds):
+            try:
+                existing_raw = target.read_bytes()
+            except FileNotFoundError:
+                existing_raw = b""
+            parsed_lines, warning = _split_jsonl_raw_lines(existing_raw)
+            if warning:
+                self.last_warnings.append(warning)
+                print(f"WARNING: {warning}", file=sys.stderr)
+
+            kept_chunks: list[bytes] = []
+            for raw_line, obj in parsed_lines:
+                if obj is None:
+                    kept_chunks.append(raw_line)
+                    continue
+                entry_issue = obj.get("issue")
+                is_same_issue = (
+                    isinstance(entry_issue, str)
+                    and canonicalize_issue_ref(entry_issue) == canonical_ref
+                )
+                if not is_same_issue:
+                    kept_chunks.append(raw_line)
+                    continue
+                cid = obj.get("comment_id")
+                if isinstance(cid, int) and not isinstance(cid, bool) and cid in keep_cids:
+                    kept_chunks.append(raw_line)
+
+            merged_raw = b"".join([*kept_chunks, *serialized_new])
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{target.name}.adopt-",
+                suffix=".tmp",
+                dir=str(target.parent),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(merged_raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _replace_with_retries(tmp_path, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            _best_effort_fsync_dir(target.parent)
+            self._invalidate_cache(target)
+        return normalized_new
 
     def load_all_entries(self) -> list[dict[str, Any]]:
         self.last_warnings = []

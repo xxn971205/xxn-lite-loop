@@ -380,9 +380,15 @@ def _collect_time_based_reminders_and_handoff(
     now_dt: datetime,
     scope: str,
     has_active_findings_or_suspects: bool,
+    inflight_by_issue: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], bool | None, list[dict[str, Any]]]:
     """Compute 15m bell reminders, 24h user-wait reminders, and global `patrol_should_stop` + partner handoff."""
-    next_out = loop_next(hydrated_issues, config, host_sessions=host_sessions)
+    next_out = loop_next(
+        hydrated_issues,
+        config,
+        host_sessions=host_sessions,
+        inflight_by_issue=inflight_by_issue,
+    )
     bell_sec = int(thresholds["bell_reminder_minutes"]) * 60
     user_wait_sec = int(thresholds["user_wait_reminder_hours"]) * 3600
     prev_bells = rt_all.get("reminded_bells") if isinstance(rt_all.get("reminded_bells"), Mapping) else {}
