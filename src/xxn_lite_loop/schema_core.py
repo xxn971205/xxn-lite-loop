@@ -434,8 +434,8 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
             return "intake 缺少非空字符串列表 repos"
     elif kind == "run":
         st_val = record.get("state")
-        if not isinstance(st_val, str) or st_val not in ENUM_RULES[("run", "state")]:
-            return f"run 缺少合法必填字段 state={st_val!r}"
+        if not isinstance(st_val, str):
+            return f"run.state 必须为字符串，收到 {st_val!r}"
     elif kind == "plan":
         if not _is_strict_int(record.get("version")):
             return f"plan.version 必须为整数，收到 {record.get('version')!r}"
@@ -539,11 +539,11 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
         if not is_valid_pid(record.get("pid")):
             return f"problem.pid 非法：{record.get('pid')!r}"
         triage = record.get("triage")
-        if not isinstance(triage, str) or triage not in ENUM_RULES[("problem", "triage")]:
-            return f"problem 缺少合法必填字段 triage={triage!r}"
+        if not isinstance(triage, str):
+            return f"problem.triage 必须为字符串，收到 {triage!r}"
         p_state = record.get("state")
-        if not isinstance(p_state, str) or p_state not in ENUM_RULES[("problem", "state")]:
-            return f"problem 缺少合法必填字段 state={p_state!r}"
+        if not isinstance(p_state, str):
+            return f"problem.state 必须为字符串，收到 {p_state!r}"
         if not isinstance(record.get("baseline"), str) or not record["baseline"]:
             return "problem.baseline 必须为非空字符串"
     elif kind == "ruling":
@@ -568,8 +568,14 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
         f_act = record.get("action")
         if f_act is not None and not isinstance(f_act, str):
             return f"follow.action 必须为字符串，收到 {f_act!r}"
-        if strict and (not isinstance(f_act, str) or f_act not in ENUM_RULES[("follow", "action")]):
-            return f"follow 缺少合法必填字段 action={f_act!r}"
+        f_group = record.get("group")
+        if f_group is not None and not isinstance(f_group, str):
+            return f"follow.group 必须为字符串，收到 {f_group!r}"
+        f_prio = record.get("priority")
+        if f_prio is not None and not isinstance(f_prio, str):
+            return f"follow.priority 必须为字符串，收到 {f_prio!r}"
+        if strict and (not isinstance(f_group, str) or not f_group.strip()):
+            return "follow 缺少非空字符串 group"
     elif kind == "patrol":
         finding = record.get("finding")
         if not isinstance(finding, str) or not finding.strip():
@@ -612,6 +618,20 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
     elif kind == "bell":
         if not isinstance(record.get("for"), str) or not record["for"].strip():
             return "bell.for 必须为非空字符串"
+
+    if strict:
+        schema = KIND_SCHEMAS[kind]
+        for req_f in sorted(schema["required"]):
+            if kind == "plan" and req_f == "gates":
+                continue
+            val = record.get(req_f)
+            if req_f not in record or val is None or (val == "" and req_f != "missing"):
+                return f"{kind} 缺少必填字段 {req_f}"
+        for (ekind, efield), valid_vals in ENUM_RULES.items():
+            if kind == ekind and efield in record and record[efield] is not None:
+                val = record[efield]
+                if not isinstance(val, str) or val not in valid_vals:
+                    return f"{kind}.{efield} 非法：{val!r}"
     return None
 
 

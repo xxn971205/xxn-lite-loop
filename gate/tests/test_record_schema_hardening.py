@@ -484,15 +484,23 @@ class TestRecordSchemaHardening(unittest.TestCase):
         self.assertIsNone(validate_record_core_schema(brief_str_dw, strict=False))
         self.assertIsNotNone(validate_record_core_schema(brief_str_dw, strict=True))
 
-        # Enum checks enforced under strict=True
+        # Enum checks enforced under strict=True across ALL ENUM_RULES entries,
+        # while fold (strict=False) only checks types and does NOT prematurely reject unknown enum strings.
         for kind, field, bad_val in (
+            ("intake", "source", "未知来源"),
             ("plan", "tier", "未知档位"),
+            ("run", "state", "invalid-str"),
+            ("brief", "session", "未知会话"),
             ("receipt", "status", "未知状态"),
             ("receipt", "reason", "未知原因"),
             ("receipt", "result", "未知结果"),
             ("receipt", "after_confirm", "未知后续"),
+            ("problem", "triage", "invalid-str"),
+            ("problem", "state", "invalid-str"),
             ("ruling", "outcome", "未知裁决"),
+            ("confirm", "decision", "未知决定"),
             ("follow", "action", "未知动作"),
+            ("follow", "priority", "invalid-str"),
             ("patrol", "finding", "未知发现"),
             ("merge", "reason", "未知合并原因"),
             ("close", "result", "未知关闭结果"),
@@ -501,6 +509,43 @@ class TestRecordSchemaHardening(unittest.TestCase):
             bad_rec[field] = bad_val
             self.assertIsNone(validate_record_core_schema(bad_rec, strict=False), f"{kind}.{field} fold should allow")
             self.assertIsNotNone(validate_record_core_schema(bad_rec, strict=True), f"{kind}.{field} strict should reject")
+
+        # Every KIND_SCHEMAS required field (except plan.gates per Ruling 7611617727 §3.1) is enforced under strict=True
+        for kind, schema in KIND_SCHEMAS.items():
+            if kind == "ledger":
+                continue
+            for req_f in sorted(schema["required"]):
+                if kind == "plan" and req_f == "gates":
+                    continue
+                missing_rec = copy.deepcopy(base[kind])
+                missing_rec.pop(req_f, None)
+                self.assertIsNotNone(
+                    validate_record_core_schema(missing_rec, strict=True),
+                    f"{kind} missing required {req_f} must be rejected under strict=True",
+                )
+
+        # Verify fold_issue does not flag string-typed unknown enum values on run.state / problem.triage / problem.state
+        bad_enum_run = copy.deepcopy(base["run"])
+        bad_enum_run["state"] = "invalid-str"
+        bad_enum_prob = copy.deepcopy(base["problem"])
+        bad_enum_prob["triage"] = "invalid-str"
+        bad_enum_prob["state"] = "invalid-str"
+        iss_enum, wl_enum = make_issue_and_write_log([
+            base["intake"], base["design"], base["plan"], bad_enum_run,
+            base["brief_4"], bad_enum_prob, base["receipt_4"],
+        ])
+        self.assertEqual(fold_issue(iss_enum, OWNER).corrupted, [])
+        cfg = {"owner": OWNER, "repos": [REPO]}
+        issues_e, inf_e, hs_e = collect_eval_inputs(_InMemForge(iss_enum), cfg, write_log=_InMemWriteLog(wl_enum))
+        loop_next(issues_e, cfg, host_sessions=hs_e, inflight_by_issue=inf_e)
+        loop_status(issues_e, cfg, host_sessions=hs_e, inflight_by_issue=inf_e)
+        reconcile_issue(iss_enum, OWNER, write_log=_InMemWriteLog(wl_enum), check_body=False, check_worktrees=False)
+
+        # Follow missing required group & invalid priority (regression for verifier finding)
+        follow_no_group = copy.deepcopy(base["follow"])
+        follow_no_group.pop("group")
+        self.assertIsNone(validate_record_core_schema(follow_no_group, strict=False))
+        self.assertIsNotNone(validate_record_core_schema(follow_no_group, strict=True))
 
         merge_no_unit = copy.deepcopy(base["merge"])
         merge_no_unit.pop("unit")
