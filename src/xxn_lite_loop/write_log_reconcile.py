@@ -12,6 +12,7 @@ from .forge import format_issue_ref, now_iso, parse_issue_ref
 from .paths import is_delivery_substage, is_fix_batch_unit
 from .schema_core import (
     LOOP_BLOCK_RE,
+    CorruptedRecord,
     evaluate_void_chain,
     is_valid_pid,
     parse_comment_record,
@@ -294,6 +295,58 @@ def find_verified_duplicate_cids(
     return verified
 
 
+def is_takeover_void_entry(entry: Any) -> bool:
+    """Return True iff a write-log entry was recorded by partner `loop void` during cold-machine takeover."""
+    return isinstance(entry, Mapping) and entry.get("takeover_void") is True
+
+
+def has_non_takeover_void_issue_log(
+    issue_ref: str,
+    logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]] | None,
+) -> bool:
+    """Return True iff `logged_entries` contains any non-`takeover_void` entry for `issue_ref`."""
+    if logged_entries is None:
+        return False
+    if isinstance(logged_entries, Mapping):
+        return any(
+            isinstance(entry, Mapping) and not is_takeover_void_entry(entry)
+            for entry in logged_entries.values()
+        )
+    return any(
+        not is_takeover_void_entry(entry)
+        for entry in iter_issue_entries(issue_ref, logged_entries)
+    )
+
+
+def issue_has_owner_non_ledger_records(issue: Mapping[str, Any], owner: str) -> bool:
+    """Return True iff the platform issue has any owner-authored loop:v1 non-ledger (or malformed) comment."""
+    for c in issue.get("comments", []):
+        if c.get("author") != owner:
+            continue
+        parsed = parse_comment_record(c)
+        if isinstance(parsed, CorruptedRecord):
+            return True
+        if isinstance(parsed, dict) and parsed.get("kind") != "ledger":
+            return True
+    return False
+
+
+def is_issue_takeover_pending(
+    issue: Mapping[str, Any],
+    owner: str,
+    logged_entries: Mapping[int, dict[str, Any]] | Iterable[dict[str, Any]] | None,
+) -> bool:
+    """Return True iff this non-ended issue has platform Loop records but no non-`takeover_void` local log."""
+    if logged_entries is None:
+        return False
+    if "loop:已结束" in (issue.get("labels") or []):
+        return False
+    issue_ref = canonicalize_issue_ref(str(issue.get("ref") or f"{issue['repo']}#{issue['number']}"))
+    if has_non_takeover_void_issue_log(issue_ref, logged_entries):
+        return False
+    return issue_has_owner_non_ledger_records(issue, owner)
+
+
 @dataclass(frozen=True)
 class WriteLogAnalysis:
     mismatches: list[dict[str, Any]]
@@ -301,6 +354,7 @@ class WriteLogAnalysis:
     trusted_voided_ids: set[int]
     untrusted_void_cids: set[int]
     unlogged_cids: set[int]
+    takeover_pending: bool = False
 
 
 def _analyze_issue_write_log_entries(
@@ -310,6 +364,17 @@ def _analyze_issue_write_log_entries(
 ) -> WriteLogAnalysis:
     """Core pure read-only bidirectional analysis over an already-indexed `logged` mapping."""
     issue_ref = canonicalize_issue_ref(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
+    if is_issue_takeover_pending(issue, owner, logged):
+        trusted_voided_ids, _ = resolve_trusted_voided_ids(issue, owner, logged, require_logged=False)
+        return WriteLogAnalysis(
+            mismatches=[],
+            pending_duplicates=[],
+            trusted_voided_ids=trusted_voided_ids,
+            untrusted_void_cids=set(),
+            unlogged_cids=set(),
+            takeover_pending=True,
+        )
+
     comments_by_id: dict[int, dict[str, Any]] = {}
     for c in issue.get("comments", []):
         cid_raw = c.get("id")

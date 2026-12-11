@@ -19,6 +19,7 @@ from .action_recheck import (
 )
 from .commit_errors import (
     CommitStageError,
+    format_takeover_recovery_guidance,
     format_void_recovery,
     raise_stage_b_author_mismatch_error,
     raise_stage_b_partial_remote_error,
@@ -71,7 +72,9 @@ from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
     find_residual_receipt_intents,
+    is_issue_takeover_pending,
     issue_lock,
+    load_write_log_entries,
     resolve_compat_fallback_dir,
     resolve_write_log_store,
 )
@@ -92,6 +95,7 @@ __all__ = [
     "raise_stage_b_write_log_error",
     "record_entry",
     "require_issue_has_intake",
+    "require_issue_not_takeover_pending",
     "require_no_residual_receipt_intents",
     "_append_write_log",
     "_deterministic_key",
@@ -135,6 +139,31 @@ def require_issue_has_intake(
         action = action_label or "执行写入"
         raise ValidationError(
             f"需求 {issue_ref} 缺少有效 intake 记录，拒绝{action}（请先由搭档运行 `loop record intake --issue {issue_ref}` 纳管）"
+        )
+
+
+def require_issue_not_takeover_pending(
+    issue: Mapping[str, Any],
+    owner: str,
+    *,
+    issue_ref: str,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+    write_log_entries: list[dict[str, Any]] | None = None,
+    action_label: str = "",
+) -> None:
+    """Enforce 0.3 cold-machine takeover gate at write boundaries (Ruling D1.1/D1.3/D1.6)."""
+    entries = (
+        list(write_log_entries)
+        if write_log_entries is not None
+        else load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=False)
+    )
+    if is_issue_takeover_pending(issue, owner, entries):
+        action = action_label or "执行写入"
+        raise ValidationError(
+            f"需求 {issue_ref} 处于换机待接管状态（本机写入日志无该单非 takeover_void 记录），拒绝{action}；"
+            f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {issue_ref}` 接管（若存在异常评论，该命令会给出对应处理办法），"
+            "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
         )
 
 
@@ -347,13 +376,36 @@ def record_entry(
 
     owner = config["owner"]
     wl_store = _resolve_write_log(write_log, forge=forge)
+    wl_entries_pre = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
     if pre_folded is not None:
         issue, owner_folded = pre_folded
     else:
         issue = forge.get_issue(issue_ref)
-        owner_folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
+        owner_folded = fold_issue_for_command(
+            issue, owner, write_log=wl_store, forge=forge, write_log_entries=wl_entries_pre
+        )
+
+    is_partner_void = kind == "void" and ctx.role == "搭档"
+    pre_takeover = is_issue_takeover_pending(issue, owner, wl_entries_pre)
+    if not is_partner_void:
+        require_issue_not_takeover_pending(
+            issue,
+            owner,
+            issue_ref=issue_ref,
+            write_log=wl_store,
+            forge=forge,
+            write_log_entries=wl_entries_pre,
+            action_label=f"写入 {kind}",
+        )
 
     if kind != "intake":
+        if is_partner_void and pre_takeover and getattr(owner_folded, "intake", None) is None:
+            target_cid = fields.get("comment")
+            cids = [target_cid] if type(target_cid) is int else ()
+            raise ValidationError(
+                f"需求 {issue_ref} 处于换机待接管状态且缺少有效 intake，拒绝写入 void；"
+                + format_takeover_recovery_guidance(issue_ref, cids, has_intake=False)
+            )
         require_issue_has_intake(issue_ref, owner_folded, action_label=f"写入 {kind}")
 
     rec: dict[str, Any] = dict(fields)
@@ -611,13 +663,35 @@ def record_entry(
     if voided_skip is not None:
         return voided_skip
 
+    wrote_takeover_void = False
     with wl_store.write_session():
         forge.refresh()
         fresh_issue = forge.get_issue(issue_ref)
-        fresh_folded = fold_issue_for_command(fresh_issue, owner, write_log=wl_store, forge=forge)
+        fresh_entries = wl_store.load_all_entries()
+        fresh_takeover = is_issue_takeover_pending(fresh_issue, owner, fresh_entries)
+        if fresh_takeover and not is_partner_void:
+            require_issue_not_takeover_pending(
+                fresh_issue,
+                owner,
+                issue_ref=issue_ref,
+                write_log=wl_store,
+                forge=forge,
+                write_log_entries=fresh_entries,
+                action_label=f"写入 {kind}",
+            )
+        fresh_folded = fold_issue_for_command(
+            fresh_issue, owner, write_log=wl_store, forge=forge, write_log_entries=fresh_entries
+        )
         if kind == "intake":
             _validate_intake_admission(
                 fresh_issue, fresh_folded, issue_ref=issue_ref, owner=owner, role=ctx.role, rec_key=str(rec["key"])
+            )
+        elif is_partner_void and fresh_takeover and getattr(fresh_folded, "intake", None) is None:
+            target_cid = rec.get("comment")
+            cids = [target_cid] if type(target_cid) is int else ()
+            raise ValidationError(
+                f"需求 {issue_ref} 处于换机待接管状态且缺少有效 intake，拒绝写入 void；"
+                + format_takeover_recovery_guidance(issue_ref, cids, has_intake=False)
             )
         else:
             require_issue_has_intake(issue_ref, fresh_folded, action_label=f"写入 {kind}")
@@ -645,15 +719,17 @@ def record_entry(
                     bad_comment_ids=[cid], details={"key": rec["key"]}, cause=exc,
                 )
             raise
+        log_extra = {"takeover_void": True} if (fresh_takeover and is_partner_void) else None
+        wrote_takeover_void = bool(log_extra)
         try:
-            _append_write_log(issue_ref, comment, rec, write_log=wl_store)
+            _append_write_log(issue_ref, comment, rec, write_log=wl_store, extra=log_extra)
         except OSError as exc:
             raise_stage_b_write_log_error(issue_ref, [comment["id"]], exc)
 
     # Stage C: Non-fatal derived view refresh after primary comment + write-log committed
     sync_warn: str | None = None
     sync_status: dict[str, Any] = {}
-    if not skip_sync:
+    if not skip_sync and not wrote_takeover_void:
         sync_warn, sync_status = _try_nonfatal_sync_detail(
             forge,
             issue_ref,

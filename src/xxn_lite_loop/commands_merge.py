@@ -53,6 +53,7 @@ from .write_ops import (
     hydrate_and_fold_issue,
     record_entry,
     require_issue_has_intake,
+    require_issue_not_takeover_pending,
 )
 
 __all__ = [
@@ -465,6 +466,9 @@ def cmd_merge(
         wl_store.verify_writable()
         forge.refresh()
         pre_raw_issue = forge.get_issue(hinted_issue_ref)
+        require_issue_not_takeover_pending(
+            pre_raw_issue, owner, issue_ref=hinted_issue_ref, write_log=wl_store, forge=forge, action_label="合并 PR"
+        )
         _, pre_folded_gate = hydrate_and_fold_issue(forge, pre_raw_issue, owner, write_log=wl_store)
         require_issue_has_intake(hinted_issue_ref, pre_folded_gate, action_label="合并 PR")
         # Step 0 (B2): Settle persisted pending 4-tuple read-only BEFORE regular open prechecks or new merge_pr
