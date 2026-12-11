@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -23,10 +25,19 @@ for _p in (str(SRC_DIR), str(CHECKER_DIR)):
 
 import indep_checker  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.action_recheck import collect_eval_inputs  # noqa: E402
 from xxn_lite_loop.body_hash import issue_body_sha256  # noqa: E402
-from xxn_lite_loop.engine import default_baseline_branch, default_work_branch, default_workdir  # noqa: E402
+from xxn_lite_loop.commands_query import _run_adopt_log  # noqa: E402
+from xxn_lite_loop.engine import (  # noqa: E402
+    default_baseline_branch,
+    default_work_branch,
+    default_workdir,
+    fold_issue,
+    loop_next,
+    loop_status,
+)
 from xxn_lite_loop.reconcile import reconcile_issue  # noqa: E402
-from xxn_lite_loop.schema import render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import COMMON_FIELDS, KIND_SCHEMAS, ValidationError, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import (  # noqa: E402
     JsonlWriteLogStore,
@@ -967,6 +978,572 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(wl_path.read_bytes(), wl_before)
         self.assertIn(str(run_c["id"]), err_ab)
         self.assertIn("state", err_ab)
+
+    # ------------------------------------------------------------------
+    # Ruling 7610805999 §五.1: Exhaustive in-process field-mutation table
+    # across all 18 non-ledger record kinds + plan.stages[*] subfields
+    # ------------------------------------------------------------------
+    def test_ruling_7610805999_field_mutation_matrix_zero_crashes(self) -> None:
+        _MISSING = object()
+        mut_values = (_MISSING, None, 123, True, "", "invalid-str", [], {})
+        cfg = {"owner": OWNER, "repos": [REPO]}
+
+        def _make_base_records() -> list[tuple[str, dict[str, Any]]]:
+            wd_31 = str(self.h.unit_dir(self.h.cold_home, 1, "3.1", 1))
+            wd_4 = str(self.h.unit_dir(self.h.cold_home, 1, "4", 1))
+            wd_r = str(self.h.unit_dir(self.h.cold_home, 1, "裁决:3.1#1", 1))
+            wd_f = str(self.h.unit_dir(self.h.cold_home, 1, "跟进", 1))
+            return [
+                ("intake", _intake_rec()),
+                ("design", _design_rec("body")),
+                (
+                    "plan",
+                    {
+                        "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                        "at": TS, "version": 1, "tier": "定型", "review_limit": 2, "retro": False,
+                        "prod_verify": False, "follow_group": "g1", "follow_interval_minutes": 10, "redo": [],
+                        "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关"},
+                        "stages": [
+                            {"id": "3.1", "name": "交付1", "task": "实现1", "done_when": ["C1"]},
+                            {"id": "4", "name": "验环", "task": "验证", "done_when": ["C2"]},
+                        ],
+                    },
+                ),
+                ("run", {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "at": TS, "state": "on"}),
+                (
+                    "brief",
+                    {
+                        "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                        "refs": [], "at": TS, "title": "t", "session": "阶段", "workdir": wd_31,
+                        "done_when": ["C1"], "problems": [], "branch": "loopwork/team+api-1-3.1",
+                    },
+                ),
+                (
+                    "review",
+                    {
+                        "v": 1, "kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                        "refs": ["brief:3.1#1"], "at": TS, "round": 1, "pass": True, "blocking": 0,
+                    },
+                ),
+                (
+                    "receipt",
+                    {
+                        "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                        "refs": ["brief:3.1#1"], "at": TS, "status": "完成", "reason": "失败", "result": "通过",
+                        "after_confirm": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                        "outputs": ["done"], "fixes": {}, "question": "q?", "options": ["A"], "late": False,
+                        "delivery_pr": {"pr": "team/api#10", "head": "a" * 40},
+                    },
+                ),
+                (
+                    "stopped",
+                    {
+                        "v": 1, "kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                        "refs": ["brief:3.1#1"], "at": TS, "brief": "brief:3.1#1", "reason": "已交回",
+                        "note": "n", "host_verified": False,
+                    },
+                ),
+                (
+                    "merge",
+                    {
+                        "v": 1, "kind": "merge", "key": "merge:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                        "refs": ["receipt:3.1#1"], "at": TS, "unit": "3.1", "pr": "team/api#10", "reason": "CI 不过",
+                    },
+                ),
+                (
+                    "brief_4",
+                    {
+                        "v": 1, "kind": "brief", "key": "brief:4#1", "by": "调度", "stage": "4", "attempt": 1,
+                        "refs": [], "at": TS, "title": "s4", "session": "阶段", "workdir": wd_4, "done_when": ["C2"],
+                    },
+                ),
+                (
+                    "problem",
+                    {
+                        "v": 1, "kind": "problem", "key": "problem:P1", "by": "阶段", "stage": "4", "attempt": 1,
+                        "refs": ["brief:4#1"], "at": TS, "pid": "P1", "triage": "修", "state": "待修",
+                        "baseline": "loop/team-api-1", "repro": "steps",
+                    },
+                ),
+                (
+                    "receipt_4",
+                    {
+                        "v": 1, "kind": "receipt", "key": "receipt:4#1", "by": "阶段", "stage": "4", "attempt": 1,
+                        "refs": ["brief:4#1"], "at": TS, "status": "完成", "result": "有问题",
+                        "checks": [{"id": "C2", "ok": True, "evidence": "ok"}],
+                    },
+                ),
+                (
+                    "brief_ruling",
+                    {
+                        "v": 1, "kind": "brief", "key": "brief:裁决:3.1#1#1", "by": "调度", "stage": "裁决:3.1#1", "attempt": 1,
+                        "refs": [], "at": TS, "title": "rul", "session": "裁决", "workdir": wd_r, "done_when": ["交回裁决记录"],
+                    },
+                ),
+                (
+                    "ruling",
+                    {
+                        "v": 1, "kind": "ruling", "key": "ruling:裁决:3.1#1#1", "by": "裁决", "stage": "裁决:3.1#1", "attempt": 1,
+                        "refs": ["brief:裁决:3.1#1#1"], "at": TS, "outcome": "返工", "instructions": "retry",
+                        "triage": {"P1": "修"}, "recommendation": "返工", "late": False,
+                    },
+                ),
+                (
+                    "ask",
+                    {
+                        "v": 1, "kind": "ask", "key": "ask:入口:进入阶段交付:p1:r1", "by": "调度", "stage": "3.1", "attempt": 1,
+                        "refs": [], "at": TS, "topic": "进入阶段交付", "options": ["同意", "拒绝"],
+                        "recommendation": "同意", "pr": "team/api#10", "head": "a" * 40,
+                    },
+                ),
+                (
+                    "confirm",
+                    {
+                        "v": 1, "kind": "confirm", "key": "confirm:ask:入口:进入阶段交付:p1:r1", "by": "用户", "stage": "3.1", "attempt": 1,
+                        "refs": ["ask:入口:进入阶段交付:p1:r1"], "at": TS, "decision": "同意", "choice": "同意",
+                        "answer": "ok", "pr": "team/api#10", "head": "a" * 40, "reset": False,
+                    },
+                ),
+                (
+                    "follow",
+                    {
+                        "v": 1, "kind": "follow", "key": "follow:1", "by": "搭档", "stage": "", "refs": [],
+                        "at": TS, "action": "开始", "group": "g1", "items": ["i1"], "cursor": "c1",
+                        "commitment": "c", "priority": "normal", "msg_id": "m1", "interval_minutes": 10,
+                    },
+                ),
+                (
+                    "brief_follow",
+                    {
+                        "v": 1, "kind": "brief", "key": "brief:跟进#1", "by": "调度", "stage": "跟进", "attempt": 1,
+                        "refs": ["follow:1"], "at": TS, "title": "fol", "session": "跟进", "workdir": wd_f, "done_when": ["跟进"],
+                    },
+                ),
+                (
+                    "patrol",
+                    {
+                        "v": 1, "kind": "patrol", "key": "patrol:3.1#1:1", "by": "巡检", "stage": "3.1", "attempt": 1,
+                        "refs": ["brief:3.1#1"], "at": TS, "finding": "轮数过多", "target": "brief:3.1#1", "evidence": "ev",
+                    },
+                ),
+                (
+                    "bell",
+                    {
+                        "v": 1, "kind": "bell", "key": "bell:corrupt:team/api#1:1", "by": "调度", "stage": "",
+                        "refs": [], "at": TS, "to": "搭档", "for": "corrupt:team/api#1:1",
+                    },
+                ),
+                (
+                    "void",
+                    {
+                        "v": 1, "kind": "void", "key": "void:999", "by": "搭档", "stage": "",
+                        "refs": [], "at": TS, "comment": 999, "reason": "cleanup",
+                    },
+                ),
+                (
+                    "close",
+                    {
+                        "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "",
+                        "refs": [], "at": TS, "result": "暂停", "reason": "hold", "at_stage": "3.1",
+                    },
+                ),
+            ]
+
+        all_non_ledger_kinds = sorted(k for k in KIND_SCHEMAS if k != "ledger")
+        base_records = _make_base_records()
+        target_indices: dict[str, int] = {}
+        for idx, (label, rec) in enumerate(base_records):
+            if label in KIND_SCHEMAS:
+                target_indices[label] = idx
+        self.assertEqual(sorted(target_indices.keys()), all_non_ledger_kinds)
+
+        class _InMemForge:
+            def __init__(self, issue_obj: dict[str, Any]) -> None:
+                self._issue = issue_obj
+
+            def refresh(self) -> None:
+                pass
+
+            def list_loop_issues(
+                self,
+                repos: list[str],
+                owner: str,
+                *,
+                include_closed: bool = False,
+                include_ended: bool = False,
+            ) -> list[dict[str, Any]]:
+                return [self._issue]
+
+            def list_issues(self, repos: list[str], *, state: str = "all", labels: list[str] | None = None) -> list[dict[str, Any]]:
+                return [self._issue]
+
+            def get_issue(self, ref: str) -> dict[str, Any]:
+                return self._issue
+
+            def list_prs(self, repo: str, *, state: str = "all") -> list[dict[str, Any]]:
+                return []
+
+            def get_pr(self, *args: Any, **kwargs: Any) -> None:
+                return None
+
+            def get_pr_by_id(self, *args: Any, **kwargs: Any) -> None:
+                return None
+
+            def find_prs_by_head(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                return []
+
+            def list_sessions(self) -> dict[str, Any]:
+                return {}
+
+            def get_host_sessions(self) -> dict[str, Any]:
+                return {}
+
+        class _InMemWL:
+            def __init__(self, entries: list[dict[str, Any]]) -> None:
+                self._entries = list(entries)
+                self.path = Path(tempfile.gettempdir()) / "inmem-write-log.jsonl"
+                self.written = False
+
+            @contextmanager
+            def write_session(self) -> Iterator[None]:
+                yield
+
+            def load_all_entries(self) -> list[dict[str, Any]]:
+                return list(self._entries)
+
+            def atomic_adopt_issue_entries(
+                self, issue_ref: str, entries: Any, *, keep_issue_comment_ids: Any = ()
+            ) -> list[dict[str, Any]]:
+                self.written = True
+                keep_set = {int(c) for c in keep_issue_comment_ids}
+                kept = [e for e in self._entries if e.get("comment_id") in keep_set]
+                self._entries = kept + list(entries)
+                return list(entries)
+
+        def _make_issue_and_wl(records_list: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            comments: list[dict[str, Any]] = []
+            wl_entries: list[dict[str, Any]] = []
+            for i, r in enumerate(records_list, start=1):
+                body = f"**【Loop】测试**\n\n<!-- loop:v1\n{json.dumps(r, ensure_ascii=False)}\n-->"
+                c = {"id": i, "author": OWNER, "body": body, "url": f"u/{i}", "created_at": TS}
+                comments.append(c)
+                wl_entries.append({
+                    "issue": "team/api#1", "comment_id": i, "key": str(r.get("key", f"k{i}")),
+                    "kind": str(r.get("kind", "")), "digest": content_digest(body), "at": TS,
+                })
+            iss = {
+                "ref": "team/api#1", "repo": REPO, "number": 1, "title": "MutDemo",
+                "body": "body", "state": "open", "assignees": [OWNER], "labels": ["loop"],
+                "comments": comments, "prs": {}, "merged_prs": {},
+            }
+            return iss, wl_entries
+
+        tested_variants = 0
+        with tempfile.TemporaryDirectory() as lock_td:
+            lock_dir = Path(lock_td)
+            base_dicts = [r for _, r in base_records]
+
+            def _exercise_variant(mut_idx: int, mutated_rec: dict[str, Any], desc: str) -> None:
+                nonlocal tested_variants
+                tested_variants += 1
+                recs = list(base_dicts)
+                recs[mut_idx] = mutated_rec
+                target_cid = mut_idx + 1
+
+                # 1) Hot machine: next + status must not crash
+                iss_hot, wl_hot = _make_issue_and_wl(recs)
+                f_hot = _InMemForge(iss_hot)
+                w_hot = _InMemWL(wl_hot)
+                issues_h, inf_h, hs_h = collect_eval_inputs(f_hot, cfg, write_log=w_hot)
+                loop_next(issues_h, cfg, host_sessions=hs_h, inflight_by_issue=inf_h)
+                loop_status(issues_h, cfg, host_sessions=hs_h, inflight_by_issue=inf_h)
+
+                # 2) Cold machine: next + status must not crash
+                w_cold = _InMemWL([])
+                issues_c, inf_c, hs_c = collect_eval_inputs(f_hot, cfg, write_log=w_cold)
+                loop_next(issues_c, cfg, host_sessions=hs_c, inflight_by_issue=inf_c)
+                loop_status(issues_c, cfg, host_sessions=hs_c, inflight_by_issue=inf_c)
+
+                # 3) Voided: void the mutated comment -> next + status must not crash
+                void_rec = {
+                    "v": 1, "kind": "void", "key": f"void:{target_cid}", "by": "搭档",
+                    "stage": "", "refs": [], "at": TS, "comment": target_cid, "reason": "void-mut",
+                }
+                iss_v, wl_v = _make_issue_and_wl([*recs, void_rec])
+                f_v = _InMemForge(iss_v)
+                w_v = _InMemWL(wl_v)
+                issues_v, inf_v, hs_v = collect_eval_inputs(f_v, cfg, write_log=w_v)
+                loop_next(issues_v, cfg, host_sessions=hs_v, inflight_by_issue=inf_v)
+                loop_status(issues_v, cfg, host_sessions=hs_v, inflight_by_issue=inf_v)
+
+                # 4) Adopt-log: either rc=1 (ValidationError) with zero writes naming target_cid,
+                #    or succeeds and post-adopt next/status/reconcile do not crash
+                w_ad = _InMemWL([])
+                w_ad.path = lock_dir / "write-log.jsonl"
+                try:
+                    with redirect_stdout(io.StringIO()):
+                        rc = _run_adopt_log("team/api#1", f_hot, cfg, write_log=w_ad)
+                    self.assertEqual(rc, 0, desc)
+                except ValidationError as exc:
+                    self.assertFalse(w_ad.written, f"{desc}: failed adopt must not write log")
+                    self.assertTrue(
+                        bool(re.search(r"#\d+|\[\d+", str(exc)))
+                        or "没有可接管" in str(exc)
+                        or "重复" in str(exc),
+                        f"{desc}: expected comment id in error: {exc}",
+                    )
+                else:
+                    issues_a, inf_a, hs_a = collect_eval_inputs(f_hot, cfg, write_log=w_ad)
+                    loop_next(issues_a, cfg, host_sessions=hs_a, inflight_by_issue=inf_a)
+                    loop_status(issues_a, cfg, host_sessions=hs_a, inflight_by_issue=inf_a)
+                    reconcile_issue(iss_hot, OWNER, write_log=w_ad, check_body=False, check_worktrees=False)
+
+            for kind in all_non_ledger_kinds:
+                idx = target_indices[kind]
+                orig = base_dicts[idx]
+                fields = sorted(COMMON_FIELDS | KIND_SCHEMAS[kind]["required"] | KIND_SCHEMAS[kind]["optional"])
+                for fname in fields:
+                    for mv in mut_values:
+                        mrec = copy.deepcopy(orig)
+                        if mv is _MISSING:
+                            mrec.pop(fname, None)
+                        else:
+                            mrec[fname] = copy.deepcopy(mv)
+                        _exercise_variant(idx, mrec, f"{kind}.{fname}={mv!r}")
+                if kind == "plan":
+                    for subf in ("id", "name", "task", "done_when"):
+                        for mv in mut_values:
+                            mrec = copy.deepcopy(orig)
+                            if mv is _MISSING:
+                                mrec["stages"][0].pop(subf, None)
+                            else:
+                                mrec["stages"][0][subf] = copy.deepcopy(mv)
+                            _exercise_variant(idx, mrec, f"plan.stages[0].{subf}={mv!r}")
+                if kind == "receipt":
+                    for mv in mut_values:
+                        mrec = copy.deepcopy(orig)
+                        if mv is _MISSING:
+                            mrec["checks"][0].pop("id", None)
+                        else:
+                            mrec["checks"][0]["id"] = copy.deepcopy(mv)
+                        _exercise_variant(idx, mrec, f"receipt.checks[0].id={mv!r}")
+
+        self.assertGreater(tested_variants, 1500)
+
+    # ------------------------------------------------------------------
+    # Ruling 7610805999 §五.2: Anti-false-positive on legacy plan / brief
+    # ------------------------------------------------------------------
+    def test_ruling_7610805999_legacy_plan_and_brief_not_misclassified_on_hot_machine(self) -> None:
+        iss = self.h.forge.create_issue(REPO, "LegacyRecordsHot", "body", OWNER, ["loop"])
+        ref = iss["ref"]
+        self.h.seed_comment(ref, _intake_rec(), home=self.h.cold_home)
+        self.h.seed_comment(ref, _design_rec("body"), home=self.h.cold_home)
+        # Legacy plan missing task & done_when (and name)
+        legacy_plan = {
+            "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "at": TS,
+            "version": 1, "stages": [{"id": "3.1"}], "gates": {},
+        }
+        self.h.seed_comment(ref, legacy_plan, home=self.h.cold_home)
+        self.h.seed_comment(
+            ref, {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "at": TS, "state": "on"},
+            home=self.h.cold_home,
+        )
+        # Legacy brief missing done_when & session
+        wd = self.h.unit_dir(self.h.cold_home, int(iss["number"]), "3.1", 1)
+        legacy_brief = {
+            "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+            "refs": ["plan:v1"], "at": TS, "workdir": str(wd),
+        }
+        self.h.seed_comment(ref, legacy_brief, home=self.h.cold_home)
+        self.h.forge.set_session(f"{ref}:brief:3.1#1", state="running")
+
+        folded = fold_issue(self.h.forge.get_issue(ref), OWNER)
+        self.assertEqual(folded.corrupted, [])
+
+        rc_n, out_n, err_n, _ = self.h.run_cli(["next", "--issue", ref], home=self.h.cold_home)
+        self.assertEqual(rc_n, 0, err_n)
+        self.assertIsInstance(json.loads(out_n)["waiting"], list)
+
+        rc_s, out_s, err_s, _ = self.h.run_cli(["status", "--json", "--issue", ref], home=self.h.cold_home)
+        self.assertEqual(rc_s, 0, err_s)
+        st = json.loads(out_s)["issues"][0]
+        self.assertFalse(any(b["kind"] == "corrupted_record" for b in st["blockers"]))
+        self.assertEqual(st["active_sessions"][0]["session"], "")
+
+    # ------------------------------------------------------------------
+    # Ruling 7610805999 §五.3 & §三: Five no-intake cold-machine closed loops
+    # + step-by-step independent checker + guidance wording checks
+    # ------------------------------------------------------------------
+    def test_ruling_7610805999_five_no_intake_closed_loop_recoveries_and_guidance(self) -> None:
+        wl_path = self.h.cold_home / "write-log.jsonl"
+
+        def _assert_no_intake_guidance(err_text: str) -> None:
+            self.assertNotIn("loop void", err_text)
+            self.assertIn("整体拷入该需求的全部条目", err_text)
+            self.assertIn("用户本人", err_text)
+            self.assertIn("<!-- loop:v1 ... -->", err_text)
+            self.assertIn("请勿删除整条评论", err_text)
+            self.assertIn("顺序不可颠倒", err_text)
+
+        def _check_adopt_ok(ref: str, step: str) -> None:
+            rc, out, err, delta = self.h.run_cli(["sync", "--adopt-log", "--issue", ref], home=self.h.cold_home)
+            self.assertEqual(rc, 0, f"{step}: {err}")
+            indep_checker.check_after_write(
+                self.h.store_path, self.h.cold_home, OWNER,
+                ["loop", "sync", "--adopt-log", "--issue", ref],
+                self.h.role_dir(self.h.cold_home, "搭档"),
+                {"rc": rc, "stdout": out, "log_delta": delta},
+                step=step,
+            )
+
+        def _check_intake_ok(ref: str, step: str) -> None:
+            rc, out, err, delta = self.h.run_cli(["record", "intake", "--issue", ref], home=self.h.cold_home)
+            self.assertEqual(rc, 0, f"{step}: {err}")
+            self.assertIn("新记", out)
+            self.assertEqual(len(delta), 1)
+            intake_entry = delta[0]["entry"]
+            indep_checker.check_after_write(
+                self.h.store_path, self.h.cold_home, OWNER,
+                ["loop", "record", "intake", "--issue", ref],
+                self.h.role_dir(self.h.cold_home, "搭档"),
+                {
+                    "rc": rc,
+                    "stdout": out,
+                    "written_records": [{
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档",
+                        "comment_id": intake_entry["comment_id"], "issue": ref,
+                    }],
+                    "log_delta": delta,
+                },
+                step=step,
+            )
+
+        def _assert_reconcile_ok(ref: str) -> None:
+            wl_cold = JsonlWriteLogStore(path=wl_path)
+            rep = reconcile_issue(self.h.forge.get_issue(ref), OWNER, write_log=wl_cold, check_body=False, check_worktrees=False)
+            self.assertTrue(rep.ok, rep.to_dict())
+
+        # Case 1: Bad JSON + valid plan (no intake)
+        iss1 = self.h.forge.create_issue(REPO, "NoIntakeBadJsonPlan", "body", OWNER, ["loop"])
+        ref1 = iss1["ref"]
+        self.h.seed_comment(ref1, _plan_rec(), home=self.h.old_home)
+        bad1 = self.h.forge.add_comment(ref1, "讨论文字\n\n<!-- loop:v1\n{bad\n-->", author=OWNER)
+
+        # Check evaluate.py cold `why` wording & write_ops.py require_issue_not_takeover_pending wording
+        rc_n1, out_n1, _, _ = self.h.run_cli(["next", "--issue", ref1], home=self.h.cold_home)
+        self.assertEqual(rc_n1, 0)
+        n1 = json.loads(out_n1)
+        self.assertEqual(n1["actions"], [])
+        self.assertIn("待接管", n1["waiting"][0]["why"])
+        self.assertIn("须先处理才能接管，接管命令会给出办法", n1["waiting"][0]["why"])
+        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, ref1, n1, step="no-intake-1-next")
+
+        rc_in1, _, err_in1, _ = self.h.run_cli(["record", "intake", "--issue", ref1], home=self.h.cold_home)
+        self.assertEqual(rc_in1, 1)
+        self.assertNotIn("loop void", err_in1)
+        self.assertIn("--adopt-log", err_in1)
+
+        rc_v1, _, err_v1, _ = self.h.run_cli(
+            ["void", "--issue", ref1, "--comment", str(bad1["id"]), "--reason", "r"], home=self.h.cold_home
+        )
+        self.assertEqual(rc_v1, 1)
+        _assert_no_intake_guidance(err_v1)
+
+        rc_a1, _, err_a1, _ = self.h.run_cli(["sync", "--adopt-log", "--issue", ref1], home=self.h.cold_home)
+        self.assertEqual(rc_a1, 1)
+        _assert_no_intake_guidance(err_a1)
+
+        # User strips `<!-- loop:v1 ... -->` keeping text -> adopt -> record intake -> reconcile ok
+        self.h.forge.update_comment(ref1, bad1["id"], "讨论文字")
+        _check_adopt_ok(ref1, "no-intake-1-adopt")
+        _check_intake_ok(ref1, "no-intake-1-intake")
+        _assert_reconcile_ok(ref1)
+
+        # Case 2: Only a malformed comment (no intake, no other records)
+        iss2 = self.h.forge.create_issue(REPO, "NoIntakeOnlyBad", "body", OWNER, ["loop"])
+        ref2 = iss2["ref"]
+        bad2 = self.h.forge.add_comment(ref2, "仅文字保留\n\n<!-- loop:v1\n{broken\n-->", author=OWNER)
+        rc_a2, _, err_a2, _ = self.h.run_cli(["sync", "--adopt-log", "--issue", ref2], home=self.h.cold_home)
+        self.assertEqual(rc_a2, 1)
+        _assert_no_intake_guidance(err_a2)
+        self.h.forge.update_comment(ref2, bad2["id"], "仅文字保留")
+        rc_a2b, _, err_a2b, _ = self.h.run_cli(["sync", "--adopt-log", "--issue", ref2], home=self.h.cold_home)
+        self.assertEqual(rc_a2b, 1)
+        self.assertIn("没有可接管", err_a2b)
+        _check_intake_ok(ref2, "no-intake-2-intake")
+        _assert_reconcile_ok(ref2)
+
+        # Case 3: Duplicate key without intake
+        iss3 = self.h.forge.create_issue(REPO, "NoIntakeDupKey", "body", OWNER, ["loop"])
+        ref3 = iss3["ref"]
+        self.h.seed_comment(ref3, _plan_rec(), home=self.h.old_home)
+        dup3 = self.h.seed_comment(ref3, _plan_rec(), body="重复路线", home=self.h.old_home)
+        rc_a3, _, err_a3, _ = self.h.run_cli(["sync", "--adopt-log", "--issue", ref3], home=self.h.cold_home)
+        self.assertEqual(rc_a3, 1)
+        _assert_no_intake_guidance(err_a3)
+        self.h.forge.update_comment(ref3, dup3["id"], "重复路线")
+        _check_adopt_ok(ref3, "no-intake-3-adopt")
+        _check_intake_ok(ref3, "no-intake-3-intake")
+        _assert_reconcile_ok(ref3)
+
+        # Case 4: Corrupted intake cleaned up by stripping `<!-- loop:v1 ... -->` + valid plan
+        iss4 = self.h.forge.create_issue(REPO, "NoIntakeCorruptIntakeClean", "body", OWNER, ["loop"])
+        ref4 = iss4["ref"]
+        bad_in4 = self.h.forge.add_comment(ref4, "原登记说明\n\n<!-- loop:v1\n{\"v\":1,\"kind\":\"intake\"\n-->", author=OWNER)
+        self.h.seed_comment(ref4, _plan_rec(), home=self.h.old_home)
+        rc_a4, _, err_a4, _ = self.h.run_cli(["sync", "--adopt-log", "--issue", ref4], home=self.h.cold_home)
+        self.assertEqual(rc_a4, 1)
+        _assert_no_intake_guidance(err_a4)
+        self.h.forge.update_comment(ref4, bad_in4["id"], "原登记说明")
+        _check_adopt_ok(ref4, "no-intake-4-adopt")
+        _check_intake_ok(ref4, "no-intake-4-intake")
+        _assert_reconcile_ok(ref4)
+
+        # Case 5: Corrupted intake restored to original valid text from edit history
+        iss5 = self.h.forge.create_issue(REPO, "NoIntakeCorruptIntakeRestore", "body", OWNER, ["loop"])
+        ref5 = iss5["ref"]
+        orig_in5 = self.h.seed_comment(ref5, _intake_rec(), body="原登记", home=self.h.old_home)
+        orig_in5_body = str(orig_in5["body"])
+        self.h.seed_comment(ref5, _plan_rec(), home=self.h.old_home)
+        self.h.forge.update_comment(ref5, orig_in5["id"], "原登记\n\n<!-- loop:v1\n{broken\n-->")
+        rc_a5, _, err_a5, _ = self.h.run_cli(["sync", "--adopt-log", "--issue", ref5], home=self.h.cold_home)
+        self.assertEqual(rc_a5, 1)
+        _assert_no_intake_guidance(err_a5)
+        self.h.forge.update_comment(ref5, orig_in5["id"], orig_in5_body)
+        _check_adopt_ok(ref5, "no-intake-5-adopt")
+        _assert_reconcile_ok(ref5)
+
+    # ------------------------------------------------------------------
+    # Ruling 7610805999 §五.4: Old-machine log copy -> record intake -> void -> reconcile
+    # ------------------------------------------------------------------
+    def test_ruling_7610805999_no_intake_old_machine_log_copy_then_intake_then_void_then_reconcile(self) -> None:
+        iss = self.h.forge.create_issue(REPO, "NoIntakeOldLogCopy", "body", OWNER, ["loop"])
+        ref = iss["ref"]
+        self.h.seed_comment(ref, _plan_rec(), home=self.h.old_home)
+        bad_c = self.h.forge.add_comment(ref, "**【Loop】坏**\n\n<!-- loop:v1\n{bad\n-->", author=OWNER)
+
+        # Copy all old-machine entries for this issue into cold_home write-log.jsonl
+        old_lines = (self.h.old_home / "write-log.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
+        copied = [ln for ln in old_lines if json.loads(ln).get("issue") == ref]
+        self.assertEqual(len(copied), 1)
+        wl_path = self.h.cold_home / "write-log.jsonl"
+        wl_path.write_text("".join(copied), encoding="utf-8")
+
+        # Now `record intake` succeeds -> `void` succeeds -> `reconcile` passes!
+        rc_in, out_in, err_in, _ = self.h.run_cli(["record", "intake", "--issue", ref], home=self.h.cold_home)
+        self.assertEqual(rc_in, 0, err_in)
+        self.assertIn("新记", out_in)
+
+        rc_v, out_v, err_v, _ = self.h.run_cli(
+            ["void", "--issue", ref, "--comment", str(bad_c["id"]), "--reason", "作废坏记录"],
+            home=self.h.cold_home,
+        )
+        self.assertEqual(rc_v, 0, err_v)
+        self.assertIn("新记", out_v)
+
+        wl_cold = JsonlWriteLogStore(path=wl_path)
+        rep = reconcile_issue(self.h.forge.get_issue(ref), OWNER, write_log=wl_cold, check_body=False, check_worktrees=False)
+        self.assertTrue(rep.ok, rep.to_dict())
 
 
 if __name__ == "__main__":

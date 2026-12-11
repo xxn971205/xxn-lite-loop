@@ -325,7 +325,18 @@ def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedR
             url=comment.get("url", ""),
             error=f"invalid JSON in loop:v1 block: {exc}",
         )
-    if not isinstance(data, dict) or data.get("v") != 1 or not data.get("kind") or not data.get("key"):
+    v_val = data.get("v") if isinstance(data, dict) else None
+    kind_val = data.get("kind") if isinstance(data, dict) else None
+    key_val = data.get("key") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or type(v_val) is not int
+        or v_val != 1
+        or not isinstance(kind_val, str)
+        or not kind_val.strip()
+        or not isinstance(key_val, str)
+        or not key_val.strip()
+    ):
         return CorruptedRecord(
             comment_id=comment.get("id", -1),
             url=comment.get("url", ""),
@@ -374,8 +385,23 @@ def _normalize_issue_ref_simple(ref: str) -> str:
     return text
 
 
+def _is_strict_int(val: Any) -> bool:
+    return type(val) is int
+
+
+def _is_str_list(val: Any) -> bool:
+    return isinstance(val, list) and all(isinstance(x, str) for x in val)
+
+
 def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = False) -> str | None:
-    """Validate structural load-bearing fields and types so malformed records become CorruptedRecord instead of crashing fold/evaluate."""
+    """Validate structural load-bearing fields and types without raising on any JSON input.
+
+    - Fold path (`strict=False`): rejects type errors and structurally broken fields without misclassifying
+      legacy records missing optional/historical fields (`plan.stages[*].task/done_when`, `brief.done_when`).
+    - Adopt path (`strict=True`): additionally enforces required fields & enum values per Ruling 7610805999 §二.
+    """
+    if not isinstance(record, Mapping):
+        return "记录载荷必须为对象"
     kind = record.get("kind")
     if not isinstance(kind, str) or kind not in KIND_SCHEMAS:
         return f"未知的记录类型 kind={kind!r}"
@@ -385,7 +411,7 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
     if not isinstance(key, str) or not key.strip():
         return "缺少合法公共字段 key"
     by = record.get("by")
-    if by not in VALID_BY:
+    if not isinstance(by, str) or by not in VALID_BY:
         return f"非法的公共字段 by={by!r}"
     stage = record.get("stage", "")
     if stage is not None and not isinstance(stage, str):
@@ -394,72 +420,191 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
         if _INVALID_UNIT_CHARS_RE.search(stage) or (":" in stage and not stage.startswith("裁决:")):
             return f"非法的逻辑单元 ID stage={stage!r}"
     attempt = record.get("attempt")
-    if attempt is not None and (not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0):
+    if attempt is not None and (not _is_strict_int(attempt) or attempt < 0):
         return f"attempt 必须为非负整数，收到 {attempt!r}"
     refs = record.get("refs")
-    if refs is not None and (not isinstance(refs, list) or not all(isinstance(r, str) for r in refs)):
+    if refs is not None and not _is_str_list(refs):
         return "refs 必须为字符串列表"
 
-    if kind == "run":
-        if record.get("state") not in ENUM_RULES[("run", "state")]:
-            return f"run 缺少合法必填字段 state={record.get('state')!r}"
+    if kind == "intake":
+        repos = record.get("repos")
+        if repos is not None and not _is_str_list(repos):
+            return "intake.repos 必须为字符串列表"
+        if strict and (not _is_str_list(repos) or not repos or not all(r.strip() for r in repos)):
+            return "intake 缺少非空字符串列表 repos"
+    elif kind == "run":
+        st_val = record.get("state")
+        if not isinstance(st_val, str) or st_val not in ENUM_RULES[("run", "state")]:
+            return f"run 缺少合法必填字段 state={st_val!r}"
     elif kind == "plan":
-        if not isinstance(record.get("version"), int) or isinstance(record.get("version"), bool):
+        if not _is_strict_int(record.get("version")):
             return f"plan.version 必须为整数，收到 {record.get('version')!r}"
-        if not isinstance(record.get("stages"), list) or not record["stages"]:
+        stages = record.get("stages")
+        if not isinstance(stages, list) or not stages:
             return "plan.stages 必须为非空列表"
+        seen_sids: set[str] = set()
+        for idx, st in enumerate(stages):
+            if not isinstance(st, dict):
+                return f"plan.stages[{idx}] 必须为对象"
+            sid = st.get("id")
+            if not isinstance(sid, str) or not sid or not is_valid_stage_id(sid):
+                return f"plan.stages[{idx}].id 非法：{sid!r}"
+            if sid in seen_sids:
+                return f"plan.stages 包含重复阶段 id={sid!r}"
+            seen_sids.add(sid)
+            if "done_when" in st and st["done_when"] is not None and not isinstance(st["done_when"], list):
+                return f"plan.stages[{idx}].done_when 必须为列表"
+            if "name" in st and st["name"] is not None and not isinstance(st["name"], str):
+                return f"plan.stages[{idx}].name 必须为字符串"
+            if "task" in st and st["task"] is not None and not isinstance(st["task"], str):
+                return f"plan.stages[{idx}].task 必须为字符串"
+            if strict:
+                if not isinstance(st.get("name"), str) or not st["name"].strip():
+                    return f"plan.stages[{idx}] 缺少非空字符串 name"
+                if not isinstance(st.get("task"), str) or not st["task"].strip():
+                    return f"plan.stages[{idx}] 缺少非空字符串 task"
+                if not isinstance(st.get("done_when"), list):
+                    return f"plan.stages[{idx}] 缺少列表 done_when"
+        for map_f in ("gates", "confirm"):
+            mv = record.get(map_f)
+            if mv is not None and not isinstance(mv, dict):
+                return f"plan.{map_f} 必须为对象"
+        rl = record.get("review_limit")
+        if rl is not None and (not _is_strict_int(rl) or rl < 1):
+            return f"plan.review_limit 必须为正整数，收到 {rl!r}"
+        redo = record.get("redo")
+        if redo is not None and not _is_str_list(redo):
+            return "plan.redo 必须为字符串列表"
+        tier = record.get("tier")
+        if tier is not None:
+            if not isinstance(tier, str):
+                return f"plan.tier 必须为字符串，收到 {tier!r}"
+            if strict and tier not in ENUM_RULES[("plan", "tier")]:
+                return f"plan.tier 非法：{tier!r}"
     elif kind == "design":
-        if not isinstance(record.get("version"), int) or isinstance(record.get("version"), bool):
+        if not _is_strict_int(record.get("version")):
             return f"design.version 必须为整数，收到 {record.get('version')!r}"
         if not isinstance(record.get("hash"), str) or not record["hash"]:
             return "design.hash 必须为非空字符串"
+        if "missing" in record and record["missing"] is not None and not isinstance(record["missing"], list):
+            return "design.missing 必须为列表"
+    elif kind == "brief":
+        sess = record.get("session")
+        if sess is not None and not isinstance(sess, str):
+            return f"brief.session 必须为字符串，收到 {sess!r}"
+        if strict and (not isinstance(sess, str) or sess not in ENUM_RULES[("brief", "session")]):
+            return f"brief 缺少合法必填字段 session={sess!r}"
+        probs = record.get("problems")
+        if probs is not None and not _is_str_list(probs):
+            return "brief.problems 必须为字符串列表"
+        dw = record.get("done_when")
+        if dw is not None and not isinstance(dw, (list, str)):
+            return "brief.done_when 必须为列表或字符串"
+        if strict and not isinstance(dw, list):
+            return "brief 缺少列表字段 done_when"
     elif kind == "receipt":
-        if not isinstance(record.get("status"), str) or not record["status"].strip():
+        r_status = record.get("status")
+        if not isinstance(r_status, str) or not r_status.strip():
             return "receipt 缺少必填字段 status"
-        if strict and record["status"] not in ENUM_RULES[("receipt", "status")]:
-            return f"receipt.status 非法：{record['status']!r}"
+        if strict and r_status not in ENUM_RULES[("receipt", "status")]:
+            return f"receipt.status 非法：{r_status!r}"
+        for opt_s in ("reason", "result", "after_confirm"):
+            ov = record.get(opt_s)
+            if ov is not None:
+                if not isinstance(ov, str):
+                    return f"receipt.{opt_s} 必须为字符串"
+                if strict and ov not in ENUM_RULES[("receipt", opt_s)]:
+                    return f"receipt.{opt_s} 非法：{ov!r}"
+        checks = record.get("checks")
+        if checks is not None:
+            if not isinstance(checks, list):
+                return "receipt.checks 必须为列表"
+            for idx, item in enumerate(checks):
+                if isinstance(item, dict) and "id" in item:
+                    cid_val = item["id"]
+                    if not (isinstance(cid_val, str) or _is_strict_int(cid_val)):
+                        return f"receipt.checks[{idx}].id 必须为字符串或整数"
+        fixes = record.get("fixes")
+        if fixes is not None and not isinstance(fixes, dict):
+            return "receipt.fixes 必须为对象"
     elif kind == "review":
         if (
-            not isinstance(record.get("round"), int)
-            or isinstance(record.get("round"), bool)
+            not _is_strict_int(record.get("round"))
             or not isinstance(record.get("pass"), bool)
-            or not isinstance(record.get("blocking"), int)
-            or isinstance(record.get("blocking"), bool)
+            or not _is_strict_int(record.get("blocking"))
         ):
             return "review 必填字段 round/pass/blocking 缺失或类型非法"
     elif kind == "problem":
         if not is_valid_pid(record.get("pid")):
             return f"problem.pid 非法：{record.get('pid')!r}"
-        if record.get("triage") not in ENUM_RULES[("problem", "triage")]:
-            return f"problem 缺少合法必填字段 triage={record.get('triage')!r}"
-        if record.get("state") not in ENUM_RULES[("problem", "state")]:
-            return f"problem 缺少合法必填字段 state={record.get('state')!r}"
+        triage = record.get("triage")
+        if not isinstance(triage, str) or triage not in ENUM_RULES[("problem", "triage")]:
+            return f"problem 缺少合法必填字段 triage={triage!r}"
+        p_state = record.get("state")
+        if not isinstance(p_state, str) or p_state not in ENUM_RULES[("problem", "state")]:
+            return f"problem 缺少合法必填字段 state={p_state!r}"
         if not isinstance(record.get("baseline"), str) or not record["baseline"]:
             return "problem.baseline 必须为非空字符串"
     elif kind == "ruling":
-        if strict and record.get("outcome") not in ENUM_RULES[("ruling", "outcome")]:
-            return f"ruling 缺少合法必填字段 outcome={record.get('outcome')!r}"
+        outcome = record.get("outcome")
+        if not isinstance(outcome, str) or not outcome.strip():
+            return f"ruling 缺少必填字段 outcome={outcome!r}"
+        if strict and outcome not in ENUM_RULES[("ruling", "outcome")]:
+            return f"ruling.outcome 非法：{outcome!r}"
+        triage = record.get("triage")
+        if triage is not None and not isinstance(triage, dict):
+            return "ruling.triage 必须为对象"
+    elif kind == "ask":
+        topic = record.get("topic")
+        if topic is not None and not isinstance(topic, str):
+            return "ask.topic 必须为字符串"
+        if strict and (not isinstance(topic, str) or not topic.strip()):
+            return "ask 缺少非空字符串 topic"
+        options = record.get("options")
+        if options is not None and not isinstance(options, list):
+            return "ask.options 必须为列表"
     elif kind == "follow":
-        if strict and record.get("action") not in ENUM_RULES[("follow", "action")]:
-            return f"follow 缺少合法必填字段 action={record.get('action')!r}"
+        f_act = record.get("action")
+        if f_act is not None and not isinstance(f_act, str):
+            return f"follow.action 必须为字符串，收到 {f_act!r}"
+        if strict and (not isinstance(f_act, str) or f_act not in ENUM_RULES[("follow", "action")]):
+            return f"follow 缺少合法必填字段 action={f_act!r}"
     elif kind == "patrol":
-        if strict and record.get("finding") not in ENUM_RULES[("patrol", "finding")]:
-            return f"patrol 缺少合法必填字段 finding={record.get('finding')!r}"
+        finding = record.get("finding")
+        if not isinstance(finding, str) or not finding.strip():
+            return f"patrol 缺少必填字段 finding={finding!r}"
+        if strict and finding not in ENUM_RULES[("patrol", "finding")]:
+            return f"patrol.finding 非法：{finding!r}"
+        target = record.get("target")
+        if target is not None and not isinstance(target, str):
+            return "patrol.target 必须为字符串"
     elif kind == "merge":
-        if strict and record.get("reason") not in ENUM_RULES[("merge", "reason")]:
-            return f"merge 缺少合法必填字段 reason={record.get('reason')!r}"
+        for opt_s in ("unit", "reason", "pr"):
+            ov = record.get(opt_s)
+            if ov is not None and not isinstance(ov, str):
+                return f"merge.{opt_s} 必须为字符串"
+        if strict:
+            if not isinstance(record.get("unit"), str) or not record["unit"].strip():
+                return "merge 缺少必填字段 unit"
+            m_reason = record.get("reason")
+            if not isinstance(m_reason, str) or m_reason not in ENUM_RULES[("merge", "reason")]:
+                return f"merge 缺少合法必填字段 reason={m_reason!r}"
     elif kind == "close":
-        if not isinstance(record.get("result"), str) or not record["result"].strip():
+        c_res = record.get("result")
+        if not isinstance(c_res, str) or not c_res.strip():
             return "close 缺少必填字段 result"
-        if strict and record["result"] not in ENUM_RULES[("close", "result")]:
-            return f"close.result 非法：{record['result']!r}"
+        if strict and c_res not in ENUM_RULES[("close", "result")]:
+            return f"close.result 非法：{c_res!r}"
     elif kind == "void":
-        if not isinstance(record.get("comment"), int) or isinstance(record.get("comment"), bool):
+        if not _is_strict_int(record.get("comment")):
             return f"void.comment 必须为整数，收到 {record.get('comment')!r}"
     elif kind == "stopped":
         if not isinstance(record.get("brief"), str) or not record["brief"].strip():
             return "stopped.brief 必须为非空字符串"
-        if strict and (not isinstance(record.get("reason"), str) or not record["reason"].strip()):
+        s_reason = record.get("reason")
+        if s_reason is not None and not isinstance(s_reason, str):
+            return "stopped.reason 必须为字符串"
+        if strict and (not isinstance(s_reason, str) or not s_reason.strip()):
             return "stopped.reason 必须为非空字符串"
         if "host_verified" in record and record["host_verified"] is not False:
             return f"stopped.host_verified 只能为 False，收到 {record['host_verified']!r}"

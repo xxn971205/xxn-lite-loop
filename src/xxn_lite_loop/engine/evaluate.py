@@ -114,9 +114,12 @@ def evaluate_issue(
             f"本机写入日志无该单记录（待接管），请确认旧机已停止写入并由搭档执行 `loop sync --adopt-log --issue {ref}`"
             "（或从旧机 write-log.jsonl 整体拷入该需求的全部条目）"
         ]
-        anomalies: list[str] = []
         if folded.corrupted:
-            anomalies.append(f"存在 {len(folded.corrupted)} 条未作废坏记录（首条评论 #{folded.corrupted[0].comment_id}）")
+            why_parts.append(
+                f"；存在 {len(folded.corrupted)} 条未作废坏记录（首条评论 #{folded.corrupted[0].comment_id}，"
+                "须先处理才能接管，接管命令会给出办法）"
+            )
+        anomalies: list[str] = []
         if lifecycle == "被外部关闭":
             anomalies.append("issue 已被外部关闭")
         if folded.design is not None:

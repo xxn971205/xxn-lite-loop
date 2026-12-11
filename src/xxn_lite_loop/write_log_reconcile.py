@@ -582,7 +582,11 @@ def derive_write_log_inflight(
     inflight_design_hashes: set[str] = set()
     for cid, comment, rec in active:
         candidates = nondup_logs.get(cid)
-        if not candidates or rec.get("by") not in {"阶段", "修复"}:
+        if not candidates:
+            continue
+        if validate_record_core_schema(rec) is not None:
+            continue
+        if rec.get("by") not in {"阶段", "修复"}:
             continue
         kind = rec.get("kind")
         if kind not in {"design", "review", "problem"}:
@@ -592,8 +596,6 @@ def derive_write_log_inflight(
         if not unit or type(attempt) is not int or attempt < 1 or not _subcomment_role_and_unit_valid(rec.get("by"), kind, unit):
             continue
         if kind == "problem" and not is_valid_pid(rec.get("pid")):
-            continue
-        if validate_record_core_schema(rec) is not None:
             continue
         brief_id = briefs.get((unit, attempt))
         bkey = f"brief:{unit}#{attempt}"

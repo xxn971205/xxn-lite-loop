@@ -19,6 +19,7 @@ from .action_recheck import (
 )
 from .commit_errors import (
     CommitStageError,
+    format_takeover_recovery_guidance,
     format_void_recovery,
     raise_stage_b_author_mismatch_error,
     raise_stage_b_partial_remote_error,
@@ -161,8 +162,8 @@ def require_issue_not_takeover_pending(
         action = action_label or "执行写入"
         raise ValidationError(
             f"需求 {issue_ref} 处于换机待接管状态（本机写入日志无该单非 takeover_void 记录），拒绝{action}；"
-            f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {issue_ref}` 接管，"
-            "或从旧机 write-log.jsonl 整体拷入该需求的全部条目（若需先作废坏记录或重复评论，可经用户确认后由搭档执行 `loop void`）"
+            f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {issue_ref}` 接管（若存在异常评论，该命令会给出对应处理办法），"
+            "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
         )
 
 
@@ -385,6 +386,7 @@ def record_entry(
         )
 
     is_partner_void = kind == "void" and ctx.role == "搭档"
+    pre_takeover = is_issue_takeover_pending(issue, owner, wl_entries_pre)
     if not is_partner_void:
         require_issue_not_takeover_pending(
             issue,
@@ -397,6 +399,13 @@ def record_entry(
         )
 
     if kind != "intake":
+        if is_partner_void and pre_takeover and getattr(owner_folded, "intake", None) is None:
+            target_cid = fields.get("comment")
+            cids = [target_cid] if type(target_cid) is int else ()
+            raise ValidationError(
+                f"需求 {issue_ref} 处于换机待接管状态且缺少有效 intake，拒绝写入 void；"
+                + format_takeover_recovery_guidance(issue_ref, cids, has_intake=False)
+            )
         require_issue_has_intake(issue_ref, owner_folded, action_label=f"写入 {kind}")
 
     rec: dict[str, Any] = dict(fields)
@@ -676,6 +685,13 @@ def record_entry(
         if kind == "intake":
             _validate_intake_admission(
                 fresh_issue, fresh_folded, issue_ref=issue_ref, owner=owner, role=ctx.role, rec_key=str(rec["key"])
+            )
+        elif is_partner_void and fresh_takeover and getattr(fresh_folded, "intake", None) is None:
+            target_cid = rec.get("comment")
+            cids = [target_cid] if type(target_cid) is int else ()
+            raise ValidationError(
+                f"需求 {issue_ref} 处于换机待接管状态且缺少有效 intake，拒绝写入 void；"
+                + format_takeover_recovery_guidance(issue_ref, cids, has_intake=False)
             )
         else:
             require_issue_has_intake(issue_ref, fresh_folded, action_label=f"写入 {kind}")

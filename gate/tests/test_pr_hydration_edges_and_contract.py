@@ -387,6 +387,7 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
             ("commands_partner.py", "cmd_reask"),
             ("commands_partner.py", "cmd_ask_downgrade"),
             ("commands_partner.py", "cmd_design"),
+            ("commands_query.py", "_run_adopt_log"),
             ("commands_query.py", "cmd_sync"),
             ("commands_retro.py", "cmd_retro_metrics"),
             ("commands_retro.py", "cmd_retro_redact"),

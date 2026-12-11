@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 from .action_recheck import collect_eval_inputs
+from .commit_errors import format_takeover_recovery_guidance
 from .engine import current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
 from .forge import (
     ForgeError,
@@ -83,15 +84,8 @@ def _issue_eligible_for_sync(
     return issue_visible_to_owner(issue, owner)
 
 
-def _format_adopt_void_guidance(issue_ref: str, cids: list[int]) -> str:
-    cmds = "；".join(
-        f"`loop void --issue {issue_ref} --comment {cid} --reason <原因>`"
-        for cid in sorted(set(cids))
-    )
-    return (
-        f"请先经用户确认后由搭档作废异常评论（{cmds}）再重跑 `loop sync --adopt-log --issue {issue_ref}`，"
-        "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
-    )
+def _format_adopt_void_guidance(issue_ref: str, cids: list[int], *, has_intake: bool) -> str:
+    return format_takeover_recovery_guidance(issue_ref, cids, has_intake=has_intake)
 
 
 def _run_adopt_log(
@@ -171,6 +165,11 @@ def _run_adopt_log(
                     "请排查平台改动，或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
                 )
 
+            cold_folded_gate = fold_issue_for_command(
+                fresh, owner, write_log=wl_store, forge=forge, write_log_entries=all_entries
+            )
+            has_valid_intake = cold_folded_gate.intake is not None
+
             cold_voided_ids, _ = resolve_trusted_voided_ids(fresh, owner, None, require_logged=False)
             malformed_cids: list[int] = []
             active_items: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
@@ -199,7 +198,7 @@ def _run_adopt_log(
             if malformed_cids:
                 raise ValidationError(
                     f"需求 {canonical_ref} 存在未作废坏记录评论 {malformed_cids}，拒绝接管；"
-                    + _format_adopt_void_guidance(canonical_ref, malformed_cids)
+                    + _format_adopt_void_guidance(canonical_ref, malformed_cids, has_intake=has_valid_intake)
                 )
 
             # Pre-construction explicit duplicate-key gate (Ruling D1.4: rejects duplicate review/sub-comments without old-log proof)
@@ -213,7 +212,7 @@ def _run_adopt_log(
             if malformed_cids:
                 raise ValidationError(
                     f"需求 {canonical_ref} 存在缺少合法 key 的评论 {malformed_cids}，拒绝接管；"
-                    + _format_adopt_void_guidance(canonical_ref, malformed_cids)
+                    + _format_adopt_void_guidance(canonical_ref, malformed_cids, has_intake=has_valid_intake)
                 )
             dup_keys = {k: cids for k, cids in cids_by_key.items() if len(cids) > 1}
             if dup_keys:
@@ -221,7 +220,7 @@ def _run_adopt_log(
                 detail = "；".join(f"{k}: {cids}" for k, cids in sorted(dup_keys.items()))
                 raise ValidationError(
                     f"需求 {canonical_ref} 存在未作废的重复记录键（缺少旧机日志证明，可能为回执前重复投递）：{detail}；"
-                    + _format_adopt_void_guidance(canonical_ref, dup_cids)
+                    + _format_adopt_void_guidance(canonical_ref, dup_cids, has_intake=has_valid_intake)
                 )
 
             active_briefs: dict[tuple[str, int], int] = {}
@@ -306,13 +305,13 @@ def _run_adopt_log(
                 if schema_err:
                     raise ValidationError(
                         f"需求 {canonical_ref} 的评论 #{cid}（{rec['key']}）未通过记录结构校验：{schema_err}；"
-                        + _format_adopt_void_guidance(canonical_ref, [cid])
+                        + _format_adopt_void_guidance(canonical_ref, [cid], has_intake=has_valid_intake)
                     )
                 brief_ref_err = validate_unit_brief_refs(rec, canonical_ref, active_briefs_by_key)
                 if brief_ref_err:
                     raise ValidationError(
                         f"需求 {canonical_ref} 的评论 #{cid}（{rec['key']}）简报引用非法：{brief_ref_err}；"
-                        + _format_adopt_void_guidance(canonical_ref, [cid])
+                        + _format_adopt_void_guidance(canonical_ref, [cid], has_intake=has_valid_intake)
                     )
                 entry: dict[str, Any] = {
                     "issue": canonical_ref,
@@ -329,7 +328,7 @@ def _run_adopt_log(
                         err_detail = role_err or f"problem 缺少合法 pid: {rec.get('pid')!r}"
                         raise ValidationError(
                             f"需求 {canonical_ref} 的子评论 #{cid}（{rec['key']}）未通过权限或格式校验：{err_detail}；"
-                            + _format_adopt_void_guidance(canonical_ref, [cid])
+                            + _format_adopt_void_guidance(canonical_ref, [cid], has_intake=has_valid_intake)
                         )
                     unit = str(rec.get("stage") or "")
                     attempt = rec.get("attempt")
@@ -345,13 +344,13 @@ def _run_adopt_log(
                         raise ValidationError(
                             f"需求 {canonical_ref} 的子评论 #{cid}（{rec['key']}）缺少有效前置简报或 refs 未指向 {local_bkey or 'brief'}，"
                             "无法重建 brief_key；"
-                            + _format_adopt_void_guidance(canonical_ref, [cid])
+                            + _format_adopt_void_guidance(canonical_ref, [cid], has_intake=has_valid_intake)
                         )
                     sem_hash = comment_semantic_hash(comment)
                     if not sem_hash:
                         raise ValidationError(
                             f"需求 {canonical_ref} 的子评论 #{cid}（{rec['key']}）无法计算 semantic_hash，拒绝接管；"
-                            + _format_adopt_void_guidance(canonical_ref, [cid])
+                            + _format_adopt_void_guidance(canonical_ref, [cid], has_intake=has_valid_intake)
                         )
                     entry["brief_key"] = f"{canonical_ref}:{local_bkey}"
                     entry["semantic_hash"] = sem_hash
@@ -371,11 +370,7 @@ def _run_adopt_log(
                     for m in sim_analysis.mismatches
                     if isinstance(m.get("comment_id"), int) and not isinstance(m.get("comment_id"), bool)
                 ] + sorted(sim_analysis.untrusted_void_cids)
-                guidance = (
-                    _format_adopt_void_guidance(canonical_ref, bad_cids)
-                    if bad_cids
-                    else "请从旧机 write-log.jsonl 整体拷入该需求的全部条目"
-                )
+                guidance = _format_adopt_void_guidance(canonical_ref, bad_cids, has_intake=has_valid_intake)
                 raise ValidationError(
                     f"接管提交前预演失败（严格对账未通过）：{sim_analysis.mismatches or sorted(sim_analysis.untrusted_void_cids)}；{guidance}"
                 )
@@ -402,14 +397,14 @@ def _run_adopt_log(
                 detail = "；".join(f"#{c.comment_id}({c.error})" for c in sim_folded.corrupted)
                 raise ValidationError(
                     f"接管提交前预演失败（折叠后存在 {len(sim_folded.corrupted)} 条未作废坏记录）：{detail}；"
-                    + _format_adopt_void_guidance(canonical_ref, bad_cids)
+                    + _format_adopt_void_guidance(canonical_ref, bad_cids, has_intake=has_valid_intake)
                 )
 
             # 3) Effective void set MUST match cold-machine void set
             if sim_analysis.trusted_voided_ids != cold_voided_ids:
                 raise ValidationError(
                     f"接管提交前预演失败（有效作废集合与冷机不一致：pre={sorted(cold_voided_ids)}, post={sorted(sim_analysis.trusted_voided_ids)}）；"
-                    "请从旧机 write-log.jsonl 整体拷入该需求的全部条目"
+                    + _format_adopt_void_guidance(canonical_ref, [], has_intake=has_valid_intake)
                 )
 
             try:
