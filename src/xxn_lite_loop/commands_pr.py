@@ -35,6 +35,7 @@ from .paths import (
     _extract_loop_rel_with_platform,
     _relative_path_segments,
     active_loop_home,
+    brief_legacy_workdir,
     is_cwd_within_brief_workdir,
     is_merge_unit,
     workdir_matches_attempt,
@@ -501,19 +502,20 @@ def cmd_pr_create(
         bkey = str(brief_rec.get("key") or "")
         if not unit_id or not is_merge_unit(unit_id):
             raise ValidationError(f"简报 {args.brief!r} 对应单元 {unit_id!r} 不是可建 PR 的交付/修复单元")
+        owner = str(config["owner"])
+        raw_issue = forge.get_issue(issue_ref)
         if legacy_ctx is not None:
             if not workdir_matches_attempt(legacy_ctx, unit_id, attempt, issue_ref=issue_ref):
                 raise ValidationError(
                     f"当前工作目录需求和单元/尝试（{legacy_ctx.issue_ref}:{legacy_ctx.unit_id}#{legacy_ctx.attempt}）"
                     f"与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
                 )
-            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
+            expected_workdir = brief_legacy_workdir(raw_issue, brief_rec)
+            if not is_cwd_within_brief_workdir(cwd, expected_workdir):
                 raise ValidationError(
-                    f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
+                    f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {expected_workdir!r} 内（I5）"
                 )
 
-        owner = str(config["owner"])
-        raw_issue = forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
             raw_issue, owner, issue_ref=issue_ref, write_log=wl_store, forge=forge, action_label="创建 PR"
         )
@@ -612,7 +614,9 @@ def cmd_pr_create(
                 allowed_dir = wt_root_p
                 allowed_aliases = (wt_root_p,) if wt_root_p == wt_real_p else (wt_root_p, wt_real_p)
             else:
-                allowed_dir, allowed_aliases = _resolve_allowed_brief_workdirs(cwd, brief_rec.get("workdir"))
+                allowed_dir, allowed_aliases = _resolve_allowed_brief_workdirs(
+                    cwd, brief_legacy_workdir(issue, brief_rec)
+                )
             body_text: str | None = _read_safe_body_file(
                 raw_body_file, cwd=cwd, allowed_dir=allowed_dir, allowed_aliases=allowed_aliases
             )

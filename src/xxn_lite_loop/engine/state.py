@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar
 
 from ..paths import (
     FIX_BATCH_RE,
-    active_loop_home,
+    default_workdir,
     encode_repo_path,
-    encode_unit_dir_segment,
     is_delivery_substage,
     is_fix_batch_unit,
     is_merge_unit,
@@ -181,28 +179,6 @@ def plan_has_stage3_or_later(plan: dict[str, Any] | None) -> bool:
         if sid == "3" or is_delivery_substage(sid) or sid in {"4", "5"}:
             return True
     return False
-
-
-def default_workdir(
-    issue: dict[str, Any],
-    unit_id: str,
-    attempt: int,
-    repos: list[str] | None = None,
-) -> str | dict[str, str]:
-    """5.10 (rev 1154): <loop_home>/work/<主仓路径>-<号>/<单元目录名>#<attempt>/<参与仓路径>/
-    where <仓路径> replaces every '/' with '+' and <单元目录名> replaces every ':' with '+'."""
-    root = active_loop_home() if os.environ.get("XXN_LOOP_HOME") else "~/.xxn-loop"
-    main_repo = issue["repo"]
-    main_slug = encode_repo_path(main_repo)
-    unit_dir = encode_unit_dir_segment(unit_id)
-    num = issue["number"]
-    repo_list = repos if repos and len(repos) > 1 else None
-    if repo_list:
-        return {
-            r: f"{root}/work/{main_slug}-{num}/{unit_dir}#{attempt}/{encode_repo_path(r)}/"
-            for r in repo_list
-        }
-    return f"{root}/work/{main_slug}-{num}/{unit_dir}#{attempt}/{main_slug}/"
 
 
 def default_baseline_branch(issue: dict[str, Any], slug: str = "main") -> str:
