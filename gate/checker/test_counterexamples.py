@@ -19,7 +19,7 @@ from indep_checker import CheckerViolation, _Issue, _problem_snapshot, check_aft
 HERE = Path(__file__).resolve().parent
 REF = "o/repo#1"
 OWNER = "owner"
-DEFAULT_BY = {"plan":"搭档", "run":"搭档", "brief":"调度", "receipt":"阶段",
+DEFAULT_BY = {"intake":"搭档", "plan":"搭档", "run":"搭档", "brief":"调度", "receipt":"阶段",
               "review":"阶段", "problem":"阶段", "ruling":"裁决", "ask":"调度",
               "confirm":"用户", "patrol":"巡检", "bell":"调度", "stopped":"调度",
               "merge":"调度", "close":"搭档", "design":"搭档", "follow":"搭档", "void":"搭档"}
@@ -27,10 +27,13 @@ COUNTS = Counter()
 
 
 class Fixture:
-    def __init__(self, test, repo="o/repo", number=1):
-        tmp = tempfile.TemporaryDirectory(prefix=".checker-test-", dir=HERE)
-        test.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name) / "home"
+    def __init__(self, test, repo="o/repo", number=1, *, intake=True, auto_log=True, home=None):
+        if home is None:
+            tmp = tempfile.TemporaryDirectory(prefix=".checker-test-", dir=HERE)
+            test.addCleanup(tmp.cleanup)
+            home = Path(tmp.name) / "home"
+        self.home = home
+        self.auto_log = auto_log
         self.repo, self.number = repo, number
         self.ref = f"{repo}#{number}"
         self.issue = {"repo":repo, "number":number, "ref":self.ref, "assignee":OWNER,
@@ -38,6 +41,8 @@ class Fixture:
                       "comments":[], "prs":{}, "merged_prs":{}}
         self.data = {"repos":{repo:{"issues":{str(number):self.issue}}}}
         self.i = 0
+        if intake:
+            self.add("intake", "intake")
 
     def add(self, kind, key, stage="", attempt=0, by=None, refs=None, **fields):
         self.i += 1
@@ -47,8 +52,27 @@ class Fixture:
         r={"v":1,"kind":kind,"key":key,"by":author,
            "stage":stage,"attempt":attempt,"refs":refs or [],"at":"2026-12-05T10:00:00Z"}
         r.update(fields)
-        self.issue["comments"].append({"id":self.i,"author":OWNER,"body":"<!-- loop:v1 "+json.dumps(r,ensure_ascii=False)+" -->"})
+        body = "<!-- loop:v1 " + json.dumps(r, ensure_ascii=False) + " -->"
+        comment = {"id": self.i, "author": OWNER, "body": body}
+        self.issue["comments"].append(comment)
+        if self.auto_log and kind != "ledger":
+            self.home.mkdir(parents=True, exist_ok=True)
+            with (self.home / "write-log.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(self.log_entry(comment, r), ensure_ascii=False) + "\n")
         return r
+
+    def log_entry(self, comment, record):
+        return {
+            "issue": self.ref, "comment_id": comment["id"],
+            "kind": record["kind"], "key": record["key"], "at": record["at"],
+            "digest": hashlib.sha256(comment["body"].encode("utf-8")).hexdigest(),
+        }
+
+    def remove_last_logged_record(self):
+        self.issue["comments"].pop()
+        log = self.home / "write-log.jsonl"
+        lines = log.read_bytes().splitlines(keepends=True)
+        log.write_bytes(b"".join(lines[:-1]))
 
     def plan(self, stages, n=1, confirm=None, redo=None, refs=None, limit=3):
         return self.add("plan",f"plan:v{n}",version=n,stages=[{"id":s,"name":s,"task":"t","done_when":["one"]} for s in stages],
@@ -145,8 +169,8 @@ class Fixture:
     def wait(self,key="run:1",on="搭档",unit="1"):
         return {"issue":self.ref,"unit":unit,"on":on,"ref":f"{self.ref}:{key}"}
 
-    def next(self,out,step="test",config=None):
-        check_after_next(self.data,self.home,OWNER,self.ref,out,step,config=config)
+    def next(self,out,step="test",**kwargs):
+        check_after_next(self.data,self.home,OWNER,self.ref,out,step,**kwargs)
 
     def write(self,rec,argv,cwd=None,extra=None):
         payload={"rc":0,"record":dict(rec,issue=self.ref)}
@@ -171,6 +195,308 @@ class Counterexamples(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         print("\n反例断言分组：" + "，".join(f"{round_}/{code}={count}" for (round_,code),count in sorted(COUNTS.items())), flush=True)
+
+    def test_scope_issue_without_intake(self):
+        f = Fixture(self, intake=False)
+        f.next(f.out(idle=True))
+        plan = f.plan(["1"])
+        for out in (f.out([f.action("1")]), f.out(waiting=[f.wait(plan["key"])])):
+            error = self.violation("I1", lambda: f.next(out))
+            self.assertIn("缺少有效 intake", error.detail)
+        error = self.violation("I5", lambda: f.write(plan, ["loop", "record", "plan", "--issue", REF]))
+        self.assertIn("缺少有效 intake", error.detail)
+        send = ["loop", "follow", "send", "--issue", REF]
+        error = self.violation("I5", lambda: check_after_write(
+            f.data, f.home, OWNER, send, f.directory(role="搭档"), {"rc": 0}, "test",
+        ))
+        self.assertIn("缺少有效 intake", error.detail)
+        intake = f.add("intake", "intake")
+        cmd = ["loop", "record", "intake", "--issue", REF]
+        error = self.violation("I5", lambda: f.write(intake, cmd, f.directory(role="调度")))
+        self.assertIn("不能写 intake", error.detail)
+        f.write(intake, cmd)
+        f.add("void", "void:intake", comment=f.i)
+        f.next(f.out(idle=True))
+
+    def test_takeover_pending_overrides_broken_state_and_inflight(self):
+        f = Fixture(self, auto_log=False)
+        f.plan(["1"])
+        f.brief("1")
+        f.add("design", "design:v1", "1", 1, by="阶段")
+        f.host("1")
+        f.host("2")
+        f.issue["state"] = "closed"
+        f.issue["comments"].append({"id": f.i + 1, "author": OWNER, "body": "<!-- loop:v1 broken -->"})
+        waiting = dict(f.wait("intake"), why="本机写入日志无该单记录（待接管）")
+        entries = [{"issue": "o/repo#2"}]
+        f.next(f.out(waiting=[waiting]), write_log_entries=entries)
+        for action in (f.stop_action("1"), f.action("1")):
+            error = self.violation("I4", lambda: f.next(f.out([action], [waiting]), write_log_entries=entries))
+            self.assertIn("待接管", error.detail)
+        error = self.violation("I1", lambda: f.next(f.out(waiting=[dict(waiting, why="等结果")]), write_log_entries=entries))
+        self.assertIn("必须等待搭档接管", error.detail)
+        error = self.violation("I8", lambda: f.next(
+            f.out(waiting=[waiting]), write_log_entries=[{"issue": REF, "comment_id": 1, "digest": "tampered"}],
+        ))
+        self.assertIn("有多个主线会话", error.detail)
+
+    def test_takeover_without_intake_or_log_file(self):
+        f = Fixture(self, intake=False, auto_log=False)
+        f.add("run", "run:1")
+        wait = dict(f.wait("intake"), why="待接管")
+        f.next(f.out(waiting=[wait]))
+        self.violation("I1", lambda: f.next(f.out(idle=True)))
+        f.home.mkdir()
+        (f.home / "write-log.jsonl").touch()
+        f.next(f.out(waiting=[wait]))
+
+    def test_takeover_missing_log_with_or_without_home(self):
+        for home_exists in (False, True):
+            with self.subTest(home_exists=home_exists):
+                f = Fixture(self, auto_log=False)
+                if home_exists:
+                    f.home.mkdir()
+                self.assertEqual(f.home.exists(), home_exists)
+                self.assertFalse((f.home / "write-log.jsonl").exists())
+                wait = dict(f.wait("intake"), why="本机写入日志无该单记录（待接管）")
+                f.next(f.out(waiting=[wait]))
+                for action in (f.action("1"), f.stop_action("1")):
+                    error = self.violation("I4", lambda: f.next(f.out([action], [wait])))
+                    self.assertIn("待接管", error.detail)
+                error = self.violation("I1", lambda: f.next(f.out(idle=True)))
+                self.assertIn("必须等待搭档接管", error.detail)
+
+                run = f.add("run", "run:1", state="on")
+                argv = ["loop", "record", "run", "--issue", f.ref]
+                cwd = f.home / "roles" / "搭档"
+                result = {"rc": 0, "written_records": [dict(run, issue=f.ref, comment_id=f.i)]}
+                for extra in ({}, {"log_delta": [self.takeover_log_entry(f)]}):
+                    with self.subTest(result_fields=list(extra)):
+                        error = self.violation("I5", lambda: check_after_write(
+                            f.data, f.home, OWNER, argv, cwd, {**result, **extra}, "test",
+                        ))
+                        self.assertIn("待接管只允许搭档", error.detail)
+
+    def test_takeover_precedes_lost_session_recovery(self):
+        f = Fixture(self, auto_log=False)
+        f.plan(["1"])
+        f.brief("1")
+        f.patrol("1", finding="失联")
+        f.stopped("1")
+        self.assertFalse((f.home / "write-log.jsonl").exists())
+        wait = dict(f.wait("intake"), why="待接管")
+        f.next(f.out(waiting=[wait]))
+        action = f.action("1", extra={"key": f"open:{f.ref}:1#2", "attempt": 2})
+        error = self.violation("I4", lambda: f.next(f.out([action], [wait])))
+        self.assertIn("待接管", error.detail)
+
+    def test_takeover_wait_rejected_for_logged_issue(self):
+        f = self.fixture()
+        f.plan(["1"])
+        for on, ref in (("搭档", "intake"), ("搭档", "plan:v1"), ("用户", "intake")):
+            with self.subTest(on=on, ref=ref):
+                wait = dict(f.wait(ref, on=on), why="本机写入日志无该单记录（待接管）")
+                error = self.violation("I1", lambda: f.next(f.out(waiting=[wait])))
+                self.assertIn("待接管", error.detail)
+        f.next(f.out(waiting=[dict(f.wait("intake"), why="需求未开工")]))
+
+    def test_takeover_partial_and_void_only_logs(self):
+        for void_only in (False, True):
+            with self.subTest(void_only=void_only):
+                f = Fixture(self, auto_log=False)
+                run = f.add("run", "run:1")
+                if void_only:
+                    f.add("void", f"void:{f.i}", comment=f.i)
+                    entry = dict(self.takeover_log_entry(f), takeover_void=True)
+                else:
+                    entry = f.log_entry(f.issue["comments"][-1], run)
+                f.home.mkdir()
+                (f.home / "write-log.jsonl").write_text(json.dumps(entry) + "\n", encoding="utf-8")
+                wait = dict(f.wait("intake"), why="待接管")
+                if void_only:
+                    f.next(f.out(waiting=[wait]))
+                else:
+                    self.violation("I1", lambda: f.next(f.out(waiting=[wait])))
+                    f.next(f.out(waiting=[dict(wait, why="需求未开工")]))
+
+    def test_takeover_unknown_home_and_unreadable_log(self):
+        f = Fixture(self, auto_log=False)
+        waiting = f.out(waiting=[dict(f.wait("intake"), why="需求未开工")])
+        foreign_home = "/Users/demo/.xxn-loop" if os.name == "nt" else r"C:\Users\demo\.xxn-loop"
+        for home in (foreign_home, "relative/home", None):
+            with self.subTest(home=home):
+                self.assertIsNone(checker._read_write_log(home))
+                check_after_next(f.data, home, OWNER, f.ref, waiting, "test")
+
+        log = f.home / "write-log.jsonl"
+        log.mkdir(parents=True)
+        error = self.violation("I5", lambda: f.next(waiting))
+        self.assertIn("write-log.jsonl", error.detail)
+        error = self.violation("I5", lambda: check_after_write(
+            f.data, f.home, OWNER, ["loop", "record", "run", "--issue", f.ref],
+            f.directory(role="搭档"), {"rc": 0}, "test",
+        ))
+        self.assertIn("write-log.jsonl", error.detail)
+
+    def test_closed_issue_with_empty_log_requires_no_takeover(self):
+        for intake in (False, True):
+            with self.subTest(intake=intake):
+                f = Fixture(self, intake=intake, auto_log=False)
+                f.add("close", "close:1", result="暂停")
+                f.issue["state"] = "closed"
+                f.issue["labels"].append("loop:已结束")
+                idle = f.out(idle=True, patrol=False)
+                f.next(idle, write_log_entries=[])
+                wait = dict(f.wait("intake"), why="待接管")
+                error = self.violation("I1", lambda: f.next(f.out(waiting=[wait]), write_log_entries=[]))
+                self.assertIn("已结束", error.detail)
+                self.violation("SCOPE" if intake else "I1", lambda: f.next(
+                    f.out(actions=[f.action("1")]), write_log_entries=[],
+                ))
+                f.issue["state"] = "open"
+                error = self.violation("I1", lambda: f.next(idle, write_log_entries=[]))
+                self.assertIn("issue 未关闭", error.detail)
+
+    def test_retro_apply_audits_source_only_when_it_is_written(self):
+        f = Fixture(self, auto_log=False)
+        argv = ["loop", "retro", "apply", "--issue", REF]
+        cwd = f.directory(role="搭档")
+
+        def audit(**changes):
+            check_after_write(f.data, f.home, OWNER, argv, cwd, {"rc": 0, **changes}, "test",
+                              write_log_entries=changes.get("log_delta", []))
+
+        audit()
+        run = f.add("run", "run:1")
+        for changes in (
+            {"written_records": [dict(run, issue=REF, comment_id=f.i)]},
+            {"body_changed_issues": [REF]},
+            {"labels_changed_issues": [REF]},
+            {"log_delta": [self.takeover_log_entry(f)]},
+        ):
+            with self.subTest(fields=list(changes)):
+                error = self.violation("I5", lambda: audit(**changes))
+                self.assertIn("待接管只允许搭档", error.detail)
+
+    def test_retro_apply_intake_exception_requires_a_new_issue(self):
+        f = Fixture(self, number=2, intake=False, auto_log=False)
+        intake = f.add("intake", "intake")
+        argv = ["loop", "retro", "apply", "--issue", REF]
+        cwd = f.directory(role="搭档")
+
+        def audit(pre_prs):
+            result = {"rc": 0, "pre_prs": pre_prs,
+                      "written_records": [dict(intake, issue=f.ref, comment_id=f.i)]}
+            check_after_write(f.data, f.home, OWNER, argv, cwd, result, "test", write_log_entries=[])
+
+        error = self.violation("I5", lambda: audit({REF: {}, f.ref: {}}))
+        self.assertIn("缺少有效 intake", error.detail)
+        audit({REF: {}})
+
+    def takeover_log_entry(self, f):
+        comment = f.issue["comments"][-1]
+        rec = json.loads(comment["body"].split("<!-- loop:v1 ", 1)[1].split(" -->", 1)[0])
+        return {
+            "issue": f.ref, "comment_id": comment["id"], "kind": rec["kind"], "key": rec["key"],
+            "digest": hashlib.sha256(comment["body"].encode("utf-8")).hexdigest(),
+        }
+
+    def test_takeover_void_requires_partner_and_logged_marker(self):
+        f = Fixture(self, auto_log=False)
+        target = f.i + 1
+        f.i = target
+        f.issue["comments"].append({"id": target, "author": OWNER, "body": "<!-- loop:v1 broken -->"})
+        rec = f.add("void", f"void:{target}", comment=target)
+        entry = dict(self.takeover_log_entry(f), takeover_void=True)
+        cmd = ["loop", "void", "--issue", REF, "--comment", str(target)]
+        result = {"rc": 0, "written_records": [dict(rec, issue=REF, comment_id=f.i)], "log_delta": [entry]}
+        error = self.violation("I5", lambda: check_after_write(
+            f.data, f.home, OWNER, cmd, f.directory(role="调度"), result, "test", write_log_entries=[entry],
+        ))
+        self.assertIn("待接管只允许搭档", error.detail)
+        partner = f.directory(role="搭档")
+        check_after_write(f.data, f.home, OWNER, cmd, partner, result, "test", write_log_entries=[entry])
+        unmarked = self.takeover_log_entry(f)
+        error = self.violation("I5", lambda: check_after_write(
+            f.data, f.home, OWNER, cmd, partner, dict(result, log_delta=[unmarked]), "test", write_log_entries=[unmarked],
+        ))
+        self.assertIn("takeover_void", error.detail)
+        f.next(f.out(waiting=[dict(f.wait("intake"), why="待接管")]), write_log_entries=[entry])
+        error = self.violation("I5", lambda: check_after_write(
+            f.data, f.home, OWNER, ["loop", "sync", "--issue", REF], partner, {"rc": 0}, "test",
+            write_log_entries=[entry],
+        ))
+        self.assertIn("待接管只允许搭档", error.detail)
+
+    def test_takeover_adopt_requires_readonly_platform_and_exact_log(self):
+        for kind, unit, by in (("design", "1", "阶段"), ("review", "3.修-B1", "修复"),
+                               ("problem", "4", "阶段")):
+            with self.subTest(kind=kind):
+                f = Fixture(self, auto_log=False)
+                intake = self.takeover_log_entry(f)
+                brief = f.brief(unit)
+                brief_entry = self.takeover_log_entry(f)
+                f.add(kind, f"{kind}:1", unit, 1, by=by, pid="P1")
+                child = self.takeover_log_entry(f)
+                cmd = ["loop", "sync", "--adopt-log", "--issue", REF]
+                partner = f.directory(role="搭档")
+
+                def adopt(entries, cwd=partner, **changes):
+                    result = {"rc": 0, "log_delta": entries, **changes}
+                    check_after_write(f.data, f.home, OWNER, cmd, cwd, result, "test", write_log_entries=entries)
+
+                batch = [intake, brief_entry, child]
+                error = self.violation("I5", lambda: adopt(batch, cwd=f.directory(role="调度")))
+                self.assertIn("仅限搭档", error.detail)
+                for changes in (
+                    {"written_records": [{"issue": REF, "comment_id": 99, "record": None}]},
+                    {"body_changed": True}, {"labels_changed": True},
+                    {"pre_prs": {}, "post_prs": {REF: {"3.1#1": {"pr": "PR 1"}}}},
+                ):
+                    error = self.violation("I5", lambda: adopt(batch, **changes))
+                    self.assertIn("不得写平台", error.detail)
+                error = self.violation("I5", lambda: adopt(batch))
+                self.assertIn("缺少有效 brief_key", error.detail)
+                child["brief_key"] = brief["key"]
+                error = self.violation("I5", lambda: adopt(batch))
+                self.assertIn("缺少有效 semantic_hash", error.detail)
+                child["semantic_hash"] = checker._comment_semantic_hash(f.issue["comments"][-1])
+                adopt(batch)
+                error = self.violation("I5", lambda: adopt([*batch, dict(child, issue="o/repo#2")]))
+                self.assertIn("混入其他需求", error.detail)
+                old_intake = dict(intake, digest="tampered")
+                error = self.violation("I5", lambda: adopt(
+                    batch, log_delta=[{"op": "removed", "entry": old_intake}, *batch],
+                ))
+                self.assertIn("已有本单日志", error.detail)
+
+    def test_capacity_lost_recovery_uses_independent_sibling_faults(self):
+        sibling = "o/sibling"
+        for attempts in (1, 2):
+            with self.subTest(attempts=attempts):
+                f = self.fixture()
+                f.plan(["1"])
+                for attempt in range(1, attempts + 1):
+                    f.brief("1", attempt)
+                    loss = f.patrol("1", attempt, finding="失联")
+                    f.stopped("1", attempt)
+                wait = dict(f.wait(loss["key"]), why=f"名额暂不可核实：{sibling}")
+                out = f.out(waiting=[wait])
+                config = {"max_mainline_sessions": 1}
+                error = self.violation("B2", lambda: f.next(dict(out, incomplete_repos=[sibling]), config=config))
+                self.assertIn("缺少兄弟仓故障证据", error.detail)
+                f.next(out, config=config, incomplete_repos=[sibling])
+                f.data["incomplete_repos"] = [sibling]
+                f.next(out, config=config)
+                opening = (f.action("1", extra={"key": f"open:{REF}:1#2", "attempt": 2})
+                           if attempts == 1 else f.action("裁决:" + loss["key"]))
+                error = self.violation("B2", lambda: f.next(f.out([opening], [wait]), config=config))
+                self.assertIn("不能开会话", error.detail)
+                invalid_wait = dict(wait, why="名额暂不可核实")
+                error = self.violation("B2", lambda: f.next(f.out(waiting=[invalid_wait]), config=config))
+                self.assertIn("须向搭档说明故障仓", error.detail)
+                error = self.violation("I1", lambda: f.next(f.out(waiting=[dict(wait, why="等名额")]), config=config))
+                self.assertIn("尚未达到会话上限", error.detail)
 
     def test_R1_A1_B3a1_missing_acceptance(self):
         f=self.fixture(); f.plan(["1","2"]); f.brief("1"); f.receipt("1",stop=True)
@@ -727,8 +1053,7 @@ class Counterexamples(unittest.TestCase):
 
 
     def test_R4_dot_names_have_distinct_issue_directories(self):
-        first=Fixture(self,"a.b/c"); second=Fixture(self,"a/b.c")
-        second.home=first.home
+        first=Fixture(self,"a.b/c"); second=Fixture(self,"a/b.c",home=first.home)
         first.data["repos"].update(second.data["repos"]); second.data=first.data
         first.plan(["1"]); first.brief("1"); first_rec=first.receipt("1")
         second.plan(["1"]); second.brief("1"); second_rec=second.receipt("1")
@@ -1113,7 +1438,9 @@ class Counterexamples(unittest.TestCase):
                     r"C:\Users\Alice\.xxn-loop-other\roles\搭档"):
             with self.subTest(cwd=cwd):
                 f=self.fixture(); rec=f.add("run","run:1",state="on")
-                check=lambda:check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],cwd,{"rc":0,"record":dict(rec,issue=REF)},"test")
+                entries=checker._write_log_entries(f.home)
+                check=lambda:check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],cwd,
+                                               {"rc":0,"record":dict(rec,issue=REF)},"test",write_log_entries=entries)
                 self.violation("I5",check)
 
     def test_R6_windows_workdir_containment_and_drive_are_enforced(self):
@@ -1122,11 +1449,15 @@ class Counterexamples(unittest.TestCase):
         workdir=home+r"\work\o+repo-1\3.修-B1#1\o+repo"
         f.set_workdir(brief,workdir)
         rec=f.add("review","review:3.修-B1#1-r1","3.修-B1",1,by="修复",round=1,blocking=0,**{"pass":True})
+        entries=checker._write_log_entries(f.home)
         for cwd in (r"D:\Users\Alice\.xxn-loop\work\o+repo-1\3.修-B1#1\o+repo\src",
                     workdir+r"\..\..\3.修-B1#1\other+repo\src",
                     workdir+r"\..\other+repo\src"):
             with self.subTest(cwd=cwd):
-                self.violation("I5",lambda:check_after_write(f.data,home,OWNER,["loop","record","review","--issue",REF],cwd,{"rc":0,"record":dict(rec,issue=REF)},"test"))
+                self.violation("I5",lambda:check_after_write(
+                    f.data,home,OWNER,["loop","record","review","--issue",REF],cwd,
+                    {"rc":0,"record":dict(rec,issue=REF)},"test",write_log_entries=entries,
+                ))
 
     def test_R6_posix_paths_remain_case_sensitive(self):
         f=self.fixture(); rec=f.add("run","run:1",state="on")
@@ -1137,9 +1468,14 @@ class Counterexamples(unittest.TestCase):
         home="/srv/xxn-loop"
         good_cwd="/srv/xxn-loop/roles/搭档"
         bad_cwd="/SRV/XXN-LOOP/roles/搭档"
+        entries=checker._write_log_entries(f.home)
         with mock.patch.object(checker,"_normalized_path",side_effect=lambda path,logical=False:("posix",os.fspath(path))):
-            check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],good_cwd,{"rc":0,"record":dict(rec,issue=REF)},"test")
-            self.violation("I5",lambda:check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],bad_cwd,{"rc":0,"record":dict(rec,issue=REF)},"test"))
+            argv=["loop","record","run","--issue",REF]
+            result={"rc":0,"record":dict(rec,issue=REF)}
+            check_after_write(f.data,home,OWNER,argv,good_cwd,result,"test",write_log_entries=entries)
+            self.violation("I5",lambda:check_after_write(
+                f.data,home,OWNER,argv,bad_cwd,result,"test",write_log_entries=entries,
+            ))
 
     def test_Checkup2_readonly_commands_bypass_write_checks(self):
         f = self.fixture()
@@ -1425,7 +1761,9 @@ class LegalTrajectories(unittest.TestCase):
         for home,cwd in cases:
             with self.subTest(home=home,cwd=cwd):
                 f=self.fixture(); rec=f.add("run","run:1",state="on")
-                check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],cwd,{"rc":0,"record":dict(rec,issue=REF)},"test")
+                check_after_write(f.data,home,OWNER,["loop","record","run","--issue",REF],cwd,
+                                  {"rc":0,"record":dict(rec,issue=REF)},"test",
+                                  write_log_entries=checker._write_log_entries(f.home))
 
     def test_R6_windows_workdir_case_and_normalization(self):
         f=self.fixture(); f.plan(["4"]); brief=f.brief("3.修-B1")
@@ -1436,7 +1774,8 @@ class LegalTrajectories(unittest.TestCase):
         receipt=f.receipt("3.修-B1",fixes={"P1":"修好"})
         cwd=r"c:\users\alice\.xxn-loop\work\o+repo-1\3.修-b1#1\o+repo\src\..\src"
         check_after_write(f.data,home,OWNER,["loop","receipt","--brief",f"{REF}:brief:3.修-B1#1"],cwd,
-                          {"rc":0,"written_records":[dict(rec,issue=REF),dict(receipt,issue=REF)]},"test")
+                          {"rc":0,"written_records":[dict(rec,issue=REF),dict(receipt,issue=REF)]},"test",
+                          write_log_entries=checker._write_log_entries(f.home))
 
     def test_R4_N6_historical_auto_confirmation_not_reinterpreted(self):
         f=self.fixture(); f.plan(["3.1","3.2"],confirm={"合并进基线":"关"})
@@ -1461,7 +1800,7 @@ class LegalTrajectories(unittest.TestCase):
         f.write(rec,["loop","stop","--action",f"stop:{REF}:1#1"],f.directory(role="调度"))
 
     def test_R5_host_sessions_are_scoped_to_issue(self):
-        first=Fixture(self,"o/first"); second=Fixture(self,"o/second")
+        first=Fixture(self,"o/first"); second=Fixture(self,"o/second",home=first.home)
         first.data["repos"].update(second.data["repos"]); second.data=first.data
         first.host("1"); second.plan(["1"])
         second.next(second.out([second.action("1")]))
@@ -1647,8 +1986,8 @@ class LegalTrajectories(unittest.TestCase):
 class R5Contract(unittest.TestCase):
     """R5 examples are independent of the prototype and inject only forge snapshots."""
 
-    def fixture(self, repo="o/repo"):
-        return Fixture(self,repo)
+    def fixture(self, repo="o/repo", *, home=None):
+        return Fixture(self,repo,home=home)
 
     def bad(self, code, call):
         with self.assertRaises(CheckerViolation) as caught: call()
@@ -2067,7 +2406,7 @@ class R5Contract(unittest.TestCase):
         f.next(f.out([f.action("3.修-B1",extra={"problems":["UAT-1"]})]))
 
     def test_R10_limits_count_other_issues_and_follow_separately(self):
-        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first=self.fixture("o/first"); second=self.fixture("o/second",home=first.home)
         first.data["repos"].update(second.data["repos"]); second.data=first.data
         first.plan(["1"]); first.brief("1"); second.plan(["1"]); second.add("run","run:1",state="on")
         wait=second.wait("run:1","会话"); wait.update(why="等名额",session="阶段")
@@ -2326,7 +2665,7 @@ class R5Contract(unittest.TestCase):
         f.write(brief,cmd,f.directory(role="调度"))
 
     def test_R10_config_file_is_loaded_when_not_passed(self):
-        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first=self.fixture("o/first"); second=self.fixture("o/second",home=first.home)
         first.data["repos"].update(second.data["repos"]); first.plan(["1"]); first.brief("1")
         second.data=first.data; second.plan(["1"]); second.add("run","run:1",state="on")
         path=second.home.parent/"forge.json"; path.write_text(json.dumps(second.data))
@@ -2338,7 +2677,7 @@ class R5Contract(unittest.TestCase):
         self.bad("I1",lambda:check_after_next(Store(path,second.data),second.home,OWNER,second.ref,second.out(waiting=[wait]),"test",config={"max_mainline_sessions":2}))
 
     def test_R10_offered_opens_must_fit_the_global_limit(self):
-        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first=self.fixture("o/first"); second=self.fixture("o/second",home=first.home)
         first.data["repos"].update(second.data["repos"]); second.data=first.data
         first.plan(["1"]); first.brief("1"); second.plan(["1"])
         self.bad("I1",lambda:second.next(second.out([second.action("1")]),config={"max_mainline_sessions":1}))
@@ -2442,7 +2781,7 @@ class R5Contract(unittest.TestCase):
         f.next(f.out([f.action("1",extra={"key":f"open:{f.ref}:1#2","attempt":2})]))
 
     def test_R10_follow_limit_is_independent_from_mainline(self):
-        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first=self.fixture("o/first"); second=self.fixture("o/second",home=first.home)
         first.data["repos"].update(second.data["repos"]); second.data=first.data
         first.plan(["1"]); first.brief("跟进"); second.plan(["1"]); second.add("run","run:1",state="on")
         wait=second.wait("run:1","会话",unit="跟进"); wait.update(why="等名额",session="跟进")
@@ -2514,14 +2853,14 @@ class R5Contract(unittest.TestCase):
         self.bad("RECEIPT",lambda:self.batch(f,"3.1",[review],receipt))
 
     def test_R10_limit_does_not_prevent_stopping_existing_sessions(self):
-        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first=self.fixture("o/first"); second=self.fixture("o/second",home=first.home)
         first.data["repos"].update(second.data["repos"]); second.data=first.data
         first.plan(["1"]); first.brief("1"); first.patrol("1",finding="失联")
         second.plan(["1"]); second.brief("1")
         first.next(first.out([first.stop_action("1")]),config={"max_mainline_sessions":1})
 
     def test_R10_false_ended_label_cannot_hide_occupied_slot(self):
-        first=self.fixture("o/first"); second=self.fixture("o/second")
+        first=self.fixture("o/first"); second=self.fixture("o/second",home=first.home)
         first.data["repos"].update(second.data["repos"]); second.data=first.data
         first.plan(["1"]); first.brief("1"); first.issue["labels"].append("loop:已结束")
         second.plan(["1"]); second.add("run","run:1",state="on")
@@ -2557,7 +2896,7 @@ class R5Contract(unittest.TestCase):
         f.next(f.out(waiting=[f.wait("run:off","搭档")],idle=True,patrol=False))
 
     def queue_pair(self):
-        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early=self.fixture("o/early"); late=self.fixture("o/late",home=early.home)
         early.data["repos"].update(late.data["repos"]); late.data=early.data
         early.i=10; early.plan(["1"]); early.add("run","run:on",state="on")
         late.i=20; late.plan(["1"]); late.add("run","run:on",state="on")
@@ -2588,7 +2927,7 @@ class R5Contract(unittest.TestCase):
         check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1})
 
     def test_R10_fifo_uses_plan_activation_and_trigger_references(self):
-        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early=self.fixture("o/early"); late=self.fixture("o/late",home=early.home)
         early.data["repos"].update(late.data["repos"]); late.data=early.data
         early.i=10; ask=early.add("ask","ask:plan",topic="改计划")
         early.plan(["1"],refs=[ask["key"]]); early.add("run","run:on",state="on")
@@ -2603,7 +2942,7 @@ class R5Contract(unittest.TestCase):
         self.bad("I1",lambda:check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1}))
 
     def test_R10_fifo_uses_predecessor_stop_and_confirmation(self):
-        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early=self.fixture("o/early"); late=self.fixture("o/late",home=early.home)
         early.data["repos"].update(late.data["repos"]); late.data=early.data
         early.plan(["1","2"]); early.add("run","run:on",state="on")
         early.brief("1"); early.receipt("1")
@@ -2616,7 +2955,7 @@ class R5Contract(unittest.TestCase):
         check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1})
 
     def test_R10_fifo_uses_merge_after_comment_id(self):
-        early=self.fixture("o/early"); late=self.fixture("o/late")
+        early=self.fixture("o/early"); late=self.fixture("o/late",home=early.home)
         early.data["repos"].update(late.data["repos"]); late.data=early.data
         early.plan(["3.1","4"],confirm={"合并进基线":"关"}); early.add("run","run:on",state="on")
         early.add("design","design:v1",hash="h",missing=[]); early.confirm("确认开工","3.1")
@@ -2672,7 +3011,7 @@ class R5Contract(unittest.TestCase):
     def test_R10_single_issue_counts_earlier_ruling_and_repair(self):
         for kind in ("ruling","repair"):
             with self.subTest(kind=kind):
-                early=self.fixture("o/early"); late=self.fixture("o/late")
+                early=self.fixture("o/early"); late=self.fixture("o/late",home=early.home)
                 early.data["repos"].update(late.data["repos"]); late.data=early.data
                 early.plan(["1" if kind=="ruling" else "4"]); early.add("run","run:on",state="on")
                 if kind=="ruling":
@@ -2687,7 +3026,7 @@ class R5Contract(unittest.TestCase):
     def test_R10_single_issue_counts_ruling_after_loss_or_deviation(self):
         for cause in ("连续失联","两次偏离"):
             with self.subTest(cause=cause):
-                early=self.fixture("o/early"); late=self.fixture("o/late")
+                early=self.fixture("o/early"); late=self.fixture("o/late",home=early.home)
                 early.data["repos"].update(late.data["repos"]); late.data=early.data
                 early.plan(["1"]); early.add("run","run:on",state="on"); early.brief("1")
                 if cause=="连续失联":
@@ -2726,6 +3065,7 @@ class R5Contract(unittest.TestCase):
         check_after_next(early.data,early.home,OWNER,None,out,"test",config={"max_mainline_sessions":1,"max_follow_sessions":1})
 
     def log_snapshot(self,f,digest_field="sha256"):
+        f.auto_log = False
         entries=[]
         for comment in f.issue["comments"]:
             if comment.get("author")!=OWNER: continue
@@ -2790,7 +3130,7 @@ class R5Contract(unittest.TestCase):
                 patrol_cwd = f.directory(role="巡检")
                 f.write(close, close_cmd)
                 check_after_write(f.data, f.home, OWNER, patrol_cmd, patrol_cwd, {"rc": 0}, "test")
-                f.issue["comments"].pop(1)
+                f.issue["comments"].pop(2)
                 with self.subTest(command="close"):
                     self.bad("I2", lambda: f.write(close, close_cmd))
                 with self.subTest(command="patrol"):
@@ -2805,13 +3145,14 @@ class R5Contract(unittest.TestCase):
         f=self.fixture(); f.plan(["1"]); f.add("design","design:v1",hash="h")
         design_id=f.issue["comments"][-1]["id"]
         f.add("void","void:design",comment=design_id,reason="撤销")
+        void_id=f.i
         self.log_snapshot(f)
         f.issue["comments"]=[c for c in f.issue["comments"] if c["id"]!=design_id]
         f.add("ledger","ledger:1",by="脚本")
         f.issue["comments"].append({"id":999,"author":"someone-else","body":"<!-- loop:v1 {} -->"})
         state=_Issue(f.ref,f.issue,OWNER)
         self.assertEqual(checker._reconciliation_mismatches(state,checker._write_log_entries(f.home)),[])
-        f.add("void","void:the-void",comment=3,reason="恢复")
+        f.add("void","void:the-void",comment=void_id,reason="恢复")
         self.log_snapshot(f)
         # Restore the original design's log entry after taking the second snapshot.
         with (f.home/"write-log.jsonl").open("a",encoding="utf-8") as log:
@@ -2830,7 +3171,7 @@ class R5Contract(unittest.TestCase):
             self.assertIn("loop",os.listdir(root))
             self.assertEqual(checker._darwin_disk_case(os.path.realpath(different)),os.path.realpath(home))
             self.assertEqual(checker._path_context(different,cwd)["role"],"搭档")
-            f=self.fixture(); rec=f.add("run","run:on",state="on")
+            f=Fixture(self,home=home); rec=f.add("run","run:on",state="on")
             check_after_write(f.data,different,OWNER,["loop","record","run","--issue",f.ref],cwd,
                               {"rc":0,"record":dict(rec,issue=f.ref)},"test")
 
@@ -3328,6 +3669,7 @@ class PR3CHardeningContract(unittest.TestCase):
         return caught.exception
 
     def _log_issue_comments(self,f,*,extra_by_cid=None,skip_cids=()):
+        f.auto_log = False
         f.home.mkdir(parents=True,exist_ok=True)
         extra_by_cid=extra_by_cid or {}
         lines=[]
@@ -3336,14 +3678,7 @@ class PR3CHardeningContract(unittest.TestCase):
                 continue
             body=comment["body"]
             rec=json.loads(body.split("<!-- loop:v1 ",1)[1].split(" -->",1)[0])
-            entry={
-                "issue":f.ref,
-                "comment_id":comment["id"],
-                "kind":rec["kind"],
-                "key":rec["key"],
-                "at":rec["at"],
-                "digest":hashlib.sha256(body.encode("utf-8")).hexdigest(),
-            }
+            entry=f.log_entry(comment,rec)
             entry.update(extra_by_cid.get(comment["id"],{}))
             lines.append(json.dumps(entry,ensure_ascii=False))
         (f.home/"write-log.jsonl").write_text("\n".join(lines)+("\n" if lines else ""),encoding="utf-8")
@@ -3494,10 +3829,10 @@ class PR3CHardeningContract(unittest.TestCase):
                 close_rec=g.add("close","close:1",result="完成")
                 err=self.bad("I2",lambda:g.write(close_rec,["loop","close","--issue",g.ref]))
                 self.assertIn("尚未停止",err.detail)
-                g.issue["comments"].pop()
+                g.remove_last_logged_record()
                 stop_missing=g.stopped("4")
                 self.bad("I4",lambda:g.write(stop_missing,["loop","stop","--action",f"stop:{g.ref}:4#1"],g.directory(role="调度")))
-                g.issue["comments"].pop()
+                g.remove_last_logged_record()
                 stop_rec=g.stopped("4",host_verified=False)
                 g.write(stop_rec,["loop","stop","--action",f"stop:{g.ref}:4#1"],g.directory(role="调度"))
                 g.next(g.out([close_act]))
@@ -3515,7 +3850,7 @@ class PR3CHardeningContract(unittest.TestCase):
         f.data["sessions"]={}; f.host("跟进"); f.host("4")
         close_rec=f.add("close","close:2",result="完成")
         self.bad("I4",lambda:f.write(close_rec,["loop","close","--issue",f.ref]))
-        f.issue["comments"].pop()
+        f.remove_last_logged_record()
         close_act=f.action("4","记收尾",{"key":f"close:{f.ref}:完成","result":"完成"})
         self.bad("I4",lambda:f.next(f.out([close_act])))
         # 4) Trusted empty/follow-only host allows close(完成) & 记收尾(完成)
@@ -3654,11 +3989,15 @@ class PR3CHardeningContract(unittest.TestCase):
     def test_B3_rc3_rc4_forbidden_when_terminal_receipt_already_landed_and_logged(self):
         for rc in (3,4):
             with self.subTest(rc=rc):
-                f=self.fixture(); f.plan(["1"]); f.brief("1"); rec=f.receipt("1")
+                f=self.fixture(); f.plan(["1"]); f.brief("1")
+                self._log_issue_comments(f)
+                prior=checker._write_log_entries(f.home)
+                rec=f.receipt("1")
                 cmd=["loop","receipt","--brief",f"{f.ref}:brief:1#1"]
                 wd=f.directory("1")
                 # Landed but NOT yet logged (landed_unlogged) -> rc=3/4 is allowed!
-                check_after_write(f.data,f.home,OWNER,cmd,wd,{"rc":rc,"written_records":[dict(rec,issue=f.ref)]},"test")
+                check_after_write(f.data,f.home,OWNER,cmd,wd,{"rc":rc,"written_records":[dict(rec,issue=f.ref)]},
+                                  "test",write_log_entries=prior)
                 # Once logged in write-log.jsonl, rc=3/4 MUST be rejected!
                 self._log_issue_comments(f)
                 self.bad("I5",lambda:check_after_write(f.data,f.home,OWNER,cmd,wd,{"rc":rc,"written_records":[]},"test"))
@@ -4348,6 +4687,7 @@ class PR3CHardeningContract(unittest.TestCase):
                 self.bad("A1",lambda:f.next(f.out([f.action("4")])))
 
     def _log_issue_comments_raw_safe(self,f,*,extra_by_cid=None):
+        f.auto_log = False
         f.home.mkdir(parents=True,exist_ok=True)
         extra_by_cid=extra_by_cid or {}
         lines=[]
