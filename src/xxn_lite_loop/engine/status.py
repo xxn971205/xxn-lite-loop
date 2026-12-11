@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from ..forge import format_fq_key
@@ -745,6 +746,7 @@ def loop_status(
     host_sessions: dict[str, Any] | None = None,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     include_ended: bool = False,
+    incomplete_repos: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> Schema v1 JSON status output."""
     ordered_refs, folded_map, lc_map, eval_actions, eval_waiting = evaluate_all_issues(
@@ -752,6 +754,7 @@ def loop_status(
         config,
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
+        incomplete_repos=incomplete_repos,
     )
 
     target_refs = [

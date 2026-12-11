@@ -275,8 +275,37 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
                 m_sub = DELIVERY_SUBSTAGE_RE.match(sid)
                 if m_sub:
                     delivery_nums.append(int(m_sub.group(1)))
-            if not isinstance(s["done_when"], list):
+            done_when = s["done_when"]
+            if not isinstance(done_when, list):
                 raise ValidationError("plan.stages[].done_when 必须为列表")
+            for idx, item in enumerate(done_when):
+                if isinstance(item, str):
+                    if not item.strip():
+                        raise ValidationError(
+                            f"plan.stages[{sid}].done_when[{idx}] 必须为非空字符串，收到 {item!r}"
+                        )
+                elif isinstance(item, dict):
+                    if "id" in item and (not isinstance(item["id"], str) or not item["id"].strip()):
+                        raise ValidationError(
+                            f"plan.stages[{sid}].done_when[{idx}].id 必须为非空字符串，收到 {item['id']!r}"
+                        )
+                    has_non_empty_desc = any(
+                        isinstance(v, str) and bool(v.strip())
+                        for k, v in item.items()
+                        if k != "id"
+                    )
+                    if not has_non_empty_desc:
+                        raise ValidationError(
+                            f"plan.stages[{sid}].done_when[{idx}] 对象必须包含非空判定说明，收到 {item!r}"
+                        )
+                else:
+                    raise ValidationError(
+                        f"plan.stages[{sid}].done_when[{idx}] 必须为非空字符串或有效判定对象，收到 {item!r}"
+                    )
+            if sid != "3" and not done_when:
+                raise ValidationError(
+                    f"plan.stages[{sid}].done_when 不能为空，非占位阶段至少需 1 条完成判定"
+                )
         if has_placeholder_3 and delivery_nums:
             raise ValidationError("plan.stages 中占位 3 不能和 3.k 同时出现")
         if delivery_nums:

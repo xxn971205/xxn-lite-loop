@@ -2314,7 +2314,7 @@ after_confirm: 完成
 
 
 def scenario_a3(h: Harness) -> None:
-    """A3 入口确认已过但设计记录 missing 含测试期望 -> D3 敲搭档不开 3.1；补全设计后才开"""
+    """A3 缺测试期望时 D3 先于 D2 敲搭档不开 3.1；补全设计后再走 D2 确认开工并开 3.1#1"""
     bad_design = "## 需求目标\n目标\n\n## 范围\n### 做\n- 项\n### 不做\n- 无\n\n## 验收标准\n- AC-1 ok\n\n## 阶段拆分\n- S-1 do\n\n## 涉及仓库\n- demo"
     iss = h.new_issue("A3-缺测试期望不进交付", design_body=bad_design)
     d1 = h.record_design(iss, bad_design)
@@ -2322,23 +2322,20 @@ def scenario_a3(h: Harness) -> None:
 
     h.record("plan", iss, _plan_md(1, [("3.1", "阶段交付 1/1")]), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
-    ak = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
-    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
 
-    # D3 blocks 3.1 and emits bell to 搭档
+    # D3 blocks 3.1 BEFORE D2 entry ask and emits bell to 搭档
     out = h.next(iss)
     assert out["actions"][0]["type"] == "记门铃并敲门铃" and out["actions"][0]["to"] == "搭档" and "测试期望" in out["actions"][0]["message"], out
     h.execute_action(out["actions"][0])
     assert h.next(iss)["actions"] == [] and h.next(iss)["waiting"][0]["on"] == "搭档"
 
-    # Once full design is recorded (missing == []), R5-R11 re-confirms updated 需求设计/测试期望, then D5 opens 3.1#1
+    # Once full design is recorded (missing == []), normal D2 entry ask runs, then D5 opens 3.1#1
     d2 = h.record_design(iss, FULL_DESIGN_MD)
     assert d2["missing"] == [], d2
-    out_rc = h.next(iss)
-    assert out_rc["actions"] and all(a["type"] == "记待您确认并敲搭档" for a in out_rc["actions"]), out_rc
-    for a in out_rc["actions"]:
-        rak = h.execute_action(a)["ask_key"]
-        h.record("confirm", iss, _confirm_md(decision="同意"), refs=[rak], cwd_role=ROLE_PARTNER)
+    out_d2 = h.next(iss)
+    assert len(out_d2["actions"]) == 1 and out_d2["actions"][0]["type"] == "记待您确认并敲搭档", out_d2
+    ak = h.execute_action(out_d2["actions"][0])["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
     out2 = h.next(iss)
     assert out2["actions"][0]["type"] == "开会话" and out2["actions"][0]["unit"] == "3.1", out2
 
@@ -3028,7 +3025,7 @@ def scenario_b3a_1(h: Harness) -> None:
 
 
 def scenario_b3b_1(h: Harness) -> None:
-    """B3b-1 design.missing 含测试期望（或无设计记录）时即使入口自动+确认开工关，D3 仍拦下不开 3.1"""
+    """B3b-1 design.missing 含测试期望时即使入口自动+确认开工关，D3 仍先于 D2 拦下；补齐设计后走自动确认并开 3.1"""
     no_te = "## 需求目标\n目标\n\n## 范围\n### 做\n- a\n### 不做\n- b\n\n## 验收标准\n- AC-1 ok\n\n## 阶段拆分\n- S-1 do\n\n## 涉及仓库\n- demo"
     iss = h.new_issue("B3b1-缺测试期望拦下交付", design_body=no_te)
     d = h.record_design(iss, no_te)
@@ -3036,9 +3033,18 @@ def scenario_b3b_1(h: Harness) -> None:
 
     h.record("plan", iss, _plan_md(1, [("3.1", "阶段交付 1/1")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
-    h.execute_action(h.next(iss)["actions"][0])  # D2 auto-confirm 确认开工
     out = h.next(iss)
     assert out["actions"][0]["type"] == "记门铃并敲门铃" and out["actions"][0]["to"] == "搭档" and "测试期望" in out["actions"][0]["message"], out
+    h.execute_action(out["actions"][0])
+    assert h.next(iss)["actions"] == [] and h.next(iss)["waiting"][0]["on"] == "搭档"
+
+    d2 = h.record_design(iss, FULL_DESIGN_MD)
+    assert d2["missing"] == [], d2
+    out_ac = h.next(iss)
+    assert out_ac["actions"][0]["type"] == "记确认（自动通过）", out_ac
+    h.execute_action(out_ac["actions"][0])
+    out_open = h.next(iss)
+    assert out_open["actions"][0]["type"] == "开会话" and out_open["actions"][0]["unit"] == "3.1", out_open
 
 
 def scenario_b3b_2(h: Harness) -> None:
@@ -3361,7 +3367,7 @@ SCENARIOS = [
     # Astra A1–A24
     ("A1", "阶段 1 漏报 C2 被拒；补齐后交完成仍须过承接确认，不开阶段 2", scenario_a1),
     ("A2", "阶段 4 status=待确认, after_confirm=完成：5.3 校验 checks/result，5.2 做完条件 3 全满足才进阶段 5", scenario_a2),
-    ("A3", "入口已确认但 design.missing 含测试期望 → D3 敲搭档不开 3.1，补齐后开", scenario_a3),
+    ("A3", "design.missing 含测试期望 → D3 先于 D2 敲搭档不开 3.1，补齐后走 D2 再开", scenario_a3),
     ("A4a", "唯一需求停在承接确认且无在跑会话 → idle=True & patrol_needed=False", scenario_a4a),
     ("A4b", "承接被拒 → 表 C 记收尾（放弃，原因不承接），不开 1#2", scenario_a4b),
     ("A6", "上下文过长两步换新先停旧（B1）后开新（B2）；未停旧前 --action 开新返回已失效", scenario_a6),
@@ -3389,7 +3395,7 @@ SCENARIOS = [
     ("B1c", "修复会话 3.修-P1#1 卡住 → 裁决返工 → B2 直接开 3.修-P1#2", scenario_b1c),
     ("B2b", "改设计（回路 ③）：回需求规划（refs+redo=[2,4]）→ 2#2 → 4#2，兼测改为修", scenario_b2b),
     ("B3a-1", "阶段 1/5 直接交完成无法绕过承接/合并主分支确认，B8 强制提问", scenario_b3a_1),
-    ("B3b-1", "design.missing 含测试期望时即使入口自动+确认开工关，D3 仍拦下不开 3.1", scenario_b3b_1),
+    ("B3b-1", "design.missing 含测试期望时即使入口自动+确认开工关，D3 仍先于 D2 拦下，补齐后自动确认开 3.1", scenario_b3b_1),
     ("B3b-2", "漏报 checks 被拒；补齐 checks 但超 review_limit 未通过 → B6 强制开裁决", scenario_b3b_2),
     ("B4a", "入口卡点拒绝后 loop reask(r2) 与 redo(p2) 均不撞 key 正常推进", scenario_b4a),
     ("B4b", "入口自动确认键在 redo=['3.1'] 后从 p0 变为 p2 不碰撞", scenario_b4b),

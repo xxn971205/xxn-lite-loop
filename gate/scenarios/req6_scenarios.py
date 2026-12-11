@@ -344,8 +344,8 @@ TBD
         cwd_role=ROLE_PARTNER,
     )
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
-    h.execute_action(h.next(iss)["actions"][0])  # auto-confirm 确认开工
 
+    # D3 blocks BEFORE D2 auto-confirm 确认开工
     out_d3 = h.next(iss)
     bell_act = out_d3["actions"][0]
     assert bell_act["type"] == "记门铃并敲门铃" and bell_act["to"] == "搭档", bell_act
@@ -354,7 +354,7 @@ TBD
     h.execute_action(bell_act)
     assert h.next(iss)["actions"] == [] and h.next(iss)["waiting"][0]["on"] == "搭档"
 
-    # Record complete valid design -> offline check rc=0, live design validation ok, reconfirm then open 3.1#1!
+    # Record complete valid design -> offline check rc=0, live design validation ok, then D2 auto-confirm -> open 3.1#1!
     f_ok = h.write_md("full_ok", FULL_DESIGN_MD)
     proc_ok = _run_offline_cli(
         ["design-check", "--file", str(f_ok), "--json"],
@@ -367,10 +367,16 @@ TBD
 
     d2 = h.record_design(iss, FULL_DESIGN_MD)
     assert d2["missing"] == [] and d2["validation"]["ok"] is True and "missing_prompt" not in d2, d2
-    for a in h.next(iss)["actions"]:
-        if a["type"] == "记待您确认并敲搭档":
-            ak = h.execute_action(a)["ask_key"]
-            h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+    saw_auto_confirm = False
+    for _ in range(5):
+        nxt_step = h.next(iss)
+        auto_acts = [a for a in nxt_step["actions"] if a["type"] == "记确认（自动通过）"]
+        if not auto_acts:
+            break
+        saw_auto_confirm = True
+        for a in auto_acts:
+            h.execute_action(a)
+    assert saw_auto_confirm, "补齐设计后应先走 D2 自动确认（确认开工）"
     out_open = h.next(iss)
     assert out_open["actions"][0]["type"] == "开会话" and out_open["actions"][0]["unit"] == "3.1", out_open
 
