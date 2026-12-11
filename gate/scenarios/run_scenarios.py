@@ -49,6 +49,7 @@ from gate.cli_worker import (
 )
 from xxn_lite_loop.config_layers import resolve_layered_config
 from xxn_lite_loop.engine import fold_issue, is_merge_unit
+from xxn_lite_loop.paths import default_workdir
 from xxn_lite_loop.schema import ValidationError, parse_comment_record
 from xxn_lite_loop.store import FakeForge
 
@@ -1028,6 +1029,24 @@ class Harness:
         repo, num = issue_ref.rsplit("#", 1)
         return data["repos"][repo]["issues"][num]
 
+    def legacy_workdir(self, issue_ref: str, unit: str, attempt: int) -> str | dict[str, str]:
+        raw_issue = dict(self.issue_data(issue_ref))
+        if not raw_issue.get("repo") or raw_issue.get("number") is None:
+            repo_part, num_part = issue_ref.rsplit("#", 1)
+            raw_issue.setdefault("repo", repo_part)
+            raw_issue.setdefault("number", int(num_part))
+        folded = fold_issue(raw_issue, OWNER)
+        repos = (folded.intake or {}).get("repos")
+        prev_home = os.environ.get("XXN_LOOP_HOME")
+        os.environ["XXN_LOOP_HOME"] = str(self.loop_home)
+        try:
+            return default_workdir(raw_issue, unit, attempt, repos=repos)
+        finally:
+            if prev_home is None:
+                os.environ.pop("XXN_LOOP_HOME", None)
+            else:
+                os.environ["XXN_LOOP_HOME"] = prev_home
+
     def mutate_issue(self, issue_ref: str, fn: Any) -> None:
         data = json.loads(self.store.read_text(encoding="utf-8"))
         repo, num = issue_ref.rsplit("#", 1)
@@ -1109,8 +1128,13 @@ class Harness:
         akey = action["key"]
 
         if atype == "开会话":
-            out = self.cli("brief", "--action", akey, cwd_role=ROLE_SCHED).stdout
-            return json.loads(out)
+            out = json.loads(self.cli("brief", "--action", akey, cwd_role=ROLE_SCHED).stdout)
+            if out.get("status") in {"新记", "已存在"}:
+                expected_workdir = self.legacy_workdir(action["issue"], action["unit"], int(action["attempt"]))
+                assert out["workdir"] == expected_workdir, (
+                    f"开会话 workdir 与 legacy_workdir 不一致: got={out['workdir']!r}, expected={expected_workdir!r}"
+                )
+            return out
 
         if atype == "结束会话":
             out = self.cli("stop", "--action", akey, cwd_role=ROLE_SCHED).stdout

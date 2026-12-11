@@ -518,6 +518,51 @@ def active_loop_home(env: Mapping[str, str] | None = None) -> str:
     return resolved[0]
 
 
+def default_workdir(
+    issue: Mapping[str, Any],
+    unit_id: str,
+    attempt: int,
+    repos: list[str] | None = None,
+) -> str | dict[str, str]:
+    """5.10 (rev 1154): <loop_home>/work/<主仓路径>-<号>/<单元目录名>#<attempt>/<参与仓路径>/
+    where <仓路径> replaces every '/' with '+' and <单元目录名> replaces every ':' with '+'."""
+    root = active_loop_home() if os.environ.get("XXN_LOOP_HOME") else "~/.xxn-loop"
+    main_repo = issue["repo"]
+    main_slug = encode_repo_path(main_repo)
+    unit_dir = encode_unit_dir_segment(unit_id)
+    num = issue["number"]
+    repo_list = repos if repos and len(repos) > 1 else None
+    if repo_list:
+        return {
+            r: f"{root}/work/{main_slug}-{num}/{unit_dir}#{attempt}/{encode_repo_path(r)}/"
+            for r in repo_list
+        }
+    return f"{root}/work/{main_slug}-{num}/{unit_dir}#{attempt}/{main_slug}/"
+
+
+def brief_legacy_workdir(
+    issue: Mapping[str, Any],
+    brief_rec: Mapping[str, Any],
+) -> str | dict[str, str] | list[str]:
+    recorded = brief_rec.get("workdir")
+    if recorded is not None:
+        return recorded
+    raw_repos = brief_rec.get("repos")
+    if isinstance(raw_repos, list) and len(raw_repos) == 1 and isinstance(raw_repos[0], str) and raw_repos[0].strip():
+        only_repo = raw_repos[0].strip()
+        if only_repo != issue["repo"]:
+            root = active_loop_home() if os.environ.get("XXN_LOOP_HOME") else "~/.xxn-loop"
+            main_slug = encode_repo_path(issue["repo"])
+            unit_dir = encode_unit_dir_segment(str(brief_rec.get("stage") or ""))
+            return f"{root}/work/{main_slug}-{issue['number']}/{unit_dir}#{int(brief_rec['attempt'])}/{encode_repo_path(only_repo)}/"
+    return default_workdir(
+        issue,
+        str(brief_rec.get("stage") or ""),
+        int(brief_rec["attempt"]),
+        repos=raw_repos,
+    )
+
+
 def _extract_loop_rel_with_platform(
     workdir: str | None,
     *,

@@ -26,6 +26,7 @@ from .file_locks import atomic_write_text
 from .paths import (
     WorkdirContext,
     active_loop_home,
+    brief_legacy_workdir,
     is_cwd_within_brief_workdir,
     is_windows_style_path,
 )
@@ -237,8 +238,9 @@ def _check_follow_writer_permission(
                     return False, str(exc)
             elif att_obj is not None and getattr(att_obj, "had_any_claim", False):
                 return False, f"简报 {own_brief_key} 已有认领记录，必须通过当前有效认领执行 {action_label}（I5）"
-            if not is_cwd_within_brief_workdir(eff_cwd, brief_rec.get("workdir")):
-                return False, f"当前工作目录 {eff_cwd!r} 不在简报 {own_brief_key} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
+            expected_workdir = brief_legacy_workdir(folded.issue, brief_rec)
+            if not is_cwd_within_brief_workdir(eff_cwd, expected_workdir):
+                return False, f"当前工作目录 {eff_cwd!r} 不在简报 {own_brief_key} 的 workdir {expected_workdir!r} 内（I5）"
     return True, ""
 
 

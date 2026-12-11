@@ -20,7 +20,7 @@ from .engine import (
     is_merge_unit, render_brief_body,
 )
 from .forge import ForgeError
-from .paths import is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
+from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
     resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
@@ -374,6 +374,7 @@ def cmd_ruling(
         if brief_rec["kind"] != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
 
+        pre_ruling_raw = forge.get_issue(issue_ref)
         if legacy_ctx is not None:
             if legacy_ctx.issue_ref:
                 issue_mismatch = (
@@ -385,9 +386,10 @@ def cmd_ruling(
                     raise ValidationError(
                         f"单元会话工作目录所属需求为 {legacy_ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
                     )
-            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
+            expected_workdir = brief_legacy_workdir(pre_ruling_raw, brief_rec)
+            if not is_cwd_within_brief_workdir(cwd, expected_workdir):
                 raise ValidationError(
-                    f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
+                    f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {expected_workdir!r} 内（I5）"
                 )
 
         raw = Path(args.file).read_text(encoding="utf-8")
@@ -409,7 +411,6 @@ def cmd_ruling(
         meta["refs"] = base_refs
 
         # P-1: Pre-write late-delivery check shares the same single predicate as cmd_receipt / fold_issue / evaluate_issue
-        pre_ruling_raw = forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
             pre_ruling_raw, config["owner"], issue_ref=issue_ref, write_log=wl_store, forge=forge, action_label="提交裁决"
         )
