@@ -931,6 +931,9 @@ def _check_i1(states,out,step):
                 not any(_running(state,s) for s in state.sessions) and
                 not _orphan_host_sessions(state)):
             _fail("I1",step,f"{issue} 已结束，不能返回等待")
+        if (state._write_log_entries is not None and not state.takeover_pending and
+                "待接管" in str(w.get("why") or "")):
+            _fail("I1",step,f"{issue} 无需接管，不能返回待接管等待")
         record=state.record(ref)
         if w.get("on")=="搭档" and record.get("kind")=="confirm" and record.get("choice")=="交搭档处理":
             plan=state.effective_plan()
@@ -1842,7 +1845,7 @@ def _check_capacity(states,out,config,step,issue_filter=None):
 def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None,
                      write_log_entries=None,incomplete_repos=None):
     cfg=_load_config(store,config)
-    entries=_read_write_log(home) if write_log_entries is None else write_log_entries
+    entries=_read_write_log(home,step) if write_log_entries is None else write_log_entries
     all_states={}
     for ref,issue in _issues(store,owner):
         inflight_cids=_write_log_inflight_cids(ref,issue,owner,entries or ())
@@ -2570,7 +2573,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
     role = context["role"]
     if command == "pr" and "unit" not in context:
         _fail("I5", step, f"{role} 会话不能执行该写命令: pr")
-    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+    entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     partner_rejection_batch=False
     if (role=="搭档" and record_kind=="confirm" and bool(argv) and
             Path(str(argv[0])).name=="loop" and len(records)>1 and
@@ -3447,14 +3450,18 @@ def _reported_mutations(result):
     if _result_records(result): return True
     return any(_reported_mutations(result.get(k)) for k in ("result","stdout"))
 
-def _read_write_log(home):
-    normalized=_normalized_path(home)
-    if not normalized or (normalized[0]=="windows")!=(os.name=="nt"): return None
-    path=Path(normalized[1])/"write-log.jsonl"
+def _read_write_log(home,step=""):
     try:
+        normalized=_normalized_path(home)
+        if not normalized or (normalized[0]=="windows")!=(os.name=="nt"): return None
+        path=Path(normalized[1])/"write-log.jsonl"
         raw_bytes=path.read_bytes()
-    except OSError:
+    except (TypeError,ValueError,RuntimeError):
         return None
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise CheckerViolation("I5",step,f"无法读取 {home!s} 下的 write-log.jsonl: {exc}") from exc
     entries=[]
     for raw_line in raw_bytes.splitlines(keepends=True):
         if not raw_line.endswith(b"\n"):
@@ -3469,8 +3476,8 @@ def _read_write_log(home):
         if isinstance(entry,dict): entries.append(entry)
     return entries
 
-def _write_log_entries(home):
-    return _read_write_log(home) or []
+def _write_log_entries(home,step=""):
+    return _read_write_log(home,step) or []
 
 def _log_issue(entry):
     ref=entry.get("issue") or entry.get("issue_ref") or entry.get("ref")
@@ -3691,7 +3698,7 @@ def _reconciliation_mismatches(state,entries):
 def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_entries=None):
     command, _ = _extract_subcmd(argv)
     if command not in {"merge","close","patrol"}: return
-    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+    entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     if not entries: return
     selected=_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action"))
     states={ref:_Issue(ref,issue,owner,write_log_entries=entries) for ref,issue in _issues(store,owner,selected)}
@@ -3775,7 +3782,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
             if command in {"receipt","ruling"} and context.get("unit") not in {"1","2"}:
                 _fail("I5",step,"只有阶段 1、2 的回执可修改需求正文")
 
-    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+    entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     resolved_items=[]
     written_cids=set()
     for item in records:
@@ -3922,7 +3929,7 @@ def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entrie
     windows=context["windows"]
     if not _same_path_value(context["issue_ref"],ref,windows):
         _fail("I5",step,"群发送的需求与跟进单元目录不符")
-    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+    entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     for issue_ref,issue in _issues(store,owner):
         if not _same_path_value(issue_ref,ref,windows):
             continue
@@ -3949,9 +3956,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     command, rest = _extract_subcmd(args)
     readonly=_is_readonly_cli_invocation(args)
     if not readonly and isinstance(result,dict):
-        entries=_read_write_log(home) if write_log_entries is None else write_log_entries
-        if entries is None and "log_delta" in result:
-            entries=[]
+        entries=_read_write_log(home,step) if write_log_entries is None else write_log_entries
         context=_path_context(home,cwd)
         if command=="sync" and "--adopt-log" in _cli_action_and_flags(rest)[1]:
             _check_adopt_log(store,owner,args,context,result,rc,entries or (),step)
@@ -3968,7 +3973,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         if issue_merged or repo_merged:
             if command!="merge":
                 _fail("I2",step,f"命令 {command} (rc={rc}) 不得在平台上合并 PR")
-            entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+            entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
             _check_merge_result(store,owner,args,result,step,write_log_entries=entries,
                                 require_claimed_merged=False,require_unit_done=False)
         return
@@ -3984,7 +3989,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             _check_reconciliation(store,home,owner,args,result,_result_records(result),step,
                                   write_log_entries=write_log_entries)
         return
-    entries=_write_log_entries(home) if write_log_entries is None else write_log_entries
+    entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     if command=="stop" and isinstance(result,dict):
         payload=result
         if isinstance(result.get("stdout"),str):
