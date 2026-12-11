@@ -12,6 +12,7 @@ from typing import Any
 from .paths import (
     _is_windows_reserved_name,
     is_delivery_substage,
+    is_merge_unit,
 )
 
 COMMON_FIELDS = {"v", "kind", "key", "by", "stage", "attempt", "refs", "at"}
@@ -61,6 +62,8 @@ def pr_token(pr_id: str) -> str:
     return hashlib.sha256(str(pr_id).encode("utf-8")).hexdigest()[:8]
 
 
+VALID_CLAIM_MODES = {"worktree", "light"}
+CLAIM_KEY_RE = re.compile(r"^claim:(.+)#([1-9]\d*):([1-9]\d*)$")
 PID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
@@ -160,6 +163,10 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
         "required": set(),
         "optional": {"labels", "body_hash"},
     },
+    "claim": {
+        "required": {"brief", "mode", "repo", "seq"},
+        "optional": {"parent_claim"},
+    },
 }
 
 ENUM_RULES: dict[tuple[str, str], set[str]] = {
@@ -180,6 +187,7 @@ ENUM_RULES: dict[tuple[str, str], set[str]] = {
     ("patrol", "finding"): {"失联", "上下文过长", "轮数过多", "偏离", "对账不符"},
     ("merge", "reason"): VALID_MERGE_REASONS,
     ("close", "result"): {"完成", "暂停", "放弃"},
+    ("claim", "mode"): VALID_CLAIM_MODES,
 }
 
 KIND_LABELS: dict[str, str] = {
@@ -202,6 +210,7 @@ KIND_LABELS: dict[str, str] = {
     "void": "作废",
     "close": "收尾",
     "ledger": "台账",
+    "claim": "认领",
 }
 
 AUTO_CLOSE_RE = re.compile(
@@ -287,6 +296,13 @@ def render_record_comment(issue_title: str, record: dict[str, Any], body: str) -
         label = record.get("choice") or record.get("decision") or ""
         if label:
             suffix_parts.append(label)
+    elif kind == "claim":
+        mode_lbl = record.get("mode") or ""
+        repo_lbl = record.get("repo") or ""
+        if mode_lbl and repo_lbl:
+            suffix_parts.append(f"{mode_lbl} · {repo_lbl}")
+        elif mode_lbl or repo_lbl:
+            suffix_parts.append(mode_lbl or repo_lbl)
 
     head = f"**【Loop】{kind_cn} · {issue_title}"
     if suffix_parts:
@@ -618,6 +634,60 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
     elif kind == "bell":
         if not isinstance(record.get("for"), str) or not record["for"].strip():
             return "bell.for 必须为非空字符串"
+    elif kind == "claim":
+        if "gen" in record:
+            return "claim 已移除废弃字段 gen"
+        m_ck = CLAIM_KEY_RE.fullmatch(key)
+        if not m_ck:
+            return f"claim.key 格式非法：{key!r}（应为 claim:<单元>#<尝试>:<序号>）"
+        c_unit, c_att_s, c_seq_s = m_ck.groups()
+        c_att, c_seq = int(c_att_s), int(c_seq_s)
+        if _INVALID_UNIT_CHARS_RE.search(c_unit) or (":" in c_unit and not c_unit.startswith("裁决:")):
+            return f"claim.key 包含非法单元 ID：{c_unit!r}"
+        if stage != c_unit:
+            return f"claim.stage={stage!r} 必须与 key 中单元 {c_unit!r} 一致"
+        if not _is_strict_int(attempt) or attempt != c_att:
+            return f"claim.attempt={attempt!r} 必须与 key 中尝试号 {c_att} 一致"
+        c_seq_val = record.get("seq")
+        if not _is_strict_int(c_seq_val) or c_seq_val != c_seq or c_seq_val < 1:
+            return f"claim.seq={c_seq_val!r} 必须为正整数且与 key 中序号 {c_seq} 一致"
+        c_brief = record.get("brief")
+        if not isinstance(c_brief, str) or not c_brief.strip():
+            return "claim.brief 必须为非空字符串"
+        expected_local_brief = f"brief:{c_unit}#{c_att}"
+        brief_local = c_brief.split(":", 1)[1] if _FQ_REF_RE.fullmatch(c_brief.strip()) else c_brief.strip()
+        if brief_local != expected_local_brief:
+            return f"claim.brief={c_brief!r} 必须指向 {expected_local_brief!r}"
+        c_mode = record.get("mode")
+        if not isinstance(c_mode, str) or c_mode not in VALID_CLAIM_MODES:
+            return f"claim.mode 非法：{c_mode!r}（允许值：{sorted(VALID_CLAIM_MODES)}）"
+        if is_merge_unit(c_unit) and c_mode != "worktree":
+            return f"交付/修复单元 {c_unit!r} 的 claim.mode 必须为 'worktree'，收到 {c_mode!r}"
+        c_repo = record.get("repo")
+        if not isinstance(c_repo, str) or not c_repo.strip() or c_repo != c_repo.strip() or "/" not in c_repo:
+            return f"claim.repo 非法：{c_repo!r}"
+        repo_parts = c_repo.split("/")
+        if len(repo_parts) < 2 or any(not p or p in {".", ".."} for p in repo_parts):
+            return f"claim.repo 格式非法：{c_repo!r}"
+        parent_claim = record.get("parent_claim")
+        if parent_claim is not None:
+            if not isinstance(parent_claim, str) or not parent_claim.strip() or parent_claim != parent_claim.strip():
+                return f"claim.parent_claim 非法：{parent_claim!r}"
+            parent_local = parent_claim.split(":", 1)[1] if _FQ_REF_RE.fullmatch(parent_claim) else parent_claim
+            m_pk = CLAIM_KEY_RE.fullmatch(parent_local)
+            if not m_pk:
+                return f"claim.parent_claim 格式非法：{parent_claim!r}"
+            p_unit, p_att_s, p_seq_s = m_pk.groups()
+            if p_unit != c_unit or int(p_att_s) != c_att:
+                return f"claim.parent_claim={parent_claim!r} 与当前单元 {c_unit}#{c_att} 不一致"
+            if int(p_seq_s) >= c_seq:
+                return f"claim.parent_claim 序号（{p_seq_s}）必须小于当前 claim.seq（{c_seq}）"
+        if refs is None or not any(
+            (r.split(":", 1)[1] if _FQ_REF_RE.fullmatch(r.strip()) else r.strip()) == expected_local_brief
+            for r in refs
+            if isinstance(r, str)
+        ):
+            return f"claim.refs 必须包含 {expected_local_brief!r}"
 
     if strict:
         schema = KIND_SCHEMAS[kind]

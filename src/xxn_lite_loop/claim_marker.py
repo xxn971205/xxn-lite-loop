@@ -132,15 +132,45 @@ def _parse_gitdir_pointer(dot_git: Path) -> Path | None:
         return None
 
 
-def _read_core_worktree_from_config(common_dir: Path) -> str | None:
-    """Resolve `core.worktree` from `<common_dir>/config` for non-bare separate git dirs."""
+def _parse_git_config_value(raw_val: str) -> str:
+    """Decode a Git config value (handling quoted segments, escapes `\"`/`\\`/`\n`/`\t`/`\b`, and unquoted comments)."""
+    out: list[str] = []
+    in_quotes = False
+    i = 0
+    s = raw_val.strip()
+    n = len(s)
+    escapes = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "b": "\b"}
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = s[i + 1]
+                if nxt in escapes:
+                    out.append(escapes[nxt])
+                    i += 2
+                    continue
+            out.append(ch)
+            i += 1
+        elif ch == '"':
+            in_quotes = not in_quotes
+            i += 1
+        elif not in_quotes and ch in ("#", ";"):
+            break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out).rstrip() if not in_quotes else "".join(out)
+
+
+def _inspect_common_dir_config(common_dir: Path) -> tuple[str | None, bool]:
+    """Inspect `<common_dir>/config` `[core]` for `worktree` and `bare` before falling back to `.git` parent."""
     config_file = common_dir / "config"
     if not config_file.is_file():
-        return None
+        return None, False
     try:
         lines = config_file.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return None
+        return None, False
     in_core = False
     is_bare = False
     worktree_val: str | None = None
@@ -156,33 +186,37 @@ def _read_core_worktree_from_config(common_dir: Path) -> str | None:
             continue
         key, raw_val = stripped.split("=", 1)
         key_low = key.strip().lower()
-        val = raw_val.strip()
-        if val.startswith('"') and len(val) >= 2 and val.endswith('"'):
-            val = val[1:-1]
-        else:
-            for comment_ch in ("#", ";"):
-                if comment_ch in val:
-                    val = val.split(comment_ch, 1)[0].strip()
+        val = _parse_git_config_value(raw_val)
         if key_low == "bare":
-            is_bare = val.lower() == "true"
+            is_bare = val.lower() in {"true", "yes", "on", "1"}
         elif key_low == "worktree" and val:
             worktree_val = val
-    if is_bare or not worktree_val:
-        return None
+    if is_bare:
+        return None, True
+    if not worktree_val:
+        return None, False
     wt_path = Path(worktree_val)
     if not wt_path.is_absolute():
         wt_path = common_dir / wt_path
     try:
         resolved = Path(os.path.realpath(wt_path))
     except OSError:
-        return None
+        return None, False
     if resolved == common_dir:
-        return None
-    return str(resolved)
+        return None, False
+    return str(resolved), False
 
 
 def _resolve_common_and_main(git_dir: Path) -> tuple[Path, str | None] | None:
-    """D2.1: Linked worktree criterion is existence of `<gitdir>/commondir`."""
+    """D2.1: Linked worktree criterion is existence of `<gitdir>/commondir`.
+
+    Precedence for `main_checkout` (ruling #7630176066 item 4):
+    1. Read `<common_dir>/config` first: recognize `bare = true` (no main checkout) and `core.worktree`.
+    2. Only when neither `bare = true` nor `core.worktree` is set and `common_dir.name.lower() == ".git"`
+       fall back to `common_dir.parent`. Without `core.worktree`, this follows Git's own `worktree list`
+       semantics so a separate Git dir named `.git` with `core.worktree` or a bare repo named `.git`
+       never reports the wrong parent directory.
+    """
     commondir_file = git_dir / "commondir"
     if not commondir_file.is_file():
         return None
@@ -199,10 +233,15 @@ def _resolve_common_and_main(git_dir: Path) -> tuple[Path, str | None] | None:
         common_dir = Path(os.path.realpath(common_target))
     except OSError:
         return None
-    if common_dir.name.lower() == ".git":
-        main_checkout: str | None = str(common_dir.parent)
+    core_worktree, is_bare = _inspect_common_dir_config(common_dir)
+    if is_bare:
+        main_checkout: str | None = None
+    elif core_worktree is not None:
+        main_checkout = core_worktree
+    elif common_dir.name.lower() == ".git":
+        main_checkout = str(common_dir.parent)
     else:
-        main_checkout = _read_core_worktree_from_config(common_dir)
+        main_checkout = None
     return common_dir, main_checkout
 
 

@@ -11,16 +11,19 @@ from .paths import (
     DELIVERY_SUBSTAGE_RE,
     is_delivery_substage,
     is_fix_batch_unit,
+    is_merge_unit,
     unit_to_session_role,
 )
 from .schema_core import (
     AUTO_CLOSE_RE,
+    CLAIM_KEY_RE,
     COMMON_FIELDS,
     DOWNGRADE_ASK_KEY_RE,
     ENTRY_ASK_KEY_RE,
     ENUM_RULES,
     KIND_SCHEMAS,
     VALID_BY,
+    VALID_CLAIM_MODES,
     VALID_CONFIRM_NODES,
     VALID_CONFIRM_SWITCH_VALUES,
     VALID_FIX_VALUES,
@@ -30,6 +33,7 @@ from .schema_core import (
     expected_done_when_ids,
     is_valid_pid,
     is_valid_stage_id,
+    validate_record_core_schema,
 )
 
 
@@ -145,12 +149,19 @@ def check_record_role_authorization(
             return f"close 只能由搭档或调度写入，收到 by={by!r}"
     elif kind == "ledger":
         pass
+    elif kind == "claim":
+        if by not in {"阶段", "修复", "裁决", "复盘", "跟进"}:
+            return f"claim 只能由单元会话角色（阶段/修复/裁决/复盘/跟进）写入，收到 by={by!r}"
+        if not stage or attempt is None or isinstance(attempt, bool) or attempt < 1:
+            return f"claim 必须包含非空 stage 与正整数 attempt，收到 stage={stage!r}, attempt={attempt!r}"
+        if unit_to_session_role(stage) != by:
+            return f"claim 角色 {by!r} 与单元 {stage!r} 不匹配"
     else:
         return f"未知记录类型 kind={kind!r}"
 
     # Unit session brief-ownership cross-check (5.1 剩余风险 & I5 & R5-S1)
     is_unit_record = (
-        kind in {"receipt", "review", "ruling"}
+        kind in {"receipt", "review", "ruling", "claim"}
         or (kind == "problem" and by == "阶段")
         or (kind == "design" and by == "阶段")
         or (kind == "follow" and by == "跟进")
@@ -543,6 +554,17 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
 
     elif kind == "follow":
         validate_follow_record(record)
+
+    elif kind == "claim":
+        core_err = validate_record_core_schema(record, strict=True)
+        if core_err:
+            raise ValidationError(core_err)
+        if not CLAIM_KEY_RE.fullmatch(key):
+            raise ValidationError(f"claim.key 格式非法：{key!r}")
+        if is_merge_unit(stage) and record.get("mode") != "worktree":
+            raise ValidationError(f"交付/修复单元 {stage!r} 的 claim.mode 必须为 'worktree'")
+        if record.get("mode") not in VALID_CLAIM_MODES:
+            raise ValidationError(f"claim.mode 非法：{record.get('mode')!r}")
 
     role_err = check_record_role_authorization(record)
     if role_err:

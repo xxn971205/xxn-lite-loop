@@ -344,6 +344,11 @@ class UnitAttempt:
     merge_asks: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     auto_confirms: dict[str, dict[str, Any]] = field(default_factory=dict)
     merge_auto_confirms: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    claims: list[dict[str, Any]] = field(default_factory=list)
+    active_root_claim: dict[str, Any] | None = None
+    active_claims: dict[str, dict[str, Any]] = field(default_factory=dict)
+    claim_high_water_seq: int = 0
+    had_any_claim: bool = False
 
     @property
     def stop_unverified(self) -> bool:
@@ -432,6 +437,9 @@ class FoldedIssue:
     unrecognized_ruling_units: list[str] = field(default_factory=list)
     inflight_briefs: set[str] = field(default_factory=set)
     takeover_pending: bool = False
+    claim_high_water: dict[tuple[str, int], int] = field(default_factory=dict)
+    claim_latest_root_key: dict[tuple[str, int], str] = field(default_factory=dict)
+    attempts_with_any_claim: set[tuple[str, int]] = field(default_factory=set)
 
     def record_order(self, key: str) -> tuple[int, int]:
         return (self.comment_id_by_key.get(key, -1), 0)
@@ -732,7 +740,7 @@ def _unit_record_target_brief(rec: dict[str, Any]) -> str | None:
     kind = rec.get("kind")
     by = rec.get("by")
     is_unit_rec = (
-        kind in {"receipt", "ruling", "review"}
+        kind in {"receipt", "ruling", "review", "claim"}
         or (kind == "problem" and by == "阶段")
         or (kind == "design" and by == "阶段")
         or (kind == "follow" and by == "跟进")

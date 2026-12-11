@@ -66,6 +66,8 @@ from .schema import (
     validate_receipt_against_context,
     validate_record,
 )
+from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
+from .claim_store import parse_local_claim_key
 from .session_context import require_legacy_workdir_session
 from .write_log import (
     WriteLogStore,
@@ -356,6 +358,8 @@ def record_entry(
     allow_reask_cmd: bool = False,
     allow_downgrade_ask_cmd: bool = False,
     allow_stop_cmd: bool = False,
+    allow_claim_cmd: bool = False,
+    claim_id: str | None = None,
     verified_brief_rec: dict[str, Any] | None = None,
     skip_sync: bool = False,
     dry_run: bool = False,
@@ -369,8 +373,16 @@ def record_entry(
         raise ValidationError("merge 失败记录只能由调度经 loop merge 写入（5.1 I5）")
     if kind == "stopped" and not allow_stop_cmd:
         raise ValidationError("stopped 记录只能由调度经 loop stop --action 写入（5.1 I5）")
+    if kind == "claim" and not allow_claim_cmd:
+        raise ValidationError("claim 记录只能经 loop claim 写入（5.1 I5）")
 
-    ctx = _require_workdir_ctx(cwd)
+    sess_ctx, eff_claim_id = resolve_unit_caller_context(cwd, claim_arg=claim_id, action_label=f"写入 {kind}")
+    ctx: WorkdirContext | None = sess_ctx.workdir_ctx if sess_ctx.kind in {"legacy_role", "legacy_unit"} else None
+    using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
+        sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
+    )
+    if not using_claim_ctx and ctx is None:
+        ctx = _require_workdir_ctx(cwd)
     if "by" in fields and fields["by"] is not None:
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
 
@@ -385,7 +397,37 @@ def record_entry(
             issue, owner, write_log=wl_store, forge=forge, write_log_entries=wl_entries_pre
         )
 
-    is_partner_void = kind == "void" and ctx.role == "搭档"
+    verified_claim_rec: dict[str, Any] | None = None
+    if using_claim_ctx:
+        assert eff_claim_id is not None
+        ck = parse_local_claim_key(eff_claim_id, issue_ref)
+        if ck is None:
+            raise ValidationError(f"非法的认领 ID：{eff_claim_id!r}")
+        c_unit, c_att, _ = ck
+        verified_claim_rec = verify_active_claim_for_attempt(
+            owner_folded,
+            issue_ref=issue_ref,
+            unit_id=c_unit,
+            attempt=c_att,
+            claim_id=eff_claim_id,
+            ctx=sess_ctx,
+            write_log=wl_store,
+            forge=forge,
+        )
+        caller_role = str(verified_claim_rec["by"])
+        caller_unit_id: str | None = c_unit
+        caller_attempt: int | None = c_att
+        caller_issue_ref: str | None = issue_ref
+        caller_is_windows = sess_ctx.is_windows
+    else:
+        assert ctx is not None
+        caller_role = ctx.role
+        caller_unit_id = ctx.unit_id
+        caller_attempt = ctx.attempt
+        caller_issue_ref = ctx.issue_ref
+        caller_is_windows = ctx.is_windows
+
+    is_partner_void = kind == "void" and caller_role == "搭档"
     pre_takeover = is_issue_takeover_pending(issue, owner, wl_entries_pre)
     if not is_partner_void:
         require_issue_not_takeover_pending(
@@ -412,104 +454,132 @@ def record_entry(
     rec["v"] = 1
     rec["kind"] = kind
 
-    # Resolve `by` strictly from workdir role (5.1 I5)
+    # Resolve `by` strictly from workdir/claim role (5.1 I5)
     if kind == "confirm":
-        if ctx.role == "搭档":
+        if caller_role == "搭档":
             rec["by"] = _resolve_partner_confirm_by(cwd, issue_ref, issue=issue)
-        elif ctx.role == "调度" and allow_auto_pref:
+        elif caller_role == "调度" and allow_auto_pref:
             rec["by"] = "偏好"
         else:
             raise ValidationError(
-                f"confirm 只能由搭档（by=用户/模拟用户）或调度自动通过（by=偏好）写入，当前目录角色为 {ctx.role!r}（I5）"
+                f"confirm 只能由搭档（by=用户/模拟用户）或调度自动通过（by=偏好）写入，当前目录角色为 {caller_role!r}（I5）"
             )
     else:
-        rec["by"] = ctx.role
+        rec["by"] = caller_role
 
-    if kind == "ask" and ctx.role == "搭档" and not (allow_reask_cmd or allow_downgrade_ask_cmd):
+    if kind == "ask" and caller_role == "搭档" and not (allow_reask_cmd or allow_downgrade_ask_cmd):
         raise ValidationError("搭档只能用 loop reask 重问入口卡点或用 loop ask-downgrade 发起降档确认（5.1 I5 / R5-P3）")
-    if kind == "ask" and ctx.role == "裁决":
+    if kind == "ask" and caller_role == "裁决":
         raise ValidationError("裁决会话禁止自写 ask，待您裁决统一由调度按裁决内容代记（R5-S1 / I5）")
 
     rec.setdefault("stage", "")
     rec.setdefault("refs", [])
     rec.setdefault("at", now_iso())
 
-    # Enforce unit-session issue_ref, stage == workdir unit (R4-N10/N12) & brief ownership (I5) & R5-H1 freeze
-    if ctx.unit_id is not None:
-        if ctx.issue_ref:
+    # Enforce unit-session issue_ref, stage == workdir/claim unit (R4-N10/N12) & brief ownership (I5) & R5-H1 freeze
+    if caller_unit_id is not None:
+        if caller_issue_ref:
             issue_mismatch = (
-                ctx.issue_ref.lower() != issue_ref.lower()
-                if ctx.is_windows
-                else ctx.issue_ref != issue_ref
+                caller_issue_ref.lower() != issue_ref.lower()
+                if caller_is_windows
+                else caller_issue_ref != issue_ref
             )
             if issue_mismatch:
                 raise ValidationError(
-                    f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
+                    f"单元会话工作目录所属需求为 {caller_issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
                 )
-        canonical_unit, matched_brief = resolve_ctx_unit_against_briefs(ctx, owner_folded.by_key)
+        if using_claim_ctx:
+            canonical_unit: str | None = caller_unit_id
+            matched_brief = owner_folded.by_key.get(f"brief:{caller_unit_id}#{caller_attempt}")
+        else:
+            assert ctx is not None
+            canonical_unit, matched_brief = resolve_ctx_unit_against_briefs(ctx, owner_folded.by_key)
         assert canonical_unit is not None
         if verified_brief_rec is not None:
             vb_stage = verified_brief_rec.get("stage") or ""
             vb_mismatch = (
-                vb_stage.lower() != ctx.unit_id.lower()
-                if ctx.is_windows
-                else vb_stage != ctx.unit_id
+                vb_stage.lower() != caller_unit_id.lower()
+                if caller_is_windows
+                else vb_stage != caller_unit_id
             )
             if vb_stage and vb_mismatch:
                 raise ValidationError(
-                    f"单元会话工作目录所属单元为 {ctx.unit_id!r}，与简报 stage={vb_stage!r} 不匹配（I5 R4-N10）"
+                    f"单元会话工作目录所属单元为 {caller_unit_id!r}，与简报 stage={vb_stage!r} 不匹配（I5 R4-N10）"
                 )
             if vb_stage:
                 canonical_unit = vb_stage
         if rec.get("stage"):
             stage_mismatch = (
                 rec["stage"].lower() != canonical_unit.lower()
-                if ctx.is_windows
+                if caller_is_windows
                 else rec["stage"] != canonical_unit
             )
             if stage_mismatch:
                 raise ValidationError(
                     f"单元会话工作目录所属单元为 {canonical_unit!r}，记录 stage={rec['stage']!r} 必须等于工作目录所属单元（I5 R4-N10）"
                 )
-        if rec.get("attempt") is not None and int(rec["attempt"]) != ctx.attempt:
+        if rec.get("attempt") is not None and int(rec["attempt"]) != caller_attempt:
             raise ValidationError(
-                f"单元会话工作目录所属 attempt 为 {ctx.attempt}，记录 attempt={rec['attempt']} 不匹配（I5）"
+                f"单元会话工作目录所属 attempt 为 {caller_attempt}，记录 attempt={rec['attempt']} 不匹配（I5）"
             )
         rec["stage"] = canonical_unit
-        rec["attempt"] = ctx.attempt
+        rec["attempt"] = caller_attempt
 
         # 5.1 & 5.2 I4 & R5-H1: 简报已记 stopped 或（非跟进会话）已交 receipt/ruling 后，立即冻结全部写权限
-        own_stopped_key = f"stopped:brief:{canonical_unit}#{ctx.attempt}"
+        own_stopped_key = f"stopped:brief:{canonical_unit}#{caller_attempt}"
         if own_stopped_key in owner_folded.by_key:
             raise ValidationError("该简报已记 stopped，不再收任何回执或记录（I4/I5/R5-H1）")
-        if ctx.role != "跟进":
+        if caller_role != "跟进":
             if (
-                f"receipt:{canonical_unit}#{ctx.attempt}" in owner_folded.by_key
-                or f"ruling:{canonical_unit}#{ctx.attempt}" in owner_folded.by_key
+                f"receipt:{canonical_unit}#{caller_attempt}" in owner_folded.by_key
+                or f"ruling:{canonical_unit}#{caller_attempt}" in owner_folded.by_key
             ):
                 raise ValidationError(
-                    f"简报 brief:{canonical_unit}#{ctx.attempt} 已交回执/裁决，写权限已冻结，拒收任何后续写入（R5-H1/R5-S1）"
+                    f"简报 brief:{canonical_unit}#{caller_attempt} 已交回执/裁决，写权限已冻结，拒收任何后续写入（R5-H1/R5-S1）"
+                )
+
+        if not using_claim_ctx:
+            ua_obj = (
+                (getattr(owner_folded, "unit_attempts", None) or {})
+                .get(canonical_unit, {})
+                .get(caller_attempt)
+            )
+            if eff_claim_id is not None:
+                assert caller_attempt is not None
+                verify_active_claim_for_attempt(
+                    owner_folded,
+                    issue_ref=issue_ref,
+                    unit_id=canonical_unit,
+                    attempt=caller_attempt,
+                    claim_id=eff_claim_id,
+                    ctx=sess_ctx,
+                    write_log=wl_store,
+                    forge=forge,
+                )
+            elif ua_obj is not None and getattr(ua_obj, "had_any_claim", False):
+                raise ValidationError(
+                    f"简报 brief:{canonical_unit}#{caller_attempt} 已有认领记录，必须通过当前有效认领（--claim 或已标记 worktree）写入（I5）"
                 )
 
         if kind in {"receipt", "review", "problem", "ruling"}:
             if verified_brief_rec is None:
                 verified_brief_rec = matched_brief
                 if verified_brief_rec is None or verified_brief_rec.get("kind") != "brief":
-                    bkey = f"brief:{canonical_unit}#{ctx.attempt}"
+                    bkey = f"brief:{canonical_unit}#{caller_attempt}"
                     raise ValidationError(f"在 {issue_ref} 中未找到对应简报 {bkey}，拒绝写入（I5）")
-            if not is_cwd_within_brief_workdir(cwd, verified_brief_rec.get("workdir")):
+            if not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, verified_brief_rec.get("workdir")):
                 raise ValidationError(
                     f"当前工作目录 {cwd!r} 不在简报 {verified_brief_rec['key']} 的 workdir {verified_brief_rec.get('workdir')!r} 内（I5）"
                 )
-        elif kind == "design" and ctx.role == "阶段":
-            bkey = f"brief:{canonical_unit}#{ctx.attempt}"
+        elif kind == "design" and caller_role == "阶段":
+            bkey = f"brief:{canonical_unit}#{caller_attempt}"
             b_rec = verified_brief_rec or matched_brief or owner_folded.by_key.get(bkey)
-            if b_rec is None or not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir")):
+            if b_rec is None or (not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir"))):
                 raise ValidationError(f"阶段会话写 design 时工作目录必须在自己简报 {bkey} 的 workdir 内（I5）")
-        elif kind == "follow" and ctx.role == "跟进":
-            bkey = f"brief:跟进#{ctx.attempt}"
+        elif kind == "follow" and caller_role == "跟进":
+            bkey = f"brief:跟进#{caller_attempt}"
             b_rec = matched_brief or owner_folded.by_key.get(bkey)
-            if b_rec is None or not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir")):
+            if b_rec is None or (not using_claim_ctx and not is_cwd_within_brief_workdir(cwd, b_rec.get("workdir"))):
                 raise ValidationError(f"跟进会话写 follow 时工作目录必须在自己简报 {bkey} 的 workdir 内（I5）")
 
     if not rec.get("key"):
@@ -517,7 +587,7 @@ def record_entry(
 
     if kind == "intake":
         _validate_intake_admission(
-            issue, owner_folded, issue_ref=issue_ref, owner=owner, role=ctx.role, rec_key=str(rec["key"])
+            issue, owner_folded, issue_ref=issue_ref, owner=owner, role=caller_role, rec_key=str(rec["key"])
         )
 
     # Inherit stage & attempt from referenced ask on user confirm (so unit/attempt linkage is preserved)

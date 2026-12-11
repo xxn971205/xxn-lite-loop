@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
+from .claim_store import parse_local_claim_key
 from .design_validate import ValidationError
 from .file_locks import atomic_write_text
 from .paths import (
@@ -27,7 +29,7 @@ from .paths import (
     is_cwd_within_brief_workdir,
     is_windows_style_path,
 )
-from .session_context import resolve_follow_session
+from .session_context import format_worktree_refusal, resolve_follow_session
 from .yaml_frontmatter import parse_yaml_document
 
 __all__ = [
@@ -138,14 +140,52 @@ def _check_follow_writer_permission(
     folded: Any | None,
     cwd: str | None = None,
     action_label: str = "loop follow send",
+    claim_id: str | None = None,
+    write_log: Any | None = None,
+    forge: Any | None = None,
 ) -> tuple[bool, str]:
     eff_cwd = os.getcwd() if cwd is None else cwd
-    state, ctx, err = _resolve_caller_context(cwd=eff_cwd, action_label=action_label)
-    if state == "invalid":
+    try:
+        sess_ctx, eff_claim_id = resolve_unit_caller_context(eff_cwd, claim_arg=claim_id, action_label=action_label)
+    except ValidationError as exc:
+        err = str(exc)
         return False, err if action_label in err else f"{err}，禁止执行 {action_label}"
-    if state == "outside_loop_home":
+
+    using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
+        sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
+    )
+    if using_claim_ctx:
+        assert eff_claim_id is not None
+        ck = parse_local_claim_key(eff_claim_id, canonical_ref)
+        if ck is None or ck[0] != "跟进":
+            if sess_ctx.kind == "claimed_worktree":
+                return False, format_worktree_refusal(sess_ctx, action_label=action_label)
+            return False, f"认领 {eff_claim_id!r} 不是跟进会话认领，禁止执行 {action_label}（I5）"
+        if folded is None:
+            return False, f"缺少已折叠台账，无法核验跟进认领 {eff_claim_id!r}（I5）"
+        try:
+            claim_rec = verify_active_claim_for_attempt(
+                folded,
+                issue_ref=canonical_ref,
+                unit_id="跟进",
+                attempt=ck[1],
+                claim_id=eff_claim_id,
+                ctx=sess_ctx,
+                write_log=write_log,
+                forge=forge,
+            )
+        except ValidationError as exc:
+            return False, str(exc)
+        if claim_rec.get("by") != "跟进":
+            return False, f"{claim_rec.get('by')!r} 认领禁止执行 {action_label}（仅跟进或搭档允许，I5）"
         return True, ""
-    assert ctx is not None
+
+    if sess_ctx.kind == "unclaimed_outside":
+        return True, ""
+
+    ctx = sess_ctx.workdir_ctx
+    if ctx is None:
+        return False, f"当前目录位于 Loop 根目录内但非合法角色目录，禁止执行 {action_label}（I5）"
     if ctx.role not in {"跟进", "搭档"}:
         return False, f"{ctx.role}会话禁止执行 {action_label}（仅跟进会话或搭档会话允许）"
     if ctx.role == "跟进":
@@ -160,10 +200,28 @@ def _check_follow_writer_permission(
             if f"stopped:{own_brief_key}" in by_key:
                 return False, f"简报 {own_brief_key} 已记 stopped，禁止执行 {action_label}（I4/I5）"
             unit_attempts = getattr(folded, "unit_attempts", None)
+            att_obj = None
             if isinstance(unit_attempts, Mapping):
                 att_obj = (unit_attempts.get("跟进") or {}).get(ctx.attempt) if isinstance(unit_attempts.get("跟进"), Mapping) else None
                 if att_obj is not None and getattr(att_obj, "stopped", None) is not None:
                     return False, f"简报 {own_brief_key} 已记 stopped，禁止执行 {action_label}（I4/I5）"
+            if eff_claim_id is not None:
+                assert ctx.attempt is not None
+                try:
+                    verify_active_claim_for_attempt(
+                        folded,
+                        issue_ref=canonical_ref,
+                        unit_id="跟进",
+                        attempt=ctx.attempt,
+                        claim_id=eff_claim_id,
+                        ctx=sess_ctx,
+                        write_log=write_log,
+                        forge=forge,
+                    )
+                except ValidationError as exc:
+                    return False, str(exc)
+            elif att_obj is not None and getattr(att_obj, "had_any_claim", False):
+                return False, f"简报 {own_brief_key} 已有认领记录，必须通过当前有效认领执行 {action_label}（I5）"
             if not is_cwd_within_brief_workdir(eff_cwd, brief_rec.get("workdir")):
                 return False, f"当前工作目录 {eff_cwd!r} 不在简报 {own_brief_key} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
     return True, ""

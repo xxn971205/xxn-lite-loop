@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
 from .engine import (
     FoldedIssue,
     compute_branch_lineage,
@@ -434,15 +435,32 @@ def cmd_pr_create(
       - rc=4: Stage B write request sent but outcome is ambiguous, draft/abnormal, or non-owned
     """
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
-    if ctx.role not in {"阶段", "修复"}:
-        raise ValidationError(
-            f"loop pr create 仅允许交付子阶段（3.<n>）与修复批次（3.修-B<k>）会话执行，当前目录角色为 {ctx.role!r}（I5）"
-        )
-    if not ctx.unit_id or not is_merge_unit(ctx.unit_id, case_insensitive=ctx.is_windows):
-        raise ValidationError(
-            f"loop pr create 仅允许交付子阶段（3.<n>）与修复批次（3.修-B<k>）执行，当前单元为 {ctx.unit_id!r}（I5）"
-        )
+    claim_arg = getattr(args, "claim", None)
+    sess_ctx, eff_claim_id = resolve_unit_caller_context(cwd, claim_arg=claim_arg, action_label="loop pr create")
+    using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
+        sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
+    )
+    legacy_ctx = sess_ctx.workdir_ctx if sess_ctx.kind in {"legacy_role", "legacy_unit"} else None
+    if not using_claim_ctx and legacy_ctx is None:
+        legacy_ctx = _require_workdir_ctx(cwd)
+    if legacy_ctx is not None:
+        if legacy_ctx.role not in {"阶段", "修复"}:
+            raise ValidationError(
+                f"loop pr create 仅允许交付子阶段（3.<n>）与修复批次（3.修-B<k>）会话执行，当前目录角色为 {legacy_ctx.role!r}（I5）"
+            )
+        if not legacy_ctx.unit_id or not is_merge_unit(legacy_ctx.unit_id, case_insensitive=legacy_ctx.is_windows):
+            raise ValidationError(
+                f"loop pr create 仅允许交付子阶段（3.<n>）与修复批次（3.修-B<k>）执行，当前单元为 {legacy_ctx.unit_id!r}（I5）"
+            )
+    elif sess_ctx.kind == "claimed_worktree":
+        if sess_ctx.role not in {"阶段", "修复"}:
+            raise ValidationError(
+                f"loop pr create 仅允许交付子阶段（3.<n>）与修复批次（3.修-B<k>）会话执行，当前认领角色为 {sess_ctx.role!r}（I5）"
+            )
+        if not sess_ctx.unit_id or not is_merge_unit(sess_ctx.unit_id, case_insensitive=sess_ctx.is_windows):
+            raise ValidationError(
+                f"loop pr create 仅允许交付子阶段（3.<n>）与修复批次（3.修-B<k>）执行，当前单元为 {sess_ctx.unit_id!r}（I5）"
+            )
 
     try:
         lock_issue_ref, _ = parse_fq_key(args.brief)
@@ -483,22 +501,25 @@ def cmd_pr_create(
         bkey = str(brief_rec.get("key") or "")
         if not unit_id or not is_merge_unit(unit_id):
             raise ValidationError(f"简报 {args.brief!r} 对应单元 {unit_id!r} 不是可建 PR 的交付/修复单元")
-        if not workdir_matches_attempt(ctx, unit_id, attempt, issue_ref=issue_ref):
-            raise ValidationError(
-                f"当前工作目录需求和单元/尝试（{ctx.issue_ref}:{ctx.unit_id}#{ctx.attempt}）"
-                f"与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
-            )
-        if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
-            raise ValidationError(
-                f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
-            )
+        if legacy_ctx is not None:
+            if not workdir_matches_attempt(legacy_ctx, unit_id, attempt, issue_ref=issue_ref):
+                raise ValidationError(
+                    f"当前工作目录需求和单元/尝试（{legacy_ctx.issue_ref}:{legacy_ctx.unit_id}#{legacy_ctx.attempt}）"
+                    f"与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
+                )
+            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
+                raise ValidationError(
+                    f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
+                )
 
         owner = str(config["owner"])
         raw_issue = forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
             raw_issue, owner, issue_ref=issue_ref, write_log=wl_store, forge=forge, action_label="创建 PR"
         )
-        issue, folded = hydrate_and_fold_issue(forge, raw_issue, owner, write_log=wl_store)
+        issue, folded = hydrate_and_fold_issue(
+            forge, raw_issue, owner, write_log=wl_store, write_log_entries=all_entries
+        )
         require_issue_has_intake(issue_ref, folded, action_label="创建 PR")
 
         if str(issue.get("state") or "").lower() != "open":
@@ -523,14 +544,49 @@ def cmd_pr_create(
         if f"receipt:{unit_id}#{attempt}" in folded.by_key:
             raise ValidationError(f"简报 {bkey} 已提交过回执，写权限已冻结，禁止创建 PR（I5）")
 
-        target_repo = resolve_target_repo(folded, unit_id, att)
-        if ctx.part_repo and not _eq_str(ctx.part_repo, target_repo, case_insensitive=ctx.is_windows):
+        eff_is_windows = legacy_ctx.is_windows if legacy_ctx is not None else sess_ctx.is_windows
+        eff_part_repo: str | None = legacy_ctx.part_repo if legacy_ctx is not None else None
+        if using_claim_ctx:
+            assert eff_claim_id is not None
+            claim_rec = verify_active_claim_for_attempt(
+                folded,
+                issue_ref=issue_ref,
+                unit_id=unit_id,
+                attempt=int(attempt),
+                claim_id=eff_claim_id,
+                ctx=sess_ctx,
+                require_root=True,
+                require_mode="worktree",
+                write_log=wl_store,
+                forge=forge,
+            )
+            eff_part_repo = str(claim_rec["repo"])
+        elif eff_claim_id is not None:
+            claim_rec = verify_active_claim_for_attempt(
+                folded,
+                issue_ref=issue_ref,
+                unit_id=unit_id,
+                attempt=int(attempt),
+                claim_id=eff_claim_id,
+                ctx=sess_ctx,
+                require_root=True,
+                write_log=wl_store,
+                forge=forge,
+            )
+            eff_part_repo = str(claim_rec["repo"])
+        elif getattr(att, "had_any_claim", False):
             raise ValidationError(
-                f"当前工作目录参与仓 {ctx.part_repo!r} 与台账目标仓 {target_repo!r} 不一致，拒绝跨仓开 PR"
+                f"简报 {bkey} 已有认领记录，必须通过当前有效根认领（已标记 worktree）创建 PR（I5）"
+            )
+
+        target_repo = resolve_target_repo(folded, unit_id, att)
+        if eff_part_repo and not _eq_str(eff_part_repo, target_repo, case_insensitive=eff_is_windows):
+            raise ValidationError(
+                f"当前工作目录参与仓 {eff_part_repo!r} 与台账目标仓 {target_repo!r} 不一致，拒绝跨仓开 PR"
             )
         if hasattr(forge, "assert_configured_write_repo"):
             target_repo = forge.assert_configured_write_repo(
-                target_repo, "create_pr", case_insensitive=ctx.is_windows
+                target_repo, "create_pr", case_insensitive=eff_is_windows
             )
 
         raw_head_branch = str(brief_rec.get("branch") or "").strip()
@@ -550,7 +606,13 @@ def cmd_pr_create(
             raise ValidationError(f"需求基线分支非法（须以 loop/ 开头且非默认分支）：{base_branch!r}")
 
         if raw_body_file is not None:
-            allowed_dir, allowed_aliases = _resolve_allowed_brief_workdirs(cwd, brief_rec.get("workdir"))
+            if using_claim_ctx and sess_ctx.worktree and sess_ctx.worktree.worktree_root:
+                wt_root_p = Path(sess_ctx.worktree.worktree_root)
+                wt_real_p = Path(os.path.realpath(wt_root_p))
+                allowed_dir = wt_root_p
+                allowed_aliases = (wt_root_p,) if wt_root_p == wt_real_p else (wt_root_p, wt_real_p)
+            else:
+                allowed_dir, allowed_aliases = _resolve_allowed_brief_workdirs(cwd, brief_rec.get("workdir"))
             body_text: str | None = _read_safe_body_file(
                 raw_body_file, cwd=cwd, allowed_dir=allowed_dir, allowed_aliases=allowed_aliases
             )
@@ -590,7 +652,7 @@ def cmd_pr_create(
                 expected_repo=target_repo,
                 expected_head_branch=head_branch,
                 expected_base_branch=base_branch,
-                case_insensitive_repo=ctx.is_windows,
+                case_insensitive_repo=eff_is_windows,
             )
             if state_err is not None:
                 raise ValidationError(f"已存在的 open PR {cand.get('pr')!r} 状态不合规，拒绝复用：{state_err}")
@@ -605,7 +667,7 @@ def cmd_pr_create(
                 expected_head_branch=head_branch,
                 expected_base_branch=base_branch,
                 require_exact_head=False,
-                case_insensitive_repo=ctx.is_windows,
+                case_insensitive_repo=eff_is_windows,
             )
             if not own.ok:
                 raise ValidationError(f"已存在的 open PR {cand.get('pr')!r} 归属核验失败，拒绝复用：{own.reason}")
@@ -690,7 +752,7 @@ def cmd_pr_create(
                 expected_repo=target_repo,
                 expected_head_branch=head_branch,
                 expected_base_branch=base_branch,
-                case_insensitive_repo=ctx.is_windows,
+                case_insensitive_repo=eff_is_windows,
             )
             own = verify_pr_ownership(
                 cand,
@@ -703,7 +765,7 @@ def cmd_pr_create(
                 expected_head_branch=head_branch,
                 expected_base_branch=base_branch,
                 require_exact_head=False,
-                case_insensitive_repo=ctx.is_windows,
+                case_insensitive_repo=eff_is_windows,
             )
             if state_err is not None or not own.ok:
                 reason = state_err or own.reason
@@ -745,7 +807,7 @@ def cmd_pr_create(
             expected_repo=target_repo,
             expected_head_branch=head_branch,
             expected_base_branch=base_branch,
-            case_insensitive_repo=ctx.is_windows,
+            case_insensitive_repo=eff_is_windows,
         )
         if post_err is not None:
             raise CommitStageError(

@@ -95,7 +95,12 @@ def fold_issue_for_command(
     exclude_ids = dup_cids | untrusted_voids
     if extra_exclude_ids:
         exclude_ids.update(extra_exclude_ids)
-    return fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None)
+    return fold_issue(
+        issue,
+        owner,
+        exclude_comment_ids=exclude_ids or None,
+        write_log_entries=entries,
+    )
 
 
 def hydrate_and_fold_issue(

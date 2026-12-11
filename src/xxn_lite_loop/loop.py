@@ -95,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--attempt", type=int)
     p_rec.add_argument("--refs")
     p_rec.add_argument("--repo-dir", dest="repo_dir")
+    p_rec.add_argument("--claim")
     p_rec.add_argument("--no-apply-preferences", dest="no_apply_preferences", action="store_true")
 
     p_rcpt = _add_sub(sub, "receipt")
@@ -105,11 +106,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_rcpt.add_argument("--detail-link", dest="detail_link")
     p_rcpt.add_argument("--companion-out", dest="companion_out")
     p_rcpt.add_argument("--refs")
+    p_rcpt.add_argument("--claim")
 
     p_rul = _add_sub(sub, "ruling")
     p_rul.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:裁决:...#<att>")
     p_rul.add_argument("--file", required=True)
     p_rul.add_argument("--refs")
+    p_rul.add_argument("--claim")
+
+    p_clm = _add_sub(sub, "claim")
+    p_clm.add_argument("--brief", help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
+    p_clm.add_argument("--join", help="Active root claim ID for multi-repo secondary worktree join")
+    p_clm.add_argument("--resume-claim", dest="resume_claim", help="Existing logged active claim ID to resume index/marker")
+    p_clm.add_argument("--release", action="store_true", help="Release local claim marker for a stopped brief")
+    p_clm.add_argument("--claim", help="Explicit claim ID (for --release)")
+    p_clm.add_argument("--repo", help="Explicit repository slug")
+    p_clm.add_argument("--mode", choices=["worktree", "light"], default=None)
+    p_clm.add_argument("--json", action="store_true")
 
     # R5-S1: Keep parsers for `problem` and `ask` so calling them produces clean rc=1 ValidationError
     for sub_kind in ("problem", "ask"):
@@ -181,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_body_grp = p_prc.add_mutually_exclusive_group()
     pr_body_grp.add_argument("--body")
     pr_body_grp.add_argument("--body-file", dest="body_file")
+    p_prc.add_argument("--claim")
     p_prc.add_argument("--json", action="store_true")
 
     p_cl = _add_sub(sub, "close")
@@ -255,6 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fcur.add_argument("--group")
     p_fcur.add_argument("--expected-cursor", "--expected-git-cursor", dest="expected_cursor")
     p_fcur.add_argument("--save-poll-cursor", dest="save_poll_cursor")
+    p_fcur.add_argument("--claim")
     p_fcur.add_argument("--json", action="store_true")
     p_fchk = _add_sub(fol_sub, "check-reply")
     p_fchk.add_argument("--issue", required=True)
@@ -276,6 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fsnd.add_argument("--markdown", action="store_true")
     p_fsnd.add_argument("--reply-to", dest="reply_to")
     p_fsnd.add_argument("--reply-in-thread", dest="reply_in_thread", action="store_true")
+    p_fsnd.add_argument("--claim")
     p_fsnd.add_argument("--json", action="store_true")
     p_fpol = _add_sub(fol_sub, "poll")
     p_fpol.add_argument("--issue", required=True)
@@ -283,6 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fpol.add_argument("--limit", type=int, default=50)
     p_fpol.add_argument("--save-empty-cursor", dest="save_empty_cursor", action="store_true")
     p_fpol.add_argument("--quiet-if-empty", dest="quiet_if_empty", action="store_true")
+    p_fpol.add_argument("--claim")
     p_fpol.add_argument("--json", action="store_true")
     p_fmed = _add_sub(fol_sub, "fetch-media")
     p_fmed.add_argument("--issue", required=True)
@@ -291,6 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmed.add_argument("--file-key", dest="file_key", required=True)
     p_fmed.add_argument("--type", dest="media_type", choices=["image"], default="image")
     p_fmed.add_argument("--max-bytes", dest="max_bytes", type=int, default=10_485_760)
+    p_fmed.add_argument("--claim")
     p_fmed.add_argument("--json", action="store_true")
 
     p_dc = _add_sub(sub, "design-check")
@@ -362,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rred.add_argument("--repo-dir", dest="repo_dirs", action="append", default=[])
     p_rred.add_argument("--check", action="store_true")
     p_rred.add_argument("--out")
+    p_rred.add_argument("--claim")
     p_rred.add_argument("--json", action="store_true")
 
     p_rapp = _add_sub(ret_sub, "apply")
@@ -529,6 +548,10 @@ def main(argv: list[str] | None = None) -> int:
             from .receipt import cmd_receipt
 
             return cmd_receipt(args, forge, config, write_log=write_log, host_store=host_store)
+        if args.cmd == "claim":
+            from .commands_claim import cmd_claim
+
+            return cmd_claim(args, forge, config, write_log=write_log, host_store=host_store)
         if args.cmd == "merge":
             from .commands_merge import cmd_merge
 

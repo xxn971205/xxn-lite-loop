@@ -650,16 +650,24 @@ def cmd_follow_fetch_media(
         )
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
 
+    claim_arg = getattr(args, "claim", None)
     can_access, deny_reason = _check_follow_writer_permission(
         canonical_ref=canonical_ref,
         folded=folded,
         action_label="loop follow fetch-media",
+        claim_id=claim_arg,
+        write_log=write_log,
+        forge=forge,
     )
     if not can_access:
         raise ValidationError(deny_reason)
 
     caller_state, caller_ctx, _ = _resolve_caller_context()
-    is_follow_session = caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进"
+    is_follow_session = (
+        (caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进")
+        or claim_arg is not None
+        or caller_state == "invalid"
+    )
     _check_issue_open_and_follow_active(folded, require_active_follow=is_follow_session)
 
     ledger_group = resolve_ledger_follow_group(folded)

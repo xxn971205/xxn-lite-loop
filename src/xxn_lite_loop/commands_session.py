@@ -13,6 +13,7 @@ from .action_recheck import (
     _is_late_before_delivery, _recheck_action, _resolve_action_or_issue_ref,
     _resolve_fq_record,
 )
+from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
 from .engine import (
     _batch_problems_for_unit, check_d1_completion_conditions,
     compute_branch_lineage, current_stage_obj, default_work_branch, default_workdir,
@@ -338,9 +339,18 @@ def cmd_ruling(
 ) -> int:
     """R5-S1, R5-H1 & B4: Single `loop ruling` submission for 裁决 sessions."""
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
-    if ctx.role != "裁决":
-        raise ValidationError(f"loop ruling 只能由裁决会话执行，当前目录角色为 {ctx.role!r}（I5/R5-S1）")
+    claim_arg = getattr(args, "claim", None)
+    sess_ctx, eff_claim_id = resolve_unit_caller_context(cwd, claim_arg=claim_arg, action_label="loop ruling")
+    using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
+        sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
+    )
+    legacy_ctx = sess_ctx.workdir_ctx if sess_ctx.kind in {"legacy_role", "legacy_unit"} else None
+    if not using_claim_ctx and legacy_ctx is None:
+        legacy_ctx = _require_workdir_ctx(cwd)
+    if legacy_ctx is not None and legacy_ctx.role != "裁决":
+        raise ValidationError(f"loop ruling 只能由裁决会话执行，当前目录角色为 {legacy_ctx.role!r}（I5/R5-S1）")
+    if sess_ctx.kind == "claimed_worktree" and sess_ctx.role != "裁决":
+        raise ValidationError(f"loop ruling 只能由裁决会话执行，当前认领角色为 {sess_ctx.role!r}（I5/R5-S1）")
 
     try:
         lock_issue_ref, _ = parse_fq_key(args.brief)
@@ -360,21 +370,21 @@ def cmd_ruling(
         if brief_rec["kind"] != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
 
-        if ctx.issue_ref:
-            issue_mismatch = (
-                ctx.issue_ref.lower() != issue_ref.lower()
-                if ctx.is_windows
-                else ctx.issue_ref != issue_ref
-            )
-            if issue_mismatch:
-                raise ValidationError(
-                    f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
+        if legacy_ctx is not None:
+            if legacy_ctx.issue_ref:
+                issue_mismatch = (
+                    legacy_ctx.issue_ref.lower() != issue_ref.lower()
+                    if legacy_ctx.is_windows
+                    else legacy_ctx.issue_ref != issue_ref
                 )
-
-        if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
-            raise ValidationError(
-                f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
-            )
+                if issue_mismatch:
+                    raise ValidationError(
+                        f"单元会话工作目录所属需求为 {legacy_ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
+                    )
+            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
+                raise ValidationError(
+                    f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）"
+                )
 
         raw = Path(args.file).read_text(encoding="utf-8")
         meta, body = parse_markdown_frontmatter(raw)
@@ -404,6 +414,36 @@ def cmd_ruling(
         )
         require_issue_has_intake(issue_ref, pre_folded, action_label="提交裁决")
         pre_att = (pre_folded.unit_attempts.get(unit_id) or {}).get(attempt)
+        if using_claim_ctx:
+            assert eff_claim_id is not None and attempt is not None
+            claim_rec = verify_active_claim_for_attempt(
+                pre_folded,
+                issue_ref=issue_ref,
+                unit_id=unit_id,
+                attempt=int(attempt),
+                claim_id=eff_claim_id,
+                ctx=sess_ctx,
+                write_log=wl_store,
+                forge=forge,
+            )
+            if claim_rec["by"] != "裁决":
+                raise ValidationError(f"loop ruling 只能由裁决会话执行，当前认领角色为 {claim_rec['by']!r}（I5/R5-S1）")
+        elif eff_claim_id is not None:
+            assert attempt is not None
+            verify_active_claim_for_attempt(
+                pre_folded,
+                issue_ref=issue_ref,
+                unit_id=unit_id,
+                attempt=int(attempt),
+                claim_id=eff_claim_id,
+                ctx=sess_ctx,
+                write_log=wl_store,
+                forge=forge,
+            )
+        elif pre_att is not None and getattr(pre_att, "had_any_claim", False):
+            raise ValidationError(
+                f"简报 {brief_rec['key']} 已有认领记录，必须通过当前有效认领（--claim 或已标记 worktree）提交裁决（I5）"
+            )
         if _is_late_before_delivery(forge, config, pre_folded, unit_id, attempt, pre_att, host_store=hstore):
             meta["late"] = True
 
@@ -415,6 +455,7 @@ def cmd_ruling(
             meta,
             body,
             cwd=cwd,
+            claim_id=eff_claim_id,
             verified_brief_rec=brief_rec,
             write_log=wl_store,
         )

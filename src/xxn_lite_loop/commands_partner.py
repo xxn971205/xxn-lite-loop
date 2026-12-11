@@ -14,6 +14,8 @@ from .action_recheck import (
     _resolve_action_or_issue_ref,
     _resolve_fq_record,
 )
+from .claim_auth import normalize_claim_arg, resolve_unit_caller_context
+from .claim_store import parse_local_claim_key
 from .commands_query import _issue_eligible_for_sync, cmd_next, cmd_status, cmd_sync
 from .design_convert import expected_repos_for_issue, prepare_design_submission, write_companion_file
 from .design_validate import build_design_cli_summary
@@ -94,15 +96,40 @@ def cmd_record(
     host_store: Any | None = None,
 ) -> int:
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
+    claim_arg = getattr(args, "claim", None)
+    sess_ctx, eff_claim_id = resolve_unit_caller_context(
+        cwd, claim_arg=claim_arg, action_label=f"loop record {args.kind}"
+    )
+    using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
+        sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
+    )
+    legacy_ctx = sess_ctx.workdir_ctx if sess_ctx.kind in {"legacy_role", "legacy_unit"} else None
+    if not using_claim_ctx and legacy_ctx is None:
+        legacy_ctx = _require_workdir_ctx(cwd)
 
-    # R5-S1: Work sessions & ruling sessions are FORBIDDEN from calling `loop record` directly!
-    if ctx.role in {"阶段", "修复", "复盘", "裁决"}:
-        raise ValidationError(
-            f"{ctx.role}会话禁止直接调用 loop record {args.kind}，工作会话全周期只允许调用一次 loop receipt / loop ruling（R5-S1/I5）"
+    if using_claim_ctx:
+        assert eff_claim_id is not None
+        ck = parse_local_claim_key(eff_claim_id)
+        inferred_role = sess_ctx.role if sess_ctx.role else (
+            "跟进" if (ck is not None and ck[0] == "跟进") else "阶段"
         )
-    if ctx.role == "跟进" and args.kind != "follow":
-        raise ValidationError(f"跟进会话只允许调用 loop record follow，禁止写入 kind={args.kind!r}（R5-S1/I5）")
+        if inferred_role != "跟进" or args.kind != "follow":
+            if inferred_role in {"阶段", "修复", "复盘", "裁决"}:
+                raise ValidationError(
+                    f"{inferred_role}会话禁止直接调用 loop record {args.kind}，工作会话全周期只允许调用一次 loop receipt / loop ruling（R5-S1/I5）"
+                )
+            raise ValidationError(f"跟进会话只允许调用 loop record follow，禁止写入 kind={args.kind!r}（R5-S1/I5）")
+        caller_role = "跟进"
+    else:
+        assert legacy_ctx is not None
+        caller_role = legacy_ctx.role
+        # R5-S1: Work sessions & ruling sessions are FORBIDDEN from calling `loop record` directly!
+        if caller_role in {"阶段", "修复", "复盘", "裁决"}:
+            raise ValidationError(
+                f"{caller_role}会话禁止直接调用 loop record {args.kind}，工作会话全周期只允许调用一次 loop receipt / loop ruling（R5-S1/I5）"
+            )
+        if caller_role == "跟进" and args.kind != "follow":
+            raise ValidationError(f"跟进会话只允许调用 loop record follow，禁止写入 kind={args.kind!r}（R5-S1/I5）")
 
     raw = Path(args.file).read_text(encoding="utf-8") if args.file else ""
     meta, body = parse_markdown_frontmatter(raw) if raw else ({}, "")
@@ -111,7 +138,14 @@ def cmd_record(
     if "by" in meta:
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
 
-    lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
+    issue_hint = args.issue
+    if not issue_hint and not args.action:
+        if claim_arg:
+            scoped_iss, _ = normalize_claim_arg(claim_arg)
+            issue_hint = scoped_iss
+        if not issue_hint and sess_ctx.issue_ref:
+            issue_hint = sess_ctx.issue_ref
+    lock_issue_ref = _resolve_action_or_issue_ref(args.action, issue_hint)
     wl_store = _resolve_write_log(write_log, forge=forge)
 
     with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
@@ -203,13 +237,13 @@ def cmd_record(
             meta["refs"] = [r for r in args.refs.split(",") if r]
 
         # R5-R9: Partner logging user-acceptance problems directly via `loop record problem`
-        if ctx.role == "搭档" and args.kind == "problem":
+        if caller_role == "搭档" and args.kind == "problem":
             meta.setdefault("triage", "修")
             meta.setdefault("state", "待修")
             meta.setdefault("stage", "")
 
         # Align `loop record intake` defaults with `loop new` so recovery with the original intake file succeeds
-        if ctx.role == "搭档" and args.kind == "intake":
+        if caller_role == "搭档" and args.kind == "intake":
             meta.setdefault("key", "intake")
             meta.setdefault("owner", config["owner"])
             meta.setdefault("source", "用户")
@@ -222,7 +256,7 @@ def cmd_record(
             if not body:
                 body = f"新建需求 {issue_ref}"
 
-        if ctx.role == "搭档" and args.kind == "plan":
+        if caller_role == "搭档" and args.kind == "plan":
             from .config_layers import maybe_apply_plan_preferences
             meta, _ = maybe_apply_plan_preferences(
                 meta, config=config, issue_ref=issue_ref, repo_dir=getattr(args, "repo_dir", None),
@@ -250,7 +284,7 @@ def cmd_record(
         # R5-R9 & P-5: Partner attaching `problems: [...]` on reject confirm -> check parent confirm
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!
         bundled_problems: list[tuple[dict[str, Any], str]] = []
-        if ctx.role == "搭档" and args.kind == "confirm" and "problems" in meta:
+        if caller_role == "搭档" and args.kind == "confirm" and "problems" in meta:
             raw_probs = meta.pop("problems")
             owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
             require_issue_has_intake(issue_ref, owner_folded, action_label="记确认")
@@ -377,6 +411,7 @@ def cmd_record(
                 body,
                 cwd=cwd,
                 allow_auto_pref=allow_auto_pref,
+                claim_id=eff_claim_id,
                 write_log=wl_store,
             )
         print(f"{res['url']}\t{res['status']}")

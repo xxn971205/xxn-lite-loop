@@ -6,6 +6,7 @@ from collections.abc import Collection
 from typing import Any
 
 from ..schema import (
+    CLAIM_KEY_RE,
     CorruptedRecord,
     DESIGN_RECONFIRM_ASK_KEY_RE,
     DESIGN_RECONFIRM_AUTO_KEY_RE,
@@ -166,11 +167,108 @@ def has_stop_trigger_before_delivery(
     return running_session_stop_reason(folded, unit_id, att) is not None
 
 
+def _parse_local_claim_key(raw_key: Any, issue_ref: str) -> tuple[str, int, int] | None:
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        return None
+    text = raw_key.strip()
+    prefix = f"{issue_ref}:"
+    local = text[len(prefix) :] if text.startswith(prefix) else text
+    m = CLAIM_KEY_RE.fullmatch(local)
+    if not m:
+        return None
+    return m.group(1), int(m.group(2)), int(m.group(3))
+
+
+def _claim_target_repo_from_context(
+    issue: dict[str, Any],
+    ref: str,
+    brief: dict[str, Any],
+    unit_id: str,
+    plan_at_brief: dict[str, Any] | None,
+    latest_plan: dict[str, Any] | None,
+) -> str:
+    """Resolve expected target repo matching `resolve_unit_target_repo` and `indep_checker._claim_target_repo`."""
+    default = str(issue.get("repo") or ref.rsplit("#", 1)[0])
+    b_repo = brief.get("repo")
+    if isinstance(b_repo, str) and b_repo.strip():
+        return b_repo.strip()
+    workdir = brief.get("workdir")
+    if isinstance(workdir, dict) and len(workdir) == 1:
+        only_repo = next(iter(workdir))
+        if isinstance(only_repo, str) and only_repo.strip():
+            return only_repo.strip()
+    for plan in (plan_at_brief, latest_plan):
+        if not isinstance(plan, dict):
+            continue
+        for stage in plan.get("stages") or ():
+            if isinstance(stage, dict) and str(stage.get("id") or "") == unit_id:
+                s_repo = stage.get("repo")
+                return s_repo.strip() if isinstance(s_repo, str) and s_repo.strip() else default
+    return default
+
+
+def _claim_participating_repos_from_context(
+    issue: dict[str, Any],
+    ref: str,
+    brief: dict[str, Any],
+    plan_at_brief: dict[str, Any] | None,
+    intake: dict[str, Any] | None,
+) -> set[str]:
+    repos: set[str] = {str(issue.get("repo") or ref.rsplit("#", 1)[0])}
+    eff_plan = plan_at_brief if isinstance(plan_at_brief, dict) else {}
+    for container in (
+        brief.get("repos"),
+        brief.get("workdir"),
+        eff_plan.get("repos"),
+        intake.get("repos") if isinstance(intake, dict) else None,
+        issue.get("repos"),
+    ):
+        if isinstance(container, (list, dict)):
+            repos.update(name.strip() for name in container if isinstance(name, str) and name.strip())
+    for stage in eff_plan.get("stages") or ():
+        if isinstance(stage, dict) and isinstance(stage.get("repo"), str) and stage["repo"].strip():
+            repos.add(stage["repo"].strip())
+    return repos
+
+
+def _normalize_ref_simple(value: str) -> str:
+    text = value.strip().lower()
+    if "#" in text:
+        repo, _, num = text.rpartition("#")
+        if repo and num.isdecimal():
+            return f"{repo}#{int(num)}"
+    return text
+
+
+def _logged_claim_seqs_for_issue(
+    issue_ref: str,
+    write_log_entries: Collection[dict[str, Any]] | None,
+) -> list[tuple[int, str, int, int]]:
+    if not write_log_entries:
+        return []
+    norm_ref = _normalize_ref_simple(issue_ref)
+    out: list[tuple[int, str, int, int]] = []
+    for entry in write_log_entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_iss = entry.get("issue")
+        if not isinstance(raw_iss, str) or _normalize_ref_simple(raw_iss) != norm_ref:
+            continue
+        cid = entry.get("comment_id")
+        if type(cid) is not int:
+            continue
+        parsed_k = _parse_local_claim_key(entry.get("key"), issue_ref)
+        if parsed_k is not None:
+            out.append((cid, parsed_k[0], parsed_k[1], parsed_k[2]))
+    return out
+
+
 def fold_issue(
     issue: dict[str, Any],
     owner: str,
     *,
     exclude_comment_ids: Collection[int] | None = None,
+    write_log_entries: Collection[dict[str, Any]] | None = None,
 ) -> FoldedIssue:
     """Fold an issue's comments into structured state per 5.1 & 5.2 (R5)."""
     ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
@@ -201,16 +299,38 @@ def fold_issue(
     stopped_briefs_seen: set[str] = set()
     delivered_briefs_seen: set[str] = set()
     voided_corrupted: list[tuple[int, int, CorruptedRecord]] = []
+    claim_high_water: dict[tuple[str, int], int] = {}
+    latest_root_claim_all: dict[tuple[str, int], tuple[int, int, str, dict[str, Any]]] = {}
+    accepted_claim_cids: set[int] = set()
+    attempts_with_any_claim: set[tuple[str, int]] = set()
+    logged_claim_seqs = _logged_claim_seqs_for_issue(ref, write_log_entries)
+    prior_void_pairs: list[tuple[int, int]] = []
+
     for comment in issue.get("comments", []):
         if exclude_ids and comment.get("id") in exclude_ids:
             continue
         if comment.get("author") != owner:
             continue
         c_id = comment.get("id")
+        c_id_int = c_id if isinstance(c_id, int) and not isinstance(c_id, bool) else -1
+        parsed_raw = parse_comment_record(comment)
+        if isinstance(parsed_raw, dict) and parsed_raw.get("kind") == "claim":
+            ck = _parse_local_claim_key(parsed_raw.get("key"), ref)
+            if ck is not None:
+                c_u, c_a, c_seq = ck
+                attempts_with_any_claim.add((c_u, c_a))
+                prev_hw = claim_high_water.get((c_u, c_a), 0)
+                if c_seq > prev_hw:
+                    claim_high_water[(c_u, c_a)] = c_seq
+                if parsed_raw.get("parent_claim") is None:
+                    prev_root = latest_root_claim_all.get((c_u, c_a))
+                    if prev_root is None or c_seq >= prev_root[0]:
+                        latest_root_claim_all[(c_u, c_a)] = (c_seq, c_id_int, str(parsed_raw["key"]), parsed_raw)
+
         if c_id in folded.voided_comment_ids:
             # Track corrupted records voided later so historical pre_state replay before void_cid sees A1
             if isinstance(c_id, int) and c_id in voided_at_cid:
-                v_parsed = parse_comment_record(comment)
+                v_parsed = parsed_raw
                 if isinstance(v_parsed, CorruptedRecord):
                     voided_corrupted.append((c_id, voided_at_cid[c_id], v_parsed))
                 elif isinstance(v_parsed, dict) and v_parsed.get("kind") != "ledger":
@@ -241,8 +361,13 @@ def fold_issue(
                                     ),
                                 )
                             )
+            if isinstance(parsed_raw, dict) and parsed_raw.get("kind") == "void" and parsed_raw.get("by") == "搭档":
+                v_tgt = parsed_raw.get("comment")
+                if isinstance(v_tgt, int) and not isinstance(v_tgt, bool) and c_id_int > 0:
+                    prior_void_pairs.append((c_id_int, v_tgt))
             continue
-        parsed = parse_comment_record(comment)
+
+        parsed = parsed_raw
         if parsed is None:
             continue
         if isinstance(parsed, CorruptedRecord):
@@ -250,6 +375,127 @@ def fold_issue(
             continue
         if parsed["kind"] == "ledger":
             folded.ledger_comment_id = comment["id"]
+            continue
+
+        if parsed["kind"] == "void" and parsed.get("by") == "搭档":
+            v_tgt = parsed.get("comment")
+            if isinstance(v_tgt, int) and not isinstance(v_tgt, bool) and c_id_int > 0:
+                prior_void_pairs.append((c_id_int, v_tgt))
+
+        if parsed["kind"] == "claim":
+            corrupt_rec = _prevalidate_pass2_record(
+                parsed, comment, folded, stopped_briefs_seen, delivered_briefs_seen
+            )
+            if corrupt_rec is not None:
+                folded.corrupted.append(corrupt_rec)
+                continue
+            ck = _parse_local_claim_key(parsed.get("key"), ref)
+            assert ck is not None
+            c_u, c_a, c_seq = ck
+            bkey = f"brief:{c_u}#{c_a}"
+            brief_rec = folded.by_key.get(bkey)
+            prior_claim_err: str | None = None
+            if brief_rec is None or brief_rec.get("kind") != "brief":
+                prior_claim_err = f"认领 {parsed['key']} 找不到对应有效简报 {bkey}"
+            else:
+                # High-water check against all earlier platform claims (incl. voided) & earlier logged claims
+                prior_hw = 0
+                for prev_c in issue.get("comments", []):
+                    prev_cid = prev_c.get("id")
+                    if prev_c is comment or (isinstance(prev_cid, int) and c_id_int > 0 and prev_cid >= c_id_int):
+                        break
+                    if exclude_ids and prev_cid in exclude_ids:
+                        continue
+                    if prev_c.get("author") != owner:
+                        continue
+                    prev_p = parse_comment_record(prev_c)
+                    if isinstance(prev_p, dict) and prev_p.get("kind") == "claim":
+                        prev_ck = _parse_local_claim_key(prev_p.get("key"), ref)
+                        if prev_ck is not None and prev_ck[:2] == (c_u, c_a):
+                            prior_hw = max(prior_hw, prev_ck[2])
+                logged_prior_hw = max(
+                    (
+                        l_seq
+                        for l_cid, l_u, l_a, l_seq in logged_claim_seqs
+                        if (l_u, l_a) == (c_u, c_a) and (c_id_int <= 0 or l_cid < c_id_int)
+                    ),
+                    default=0,
+                )
+                if c_seq <= max(prior_hw, logged_prior_hw):
+                    prior_claim_err = (
+                        f"认领 {parsed['key']} 的 seq={c_seq} 未严格高于历史高水位 {max(prior_hw, logged_prior_hw)}"
+                    )
+                else:
+                    parent_claim = parsed.get("parent_claim")
+                    if parent_claim is not None:
+                        prior_voided_now, _ = evaluate_void_chain(prior_void_pairs)
+                        # Find latest root claim strictly before this comment
+                        prior_root_seq = 0
+                        prior_root_cid = -1
+                        prior_root_rec: dict[str, Any] | None = None
+                        for prev_c in issue.get("comments", []):
+                            prev_cid = prev_c.get("id")
+                            if prev_c is comment or (isinstance(prev_cid, int) and c_id_int > 0 and prev_cid >= c_id_int):
+                                break
+                            if exclude_ids and prev_cid in exclude_ids:
+                                continue
+                            if prev_c.get("author") != owner:
+                                continue
+                            prev_p = parse_comment_record(prev_c)
+                            if (
+                                isinstance(prev_p, dict)
+                                and prev_p.get("kind") == "claim"
+                                and prev_p.get("parent_claim") is None
+                            ):
+                                prev_ck = _parse_local_claim_key(prev_p.get("key"), ref)
+                                if prev_ck is not None and prev_ck[:2] == (c_u, c_a) and prev_ck[2] >= prior_root_seq:
+                                    prior_root_seq = prev_ck[2]
+                                    prior_root_cid = prev_cid if isinstance(prev_cid, int) else -1
+                                    prior_root_rec = prev_p
+                        prefix = f"{ref}:"
+                        local_parent = (
+                            parent_claim[len(prefix) :]
+                            if isinstance(parent_claim, str) and parent_claim.startswith(prefix)
+                            else parent_claim
+                        )
+                        if (
+                            prior_root_rec is None
+                            or prior_root_cid not in accepted_claim_cids
+                            or prior_root_cid in prior_voided_now
+                            or local_parent != prior_root_rec.get("key")
+                        ):
+                            prior_claim_err = f"加入认领 {parsed['key']} 的 parent_claim={parent_claim!r} 不是当前有效根认领"
+                        elif parsed.get("repo") == prior_root_rec.get("repo"):
+                            prior_claim_err = (
+                                f"加入认领 {parsed['key']} 的 repo={parsed.get('repo')!r} 不能与根认领仓重复"
+                            )
+            if prior_claim_err is not None:
+                folded.corrupted.append(
+                    CorruptedRecord(
+                        comment_id=c_id_int,
+                        url=comment.get("url", ""),
+                        error=f"认领校验失败（I5）：{prior_claim_err}",
+                    )
+                )
+                continue
+            key = parsed["key"]
+            if key in folded.by_key:
+                folded.corrupted.append(
+                    CorruptedRecord(
+                        comment_id=c_id_int,
+                        url=comment.get("url", ""),
+                        error=f"重复的认领记录键 {key!r}",
+                    )
+                )
+                continue
+            accepted_claim_cids.add(c_id_int)
+            idx = len(folded.records)
+            folded.by_key[key] = parsed
+            folded.record_index[key] = idx
+            folded.comment_url_by_key[key] = comment.get("url", "")
+            folded.comment_id_by_key[key] = c_id_int
+            folded.comment_body_by_key[key] = _extract_comment_human_body(comment.get("body", ""))
+            folded.records.append(parsed)
             continue
 
         corrupt_rec = _prevalidate_pass2_record(
@@ -277,6 +523,7 @@ def fold_issue(
         folded.records.append(parsed)
 
     clean_records = _filter_orphan_unit_records(folded)
+    latest_root_keys = {ua_key: info[2] for ua_key, info in latest_root_claim_all.items()}
 
     return _fold_clean_records(
         issue=issue,
@@ -289,6 +536,9 @@ def fold_issue(
         ledger_comment_id=folded.ledger_comment_id,
         corrupted=folded.corrupted,
         voided_corrupted=voided_corrupted,
+        claim_high_water=claim_high_water,
+        claim_latest_root_key=latest_root_keys,
+        attempts_with_any_claim=attempts_with_any_claim,
     )
 
 
@@ -306,6 +556,9 @@ def _fold_clean_records(
     voided_corrupted: list[tuple[int, int, CorruptedRecord]] | None = None,
     precomputed_late: frozenset[tuple[str, int]] | None = None,
     as_of_max_cid: int | None = None,
+    claim_high_water: dict[tuple[str, int], int] | None = None,
+    claim_latest_root_key: dict[tuple[str, int], str] | None = None,
+    attempts_with_any_claim: set[tuple[str, int]] | None = None,
 ) -> FoldedIssue:
     """Fold validated owner records chronologically, computing `late_delivery` against exact `pre_state`."""
     ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
@@ -347,6 +600,9 @@ def _fold_clean_records(
     folded.comment_url_by_key = {r["key"]: comment_url_by_key.get(r["key"], "") for r in records}
     folded.comment_id_by_key = {r["key"]: comment_id_by_key.get(r["key"], -1) for r in records}
     folded.comment_body_by_key = {r["key"]: comment_body_by_key.get(r["key"], "") for r in records}
+    folded.claim_high_water = dict(claim_high_water or {})
+    folded.claim_latest_root_key = dict(claim_latest_root_key or {})
+    folded.attempts_with_any_claim = set(attempts_with_any_claim or ())
 
     # Pre-scan asks and confirms so plan effectiveness can be determined accurately
     all_asks: dict[str, dict[str, Any]] = {}
@@ -458,6 +714,17 @@ def _fold_clean_records(
         pre_ua = (pre_state.unit_attempts.get(u_id) or {}).get(att_n)
         return has_stop_trigger_before_delivery(pre_state, u_id, pre_ua)
 
+    def _effective_plan_up_to(at_idx: int) -> dict[str, Any] | None:
+        """Return the latest *effective* plan with `eff_idx <= at_idx` (never falling back to future `folded.plan`
+        and never including `ineffective_plans`)."""
+        chosen: dict[str, Any] | None = None
+        for eff_idx, pl in folded.plans:
+            if eff_idx <= at_idx:
+                chosen = pl
+        return chosen
+
+    invalid_claim_keys: set[str] = set()
+
     # Pass 3: Fold chronologically
     for idx, rec in enumerate(folded.records):
         kind = rec["kind"]
@@ -551,6 +818,59 @@ def _fold_clean_records(
                     ua.brief_design_hash = _design_hash_of(folded.design)
                     ua.brief_te_hash = _te_hash_of(folded.design)
                 _register_ruling_unit(u_id)
+        elif kind == "claim":
+            ck = _parse_local_claim_key(key, ref)
+            u_id = stage or (ck[0] if ck else "")
+            att_n = attempt if attempt is not None else (ck[1] if ck else 1)
+            if u_id:
+                bkey = f"brief:{u_id}#{att_n}"
+                brief_idx = folded.record_index.get(bkey, -1)
+                brief_rec = folded.by_key.get(bkey)
+                claim_repo_err: str | None = None
+                if brief_rec is not None and brief_rec.get("kind") == "brief":
+                    plan_at_brief = _effective_plan_up_to(brief_idx) if brief_idx >= 0 else None
+                    plan_at_claim = _effective_plan_up_to(idx)
+                    parent_claim = rec.get("parent_claim")
+                    if parent_claim is None:
+                        expected_repo = _claim_target_repo_from_context(
+                            eff_issue, ref, brief_rec, u_id, plan_at_brief, plan_at_claim
+                        )
+                        if rec.get("repo") != expected_repo:
+                            claim_repo_err = (
+                                f"根认领 {key} 的 repo={rec.get('repo')!r} 与目标仓 {expected_repo!r} 不符"
+                            )
+                    else:
+                        prefix = f"{ref}:"
+                        local_parent = (
+                            parent_claim[len(prefix) :]
+                            if isinstance(parent_claim, str) and parent_claim.startswith(prefix)
+                            else parent_claim
+                        )
+                        if not isinstance(local_parent, str) or local_parent in invalid_claim_keys:
+                            claim_repo_err = f"加入认领 {key} 的 parent_claim={parent_claim!r} 不是当前有效根认领"
+                        else:
+                            part_repos = _claim_participating_repos_from_context(
+                                eff_issue, ref, brief_rec, plan_at_brief or plan_at_claim, folded.intake
+                            )
+                            if rec.get("repo") not in part_repos:
+                                claim_repo_err = (
+                                    f"加入认领 {key} 的 repo={rec.get('repo')!r} 不在参与仓集合 {sorted(part_repos)} 中"
+                                )
+                if claim_repo_err is not None:
+                    invalid_claim_keys.add(key)
+                    folded.corrupted.append(
+                        CorruptedRecord(
+                            comment_id=cid,
+                            url=folded.comment_url_by_key.get(key, ""),
+                            error=f"认领校验失败（I5）：{claim_repo_err}",
+                        )
+                    )
+                    continue
+                ua = _ensure_attempt(u_id, att_n, idx)
+                ua.claims.append(rec)
+                ua.had_any_claim = True
+                if ck is not None and ck[2] > ua.claim_high_water_seq:
+                    ua.claim_high_water_seq = ck[2]
         elif kind == "receipt":
             m_r = RECEIPT_KEY_RE.match(key)
             u_id = stage or (m_r.group(1) if m_r else "")
@@ -711,6 +1031,27 @@ def _fold_clean_records(
                                     if node_name in {"需求设计", "测试期望"}:
                                         _lock_confirmed_design(node_name, folded.design, idx)
 
+    if invalid_claim_keys:
+        clean_after_claims = [r for r in records if r["key"] not in invalid_claim_keys]
+        if len(clean_after_claims) < len(records):
+            return _fold_clean_records(
+                issue=issue,
+                owner=owner,
+                records=clean_after_claims,
+                comment_url_by_key=comment_url_by_key,
+                comment_id_by_key=comment_id_by_key,
+                comment_body_by_key=comment_body_by_key,
+                voided_comment_ids=voided_comment_ids,
+                ledger_comment_id=ledger_comment_id,
+                corrupted=list(folded.corrupted),
+                voided_corrupted=voided_corrupted,
+                precomputed_late=precomputed_late,
+                as_of_max_cid=as_of_max_cid,
+                claim_high_water=claim_high_water,
+                claim_latest_root_key=claim_latest_root_key,
+                attempts_with_any_claim=attempts_with_any_claim,
+            )
+
     # R5-H4: Ignore any bundled design/reviews/problems from late_delivery attempts
     if late_delivery_attempts:
         for u_id, att_n in late_delivery_attempts:
@@ -733,6 +1074,36 @@ def _fold_clean_records(
     if as_of_max_cid is None:
         _validate_pass4a_rulings(folded)
     _replay_pass4b_problems(folded, problem_events)
+
+    # Compute active claims per UnitAttempt (D1.1: highest-seq root claim is sole authority; voiding it never revives older roots)
+    for (u_id, att_n), hw_seq in folded.claim_high_water.items():
+        ua_obj = (folded.unit_attempts.get(u_id) or {}).get(att_n)
+        if ua_obj is not None:
+            ua_obj.claim_high_water_seq = max(ua_obj.claim_high_water_seq, hw_seq)
+    for u_id, att_n in folded.attempts_with_any_claim:
+        ua_obj = (folded.unit_attempts.get(u_id) or {}).get(att_n)
+        if ua_obj is not None:
+            ua_obj.had_any_claim = True
+    for u_id, by_att in folded.unit_attempts.items():
+        for att_n, ua_obj in by_att.items():
+            latest_root_key = folded.claim_latest_root_key.get((u_id, att_n))
+            if latest_root_key is None:
+                roots = [r for r in ua_obj.claims if r.get("parent_claim") is None]
+                if roots:
+                    latest_root_rec = max(roots, key=lambda r: int(r.get("seq", 0)))
+                    latest_root_key = str(latest_root_rec["key"])
+            if latest_root_key is not None and latest_root_key in folded.by_key:
+                root_rec = folded.by_key[latest_root_key]
+                if root_rec.get("kind") == "claim" and root_rec.get("parent_claim") is None:
+                    ua_obj.active_root_claim = root_rec
+                    ua_obj.active_claims = {latest_root_key: root_rec}
+                    prefix = f"{ref}:"
+                    for c_rec in ua_obj.claims:
+                        p_val = c_rec.get("parent_claim")
+                        if isinstance(p_val, str):
+                            p_local = p_val[len(prefix) :] if p_val.startswith(prefix) else p_val
+                            if p_local == latest_root_key:
+                                ua_obj.active_claims[str(c_rec["key"])] = c_rec
 
     folded.merge_evidence_errors = collect_merge_evidence_errors(folded)
     return folded

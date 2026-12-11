@@ -11,6 +11,7 @@ import shlex
 from typing import Any, NoReturn
 
 from .body_hash import issue_body_matches_hash, issue_body_matches_sha256
+from .claim_auth import UnitWriteAuth, resolve_unit_caller_context, verify_active_claim_for_attempt
 from .design_convert import write_companion_file
 from .engine import fold_issue
 from .forge import (
@@ -70,6 +71,8 @@ def _format_receipt_retry_cmd(args: Any) -> str:
         parts.extend(["--companion-out", shlex.quote(str(args.companion_out))])
     if getattr(args, "refs", None):
         parts.extend(["--refs", shlex.quote(str(args.refs))])
+    if getattr(args, "claim", None):
+        parts.extend(["--claim", shlex.quote(str(args.claim))])
     return " ".join(parts)
 
 
@@ -211,9 +214,18 @@ def cmd_receipt(
     """`loop receipt` with write-log-derived in-flight resume, single immediate read-back,
     strict design -> body -> receipt write order, and 3-stage commit exit codes (0/1/3/4)."""
     cwd = os.getcwd()
-    ctx = _require_workdir_ctx(cwd)
-    if ctx.role not in {"阶段", "修复", "复盘"}:
-        raise ValidationError(f"loop receipt 只能由阶段/修复/复盘会话执行，当前目录角色为 {ctx.role!r}（I5/R5-S1）")
+    claim_arg = getattr(args, "claim", None)
+    sess_ctx, eff_claim_id = resolve_unit_caller_context(cwd, claim_arg=claim_arg, action_label="loop receipt")
+    using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
+        sess_ctx.kind == "unclaimed_outside" and eff_claim_id is not None
+    )
+    legacy_ctx = sess_ctx.workdir_ctx if sess_ctx.kind in {"legacy_role", "legacy_unit"} else None
+    if not using_claim_ctx and legacy_ctx is None:
+        legacy_ctx = _require_workdir_ctx(cwd)
+    if legacy_ctx is not None and legacy_ctx.role not in {"阶段", "修复", "复盘"}:
+        raise ValidationError(f"loop receipt 只能由阶段/修复/复盘会话执行，当前目录角色为 {legacy_ctx.role!r}（I5/R5-S1）")
+    if sess_ctx.kind == "claimed_worktree" and sess_ctx.role not in {"阶段", "修复", "复盘"}:
+        raise ValidationError(f"loop receipt 只能由阶段/修复/复盘会话执行，当前认领角色为 {sess_ctx.role!r}（I5/R5-S1）")
     try:
         lock_issue_ref, _ = parse_fq_key(args.brief)
     except ValueError as exc:
@@ -237,12 +249,17 @@ def cmd_receipt(
         )
         if brief_rec["kind"] != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
-        if ctx.issue_ref and (
-            ctx.issue_ref.lower() != issue_ref.lower() if ctx.is_windows else ctx.issue_ref != issue_ref
-        ):
-            raise ValidationError(f"单元会话工作目录所属需求为 {ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）")
-        if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
-            raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
+        if legacy_ctx is not None:
+            if legacy_ctx.issue_ref and (
+                legacy_ctx.issue_ref.lower() != issue_ref.lower()
+                if legacy_ctx.is_windows
+                else legacy_ctx.issue_ref != issue_ref
+            ):
+                raise ValidationError(
+                    f"单元会话工作目录所属需求为 {legacy_ctx.issue_ref!r}，不能写入目标需求 {issue_ref!r}（I5 R4-N12）"
+                )
+            if not is_cwd_within_brief_workdir(cwd, brief_rec.get("workdir")):
+                raise ValidationError(f"当前工作目录 {cwd!r} 不在简报 {args.brief} 的 workdir {brief_rec.get('workdir')!r} 内（I5）")
 
         owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
@@ -269,11 +286,70 @@ def cmd_receipt(
         unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
         fq_brief, receipt_key = f"{issue_ref}:{bkey}", f"receipt:{unit_id}#{attempt}"
 
-        full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None)
+        full_folded = fold_issue(issue, owner, exclude_comment_ids=(verified_dups | untrusted_voids) or None, write_log_entries=all_entries)
         require_issue_has_intake(issue_ref, full_folded, action_label="提交回执")
+
         existing_partials, existing_receipts = _collect_unit_attempt_comments(
             issue, owner, unit_id, attempt, voided_ids=voided_ids, verified_dups=verified_dups
         )
+        # Allow Case-1 pure write-log backfill & rc=4 stopped-with-landed-comments paths below
+        # to enforce their exact freeze/backfill/rc=4 semantics after claim ownership is verified.
+        allow_recovery_delivered = bool(existing_receipts)
+        allow_recovery_stopped = bool(existing_receipts or existing_partials)
+
+        ctx: Any
+        if using_claim_ctx:
+            assert eff_claim_id is not None and attempt is not None
+            claim_rec = verify_active_claim_for_attempt(
+                full_folded,
+                issue_ref=issue_ref,
+                unit_id=unit_id,
+                attempt=int(attempt),
+                claim_id=eff_claim_id,
+                ctx=sess_ctx,
+                allow_delivered=allow_recovery_delivered,
+                allow_stopped=allow_recovery_stopped,
+                write_log=wl_store,
+                forge=forge,
+            )
+            if claim_rec["by"] not in {"阶段", "修复", "复盘"}:
+                raise ValidationError(
+                    f"loop receipt 只能由阶段/修复/复盘会话执行，当前认领角色为 {claim_rec['by']!r}（I5/R5-S1）"
+                )
+            ctx = UnitWriteAuth(
+                source="claimed_worktree" if sess_ctx.kind == "claimed_worktree" else "light_claim",
+                role=str(claim_rec["by"]),
+                unit_id=unit_id,
+                attempt=int(attempt),
+                issue_ref=issue_ref,
+                repo=str(claim_rec["repo"]),
+                claim_id=eff_claim_id,
+                claim_rec=claim_rec,
+                worktree_root=sess_ctx.worktree.worktree_root if sess_ctx.worktree else None,
+                is_windows=sess_ctx.is_windows,
+            )
+        else:
+            assert legacy_ctx is not None
+            ua_check = (full_folded.unit_attempts.get(unit_id) or {}).get(attempt)
+            if eff_claim_id is not None:
+                assert attempt is not None
+                verify_active_claim_for_attempt(
+                    full_folded,
+                    issue_ref=issue_ref,
+                    unit_id=unit_id,
+                    attempt=int(attempt),
+                    claim_id=eff_claim_id,
+                    ctx=sess_ctx,
+                    allow_delivered=allow_recovery_delivered,
+                    allow_stopped=allow_recovery_stopped,
+                    write_log=wl_store,
+                    forge=forge,
+                )
+            elif ua_check is not None and getattr(ua_check, "had_any_claim", False):
+                raise ValidationError(
+                    f"简报 {bkey} 已有认领记录，必须通过当前有效认领（--claim 或已标记 worktree）提交回执（I5）"
+                )
+            ctx = legacy_ctx
 
         # Verify integrity of ALL non-voided write-log entries for this attempt BEFORE branching,
         # catching deleted, de-structured (plain-text), or tampered logged comments even if
@@ -407,7 +483,12 @@ def cmd_receipt(
                 )
 
             own_cids = {int(c["id"]) for c, _ in [*existing_partials, *existing_receipts]}
-            base_folded = fold_issue(issue, owner, exclude_comment_ids=(own_cids | verified_dups | untrusted_voids) or None)
+            base_folded = fold_issue(
+                issue,
+                owner,
+                exclude_comment_ids=(own_cids | verified_dups | untrusted_voids) or None,
+                write_log_entries=all_entries,
+            )
             was_late = bool(rc_rec.get("late") is True)
             delivery_fields = {"delivery_pr": rc_rec["delivery_pr"]} if "delivery_pr" in rc_rec else None
             planned_bf = _build_planned_bundle(
@@ -425,6 +506,7 @@ def cmd_receipt(
                 validate_live=False,
                 delivery_fields=delivery_fields,
                 observe_delivery=False,
+                claim_id=eff_claim_id,
             )
 
             expected_sub_keys = set(planned_bf.planned_keys[:-1])
@@ -500,7 +582,12 @@ def cmd_receipt(
 
         # Case 2: Fresh submission or verbatim resume from logged in-flight sub-comments.
         own_partial_cids = {int(c["id"]) for c, _ in existing_partials}
-        base_folded = fold_issue(issue, owner, exclude_comment_ids=(own_partial_cids | verified_dups | untrusted_voids) or None)
+        base_folded = fold_issue(
+            issue,
+            owner,
+            exclude_comment_ids=(own_partial_cids | verified_dups | untrusted_voids) or None,
+            write_log_entries=all_entries,
+        )
         att_obj = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
         stop_triggered = (
             att_obj is None
@@ -542,6 +629,7 @@ def cmd_receipt(
             is_late=is_late,
             delivery_fields=None if is_late else saved_delivery_fields,
             observe_delivery=(not is_late and saved_delivery_fields is None),
+            claim_id=eff_claim_id,
         )
 
         plan_hash = _compute_plan_hash(planned)
