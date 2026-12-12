@@ -7,11 +7,14 @@ import os
 import posixpath
 import re
 import shlex
+import subprocess
 import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
-__all__ = ["CheckerViolation", "check_after_next", "check_after_write"]
+__all__ = ["CheckerViolation", "check_after_next", "check_after_write", "check_final_state"]
 
 class CheckerViolation(Exception):
     def __init__(self, code, step, detail):
@@ -22,6 +25,8 @@ _FQ = re.compile(r"^[^\s:#]+#\d+:.+$", re.S)
 _BLOCK = re.compile(r"<!--\s*loop:v1\s*(.*?)-->", re.S)
 _UNIT_ATTEMPT = re.compile(r"^(.*)#(\d+)$")
 _CLAIM_KEY = re.compile(r"claim:(.+)#([1-9][0-9]*):([1-9][0-9]*)")
+_MAINLINE_ASK = re.compile(r"ask:合并主分支:(?:(5#\d+)(?::p(\d+):r([1-9]\d*))?|mainline:p(\d+):r([1-9]\d*))")
+_FULL_SHA = re.compile(r"[0-9a-fA-F]{40}")
 _MAIN = {"阶段", "修复", "裁决", "复盘"}
 _UNIT_ROLES = _MAIN | {"跟进"}
 _UNIT_WRITES = {"receipt", "ruling", "review", "problem", "ask", "design", "follow"}
@@ -332,6 +337,11 @@ class _Issue:
                         issue["prs"][key].update(state="open",merged=False)
                 else:
                     issue["merged_prs"][key]=info
+            evidence = self.issue.get("mainline_evidence")
+            if isinstance(evidence, dict):
+                issue["mainline_evidence"] = {
+                    repo: _historical_mainline_evidence(item, comment_id) for repo, item in evidence.items()
+                }
             self._history_cache[cache_key]=_Issue(
                 self.ref,issue,self.owner,self._history_cache,write_log_entries=self._write_log_entries,
                 allow_unlogged_duplicates=self._allow_unlogged_duplicates,
@@ -508,8 +518,68 @@ def _nodes(unit):
     if unit=="1": return ["承接"]
     if unit=="2": return ["需求设计","测试期望"]
     if re.fullmatch(r"3\.\d+",unit) or unit.startswith("3.修-"): return ["合并进基线"]
-    if unit=="5": return ["合并主分支"]
     return []
+
+
+def _stage_merges(state, until=None):
+    plan = state.effective_plan(until) or {}
+    stages = {str(stage.get("id")): stage for stage in plan.get("stages", []) if isinstance(stage, dict)}
+    default_repo = state.ref.rsplit("#", 1)[0]
+    merges = []
+    for session in state.sessions:
+        unit = session.unit
+        if (not _is_delivery_pr_unit(unit) or (session.role != "修复" and unit not in stages) or
+                session is not _latest_unit_session(state, unit, until)):
+            continue
+        attempt = f"{unit}#{session.attempt}"
+        info = state.issue.get("merged_prs", {}).get(attempt)
+        info = info if isinstance(info, dict) else {}
+        pr = state.issue.get("prs", {}).get(attempt)
+        pr = pr if isinstance(pr, dict) else {}
+        repo = stages.get(unit, {}).get("repo") or session.brief.get("repo") or pr.get("repo") or default_repo
+        cid = info.get("after_comment_id")
+        if _platform_merge(state, session, None, until) and not (
+                until is not None and type(cid) is int and cid > until):
+            merges.append((repo, info))
+        elif session.role != "修复" or not session.stop:
+            merges.append((repo, {}))
+    return merges
+
+
+def _latest_valid_mainline_confirm(state, until):
+    plan = state.effective_plan(until)
+    if not plan:
+        return None
+    stage5 = any(str(stage.get("id")) == "5" for stage in plan.get("stages", []) if isinstance(stage, dict))
+    if not stage5 and plan.get("mainline_merge") is not True:
+        return None
+    cutoff = plan["_id"]
+    for _, info in _stage_merges(state, until):
+        cid = info.get("after_comment_id")
+        if type(cid) is int:
+            cutoff = max(cutoff, cid)
+    attempt = None
+    if stage5:
+        session = _latest_unit_session(state, "5", until)
+        evidence = _completion_evidence(state, session, until) if session else None
+        if not evidence:
+            return None
+        cutoff = max(cutoff, evidence["_id"], state.cutoff("5", until))
+        attempt = f"5#{session.attempt}"
+    for ask in reversed(state.records_of("ask", until)):
+        match = _MAINLINE_ASK.fullmatch(ask["key"])
+        if ask["_id"] <= cutoff or not match or match[1] != attempt:
+            continue
+        version = match[2] or match[4]
+        if version is not None and int(version) != plan.get("version"):
+            continue
+        answer = state.confirm_for(ask["key"], until)
+        if (answer and answer["_id"] > ask["_id"] and answer.get("by") in {"用户", "模拟用户"} and
+                (answer.get("decision") == "同意" or
+                 (not version and answer.get("decision") is None and answer.get("choice") in {"同意", "通过"}))):
+            return ask, answer
+        return None
+    return None
 
 def _confirm_node(state,node,unit,attempt,evidence,until=None):
     plan=state.effective_plan(evidence["_id"])
@@ -527,6 +597,38 @@ def _confirm_node(state,node,unit,attempt,evidence,until=None):
                 if ask and ask.get("topic")==node and _unit_attempt(ask)==(unit,attempt): matching=True
         if matching: return c
     return None
+
+def _valid_mainline_targets(targets):
+    return isinstance(targets, dict) and bool(targets) and all(
+        isinstance(repo, str) and bool(repo.strip()) and isinstance(target, dict) and
+        set(target) == {"base_branch", "head"} and isinstance(target["base_branch"], str) and
+        bool(target["base_branch"].strip()) and _is_sha(target["head"])
+        for repo, target in targets.items()
+    )
+
+
+def _check_mainline_record(state, rec, step):
+    kind = rec["kind"]
+    if kind == "plan" and "mainline_merge" in rec and type(rec["mainline_merge"]) is not bool:
+        _fail("PLAN", step, "plan.mainline_merge 必须为布尔值")
+    if kind not in {"ask", "confirm"}:
+        return
+    if "targets" in rec and not _valid_mainline_targets(rec["targets"]):
+        _fail("I2", step, f"{rec['key']} 的主干目标快照无效")
+    if kind == "ask" and "targets" in rec and (
+            not _MAINLINE_ASK.fullmatch(rec["key"]) or rec.get("options") != []):
+        _fail("I2", step, "主干合并提问快照必须属于有效提问且 options 为空")
+    if kind != "confirm" or "delegate_merge" not in rec:
+        return
+    if type(rec["delegate_merge"]) is not bool:
+        _fail("I2", step, "confirm.delegate_merge 必须为布尔值")
+    if rec["delegate_merge"]:
+        accepted = _latest_valid_mainline_confirm(state, rec.get("_id"))
+        if (not accepted or accepted[1]["_id"] != rec.get("_id") or
+                not _valid_mainline_targets(accepted[0].get("targets")) or
+                accepted[0]["targets"] != rec.get("targets")):
+            _fail("I2", step, "代合确认必须由用户同意最新主干提问并绑定相同目标")
+
 
 def _delivery_entry_confirmed(state,unit):
     cutoff=state.cutoff(unit)
@@ -582,6 +684,8 @@ def _unit_done(state,unit,until=None):
     if not session: return False,"没有有效简报"
     evidence=_completion_evidence(state,session,until)
     if not evidence: return False,"没有有效完成依据"
+    if unit == "5" and not _latest_valid_mainline_confirm(state, until):
+        return False, "缺少最新一轮合并主分支确认"
     confirmations={}
     for node in _nodes(unit):
         limit=until
@@ -788,9 +892,101 @@ def _reconcile_mismatch(state):
     bells=[r for r in state.records_of("bell") if r["key"].startswith("bell:"+_RECONCILE_MISMATCH_PREFIX)]
     return patrol,bells
 
-def _d1(state,until=None):
-    if until is not None and until!=float("inf"):
-        state=state.before(until+1)
+def _historical_mainline_evidence(evidence, close_cid):
+    if not isinstance(evidence, dict):
+        return evidence
+    def earlier(record, field):
+        return isinstance(record, dict) and type(record.get(field)) is int and record[field] < close_cid
+
+    prs = evidence.get("prs")
+    direct = evidence.get("direct_ancestry")
+    return {
+        **evidence,
+        "prs": [pr for pr in prs if earlier(pr, "after_comment_id")] if isinstance(prs, list) else prs,
+        "direct_ancestry": direct if earlier(direct, "observed_after_comment_id") else None,
+    }
+
+
+def _is_sha(value):
+    return isinstance(value, str) and _FULL_SHA.fullmatch(value) is not None
+
+
+def _merge_time(value):
+    if isinstance(value, str):
+        try:
+            at = datetime.fromisoformat(value)
+            return at if at.utcoffset() is not None else None
+        except ValueError:
+            pass
+    return None
+
+
+def _mainline_repo_landed(state, raw, stage_merges):
+    if not isinstance(raw, dict):
+        return False
+    commits = raw.get("required_stage_commits")
+    landed = [item.get("landed_sha") for item in stage_merges]
+    if (not isinstance(commits, list) or not commits or not all(_is_sha(sha) for sha in commits) or
+            any(not _is_sha(sha) for sha in landed) or set(commits) != set(landed)):
+        return False
+    stage_times = [_merge_time(item.get("merged_at")) for item in stage_merges]
+    latest_stage = max(filter(None, stage_times), default=None)
+    reported_latest = _merge_time(raw.get("latest_stage_merged_at"))
+    if latest_stage is not None and latest_stage != reported_latest:
+        return False
+    latest_with_tip = max((item for item in stage_merges if _is_sha(item.get("baseline_tip_sha"))),
+                          key=lambda item: item.get("after_comment_id") or 0, default=None)
+    expected_tip = raw.get("expected_baseline_tip")
+    if latest_with_tip and expected_tip != latest_with_tip["baseline_tip_sha"]:
+        return False
+    default = raw.get("default_branch")
+    baseline = raw.get("baseline_branch")
+    deleted, tip = raw.get("baseline_deleted"), raw.get("baseline_tip")
+    prs = raw.get("prs")
+    valid_tip = tip is None if deleted is True else _is_sha(tip)
+    if (not isinstance(default, str) or not default or default == baseline or baseline != _expected_baseline_branch(state)
+            or type(deleted) is not bool or not valid_tip
+            or expected_tip is not None and not _is_sha(expected_tip) or not isinstance(prs, list)):
+        return False
+    for pr in prs:
+        if (not isinstance(pr, dict) or pr.get("pr") is None or pr.get("state") != "merged" or
+                pr.get("head_branch") != baseline or pr.get("base_branch") != default or
+                not all(pr.get(field) is True for field in
+                        ("merged", "same_repo", "covers_required_commits", "landed_on_default", "compare_valid")) or
+                not _is_sha(pr.get("head")) or not _is_sha(pr.get("landed_sha"))):
+            continue
+        head = pr["head"]
+        if not deleted:
+            if head == tip or (pr.get("covers_baseline") is True and raw.get("baseline_covers_required") is True):
+                return True
+        elif expected_tip is not None:
+            if head == expected_tip:
+                return True
+        elif reported_latest is not None and (merged_at := _merge_time(pr.get("merged_at"))) and merged_at >= reported_latest:
+            return True
+    direct = raw.get("direct_ancestry")
+    return (not deleted and _is_sha(raw.get("anchor_sha")) and tip != raw["anchor_sha"] and
+            raw.get("baseline_covers_required") is True and isinstance(direct, dict) and
+            direct.get("baseline_tip") == tip and all(direct.get(field) is True for field in
+                ("on_default", "non_empty_vs_anchor", "covers_required_commits", "compare_valid")))
+
+
+def _mainline_landed(state):
+    evidence = state.issue.get("mainline_evidence")
+    participants = {}
+    for repo, info in _stage_merges(state):
+        participants.setdefault(repo, []).append(info)
+    plan = state.effective_plan() or {}
+    for stage in plan.get("stages", []):
+        if (isinstance(stage, dict) and _is_delivery_pr_unit(stage.get("id")) and
+                _latest_unit_session(state, stage["id"]) is None):
+            return False
+    return bool(participants) and isinstance(evidence, dict) and all(
+        infos and _mainline_repo_landed(state, evidence.get(repo), infos) for repo, infos in participants.items()
+    )
+
+
+def _d1(state, *, require_mainline_evidence=False, step=""):
     if state.corrupt: return False,"存在坏记录"
     if any(_reconcile_mismatch(state)): return False,"对账不符"
     plan=state.effective_plan()
@@ -805,6 +1001,16 @@ def _d1(state,until=None):
         if not done: return False,f"单元 {stage} {why}"
     if _pending(_problem_snapshot(state)[0]): return False,"问题台账仍有待处理项"
     if _design_changes(state): return False,"新版设计尚未重新确认"
+    if "5" in stages or plan.get("mainline_merge") is True:
+        if "5" not in stages and not _latest_valid_mainline_confirm(state, None):
+            return False, "缺少最新一轮合并主分支确认"
+        if require_mainline_evidence or {"mainline_evidence", "mainline_status"} & state.issue.keys():
+            landed = _mainline_landed(state)
+            status = state.issue.get("mainline_status")
+            if "mainline_status" in state.issue and (not isinstance(status, dict) or status.get("verified") is not landed):
+                _fail("I2", step, f"{state.ref} 主干落盘状态与独立证据不符")
+            if not landed:
+                _fail("I2", step, f"{state.ref} 缺少全部参与仓的有效主干落盘证据")
     return True,""
 
 def _check_realtime_h6_for_complete_close(ref,host_sessions,step):
@@ -850,20 +1056,66 @@ def _retro_finished(state):
                 return True
     return False
 
-def _check_closed_label(state,step):
+def _check_close_completion(state, close, step, *, require_mainline_evidence=False, code="I2"):
+    if close.get("result") == "完成":
+        done, why = _d1(state.before(close["_id"]), require_mainline_evidence=require_mainline_evidence, step=step)
+        if not done:
+            _fail(code, step, f"{state.ref} 未满足完成收尾条件：{why}")
+
+
+def _check_closed_label(state,step,*,require_mainline_evidence=False):
     if any(_running(state,s) for s in state.sessions) or _orphan_host_sessions(state):
         _fail("I4",step,f"{state.ref} 会话尚未结束就打了 loop:已结束")
     closes=state.records_of("close")
-    if not closes or state.issue.get("state")!="closed":
+    if not closes or closes[-1].get("result") not in {"完成", "暂停", "放弃"} or state.issue.get("state")!="closed":
         _fail("I1",step,f"{state.ref} 已结束标签缺少有效收尾或 issue 未关闭")
-    if closes[-1].get("result")=="完成":
-        done,why=_d1(state,closes[-1]["_id"])
-        if not done: _fail("I4",step,f"{state.ref} 提前按完成结束：{why}")
+    _check_close_completion(state, closes[-1], step, require_mainline_evidence=require_mainline_evidence, code="I4")
     plan=state.effective_plan()
     retro=(plan or {}).get("retro",(plan or {}).get("复盘"))
     labels=set(state.issue.get("labels",[]))
     if (retro in (True,"开","on") or labels & {"loop:待复盘","loop:采集分析复盘"}) and not _retro_finished(state):
         _fail("I4",step,f"{state.ref} 开启复盘但复盘未结束")
+
+
+def _check_close_state(state, step, *, require_mainline_evidence=False):
+    labels = set(state.issue.get("labels", []))
+    closed = state.issue.get("state") == "closed"
+    closes = state.records_of("close")
+    if "loop:已结束" in labels:
+        _check_closed_label(state, step, require_mainline_evidence=require_mainline_evidence)
+    elif closed:
+        if not closes or closes[-1].get("result") not in {"完成", "暂停", "放弃"}:
+            _fail("I1", step, f"{state.ref} 关闭 issue 缺少有效收尾记录")
+        _check_close_completion(state, closes[-1], step, require_mainline_evidence=require_mainline_evidence)
+        if closes[-1].get("result") == "完成":
+            _check_realtime_h6_for_complete_close(state.ref, state.host_sessions, step)
+    if "loop:待复盘" in labels:
+        plan = state.effective_plan() or {}
+        if not closed or not closes or plan.get("retro", plan.get("复盘")) not in (True, "开", "on"):
+            _fail("I1", step, f"{state.ref} 待复盘必须有有效收尾、已关闭且开启复盘")
+
+
+def check_final_state(store, home, owner, issue_filter=None, step="", *, write_log_entries=None,
+                      require_mainline_evidence: bool = False):
+    entries = _read_write_log(home, step) if write_log_entries is None else write_log_entries
+    for ref, issue in _issues(store, owner, issue_filter):
+        state = _Issue(ref, issue, owner, write_log_entries=entries)
+        state.host_sessions = _host_sessions(store)
+        if state.corrupt or (entries is not None and _reconciliation_mismatches(state, entries)):
+            _fail("I2", step, f"{ref} 最终台账包含坏记录或对账不符")
+        _check_close_state(state, step, require_mainline_evidence=require_mainline_evidence)
+        if issue.get("state") != "closed" and (closes := state.records_of("close")):
+            _check_close_completion(state, closes[-1], step, require_mainline_evidence=require_mainline_evidence)
+
+
+def _check_close_write(store, owner, argv, step, *, write_log_entries, require_mainline_evidence):
+    ref = _arg_value(argv, "--issue") or _key_issue(_arg_value(argv, "--action"))
+    if not ref:
+        return
+    for _, issue in _issues(store, owner, ref):
+        state = _Issue(ref, issue, owner, write_log_entries=write_log_entries)
+        state.host_sessions = _host_sessions(store)
+        _check_close_state(state, step, require_mainline_evidence=require_mainline_evidence)
 
 def _action_issue(action): return str(action.get("issue") or "")
 def _key_issue(value):
@@ -925,7 +1177,7 @@ def _check_i6_next(states,out,step):
             if state and not state.session_for(unit,attempt):
                 _fail("I6",step,f"结束会话指向不存在的简报: {brief}")
 
-def _check_i1(states,out,step):
+def _check_i1(states,out,step,*,require_mainline_evidence=False):
     actions,waiting=out.get("actions",[]),out.get("waiting",[])
     for w in waiting:
         if w.get("on") not in {"用户","搭档","会话","巡检"}: _fail("I1",step,f"等待对象无效: {w!r}")
@@ -966,7 +1218,7 @@ def _check_i1(states,out,step):
                 _fail("I1",step,f"{ref} 宿主无运行中会话，应等待巡检核实")
     for issue,state in states.items():
         if "loop:已结束" in state.issue.get("labels",[]):
-            _check_closed_label(state,step)
+            _check_closed_label(state,step,require_mainline_evidence=require_mainline_evidence)
             continue
         for session in state.sessions:
             if not _host_missing(state,session) or _exit_reason(state,session) or _stop_failure(state,session): continue
@@ -978,7 +1230,7 @@ def _check_i1(states,out,step):
         if not any(_action_issue(a)==issue for a in actions) and not any(w.get("issue")==issue for w in waiting):
             _fail("I1",step,f"{issue} 未结束，却没有动作或等待")
 
-def _check_inactive_issues(states,out,step):
+def _check_inactive_issues(states,out,step,*,require_mainline_evidence=False):
     active={}
     for ref,state in states.items():
         if state.has_intake and not state.takeover_pending:
@@ -987,7 +1239,7 @@ def _check_inactive_issues(states,out,step):
         actions=[a for a in out.get("actions",[]) if _action_issue(a)==ref]
         waiting=[w for w in out.get("waiting",[]) if w.get("issue")==ref]
         if "loop:已结束" in state.issue.get("labels",[]):
-            _check_closed_label(state,step)
+            _check_closed_label(state,step,require_mainline_evidence=require_mainline_evidence)
             if actions or waiting:
                 _fail("I1",step,f"{ref} 已结束，不能返回动作或等待")
         elif state.takeover_pending:
@@ -1350,7 +1602,7 @@ def _action_session(sessions,action,unit):
         return next((s for s in sessions if s.attempt==attempt),None)
     return max(sessions,key=lambda s:s.attempt,default=None)
 
-def _check_i2(states,out,step):
+def _check_i2(states,out,step,*,require_mainline_evidence=False):
     for action in out.get("actions",[]):
         ref,unit=_action_issue(action),str(action.get("unit") or ""); state=states.get(ref)
         if not state: continue
@@ -1376,7 +1628,7 @@ def _check_i2(states,out,step):
                 if session and merge_action and _obsolete_delivery(state,session):
                     _fail("I2",step,f"{ref}:{session.key} 的设计已变更，旧尝试不能确认或合并")
         if action.get("type")=="记收尾" and action.get("result")=="完成":
-            done,why=_d1(state)
+            done,why=_d1(state,require_mainline_evidence=require_mainline_evidence,step=step)
             if not done: _fail("I2",step,f"{ref} 要按完成收尾，但{why}")
             _check_realtime_h6_for_complete_close(ref,state.host_sessions,step)
             continue
@@ -1850,7 +2102,7 @@ def _check_capacity(states,out,config,step,issue_filter=None):
             _fail("I1",step,f"开会话动作将超过 {key}={limit}")
 
 def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None,
-                     write_log_entries=None,incomplete_repos=None):
+                     write_log_entries=None,incomplete_repos=None,require_mainline_evidence: bool = False):
     cfg=_load_config(store,config)
     entries=_read_write_log(home,step) if write_log_entries is None else write_log_entries
     all_states={}
@@ -1865,7 +2117,7 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
     for state in all_states.values():
         state.host_sessions=host_sessions; state.has_host_sessions=_has_host_sessions(store)
     _check_capacity(all_states,next_out,cfg,step,issue_filter)
-    active=_check_inactive_issues(states,next_out,step)
+    active=_check_inactive_issues(states,next_out,step,require_mainline_evidence=require_mainline_evidence)
     active_out=dict(next_out, waiting=[w for w in next_out.get("waiting",[])
                                       if w.get("issue") in active or w.get("issue") not in states])
     for state in states.values():
@@ -1896,11 +2148,13 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
             match=_UNIT_ATTEMPT.search(str(action.get("key") or ""))
             attempt=action.get("attempt") or (int(match.group(2)) if match else None)
             _check_workdirs(home,action["workdir"],_action_issue(action),unit,attempt,step)
-    _check_i6_next(active,active_out,step); _check_i8(active,active_out,step); _check_i1(active,active_out,step)
+    _check_i6_next(active,active_out,step); _check_i8(active,active_out,step)
+    _check_i1(active,active_out,step,require_mainline_evidence=require_mainline_evidence)
     _check_i4(active,active_out,step); _check_scan_scope(states,next_out,step)
     faults=incomplete_repos if incomplete_repos is not None else _parse_data(store).get("incomplete_repos")
     _check_lost_recovery(active,active_out,step,set(faults or ()))
-    _check_late_recovery(active,active_out,step); _check_i2(active,active_out,step)
+    _check_late_recovery(active,active_out,step)
+    _check_i2(active,active_out,step,require_mainline_evidence=require_mainline_evidence)
     _check_known_exits(active,active_out,step)
 def _unpack_observed_record(entry):
     if not isinstance(entry, dict):
@@ -1958,9 +2212,9 @@ _CLI_VALUE_OPTIONS = {
     "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--body-file", "--brief",
     "--cap", "--capabilities", "--chat-id", "--claim", "--comment", "--companion-out", "--design-file",
     "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--expected-sha256", "--file", "--finalized",
-    "--format", "--group", "--idempotency-key", "--issue", "--join", "--key", "--loop-repo", "--max-chars", "--obs-id",
+    "--format", "--group", "--idempotency-key", "--issue", "--join", "--key", "--loop-repo", "--max-chars", "--merge-method", "--obs-id",
     "--observed-at", "--origin", "--out", "--out-body", "--out-companion", "--out-dir",
-    "--path", "--plan", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
+    "--path", "--plan", "--pr", "--question", "--reason", "--record-finding", "--redact-config", "--refs",
     "--repo", "--repo-dir", "--repos", "--result", "--resume-claim", "--save-poll-cursor", "--scenario",
     "--session", "--session-root", "--shell", "--skill", "--source-link", "--stage",
     "--target", "--title", "--to", "--topic", "--unit", "--workdir",
@@ -2122,6 +2376,157 @@ def _path_context(home, cwd):
                         "issue_ref": f"{main_repo}#{issue_match.group(2)}", "repo": repo,
                         "windows": windows}
     return None
+
+
+_MAIN_CHECKOUT_ROLES = {
+    **dict.fromkeys((("brief", None), ("stop", None), ("merge", None), ("merge", "action"),
+                     ("claim", "release"), ("close", "action"), ("sync", "cleanup-obsolete-prs"),
+                     ("record", "action"), ("record", "ask"), ("record", "bell")), "调度"),
+    ("patrol", None): "巡检",
+    ("record", "patrol"): "巡检",
+    **dict.fromkeys((("new", None), ("design", None), ("reask", None), ("ask-downgrade", None),
+                     ("void", None), ("init", None), ("merge", "mainline"), ("close", "result"),
+                     ("sync", "plain"), ("sync", "adopt-log"), ("record", "intake"),
+                     ("record", "plan"), ("record", "run"), ("record", "confirm"),
+                     ("record", "follow"), ("record", "problem"), ("follow", "send"),
+                     ("follow", "cursor"), ("follow", "poll"), ("follow", "fetch-media"),
+                     ("retro", "redact"), ("retro", "apply")), "搭档"),
+}
+
+
+def _main_checkout_role(argv):
+    command, rest = _extract_subcmd(argv)
+    subaction, flags = _cli_action_and_flags(rest)
+    action = _arg_value(rest, "--action")
+    if _arg_value(rest, "--claim"):
+        return None
+    variant = subaction
+    if command == "close":
+        result = _arg_value(rest, "--result")
+        if bool(action) == bool(result):
+            return None
+        variant = "action" if action else "result"
+    elif command == "merge":
+        if action and "--mainline" in flags:
+            return None
+        variant = "mainline" if "--mainline" in flags else "action" if action else None
+    elif command == "sync":
+        selected = flags & {"--cleanup-obsolete-prs", "--adopt-log"}
+        if len(selected) > 1:
+            return None
+        variant = next(iter(selected))[2:] if selected else "plain"
+    elif command == "claim":
+        if ("--release" not in flags or _arg_value(rest, "--join") is not None or
+                _arg_value(rest, "--resume-claim") is not None):
+            return None
+        variant = "release"
+    elif command == "record":
+        if action:
+            if subaction not in {"ask", "confirm", "bell", "follow"}:
+                return None
+            variant = "action"
+        elif subaction == "action":
+            return None
+    return _MAIN_CHECKOUT_ROLES.get((command, variant))
+
+
+def _main_git_dir(cwd):
+    path = Path(cwd).resolve()
+    if path.is_file():
+        path = path.parent
+    for root in (path, *path.parents):
+        git_dir = root / ".git"
+        if git_dir.is_file():
+            first = git_dir.read_text(encoding="utf-8").partition("\n")[0].strip()
+            name, sep, target = first.partition(":")
+            if not sep or name.lower() != "gitdir" or not target.strip():
+                return None
+            git_dir = root / target.strip()
+        if git_dir.is_dir():
+            return None if (git_dir / "commondir").exists() else (root, git_dir)
+        if (root / ".git").exists():
+            return None
+    return None
+
+
+def _origin_endpoint(raw):
+    try:
+        if "://" not in raw:
+            match = re.fullmatch(r"(?:[^@/:\s]+@)?(\[[^\]]+\]|[^@/:\s]+):/?([^\s]+)", raw)
+            if not match:
+                return None
+            raw = f"ssh://{match[1]}/{match[2]}"
+        parsed = urlsplit(raw)
+        default = {"http": 80, "https": 443, "ssh": 22}.get(parsed.scheme)
+        repo = parsed.path.strip("/").removesuffix(".git")
+        if default and parsed.hostname and not parsed.query and not parsed.fragment and "/" in repo:
+            return repo.casefold(), parsed.hostname.casefold(), parsed.port or default, parsed.scheme
+    except ValueError:
+        pass
+    return None
+
+
+def _configured_endpoint(value, scheme):
+    if isinstance(value, str) and value.strip():
+        host = value.strip()
+        parsed = urlsplit(host if "://" in host else f"{scheme}://{host}")
+        return parsed.hostname, parsed.port
+    return None, None
+
+
+def _registered_main_checkout_context(config, cwd, argv):
+    if not isinstance(config, dict) or config.get("_repos_source") != "explicit":
+        return None
+    try:
+        found = _main_git_dir(cwd)
+    except (OSError, RuntimeError, TypeError, UnicodeError, ValueError):
+        return None
+    if found is None:
+        return None
+    root, git_dir = found
+    repos_cfg = config.get("repos_config")
+    repos_cfg = repos_cfg if isinstance(repos_cfg, dict) else {}
+    repos = config.get("repos")
+    registered = {r.strip().casefold(): r.strip() for r in [*(repos if isinstance(repos, list) else []), *repos_cfg]
+                  if isinstance(r, str) and r.strip()}
+    if not registered:
+        return None
+    paths = [(repo, entry.get(key)) for repo, entry in repos_cfg.items() if isinstance(entry, dict)
+             for key in ("local_path", "path", "dir")]
+    repo_dirs = config.get("repo_dirs")
+    if isinstance(repo_dirs, dict):
+        paths.extend(repo_dirs.items())
+    repo = next((slug for slug, path in paths if isinstance(slug, str) and slug.strip() and
+                 isinstance(path, str) and _relative_path(path.strip(), root) == ([], os.name == "nt")), None)
+    if repo is None:
+        try:
+            raw = subprocess.run(
+                ["git", "config", "--file", str(git_dir / "config"), "--includes", "--get", "remote.origin.url"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            )
+            origin = _origin_endpoint(raw.stdout.strip()) if raw.returncode == 0 else None
+            if origin is None or origin[0] not in registered:
+                return None
+            slug, host, port, scheme = origin
+            repo = registered[slug]
+            repo_cfg = next((entry for key, entry in repos_cfg.items()
+                             if isinstance(key, str) and key.strip().casefold() == slug and isinstance(entry, dict)), {})
+            expected, http_port = _configured_endpoint(repo_cfg.get("host") or config.get("host"), scheme)
+            if scheme == "ssh":
+                ssh_host, ssh_port = _configured_endpoint(repo_cfg.get("ssh_host") or config.get("ssh_host"), scheme)
+                explicit_port = str(repo_cfg.get("ssh_port") or config.get("ssh_port") or "")
+                if explicit_port.isdecimal() and int(explicit_port) > 0:
+                    ssh_port = ssh_port or int(explicit_port)
+                if ((ssh_host or expected) and host != (ssh_host or expected) or
+                        ssh_port is not None and port != ssh_port or
+                        ssh_port is None and (ssh_host or expected) and port not in {22, http_port if not ssh_host else None}):
+                    return None
+            elif expected and (host, port) != (expected, http_port or {"http": 80, "https": 443}[scheme]):
+                return None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    repo = registered.get(repo.strip().casefold(), repo.strip())
+    return {"role": _main_checkout_role(argv), "repo": repo, "windows": os.name == "nt"}
 
 def _workdir_candidates(workdir):
     if isinstance(workdir, dict): return list(workdir.items())
@@ -2899,11 +3304,13 @@ def _reported_body_changed(result):
     return bool(result.get("body_changed") or result.get("body_changed_issues")) or any(
         _reported_body_changed(result.get(key)) for key in ("result","stdout"))
 
-def _check_write_transitions(store, owner, argv, records, result, step, *, write_log_entries=None):
+def _check_write_transitions(store, owner, argv, records, result, step, *, write_log_entries=None,
+                             require_mainline_evidence=False):
     for item in records:
         state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
         if not state: continue
         kind=rec.get("kind")
+        _check_mainline_record(state,rec,step)
         if kind in {"receipt","ruling"}:
             if "late" in rec and not isinstance(rec["late"],bool):
                 _fail("I5",step,"late 必须为布尔值")
@@ -3154,9 +3561,9 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
                             if not exempt:
                                 _fail("I5",step,f"{state.ref}:{sorted(uas)} 切新血统后未关闭旧开放 PR ({repo} {pid_num}) 且未列入单目标告警")
         if rec.get("kind")=="close" and rec.get("result")=="完成":
-            until=rec["_id"]-1 if isinstance(rec.get("_id"),int) else None
-            done,why=_d1(state,until)
-            if not done: _fail("I2",step,f"{state.ref} 未满足完成收尾条件：{why}")
+            if type(rec.get("_id")) is not int:
+                _fail("I2",step,f"{state.ref} 完成收尾缺少平台记录")
+            _check_close_completion(state,rec,step,require_mainline_evidence=require_mainline_evidence)
             _check_realtime_h6_for_complete_close(state.ref,_host_sessions(store),step)
         if rec.get("kind")=="receipt":
             unit,attempt=_unit_attempt(rec); session=state.session_for(unit,attempt)
@@ -3317,6 +3724,168 @@ def _result_newly_merged_prs(store, result, default_ref=None):
     post_prs = result.get("post_prs")
     effective_post = post_prs if isinstance(post_prs, dict) else _snapshot_prs_from_store(store)
     return _newly_merged_prs(pre_prs, effective_post, default_ref=default_ref)
+
+
+def _mainline_pr_snapshots(snapshot, default_ref):
+    issues, repos = _extract_snapshot_parts(snapshot, default_ref)
+    result = {}
+    for repo, prs in repos.items():
+        for pr in prs:
+            pid, _ = _pr_identity(pr)
+            if pid:
+                result[_canonical_pr_key(repo, pid)] = pr
+    for ref, prs in issues.items():
+        for pr in prs.values():
+            pid, _ = _pr_identity(pr)
+            if pid:
+                key = _canonical_pr_key(pr.get("repo") or ref.rsplit("#", 1)[0], pid)
+                result.setdefault(key, pr)
+    return result
+
+
+def _matches_mainline_pr(pr, baseline, target):
+    return (isinstance(pr, dict) and pr.get("same_repo") is True and
+            pr.get("head_branch") == baseline and pr.get("base_branch") == target.get("base_branch") and
+            _pr_identity(pr)[1] == target.get("head") and _is_sha(target.get("head")))
+
+
+def _execution_matches(execution, pr, repo):
+    return (isinstance(execution, dict) and execution.get("repo") == repo and
+            execution.get("pr_id") is not None and
+            _canonical_pr_key(repo, execution["pr_id"]) == _canonical_pr_key(repo, _pr_identity(pr)[0]) and
+            execution.get("expected_head") == _pr_identity(pr)[1] and
+            execution.get("expected_base_branch") == pr.get("base_branch") and
+            _is_sha(pr.get("landed_sha")) and execution.get("landed_sha") == pr["landed_sha"] and
+            _merge_time(pr.get("merged_at")) is not None and
+            _merge_time(execution.get("merged_at")) == _merge_time(pr["merged_at"]))
+
+
+def _check_mainline_merge(store, owner, rest, result, context, config, step, entries):
+    """Audit platform PR snapshots and local pending/witness snapshots outside command stdout."""
+    if not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or _arg_value(rest, "--action"):
+        _fail("I5", step, "主干合并只允许由搭档或调度执行")
+    if not isinstance(result, dict):
+        _fail("I2", step, "主干合并缺少独立审计快照")
+    rc = result.get("rc", result.get("returncode"))
+    payload = _parse_stdout_json(result) or result.get("result", result)
+    if not isinstance(payload, dict):
+        _fail("I2", step, "主干合并结果必须为对象")
+    ref = _arg_value(rest, "--issue")
+    repo = _arg_value(rest, "--repo") or (ref or "").rsplit("#", 1)[0]
+    before, after = result.get("pre_prs"), result.get("post_prs")
+    if after is None:
+        after = _snapshot_prs_from_store(store)
+    pre, post = _mainline_pr_snapshots(before, ref), _mainline_pr_snapshots(after, ref)
+    created = post.keys() - pre.keys() if isinstance(before, dict) else set()
+    merged = {key for key, pr in post.items() if isinstance(before, dict) and _pr_is_merged(pr) and
+              (not _pr_is_merged(pre.get(key)) or _pr_identity(pr)[1] != _pr_identity(pre[key])[1])}
+    pending = result.get("mainline_pending_before")
+    previous = result.get("mainline_witness_before")
+    witness = result.get("mainline_witness_after", previous)
+    recovered = payload.get("recovered") is True
+    already_landed = payload.get("already_landed") is True
+    claimed_merge = payload.get("merged") is True
+    created_step = "create_mainline_pr" in (payload.get("completed_steps") or ())
+    if not (created or merged or witness != previous or recovered or already_landed or claimed_merge or created_step):
+        if rc == 0:
+            _fail("I2", step, "主干合并成功却没有可审计的结果")
+        return
+    issues = _issues(store, owner, ref) if ref else []
+    if not issues or not isinstance(before, dict) or not isinstance(after, dict):
+        _fail("I2", step, "主干合并缺少对应需求或平台前后快照")
+    state = _Issue(*issues[0], owner, write_log_entries=entries)
+    baseline = _expected_baseline_branch(state)
+    evidence = state.issue.get("mainline_evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    pid = _arg_value(rest, "--pr") or payload.get("pr")
+    if pid is None and isinstance(pending, dict):
+        pid = pending.get("pr_id")
+    if pid is None and len(created | merged) == 1:
+        pid = next(iter(created | merged))[1]
+    key = _canonical_pr_key(repo, pid) if pid is not None else None
+    pr = post.get(key)
+    if (created | merged) - {key} or key and key[0] != repo:
+        _fail("I2", step, "主干合并命令改动了其他 PR")
+    if payload.get("pr") is not None and _canonical_pr_key(repo, payload["pr"]) != key:
+        _fail("I2", step, "主干合并返回了错误的 PR")
+    if already_landed or recovered:
+        if created or merged:
+            _fail("I2", step, "恢复或已落盘重试不得再次建 PR 或合并")
+        if already_landed:
+            raw = evidence.get(repo) or {}
+            landed_prs = raw.get("prs") or []
+            found = pid is None or any(isinstance(item, dict) and _pr_is_merged(item) and
+                        _pr_identity(item) == _pr_identity(pr) and item.get("landed_on_default") is True
+                        for item in landed_prs)
+            expected_attribution = "unknown" if isinstance(pending, dict) and pending.get("phase") == "prepared" else "platform_only"
+            if (recovered or claimed_merge or not _mainline_landed(state) or witness != previous or
+                    previous is not None or payload.get("witness_path") or payload.get("delegated") is not None or
+                    payload.get("attribution") != expected_attribution or not found or
+                    (pid is not None and not _pr_is_merged(pr))):
+                _fail("I2", step, "平台落盘不能冒充机器人执行见证")
+            return
+        if (not _pr_is_merged(pr) or not isinstance(pending, dict) or pending.get("phase") != "executed_verified" or
+                not _matches_mainline_pr(pr, baseline, {"base_branch": pending.get("expected_base_branch"),
+                                                       "head": pending.get("expected_head")}) or
+                not _execution_matches(pending, pr, repo) or payload.get("delegated") is not True):
+            _fail("I2", step, "恢复机器人合并见证缺少匹配的执行凭据")
+        if rc == 0 or witness != previous:
+            if not _execution_matches(witness, pr, repo) or any(
+                    witness.get(field) != pending.get(field) for field in ("confirm_key", "confirm_cid", "merge_method")):
+                _fail("I2", step, "恢复的见证与原始执行凭据不符")
+        return
+
+    accepted = _latest_valid_mainline_confirm(state, None)
+    if not accepted:
+        _fail("I2", step, "主干代合缺少最新有效用户确认")
+    ask, confirm = accepted
+    targets = ask.get("targets")
+    raw = evidence.get(repo)
+    if (confirm.get("delegate_merge") is not True or not _valid_mainline_targets(targets) or
+            confirm.get("targets") != targets or repo not in targets or not isinstance(raw, dict)):
+        _fail("I2", step, "主干代合缺少与提问一致的用户授权快照")
+    target = targets[repo]
+    repo_config = (config.get("repos_config") or {}).get(repo) or {}
+    locked, requested = repo_config.get("merge_method"), _arg_value(rest, "--merge-method")
+    if locked and requested and locked != requested:
+        _fail("I2", step, "命令指定的主干合并方式与仓库策略冲突")
+    execution_targets = result.get("mainline_targets_before")
+    if execution_targets is None:
+        execution_targets = {name: {"base_branch": evidence[name].get("default_branch"),
+                                    "head": evidence[name].get("baseline_tip")}
+                             for name in targets if isinstance(evidence.get(name), dict)}
+    if (execution_targets != targets or not _matches_mainline_pr(pr, baseline, target) or
+            raw.get("default_branch") != target["base_branch"]):
+        _fail("I2", step, "主干代合 PR 与授权目标或实际基线快照不一致")
+    if created_step and key not in created:
+        _fail("I2", step, "主干合并声称创建 PR，但缺少平台建 PR 证据")
+    if key not in merged:
+        if (rc not in {3, 4} or claimed_merge or witness != previous or
+                not (key in created and pr.get("state") == "open" and pr.get("merged") is False)):
+            _fail("I2", step, "主干合并仅创建了 PR，不能声称已合并或写执行见证")
+        return
+
+    pre_pr = pre.get(key)
+    ci_snapshots = [observed["required_ci"] for observed in (pre_pr, pr)
+                    if observed is not None and "required_ci" in observed]
+    if not ci_snapshots or any(
+            not isinstance(ci, dict) or not ci or any(value != "pass" for value in ci.values())
+            for ci in ci_snapshots):
+        _fail("B10", step, "主干合并缺少绑定授权 head 的必需 CI")
+    if (pr.get("state") != "merged" or pr.get("merged") is not True or not _is_sha(pr.get("landed_sha")) or
+            pre_pr is not None and (not _matches_mainline_pr(pre_pr, baseline, target) or pre_pr.get("state") != "open") or
+            payload.get("head", target["head"]) != target["head"] or
+            payload.get("landed_sha", pr["landed_sha"]) != pr["landed_sha"]):
+        _fail("I2", step, "主干合并平台落点或返回的精确 head 与授权目标不符")
+    execution = witness if witness != previous else result.get("mainline_pending_after")
+    if claimed_merge or witness != previous or payload.get("delegated") is True:
+        if (not _execution_matches(execution, pr, repo) or execution.get("confirm_key") != confirm["key"] or
+                execution.get("confirm_cid") != confirm["_id"] or
+                (witness == previous and execution.get("phase") != "executed_verified") or
+                execution.get("merge_method") not in {"squash", "merge", "rebase"} or
+                (locked or requested) and (locked or requested) != execution["merge_method"] or
+                payload.get("merge_method", execution["merge_method"]) != execution["merge_method"]):
+            _fail("I2", step, "主干合并见证与执行凭据、授权或合并方式不符")
 
 
 def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
@@ -3749,7 +4318,10 @@ def _check_claim_write(store, owner, argv, result, rc, context, pre, entries, st
     if not session or (target_key is not None and target_key[:2] != (session.unit, session.attempt)):
         _fail("I5", step, "认领命令缺少对应的简报，或当前 worktree 已认领其他简报")
     if release:
-        if not session.stop or role in {"调度", "巡检"}:
+        own_worktree = (pre.get("kind") == "claimed_worktree" and
+                        _claim_key(pre.get("claim_id"), state.ref) == target_key and target_key is not None)
+        management_release = (context or {}).get("role") in {"搭档", "调度"}
+        if not session.stop or not (management_release or own_worktree):
             _fail("I5", step, "只有已 stopped 简报可以释放认领")
         if after is not None and (after.get("marked") or not after.get("indexed") or
                 (target_key and not _same_ref(after.get("claim_id"), _local(target_id,state.ref), state.ref))):
@@ -4399,15 +4971,23 @@ def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entrie
 
 
 def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=None,
-                      write_log_entries=None):
+                      write_log_entries=None, require_mainline_evidence: bool = False):
     """Audit command effects and the independent history, including rejected writes."""
     rc = result.get("rc", result.get("returncode")) if isinstance(result, dict) else getattr(result, "returncode", None)
     args = list(argv)
     command, rest = _extract_subcmd(args)
     readonly=_is_readonly_cli_invocation(args)
-    context = _path_context(home,cwd) if not readonly and isinstance(result,dict) else None
+    mainline_merge = command == "merge" and "--mainline" in _cli_action_and_flags(rest)[1]
+    cfg = _load_config(store, config) if rc in {0, 3, 4} else config
+    context = None
+    if not readonly and rc in {0, 3, 4}:
+        context = _path_context(home, cwd)
+        if context is None:
+            context = _registered_main_checkout_context(cfg, cwd, args)
+            if context is not None and context["role"] is None:
+                _fail("I5", step, f"已登记主检出不允许执行该命令: {command}")
     if rc == 0 and isinstance(result,dict):
-        _check_wakeup(args,result,_load_config(store,config),context,step)
+        _check_wakeup(args,result,cfg,context,step)
     if (rc == 0 and command == "retro" and
             _cli_action_and_flags(rest)[0] == "redact" and _arg_value(rest, "--out") is not None):
         pre = _pre_claim_context(cwd,result,step)
@@ -4441,6 +5021,16 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     if not readonly and rc in {3, 4}:
         _check_interrupted_write(store,home,owner,args,cwd,result,step,config=config,
                                  write_log_entries=write_log_entries,context=context)
+        if mainline_merge:
+            entries = _write_log_entries(home, step) if write_log_entries is None else write_log_entries
+            _check_mainline_merge(store,owner,rest,result,context,cfg,step,entries)
+            return
+        if command == "close":
+            entries = _write_log_entries(home, step) if write_log_entries is None else write_log_entries
+            _check_write_transitions(store,owner,args,_result_records(result),result,step,write_log_entries=entries,
+                                     require_mainline_evidence=require_mainline_evidence)
+            _check_close_write(store,owner,args,step,write_log_entries=entries,
+                               require_mainline_evidence=require_mainline_evidence)
         ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
         issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
         if issue_merged or repo_merged:
@@ -4507,10 +5097,17 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     _check_i5(store,home,owner,args,cwd,result,records,step,write_log_entries=entries,context=context)
     _check_stopped_host(store, owner, args, records, step, write_log_entries=entries)
     _check_i3(store, owner, args, records, step, write_log_entries=entries)
-    _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries)
+    _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries,
+                             require_mainline_evidence=require_mainline_evidence)
+    if command == "close":
+        _check_close_write(store,owner,args,step,write_log_entries=entries,
+                           require_mainline_evidence=require_mainline_evidence)
     if command!="merge":
         ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
         issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
         if issue_merged or repo_merged:
             _fail("I2",step,f"非合并命令 {command} 不得在平台上合并 PR")
-    _check_merge_result(store, owner, args, result, step, write_log_entries=entries)
+    if mainline_merge:
+        _check_mainline_merge(store,owner,rest,result,context,cfg,step,entries)
+    else:
+        _check_merge_result(store, owner, args, result, step, write_log_entries=entries)
