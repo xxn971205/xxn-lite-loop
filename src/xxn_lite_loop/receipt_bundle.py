@@ -142,6 +142,10 @@ def _build_planned_bundle(
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
     if "delivery_pr" in meta:
         raise ValidationError("receipt.delivery_pr 由 Loop 读取平台 PR 填写")
+    if "unit" in meta:
+        raw_unit = str(meta.pop("unit") or "").strip()
+        if raw_unit and raw_unit != unit_id:
+            raise ValidationError(f"回执文件 unit={raw_unit!r} 与目标简报单元 {unit_id!r} 不一致")
 
     design_obj = meta.pop("design", None)
     design_file_fm = meta.pop("design_file", None)

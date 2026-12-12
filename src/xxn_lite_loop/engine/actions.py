@@ -123,6 +123,12 @@ def _open_unit_action(
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief = format_fq_key(ref, brief_key)
     action_key = f"open:{ref}:{unit_id}#{attempt}"
+    workspace_mode = "worktree" if is_merge_unit(unit_id) else "light"
+    default_then = (
+        "用 record 打印的简报全文开一个顶层会话，标题如上；会话先在参与仓执行简报中的认领命令再干活"
+        if workspace_mode == "worktree"
+        else "用 record 打印的简报全文开一个顶层会话，标题如上；非代码单元走轻量认领（workspace_mode=light），直接执行简报中的认领命令，禁止自造多余 worktree 或干活分支"
+    )
     act: dict[str, Any] = {
         "key": action_key,
         "brief_key": fq_brief,
@@ -138,10 +144,11 @@ def _open_unit_action(
         "done_when": done_when,
         "title": title,
         "repos": brief_repos,
+        "workspace_mode": workspace_mode,
         "claim_command": f"loop claim --brief {fq_brief}",
         "model": _model_for_role(config, role),
         "record": f"loop brief --action {action_key}",
-        "then": note or "用 record 打印的简报全文开一个顶层会话，标题如上；会话先在参与仓执行简报中的认领命令再干活",
+        "then": note or default_then,
     }
     lineage_round, _, _ = compute_branch_lineage(folded, unit_id, attempt)
     branch = default_work_branch(folded.issue, unit_id, lineage_round)
@@ -220,11 +227,11 @@ def _auto_confirm_action(
         "attempt": attempt,
         "by": "偏好",
         "decision": "同意",
-        "answer": "按个人偏好自动通过",
+        "answer": "按当前路线自动通过（该确认节点已关闭）",
         "refs": list(refs),
         "topic": topic,
         "record": f"loop record confirm --action {action_key}",
-        "then": f"路线中确认节点「{topic}」已关闭，按偏好记自动通过确认",
+        "then": f"路线中确认节点「{topic}」已关闭，按当前路线自动通过",
     }
     if pr is not None:
         act["pr"] = pr

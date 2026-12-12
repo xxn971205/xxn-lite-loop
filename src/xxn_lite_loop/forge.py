@@ -552,6 +552,7 @@ class HostSessionSnapshot:
     trusted: bool
     sessions: dict[str, dict[str, Any]]
     error: str = ""
+    updated_at: str | None = None
 
 
 @runtime_checkable

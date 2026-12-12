@@ -16,14 +16,18 @@ from .design_validate import (
     check_no_host_call_table,
 )
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
+from .retro_report import parse_retro_report_text, validate_retro_report
 from .schema import (
     is_valid_pid,
     parse_markdown_frontmatter,
+    parse_record_file_content,
     validate_receipt_against_context,
     validate_record,
 )
 
-TEMPLATE_NAMES: tuple[str, ...] = ("design", "brief", "receipt", "ruling", "bell")
+TEMPLATE_NAMES: tuple[str, ...] = ("design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro")
+_TEMPLATE_FILENAMES: dict[str, str] = {"retro": "retro.json"}
+_BRIEF_UNIT_ATTEMPT_RE = re.compile(r"^(?:[^:\s]+:)?brief:(.+)#([1-9]\d*)$")
 COMPACTION_REREAD_CLAUSE = "中途发生上下文压缩须先重读本简报和本阶段记录。"
 PRIORITY_DECLARATION = "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。"
 GLOBAL_YIELD_DECLARATION = "全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准"
@@ -62,13 +66,13 @@ def load_template(
     repo_dir: str | Path | None = None,
     loop_home: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Load template by name (`design`/`brief`/`receipt`/`ruling`/`bell`) with priority repo > personal > default."""
+    """Load template by name (`design`/`brief`/`receipt`/`ruling`/`bell`/`plan`/`confirm`/`retro`) with priority repo > personal > default."""
     if name not in TEMPLATE_NAMES:
         raise ValidationError(f"未知模板名称 {name!r}，允许值：{list(TEMPLATE_NAMES)}")
     if name == "design":
         return load_design_template(repo_dir=repo_dir, loop_home=loop_home)
 
-    filename = f"{name}.md"
+    filename = _TEMPLATE_FILENAMES.get(name, f"{name}.md")
     candidates: list[tuple[str, Path]] = []
     if repo_dir is not None:
         candidates.append(("仓库", Path(repo_dir) / ".xxn-loop" / "templates" / filename))
@@ -239,6 +243,79 @@ def validate_brief_text(text: str, *, session: str, unit_id: str) -> list[str]:
     return errors
 
 
+def parse_brief_unit_and_attempt(raw_brief: str | None) -> tuple[str, int, str] | None:
+    """Parse `<repo>#<num>:brief:<unit>#<att>` or `brief:<unit>#<att>` into `(unit_id, attempt, local_brief_key)`."""
+    if not isinstance(raw_brief, str) or not raw_brief.strip():
+        return None
+    m = _BRIEF_UNIT_ATTEMPT_RE.fullmatch(raw_brief.strip())
+    if not m:
+        return None
+    unit_id = m.group(1).strip()
+    attempt = int(m.group(2))
+    if not unit_id:
+        return None
+    return unit_id, attempt, f"brief:{unit_id}#{attempt}"
+
+
+def infer_receipt_unit_from_context(
+    meta: dict[str, Any],
+    *,
+    brief_rec: dict[str, Any] | None = None,
+    unit_id: str | None = None,
+    brief_key: str | None = None,
+) -> tuple[str | None, int, str | None, str | None]:
+    """Infer `(unit_id, attempt, local_brief_key, error)` with strict priority:
+    `brief_rec` > `--unit` > `--brief` > file `stage` > file `unit` > file `refs`.
+    Never silently defaults to `"3.1"`."""
+    if brief_rec is not None and str(brief_rec.get("stage") or "").strip():
+        u = str(brief_rec["stage"]).strip()
+        att = int(brief_rec.get("attempt") or 1)
+        bkey = str(brief_rec.get("key") or f"brief:{u}#{att}")
+        return u, att, bkey, None
+
+    if unit_id is not None and str(unit_id).strip():
+        u = str(unit_id).strip()
+        att = 1
+        bkey = f"brief:{u}#{att}"
+        if brief_key is not None and str(brief_key).strip():
+            parsed = parse_brief_unit_and_attempt(brief_key)
+            if parsed is None:
+                return None, 1, None, f"--brief 参数格式非法：{brief_key!r}（应为 <主仓>#<号>:brief:<单元>#<次> 或 brief:<单元>#<次>）"
+            if parsed[0] == u:
+                att = parsed[1]
+                bkey = parsed[2]
+        return u, att, bkey, None
+
+    if brief_key is not None and str(brief_key).strip():
+        parsed = parse_brief_unit_and_attempt(brief_key)
+        if parsed is None:
+            return None, 1, None, f"--brief 参数格式非法：{brief_key!r}（应为 <主仓>#<号>:brief:<单元>#<次> 或 brief:<单元>#<次>）"
+        return parsed[0], parsed[1], parsed[2], None
+
+    for field_name in ("stage", "unit"):
+        raw_val = meta.get(field_name)
+        if isinstance(raw_val, (str, int, float)) and not isinstance(raw_val, bool):
+            u = str(raw_val).strip()
+            if u:
+                att = int(meta["attempt"]) if isinstance(meta.get("attempt"), int) and not isinstance(meta.get("attempt"), bool) and meta["attempt"] >= 1 else 1
+                return u, att, f"brief:{u}#{att}", None
+
+    raw_refs = meta.get("refs")
+    if isinstance(raw_refs, list):
+        for ref_item in raw_refs:
+            parsed = parse_brief_unit_and_attempt(str(ref_item)) if isinstance(ref_item, str) else None
+            if parsed is not None:
+                return parsed[0], parsed[1], parsed[2], None
+
+    return (
+        None,
+        1,
+        None,
+        "无法识别回执所属阶段/单元：请传入 --unit <单元> 或 --brief <主仓>#<号>:brief:<单元>#<次>，"
+        "或在回执文件中标明 stage / unit / refs（禁止静默按 3.1 校验）",
+    )
+
+
 def validate_receipt_markdown(
     md_text: str,
     *,
@@ -247,6 +324,7 @@ def validate_receipt_markdown(
     latest_review: dict[str, Any] | None = None,
     review_limit_hit: bool = False,
     unit_id: str | None = None,
+    brief_key: str | None = None,
 ) -> list[str]:
     """Validate a receipt markdown file offline reusing schema.py single-source validation."""
     errors = check_no_host_call_table(md_text)
@@ -259,12 +337,17 @@ def validate_receipt_markdown(
         errors.append("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
         return errors
 
-    eff_unit = str((brief_rec or {}).get("stage") or unit_id or "3.1")
-    eff_attempt = int((brief_rec or {}).get("attempt") or 1)
-    eff_brief_key = str((brief_rec or {}).get("key") or f"brief:{eff_unit}#{eff_attempt}")
+    eff_unit, eff_attempt, inferred_bkey, infer_err = infer_receipt_unit_from_context(
+        meta, brief_rec=brief_rec, unit_id=unit_id, brief_key=brief_key
+    )
+    if infer_err is not None or not eff_unit:
+        errors.append(infer_err or "无法识别回执所属阶段/单元")
+        return errors
+    eff_brief_key = inferred_bkey or f"brief:{eff_unit}#{eff_attempt}"
     eff_role = str((brief_rec or {}).get("session") or unit_to_session_role(eff_unit))
 
     core = dict(meta)
+    core.pop("unit", None)
     design_obj = core.pop("design", None)
     design_file_fm = core.pop("design_file", None)
     reviews_raw = core.pop("reviews", None)
@@ -375,6 +458,7 @@ def validate_receipt_markdown(
                 )
 
     rcpt_rec: dict[str, Any] = {
+        **core,
         "v": 1,
         "kind": "receipt",
         "key": f"receipt:{eff_unit}#{eff_attempt}",
@@ -383,7 +467,6 @@ def validate_receipt_markdown(
         "attempt": eff_attempt,
         "refs": [eff_brief_key],
         "at": "2026-01-01T00:00:00+00:00",
-        **core,
     }
     try:
         validate_record(rcpt_rec, body)
@@ -450,4 +533,72 @@ def validate_ruling_markdown(
         if target_pid not in triage:
             errors.append(f"问题分诊必须覆盖触发问题 {target_pid}（收到 {sorted(triage.keys())}）")
 
+    return errors
+
+
+def validate_plan_input(raw_text: str) -> list[str]:
+    """Validate a `plan` record file (YAML frontmatter or pure JSON object) offline."""
+    errors = check_no_host_call_table(raw_text)
+    try:
+        meta, body = parse_record_file_content(raw_text)
+    except ValidationError as exc:
+        return errors + [str(exc)]
+    if "by" in meta:
+        errors.append("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
+        return errors
+    ver = meta.get("version")
+    default_key = f"plan:v{ver}" if isinstance(ver, int) and not isinstance(ver, bool) else "plan:v1"
+    rec: dict[str, Any] = {
+        "v": 1,
+        "kind": "plan",
+        "key": meta.get("key") or default_key,
+        "by": "搭档",
+        "stage": "",
+        "refs": meta.get("refs") if isinstance(meta.get("refs"), list) else [],
+        "at": "2026-01-01T00:00:00+00:00",
+        **meta,
+    }
+    try:
+        validate_record(rec, body)
+    except ValidationError as exc:
+        errors.append(str(exc))
+    return errors
+
+
+def validate_confirm_input(raw_text: str) -> list[str]:
+    """Validate a `confirm` record file (YAML frontmatter or pure JSON object) offline."""
+    errors = check_no_host_call_table(raw_text)
+    try:
+        meta, body = parse_record_file_content(raw_text)
+    except ValidationError as exc:
+        return errors + [str(exc)]
+    if "by" in meta:
+        errors.append("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
+        return errors
+    rec: dict[str, Any] = {
+        "v": 1,
+        "kind": "confirm",
+        "key": meta.get("key") or "confirm:offline",
+        "by": "用户",
+        "stage": meta.get("stage") if isinstance(meta.get("stage"), str) else "",
+        "refs": meta.get("refs") if isinstance(meta.get("refs"), list) else [],
+        "at": "2026-01-01T00:00:00+00:00",
+        **meta,
+    }
+    try:
+        validate_record(rec, body)
+    except ValidationError as exc:
+        errors.append(str(exc))
+    return errors
+
+
+def validate_retro_input(raw_text: str, *, suffix: str = ".json") -> list[str]:
+    """Validate a `retro:v1` retrospective report (JSON or Markdown) offline."""
+    errors = check_no_host_call_table(raw_text)
+    try:
+        parsed = parse_retro_report_text(raw_text, suffix=suffix)
+    except ValueError as exc:
+        return errors + [str(exc)]
+    res = validate_retro_report(parsed)
+    errors.extend(res.errors)
     return errors

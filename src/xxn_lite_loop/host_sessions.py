@@ -288,7 +288,8 @@ class FileHostSessionStore:
                     error=f"H6 宿主会话快照项 {k!r} 缺少合法 state（要求 running 或 exited，收到 {st!r}）",
                 )
             sessions[k] = dict(v)
-        return HostSessionSnapshot(trusted=True, sessions=sessions)
+        raw_updated_at = str(data.get("updated_at")).strip()
+        return HostSessionSnapshot(trusted=True, sessions=sessions, updated_at=raw_updated_at)
 
     def refresh(self) -> None:
         self._cached_snapshot = self._read_snapshot_from_disk()
@@ -301,6 +302,7 @@ class FileHostSessionStore:
             trusted=snap.trusted,
             sessions={k: dict(v) for k, v in snap.sessions.items()},
             error=snap.error,
+            updated_at=snap.updated_at,
         )
 
     def get_session(self, fq_brief_key: str) -> dict[str, Any] | None:

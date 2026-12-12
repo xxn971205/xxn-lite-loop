@@ -60,9 +60,21 @@ class TestWheelAndInstallers(unittest.TestCase):
                     "retro.md",
                     "ruling.md",
                     "follow.md",
+                    "patrol.md",
+                    "scheduler.md",
+                    "partner.md",
                 ):
                     self.assertIn(f"xxn_lite_loop/methods/{method}", names)
-                for tpl in ("bell.md", "brief.md", "design.md", "receipt.md", "ruling.md"):
+                for tpl in (
+                    "bell.md",
+                    "brief.md",
+                    "confirm.md",
+                    "design.md",
+                    "plan.md",
+                    "receipt.md",
+                    "retro.json",
+                    "ruling.md",
+                ):
                     self.assertIn(f"xxn_lite_loop/templates/{tpl}", names)
                 self.assertIn("xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", names)
                 self.assertNotIn("xxn_lite_loop/skills/loop-help/SKILL.md", names)

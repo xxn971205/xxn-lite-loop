@@ -42,6 +42,7 @@ from .schema import (
     is_valid_mainline_targets,
     is_valid_pid,
     parse_markdown_frontmatter,
+    parse_record_file_content,
 )
 from .wakeup import build_wakeup_signals
 from .write_log import WriteLogStore
@@ -171,7 +172,7 @@ def cmd_record(
             raise ValidationError(f"跟进会话只允许调用 loop record follow，禁止写入 kind={args.kind!r}（R5-S1/I5）")
 
     raw = Path(args.file).read_text(encoding="utf-8") if args.file else ""
-    meta, body = parse_markdown_frontmatter(raw) if raw else ({}, "")
+    meta, body = parse_record_file_content(raw) if raw else ({}, "")
     if args.body is not None:
         body = args.body
     if "by" in meta:
@@ -247,7 +248,7 @@ def cmd_record(
             elif args.kind == "confirm":
                 meta.setdefault("key", act["confirm_key"])
                 meta.setdefault("decision", act["decision"])
-                meta.setdefault("answer", act.get("answer", "按个人偏好自动通过"))
+                meta.setdefault("answer", act.get("answer", "按当前路线自动通过（该确认节点已关闭）"))
                 meta.setdefault("stage", act.get("stage", ""))
                 if act.get("attempt") is not None:
                     meta.setdefault("attempt", act["attempt"])
@@ -257,7 +258,7 @@ def cmd_record(
                 if act.get("head"):
                     meta.setdefault("head", act["head"])
                 if not body:
-                    body = act.get("answer", "按个人偏好自动通过")
+                    body = act.get("answer", "按当前路线自动通过（该确认节点已关闭）")
                 allow_auto_pref = True
             elif args.kind == "bell":
                 meta.setdefault("key", act["bell_key"])

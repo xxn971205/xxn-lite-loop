@@ -135,6 +135,7 @@ def cmd_brief(
                     "dedup": True,
                     "title": rec.get("title", ""),
                     "repos": resolve_brief_repos(pre_brief_folded, rec),
+                    "workspace_mode": "worktree" if is_merge_unit(unit_id_exist) else "light",
                     "claim_command": f"loop claim --brief {fq_brief_exist}",
                     "done_when": rec.get("done_when", []),
                     "brief": info.get("body", ""),
@@ -349,6 +350,7 @@ def cmd_brief(
                     persisted_brief = post_folded.comment_body_by_key[res["key"]]
         fq_brief_out = f"{issue_ref}:{res['key']}"
         out_repos = resolve_brief_repos(folded, existing_rec)
+        eff_unit_out = str(existing_rec.get("stage") or unit_id) if existing_rec else unit_id
         out_new: dict[str, Any] = {
             "status": res["status"],
             "url": res["url"],
@@ -357,6 +359,7 @@ def cmd_brief(
             "dedup": res["dedup"],
             "title": existing_rec.get("title", title) if existing_rec else title,
             "repos": out_repos,
+            "workspace_mode": "worktree" if is_merge_unit(eff_unit_out) else "light",
             "claim_command": f"loop claim --brief {fq_brief_out}",
             "done_when": existing_rec.get("done_when", done_when) if existing_rec else done_when,
             "brief": persisted_brief,
@@ -515,7 +518,21 @@ def cmd_ruling(
             verified_brief_rec=brief_rec,
             write_log=wl_store,
         )
-        print(f"{res['url']}\t{res['status']}")
+        if getattr(args, "json", False):
+            out_rul: dict[str, Any] = {
+                "url": res["url"],
+                "status": res["status"],
+                "key": res["key"],
+                "fq_key": f"{issue_ref}:{res['key']}",
+                "brief": args.brief,
+                "dedup": bool(res.get("dedup", False)),
+                "late": bool(meta.get("late", False)),
+            }
+            if res.get("sync_warning"):
+                out_rul["sync_warning"] = res["sync_warning"]
+            print(json.dumps(out_rul, ensure_ascii=False))
+        else:
+            print(f"{res['url']}\t{res['status']}")
         return 0
 
 

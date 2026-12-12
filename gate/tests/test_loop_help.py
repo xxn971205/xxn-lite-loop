@@ -29,6 +29,7 @@ from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.skills_catalog import ALL_BUNDLED_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO_DIR, check_no_host_or_model_binding  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.update_check import default_skill_roots  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore, content_digest  # noqa: E402
 
 _INTERNAL_CODE_LEAK_RE = re.compile(
     r"(?:brief|ask|bell|confirm|ruling|patrol|receipt|stopped|void|plan|design):[^\s]+|loopwork/[^\s]+|\brun=(?:on|off)\b",
@@ -69,8 +70,31 @@ def _run_loop_cli(argv: list[str], *, cwd: Path, env_overrides: dict[str, str]) 
     return rc, out_buf.getvalue(), err_buf.getvalue()
 
 
-def _seed_record(forge: FakeForge, issue_ref: str, owner: str, rec: dict[str, Any], human: str = "说明") -> None:
-    forge.add_comment(issue_ref, owner, render_record_comment(human, rec, rec["kind"]))
+def _seed_record(
+    forge: FakeForge,
+    issue_ref: str,
+    owner: str,
+    rec: dict[str, Any],
+    human: str = "说明",
+    *,
+    write_log_home: Path | None = None,
+) -> dict[str, Any]:
+    body = render_record_comment(human, rec, rec["kind"])
+    comment = forge.add_comment(issue_ref, owner, body)
+    if write_log_home is not None:
+        write_log_home.mkdir(parents=True, exist_ok=True)
+        JsonlWriteLogStore(path=write_log_home / "write-log.jsonl").append_entry(
+            {
+                "v": 1,
+                "issue": issue_ref,
+                "comment_id": comment["id"],
+                "key": rec["key"],
+                "kind": rec["kind"],
+                "digest": content_digest(body),
+                "at": rec.get("at") or "2026-12-01T10:00:00+08:00",
+            }
+        )
+    return comment
 
 
 def _assert_no_internal_leaks_or_host_bindings(tc: unittest.TestCase, payload: dict[str, Any], redact_root: Path) -> None:
@@ -130,22 +154,22 @@ class TestLoopHelpWizard(unittest.TestCase):
                     "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
                     "at": "2026-12-01T10:00:00+08:00", "owner": "alice", "source": "用户", "repos": [repo_slug],
                     "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                })
+                }, write_log_home=home)
                 _seed_record(backing, ref, "alice", {
                     "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
                     "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行",
                     "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
                     "gates": {"进入需求规划": "自动"},
-                })
+                }, write_log_home=home)
                 _seed_record(backing, ref, "alice", {
                     "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
                     "at": "2026-12-01T10:02:00+08:00", "state": "on",
-                })
+                }, write_log_home=home)
                 _seed_record(backing, ref, "alice", {
                     "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1,
                     "refs": [], "at": "2026-12-01T10:03:00+08:00", "title": "承接", "session": "阶段",
                     "done_when": ["完成"],
-                })
+                }, write_log_home=home)
                 backing.set_session(f"{ref}:brief:1#1", state="running")
                 backing.read_only = False
 
@@ -328,7 +352,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                     "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
                     "at": "2026-12-01T10:00:00+08:00", "owner": "alice", "source": "用户", "repos": ["o/r"],
                     "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                })
+                }, write_log_home=home)
                 return iss["ref"]
 
             # 1. waiting_user (with deliberate internal codes in ask body/topic to verify sanitization)
@@ -582,7 +606,7 @@ class TestLoopHelpWizard(unittest.TestCase):
             _seed_record(ff2, ref_r, "alice", {
                 "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
                 "at": "2026-12-01T10:00:00+08:00", "source": "口头", "repos": ["team/app"], "title": "复盘中任务",
-            })
+            }, write_log_home=home)
             _seed_record(ff2, ref_r, "alice", {
                 "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
                 "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行", "retro": True,
@@ -853,7 +877,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                 "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
                 "at": "2026-12-01T10:00:00+08:00", "owner": "alice", "source": "用户", "repos": ["acme/wait"],
                 "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-            })
+            }, write_log_home=cold_home)
             _seed_record(ff_wait, ref, "alice", {
                 "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
                 "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "定型",

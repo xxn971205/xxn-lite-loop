@@ -8,8 +8,9 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,7 +29,7 @@ from .onboarding import (
     format_next_steps_lines, help_error_next_step, next_steps_for, onboard_repo_card, read_verify_hint,
 )
 from .paths import active_loop_home, is_windows_style_path
-from .schema import ValidationError
+from .schema import ValidationError, parse_comment_record
 from .skills_catalog import ResolvedSkill, find_retired_skill_overrides, list_available_skills, resolve_skill_path
 from .store import FakeForge
 from .update_check import format_update_notice_lines, read_update_summary
@@ -259,6 +260,7 @@ def _collect_config_summary(
             "effective_summary": {
                 "retro": layered.effective.retro, "prod_verify": layered.effective.prod_verify,
                 "review_limit": layered.effective.review_limit,
+                "patrol_interval_minutes": layered.effective.patrol.interval_minutes,
                 "confirm": dict(layered.effective.confirm), "gates": dict(layered.effective.gates),
             },
         },
@@ -266,22 +268,213 @@ def _collect_config_summary(
     )
 
 
-def _load_status_readonly(
+def _parse_observed_timestamp(raw: Any) -> tuple[datetime, str] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc), text
+
+
+def _extract_issue_last_observed_info(
+    raw_issue: Mapping[str, Any] | None,
+    active_sessions: Sequence[Mapping[str, Any]],
+    host_sessions: Mapping[str, Any] | None,
+    *,
+    snapshot_updated_at: str | None = None,
+) -> tuple[str | None, Literal["host_snapshot", "git_record", "none"]]:
+    host_pool: list[tuple[datetime, str]] = []
+    record_pool: list[tuple[datetime, str]] = []
+    fallback_pool: list[tuple[datetime, str]] = []
+
+    def _add(target: list[tuple[datetime, str]], val: Any) -> None:
+        parsed = _parse_observed_timestamp(val)
+        if parsed is not None:
+            target.append(parsed)
+
+    if isinstance(host_sessions, Mapping):
+        if snapshot_updated_at:
+            _add(host_pool, snapshot_updated_at)
+        for sess in active_sessions:
+            if not isinstance(sess, Mapping):
+                continue
+            fq = sess.get("fq_brief_key")
+            hs = host_sessions.get(fq) if isinstance(fq, str) else None
+            if isinstance(hs, Mapping):
+                for ts_key in ("last_activity_at", "updated_at", "observed_at", "heartbeat_at", "exited_at", "started_at"):
+                    _add(host_pool, hs.get(ts_key))
+
+    if isinstance(raw_issue, Mapping):
+        for c in raw_issue.get("comments") or ():
+            if not isinstance(c, Mapping):
+                continue
+            rec = parse_comment_record(dict(c))
+            if isinstance(rec, Mapping) and rec.get("at"):
+                _add(record_pool, rec.get("at"))
+            else:
+                _add(fallback_pool, c.get("updated_at"))
+                _add(fallback_pool, c.get("created_at"))
+        _add(fallback_pool, raw_issue.get("updated_at"))
+        _add(fallback_pool, raw_issue.get("created_at"))
+
+    if host_pool:
+        host_pool.sort(key=lambda pair: pair[0])
+        return host_pool[-1][1], "host_snapshot"
+    git_pool = record_pool or fallback_pool
+    if git_pool:
+        git_pool.sort(key=lambda pair: pair[0])
+        return git_pool[-1][1], "git_record"
+    return None, "none"
+
+
+def _format_observed_clause(
+    ts: str | None,
+    source: str | None,
+    *,
+    is_session_context: bool = True,
+) -> str:
+    if not isinstance(ts, str) or not ts.strip():
+        return "暂无观察时间记录"
+    if source == "host_snapshot":
+        return f"最后观察：{ts}"
+    if is_session_context:
+        return f"最近台账记录：{ts}（无实时会话观察时间）"
+    return f"最近台账记录：{ts}"
+
+
+def _has_verified_running_session(item: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(s, Mapping)
+        and s.get("git_state") == "running"
+        and s.get("host_state") == "running"
+        for s in (item.get("active_sessions") or ())
+    )
+
+
+def _is_takeover_pending(item: Mapping[str, Any], meta: Mapping[str, Any] | None = None) -> bool:
+    if str(item.get("lifecycle") or "") == "已结束":
+        return False
+    if isinstance(meta, Mapping) and meta.get("takeover_pending") is True:
+        return True
+    return any(
+        isinstance(w, Mapping)
+        and w.get("on") == "搭档"
+        and ("待接管" in str(w.get("why") or "") or "--adopt-log" in str(w.get("why") or ""))
+        for w in (item.get("waiting") or ())
+    )
+
+
+def _is_session_exited_pending_patrol(item: Mapping[str, Any]) -> bool:
+    if any(isinstance(w, Mapping) and w.get("on") == "巡检" for w in (item.get("waiting") or ())):
+        return True
+    return any(
+        isinstance(s, Mapping)
+        and s.get("git_state") == "running"
+        and s.get("host_state") in {"exited", "missing"}
+        for s in (item.get("active_sessions") or ())
+    )
+
+
+def _is_host_snapshot_unknown(item: Mapping[str, Any]) -> bool:
+    sessions = [s for s in (item.get("active_sessions") or ()) if isinstance(s, Mapping)]
+    running_git = [s for s in sessions if s.get("git_state") == "running"]
+    if not running_git:
+        return False
+    if any(s.get("host_state") in {"exited", "missing"} for s in running_git):
+        return False
+    return any(s.get("host_state") == "unknown" for s in running_git)
+
+
+def _classify_issue_situation(
+    item: Mapping[str, Any], meta: Mapping[str, Any] | None = None
+) -> str:
+    if _is_takeover_pending(item, meta):
+        return "takeover_pending"
+    has_user_wait = bool(item.get("unanswered_asks")) or any(
+        isinstance(w, Mapping) and w.get("on") == "用户" for w in (item.get("waiting") or ())
+    )
+    if has_user_wait:
+        return "waiting_user"
+    if _is_session_exited_pending_patrol(item):
+        return "session_exited_pending_patrol"
+    if bool(item.get("blocked")) or bool(item.get("blockers")):
+        return "blocked"
+    lc = str(item.get("lifecycle") or "")
+    if lc == "复盘中":
+        return "retro"
+    if lc in {"在跑", "收尾中"} or item.get("active_sessions"):
+        if _is_host_snapshot_unknown(item):
+            return "host_snapshot_unknown"
+        if _has_verified_running_session(item):
+            return "session_running"
+        return "awaiting_scheduler"
+    return "idle"
+
+
+def _load_status_readonly_with_meta(
     forge: Any, config: dict[str, Any], *, issue_ref: str | None,
     include_ended: bool, write_log: Any, host_store: Any,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
+    hstore = host_store if host_store is not None else forge
     with readonly_forge_guard(forge):
         issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
             forge, config, issue_ref=issue_ref, include_ended=include_ended, allow_ended_explicit=True,
             write_log=wl_store, write_log_entries=wl_entries, host_store=host_store, ignore_corrupt_log=True,
         )
-        return loop_status(
+        snapshot_updated_at: str | None = None
+        if host_sessions is not None and hasattr(hstore, "query_sessions"):
+            snap = hstore.query_sessions()
+            if getattr(snap, "trusted", False) and isinstance(getattr(snap, "updated_at", None), str):
+                snapshot_updated_at = snap.updated_at.strip() or None
+        status_payload = loop_status(
             issues, config, issue_filter=issue_ref, host_sessions=host_sessions,
             inflight_by_issue=inflight_by_issue, include_ended=include_ended,
             incomplete_repos=incomplete_repos,
         )
+    raw_by_ref: dict[str, Mapping[str, Any]] = {}
+    for raw_i in issues:
+        if isinstance(raw_i, Mapping):
+            r_ref = str(raw_i.get("ref") or f"{raw_i.get('repo', '')}#{raw_i.get('number', '')}")
+            if r_ref:
+                raw_by_ref[r_ref] = raw_i
+    issue_meta: dict[str, dict[str, Any]] = {}
+    for item in status_payload.get("issues") or ():
+        if not isinstance(item, Mapping):
+            continue
+        ref = str(item.get("issue") or "")
+        inf = inflight_by_issue.get(ref) if isinstance(inflight_by_issue, Mapping) else None
+        obs_ts, obs_src = _extract_issue_last_observed_info(
+            raw_by_ref.get(ref),
+            list(item.get("active_sessions") or ()),
+            host_sessions,
+            snapshot_updated_at=snapshot_updated_at,
+        )
+        issue_meta[ref] = {
+            "takeover_pending": bool(isinstance(inf, Mapping) and inf.get("takeover_pending")),
+            "last_observed_at": obs_ts,
+            "observed_source": obs_src,
+            "host_snapshot_trusted": host_sessions is not None,
+        }
+    return status_payload, issue_meta
+
+
+def _load_status_readonly(
+    forge: Any, config: dict[str, Any], *, issue_ref: str | None,
+    include_ended: bool, write_log: Any, host_store: Any,
+) -> dict[str, Any]:
+    status_payload, _ = _load_status_readonly_with_meta(
+        forge, config, issue_ref=issue_ref, include_ended=include_ended,
+        write_log=write_log, host_store=host_store,
+    )
+    return status_payload
 
 
 def _detect_question_intent(question: str | None) -> str | None:
@@ -307,21 +500,31 @@ def _blocker_plain_reason(item: Mapping[str, Any]) -> str:
     return _BLOCKER_PLAIN_DESC.get(str(first.get("kind") or "")) or _sanitize_plain_text(str(first.get("summary") or "当前存在阻塞项"))
 
 
-def _classify_issues(status_payload: Mapping[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
+def _classify_issues(
+    status_payload: Mapping[str, Any] | None,
+    *,
+    issue_meta: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     buckets: dict[str, list[dict[str, Any]]] = {"waiting_user": [], "blocked": [], "retro": [], "running": [], "idle": []}
     for item in (status_payload.get("issues") or []) if status_payload else ():
         if not isinstance(item, dict):
             continue
+        ref = str(item.get("issue") or "")
+        meta = (issue_meta or {}).get(ref)
+        if _is_takeover_pending(item, meta):
+            buckets["blocked"].append(item)
+            continue
         has_user_wait = bool(item.get("unanswered_asks")) or any(
             isinstance(w, dict) and w.get("on") == "用户" for w in (item.get("waiting") or [])
         )
-        is_blocked = bool(item.get("blocked")) or bool(item.get("blockers"))
+        is_exited_patrol = _is_session_exited_pending_patrol(item)
+        is_blocked = bool(item.get("blocked")) or bool(item.get("blockers")) or is_exited_patrol
         lc = str(item.get("lifecycle") or "")
         if has_user_wait:
             buckets["waiting_user"].append(item)
         if is_blocked:
             buckets["blocked"].append(item)
-        if lc == "复盘中":
+        if lc == "复盘中" and not is_exited_patrol:
             buckets["retro"].append(item)
         elif not has_user_wait and not is_blocked:
             if lc in {"在跑", "收尾中"} or item.get("active_sessions"):
@@ -378,8 +581,20 @@ def _build_recommendations_and_summary(
     config_summary: Mapping[str, Any], explicit_skill: ResolvedSkill | None, list_all_skills: bool,
     skills_out: list[dict[str, Any]], decision: EntryDecision | None = None,
     machine: MachineFacts | None = None, repo: RepoFacts | None = None,
+    issue_meta: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[str, list[HelpRecommendation]]:
     recs: list[HelpRecommendation] = []
+    eff_cfg = config_summary.get("effective_summary") if isinstance(config_summary.get("effective_summary"), Mapping) else {}
+    raw_interval = eff_cfg.get("patrol_interval_minutes")
+    patrol_interval_minutes = int(raw_interval) if isinstance(raw_interval, int) and not isinstance(raw_interval, bool) and raw_interval > 0 else 15
+    meta_map = issue_meta or {}
+
+    def _obs_clause(item: Mapping[str, Any], *, is_session_context: bool = True) -> str:
+        ref_k = str(item.get("issue") or "")
+        m = meta_map.get(ref_k)
+        ts = m.get("last_observed_at") if isinstance(m, Mapping) else None
+        src = m.get("observed_source") if isinstance(m, Mapping) else None
+        return _format_observed_clause(ts, src, is_session_context=is_session_context)
     if topic == "skills":
         if explicit_skill is not None:
             summary = f"已为你定位辅助技能「{explicit_skill.name}」（来源：{explicit_skill.source}），用途：{explicit_skill.spec.summary}。你可以按返回路径直接读取，未改动任何文件。"
@@ -455,12 +670,33 @@ def _build_recommendations_and_summary(
                         f"loop status --issue {ref} --json",
                     ))
                 elif bucket_name == "blocked":
-                    recs.append(HelpRecommendation(
-                        "high", f"需求 {_issue_label(item)} 当前卡住：{_blocker_plain_reason(item)}",
-                        "先让搭档定位根因并给出处置方案，不要盲目重跑",
-                        f"需求 {ref} 现在卡住了，请帮我查清楚真正原因并给出下一步可选方案和风险，先别擅自改动。",
-                        f"loop status --issue {ref} --json",
-                    ))
+                    item_meta = meta_map.get(ref)
+                    obs = _obs_clause(item, is_session_context=True)
+                    if _is_takeover_pending(item, item_meta):
+                        recs.append(HelpRecommendation(
+                            "high",
+                            f"需求 {_issue_label(item)} 处于新机待接管状态（本机暂无该单写入日志，{obs}），已暂停自动推进",
+                            f"禁止干等：请先确认旧机已停止写入，再由搭档执行 `loop sync --adopt-log --issue {ref}` 完成接管（或整体拷入旧机写入日志）",
+                            f"需求 {ref} 在本机处于待接管状态，请先确认旧机已停止写入，再帮我执行接管同步并汇报当前真实状态。",
+                            f"loop status --issue {ref} --json",
+                        ))
+                    elif _is_session_exited_pending_patrol(item) and not (item.get("blocked") or item.get("blockers")):
+                        cur_name = _sanitize_plain_text(str((item.get("current_unit") or {}).get("name") or "当前阶段"))
+                        recs.append(HelpRecommendation(
+                            "high",
+                            f"需求 {_issue_label(item)} 的「{cur_name}」工作会话已退出或未见运行，正等待巡检复核（{obs}）",
+                            f"不要当作正常推进干等；可先运行只读巡检预演核实，或由巡检执行 `loop patrol --issue {ref}` 确认是否失联并推进后续处置",
+                            f"需求 {ref} 的工作会话已退出但还没交回执，请帮我核实是否失联并按巡检流程处理，不要干等。",
+                            f"loop patrol --dry-run --issue {ref}",
+                        ))
+                    else:
+                        recs.append(HelpRecommendation(
+                            "high",
+                            f"需求 {_issue_label(item)} 当前卡住：{_blocker_plain_reason(item)}（{_obs_clause(item, is_session_context=False)}）",
+                            "先让搭档定位根因并给出处置方案，不要盲目重跑",
+                            f"需求 {ref} 现在卡住了，请帮我查清楚真正原因并给出下一步可选方案和风险，先别擅自改动。",
+                            f"loop status --issue {ref} --json",
+                        ))
                 elif bucket_name == "retro":
                     recs.append(HelpRecommendation(
                         "medium", f"需求 {_issue_label(item)} 已进入复盘收尾阶段",
@@ -470,12 +706,33 @@ def _build_recommendations_and_summary(
                     ))
                 else:
                     cur_name = _sanitize_plain_text(str((item.get("current_unit") or {}).get("name") or "当前阶段"))
-                    recs.append(HelpRecommendation(
-                        "medium", f"需求 {_issue_label(item)} 正在推进「{cur_name}」",
-                        "继续等待当前阶段产出结果，需要了解细节时可向搭档要一份大白话进展摘要",
-                        f"请用大白话同步一下需求 {ref} 的最新进展，告诉我目前完成到哪、还有没有需要我拍板的事项。",
-                        f"loop status --issue {ref} --json",
-                    ))
+                    if _is_host_snapshot_unknown(item):
+                        obs = _obs_clause(item, is_session_context=True)
+                        recs.append(HelpRecommendation(
+                            "medium",
+                            f"需求 {_issue_label(item)} 处于「{cur_name}」，当前无可信宿主快照，会话实际运行状态未知（{obs}）",
+                            f"未确认是否仍在运行；当前巡检配置周期为每 {patrol_interval_minutes} 分钟（不代表巡检会话一定在跑），请核实巡检是否在运行，或先运行只读巡检预演复查",
+                            f"需求 {ref} 当前没有可信的会话快照、运行状态未知，请帮我核实巡检是否在运行并复查最新进展。",
+                            f"loop patrol --dry-run --issue {ref}",
+                        ))
+                    elif _has_verified_running_session(item):
+                        obs = _obs_clause(item, is_session_context=True)
+                        recs.append(HelpRecommendation(
+                            "medium",
+                            f"需求 {_issue_label(item)} 正在推进「{cur_name}」（会话在跑，{obs}）",
+                            "当前会话正在运行中，可等待本阶段产出结果；需要了解细节时可向搭档要一份大白话进展摘要",
+                            f"请用大白话同步一下需求 {ref} 的最新进展，告诉我目前完成到哪、还有没有需要我拍板的事项。",
+                            f"loop status --issue {ref} --json",
+                        ))
+                    else:
+                        obs = _obs_clause(item, is_session_context=False)
+                        recs.append(HelpRecommendation(
+                            "medium",
+                            f"需求 {_issue_label(item)} 处于「{cur_name}」待调度推进（当前尚未开启或无运行中的工作会话，{obs}）",
+                            "当前没有运行中的工作会话，不要误以为后台正在执行；请先唤醒调度推进下一步动作，或只读查看待执行动作",
+                            f"需求 {ref} 已开工但目前没有运行中的工作会话，请帮我唤醒调度并确认下一步该派什么活。",
+                            f"loop next --issue {ref} --json",
+                        ))
         if not recs and buckets["idle"]:
             for item in buckets["idle"]:
                 ref = str(item.get("issue") or "")
@@ -504,11 +761,50 @@ def _build_recommendations_and_summary(
         if topic == "waiting_user":
             summary = f"目前有 {len(buckets['waiting_user'])} 个需求在等你确认拍板，优先处理 {_issue_label(buckets['waiting_user'][0])}；如需了解细节，可直接把下方话术发给搭档。"
         elif topic == "blocked":
-            summary = f"目前有 {len(buckets['blocked'])} 个需求遇到阻塞卡点，优先排查 {_issue_label(buckets['blocked'][0])}（{_blocker_plain_reason(buckets['blocked'][0])}）。"
+            first_blk = buckets["blocked"][0]
+            first_blk_ref = str(first_blk.get("issue") or "")
+            if _is_takeover_pending(first_blk, meta_map.get(first_blk_ref)):
+                first_blk_obs = _obs_clause(first_blk, is_session_context=True)
+                summary = (
+                    f"目前有 {len(buckets['blocked'])} 个需求待处理，优先处理 {_issue_label(first_blk)}："
+                    f"新机待接管（本机暂无该单写入日志，{first_blk_obs}），已暂停自动推进，不要干等，"
+                    f"请确认旧机停写后先执行 `loop sync --adopt-log --issue {first_blk_ref}`。"
+                )
+            elif _is_session_exited_pending_patrol(first_blk) and not (first_blk.get("blocked") or first_blk.get("blockers")):
+                first_blk_obs = _obs_clause(first_blk, is_session_context=True)
+                summary = (
+                    f"目前有 {len(buckets['blocked'])} 个需求待处理，优先处理 {_issue_label(first_blk)}："
+                    f"工作会话已退出或未见运行，正等待巡检复核（{first_blk_obs}），请不要当作正常推进干等。"
+                )
+            else:
+                first_blk_obs = _obs_clause(first_blk, is_session_context=False)
+                summary = (
+                    f"目前有 {len(buckets['blocked'])} 个需求遇到阻塞卡点，优先排查 {_issue_label(first_blk)}"
+                    f"（{_blocker_plain_reason(first_blk)}，{first_blk_obs}）。"
+                )
         elif topic == "retro":
             summary = f"目前有 {len(buckets['retro'])} 个需求处于复盘阶段（如 {_issue_label(buckets['retro'][0])}），可以查看复盘结论并确认后续改进项。"
         elif topic == "running":
-            summary = f"目前有 {len(buckets['running'])} 个需求正在正常推进（如 {_issue_label(buckets['running'][0])}），暂无需要你立即处理的卡点。"
+            first_run = buckets["running"][0]
+            if _is_host_snapshot_unknown(first_run):
+                first_run_obs = _obs_clause(first_run, is_session_context=True)
+                summary = (
+                    f"目前有 {len(buckets['running'])} 个需求在台账上处于推进中（如 {_issue_label(first_run)}，{first_run_obs}），"
+                    f"但当前无可信宿主快照、会话状态未知；巡检配置周期为每 {patrol_interval_minutes} 分钟（不代表巡检会话一定在跑），"
+                    "请核实巡检是否在运行，或先运行只读巡检复查。"
+                )
+            elif _has_verified_running_session(first_run):
+                first_run_obs = _obs_clause(first_run, is_session_context=True)
+                summary = (
+                    f"目前有 {len(buckets['running'])} 个需求有会话正在运行（如 {_issue_label(first_run)}，{first_run_obs}），"
+                    "暂无需要你立即处理的卡点。"
+                )
+            else:
+                first_run_obs = _obs_clause(first_run, is_session_context=False)
+                summary = (
+                    f"目前有 {len(buckets['running'])} 个需求已开工、正等待调度推进（如 {_issue_label(first_run)}，"
+                    f"当前尚未开启或无运行中的工作会话，{first_run_obs}），请唤醒调度推进下一步。"
+                )
         elif buckets["idle"]:
             first_idle = buckets["idle"][0]
             first_lc = str(first_idle.get("lifecycle") or "")
@@ -647,6 +943,7 @@ def run_help(
 
     explicit_target = _has_explicit_target(args, eff_env)
     status_available, status_payload = False, None
+    issue_meta: dict[str, dict[str, Any]] = {}
     runtime_config: Mapping[str, Any] | None = None
     probe_result: OriginProbeResult | None = None
     probe_cwd = explicit_repo_dir if explicit_repo_dir is not None else eff_cwd
@@ -691,7 +988,7 @@ def run_help(
                     if explicit_target:
                         raise FileNotFoundError(f"指定的 store 文件不存在: {store_path}")
                 else:
-                    status_payload = _load_status_readonly(
+                    status_payload, issue_meta = _load_status_readonly_with_meta(
                         runtime.forge, runtime.config, issue_ref=issue_ref,
                         include_ended=bool(getattr(args, "include_ended", False)),
                         write_log=runtime.write_log, host_store=runtime.host_store,
@@ -714,7 +1011,7 @@ def run_help(
         local_home=local_home,
     )
 
-    buckets = _classify_issues(status_payload)
+    buckets = _classify_issues(status_payload, issue_meta=issue_meta)
     work_state: WorkState = _derive_work_state(status_available, buckets)
     machine_facts: MachineFacts | None = None
     repo_facts: RepoFacts | None = None
@@ -747,8 +1044,26 @@ def run_help(
     plain_summary, recs = _build_recommendations_and_summary(
         topic=topic, buckets=buckets, doctor_summary=doctor_summary, config_summary=config_summary,
         explicit_skill=explicit_skill, list_all_skills=list_all_skills, skills_out=skills_out,
-        decision=decision, machine=machine_facts, repo=repo_facts,
+        decision=decision, machine=machine_facts, repo=repo_facts, issue_meta=issue_meta,
     )
+    eff_cfg_out = config_summary.get("effective_summary") if isinstance(config_summary.get("effective_summary"), Mapping) else {}
+    raw_patrol_int = eff_cfg_out.get("patrol_interval_minutes")
+    patrol_int_out = int(raw_patrol_int) if isinstance(raw_patrol_int, int) and not isinstance(raw_patrol_int, bool) and raw_patrol_int > 0 else 15
+    observations: list[dict[str, Any]] = []
+    if status_available and isinstance(status_payload, Mapping):
+        for st_item in status_payload.get("issues") or ():
+            if not isinstance(st_item, Mapping):
+                continue
+            obs_ref = str(st_item.get("issue") or "")
+            obs_meta = issue_meta.get(obs_ref)
+            sit_kind = _classify_issue_situation(st_item, obs_meta)
+            observations.append({
+                "issue": obs_ref,
+                "situation": sit_kind,
+                "last_observed_at": obs_meta.get("last_observed_at") if isinstance(obs_meta, Mapping) else None,
+                "observed_source": obs_meta.get("observed_source") if isinstance(obs_meta, Mapping) else "none",
+                "configured_patrol_interval_minutes": patrol_int_out if sit_kind == "host_snapshot_unknown" else None,
+            })
     primary_issue = next((str(buckets[k][0].get("issue") or "") for k in WORK_STATE_PRIORITY if buckets[k]), None) or None
     if skill_only_mode:
         next_steps = (
@@ -792,6 +1107,7 @@ def run_help(
         "pending_setup": list(decision.pending_setup) if decision is not None else [],
         "onboarding": onboarding_payload, "next_steps": next_steps,
         "plain_summary": plain_summary, "doctor_summary": doctor_summary, "config_summary": config_summary,
+        "observations": observations,
         "recommendations": [rec.to_dict() for rec in recs], "skills": skills_out,
         "update_summary": update_summary.to_dict(), "wakeup": wakeup_payload, "guardrail": HELP_GUARDRAIL,
     }

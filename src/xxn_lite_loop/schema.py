@@ -63,6 +63,7 @@ from .yaml_frontmatter import (
     _split_top_level,
     _strip_comment,
     parse_markdown_frontmatter,
+    parse_record_file_content,
     parse_yaml_document,
 )
 
@@ -107,6 +108,7 @@ __all__ = [
     "is_valid_stage_id",
     "parse_comment_record",
     "parse_markdown_frontmatter",
+    "parse_record_file_content",
     "parse_yaml_document",
     "pr_token",
     "render_record_comment",

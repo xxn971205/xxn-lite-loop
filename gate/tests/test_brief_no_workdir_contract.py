@@ -46,6 +46,7 @@ from xxn_lite_loop.write_ops import record_entry  # noqa: E402
 
 OWNER = "alice"
 EXPECTED_OPEN_THEN = "用 record 打印的简报全文开一个顶层会话，标题如上；会话先在参与仓执行简报中的认领命令再干活"
+EXPECTED_LIGHT_OPEN_THEN = "用 record 打印的简报全文开一个顶层会话，标题如上；非代码单元走轻量认领（workspace_mode=light），直接执行简报中的认领命令，禁止自造多余 worktree 或干活分支"
 
 FULL_DESIGN_MD = """# 测试设计
 
@@ -297,8 +298,9 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         self.assertNotIn("workdir", act1)
         self.assertNotIn("baseline_branch", act1)
         self.assertEqual(act1["repos"], ["org/backend", "org/frontend"])
+        self.assertEqual(act1["workspace_mode"], "light")
         self.assertEqual(act1["claim_command"], f"loop claim --brief {issue_ref}:brief:1#1")
-        self.assertEqual(act1["then"], EXPECTED_OPEN_THEN)
+        self.assertEqual(act1["then"], EXPECTED_LIGHT_OPEN_THEN)
 
         forge = FakeForge(self.store_path)
         check_after_next(forge, self.home, OWNER, issue_ref, nx1, "next:stage1", config=self.config_data)
@@ -377,6 +379,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         self.assertEqual(act_m["unit"], "3.1")
         self.assertNotIn("workdir", act_m)
         self.assertEqual(act_m["repos"], ["org/backend"])
+        self.assertEqual(act_m["workspace_mode"], "worktree")
         self.assertEqual(act_m["claim_command"], f"loop claim --brief {issue_m}:brief:3.1#1")
         self.assertEqual(act_m["baseline_branch"], f"loop/org+backend-{issue_m.split('#')[1]}-main")
         self.assertEqual(act_m["then"], EXPECTED_OPEN_THEN)
