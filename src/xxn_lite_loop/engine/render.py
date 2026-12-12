@@ -236,6 +236,11 @@ def render_brief_body(
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief_key = format_fq_key(issue_ref, brief_key)
     claim_part = f"仓库：{repos_str} | 认领：`loop claim --brief {fq_brief_key}`"
+    multi_repo_extra = (
+        f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 `loop claim --brief {fq_brief_key} --join <根认领 ID>`。"
+        if len(brief_repos) > 1
+        else ""
+    )
     title = session_title(issue_title, unit_id, attempt, stage_name=st_name, reason_label=reason_label)
     tier = folded.effective_plan_tier
     methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home, repo_dir=repo_dir)
@@ -254,7 +259,7 @@ def render_brief_body(
             [
                 f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
                 f"2. 要裁的事：refs={refs}{design_part}",
-                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。{release_notice}",
+                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。{release_notice}{multi_repo_extra}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --file 裁决.md`；"
@@ -280,7 +285,7 @@ def render_brief_body(
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：在未记 stopped 前，有摘要或新承诺时记 `loop record follow --issue {issue_ref}`，新承诺敲搭档。"
-                    f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。"
+                    f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。{multi_repo_extra}"
                     f"{COMPACTION_REREAD_CLAUSE}"
                 ),
             ]
@@ -390,11 +395,6 @@ def render_brief_body(
     boundary_extra = (
         f"交付小阶段和修复会话先用 `git push origin HEAD:refs/heads/{push_branch}` 推送干活分支，再用 `loop pr create --brief {fq_brief_key} --title <标题>` 创建或复用指向需求基线 `loop/*` 的 PR（禁止直调裸平台建 PR 命令）。PR 可合（CI 过、评审无阻塞）后交回，由调度确认并合并交回时的提交，算同一次 attempt。"
         if is_merge_unit(unit_id)
-        else ""
-    )
-    multi_repo_extra = (
-        f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 `loop claim --brief {fq_brief_key} --join <根认领 ID>`。"
-        if len(brief_repos) > 1
         else ""
     )
     bundle_hint = ""

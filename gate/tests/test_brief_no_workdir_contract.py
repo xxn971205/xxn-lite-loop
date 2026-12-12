@@ -549,20 +549,47 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         forge = FakeForge(self.store_path)
         folded = fold_issue(forge.get_issue(issue_ref), OWNER)
 
-        # New brief passes for stage, ruling, follow
+        # New brief passes for stage, ruling, follow (single-repo omits --join)
         _, stage_body, _ = render_brief_body(folded, "阶段", "1", 1, [])
         self.assertEqual(validate_brief_text(stage_body, session="阶段", unit_id="1"), [])
         self.assertNotIn("工作目录：", stage_body)
+        self.assertNotIn("--join <根认领 ID>", stage_body)
 
         _, ruling_body, _ = render_brief_body(folded, "裁决", "裁决:receipt:1#1", 1, ["receipt:1#1"])
         self.assertEqual(validate_brief_text(ruling_body, session="裁决", unit_id="裁决:receipt:1#1"), [])
         self.assertIn("仓库：org/backend | 认领：`loop claim --brief ", ruling_body.splitlines()[0])
         self.assertNotIn("工作目录：", ruling_body)
+        self.assertNotIn("--join <根认领 ID>", ruling_body)
 
         _, follow_body, _ = render_brief_body(folded, "跟进", "跟进", 1, [])
         self.assertEqual(validate_brief_text(follow_body, session="跟进", unit_id="跟进"), [])
         self.assertIn("仓库：org/backend | 认领：`loop claim --brief ", follow_body.splitlines()[0])
         self.assertNotIn("工作目录：", follow_body)
+        self.assertNotIn("--join <根认领 ID>", follow_body)
+
+        # Multi-repo briefs MUST include --join guidance across all 3 templates (stage, ruling, follow)
+        multi_ref = self._create_issue(
+            title="多仓三模板校验",
+            intake_repos=["org/backend", "org/frontend"],
+            stages=[("1", "需求承接")],
+        )
+        sched = self.home / "roles" / "调度"
+        for unit, session in (("1", "阶段"), ("裁决:receipt:1#1", "裁决"), ("跟进", "跟进")):
+            rc_m, out_m, err_m = self._run_cli(
+                ["brief", "--issue", multi_ref, "--stage", unit, "--session", session],
+                cwd=sched,
+            )
+            self.assertEqual(rc_m, 0, f"{session} failed: {err_m}")
+            b_m = json.loads(out_m)
+            self.assertNotIn("workdir", b_m)
+            self.assertEqual(b_m["repos"], ["org/backend", "org/frontend"])
+            self.assertIn("仓库：org/backend、org/frontend", b_m["brief"].splitlines()[0])
+            expected_join = (
+                f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 "
+                f"`loop claim --brief {b_m['fq_key']} --join <根认领 ID>`。"
+            )
+            self.assertIn(expected_join, b_m["brief"], f"{session} missing --join hint")
+            self.assertEqual(validate_brief_text(b_m["brief"], session=session, unit_id=unit), [])
 
         # Missing 仓库：
         no_repo = stage_body.replace("仓库：", "项目：")
