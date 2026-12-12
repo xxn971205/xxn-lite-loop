@@ -182,18 +182,35 @@ class TestPatternDetectionAndSanitization(unittest.TestCase):
         samples = [
             "路径 /Users/alice/work/app.py",
             "仅用户目录 /Users/alice 结束",
+            "小写 /users/alice/private.log",
+            "大写 /USERS/ALICE/private.log",
+            r'JSON 斜杠转义 {"path":"\/Users\/alice\/private.log"}',
+            "URL 参数 https://example.org/?file=/Users/alice/private.txt",
+            "URL 锚点 https://example.org/page#/home/bob/notes.md",
+            r'URL 参数转义 https://example.org/?file=\/Users\/alice\/private.txt',
             "URI file:///Users/alice/design.md",
             "Linux /home/bob/repo/main.py",
+            "Linux 大写 /HOME/bob/repo/main.py",
+            r'Linux JSON 转义 {"p":"\/home\/bob\/secret.txt"}',
             r"Windows C:\Users\Alice\repo\file.py",
+            r"Windows 小写 c:\users\alice\file.py",
             "Windows slash D:/Users/Bob/file.py",
             r'JSON {"path":"C:\\Users\\Alice\\repo\\file.py"}',
             "Host /.t3/userdata/providers/p1/config.json",
+            "Host 大写 /.T3/USERDATA/providers/p1",
+            r'Host JSON 转义 {"p":"\/.t3\/userdata\/providers\/p1"}',
             r"Host win \.t3\userdata\providers\p1",
             "ACP /antigravity-acp/brain/conv-1/notes.md",
+            "ACP 绝对路径 /opt/host/antigravity-acp/brain/conv-1",
             r"ACP win \antigravity-acp\brain\conv-1",
             "Pkg site-packages/xxn_lite_loop/methods/common.md",
+            "Pkg 绝对路径 /usr/lib/python3.12/site-packages/xxn_lite_loop/loop.py",
+            "Pkg 虚拟环境 .venv/lib/python3.12/site-packages/xxn_lite_loop/loop.py",
             r"Pkg win site-packages\xxn_lite_loop\methods\common.md",
+            r'Pkg JSON 转义 {"p":"site-packages\/xxn_lite_loop\/loop.py"}',
             "Tmp /tmp/design.md",
+            "Tmp 大写 /TMP/design.md",
+            r'Tmp JSON 转义 {"p":"\/tmp\/design.md"}',
             "Tmp root /tmp/",
             "Tmp URI file:///tmp/x.md",
             "Private tmp /private/tmp/loop-1/a.md",
@@ -211,6 +228,9 @@ class TestPatternDetectionAndSanitization(unittest.TestCase):
     def test_no_false_positives_on_web_urls_and_logical_relative_paths(self) -> None:
         clean_samples = [
             "https://github.com/tmp/demo/issues/1",
+            "https://github.com/example/repo/tree/main/site-packages/xxn_lite_loop/example.py",
+            "https://github.com/example/repo/blob/main/antigravity-acp/README.md",
+            "https://github.com/example/repo/blob/main/.t3/userdata/sample.json",
             "https://gitlab.corp.example/home/app/-/merge_requests/2",
             "https://docs.example.com/Users/guide/start",
             "https://example.com/var/folders/index.html",
@@ -218,6 +238,9 @@ class TestPatternDetectionAndSanitization(unittest.TestCase):
             "<loop_home>/methods/common.md",
             ".xxn-loop/hints.md",
             "~/.xxn-loop/methods/delivery.md",
+            "docs/site-packages/xxn_lite_loop/README.md",
+            "docs/antigravity-acp/README.md",
+            "docs/.t3/userdata/README.md",
             "src/tmp/helper.py",
             "docs/home/overview.md",
             "api/Users/profile.ts",
@@ -637,8 +660,15 @@ class TestLegacyBriefWorkdirBoundary(unittest.TestCase):
                     "repos": ["team/app"],
                     "workdir": valid_wd,
                 }
-                self.assertTrue(is_valid_legacy_brief_workdir(ref, brief_rec))
-                checked_copy = prepare_record_for_leak_check(ref, brief_rec)
+                self.assertTrue(is_valid_legacy_brief_workdir(ref, brief_rec, allowed_repos=["team/app"]))
+                # Missing both brief.repos and allowed_repos MUST fail closed
+                self.assertFalse(
+                    is_valid_legacy_brief_workdir(
+                        ref,
+                        {"kind": "brief", "stage": "3.1", "attempt": 1, "workdir": valid_wd},
+                    )
+                )
+                checked_copy = prepare_record_for_leak_check(ref, brief_rec, allowed_repos=["team/app"])
                 self.assertNotIn("workdir", checked_copy)
 
                 res = record_entry(
@@ -723,6 +753,37 @@ class TestLegacyBriefWorkdirBoundary(unittest.TestCase):
                             )
                         self.assertEqual(spy2.write_calls, [])
 
+                # 3b) Omitted brief.repos + wrong part_repo workdir MUST be rejected via intake.repos (Finding 4)
+                wrong_part_wd = valid_wd.replace("/team+app/", "/team+other/")
+                self.assertFalse(
+                    is_valid_legacy_brief_workdir(
+                        ref,
+                        {"kind": "brief", "stage": "3.1", "attempt": 2, "workdir": wrong_part_wd},
+                        allowed_repos=["team/app"],
+                    )
+                )
+                spy_omit = _WriteSpyForge(forge)
+                with self.assertRaises(ValidationError) as ctx_omit:
+                    record_entry(
+                        spy_omit, cfg, ref, "brief",
+                        {
+                            "key": "brief:3.1#2",
+                            "stage": "3.1",
+                            "attempt": 2,
+                            "refs": [],
+                            "title": "核心实现",
+                            "session": "阶段",
+                            "done_when": ["通过测试"],
+                            "workdir": wrong_part_wd,
+                        },
+                        "干净正文",
+                        cwd=str(roles["调度"]),
+                        write_log=wl,
+                        management_command=("brief", None),
+                    )
+                self.assertIn("本机绝对/临时路径泄漏", str(ctx_omit.exception))
+                self.assertEqual(spy_omit.write_calls, [])
+
                 # 4) Non-brief record MUST NEVER exempt legacy workdir paths
                 spy3 = _WriteSpyForge(forge)
                 with self.assertRaises(ValidationError):
@@ -749,6 +810,9 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                 for title, md in (
                     ("修复 /Users/alice/app.py 问题", "干净正文"),
                     ("干净标题", "详见 /tmp/secret.md"),
+                    ("干净标题", "详见 /users/alice/private.log"),
+                    ("干净标题", r'详见 {"path":"\/Users\/alice\/private.log"}'),
+                    ("干净标题", "详见 https://example.org/?file=/Users/alice/private.txt"),
                     ("干净标题", "---\nbrought:\n  需求说明: /home/bob/spec.md\n  设计: 无\n  测试期望: 无\n  阶段拆分: 无\n---\n干净正文"),
                 ):
                     spy.write_calls.clear()
@@ -758,6 +822,21 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                         )
                     self.assertIn("本机绝对/临时路径泄漏", str(ctx_err.exception))
                     self.assertEqual(spy.write_calls, [], f"Leaked write for title={title!r}")
+
+                # Normal repo URLs and repo-relative paths MUST be allowed (Finding 5)
+                ok_created = create_demand_issue_with_intake(
+                    forge,
+                    cfg,
+                    repo="team/app",
+                    title="文档引用正常路径",
+                    raw_markdown=(
+                        "参考 https://github.com/example/repo/tree/main/site-packages/xxn_lite_loop/example.py "
+                        "与 docs/site-packages/xxn_lite_loop/README.md"
+                    ),
+                    cwd=str(roles["搭档"]),
+                    write_log=wl,
+                )
+                self.assertTrue(ok_created["issue"].startswith("team/app#"))
 
     def test_entrypoint_2_ledger_sync_zero_label_and_comment_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1240,6 +1319,50 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                         repo_dirs={"team/app": repo_dir},
                     )
                 self.assertEqual((root / "store.json").read_bytes(), store_snap)
+
+                # 3) Engineering issue item leaking local path in labels -> ValidationError in BOTH dry_run and apply (Finding 3)
+                eng_label_plan = {
+                    "v": 1,
+                    "plan_id": "plan-eng-label-leak",
+                    "source_issues": [ref],
+                    "items": [
+                        {
+                            "id": "E-LBL",
+                            "metric_evidence": "count=1",
+                            "root_cause_category": "工程规范与基建",
+                            "fix_layer": "工程结构/校验/CI",
+                            "destination": "工程",
+                            "delivery_mode": "issue",
+                            "proposal": "加固标签检查",
+                            "title": "工程改进",
+                            "body": "干净正文",
+                            "labels": ["/Users/alice/private"],
+                            "target": {"forge_kind": "fake", "host": "github.com", "repo": "team/app"},
+                        }
+                    ],
+                }
+                eng_label_approval = {
+                    "v": 1,
+                    "plan_id": "plan-eng-label-leak",
+                    "plan_sha256": compute_plan_sha256(eng_label_plan),
+                    "items": [{"id": "E-LBL", "approved": True}],
+                }
+                self.assertFalse(validate_retro_report(eng_label_plan).ok)
+                for is_dry in (True, False):
+                    with self.assertRaises(ValidationError):
+                        apply_retro_plan(
+                            eng_label_plan,
+                            eng_label_approval,
+                            forge=forge,
+                            config=cfg,
+                            write_log=wl,
+                            cwd=str(roles["搭档"]),
+                            env=env,
+                            cli_issues=[ref],
+                            repo_dirs={"team/app": repo_dir},
+                            dry_run=is_dry,
+                        )
+                    self.assertEqual((root / "store.json").read_bytes(), store_snap)
 
 
 if __name__ == "__main__":

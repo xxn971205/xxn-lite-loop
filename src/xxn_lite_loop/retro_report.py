@@ -280,7 +280,7 @@ def _validate_item(
 
     if dest_valid and dest in {"工程", "Loop"}:
         check_fields = (
-            ("title", "body", "proposal", "why_not_hardened", "metric_evidence")
+            ("title", "body", "labels", "proposal", "why_not_hardened", "metric_evidence")
             if dest == "工程"
             else (
                 ("outbound_title", "outbound_body", "counterexample_summary", "proposal", "why_not_hardened", "metric_evidence")

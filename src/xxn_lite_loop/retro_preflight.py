@@ -381,8 +381,11 @@ def _preflight_engineering_item(
         body = str(item.get("body") or "").strip()
         if not title or not body:
             raise ValidationError(f"工程 issue 项 {iid!r} 必须提供非空 title 与 body")
-        assert_no_remote_local_path_leaks({"title": title, "body": body}, context=f"retro apply 工程 issue {iid}")
         labels = _validate_engineering_issue_labels(item.get("labels"), iid)
+        assert_no_remote_local_path_leaks(
+            {"title": title, "body": body, "labels": labels},
+            context=f"retro apply 工程 issue {iid}",
+        )
         _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         return {
             "repo": repo,

@@ -30,6 +30,7 @@ from .engine import (
     review_limit_exceeded,
     ruling_policy_for_unit,
 )
+from .engine.state import resolve_brief_repos
 from .follow import find_voided_follow_commitment_dedup
 from .forge import (
     ForgeAuthorMismatchError,
@@ -805,7 +806,10 @@ def record_entry(
 
     # Stage A outbound local-path preflight (runs BEFORE dry_run return & BEFORE any remote write).
     canonical_issue_ref = str(issue.get("ref") or issue_ref)
-    preview_check_rec = prepare_record_for_leak_check(canonical_issue_ref, rec)
+    preview_allowed_repos = resolve_brief_repos(owner_folded) if rec.get("kind") == "brief" else None
+    preview_check_rec = prepare_record_for_leak_check(
+        canonical_issue_ref, rec, allowed_repos=preview_allowed_repos
+    )
     preview_rendered = render_record_comment(issue["title"], preview_check_rec, body)
     assert_no_remote_local_path_leaks(
         {f"record:{rec['key']}": preview_rendered},
@@ -877,7 +881,10 @@ def record_entry(
         if fresh_voided is not None:
             return fresh_voided
         fresh_ref = str(fresh_issue.get("ref") or issue_ref)
-        fresh_check_rec = prepare_record_for_leak_check(fresh_ref, rec)
+        fresh_allowed_repos = resolve_brief_repos(fresh_folded) if rec.get("kind") == "brief" else None
+        fresh_check_rec = prepare_record_for_leak_check(
+            fresh_ref, rec, allowed_repos=fresh_allowed_repos
+        )
         fresh_check_rendered = render_record_comment(fresh_issue["title"], fresh_check_rec, body)
         assert_no_remote_local_path_leaks(
             {f"record:{rec['key']}": fresh_check_rendered},

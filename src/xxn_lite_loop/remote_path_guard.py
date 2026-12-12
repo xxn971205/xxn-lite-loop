@@ -17,38 +17,96 @@ from .schema import ValidationError
 
 REDACTED_LOCAL_PATH = "<redacted-local-path>"
 
-_SEP = r"(?:\\\\|\\|/)"
-_WEB_URL_RE = re.compile(r"\b(?:https?|ssh|git)://[^\s\"'`<>)\]}，。；：、]+", re.IGNORECASE)
+_POSIX_SEP = r"(?:\\/|/)"
+_ANY_SEP = r"(?:\\\\|\\/|\\|/)"
+_WEB_URL_PATH_RE = re.compile(r"\b(?:https?|ssh|git)://[^\s\"'`<>)\]}*，。；：、?#]+", re.IGNORECASE)
 _STOP = r"\s\"'`<>)\]}*，。；：、"
+_POSIX_SEG = rf"[^{_STOP}/\\]"
+_POSIX_CHAIN = rf"(?:{_POSIX_SEP}{_POSIX_SEG}*)*"
+_ABS_OR_TILDE_PREFIX = (
+    rf"(?:(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?(?:~|{_POSIX_SEP})[^{_STOP}]*?{_ANY_SEP}"
+    rf"|(?<![A-Za-z0-9_])(?:(?:\\\\\\\\|\\\\)\?{_ANY_SEP})?[A-Za-z]:{_ANY_SEP}[^{_STOP}]*?{_ANY_SEP})"
+)
+_SITE_PKG_ENV_PREFIX = (
+    rf"(?:(?<![A-Za-z0-9._/\-])(?:\.?venv|virtualenv|conda|envs|lib)(?:{_ANY_SEP}[^{_STOP}]*?)?{_ANY_SEP})"
+)
 
 _LOCAL_PATH_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
-    # (pattern, skip_inside_web_url)
-    # 1-2. POSIX home paths: /Users/<u...>, /home/<u...> (including file:// URIs)
-    (re.compile(rf"(?<![A-Za-z0-9._/\-])(?:file://)?/Users/[^{_STOP}/\\]+(?:/[^{_STOP}\\]*)?"), True),
-    (re.compile(rf"(?<![A-Za-z0-9._/\-])(?:file://)?/home/[^{_STOP}/\\]+(?:/[^{_STOP}\\]*)?"), True),
-    # 3. Windows user home paths: [A-Za-z]:[/\\]Users[/\\]<u...> (raw or JSON-escaped \\)
+    # (pattern, skip_inside_web_url_path) — URL ?query and #fragment are NEVER skipped.
+    # 1-2. POSIX home paths: /Users/<u...>, /home/<u...> (case-insensitive, file://, raw / or JSON \/)
     (
         re.compile(
-            rf"(?<![A-Za-z0-9_])(?:(?:\\\\\\\\|\\\\)\?{_SEP})?[A-Za-z]:{_SEP}Users{_SEP}[^{_STOP}/\\]+(?:{_SEP}[^{_STOP}]*)?",
+            rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}Users{_POSIX_SEP}{_POSIX_SEG}+{_POSIX_CHAIN}",
             re.IGNORECASE,
         ),
-        False,
+        True,
     ),
-    # 4-6. Host / ADE / installed package internals
-    (re.compile(rf"{_SEP}\.t3{_SEP}userdata{_SEP}[^{_STOP}]*"), False),
-    (re.compile(rf"{_SEP}antigravity-acp{_SEP}[^{_STOP}]*"), False),
-    (re.compile(rf"site-packages{_SEP}xxn_lite_loop{_SEP}[^{_STOP}]*"), False),
-    # 7-9. POSIX temp directories: /private/tmp/, /tmp/, /private/var/folders/, /var/folders/
-    (re.compile(rf"(?<![A-Za-z0-9._/\-])(?:file://)?/private/tmp/[^{_STOP}\\]*"), True),
-    (re.compile(rf"(?<![A-Za-z0-9._/\-])(?:file://)?/tmp/[^{_STOP}\\]*"), True),
-    (re.compile(rf"(?<![A-Za-z0-9._/\-])(?:file://)?(?:/private)?/var/folders/[^{_STOP}\\]*"), True),
-    # 10. Windows temp directory: AppData\Local\Temp (raw, forward-slash, or JSON-escaped \\)
     (
         re.compile(
-            rf"AppData{_SEP}Local{_SEP}Temp(?:{_SEP}[^{_STOP}]*)?",
+            rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}home{_POSIX_SEP}{_POSIX_SEG}+{_POSIX_CHAIN}",
             re.IGNORECASE,
         ),
-        False,
+        True,
+    ),
+    # 3. Windows user home paths: [A-Za-z]:[/\\]Users[/\\]<u...> (raw or JSON-escaped \\ / \/)
+    (
+        re.compile(
+            rf"(?<![A-Za-z0-9_])(?:(?:\\\\\\\\|\\\\)\?{_ANY_SEP})?[A-Za-z]:{_ANY_SEP}Users{_ANY_SEP}{_POSIX_SEG}+(?:{_ANY_SEP}[^{_STOP}]*)?",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    # 4-6. Host / ADE / installed package internals (distinguish local/installed roots from repo-relative paths)
+    (
+        re.compile(
+            rf"(?:(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP}|~)?{_ANY_SEP}|{_ABS_OR_TILDE_PREFIX})\.t3{_ANY_SEP}userdata{_ANY_SEP}[^{_STOP}]*",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    (
+        re.compile(
+            rf"(?:(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP}|~)?{_ANY_SEP}|{_ABS_OR_TILDE_PREFIX})antigravity-acp{_ANY_SEP}[^{_STOP}]*",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    (
+        re.compile(
+            rf"(?:(?<![A-Za-z0-9._/\-])|{_ABS_OR_TILDE_PREFIX}|{_SITE_PKG_ENV_PREFIX})site-packages{_ANY_SEP}xxn_lite_loop{_ANY_SEP}[^{_STOP}]*",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    # 7-9. POSIX temp directories: /private/tmp/, /tmp/, /private/var/folders/, /var/folders/
+    (
+        re.compile(
+            rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}private{_POSIX_SEP}tmp{_POSIX_SEP}{_POSIX_SEG}*{_POSIX_CHAIN}",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    (
+        re.compile(
+            rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}tmp{_POSIX_SEP}{_POSIX_SEG}*{_POSIX_CHAIN}",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    (
+        re.compile(
+            rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?(?:{_POSIX_SEP}private)?{_POSIX_SEP}var{_POSIX_SEP}folders{_POSIX_SEP}{_POSIX_SEG}*{_POSIX_CHAIN}",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    # 10. Windows temp directory: AppData\Local\Temp (raw, forward-slash, or JSON-escaped \\ / \/)
+    (
+        re.compile(
+            rf"(?:(?<![A-Za-z0-9._/\-])|{_ABS_OR_TILDE_PREFIX})AppData{_ANY_SEP}Local{_ANY_SEP}Temp(?:{_ANY_SEP}[^{_STOP}]*)?",
+            re.IGNORECASE,
+        ),
+        True,
     ),
 )
 
@@ -56,8 +114,8 @@ _EXACT_LEGACY_WORK_REL_RE = re.compile(r"^work/[^/]+/[^/]+#\d+/[^/]+$")
 _LOCAL_PATH_DICT_KEYS: frozenset[str] = frozenset({"path", "marker_path", "worktree_root", "main_checkout"})
 
 
-def _web_url_spans(text: str) -> list[tuple[int, int]]:
-    return [(m.start(), m.end()) for m in _WEB_URL_RE.finditer(text)]
+def _web_url_path_spans(text: str) -> list[tuple[int, int]]:
+    return [(m.start(), m.end()) for m in _WEB_URL_PATH_RE.finditer(text)]
 
 
 def _in_spans(pos: int, spans: Sequence[tuple[int, int]]) -> bool:
@@ -70,7 +128,7 @@ def _in_spans(pos: int, spans: Sequence[tuple[int, int]]) -> bool:
 def _collect_leak_spans(text: str) -> list[tuple[int, int, str]]:
     if not text:
         return []
-    url_spans = _web_url_spans(text)
+    url_spans = _web_url_path_spans(text)
     raw_matches: list[tuple[int, int, str]] = []
     for pat, skip_in_url in _LOCAL_PATH_PATTERNS:
         for m in pat.finditer(text):
@@ -244,7 +302,12 @@ def normalize_design_origin(
     return "本地文件"
 
 
-def is_valid_legacy_brief_workdir(issue_ref: str, record: Mapping[str, Any]) -> bool:
+def is_valid_legacy_brief_workdir(
+    issue_ref: str,
+    record: Mapping[str, Any],
+    *,
+    allowed_repos: Sequence[str] | None = None,
+) -> bool:
     """Verify legacy `brief.workdir` strictly matches `<loop_home>/work/<repo>-<num>/<unit>#<att>/<part_repo>/`."""
     if record.get("kind") != "brief":
         return False
@@ -263,6 +326,15 @@ def is_valid_legacy_brief_workdir(issue_ref: str, record: Mapping[str, Any]) -> 
         if isinstance(raw_repos, list) and raw_repos
         else None
     )
+    issue_allowed: list[str] | None = (
+        [str(r).strip() for r in allowed_repos if isinstance(r, str) and r.strip()]
+        if allowed_repos is not None
+        else None
+    )
+    effective_repos = brief_repos if brief_repos else issue_allowed
+    if not effective_repos:
+        # Fail closed: never exempt `brief.workdir` if the effective participating repo set cannot be determined.
+        return False
 
     candidates: list[tuple[str | None, Any]]
     if isinstance(workdir, str):
@@ -274,6 +346,12 @@ def is_valid_legacy_brief_workdir(issue_ref: str, record: Mapping[str, Any]) -> 
     else:
         return False
 
+    def _repo_in(repo_name: str, pool: Sequence[str], *, case_insensitive: bool) -> bool:
+        if case_insensitive:
+            low = repo_name.lower()
+            return any(low == item.lower() for item in pool)
+        return repo_name in pool
+
     for expected_repo, raw_path in candidates:
         if not isinstance(raw_path, str) or not raw_path.strip():
             return False
@@ -282,27 +360,29 @@ def is_valid_legacy_brief_workdir(issue_ref: str, record: Mapping[str, Any]) -> 
             return False
         if not _EXACT_LEGACY_WORK_REL_RE.fullmatch(ctx.rel_path):
             return False
-        if expected_repo is not None:
-            if not expected_repo:
+        if brief_repos and issue_allowed:
+            if not all(_repo_in(r, issue_allowed, case_insensitive=ctx.is_windows) for r in brief_repos):
                 return False
-            if brief_repos is not None:
-                if ctx.is_windows:
-                    if not any(expected_repo.lower() == r.lower() for r in brief_repos):
-                        return False
-                elif expected_repo not in brief_repos:
-                    return False
-            allowed_repos: list[str] | None = [expected_repo]
+        if expected_repo is not None:
+            if not expected_repo or not _repo_in(expected_repo, effective_repos, case_insensitive=ctx.is_windows):
+                return False
+            target_repos: list[str] = [expected_repo]
         else:
-            allowed_repos = brief_repos
-        if not workdir_matches_attempt(ctx, unit_id, attempt, issue_ref=issue_ref, repos=allowed_repos):
+            target_repos = list(effective_repos)
+        if not workdir_matches_attempt(ctx, unit_id, attempt, issue_ref=issue_ref, repos=target_repos):
             return False
     return True
 
 
-def prepare_record_for_leak_check(issue_ref: str, record: Mapping[str, Any]) -> dict[str, Any]:
+def prepare_record_for_leak_check(
+    issue_ref: str,
+    record: Mapping[str, Any],
+    *,
+    allowed_repos: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Return a copy of `record` for leak checking, exempting ONLY strictly verified legacy `brief.workdir`."""
     copy = dict(record)
     if copy.get("kind") == "brief" and copy.get("workdir") is not None:
-        if is_valid_legacy_brief_workdir(issue_ref, copy):
+        if is_valid_legacy_brief_workdir(issue_ref, copy, allowed_repos=allowed_repos):
             copy.pop("workdir", None)
     return copy
