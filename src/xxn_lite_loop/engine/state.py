@@ -950,4 +950,19 @@ def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
                         "reason": f"{ua_key} 平台 PR 已合并但缺少可信合并顺序证据（after_comment_id），禁止兜底猜测",
                     }
                 )
+    for ml_key, ml_entry in sorted(prs.items()):
+        if (
+            isinstance(ml_key, str)
+            and ml_key.startswith("mainline:")
+            and isinstance(ml_entry, dict)
+            and ml_entry.get("merge_order_unknown") is True
+        ):
+            errors.append(
+                {
+                    "unit": "mainline",
+                    "attempt": 0,
+                    "ua_key": ml_key,
+                    "reason": str(ml_entry.get("detail") or f"{ml_key} 存在未决主干合并记录，请先恢复后再推进"),
+                }
+            )
     return errors

@@ -55,6 +55,28 @@ DESIGN_RECONFIRM_ASK_KEY_RE = re.compile(r"^ask:(需求设计|测试期望):(des
 DESIGN_RECONFIRM_AUTO_KEY_RE = re.compile(r"^confirm:自动:(需求设计|测试期望):(design:v\d+)$")
 MERGE_ASK_KEY_RE = re.compile(r"^ask:合并进基线:(.+#\d+):([0-9a-fA-F]{8}):([0-9a-fA-F]{8})$")
 MERGE_AUTO_CONFIRM_KEY_RE = re.compile(r"^confirm:自动:合并进基线:(.+#\d+):([0-9a-fA-F]{8}):([0-9a-fA-F]{8})$")
+MAINLINE_ASK_KEY_RE = re.compile(
+    r"^ask:合并主分支:(?:(5#\d+)(?::p(\d+):r([1-9]\d*))?|mainline:p(\d+):r([1-9]\d*))$"
+)
+_MAINLINE_TARGET_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def is_valid_mainline_targets(targets: Any) -> bool:
+    """Validate mainline ask/confirm `targets` snapshot: non-empty `{repo: {base_branch, head}}`."""
+    if not isinstance(targets, dict) or not targets:
+        return False
+    for repo, target in targets.items():
+        if not isinstance(repo, str) or not repo.strip() or not isinstance(target, dict):
+            return False
+        if set(target.keys()) != {"base_branch", "head"}:
+            return False
+        base_branch = target.get("base_branch")
+        head = target.get("head")
+        if not isinstance(base_branch, str) or not base_branch.strip():
+            return False
+        if not isinstance(head, str) or not _MAINLINE_TARGET_SHA40_RE.fullmatch(head):
+            return False
+    return True
 
 
 def pr_token(pr_id: str) -> str:
@@ -125,11 +147,11 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "ask": {
         "required": {"topic"},
-        "optional": {"options", "recommendation", "pr", "head"},
+        "optional": {"options", "recommendation", "pr", "head", "targets"},
     },
     "confirm": {
         "required": set(),
-        "optional": {"decision", "choice", "answer", "pr", "head", "reset"},
+        "optional": {"decision", "choice", "answer", "pr", "head", "reset", "delegate_merge", "targets"},
     },
     "follow": {
         "required": {"action", "group"},

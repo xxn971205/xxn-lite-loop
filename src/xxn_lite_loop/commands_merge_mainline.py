@@ -1,0 +1,991 @@
+"""Controlled mainline merge command (`loop merge --mainline`) with 3-state pending recovery (PR 3B)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any, Mapping
+
+from .config_layers import resolve_ci_pending_grace_seconds_for_issue
+from .engine import (
+    _host_running_briefs_for_issue,
+    _unresolved_reconcile_bell,
+    all_unstopped_briefs,
+    collect_merge_evidence_errors,
+    design_reconfirm_needed,
+    is_mainline_unit,
+    is_merge_unit,
+    is_unit_done,
+    latest_valid_mainline_confirm,
+)
+from .forge import (
+    CI_PENDING_REASON,
+    ForgeConflictError,
+    ForgeError,
+    ForgeNetworkError,
+    ForgeNotFoundError,
+    ForgeRateLimitError,
+    HostSessionSnapshot,
+    extract_pr_repo,
+    find_pr_auto_close_match,
+    pr_identity,
+)
+from .forge_http import PlatformKind
+from .forge_merge import lookup_repo_config, resolve_merge_method_policy
+from .forge_remote import _infer_forge_from_host
+from .pr_hydration import (
+    _parse_iso_with_precision,
+    resolve_expected_base_branch,
+)
+from .reconcile import reconcile_issue
+from .remote_path_guard import assert_no_remote_local_path_leaks
+from .schema import ValidationError, is_fix_batch_unit, is_valid_mainline_targets
+from .wakeup import build_wakeup_signals
+from .write_log import WriteLogStore
+from .write_ops import (
+    CommitStageError,
+    _issue_lock_for,
+    _require_management_ctx,
+    _resolve_pending_store,
+    _resolve_witness_store,
+    _resolve_write_log,
+    _try_nonfatal_sync,
+    hydrate_and_fold_issue,
+    require_issue_has_intake,
+    require_issue_not_takeover_pending,
+)
+
+__all__ = ["cmd_merge_mainline"]
+
+_FULL_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _is_full_sha40(value: Any) -> bool:
+    return isinstance(value, str) and bool(_FULL_SHA40_RE.fullmatch(value.strip()))
+
+
+def _resolve_target_platform(forge: Any, config: dict[str, Any], target_repo: str) -> PlatformKind | None:
+    repo_targets = getattr(forge, "_repo_targets", None)
+    if isinstance(repo_targets, dict):
+        rt = repo_targets.get(target_repo)
+        if rt is None and target_repo:
+            needle = target_repo.strip().lower()
+            rt = next((v for k, v in repo_targets.items() if isinstance(k, str) and k.strip().lower() == needle), None)
+        rt_forge = str(getattr(rt, "forge", "") or "").strip().lower()
+        if rt_forge in {"github", "gitlab"}:
+            return rt_forge  # type: ignore[return-value]
+
+    adapter = getattr(forge, "main_adapter", forge)
+    cls_name = type(adapter).__name__
+    if cls_name == "GitLabForge":
+        return "gitlab"
+    if cls_name == "GitHubForge":
+        return "github"
+
+    repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
+    repo_cfg = lookup_repo_config(repos_cfg, target_repo)
+    raw_platform = str(repo_cfg.get("forge") or config.get("forge") or "").strip().lower()
+    if raw_platform in {"github", "gitlab"}:
+        return raw_platform  # type: ignore[return-value]
+
+    raw_host = str(repo_cfg.get("host") or config.get("host") or "").strip()
+    if raw_host:
+        inferred = _infer_forge_from_host(raw_host)
+        if inferred in {"github", "gitlab"}:
+            return inferred
+    return None
+
+
+def _extract_pr_landed_sha(pr: Mapping[str, Any]) -> str:
+    for field in ("landed_sha", "squash_commit_sha", "merge_commit_sha"):
+        val = str(pr.get(field) or "").strip()
+        if _is_full_sha40(val):
+            return val
+    return ""
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    parsed = _parse_iso_with_precision(raw)
+    return parsed[0] if parsed is not None else None
+
+
+def _lookup_pr_by_id(forge: Any, issue_ref: str, ml_ua_key: str, repo: str, pr_id: str) -> dict[str, Any] | None:
+    pr = forge.get_pr(issue_ref, ml_ua_key, repo=repo, pr_id=pr_id)
+    if isinstance(pr, dict) and not pr.get("error"):
+        return pr
+    cands = forge.find_prs(repo, pr_id=pr_id, state="all")
+    for item in cands:
+        if isinstance(item, dict) and pr_identity(str(item.get("repo") or repo), str(item.get("pr") or "")) == pr_identity(repo, pr_id):
+            return item
+    return None
+
+
+def _check_pr_not_blocked_state(pr: Mapping[str, Any], *, pr_id: str) -> str | None:
+    if pr.get("state") != "open" or pr.get("merged") is True:
+        return f"主干 PR {pr_id} 当前状态不是 open（state={pr.get('state')!r}）"
+    if pr.get("draft") is True:
+        return f"主干 PR {pr_id} 处于草稿状态（draft=true），拒绝合并"
+    if pr.get("conflict") is True:
+        return f"主干 PR {pr_id} 存在合并冲突，拒绝合并"
+    if pr.get("auto_merge") is True or pr.get("queued") is True:
+        return f"主干 PR {pr_id} 已启用自动合并或合并队列，拒绝重复提交"
+    hit_ac = find_pr_auto_close_match(str(pr.get("title") or "")) or find_pr_auto_close_match(str(pr.get("body") or ""))
+    if hit_ac is not None:
+        return f"主干 PR {pr_id} 标题或正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干"
+    return None
+
+
+def _verify_mainline_stage_a_invariants(
+    folded: Any,
+    *,
+    issue_ref: str,
+    target_repo: str,
+    host_snapshot: Any,
+) -> None:
+    if folded.corrupted:
+        raise ValidationError(f"需求 {issue_ref} 存在 {len(folded.corrupted)} 条未作废坏记录，拒绝执行主干合并")
+    if folded.reconcile_patrols or _unresolved_reconcile_bell(folded) is not None:
+        raise ValidationError(f"需求 {issue_ref} 存在未解决的对账不符异常，拒绝执行主干合并")
+    ml_ua_key = f"mainline:{target_repo}"
+    non_self_merge_errs = [
+        e for e in (folded.merge_evidence_errors or collect_merge_evidence_errors(folded))
+        if e.get("ua_key") != ml_ua_key
+    ]
+    if non_self_merge_errs:
+        raise ValidationError(
+            "存在未解决的合并证据异常："
+            + "；".join(f"{e['ua_key']}（{e['reason']}）" for e in non_self_merge_errs)
+        )
+    if folded.plan is None:
+        raise ValidationError(f"需求 {issue_ref} 缺少有效路线 plan，拒绝执行主干合并")
+    reconf = design_reconfirm_needed(folded)
+    if reconf:
+        raise ValidationError(f"新版设计变更尚未重新确认：{reconf}，拒绝执行主干合并")
+    pending_probs = folded.pending_problems()
+    if pending_probs:
+        raise ValidationError(f"有效问题台账仍有待处理问题：{[p.pid for p in pending_probs]}，拒绝执行主干合并")
+    for st in folded.plan.get("stages") or []:
+        sid = str(st.get("id") or "")
+        if is_merge_unit(sid) and not is_unit_done(folded, sid):
+            raise ValidationError(f"交付阶段 {sid} 尚未完成并合进基线，拒绝执行主干合并")
+    for uid in sorted(folded.unit_attempts.keys()):
+        if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid):
+            raise ValidationError(f"修复批次 {uid} 尚未完成并合进基线，拒绝执行主干合并")
+    unstopped_mainline = [f"{u}#{a.attempt}" for u, a in all_unstopped_briefs(folded) if is_mainline_unit(u)]
+    if unstopped_mainline:
+        raise ValidationError(f"存在尚未停妥（未记 stopped）的主线会话：{unstopped_mainline}，拒绝执行主干合并")
+    if isinstance(host_snapshot, HostSessionSnapshot) and host_snapshot.trusted and isinstance(host_snapshot.sessions, dict):
+        host_mainline = [
+            fq for fq, h_u, _ in _host_running_briefs_for_issue(folded, host_snapshot.sessions) if is_mainline_unit(h_u)
+        ]
+        if host_mainline:
+            raise ValidationError(f"宿主上仍有运行中的主线会话：{host_mainline}，拒绝执行主干合并")
+    elif isinstance(host_snapshot, dict):
+        host_mainline = [
+            fq for fq, h_u, _ in _host_running_briefs_for_issue(folded, host_snapshot) if is_mainline_unit(h_u)
+        ]
+        if host_mainline:
+            raise ValidationError(f"宿主上仍有运行中的主线会话：{host_mainline}，拒绝执行主干合并")
+
+
+def cmd_merge_mainline(
+    args: argparse.Namespace,
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    write_log: WriteLogStore | None = None,
+    host_store: Any | None = None,
+) -> int:
+    """Controlled mainline merge (`loop merge --mainline`) with Stage A zero-write & 3-state recovery."""
+    if getattr(args, "action", None):
+        raise ValidationError("loop merge 的 --mainline 与 --action 互斥，不能同时指定")
+    issue_ref = (getattr(args, "issue", None) or "").strip()
+    if not issue_ref:
+        raise ValidationError("loop merge --mainline 必须指定 --issue <仓#号>")
+
+    owner = config["owner"]
+    cwd = os.getcwd()
+    ctx, _ = _require_management_ctx(
+        cwd,
+        config=config,
+        command="merge",
+        variant="mainline",
+        action_label="loop merge --mainline",
+    )
+    if ctx.role not in {"搭档", "调度"}:
+        raise ValidationError(f"loop merge --mainline 仅允许搭档或调度执行，当前目录角色为 {ctx.role!r}（I5）")
+
+    wl_store = _resolve_write_log(write_log, forge=forge)
+    pending_store = _resolve_pending_store(write_log, forge=forge)
+    witness_store = _resolve_witness_store(write_log, forge=forge)
+    cli_merge_method = getattr(args, "merge_method", None)
+    requested_pr = (getattr(args, "pr", None) or "").strip() or None
+
+    def _emit(payload: dict[str, Any], *, scheduler_reason: str | None = None) -> None:
+        out = dict(payload)
+        if ctx.role == "搭档" and scheduler_reason:
+            out["wakeup"] = build_wakeup_signals(
+                config=config,
+                cwd=cwd,
+                scheduler_needed=True,
+                scheduler_reason=scheduler_reason,
+                issue_ref=issue_ref,
+            )
+        print(json.dumps(out, ensure_ascii=False))
+
+    with _issue_lock_for(issue_ref, write_log=wl_store, forge=forge):
+        forge.refresh()
+        raw_issue = forge.get_issue(issue_ref)
+        target_repo = (getattr(args, "repo", None) or "").strip() or str(
+            raw_issue.get("repo") or issue_ref.rsplit("#", 1)[0]
+        )
+        repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
+        target_platform = _resolve_target_platform(forge, config, target_repo)
+        resolved_merge_method = resolve_merge_method_policy(
+            target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method
+        )
+
+        require_issue_not_takeover_pending(
+            raw_issue,
+            owner,
+            issue_ref=issue_ref,
+            write_log=wl_store,
+            forge=forge,
+            action_label="执行受控主干合并",
+        )
+        issue, folded = hydrate_and_fold_issue(
+            forge,
+            raw_issue,
+            owner,
+            write_log=wl_store,
+            force_mainline_check=True,
+        )
+        require_issue_has_intake(issue_ref, folded, action_label="执行受控主干合并")
+
+        hstore = host_store if host_store is not None else forge
+        if hstore is not forge and hasattr(hstore, "refresh"):
+            hstore.refresh()
+        host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+        _verify_mainline_stage_a_invariants(
+            folded, issue_ref=issue_ref, target_repo=target_repo, host_snapshot=host_snapshot
+        )
+
+        report = reconcile_issue(
+            issue,
+            owner,
+            write_log=wl_store,
+            forge=forge,
+            config=config,
+            check_body=True,
+            check_host=False,
+        )
+        if not report.ok:
+            raise ValidationError(f"本机写入日志对账不符，拒绝执行主干合并：{report.mismatches}")
+
+        baseline_branch = resolve_expected_base_branch(issue)
+        ml_ua_key = f"mainline:{target_repo}"
+
+        # ------------------------------------------------------------------
+        # Stage A Priority 1: 3-state MergePendingStore recovery FIRST
+        # (MUST run BEFORE live baseline SHA check so deleted baselines still recover!)
+        # ------------------------------------------------------------------
+        pending = pending_store.load(issue_ref, ml_ua_key)
+        if pending is not None:
+            p_phase = str(pending.get("phase") or "")
+            p_repo = str(pending["repo"])
+            p_pr_id = str(pending["pr_id"])
+            p_head = str(pending["expected_head"])
+            p_base = str(pending["expected_base_branch"])
+            p_rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {p_repo} --pr {p_pr_id}"
+            if requested_pr is not None and pr_identity(p_repo, requested_pr) != pr_identity(p_repo, p_pr_id):
+                raise ValidationError(
+                    f"存在未决主干合并记录 {p_pr_id}（phase={p_phase}），与传入 --pr {requested_pr} 不一致；请先恢复 {p_pr_id}"
+                )
+            live_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, p_repo, p_pr_id)
+            if isinstance(live_pr, dict) and live_pr.get("state") == "merged" and live_pr.get("merged") is True:
+                live_head = str(live_pr.get("head") or "")
+                live_base = str(live_pr.get("base_branch") or "")
+                live_head_branch = str(live_pr.get("head_branch") or "")
+                live_landed = _extract_pr_landed_sha(live_pr)
+                live_merged_at = str(live_pr.get("merged_at") or "").strip()
+                if (
+                    live_pr.get("same_repo") is False
+                    or live_pr.get("is_fork") is True
+                    or live_head != p_head
+                    or live_base != p_base
+                    or live_head_branch != baseline_branch
+                ):
+                    pending_store.clear(issue_ref, ml_ua_key)
+                    raise CommitStageError(
+                        f"待决主干 PR {p_pr_id} 在平台上已合入但目标或提交发生漂移（head={live_head!r} vs {p_head!r}, base={live_base!r} vs {p_base!r}）",
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        recovery=f"请人工核查 {p_repo} 主干提交并刷新需求状态：`loop sync --issue {issue_ref}`",
+                    )
+
+                if p_phase == "executed_verified":
+                    p_landed = str(pending.get("landed_sha") or "").strip()
+                    p_merged_at = str(pending.get("merged_at") or "").strip()
+                    p_dt = _parse_iso_dt(p_merged_at)
+                    l_dt = _parse_iso_dt(live_merged_at)
+                    if not _is_full_sha40(p_landed) or p_landed != live_landed or p_dt is None or l_dt is None or p_dt != l_dt:
+                        raise CommitStageError(
+                            f"待决已执行凭据与平台已合 PR {p_pr_id} 落点或合并时间不符，拒绝补写机器人执行见证",
+                            exit_code=4,
+                            stage="B",
+                            issue_ref=issue_ref,
+                            recovery=f"请人工核查 {p_pr_id} 后处理待决记录",
+                        )
+                    try:
+                        witness_store.save(
+                            issue_ref,
+                            ml_ua_key,
+                            repo=p_repo,
+                            pr_id=p_pr_id,
+                            head=p_head,
+                            base_branch=p_base,
+                            confirm_cid=int(pending["confirm_cid"]),
+                            merged_at=p_merged_at,
+                            landed_sha=p_landed,
+                            baseline_tip_sha=p_head,
+                            merge_method=str(pending["merge_method"]),
+                            confirm_key=str(pending["confirm_key"]),
+                            expected_head=p_head,
+                            expected_base_branch=p_base,
+                        )
+                    except OSError as exc:
+                        raise CommitStageError(
+                            f"阶段 B 补写主干合并执行见证失败（{p_pr_id}）：{exc}",
+                            exit_code=4,
+                            stage="B",
+                            issue_ref=issue_ref,
+                            recovery=p_rec_cmd,
+                            cause=exc,
+                        ) from exc
+                    pending_store.clear(issue_ref, ml_ua_key)
+                    sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+                    rec_out: dict[str, Any] = {
+                        "status": "已合并",
+                        "merged": False,
+                        "recovered": True,
+                        "delegated": True,
+                        "pr": p_pr_id,
+                        "repo": p_repo,
+                        "head": p_head,
+                        "landed_sha": p_landed,
+                        "merge_method": str(pending["merge_method"]),
+                        "witness_path": str(witness_store.path_for(issue_ref, ml_ua_key)),
+                        "completed_steps": ["recover_mainline_witness"],
+                    }
+                    if sync_warn:
+                        rec_out["sync_warning"] = sync_warn
+                    _emit(rec_out, scheduler_reason=f"已凭执行凭据恢复 {p_repo} 主干合并见证，可推进收尾")
+                    return 0
+
+                # p_phase == "prepared" (or platform_merged_unattributed): NEVER fabricate bot witness!
+                pending_store.clear(issue_ref, ml_ua_key)
+                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+                unattr_out: dict[str, Any] = {
+                    "status": "已落盘（执行归属未知）",
+                    "merged": False,
+                    "already_landed": True,
+                    "recovered": False,
+                    "delegated": None,
+                    "attribution": "unknown",
+                    "pr": p_pr_id,
+                    "repo": p_repo,
+                    "head": p_head,
+                    "landed_sha": live_landed,
+                    "completed_steps": ["settle_prepared_unattributed"],
+                }
+                if sync_warn:
+                    unattr_out["sync_warning"] = sync_warn
+                _emit(unattr_out, scheduler_reason=f"{p_repo} 主干 PR 已落盘（执行归属未知），待决已清理，可推进收尾")
+                return 0
+
+            if isinstance(live_pr, dict) and live_pr.get("state") == "open":
+                pending_store.clear(issue_ref, ml_ua_key)
+            else:
+                pending_store.clear(issue_ref, ml_ua_key)
+                raise ValidationError(
+                    f"待决主干 PR {p_pr_id} 在平台上已关闭未合并或不存在，已清理陈旧待决记录"
+                )
+
+        # ------------------------------------------------------------------
+        # Stage A Priority 2: Already landed on platform without pending
+        # (Distinguish bot-witnessed vs neutral platform_only; NEVER fabricate bot witness!)
+        # ------------------------------------------------------------------
+        existing_witness = witness_store.load(issue_ref, ml_ua_key)
+        repo_ms = ((issue.get("mainline_status") or {}).get("repos") or {}).get(target_repo) or {}
+        if repo_ms.get("verified") is True and repo_ms.get("legacy_exempt") is not True:
+            if existing_witness is not None:
+                raise ValidationError(
+                    f"仓库 {target_repo} 主干合并已完成并已有机器人执行见证（{existing_witness['pr_id']}），无需重复合并"
+                )
+            verified_pr = str(repo_ms.get("verified_pr") or "").strip() or None
+            if requested_pr is not None and verified_pr is not None and pr_identity(target_repo, requested_pr) != pr_identity(target_repo, verified_pr):
+                raise ValidationError(
+                    f"仓库 {target_repo} 已由 {verified_pr} 落盘主干，与传入 --pr {requested_pr} 不一致"
+                )
+            neutral_out: dict[str, Any] = {
+                "status": "已落盘（无机器人执行见证）",
+                "merged": False,
+                "already_landed": True,
+                "recovered": False,
+                "delegated": None,
+                "attribution": "platform_only",
+                "repo": target_repo,
+                "landed_sha": str(repo_ms.get("verified_landed_sha") or ""),
+                "completed_steps": [],
+            }
+            if verified_pr is not None:
+                neutral_out["pr"] = verified_pr
+            _emit(neutral_out, scheduler_reason=f"{target_repo} 主干已证实落盘（无机器人执行见证），可推进收尾")
+            return 0
+
+        # ------------------------------------------------------------------
+        # Stage A Priority 3: Verify latest valid human confirm & live baseline snapshot
+        # ------------------------------------------------------------------
+        accepted = latest_valid_mainline_confirm(folded)
+        if accepted is None:
+            raise ValidationError("缺少当前有效路线下的最新有效人工确认（confirm:ask:合并主分支:...），拒绝执行主干合并")
+        ask_rec, confirm_rec = accepted
+        if confirm_rec.get("delegate_merge") is not True:
+            raise ValidationError(
+                f"最新主干确认 {confirm_rec['key']} 未开启 delegate_merge=true，仅允许用户人工合入主分支"
+            )
+        ask_targets = ask_rec.get("targets")
+        confirm_targets = confirm_rec.get("targets")
+        if not is_valid_mainline_targets(ask_targets) or confirm_targets != ask_targets:
+            raise ValidationError(f"主干确认 {confirm_rec['key']} 缺少与提问一致的有效 targets 快照")
+        if target_repo not in ask_targets:
+            raise ValidationError(f"目标仓库 {target_repo!r} 不在主干授权快照 {sorted(ask_targets.keys())} 中")
+        target_spec = ask_targets[target_repo]
+        target_base = str(target_spec["base_branch"])
+        target_head = str(target_spec["head"])
+
+        ev_map = issue.get("mainline_evidence")
+        repo_ev = ev_map.get(target_repo) if isinstance(ev_map, dict) else None
+        if not isinstance(repo_ev, dict):
+            raise ValidationError(f"缺少仓库 {target_repo} 的实时主干核验快照，拒绝执行主干合并")
+        if repo_ev.get("baseline_deleted") is True:
+            raise ValidationError(f"仓库 {target_repo} 基线分支 {baseline_branch} 已不存在且未核实落盘，拒绝执行主干合并")
+        live_default = str(repo_ev.get("default_branch") or "")
+        live_tip = str(repo_ev.get("baseline_tip") or "")
+        if live_default != target_base or live_tip != target_head:
+            raise ValidationError(
+                f"仓库 {target_repo} 实时基线快照已漂移（实时 {live_default}@{live_tip!r} != 授权 {target_base}@{target_head!r}），"
+                f"请执行 `loop reask --ask {issue_ref}:{ask_rec['key']}` 重新确认最新快照"
+            )
+        # Ensure all authorized repos' live snapshots still match ask.targets
+        for auth_repo, auth_spec in ask_targets.items():
+            a_ev = ev_map.get(auth_repo) if isinstance(ev_map, dict) else None
+            if (
+                not isinstance(a_ev, dict)
+                or a_ev.get("baseline_deleted") is True
+                or str(a_ev.get("default_branch") or "") != auth_spec["base_branch"]
+                or str(a_ev.get("baseline_tip") or "") != auth_spec["head"]
+            ):
+                raise ValidationError(
+                    f"授权快照中的仓库 {auth_repo} 实时基线已漂移，请重新确认最新主干快照后再代合"
+                )
+
+        confirm_cid = folded.comment_id_by_key.get(confirm_rec["key"])
+        if not isinstance(confirm_cid, int) or isinstance(confirm_cid, bool) or confirm_cid <= 0:
+            raise ValidationError(f"无法定位主干确认 {confirm_rec['key']} 的有效评论 ID")
+
+        # ------------------------------------------------------------------
+        # Stage A Priority 4: Deduplicate existing open same-repo PR & enforce CI (allow_no_ci=False)
+        # ------------------------------------------------------------------
+        existing_pr: dict[str, Any] | None = None
+        if requested_pr is not None:
+            found_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, target_repo, requested_pr)
+            if not isinstance(found_pr, dict):
+                raise ValidationError(f"平台上找不到指定的主干 PR {requested_pr}")
+            if found_pr.get("same_repo") is False or found_pr.get("is_fork") is True:
+                raise ValidationError(f"指定的主干 PR {requested_pr} 非同仓 PR，拒绝使用")
+            if str(found_pr.get("head_branch") or "") != baseline_branch or str(found_pr.get("base_branch") or "") != target_base:
+                raise ValidationError(
+                    f"指定的主干 PR {requested_pr} 分支不匹配（实际 {found_pr.get('head_branch')!r}->{found_pr.get('base_branch')!r}，"
+                    f"期望 {baseline_branch!r}->{target_base!r}）"
+                )
+            if str(found_pr.get("head") or "") != target_head:
+                raise ValidationError(
+                    f"指定的主干 PR {requested_pr} 提交 {found_pr.get('head')!r} 与授权快照 {target_head!r} 不一致"
+                )
+            existing_pr = found_pr
+        else:
+            open_cands = [
+                p
+                for p in forge.find_prs(target_repo, head_branch=baseline_branch, base_branch=target_base, state="open")
+                if isinstance(p, dict) and p.get("same_repo") is not False and p.get("is_fork") is not True
+            ]
+            if len(open_cands) > 1:
+                ids = [str(p.get("pr") or "") for p in open_cands]
+                raise ValidationError(f"仓库 {target_repo} 存在多个匹配 {baseline_branch}->{target_base} 的开放 PR：{ids}，无法唯一确定")
+            if len(open_cands) == 1:
+                cand = open_cands[0]
+                if str(cand.get("head") or "") != target_head:
+                    raise ValidationError(
+                        f"开放主干 PR {cand.get('pr')} 的 head {cand.get('head')!r} 与授权快照 {target_head!r} 不一致"
+                    )
+                existing_pr = cand
+
+        if existing_pr is not None:
+            ex_pr_id = str(existing_pr.get("pr") or "")
+            state_err = _check_pr_not_blocked_state(existing_pr, pr_id=ex_pr_id)
+            if state_err is not None:
+                raise ValidationError(state_err)
+            ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
+                issue_ref, ml_ua_key, repo=target_repo, pr_id=ex_pr_id, allow_no_ci=False
+            )
+            if not ci_ok:
+                rec_cmd_ex = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {ex_pr_id}"
+                if ci_reason == CI_PENDING_REASON:
+                    _emit(
+                        {
+                            "status": "等待CI",
+                            "merged": False,
+                            "ci_pending": True,
+                            "retryable": True,
+                            "pr": ex_pr_id,
+                            "repo": target_repo,
+                            "head": target_head,
+                            "reason": ci_reason,
+                            "detail": ci_detail,
+                            "recovery_cmd": rec_cmd_ex,
+                            "completed_steps": [],
+                        }
+                    )
+                    return 3
+                if ci_reason == "缺必需的 CI 结果":
+                    grace = resolve_ci_pending_grace_seconds_for_issue(config, issue_ref)
+                    created_dt = _parse_iso_dt(existing_pr.get("created_at")) if grace > 0 else None
+                    if grace > 0 and created_dt is not None and (_now_utc() - created_dt).total_seconds() < grace:
+                        _emit(
+                            {
+                                "status": "等待CI",
+                                "merged": False,
+                                "ci_pending": True,
+                                "ci_grace_wait": True,
+                                "retryable": True,
+                                "grace_seconds": grace,
+                                "pr": ex_pr_id,
+                                "repo": target_repo,
+                                "head": target_head,
+                                "reason": ci_reason,
+                                "detail": ci_detail,
+                                "recovery_cmd": rec_cmd_ex,
+                                "completed_steps": [],
+                            }
+                        )
+                        return 3
+                raise ValidationError(f"主干 PR {ex_pr_id} 必需 CI 校验未通过（{ci_reason}）：{ci_detail}")
+
+        # ------------------------------------------------------------------
+        # Stage B Step B1: Create mainline PR if absent (zero local-path leaks, no auto-close)
+        # ------------------------------------------------------------------
+        completed_steps: list[str] = []
+        if existing_pr is None:
+            pr_title = f"[Loop] 合并主分支：{issue['title']} ({issue_ref})"
+            pr_body = (
+                f"Loop: {issue_ref}\n\n"
+                f"由授权确认 `{confirm_rec['key']}` 触发的受控主干合并 PR（`{baseline_branch}` -> `{target_base}`）。"
+            )
+            hit_ac = find_pr_auto_close_match(pr_title) or find_pr_auto_close_match(pr_body)
+            if hit_ac is not None:
+                raise ValidationError(
+                    f"主干 PR 标题或正文命中自动关单关键词 {hit_ac!r}，已拦截（远端零写入）"
+                )
+            assert_no_remote_local_path_leaks(
+                {"pr_title": pr_title, "pr_body": pr_body},
+                context=f"创建主干 PR {target_repo} ({issue_ref})",
+            )
+            base_rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {target_repo}"
+            try:
+                created_pr = forge.create_mainline_pr(
+                    target_repo,
+                    head_branch=baseline_branch,
+                    base_branch=target_base,
+                    title=pr_title,
+                    body=pr_body,
+                )
+            except (ForgeNetworkError, ForgeRateLimitError) as exc:
+                if getattr(exc, "sent", None) is False:
+                    _emit(
+                        {
+                            "status": "待重试",
+                            "merged": False,
+                            "retryable": True,
+                            "repo": target_repo,
+                            "head": target_head,
+                            "completed_steps": [],
+                            "recovery_cmd": base_rec_cmd,
+                            "detail": f"连接阶段失败（未创建主干 PR）：{exc}",
+                        }
+                    )
+                    return 3
+                # Response timeout after request may have landed: deduplicate in the SAME call!
+                recovered_pr: dict[str, Any] | None = None
+                try:
+                    dedup_cands = [
+                        p
+                        for p in forge.find_prs(
+                            target_repo, head_branch=baseline_branch, base_branch=target_base, state="open"
+                        )
+                        if isinstance(p, dict)
+                        and p.get("same_repo") is not False
+                        and p.get("is_fork") is not True
+                        and str(p.get("head") or "") == target_head
+                    ]
+                    if len(dedup_cands) == 1:
+                        recovered_pr = dedup_cands[0]
+                except ForgeError:
+                    recovered_pr = None
+                if recovered_pr is None:
+                    _emit(
+                        {
+                            "status": "待重试",
+                            "merged": False,
+                            "retryable": True,
+                            "repo": target_repo,
+                            "head": target_head,
+                            "completed_steps": [],
+                            "recovery_cmd": base_rec_cmd,
+                            "detail": f"创建主干 PR 响应超时，同次查重未定位到唯一开放 PR：{exc}",
+                        }
+                    )
+                    return 3
+                created_pr = recovered_pr
+            completed_steps.append("create_mainline_pr")
+            target_pr = created_pr
+            target_pr_id = str(created_pr["pr"])
+            rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {target_pr_id}"
+
+            if str(created_pr.get("head") or "") != target_head:
+                raise CommitStageError(
+                    f"已创建主干 PR {target_pr_id}，但平台返回 head {created_pr.get('head')!r} != 授权快照 {target_head!r}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    recovery=rec_cmd,
+                    details={"completed_steps": completed_steps, "pr": target_pr_id},
+                )
+            ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
+                issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=False
+            )
+            if not ci_ok:
+                if ci_reason == CI_PENDING_REASON:
+                    _emit(
+                        {
+                            "status": "等待CI",
+                            "merged": False,
+                            "ci_pending": True,
+                            "retryable": True,
+                            "pr": target_pr_id,
+                            "repo": target_repo,
+                            "head": target_head,
+                            "reason": ci_reason,
+                            "detail": ci_detail,
+                            "completed_steps": completed_steps,
+                            "recovery_cmd": rec_cmd,
+                        }
+                    )
+                    return 3
+                if ci_reason == "缺必需的 CI 结果":
+                    grace = resolve_ci_pending_grace_seconds_for_issue(config, issue_ref)
+                    if grace > 0:
+                        _emit(
+                            {
+                                "status": "等待CI",
+                                "merged": False,
+                                "ci_pending": True,
+                                "ci_grace_wait": True,
+                                "retryable": True,
+                                "grace_seconds": grace,
+                                "pr": target_pr_id,
+                                "repo": target_repo,
+                                "head": target_head,
+                                "reason": ci_reason,
+                                "detail": ci_detail,
+                                "completed_steps": completed_steps,
+                                "recovery_cmd": rec_cmd,
+                            }
+                        )
+                        return 3
+                raise CommitStageError(
+                    f"已创建主干 PR {target_pr_id}，但必需 CI 校验未通过（{ci_reason}）：{ci_detail}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    recovery=rec_cmd,
+                    details={"completed_steps": completed_steps, "pr": target_pr_id, "reason": ci_reason},
+                )
+        else:
+            target_pr = existing_pr
+            target_pr_id = str(existing_pr["pr"])
+            rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {target_pr_id}"
+
+        # ------------------------------------------------------------------
+        # Stage B Step B2: Final pre-merge PR re-read + `prepared` pending
+        # + exact-SHA `merge_mainline_pr` + upgrade to `executed_verified`
+        # ------------------------------------------------------------------
+        reread_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, target_repo, target_pr_id)
+        if not isinstance(reread_pr, dict):
+            if completed_steps:
+                raise CommitStageError(
+                    f"合并前最后回读主干 PR {target_pr_id} 失败（不存在）",
+                    exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
+                    details={"completed_steps": completed_steps, "pr": target_pr_id},
+                )
+            raise ValidationError(f"合并前最后回读主干 PR {target_pr_id} 失败（不存在）")
+        reread_err = _check_pr_not_blocked_state(reread_pr, pr_id=target_pr_id)
+        if reread_err is None and (
+            reread_pr.get("same_repo") is False
+            or reread_pr.get("is_fork") is True
+            or str(reread_pr.get("head_branch") or "") != baseline_branch
+            or str(reread_pr.get("base_branch") or "") != target_base
+            or str(reread_pr.get("head") or "") != target_head
+        ):
+            reread_err = f"合并前最后回读主干 PR {target_pr_id} 目标或 head 发生漂移"
+        if reread_err is not None:
+            if completed_steps:
+                raise CommitStageError(
+                    reread_err, exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
+                    details={"completed_steps": completed_steps, "pr": target_pr_id},
+                )
+            raise ValidationError(reread_err)
+        ci_ok_final, ci_reason_final, ci_detail_final = forge.check_pr_required_ci(
+            issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=False
+        )
+        if not ci_ok_final:
+            if ci_reason_final == CI_PENDING_REASON:
+                _emit(
+                    {
+                        "status": "等待CI",
+                        "merged": False,
+                        "ci_pending": True,
+                        "retryable": True,
+                        "pr": target_pr_id,
+                        "repo": target_repo,
+                        "head": target_head,
+                        "reason": ci_reason_final,
+                        "detail": ci_detail_final,
+                        "completed_steps": completed_steps,
+                        "recovery_cmd": rec_cmd,
+                    }
+                )
+                return 3
+            if completed_steps:
+                raise CommitStageError(
+                    f"合并前最后复核主干 PR {target_pr_id} CI 失败（{ci_reason_final}）：{ci_detail_final}",
+                    exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
+                    details={"completed_steps": completed_steps, "pr": target_pr_id, "reason": ci_reason_final},
+                )
+            raise ValidationError(f"合并前最后复核主干 PR {target_pr_id} CI 失败（{ci_reason_final}）：{ci_detail_final}")
+
+        method_hint = resolved_merge_method or "squash"
+        pending_store.save_mainline(
+            issue_ref,
+            repo=target_repo,
+            pr_id=target_pr_id,
+            expected_head=target_head,
+            expected_base_branch=target_base,
+            phase="prepared",
+            confirm_key=str(confirm_rec["key"]),
+            confirm_cid=confirm_cid,
+            merge_method=method_hint,
+        )
+
+        try:
+            merge_res = forge.merge_mainline_pr(
+                issue_ref,
+                repo=target_repo,
+                pr_id=target_pr_id,
+                expected_head=target_head,
+                expected_base_branch=target_base,
+                allow_auto_merge=False,
+                allow_merge_queue=False,
+                merge_method=resolved_merge_method,
+                confirm_cid=confirm_cid,
+            )
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            if getattr(exc, "sent", None) is False:
+                pending_store.clear(issue_ref, ml_ua_key)
+                _emit(
+                    {
+                        "status": "待重试",
+                        "merged": False,
+                        "retryable": True,
+                        "pr": target_pr_id,
+                        "repo": target_repo,
+                        "head": target_head,
+                        "detail": f"连接阶段失败（未发送主干合并请求）：{exc}",
+                        "completed_steps": completed_steps,
+                        "recovery_cmd": rec_cmd,
+                    }
+                )
+                return 3
+            # Request sent or unknown delivery -> keep `prepared` pending on disk for safe recovery!
+            _emit(
+                {
+                    "status": "待决",
+                    "merged": False,
+                    "retryable": True,
+                    "pr": target_pr_id,
+                    "repo": target_repo,
+                    "head": target_head,
+                    "detail": f"主干合并请求结果未明（已保留 prepared 待决记录）：{exc}",
+                    "completed_steps": completed_steps,
+                    "recovery_cmd": rec_cmd,
+                }
+            )
+            return 3
+        except (ForgeConflictError, ForgeNotFoundError, ForgeError) as exc:
+            pending_store.clear(issue_ref, ml_ua_key)
+            if completed_steps:
+                raise CommitStageError(
+                    f"主干合并失败（{target_pr_id}）：{exc}",
+                    exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
+                    details={"completed_steps": completed_steps, "pr": target_pr_id},
+                    cause=exc,
+                ) from exc
+            raise ValidationError(f"主干合并失败（{target_pr_id}）：{exc}") from exc
+
+        if not (merge_res.status == "merged" and merge_res.merged is True):
+            if merge_res.status in {"queued_or_deferred", "unknown_outcome"}:
+                _emit(
+                    {
+                        "status": "待决",
+                        "merged": False,
+                        "retryable": True,
+                        "pr": target_pr_id,
+                        "repo": target_repo,
+                        "head": target_head,
+                        "detail": merge_res.detail or f"主干合并结果未明（{merge_res.status}）",
+                        "completed_steps": completed_steps,
+                        "recovery_cmd": rec_cmd,
+                    }
+                )
+                return 3
+            pending_store.clear(issue_ref, ml_ua_key)
+            msg = merge_res.detail or f"主干 PR {target_pr_id} 合并被拒绝（{merge_res.status}）"
+            if completed_steps:
+                raise CommitStageError(
+                    msg, exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
+                    details={"completed_steps": completed_steps, "pr": target_pr_id, "status": merge_res.status},
+                )
+            raise ValidationError(msg)
+
+        # HTTP success confirmed: extract landed_sha & merged_at, immediately upgrade pending to `executed_verified`!
+        landed_sha = str(merge_res.landed_sha or "").strip()
+        merged_at = str(merge_res.merged_at or "").strip()
+        actual_method = str(merge_res.merge_method or method_hint).strip().lower()
+        if not _is_full_sha40(landed_sha) or not _parse_iso_dt(merged_at):
+            post_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, target_repo, target_pr_id)
+            if isinstance(post_pr, dict):
+                if not _is_full_sha40(landed_sha):
+                    landed_sha = _extract_pr_landed_sha(post_pr)
+                if not _parse_iso_dt(merged_at):
+                    merged_at = str(post_pr.get("merged_at") or "").strip()
+        if not _is_full_sha40(landed_sha) or not _parse_iso_dt(merged_at):
+            raise CommitStageError(
+                f"主干 PR {target_pr_id} 已合并但未能取得完整 landed_sha 或 merged_at 执行凭据",
+                exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
+                details={"completed_steps": completed_steps, "pr": target_pr_id},
+            )
+
+        completed_steps.append("merge_mainline_pr")
+        try:
+            pending_store.save_mainline(
+                issue_ref,
+                repo=target_repo,
+                pr_id=target_pr_id,
+                expected_head=target_head,
+                expected_base_branch=target_base,
+                phase="executed_verified",
+                confirm_key=str(confirm_rec["key"]),
+                confirm_cid=confirm_cid,
+                merge_method=actual_method,
+                landed_sha=landed_sha,
+                merged_at=merged_at,
+            )
+        except OSError as exc:
+            raise CommitStageError(
+                f"阶段 B 主干合并已成功（{target_pr_id} @ {landed_sha}），但升级本地 executed_verified 待决凭据失败：{exc}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                recovery=rec_cmd,
+                details={
+                    "completed_steps": completed_steps,
+                    "pr": target_pr_id,
+                    "landed_sha": landed_sha,
+                    "merged_at": merged_at,
+                    "merge_method": actual_method,
+                },
+                cause=exc,
+            ) from exc
+
+        # ------------------------------------------------------------------
+        # Stage B Step B3: Persist MergeWitnessStore & clear MergePendingStore
+        # ------------------------------------------------------------------
+        try:
+            witness_store.save(
+                issue_ref,
+                ml_ua_key,
+                repo=target_repo,
+                pr_id=target_pr_id,
+                head=target_head,
+                base_branch=target_base,
+                confirm_cid=confirm_cid,
+                merged_at=merged_at,
+                landed_sha=landed_sha,
+                baseline_tip_sha=target_head,
+                merge_method=actual_method,
+                confirm_key=str(confirm_rec["key"]),
+                expected_head=target_head,
+                expected_base_branch=target_base,
+            )
+        except OSError as exc:
+            raise CommitStageError(
+                f"阶段 B 主干合并已成功（{target_pr_id} @ {landed_sha}），但落盘本地执行见证失败：{exc}（已保留 executed_verified 待决凭据）",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                recovery=rec_cmd,
+                details={"completed_steps": completed_steps, "pr": target_pr_id, "landed_sha": landed_sha},
+                cause=exc,
+            ) from exc
+
+        pending_store.clear(issue_ref, ml_ua_key)
+        completed_steps.append("save_mainline_witness")
+
+        # ------------------------------------------------------------------
+        # Stage C: Non-fatal derived view refresh & structured JSON output
+        # ------------------------------------------------------------------
+        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+        out_ok: dict[str, Any] = {
+            "status": "已合并",
+            "merged": True,
+            "delegated": True,
+            "pr": target_pr_id,
+            "repo": target_repo,
+            "head": target_head,
+            "landed_sha": landed_sha,
+            "merge_method": actual_method,
+            "witness_path": str(witness_store.path_for(issue_ref, ml_ua_key)),
+            "completed_steps": completed_steps,
+        }
+        if sync_warn:
+            out_ok["sync_warning"] = sync_warn
+        _emit(out_ok, scheduler_reason=f"已完成 {target_repo} 受控主干合并（{target_pr_id} @ {landed_sha[:8]}），可推进收尾")
+        return 0

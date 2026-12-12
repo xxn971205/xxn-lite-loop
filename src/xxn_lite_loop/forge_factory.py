@@ -346,9 +346,55 @@ class MultiRepoForge:
         repo: str | None = None,
         branch: str | None = None,
         pr_id: str | None = None,
+        allow_no_ci: bool | None = None,
     ) -> tuple[bool, str | None, str]:
         return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).check_pr_required_ci(
-            issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id, allow_no_ci=allow_no_ci
+        )
+
+    def create_mainline_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        self._assert_write_owner_configured(repo, "create_mainline_pr")
+        adapter, canonical_repo = self._resolve_repo_adapter(repo)
+        return adapter.create_mainline_pr(
+            canonical_repo,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            title=title,
+            body=body,
+        )
+
+    def merge_mainline_pr(
+        self,
+        issue_ref: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        allow_auto_merge: bool = False,
+        allow_merge_queue: bool = False,
+        merge_method: str | None = None,
+        confirm_cid: int | None = None,
+    ) -> MergeResult:
+        self._assert_write_owner_configured(repo, "merge_mainline_pr")
+        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).merge_mainline_pr(
+            issue_ref,
+            repo=repo,
+            pr_id=pr_id,
+            expected_head=expected_head,
+            expected_base_branch=expected_base_branch,
+            allow_auto_merge=allow_auto_merge,
+            allow_merge_queue=allow_merge_queue,
+            merge_method=merge_method,
+            confirm_cid=confirm_cid,
         )
 
     def merge_pr(

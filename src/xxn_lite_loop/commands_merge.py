@@ -226,12 +226,19 @@ def cmd_merge(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    """5.1, 5.2 B10, 5.10, B2 & B4: Atomic loop merge with locked 4-tuple pending settlement (只有调度能跑)."""
+    """5.1, 5.2 B10, 5.10, B2 & B4: Atomic loop merge (`--action` stage merge or `--mainline` controlled mainline merge)."""
+    if getattr(args, "mainline", False):
+        from .commands_merge_mainline import cmd_merge_mainline
+
+        return cmd_merge_mainline(args, forge, config, write_log=write_log, host_store=host_store)
+    if not getattr(args, "action", None):
+        raise ValidationError("loop merge 必须指定 --action <动作 key> 或 --mainline")
+
     owner = config["owner"]
     cwd = os.getcwd()
-    ctx, _ = _require_management_ctx(cwd, config=config, command="merge", action_label="loop merge")
+    ctx, _ = _require_management_ctx(cwd, config=config, command="merge", variant="action", action_label="loop merge")
     if ctx.role != "调度":
-        raise ValidationError(f"loop merge 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
+        raise ValidationError(f"loop merge --action 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
     wl_store = _resolve_write_log(write_log, forge=forge)
     pending_store = _resolve_pending_store(write_log, forge=forge)

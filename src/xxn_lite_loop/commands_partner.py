@@ -23,6 +23,10 @@ from .design_validate import build_design_cli_summary
 from .engine import (
     ENTRY_ASK_RE,
     check_d1_completion_conditions,
+    latest_valid_mainline_ask,
+    latest_valid_mainline_confirm,
+    mainline_targets_drifted,
+    next_mainline_ask_key,
 )
 from .forge import (
     ForgeError,
@@ -32,8 +36,10 @@ from .forge import (
 from .pr_hydration import record_pre_close_mainline_observations
 from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
 from .schema import (
+    MAINLINE_ASK_KEY_RE,
     VALID_TIERS,
     ValidationError,
+    is_valid_mainline_targets,
     is_valid_pid,
     parse_markdown_frontmatter,
 )
@@ -221,12 +227,16 @@ def cmd_record(
                 meta.setdefault("topic", act["topic"])
                 if act.get("options"):
                     meta.setdefault("options", act["options"])
+                elif "targets" in act and act.get("targets") is not None:
+                    meta.setdefault("options", [])
                 if act.get("recommendation"):
                     meta.setdefault("recommendation", act["recommendation"])
                 if act.get("pr"):
                     meta.setdefault("pr", act["pr"])
                 if act.get("head"):
                     meta.setdefault("head", act["head"])
+                if act.get("targets") is not None:
+                    meta.setdefault("targets", act["targets"])
                 meta.setdefault("stage", act.get("stage", ""))
                 if act.get("attempt") is not None:
                     meta.setdefault("attempt", act["attempt"])
@@ -554,9 +564,12 @@ def cmd_reask(
         issue_ref, old_ask = _resolve_fq_record(forge, config, args.ask, write_log=wl_store)
         if old_ask["kind"] != "ask":
             raise ValidationError(f"{args.ask!r} 不是 ask 记录")
-        m = ENTRY_ASK_RE.match(old_ask["key"])
-        if not m:
-            raise ValidationError(f"loop reask 仅适用于入口卡点 ask（ask:入口:<阶段>:p<版本>:r<轮次>），收到 {old_ask['key']!r}")
+        m_entry = ENTRY_ASK_RE.match(old_ask["key"])
+        m_mainline = MAINLINE_ASK_KEY_RE.fullmatch(old_ask["key"])
+        if not m_entry and not m_mainline:
+            raise ValidationError(
+                f"loop reask 仅适用于入口卡点（ask:入口:<阶段>:p<版本>:r<轮次>）或主干合并确认（ask:合并主分支:...），收到 {old_ask['key']!r}"
+            )
 
         reask_issue = forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
@@ -565,32 +578,83 @@ def cmd_reask(
             issue_ref=issue_ref,
             write_log=wl_store,
             forge=forge,
-            action_label="重问入口卡点",
+            action_label="重问确认节点",
         )
-        owner_folded = fold_issue_for_command(reask_issue, config["owner"], write_log=wl_store, forge=forge)
-        require_issue_has_intake(issue_ref, owner_folded, action_label="重问入口卡点")
-        conf = owner_folded.confirms_by_ask.get(old_ask["key"])
-        if conf is None or conf.get("decision") != "拒绝":
-            raise ValidationError(f"入口卡点 {old_ask['key']} 尚未被拒绝，无需 reask")
+        if m_mainline:
+            hyd_issue, owner_folded = hydrate_and_fold_issue(
+                forge,
+                reask_issue,
+                config["owner"],
+                write_log=wl_store,
+                force_mainline_check=True,
+            )
+            require_issue_has_intake(issue_ref, owner_folded, action_label="重问主干合并确认")
+            if owner_folded.plan is None:
+                raise ValidationError(f"需求 {issue_ref} 缺少有效路线，无法重问主干合并确认")
+            conf = owner_folded.confirms_by_ask.get(old_ask["key"])
+            accepted = latest_valid_mainline_confirm(owner_folded)
+            still_valid_approval = (
+                accepted is not None
+                and accepted[0].get("key") == old_ask["key"]
+                and not mainline_targets_drifted(owner_folded, accepted[0])
+            )
+            if still_valid_approval:
+                raise ValidationError(f"主干合并确认 {old_ask['key']} 当前仍然有效，无需 reask")
+            if conf is None and not mainline_targets_drifted(owner_folded, old_ask):
+                latest_active = latest_valid_mainline_ask(owner_folded)
+                if latest_active is not None and latest_active.get("key") == old_ask["key"]:
+                    raise ValidationError(f"主干合并提问 {old_ask['key']} 尚未答复且未失效，无需 reask")
+            plan_ver = int(owner_folded.plan.get("version") or 1)
+            route = m_mainline.group(1) or "mainline"
+            new_key = next_mainline_ask_key(owner_folded, route=route, plan_version=plan_ver)
+            live_targets_raw = hyd_issue.get("mainline_targets")
+            live_targets = live_targets_raw if is_valid_mainline_targets(live_targets_raw) else None
+            meta = {
+                "key": new_key,
+                "topic": "合并主分支",
+                "options": [],
+                "recommendation": old_ask.get("recommendation", "同意"),
+                "stage": old_ask.get("stage", "5" if route.startswith("5#") else ""),
+                "refs": [old_ask["key"]],
+            }
+            if old_ask.get("attempt") is not None:
+                meta["attempt"] = old_ask["attempt"]
+            if live_targets is not None:
+                meta["targets"] = live_targets
+            reask_body = (
+                "重新确认合并主分支：可选 ① 同意（默认人工合入主分支）或 ② 同意并授权 Loop 按当前快照受控代合"
+                if live_targets is not None
+                else f"重新确认：{old_ask['topic']}"
+            )
+            wakeup_reason = "已重问主干合并确认"
+        else:
+            assert m_entry is not None
+            owner_folded = fold_issue_for_command(reask_issue, config["owner"], write_log=wl_store, forge=forge)
+            require_issue_has_intake(issue_ref, owner_folded, action_label="重问入口卡点")
+            conf = owner_folded.confirms_by_ask.get(old_ask["key"])
+            if conf is None or conf.get("decision") != "拒绝":
+                raise ValidationError(f"入口卡点 {old_ask['key']} 尚未被拒绝，无需 reask")
 
-        stage_id, p_ver, old_round = m.group(1), int(m.group(2)), int(m.group(3))
-        new_key = f"ask:入口:{stage_id}:p{p_ver}:r{old_round + 1}"
-        meta: dict[str, Any] = {
-            "key": new_key,
-            "topic": old_ask["topic"],
-            "recommendation": old_ask.get("recommendation", "同意"),
-            "stage": stage_id,
-            "refs": [old_ask["key"]],
-        }
-        if old_ask.get("attempt") is not None:
-            meta["attempt"] = old_ask["attempt"]
+            stage_id, p_ver, old_round = m_entry.group(1), int(m_entry.group(2)), int(m_entry.group(3))
+            new_key = f"ask:入口:{stage_id}:p{p_ver}:r{old_round + 1}"
+            meta = {
+                "key": new_key,
+                "topic": old_ask["topic"],
+                "recommendation": old_ask.get("recommendation", "同意"),
+                "stage": stage_id,
+                "refs": [old_ask["key"]],
+            }
+            if old_ask.get("attempt") is not None:
+                meta["attempt"] = old_ask["attempt"]
+            reask_body = f"第 {old_round + 1} 轮入口确认：{old_ask['topic']}"
+            wakeup_reason = "已重问入口卡点"
         res = record_entry(
             forge,
             config,
             issue_ref,
             "ask",
             meta,
-            f"第 {old_round + 1} 轮入口确认：{old_ask['topic']}",
+            reask_body,
             cwd=cwd,
             allow_reask_cmd=True,
             write_log=wl_store,
@@ -605,7 +669,7 @@ def cmd_reask(
                 config=config,
                 cwd=cwd,
                 scheduler_needed=True,
-                scheduler_reason=f"已重问入口卡点（{res['status']}），需推进调度与巡检",
+                scheduler_reason=f"{wakeup_reason}（{res['status']}），需推进调度与巡检",
                 issue_ref=issue_ref,
             ),
         }

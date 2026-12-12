@@ -1,0 +1,822 @@
+"""PR 3B unit tests: ask/confirm snapshot binding, Stage 5 round reask, Forge mainline channel & allow_no_ci=False,
+3-state pending recovery, neutral consecutive retries, wakeup contract, and GitHub/GitLab mock HTTP adapters."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.engine import evaluate_issue, fold_issue  # noqa: E402
+from xxn_lite_loop.forge import ForgeConflictError  # noqa: E402
+from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
+from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
+from xxn_lite_loop.forge_http import HttpApiResponse  # noqa: E402
+from xxn_lite_loop.forge_merge import compute_mainline_critical_comment_window  # noqa: E402
+from xxn_lite_loop.pr_hydration import (  # noqa: E402
+    MergePendingStore,
+    MergeWitnessStore,
+    hydrate_issue_prs,
+)
+from xxn_lite_loop.schema import (  # noqa: E402
+    ValidationError,
+    pr_token,
+    render_record_comment,
+    validate_confirm_against_ask,
+    validate_record,
+)
+from xxn_lite_loop.store import FakeForge  # noqa: E402
+from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
+
+OWNER = "owner-u"
+REPO = "org/app"
+ANCHOR = "1" * 40
+SRC_SHA = "2" * 40
+STAGE_LANDED = "3" * 40
+STAGE_LANDED_2 = "4" * 40
+MAINLINE_LANDED = "5" * 40
+
+
+def _run_cli(
+    cwd: Path,
+    store_path: Path,
+    config_path: Path,
+    argv: list[str],
+    *,
+    env_home: str,
+) -> tuple[int, str, str]:
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with (
+            mock.patch.dict(os.environ, {"XXN_LOOP_HOME": env_home}, clear=False),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = loop_mod.main(
+                ["--store", str(store_path), "--config", str(config_path), *argv]
+            )
+    finally:
+        os.chdir(prev_cwd)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+def _seed_stage5_ready_issue(
+    root: Path,
+    *,
+    repos_config: dict[str, Any] | None = None,
+    with_ask: bool = True,
+    with_confirm: bool = True,
+    delegate_merge: bool = True,
+    ask_targets: dict[str, dict[str, str]] | None = None,
+    mainline_pr_required_ci: dict[str, str] | None = None,
+    auto_delete_head_branch: bool = False,
+    title: str = "PR3B-Mainline",
+) -> tuple[FakeForge, Path, Path, Path, Path, str, str, int | None]:
+    partner_dir = root / "roles" / "搭档"
+    sched_dir = root / "roles" / "调度"
+    patrol_dir = root / "roles" / "巡检"
+    for d in (partner_dir, sched_dir, patrol_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    store_path = root / "forge.json"
+    config_path = root / "config.json"
+    cfg: dict[str, Any] = {"owner": OWNER, "repos": [REPO]}
+    if repos_config is not None:
+        cfg["repos_config"] = repos_config
+    config_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    forge = FakeForge(store_path, default_author=OWNER)
+    iss = forge.create_issue(REPO, title, "body", OWNER, labels=["loop"])
+    ref = iss["ref"]
+    baseline = "loop/org+app-1-main"
+    r_obj = forge._ensure_repo(REPO)
+    r_obj["default_branch"] = "main"
+    r_obj["mainline_enforced"] = True
+    r_obj["auto_delete_head_branch"] = auto_delete_head_branch
+    if mainline_pr_required_ci is not None:
+        r_obj["mainline_pr_required_ci"] = dict(mainline_pr_required_ci)
+    r_obj["branch_heads"] = {"main": ANCHOR, baseline: STAGE_LANDED}
+    r_obj["ancestry"] = {STAGE_LANDED: [ANCHOR]}
+    r_obj["baselines"] = {
+        baseline: {
+            "tip": STAGE_LANDED,
+            "commits": [{"sha": STAGE_LANDED, "via_pr": True, "base_branch": baseline}],
+            "require_anchor": True,
+        }
+    }
+    forge.data["repos"][REPO]["issues"]["1"]["baseline_anchors"] = {REPO: ANCHOR}
+    forge.save()
+
+    wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+
+    def _add(rec: dict[str, Any], at: str) -> int:
+        full = {"v": 1, "at": at, **rec}
+        body = render_record_comment(title, full, rec["kind"])
+        c = forge.add_comment(ref, body, author=OWNER, created_at=at)
+        wl.append(ref, {"id": c["id"], "body": body, "author": OWNER}, full)
+        return int(c["id"])
+
+    pr_id = f"{REPO}#10"
+    _add(
+        {
+            "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": OWNER, "source": "用户", "repos": [REPO],
+            "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        },
+        "2026-12-12T10:00:00Z",
+    )
+    _add(
+        {
+            "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+            "version": 1, "tier": "定型",
+            "stages": [
+                {"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"], "repo": REPO},
+                {"id": "5", "name": "上线准备", "task": "t", "done_when": ["C1"]},
+            ],
+            "gates": {"进入阶段交付": "自动", "进入上线准备": "自动"},
+            "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+            "review_limit": 3, "retro": False,
+        },
+        "2026-12-12T10:00:01Z",
+    )
+    _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "2026-12-12T10:00:02Z")
+    _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "3.1", "session": "阶段", "repo": REPO, "done_when": ["C1"]}, "2026-12-12T10:00:03Z")
+    forge.set_pr(ref, "3.1#1", pr_id=pr_id, repo=REPO, head=SRC_SHA, base_branch=baseline, state="open", required_ci={"ci": "pass"}, squash=True, squash_commit_sha=STAGE_LANDED, landed_sha=STAGE_LANDED, baseline_tip_sha=STAGE_LANDED)
+    _add({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}], "delivery_pr": {"pr": pr_id, "head": SRC_SHA}}, "2026-12-12T10:00:04Z")
+    _add({"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "done"}, "2026-12-12T10:00:05Z")
+    _add({"kind": "confirm", "key": f"confirm:自动:合并进基线:3.1#1:{pr_token(pr_id)}:{SRC_SHA[:8]}", "by": "偏好", "stage": "3.1", "attempt": 1, "refs": ["receipt:3.1#1"], "decision": "同意", "pr": pr_id, "head": SRC_SHA}, "2026-12-12T10:00:06Z")
+    forge.mark_pr_merged(ref, "3.1#1", pr_id=pr_id, repo=REPO, head=SRC_SHA, base_branch=baseline, landed_sha=STAGE_LANDED, baseline_tip_sha=STAGE_LANDED, merged_at="2026-12-12T10:00:07Z")
+
+    _add({"kind": "brief", "key": "brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": [], "title": "5", "session": "阶段", "done_when": ["C1"]}, "2026-12-12T10:00:08Z")
+    _add({"kind": "receipt", "key": "receipt:5#1", "by": "阶段", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]}, "2026-12-12T10:00:09Z")
+    _add({"kind": "stopped", "key": "stopped:brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "brief": "brief:5#1", "reason": "done"}, "2026-12-12T10:00:10Z")
+
+    targets = ask_targets if ask_targets is not None else {REPO: {"base_branch": "main", "head": STAGE_LANDED}}
+    confirm_cid: int | None = None
+    if with_ask:
+        _add(
+            {
+                "kind": "ask", "key": "ask:合并主分支:5#1", "by": "调度", "stage": "5", "attempt": 1,
+                "refs": ["receipt:5#1"], "topic": "合并主分支", "options": [], "targets": targets,
+            },
+            "2026-12-12T10:00:11Z",
+        )
+        if with_confirm:
+            conf_rec: dict[str, Any] = {
+                "kind": "confirm", "key": "confirm:ask:合并主分支:5#1", "by": "用户",
+                "stage": "5", "attempt": 1, "refs": ["ask:合并主分支:5#1"], "decision": "同意",
+                "delegate_merge": delegate_merge,
+            }
+            if delegate_merge:
+                conf_rec["targets"] = targets
+            confirm_cid = _add(conf_rec, "2026-12-12T10:00:12Z")
+
+    return forge, store_path, config_path, partner_dir, sched_dir, ref, baseline, confirm_cid
+
+
+class TestSchemaAndStage5Reask(unittest.TestCase):
+    def test_ask_targets_and_confirm_delegate_merge_validation(self) -> None:
+        valid_targets = {REPO: {"base_branch": "main", "head": STAGE_LANDED}}
+        ask_rec = {
+            "v": 1, "kind": "ask", "key": "ask:合并主分支:5#1", "by": "调度",
+            "stage": "5", "attempt": 1, "refs": ["receipt:5#1"], "at": "2026-12-12T10:00:00Z",
+            "topic": "合并主分支", "options": [], "targets": valid_targets,
+        }
+        validate_record(ask_rec, "请确认")
+
+        # Non-empty options with targets must fail
+        with self.assertRaises(ValidationError):
+            validate_record({**ask_rec, "options": ["同意", "拒绝"]}, "bad")
+        # Non-mainline ask with targets must fail
+        with self.assertRaises(ValidationError):
+            validate_record({**ask_rec, "key": "ask:需求设计:2#1", "topic": "需求设计"}, "bad")
+        # Non-40-hex head must fail
+        with self.assertRaises(ValidationError):
+            validate_record({**ask_rec, "targets": {REPO: {"base_branch": "main", "head": "short"}}}, "bad")
+
+        conf_ok = {
+            "v": 1, "kind": "confirm", "key": "confirm:ask:合并主分支:5#1", "by": "用户",
+            "stage": "5", "attempt": 1, "refs": ["ask:合并主分支:5#1"], "at": "2026-12-12T10:00:01Z",
+            "decision": "同意", "delegate_merge": True, "targets": valid_targets,
+        }
+        validate_record(conf_ok, "ok")
+        validate_confirm_against_ask(conf_ok, ask_rec)
+
+        # Reject by=偏好, decision=拒绝, missing targets, or mismatched targets
+        with self.assertRaises(ValidationError):
+            validate_record({**conf_ok, "key": "confirm:自动:合并主分支:5#1", "by": "偏好"}, "bad")
+        with self.assertRaises(ValidationError):
+            validate_record({**conf_ok, "decision": "拒绝"}, "bad")
+        with self.assertRaises(ValidationError):
+            validate_record({k: v for k, v in conf_ok.items() if k != "targets"}, "bad")
+        with self.assertRaises(ValidationError):
+            validate_confirm_against_ask(
+                {**conf_ok, "targets": {REPO: {"base_branch": "main", "head": STAGE_LANDED_2}}},
+                ask_rec,
+            )
+
+    def test_stage5_baseline_drift_emits_versioned_reask_and_blocks_stale_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=True, delegate_merge=True,
+            )
+            # Drift live baseline tip from STAGE_LANDED -> STAGE_LANDED_2
+            forge.data["repos"][REPO]["branch_heads"][baseline] = STAGE_LANDED_2
+            forge.data["repos"][REPO]["baselines"][baseline]["tip"] = STAGE_LANDED_2
+            forge.data["repos"][REPO]["ancestry"][STAGE_LANDED_2] = [STAGE_LANDED]
+            forge.save()
+
+            hyd = hydrate_issue_prs(forge, forge.get_issue(ref), OWNER)
+            folded = fold_issue(hyd, OWNER)
+            acts, _ = evaluate_issue(folded, {"owner": OWNER, "repos": [REPO]})
+            self.assertEqual(len(acts), 1, acts)
+            act = acts[0]
+            self.assertEqual(act["type"], "记待您确认并敲搭档")
+            self.assertEqual(act["local_ask_key"], "ask:合并主分支:5#1:p1:r1")
+            self.assertEqual(act["options"], [])
+            self.assertEqual(act["targets"], {REPO: {"base_branch": "main", "head": STAGE_LANDED_2}})
+
+            # Partner `loop reask` on drifted mainline ask also works and writes fresh targets
+            rc, out, err = _run_cli(
+                partner_dir, store_path, config_path,
+                ["reask", "--ask", f"{ref}:ask:合并主分支:5#1"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 0, (out, err))
+            reask_payload = json.loads(out)
+            self.assertEqual(reask_payload["key"], "ask:合并主分支:5#1:p1:r1")
+
+            # After newer round ask is posted and unanswered, old approval MUST NOT be reused!
+            forge.reload()
+            hyd2 = hydrate_issue_prs(forge, forge.get_issue(ref), OWNER)
+            folded2 = fold_issue(hyd2, OWNER)
+            acts2, waiting2 = evaluate_issue(folded2, {"owner": OWNER, "repos": [REPO]})
+            self.assertEqual(acts2, [], acts2)
+            self.assertTrue(
+                any(w.get("on") == "用户" and w.get("ask") == "ask:合并主分支:5#1:p1:r1" for w in waiting2),
+                waiting2,
+            )
+
+            # Attempting `confirm --delegate_merge` against stale `ask:合并主分支:5#1` MUST fail rc=1!
+            bad_conf = root / "stale-confirm.md"
+            bad_conf.write_text(
+                "---\n"
+                + json.dumps({
+                    "decision": "同意",
+                    "delegate_merge": True,
+                    "targets": {REPO: {"base_branch": "main", "head": STAGE_LANDED}},
+                    "refs": ["ask:合并主分支:5#1"],
+                    "key": "confirm:stale-mainline",
+                }, ensure_ascii=False)
+                + "\n---\nstale",
+                encoding="utf-8",
+            )
+            rc_stale, _, err_stale = _run_cli(
+                partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--file", str(bad_conf)],
+                env_home=td,
+            )
+            self.assertEqual(rc_stale, 1, err_stale)
+
+
+class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
+    def test_three_state_pending_recovery_deleted_baseline_and_consecutive_neutral_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, sched_dir, ref, baseline, confirm_cid = _seed_stage5_ready_issue(
+                root,
+                repos_config={REPO: {"merge_method": "squash"}},
+                with_ask=True,
+                with_confirm=True,
+                delegate_merge=True,
+                auto_delete_head_branch=True,
+            )
+            assert confirm_cid is not None
+
+            # Seed an ALREADY-MERGED mainline PR AND delete baseline branch!
+            merged_at = "2026-12-12T10:01:00Z"
+            pr_id = f"{REPO}#77"
+            r_obj = forge.data["repos"][REPO]
+            r_obj["branch_heads"].pop(baseline, None)
+            r_obj["branch_heads"]["main"] = MAINLINE_LANDED
+            r_obj["default_branch_head"] = MAINLINE_LANDED
+            r_obj["default_branch_commits"] = [ANCHOR, MAINLINE_LANDED]
+            r_obj["ancestry"][MAINLINE_LANDED] = [ANCHOR, STAGE_LANDED]
+            r_obj["baselines"][baseline]["deleted"] = True
+            r_obj["baselines"][baseline]["deleted_tip"] = STAGE_LANDED
+            r_obj["extra_prs"] = [
+                {
+                    "repo": REPO, "pr": pr_id, "head": STAGE_LANDED, "head_branch": baseline,
+                    "base_branch": "main", "same_repo": True, "state": "merged", "merged": True,
+                    "squash": True, "landed_sha": MAINLINE_LANDED, "merge_commit_sha": MAINLINE_LANDED,
+                    "squash_commit_sha": MAINLINE_LANDED, "merged_at": merged_at,
+                    "required_ci": {"build": "pass"},
+                }
+            ]
+            forge.save()
+
+            p_store = MergePendingStore(fallback_dir=root)
+            w_store = MergeWitnessStore(fallback_dir=root)
+
+            # Case 1: `prepared` pending + merged on platform (baseline deleted!)
+            # -> pending guard MUST block `loop next` and `loop close --result 完成` before recovery!
+            p_store.save_mainline(
+                ref, repo=REPO, pr_id=pr_id, expected_head=STAGE_LANDED, expected_base_branch="main",
+                phase="prepared", confirm_key="confirm:ask:合并主分支:5#1", confirm_cid=confirm_cid,
+                merge_method="squash",
+            )
+            rc_cls, _, _ = _run_cli(
+                partner_dir, store_path, config_path,
+                ["close", "--issue", ref, "--result", "完成", "--reason", "绕过未决"],
+                env_home=td,
+            )
+            self.assertEqual(rc_cls, 1, "unresolved mainline pending must block close:完成")
+
+            # Recover `prepared`: MUST NEVER fabricate bot witness!
+            rc_prep, out_prep, err_prep = _run_cli(
+                partner_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_id, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_prep, 0, (out_prep, err_prep))
+            prep_res = json.loads(out_prep)
+            self.assertEqual(prep_res["status"], "已落盘（执行归属未知）")
+            self.assertIs(prep_res["already_landed"], True)
+            self.assertIsNone(prep_res["delegated"])
+            self.assertEqual(prep_res["attribution"], "unknown")
+            self.assertNotIn("witness_path", prep_res)
+            self.assertIsNone(w_store.load(ref, f"mainline:{REPO}"))
+            self.assertIsNone(p_store.load(ref, f"mainline:{REPO}"))
+
+            # Case 2: TWO consecutive retries with NO pending and NO bot witness
+            # -> BOTH MUST idempotently return neutral attribution="platform_only" and write ZERO witness!
+            for retry_idx in (1, 2):
+                rc_n, out_n, err_n = _run_cli(
+                    partner_dir, store_path, config_path,
+                    ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"],
+                    env_home=td,
+                )
+                self.assertEqual(rc_n, 0, (retry_idx, out_n, err_n))
+                n_res = json.loads(out_n)
+                self.assertEqual(n_res["status"], "已落盘（无机器人执行见证）")
+                self.assertIs(n_res["already_landed"], True)
+                self.assertIsNone(n_res["delegated"])
+                self.assertEqual(n_res["attribution"], "platform_only")
+                self.assertNotIn("witness_path", n_res)
+                self.assertIsNone(w_store.load(ref, f"mainline:{REPO}"))
+
+            # Case 3: `executed_verified` pending + deleted baseline -> recovers witness & clears pending!
+            p_store.save_mainline(
+                ref, repo=REPO, pr_id=pr_id, expected_head=STAGE_LANDED, expected_base_branch="main",
+                phase="executed_verified", confirm_key="confirm:ask:合并主分支:5#1", confirm_cid=confirm_cid,
+                merge_method="squash", landed_sha=MAINLINE_LANDED, merged_at=merged_at,
+            )
+            rc_rec, out_rec, err_rec = _run_cli(
+                sched_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_id, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_rec, 0, (out_rec, err_rec))
+            rec_res = json.loads(out_rec)
+            self.assertEqual(rec_res["status"], "已合并")
+            self.assertIs(rec_res["recovered"], True)
+            self.assertIs(rec_res["delegated"], True)
+            self.assertEqual(rec_res["landed_sha"], MAINLINE_LANDED)
+            self.assertIn("witness_path", rec_res)
+            self.assertNotIn("wakeup", rec_res)  # scheduler does not emit partner wakeup
+            restored = w_store.load(ref, f"mainline:{REPO}")
+            self.assertIsNotNone(restored)
+            assert restored is not None
+            self.assertEqual(restored["landed_sha"], MAINLINE_LANDED)
+            self.assertEqual(restored["expected_head"], STAGE_LANDED)
+            self.assertEqual(restored["expected_base_branch"], "main")
+            self.assertEqual(restored["confirm_key"], "confirm:ask:合并主分支:5#1")
+            self.assertEqual(restored["confirm_cid"], confirm_cid)
+            self.assertEqual(restored["merge_method"], "squash")
+            self.assertIsNone(p_store.load(ref, f"mainline:{REPO}"))
+
+    def test_stage_a_guards_policy_conflict_local_path_leak_ci_fail_rc4_and_wakeup_six_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, _, _ = _seed_stage5_ready_issue(
+                root,
+                repos_config={REPO: {"merge_method": "squash"}},
+                with_ask=True,
+                with_confirm=True,
+                delegate_merge=True,
+                mainline_pr_required_ci={"build": "fail"},
+            )
+            patrol_dir = root / "roles" / "巡检"
+
+            # Mutual exclusion (--mainline + --action) -> rc=1
+            rc_mx, _, _ = _run_cli(
+                partner_dir, store_path, config_path,
+                ["merge", "--mainline", "--action", f"merge:{ref}:3.1#1", "--issue", ref],
+                env_home=td,
+            )
+            self.assertEqual(rc_mx, 1)
+
+            # Patrol role hard-rejected -> rc=1
+            rc_pat, _, _ = _run_cli(
+                patrol_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref],
+                env_home=td,
+            )
+            self.assertEqual(rc_pat, 1)
+
+            # Conflicting CLI --merge-method vs locked repos_config -> rc=1, zero PRs created
+            rc_pol, _, _ = _run_cli(
+                partner_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref, "--merge-method", "merge"],
+                env_home=td,
+            )
+            self.assertEqual(rc_pol, 1)
+            forge.reload()
+            self.assertEqual(forge.data["repos"][REPO].get("extra_prs") or [], [])
+
+            # Stage B1 creates PR, CI fails -> rc=4 (NOT rc=1!) with completed_steps=["create_mainline_pr"]
+            rc_b4, out_b4, _ = _run_cli(
+                partner_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_b4, 4, out_b4)
+            b4_res = json.loads(out_b4)
+            self.assertEqual(b4_res["completed_steps"], ["create_mainline_pr"])
+            pr_id = b4_res["pr"]
+
+            # Flip CI to pass -> merge succeeds, emits exact 6-key wakeup for 搭档!
+            forge.reload()
+            for ep in forge.data["repos"][REPO]["extra_prs"]:
+                if ep["pr"] == pr_id:
+                    ep["required_ci"] = {"build": "pass"}
+            forge.save()
+
+            rc_ok, out_ok, err_ok = _run_cli(
+                partner_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_id, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_ok, 0, (out_ok, err_ok))
+            ok_res = json.loads(out_ok)
+            self.assertIs(ok_res["merged"], True)
+            self.assertEqual(ok_res["merge_method"], "squash")
+            wakeup = ok_res.get("wakeup")
+            self.assertIsInstance(wakeup, dict)
+            for role_key in ("scheduler", "patrol"):
+                self.assertIn(role_key, wakeup)
+                self.assertEqual(
+                    set(wakeup[role_key].keys()),
+                    {"needed", "reason", "model", "title", "run_dir", "first_message"},
+                )
+
+        # Local-path leak in issue title before create_mainline_pr -> Stage A rc=1, 0 PRs created!
+        with tempfile.TemporaryDirectory() as td2, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td2}, clear=False):
+            root2 = Path(td2)
+            forge2, store2, cfg2, partner2, _, ref2, _, _ = _seed_stage5_ready_issue(
+                root2,
+                title="leak /Users/alice/secret/file.py",
+                with_ask=True,
+                with_confirm=True,
+                delegate_merge=True,
+            )
+            rc_lk, _, err_lk = _run_cli(
+                partner2, store2, cfg2,
+                ["merge", "--mainline", "--issue", ref2, "--repo", REPO],
+                env_home=td2,
+            )
+            self.assertEqual(rc_lk, 1, err_lk)
+            forge2.reload()
+            self.assertEqual(forge2.data["repos"][REPO].get("extra_prs") or [], [])
+
+
+class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
+    def test_github_allow_no_ci_false_create_and_merge_mainline_pr(self) -> None:
+        gh = GitHubForge(
+            host="github.com",
+            owner=OWNER,
+            repos_config={REPO: {"allow_no_ci": True, "merge_method": "squash"}},
+            pinned_token="tok",
+            resolve_token=False,
+            issue_fetcher=lambda _ref: {"ref": f"{REPO}#1", "repo": REPO, "number": 1, "comments": []},
+            issue_owner=OWNER,
+        )
+        # Channel isolation: create_pr still rejects non-loop/* base
+        with self.assertRaises(ValueError):
+            gh.create_pr(REPO, head_branch="loopwork/x", base_branch="main", title="t", body="")
+
+        # create_mainline_pr rejects loop/* base and auto-close keywords
+        with self.assertRaises(ValueError):
+            gh.create_mainline_pr(REPO, head_branch="loop/x", base_branch="loop/y", title="t", body="")
+        with self.assertRaises(ValueError):
+            gh.create_mainline_pr(REPO, head_branch="loop/x", base_branch="main", title="Closes #1", body="")
+
+        pr_raw = {
+            "number": 55,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "[Loop] 合并主分支",
+            "body": f"Loop: {REPO}#1",
+            "html_url": f"https://github.com/{REPO}/pull/55",
+            "head": {"ref": "loop/org+app-1-main", "sha": STAGE_LANDED, "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "sha": ANCHOR, "repo": {"full_name": REPO}},
+            "mergeable": True,
+            "mergeable_state": "clean",
+        }
+        pr_merged = {**pr_raw, "state": "closed", "merged": True, "merged_at": "2026-12-12T10:05:00Z", "merge_commit_sha": MAINLINE_LANDED}
+
+        def _fake_request(method: str, path: str, **kwargs: Any) -> HttpApiResponse:
+            if method == "GET" and path == "user":
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"login": OWNER}, returncode=0, stderr="")
+            if method == "GET" and path == f"repos/{REPO}":
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"default_branch": "main", "allow_squash_merge": True}, returncode=0, stderr="")
+            if method == "GET" and path.startswith(f"repos/{REPO}/git/ref/heads/main"):
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"object": {"sha": ANCHOR}}, returncode=0, stderr="")
+            if method == "POST" and path == f"repos/{REPO}/pulls":
+                return HttpApiResponse(status=201, headers={}, body_text="{}", body_json=pr_raw, returncode=0, stderr="")
+            if method == "GET" and path == f"repos/{REPO}/pulls/55":
+                return HttpApiResponse(
+                    status=200,
+                    headers={"date": "Sat, 12 Dec 2026 10:05:00 GMT"},
+                    body_text="{}",
+                    body_json=pr_merged if merged_flag[0] else pr_raw,
+                    returncode=0,
+                    stderr="",
+                )
+            if method == "GET" and f"/commits/{STAGE_LANDED}/check-runs" in path:
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"check_runs": []}, returncode=0, stderr="")
+            if method == "GET" and f"/commits/{STAGE_LANDED}/statuses" in path:
+                return HttpApiResponse(status=200, headers={}, body_text="[]", body_json=[], returncode=0, stderr="")
+            if method == "GET" and path == f"repos/{REPO}/branches/main":
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"name": "main", "protected": False}, returncode=0, stderr="")
+            if method == "GET" and "rules/branches/main" in path:
+                return HttpApiResponse(status=200, headers={}, body_text="[]", body_json=[], returncode=0, stderr="")
+            if method == "GET" and "branches/main/protection" in path:
+                return HttpApiResponse(status=404, headers={}, body_text="{}", body_json={"message": "Branch not protected"}, returncode=0, stderr="")
+            if method == "POST" and path == "graphql":
+                return HttpApiResponse(
+                    status=200,
+                    headers={},
+                    body_text="{}",
+                    body_json={"data": {"repository": {"pr_55": {"mergeQueueEntry": None}}}},
+                    returncode=0,
+                    stderr="",
+                )
+            if method == "PUT" and path == f"repos/{REPO}/pulls/55/merge":
+                merged_flag[0] = True
+                return HttpApiResponse(
+                    status=200,
+                    headers={"date": "Sat, 12 Dec 2026 10:05:00 GMT"},
+                    body_text="{}",
+                    body_json={"merged": True, "sha": MAINLINE_LANDED, "message": "Merged"},
+                    returncode=0,
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected GitHub request: {method} {path}")
+
+        merged_flag = [False]
+        with mock.patch.object(gh._client, "request", side_effect=_fake_request):
+            created = gh.create_mainline_pr(REPO, head_branch="loop/org+app-1-main", base_branch="main", title="[Loop] 合并主分支", body=f"Loop: {REPO}#1")
+            self.assertEqual(created["pr"], f"{REPO}#55")
+            # allow_no_ci=None respects repos_config.allow_no_ci=True on unprotected branch
+            ok_stage, _, _ = gh.check_pr_required_ci(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}#55", allow_no_ci=None)
+            self.assertTrue(ok_stage)
+            # allow_no_ci=False hard-forbids no-CI on mainline channel!
+            ok_ml, reason_ml, _ = gh.check_pr_required_ci(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}#55", allow_no_ci=False)
+            self.assertFalse(ok_ml)
+            self.assertEqual(reason_ml, "缺必需的 CI 结果")
+            # merge_mainline_pr returns landed_sha, merge_method, merged_at
+            mres = gh.merge_mainline_pr(
+                f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#55",
+                expected_head=STAGE_LANDED, expected_base_branch="main",
+                merge_method="squash", confirm_cid=12,
+            )
+            self.assertTrue(mres.merged)
+            self.assertEqual(mres.landed_sha, MAINLINE_LANDED)
+            self.assertEqual(mres.merge_method, "squash")
+            self.assertEqual(mres.merged_at, "2026-12-12T10:05:00Z")
+
+    def test_gitlab_allow_no_ci_false_rejects_rebase_and_computes_mainline_comment_window(self) -> None:
+        gl = GitLabForge(
+            host="gitlab.example.com",
+            owner=OWNER,
+            repos_config={REPO: {"allow_no_ci": True, "merge_method": "squash"}},
+            pinned_token="tok",
+            resolve_token=False,
+            issue_fetcher=lambda _ref: {"ref": f"{REPO}#1", "repo": REPO, "number": 1, "comments": []},
+            issue_owner=OWNER,
+        )
+        # GitLab rejects rebase on merge_mainline_pr
+        with self.assertRaises(ValidationError):
+            gl.merge_mainline_pr(
+                f"{REPO}#1", repo=REPO, pr_id=f"{REPO}!12",
+                expected_head=STAGE_LANDED, expected_base_branch="main",
+                merge_method="rebase",
+            )
+
+        mr_raw = {
+            "iid": 12,
+            "state": "opened",
+            "title": "[Loop] 合并主分支",
+            "description": f"Loop: {REPO}#1",
+            "source_branch": "loop/org+app-1-main",
+            "target_branch": "main",
+            "source_project_id": 100,
+            "target_project_id": 100,
+            "sha": STAGE_LANDED,
+            "web_url": f"https://gitlab.example.com/{REPO}/-/merge_requests/12",
+            "merge_status": "can_be_merged",
+            "detailed_merge_status": "mergeable",
+            "draft": False,
+            "has_conflicts": False,
+            "head_pipeline": None,
+        }
+
+        def _fake_gl(method: str, path: str, **kwargs: Any) -> HttpApiResponse:
+            if method == "GET" and path == "user":
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"username": OWNER, "id": 1}, returncode=0, stderr="")
+            if method == "GET" and path == "projects/org%2Fapp":
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"default_branch": "main"}, returncode=0, stderr="")
+            if method == "GET" and path == "projects/org%2Fapp/repository/branches/main":
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"commit": {"id": ANCHOR}, "protected": False}, returncode=0, stderr="")
+            if method == "GET" and path == "projects/org%2Fapp/protected_branches/main":
+                return HttpApiResponse(status=404, headers={}, body_text="{}", body_json={"message": "404 Not found"}, returncode=0, stderr="")
+            if method == "GET" and path == "projects/org%2Fapp/merge_requests/12":
+                return HttpApiResponse(status=200, headers={"date": "Sat, 12 Dec 2026 10:05:00 GMT"}, body_text="{}", body_json=mr_raw, returncode=0, stderr="")
+            if method == "GET" and path.startswith("projects/org%2Fapp/merge_requests/12/pipelines"):
+                return HttpApiResponse(status=200, headers={}, body_text="[]", body_json=[], returncode=0, stderr="")
+            if method == "PUT" and path == "projects/org%2Fapp/merge_requests/12/merge":
+                body = kwargs.get("json_body") or {}
+                self.assertIs(body.get("squash"), True)
+                return HttpApiResponse(
+                    status=200,
+                    headers={"date": "Sat, 12 Dec 2026 10:05:00 GMT"},
+                    body_text="{}",
+                    body_json={
+                        **mr_raw, "state": "merged", "squash": True,
+                        "squash_commit_sha": MAINLINE_LANDED, "merged_at": "2026-12-12T10:05:00Z",
+                    },
+                    returncode=0,
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected GitLab request: {method} {path}")
+
+        with mock.patch.object(gl._client, "request", side_effect=_fake_gl):
+            ok_ml, reason_ml, _ = gl.check_pr_required_ci(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}!12", allow_no_ci=False)
+            self.assertFalse(ok_ml)
+            self.assertEqual(reason_ml, "缺必需的 CI 结果")
+            mres = gl.merge_mainline_pr(
+                f"{REPO}#1", repo=REPO, pr_id=f"{REPO}!12",
+                expected_head=STAGE_LANDED, expected_base_branch="main",
+                merge_method="squash", confirm_cid=12,
+            )
+            self.assertTrue(mres.merged)
+            self.assertEqual(mres.landed_sha, MAINLINE_LANDED)
+            self.assertEqual(mres.merge_method, "squash")
+            self.assertEqual(mres.merged_at, "2026-12-12T10:05:00Z")
+
+        # Verify compute_mainline_critical_comment_window operates without `_parse_ua_key`
+        c_body = render_record_comment(
+            "t",
+            {
+                "v": 1, "kind": "confirm", "key": "confirm:ask:合并主分支:5#1",
+                "by": "用户", "stage": "5", "attempt": 1, "refs": ["ask:合并主分支:5#1"],
+                "at": "2026-12-12T10:00:12Z", "decision": "同意",
+            },
+            "同意",
+        )
+        win = compute_mainline_critical_comment_window(
+            {"ref": f"{REPO}#1", "repo": REPO, "number": 1, "comments": [{"id": 12, "author": OWNER, "body": c_body, "created_at": "2026-12-12T10:00:12Z"}]},
+            OWNER,
+            confirm_cid=12,
+        )
+        self.assertIsNone(win.unparseable_cid)
+        self.assertIsNotNone(win.max_sec)
+
+    def test_verifier_r1_regressions_github_skipped_plan_upgrade_pending_upgrade_rc4_and_create_timeout_dedup(self) -> None:
+        # 1. GitHub required check with sole conclusion=skipped MUST fail when allow_no_ci=False
+        from xxn_lite_loop.forge_github import RequiredCheckSpec, evaluate_github_ci
+
+        skipped_runs = [{"id": 1, "name": "build", "status": "completed", "conclusion": "skipped", "head_sha": STAGE_LANDED, "app": {"id": 15368}}]
+        ok_stage, _, _ = evaluate_github_ci(
+            f"{REPO}#55", skipped_runs, [], required_checks=[RequiredCheckSpec("build", None)],
+            allow_no_ci=False, head_sha=STAGE_LANDED, require_non_skipped=False,
+        )
+        self.assertTrue(ok_stage)
+        ok_ml, reason_ml, _ = evaluate_github_ci(
+            f"{REPO}#55", skipped_runs, [], required_checks=[RequiredCheckSpec("build", None)],
+            allow_no_ci=False, head_sha=STAGE_LANDED, require_non_skipped=True,
+        )
+        self.assertFalse(ok_ml)
+        self.assertEqual(reason_ml, "缺必需的 CI 结果")
+
+        # 2. Plan v1 -> v2 upgrade: next emits ask:合并主分支:5#1:p2:r1 (not p1:r1) and confirm succeeds
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, sched_dir, ref, _, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=True, delegate_merge=True,
+            )
+            folded0 = fold_issue(hydrate_issue_prs(forge, forge.get_issue(ref), OWNER), OWNER)
+            plan_v2 = {k: v for k, v in folded0.plan.items() if k not in {"v", "at", "kind", "by"}}
+            plan_v2.update(key="plan:v2", version=2, refs=["plan:v1"])
+            p2_file = root / "plan-v2.md"
+            p2_file.write_text("---\n" + json.dumps(plan_v2, ensure_ascii=False) + "\n---\n升级计划 v2\n", encoding="utf-8")
+            rc_p2, out_p2, err_p2 = _run_cli(partner_dir, store_path, config_path, ["record", "plan", "--issue", ref, "--file", str(p2_file)], env_home=td)
+            self.assertEqual(rc_p2, 0, (out_p2, err_p2))
+
+            rc_n1, out_n1, err_n1 = _run_cli(sched_dir, store_path, config_path, ["next", "--issue", ref], env_home=td)
+            self.assertEqual(rc_n1, 0, (out_n1, err_n1))
+            nxt1 = json.loads(out_n1)
+            self.assertEqual(len(nxt1["actions"]), 1, nxt1)
+            ask_act = nxt1["actions"][0]
+            self.assertEqual(ask_act["local_ask_key"], "ask:合并主分支:5#1:p2:r1")
+            rc_a, out_a, err_a = _run_cli(sched_dir, store_path, config_path, ["record", "ask", "--action", ask_act["key"], "--issue", ref, "--json"], env_home=td)
+            self.assertEqual(rc_a, 0, (out_a, err_a))
+
+            conf_f = root / "confirm-p2.md"
+            conf_f.write_text(
+                "---\n" + json.dumps({"decision": "同意", "delegate_merge": True, "targets": ask_act["targets"], "refs": ["ask:合并主分支:5#1:p2:r1"]}, ensure_ascii=False) + "\n---\n同意 v2 代合\n",
+                encoding="utf-8",
+            )
+            rc_c, out_c, err_c = _run_cli(partner_dir, store_path, config_path, ["record", "confirm", "--issue", ref, "--file", str(conf_f)], env_home=td)
+            self.assertEqual(rc_c, 0, (out_c, err_c))
+            rc_n2, out_n2, _ = _run_cli(sched_dir, store_path, config_path, ["next", "--issue", ref], env_home=td)
+            self.assertEqual(rc_n2, 0)
+            self.assertEqual(json.loads(out_n2)["actions"], [])
+
+        # 3. `executed_verified` pending upgrade OSError after remote merge -> rc=4 with structured JSON & recovery cmd
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, _, _ = _seed_stage5_ready_issue(
+                root, repos_config={REPO: {"merge_method": "squash"}},
+                mainline_pr_required_ci={"build": "pass"}, auto_delete_head_branch=True,
+            )
+            orig_save = MergePendingStore.save_mainline
+
+            def _fail_verified(self_store: MergePendingStore, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                if kwargs.get("phase") == "executed_verified":
+                    raise OSError("disk full on executed_verified")
+                return orig_save(self_store, *args, **kwargs)
+
+            with mock.patch.object(MergePendingStore, "save_mainline", _fail_verified):
+                rc_u, out_u, err_u = _run_cli(
+                    partner_dir, store_path, config_path,
+                    ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"],
+                    env_home=td,
+                )
+            self.assertEqual(rc_u, 4, (out_u, err_u))
+            u_payload = json.loads(out_u)
+            self.assertEqual(u_payload["exit_code"], 4)
+            self.assertIn("merge_mainline_pr", u_payload["completed_steps"])
+            self.assertTrue(u_payload.get("pr"))
+            self.assertEqual(len(u_payload.get("landed_sha") or ""), 40)
+            self.assertIn("loop merge --mainline", u_payload.get("recovery") or "")
+
+        # 4. `create_mainline_pr` response timeout (persist_before_raise=True) -> same-call dedup returns PR + recovery_cmd
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, repos_config={REPO: {"merge_method": "squash"}},
+                mainline_pr_required_ci={"build": "pending"},
+            )
+            forge.inject_fault(
+                "create_mainline_pr",
+                match_key=f"{REPO}:{baseline}->main",
+                error="network",
+                message="response timeout after create",
+                sent=True,
+                persist_before_raise=True,
+            )
+            rc_t, out_t, err_t = _run_cli(
+                partner_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_t, 3, (out_t, err_t))
+            t_payload = json.loads(out_t)
+            self.assertEqual(t_payload["status"], "等待CI")
+            self.assertEqual(t_payload["completed_steps"], ["create_mainline_pr"])
+            self.assertTrue(t_payload.get("pr"))
+            self.assertIn(t_payload["pr"], t_payload.get("recovery_cmd") or "")
+            forge.reload()
+            self.assertEqual(len(forge.data["repos"][REPO].get("extra_prs") or []), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -104,6 +104,32 @@ class _NoAttrForgeWrapper:
             expected_baseline_tip=expected_baseline_tip,
         )
 
+    def check_pr_required_ci(
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
+        branch: str | None = None, pr_id: str | None = None, allow_no_ci: bool | None = None,
+    ) -> tuple[bool, str | None, str]:
+        return self._inner.check_pr_required_ci(
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id, allow_no_ci=allow_no_ci,
+        )
+
+    def create_mainline_pr(
+        self, repo: str, *, head_branch: str, base_branch: str, title: str, body: str = "",
+    ) -> dict[str, Any]:
+        return self._inner.create_mainline_pr(
+            repo, head_branch=head_branch, base_branch=base_branch, title=title, body=body,
+        )
+
+    def merge_mainline_pr(
+        self, issue_ref: str, *, repo: str, pr_id: str, expected_head: str, expected_base_branch: str,
+        allow_auto_merge: bool = False, allow_merge_queue: bool = False,
+        merge_method: str | None = None, confirm_cid: int | None = None,
+    ) -> Any:
+        return self._inner.merge_mainline_pr(
+            issue_ref, repo=repo, pr_id=pr_id, expected_head=expected_head,
+            expected_base_branch=expected_base_branch, allow_auto_merge=allow_auto_merge,
+            allow_merge_queue=allow_merge_queue, merge_method=merge_method, confirm_cid=confirm_cid,
+        )
+
 
 def _hold_lock_subprocess(lock_file: Path, hold_seconds: float, ready_file: Path) -> subprocess.Popen[str]:
     """Spawn an independent child process that holds a real cross-platform file lock on `lock_file`."""

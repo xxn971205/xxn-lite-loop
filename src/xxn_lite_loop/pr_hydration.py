@@ -429,6 +429,46 @@ def _apply_pending_merge_guards(
             mutated_prs[ua_key] = entry_copy
             mutated_merged.pop(ua_key, None)
 
+    # PR 3B: Also scan `mainline:<repo>` pending merge records so `loop next` and `loop close`
+    # cannot bypass unresolved mainline merge recovery.
+    main_repo = str(issue.get("repo") or issue_ref.rsplit("#", 1)[0])
+    candidate_repos: set[str] = {main_repo} if main_repo else set()
+    if isinstance(base_folded.plan, dict):
+        for st in base_folded.plan.get("stages") or []:
+            if isinstance(st, dict) and isinstance(st.get("repo"), str) and st["repo"].strip():
+                candidate_repos.add(st["repo"].strip())
+    for raw_info in (issue.get("merged_prs") or {}).values():
+        if isinstance(raw_info, dict) and isinstance(raw_info.get("repo"), str) and raw_info["repo"].strip():
+            candidate_repos.add(raw_info["repo"].strip())
+    for uid in base_folded.unit_attempts:
+        att = base_folded.effective_latest_attempt(uid)
+        if att is not None and isinstance(att.brief, dict):
+            br_repo = att.brief.get("repo")
+            if isinstance(br_repo, str) and br_repo.strip():
+                candidate_repos.add(br_repo.strip())
+    has_ml_confirm = latest_valid_mainline_confirm(base_folded) is not None
+    for cand_repo in sorted(candidate_repos):
+        ml_key = f"mainline:{cand_repo}"
+        if not has_ml_confirm and not store.path_for(issue_ref, ml_key).is_file():
+            continue
+        ml_pending = store.load(issue_ref, ml_key)
+        if ml_pending is None:
+            continue
+        if mutated_prs is None:
+            mutated_prs = {k: dict(v) if isinstance(v, dict) else v for k, v in (issue.get("prs") or {}).items()}
+        p_pr = str(ml_pending.get("pr_id") or "")
+        p_phase = str(ml_pending.get("phase") or ml_pending.get("status") or "prepared")
+        mutated_prs[ml_key] = {
+            "pr": p_pr,
+            "repo": str(ml_pending.get("repo") or cand_repo),
+            "merge_order_unknown": True,
+            "pending_phase": p_phase,
+            "detail": (
+                f"存在未决主干合并记录（{cand_repo} / {p_pr} / phase={p_phase}），"
+                f"请先执行 `loop merge --mainline --issue {issue_ref} --repo {cand_repo} --pr {p_pr}` 恢复"
+            ),
+        }
+
     if mutated_prs is None:
         return issue
     guarded = dict(issue)
@@ -823,7 +863,14 @@ def _hydrate_mainline_landing(
 
     has_close_complete = folded.close is not None and folded.close.get("result") == "完成"
     has_confirm = latest_valid_mainline_confirm(folded) is not None
-    if not (force_mainline_check or has_close_complete or has_confirm):
+    att5 = folded.effective_latest_attempt("5")
+    from .engine import _completion_basis_info, latest_valid_mainline_ask
+    stage5_needs_ask = (
+        att5 is not None
+        and _completion_basis_info(folded, "5", att5) is not None
+        and latest_valid_mainline_ask(folded) is None
+    )
+    if not (force_mainline_check or has_close_complete or has_confirm or stage5_needs_ask):
         return issue
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
@@ -888,6 +935,7 @@ def _hydrate_mainline_landing(
     all_legacy_exempt = True
     evidence_by_repo: dict[str, dict[str, Any]] = {}
     status_by_repo: dict[str, dict[str, Any]] = {}
+    live_targets_by_repo: dict[str, dict[str, str]] = {}
     errors: list[str] = []
 
     for repo in probe_repos:
@@ -1008,6 +1056,11 @@ def _hydrate_mainline_landing(
         if not repo_verified and repo_err:
             errors.append(repo_err)
 
+        default_br = str(res.get("default_branch") or "").strip()
+        b_tip = _clean_sha(res.get("baseline_tip"))
+        if default_br and _is_full_sha40(b_tip) and not bool(res.get("baseline_deleted")):
+            live_targets_by_repo[repo] = {"base_branch": default_br, "head": b_tip}
+
         evidence_by_repo[repo] = {
             "default_branch": str(res.get("default_branch") or ""),
             "baseline_branch": str(res.get("baseline_branch") or baseline_branch),
@@ -1039,6 +1092,8 @@ def _hydrate_mainline_landing(
         st.get("verified") is True for st in status_by_repo.values()
     )
     out["mainline_evidence"] = evidence_by_repo
+    if participants and set(live_targets_by_repo.keys()) == set(probe_repos):
+        out["mainline_targets"] = live_targets_by_repo
     out["mainline_status"] = {
         "verified": all_verified,
         "repos": status_by_repo,
@@ -1266,7 +1321,74 @@ class MergePendingStore:
         for req in ("repo", "pr_id", "expected_head", "expected_base_branch"):
             if not isinstance(raw.get(req), str) or not raw[req]:
                 raise ValidationError(f"待决合并记录 {target} 缺少必填字段 {req}")
+        if raw.get("kind") == "mainline" or ua_key.strip().startswith("mainline:"):
+            phase = raw.get("phase")
+            if phase not in {"prepared", "executed_verified", "platform_merged_unattributed"}:
+                raise ValidationError(f"主干待决合并记录 {target} 缺少合法 phase（收到 {phase!r}）")
+            if phase == "executed_verified":
+                for req_v in ("landed_sha", "merged_at", "confirm_key", "merge_method"):
+                    if not isinstance(raw.get(req_v), str) or not raw[req_v]:
+                        raise ValidationError(f"主干已执行待决记录 {target} 缺少必填凭据字段 {req_v}")
+                c_cid = raw.get("confirm_cid")
+                if isinstance(c_cid, bool) or not isinstance(c_cid, int) or c_cid <= 0:
+                    raise ValidationError(f"主干已执行待决记录 {target} 缺少合法 confirm_cid")
         return raw
+
+    def save_mainline(
+        self,
+        issue_ref: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        phase: str,
+        confirm_key: str,
+        confirm_cid: int,
+        merge_method: str,
+        landed_sha: str | None = None,
+        merged_at: str | None = None,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        if phase not in {"prepared", "executed_verified", "platform_merged_unattributed"}:
+            raise ValueError(f"invalid mainline pending phase: {phase!r}")
+        if isinstance(confirm_cid, bool) or not isinstance(confirm_cid, int) or confirm_cid <= 0:
+            raise ValueError(f"confirm_cid must be a positive int, got {confirm_cid!r}")
+        if phase == "executed_verified":
+            if not isinstance(landed_sha, str) or not landed_sha.strip():
+                raise ValueError("executed_verified mainline pending requires landed_sha")
+            if not isinstance(merged_at, str) or not merged_at.strip():
+                raise ValueError("executed_verified mainline pending requires merged_at")
+        ua_key = f"mainline:{repo}"
+        target = self.path_for(issue_ref, ua_key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {
+            "kind": "mainline",
+            "issue": issue_ref,
+            "unit_attempt": ua_key,
+            "repo": repo,
+            "pr_id": pr_id,
+            "expected_head": expected_head,
+            "expected_base_branch": expected_base_branch,
+            "phase": phase,
+            "confirm_key": confirm_key,
+            "confirm_cid": confirm_cid,
+            "merge_method": merge_method,
+            "detail": detail,
+            "recorded_at": now_iso(),
+        }
+        if isinstance(landed_sha, str) and landed_sha.strip():
+            payload["landed_sha"] = landed_sha.strip()
+        if isinstance(merged_at, str) and merged_at.strip():
+            payload["merged_at"] = merged_at.strip()
+        atomic_write_json(
+            target,
+            payload,
+            prefix=".merge-pending-",
+            sort_keys=False,
+            trailing_newline=True,
+        )
+        return payload
 
     def save(
         self,
