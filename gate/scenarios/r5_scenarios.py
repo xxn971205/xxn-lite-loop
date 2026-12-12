@@ -84,8 +84,7 @@ def scenario_r5_s1_single_delivery_and_fold_pass2b(h: Harness) -> None:
 
     # Drain auto-confirms for stage 2 + open 3.1#1
     h.drain_actions(iss)
-    b31_rec = fold_issue(h.issue_data(iss), OWNER).by_key["brief:3.1#1"]
-    b31_wd = b31_rec["workdir"]
+    b31_wd = h.legacy_workdir(iss, "3.1", 1)
     b31_fq = f"{iss}:brief:3.1#1"
 
     # 2) Stage 3.1: bundled reviews (r1 fail -> r2 pass) + forbids direct loop record review
@@ -445,7 +444,7 @@ def scenario_r5_r2_back_to_planning_stages_order(h: Harness) -> None:
     b2 = h.execute_action(h.next(iss)["actions"][0])
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_actions(iss)  # auto-confirms + opens 4#1
-    b4_wd = fold_issue(h.issue_data(iss), OWNER).by_key["brief:4#1"]["workdir"]
+    b4_wd = h.legacy_workdir(iss, "4", 1)
     h.submit_receipt(
         f"{iss}:brief:4#1",
         _receipt_done_md(result="有问题", problems=[{"pid": "P1", "triage": "改设计", "state": "待修", "baseline": "s1", "body": "需改设计"}]),

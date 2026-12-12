@@ -218,9 +218,14 @@ class TestReceiptResumeD4A(unittest.TestCase):
             rc_c, _, err_c = self._run_cli(["record", "confirm", "--action", confirm_act["key"]], cwd=sched)
             self.assertEqual(rc_c, 0, err_c)
         assert brief_info is not None
+        self.assertNotIn("workdir", brief_info)
         self.forge.reload()
         self.forge.set_session(brief_info["fq_key"], state="running")
-        return ref, brief_info, self._work_dir_for(brief_info["workdir"])
+        repo_part, num_part = ref.rsplit("#", 1)
+        unit_att = brief_info["key"].removeprefix("brief:")
+        unit_part, att_part = unit_att.rsplit("#", 1)
+        legacy_wd = self.home / "work" / f"{repo_part.replace('/', '+')}-{num_part}" / f"{unit_part.replace(':', '+')}#{att_part}" / repo_part.replace("/", "+")
+        return ref, brief_info, self._work_dir_for(str(legacy_wd))
 
     def _assert_next_waits_cleanly(self, ref: str, fq_brief: str) -> None:
         rc_n, out_n, err_n = self._run_cli(["next", "--issue", ref, "--json"], cwd=self.home / "roles" / "调度")

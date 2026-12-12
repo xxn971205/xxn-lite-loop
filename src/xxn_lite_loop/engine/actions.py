@@ -13,14 +13,16 @@ from .state import (
     FoldedIssue,
     UnitAttempt,
     _entry_stage_group,
+    _expected_issue_base_branch,
     _pid_sort_key,
     all_running_briefs,
     all_unstopped_briefs,
     compute_branch_lineage,
     default_work_branch,
-    default_workdir,
     is_mainline_unit,
+    is_merge_unit,
     is_stage_unit,
+    resolve_brief_repos,
     session_title,
     stage_to_label,
 )
@@ -116,8 +118,7 @@ def _open_unit_action(
     role = unit_to_session_role(unit_id)
     batch_problems = _batch_problems_for_unit(folded, unit_id, problems) if is_fix_batch_unit(unit_id) else None
     _, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems)
-    repos = (folded.intake or {}).get("repos")
-    wd = default_workdir(folded.issue, unit_id, attempt, repos=repos)
+    brief_repos = resolve_brief_repos(folded)
     title = session_title(folded.issue["title"], unit_id, attempt, stage_name=st_name, reason_label=reason_label)
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief = format_fq_key(ref, brief_key)
@@ -136,15 +137,18 @@ def _open_unit_action(
         "refs": list(refs or []),
         "done_when": done_when,
         "title": title,
-        "workdir": wd,
+        "repos": brief_repos,
+        "claim_command": f"loop claim --brief {fq_brief}",
         "model": _model_for_role(config, role),
         "record": f"loop brief --action {action_key}",
-        "then": note or "用 record 打印的简报全文开一个顶层会话，标题和工作目录如上",
+        "then": note or "用 record 打印的简报全文开一个顶层会话，标题如上；会话先在参与仓执行简报中的认领命令再干活",
     }
     lineage_round, _, _ = compute_branch_lineage(folded, unit_id, attempt)
     branch = default_work_branch(folded.issue, unit_id, lineage_round)
     if branch:
         act["branch"] = branch
+    if is_merge_unit(unit_id):
+        act["baseline_branch"] = _expected_issue_base_branch(folded.issue)
     if batch_problems is not None:
         act["problems"] = list(batch_problems)
     return act

@@ -675,7 +675,7 @@ def scenario_r3_a2_plan_late_redo_validation(h: Harness) -> None:
     assert b2["key"] == "brief:2#1"
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_actions(iss)  # auto-confirms stage 2 + opens 4#1
-    b4_wd = fold_issue(h.issue_data(iss), OWNER).by_key["brief:4#1"]["workdir"]
+    b4_wd = h.legacy_workdir(iss, "4", 1)
     h.submit_receipt(
         f"{iss}:brief:4#1",
         _receipt_done_md(result="有问题", problems=[{"pid": "P1", "triage": "有争议", "state": "待修", "baseline": "s1", "body": "p1"}]),
@@ -858,6 +858,8 @@ def scenario_r3_a7_cross_repo_workdir_isolation(h: Harness) -> None:
     h.record("run", iss_front, _run_md("on"), cwd_role=ROLE_PARTNER)
     b_front = h.drain_auto_open(iss_front)
 
+    assert b_cross["repos"] == ["org/backend", "org/frontend"], b_cross
+    assert b_front["repos"] == ["org/frontend"], b_front
     wd_cross_fe = b_cross["workdir"]["org/frontend"]
     wd_front_fe = b_front["workdir"]
     assert wd_cross_fe.endswith("/work/org+backend-1/3.1#1/org+frontend/"), wd_cross_fe
@@ -1092,7 +1094,7 @@ def scenario_r3_c_probe5b_follow_ruling_exits(h: Harness) -> None:
     assert a_s2["type"] == "结束会话" and a_s2["key"] == f"stop:{iss1}:跟进#2", a_s2
     h.execute_action(a_s2)
     # 4#1 is running mainline -> wait until 4#1 finishes before mainline ruling opens (I8!)
-    b4_wd = fold_issue(h.issue_data(iss1), OWNER).by_key["brief:4#1"]["workdir"]
+    b4_wd = h.legacy_workdir(iss1, "4", 1)
     h.submit_receipt(f"{iss1}:brief:4#1", _receipt_done_md(result="通过"), workdir=b4_wd)
 
     r_act1 = [a for a in h.next(iss1)["actions"] if a.get("session") == "裁决"][0]
@@ -1195,7 +1197,7 @@ def scenario_r3_c_probe6_redo_stops_fix_batch_before_stage2(h: Harness) -> None:
     b2 = h.execute_action(h.next(iss)["actions"][0])
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_actions(iss)  # auto-confirms + opens 4#1
-    b4_wd = fold_issue(h.issue_data(iss), OWNER).by_key["brief:4#1"]["workdir"]
+    b4_wd = h.legacy_workdir(iss, "4", 1)
     h.submit_receipt(
         f"{iss}:brief:4#1",
         _receipt_done_md(result="有问题", problems=[{"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "p1"}]),
@@ -1393,7 +1395,7 @@ def scenario_r4_task1_no_self_stop_or_late_write(h: Harness) -> None:
     b2_2 = h.execute_action(h.next(iss)["actions"][0])
     h.submit_receipt(b2_2["fq_key"], _receipt_done_md(), workdir=b2_2["workdir"])
     h.drain_actions(iss)  # auto-confirms stage 2 + opens 3.1#1
-    b31_wd = fold_issue(h.issue_data(iss), OWNER).by_key["brief:3.1#1"]["workdir"]
+    b31_wd = h.legacy_workdir(iss, "3.1", 1)
     b31_fq = f"{iss}:brief:3.1#1"
 
     # 3) Stop 3.1#1 -> post-stopped `loop record review` / `loop receipt` rejected!
@@ -1481,10 +1483,11 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
     act_ru_rec = h.next(iss1)["actions"][0]
     assert act_ru_rec["type"] == "开会话" and act_ru_rec["unit"] == "裁决:receipt:3.1#1", act_ru_rec
     assert "branch" not in act_ru_rec, f"裁决单元不应带 branch: {act_ru_rec}"
-    assert "/裁决+receipt+3.1#1#1/" in act_ru_rec["workdir"], act_ru_rec
-    wd_rec_body = re.sub(r"^[A-Za-z]:(?=[/\\])", "", act_ru_rec["workdir"])
-    assert not any(ch in wd_rec_body for ch in ':*?"<>|'), act_ru_rec
+    assert "workdir" not in act_ru_rec, f"开会话动作不应带 workdir: {act_ru_rec}"
     rb_rec = h.execute_action(act_ru_rec)
+    assert "/裁决+receipt+3.1#1#1/" in rb_rec["workdir"], rb_rec
+    wd_rec_body = re.sub(r"^[A-Za-z]:(?=[/\\])", "", rb_rec["workdir"])
+    assert not any(ch in wd_rec_body for ch in ':*?"<>|'), rb_rec
     h.submit_ruling(rb_rec["fq_key"], '---\noutcome: 超出授权\ninstructions: "请拍板"\nrecommendation: 返工\n---\n', workdir=rb_rec["workdir"])
     ak_rec = h.execute_action(h.next(iss1)["actions"][0])["ask_key"]
     assert ak_rec == "ask:待您裁决:裁决:receipt:3.1#1#1", ak_rec
@@ -1522,8 +1525,9 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
     )
     act_ru_prob = h.next(iss1)["actions"][0]
     assert act_ru_prob["unit"] == "裁决:problem:P1:1" and "branch" not in act_ru_prob, act_ru_prob
-    assert "/裁决+problem+P1+1#1/" in act_ru_prob["workdir"], act_ru_prob
+    assert "workdir" not in act_ru_prob, f"开会话动作不应带 workdir: {act_ru_prob}"
     rb_prob = h.execute_action(act_ru_prob)
+    assert "/裁决+problem+P1+1#1/" in rb_prob["workdir"], rb_prob
     h.submit_ruling(
         rb_prob["fq_key"],
         '---\noutcome: 问题分诊\ninstructions: "归入修复批次"\ntriage: {P1: 修}\n---\n',
@@ -1566,9 +1570,10 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
     h.stop_delivered(b2_31["fq_key"])
     act_ru_unk = h.next(iss2)["actions"][0]
     assert act_ru_unk["unit"].startswith("裁决:认不出:") and "branch" not in act_ru_unk, act_ru_unk
-    wd_unk_body = re.sub(r"^[A-Za-z]:(?=[/\\])", "", act_ru_unk["workdir"])
-    assert "/裁决+认不出+" in act_ru_unk["workdir"] and ":" not in wd_unk_body, act_ru_unk
+    assert "workdir" not in act_ru_unk, f"开会话动作不应带 workdir: {act_ru_unk}"
     rb_unk = h.execute_action(act_ru_unk)
+    wd_unk_body = re.sub(r"^[A-Za-z]:(?=[/\\])", "", rb_unk["workdir"])
+    assert "/裁决+认不出+" in rb_unk["workdir"] and ":" not in wd_unk_body, rb_unk
     h.submit_ruling(rb_unk["fq_key"], '---\noutcome: 超出授权\ninstructions: "交搭档"\nrecommendation: 交搭档处理\n---\n', workdir=rb_unk["workdir"])
     h.execute_action(h.next(iss2)["actions"][0])
 
@@ -1703,7 +1708,7 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                 {"rc": 0, "stdout": "", "stderr": "", "written_records": [{"issue": iss_win, "comment_id": cid_in, "author": OWNER, "record": r_in["record"]}], "body_changed": False},
                 "win-sim:intake",
                 config=cfg,
-                features=("claim",),
+                features=("claim", "no_workdir"),
             )
 
         win_fix_brief_wd3 = win_home + r"\work\xiet0104+demo-3\3.修-B1#1\xiet0104+demo\\"
@@ -1736,7 +1741,7 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                 {"rc": 0, "stdout": "", "stderr": "", "written_records": [{"issue": iss_win, "comment_id": cid_br, "author": OWNER, "record": r_br["record"]}], "body_changed": False},
                 "win-sim:brief",
                 config=cfg,
-                features=("claim",),
+                features=("claim", "no_workdir"),
             )
 
         cwd_fix_lower3 = win_home.lower() + r"\work\xiet0104+demo-3\3.修-b1#1\xiet0104+demo\sub"
@@ -1762,7 +1767,7 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                 {"rc": 0, "stdout": "", "stderr": "", "written_records": [{"issue": iss_win, "comment_id": cid_rec, "author": OWNER, "record": r_rec["record"]}], "body_changed": False},
                 "win-sim:receipt-case-norm",
                 config=cfg,
-                features=("claim",),
+                features=("claim", "no_workdir"),
             )
 
         # 跨盘符 / 目录穿越 / 根目录外写操作一律抛出 ValidationError
@@ -1787,7 +1792,7 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                     {"rc": 1, "stdout": "", "stderr": "rejected", "written_records": [], "body_changed": False},
                     f"win-sim:reject:{bad_cwd}",
                     config=cfg,
-                    features=("claim",),
+                    features=("claim", "no_workdir"),
                 )
     finally:
         if prev_home is None:

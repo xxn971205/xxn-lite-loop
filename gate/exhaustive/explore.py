@@ -642,7 +642,7 @@ class World:
         self.stats["check:write"] += 1
         self.audit(check_after_write, self.forge, self.home, OWNER, ["loop", *argv], directory,
                    {"rc": result.returncode, "stdout": result.stdout, "records": written,
-                    "body_changed": body_changed}, step, config=self.config, features=("claim",))
+                    "body_changed": body_changed}, step, config=self.config, features=("claim", "no_workdir"))
         if result.returncode:
             self.stats["rejected"] += 1
             if comments or body_changed or (self.log.exists() and self.log.stat().st_size != log_size):
@@ -664,7 +664,7 @@ class World:
                 issue = argv[-1] if "--issue" in argv else None
                 self.stats["check:next"] += 1
                 self.audit(check_after_next, self.forge, self.home, OWNER, issue, output, step,
-                           config=self.config, features=("claim",))
+                           config=self.config, features=("claim", "no_workdir"))
                 self.check_physical_host(step, output)
             else:
                 self.stats["status"] += 1
@@ -962,7 +962,13 @@ class Position:
                 if w["on"] == actor and w.get("why") != "等名额"]
 
     def workdir(self, key):
-        workdir = self.get(key)["workdir"]
+        brief = self.get(key)
+        workdir = brief.get("workdir")
+        if workdir is None:
+            main_slug = self.issue["repo"].replace("/", "+")
+            unit_seg = str(brief["stage"]).replace(":", "+")
+            part_slug = REPO.replace("/", "+")
+            return f"work/{main_slug}-{self.issue['number']}/{unit_seg}#{brief['attempt']}/{part_slug}"
         if isinstance(workdir, list):
             workdir = workdir[0]
         if isinstance(workdir, dict):

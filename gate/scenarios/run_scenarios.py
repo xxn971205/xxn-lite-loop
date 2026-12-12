@@ -775,7 +775,7 @@ class Harness:
                 },
                 step,
                 config=self._effective_config_for_checker(home_dir=home_raw),
-                features=("claim",),
+                features=("claim", "no_workdir"),
             )
 
         if expect_ok is True and proc.returncode != 0:
@@ -1020,7 +1020,7 @@ class Harness:
                 out,
                 step,
                 config=self._effective_config_for_checker(),
-                features=("claim",),
+                features=("claim", "no_workdir"),
             )
         return out
 
@@ -1030,6 +1030,7 @@ class Harness:
         return data["repos"][repo]["issues"][num]
 
     def legacy_workdir(self, issue_ref: str, unit: str, attempt: int) -> str | dict[str, str]:
+        """Compute legacy workdir handle for scenario fixtures only; production does not emit workdir."""
         raw_issue = dict(self.issue_data(issue_ref))
         if not raw_issue.get("repo") or raw_issue.get("number") is None:
             repo_part, num_part = issue_ref.rsplit("#", 1)
@@ -1130,10 +1131,16 @@ class Harness:
         if atype == "开会话":
             out = json.loads(self.cli("brief", "--action", akey, cwd_role=ROLE_SCHED).stdout)
             if out.get("status") in {"新记", "已存在"}:
-                expected_workdir = self.legacy_workdir(action["issue"], action["unit"], int(action["attempt"]))
-                assert out["workdir"] == expected_workdir, (
-                    f"开会话 workdir 与 legacy_workdir 不一致: got={out['workdir']!r}, expected={expected_workdir!r}"
-                )
+                brief_key = f"brief:{action['unit']}#{action['attempt']}"
+                rec = fold_issue(self.issue_data(action["issue"]), OWNER).by_key.get(brief_key)
+                if isinstance(rec, dict) and rec.get("workdir") is not None:
+                    assert out.get("workdir") == rec["workdir"], (
+                        f"历史/手工 brief workdir 应原样回显: got={out.get('workdir')!r}, expected={rec['workdir']!r}"
+                    )
+                else:
+                    assert "workdir" not in out, f"非手工简报生产输出不应含 workdir: {out!r}"
+                    # Fixture-only legacy workdir handle (never emitted by production `loop brief`).
+                    out["workdir"] = self.legacy_workdir(action["issue"], action["unit"], int(action["attempt"]))
             return out
 
         if atype == "结束会话":
@@ -1421,7 +1428,14 @@ def scenario_s1(h: Harness) -> None:
     out = h.next(iss)
     assert len(out["actions"]) == 1 and out["actions"][0]["type"] == "开会话" and out["actions"][0]["unit"] == "1", out
     b1 = h.execute_action(out["actions"][0])
-    assert b1["status"] == "新记" and b1["workdir"].endswith("/xiet0104+demo-1/1#1/xiet0104+demo/"), b1
+    assert (
+        b1["status"] == "新记"
+        and b1["repos"] == [REPO]
+        and b1["claim_command"] == f"loop claim --brief {b1['fq_key']}"
+    ), b1
+    b1_rec = fold_issue(h.issue_data(iss), OWNER).by_key["brief:1#1"]
+    assert "workdir" not in b1_rec and b1_rec["repos"] == [REPO], b1_rec
+    assert b1["workdir"].endswith("/xiet0104+demo-1/1#1/xiet0104+demo/"), b1
 
     # 2. 阶段 1 交完成回执 -> 脚本按映射表强制走“承接”确认
     h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
@@ -2024,7 +2038,7 @@ def scenario_s12(h: Harness) -> None:
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_actions(iss)  # auto-confirms 需求设计/测试期望/确认开工 + opens 3.1#1
     b31_key = f"{iss}:brief:3.1#1"
-    b31_wd = fold_issue(h.issue_data(iss), OWNER).by_key["brief:3.1#1"]["workdir"]
+    b31_wd = h.legacy_workdir(iss, "3.1", 1)
 
     h.submit_receipt(b31_key, _receipt_stuck_md("争议"), workdir=b31_wd)
     rb = h.execute_action(h.next(iss)["actions"][0])
@@ -2410,11 +2424,19 @@ def scenario_a6(h: Harness) -> None:
     assert act1["type"] == "结束会话" and act1["key"] == f"stop:{iss}:3.1#1", act1
     assert h.execute_action(act1)["stopped"] is True
 
-    # Step 2 (B1): open 3.1#2 with new attempt workdir
+    # Step 2 (B1): open 3.1#2 with new-brief contract and new attempt legacy workdir handle
     act2 = h.next(iss)["actions"][0]
-    assert act2["type"] == "开会话" and act2["unit"] == "3.1" and act2["attempt"] == 2 and act2["workdir"].endswith("/xiet0104+demo-1/3.1#2/xiet0104+demo/"), act2
+    assert (
+        act2["type"] == "开会话"
+        and act2["unit"] == "3.1"
+        and act2["attempt"] == 2
+        and "workdir" not in act2
+        and act2["repos"] == [REPO]
+        and act2["claim_command"] == f"loop claim --brief {iss}:brief:3.1#2"
+        and act2["baseline_branch"].startswith("loop/")
+    ), act2
     b2 = h.execute_action(act2)
-    assert b2["status"] == "新记"
+    assert b2["status"] == "新记" and b2["workdir"].endswith("/xiet0104+demo-1/3.1#2/xiet0104+demo/"), b2
 
 
 def scenario_a7(h: Harness) -> None:
@@ -2976,7 +2998,7 @@ def scenario_b2b(h: Harness) -> None:
     b2 = h.execute_action(h.next(iss)["actions"][0])
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_actions(iss)  # auto-confirms stage 2 + opens 4#1
-    b4_wd = fold_issue(h.issue_data(iss), OWNER).by_key["brief:4#1"]["workdir"]
+    b4_wd = h.legacy_workdir(iss, "4", 1)
     h.submit_receipt(
         f"{iss}:brief:4#1",
         _receipt_done_md(result="有问题", problems=[{"pid": "P3", "triage": "改设计", "state": "待修", "baseline": "s1", "body": "需改设计"}]),

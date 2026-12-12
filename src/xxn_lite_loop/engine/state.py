@@ -864,6 +864,22 @@ def is_valid_issue_baseline_branch(issue: dict[str, Any], actual_base: str) -> b
     return bool(actual_base) and actual_base.startswith("loop/") and actual_base == expected_base
 
 
+def resolve_brief_repos(folded: FoldedIssue, brief_rec: dict[str, Any] | None = None) -> list[str]:
+    """Deduplicated order-preserving participating repos for a brief/open-session action."""
+    if isinstance(brief_rec, dict):
+        rec_repos = brief_rec.get("repos")
+        if isinstance(rec_repos, list):
+            cleaned = list(dict.fromkeys(r.strip() for r in rec_repos if isinstance(r, str) and r.strip()))
+            if cleaned:
+                return cleaned
+    intake_repos = (folded.intake or {}).get("repos")
+    if isinstance(intake_repos, list):
+        cleaned = list(dict.fromkeys(r.strip() for r in intake_repos if isinstance(r, str) and r.strip()))
+        if cleaned:
+            return cleaned
+    return [folded.issue["repo"]]
+
+
 def delivery_pr_problem(att: UnitAttempt, pr: dict[str, Any] | None) -> str | None:
     receipt = att.receipt
     already_merged = pr is not None and pr.get("merged") is True and pr.get("state") == "merged"
