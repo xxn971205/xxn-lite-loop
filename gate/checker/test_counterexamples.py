@@ -6969,6 +6969,14 @@ class Phase1MainlineContract(unittest.TestCase):
         (root / ".git").mkdir(parents=True)
         self.write(f, args, cwd=root, claim_before=before, claim_after=after,
                    config={"_repos_source": "explicit", "repos_config": {f.repo: {"local_path": str(root)}}})
+        config = {"_repos_source": "explicit", "repo_dirs": {f.repo: str(root)}, "repos": [f.repo]}
+        for rc in (0, 3, 4):
+            with self.subTest(rc=rc):
+                self.write(f, ["claim", "--release", "--claim", f"{f.ref}:{before['claim_id']}"],
+                           cwd=root, config=config, rc=rc, claim_before=before, claim_after=after)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, [*args, "--claim", f"{f.ref}:claim:3.2#1:1"],
+                       cwd=root, config=config, claim_before=before, claim_after=after)
         f.brief("3.2")
         with self.assertRaisesRegex(CheckerViolation, "I5"):
             self.write(f, ["claim", "--release", "--brief", f"{f.ref}:brief:3.2#1"], role="调度")
@@ -7108,6 +7116,21 @@ class Phase1MainlineContract(unittest.TestCase):
             with self.subTest(rc=rc), self.assertRaisesRegex(CheckerViolation, "I2"):
                 self.write(f, args, rc=rc, result=recovery, mainline_pending_before=pending,
                            mainline_witness_after=credential, **snapshots)
+
+    def test_platform_only_retry_uses_the_requested_repository(self):
+        f = self.fixture(secondary="o/secondary")
+        self.ask(f, delegate=True)
+        pr = self.pr(f)
+        self.evidence(f, pr=pr)
+        args = ["merge", "--mainline", "--issue", f.ref, "--repo", f.repo, "--pr", "17"]
+        snapshot = {"__repo_prs__": {f.repo: [pr]}}
+        result = {"already_landed": True, "delegated": None, "attribution": "platform_only", "pr": "17"}
+        self.write(f, args, pre_prs=snapshot, post_prs=snapshot, result=result)
+        other = {**pr, "pr": "18", "compare_valid": False}
+        f.issue["mainline_evidence"][f.repo]["prs"].append(other)
+        snapshot = {"__repo_prs__": {f.repo: [pr, other]}}
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, [*args[:-1], "18"], pre_prs=snapshot, post_prs=snapshot, result={**result, "pr": "18"})
 
     def test_close_audits_platform_effects_even_without_new_records(self):
         for rc in (0, 3, 4):

@@ -2398,7 +2398,7 @@ def _main_checkout_role(argv):
     command, rest = _extract_subcmd(argv)
     subaction, flags = _cli_action_and_flags(rest)
     action = _arg_value(rest, "--action")
-    if _arg_value(rest, "--claim"):
+    if command != "claim" and _arg_value(rest, "--claim"):
         return None
     variant = subaction
     if command == "close":
@@ -3812,15 +3812,16 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
         if created or merged:
             _fail("I2", step, "恢复或已落盘重试不得再次建 PR 或合并")
         if already_landed:
-            raw = evidence.get(repo) or {}
-            landed_prs = raw.get("prs") or []
-            found = pid is None or any(isinstance(item, dict) and _pr_is_merged(item) and
-                        _pr_identity(item) == _pr_identity(pr) and item.get("landed_on_default") is True
-                        for item in landed_prs)
+            raw = evidence.get(repo)
+            if pid is not None and isinstance(raw, dict) and isinstance(raw.get("prs"), list):
+                raw = {**raw, "direct_ancestry": None, "prs": [
+                    item for item in raw["prs"] if _pr_identity(item) == _pr_identity(pr)
+                ]}
+            repo_merges = [info for name, info in _stage_merges(state) if name == repo]
             expected_attribution = "unknown" if isinstance(pending, dict) and pending.get("phase") == "prepared" else "platform_only"
-            if (recovered or claimed_merge or not _mainline_landed(state) or witness != previous or
+            if (recovered or claimed_merge or not _mainline_repo_landed(state, raw, repo_merges) or witness != previous or
                     previous is not None or payload.get("witness_path") or payload.get("delegated") is not None or
-                    payload.get("attribution") != expected_attribution or not found or
+                    payload.get("attribution") != expected_attribution or
                     (pid is not None and not _pr_is_merged(pr))):
                 _fail("I2", step, "平台落盘不能冒充机器人执行见证")
             return
