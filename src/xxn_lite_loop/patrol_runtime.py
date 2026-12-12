@@ -209,14 +209,17 @@ def _takeover_fingerprint_matches(
     *,
     issue_ref: str,
     wl_entries: Sequence[Mapping[str, Any]],
+    host_sessions: Mapping[str, Any] | None = None,
     now_dt: datetime,
 ) -> bool:
-    """Return True iff cached `takeover_fingerprint` matches metadata/log and is <24h fresh."""
+    """Return True iff cached `takeover_fingerprint` matches metadata/log, has no live host session, and is <24h fresh."""
     if not isinstance(tfp, Mapping):
         return False
     if "loop:已结束" in (fp.get("labels") or ()):
         return False
     if has_non_takeover_void_issue_log(issue_ref, wl_entries):
+        return False
+    if _has_host_running_session_for_issue(issue_ref, host_sessions):
         return False
     cc = fp.get("comments_count")
     if isinstance(cc, bool) or not isinstance(cc, int):

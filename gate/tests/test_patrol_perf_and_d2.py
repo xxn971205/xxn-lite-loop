@@ -507,8 +507,7 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         self.assertIn("body_hash", cats1, anomalies1)
         self.assertIn("corrupted_record", cats1, anomalies1)
 
-        # Round 2: cache hit -> 0 get_issue, 0 PR, 0 baseline, preserves anomalies AND checks live host_sessions!
-        self.inner.set_session(f"{ref}:brief:3.1#1", state="running", turns=2, context_pct=15)
+        # Round 2 (no live host session on this machine): cache hit -> 0 get_issue, 0 PR, 0 baseline, preserves anomalies & stop=False (unstopped brief)
         self.forge.reset_counts()
         p2 = self._run_patrol([])
         self.assertEqual(self.forge.counts["get_issue"], 0, "takeover_fingerprint cache hit must skip get_issue")
@@ -516,6 +515,31 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         self.assertEqual(len(p2.get("takeover_pending") or []), 1)
         self.assertEqual(p2["takeover_pending"][0].get("anomalies"), anomalies1)
         self.assertIs(p2["patrol_should_stop"], False)
+
+        # Round 3 (new orphan host session appears after cache was built): forces deep scan (still 0 PR/baseline!) and surfaces host_contradiction!
+        iss_orphan = self.inner.create_issue(REPO, "ColdOrphanAfterCache", VALID_DESIGN, OWNER, labels=["loop"])
+        ref_o = iss_orphan["ref"]
+        intake_r = {"v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文"}, "at": ts}
+        self.inner.add_comment(ref_o, render_record_comment("ColdOrphanAfterCache", intake_r, "intake"), author=OWNER, created_at=ts)
+        self._run_patrol([])
+        self.inner.set_session(f"{ref_o}:brief:1#1", state="running", turns=1, context_pct=10)
+        self.forge.reset_counts()
+        p_orphan = self._run_patrol([])
+        self.assertEqual(self.forge.counts["get_pr"], 0)
+        self.assertEqual(self.forge.counts["inspect_baseline_integrity"], 0)
+        tp_o = next(t for t in (p_orphan.get("takeover_pending") or []) if t["issue"] == ref_o)
+        self.assertTrue(any(a.get("category") == "host_contradiction" for a in (tp_o.get("anomalies") or [])), tp_o)
+        self.assertIs(p_orphan["patrol_should_stop"], False)
+
+        # Cold issue with NO intake + corrupted record + live orphan host session must NOT return patrol_should_stop=True!
+        iss_ni = self.inner.create_issue(REPO, "ColdNoIntakeOrphan", VALID_DESIGN, OWNER, labels=["loop"])
+        ref_ni = iss_ni["ref"]
+        self.inner.add_comment(ref_ni, "坏记录\n\n<!-- loop:v1\n{bad json\n-->", author=OWNER, created_at=ts)
+        self.inner.set_session(f"{ref_ni}:brief:1#1", state="running", turns=1, context_pct=10)
+        p_ni = self._run_patrol([])
+        self.assertIs(p_ni["patrol_should_stop"], False, p_ni)
+        tp_ni = next(t for t in (p_ni.get("takeover_pending") or []) if t["issue"] == ref_ni)
+        self.assertTrue(any(a.get("category") == "host_contradiction" for a in (tp_ni.get("anomalies") or [])), tp_ni)
 
         # Cold issue WITHOUT platform owner non-ledger records must NOT be classified as takeover_pending
         empty_iss = self.inner.create_issue(REPO, "EmptyNoRecords", "plain", OWNER, labels=["loop"])

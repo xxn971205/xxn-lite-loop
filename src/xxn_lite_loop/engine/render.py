@@ -430,7 +430,7 @@ def render_brief_body(
             f"3. 完成判定：\n{dw_lines}",
             f"4. 依据：设计版本 {design_info}；关联记录 refs={refs}{ref_detail}",
             f"5. 做法与方法论：\n{methods_block}",
-            f"6. 边界：Git 操作只走 loop 脚本；工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。{boundary_extra}{multi_repo_extra}",
+            f"6. 边界：平台写操作（需求单、评论、标签、建 PR/MR、合并与关单）只走 loop 脚本，常规本地开发提交与推至 `loopwork/...` 干活分支除外；工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。{boundary_extra}{multi_repo_extra}",
             (
                 f"7. 交回：写回执文件并只运行一次 `loop receipt --brief {fq_brief_key} --file 回执.md`{bundle_hint}；"
                 f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"

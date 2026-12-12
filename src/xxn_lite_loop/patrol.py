@@ -441,6 +441,7 @@ def cmd_patrol(
                 fp,
                 issue_ref=ref_str,
                 wl_entries=initial_wl_entries,
+                host_sessions=initial_host_sessions,
                 now_dt=now_dt,
             ):
                 takeover_item: dict[str, Any] = {
@@ -514,7 +515,7 @@ def cmd_patrol(
         return res
 
     def _scan_single_issue(issue_ref: str) -> None:
-        nonlocal latest_host_sessions
+        nonlocal latest_host_sessions, has_running_cached_session
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
@@ -562,6 +563,9 @@ def cmd_patrol(
             if takeover_anomalies:
                 takeover_item["anomalies"] = takeover_anomalies
             takeover_pending_issues.append(takeover_item)
+            has_unstopped = bool(all_unstopped_briefs(folded))
+            if _has_host_running_session_for_issue(folded.ref, host_sessions) or has_unstopped:
+                has_running_cached_session = True
             if not dry_run:
                 has_host_anomaly = any(
                     isinstance(m, Mapping) and m.get("category") == "host_contradiction"
@@ -576,7 +580,7 @@ def cmd_patrol(
                         **fp_full,
                         "verified_at": now_dt.isoformat(),
                         "anomalies": takeover_anomalies,
-                        "has_unstopped_briefs": bool(all_unstopped_briefs(folded)),
+                        "has_unstopped_briefs": has_unstopped,
                     }
             inflight_by_issue[folded.ref] = {
                 "exclude_cids": exclude_cids,
