@@ -507,23 +507,30 @@ def latest_valid_mainline_confirm(folded: FoldedIssue) -> tuple[dict[str, Any], 
 
 
 def mainline_targets_drifted(folded: FoldedIssue, ask_rec: dict[str, Any] | None) -> bool:
-    """Return True iff mainline is not yet landed and live baseline targets drifted from `ask_rec.targets`.
+    """Return True iff live baseline targets drifted from `ask_rec.targets`.
 
     For Phase 5 no-stage-5 asks (`ask:合并主分支:mainline:p<ver>:r<n>`), an existing target-less ask
-    is also treated as drifted once complete `live_targets` become available so the scheduler/partner
-    can re-ask with the recovered snapshot.
+    in non-legacy mode is treated as drifted whenever complete `live_targets` are available (even if
+    `mainline_status.verified` is already True), so a pre-snapshot approval cannot bypass snapshot
+    binding once targets recover.
     """
     if not isinstance(ask_rec, dict):
         return False
     ms = folded.issue.get("mainline_status")
-    if isinstance(ms, dict) and (ms.get("verified") is True or ms.get("legacy_exempt") is True):
+    if isinstance(ms, dict) and ms.get("legacy_exempt") is True:
         return False
     ask_targets = ask_rec.get("targets")
     live_targets = folded.issue.get("mainline_targets")
-    if not is_valid_mainline_targets(live_targets):
+    if (
+        MAINLINE_ASK_RE.fullmatch(str(ask_rec.get("key") or ""))
+        and not is_valid_mainline_targets(ask_targets)
+        and is_valid_mainline_targets(live_targets)
+    ):
+        return True
+    if isinstance(ms, dict) and ms.get("verified") is True:
         return False
-    if not is_valid_mainline_targets(ask_targets):
-        return bool(MAINLINE_ASK_RE.fullmatch(str(ask_rec.get("key") or "")))
+    if not is_valid_mainline_targets(ask_targets) or not is_valid_mainline_targets(live_targets):
+        return False
     return live_targets != ask_targets
 
 

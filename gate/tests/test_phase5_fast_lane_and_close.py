@@ -619,6 +619,19 @@ class TestD42MainlineMergeSevenPaths(unittest.TestCase):
         self.assertEqual(acts_rec[0]["key"], f"ask:{REPO}#1:ask:合并主分支:mainline:p1:r2")
         self.assertEqual(acts_rec[0]["targets"], {REPO: {"base_branch": "main", "head": SHA_STAGE1}})
 
+        # 2b) Even if mainline_status.verified is already True while live_targets recovered, a pre-snapshot target-less
+        #     ask:合并主分支:mainline:p1:r1 approval is STILL treated as drifted (must NOT pass D1 or emit close:完成)!
+        iss_rec_landed = self._build_completed_no_stage5_issue(
+            extra_comments=[ask_r1_no_targets, conf_r1_no_targets],
+            mainline_landed=True,
+        )
+        folded_rec_landed = fold_issue(iss_rec_landed, OWNER)
+        self.assertFalse(is_mainline_confirm_valid(folded_rec_landed, conf_r1_no_targets))
+        acts_rec_landed, _ = evaluate_issue(folded_rec_landed, cfg)
+        self.assertEqual(len(acts_rec_landed), 1)
+        self.assertEqual(acts_rec_landed[0]["key"], f"ask:{REPO}#1:ask:合并主分支:mainline:p1:r2")
+        self.assertEqual(acts_rec_landed[0]["targets"], {REPO: {"base_branch": "main", "head": SHA_STAGE1}})
+
         # 3) CLI loop reask allows reasking target-less approved ask once snapshot recovers, and blocks when snapshot missing
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -696,19 +709,22 @@ class TestD42MainlineMergeSevenPaths(unittest.TestCase):
             self.assertEqual(rc_fail, 1)
             self.assertIn("目标快照", err_fail)
 
-            # Snapshot recovers -> reask succeeds and emits r2 with full targets
-            def _valid_unlanded(self_ff: Any, *a: Any, **kw: Any) -> dict[str, Any]:
+            # Snapshot recovers while verified=True -> reask STILL succeeds (does not treat target-less r1 as valid!)
+            def _valid_landed(self_ff: Any, *a: Any, **kw: Any) -> dict[str, Any]:
                 return {
-                    "verified": False,
+                    "verified": True,
+                    "method": "direct_ancestry",
                     "default_branch": "main",
                     "baseline_branch": "loop/team+api-1",
                     "baseline_deleted": False,
                     "baseline_tip": SHA_STAGE1,
                     "anchor_sha": SHA_ANCHOR,
-                    "error": "not yet landed",
+                    "verified_baseline_tip": SHA_STAGE1,
+                    "verified_landed_sha": SHA_MAIN_LANDED,
+                    "error": "",
                 }
 
-            with mock.patch.object(FakeForge, "inspect_mainline_landing", _valid_unlanded):
+            with mock.patch.object(FakeForge, "inspect_mainline_landing", _valid_landed):
                 rc_ok, out_ok, err_ok = _run_cli(
                     ["--store", str(store_path), "--config", str(cfg_path), "reask", "--ask", f"{ref}:ask:合并主分支:mainline:p1:r1"],
                     cwd=partner_dir,
@@ -1027,6 +1043,15 @@ class TestD43CloseAllSteps(unittest.TestCase):
                 "close", "--issue", ref, "--result", "完成", "--reason", "对账异常恢复测试", "--all-steps", "--json",
             ]
             orig_reconcile = commands_session_mod.reconcile_issue
+            # 0) Pre-write reconcile OSError (before close_record writes anything) -> rc=3 with retry_cmd
+            with mock.patch.object(commands_session_mod, "reconcile_issue", side_effect=OSError("pre-write log I/O error")):
+                rc_pre, out_pre, _ = _run_cli(cmd, cwd=partner_dir, home=home)
+            self.assertEqual(rc_pre, 3, out_pre)
+            p_pre = json.loads(out_pre)
+            self.assertEqual(p_pre["completed_steps"], [])
+            self.assertEqual(p_pre["failed_step"], "close_record")
+            self.assertIn("--store", p_pre["retry_cmd"])
+
             call_n = 0
 
             def _fail_second_reconcile(*a: Any, **kw: Any) -> Any:
@@ -1068,14 +1093,21 @@ class TestD43CloseAllSteps(unittest.TestCase):
             self.assertEqual(ff.get_issue(ref)["state"], "closed")
             self.assertIn("loop:已结束", ff.get_issue(ref)["labels"])
 
-        # 4) Windows quoting uses subprocess.list2cmdline (double quotes, never POSIX single quotes)
+        # 4) Windows quoting protects cmd.exe metacharacters (& | < > ^ ( ) % !) and spaces with double quotes
         with mock.patch.object(commands_session_mod.os, "name", "nt"):
             win_cmd = commands_session_mod._format_cli_command(
-                ["loop", "--store", r"C:\tmp\my store.json", "close", "--issue", "org/app#1", "--reason", "all done", "--all-steps"]
+                [
+                    "loop", "--store", r"C:\tmp\my store.json", "close", "--issue", "org/app#1",
+                    "--reason", "研发&测试", "--all-steps", "--json",
+                ]
+            )
+            win_meta = commands_session_mod._format_cli_command(
+                ["loop", "close", "--reason", r'a|b<c>d^e(f) "g" h\ ']
             )
         self.assertNotIn("'", win_cmd)
         self.assertIn('"C:\\tmp\\my store.json"', win_cmd)
-        self.assertIn('"all done"', win_cmd)
+        self.assertIn('"研发&测试"', win_cmd)
+        self.assertIn(r'"a|b<c>d^e(f) \"g\" h\ "', win_meta)
 
 
 class TestTweakBBriefTEAttachment(unittest.TestCase):

@@ -6,7 +6,6 @@ import argparse
 import json
 import os
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -544,8 +543,38 @@ def cmd_forbidden_session_cmd(cmd_name: str) -> int:
     raise ValidationError("工作会话与裁决会话禁止直接调用 loop ask；待您裁决统一由调度按裁决记录代记（R5-S1/I5）")
 
 
+_WIN_CMD_META_CHARS = frozenset(' \t\r\n"&|<>^()%!')
+
+
+def _quote_windows_cmd_arg(arg: str) -> str:
+    if not arg:
+        return '""'
+    if not any(ch in _WIN_CMD_META_CHARS for ch in arg):
+        return arg
+    buf = ['"']
+    bs_count = 0
+    for ch in arg:
+        if ch == "\\":
+            bs_count += 1
+        elif ch == '"':
+            buf.append("\\" * (bs_count * 2 + 1))
+            buf.append('"')
+            bs_count = 0
+        else:
+            if bs_count:
+                buf.append("\\" * bs_count)
+                bs_count = 0
+            buf.append(ch)
+    if bs_count:
+        buf.append("\\" * (bs_count * 2))
+    buf.append('"')
+    return "".join(buf)
+
+
 def _format_cli_command(command: list[str]) -> str:
-    return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+    if os.name == "nt":
+        return " ".join(_quote_windows_cmd_arg(arg) for arg in command)
+    return shlex.join(command)
 
 
 def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
@@ -700,15 +729,43 @@ def _cmd_close_all_steps(
                     + "；".join(d1_errs)
                 )
 
-        report = reconcile_issue(
-            issue,
-            owner,
-            write_log=wl_store,
-            forge=forge,
-            config=config,
-            check_body=True,
-            check_host=False,
-        )
+        try:
+            report = reconcile_issue(
+                issue,
+                owner,
+                write_log=wl_store,
+                forge=forge,
+                config=config,
+                check_body=True,
+                check_host=False,
+            )
+        except CommitStageError as exc:
+            exc.details.setdefault("completed_steps", list(completed_steps))
+            exc.details.setdefault("failed_step", "close_record")
+            exc.details.setdefault("retry_cmd", retry_cmd)
+            raise
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            raise CommitStageError(
+                f"阶段 B 收尾前对账因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": "close_record", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        except (ForgeError, OSError) as exc:
+            raise CommitStageError(
+                f"阶段 B 收尾前对账失败（{issue_ref}）：{exc}。补救路径：排查异常后原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"排查异常后原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": "close_record", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
         if not report.ok:
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
         if report.warnings:
