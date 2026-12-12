@@ -413,7 +413,11 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 "toolCall": {"name": "run_command", "args": json.dumps({"cwd": str(wt["claimed_wt"]), "CommandLine": "gh pr merge 1"})},
             }).encode("utf-8")),
             ("session_root", json.dumps({"cwd": str(outside), "session_root": str(self.dirs["stage"]), "command": "git status"}).encode("utf-8")),
-            ("workspace_paths", json.dumps({"cwd": str(outside), "workspacePaths": [str(outside)], "command": "git status"}).encode("utf-8")),
+            ("workspace_paths_managed", json.dumps({"workspacePaths": [str(self.dirs["stage"]), str(outside)], "command": "git status"}).encode("utf-8")),
+            ("workspace_paths_missing_mixed", json.dumps({"workspacePaths": [str(self.root / "no-such-wp"), str(outside)], "command": "git status"}).encode("utf-8")),
+            ("workspace_paths_escaped", json.dumps({"workspacePaths": [f"{outside}\\sub", str(outside)], "command": "git status"}).encode("utf-8")),
+            ("workspace_paths_non_array", json.dumps({"workspacePaths": str(outside), "command": "git status"}).encode("utf-8")),
+            ("workspace_paths_truncated", f'{{"workspacePaths":["{outside}"'.encode("utf-8")),
             ("nul_byte", b'{"cwd":"' + str(outside).encode("utf-8") + b'","command":"git\x00status"}'),
         ]
         for label, payload in cases:
@@ -516,6 +520,23 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
                 self.assertLess(elapsed, 3.5)
 
+        # Unclosed stdin carrying managed, truncated, or clean-prefix scope signals MUST fail closed on timeout
+        for wp_label, wp_partial in (
+            ("wp_claimed", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": [str(wt["claimed_wt"]), str(self.dirs["outside"])]}).encode("utf-8")),
+            ("wp_truncated", f'{{"hookEventName":"PreToolUse","workspacePaths":["{self.dirs["outside"]}"'.encode("utf-8")),
+            ("wp_clean_prefix_unfinished", f'{{"hookEventName":"PreToolUse","workspacePaths":["{self.dirs["outside"]}"],'.encode("utf-8")),
+            ("cwd_clean_prefix_unfinished", f'{{"hookEventName":"PreToolUse","cwd":"{self.dirs["outside"]}",'.encode("utf-8")),
+        ):
+            for env_label, env in (("live", live_env), ("missing", miss_env)):
+                with self.subTest(scope=wp_label, mode=env_label):
+                    rc, out_b, err_b, elapsed = run_hook_unclosed_stdin(
+                        [sh_exe, str(POSIX_HOOK)], cwd=self.dirs["outside"], env=env, partial_bytes=wp_partial,
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(json.loads(decode_utf8(out_b))["decision"], "deny")
+                    self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
+                    self.assertLess(elapsed, 3.5)
+
         # Claimed worktree & Loop home + unclosed stdin: fail-closed timely under both live & missing loop
         for scope_label, target_dir in (("claimed_wt", wt["claimed_wt"]), ("stage", self.dirs["stage"])):
             for env_label, env in (("live", live_env), ("missing", miss_env)):
@@ -526,6 +547,112 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     self.assertEqual((rc, out_b), (2, b""))
                     self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
                     self.assertLess(elapsed, 3.5)
+
+    def test_posix_workspace_paths_clean_fastpath_zero_python_c8_and_unified_fail_closed(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        outside = self.dirs["outside"]
+        similar = self.dirs["similar_outside"]
+        counter = self.root / "spy-wp.count"
+        spy = create_counting_loop_spy(self.root / "spy-wp", counter, delegate_to=self.loop_exe)
+        spy_env = base_env(self.dirs["loop_home"], loop_bin=str(spy))
+        live_env = base_env(self.dirs["loop_home"], loop_bin=self.loop_exe)
+        miss_env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop-missing", clear_path=True)
+        sh_exe = self.shells[0][1]
+
+        # 1. Clean outside workspacePaths: 0 Python across sh/bash/zsh
+        clean_payloads = (
+            ("cwd_and_wp", json.dumps({
+                "hookEventName": "PreToolUse", "cwd": str(outside), "workspacePaths": [str(outside)],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }).encode("utf-8")),
+            ("wp_only_multi", json.dumps({
+                "hookEventName": "PreToolUse", "workspacePaths": [str(outside), str(similar)],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }).encode("utf-8")),
+            ("wp_empty", json.dumps({
+                "hookEventName": "PreToolUse", "cwd": str(outside), "workspacePaths": [],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }).encode("utf-8")),
+        )
+        for sh_name, shell_exe in self.shells:
+            for label, payload in clean_payloads:
+                with self.subTest(shell=sh_name, clean_wp=label):
+                    before = read_spy_count(counter)
+                    r = run_posix_hook(shell_exe, POSIX_HOOK, [], cwd=outside, env=spy_env, stdin_bytes=payload)
+                    self.assertEqual((r.returncode, decode_utf8(r.stdout).strip(), r.stderr), (0, '{"decision":"allow"}', b""))
+                    self.assertEqual(read_spy_count(counter), before, f"{label} must stay on zero-Python fast-path")
+
+        # 2. Fake python/python3 proof: clean workspacePaths outside repo allows in <50ms with zero Python
+        spy_py_dir = self.root / "fake-python-wp"
+        spy_py_dir.mkdir(exist_ok=True)
+        py_marker = self.root / "wp-python-invoked.marker"
+        for py_name in ("python", "python3"):
+            p = spy_py_dir / py_name
+            p.write_text(f"#!/bin/sh\necho invoked > '{py_marker}'\nexit 99\n", encoding="utf-8")
+            p.chmod(0o755)
+        fake_py_env = {**miss_env, "PATH": f"{spy_py_dir}{os.pathsep}{miss_env.get('PATH', '')}"}
+        samples: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            r_perf = run_posix_hook(sh_exe, POSIX_HOOK, [], cwd=outside, env=fake_py_env, stdin_bytes=clean_payloads[0][1])
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual((r_perf.returncode, decode_utf8(r_perf.stdout).strip()), (0, '{"decision":"allow"}'))
+        self.assertFalse(py_marker.exists(), "Clean workspacePaths fast-path must never invoke python/python3")
+        median_ms = sorted(samples)[len(samples) // 2]
+        self.assertLess(median_ms, 50.0, f"Clean workspacePaths fast-path median {median_ms:.1f}ms >= 50ms")
+
+        # 3. Managed / uncertain workspacePaths: monotonic (never cleared by clean sibling) & fail-closed on fallback
+        crash_stub = self.root / "crash-wp"
+        crash_stub.write_text("#!/bin/sh\nexit 19\n", encoding="utf-8")
+        crash_stub.chmod(0o755)
+        hang_stub = self.root / "hang-wp"
+        hang_stub.write_text("#!/bin/sh\n/bin/sleep 5\n", encoding="utf-8")
+        hang_stub.chmod(0o755)
+        fallback_envs = (
+            ("missing", miss_env),
+            ("crash", base_env(self.dirs["loop_home"], loop_bin=str(crash_stub))),
+            ("timeout", base_env(self.dirs["loop_home"], loop_bin=str(hang_stub), extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0.3"})),
+        )
+        fc_payloads = (
+            ("stage_then_clean", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": [str(self.dirs["stage"]), str(outside)]}).encode("utf-8")),
+            ("clean_then_claimed", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": [str(outside), str(wt["claimed_wt"])]}).encode("utf-8")),
+            ("corrupt_then_clean", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": [str(wt["corrupt_wt"]), str(outside)]}).encode("utf-8")),
+            ("missing_then_clean", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": [str(self.root / "missing-wp"), str(outside)]}).encode("utf-8")),
+            ("escaped_then_clean", b'{"hookEventName":"PreToolUse","workspacePaths":["\\/tmp","' + str(outside).encode("utf-8") + b'"]}'),
+            ("non_array", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": str(outside)}).encode("utf-8")),
+            ("truncated", f'{{"hookEventName":"PreToolUse","workspacePaths":["{outside}"'.encode("utf-8")),
+            ("bad_explicit_with_managed_wp", json.dumps({
+                "hookEventName": "PreToolUse", "cwd": str(outside), "workspacePaths": [str(self.dirs["stage"])],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1", "Cwd": str(self.root / "no-such-cwd")}},
+            }).encode("utf-8")),
+        )
+        for label, payload in fc_payloads:
+            for env_label, env in fallback_envs:
+                with self.subTest(fail_closed_wp=label, fallback=env_label):
+                    r_fc = run_posix_hook(sh_exe, POSIX_HOOK, [], cwd=outside, env=env, stdin_bytes=payload)
+                    self.assertEqual(r_fc.returncode, 0, decode_utf8(r_fc.stderr))
+                    self.assertEqual(json.loads(decode_utf8(r_fc.stdout))["decision"], "deny")
+                    self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_fc.stderr))
+
+        # 4. C8 explicit-dir priority: applies ONLY when ALL valid explicit dirs are confirmed clean
+        c8_clean_payload = json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(outside),
+            "workspacePaths": [str(self.dirs["stage"]), str(outside)],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1", "Cwd": str(outside)}},
+        }).encode("utf-8")
+        r_c8_live = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=outside, env=live_env, stdin_bytes=c8_clean_payload)
+        self.assertEqual((r_c8_live.returncode, decode_utf8(r_c8_live.stdout).strip()), (0, '{"decision":"allow"}'))
+        r_c8_miss = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=outside, env=miss_env, stdin_bytes=c8_clean_payload)
+        self.assertEqual((r_c8_miss.returncode, decode_utf8(r_c8_miss.stdout).strip()), (0, '{"decision":"allow"}'))
+
+        # 5. Invalid timeout in managed pwd + clean payload cwd preserves specific `_DIR_FAIL_REASON`
+        inv_to_env = {**miss_env, "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0"}
+        clean_cwd_payload = json.dumps({"hookEventName": "PreToolUse", "cwd": str(outside)}).encode("utf-8")
+        r_reason = run_posix_hook(sh_exe, POSIX_HOOK, [], cwd=self.dirs["stage"], env=inv_to_env, stdin_bytes=clean_cwd_payload)
+        self.assertEqual(r_reason.returncode, 0)
+        self.assertEqual(json.loads(decode_utf8(r_reason.stdout))["decision"], "deny")
+        self.assertIn("inside Loop home", decode_utf8(r_reason.stderr))
 
 
 if __name__ == "__main__":
