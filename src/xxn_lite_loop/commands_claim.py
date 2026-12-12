@@ -347,13 +347,15 @@ def _handle_release(
             action_label="loop claim --release",
             error_cls=ValidationError,
         )
-        if mgmt_wctx.role != "搭档":
+        if mgmt_wctx.role not in {"搭档", "调度"}:
             raise ValidationError(f"{mgmt_wctx.role}目录禁止执行 loop claim --release（I5）")
     elif ctx.kind == "legacy_role":
-        if ctx.role != "搭档":
+        if ctx.role not in {"搭档", "调度"}:
             raise ValidationError(f"{ctx.role}目录禁止执行 loop claim --release（I5）")
     elif ctx.kind != "claimed_worktree":
-        raise ValidationError(f"当前目录状态（{ctx.kind}）禁止执行 loop claim --release，仅搭档、已登记主检出或已停止的对应 worktree 允许（I5）")
+        raise ValidationError(
+            f"当前目录状态（{ctx.kind}）禁止执行 loop claim --release，仅搭档、调度、已登记主检出或已停止的对应 worktree 允许（I5）"
+        )
 
     issue_ref, local_brief, local_claim = _resolve_issue_and_brief_key_from_args(args, insp)
     if not local_brief:

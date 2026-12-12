@@ -23,6 +23,7 @@ MAIN_CHECKOUT_COMMAND_ROLE_TABLE: dict[tuple[str, str | None], ManagementRole] =
     ("record", "ask"): "调度",
     ("record", "bell"): "调度",
     ("sync", "cleanup-obsolete-prs"): "调度",
+    ("claim", "release"): "调度",
     # 巡检
     ("patrol", None): "巡检",
     ("record", "patrol"): "巡检",
@@ -33,7 +34,6 @@ MAIN_CHECKOUT_COMMAND_ROLE_TABLE: dict[tuple[str, str | None], ManagementRole] =
     ("ask-downgrade", None): "搭档",
     ("void", None): "搭档",
     ("init", None): "搭档",
-    ("claim", "release"): "搭档",
     ("close", "result"): "搭档",
     ("sync", "plain"): "搭档",
     ("sync", "adopt-log"): "搭档",

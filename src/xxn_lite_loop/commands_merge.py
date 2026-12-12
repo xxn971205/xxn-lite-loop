@@ -33,6 +33,7 @@ from .forge import (
     extract_pr_repo,
     issue_visible_to_owner,
 )
+from .forge_merge import lookup_repo_config, resolve_merge_method_policy
 from .pr_hydration import (
     _derive_merge_order,
     _parse_iso_with_precision,
@@ -578,6 +579,15 @@ def cmd_merge(
         if not expected_base.startswith("loop/"):
             raise ValidationError(f"期望合并基线分支必须以 loop/ 开头，收到 {expected_base!r}（严禁合并到默认分支）")
 
+        cli_merge_method = getattr(args, "merge_method", None)
+        repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
+        repo_cfg = lookup_repo_config(repos_cfg, target_repo)
+        raw_platform = str(repo_cfg.get("forge") or config.get("forge") or "").strip().lower()
+        target_platform = raw_platform if raw_platform in {"github", "gitlab"} else None
+        resolved_merge_method = resolve_merge_method_policy(
+            target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method
+        )
+
         report = reconcile_issue(
             issue,
             owner,
@@ -829,6 +839,7 @@ def cmd_merge(
                 expected_base_branch=expected_base,
                 allow_auto_merge=False,
                 allow_merge_queue=False,
+                merge_method=resolved_merge_method,
             )
         except (ForgeNetworkError, ForgeRateLimitError) as exc:
             if getattr(exc, "sent", None) is False:

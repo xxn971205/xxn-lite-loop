@@ -25,6 +25,7 @@ from .forge_merge import (
     extract_error_message,
     make_merge_result,
     prepare_merge_server_date_window,
+    resolve_merge_method_policy,
     run_stage1_read,
     validate_merge_local_invariants,
 )
@@ -918,9 +919,15 @@ class GitLabForge:
             return parse_server_date_second(headers), False
         return parse_server_date_second(headers), True
 
+    def _resolve_merge_method(self, repo: str, *, requested_merge_method: str | None = None) -> str | None:
+        return resolve_merge_method_policy(
+            "gitlab", repo, self._repos_config, cli_merge_method=requested_merge_method
+        )
+
     def merge_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
         expected_head: str, expected_base_branch: str, allow_auto_merge: bool = False, allow_merge_queue: bool = False,
+        merge_method: str | None = None,
     ) -> MergeResult:
         iid, local_err = validate_merge_local_invariants(
             "gitlab", repo=repo, pr_id=pr_id, expected_head=expected_head,
@@ -930,6 +937,8 @@ class GitLabForge:
         if local_err is not None:
             return local_err
         assert iid is not None
+        # Validate local repo lock / CLI override / GitLab rebase rejection before any remote request.
+        resolved_merge_method = self._resolve_merge_method(repo, requested_merge_method=merge_method)
 
         def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
@@ -986,9 +995,18 @@ class GitLabForge:
         # Stage-2: Direct REST PUT projects/{enc}/merge_requests/{iid}/merge (NEVER `glab mr merge`)
         enc = _encode_project(repo)
         secrets = self._client._secrets()
+        merge_body: dict[str, Any] = {
+            "sha": expected_head,
+            "auto_merge": False,
+            "merge_when_pipeline_succeeds": False,
+        }
+        if resolved_merge_method == "squash":
+            merge_body["squash"] = True
+        elif resolved_merge_method == "merge":
+            merge_body["squash"] = False
         resp = self._client.request(
             "PUT", f"projects/{enc}/merge_requests/{iid}/merge",
-            json_body={"sha": expected_head, "auto_merge": False, "merge_when_pipeline_succeeds": False},
+            json_body=merge_body,
         )
         if resp.status is None or resp.status in (401, 403, 429) or (500 <= resp.status <= 599):
             raise classify_http_error("gitlab", resp, secrets=secrets)

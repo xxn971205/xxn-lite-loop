@@ -745,7 +745,7 @@ class Harness:
         pre_log = _snapshot_write_log(home_raw)
         target_cwd = self._resolve_target_cwd(cwd_role, real_cwd)
         pre_claim_ctx: dict[str, Any] | None = None
-        if args and args[0] == "claim":
+        if args:
             pre_insp = inspect_linked_worktree(target_cwd)
             if pre_insp.state == "claimed_worktree" and pre_insp.marker is not None:
                 m = pre_insp.marker

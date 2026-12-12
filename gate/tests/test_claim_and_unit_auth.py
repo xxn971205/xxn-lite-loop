@@ -572,22 +572,86 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         )
         JsonlWriteLogStore(self.home / "write-log.jsonl").append(issue_ref2, st_comment, stopped_rec)
 
-        # Scheduler dir cannot `--release`
-        rc_sched_rel, _, err_sched_rel = self._run_cli(
-            ["claim", "--release", "--brief", fq_brief_31], cwd=self.home / "roles" / "调度"
+        # Patrol dir cannot `--release`
+        rc_patrol_rel, _, err_patrol_rel = self._run_cli(
+            ["claim", "--release", "--brief", fq_brief_31], cwd=self.home / "roles" / "巡检"
         )
-        self.assertEqual(rc_sched_rel, 1)
+        self.assertEqual(rc_patrol_rel, 1)
+        self.assertIn("巡检", err_patrol_rel)
 
-        # Partner dir releases -> marker removed, index kept with `released_at`
-        rc_rel_ok, out_rel_ok, err_rel_ok = self._run_cli(
-            ["claim", "--release", "--brief", fq_brief_31, "--json"], cwd=self.home / "roles" / "搭档"
+        # Scheduler dir releases stopped brief -> marker removed, index kept with `released_at`
+        rc_sched_rel, out_sched_rel, err_sched_rel = self._run_cli(
+            ["claim", "--release", "--brief", fq_brief_31, "--json"], cwd=self.home / "roles" / "调度"
         )
-        self.assertEqual(rc_rel_ok, 0, f"release failed: {err_rel_ok}")
+        self.assertEqual(rc_sched_rel, 0, f"scheduler release failed: {err_sched_rel}")
+        self.assertEqual(json.loads(out_sched_rel)["status"], "已释放")
         self.assertFalse(Path(dw["marker_path"]).exists())
         idx_file = Path(dw["index_path"])
         self.assertTrue(idx_file.is_file())
         idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
         self.assertTrue(idx_data.get("released_at"))
+
+        # Independent stopped claim fixture: Partner dir ALSO releases cleanly (and unstopped stays rejected)
+        issue_ref3, fq_brief_31_p, baseline3 = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
+        _git(main_a, "branch", baseline3, "main")
+        _git(main_a, "push", "origin", baseline3)
+        wt_p = _add_worktree(main_a, self.root / "wt-rel-partner", "feat/rel-partner", baseline3)
+        rc_wp, out_wp, err_wp = self._run_cli(["claim", "--brief", fq_brief_31_p, "--json"], cwd=wt_p)
+        self.assertEqual(rc_wp, 0, err_wp)
+        dwp = json.loads(out_wp)
+
+        # Unstopped brief rejected even from scheduler dir
+        rc_sched_early, _, err_sched_early = self._run_cli(
+            ["claim", "--release", "--brief", fq_brief_31_p], cwd=self.home / "roles" / "调度"
+        )
+        self.assertEqual(rc_sched_early, 1)
+        self.assertIn("尚未记 stopped", err_sched_early)
+
+        self.forge.reload()
+        stopped_rec_p = {
+            "v": 1,
+            "kind": "stopped",
+            "key": "stopped:brief:3.1#1",
+            "by": "调度",
+            "stage": "3.1",
+            "attempt": 1,
+            "refs": ["brief:3.1#1"],
+            "brief": "brief:3.1#1",
+            "reason": "测试搭档释放",
+            "at": "2026-01-01T00:00:00Z",
+        }
+        st_comment_p = self.forge.add_comment(
+            issue_ref3, render_record_comment("Claim Demo", stopped_rec_p, "已停"), author=OWNER
+        )
+        JsonlWriteLogStore(self.home / "write-log.jsonl").append(issue_ref3, st_comment_p, stopped_rec_p)
+
+        rc_rel_ok, out_rel_ok, err_rel_ok = self._run_cli(
+            ["claim", "--release", "--brief", fq_brief_31_p, "--json"], cwd=self.home / "roles" / "搭档"
+        )
+        self.assertEqual(rc_rel_ok, 0, f"partner release failed: {err_rel_ok}")
+        self.assertEqual(json.loads(out_rel_ok)["status"], "已释放")
+        self.assertFalse(Path(dwp["marker_path"]).exists())
+        idx_file_p = Path(dwp["index_path"])
+        self.assertTrue(idx_file_p.is_file())
+        self.assertTrue(json.loads(idx_file_p.read_text(encoding="utf-8")).get("released_at"))
+
+        # Independent stopped claim fixture: claimed worktree self-release path stays intact
+        issue_ref4, fq_brief_31_wt, baseline4 = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
+        _git(main_a, "branch", baseline4, "main")
+        _git(main_a, "push", "origin", baseline4)
+        wt_self = _add_worktree(main_a, self.root / "wt-rel-self", "feat/rel-self", baseline4)
+        rc_ws, out_ws, err_ws = self._run_cli(["claim", "--brief", fq_brief_31_wt, "--json"], cwd=wt_self)
+        self.assertEqual(rc_ws, 0, err_ws)
+        dws = json.loads(out_ws)
+        self.forge.reload()
+        st_comment_s = self.forge.add_comment(
+            issue_ref4, render_record_comment("Claim Demo", stopped_rec_p, "已停"), author=OWNER
+        )
+        JsonlWriteLogStore(self.home / "write-log.jsonl").append(issue_ref4, st_comment_s, stopped_rec_p)
+        rc_self_rel, out_self_rel, err_self_rel = self._run_cli(["claim", "--release", "--json"], cwd=wt_self)
+        self.assertEqual(rc_self_rel, 0, f"worktree self-release failed: {err_self_rel}")
+        self.assertEqual(json.loads(out_self_rel)["status"], "已释放")
+        self.assertFalse(Path(dws["marker_path"]).exists())
 
     def test_adopt_log_supports_claim_records_and_rejects_bad_claims(self) -> None:
         """0.3 `--adopt-log` adopts valid claim records and rejects seq-rollback / duplicate-key claims."""
