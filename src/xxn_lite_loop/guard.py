@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import ntpath
 import os
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .claim_marker import main_checkout_hint
 from .guard_git import GitContext, evaluate_git_command, resolve_git_context
 from .guard_hook import (
     EffectiveProtocol,
@@ -366,6 +368,8 @@ def _evaluate_loop_cli(
     sub_start_idx: int,
     role: str | None,
     unit_id: str | None = None,
+    *,
+    management_hint: str | None = None,
 ) -> tuple[bool, str, str]:
     j = sub_start_idx
     while j < len(tokens):
@@ -460,15 +464,28 @@ def _evaluate_loop_cli(
     if subcmd in _LOOP_READONLY_CMDS:
         return True, "放行", ""
 
+    hint_suffix = f"；{management_hint}" if management_hint else ""
     if role in {"阶段", "修复", "复盘"}:
         if subcmd != "receipt":
-            return False, f"{role}会话禁止执行 loop {subcmd}（R5-S1/I5）", "工作会话全周期只允许调用一次 loop receipt --brief <全限定key> --file <文件>"
+            return (
+                False,
+                f"{role}会话禁止执行 loop {subcmd}（R5-S1/I5）",
+                f"工作会话全周期只允许调用一次 loop receipt --brief <全限定key> --file <文件>{hint_suffix}",
+            )
     elif role == "裁决":
         if subcmd != "ruling":
-            return False, f"裁决会话禁止执行 loop {subcmd}（R5-S1/I5）", "裁决会话全周期只允许调用一次 loop ruling --brief <全限定key> --file <文件>"
+            return (
+                False,
+                f"裁决会话禁止执行 loop {subcmd}（R5-S1/I5）",
+                f"裁决会话全周期只允许调用一次 loop ruling --brief <全限定key> --file <文件>{hint_suffix}",
+            )
     elif role == "跟进":
         if not (subcmd == "record" and subarg == "follow"):
-            return False, f"跟进会话禁止执行 loop {subcmd} {subarg}".strip(), "跟进会话只允许调用 loop record follow --issue <仓#号>"
+            return (
+                False,
+                f"跟进会话禁止执行 loop {subcmd} {subarg}".strip(),
+                f"跟进会话只允许调用 loop record follow --issue <仓#号>{hint_suffix}",
+            )
     elif role == "巡检":
         if not (subcmd == "patrol" or (subcmd == "record" and subarg == "patrol")):
             return False, f"巡检禁止执行 loop {subcmd}", "巡检只允许调用 loop patrol 或 loop record patrol"
@@ -642,6 +659,7 @@ class _EvalCtx:
     depth: int
     git_context_resolver: Callable[..., GitContext] | None
     extra_protected_branches: Collection[str] | None
+    management_hint: str | None = None
 
 
 def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
@@ -660,7 +678,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         return True, "放行", ""
     tokens = tokens[idx:]
     if env_git_dir != ctx.env_git_dir:
-        ctx = _EvalCtx(ctx.role, ctx.unit_id, ctx.shell, ctx.cwd, env_git_dir, ctx.depth, ctx.git_context_resolver, ctx.extra_protected_branches)
+        ctx = dataclasses.replace(ctx, env_git_dir=env_git_dir)
 
     exe = _normalize_exe_name(tokens[0])
 
@@ -676,18 +694,20 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
                 if stop:
                     break
             rest = rest[j:]
-        return _evaluate_tokens(rest, _EvalCtx(ctx.role, ctx.unit_id, ctx.shell, ctx.cwd, ctx.env_git_dir, ctx.depth + 1, ctx.git_context_resolver, ctx.extra_protected_branches))
+        return _evaluate_tokens(rest, dataclasses.replace(ctx, depth=ctx.depth + 1))
 
     if exe == "uv":
         unwrapped, cur_cwd = _unwrap_uv_run(tokens, ctx.cwd)
         if unwrapped is not None:
-            return _evaluate_tokens(unwrapped, _EvalCtx(ctx.role, ctx.unit_id, ctx.shell, cur_cwd, ctx.env_git_dir, ctx.depth + 1, ctx.git_context_resolver, ctx.extra_protected_branches))
+            return _evaluate_tokens(unwrapped, dataclasses.replace(ctx, cwd=cur_cwd, depth=ctx.depth + 1))
         return True, "放行", ""
 
     if _PYTHON_EXE_RE.match(exe):
         sub_idx = _find_python_loop_sub_idx(tokens)
         if sub_idx is not None:
-            return _evaluate_loop_cli(tokens, sub_idx, ctx.role, unit_id=ctx.unit_id)
+            return _evaluate_loop_cli(
+                tokens, sub_idx, ctx.role, unit_id=ctx.unit_id, management_hint=ctx.management_hint
+            )
         return True, "放行", ""
 
     if exe in {"gh", "glab"}:
@@ -704,7 +724,9 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
         )
 
     if exe == "loop":
-        return _evaluate_loop_cli(tokens, 1, ctx.role, unit_id=ctx.unit_id)
+        return _evaluate_loop_cli(
+            tokens, 1, ctx.role, unit_id=ctx.unit_id, management_hint=ctx.management_hint
+        )
 
     if exe == "lark-cli":
         return _evaluate_lark_send_reminder(tokens[1:], ctx.role)
@@ -723,12 +745,7 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
         if _normalize_exe_name(tokens[0]) in {"cd", "set-location", "sl", "pushd"}:
             target = next((t for t in tokens[1:] if not t.startswith("-")), None)
             if target:
-                cur_ctx = _EvalCtx(
-                    cur_ctx.role, cur_ctx.unit_id, cur_ctx.shell,
-                    _resolve_relative_dir(cur_ctx.cwd, target),
-                    cur_ctx.env_git_dir, cur_ctx.depth,
-                    cur_ctx.git_context_resolver, cur_ctx.extra_protected_branches,
-                )
+                cur_ctx = dataclasses.replace(cur_ctx, cwd=_resolve_relative_dir(cur_ctx.cwd, target))
             continue
         ok, reason, hint = _evaluate_tokens(tokens, cur_ctx)
         if not ok:
@@ -748,6 +765,7 @@ def evaluate_guard_command(
     extra_forge_hosts: Collection[str] | None = None,
     extra_protected_branches: Collection[str] | None = None,
     config_path: str | Path | None = None,
+    management_hint: str | None = None,
 ) -> tuple[bool, str, str]:
     """Evaluate shell text or an argument vector. Returns (allowed, reason, hint)."""
     del session_root, extra_forge_hosts, config_path
@@ -760,6 +778,7 @@ def evaluate_guard_command(
         depth=0,
         git_context_resolver=git_context_resolver,
         extra_protected_branches=extra_protected_branches,
+        management_hint=management_hint,
     )
     if isinstance(cmd_text, str):
         return _evaluate_command(cmd_text, ctx)
@@ -872,7 +891,13 @@ def cmd_guard(args: argparse.Namespace) -> int:
 
             check_deadline_exceeded()
             allowed, reason, hint = evaluate_guard_command(
-                command, scope.role, scope.unit_id, shell=eff_shell, cwd=eval_cwd, session_root=scope.effective_root
+                command,
+                scope.role,
+                scope.unit_id,
+                shell=eff_shell,
+                cwd=eval_cwd,
+                session_root=scope.effective_root,
+                management_hint=main_checkout_hint(scope.main_checkout) if scope.state == "claimed_worktree" else None,
             )
             check_deadline_exceeded()
             decision = GuardDecision(

@@ -130,6 +130,7 @@ class GuardScope:
     ] = "outside_loop_home"
     claim_id: str | None = None
     error: str | None = None
+    main_checkout: str | None = None
 
 
 @dataclass(frozen=True)
@@ -509,6 +510,7 @@ def _scope_from_context(
             ctx.issue_ref,
             state="claimed_worktree",
             claim_id=ctx.claim_id,
+            main_checkout=ctx.main_checkout,
         )
     if ctx.kind == "corrupt_claim_marker":
         return GuardScope(
