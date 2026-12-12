@@ -1,9 +1,9 @@
 #!/bin/sh
 # 5.10 Thin POSIX shell guard hook for xxn-lite-loop.
-# Fast-path checks pwd, bounded stdin (<=64KB), and literal cwd/Cwd dirs before
-# spawning `loop guard` (zero Python for clean outside-Loop workspaces).
+# Fast-path checks pwd, bounded stdin (<=64KB), and literal cwd/Cwd/workspacePaths
+# before spawning `loop guard` (zero Python for clean outside-Loop workspaces).
 # Fallback path (missing/crashed/timed-out `loop`) fails closed inside Loop home,
-# claimed worktrees (`<gitdir>/xxn-loop.json`), or explicit session roots.
+# claimed worktrees (`<gitdir>/xxn-loop.json`), explicit roots, or uncertain scope.
 
 CR=$(printf '\r')
 TAB='	'
@@ -21,8 +21,8 @@ HAS_JSON=0; HAS_STDIN_JSON=0; HAS_SHELL=0; HAS_SESSION_ROOT=0
 HAS_REQUIRE_SR=0; HAS_PRINT_PATHS=0; HAS_CMD_ARGS=0; NEED_DDASH=0
 
 _LOOP_HOME_INIT=0; _LOOP_HOME_REAL=""; _LOOP_HOME_ERR=""; _DIR_FAIL_REASON=""
-_PWD_CHECKED=0; _PWD_MANAGED=0; _PWD_REAL=""; _PAYLOAD_MANAGED=0
-_STDIN_READ=0; _STDIN_OVER=0; _STDIN_NUL=0; _STDIN_TO=0; _RAW_IN=""
+_PWD_CHECKED=0; _PWD_MANAGED=0; _PWD_REAL=""; _PAYLOAD_INSPECTED=0; _PAYLOAD_MANAGED=0; _PAYLOAD_UNCERTAIN=0; _WP_UNCERTAIN=0
+_STDIN_READ=0; _STDIN_OVER=0; _STDIN_NUL=0; _STDIN_TO=0; _RAW_IN=""; _need_py=0
 _tmp_dir=""; _child_pid=""; _wd_pid=""
 
 is_valid_protocol() {
@@ -112,49 +112,26 @@ if [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_CMD_ARGS" -eq 0 ] && [ "$_after_ddash
 fi
 
 collect_tree_pids() {
-    _kt_root=$1
-    TREE_PIDS=""
-    [ -n "$_kt_root" ] || return 0
-    _kt_order="$_kt_root"
+    _kt_root=$1; TREE_PIDS=""; [ -n "$_kt_root" ] || return 0; _kt_order="$_kt_root"
     if [ -n "$_PGREP_BIN" ]; then
         _kt_queue="$_kt_root"
         while [ -n "$_kt_queue" ]; do
-            case "$_kt_queue" in
-                *" "*) _kt_cur=${_kt_queue%%" "*}; _kt_queue=${_kt_queue#*" "} ;;
-                *) _kt_cur=$_kt_queue; _kt_queue="" ;;
-            esac
+            case "$_kt_queue" in *" "*) _kt_cur=${_kt_queue%%" "*}; _kt_queue=${_kt_queue#*" "} ;; *) _kt_cur=$_kt_queue; _kt_queue="" ;; esac
             [ -n "$_kt_cur" ] || continue
             _kt_kids=$("$_PGREP_BIN" -P "$_kt_cur" 2>/dev/null || true)
             while [ -n "$_kt_kids" ]; do
-                case "$_kt_kids" in
-                    *"$LF"*) _kt_c=${_kt_kids%%"$LF"*}; _kt_kids=${_kt_kids#*"$LF"} ;;
-                    *) _kt_c=$_kt_kids; _kt_kids="" ;;
-                esac
+                case "$_kt_kids" in *"$LF"*) _kt_c=${_kt_kids%%"$LF"*}; _kt_kids=${_kt_kids#*"$LF"} ;; *) _kt_c=$_kt_kids; _kt_kids="" ;; esac
                 [ -n "$_kt_c" ] || continue
-                case " $_kt_order " in
-                    *" $_kt_c "*) ;;
-                    *)
-                        _kt_order="$_kt_c $_kt_order"
-                        _kt_queue="${_kt_queue:+$_kt_queue }$_kt_c"
-                        ;;
-                esac
+                case " $_kt_order " in *" $_kt_c "*) ;; *) _kt_order="$_kt_c $_kt_order"; _kt_queue="${_kt_queue:+$_kt_queue }$_kt_c" ;; esac
             done
         done
     elif [ -n "$_PS_BIN" ]; then
-        _kt_table=$("$_PS_BIN" -eo pid=,ppid= 2>/dev/null || true)
-        _kt_queue=" $_kt_root "
+        _kt_table=$("$_PS_BIN" -eo pid=,ppid= 2>/dev/null || true); _kt_queue=" $_kt_root "
         while [ -n "$_kt_queue" ]; do
             _kt_next=""
             while read -r _kt_p _kt_pp; do
                 [ -n "$_kt_p" ] && [ -n "$_kt_pp" ] || continue
-                case "$_kt_queue" in
-                    *" $_kt_pp "*)
-                        case " $_kt_order " in
-                            *" $_kt_p "*) ;;
-                            *) _kt_order="$_kt_p $_kt_order"; _kt_next="$_kt_next $_kt_p " ;;
-                        esac
-                        ;;
-                esac
+                case "$_kt_queue" in *" $_kt_pp "*) case " $_kt_order " in *" $_kt_p "*) ;; *) _kt_order="$_kt_p $_kt_order"; _kt_next="$_kt_next $_kt_p " ;; esac ;; esac
             done <<EOF_KT
 $_kt_table
 EOF_KT
@@ -165,21 +142,14 @@ EOF_KT
 }
 
 kill_pid_list() {
-    _kl_rem=$1
-    _kl_sig=$2
+    _kl_rem=$1; _kl_sig=$2
     while [ -n "$_kl_rem" ]; do
-        case "$_kl_rem" in
-            *" "*) _kl_p=${_kl_rem%%" "*}; _kl_rem=${_kl_rem#*" "} ;;
-            *) _kl_p=$_kl_rem; _kl_rem="" ;;
-        esac
+        case "$_kl_rem" in *" "*) _kl_p=${_kl_rem%%" "*}; _kl_rem=${_kl_rem#*" "} ;; *) _kl_p=$_kl_rem; _kl_rem="" ;; esac
         [ -n "$_kl_p" ] && kill "-$_kl_sig" "$_kl_p" 2>/dev/null || true
     done
 }
 
-kill_tree() {
-    collect_tree_pids "$1"
-    kill_pid_list "$TREE_PIDS" "$2"
-}
+kill_tree() { collect_tree_pids "$1"; kill_pid_list "$TREE_PIDS" "$2"; }
 
 _cleanup_run_tmp() {
     if [ -n "$_wd_pid" ]; then
@@ -331,77 +301,123 @@ infer_proto() {
     if [ "$1" -eq 1 ]; then RESOLVED_PROTO="cli"; else RESOLVED_PROTO="exit-code"; fi
 }
 
+trim_lws() {
+    while :; do case "$_s" in " "*|"$TAB"*|"$CR"*|"$LF"*) _s=${_s#?} ;; *) break ;; esac; done
+}
+
 inspect_payload_fast() {
-    _need_py=0
-    case "$_RAW_IN" in *'session_root'*) _need_py=1; _PAYLOAD_MANAGED=1; _DIR_FAIL_REASON="stdin session_root" ;; esac
-    case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'workspacePaths'*) _need_py=1 ;; esac
+    if [ "$_PAYLOAD_INSPECTED" -eq 1 ]; then
+        [ "$_need_py" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_PAYLOAD_UNCERTAIN" -eq 0 ]
+        return $?
+    fi
+    _PAYLOAD_INSPECTED=1; _need_py=0; _exp_clean=0; _exp_bad=0; _wp_managed=0; _glob_unc=0; _fail_reason=""; _wp_reason=""
+    case "$_RAW_IN" in *'session_root'*) _need_py=1; _PAYLOAD_MANAGED=1; _fail_reason="stdin session_root" ;; esac
+    case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'\"workspacePaths\"'*) _need_py=1; _glob_unc=1; _exp_bad=1 ;; esac
     for _k in '"cwd"' '"Cwd"'; do
         _scan=$_RAW_IN
         while :; do
             case "$_scan" in *"$_k"*) ;; *) break ;; esac
-            _after=${_scan#*"$_k"}; _scan=$_after
-            while :; do case "$_after" in " "*|"$TAB"*|"$CR"*|"$LF"*) _after=${_after#?} ;; *) break ;; esac; done
-            case "$_after" in :*) _after=${_after#:} ;; *) continue ;; esac
-            while :; do case "$_after" in " "*|"$TAB"*|"$CR"*|"$LF"*) _after=${_after#?} ;; *) break ;; esac; done
-            case "$_after" in '"'*) _after=${_after#'"'} ;; *) _need_py=1; continue ;; esac
-            case "$_after" in *'"'*) _val=${_after%%'"'*} ;; *) _need_py=1; continue ;; esac
-            case "$_val" in
-                ""|*'\'*|*"$LF"*|*"$CR"*|*"$TAB"*|*" ") _need_py=1; continue ;;
-                /*) ;;
-                *) _need_py=1; continue ;;
+            _s=${_scan#*"$_k"}; _scan=$_s; trim_lws
+            case "$_s" in :*) _s=${_s#:} ;; *) continue ;; esac
+            trim_lws
+            case "$_s" in
+                null|null,*|null\}*|null" "*|null"$TAB"*|null"$CR"*|null"$LF"*) continue ;;
+                '"'*) _s=${_s#'"'} ;;
+                *) _need_py=1; _exp_bad=1; continue ;;
             esac
-            [ -d "$_val" ] || { _need_py=1; continue; }
-            check_dir_clean "$_val" || { _PAYLOAD_MANAGED=1; return 1; }
+            case "$_s" in *'"'*) _val=${_s%%'"'*} ;; *) _need_py=1; _exp_bad=1; continue ;; esac
+            case "$_val" in
+                ""|*'\'*|*"$LF"*|*"$CR"*|*"$TAB"*|" "*|*" ") _need_py=1; _exp_bad=1; continue ;;
+                /*) ;;
+                *) _need_py=1; _exp_bad=1; continue ;;
+            esac
+            [ -d "$_val" ] || { _need_py=1; _exp_bad=1; continue; }
+            if check_dir_clean "$_val"; then _exp_clean=$((_exp_clean + 1))
+            else _need_py=1; _PAYLOAD_MANAGED=1; _exp_bad=1; [ -z "$_fail_reason" ] && _fail_reason=$_DIR_FAIL_REASON; fi
         done
     done
-    [ "$_need_py" -eq 0 ]
+    _scan=$_RAW_IN
+    while :; do
+        case "$_scan" in *'"workspacePaths"'*) ;; *) break ;; esac
+        _s=${_scan#*'"workspacePaths"'}; _scan=$_s; trim_lws
+        case "$_s" in :*) _s=${_s#:} ;; *) continue ;; esac
+        trim_lws
+        case "$_s" in
+            null|null,*|null\}*|null" "*|null"$TAB"*|null"$CR"*|null"$LF"*) continue ;;
+            '['*) _s=${_s#'['} ;;
+            *) _need_py=1; _WP_UNCERTAIN=1; continue ;;
+        esac
+        _wp_expect=0
+        while :; do
+            trim_lws
+            case "$_s" in
+                ']'*) [ "$_wp_expect" -eq 1 ] && { _need_py=1; _WP_UNCERTAIN=1; }; break ;;
+                '"'*) _s=${_s#'"'}; _wp_expect=0 ;;
+                *) _need_py=1; _WP_UNCERTAIN=1; break ;;
+            esac
+            case "$_s" in *'"'*) _val=${_s%%'"'*}; _s=${_s#*'"'} ;; *) _need_py=1; _WP_UNCERTAIN=1; break ;; esac
+            case "$_val" in
+                ""|*'\'*|*"$LF"*|*"$CR"*|*"$TAB"*|" "*|*" ") _need_py=1; _WP_UNCERTAIN=1 ;;
+                /*) if [ ! -d "$_val" ]; then _need_py=1; _WP_UNCERTAIN=1
+                    elif ! check_dir_clean "$_val"; then _need_py=1; _wp_managed=1; [ -z "$_wp_reason" ] && _wp_reason=$_DIR_FAIL_REASON; fi ;;
+                *) _need_py=1; _WP_UNCERTAIN=1 ;;
+            esac
+            trim_lws
+            case "$_s" in ','*) _s=${_s#','}; _wp_expect=1 ;; ']'*) break ;; *) _need_py=1; _WP_UNCERTAIN=1; break ;; esac
+        done
+    done
+    _c8_clean=0
+    [ "$_STDIN_TO" -eq 0 ] && [ "$_STDIN_OVER" -eq 0 ] && [ "$_exp_clean" -gt 0 ] && [ "$_exp_bad" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_glob_unc" -eq 0 ] && _c8_clean=1
+    if [ "$_glob_unc" -eq 1 ] || [ "$_exp_bad" -eq 1 ]; then _PAYLOAD_UNCERTAIN=1; fi
+    if [ "$_c8_clean" -eq 0 ]; then
+        [ "$_wp_managed" -eq 1 ] && { _PAYLOAD_MANAGED=1; [ -z "$_fail_reason" ] && _fail_reason=$_wp_reason; }
+        [ "$_WP_UNCERTAIN" -eq 1 ] && _PAYLOAD_UNCERTAIN=1
+    fi
+    [ -n "$_fail_reason" ] && _DIR_FAIL_REASON=$_fail_reason
+    [ "$_need_py" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_PAYLOAD_UNCERTAIN" -eq 0 ]
 }
 
 fallback_decide() {
-    _fb_reason=$1
-    _fb_no_stdin=${2:-0}
+    _fb_reason=$1; _fb_no_stdin=${2:-0}
     if [ "$USE_STDIN" -eq 1 ] && [ "$_fb_no_stdin" -eq 0 ] && [ "$_STDIN_READ" -eq 0 ]; then
-        read_stdin_bounded || true
+        read_stdin_bounded || { _PAYLOAD_UNCERTAIN=1; [ -z "$_DIR_FAIL_REASON" ] && _DIR_FAIL_REASON="cannot read stdin"; }
     fi
-    if [ "$_STDIN_READ" -eq 1 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ]; then
-        inspect_payload_fast || true
+    if [ "$_STDIN_READ" -eq 1 ]; then
+        if [ "$_STDIN_OVER" -eq 1 ] || [ "$_STDIN_NUL" -eq 1 ]; then
+            _PAYLOAD_UNCERTAIN=1; [ -z "$_DIR_FAIL_REASON" ] && _DIR_FAIL_REASON="stdin oversized or NUL"
+        fi
+        [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ] && { inspect_payload_fast || true; }
     fi
-    infer_proto 0
-    _fb_proto=$RESOLVED_PROTO
+    infer_proto 0; _fb_proto=$RESOLVED_PROTO
     if [ "$HAS_SESSION_ROOT" -eq 1 ] || [ "$HAS_REQUIRE_SR" -eq 1 ] || [ "${XXN_LOOP_SESSION_ROOT+x}" = "x" ]; then
         emit_fail_closed "$_fb_proto" "$_fb_reason (explicit session root)"
     fi
-    if [ "$_PWD_CHECKED" -eq 0 ]; then
-        _PWD_CHECKED=1
-        check_dir_clean "." || _PWD_MANAGED=1
-    fi
-    if [ "$_PWD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ]; then
-        emit_fail_closed "$_fb_proto" "$_fb_reason (${_DIR_FAIL_REASON:-managed workspace})"
+    if [ "$_PWD_CHECKED" -eq 0 ]; then _PWD_CHECKED=1; check_dir_clean "." || _PWD_MANAGED=1; fi
+    if [ "$_PWD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_UNCERTAIN" -eq 1 ]; then
+        emit_fail_closed "$_fb_proto" "$_fb_reason (${_DIR_FAIL_REASON:-managed or uncertain workspace})"
     fi
     emit_allow "$_fb_proto"
 }
 
-if [ "$TIMEOUT_INVALID" -eq 1 ]; then
-    fallback_decide "invalid XXN_LOOP_GUARD_TIMEOUT_SECONDS" 0
-fi
+[ "$TIMEOUT_INVALID" -eq 1 ] && fallback_decide "invalid XXN_LOOP_GUARD_TIMEOUT_SECONDS" 0
 
 # 2. Fast-path: (1) pwd -> (2) bounded stdin -> (3) payload dirs, before locating `loop`.
 if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SESSION_ROOT" -eq 0 ] && [ "$HAS_REQUIRE_SR" -eq 0 ] && [ "${XXN_LOOP_SESSION_ROOT+x}" != "x" ]; then
     _PWD_CHECKED=1
     if ! check_dir_clean "."; then
         _PWD_MANAGED=1
-    elif read_stdin_bounded; then
+    elif ! read_stdin_bounded; then
+        _PAYLOAD_UNCERTAIN=1; [ -z "$_DIR_FAIL_REASON" ] && _DIR_FAIL_REASON="cannot read stdin"
+    else
         if [ "$_STDIN_TO" -eq 1 ]; then
-            if [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ]; then
-                inspect_payload_fast || true
-                [ "$_PAYLOAD_MANAGED" -eq 1 ] && fallback_decide "stdin timed out (${HOOK_TIMEOUT_SECONDS}s)" 1
+            [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ] && { inspect_payload_fast || true; }
+            if [ "$_STDIN_OVER" -eq 1 ] || [ "$_STDIN_NUL" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_UNCERTAIN" -eq 1 ]; then
+                fallback_decide "stdin timed out (${HOOK_TIMEOUT_SECONDS}s)" 1
             fi
-            infer_proto 0
-            emit_allow "$RESOLVED_PROTO"
+            infer_proto 0; emit_allow "$RESOLVED_PROTO"
         fi
         if [ "$_STDIN_OVER" -eq 0 ] && [ "$_STDIN_NUL" -eq 0 ] && inspect_payload_fast; then
-            infer_proto 1
-            emit_allow "$RESOLVED_PROTO"
+            infer_proto 1; emit_allow "$RESOLVED_PROTO"
         fi
     fi
 fi
@@ -573,32 +589,23 @@ if [ "$REQ_PROTO" = "decision-json" ]; then
     if [ "$_rc" -eq 0 ] && is_valid_decision_json_file "$_tmp_out"; then
         [ -n "$_CAT_BIN" ] && "$_CAT_BIN" "$_tmp_out"
         [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
-        _cleanup_run_tmp
-        exit 0
+        _cleanup_run_tmp; exit 0
     fi
-    _cleanup_run_tmp
-    fallback_decide "loop guard failed (rc=$_rc)" 1
+    _cleanup_run_tmp; fallback_decide "loop guard failed (rc=$_rc)" 1
 fi
 
 if [ "$REQ_PROTO" = "exit-code" ]; then
-    if [ "$_rc" -eq 0 ]; then
-        _cleanup_run_tmp
-        exit 0
-    fi
+    [ "$_rc" -eq 0 ] && { _cleanup_run_tmp; exit 0; }
     if [ "$_rc" -eq 2 ]; then
         [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
-        _cleanup_run_tmp
-        exit 2
+        _cleanup_run_tmp; exit 2
     fi
-    _cleanup_run_tmp
-    fallback_decide "loop guard exited unexpectedly (rc=$_rc)" 1
+    _cleanup_run_tmp; fallback_decide "loop guard exited unexpectedly (rc=$_rc)" 1
 fi
 
 if [ "$_rc" -eq 0 ] || [ "$_rc" -eq 2 ]; then
     [ -n "$_CAT_BIN" ] && [ -s "$_tmp_out" ] && "$_CAT_BIN" "$_tmp_out"
     [ -n "$_CAT_BIN" ] && [ -s "$_tmp_err" ] && "$_CAT_BIN" "$_tmp_err" >&2
-    _cleanup_run_tmp
-    exit "$_rc"
+    _cleanup_run_tmp; exit "$_rc"
 fi
-_cleanup_run_tmp
-fallback_decide "loop guard exited unexpectedly (rc=$_rc)" 1
+_cleanup_run_tmp; fallback_decide "loop guard exited unexpectedly (rc=$_rc)" 1
