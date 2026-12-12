@@ -291,20 +291,33 @@ def cmd_template(args: argparse.Namespace) -> int:
             else:
                 raise ValidationError(f"未知模板名称 {name!r}")
         else:
-            try:
-                tpl = load_template(name, repo_dir=repo_dir)
-                meta["source"] = tpl["source"]
-                meta["path"] = tpl["path"]
-                if name == "bell":
-                    errors.extend(validate_bell_message(tpl["content"].strip()))
-                elif name == "plan":
-                    errors.extend(validate_plan_input(tpl["content"]))
-                elif name == "confirm":
-                    errors.extend(validate_confirm_input(tpl["content"]))
-                elif name == "retro":
-                    errors.extend(validate_retro_input(tpl["content"], suffix=Path(tpl["path"]).suffix or ".json"))
-            except ValidationError as exc:
-                errors.append(str(exc))
+            raw_brief_arg = getattr(args, "brief", None)
+            raw_unit_arg = getattr(args, "unit", None)
+            if raw_brief_arg is not None and str(raw_brief_arg).strip():
+                if parse_brief_unit_and_attempt(str(raw_brief_arg)) is None:
+                    errors.append(
+                        f"--brief 参数格式非法：{raw_brief_arg!r}（应为 <主仓>#<号>:brief:<单元>#<次> 或 brief:<单元>#<次>）"
+                    )
+            if name in {"receipt", "ruling"} and (raw_brief_arg or raw_unit_arg):
+                errors.append(f"使用 --brief / --unit 校验 {name} 内容时必须同时提供 --file <路径>")
+            if not errors:
+                try:
+                    tpl = load_template(name, repo_dir=repo_dir)
+                    meta["source"] = tpl["source"]
+                    meta["path"] = tpl["path"]
+                    meta["mode"] = "template_check"
+                    if name == "bell":
+                        errors.extend(validate_bell_message(tpl["content"].strip()))
+                    elif name == "plan":
+                        errors.extend(validate_plan_input(tpl["content"]))
+                    elif name == "confirm":
+                        errors.extend(validate_confirm_input(tpl["content"]))
+                    elif name == "retro":
+                        errors.extend(validate_retro_input(tpl["content"], suffix=Path(tpl["path"]).suffix or ".json"))
+                    elif name in {"receipt", "ruling"}:
+                        meta["note"] = f"仅校验内置 {name} 模板文件存在性与零宿主绑定；校验实际文件内容请传入 --file <路径> 并配合 --brief 或 --unit"
+                except ValidationError as exc:
+                    errors.append(str(exc))
 
         ok = len(errors) == 0
         out = {"ok": ok, **meta, "errors": errors}

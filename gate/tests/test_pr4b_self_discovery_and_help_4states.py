@@ -21,9 +21,11 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop import loop_help  # noqa: E402
 from xxn_lite_loop import messages  # noqa: E402
 from xxn_lite_loop.engine import fold_issue, render_brief_body  # noqa: E402
 from xxn_lite_loop.engine.actions import _auto_confirm_action, _open_unit_action  # noqa: E402
+from xxn_lite_loop.host_sessions import FileHostSessionStore  # noqa: E402
 from xxn_lite_loop.retro_report import parse_retro_report_text, validate_retro_report  # noqa: E402
 from xxn_lite_loop.schema import parse_record_file_content, render_record_comment  # noqa: E402
 from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding  # noqa: E402
@@ -196,7 +198,7 @@ class TestPhase4BTemplatesAndValidation(unittest.TestCase):
                 self.assertEqual(rc_f, 0, f"{fname}: {out_f}")
                 self.assertEqual(json.loads(out_f)["unit"], "2")
 
-            # 6. Malformed --brief rejected cleanly
+            # 6. Malformed --brief rejected cleanly (both with and without --file)
             rc_bad_br, out_bad_br, _ = _run_cli(
                 ["template", "receipt", "--validate", "--brief", "not-a-brief", "--file", str(stage2_no_unit)],
                 cwd=root,
@@ -204,6 +206,29 @@ class TestPhase4BTemplatesAndValidation(unittest.TestCase):
             )
             self.assertEqual(rc_bad_br, 1)
             self.assertFalse(json.loads(out_bad_br)["ok"])
+
+            rc_bad_nof, out_bad_nof, _ = _run_cli(
+                ["template", "receipt", "--validate", "--brief", "invalid", "--json"],
+                cwd=root,
+                env_overrides=env,
+            )
+            self.assertEqual(rc_bad_nof, 1)
+            self.assertFalse(json.loads(out_bad_nof)["ok"])
+
+            rc_br_nof, out_br_nof, _ = _run_cli(
+                ["template", "receipt", "--validate", "--brief", "o/r#1:brief:2#1", "--json"],
+                cwd=root,
+                env_overrides=env,
+            )
+            self.assertEqual(rc_br_nof, 1)
+            self.assertFalse(json.loads(out_br_nof)["ok"])
+
+            # Bare `loop template receipt --validate` without --file/--brief/--unit preserves template_check contract
+            rc_bare, out_bare, _ = _run_cli(["template", "receipt", "--validate", "--json"], cwd=root, env_overrides=env)
+            self.assertEqual(rc_bare, 0, out_bare)
+            bare_res = json.loads(out_bare)
+            self.assertTrue(bare_res["ok"])
+            self.assertEqual(bare_res["mode"], "template_check")
 
     def test_record_help_and_json_file_compatibility_with_error_line_col(self) -> None:
         parser = loop_mod.build_parser()
@@ -612,14 +637,94 @@ class TestPhase4BLoopHelpFourSituations(unittest.TestCase):
             self.assertEqual(p["topic"], "running")
             self.assertEqual(p["observations"][0]["situation"], "host_snapshot_unknown")
             self.assertEqual(p["observations"][0]["last_observed_at"], "2026-12-01T10:03:00+08:00")
-            self.assertEqual(p["observations"][0]["next_review_minutes"], 25)
+            self.assertEqual(p["observations"][0]["observed_source"], "git_record")
+            self.assertEqual(p["observations"][0]["configured_patrol_interval_minutes"], 25)
             self.assertIn("状态未知", p["plain_summary"])
-            self.assertIn("25 分钟", p["plain_summary"])
-            self.assertIn("2026-12-01T10:03:00+08:00", p["plain_summary"])
+            self.assertIn("巡检配置周期为每 25 分钟", p["plain_summary"])
+            self.assertIn("核实巡检是否在运行", p["plain_summary"])
+            self.assertNotIn("预计约 25 分钟后", p["plain_summary"])
+            self.assertIn("最近台账记录：2026-12-01T10:03:00+08:00", p["plain_summary"])
             self.assertNotIn("正在正常推进", p["plain_summary"])
             self.assertNotIn("会话正在运行", p["plain_summary"])
             self.assertIn("loop patrol --dry-run", p["recommendations"][0]["readonly_cmd_hint"])
             self._assert_clean_plain_output(p, out_t)
+
+    def test_r2_regressions_awaiting_scheduler_no_brief_and_file_snapshot_updated_at(self) -> None:
+        from dataclasses import replace
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "loop-home"
+            home.mkdir()
+            work = root / "work"
+            work.mkdir()
+            store_path = root / "store.json"
+            cfg_path = root / "cfg.json"
+            cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
+            ff = FakeForge(store_path)
+            iss = ff.create_issue("o/r", "待首次派工需求", "正文", "alice", labels=["loop"])
+            ref = iss["ref"]
+            for rec in (
+                {
+                    "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                    "at": "2026-12-01T10:00:00+08:00", "owner": "alice", "source": "用户", "repos": ["o/r"],
+                    "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                },
+                {
+                    "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                    "at": "2026-12-01T10:01:00+08:00", "version": 1, "tier": "直行",
+                    "stages": [{"id": "1", "name": "需求承接", "task": "澄清", "done_when": ["完成"]}],
+                    "gates": {}, "confirm": {"承接": "关"},
+                },
+                {
+                    "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+                    "at": "2026-12-01T10:02:00+08:00", "state": "on",
+                },
+            ):
+                _seed_record(ff, ref, "alice", rec, write_log_home=home)
+
+            env_iso = {"XXN_LOOP_HOME": str(home), "HOME": str(root), "USERPROFILE": str(root)}
+            argv = ["--store", str(store_path), "--config", str(cfg_path), "help", "--issue", ref]
+
+            # 1. Before any brief exists (active_sessions == []), never claim a session is running!
+            rc1, out1, err1 = _run_cli([*argv, "--json"], cwd=work, env_overrides=env_iso)
+            rc1t, out1t, _ = _run_cli(argv, cwd=work, env_overrides=env_iso)
+            self.assertEqual(rc1, 0, err1)
+            p1 = json.loads(out1)
+            self.assertEqual(p1["observations"][0]["situation"], "awaiting_scheduler")
+            self.assertNotIn("有会话正在运行", p1["plain_summary"])
+            self.assertIn("待调度推进", p1["plain_summary"])
+            self.assertNotIn("可等待本阶段产出结果", p1["recommendations"][0]["action"])
+            self._assert_clean_plain_output(p1, out1t)
+
+            # 2. Real FileHostSessionStore with snapshot updated_at surfaces updated_at as last_observed_at!
+            _seed_record(ff, ref, "alice", {
+                "v": 1, "kind": "brief", "key": "brief:1#1", "by": "调度", "stage": "1", "attempt": 1,
+                "refs": [], "at": "2026-12-01T10:03:00+08:00", "title": "承接", "session": "阶段", "done_when": ["完成"],
+            }, write_log_home=home)
+            snap_path = root / "host-sessions.json"
+            snap_ts = datetime.now(timezone.utc).isoformat()
+            snap_path.write_text(
+                json.dumps({"v": 1, "trusted": True, "updated_at": snap_ts, "sessions": {f"{ref}:brief:1#1": {"state": "running"}}}),
+                encoding="utf-8",
+            )
+            hstore = FileHostSessionStore(snap_path)
+            orig_build = loop_help.build_cli_runtime
+
+            def _patched_runtime(*a: Any, **kw: Any) -> Any:
+                return replace(orig_build(*a, **kw), host_store=hstore)
+
+            with mock.patch.object(loop_help, "build_cli_runtime", side_effect=_patched_runtime):
+                rc2, out2, err2 = _run_cli([*argv, "--json"], cwd=work, env_overrides=env_iso)
+                rc2t, out2t, _ = _run_cli(argv, cwd=work, env_overrides=env_iso)
+            self.assertEqual(rc2, 0, err2)
+            p2 = json.loads(out2)
+            self.assertEqual(p2["observations"][0]["situation"], "session_running")
+            self.assertEqual(p2["observations"][0]["observed_source"], "host_snapshot")
+            self.assertEqual(p2["observations"][0]["last_observed_at"], snap_ts)
+            self.assertIn(f"最后观察：{snap_ts}", p2["plain_summary"])
+            self._assert_clean_plain_output(p2, out2t)
 
     def test_situation_3_session_exited_pending_patrol_is_blocked_not_running(self) -> None:
         for state_mode in ("exited", None):
