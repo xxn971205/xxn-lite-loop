@@ -19,9 +19,13 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.claim_marker import (  # noqa: E402
     MARKER_FILENAME,
+    WorktreeInspection,
+    format_worktree_refusal_message,
     inspect_linked_worktree,
+    main_checkout_hint,
     parse_claim_marker_file,
 )
 from xxn_lite_loop.commands_template import _forbid_follow_role_file_write  # noqa: E402
@@ -235,6 +239,44 @@ class TestClaimMarkerDetection(unittest.TestCase):
             self.assertEqual(
                 _parse_git_config_value(r'"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmph95\\sep-repo"'),
                 r"C:\Users\runneradmin\AppData\Local\Temp\tmph95\sep-repo",
+            )
+
+    def test_main_checkout_hint_known_and_fallback(self) -> None:
+        fallback = "无法从独立或裸 Git 数据目录确定主检出路径，请手动切回仓库主检出目录或搭档/调度角色目录"
+        self.assertEqual(main_checkout_hint(None), fallback)
+        self.assertEqual(main_checkout_hint(""), fallback)
+        self.assertEqual(
+            main_checkout_hint("/tmp/main-repo"),
+            "请切回主检出目录 /tmp/main-repo 或搭档/调度角色目录",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_repo = _init_main_repo(root / "main-repo")
+            wt_dir = _add_worktree(main_repo, root / "wt-1", "feat/wt-1")
+            _write_marker(wt_dir, _valid_marker_dict(unit_id="3.1", attempt=1, seq=1, role="阶段"))
+            insp = inspect_linked_worktree(wt_dir)
+            self.assertEqual(
+                format_worktree_refusal_message(insp, action_label="loop merge"),
+                (
+                    f"已认领的单元 worktree（角色=阶段，认领=claim:3.1#1:1，目录={insp.worktree_root}）"
+                    f"禁止执行 loop merge；请切回主检出目录 {insp.main_checkout} 或搭档/调度角色目录（I5）"
+                ),
+            )
+            insp_no_main = WorktreeInspection(
+                state="claimed_worktree",
+                worktree_root=insp.worktree_root,
+                git_dir=insp.git_dir,
+                common_dir=insp.common_dir,
+                main_checkout=None,
+                marker=insp.marker,
+                marker_path=insp.marker_path,
+            )
+            self.assertEqual(
+                format_worktree_refusal_message(insp_no_main, action_label="loop merge"),
+                (
+                    f"已认领的单元 worktree（角色=阶段，认领=claim:3.1#1:1，目录={insp.worktree_root}）"
+                    f"禁止执行 loop merge；{fallback}（I5）"
+                ),
             )
 
     def test_claimed_worktree_ancestor_walk_and_nearest_marker_wins(self) -> None:
@@ -557,6 +599,90 @@ class TestCLITighteningAndLegacyPrecedence(unittest.TestCase):
                 ):
                     _forbid_follow_role_file_write("design-split", ["body.md"])
 
+    def test_claimed_worktree_record_confirm_refusal_includes_main_checkout_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            legacy_stage = home / "work" / "team+api-12" / "3.1#1" / "team+api"
+            legacy_stage.mkdir(parents=True)
+            outside_dir = root / "outside"
+            outside_dir.mkdir()
+            store_path = root / "store.json"
+            store_path.write_text(json.dumps({"issues": {}}, ensure_ascii=False), encoding="utf-8")
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({"owner": "tester", "repos": ["team/api"]}), encoding="utf-8")
+
+            main_repo = _init_main_repo(root / "main-repo")
+            stage_wt = _add_worktree(main_repo, root / "wt-stage", "feat/stage")
+            _write_marker(stage_wt, _valid_marker_dict(unit_id="3.1", attempt=1, seq=1, role="阶段"))
+            follow_wt = _add_worktree(main_repo, root / "wt-follow", "feat/follow")
+            _write_marker(follow_wt, _valid_marker_dict(unit_id="跟进", attempt=1, seq=1, role="跟进"))
+
+            sep_repo = root / "sep-main"
+            sep_gitdir = root / "sep-gitdata"
+            sep_repo.mkdir()
+            _git(sep_repo, "init", "-b", "main", "--separate-git-dir", str(sep_gitdir))
+            (sep_repo / "README.md").write_text("# sep\n", encoding="utf-8")
+            _git(sep_repo, "add", "README.md")
+            _git(sep_repo, "commit", "-m", "init")
+            sep_wt = _add_worktree(sep_repo, root / "sep-wt", "feat/sep")
+            _write_marker(sep_wt, _valid_marker_dict(unit_id="3.1", attempt=1, seq=1, role="阶段"))
+
+            env = {**os.environ, "XXN_LOOP_HOME": str(home)}
+            env.pop("XXN_LOOP_SESSION_ROOT", None)
+            main_real = str(main_repo.resolve())
+
+            def _run_record(cwd: Path, extra_args: list[str] | None = None) -> tuple[int, str, str]:
+                argv = [
+                    "--store",
+                    str(store_path),
+                    "--config",
+                    str(cfg_path),
+                    "record",
+                    "confirm",
+                    "--issue",
+                    "team/api#12",
+                    *(extra_args or []),
+                ]
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    chdir(cwd),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = loop_mod.main(argv)
+                return rc, out_buf.getvalue(), err_buf.getvalue()
+
+            rc_stage, _out_s, err_stage = _run_record(stage_wt)
+            self.assertEqual(rc_stage, 1)
+            self.assertIn(f"（R5-S1/I5）；请切回主检出目录 {main_real} 或搭档/调度角色目录", err_stage)
+
+            rc_follow, _out_f, err_follow = _run_record(follow_wt)
+            self.assertEqual(rc_follow, 1)
+            self.assertIn(f"（R5-S1/I5）；请切回主检出目录 {main_real} 或搭档/调度角色目录", err_follow)
+
+            rc_sep, _out_sep, err_sep = _run_record(sep_wt)
+            self.assertEqual(rc_sep, 1)
+            self.assertIn(
+                "（R5-S1/I5）；无法从独立或裸 Git 数据目录确定主检出路径，请手动切回仓库主检出目录或搭档/调度角色目录",
+                err_sep,
+            )
+
+            rc_outside, _out_o, err_outside = _run_record(outside_dir, ["--claim", "team/api#12:claim:3.1#1:1"])
+            self.assertEqual(rc_outside, 1)
+            self.assertEqual(
+                err_outside.strip(),
+                "ERROR: 阶段会话禁止直接调用 loop record confirm，工作会话全周期只允许调用一次 loop receipt / loop ruling（R5-S1/I5）",
+            )
+
+            rc_legacy, _out_l, err_legacy = _run_record(legacy_stage)
+            self.assertEqual(rc_legacy, 1)
+            self.assertEqual(
+                err_legacy.strip(),
+                "ERROR: 阶段会话禁止直接调用 loop record confirm，工作会话全周期只允许调用一次 loop receipt / loop ruling（R5-S1/I5）",
+            )
+
 
 class TestPythonGuardClaimedWorktrees(unittest.TestCase):
     def _run_cmd_guard(
@@ -768,6 +894,86 @@ class TestPythonGuardClaimedWorktrees(unittest.TestCase):
             )
             self.assertEqual(rc_nc, 0, err_nc)
             self.assertEqual(json.loads(out_nc)["decision"], "allow")
+
+    def test_claimed_worktree_guard_refusal_includes_main_checkout_and_git_push_excludes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            home.mkdir()
+            main_repo = _init_main_repo(root / "main-repo")
+            stage_wt = _add_worktree(main_repo, root / "wt-stage", "feat/stage")
+            (stage_wt / "sub").mkdir()
+            _write_marker(stage_wt, _valid_marker_dict(unit_id="3.1", attempt=1, seq=1, role="阶段"))
+            ruling_wt = _add_worktree(main_repo, root / "wt-ruling", "feat/ruling")
+            _write_marker(ruling_wt, _valid_marker_dict(unit_id="裁决:3.1", attempt=1, seq=1, role="裁决"))
+            follow_wt = _add_worktree(main_repo, root / "wt-follow", "feat/follow")
+            _write_marker(follow_wt, _valid_marker_dict(unit_id="跟进", attempt=1, seq=1, role="跟进"))
+
+            sep_repo = root / "sep-main"
+            sep_gitdir = root / "sep-gitdata"
+            sep_repo.mkdir()
+            _git(sep_repo, "init", "-b", "main", "--separate-git-dir", str(sep_gitdir))
+            (sep_repo / "README.md").write_text("# sep\n", encoding="utf-8")
+            _git(sep_repo, "add", "README.md")
+            _git(sep_repo, "commit", "-m", "init")
+            sep_wt = _add_worktree(sep_repo, root / "sep-wt", "feat/sep")
+            _write_marker(sep_wt, _valid_marker_dict(unit_id="3.1", attempt=1, seq=1, role="阶段"))
+
+            env = {**os.environ, "XXN_LOOP_HOME": str(home)}
+            env.pop("XXN_LOOP_SESSION_ROOT", None)
+            main_real = str(main_repo.resolve())
+            expected_hint_suffix = f"；请切回主检出目录 {main_real} 或搭档/调度角色目录"
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                scope = resolve_guard_scope(cwd=str(stage_wt))
+                self.assertEqual(scope.state, "claimed_worktree")
+                self.assertEqual(scope.main_checkout, main_real)
+
+            wrapped_role_refusals = (
+                (stage_wt, "loop merge --issue team/api#12 --unit 3.1"),
+                (stage_wt, "loop close --issue team/api#12"),
+                (stage_wt, "cd sub && loop merge --issue team/api#12 --unit 3.1"),
+                (stage_wt, "rtk loop close --issue team/api#12"),
+                (stage_wt, "rtk bypass loop merge --issue team/api#12 --unit 3.1"),
+                (stage_wt, "uv run --locked loop merge --issue team/api#12 --unit 3.1"),
+                (stage_wt, "uv run --locked -- python3 -m xxn_lite_loop close --issue team/api#12"),
+                (stage_wt, "GIT_DIR=/tmp/fake.git loop close --issue team/api#12"),
+                (ruling_wt, "loop close --issue team/api#12"),
+                (follow_wt, "loop merge --issue team/api#12 --unit 3.1"),
+            )
+            for wt, cmd in wrapped_role_refusals:
+                with self.subTest(wt=wt.name, cmd=cmd):
+                    rc, stdout, stderr = self._run_cmd_guard(cwd=wt, env=env, command=cmd, protocol="cli")
+                    self.assertEqual(rc, 2, stdout)
+                    data = json.loads(stdout)
+                    self.assertFalse(data["allowed"])
+                    self.assertTrue(data["hint"].endswith(expected_hint_suffix), data["hint"])
+                    self.assertIn(expected_hint_suffix, stderr)
+
+            rc_sep, out_sep, err_sep = self._run_cmd_guard(
+                cwd=sep_wt, env=env, command="loop close --issue team/api#12", protocol="cli"
+            )
+            self.assertEqual(rc_sep, 2, out_sep)
+            self.assertIn(
+                "；无法从独立或裸 Git 数据目录确定主检出路径，请手动切回仓库主检出目录或搭档/调度角色目录",
+                json.loads(out_sep)["hint"],
+            )
+            self.assertIn("无法从独立或裸 Git 数据目录确定主检出路径", err_sep)
+
+            for push_cmd in (
+                "git push origin main",
+                "rtk git push origin main",
+                "cd sub && git push origin main",
+            ):
+                with self.subTest(push_cmd=push_cmd):
+                    rc_p, out_p, err_p = self._run_cmd_guard(cwd=stage_wt, env=env, command=push_cmd, protocol="cli")
+                    self.assertEqual(rc_p, 2, out_p)
+                    data_p = json.loads(out_p)
+                    self.assertFalse(data_p["allowed"])
+                    self.assertNotIn("主检出", data_p["hint"])
+                    self.assertNotIn("主检出", err_p)
+                    self.assertNotIn(main_real, data_p["hint"])
+                    self.assertNotIn(main_real, err_p)
 
 
 if __name__ == "__main__":

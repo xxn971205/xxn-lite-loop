@@ -369,6 +369,34 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             self.assertEqual(rc_b, 2)
             self.assertIn("ERROR:", err_b)
 
+    def test_legacy_stage_dir_guard_refusal_verbatim_unchanged(self) -> None:
+        expected_hint = "工作会话全周期只允许调用一次 loop receipt --brief <全限定key> --file <文件>"
+        for subcmd, cmd in (
+            ("merge", "loop merge --issue team/api#1 --unit 3.1"),
+            ("close", "loop close --issue team/api#1"),
+        ):
+            with self.subTest(cmd=cmd):
+                rc, out, err = self._invoke(["guard", "--shell", "posix", "--", cmd], cwd=self.stage_dir)
+                self.assertEqual(rc, 2)
+                data = json.loads(out)
+                self.assertFalse(data["allowed"])
+                self.assertEqual(data["reason"], f"阶段会话禁止执行 loop {subcmd}（R5-S1/I5）")
+                self.assertEqual(data["hint"], expected_hint)
+                self.assertEqual(err.strip(), f"GUARD BLOCKED: 阶段会话禁止执行 loop {subcmd}（R5-S1/I5）（{expected_hint}）")
+
+        safe_git_ctx = _static_resolver(
+            GitContext(is_git_repo=True, current_branch="loopwork/team+api-1-3.1-r1", remote="origin")
+        )
+        ok_push, _reason_push, hint_push = evaluate_guard_command(
+            "git push origin main",
+            role="阶段",
+            shell="posix",
+            git_context_resolver=safe_git_ctx,
+            management_hint="请切回主检出目录 /tmp/main 或搭档/调度角色目录",
+        )
+        self.assertFalse(ok_push)
+        self.assertNotIn("主检出", hint_push)
+
     def test_static_contracts_and_lazy_imports(self) -> None:
         guard_files = sorted((SRC_DIR / "xxn_lite_loop").glob("guard*.py"))
         self.assertEqual([p.name for p in guard_files], ["guard.py", "guard_git.py", "guard_hook.py"])
