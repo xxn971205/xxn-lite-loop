@@ -807,6 +807,91 @@ class TestWitnessPreservationHydrationTimingAndMultiRepoGate(unittest.TestCase):
                     )
                     self.assertEqual(bl_st, "pass", bl_mm)
 
+    def test_cmd_close_stage_a_rejection_writes_zero_mainline_observations(self) -> None:
+        """Stage A rejection (e.g. local path leak in --reason) must exit rc=1 with ZERO ml-obs files written."""
+        import contextlib
+        import io
+        from xxn_lite_loop import loop as loop_mod
+        from xxn_lite_loop.schema import pr_token
+        from xxn_lite_loop.write_log import JsonlWriteLogStore
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            partner_dir = root / "roles" / "搭档"
+            partner_dir.mkdir(parents=True, exist_ok=True)
+            store_path = root / "forge.json"
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps({"owner": OWNER, "repos": [REPO]}), encoding="utf-8")
+
+            forge = FakeForge(store_path, default_author=OWNER)
+            iss = forge.create_issue(REPO, "StageA-ZeroWrite", "body", OWNER, labels=["loop"])
+            ref = iss["ref"]
+            baseline = "loop/org+app-1-main"
+            anchor = "a" * 40
+            stage_sha = "b" * 40
+            r_obj = forge._ensure_repo(REPO)
+            r_obj["default_branch"] = "main"
+            r_obj["mainline_enforced"] = True
+            r_obj["branch_heads"] = {"main": anchor, baseline: stage_sha}
+            r_obj["default_branch_head"] = stage_sha
+            r_obj["default_branch_commits"] = [anchor, stage_sha]
+            r_obj["ancestry"] = {stage_sha: [anchor]}
+            r_obj["baselines"] = {
+                baseline: {
+                    "tip": stage_sha,
+                    "commits": [{"sha": stage_sha, "via_pr": True, "base_branch": baseline}],
+                    "require_anchor": True,
+                }
+            }
+            forge.data["repos"][REPO]["issues"]["1"]["baseline_anchors"] = {REPO: anchor}
+            forge.save()
+
+            wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+
+            def _add(rec: dict[str, Any], at: str) -> int:
+                full = {"v": 1, "at": at, **rec}
+                body = render_record_comment("StageA-ZeroWrite", full, rec["kind"])
+                c = forge.add_comment(ref, body, author=OWNER, created_at=at)
+                wl.append(ref, {"id": c["id"], "body": body, "author": OWNER}, full)
+                return int(c["id"])
+
+            pr_id = f"{REPO}#10"
+            src_head = "f" * 40
+            _add({"kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"}}, "2026-12-12T15:59:40Z")
+            _add({"kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "定型", "stages": [{"id": "3.1", "name": "A", "kind": "交付", "repo": REPO}, {"id": "5", "name": "上线", "kind": "上线准备"}], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"}, "review_limit": 3, "retro": False}, "2026-12-12T15:59:41Z")
+            _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "2026-12-12T15:59:41Z")
+            _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "3.1", "session": "阶段", "repo": REPO, "done_when": ["C1"]}, "2026-12-12T15:59:41Z")
+            forge.set_pr(ref, "3.1#1", pr_id=pr_id, repo=REPO, head=src_head, base_branch=baseline, state="open", landed_sha=stage_sha, baseline_tip_sha=stage_sha)
+            _add({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}], "delivery_pr": {"pr": pr_id, "head": src_head}}, "2026-12-12T15:59:42Z")
+            _add({"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "done"}, "2026-12-12T15:59:42Z")
+            _add({"kind": "confirm", "key": f"confirm:自动:合并进基线:3.1#1:{pr_token(pr_id)}:{src_head[:8]}", "by": "偏好", "stage": "3.1", "attempt": 1, "refs": ["receipt:3.1#1"], "decision": "同意", "pr": pr_id, "head": src_head}, "2026-12-12T15:59:42Z")
+            forge.mark_pr_merged(ref, "3.1#1", pr_id=pr_id, repo=REPO, head=src_head, base_branch=baseline, landed_sha=stage_sha, baseline_tip_sha=stage_sha, merged_at="2026-12-12T15:59:43Z")
+            _add({"kind": "brief", "key": "brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": [], "title": "5", "session": "阶段", "done_when": ["C1"]}, "2026-12-12T15:59:43Z")
+            _add({"kind": "receipt", "key": "receipt:5#1", "by": "阶段", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]}, "2026-12-12T15:59:44Z")
+            _add({"kind": "stopped", "key": "stopped:brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "brief": "brief:5#1", "reason": "done"}, "2026-12-12T15:59:44Z")
+            _add({"kind": "ask", "key": "ask:合并主分支:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": ["receipt:5#1"], "topic": "合并主分支", "options": []}, "2026-12-12T15:59:44Z")
+            _add({"kind": "confirm", "key": "confirm:ask:合并主分支:5#1", "by": "用户", "stage": "5", "attempt": 1, "refs": ["ask:合并主分支:5#1"], "decision": "同意"}, "2026-12-12T15:59:44Z")
+            pre_comments = len(forge.get_issue(ref)["comments"])
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(partner_dir)
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = loop_mod.main([
+                        "--store", str(store_path),
+                        "--config", str(config_path),
+                        "close", "--issue", ref, "--result", "完成",
+                        "--reason", "本地路径泄漏 /Users/alice/private/report.md",
+                    ])
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(rc, 1, (out_buf.getvalue(), err_buf.getvalue()))
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), pre_comments)
+            obs_files = list((root / "merge-witness").glob("ml-obs-*.json")) if (root / "merge-witness").is_dir() else []
+            self.assertEqual(obs_files, [], f"Stage A rc=1 must not write observation files: {obs_files}")
+
 
 if __name__ == "__main__":
     unittest.main()

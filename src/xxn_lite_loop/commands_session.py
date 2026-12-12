@@ -717,10 +717,6 @@ def cmd_close(
                 return 0
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
-        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
-        if result_val == "完成":
-            record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
-
         cur = current_stage_obj(folded)
         at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
         fields = {
@@ -730,6 +726,25 @@ def cmd_close(
             "reason": reason_val,
             "at_stage": at_stage,
         }
+        close_body = f"收尾（{result_val}）：{reason_val}"
+        dry_res = record_entry(
+            forge,
+            config,
+            issue_ref,
+            "close",
+            fields,
+            close_body,
+            cwd=cwd,
+            skip_sync=True,
+            dry_run=True,
+            write_log=wl_store,
+            pre_folded=(issue, folded),
+            management_command=close_mgmt_cmd,
+        )
+        wl_store.verify_writable()
+        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+        if result_val == "完成" and dry_res["key"] not in folded.by_key:
+            record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
         try:
             res = record_entry(
                 forge,
@@ -737,7 +752,7 @@ def cmd_close(
                 issue_ref,
                 "close",
                 fields,
-                f"收尾（{result_val}）：{reason_val}",
+                close_body,
                 cwd=cwd,
                 skip_sync=True,
                 write_log=wl_store,
