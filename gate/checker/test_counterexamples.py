@@ -29,7 +29,7 @@ COUNTS = Counter()
 class Fixture:
     def __init__(self, test, repo="o/repo", number=1, *, intake=True, auto_log=True, home=None):
         if home is None:
-            tmp = tempfile.TemporaryDirectory(prefix=".checker-test-", dir=HERE)
+            tmp = tempfile.TemporaryDirectory(prefix="loop-checker-")
             test.addCleanup(tmp.cleanup)
             home = Path(tmp.name) / "home"
         self.home = home
@@ -705,7 +705,8 @@ class Counterexamples(unittest.TestCase):
         self.violation("I5",lambda:f.write(rec,["loop","record","confirm","--issue",REF,"--by","用户"],f.directory(role="搭档")))
 
     def test_R2_A22_two_issues_short_brief(self):
-        f=self.fixture(); rec=f.add("receipt","receipt:1#1","1",1,status="完成",checks=[])
+        f=self.fixture(); f.brief("1")
+        rec=f.add("receipt","receipt:1#1","1",1,status="完成",checks=[])
         self.violation("I6",lambda:f.write(rec,["loop","receipt","--brief","brief:1#1"],f.directory("1")))
 
     def test_R3_A1_invented_platform_pr(self):
@@ -6413,9 +6414,7 @@ class Issue125ConfirmNullContract(unittest.TestCase):
 
 class V4CheckerContract(unittest.TestCase):
     def fixture(self, unit=None, **brief_fields):
-        tmp = tempfile.TemporaryDirectory(prefix="loop-checker-")
-        self.addCleanup(tmp.cleanup)
-        f = Fixture(self, home=Path(tmp.name) / "home")
+        f = Fixture(self)
         if unit:
             role = {"跟进": "跟进", "6": "复盘", "裁决:1#1": "裁决", "3.修-B1": "修复"}.get(unit, "阶段")
             f.add("brief", f"brief:{unit}#1", unit, 1, session=role, done_when=["one"],
@@ -6431,7 +6430,7 @@ class V4CheckerContract(unittest.TestCase):
         return f.add("claim", key, fields.pop("stage", unit), fields.pop("attempt", 1),
                      by=fields.pop("by", role), refs=refs, **fields)
 
-    def write(self, f, args, *, features=("claim",), cwd=None, rec=None, **overrides):
+    def write(self, f, args, *, cwd=None, rec=None, **overrides):
         result = {"rc": 0, "written_records": []}
         if rec is not None:
             result["written_records"].append({"issue": f.ref, "comment_id": f.i, "record": rec})
@@ -6439,7 +6438,7 @@ class V4CheckerContract(unittest.TestCase):
         entries = overrides.pop("write_log_entries", None)
         result.update(overrides)
         check_after_write(f.data, f.home, OWNER, ["loop", *args], f.home if cwd is None else cwd,
-                          result, "test", features=features, config=config, write_log_entries=entries)
+                          result, "test", config=config, write_log_entries=entries)
 
     def new_claim(self, f, rec, *, unit="3.1", join=None, **overrides):
         args = ["claim", "--brief", f"{f.ref}:brief:{unit}#1"]
@@ -6462,27 +6461,6 @@ class V4CheckerContract(unittest.TestCase):
 
     def snapshot(self, rec, *, indexed=True, marked=True):
         return {"claim_id": rec["key"], "indexed": indexed, "marked": marked}
-
-    def test_invalid_features_raise_before_reading_any_evidence(self):
-        for features in ("claim", b"claim", 42, {"unknown"}, [["claim"]], {1}):
-            with self.subTest(features=features):
-                with self.assertRaises(ValueError):
-                    check_after_next(None, None, None, None, None, features=features)
-                with self.assertRaises(ValueError):
-                    check_after_write(None, None, None, None, None, None, features=features)
-        self.write(Fixture(self), ["help", "--json"], features=None, stdout="{}")
-
-    def test_features_are_opt_in_and_independent(self):
-        f = self.fixture("3.1")
-        rec = self.claim(f)
-        args = ["sync", "--adopt-log", "--issue", f.ref]
-        for features in ((), ("no_workdir",), ("wakeup",)):
-            with self.subTest(features=features):
-                with self.assertRaisesRegex(CheckerViolation, "I5.*坏记录"):
-                    self.write(f, args, cwd=f.directory(role="搭档"), features=features)
-        self.write(f, args, cwd=f.directory(role="搭档"))
-        for features in ((), ("claim", "no_workdir")):
-            self.write(f, ["help", "--json"], features=features, stdout="{}")
 
     def test_claim_fields_and_brief_binding(self):
         bad_fields = (
@@ -6578,12 +6556,10 @@ class V4CheckerContract(unittest.TestCase):
         self.new_claim(f, rec, unit="跟进", pre_context=ctx, claim_after=self.snapshot(rec, marked=False))
         with self.assertRaisesRegex(CheckerViolation, "I5.*标记"):
             self.new_claim(f, rec, unit="跟进", pre_context=ctx, claim_after=self.snapshot(rec))
-        f.next(f.out(waiting=[f.wait("brief:跟进#1", on="会话", unit="跟进")]),
-               features={"claim", "no_workdir"})
-        self.unit_write(f, ("follow", "send"), rec["key"], unit="跟进", features={"claim", "no_workdir"})
+        f.next(f.out(waiting=[f.wait("brief:跟进#1", on="会话", unit="跟进")]))
+        self.unit_write(f, ("follow", "send"), rec["key"], unit="跟进")
         update = f.add("follow", "follow:summary", "跟进", 1, by="跟进", action="摘要")
-        self.unit_write(f, ("record", "follow"), rec["key"], unit="跟进", rec=update,
-                        features={"claim", "no_workdir"})
+        self.unit_write(f, ("record", "follow"), rec["key"], unit="跟进", rec=update)
 
     def test_delivery_root_uses_target_repo_and_rejects_main_checkout(self):
         f = self.fixture()
@@ -6767,41 +6743,35 @@ class V4CheckerContract(unittest.TestCase):
                 value = str(f.directory("1")) if workdir == "valid" else workdir
                 fields = {} if value == "absent" else {"workdir": value}
                 out = f.out([f.action("1", extra=fields)])
-                if value is None or value == "relative/path":
-                    with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
-                        f.next(out)
                 if value == "relative/path":
                     with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
-                        f.next(out, features={"no_workdir"})
+                        f.next(out)
                 else:
-                    f.next(out, features={"no_workdir"})
+                    f.next(out)
                 rec = f.add("brief", "brief:1#1", "1", 1, session="阶段", **fields)
                 out = f.out(waiting=[f.wait("brief:1#1", on="会话")])
                 kwargs = {"cwd": f.directory(role="调度"), "rec": rec}
                 args = ["brief", "--action", f"open:{f.ref}:1#1"]
-                for features in ((), {"no_workdir"}):
-                    if value == "relative/path" or value is None and not features:
-                        with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
-                            f.next(out, features=features)
-                        with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
-                            self.write(f, args, features=features, **kwargs)
-                    else:
-                        f.next(out, features=features)
-                        self.write(f, args, features=features, **kwargs)
+                if value == "relative/path":
+                    with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                        f.next(out)
+                    with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
+                        self.write(f, args, **kwargs)
+                else:
+                    f.next(out)
+                    self.write(f, args, **kwargs)
 
-    def test_follow_send_without_workdir_requires_feature_and_valid_scope(self):
+    def test_follow_send_accepts_missing_or_null_workdir_and_rejects_invalid_path(self):
         for value in (None, "absent", "relative/path"):
             with self.subTest(workdir=value):
                 fields = {} if value == "absent" else {"workdir": value}
                 f = self.fixture("跟进", **fields)
                 cwd = f.directory("跟进")
-                with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
-                    self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd, features=())
                 if value == "relative/path":
                     with self.assertRaisesRegex(CheckerViolation, "I5.*workdir"):
-                        self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd, features={"no_workdir"})
+                        self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd)
                 else:
-                    self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd, features={"no_workdir"})
+                    self.unit_write(f, ("follow", "send"), unit="跟进", cwd=cwd)
 
     def wakeup(self):
         return {
@@ -6814,7 +6784,7 @@ class V4CheckerContract(unittest.TestCase):
     def test_wakeup_exact_fields_roles_and_types_even_on_replay(self):
         f = self.fixture()
         replay = ["record", "run", "--json"]
-        self.write(f, replay, cwd=f.directory(role="搭档"), features={"wakeup"},
+        self.write(f, replay, cwd=f.directory(role="搭档"),
                    stdout=json.dumps({"status": "已存在", "wakeup": self.wakeup()}))
         for field in self.wakeup()["scheduler"]:
             for kind in ("missing", "bad"):
@@ -6825,40 +6795,40 @@ class V4CheckerContract(unittest.TestCase):
                     else:
                         wakeup["scheduler"][field] = 1
                     with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-                        self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+                        self.write(f, ["help", "--json"], wakeup=wakeup)
         for wakeup in ({}, {"unknown": {}, **self.wakeup()},
                        {**self.wakeup(), "patrol": {**self.wakeup()["patrol"], "extra": None}}):
             with self.subTest(wakeup=wakeup), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+                self.write(f, ["help", "--json"], wakeup=wakeup)
         for field in ("reason", "title", "run_dir", "first_message"):
             wakeup = self.wakeup()
             wakeup["scheduler"][field] = " "
             with self.subTest(field=field), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+                self.write(f, ["help", "--json"], wakeup=wakeup)
         with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-            self.write(f, replay, cwd=f.directory(role="搭档"), features={"wakeup"}, stdout='{"status":"已存在"}')
+            self.write(f, replay, cwd=f.directory(role="搭档"), stdout='{"status":"已存在"}')
 
     def test_wakeup_models_match_configuration_with_no_stage_fallback(self):
         f = self.fixture()
         for role in ("scheduler", "patrol"):
-            self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=self.wakeup(),
+            self.write(f, ["help", "--json"], wakeup=self.wakeup(),
                        config={"models": {"stage": "stage-model", role: ""}})
             for model in ("stage-model", f"default-{role}-model", " "):
                 wakeup = self.wakeup()
                 wakeup[role]["model"] = model
                 with self.subTest(role=role, model=model), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-                    self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup,
+                    self.write(f, ["help", "--json"], wakeup=wakeup,
                                config={"models": {"stage": "stage-model"}})
             wakeup = self.wakeup()
             wakeup[role]["model"] = "chosen-model"
-            self.write(f, ["help", "--json"], features={"wakeup"}, result={"wakeup": wakeup},
+            self.write(f, ["help", "--json"], result={"wakeup": wakeup},
                        config={"models": {role: "chosen-model"}})
             with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup,
+                self.write(f, ["help", "--json"], wakeup=wakeup,
                            config={"models": {role: "other-model"}})
             wakeup[role]["model"] = f"default-{role}-model"
             with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-                self.write(f, ["help", "--json"], features={"wakeup"}, wakeup=wakeup)
+                self.write(f, ["help", "--json"], wakeup=wakeup)
 
     def test_wakeup_audits_partner_json_commands_and_keeps_next_and_patrol_shape(self):
         f = self.fixture()
@@ -6866,11 +6836,11 @@ class V4CheckerContract(unittest.TestCase):
         for args in (["new"], ["design"], ["reask"], ["ask-downgrade"], ["record", "run", "--json"],
                      ["void"], ["close"], ["sync", "--adopt-log", "--issue", f.ref], ["help", "--json"]):
             with self.subTest(args=args), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
-                self.write(f, args, features={"wakeup"}, cwd=partner, stdout="{}")
-        f.next(f.out([f.action("1")]), features={"wakeup"})
-        self.write(f, ["patrol"], cwd=f.directory(role="巡检"), features={"wakeup"}, stdout="{}")
-        self.write(f, ["next"], features={"wakeup"}, stdout="{}")
-        self.write(f, ["record", "run"], cwd=partner, features={"wakeup"}, stdout="run\tOK")
+                self.write(f, args, cwd=partner, stdout="{}")
+        f.next(f.out([f.action("1")]))
+        self.write(f, ["patrol"], cwd=f.directory(role="巡检"), stdout="{}")
+        self.write(f, ["next"], stdout="{}")
+        self.write(f, ["record", "run"], cwd=partner, stdout="run\tOK")
 
 
 if __name__ == "__main__":

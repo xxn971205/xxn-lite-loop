@@ -538,7 +538,6 @@ class TestBriefLegacyWorkdirWritePaths(unittest.TestCase):
                 },
                 step,
                 config=self.config,
-                features=("claim", "no_workdir", "wakeup"),
             )
         return rc, stdout, stderr
 

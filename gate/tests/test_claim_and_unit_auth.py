@@ -217,7 +217,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         self.assertNotIn("gen", marker1)
         self.assertEqual(marker1["seq"], 1)
 
-        # Audit via independent checker with features=("claim", "no_workdir", "wakeup")
         post_comments = _snapshot_comments(self.forge)
         post_log = _snapshot_write_log(self.home)
         self.forge.reload()
@@ -243,7 +242,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             },
             "claim-1",
             config=self.config,
-            features=("claim", "no_workdir", "wakeup"),
         )
 
         # Claim #2 in wt2 supersedes claim #1
@@ -412,7 +410,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             },
             "resume-claim-2",
             config=self.config,
-            features=("claim", "no_workdir", "wakeup"),
         )
 
     def test_d1_5_remote_ls_remote_baseline_rejects_stale_local_ref(self) -> None:
@@ -625,7 +622,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             {"rc": rc_ad, "stdout": out_ad, "stderr": err_ad, "written_records": [], "log_delta": post_log[len(pre_log) :]},
             "adopt-claim",
             config=self.config,
-            features=("claim", "no_workdir", "wakeup"),
         )
 
         # Inject a duplicate claim key directly on platform -> fresh cold machine MUST reject adopt-log!
@@ -1069,7 +1065,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         self.assertIsNotNone(ua.active_root_claim)
         self.assertEqual(ua.active_root_claim["repo"], self.repo_a)
 
-        # Independent checker with `features=("claim", "no_workdir", "wakeup")` MUST also accept this exact state
         check_after_write(
             self.forge,
             str(self.home),
@@ -1089,7 +1084,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             },
             "claim-after-plan-v2",
             config=self.config,
-            features=("claim", "no_workdir", "wakeup"),
         )
 
         # Subsequent `loop receipt` from wt1 MUST also succeed (not blocked by a corrupted claim)
@@ -1217,7 +1211,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             },
             "claim-with-pending-plan-v2",
             config=self.config,
-            features=("claim", "no_workdir", "wakeup"),
         )
 
         # Receipt from wt1 MUST succeed

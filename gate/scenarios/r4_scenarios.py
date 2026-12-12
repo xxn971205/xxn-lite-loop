@@ -1708,7 +1708,6 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                 {"rc": 0, "stdout": "", "stderr": "", "written_records": [{"issue": iss_win, "comment_id": cid_in, "author": OWNER, "record": r_in["record"]}], "body_changed": False},
                 "win-sim:intake",
                 config=cfg,
-                features=("claim", "no_workdir", "wakeup"),
             )
 
         win_fix_brief_wd3 = win_home + r"\work\xiet0104+demo-3\3.修-B1#1\xiet0104+demo\\"
@@ -1741,7 +1740,6 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                 {"rc": 0, "stdout": "", "stderr": "", "written_records": [{"issue": iss_win, "comment_id": cid_br, "author": OWNER, "record": r_br["record"]}], "body_changed": False},
                 "win-sim:brief",
                 config=cfg,
-                features=("claim", "no_workdir", "wakeup"),
             )
 
         cwd_fix_lower3 = win_home.lower() + r"\work\xiet0104+demo-3\3.修-b1#1\xiet0104+demo\sub"
@@ -1767,7 +1765,6 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                 {"rc": 0, "stdout": "", "stderr": "", "written_records": [{"issue": iss_win, "comment_id": cid_rec, "author": OWNER, "record": r_rec["record"]}], "body_changed": False},
                 "win-sim:receipt-case-norm",
                 config=cfg,
-                features=("claim", "no_workdir", "wakeup"),
             )
 
         # 跨盘符 / 目录穿越 / 根目录外写操作一律抛出 ValidationError
@@ -1792,7 +1789,6 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
                     {"rc": 1, "stdout": "", "stderr": "rejected", "written_records": [], "body_changed": False},
                     f"win-sim:reject:{bad_cwd}",
                     config=cfg,
-                    features=("claim", "no_workdir", "wakeup"),
                 )
     finally:
         if prev_home is None:
