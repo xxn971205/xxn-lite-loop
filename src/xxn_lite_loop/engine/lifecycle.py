@@ -14,6 +14,7 @@ from .policies import (
     _stage4_has_problems_ready,
     design_reconfirm_needed,
     is_attempt_invalidated_by_design,
+    is_mainline_confirm_valid,
     is_unit_done,
     latest_valid_mainline_ask,
     latest_valid_mainline_confirm,
@@ -117,8 +118,10 @@ def check_d1_completion_conditions(
             errors.append(f"宿主上仍有运行中的主线会话：{host_mainline}")
     if requires_mainline_landing(folded):
         plan_stage_ids = {str(st.get("id")) for st in ((folded.plan or {}).get("stages") or []) if isinstance(st, dict)}
-        if "5" not in plan_stage_ids and latest_valid_mainline_confirm(folded) is None:
-            errors.append("缺少最新一轮合并主分支确认")
+        if "5" not in plan_stage_ids:
+            accepted_ml = latest_valid_mainline_confirm(folded)
+            if accepted_ml is None or not is_mainline_confirm_valid(folded, accepted_ml[1]):
+                errors.append("缺少最新一轮有效合并主分支确认")
         landed, landed_why = check_mainline_landing_status(folded)
         if not landed:
             errors.append(f"主干分支尚未核实真实落盘：{landed_why}")

@@ -107,7 +107,7 @@ class TestPhase4BTemplatesAndValidation(unittest.TestCase):
                 self.assertTrue(json.loads(out)["ok"], out)
 
             plan_tpl = messages.load_template("plan", loop_home=home)
-            self.assertNotIn("mainline_merge", plan_tpl["content"], "Phase 4B plan.md must not leak Phase 5 mainline_merge")
+            self.assertIn("mainline_merge", plan_tpl["content"], "Phase 5 plan.md must include mainline_merge")
             self.assertIn("示例 1", plan_tpl["content"])
             self.assertIn("示例 2", plan_tpl["content"])
 

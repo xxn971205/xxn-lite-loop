@@ -23,6 +23,7 @@ from .design_validate import build_design_cli_summary
 from .engine import (
     ENTRY_ASK_RE,
     check_d1_completion_conditions,
+    is_mainline_confirm_valid,
     latest_valid_mainline_ask,
     latest_valid_mainline_confirm,
     mainline_targets_drifted,
@@ -309,9 +310,21 @@ def cmd_record(
 
         if caller_role == "搭档" and args.kind == "plan":
             from .config_layers import maybe_apply_plan_preferences
+            pre_plan_folded = fold_issue_for_command(
+                pre_issue_gate, config["owner"], write_log=wl_store, forge=forge
+            )
+            inherited_tier = (
+                pre_plan_folded.effective_plan_tier
+                if pre_plan_folded.plan is not None
+                else None
+            )
             meta, _ = maybe_apply_plan_preferences(
-                meta, config=config, issue_ref=issue_ref, repo_dir=getattr(args, "repo_dir", None),
+                meta,
+                config=config,
+                issue_ref=issue_ref,
+                repo_dir=getattr(args, "repo_dir", None),
                 no_apply_preferences=bool(getattr(args, "no_apply_preferences", False)),
+                inherited_tier=inherited_tier,
             )
 
         if args.kind == "close" and meta.get("result") == "完成":
@@ -600,7 +613,7 @@ def cmd_reask(
             still_valid_approval = (
                 accepted is not None
                 and accepted[0].get("key") == old_ask["key"]
-                and not mainline_targets_drifted(owner_folded, accepted[0])
+                and is_mainline_confirm_valid(owner_folded, accepted[1])
             )
             if still_valid_approval:
                 raise ValidationError(f"主干合并确认 {old_ask['key']} 当前仍然有效，无需 reask")

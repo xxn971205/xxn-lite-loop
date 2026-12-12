@@ -313,10 +313,30 @@ def render_brief_body(
         return title, body, done_when
 
     dw_lines = "\n".join(f"  - C{i + 1}: {c}" for i, c in enumerate(done_when))
-    if unit_id == "4":
+    plan_stage_ids = (
+        {
+            str(st.get("id", ""))
+            for st in (folded.plan.get("stages") or [])
+            if isinstance(st, dict)
+        }
+        if isinstance(folded.plan, dict)
+        else set()
+    )
+    attach_te_for_delivery = (
+        isinstance(folded.plan, dict)
+        and "4" not in plan_stage_ids
+        and (unit_id == "3" or is_merge_unit(unit_id))
+    )
+    if unit_id == "4" or attach_te_for_delivery:
         te_block = extract_test_expectations(folded.issue.get("body") or "")
         if te_block:
-            dw_lines += f"\n  测试期望（TE）：\n{te_block}"
+            if unit_id == "4":
+                dw_lines += f"\n  测试期望（TE）：\n{te_block}"
+            else:
+                dw_lines += (
+                    "\n  测试期望（TE，当前路线不含阶段 4，done_when 须逐条对应以下 TE 实测并附真实证据）：\n"
+                    f"{te_block}"
+                )
     if is_fix_batch_unit(unit_id) and batch_problems:
         prob_lines: list[str] = []
         for pid in batch_problems:

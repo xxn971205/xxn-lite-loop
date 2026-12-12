@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from .config_schema import (
     DEFAULT_CONFIRM,
     DEFAULT_GATES,
     MODEL_ROLE_KEYS,
+    TIER_PLAN_PRESETS,
     UNCLOSABLE_BASELINES,
     ConcurrencyPreferences,
     EffectivePreferences,
@@ -26,6 +27,7 @@ from .config_schema import (
     _merge_repo_targets,
     _norm_path,
     _unique_config_repos,
+    copy_tier_plan_presets,
     discover_mapped_repo_dirs,
     load_preferences_file,
     reject_legacy_json_preferences,
@@ -106,6 +108,8 @@ class LayeredConfigResult:
     loop_home: str | None = None
     repo_dir: str | None = None
     explicit_patrol_ci_pending_grace_seconds: int | None = None
+    personal_patch: dict[str, Any] = field(default_factory=dict)
+    repo_patch: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +127,7 @@ class LayeredConfigResult:
             "hints_notice": self.hints_notice,
             "rule_isolation": self.rule_isolation,
             "unclosable_baselines": [dict(b) for b in UNCLOSABLE_BASELINES],
+            "tier_presets": copy_tier_plan_presets(),
         }
 
 
@@ -314,6 +319,7 @@ def resolve_layered_config(
     }
 
     # Tier 2: Personal `<loop_home>/preferences.yaml`
+    personal_patch: dict[str, Any] = {}
     personal_declared: dict[str, Any] = {}
     has_personal = False
     if home_path is not None:
@@ -321,16 +327,17 @@ def resolve_layered_config(
         has_personal = personal_path.is_file()
         sources["personal_yaml"] = {"path": str(personal_path), "exists": has_personal, "applied": has_personal}
         if has_personal:
-            patch_personal = load_preferences_file(personal_path, scope="personal")
-            personal_declared = _flatten_patch(patch_personal)
-            _apply_patch(state, patch_personal)
-            if "patrol" in patch_personal:
-                if "grace_seconds" in patch_personal["patrol"]:
+            personal_patch = load_preferences_file(personal_path, scope="personal")
+            personal_declared = _flatten_patch(personal_patch)
+            _apply_patch(state, personal_patch)
+            if "patrol" in personal_patch:
+                if "grace_seconds" in personal_patch["patrol"]:
                     has_explicit_grace = True
-                if "ci_pending_grace_seconds" in patch_personal["patrol"]:
+                if "ci_pending_grace_seconds" in personal_patch["patrol"]:
                     has_explicit_ci_grace = True
 
     # Tier 3: Repo `<repo_dir>/.xxn-loop/preferences.yaml` (repo beats personal)
+    repo_patch: dict[str, Any] = {}
     repo_declared: dict[str, Any] = {}
     has_repo = False
     if resolved_repo_dir is not None:
@@ -338,13 +345,13 @@ def resolve_layered_config(
         has_repo = repo_path.is_file()
         sources["repo_yaml"] = {"path": str(repo_path), "exists": has_repo, "applied": has_repo}
         if has_repo:
-            patch_repo = load_preferences_file(repo_path, scope="repo")
-            repo_declared = _flatten_patch(patch_repo)
-            _apply_patch(state, patch_repo)
-            if "patrol" in patch_repo:
-                if "grace_seconds" in patch_repo["patrol"]:
+            repo_patch = load_preferences_file(repo_path, scope="repo")
+            repo_declared = _flatten_patch(repo_patch)
+            _apply_patch(state, repo_patch)
+            if "patrol" in repo_patch:
+                if "grace_seconds" in repo_patch["patrol"]:
                     has_explicit_grace = True
-                if "ci_pending_grace_seconds" in patch_repo["patrol"]:
+                if "ci_pending_grace_seconds" in repo_patch["patrol"]:
                     has_explicit_ci_grace = True
 
     effective = EffectivePreferences(
@@ -405,6 +412,8 @@ def resolve_layered_config(
         rule_isolation=GENERIC_RULE_ISOLATION_GUIDANCE,
         loop_home=resolved_home,
         repo_dir=str(resolved_repo_dir) if resolved_repo_dir is not None else None,
+        personal_patch=personal_patch,
+        repo_patch=repo_patch,
     )
 
 
@@ -533,45 +542,90 @@ def resolve_patrol_grace_seconds_map(
     return out
 
 
+def _overlay_plan_patch(base: dict[str, Any], patch: Mapping[str, Any] | None) -> None:
+    if not isinstance(patch, Mapping):
+        return
+    for dict_key in ("gates", "confirm"):
+        sub = patch.get(dict_key)
+        if isinstance(sub, Mapping):
+            base[dict_key] = {**base.get(dict_key, {}), **sub}
+    for scalar_key in ("retro", "prod_verify", "review_limit", "mainline_merge"):
+        if scalar_key in patch:
+            base[scalar_key] = patch[scalar_key]
+
+
 def apply_plan_defaults(
     meta: Mapping[str, Any],
     *,
     effective: EffectivePreferences | None = None,
+    tier: str | None = None,
+    personal_patch: Mapping[str, Any] | None = None,
+    repo_patch: Mapping[str, Any] | None = None,
     repo_dir: str | Path | None = None,
     loop_home: str | Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Fill undeclared `plan` fields (`gates`, `confirm`, `retro`, `prod_verify`, `review_limit`) from preferences.
+    """Fill undeclared `plan` fields from tier presets and/or layered preferences.
 
+    When `tier` is a valid preset tier (`直行`/`定型`/`实证`), layers strictly per D4.1:
+    `TIER_PLAN_PRESETS[tier]` < explicit personal YAML keys < explicit repo YAML keys < explicit `meta` keys.
     Never overwrites keys explicitly declared in `meta` (including explicit `None`).
     """
-    eff = (
-        effective
-        if effective is not None
-        else resolve_layered_config(loop_home=loop_home, repo_dir=repo_dir, include_hints=False, env=env).effective
-    )
     out = dict(meta)
+    if isinstance(tier, str) and tier in TIER_PLAN_PRESETS:
+        preset = TIER_PLAN_PRESETS[tier]
+        base: dict[str, Any] = {
+            "gates": dict(preset["gates"]),
+            "confirm": dict(preset["confirm"]),
+            "retro": bool(preset["retro"]),
+            "prod_verify": bool(preset["prod_verify"]),
+            "review_limit": None,
+        }
+        if "mainline_merge" in preset:
+            base["mainline_merge"] = bool(preset["mainline_merge"])
+        if personal_patch is None and repo_patch is None and effective is None and (loop_home is not None or repo_dir is not None):
+            layered_tmp = resolve_layered_config(loop_home=loop_home, repo_dir=repo_dir, include_hints=False, env=env)
+            _overlay_plan_patch(base, layered_tmp.personal_patch)
+            _overlay_plan_patch(base, layered_tmp.repo_patch)
+        else:
+            _overlay_plan_patch(base, personal_patch)
+            _overlay_plan_patch(base, repo_patch)
+    else:
+        eff = (
+            effective
+            if effective is not None
+            else resolve_layered_config(loop_home=loop_home, repo_dir=repo_dir, include_hints=False, env=env).effective
+        )
+        base = {
+            "gates": dict(eff.gates),
+            "confirm": dict(eff.confirm),
+            "retro": eff.retro,
+            "prod_verify": eff.prod_verify,
+            "review_limit": eff.review_limit,
+        }
 
     if "gates" not in out:
-        out["gates"] = dict(eff.gates)
+        out["gates"] = dict(base["gates"])
     elif isinstance(out["gates"], dict):
-        merged_gates = dict(eff.gates)
+        merged_gates = dict(base["gates"])
         merged_gates.update(out["gates"])
         out["gates"] = merged_gates
 
     if "confirm" not in out:
-        out["confirm"] = dict(eff.confirm)
+        out["confirm"] = dict(base["confirm"])
     elif isinstance(out["confirm"], dict):
-        merged_confirm = dict(eff.confirm)
+        merged_confirm = dict(base["confirm"])
         merged_confirm.update(out["confirm"])
         out["confirm"] = merged_confirm
 
     if "retro" not in out:
-        out["retro"] = eff.retro
+        out["retro"] = base["retro"]
     if "prod_verify" not in out:
-        out["prod_verify"] = eff.prod_verify
-    if "review_limit" not in out and eff.review_limit is not None:
-        out["review_limit"] = eff.review_limit
+        out["prod_verify"] = base["prod_verify"]
+    if "review_limit" not in out and base.get("review_limit") is not None:
+        out["review_limit"] = base["review_limit"]
+    if "mainline_merge" not in out and "mainline_merge" in base:
+        out["mainline_merge"] = base["mainline_merge"]
     return out
 
 
@@ -582,17 +636,27 @@ def maybe_apply_plan_preferences(
     issue_ref: str | None = None,
     repo_dir: str | Path | None = None,
     no_apply_preferences: bool = False,
+    inherited_tier: str | None = None,
     loop_home: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     stderr: Any = None,
 ) -> tuple[dict[str, Any], LayeredConfigResult | None]:
-    """Auto-transcribe preferences into `plan` metadata when personal or repo `preferences.yaml` exists.
+    """Auto-transcribe tier presets and/or layered YAML preferences into `plan` metadata.
 
-    Returns `(meta, None)` unchanged when neither `preferences.yaml` exists or `--no-apply-preferences` is set,
-    preserving 100% backward compatibility under zero personal/repo config.
+    Layering order when an effective/inherited `tier` is present (D4.1 / P1-04):
+    `TIER_PLAN_PRESETS[tier]` < explicit personal YAML keys < explicit repo YAML keys < explicit `plan` keys.
+    Returns `(meta, None)` unchanged when `--no-apply-preferences` is set, OR when first plan has no `tier`
+    and neither personal nor repo `preferences.yaml` exists.
     """
     if no_apply_preferences:
         return meta, None
+
+    raw_tier = meta.get("tier")
+    effective_tier: str | None = None
+    if isinstance(raw_tier, str) and raw_tier in TIER_PLAN_PRESETS:
+        effective_tier = raw_tier
+    elif raw_tier is None and isinstance(inherited_tier, str) and inherited_tier in TIER_PLAN_PRESETS:
+        effective_tier = inherited_tier
 
     resolved_home = str(loop_home) if loop_home is not None else active_loop_home(env=env)
     resolved_repo = resolve_repo_dir_for_issue(
@@ -609,10 +673,19 @@ def maybe_apply_plan_preferences(
         include_hints=False,
         env=env,
     )
-    if not (layered.has_personal_preferences or layered.has_repo_preferences):
+    has_yaml = bool(layered.has_personal_preferences or layered.has_repo_preferences)
+    if effective_tier is None and not has_yaml:
         return meta, None
 
-    updated = apply_plan_defaults(meta, effective=layered.effective)
+    if effective_tier is not None:
+        updated = apply_plan_defaults(
+            meta,
+            tier=effective_tier,
+            personal_patch=layered.personal_patch,
+            repo_patch=layered.repo_patch,
+        )
+    else:
+        updated = apply_plan_defaults(meta, effective=layered.effective)
     if layered.conflicts:
         err_stream = sys.stderr if stderr is None else stderr
         print(
@@ -669,12 +742,17 @@ def format_config_show_text(payload: Mapping[str, Any]) -> str:
         "五条不可关闭底线：",
         *(f"  - {b['name']}：{b['rule']}" for b in payload.get("unclosable_baselines") or UNCLOSABLE_BASELINES),
     ]
+    tier_presets = payload.get("tier_presets")
+    if isinstance(tier_presets, Mapping) and tier_presets:
+        lines.append("按档位内置路线预设（只读，叠加顺序：档位预设 < 个人显式键 < 工程显式键 < 路线显式键）：")
+        for t_name, t_cfg in tier_presets.items():
+            lines.append(f"  - {t_name}：{json.dumps(t_cfg, ensure_ascii=False)}")
     return "\n".join(lines)
 
 
 def format_config_plan_defaults_text(payload: Mapping[str, Any]) -> str:
     pd = payload["plan_defaults"]
-    auto_cn = "已开启（检测到个人或工程 preferences.yaml）" if payload.get("auto_apply_active") else "未触发（零 preferences.yaml，保持裸 plan 行为）"
+    auto_cn = "已开启（检测到个人或工程 preferences.yaml）" if payload.get("auto_apply_active") else "未触发（零 preferences.yaml，含有效 tier 时按档位预设填充）"
     lines: list[str] = [
         f"Loop 路线默认抄录预览（自动抄录：{auto_cn}）",
         f"入口卡点（gates）：{json.dumps(pd['gates'], ensure_ascii=False)}",
@@ -683,6 +761,11 @@ def format_config_plan_defaults_text(payload: Mapping[str, Any]) -> str:
         *_format_conflicts_lines(list(payload.get("conflicts") or [])),
         f"全局规则隔离：{payload.get('rule_isolation', GENERIC_RULE_ISOLATION_GUIDANCE)}",
     ]
+    tier_presets = payload.get("tier_presets")
+    if isinstance(tier_presets, Mapping) and tier_presets:
+        lines.append("按档位内置路线预设（只读）：")
+        for t_name, t_cfg in tier_presets.items():
+            lines.append(f"  - {t_name}：{json.dumps(t_cfg, ensure_ascii=False)}")
     return "\n".join(lines)
 
 
@@ -862,6 +945,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             "hints_notice": layered.hints_notice,
             "rule_isolation": layered.rule_isolation,
             "unclosable_baselines": [dict(b) for b in UNCLOSABLE_BASELINES],
+            "tier_presets": copy_tier_plan_presets(),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else format_config_plan_defaults_text(payload))
         return 0

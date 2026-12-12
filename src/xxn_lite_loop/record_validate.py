@@ -369,6 +369,8 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
             if bfield in record and record[bfield] is not None:
                 if not isinstance(record[bfield], bool):
                     raise ValidationError(f"plan.{bfield} 必须为布尔值")
+        if "mainline_merge" in record and type(record["mainline_merge"]) is not bool:
+            raise ValidationError("plan.mainline_merge 必须为布尔值")
         if "review_limit" in record and record["review_limit"] is not None:
             if (
                 not isinstance(record["review_limit"], int)

@@ -520,6 +520,21 @@ def mainline_targets_drifted(folded: FoldedIssue, ask_rec: dict[str, Any] | None
     return live_targets != ask_targets
 
 
+def is_mainline_confirm_valid(folded: FoldedIssue, confirm: dict[str, Any] | None) -> bool:
+    """Shared latest-round mainline confirm validator (stage 5 and no-stage-5 `mainline_merge: true`)."""
+    if not isinstance(confirm, dict):
+        return False
+    accepted = latest_valid_mainline_confirm(folded)
+    if accepted is None:
+        return False
+    ask_rec, valid_conf = accepted
+    if valid_conf.get("key") != confirm.get("key"):
+        return False
+    if mainline_targets_drifted(folded, ask_rec):
+        return False
+    return True
+
+
 def next_mainline_ask_key(folded: FoldedIssue, *, route: str, plan_version: int) -> str:
     """Return legacy `ask:合并主分支:5#<att>` for the initial stage 5 ask, else versioned `:p<ver>:r<n>`."""
     if route.startswith("5#"):
@@ -563,12 +578,10 @@ def _all_confirm_nodes_approved(
             continue
         if node == "合并主分支" and unit_id == "5":
             accepted = latest_valid_mainline_confirm(folded)
-            if accepted is None:
+            if accepted is None or not is_mainline_confirm_valid(folded, accepted[1]):
                 return False
             m = MAINLINE_ASK_KEY_RE.fullmatch(str(accepted[0].get("key") or ""))
             if not m or m.group(1) != f"5#{att.attempt}":
-                return False
-            if mainline_targets_drifted(folded, accepted[0]):
                 return False
             continue
         node_off = is_confirm_node_off(plan_to_use, node)
@@ -798,3 +811,10 @@ def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
     if att.brief and att.brief["key"] in folded.inflight_briefs and att.stopped is None:
         return False
     return _attempt_done_order(folded, unit_id, att) is not None
+
+
+FoldedIssue.bind_design_policies(
+    is_attempt_design_blocked=_is_attempt_design_blocked,
+    is_attempt_invalidated_by_design=is_attempt_invalidated_by_design,
+    latest_valid_mainline_ask=latest_valid_mainline_ask,
+)

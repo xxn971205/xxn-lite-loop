@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..forge import format_fq_key
-from ..schema import is_fix_batch_unit
+from ..schema import is_fix_batch_unit, is_valid_mainline_targets
 from .actions import (
     _ask_action,
     _auto_confirm_action,
@@ -19,7 +19,11 @@ from .lifecycle import (
     check_d1_completion_conditions,
     check_mainline_landing_status,
     current_stage_obj,
+    is_mainline_confirm_valid,
+    latest_valid_mainline_ask,
     latest_valid_mainline_confirm,
+    mainline_targets_drifted,
+    next_mainline_ask_key,
     requires_mainline_landing,
 )
 from .policies import (
@@ -150,6 +154,7 @@ def _evaluate_mainline(
 
     plan_stage_ids = {str(s.get("id", "")) for s in (folded.plan.get("stages") or [])} if folded.plan else set()
     has_stage4 = "4" in plan_stage_ids
+    has_stage5 = "5" in plan_stage_ids
 
     # R5-R9 (plan without stage 4): If unfinished fix batch or pending problems exist, resolve via 3.修-B<k> first!
     if not has_stage4:
@@ -170,6 +175,99 @@ def _evaluate_mainline(
             if rec_bell is not None:
                 waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, rec_bell["key"]), "why": "本机写入日志对账不符，已敲搭档"})
                 return actions, waiting
+
+            # B07 guard: regardless of whether stage 4 is in plan, never advance to mainline confirm or close
+            # while any fix batch is unfinished or any pending problems remain unresolved.
+            for uid in sorted(folded.unit_attempts.keys()):
+                if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid):
+                    return actions, waiting
+            if folded.pending_problems():
+                a_d6, w_d6, handled = _dispatch_pending_problems_d6(
+                    folded, config, spawned_ruling_units, ask_unit="", ask_attempt=None
+                )
+                if handled:
+                    return a_d6, w_d6
+
+            # D4.2: No-stage-5 `mainline_merge: true` 7-path closed loop
+            if not has_stage5 and folded.plan is not None and folded.plan.get("mainline_merge") is True:
+                latest_ml_ask = latest_valid_mainline_ask(folded)
+                live_targets_raw = folded.issue.get("mainline_targets")
+                live_targets = live_targets_raw if is_valid_mainline_targets(live_targets_raw) else None
+                plan_ver = int(folded.plan.get("version") or 1)
+                landed, landed_why = check_mainline_landing_status(folded)
+
+                # Path 1 / Path 5 / Path 6: Emit fresh mainline ask when none exists after cutoff or targets drifted.
+                if latest_ml_ask is None or mainline_targets_drifted(folded, latest_ml_ask):
+                    ml_ask_key = next_mainline_ask_key(folded, route="mainline", plan_version=plan_ver)
+                    ml_refs = [folded.plan["key"]]
+                    if latest_ml_ask is not None and latest_ml_ask["key"] not in ml_refs:
+                        ml_refs.append(latest_ml_ask["key"])
+                    ml_summary = (
+                        "路线阶段已全部完成，请确认「合并主分支」：可选 ① 同意（默认人工合入主分支）或 ② 同意并授权 Loop 按当前快照受控代合"
+                        if live_targets is not None
+                        else "路线阶段已全部完成，请确认「合并主分支」"
+                    )
+                    actions.append(
+                        _ask_action(
+                            folded,
+                            ask_key=ml_ask_key,
+                            unit_id="",
+                            attempt=None,
+                            topic="合并主分支",
+                            options=[],
+                            recommendation="同意",
+                            refs=ml_refs,
+                            summary=ml_summary,
+                            targets=live_targets,
+                        )
+                    )
+                    return actions, waiting
+
+                ask_key = str(latest_ml_ask["key"])
+                ask_cid = folded.comment_id_by_key.get(ask_key, -1)
+                conf = folded.confirms_by_ask.get(ask_key)
+                conf_cid = folded.comment_id_by_key.get(conf["key"], -1) if isinstance(conf, dict) else -1
+
+                # Path 2: Waiting for user response
+                if conf is None or conf_cid <= ask_cid:
+                    waiting.append(
+                        {
+                            "issue": ref,
+                            "on": "用户",
+                            "ref": format_fq_key(ref, ask_key),
+                            "ask": ask_key,
+                        }
+                    )
+                    return actions, waiting
+
+                # Path 3: Rejected without attached problems (or non-valid approval) -> wait on partner / loop reask
+                if not is_mainline_confirm_valid(folded, conf):
+                    waiting.append(
+                        {
+                            "issue": ref,
+                            "on": "搭档",
+                            "ref": format_fq_key(ref, ask_key),
+                            "why": (
+                                f"主干合并确认 {ask_key} 被拒绝且未附待修问题，等搭档补充问题、改路线或用 loop reask 重问"
+                                if conf.get("decision") == "拒绝"
+                                else f"主干合并确认 {ask_key} 未获有效用户同意，等搭档处理或用 loop reask 重问"
+                            ),
+                        }
+                    )
+                    return actions, waiting
+
+                # Path 7: Approved -> wait on partner until remote default branch landing is verified
+                if not landed:
+                    waiting.append(
+                        {
+                            "issue": ref,
+                            "on": "搭档",
+                            "ref": format_fq_key(ref, conf["key"]),
+                            "why": f"用户已同意合并主分支，等待远端默认分支真实合入落盘（{landed_why}）",
+                        }
+                    )
+                    return actions, waiting
+
             d1_errs = check_d1_completion_conditions(folded, host_sessions)
             if not d1_errs:
                 actions.append(_close_record_action(folded, "完成", "路线里的阶段全部做完"))

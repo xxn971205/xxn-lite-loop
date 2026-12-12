@@ -12,7 +12,7 @@ from typing import Any
 
 from .action_recheck import (
     _is_late_before_delivery, _recheck_action, _resolve_action_or_issue_ref,
-    _resolve_fq_record,
+    _resolve_fq_record, recheck_close_all_steps_state,
 )
 from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
 from .claim_store import (
@@ -28,7 +28,7 @@ from .engine import (
     is_merge_unit, render_brief_body,
 )
 from .engine.state import resolve_brief_repos
-from .forge import ForgeError
+from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
@@ -543,6 +543,467 @@ def cmd_forbidden_session_cmd(cmd_name: str) -> int:
     raise ValidationError("工作会话与裁决会话禁止直接调用 loop ask；待您裁决统一由调度按裁决记录代记（R5-S1/I5）")
 
 
+def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
+    command = ["loop", "close"]
+    if args.action:
+        command.extend(["--action", args.action])
+    else:
+        command.extend(["--issue", issue_ref])
+        if args.result:
+            command.extend(["--result", args.result])
+        if args.reason:
+            command.extend(["--reason", args.reason])
+        if args.at_stage is not None:
+            command.extend(["--at-stage", args.at_stage])
+    if getattr(args, "all_steps", False):
+        command.append("--all-steps")
+    if getattr(args, "json", False):
+        command.append("--json")
+    return shlex.join(command)
+
+
+def _cmd_close_all_steps(
+    args: argparse.Namespace,
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    ctx: Any,
+    close_mgmt_cmd: tuple[str, str | None],
+    cwd: str,
+    issue_ref: str,
+    wl_store: WriteLogStore,
+    hstore: Any,
+) -> int:
+    """D4.3: Single-lock stepwise close execution reusing Table A4 evaluation at every step."""
+    owner = config["owner"]
+    retry_cmd = _close_retry_command(args, issue_ref)
+    completed_steps: list[str] = []
+    landed_comment_ids: list[int] = []
+    all_worktree_warnings: list[Any] = []
+    wrote_this_call = False
+
+    pre_issue, pre_folded = hydrate_and_fold_issue(
+        forge,
+        forge.get_issue(issue_ref),
+        owner,
+        write_log=wl_store,
+        force_mainline_check=(args.result == "完成" or bool(args.action and args.action.endswith(":完成"))),
+    )
+    require_issue_has_intake(issue_ref, pre_folded, action_label="收尾关闭")
+
+    requested_result: str | None = None
+    reason_val: str = ""
+    refs: list[str] = []
+    need_write_close_record = False
+    close_status = "已存在"
+    close_key = ""
+    close_url = ""
+
+    if args.action:
+        if args.action.startswith(f"close:{issue_ref}:"):
+            requested_result = args.action.split(":", 2)[2]
+            if pre_folded.close is not None:
+                existing_result = str(pre_folded.close.get("result") or "")
+                if existing_result != requested_result:
+                    raise ValidationError(
+                        f"需求 {issue_ref} 已有收尾记录（result={existing_result!r}），与请求 {requested_result!r} 冲突，拒绝覆盖"
+                    )
+                close_key = str(pre_folded.close.get("key") or "")
+                close_url = str(pre_folded.comment_url_by_key.get(close_key, ""))
+            else:
+                st, resolved_issue, act = _recheck_action(
+                    forge, config, args.action, args.issue, host_store=hstore, write_log=wl_store
+                )
+                issue_ref = resolved_issue
+                if st == "已失效":
+                    print(json.dumps({"status": "已失效", "action": args.action, "all_steps": True}, ensure_ascii=False))
+                    return 0
+                if st == "已存在":
+                    assert act is not None
+                    rec_c = act.get("record") or {}
+                    existing_result = str(rec_c.get("result") or "")
+                    if existing_result != requested_result:
+                        raise ValidationError(
+                            f"需求 {issue_ref} 已有收尾记录（result={existing_result!r}），与请求 {requested_result!r} 冲突，拒绝覆盖"
+                        )
+                    close_key = str(act.get("key") or "")
+                    close_url = str(act.get("url") or "")
+                else:
+                    assert act is not None
+                    requested_result = str(act["result"])
+                    reason_val = str(act["reason"])
+                    refs = list(act.get("refs") or [])
+                    need_write_close_record = True
+        elif args.action.startswith(f"close-step:{issue_ref}:"):
+            if pre_folded.close is None:
+                print(json.dumps({"status": "已失效", "action": args.action, "all_steps": True}, ensure_ascii=False))
+                return 0
+            requested_result = str(pre_folded.close.get("result") or "")
+            close_key = str(pre_folded.close.get("key") or "")
+            close_url = str(pre_folded.comment_url_by_key.get(close_key, ""))
+        else:
+            st, resolved_issue, _ = _recheck_action(
+                forge, config, args.action, args.issue, host_store=hstore, write_log=wl_store
+            )
+            issue_ref = resolved_issue
+            if st == "已失效":
+                print(json.dumps({"status": "已失效", "action": args.action, "all_steps": True}, ensure_ascii=False))
+                return 0
+            raise ValidationError(f"--action {args.action!r} 不是收尾动作，无法配合 --all-steps 执行")
+    else:
+        requested_result = str(args.result)
+        reason_val = str(args.reason)
+        if pre_folded.close is not None:
+            existing_result = str(pre_folded.close.get("result") or "")
+            if existing_result != requested_result:
+                raise ValidationError(
+                    f"需求 {issue_ref} 已有收尾记录（result={existing_result!r}），与请求的 result={requested_result!r} 冲突，拒绝覆盖"
+                )
+            close_key = str(pre_folded.close.get("key") or "")
+            close_url = str(pre_folded.comment_url_by_key.get(close_key, ""))
+        else:
+            need_write_close_record = True
+
+    result_val = requested_result or ""
+
+    if need_write_close_record:
+        issue, folded = hydrate_and_fold_issue(
+            forge,
+            forge.get_issue(issue_ref),
+            owner,
+            write_log=wl_store,
+            force_mainline_check=(result_val == "完成"),
+        )
+        require_issue_has_intake(issue_ref, folded, action_label="记收尾")
+        if result_val == "完成":
+            host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+            d1_errs = check_d1_completion_conditions(folded, host_snapshot)
+            if d1_errs:
+                raise ValidationError(
+                    "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
+                    + "；".join(d1_errs)
+                )
+
+        report = reconcile_issue(
+            issue,
+            owner,
+            write_log=wl_store,
+            forge=forge,
+            config=config,
+            check_body=True,
+            check_host=False,
+        )
+        if not report.ok:
+            raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
+        if report.warnings:
+            all_worktree_warnings.extend(report.warnings)
+
+        cur = current_stage_obj(folded)
+        at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
+        fields = {
+            "stage": "",
+            "refs": refs,
+            "result": result_val,
+            "reason": reason_val,
+            "at_stage": at_stage,
+        }
+        close_body = f"收尾（{result_val}）：{reason_val}"
+        dry_res = record_entry(
+            forge,
+            config,
+            issue_ref,
+            "close",
+            fields,
+            close_body,
+            cwd=cwd,
+            skip_sync=True,
+            dry_run=True,
+            write_log=wl_store,
+            pre_folded=(issue, folded),
+            management_command=close_mgmt_cmd,
+        )
+        wl_store.verify_writable()
+        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+        if result_val == "完成" and dry_res["key"] not in folded.by_key:
+            record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
+        try:
+            res = record_entry(
+                forge,
+                config,
+                issue_ref,
+                "close",
+                fields,
+                close_body,
+                cwd=cwd,
+                skip_sync=True,
+                write_log=wl_store,
+                management_command=close_mgmt_cmd,
+            )
+        except CommitStageError as exc:
+            exc.details.setdefault("completed_steps", list(completed_steps))
+            exc.details.setdefault("failed_step", "close_record")
+            exc.details.setdefault("retry_cmd", retry_cmd)
+            if committed_duplicates:
+                exc.details["committed_duplicate_ids"] = committed_duplicates
+            raise
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            raise CommitStageError(
+                f"阶段 B 收尾写入因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": "close_record", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        except (ForgeError, OSError) as exc:
+            recovery = f"修复异常后核对远端状态并原样重跑 `{retry_cmd}`"
+            raise CommitStageError(
+                f"阶段 B 收尾写入失败（{issue_ref}）：{exc}。补救路径：{recovery}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=recovery,
+                details={
+                    "completed_steps": list(completed_steps),
+                    "failed_step": "close_record",
+                    "retry_cmd": retry_cmd,
+                    "committed_duplicate_ids": committed_duplicates,
+                },
+                cause=exc,
+            ) from exc
+        close_status = str(res["status"])
+        close_key = str(res["key"])
+        close_url = str(res["url"])
+        if not res.get("dedup"):
+            wrote_this_call = True
+            completed_steps.append("close_record")
+            if res.get("comment_id") is not None:
+                landed_comment_ids.append(int(res["comment_id"]))
+
+    ended = False
+    next_required: str | None = None
+    pending_actions: list[dict[str, Any]] = []
+    pending_waiting: list[dict[str, Any]] = []
+
+    for _ in range(8):
+        try:
+            issue_cur, folded_cur, lifecycle, actions, waiting, _ = recheck_close_all_steps_state(
+                forge,
+                config,
+                issue_ref,
+                write_log=wl_store,
+                host_store=hstore,
+                force_mainline_check=(result_val == "完成"),
+            )
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            raise CommitStageError(
+                f"阶段 B 收尾推进重检因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": "recheck", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        except (ForgeError, OSError) as exc:
+            if not wrote_this_call:
+                raise
+            raise CommitStageError(
+                f"阶段 B 收尾推进重检失败（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": "recheck", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+
+        if lifecycle == "已结束":
+            ended = True
+            next_required = None
+            break
+
+        if lifecycle == "复盘中":
+            ended = False
+            next_required = "retro"
+            pending_actions = actions
+            pending_waiting = waiting
+            break
+
+        if lifecycle != "收尾中":
+            ended = False
+            next_required = "blocked"
+            pending_actions = actions
+            pending_waiting = waiting
+            break
+
+        step_act = next(
+            (
+                a
+                for a in actions
+                if a.get("type") == "收尾步骤" and a.get("step") in {"close_issue", "label_retro", "label_done"}
+            ),
+            None,
+        )
+        if step_act is None:
+            has_stop_or_session_wait = any(
+                a.get("type") == "结束会话" or a.get("step") == "follow_stop_record" for a in actions
+            ) or any(w.get("on") in {"会话", "巡检"} for w in waiting)
+            ended = False
+            next_required = "stop_sessions" if has_stop_or_session_wait else "blocked"
+            pending_actions = actions
+            pending_waiting = waiting
+            break
+
+        step = str(step_act["step"])
+        is_mark_ended = step == "label_done" or step_act.get("label_add") == "loop:已结束"
+        report_step = reconcile_issue(
+            issue_cur,
+            owner,
+            write_log=wl_store,
+            forge=forge,
+            config=config,
+            host_store=hstore,
+            check_body=True,
+            check_host=is_mark_ended,
+            check_baseline=True,
+            check_worktrees=True,
+            require_all_worktrees_cleaned=is_mark_ended,
+        )
+        if report_step.warnings:
+            all_worktree_warnings.extend(report_step.warnings)
+        if not report_step.ok:
+            msg = f"收尾步骤 {step} 对账或清理核验未通过：{report_step.mismatches}"
+            if not wrote_this_call:
+                raise ValidationError(f"{msg}。处理后请原样重跑 `{retry_cmd}`")
+            raise CommitStageError(
+                f"{msg}。补救路径：处理上述对账/清理项后原样重跑 `{retry_cmd}`",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"处理对账/清理项后原样重跑 `{retry_cmd}`",
+                details={
+                    "completed_steps": list(completed_steps),
+                    "failed_step": step,
+                    "mismatches": list(report_step.mismatches),
+                    "retry_cmd": retry_cmd,
+                },
+            )
+
+        if report_step.pending_duplicates:
+            commit_pending_duplicates(wl_store, report_step.pending_duplicates, issue_ref=issue_ref)
+
+        try:
+            if step == "close_issue":
+                forge.update_issue(issue_ref, state="closed")
+            else:
+                labels = set(issue_cur.get("labels", []))
+                if step_act.get("label_remove"):
+                    labels.discard(step_act["label_remove"])
+                if step_act.get("label_add"):
+                    labels.add(step_act["label_add"])
+                forge.update_issue(issue_ref, labels=sorted(labels))
+                if is_mark_ended:
+                    _, purge_errors = purge_claim_indices_for_issue(
+                        issue_ref,
+                        fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
+                        write_log=wl_store,
+                        forge=forge,
+                    )
+                    if purge_errors:
+                        print(
+                            f"WARNING: 需求 {issue_ref} 打上 loop:已结束 后清理本机认领索引部分失败：{'；'.join(purge_errors)}",
+                            file=sys.stderr,
+                        )
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            raise CommitStageError(
+                f"阶段 B 执行收尾步骤 {step} 因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": step, "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        except (ForgeError, OSError) as exc:
+            exit_c = 4 if wrote_this_call else 3
+            raise CommitStageError(
+                f"阶段 B 执行收尾步骤 {step} 失败（{issue_ref}）：{exc}。补救路径：排查异常后原样重跑 `{retry_cmd}`",
+                exit_code=exit_c,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"排查异常后原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": step, "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+
+        wrote_this_call = True
+        completed_steps.append(step)
+
+    sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store) if wrote_this_call else None
+    if ended:
+        out_status = "已结束"
+    elif next_required == "retro":
+        out_status = "待复盘"
+    elif next_required == "stop_sessions":
+        out_status = "待停会话"
+    else:
+        out_status = close_status
+
+    out_all: dict[str, Any] = {
+        "status": out_status,
+        "issue": issue_ref,
+        "all_steps": True,
+        "result": result_val,
+        "key": close_key,
+        "url": close_url,
+        "completed_steps": completed_steps,
+        "ended": ended,
+        "next_required": next_required,
+    }
+    if not ended:
+        out_all["retry_cmd"] = retry_cmd
+        if pending_actions:
+            out_all["pending_actions"] = pending_actions
+        if pending_waiting:
+            out_all["waiting"] = pending_waiting
+    if ctx.role == "搭档" and not args.action:
+        if ended:
+            sched_needed = False
+            sched_reason = f"需求 {issue_ref} 已完成全部收尾步骤并标记 loop:已结束"
+        elif next_required == "retro":
+            sched_needed = True
+            sched_reason = f"需求 {issue_ref} 已打上 loop:待复盘，需调度推进复盘会话"
+        elif next_required == "stop_sessions":
+            sched_needed = True
+            sched_reason = f"需求 {issue_ref} 尚有未停妥会话，需调度停会后继续收尾"
+        else:
+            sched_needed = True
+            sched_reason = f"需求 {issue_ref} 收尾待继续推进（next_required={next_required}）"
+        out_all["wakeup"] = build_wakeup_signals(
+            config=config,
+            cwd=cwd,
+            scheduler_needed=sched_needed,
+            scheduler_reason=sched_reason,
+            issue_ref=issue_ref,
+            record_key=close_key or None,
+        )
+    if all_worktree_warnings:
+        out_all["worktree_warnings"] = all_worktree_warnings
+    if sync_warn:
+        out_all["sync_warning"] = sync_warn
+    print(json.dumps(out_all, ensure_ascii=False))
+    return 0
+
+
 def cmd_close(
     args: argparse.Namespace,
     forge: Any,
@@ -566,6 +1027,8 @@ def cmd_close(
     if ctx.role not in {"搭档", "调度"}:
         raise ValidationError(f"loop close 只能由搭档或调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
+    if args.action and args.result:
+        raise ValidationError("loop close 的 --action 与 --result 互斥，请勿同时提供")
     if args.action and ctx.role != "调度":
         raise ValidationError(f"带 --action 执行收尾动作只能由调度运行，当前目录角色为 {ctx.role!r}（I5）")
     if not args.action and (not args.issue or not args.result or not args.reason):
@@ -588,6 +1051,18 @@ def cmd_close(
             forge, pre_close_raw, owner, write_log=wl_store
         )
         require_issue_has_intake(lock_issue_ref, pre_close_folded, action_label="收尾关闭")
+        if getattr(args, "all_steps", False):
+            return _cmd_close_all_steps(
+                args,
+                forge,
+                config,
+                ctx=ctx,
+                close_mgmt_cmd=close_mgmt_cmd,
+                cwd=cwd,
+                issue_ref=lock_issue_ref,
+                wl_store=wl_store,
+                hstore=hstore,
+            )
         issue_ref = lock_issue_ref
         if args.action:
             st, resolved_issue, act = _recheck_action(

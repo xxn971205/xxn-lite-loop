@@ -156,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pat.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     p_reask = _add_sub(sub, "reask")
-    p_reask.add_argument("--ask", required=True, help="Fully-qualified ask key <repo>#<num>:ask:入口:...")
+    p_reask.add_argument("--ask", required=True, help="Fully-qualified ask key <repo>#<num>:ask:入口:... or ask:合并主分支:...")
     p_reask.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     p_dg = _add_sub(sub, "ask-downgrade")
@@ -219,6 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--result", choices=["完成", "暂停", "放弃"])
     p_cl.add_argument("--reason")
     p_cl.add_argument("--at-stage")
+    p_cl.add_argument("--all-steps", dest="all_steps", action="store_true", help="Single-lock stepwise close execution following Table A4")
     p_cl.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_sy = _add_sub(sub, "sync")
