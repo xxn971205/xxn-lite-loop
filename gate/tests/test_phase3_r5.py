@@ -843,7 +843,6 @@ class TestRunScenariosObservationHardening(unittest.TestCase):
                     str(partner_dir),
                     {"rc": 1, "written_records": [], "body_changed": False, "body_changed_issues": [], "log_delta": del_delta},
                     "test-del",
-                    features=("claim", "no_workdir", "wakeup"),
                 )
             self.assertEqual(caught_del.exception.code, "I5")
 
@@ -859,7 +858,6 @@ class TestRunScenariosObservationHardening(unittest.TestCase):
                     str(partner_dir),
                     {"rc": 1, "written_records": [], "body_changed": False, "body_changed_issues": [], "log_delta": mod_delta},
                     "test-mod",
-                    features=("claim", "no_workdir", "wakeup"),
                 )
             self.assertEqual(caught_mod.exception.code, "I5")
 

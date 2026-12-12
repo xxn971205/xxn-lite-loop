@@ -796,7 +796,6 @@ class Harness:
                 checker_result,
                 step,
                 config=self._effective_config_for_checker(home_dir=home_raw),
-                features=("claim", "no_workdir", "wakeup"),
             )
 
         if expect_ok is True and proc.returncode != 0:
@@ -1041,7 +1040,6 @@ class Harness:
                 out,
                 step,
                 config=self._effective_config_for_checker(),
-                features=("claim", "no_workdir", "wakeup"),
             )
         return out
 

@@ -215,7 +215,6 @@ class TestIssueIntakeGate(unittest.TestCase):
             nxt,
             "no-intake-next",
             config=self.cfg,
-            features=("claim", "no_workdir", "wakeup"),
         )
         st = loop_status([self.forge.get_issue(ref)], self.cfg)
         self.assertEqual(st["issues"], [])
