@@ -3779,7 +3779,7 @@ class PR3CHardeningContract(unittest.TestCase):
 
                 state=_Issue(f.ref,f.issue,OWNER,write_log_entries=checker._write_log_entries(f.home))
                 self.assertIn(dup_cid,state.before(f.i).corrupt)
-                self.assertEqual(checker._d1(state,f.i-1),(False,"存在坏记录"))
+                self.assertEqual(checker._d1(state.before(f.i)),(False,"存在坏记录"))
                 error=self.bad("I2",lambda:f.write(
                     close,["loop","close","--action",f"close:{f.ref}:完成","--result","完成"],
                     f.directory(role="调度"),
@@ -6841,6 +6841,316 @@ class V4CheckerContract(unittest.TestCase):
         self.write(f, ["patrol"], cwd=f.directory(role="巡检"), stdout="{}")
         self.write(f, ["next"], stdout="{}")
         self.write(f, ["record", "run"], cwd=partner, stdout="run\tOK")
+
+
+class Phase1MainlineContract(unittest.TestCase):
+    HEAD = "1" * 40
+    LANDED = "2" * 40
+    STAGE = "3" * 40
+    ANCHOR = "4" * 40
+    MERGED_AT = "2026-12-05T11:00:00Z"
+
+    def fixture(self, *, stage5=False, secondary=None):
+        f = Fixture(self)
+        stages = [{"id": "3.1", "repo": f.repo}]
+        if secondary is not None:
+            stages.append({"id": "3.2", "repo": secondary})
+        if stage5:
+            stages.append({"id": "5"})
+        f.add("plan", "plan:v1", version=1, mainline_merge=not stage5,
+              stages=stages)
+        for stage in (stage for stage in stages if stage["id"] != "5"):
+            unit = stage["id"]
+            f.brief(unit)
+            f.receipt(unit, stop=True)
+            f.confirm("合并进基线", unit, by="偏好", head="sha1")
+            f.merged(unit)
+            f.issue["merged_prs"][f"{unit}#1"].update(landed_sha=self.STAGE, merged_at=self.MERGED_AT)
+        if stage5:
+            f.brief("5")
+            f.receipt("5", stop=True)
+        return f
+
+    def ask(self, f, *, stage5=False, round=1, answer="同意", delegate=False):
+        route = "5#1" if stage5 else "mainline"
+        stage, attempt = ("5", 1) if stage5 else ("", 0)
+        key = f"ask:合并主分支:{route}:p1:r{round}"
+        targets = {f.repo: {"base_branch": "main", "head": self.HEAD}}
+        f.add("ask", key, stage, attempt, topic="合并主分支", options=[], targets=targets)
+        if answer is not None:
+            fields = {"delegate_merge": True, "targets": targets} if delegate else {}
+            f.add("confirm", "confirm:" + key, stage, attempt, refs=[f"{f.ref}:{key}"],
+                  decision=answer, **fields)
+        return key
+
+    def pr(self, f, *, landed=True):
+        return {
+            "repo": f.repo, "pr": "17", "head": self.HEAD, "head_branch": "loop/o+repo-1-main",
+            "base_branch": "main", "same_repo": True, "state": "merged" if landed else "open",
+            "merged": landed, "landed_sha": self.LANDED if landed else None, "squash": True,
+            "merged_at": self.MERGED_AT if landed else None, "after_comment_id": f.i,
+            "covers_baseline": True, "covers_required_commits": True,
+            "landed_on_default": landed, "compare_valid": True,
+        }
+
+    def evidence(self, f, *, pr=None, direct=None):
+        f.issue["mainline_evidence"] = {f.repo: {
+            "default_branch": "main", "baseline_branch": "loop/o+repo-1-main",
+            "baseline_deleted": False, "baseline_tip": self.HEAD, "anchor_sha": self.ANCHOR,
+            "expected_baseline_tip": self.HEAD, "required_stage_commits": [self.STAGE],
+            "latest_stage_merged_at": self.MERGED_AT, "baseline_covers_required": True,
+            "prs": [] if pr is None else [pr], "direct_ancestry": direct,
+        }}
+        f.issue["mainline_status"] = {"verified": True}
+
+    def close_action(self, f):
+        return f.action("", "记收尾", {"result": "完成", "key": f"close:{f.ref}:完成"})
+
+    def write(self, f, args, *, role="搭档", cwd=None, config=None, strict=False, **result):
+        options = {"require_mainline_evidence": True} if strict else {}
+        check_after_write(f.data, f.home, OWNER, ["loop", *args],
+                          cwd if cwd is not None else f.directory(role=role),
+                          {"rc": 0, **result}, "phase1", config=config, **options)
+
+    def test_main_checkout_resolves_command_without_records_on_all_write_exit_codes(self):
+        f = Fixture(self)
+        root = f.home.parent / "checkout"
+        nested = root / "nested"
+        (root / ".git").mkdir(parents=True)
+        nested.mkdir()
+        config = {"_repos_source": "explicit", "repos": [f.repo], "repo_dirs": {f.repo: str(root)}}
+        for rc in (0, 3, 4):
+            with self.subTest(rc=rc):
+                self.write(f, ["stop"], cwd=nested, config=config, rc=rc)
+                for args in (["receipt"], ["record", "review"], ["merge", "--mainline", "--action", f"merge:{f.ref}:3.1#1"]):
+                    with self.assertRaisesRegex(CheckerViolation, "I5"):
+                        self.write(f, args, cwd=nested, config=config, rc=rc)
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    self.write(f, ["stop"], cwd=nested, config={**config, "_repos_source": "inferred"},
+                               pre_context={"kind": "registered_main_checkout", "role": "调度"}, rc=rc)
+        git_dir = root / ".git" / "worktrees" / "nested"
+        git_dir.mkdir(parents=True)
+        (git_dir / "commondir").write_text("../..", encoding="utf-8")
+        (nested / ".git").write_text(f"gitdir: {git_dir}", encoding="utf-8")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, ["stop"], cwd=nested, config=config)
+
+    def test_main_checkout_origin_needs_registered_repo_and_ssh_endpoint(self):
+        f = Fixture(self)
+        root = f.home.parent / "checkout"
+        (root / ".git").mkdir(parents=True)
+        config = {"_repos_source": "explicit", "repos_config": {
+            f.repo: {"host": "forge.example", "ssh_host": "ssh.example", "ssh_port": 2222},
+        }}
+        git_config = root / ".git" / "config"
+        for remote, ok in (("ssh://git@ssh.example:2222/o/repo.git", True),
+                           ("https://forge.example:443/o/repo.git", True),
+                           ("git@ssh.example:o/repo.git", False),
+                           ("https://other.example/o/repo.git", False),
+                           ("https://forge.example/o/other.git", False)):
+            with self.subTest(remote=remote):
+                git_config.write_text(f'[remote "origin"]\n    url = {remote}\n', encoding="utf-8")
+                if ok:
+                    self.write(f, ["stop"], cwd=root, config=config)
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "I5"):
+                        self.write(f, ["stop"], cwd=root, config=config)
+
+    def test_scheduler_can_release_only_stopped_brief_and_keep_index(self):
+        f = self.fixture()
+        args = ["claim", "--release", "--brief", f"{f.ref}:brief:3.1#1"]
+        before = {"claim_id": "claim:3.1#1:1", "marked": True, "indexed": True}
+        after = {**before, "marked": False}
+        self.write(f, args, role="调度", claim_before=before, claim_after=after)
+        for fields in ({"role": "巡检"}, {"role": "调度", "claim_after": {**after, "indexed": False}}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.write(f, args, **{"claim_before": before, "claim_after": after, **fields})
+        root = f.home.parent / "main"
+        (root / ".git").mkdir(parents=True)
+        self.write(f, args, cwd=root, claim_before=before, claim_after=after,
+                   config={"_repos_source": "explicit", "repos_config": {f.repo: {"local_path": str(root)}}})
+        config = {"_repos_source": "explicit", "repo_dirs": {f.repo: str(root)}, "repos": [f.repo]}
+        for rc in (0, 3, 4):
+            with self.subTest(rc=rc):
+                self.write(f, ["claim", "--release", "--claim", f"{f.ref}:{before['claim_id']}"],
+                           cwd=root, config=config, rc=rc, claim_before=before, claim_after=after)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, [*args, "--claim", f"{f.ref}:claim:3.2#1:1"],
+                       cwd=root, config=config, claim_before=before, claim_after=after)
+        f.brief("3.2")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, ["claim", "--release", "--brief", f"{f.ref}:brief:3.2#1"], role="调度")
+
+    def test_latest_round_wins_on_both_routes_and_all_close_surfaces(self):
+        for stage5 in (False, True):
+            for answer in (None, "拒绝"):
+                with self.subTest(stage5=stage5, answer=answer):
+                    f = self.fixture(stage5=stage5)
+                    self.ask(f, stage5=stage5)
+                    self.ask(f, stage5=stage5, round=2, answer=answer)
+                    self.evidence(f, pr=self.pr(f))
+                    with self.assertRaisesRegex(CheckerViolation, "I2"):
+                        f.next(f.out([self.close_action(f)]))
+                    close = f.add("close", "close:1", result="完成")
+                    with self.assertRaisesRegex(CheckerViolation, "I2"):
+                        self.write(f, ["close", "--issue", f.ref, "--result", "完成"], record=close)
+                    f.issue.update(state="closed", labels=["loop", "loop:已结束"])
+                    with self.assertRaisesRegex(CheckerViolation, "I[24]"):
+                        checker.check_final_state(f.data, f.home, OWNER, f.ref)
+
+    def test_close_requires_landing_before_close_comment_for_both_proof_paths(self):
+        for path in ("pr", "direct"):
+            with self.subTest(path=path):
+                f = self.fixture()
+                self.ask(f)
+                close = f.add("close", "close:1", result="完成")
+                pr = self.pr(f)
+                direct = {"baseline_tip": self.HEAD, "on_default": True, "non_empty_vs_anchor": True,
+                          "covers_required_commits": True, "compare_valid": True,
+                          "observed_after_comment_id": f.i}
+                self.evidence(f, pr=pr if path == "pr" else None, direct=direct if path == "direct" else None)
+                proof, key = (pr, "after_comment_id") if path == "pr" else (direct, "observed_after_comment_id")
+                for bad_id in (f.i, None):
+                    proof[key] = bad_id
+                    with self.assertRaisesRegex(CheckerViolation, "I2"):
+                        self.write(f, ["close", "--issue", f.ref, "--result", "完成"], strict=True, record=close)
+                proof[key] = f.i - 1
+                self.write(f, ["close", "--issue", f.ref, "--result", "完成"], strict=True, record=close)
+                f.issue.update(state="closed", labels=["loop", "loop:已结束"])
+                checker.check_final_state(f.data, f.home, OWNER, f.ref, require_mainline_evidence=True)
+
+    def test_evidence_is_recomputed_and_deleted_baseline_requires_exact_tip(self):
+        f = self.fixture()
+        self.ask(f)
+        out = f.out([self.close_action(f)])
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(out, require_mainline_evidence=True)
+        pr = self.pr(f)
+        self.evidence(f, pr=pr)
+        repo = f.issue["mainline_evidence"][f.repo]
+        f.next(out, require_mainline_evidence=True)
+        for change in ({"landed_on_default": False}, {"compare_valid": False}, {"same_repo": False},
+                       {"covers_required_commits": False}, {"landed_sha": None}):
+            with self.subTest(change=change), self.assertRaisesRegex(CheckerViolation, "I2"):
+                repo["prs"] = [{**pr, **change}]
+                f.next(out)
+        repo["prs"] = [pr]
+        repo.update(baseline_deleted=True, baseline_tip=None, expected_baseline_tip=self.ANCHOR)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(out)
+        repo["expected_baseline_tip"] = self.HEAD
+        f.next(out)
+        f.issue["mainline_status"]["verified"] = False
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(out)
+
+    def test_missing_secondary_repository_proof_cannot_hide_behind_primary(self):
+        secondary = "o/secondary"
+        f = self.fixture(secondary=secondary)
+        self.ask(f)
+        self.evidence(f, pr=self.pr(f))
+        out = f.out([self.close_action(f)])
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(out)
+        f.issue["mainline_evidence"][secondary] = {
+            **f.issue["mainline_evidence"][f.repo], "prs": [{**self.pr(f), "repo": secondary}],
+        }
+        f.next(out)
+
+    def test_mainline_merge_checks_created_pr_and_exact_authorized_execution(self):
+        f = self.fixture()
+        key = self.ask(f, delegate=True)
+        target = self.pr(f, landed=False)
+        target["required_ci"] = {"required": "pass"}
+        self.evidence(f, pr=target)
+        args = ["merge", "--merge-method", "squash", "--mainline", "--issue", f.ref, "--repo", f.repo]
+        kwargs = {"pre_prs": {f.ref: {}}, "post_prs": {"__repo_prs__": {f.repo: [target]}}}
+        waiting = {"status": "等待CI", "completed_steps": ["create_mainline_pr"], "pr": "17"}
+        self.write(f, args, rc=3, result=waiting, **kwargs)
+        self.write(f, args, rc=4, result=waiting, **kwargs)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, args, rc=3, result=waiting, **kwargs,
+                       config={"repos_config": {f.repo: {"merge_method": "merge"}}})
+        for change in ({"head": self.ANCHOR}, {"base_branch": "other"}, {"same_repo": False}):
+            with self.subTest(change=change), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, args, rc=3, result=waiting, pre_prs=kwargs["pre_prs"],
+                           post_prs={"__repo_prs__": {f.repo: [{**target, **change}]}})
+        merged = {**self.pr(f), "required_ci": target["required_ci"]}
+        witness = {"phase": "executed_verified", "repo": f.repo, "pr_id": "17",
+                   "expected_head": self.HEAD, "expected_base_branch": "main", "confirm_key": "confirm:" + key,
+                   "confirm_cid": f.i, "merge_method": "squash", "landed_sha": self.LANDED,
+                   "merged_at": self.MERGED_AT}
+        self.evidence(f, pr=merged)
+        result = {"merged": True, "pr": "17", "head": self.HEAD, "landed_sha": self.LANDED,
+                  "merge_method": "squash", "delegated": True}
+        self.write(f, args, result=result, mainline_witness_after=witness,
+                   pre_prs={"__repo_prs__": {f.repo: [target]}},
+                   post_prs={"__repo_prs__": {f.repo: [merged]}})
+        for extra in ({"required_ci": {}}, {"required_ci": {"required": "skipped"}},
+                      {"head": self.ANCHOR}, {"pr": "18"}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(CheckerViolation, "B10|I2"):
+                self.write(f, args, result=result, mainline_witness_after=witness,
+                           pre_prs={"__repo_prs__": {f.repo: [target]}},
+                           post_prs={"__repo_prs__": {f.repo: [{**merged, **extra}]}})
+
+    def test_platform_landing_without_execution_cannot_claim_witness_recovery(self):
+        f = self.fixture()
+        key = self.ask(f, delegate=True)
+        pr = self.pr(f)
+        self.evidence(f, pr=pr)
+        args = ["merge", "--mainline", "--issue", f.ref, "--repo", f.repo, "--pr", "17"]
+        snapshots = {"pre_prs": {"__repo_prs__": {f.repo: [pr]}},
+                     "post_prs": {"__repo_prs__": {f.repo: [pr]}}}
+        pending = {"phase": "prepared", "repo": f.repo, "pr_id": "17", "expected_head": self.HEAD,
+                   "expected_base_branch": "main", "confirm_key": "confirm:" + key,
+                   "confirm_cid": f.i, "merge_method": "squash"}
+        neutral = {"already_landed": True, "delegated": None, "attribution": "unknown", "pr": "17"}
+        self.write(f, args, result=neutral, mainline_pending_before=pending, **snapshots)
+        self.write(f, args, result={**neutral, "attribution": "platform_only"}, **snapshots)
+        credential = {**pending, "phase": "executed_verified", "landed_sha": self.LANDED,
+                      "merged_at": self.MERGED_AT}
+        recovery = {"merged": True, "recovered": True, "delegated": True, "pr": "17", "head": self.HEAD}
+        self.write(f, args, result=recovery, mainline_pending_before=credential,
+                   mainline_witness_after=credential, **snapshots)
+        for rc in (0, 3, 4):
+            with self.subTest(rc=rc), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, args, rc=rc, result=recovery, mainline_pending_before=pending,
+                           mainline_witness_after=credential, **snapshots)
+
+    def test_platform_only_retry_uses_the_requested_repository(self):
+        f = self.fixture(secondary="o/secondary")
+        self.ask(f, delegate=True)
+        pr = self.pr(f)
+        self.evidence(f, pr=pr)
+        args = ["merge", "--mainline", "--issue", f.ref, "--repo", f.repo, "--pr", "17"]
+        snapshot = {"__repo_prs__": {f.repo: [pr]}}
+        result = {"already_landed": True, "delegated": None, "attribution": "platform_only", "pr": "17"}
+        self.write(f, args, pre_prs=snapshot, post_prs=snapshot, result=result)
+        other = {**pr, "pr": "18", "compare_valid": False}
+        f.issue["mainline_evidence"][f.repo]["prs"].append(other)
+        snapshot = {"__repo_prs__": {f.repo: [pr, other]}}
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, [*args[:-1], "18"], pre_prs=snapshot, post_prs=snapshot, result={**result, "pr": "18"})
+
+    def test_close_audits_platform_effects_even_without_new_records(self):
+        for rc in (0, 3, 4):
+            with self.subTest(rc=rc):
+                f = Fixture(self)
+                args = ["close", "--issue", f.ref, "--result", "暂停"]
+                f.issue["state"] = "closed"
+                with self.assertRaisesRegex(CheckerViolation, "I1"):
+                    self.write(f, args, rc=rc)
+                f.issue["state"] = "open"
+                close = f.add("close", "close:1", result="暂停")
+                self.write(f, args, rc=rc, record=close)
+                f.issue.update(state="closed", labels=["loop", "loop:待复盘"])
+                with self.assertRaisesRegex(CheckerViolation, "I[14]"):
+                    self.write(f, args, rc=rc)
+                f.issue["labels"] = ["loop", "loop:已结束"]
+                self.write(f, args, rc=rc)
+                f.brief("1")
+                with self.assertRaisesRegex(CheckerViolation, "I4"):
+                    self.write(f, args, rc=rc)
 
 
 if __name__ == "__main__":
