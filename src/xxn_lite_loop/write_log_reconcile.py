@@ -381,7 +381,9 @@ def _analyze_issue_write_log_entries(
         if isinstance(cid_raw, int) and not isinstance(cid_raw, bool):
             comments_by_id[cid_raw] = c
 
-    trusted_voided_ids, untrusted_void_cids = resolve_trusted_voided_ids(issue, owner, logged, require_logged=True)
+    trusted_voided_ids, untrusted_void_cids = resolve_trusted_voided_ids(
+        issue, owner, logged, require_logged=has_non_takeover_void_issue_log(issue_ref, logged)
+    )
     effective_logged = dict(logged)
     mismatches: list[dict[str, Any]] = []
     pending_duplicates: list[dict[str, Any]] = []

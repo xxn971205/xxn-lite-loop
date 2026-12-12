@@ -43,6 +43,7 @@ from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
     find_verified_duplicate_cids,
+    has_non_takeover_void_issue_log,
 )
 from .write_ops import (
     CommitStageError,
@@ -449,7 +450,9 @@ def cmd_patrol(
             write_log_entries=wl_entries,
             verified_dup_cids=dup_cids,
         )
-        if not explicit_issue and _is_genuinely_ended_issue(iss, folded, host_sessions):
+        if _is_genuinely_ended_issue(iss, folded, host_sessions) and (
+            not explicit_issue or not has_non_takeover_void_issue_log(issue_ref, wl_entries)
+        ):
             return
         if report.takeover_pending:
             takeover_item: dict[str, Any] = {
