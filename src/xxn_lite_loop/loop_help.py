@@ -32,6 +32,7 @@ from .schema import ValidationError
 from .skills_catalog import ResolvedSkill, find_retired_skill_overrides, list_available_skills, resolve_skill_path
 from .store import FakeForge
 from .update_check import format_update_notice_lines, read_update_summary
+from .wakeup import build_wakeup_signals
 from .write_log import WriteLogCorruptedError, load_write_log_entries, resolve_write_log_store
 from .write_ops import load_config
 
@@ -230,7 +231,7 @@ def _config_err_summary(exc: BaseException, resolved_home: str | None, resolved_
 def _collect_config_summary(
     *, resolved_home: str | None, resolved_repo_dir: Path | None, cfg_path: Path,
     config_explicit: bool, env: Mapping[str, str], local_home: Path | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     active_json_path: Path | None = cfg_path if (config_explicit or cfg_path.is_file()) else None
     if active_json_path is None and not config_explicit and local_home is not None:
         cand = local_home / ".loop-config.json"
@@ -242,24 +243,27 @@ def _collect_config_summary(
             if isinstance(raw_json, dict):
                 reject_legacy_json_preferences(raw_json, source_label=str(active_json_path))
         except (ValidationError, ValueError, OSError) as exc:
-            return _config_err_summary(exc, resolved_home, resolved_repo_dir)
+            return _config_err_summary(exc, resolved_home, resolved_repo_dir), {}
     try:
         layered = resolve_layered_config(loop_home=resolved_home, repo_dir=resolved_repo_dir, include_hints=True, env=env)
     except (ValidationError, ValueError, OSError) as exc:
-        return _config_err_summary(exc, resolved_home, resolved_repo_dir)
-    return {
-        "ok": not layered.hints_errors, "loop_home": layered.loop_home, "repo_dir": layered.repo_dir,
-        "has_personal_preferences": layered.has_personal_preferences,
-        "has_repo_preferences": layered.has_repo_preferences,
-        "conflicts": [c.to_dict() for c in layered.conflicts],
-        "hints_count": len(layered.hints), "hints_errors": list(layered.hints_errors),
-        "hints_notice": layered.hints_notice, "rule_isolation": layered.rule_isolation,
-        "effective_summary": {
-            "retro": layered.effective.retro, "prod_verify": layered.effective.prod_verify,
-            "review_limit": layered.effective.review_limit,
-            "confirm": dict(layered.effective.confirm), "gates": dict(layered.effective.gates),
+        return _config_err_summary(exc, resolved_home, resolved_repo_dir), {}
+    return (
+        {
+            "ok": not layered.hints_errors, "loop_home": layered.loop_home, "repo_dir": layered.repo_dir,
+            "has_personal_preferences": layered.has_personal_preferences,
+            "has_repo_preferences": layered.has_repo_preferences,
+            "conflicts": [c.to_dict() for c in layered.conflicts],
+            "hints_count": len(layered.hints), "hints_errors": list(layered.hints_errors),
+            "hints_notice": layered.hints_notice, "rule_isolation": layered.rule_isolation,
+            "effective_summary": {
+                "retro": layered.effective.retro, "prod_verify": layered.effective.prod_verify,
+                "review_limit": layered.effective.review_limit,
+                "confirm": dict(layered.effective.confirm), "gates": dict(layered.effective.gates),
+            },
         },
-    }
+        dict(layered.effective.models),
+    )
 
 
 def _load_status_readonly(
@@ -702,7 +706,7 @@ def run_help(
         resolved_repo_dir = resolve_repo_dir_for_issue(
             runtime_config, issue_ref, cwd=eff_cwd, loop_home=resolved_home, discover_from_cwd=True,
         )
-    config_summary = _collect_config_summary(
+    config_summary, effective_models = _collect_config_summary(
         resolved_home=resolved_home, resolved_repo_dir=resolved_repo_dir,
         cfg_path=cfg_path,
         config_explicit=(cfg_flag_explicit if skill_only_mode else config_explicit),
@@ -715,6 +719,7 @@ def run_help(
     machine_facts: MachineFacts | None = None
     repo_facts: RepoFacts | None = None
     decision: EntryDecision | None = None
+    trusted_cfg: Mapping[str, Any] | None = None
 
     if not skill_only_mode:
         trusted_cfg = _load_trusted_config(cfg_path, config_explicit, local_home)
@@ -763,6 +768,23 @@ def run_help(
         onboarding_payload = {"machine": machine_facts.to_dict(), "repo": repo_facts.to_dict()}
 
     update_summary = read_update_summary(loop_home=resolved_home, env=eff_env)
+    sched_needed = False
+    patrol_needed = False
+    if status_available and isinstance(status_payload, Mapping):
+        st_summary = status_payload.get("summary") if isinstance(status_payload.get("summary"), Mapping) else {}
+        sched_needed = not bool(st_summary.get("idle", True))
+        patrol_needed = bool(st_summary.get("patrol_needed", False))
+    wakeup_payload = build_wakeup_signals(
+        config=runtime_config if isinstance(runtime_config, Mapping) else trusted_cfg,
+        models=effective_models,
+        cwd=eff_cwd,
+        repo_dir=resolved_repo_dir,
+        scheduler_needed=sched_needed,
+        scheduler_reason="当前存在待推进动作或在途会话，请按需唤醒或复用调度会话" if sched_needed else "",
+        patrol_needed=patrol_needed,
+        patrol_reason="当前存在活跃会话或待推进需求，请按需唤醒或复用巡检会话" if patrol_needed else "",
+        issue_ref=issue_ref or primary_issue,
+    )
     return 0, {
         "schema_version": HELP_SCHEMA_VERSION, "readonly": True, "status_available": status_available, "topic": topic,
         "onboarding_state": decision.onboarding_state if decision is not None else None,
@@ -771,7 +793,7 @@ def run_help(
         "onboarding": onboarding_payload, "next_steps": next_steps,
         "plain_summary": plain_summary, "doctor_summary": doctor_summary, "config_summary": config_summary,
         "recommendations": [rec.to_dict() for rec in recs], "skills": skills_out,
-        "update_summary": update_summary.to_dict(), "guardrail": HELP_GUARDRAIL,
+        "update_summary": update_summary.to_dict(), "wakeup": wakeup_payload, "guardrail": HELP_GUARDRAIL,
     }
 
 

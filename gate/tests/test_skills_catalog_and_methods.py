@@ -429,6 +429,26 @@ class TestNegativeViolationDetection(unittest.TestCase):
         self.assertNotIn("without explicit user approval", text)
         self.assertIn("Never rewrite already-pushed history", text)
 
+    def test_root_skill_md_satisfies_contract_18_and_three_layer_sop(self) -> None:
+        root_skill = REPO_ROOT / "SKILL.md"
+        self.assertTrue(root_skill.is_file(), f"Missing {root_skill}")
+        text = root_skill.read_text(encoding="utf-8")
+        self.assertEqual(
+            check_no_host_or_model_binding(text, label="SKILL.md"),
+            [],
+            "Root SKILL.md violated Decision #18 (host/model binding)",
+        )
+        for required_phrase in (
+            "wakeup.scheduler",
+            "wakeup.patrol",
+            "first_message",
+            "run_dir",
+            "idle=true",
+            "patrol_should_stop=true",
+            "retro-notes.md",
+        ):
+            self.assertIn(required_phrase, text, f"Root SKILL.md missing three-layer SOP anchor: {required_phrase}")
+
     def test_validator_catches_dangling_links_mjs_missing_license_and_line_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)

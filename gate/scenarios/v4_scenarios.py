@@ -1,4 +1,4 @@
-"""v4.0.0 core black-box contract scenarios (V4-CLAIM-1; PR-1.5+).
+"""v4.0.0 core black-box contract scenarios (V4-CLAIM-1, V4-BOOTSTRAP-1; PR-1.5+).
 
 Imported and executed by run_scenarios.py under the unconditional independent checker hook.
 """
@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from gate.scenarios.run_scenarios import (
+    FULL_DESIGN_MD,
     REPO,
     ROLE_PARTNER,
     Harness,
@@ -225,10 +226,236 @@ def scenario_v4_claim_1(h: Harness) -> None:
     assert not Path(c2["index_path"]).exists(), "released claim index must be cleaned after loop:已结束"
 
 
+def _assert_wakeup_contract(
+    payload: dict[str, Any],
+    *,
+    sched_needed: bool,
+    patrol_needed: bool,
+    sched_model: str | None,
+    patrol_model: str | None,
+) -> None:
+    wakeup = payload.get("wakeup")
+    assert isinstance(wakeup, dict) and set(wakeup) == {"scheduler", "patrol"}, payload
+    expected_fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
+    for role, needed, model in (
+        ("scheduler", sched_needed, sched_model),
+        ("patrol", patrol_needed, patrol_model),
+    ):
+        sig = wakeup[role]
+        assert isinstance(sig, dict) and set(sig) == expected_fields, (role, sig)
+        assert sig["needed"] is needed, (role, sig)
+        assert sig["model"] == model, (role, model, sig)
+        if needed:
+            for key in ("reason", "title", "run_dir", "first_message"):
+                assert isinstance(sig[key], str) and sig[key].strip(), (role, key, sig)
+        else:
+            assert sig["reason"] == "", (role, sig)
+            for key in ("title", "run_dir", "first_message"):
+                assert sig[key] is None, (role, key, sig)
+
+
+def _write_tmp(root: Path, name: str, content: str) -> Path:
+    path = root / name
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def scenario_v4_bootstrap_1(h: Harness) -> None:
+    """V4-BOOTSTRAP-1: 三层自举闭环（空闲初始态 -> 零兜底模型负对照 -> 显式模型正对照 -> 搭档命令 wakeup 与复盘重放 -> 活跃复用 -> 全局空闲退场）"""
+    h.forge.save()
+    # 1) Idle initial state: help --json reports needed=False, next idle=True, patrol should_stop=True, no role_models
+    help_idle = json.loads(h.cli("help", "--json", cwd_role=ROLE_PARTNER).stdout)
+    _assert_wakeup_contract(
+        help_idle,
+        sched_needed=False,
+        patrol_needed=False,
+        sched_model=None,
+        patrol_model=None,
+    )
+    nxt_idle = h.next()
+    assert nxt_idle["idle"] is True and nxt_idle["patrol_needed"] is False, nxt_idle
+    assert "role_models" not in nxt_idle, nxt_idle
+    pat_idle = h.patrol()
+    assert pat_idle["patrol_should_stop"] is True, pat_idle
+    assert "role_models" not in pat_idle, pat_idle
+
+    # 2) Negative control: ONLY models.stage configured -> wakeup.scheduler/patrol.model MUST stay None (zero fallback!)
+    h.set_preferences(models={"stage": "only-stage-model"})
+    new_file = _write_tmp(h.dir, "v4-bootstrap-new.md", "---\nsource: 用户\n---\n验证 D5 三层自举闭环\n")
+    new_out = json.loads(
+        h.cli("new", "--repo", REPO, "--title", "V4-BOOTSTRAP-1-三层自举", "--file", str(new_file), cwd_role=ROLE_PARTNER).stdout
+    )
+    iss = new_out["issue"]
+    _assert_wakeup_contract(
+        new_out,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model=None,
+        patrol_model=None,
+    )
+    des_file = _write_tmp(h.dir, "v4-bootstrap-design.md", FULL_DESIGN_MD)
+    des_out = json.loads(
+        h.cli("design", "--issue", iss, "--file", str(des_file), cwd_role=ROLE_PARTNER).stdout
+    )
+    assert des_out["missing"] == [], des_out
+    _assert_wakeup_contract(
+        des_out,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model=None,
+        patrol_model=None,
+    )
+
+    # 3) Positive control: explicit models.scheduler & models.patrol -> echoed faithfully across partner write commands
+    h.set_preferences(
+        models={
+            "stage": "only-stage-model",
+            "scheduler": "sched-model-v4",
+            "patrol": "patrol-model-v4",
+        }
+    )
+    plan_file = _write_tmp(
+        h.dir,
+        "v4-bootstrap-plan.md",
+        _plan_md(
+            1,
+            [("3.1", "验证自举", ["完成"])],
+            gates={"进入阶段交付": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            retro=False,
+        ),
+    )
+    rec_new = json.loads(
+        h.cli("record", "plan", "--issue", iss, "--file", str(plan_file), "--json", cwd_role=ROLE_PARTNER).stdout
+    )
+    assert rec_new["status"] == "新记", rec_new
+    _assert_wakeup_contract(
+        rec_new,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+    # Replay of same record -> status="已存在" MUST STILL emit needed=True (re-wakeup allowed)
+    rec_dup = json.loads(
+        h.cli("record", "plan", "--issue", iss, "--file", str(plan_file), "--json", cwd_role=ROLE_PARTNER).stdout
+    )
+    assert rec_dup["status"] == "已存在", rec_dup
+    _assert_wakeup_contract(
+        rec_dup,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+
+    run_file = _write_tmp(h.dir, "v4-bootstrap-run.md", _run_md("on"))
+    rec_run = json.loads(
+        h.cli("record", "run", "--issue", iss, "--file", str(run_file), "--json", cwd_role=ROLE_PARTNER).stdout
+    )
+    assert rec_run["status"] == "新记", rec_run
+    _assert_wakeup_contract(
+        rec_run,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+
+    # ask-downgrade + void --json also expose wakeup
+    dg_out = json.loads(
+        h.cli("ask-downgrade", "--issue", iss, "--to", "直行", cwd_role=ROLE_PARTNER).stdout
+    )
+    _assert_wakeup_contract(
+        dg_out,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+    ask_cid = int(str(dg_out["url"]).rsplit("#issuecomment-", 1)[-1])
+    void_out = json.loads(
+        h.cli(
+            "void",
+            "--issue",
+            iss,
+            "--comment",
+            str(ask_cid),
+            "--reason",
+            "演练作废并验证 wakeup",
+            "--json",
+            cwd_role=ROLE_PARTNER,
+        ).stdout
+    )
+    assert void_out["status"] == "新记", void_out
+    _assert_wakeup_contract(
+        void_out,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+
+    # 4) Active reuse phase: help --json reports needed=True, next idle=False, patrol should_stop=False
+    help_active = json.loads(h.cli("help", "--json", cwd_role=ROLE_PARTNER).stdout)
+    _assert_wakeup_contract(
+        help_active,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+    nxt_active = h.next()
+    assert nxt_active["idle"] is False and nxt_active["patrol_needed"] is True, nxt_active
+    assert "role_models" not in nxt_active, nxt_active
+    pat_active = h.patrol()
+    assert pat_active["patrol_should_stop"] is False, pat_active
+    assert "role_models" not in pat_active, pat_active
+
+    # 5) Partner close emits wakeup -> scheduler drains close_issue & label_done -> global idle exit
+    close_out = json.loads(
+        h.cli("close", "--issue", iss, "--result", "放弃", "--reason", "三层自举收尾验证", cwd_role=ROLE_PARTNER).stdout
+    )
+    assert close_out["status"] == "新记", close_out
+    _assert_wakeup_contract(
+        close_out,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+    for _ in range(4):
+        nxt_step = h.next(iss)
+        if not nxt_step["actions"]:
+            break
+        step_res = h.execute_action(nxt_step["actions"][0])
+        assert "wakeup" not in step_res, f"scheduler --action must not emit partner wakeup: {step_res}"
+
+    nxt_done = h.next()
+    assert nxt_done["idle"] is True and nxt_done["patrol_needed"] is False, nxt_done
+    assert "role_models" not in nxt_done, nxt_done
+    pat_done = h.patrol()
+    assert pat_done["patrol_should_stop"] is True, pat_done
+    assert "role_models" not in pat_done, pat_done
+    help_done = json.loads(h.cli("help", "--json", cwd_role=ROLE_PARTNER).stdout)
+    _assert_wakeup_contract(
+        help_done,
+        sched_needed=False,
+        patrol_needed=False,
+        sched_model="sched-model-v4",
+        patrol_model="patrol-model-v4",
+    )
+
+
 V4_SCENARIOS = [
     (
         "V4-CLAIM-1",
         "ADE 原生 worktree（含 detached HEAD）多仓 --join、双会话竞态覆盖、已认领拒管理命令、D4 释放与 close worktree_warnings 闭环",
         scenario_v4_claim_1,
+    ),
+    (
+        "V4-BOOTSTRAP-1",
+        "三层自举闭环（空闲初始态 -> 零兜底模型负对照 -> 显式模型正对照 -> 搭档写命令与重放 wakeup -> 活跃复用 -> 全局空闲退场）",
+        scenario_v4_bootstrap_1,
     ),
 ]

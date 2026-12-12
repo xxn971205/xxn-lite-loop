@@ -391,6 +391,7 @@ class TestSingleIssueIsolationAndFaultTolerance(unittest.TestCase):
                         step=f"lost-{attempts}-sibling-fault",
                         config=cfg,
                         incomplete_repos=faults,
+                        features=("claim", "no_workdir", "wakeup"),
                     )
                     st = loop_status(
                         issues,

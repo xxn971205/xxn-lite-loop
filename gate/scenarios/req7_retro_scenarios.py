@@ -157,7 +157,7 @@ def _run_retro_cli(
             },
             label,
             config=h._load_config(),
-            features=("claim", "no_workdir"),
+            features=("claim", "no_workdir", "wakeup"),
         )
     return proc
 
@@ -844,7 +844,7 @@ def scenario_req7_retro_2(h: Harness) -> None:
         },
         "REQ7-RETRO-2:stage-b-rc4-cli",
         config=h._load_config(),
-        features=("claim", "no_workdir"),
+        features=("claim", "no_workdir", "wakeup"),
     )
 
 

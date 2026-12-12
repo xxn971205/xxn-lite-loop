@@ -30,6 +30,7 @@ from .schema import (
     validate_record_core_schema,
     validate_unit_brief_refs,
 )
+from .wakeup import build_wakeup_signals
 from .write_log import (
     WriteLogStore,
     _analyze_issue_write_log_entries,
@@ -94,6 +95,7 @@ def _run_adopt_log(
     forge: Any,
     config: dict[str, Any],
     *,
+    cwd: str | None = None,
     write_log: WriteLogStore | None = None,
 ) -> int:
     """Atomic cold-machine write-log adoption for one issue under `issue_lock` -> `write_session()` (Ruling D1.2-D1.6)."""
@@ -161,6 +163,13 @@ def _run_adopt_log(
                                 "adopted": 0,
                                 "adopted_comment_ids": [],
                                 "total_issue_entries": len(issue_entries_list),
+                                "wakeup": build_wakeup_signals(
+                                    config=config,
+                                    cwd=cwd,
+                                    scheduler_needed=True,
+                                    scheduler_reason="本机写入日志已完成接管，可按需补唤醒调度与巡检",
+                                    issue_ref=canonical_ref,
+                                ),
                             },
                             ensure_ascii=False,
                         )
@@ -451,6 +460,13 @@ def _run_adopt_log(
         "adopted_comment_ids": [int(e["comment_id"]) for e in adopted_entries],
         "kept_takeover_void_ids": sorted(keep_issue_comment_ids),
         "total_issue_entries": len(keep_issue_comment_ids) + len(adopted_entries),
+        "wakeup": build_wakeup_signals(
+            config=config,
+            cwd=cwd,
+            scheduler_needed=True,
+            scheduler_reason="已完成冷机写入日志接管，需推进调度与巡检",
+            issue_ref=canonical_ref,
+        ),
     }
     print(json.dumps(out_adopt, ensure_ascii=False))
     return 0
@@ -469,8 +485,9 @@ def cmd_sync(
     explicit_issue = bool(args.issue)
     if adopt_log and cleanup_obsolete:
         raise ValidationError("loop sync --adopt-log 与 --cleanup-obsolete-prs 互斥，禁止同时指定")
+    cwd = os.getcwd()
     ctx, _ = _require_management_ctx(
-        os.getcwd(),
+        cwd,
         config=config,
         command="sync",
         cleanup_obsolete_prs=cleanup_obsolete,
@@ -482,7 +499,7 @@ def cmd_sync(
             raise ValidationError(f"loop sync --adopt-log 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
         if not explicit_issue:
             raise ValidationError("loop sync --adopt-log 必须显式指定 --issue <仓#号>，禁止批量接管")
-        return _run_adopt_log(str(args.issue), forge, config, write_log=write_log)
+        return _run_adopt_log(str(args.issue), forge, config, cwd=cwd, write_log=write_log)
     if cleanup_obsolete:
         if ctx.role != "调度":
             raise ValidationError(f"loop sync --cleanup-obsolete-prs 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")

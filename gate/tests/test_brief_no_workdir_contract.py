@@ -301,7 +301,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         self.assertEqual(act1["then"], EXPECTED_OPEN_THEN)
 
         forge = FakeForge(self.store_path)
-        check_after_next(forge, self.home, OWNER, issue_ref, nx1, "next:stage1", config=self.config_data, features=("claim", "no_workdir"))
+        check_after_next(forge, self.home, OWNER, issue_ref, nx1, "next:stage1", config=self.config_data, features=("claim", "no_workdir", "wakeup"))
 
         rc, out_b1, err_b1 = self._run_cli(["brief", "--action", act1["key"]], cwd=sched)
         self.assertEqual(rc, 0, err_b1)
@@ -332,7 +332,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
             {"rc": 0, "stdout": out_b1, "records": [rec1], "body_changed": False},
             "brief:1#1",
             config=self.config_data,
-            features=("claim", "no_workdir"),
+            features=("claim", "no_workdir", "wakeup"),
         )
 
         # 2) 0.4 replay orthogonality: change personal hints.md, re-run brief -> exact persisted body + same contract

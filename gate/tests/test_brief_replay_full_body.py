@@ -126,6 +126,7 @@ class TestBriefReplayFullBody(unittest.TestCase):
                 h.loop_home / "roles" / "调度",
                 {"rc": replay_res.returncode, "stdout": replay_res.stdout, "log_delta": []},
                 step="pr2b-brief-action-replay",
+                features=("claim", "no_workdir", "wakeup"),
             )
 
             # 2) Replay via manual `loop brief --issue ... --stage 3.1 --attempt 1` -> exact persisted `brief`, zero writes

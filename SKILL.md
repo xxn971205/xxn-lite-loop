@@ -23,6 +23,14 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
    - 当 `update_summary.skill_drifts` 中存在 `status` 为 `drift` 或 `missing` 的目录项时，提醒对应技能目录与当前命令行版本不一致（或缺失），可运行 `loop-install --target <目录>` 同步技能。
    - 当用户追问新版发布内容或更新日志时，运行 `loop-install --changelog`（按需加 `--from <旧版本> --to <新版本>`、`--offline` 或 `--json`）读取真实发布说明后转述，不凭空编造改动。
 
+## 三层角色运转闭环（搭档 → 调度 / 巡检）
+
+1. **搭档先落账再唤醒**：用户只与搭档对话。搭档在已登记业务仓主检出目录完成落账（`new`、`design`、`record` 加 `--json`、`reask`、`ask-downgrade`、`void` 加 `--json`、`close`、`sync --adopt-log`，或启动诊断 `loop help --json`）后，按返回对象中的 `wakeup.scheduler` 与 `wakeup.patrol`（固定 6 字段：`needed`、`reason`、`model`、`title`、`run_dir`、`first_message`）决定是否唤醒。重复落账返回 `已存在` 时同样透出 `needed=true`，便于补唤醒。
+2. **按角色幂等复用与确认重拉**：当 `wakeup.<role>.needed` 为 `true` 时，先检查当前是否已有在跑的调度或巡检会话；若已有在跑会话，先向该老会话发消息触发新一轮并确认对方已开始新一轮推进；若无在跑会话或确认未接单，则在 `run_dir` 目录中按 `title`、`first_message` 与 `model`（为 `null` 时沿用默认模型，绝不降级借用 `models.stage`）新拉起对应角色会话。
+3. **调度主循环与单元自认领**：调度会话循环执行 `loop next --json`，依次推进全部待执行动作；开单元会话时按动作中的标题、参与仓与简报全文启动独立顶层会话，单元会话在各自独立 worktree 中先运行 `loop claim --brief <简报key>` 完成认领，代码推送统一使用 `git push origin HEAD:refs/heads/loopwork/...`。
+4. **仅按全仓结果退场与等待项移交**：调度与巡检只允许依据**全仓扫描结果**退场，单需求过滤不得触发退场。调度在全仓 `loop next --json` 返回 `idle=true`、巡检在全仓 `loop patrol` 返回 `patrol_should_stop=true` 时，须再复查一次全仓状态确认仍无在途会话与待执行动作，将剩余等待用户或搭档处理的事项移交回搭档后自行退场。
+5. **随手体感摩擦收录**：推进中途用户随口反馈流程或体验摩擦点时，搭档直接追加记录到本机 `<loop_home>/state/retro-notes.md`（写明时间、全限定需求号 `<仓#号>`、环节与现象），不调用平台写接口、不污染需求单、不打断当前推进；阶段 6 复盘会自动合并读取。
+
 ## 三档与适用边界
 
 | 档位 | 适用场景 | 核心特征 |

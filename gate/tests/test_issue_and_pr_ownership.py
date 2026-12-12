@@ -207,7 +207,16 @@ class TestIssueIntakeGate(unittest.TestCase):
         self.assertEqual(nxt["actions"], [])
         self.assertEqual(nxt["waiting"], [])
         self.assertTrue(nxt["idle"])
-        check_after_next(self.forge.data, self.home, OWNER, ref, nxt, "no-intake-next", config=self.cfg)
+        check_after_next(
+            self.forge.data,
+            self.home,
+            OWNER,
+            ref,
+            nxt,
+            "no-intake-next",
+            config=self.cfg,
+            features=("claim", "no_workdir", "wakeup"),
+        )
         st = loop_status([self.forge.get_issue(ref)], self.cfg)
         self.assertEqual(st["issues"], [])
         self.assertTrue(st["summary"]["idle"])
