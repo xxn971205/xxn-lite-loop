@@ -70,12 +70,14 @@ class _RealLikeNonHydratedForge:
         return stripped
 
     def list_loop_issues(
-        self, repos: Any, owner: str, *, include_ended: bool = False
+        self, repos: Any, owner: str, *, include_ended: bool = False, include_comments: bool = True
     ) -> list[dict[str, Any]]:
-        return [
-            self.get_issue(i["ref"])
-            for i in self._inner.list_loop_issues(repos, owner, include_ended=include_ended)
-        ]
+        listed = self._inner.list_loop_issues(
+            repos, owner, include_ended=include_ended, include_comments=include_comments
+        )
+        if not include_comments:
+            return listed
+        return [self.get_issue(i["ref"]) for i in listed]
 
     def get_pr(
         self,

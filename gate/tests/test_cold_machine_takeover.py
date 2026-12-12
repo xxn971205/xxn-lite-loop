@@ -1029,8 +1029,14 @@ class TestColdMachineTakeover(unittest.TestCase):
                 *,
                 include_closed: bool = False,
                 include_ended: bool = False,
+                include_comments: bool = True,
             ) -> list[dict[str, Any]]:
-                return [self._issue]
+                if include_comments:
+                    return [self._issue]
+                meta = dict(self._issue)
+                meta["comments_count"] = len(self._issue.get("comments") or [])
+                meta["comments"] = []
+                return [meta]
 
             def list_issues(self, repos: list[str], *, state: str = "all", labels: list[str] | None = None) -> list[dict[str, Any]]:
                 return [self._issue]

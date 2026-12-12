@@ -244,12 +244,21 @@ class MultiRepoForge:
         return self._adapter_for_issue(issue_ref).get_issue(issue_ref)
 
     def list_loop_issues(
-        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+        self,
+        repos: Sequence[str],
+        owner: str,
+        *,
+        include_ended: bool = False,
+        include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for repo in repos:
             # B4: Scan strictly under the caller's issue owner so bulk status/next matches fold_issue visibility
-            results.extend(self.adapter_for_repo(repo).list_loop_issues([repo], owner, include_ended=include_ended))
+            results.extend(
+                self.adapter_for_repo(repo).list_loop_issues(
+                    [repo], owner, include_ended=include_ended, include_comments=include_comments
+                )
+            )
         return results
 
     def add_comment(

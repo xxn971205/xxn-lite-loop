@@ -169,6 +169,7 @@ def _run_adopt_log(
                                     scheduler_needed=True,
                                     scheduler_reason="本机写入日志已完成接管，可按需补唤醒调度与巡检",
                                     issue_ref=canonical_ref,
+                                    record_key="adopt-log",
                                 ),
                             },
                             ensure_ascii=False,
@@ -466,6 +467,7 @@ def _run_adopt_log(
             scheduler_needed=True,
             scheduler_reason="已完成冷机写入日志接管，需推进调度与巡检",
             issue_ref=canonical_ref,
+            record_key="adopt-log",
         ),
     }
     print(json.dumps(out_adopt, ensure_ascii=False))

@@ -69,7 +69,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             self.assertTrue(any("skills/xxn-lite-loop-help/SKILL.md" in e for e in report.errors), report.errors)
 
     def test_methods_line_limits_follow_intact_and_no_unregistered_cli_commands(self) -> None:
-        self.assertEqual(len(EXPECTED_METHOD_FILES), 10)
+        self.assertEqual(len(EXPECTED_METHOD_FILES), 13)
         for fname in EXPECTED_METHOD_FILES:
             path = METHODS_REPO_DIR / fname
             self.assertTrue(path.is_file(), f"Missing {path}")
@@ -82,6 +82,9 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("直行", text)
                 self.assertIn("定型", text)
                 self.assertIn("实证", text)
+                self.assertIn("methods/partner.md", text)
+                self.assertIn("methods/scheduler.md", text)
+                self.assertIn("methods/patrol.md", text)
             elif fname == "follow.md":
                 # #8 accepted follow method must not regress.
                 self.assertIn("loop follow check-reply", text)
@@ -90,6 +93,48 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("收到，这件事需要负责人确认，确认后在群里回复。", text)
             else:
                 self.assertLessEqual(len(lines), 30, f"{fname} has {len(lines)} lines")
+                if fname == "patrol.md":
+                    for anchor in (
+                        "有脚本跑脚本",
+                        "有数据源读数据源",
+                        "有会话读会话",
+                        "零数据源兜底",
+                        "0-token",
+                        "patrol.interval_minutes",
+                        "loop patrol --dry-run",
+                        "unverified_session_stale",
+                        "partner_handoff_user_waits",
+                        "patrol_should_stop=true",
+                    ):
+                        self.assertIn(anchor, text, f"methods/patrol.md missing required clause: {anchor}")
+                elif fname == "scheduler.md":
+                    for anchor in (
+                        "loop next --json",
+                        "45 秒",
+                        "idle=true",
+                        "单次结构化业务汇总",
+                    ):
+                        self.assertIn(anchor, text, f"methods/scheduler.md missing required clause: {anchor}")
+                elif fname == "partner.md":
+                    for anchor in (
+                        "先只读预览",
+                        "wakeup.scheduler",
+                        "wakeup.patrol",
+                        "patrol_needed=false",
+                        "目标分支",
+                        "候选版本",
+                        "改动范围",
+                        "检查结果",
+                        "合并方式",
+                        "attend_work",
+                        "registration",
+                        "host_verified",
+                        "H6",
+                        "R1–R4",
+                        "bro",
+                        "ketchup",
+                    ):
+                        self.assertIn(anchor, text, f"methods/partner.md missing required clause: {anchor}")
 
             if fname == "common.md":
                 self.assertIn("loop help --skill", text)
@@ -110,6 +155,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
 
         # Verify expected 5.9 auxiliary skills are wired across the stage methods.
         expected_refs = {
+            "partner.md": {"bro", "ketchup"},
             "intake.md": {"how", "reframe", "why", "blast-radius", "sharpen", "figure-it-out"},
             "planning.md": {"architect", "interrogate", "arena"},
             "delivery.md": {"tdd", "deslop", "no-comments", "thermo-nuclear-review", "thermos", "interrogate"},
@@ -446,6 +492,11 @@ class TestNegativeViolationDetection(unittest.TestCase):
             "idle=true",
             "patrol_should_stop=true",
             "retro-notes.md",
+            "13 份默认方法论",
+            "methods/partner.md",
+            "methods/scheduler.md",
+            "methods/patrol.md",
+            "patrol.interval_minutes",
         ):
             self.assertIn(required_phrase, text, f"Root SKILL.md missing three-layer SOP anchor: {required_phrase}")
 

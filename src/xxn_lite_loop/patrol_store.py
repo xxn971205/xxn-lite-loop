@@ -68,7 +68,11 @@ class PatrolRuntimeStore:
                 for ref, patch in issue_updates.items():
                     canon = canonicalize_issue_ref(ref)
                     cur = dict(state["issues"].get(canon) or {})
-                    cur.update(dict(patch))
+                    for pk, pv in patch.items():
+                        if pv is None:
+                            cur.pop(pk, None)
+                        else:
+                            cur[pk] = pv
                     state["issues"][canon] = cur
             if reminded_bells:
                 state["reminded_bells"].update(dict(reminded_bells))

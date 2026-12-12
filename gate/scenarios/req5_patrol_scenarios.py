@@ -369,10 +369,80 @@ def scenario_req5_patrol_4_reminders_and_global_stop_handoff(h: Harness) -> None
     assert len(p_paused["partner_handoff_user_waits"]) == 1 and p_paused["partner_handoff_user_waits"][0]["fq_key"] == hw["fq_key"], p_paused
 
 
+def scenario_req5_patrol_5_interval_anchor_and_wakeup_event_anchor(h: Harness) -> None:
+    """REQ5-PATROL-5: patrol.interval_minutes 配置透传与 wakeup 事件锚点 + 已结束单 ended_anchor 早退/--dry-run 不落缓存/--issue 强深审"""
+    h.set_preferences(patrol={"interval_minutes": 25, "stale_minutes": 60})
+    intake_file = h.dir / "req5-patrol-5-intake.md"
+    intake_file.write_text("---\nsource: 用户\n---\n验证 D2 巡检周期与历史单早退\n", encoding="utf-8")
+    new_out = json.loads(
+        h.cli(
+            "new",
+            "--repo",
+            "xiet0104/demo",
+            "--title",
+            "REQ5-PATROL-5-周期与锚点",
+            "--file",
+            str(intake_file),
+            cwd_role=ROLE_PARTNER,
+        ).stdout
+    )
+    iss = new_out["issue"]
+    wakeup = new_out["wakeup"]
+    expected_keys = {"needed", "reason", "model", "title", "run_dir", "first_message"}
+    assert set(wakeup["scheduler"].keys()) == expected_keys, wakeup
+    assert set(wakeup["patrol"].keys()) == expected_keys, wakeup
+    assert f"{iss}:intake" in wakeup["scheduler"]["first_message"], wakeup["scheduler"]
+    assert f"{iss}:intake" in wakeup["patrol"]["first_message"], wakeup["patrol"]
+    assert "patrol.interval_minutes=25" in wakeup["patrol"]["first_message"], wakeup["patrol"]
+
+    # Cleanly close the issue through A4 (`close` -> `close_issue` -> `label_done`) so it is genuinely ended & view-synced
+    close_out = json.loads(
+        h.cli("close", "--issue", iss, "--result", "放弃", "--reason", "测试收尾", cwd_role=ROLE_PARTNER).stdout
+    )
+    assert close_out["status"] == "新记", close_out
+    for _ in range(4):
+        nxt = h.next(iss)
+        if not nxt["actions"]:
+            break
+        h.execute_action(nxt["actions"][0])
+
+    # 1) --dry-run must NOT write ended_anchor to patrol-runtime.json
+    rt_file = h.loop_home / "state" / "patrol-runtime.json"
+    if rt_file.is_file():
+        rt_data = json.loads(rt_file.read_text(encoding="utf-8"))
+        rt_data.get("issues", {}).pop(iss, None)
+        rt_file.write_text(json.dumps(rt_data, ensure_ascii=False), encoding="utf-8")
+    p_dry = json.loads(h.cli("patrol", "--dry-run", cwd_role=ROLE_PATROL).stdout)
+    assert p_dry["interval_minutes"] == 25, p_dry
+    if rt_file.is_file():
+        rt_after_dry = json.loads(rt_file.read_text(encoding="utf-8"))
+        assert "ended_anchor" not in (rt_after_dry.get("issues", {}).get(iss) or {}), rt_after_dry
+
+    # 2) Round 1 live global patrol deep-audits and writes 7-key ended_anchor
+    p1 = h.patrol()
+    assert p1["interval_minutes"] == 25 and p1["patrol_should_stop"] is True and p1["findings"] == [], p1
+    assert any(v["issue"] == iss and v["status"] in {"in_sync", "refreshed_round1"} for v in p1["view_sync"]), p1
+    rt_after_live = json.loads(rt_file.read_text(encoding="utf-8"))
+    anchor = (rt_after_live.get("issues", {}).get(iss) or {}).get("ended_anchor")
+    assert isinstance(anchor, dict) and set(anchor.keys()) == {
+        "state", "labels", "updated_at", "comments_count", "body_sha256", "issue_write_log_sha256", "verified_at"
+    }, anchor
+
+    # 3) Round 2 global patrol hits ended_anchor early exit (view_sync skips deep scan!)
+    p2 = h.patrol()
+    assert p2["interval_minutes"] == 25 and p2["patrol_should_stop"] is True and p2["findings"] == [], p2
+    assert not any(v["issue"] == iss for v in p2["view_sync"]), f"Expected ended_anchor early exit: {p2}"
+
+    # 4) Explicit `--issue` forces deep audit despite fresh ended_anchor
+    p_exp = h.patrol(iss)
+    assert any(v["issue"] == iss and v["status"] == "in_sync" for v in p_exp["view_sync"]), p_exp
+
+
 REQ5_PATROL_SCENARIOS = [
     ("REQ5-PATROL-1", "REQ5-PATROL-1: --dry-run 锁前零写盘与 D1=A 默认 120s 宽限期（仅 missing、exited 立即失联）", scenario_req5_patrol_1_dry_run_and_d1a_grace),
     ("REQ5-PATROL-2", "REQ5-PATROL-2: Step 1B 轮数/静默筛查（含 activity_unavailable）与 Step 2 锁内复核及防重/防误杀水位", scenario_req5_patrol_2_step1b_suspects_and_step2_watermark),
     ("REQ5-PATROL-3A", "REQ5-PATROL-3A: 正常同步落摘要首巡检识私改、异常态视图写保护、滞后首轮刷新不中停与伪造 loop:已结束拦截", scenario_req5_patrol_3a_view_protection_tamper_lag_and_spoofed_ended),
     ("REQ5-PATROL-3", "REQ5-PATROL-3: D2=A 对账不符先停会话、停机回写失败不误记失联、不计失败及 void 沿原 -r1 接手", scenario_req5_patrol_3_d2a_stop_first_no_count_and_void_resume),
     ("REQ5-PATROL-4", "REQ5-PATROL-4: 15m 提问补敲/24h/管理会话 70% 提醒防重与完整仓库清单全局停巡检交接（含暂停态与 next_remind_at）", scenario_req5_patrol_4_reminders_and_global_stop_handoff),
+    ("REQ5-PATROL-5", "REQ5-PATROL-5: patrol.interval_minutes 与 wakeup 事件锚点及已结束单 ended_anchor 早退/--dry-run/--issue 强深审", scenario_req5_patrol_5_interval_anchor_and_wakeup_event_anchor),
 ]

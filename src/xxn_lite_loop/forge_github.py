@@ -121,16 +121,27 @@ def _normalize_comment(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _normalize_issue(repo: str, raw: Mapping[str, Any], *, comments: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+def _normalize_issue(
+    repo: str, raw: Mapping[str, Any], *, comments: Sequence[dict[str, Any]] | None = ()
+) -> dict[str, Any]:
     number = _require_non_bool_int(raw, "number", "issue")
     assignees = _extract_assignees(raw)
+    raw_cc = raw.get("comments")
+    if isinstance(raw_cc, int) and not isinstance(raw_cc, bool):
+        comments_count: int | None = raw_cc
+    elif comments is not None:
+        comments_count = len(comments)
+    else:
+        comments_count = None
+    updated_at = str(raw.get("updated_at") or "") or None
     return {
         "repo": repo, "number": number, "ref": format_issue_ref(repo, number),
         "title": str(raw.get("title") or ""), "body": "" if raw.get("body") is None else str(raw["body"]),
         "assignee": assignees[0] if assignees else "", "assignees": assignees,
         "labels": _extract_label_names(raw.get("labels")),
         "state": str(raw.get("state") or "open"), "closed_at": raw.get("closed_at"),
-        "merged_prs": {}, "prs": {}, "comments": list(comments),
+        "updated_at": updated_at, "comments_count": comments_count,
+        "merged_prs": {}, "prs": {}, "comments": list(comments) if comments is not None else [],
     }
 
 
@@ -493,7 +504,12 @@ class GitHubForge:
         return _normalize_issue(repo, raw, comments=self._fetch_issue_comments(repo, number))
 
     def list_loop_issues(
-        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+        self,
+        repos: Sequence[str],
+        owner: str,
+        *,
+        include_ended: bool = False,
+        include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         enc_owner = quote(owner, safe="")
         results: list[dict[str, Any]] = []
@@ -508,9 +524,13 @@ class GitHubForge:
             for raw in raw_items:
                 if "pull_request" in raw:
                     continue
-                issue = _normalize_issue(repo, raw, comments=[])
+                issue = _normalize_issue(repo, raw, comments=None)
                 if is_owned_loop_issue(issue, owner) if include_ended else issue_visible_to_owner(issue, owner):
-                    issue["comments"] = self._fetch_issue_comments(repo, issue["number"])
+                    if include_comments:
+                        fetched = self._fetch_issue_comments(repo, issue["number"])
+                        issue["comments"] = fetched
+                        if issue["comments_count"] is None:
+                            issue["comments_count"] = len(fetched)
                     results.append(issue)
         return results
 

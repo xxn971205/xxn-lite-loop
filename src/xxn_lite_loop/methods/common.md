@@ -17,5 +17,5 @@
 
 ## 辅助 skill 与子代理红线
 
-- 宿主已装辅助 skill 直调；未装时运行 `loop help --skill <技能名>` 定位随包复刻件绝对路径（优先 `<loop_home>/skills/<技能名>/SKILL.md` 个人覆盖，零 Git 写入）；搭档与用户沟通进度可按需选用 `bro`、`ketchup`，不确定下一步或配置时可先用 `xxn-lite-loop-help`。
+- 顶层角色分别遵循 `methods/partner.md`（搭档对客大白话、只读预览与接单闭环）、`methods/scheduler.md`（三层异步调度）与 `methods/patrol.md`（分层巡检规程）；宿主已装辅助 skill 直调，未装时运行 `loop help --skill <技能名>` 定位随包复刻件（优先个人覆盖，零 Git 写入）；搭档沟通可按需选用 `bro`、`ketchup`，不确定下一步可先用 `xxn-lite-loop-help`。
 - 任何子代理严禁写 Git、严禁对外说话；所有台账变更均由本会话经授权 `loop` 命令统一落盘。

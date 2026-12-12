@@ -361,8 +361,12 @@ class _MinimalProtocolForge:
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         return self._inner.get_issue(issue_ref)
 
-    def list_loop_issues(self, repos: Any, owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
-        return self._inner.list_loop_issues(repos, owner, include_ended=include_ended)
+    def list_loop_issues(
+        self, repos: Any, owner: str, *, include_ended: bool = False, include_comments: bool = True
+    ) -> list[dict[str, Any]]:
+        return self._inner.list_loop_issues(
+            repos, owner, include_ended=include_ended, include_comments=include_comments
+        )
 
     def query_sessions(self) -> HostSessionSnapshot:
         return self._inner.query_sessions()

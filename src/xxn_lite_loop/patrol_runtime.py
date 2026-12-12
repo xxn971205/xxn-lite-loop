@@ -3,14 +3,18 @@ canonical view-sync lag/tamper evaluation, and 15m/24h reminders + global stop-p
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
+from .body_hash import issue_body_sha256
 from .engine import (
     FoldedIssue,
     _is_retro_ended,
+    all_running_briefs,
     all_unstopped_briefs,
     fold_issue,
     is_retro_on,
@@ -24,7 +28,7 @@ from .patrol_store import (
     PATROL_RUNTIME_FILENAME,
     PatrolRuntimeStore,
 )
-from .write_log import WriteLogStore
+from .write_log import WriteLogStore, canonicalize_issue_ref, has_non_takeover_void_issue_log
 from .ledger_sync import (
     _sync_labels_and_ledger,
     build_expected_ledger_view,
@@ -33,18 +37,37 @@ from .ledger_sync import (
 from .commit_errors import CommitStageError
 
 __all__ = [
+    "ENDED_ANCHOR_TTL_SECONDS",
     "PATROL_RUNTIME_FILENAME",
     "PatrolRuntimeStore",
+    "TAKEOVER_FINGERPRINT_TTL_SECONDS",
+    "_build_issue_cache_fingerprint",
     "_collect_management_context_reminders",
     "_collect_time_based_reminders_and_handoff",
+    "_collect_unverified_session_stale_reminders",
     "_elapsed_seconds_since",
+    "_ended_anchor_matches",
     "_evaluate_view_sync_for_issue",
+    "_has_host_running_session_for_issue",
     "_is_ended_label_legitimate",
+    "_issue_write_log_sha256",
     "_parse_iso_dt",
     "_patrol_thresholds",
+    "_takeover_fingerprint_matches",
 ]
 
 _MANAGEMENT_ROLE_TOKENS = frozenset({"搭档", "调度", "巡检", "partner", "scheduler", "patrol"})
+ENDED_ANCHOR_TTL_SECONDS = 24 * 3600
+TAKEOVER_FINGERPRINT_TTL_SECONDS = 24 * 3600
+_CLOCK_SKEW_TOLERANCE_SECONDS = 60.0
+_CACHE_FINGERPRINT_FIELDS: tuple[str, ...] = (
+    "state",
+    "labels",
+    "updated_at",
+    "comments_count",
+    "body_sha256",
+    "issue_write_log_sha256",
+)
 
 
 def _parse_iso_dt(raw: Any) -> datetime | None:
@@ -73,19 +96,191 @@ def _elapsed_seconds_since(iso_ts: Any, *, now_dt: datetime | None = None) -> fl
 def _patrol_thresholds(config: Mapping[str, Any]) -> dict[str, int]:
     pat = config.get("patrol") if isinstance(config.get("patrol"), Mapping) else {}
 
-    def _int_or(key: str, default: int, *, min_val: int = 1) -> int:
+    def _int_or(key: str, default: int, *, min_val: int = 1, max_val: int | None = None) -> int:
         val = pat.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= min_val:
-            return val
+            if max_val is None or val <= max_val:
+                return val
         return default
 
     return {
-        "context_pct": _int_or("context_pct", 70, min_val=1),
+        "context_pct": _int_or("context_pct", 70, min_val=1, max_val=100),
         "max_turns": _int_or("max_turns", 60, min_val=1),
         "stale_minutes": _int_or("stale_minutes", 60, min_val=1),
         "bell_reminder_minutes": _int_or("bell_reminder_minutes", 15, min_val=1),
         "user_wait_reminder_hours": _int_or("user_wait_reminder_hours", 24, min_val=1),
+        "interval_minutes": _int_or("interval_minutes", 15, min_val=5, max_val=120),
     }
+
+
+def _issue_write_log_sha256(issue_ref: str, wl_entries: Sequence[Mapping[str, Any]]) -> str:
+    """Deterministic SHA-256 of ALL local write-log entries for `issue_ref` (including `takeover_void`)."""
+    canon = canonicalize_issue_ref(issue_ref)
+    items = [
+        entry
+        for entry in wl_entries
+        if isinstance(entry, Mapping)
+        and isinstance(entry.get("issue"), str)
+        and canonicalize_issue_ref(entry["issue"]) == canon
+    ]
+    raw = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _build_issue_cache_fingerprint(
+    issue: Mapping[str, Any],
+    issue_ref: str,
+    wl_entries: Sequence[Mapping[str, Any]],
+    *,
+    comments_loaded: bool = False,
+) -> dict[str, Any]:
+    """Build observable issue + local-log fingerprint for ended/takeover early-exit screening."""
+    if comments_loaded:
+        raw_comments = issue.get("comments")
+        comments_count: int | None = len(raw_comments) if isinstance(raw_comments, list) else 0
+    else:
+        raw_cc = issue.get("comments_count")
+        if isinstance(raw_cc, int) and not isinstance(raw_cc, bool):
+            comments_count = raw_cc
+        else:
+            comments_count = None
+    return {
+        "state": str(issue.get("state") or ""),
+        "labels": sorted(str(lb) for lb in (issue.get("labels") or [])),
+        "updated_at": str(issue.get("updated_at") or ""),
+        "comments_count": comments_count,
+        "body_sha256": issue_body_sha256(str(issue.get("body") or "")),
+        "issue_write_log_sha256": _issue_write_log_sha256(issue_ref, wl_entries),
+    }
+
+
+def _has_host_running_session_for_issue(issue_ref: str, host_sessions: Mapping[str, Any] | None) -> bool:
+    if not isinstance(host_sessions, Mapping):
+        return False
+    prefix = f"{issue_ref}:"
+    return any(
+        isinstance(skey, str)
+        and skey.startswith(prefix)
+        and isinstance(sess, Mapping)
+        and sess.get("state") == "running"
+        for skey, sess in host_sessions.items()
+    )
+
+
+def _is_ttl_fresh(verified_at: Any, *, ttl_seconds: int, now_dt: datetime) -> bool:
+    vdt = _parse_iso_dt(verified_at)
+    if vdt is None:
+        return False
+    age = (now_dt - vdt).total_seconds()
+    return -_CLOCK_SKEW_TOLERANCE_SECONDS <= age < float(ttl_seconds)
+
+
+def _ended_anchor_matches(
+    anchor: Any,
+    fp: Mapping[str, Any],
+    *,
+    issue_ref: str,
+    host_sessions: Mapping[str, Any] | None,
+    now_dt: datetime,
+) -> bool:
+    """Return True iff `ended_anchor` matches all observable fields, is <24h fresh, and has no live running session."""
+    if not isinstance(anchor, Mapping):
+        return False
+    if fp.get("state") != "closed" or "loop:已结束" not in (fp.get("labels") or ()):
+        return False
+    cc = fp.get("comments_count")
+    if isinstance(cc, bool) or not isinstance(cc, int):
+        return False
+    for key in _CACHE_FINGERPRINT_FIELDS:
+        if anchor.get(key) != fp.get(key):
+            return False
+    if not _is_ttl_fresh(anchor.get("verified_at"), ttl_seconds=ENDED_ANCHOR_TTL_SECONDS, now_dt=now_dt):
+        return False
+    if isinstance(host_sessions, Mapping):
+        return not _has_host_running_session_for_issue(issue_ref, host_sessions)
+    # Without H6 host_sessions snapshot, we cannot prove absence of orphan host sessions,
+    # so retain the ledger-running-brief check recorded when the anchor was verified.
+    return not bool(anchor.get("ledger_has_running_briefs", False))
+
+
+def _takeover_fingerprint_matches(
+    tfp: Any,
+    fp: Mapping[str, Any],
+    *,
+    issue_ref: str,
+    wl_entries: Sequence[Mapping[str, Any]],
+    host_sessions: Mapping[str, Any] | None = None,
+    now_dt: datetime,
+) -> bool:
+    """Return True iff cached `takeover_fingerprint` matches metadata/log, has no live host session, and is <24h fresh."""
+    if not isinstance(tfp, Mapping):
+        return False
+    if "loop:已结束" in (fp.get("labels") or ()):
+        return False
+    if has_non_takeover_void_issue_log(issue_ref, wl_entries):
+        return False
+    if _has_host_running_session_for_issue(issue_ref, host_sessions):
+        return False
+    cc = fp.get("comments_count")
+    if isinstance(cc, bool) or not isinstance(cc, int):
+        return False
+    for key in _CACHE_FINGERPRINT_FIELDS:
+        if tfp.get(key) != fp.get(key):
+            return False
+    return _is_ttl_fresh(tfp.get("verified_at"), ttl_seconds=TAKEOVER_FINGERPRINT_TTL_SECONDS, now_dt=now_dt)
+
+
+def _collect_unverified_session_stale_reminders(
+    folded: FoldedIssue,
+    *,
+    folded_before_patrol_write: FoldedIssue,
+    pending_stop_fn: Any,
+    thresholds: Mapping[str, int],
+    rt_all: Mapping[str, Any],
+    now_dt: datetime,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Fallback when H6 `host_sessions is None`: never emit unverified `失联`, remind on stale running briefs."""
+    stale_sec = int(thresholds["stale_minutes"]) * 60
+    cooldown_sec = int(thresholds["bell_reminder_minutes"]) * 60
+    prev_bells = rt_all.get("reminded_bells") if isinstance(rt_all.get("reminded_bells"), Mapping) else {}
+    now_str = now_dt.isoformat()
+    out: list[dict[str, Any]] = []
+    new_reminded: dict[str, str] = {}
+    for unit_id, att in all_running_briefs(folded):
+        assert att.brief is not None
+        pre_att = (folded_before_patrol_write.unit_attempts.get(unit_id) or {}).get(att.attempt)
+        if pre_att is not None and pending_stop_fn(folded_before_patrol_write, unit_id, pre_att):
+            continue
+        elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
+        if elapsed < stale_sec:
+            continue
+        bkey = str(att.brief["key"])
+        fq_brief = f"{folded.ref}:{bkey}"
+        rkey = f"unverified-stale:{folded.ref}:{bkey}"
+        if cooldown_sec > 0 and _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < cooldown_sec:
+            continue
+        elapsed_min = round(elapsed / 60.0, 1)
+        out.append(
+            {
+                "type": "unverified_session_stale",
+                "to": "搭档",
+                "issue": folded.ref,
+                "unit": unit_id,
+                "attempt": att.attempt,
+                "target": bkey,
+                "fq_key": fq_brief,
+                "brief_at": att.brief.get("at"),
+                "elapsed_minutes": elapsed_min,
+                "threshold_minutes": int(thresholds["stale_minutes"]),
+                "host_snapshot_available": False,
+                "message": (
+                    f"无可信宿主会话快照，简报 {fq_brief} 已运行 {elapsed_min} 分钟"
+                    f"（超阈值 {thresholds['stale_minutes']} 分钟）仍无回执或停止记录，请核查会话状态"
+                ),
+            }
+        )
+        new_reminded[rkey] = now_str
+    return out, new_reminded
 
 
 def _is_ended_label_legitimate(

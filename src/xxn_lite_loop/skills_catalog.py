@@ -26,7 +26,8 @@ __all__ = [
 SKILLS_REPO_DIR = Path(__file__).resolve().parent / "skills"
 METHODS_REPO_DIR = Path(__file__).resolve().parent / "methods"
 EXPECTED_METHOD_FILES: tuple[str, ...] = (
-    "common.md", "intake.md", "planning.md", "delivery.md", "fix.md",
+    "common.md", "partner.md", "scheduler.md", "patrol.md",
+    "intake.md", "planning.md", "delivery.md", "fix.md",
     "verification.md", "release.md", "retro.md", "ruling.md", "follow.md",
 )
 LICENSE_ATTRIBUTION_FILES: tuple[str, ...] = (
@@ -122,9 +123,9 @@ _UNBUNDLED_UPSTREAM_SKILL_RE = re.compile(
 _BACKTICK_SLUG_RE = re.compile(r"`([a-z][a-z0-9-]*)`")
 _METHOD_NON_SKILL_TOKENS: frozenset[str] = frozenset({
     "all", "close", "confirm", "defect-triage", "design", "docker", "fetch-media", "fixes",
-    "follow", "group", "image", "lark-cli", "loop", "need-confirm", "normal", "plan",
-    "podman", "post", "problems", "recommendation", "refs", "reviews", "stopped",
-    "tech-sync", "void",
+    "follow", "group", "image", "lark-cli", "loop", "model", "need-confirm", "normal", "plan",
+    "podman", "post", "problems", "recommendation", "refs", "registration", "reviews", "stopped",
+    "tech-sync", "title", "void",
 })
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 _MD_REF_LINK_DEF_RE = re.compile(
@@ -316,7 +317,7 @@ def validate_bundled_skills_and_methods(
     methods_dir: Path | None = None,
     skills_dir: Path | None = None,
 ) -> CatalogValidationReport:
-    """Validate bundled licenses, 10 default methods, bundled skills, bidirectional refs, and path safety."""
+    """Validate bundled licenses, 13 default methods, bundled skills, bidirectional refs, and path safety."""
     mdir = METHODS_REPO_DIR if methods_dir is None else Path(methods_dir)
     sdir = SKILLS_REPO_DIR if skills_dir is None else Path(skills_dir)
     errors, checked_methods, checked_skills = [], [], []
