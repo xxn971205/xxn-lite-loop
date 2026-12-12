@@ -21,7 +21,7 @@ HAS_JSON=0; HAS_STDIN_JSON=0; HAS_SHELL=0; HAS_SESSION_ROOT=0
 HAS_REQUIRE_SR=0; HAS_PRINT_PATHS=0; HAS_CMD_ARGS=0; NEED_DDASH=0
 
 _LOOP_HOME_INIT=0; _LOOP_HOME_REAL=""; _LOOP_HOME_ERR=""; _DIR_FAIL_REASON=""
-_PWD_CHECKED=0; _PWD_MANAGED=0; _PWD_REAL=""; _PAYLOAD_INSPECTED=0; _PAYLOAD_MANAGED=0; _PAYLOAD_UNCERTAIN=0; _WP_UNCERTAIN=0
+_PWD_CHECKED=0; _PWD_MANAGED=0; _PWD_REAL=""; _PAYLOAD_INSPECTED=0; _PAYLOAD_MANAGED=0; _PAYLOAD_UNCERTAIN=0; _WP_UNCERTAIN=0; _SCOPE_SIGNAL=0
 _STDIN_READ=0; _STDIN_OVER=0; _STDIN_NUL=0; _STDIN_TO=0; _RAW_IN=""; _need_py=0
 _tmp_dir=""; _child_pid=""; _wd_pid=""
 
@@ -311,14 +311,14 @@ inspect_payload_fast() {
         return $?
     fi
     _PAYLOAD_INSPECTED=1; _need_py=0; _exp_clean=0; _exp_bad=0; _wp_managed=0; _glob_unc=0; _fail_reason=""; _wp_reason=""
-    case "$_RAW_IN" in *'session_root'*) _need_py=1; _PAYLOAD_MANAGED=1; _fail_reason="stdin session_root" ;; esac
-    case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'\"workspacePaths\"'*) _need_py=1; _glob_unc=1; _exp_bad=1 ;; esac
+    case "$_RAW_IN" in *'session_root'*) _need_py=1; _PAYLOAD_MANAGED=1; _SCOPE_SIGNAL=1; _fail_reason="stdin session_root" ;; esac
+    case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'\"workspacePaths\"'*) _need_py=1; _glob_unc=1; _exp_bad=1; _SCOPE_SIGNAL=1 ;; esac
     for _k in '"cwd"' '"Cwd"'; do
         _scan=$_RAW_IN
         while :; do
             case "$_scan" in *"$_k"*) ;; *) break ;; esac
             _s=${_scan#*"$_k"}; _scan=$_s; trim_lws
-            case "$_s" in :*) _s=${_s#:} ;; *) continue ;; esac
+            case "$_s" in :*) _s=${_s#:}; _SCOPE_SIGNAL=1 ;; *) continue ;; esac
             trim_lws
             case "$_s" in
                 null|null,*|null\}*|null" "*|null"$TAB"*|null"$CR"*|null"$LF"*) continue ;;
@@ -340,7 +340,7 @@ inspect_payload_fast() {
     while :; do
         case "$_scan" in *'"workspacePaths"'*) ;; *) break ;; esac
         _s=${_scan#*'"workspacePaths"'}; _scan=$_s; trim_lws
-        case "$_s" in :*) _s=${_s#:} ;; *) continue ;; esac
+        case "$_s" in :*) _s=${_s#:}; _SCOPE_SIGNAL=1 ;; *) continue ;; esac
         trim_lws
         case "$_s" in
             null|null,*|null\}*|null" "*|null"$TAB"*|null"$CR"*|null"$LF"*) continue ;;
@@ -379,6 +379,7 @@ inspect_payload_fast() {
 
 fallback_decide() {
     _fb_reason=$1; _fb_no_stdin=${2:-0}
+    if [ "$_PWD_CHECKED" -eq 0 ]; then _PWD_CHECKED=1; check_dir_clean "." || _PWD_MANAGED=1; fi
     if [ "$USE_STDIN" -eq 1 ] && [ "$_fb_no_stdin" -eq 0 ] && [ "$_STDIN_READ" -eq 0 ]; then
         read_stdin_bounded || { _PAYLOAD_UNCERTAIN=1; [ -z "$_DIR_FAIL_REASON" ] && _DIR_FAIL_REASON="cannot read stdin"; }
     fi
@@ -387,12 +388,14 @@ fallback_decide() {
             _PAYLOAD_UNCERTAIN=1; [ -z "$_DIR_FAIL_REASON" ] && _DIR_FAIL_REASON="stdin oversized or NUL"
         fi
         [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ] && { inspect_payload_fast || true; }
+        if [ "$_STDIN_TO" -eq 1 ] && [ "$_SCOPE_SIGNAL" -eq 1 ]; then
+            _PAYLOAD_UNCERTAIN=1; [ -z "$_DIR_FAIL_REASON" ] && _DIR_FAIL_REASON="incomplete stdin with scope signal"
+        fi
     fi
     infer_proto 0; _fb_proto=$RESOLVED_PROTO
     if [ "$HAS_SESSION_ROOT" -eq 1 ] || [ "$HAS_REQUIRE_SR" -eq 1 ] || [ "${XXN_LOOP_SESSION_ROOT+x}" = "x" ]; then
         emit_fail_closed "$_fb_proto" "$_fb_reason (explicit session root)"
     fi
-    if [ "$_PWD_CHECKED" -eq 0 ]; then _PWD_CHECKED=1; check_dir_clean "." || _PWD_MANAGED=1; fi
     if [ "$_PWD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_UNCERTAIN" -eq 1 ]; then
         emit_fail_closed "$_fb_proto" "$_fb_reason (${_DIR_FAIL_REASON:-managed or uncertain workspace})"
     fi
@@ -411,7 +414,7 @@ if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SESSION_ROO
     else
         if [ "$_STDIN_TO" -eq 1 ]; then
             [ "$_STDIN_NUL" -eq 0 ] && [ -n "$_RAW_IN" ] && { inspect_payload_fast || true; }
-            if [ "$_STDIN_OVER" -eq 1 ] || [ "$_STDIN_NUL" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_UNCERTAIN" -eq 1 ]; then
+            if [ "$_STDIN_OVER" -eq 1 ] || [ "$_STDIN_NUL" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ] || [ "$_PAYLOAD_UNCERTAIN" -eq 1 ] || [ "$_SCOPE_SIGNAL" -eq 1 ]; then
                 fallback_decide "stdin timed out (${HOOK_TIMEOUT_SECONDS}s)" 1
             fi
             infer_proto 0; emit_allow "$RESOLVED_PROTO"

@@ -520,10 +520,12 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(err_b))
                 self.assertLess(elapsed, 3.5)
 
-        # Unclosed stdin carrying managed or truncated workspacePaths MUST fail closed on timeout
+        # Unclosed stdin carrying managed, truncated, or clean-prefix scope signals MUST fail closed on timeout
         for wp_label, wp_partial in (
             ("wp_claimed", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": [str(wt["claimed_wt"]), str(self.dirs["outside"])]}).encode("utf-8")),
             ("wp_truncated", f'{{"hookEventName":"PreToolUse","workspacePaths":["{self.dirs["outside"]}"'.encode("utf-8")),
+            ("wp_clean_prefix_unfinished", f'{{"hookEventName":"PreToolUse","workspacePaths":["{self.dirs["outside"]}"],'.encode("utf-8")),
+            ("cwd_clean_prefix_unfinished", f'{{"hookEventName":"PreToolUse","cwd":"{self.dirs["outside"]}",'.encode("utf-8")),
         ):
             for env_label, env in (("live", live_env), ("missing", miss_env)):
                 with self.subTest(scope=wp_label, mode=env_label):
