@@ -32,6 +32,7 @@ from .forge import ForgeError
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
+    record_pre_close_mainline_observations,
     resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
 )
 from .reconcile import commit_pending_duplicates, reconcile_issue
@@ -717,6 +718,8 @@ def cmd_close(
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
         committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+        if result_val == "完成":
+            record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
 
         cur = current_stage_obj(folded)
         at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")

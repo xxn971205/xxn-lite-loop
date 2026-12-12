@@ -176,9 +176,9 @@ def _is_same_github_repo_pr(pr: Mapping[str, Any], repo: str, baseline_branch: s
     base_obj = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
     if str(base_obj.get("ref") or "") != baseline_branch:
         return False
-    base_repo = base_obj.get("repo") if isinstance(base_obj.get("repo"), Mapping) else {}
-    base_full = str(base_repo.get("full_name") or "").strip()
-    if base_full and base_full.lower() != repo.lower():
+    base_repo = base_obj.get("repo") if isinstance(base_obj.get("repo"), Mapping) else None
+    base_full = str(base_repo.get("full_name") or "").strip() if isinstance(base_repo, Mapping) else ""
+    if not base_full or base_full.lower() != repo.lower():
         return False
     head_obj = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
     head_repo = head_obj.get("repo") if isinstance(head_obj.get("repo"), Mapping) else None
@@ -271,6 +271,14 @@ def inspect_github_baseline_integrity(
                 error=f"GitHub compare 缺少 commits 列表（{repo}）",
             )
         compare_status = str(compare_data.get("status") or "").strip().lower()
+        if compare_status not in {"identical", "ahead", "behind", "diverged"}:
+            return _make_integrity_result(
+                repo=repo,
+                baseline_branch=baseline_branch,
+                anchor_sha=clean_anchor,
+                status="unavailable",
+                error=f"GitHub compare 缺少合法 status 字段（{repo} {clean_anchor[:8]}...{effective_ref}）：{compare_data.get('status')!r}",
+            )
         total_commits = compare_data.get("total_commits")
         if isinstance(total_commits, int) and not isinstance(total_commits, bool) and total_commits > len(raw_commits):
             truncated = True

@@ -5,12 +5,14 @@ deleted-baseline target_ref integrity verification, and MergeWitnessStore metada
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -465,7 +467,7 @@ class TestMainlineLandingProbesGitHubAndGitLab(unittest.TestCase):
 
 class TestWitnessPreservationHydrationTimingAndMultiRepoGate(unittest.TestCase):
     def test_merge_witness_store_preserves_fields_and_compat_loads_legacy(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
             w_store = MergeWitnessStore(fallback_dir=Path(td))
             ref = f"{REPO}#1"
             # Legacy witness JSON without new optional fields loads cleanly
@@ -524,7 +526,7 @@ class TestWitnessPreservationHydrationTimingAndMultiRepoGate(unittest.TestCase):
             self.assertEqual(updated["confirm_key"], "confirm:ask:合并进基线:3.2#1:deadbeef:22222222")
 
     def test_stages_1_to_4_zero_mainline_calls_and_multirepo_fail_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
             root = Path(td)
             forge = FakeForge(root / "forge.json", default_author=OWNER)
             iss = forge.create_issue(REPO, "MultiRepo Mainline", "body", OWNER, labels=["loop"])
@@ -638,6 +640,172 @@ class TestWitnessPreservationHydrationTimingAndMultiRepoGate(unittest.TestCase):
             )
             self.assertEqual(bl_status, "pass", bl_mismatches)
             self.assertEqual(bl_mismatches, [])
+
+    def test_verifier_regressions_base_repo_missing_compare_status_direct_merge_and_same_second_close(self) -> None:
+        # Regression #3: GitHub mainline PR missing `base.repo` MUST NOT be treated as same_repo!
+        baseline = "loop/org+app-1-main"
+        anchor = "a" * 40
+        stage_sha = "b" * 40
+        tip_sha = "c" * 40
+        landed_main = "e" * 40
+        pulls_ep = (
+            f"repos/{REPO}/pulls?state=closed&base=main&head={quote(f'org:{baseline}', safe='')}&per_page=100"
+        )
+        routes_missing_base_repo = {
+            f"repos/{REPO}": (200, {"default_branch": "main"}, {}),
+            f"repos/{REPO}/branches/{quote(baseline, safe='')}": (200, {"commit": {"sha": tip_sha}}, {}),
+            f"repos/{REPO}/compare/{tip_sha}...{stage_sha}": (
+                200,
+                {"status": "behind", "ahead_by": 0, "total_commits": 0, "commits": []},
+                {},
+            ),
+            f"repos/{REPO}/compare/main...{landed_main}": (
+                200,
+                {"status": "identical", "ahead_by": 0, "total_commits": 0, "commits": []},
+                {},
+            ),
+            pulls_ep: (
+                200,
+                [{
+                    "number": 77,
+                    "merged_at": "2026-01-02T00:00:00Z",
+                    "merge_commit_sha": landed_main,
+                    "head": {"ref": baseline, "sha": tip_sha, "repo": {"full_name": REPO}},
+                    "base": {"ref": "main"},  # base.repo intentionally omitted!
+                }],
+                {},
+            ),
+            f"repos/{REPO}/compare/main...{tip_sha}": (
+                200,
+                {"status": "diverged", "ahead_by": 1, "total_commits": 1, "commits": [{"sha": tip_sha}]},
+                {},
+            ),
+            f"repos/{REPO}/compare/{tip_sha}...{anchor}": (
+                200,
+                {"status": "behind", "ahead_by": 0, "total_commits": 0, "commits": []},
+                {},
+            ),
+        }
+        runner_mbr, _ = _make_fake_http_runner(routes_missing_base_repo)
+        res_mbr = GitHubForge(owner=OWNER, pinned_token="tok", runner=runner_mbr).inspect_mainline_landing(
+            REPO, baseline, anchor_sha=anchor, required_stage_commits=(stage_sha,)
+        )
+        self.assertFalse(res_mbr["verified"], res_mbr)
+        self.assertEqual(len(res_mbr["prs"]), 1)
+        self.assertFalse(res_mbr["prs"][0]["same_repo"])
+
+        # Regression #4: GitHub inspect_baseline_integrity with missing `status` in compare response MUST fail closed!
+        routes_missing_status = {
+            f"repos/{REPO}/compare/{anchor}...{tip_sha}": (200, {"commits": []}, {}),
+        }
+        runner_ms, _ = _make_fake_http_runner(routes_missing_status)
+        res_ms = GitHubForge(owner=OWNER, pinned_token="tok", runner=runner_ms).inspect_baseline_integrity(
+            REPO,
+            baseline,
+            anchor_sha=anchor,
+            expected_landed_commits=(tip_sha,),
+            target_ref=tip_sha,
+        )
+        self.assertEqual(res_ms["status"], "unavailable", res_ms)
+
+        # Regression #1 & #2: Direct manual merge & same-second PR close survive post-close hydration via causal pre-close observation
+        from xxn_lite_loop.pr_hydration import record_pre_close_mainline_observations
+        from xxn_lite_loop.schema import pr_token
+
+        for mode in ("direct_ancestry", "same_second_pr"):
+            with (
+                self.subTest(mode=mode),
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False),
+            ):
+                root = Path(td)
+                forge = FakeForge(root / "forge.json", default_author=OWNER)
+                iss = forge.create_issue(REPO, f"Mode-{mode}", "body", OWNER, labels=["loop"])
+                ref = iss["ref"]
+                r_obj = forge._ensure_repo(REPO)
+                r_obj["default_branch"] = "main"
+                r_obj["mainline_enforced"] = True
+                r_obj["branch_heads"] = {"main": anchor, baseline: stage_sha}
+                r_obj["ancestry"] = {stage_sha: [anchor]}
+                r_obj["baselines"] = {
+                    baseline: {
+                        "tip": stage_sha,
+                        "commits": [{"sha": stage_sha, "via_pr": True, "base_branch": baseline}],
+                        "require_anchor": True,
+                    }
+                }
+                forge.data["repos"][REPO]["issues"]["1"]["baseline_anchors"] = {REPO: anchor}
+                forge.save()
+
+                def _add(rec: dict[str, Any], at: str) -> int:
+                    c = forge.add_comment(
+                        ref,
+                        render_record_comment(f"Mode-{mode}", {"v": 1, "at": at, **rec}, rec["kind"]),
+                        author=OWNER,
+                        created_at=at,
+                    )
+                    return int(c["id"])
+
+                pr_id = f"{REPO}#10"
+                src_head = "f" * 40
+                _add({"kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"}}, "2026-12-12T15:59:40Z")
+                _add({"kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "定型", "stages": [{"id": "3.1", "name": "A", "kind": "交付", "repo": REPO}, {"id": "5", "name": "上线", "kind": "上线准备"}], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"}, "review_limit": 3, "retro": False}, "2026-12-12T15:59:41Z")
+                _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "2026-12-12T15:59:41Z")
+                _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "3.1", "session": "阶段", "repo": REPO, "done_when": ["C1"]}, "2026-12-12T15:59:41Z")
+                forge.set_pr(ref, "3.1#1", pr_id=pr_id, repo=REPO, head=src_head, base_branch=baseline, state="open", landed_sha=stage_sha, baseline_tip_sha=stage_sha)
+                _add({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}], "delivery_pr": {"pr": pr_id, "head": src_head}}, "2026-12-12T15:59:42Z")
+                _add({"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "done"}, "2026-12-12T15:59:42Z")
+                _add({"kind": "confirm", "key": f"confirm:自动:合并进基线:3.1#1:{pr_token(pr_id)}:{src_head[:8]}", "by": "偏好", "stage": "3.1", "attempt": 1, "refs": ["receipt:3.1#1"], "decision": "同意", "pr": pr_id, "head": src_head}, "2026-12-12T15:59:42Z")
+                forge.mark_pr_merged(ref, "3.1#1", pr_id=pr_id, repo=REPO, head=src_head, base_branch=baseline, landed_sha=stage_sha, baseline_tip_sha=stage_sha, merged_at="2026-12-12T15:59:43Z")
+                _add({"kind": "brief", "key": "brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": [], "title": "5", "session": "阶段", "done_when": ["C1"]}, "2026-12-12T15:59:43Z")
+                _add({"kind": "receipt", "key": "receipt:5#1", "by": "阶段", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]}, "2026-12-12T15:59:44Z")
+                _add({"kind": "stopped", "key": "stopped:brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "brief": "brief:5#1", "reason": "done"}, "2026-12-12T15:59:44Z")
+                _add({"kind": "ask", "key": "ask:合并主分支:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": ["receipt:5#1"], "topic": "合并主分支", "options": []}, "2026-12-12T15:59:44Z")
+                _add({"kind": "confirm", "key": "confirm:ask:合并主分支:5#1", "by": "用户", "stage": "5", "attempt": 1, "refs": ["ask:合并主分支:5#1"], "decision": "同意"}, "2026-12-12T15:59:44Z")
+
+                if mode == "direct_ancestry":
+                    forge.data["repos"][REPO]["default_branch_head"] = stage_sha
+                    forge.data["repos"][REPO]["default_branch_commits"] = [anchor, stage_sha]
+                else:
+                    # Deleted baseline + PR merged at 15:59:45Z (EXACT SAME UTC second as close at 23:59:45+08:00!)
+                    forge.data["repos"][REPO]["branch_heads"].pop(baseline, None)
+                    forge.data["repos"][REPO]["baselines"][baseline]["deleted"] = True
+                    forge.data["repos"][REPO]["baselines"][baseline]["deleted_tip"] = stage_sha
+                    forge.data["repos"][REPO]["default_branch_head"] = landed_main
+                    forge.data["repos"][REPO]["default_branch_commits"] = [anchor, landed_main]
+                    forge.data["repos"][REPO]["extra_prs"] = [{
+                        "repo": REPO, "pr": f"{REPO}#99", "head": stage_sha, "head_branch": baseline,
+                        "base_branch": "main", "same_repo": True, "state": "merged", "merged": True,
+                        "squash": True, "landed_sha": landed_main, "merged_at": "2026-12-12T15:59:45Z",
+                    }]
+                forge.save()
+
+                pre_hyd = hydrate_issue_prs(forge, forge.get_issue(ref), OWNER, force_mainline_check=True)
+                self.assertTrue(pre_hyd["mainline_status"]["verified"], pre_hyd["mainline_status"])
+                pre_folded = fold_issue(pre_hyd, OWNER)
+
+                # Without pre-close observation, a close written in the same second (or after direct merge) fails closed
+                close_cid = _add(
+                    {"kind": "close", "key": "close:1", "by": "搭档", "stage": "", "refs": [], "result": "完成", "reason": "done", "at_stage": ""},
+                    "2026-12-12T23:59:45+08:00",
+                )
+                post_no_obs = hydrate_issue_prs(forge, forge.get_issue(ref), OWNER, force_mainline_check=True)
+                self.assertFalse(post_no_obs["mainline_status"]["verified"], f"{mode} without pre-close obs must fail closed")
+
+                # With causal pre-close observation recorded before close, post-close hydration & baseline integrity PASS!
+                record_pre_close_mainline_observations(pre_hyd, pre_folded, forge=forge, fallback_dir=root)
+                post_with_obs = hydrate_issue_prs(forge, forge.get_issue(ref), OWNER, force_mainline_check=True)
+                self.assertTrue(post_with_obs["mainline_status"]["verified"], post_with_obs["mainline_status"])
+                ev_repo = post_with_obs["mainline_evidence"][REPO]
+                if mode == "direct_ancestry":
+                    self.assertLess(ev_repo["direct_ancestry"]["observed_after_comment_id"], close_cid)
+                else:
+                    self.assertLess(ev_repo["prs"][0]["after_comment_id"], close_cid)
+                    bl_st, bl_mm = evaluate_issue_baseline_integrity(
+                        post_with_obs, fold_issue(post_with_obs, OWNER), forge=forge,
+                        anchor_store=BaselineAnchorStore(fallback_dir=root),
+                    )
+                    self.assertEqual(bl_st, "pass", bl_mm)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -533,6 +534,167 @@ def _resolve_stage_landed_and_tip(
     return (landed or None), (tip or None)
 
 
+class MainlineLandingObservationStore:
+    """Local causal pre-close observation store (`<loop_storage_dir>/merge-witness/ml-obs-<digest>.json`).
+
+    Persists pre-close verified mainline landing observations (both Path 1 PR same-second causal proof
+    and Path 2 manual `direct_ancestry` observation) strictly BEFORE writing `close:完成`, so post-close
+    hydration and `indep_checker` retain the pre-close comment boundary without mutating read-only queries.
+    """
+
+    def __init__(self, *, fallback_dir: Path | None = None) -> None:
+        self.fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
+
+    def path_for(self, issue_ref: str, repo: str) -> Path:
+        canonical = f"mainline-obs:{canonical_issue_lock_key(issue_ref)}:{repo.strip()}"
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        return resolve_loop_storage_dir(fallback_dir=self.fallback_dir) / "merge-witness" / f"ml-obs-{digest}.json"
+
+    def load(self, issue_ref: str, repo: str) -> dict[str, Any] | None:
+        target = self.path_for(issue_ref, repo)
+        try:
+            if not target.is_file():
+                return None
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        if canonical_issue_lock_key(str(raw.get("issue") or "")) != canonical_issue_lock_key(issue_ref):
+            return None
+        if str(raw.get("repo") or "").strip() != repo.strip():
+            return None
+        obs_cid = raw.get("observed_after_comment_id")
+        if isinstance(obs_cid, bool) or not isinstance(obs_cid, int) or obs_cid < 0:
+            return None
+        kind = str(raw.get("kind") or "")
+        if kind not in {"pr", "direct_ancestry"}:
+            return None
+        return raw
+
+    def save_if_absent(self, issue_ref: str, repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+        existing = self.load(issue_ref, repo)
+        if existing is not None:
+            if existing.get("kind") == payload.get("kind") and existing.get("baseline_branch") == payload.get("baseline_branch"):
+                if payload.get("kind") == "direct_ancestry" and existing.get("baseline_tip") == payload.get("baseline_tip"):
+                    return existing
+                if (
+                    payload.get("kind") == "pr"
+                    and existing.get("pr_id") == payload.get("pr_id")
+                    and existing.get("head") == payload.get("head")
+                    and existing.get("landed_sha") == payload.get("landed_sha")
+                ):
+                    return existing
+        target = self.path_for(issue_ref, repo)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "issue": issue_ref,
+            "repo": repo,
+            "recorded_at": now_iso(),
+            **payload,
+        }
+        atomic_write_json(
+            target,
+            record,
+            prefix=".ml-obs-",
+            sort_keys=False,
+            trailing_newline=True,
+        )
+        return record
+
+
+def record_pre_close_mainline_observations(
+    issue: Mapping[str, Any],
+    folded: FoldedIssue,
+    *,
+    forge: Any | None = None,
+    write_log: WriteLogStore | None = None,
+    fallback_dir: Path | None = None,
+) -> None:
+    """Persist causal pre-close mainline observations (and clear 1s boundary for real-clock PR merges)."""
+    if folded.close is not None:
+        return
+    ms = issue.get("mainline_status")
+    ev_map = issue.get("mainline_evidence")
+    if not isinstance(ms, Mapping) or ms.get("verified") is not True or ms.get("legacy_exempt") is True:
+        return
+    if not isinstance(ev_map, Mapping):
+        return
+    issue_ref = str(issue.get("ref") or folded.ref)
+    resolved_fb = fallback_dir if fallback_dir is not None else resolve_compat_fallback_dir(forge=forge, write_log=write_log)
+    obs_store = MainlineLandingObservationStore(fallback_dir=resolved_fb)
+    max_cid = max(
+        (
+            int(c["id"])
+            for c in (issue.get("comments") or [])
+            if isinstance(c, Mapping) and isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
+        ),
+        default=0,
+    )
+    repos_st = ms.get("repos") if isinstance(ms.get("repos"), Mapping) else {}
+    max_pr_merged_sec: int | None = None
+
+    for repo, raw_ev in ev_map.items():
+        if not isinstance(repo, str) or not isinstance(raw_ev, Mapping):
+            continue
+        r_st = repos_st.get(repo) if isinstance(repos_st.get(repo), Mapping) else {}
+        if r_st.get("verified") is not True:
+            continue
+        method = r_st.get("method")
+        baseline_branch = str(raw_ev.get("baseline_branch") or "")
+        if method == "direct_ancestry":
+            direct = raw_ev.get("direct_ancestry")
+            if isinstance(direct, Mapping):
+                obs_cid = direct.get("observed_after_comment_id")
+                eff_cid = obs_cid if (isinstance(obs_cid, int) and not isinstance(obs_cid, bool)) else max_cid
+                obs_store.save_if_absent(
+                    issue_ref,
+                    repo,
+                    {
+                        "kind": "direct_ancestry",
+                        "baseline_branch": baseline_branch,
+                        "baseline_tip": str(direct.get("baseline_tip") or raw_ev.get("baseline_tip") or ""),
+                        "anchor_sha": str(raw_ev.get("anchor_sha") or ""),
+                        "observed_after_comment_id": eff_cid,
+                    },
+                )
+        elif method == "pr":
+            v_pr_id = str(r_st.get("verified_pr") or "")
+            matched_pr = next(
+                (p for p in (raw_ev.get("prs") or []) if isinstance(p, Mapping) and str(p.get("pr") or "") == v_pr_id),
+                None,
+            )
+            if isinstance(matched_pr, Mapping):
+                m_at = matched_pr.get("merged_at")
+                m_dt = _parse_iso_tz(m_at)
+                if m_dt is not None:
+                    m_sec = int(m_dt.timestamp())
+                    if max_pr_merged_sec is None or m_sec > max_pr_merged_sec:
+                        max_pr_merged_sec = m_sec
+                pr_after = matched_pr.get("after_comment_id")
+                eff_cid = pr_after if (isinstance(pr_after, int) and not isinstance(pr_after, bool)) else max_cid
+                obs_store.save_if_absent(
+                    issue_ref,
+                    repo,
+                    {
+                        "kind": "pr",
+                        "baseline_branch": baseline_branch,
+                        "pr_id": v_pr_id,
+                        "head": str(matched_pr.get("head") or ""),
+                        "landed_sha": str(matched_pr.get("landed_sha") or ""),
+                        "merged_at": str(m_at or ""),
+                        "observed_after_comment_id": eff_cid,
+                    },
+                )
+
+    # Clear the 1-second boundary on real forges when wall-clock matches `pr.merged_at` so remote comment timestamps stay strictly later.
+    if max_pr_merged_sec is not None and not getattr(forge, "self_hydrated_prs", False):
+        now_s = time.time()
+        delta = (max_pr_merged_sec + 1.05) - now_s
+        if 0.0 < delta <= 2.5:
+            time.sleep(delta)
+
+
 def _derive_mainline_pr_after_comment_id(
     issue: Mapping[str, Any],
     owner: str,
@@ -540,6 +702,7 @@ def _derive_mainline_pr_after_comment_id(
     *,
     voided_ids: set[int] | None = None,
     witness: Mapping[str, Any] | None = None,
+    observation: Mapping[str, Any] | None = None,
 ) -> int | None:
     explicit_after = pr_entry.get("after_comment_id")
     if isinstance(explicit_after, int) and not isinstance(explicit_after, bool):
@@ -550,6 +713,7 @@ def _derive_mainline_pr_after_comment_id(
     skip_voided = voided_ids or set()
     strictly_before_cid = 0
     same_second_confirm_cid: int | None = None
+    same_second_close_cids: list[int] = []
     w_cid = witness.get("confirm_cid") if isinstance(witness, Mapping) else None
     w_cid_int = w_cid if (isinstance(w_cid, int) and not isinstance(w_cid, bool) and w_cid > 0) else None
 
@@ -566,12 +730,35 @@ def _derive_mainline_pr_after_comment_id(
             continue
         if _timestamps_same_second_ambiguous(c_ts, merged_ts):
             if isinstance(parsed, dict) and parsed.get("kind") == "close":
-                return None
+                same_second_close_cids.append(cid)
+                continue
             if w_cid_int is not None and cid == w_cid_int and isinstance(parsed, dict) and parsed.get("kind") == "confirm":
                 same_second_confirm_cid = cid
             continue
         if c_ts[0] < merged_ts[0] and cid > strictly_before_cid:
             strictly_before_cid = cid
+
+    if same_second_close_cids:
+        # Same-second with `close`: only resolvable with a matching local pre-close causal observation.
+        if (
+            isinstance(observation, Mapping)
+            and observation.get("kind") == "pr"
+            and str(observation.get("pr_id") or "") == str(pr_entry.get("pr") or "")
+            and str(observation.get("head") or "") == str(pr_entry.get("head") or "")
+            and str(observation.get("landed_sha") or "") == str(pr_entry.get("landed_sha") or "")
+            and str(observation.get("merged_at") or "") == str(pr_entry.get("merged_at") or "")
+        ):
+            obs_cid = observation.get("observed_after_comment_id")
+            if (
+                isinstance(obs_cid, int)
+                and not isinstance(obs_cid, bool)
+                and all(obs_cid < close_cid for close_cid in same_second_close_cids)
+            ):
+                base = max(strictly_before_cid, obs_cid)
+                if same_second_confirm_cid is not None and all(same_second_confirm_cid < close_cid for close_cid in same_second_close_cids):
+                    base = max(base, same_second_confirm_cid)
+                return base
+        return None
 
     if same_second_confirm_cid is not None:
         return max(strictly_before_cid, same_second_confirm_cid)
@@ -753,6 +940,8 @@ def _hydrate_mainline_landing(
             continue
 
         ml_witness = w_store.load(issue_ref, f"mainline:{repo}")
+        obs_store = MainlineLandingObservationStore(fallback_dir=w_store.fallback_dir)
+        ml_obs = obs_store.load(issue_ref, repo)
         enriched_prs: list[dict[str, Any]] = []
         for pr_item in res.get("prs") or []:
             if not isinstance(pr_item, dict):
@@ -764,6 +953,7 @@ def _hydrate_mainline_landing(
                 pr_copy,
                 voided_ids=voided_all,
                 witness=ml_witness,
+                observation=ml_obs,
             )
             enriched_prs.append(pr_copy)
 
@@ -772,7 +962,15 @@ def _hydrate_mainline_landing(
             direct_copy = dict(res["direct_ancestry"])
             obs_cid = direct_copy.get("observed_after_comment_id")
             if not (isinstance(obs_cid, int) and not isinstance(obs_cid, bool)):
-                if not has_close_complete:
+                if (
+                    isinstance(ml_obs, Mapping)
+                    and ml_obs.get("kind") == "direct_ancestry"
+                    and str(ml_obs.get("baseline_branch") or "") == str(res.get("baseline_branch") or baseline_branch)
+                    and str(ml_obs.get("baseline_tip") or "").lower() == str(direct_copy.get("baseline_tip") or "").lower()
+                    and str(ml_obs.get("anchor_sha") or "").lower() == str(res.get("anchor_sha") or "").lower()
+                ):
+                    direct_copy["observed_after_comment_id"] = int(ml_obs["observed_after_comment_id"])
+                elif not has_close_complete:
                     direct_copy["observed_after_comment_id"] = max_cid
                 else:
                     direct_copy["observed_after_comment_id"] = None

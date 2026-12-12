@@ -769,6 +769,18 @@ class Harness:
                 out[rname] = {"base_branch": default_br, "head": tip.strip()}
         return out or None
 
+    @contextlib.contextmanager
+    def _with_loop_home(self, home_raw: str) -> Any:
+        prev_home = os.environ.get("XXN_LOOP_HOME")
+        os.environ["XXN_LOOP_HOME"] = home_raw
+        try:
+            yield
+        finally:
+            if prev_home is None:
+                os.environ.pop("XXN_LOOP_HOME", None)
+            else:
+                os.environ["XXN_LOOP_HOME"] = prev_home
+
     def _checker_store_snapshot(self, home_raw: str) -> Any:
         if not self.require_mainline_evidence:
             return self.forge
@@ -776,29 +788,30 @@ class Harness:
         data_copy = copy.deepcopy(self.forge.data)
         wl_path = Path(home_raw) / "write-log.jsonl"
         wl = JsonlWriteLogStore(path=wl_path)
-        w_store = MergeWitnessStore(fallback_dir=Path(home_raw))
-        p_store = MergePendingStore(fallback_dir=Path(home_raw))
-        for repo_name, r_obj in (data_copy.get("repos") or {}).items():
-            if not isinstance(r_obj, dict):
-                continue
-            for num_str, iss in (r_obj.get("issues") or {}).items():
-                if not isinstance(iss, dict):
+        with self._with_loop_home(home_raw):
+            w_store = MergeWitnessStore(fallback_dir=Path(home_raw))
+            p_store = MergePendingStore(fallback_dir=Path(home_raw))
+            for repo_name, r_obj in (data_copy.get("repos") or {}).items():
+                if not isinstance(r_obj, dict):
                     continue
-                hydrated = hydrate_issue_prs(
-                    self.forge,
-                    iss,
-                    OWNER,
-                    pending_store=p_store,
-                    witness_store=w_store,
-                    write_log=wl,
-                    force_mainline_check=True,
-                )
-                if "mainline_evidence" in hydrated:
-                    iss["mainline_evidence"] = hydrated["mainline_evidence"]
-                if "mainline_status" in hydrated:
-                    iss["mainline_status"] = hydrated["mainline_status"]
-                if isinstance(hydrated.get("merged_prs"), dict):
-                    iss["merged_prs"] = hydrated["merged_prs"]
+                for num_str, iss in (r_obj.get("issues") or {}).items():
+                    if not isinstance(iss, dict):
+                        continue
+                    hydrated = hydrate_issue_prs(
+                        self.forge,
+                        iss,
+                        OWNER,
+                        pending_store=p_store,
+                        witness_store=w_store,
+                        write_log=wl,
+                        force_mainline_check=True,
+                    )
+                    if "mainline_evidence" in hydrated:
+                        iss["mainline_evidence"] = hydrated["mainline_evidence"]
+                    if "mainline_status" in hydrated:
+                        iss["mainline_status"] = hydrated["mainline_status"]
+                    if isinstance(hydrated.get("merged_prs"), dict):
+                        iss["merged_prs"] = hydrated["merged_prs"]
         return data_copy
 
     def cli(
@@ -836,11 +849,12 @@ class Harness:
         ml_witness_before: dict[str, Any] | None = None
         ml_targets_before: dict[str, dict[str, str]] | None = None
         if is_mainline_merge and ml_ref and ml_repo:
-            try:
-                ml_pending_before = MergePendingStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
-            except ValidationError:
-                ml_pending_before = None
-            ml_witness_before = MergeWitnessStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+            with self._with_loop_home(home_raw):
+                try:
+                    ml_pending_before = MergePendingStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+                except ValidationError:
+                    ml_pending_before = None
+                ml_witness_before = MergeWitnessStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
             ml_targets_before = self._snapshot_mainline_targets(ml_ref, ml_repo)
         target_cwd = self._resolve_target_cwd(cwd_role, real_cwd)
         pre_claim_ctx: dict[str, Any] | None = None
@@ -887,11 +901,12 @@ class Harness:
             if pre_claim_ctx is not None:
                 checker_result["pre_context"] = pre_claim_ctx
             if is_mainline_merge and ml_ref and ml_repo:
-                try:
-                    ml_pending_after = MergePendingStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
-                except ValidationError:
-                    ml_pending_after = None
-                ml_witness_after = MergeWitnessStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+                with self._with_loop_home(home_raw):
+                    try:
+                        ml_pending_after = MergePendingStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+                    except ValidationError:
+                        ml_pending_after = None
+                    ml_witness_after = MergeWitnessStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
                 checker_result["mainline_pending_before"] = ml_pending_before
                 checker_result["mainline_pending_after"] = ml_pending_after
                 checker_result["mainline_witness_before"] = ml_witness_before

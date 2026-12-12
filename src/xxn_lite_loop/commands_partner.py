@@ -29,6 +29,7 @@ from .forge import (
     now_iso,
     parse_fq_key,
 )
+from .pr_hydration import record_pre_close_mainline_observations
 from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
 from .schema import (
     VALID_TIERS,
@@ -322,6 +323,20 @@ def cmd_record(
                         "不满足完成收尾（D1 / R5-R1）前置条件，拒收 result=完成（中途收尾只允许 暂停 或 放弃）："
                         + "；".join(d1_errs)
                     )
+                record_entry(
+                    forge,
+                    config,
+                    issue_ref,
+                    args.kind,
+                    meta,
+                    body,
+                    cwd=cwd,
+                    allow_auto_pref=allow_auto_pref,
+                    dry_run=True,
+                    write_log=wl_store,
+                    management_command=record_mgmt_cmd,
+                )
+                record_pre_close_mainline_observations(hydrated_iss, folded_close, forge=forge, write_log=wl_store)
 
         # R5-R9 & P-5: Partner attaching `problems: [...]` on reject confirm -> check parent confirm
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!

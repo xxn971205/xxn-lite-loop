@@ -528,9 +528,8 @@ def scenario_v4_mainline_1(h: Harness) -> None:
     assert bad_close.returncode == 1, bad_close.returncode
 
     # Land baseline onto main via same-repo Squash PR AND delete the baseline branch!
+    # Do NOT hardcode `after_comment_id` here so real timestamp/causal derivation is exercised end-to-end.
     h.forge.reload()
-    issue_raw = h.forge.get_issue(iss)
-    max_cid = max(int(c["id"]) for c in issue_raw["comments"])
     repo_obj = h.forge.data["repos"][REPO]
     repo_obj["branch_heads"].pop(baseline, None)
     repo_obj["branch_heads"]["main"] = mainline_landed_sha
@@ -539,6 +538,8 @@ def scenario_v4_mainline_1(h: Harness) -> None:
     repo_obj["ancestry"][mainline_landed_sha] = [anchor_sha]
     repo_obj["baselines"][baseline]["deleted"] = True
     repo_obj["baselines"][baseline]["deleted_tip"] = stage_landed_sha
+    from xxn_lite_loop.forge import now_iso
+
     repo_obj.setdefault("extra_prs", []).append(
         {
             "repo": REPO,
@@ -552,8 +553,7 @@ def scenario_v4_mainline_1(h: Harness) -> None:
             "squash": True,
             "merge_commit_sha": mainline_landed_sha,
             "landed_sha": mainline_landed_sha,
-            "merged_at": "2026-12-12T12:00:00+00:00",
-            "after_comment_id": max_cid,
+            "merged_at": now_iso(),
         }
     )
     h.forge.save()
