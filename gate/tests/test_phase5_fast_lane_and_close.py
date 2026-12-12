@@ -46,6 +46,26 @@ SHA_FIX1 = "3" * 40
 SHA_MAIN_LANDED = "4" * 40
 
 
+def _split_retry_cmd(cmd: str) -> list[str]:
+    if os.name != "nt":
+        return shlex.split(cmd, posix=True)
+    import ctypes
+
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+    argc = ctypes.c_int()
+    shell32.CommandLineToArgvW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    argv_ptr = shell32.CommandLineToArgvW(cmd, ctypes.byref(argc))
+    if not argv_ptr:
+        raise OSError("CommandLineToArgvW failed")
+    try:
+        return [argv_ptr[i] for i in range(argc.value)]
+    finally:
+        kernel32.LocalFree(argv_ptr)
+
+
 def _run_cli(
     argv: list[str],
     *,
@@ -1024,7 +1044,7 @@ class TestD43CloseAllSteps(unittest.TestCase):
             # Verbatim retry using emitted retry_cmd (which preserves --store & --config) recovers and finishes label_done!
             self.assertIn("--store", p_net["retry_cmd"])
             self.assertIn("--config", p_net["retry_cmd"])
-            retry_argv = shlex.split(p_hard["retry_cmd"])
+            retry_argv = _split_retry_cmd(p_hard["retry_cmd"])
             self.assertEqual(retry_argv[0], "loop")
             rc_ok, out_ok, err_ok = _run_cli(retry_argv[1:], cwd=partner_dir, home=home)
             self.assertEqual(rc_ok, 0, err_ok)
@@ -1076,7 +1096,7 @@ class TestD43CloseAllSteps(unittest.TestCase):
                 raise OSError("simulated transient write-log I/O failure")
 
             with mock.patch.object(commands_session_mod, "reconcile_issue", _fail_first_reconcile):
-                rc3, out3, _ = _run_cli(shlex.split(p4["retry_cmd"])[1:], cwd=partner_dir, home=home)
+                rc3, out3, _ = _run_cli(_split_retry_cmd(p4["retry_cmd"])[1:], cwd=partner_dir, home=home)
             self.assertEqual(rc3, 3, out3)
             p3 = json.loads(out3)
             self.assertEqual(p3["completed_steps"], [])
@@ -1084,7 +1104,7 @@ class TestD43CloseAllSteps(unittest.TestCase):
             self.assertIn("--store", p3["retry_cmd"])
 
             # 3) Running emitted retry_cmd verbatim once I/O recovers finishes closing the issue!
-            rc_done, out_done, err_done = _run_cli(shlex.split(p3["retry_cmd"])[1:], cwd=partner_dir, home=home)
+            rc_done, out_done, err_done = _run_cli(_split_retry_cmd(p3["retry_cmd"])[1:], cwd=partner_dir, home=home)
             self.assertEqual(rc_done, 0, err_done)
             p_done = json.loads(out_done)
             self.assertTrue(p_done["ended"])
