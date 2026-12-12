@@ -33,7 +33,9 @@ from .forge import (
     extract_pr_repo,
     issue_visible_to_owner,
 )
+from .forge_http import PlatformKind
 from .forge_merge import lookup_repo_config, resolve_merge_method_policy
+from .forge_remote import _infer_forge_from_host
 from .pr_hydration import (
     _derive_merge_order,
     _parse_iso_with_precision,
@@ -69,6 +71,49 @@ __all__ = [
     "_check_stale_merge_confirm_invalidated",
     "cmd_merge",
 ]
+
+
+def _resolve_target_platform(forge: Any, config: dict[str, Any], target_repo: str) -> PlatformKind | None:
+    """Resolve effective real platform ('github' | 'gitlab' | None) from runtime adapter and config."""
+    repo_targets = getattr(forge, "_repo_targets", None)
+    if isinstance(repo_targets, dict):
+        rt = repo_targets.get(target_repo)
+        if rt is None and target_repo:
+            needle = target_repo.strip().lower()
+            rt = next((v for k, v in repo_targets.items() if isinstance(k, str) and k.strip().lower() == needle), None)
+        rt_forge = str(getattr(rt, "forge", "") or "").strip().lower()
+        if rt_forge in {"github", "gitlab"}:
+            return rt_forge  # type: ignore[return-value]
+
+    adapter = getattr(forge, "main_adapter", forge)
+    cls_name = type(adapter).__name__
+    if cls_name == "GitLabForge":
+        return "gitlab"
+    if cls_name == "GitHubForge":
+        return "github"
+
+    repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
+    repo_cfg = lookup_repo_config(repos_cfg, target_repo)
+    raw_platform = str(repo_cfg.get("forge") or config.get("forge") or "").strip().lower()
+    if raw_platform in {"github", "gitlab"}:
+        return raw_platform  # type: ignore[return-value]
+
+    raw_host = str(repo_cfg.get("host") or config.get("host") or "").strip()
+    if raw_host:
+        inferred = _infer_forge_from_host(raw_host)
+        if inferred in {"github", "gitlab"}:
+            return inferred
+    return None
+
+
+def _resolve_and_validate_merge_method(
+    forge: Any, config: dict[str, Any], target_repo: str, cli_merge_method: str | None
+) -> str | None:
+    repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
+    target_platform = _resolve_target_platform(forge, config, target_repo)
+    return resolve_merge_method_policy(
+        target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method
+    )
 
 
 def _check_stale_merge_confirm_invalidated(
@@ -527,10 +572,13 @@ def cmd_merge(
         )
         _, pre_folded_gate = hydrate_and_fold_issue(forge, pre_raw_issue, owner, write_log=wl_store)
         require_issue_has_intake(hinted_issue_ref, pre_folded_gate, action_label="合并 PR")
+        cli_merge_method = getattr(args, "merge_method", None)
         # Step 0 (B2): Settle persisted pending 4-tuple read-only BEFORE regular open prechecks or new merge_pr
         if hinted_ua_key and "#" in hinted_ua_key:
             pending_rec = pending_store.load(hinted_issue_ref, hinted_ua_key)
             if pending_rec is not None:
+                pending_repo = str(pending_rec["repo"])
+                _resolve_and_validate_merge_method(forge, config, pending_repo, cli_merge_method)
                 raw_u, raw_a = hinted_ua_key.rsplit("#", 1)
                 p_unit = str(pending_rec.get("unit") or raw_u)
                 p_att = int(pending_rec.get("attempt") or (int(raw_a) if raw_a.isdigit() else 1))
@@ -539,7 +587,7 @@ def cmd_merge(
                     p_unit,
                     p_att,
                     hinted_ua_key,
-                    repo=str(pending_rec["repo"]),
+                    repo=pending_repo,
                     pr_id=str(pending_rec["pr_id"]),
                     expected_head=str(pending_rec["expected_head"]),
                     expected_base=str(pending_rec["expected_base_branch"]),
@@ -579,13 +627,8 @@ def cmd_merge(
         if not expected_base.startswith("loop/"):
             raise ValidationError(f"期望合并基线分支必须以 loop/ 开头，收到 {expected_base!r}（严禁合并到默认分支）")
 
-        cli_merge_method = getattr(args, "merge_method", None)
-        repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
-        repo_cfg = lookup_repo_config(repos_cfg, target_repo)
-        raw_platform = str(repo_cfg.get("forge") or config.get("forge") or "").strip().lower()
-        target_platform = raw_platform if raw_platform in {"github", "gitlab"} else None
-        resolved_merge_method = resolve_merge_method_policy(
-            target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method
+        resolved_merge_method = _resolve_and_validate_merge_method(
+            forge, config, target_repo, cli_merge_method
         )
 
         report = reconcile_issue(
