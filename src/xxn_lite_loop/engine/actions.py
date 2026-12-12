@@ -166,6 +166,7 @@ def _ask_action(
     summary: str = "",
     pr: str | None = None,
     head: str | None = None,
+    targets: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     ref = folded.ref
     fq_ask = format_fq_key(ref, ask_key)
@@ -181,7 +182,7 @@ def _ask_action(
         "stage": unit_id,
         "attempt": attempt,
         "topic": topic,
-        "options": list(options),
+        "options": [] if targets is not None else list(options),
         "recommendation": recommendation,
         "refs": list(refs or []),
         "summary": summary or topic,
@@ -192,6 +193,8 @@ def _ask_action(
         act["pr"] = pr
     if head is not None:
         act["head"] = head
+    if targets is not None:
+        act["targets"] = {str(repo): dict(spec) for repo, spec in targets.items()}
     return act
 
 

@@ -576,6 +576,142 @@ def scenario_v4_mainline_1(h: Harness) -> None:
     h.check_final(iss)
 
 
+def scenario_v4_mainline_merge_1(h: Harness) -> None:
+    """PR 3B: 提问/确认快照强一致 -> 受控 `loop merge --mainline` 建 PR 待 CI (rc=3) -> 强制 CI 绿后 Squash 合入并删基线 -> 完成收尾。"""
+    h.require_mainline_evidence = True
+    anchor_sha = "1" * 40
+    src_head_sha = "2" * 40
+    stage_landed_sha = "3" * 40
+
+    # Lock repo merge strategy to squash in config
+    cfg = json.loads(h.config.read_text(encoding="utf-8"))
+    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash"}
+    h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    iss = h.new_issue("V4-MAINLINE-MERGE-1-受控主干合并闭环", with_design_record=True)
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            1,
+            [("3.1", "实现核心功能"), ("5", "上线准备")],
+            gates={"进入阶段交付": "自动", "进入上线准备": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+
+    b31 = h.drain_auto_open(iss)
+    baseline = b31["baseline_branch"]
+
+    h.forge.reload()
+    repo_obj = h.forge.data["repos"][REPO]
+    repo_obj["default_branch"] = "main"
+    repo_obj["mainline_enforced"] = True
+    repo_obj["auto_delete_head_branch"] = True
+    repo_obj["mainline_pr_required_ci"] = {"build": "pending"}
+    repo_obj["branch_heads"] = {"main": anchor_sha, baseline: stage_landed_sha}
+    repo_obj["ancestry"] = {stage_landed_sha: [anchor_sha]}
+    repo_obj["baselines"] = {
+        baseline: {
+            "tip": stage_landed_sha,
+            "commits": [{"sha": stage_landed_sha, "via_pr": True, "base_branch": baseline}],
+            "require_anchor": True,
+        }
+    }
+    repo_obj["issues"][iss.rsplit("#", 1)[1]]["baseline_anchors"] = {REPO: anchor_sha}
+    h.forge.save()
+
+    h.forge.set_pr(
+        iss,
+        "3.1#1",
+        pr_id=f"{REPO}#31",
+        repo=REPO,
+        head=src_head_sha,
+        head_branch=b31["branch"],
+        base_branch=baseline,
+        state="open",
+        required_ci={"build": "pass", "test": "pass"},
+        squash=True,
+        squash_commit_sha=stage_landed_sha,
+        landed_sha=stage_landed_sha,
+        baseline_tip_sha=stage_landed_sha,
+    )
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"], prepare_pr=False)
+    h.drain_merge_auto_confirm(iss, "3.1", 1)
+
+    b5 = h.execute_action(h.next(iss)["actions"][0])
+    assert b5["key"] == "brief:5#1", b5
+    h.submit_receipt(b5["fq_key"], _receipt_done_md(), workdir=b5["workdir"])
+
+    act_ask = h.next(iss)["actions"][0]
+    assert act_ask["type"] == "记待您确认并敲搭档" and act_ask["topic"] == "合并主分支", act_ask
+    assert act_ask.get("options") == [], act_ask
+    expected_targets = {REPO: {"base_branch": "main", "head": stage_landed_sha}}
+    assert act_ask.get("targets") == expected_targets, act_ask
+    ak5 = h.execute_action(act_ask)["ask_key"]
+
+    # Confirm with delegate_merge=True and exact matching targets snapshot
+    confirm_payload = json.dumps(
+        {
+            "decision": "同意",
+            "delegate_merge": True,
+            "targets": expected_targets,
+            "refs": [ak5],
+            "answer": "同意并授权 Loop 按当前快照受控代合",
+        },
+        ensure_ascii=False,
+    )
+    h.record("confirm", iss, f"---\n{confirm_payload}\n---\n同意并授权受控代合", cwd_role=ROLE_PARTNER)
+
+    # First `loop merge --mainline`: creates mainline PR, CI is pending -> rc=3 with completed_steps & recovery_cmd
+    res_wait = h.cli(
+        "merge", "--mainline", "--issue", iss, "--repo", REPO, "--json",
+        cwd_role=ROLE_PARTNER, expect_ok=False,
+    )
+    assert res_wait.returncode == 3, (res_wait.returncode, res_wait.stdout, res_wait.stderr)
+    wait_out = json.loads(res_wait.stdout)
+    assert wait_out["status"] == "等待CI" and wait_out["merged"] is False, wait_out
+    assert wait_out["completed_steps"] == ["create_mainline_pr"], wait_out
+    pr_id = wait_out["pr"]
+    assert pr_id and wait_out["recovery_cmd"], wait_out
+
+    # Turn mainline PR CI green and retry with --pr
+    h.forge.reload()
+    for ep in h.forge.data["repos"][REPO].get("extra_prs") or []:
+        if ep.get("pr") == pr_id:
+            ep["required_ci"] = {"build": "pass", "test": "pass"}
+    h.forge.save()
+
+    res_merge = h.cli(
+        "merge", "--mainline", "--issue", iss, "--repo", REPO, "--pr", pr_id, "--json",
+        cwd_role=ROLE_PARTNER, expect_ok=True,
+    )
+    merge_out = json.loads(res_merge.stdout)
+    assert merge_out["status"] == "已合并" and merge_out["merged"] is True, merge_out
+    assert merge_out["delegated"] is True and merge_out["merge_method"] == "squash", merge_out
+    assert merge_out["head"] == stage_landed_sha and len(merge_out["landed_sha"]) == 40, merge_out
+    assert merge_out.get("witness_path") and isinstance(merge_out.get("wakeup"), dict), merge_out
+
+    # Now next emits close:完成 -> stepwise close -> loop:已结束 -> indep_checker full audit!
+    nxt_landed = h.next(iss)
+    assert len(nxt_landed["actions"]) == 1 and nxt_landed["actions"][0]["type"] == "记收尾", nxt_landed
+    assert nxt_landed["actions"][0]["result"] == "完成", nxt_landed
+    h.execute_action(nxt_landed["actions"][0])
+    for _ in range(3):
+        nxt_step = h.next(iss)
+        if not nxt_step["actions"]:
+            break
+        h.execute_action(nxt_step["actions"][0])
+
+    final_iss = h.issue_data(iss)
+    assert final_iss["state"] == "closed", final_iss
+    assert "loop:已结束" in final_iss.get("labels", []), final_iss
+    h.check_final(iss)
+
+
 V4_SCENARIOS = [
     (
         "V4-CLAIM-1",
@@ -591,5 +727,10 @@ V4_SCENARIOS = [
         "V4-MAINLINE-1",
         "D1-A 主干合入实证门禁（同意未落盘阻断 close:完成 -> 主干 Squash 落盘并删基线 -> 不可变 target_ref 核验通过并完成收尾）",
         scenario_v4_mainline_1,
+    ),
+    (
+        "V4-MAINLINE-MERGE-1",
+        "受控 loop merge --mainline 全闭环（ask.targets/confirm.delegate_merge 强一致 -> 建PR待CI rc=3 -> 强制CI绿Squash合入删基线 -> 收尾终审）",
+        scenario_v4_mainline_merge_1,
     ),
 ]

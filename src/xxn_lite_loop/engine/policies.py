@@ -5,7 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from ..forge import HostSessionSnapshot, format_fq_key
-from ..schema import expected_done_when_ids, is_fix_batch_unit, pr_token
+from ..schema import (
+    MAINLINE_ASK_KEY_RE,
+    expected_done_when_ids,
+    is_fix_batch_unit,
+    is_valid_mainline_targets,
+    pr_token,
+)
 
 from .state import (
     delivery_pr_problem,
@@ -414,6 +420,130 @@ def _valid_merge_confirm_for_attempt(
     return None
 
 
+def mainline_confirm_context(folded: FoldedIssue) -> tuple[dict[str, Any], int, str | None] | None:
+    """Return `(plan, cutoff_cid, expected_route)` for the active mainline confirm gate, or `None`."""
+    plan = folded.plan
+    if not isinstance(plan, dict):
+        return None
+    has_stage5 = any(str(st.get("id")) == "5" for st in (plan.get("stages") or []) if isinstance(st, dict))
+    if not has_stage5 and plan.get("mainline_merge") is not True:
+        return None
+
+    cutoff = folded.comment_id_by_key.get(plan["key"], -1)
+    plan_stage_ids = {str(st.get("id")) for st in (plan.get("stages") or []) if isinstance(st, dict)}
+    for uid in folded.unit_attempts:
+        if not is_merge_unit(uid):
+            continue
+        if not is_fix_batch_unit(uid) and uid not in plan_stage_ids:
+            continue
+        att = folded.effective_latest_attempt(uid)
+        if att is None:
+            continue
+        info = folded.merged_prs.get(f"{uid}#{att.attempt}")
+        if isinstance(info, dict):
+            cid = info.get("after_comment_id")
+            if isinstance(cid, int) and not isinstance(cid, bool):
+                cutoff = max(cutoff, cid)
+
+    expected_route: str | None = None
+    if has_stage5:
+        att5 = folded.effective_latest_attempt("5")
+        basis = _completion_basis_info(folded, "5", att5) if att5 is not None else None
+        if att5 is None or basis is None:
+            return None
+        cutoff = max(cutoff, basis[0][0])
+        redo_idx = folded.cutoff_for("5")
+        if 0 <= redo_idx < len(folded.records):
+            redo_cid = folded.comment_id_by_key.get(folded.records[redo_idx]["key"], -1)
+            cutoff = max(cutoff, redo_cid)
+        expected_route = f"5#{att5.attempt}"
+    return plan, cutoff, expected_route
+
+
+def latest_valid_mainline_ask(folded: FoldedIssue) -> dict[str, Any] | None:
+    """Return the latest valid mainline ask after cutoff for the active plan/route, or `None`."""
+    ctx = mainline_confirm_context(folded)
+    if ctx is None:
+        return None
+    plan, cutoff, expected_route = ctx
+    for rec in reversed(folded.records):
+        if rec.get("kind") != "ask":
+            continue
+        ask_key = str(rec.get("key") or "")
+        ask_cid = folded.comment_id_by_key.get(ask_key, -1)
+        m = MAINLINE_ASK_KEY_RE.fullmatch(ask_key)
+        if ask_cid <= cutoff or not m or m.group(1) != expected_route:
+            continue
+        ver = m.group(2) or m.group(4)
+        if ver is not None and int(ver) != plan.get("version"):
+            continue
+        return rec
+    return None
+
+
+def latest_valid_mainline_confirm(folded: FoldedIssue) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Shared latest-round mainline confirm predicate (aligned with indep_checker._latest_valid_mainline_confirm)."""
+    ask_rec = latest_valid_mainline_ask(folded)
+    if ask_rec is None:
+        return None
+    ask_key = str(ask_rec.get("key") or "")
+    ask_cid = folded.comment_id_by_key.get(ask_key, -1)
+    m = MAINLINE_ASK_KEY_RE.fullmatch(ask_key)
+    ver = (m.group(2) or m.group(4)) if m else None
+    conf = folded.confirms_by_ask.get(ask_key)
+    conf_cid = folded.comment_id_by_key.get(conf["key"], -1) if isinstance(conf, dict) else -1
+    if (
+        isinstance(conf, dict)
+        and conf_cid > ask_cid
+        and conf.get("by") in {"用户", "模拟用户"}
+        and (
+            conf.get("decision") == "同意"
+            or (not ver and conf.get("decision") is None and conf.get("choice") in {"同意", "通过"})
+        )
+    ):
+        return ask_rec, conf
+    # Never skip a newer unanswered or rejected round to reuse an older approval.
+    return None
+
+
+def mainline_targets_drifted(folded: FoldedIssue, ask_rec: dict[str, Any] | None) -> bool:
+    """Return True iff mainline is not yet landed and live baseline targets drifted from `ask_rec.targets`."""
+    if not isinstance(ask_rec, dict):
+        return False
+    ms = folded.issue.get("mainline_status")
+    if isinstance(ms, dict) and (ms.get("verified") is True or ms.get("legacy_exempt") is True):
+        return False
+    ask_targets = ask_rec.get("targets")
+    live_targets = folded.issue.get("mainline_targets")
+    if not is_valid_mainline_targets(ask_targets) or not is_valid_mainline_targets(live_targets):
+        return False
+    return live_targets != ask_targets
+
+
+def next_mainline_ask_key(folded: FoldedIssue, *, route: str, plan_version: int) -> str:
+    """Return legacy `ask:合并主分支:5#<att>` for the initial stage 5 ask, else versioned `:p<ver>:r<n>`."""
+    if route.startswith("5#"):
+        prefix = f"ask:合并主分支:{route}"
+        has_any_for_route = any(
+            k == prefix or k.startswith(prefix + ":p")
+            for k in folded.asks
+        )
+        if not has_any_for_route:
+            return prefix
+    max_r = 0
+    for k in folded.asks:
+        m = MAINLINE_ASK_KEY_RE.fullmatch(k)
+        if not m:
+            continue
+        if route.startswith("5#"):
+            if m.group(1) == route and m.group(2) is not None and int(m.group(2)) == plan_version and m.group(3):
+                max_r = max(max_r, int(m.group(3)))
+        else:
+            if m.group(1) is None and m.group(4) is not None and int(m.group(4)) == plan_version and m.group(5):
+                max_r = max(max_r, int(m.group(5)))
+    return f"ask:合并主分支:{route}:p{plan_version}:r{max_r + 1}"
+
+
 def _all_confirm_nodes_approved(
     folded: FoldedIssue,
     unit_id: str,
@@ -429,6 +559,16 @@ def _all_confirm_nodes_approved(
     for node in nodes:
         if node == "合并进基线":
             if _valid_merge_confirm_for_attempt(folded, unit_id, att, plan_to_use) is None:
+                return False
+            continue
+        if node == "合并主分支" and unit_id == "5":
+            accepted = latest_valid_mainline_confirm(folded)
+            if accepted is None:
+                return False
+            m = MAINLINE_ASK_KEY_RE.fullmatch(str(accepted[0].get("key") or ""))
+            if not m or m.group(1) != f"5#{att.attempt}":
+                return False
+            if mainline_targets_drifted(folded, accepted[0]):
                 return False
             continue
         node_off = is_confirm_node_off(plan_to_use, node)

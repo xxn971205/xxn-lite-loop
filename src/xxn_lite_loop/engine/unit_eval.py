@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from ..schema import is_fix_batch_unit, pr_token
+from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit, is_valid_mainline_targets, pr_token
 from ..forge import format_fq_key
 
 from .state import (
@@ -42,6 +42,9 @@ from .policies import (
     _valid_merge_confirm_for_attempt,
     is_attempt_invalidated_by_design,
     is_unit_done,
+    latest_valid_mainline_ask,
+    mainline_targets_drifted,
+    next_mainline_ask_key,
     review_limit_exceeded,
     ruling_policy_for_unit,
 )
@@ -149,6 +152,21 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
                         conf = folded.confirms_by_ask.get(ask_rec["key"])
                         if conf and conf.get("decision") == "拒绝":
                             return conf["key"], "合并进基线被拒绝，换新重做", basis_ref + [conf["key"]]
+                    continue
+                if node == "合并主分支" and unit_id == "5":
+                    route_5 = f"5#{att.attempt}"
+                    latest_5_ask: dict[str, Any] | None = None
+                    for rec_a in reversed(folded.records):
+                        if rec_a.get("kind") != "ask" or folded.is_ask_voided_by_redo(rec_a):
+                            continue
+                        m_ml = MAINLINE_ASK_KEY_RE.fullmatch(str(rec_a.get("key") or ""))
+                        if m_ml and m_ml.group(1) == route_5:
+                            latest_5_ask = rec_a
+                            break
+                    if latest_5_ask is not None:
+                        conf = folded.confirms_by_ask.get(latest_5_ask["key"])
+                        if conf and conf.get("decision") == "拒绝":
+                            return conf["key"], "合并主分支被拒绝，换新重做", basis_ref + [conf["key"]]
                     continue
                 ask_key = f"ask:{node}:{unit_id}#{att.attempt}"
                 conf = folded.confirms_by_ask.get(ask_key)
@@ -807,6 +825,36 @@ def _evaluate_unit(
                                 )
                             )
                     continue
+                if node == "合并主分支" and unit_id == "5":
+                    latest_ml_ask = latest_valid_mainline_ask(folded)
+                    if latest_ml_ask is not None:
+                        m_ml = MAINLINE_ASK_KEY_RE.fullmatch(str(latest_ml_ask.get("key") or ""))
+                        if m_ml and m_ml.group(1) == f"5#{att.attempt}" and not mainline_targets_drifted(folded, latest_ml_ask):
+                            continue
+                    live_targets_raw = folded.issue.get("mainline_targets")
+                    live_targets = live_targets_raw if is_valid_mainline_targets(live_targets_raw) else None
+                    plan_ver = int((eff_plan or {}).get("version") or 1)
+                    ml_ask_key = next_mainline_ask_key(folded, route=f"5#{att.attempt}", plan_version=plan_ver)
+                    ml_summary = (
+                        f"请确认单元 5 的「合并主分支」节点：可选 ① 同意（默认人工合入主分支）或 ② 同意并授权 Loop 按当前快照受控代合"
+                        if live_targets is not None
+                        else f"请确认单元 {unit_id} 的「{node}」节点"
+                    )
+                    b9_actions.append(
+                        _ask_action(
+                            folded,
+                            ask_key=ml_ask_key,
+                            unit_id=unit_id,
+                            attempt=att.attempt,
+                            topic="合并主分支",
+                            options=[],
+                            recommendation="同意",
+                            refs=[basis_ref] if basis_ref else [],
+                            summary=ml_summary,
+                            targets=live_targets,
+                        )
+                    )
+                    continue
                 if node in att.auto_confirms and is_confirm_node_off(eff_plan, node):
                     continue
                 ask_key = f"ask:{node}:{ua_key}"
@@ -857,7 +905,9 @@ def _evaluate_unit(
             actions.extend(b9_actions)
             return actions, waiting
 
-        # B11: 有未答的待您确认（排除已被新 head 取代的旧合并确认 ask）
+        # B11: 有未答的待您确认（排除已被新 head 取代的旧合并确认 ask 与旧轮主干确认 ask）
+        _latest_ml_ask_obj = latest_valid_mainline_ask(folded) if unit_id == "5" else None
+        latest_ml_ask_key = str(_latest_ml_ask_obj.get("key") or "") if isinstance(_latest_ml_ask_obj, dict) else None
         unanswered_unit_asks = [
             a
             for a in att.asks.values()
@@ -865,6 +915,11 @@ def _evaluate_unit(
             and not folded.is_ask_voided_by_redo(a)
             and not folded.is_merge_ask_superseded(a["key"])
             and not (pr_problem and a.get("topic") == "合并进基线")
+            and not (
+                unit_id == "5"
+                and MAINLINE_ASK_KEY_RE.fullmatch(str(a.get("key") or ""))
+                and a["key"] != latest_ml_ask_key
+            )
         ]
         if unanswered_unit_asks:
             for a in unanswered_unit_asks:

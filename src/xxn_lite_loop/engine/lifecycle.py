@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from ..forge import HostSessionSnapshot
-from ..schema import is_fix_batch_unit
+from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
 from .policies import (
     _completion_basis_info,
     _has_fix_batch_done_after,
@@ -15,6 +15,11 @@ from .policies import (
     design_reconfirm_needed,
     is_attempt_invalidated_by_design,
     is_unit_done,
+    latest_valid_mainline_ask,
+    latest_valid_mainline_confirm,
+    mainline_confirm_context,
+    mainline_targets_drifted,
+    next_mainline_ask_key,
 )
 from .state import (
     CLOSE_CHOICES,
@@ -31,11 +36,6 @@ from .state import (
     plan_has_stage3_or_later,
 )
 
-MAINLINE_ASK_KEY_RE = re.compile(
-    r"^ask:合并主分支:(?:(5#\d+)(?::p(\d+):r([1-9]\d*))?|mainline:p(\d+):r([1-9]\d*))$"
-)
-
-
 def requires_mainline_landing(folded: FoldedIssue) -> bool:
     """Return True iff the effective plan includes stage 5 or `mainline_merge: True`."""
     plan = folded.plan
@@ -44,72 +44,6 @@ def requires_mainline_landing(folded: FoldedIssue) -> bool:
     if plan.get("mainline_merge") is True:
         return True
     return any(str(st.get("id")) == "5" for st in (plan.get("stages") or []) if isinstance(st, dict))
-
-
-def latest_valid_mainline_confirm(folded: FoldedIssue) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Shared latest-round mainline confirm predicate (aligned with indep_checker._latest_valid_mainline_confirm)."""
-    plan = folded.plan
-    if not isinstance(plan, dict):
-        return None
-    has_stage5 = any(str(st.get("id")) == "5" for st in (plan.get("stages") or []) if isinstance(st, dict))
-    if not has_stage5 and plan.get("mainline_merge") is not True:
-        return None
-
-    cutoff = folded.comment_id_by_key.get(plan["key"], -1)
-    plan_stage_ids = {str(st.get("id")) for st in (plan.get("stages") or []) if isinstance(st, dict)}
-    for uid in folded.unit_attempts:
-        if not is_merge_unit(uid):
-            continue
-        if not is_fix_batch_unit(uid) and uid not in plan_stage_ids:
-            continue
-        att = folded.effective_latest_attempt(uid)
-        if att is None:
-            continue
-        info = folded.merged_prs.get(f"{uid}#{att.attempt}")
-        if isinstance(info, dict):
-            cid = info.get("after_comment_id")
-            if isinstance(cid, int) and not isinstance(cid, bool):
-                cutoff = max(cutoff, cid)
-
-    expected_route: str | None = None
-    if has_stage5:
-        att5 = folded.effective_latest_attempt("5")
-        basis = _completion_basis_info(folded, "5", att5) if att5 is not None else None
-        if att5 is None or basis is None:
-            return None
-        cutoff = max(cutoff, basis[0][0])
-        redo_idx = folded.cutoff_for("5")
-        if 0 <= redo_idx < len(folded.records):
-            redo_cid = folded.comment_id_by_key.get(folded.records[redo_idx]["key"], -1)
-            cutoff = max(cutoff, redo_cid)
-        expected_route = f"5#{att5.attempt}"
-
-    for rec in reversed(folded.records):
-        if rec.get("kind") != "ask":
-            continue
-        ask_key = str(rec.get("key") or "")
-        ask_cid = folded.comment_id_by_key.get(ask_key, -1)
-        m = MAINLINE_ASK_KEY_RE.fullmatch(ask_key)
-        if ask_cid <= cutoff or not m or m.group(1) != expected_route:
-            continue
-        ver = m.group(2) or m.group(4)
-        if ver is not None and int(ver) != plan.get("version"):
-            continue
-        conf = folded.confirms_by_ask.get(ask_key)
-        conf_cid = folded.comment_id_by_key.get(conf["key"], -1) if isinstance(conf, dict) else -1
-        if (
-            isinstance(conf, dict)
-            and conf_cid > ask_cid
-            and conf.get("by") in {"用户", "模拟用户"}
-            and (
-                conf.get("decision") == "同意"
-                or (not ver and conf.get("decision") is None and conf.get("choice") in {"同意", "通过"})
-            )
-        ):
-            return rec, conf
-        # Never skip a newer unanswered or rejected round to reuse an older approval.
-        return None
-    return None
 
 
 def check_mainline_landing_status(folded: FoldedIssue) -> tuple[bool, str]:

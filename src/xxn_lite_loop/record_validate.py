@@ -22,6 +22,7 @@ from .schema_core import (
     ENTRY_ASK_KEY_RE,
     ENUM_RULES,
     KIND_SCHEMAS,
+    MAINLINE_ASK_KEY_RE,
     VALID_BY,
     VALID_CLAIM_MODES,
     VALID_CONFIRM_NODES,
@@ -31,6 +32,7 @@ from .schema_core import (
     VALID_GATE_VALUES,
     VALID_RULING_TRIAGE_VALUES,
     expected_done_when_ids,
+    is_valid_mainline_targets,
     is_valid_pid,
     is_valid_stage_id,
     validate_record_core_schema,
@@ -95,8 +97,12 @@ def check_record_role_authorization(
         if by == "调度":
             pass
         elif by == "搭档":
-            if not (ENTRY_ASK_KEY_RE.match(key) or DOWNGRADE_ASK_KEY_RE.match(key)):
-                return f"搭档只能用 loop reask 重问入口卡点或用 loop ask-downgrade 发起降档确认，收到 key={key!r}"
+            if not (
+                ENTRY_ASK_KEY_RE.match(key)
+                or DOWNGRADE_ASK_KEY_RE.match(key)
+                or MAINLINE_ASK_KEY_RE.fullmatch(key)
+            ):
+                return f"搭档只能用 loop reask 重问入口卡点/主干合并确认或用 loop ask-downgrade 发起降档确认，收到 key={key!r}"
         else:
             return f"ask 不能由 {by!r} 写入（R5-S1：裁决会话禁止自写 ask，待您裁决统一由调度代记）"
     elif kind == "confirm":
@@ -258,6 +264,19 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
         if "reset" in record and record["reset"] is not None:
             if not isinstance(record["reset"], bool):
                 raise ValidationError("confirm.reset 必须为布尔值（R5-R8）")
+        if "targets" in record:
+            if not is_valid_mainline_targets(record["targets"]):
+                raise ValidationError("confirm.targets 必须为非空映射 {repo: {base_branch, head(40位SHA)}}")
+        if "delegate_merge" in record:
+            if type(record["delegate_merge"]) is not bool:
+                raise ValidationError("confirm.delegate_merge 必须为布尔值")
+            if record["delegate_merge"] is True:
+                if by not in {"用户", "模拟用户"}:
+                    raise ValidationError("confirm.delegate_merge=true 仅允许由用户或模拟用户确认")
+                if record.get("decision") != "同意":
+                    raise ValidationError("confirm.delegate_merge=true 仅允许用于 decision='同意' 的确认")
+                if not is_valid_mainline_targets(record.get("targets")):
+                    raise ValidationError("confirm.delegate_merge=true 必须绑定完整有效的 confirm.targets 快照")
 
     elif kind == "plan":
         stages = record["stages"]
@@ -528,6 +547,13 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
         if opts is not None:
             if not isinstance(opts, list) or not all(isinstance(o, str) and o for o in opts):
                 raise ValidationError("ask.options 必须为字符串列表")
+        if "targets" in record:
+            if not is_valid_mainline_targets(record["targets"]):
+                raise ValidationError("ask.targets 必须为非空映射 {repo: {base_branch, head(40位SHA)}}")
+            if not MAINLINE_ASK_KEY_RE.fullmatch(key):
+                raise ValidationError(f"ask.targets 仅允许用于主干合并提问（ask:合并主分支:...），收到 key={key!r}")
+            if opts != []:
+                raise ValidationError("主干合并提问携带 targets 时 options 必须为空列表 []")
 
     elif kind == "bell":
         if not isinstance(record["to"], str) or not record["to"].strip():
@@ -605,6 +631,20 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             raise ValidationError(f"ask({target_ask['key']}) 没有 options，confirm 必须填写 decision（同意/拒绝）")
         if record.get("choice"):
             raise ValidationError(f"ask({target_ask['key']}) 没有 options，confirm 应填 decision 而非 choice")
+    if record.get("delegate_merge") is True:
+        if target_ask is None or not MAINLINE_ASK_KEY_RE.fullmatch(str(target_ask.get("key") or "")):
+            raise ValidationError("confirm.delegate_merge=true 必须指向有效的主干合并提问（ask:合并主分支:...）")
+        if not is_valid_mainline_targets(target_ask.get("targets")):
+            raise ValidationError(f"主干合并提问 {target_ask['key']} 缺少有效 targets 快照，禁止开启 delegate_merge=true")
+        if record.get("targets") != target_ask["targets"]:
+            raise ValidationError(
+                f"confirm.targets 必须与所答主干提问 {target_ask['key']} 的 ask.targets 逐仓完全相等"
+            )
+    elif "targets" in record and target_ask is not None and "targets" in target_ask:
+        if record["targets"] != target_ask["targets"]:
+            raise ValidationError(
+                f"confirm.targets 与所答主干提问 {target_ask['key']} 的 ask.targets 不一致"
+            )
 
 
 def validate_receipt_against_context(

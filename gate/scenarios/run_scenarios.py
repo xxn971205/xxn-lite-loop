@@ -111,6 +111,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "V4-CLAIM-1",
         "V4-BOOTSTRAP-1",
         "V4-MAINLINE-1",
+        "V4-MAINLINE-MERGE-1",
     }
 )
 

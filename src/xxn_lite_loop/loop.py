@@ -185,9 +185,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_des.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     p_mg = _add_sub(sub, "merge")
-    p_mg.add_argument("--action", required=True)
+    p_mg.add_argument("--action")
+    p_mg.add_argument("--mainline", action="store_true")
     p_mg.add_argument("--issue")
+    p_mg.add_argument("--repo")
+    p_mg.add_argument("--pr")
     p_mg.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None)
+    p_mg.add_argument("--json", action="store_true")
 
     p_pr = _add_sub(sub, "pr")
     pr_sub = p_pr.add_subparsers(dest="pr_action", required=True)

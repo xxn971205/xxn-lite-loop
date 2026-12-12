@@ -91,6 +91,34 @@ def validate_create_pr_args(
         raise ValueError(f"PR 正文禁止包含平台自动关单关键词（命中 {hit_body!r}），请改用 `Loop: <仓#号>` 引用需求")
 
 
+def validate_create_mainline_pr_args(
+    *,
+    head_branch: str,
+    base_branch: str,
+    title: str,
+    body: str = "",
+) -> None:
+    """Enforce local safety invariants at the independent Forge.create_mainline_pr boundary."""
+    if not is_valid_git_branch_name(head_branch) or not head_branch.startswith("loop/"):
+        raise ValueError(f"create_mainline_pr head_branch 必须为合法的 loop/* 基线分支名，收到：{head_branch!r}")
+    if not is_valid_git_branch_name(base_branch) or base_branch.startswith("loop/"):
+        raise ValueError(f"create_mainline_pr base_branch 必须为合法的非 loop/* 主干分支名，收到：{base_branch!r}")
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("create_mainline_pr title 不能为空")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in title):
+        raise ValueError("create_mainline_pr title 不能包含换行或控制字符")
+    if not isinstance(body, str):
+        raise ValueError("create_mainline_pr body 必须是字符串")
+    if "\x00" in body:
+        raise ValueError("create_mainline_pr body 不能包含 NUL 控制字符")
+    hit_title = find_pr_auto_close_match(title)
+    if hit_title is not None:
+        raise ValueError(f"PR 标题禁止包含平台自动关单关键词（命中 {hit_title!r}），请改用 `Loop: <仓#号>` 引用需求")
+    hit_body = find_pr_auto_close_match(body)
+    if hit_body is not None:
+        raise ValueError(f"PR 正文禁止包含平台自动关单关键词（命中 {hit_body!r}），请改用 `Loop: <仓#号>` 引用需求")
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
@@ -299,6 +327,7 @@ class MergeResult:
     landed_sha: str = ""
     baseline_tip_sha: str = ""
     merge_method: str = ""
+    merged_at: str = ""
 
 
 ClosePrStatus = Literal["closed", "already_closed", "already_merged", "not_found"]
@@ -409,7 +438,32 @@ class Forge(Protocol):
         repo: str | None = None,
         branch: str | None = None,
         pr_id: str | None = None,
+        allow_no_ci: bool | None = None,
     ) -> tuple[bool, str | None, str]: ...
+
+    def create_mainline_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]: ...
+
+    def merge_mainline_pr(
+        self,
+        issue_ref: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        allow_auto_merge: bool = False,
+        allow_merge_queue: bool = False,
+        merge_method: str | None = None,
+        confirm_cid: int | None = None,
+    ) -> MergeResult: ...
 
     def merge_pr(
         self,

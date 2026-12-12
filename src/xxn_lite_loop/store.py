@@ -11,9 +11,9 @@ from .forge import (
     AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
-    extract_pr_repo, format_fq_key, format_issue_ref, issue_assignees,
+    extract_pr_repo, find_pr_auto_close_match, format_fq_key, format_issue_ref, issue_assignees,
     issue_visible_to_owner, now_iso, parse_fq_key, parse_issue_ref, pr_identity,
-    validate_baseline_branch, validate_create_pr_args,
+    validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
 )
 from .forge_http import is_loop_label
 
@@ -602,6 +602,208 @@ class FakeForge:
             raise _build_fault_error(fault)
         return _copy_pr(entry, default_repo=repo)
 
+    def create_mainline_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        if not isinstance(repo, str) or not repo.strip() or repo != repo.strip() or "/" not in repo:
+            raise ValueError(f"invalid repo slug for create_mainline_pr: {repo!r}")
+        validate_create_mainline_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
+        fault = self._consume_fault("create_mainline_pr", target=f"{repo}:{head_branch}->{base_branch}")
+        if fault and not fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+
+        repo_obj = self._ensure_repo(repo)
+        default_branch = str(repo_obj.get("default_branch") or "main")
+        if base_branch != default_branch:
+            raise ForgeConflictError(
+                f"FakeForge create_mainline_pr 目标分支 {base_branch!r} 必须等于默认分支 {default_branch!r}"
+            )
+        existing_open = self.find_prs(repo, head_branch=head_branch, base_branch=base_branch, state="open")
+        if existing_open:
+            raise ForgeConflictError(f"open mainline PR already exists for {repo} ({head_branch} -> {base_branch})")
+
+        num = self._next_pr_number(repo, repo_obj)
+        pr_id = f"{repo}#{num}"
+        branch_heads = repo_obj.get("branch_heads")
+        if isinstance(branch_heads, dict) and isinstance(branch_heads.get(head_branch), str) and branch_heads[head_branch]:
+            head_sha = branch_heads[head_branch]
+        else:
+            baselines = repo_obj.get("baselines")
+            bl_info = baselines.get(head_branch) if isinstance(baselines, dict) else None
+            if isinstance(bl_info, dict) and isinstance(bl_info.get("tip"), str) and bl_info["tip"]:
+                head_sha = bl_info["tip"]
+            else:
+                head_sha = hashlib.sha1(f"{repo}:{head_branch}:{num}".encode("utf-8")).hexdigest()
+        extra_kwargs: dict[str, Any] = {}
+        seeded_ci = repo_obj.get("mainline_pr_required_ci")
+        if isinstance(seeded_ci, dict):
+            extra_kwargs["required_ci"] = dict(seeded_ci)
+        entry = _build_pr_entry(
+            repo=repo,
+            pr_id=pr_id,
+            head=head_sha,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            state="open",
+            url=f"https://fake.git/{repo}/pull/{num}",
+            body=body,
+            title=title.strip(),
+            **extra_kwargs,
+        )
+        entry["same_repo"] = True
+        entry["created_at"] = now_iso()
+        repo_obj.setdefault("extra_prs", []).append(entry)
+        self.save()
+        if fault and fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+        return _copy_pr(entry, default_repo=repo)
+
+    def merge_mainline_pr(
+        self,
+        issue_ref: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        allow_auto_merge: bool = False,
+        allow_merge_queue: bool = False,
+        merge_method: str | None = None,
+        confirm_cid: int | None = None,
+    ) -> MergeResult:
+        del confirm_cid
+        if allow_auto_merge or allow_merge_queue:
+            raise ValueError("merge_mainline_pr requires allow_auto_merge=False and allow_merge_queue=False")
+        if merge_method is not None:
+            m_norm = str(merge_method).strip().lower()
+            if m_norm not in {"merge", "squash", "rebase"}:
+                raise ValueError(f"invalid merge_method: {merge_method!r}")
+        else:
+            m_norm = "squash"
+
+        def _res(
+            status: MergeStatus,
+            detail: str = "",
+            *,
+            merged: bool = False,
+            head: str = expected_head,
+            base: str = expected_base_branch,
+            landed_sha: str = "",
+            method: str = "",
+            merged_at: str = "",
+        ) -> MergeResult:
+            return MergeResult(
+                merged=merged,
+                status=status,
+                pr_id=pr_id,
+                repo=repo,
+                head=head,
+                base_branch=base,
+                detail=detail,
+                landed_sha=landed_sha,
+                baseline_tip_sha=head if merged else "",
+                merge_method=method,
+                merged_at=merged_at,
+            )
+
+        if not expected_base_branch or expected_base_branch.startswith("loop/"):
+            return _res("base_mismatch", f"主干合并 expected_base_branch 必须为非 loop/* 分支，收到 {expected_base_branch!r}")
+
+        fault = self._consume_fault("merge_mainline_pr", issue_ref=issue_ref, target=pr_id)
+        if fault and not fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+
+        issue = self._get_issue_raw(issue_ref)
+        repo_obj = self._ensure_repo(repo)
+        default_branch = str(repo_obj.get("default_branch") or "main")
+        if expected_base_branch != default_branch:
+            return _res("base_mismatch", f"主干目标分支 {expected_base_branch!r} != 默认分支 {default_branch!r}")
+
+        pr_entry = self._find_pr_entry_by_id(issue, repo, pr_id)
+        if pr_entry is None or pr_entry.get("is_fork") is True or pr_entry.get("same_repo") is False:
+            return _res("not_found", f"PR not found: {repo} {pr_id}")
+
+        all_entries = self._all_pr_entries_for_id(issue, repo, pr_id) or [pr_entry]
+        actual_head = str(pr_entry.get("head") or "")
+        actual_base = str(pr_entry.get("base_branch") or "")
+        actual_head_branch = str(pr_entry.get("head_branch") or "")
+        if any(e.get("state") != "open" or e.get("merged") is True for e in all_entries):
+            bad_state = next((e.get("state") for e in all_entries if e.get("state") != "open"), "merged")
+            return _res("not_open", f"PR state is {bad_state!r}", head=actual_head, base=actual_base)
+        if not actual_head_branch.startswith("loop/"):
+            return _res("failed", f"主干 PR 源分支必须以 loop/ 开头，收到 {actual_head_branch!r}", head=actual_head, base=actual_base)
+        if actual_base != expected_base_branch or actual_base.startswith("loop/"):
+            return _res("base_mismatch", f"PR base_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
+        if actual_head != expected_head:
+            return _res("head_mismatch", f"PR head {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
+        if pr_entry.get("conflict"):
+            return _res("conflict", "PR has merge conflicts", head=actual_head, base=actual_base)
+        if pr_entry.get("draft") or pr_entry.get("altered"):
+            return _res("failed", "PR is draft or altered", head=actual_head, base=actual_base)
+        if pr_entry.get("merge_rejected_queue"):
+            return _res("rejected_auto_merge_or_queue", "platform refused immediate non-queued merge", head=actual_head, base=actual_base)
+        if pr_entry.get("merge_queued") or pr_entry.get("queued") or pr_entry.get("auto_merge"):
+            return _res("queued_or_deferred", "platform queued or deferred merge", head=actual_head, base=actual_base)
+        hit_ac = find_pr_auto_close_match(str(pr_entry.get("title") or "")) or find_pr_auto_close_match(str(pr_entry.get("body") or ""))
+        if hit_ac is not None:
+            return _res("failed", f"PR 标题/正文包含自动关单关键词 {hit_ac!r}", head=actual_head, base=actual_base)
+
+        merged_ts = str(pr_entry.get("merge_timestamp_override") or now_iso())
+        landed = str(pr_entry.get("merge_landed_sha_override") or "")
+        if not landed:
+            landed = hashlib.sha1(f"mainline:{repo}:{pr_id}:{actual_head}:{m_norm}".encode("utf-8")).hexdigest()
+        prev_default = str(repo_obj.get("default_branch_head") or (repo_obj.get("branch_heads") or {}).get(default_branch) or "")
+        is_sq = m_norm == "squash"
+
+        def _mark_mainline_merged(entry: dict[str, Any]) -> None:
+            entry["state"] = "merged"
+            entry["merged"] = True
+            entry["same_repo"] = True
+            entry["merged_at"] = merged_ts
+            entry["landed_sha"] = landed
+            entry["merge_commit_sha"] = landed
+            entry["squash"] = is_sq
+            if is_sq:
+                entry["squash_commit_sha"] = landed
+            entry["merge_method"] = m_norm
+
+        self._sync_pr_aliases(issue, repo, pr_id, _mark_mainline_merged)
+        repo_obj["default_branch_head"] = landed
+        repo_obj.setdefault("branch_heads", {})[default_branch] = landed
+        dc = repo_obj.setdefault("default_branch_commits", [])
+        if prev_default and prev_default not in dc:
+            dc.append(prev_default)
+        if landed not in dc:
+            dc.append(landed)
+        anc = repo_obj.setdefault("ancestry", {})
+        parents = [p for p in (prev_default, actual_head) if p]
+        anc[landed] = parents
+        if repo_obj.get("auto_delete_head_branch"):
+            (repo_obj.get("branch_heads") or {}).pop(actual_head_branch, None)
+            bl_map = repo_obj.get("baselines")
+            if isinstance(bl_map, dict) and isinstance(bl_map.get(actual_head_branch), dict):
+                bl_map[actual_head_branch]["deleted"] = True
+                bl_map[actual_head_branch]["deleted_tip"] = actual_head
+        self.save()
+        if fault and fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+        return _res(
+            "merged",
+            "merged",
+            merged=True,
+            head=actual_head,
+            base=actual_base,
+            landed_sha=landed,
+            method=m_norm,
+            merged_at=merged_ts,
+        )
+
     def mark_pr_merged(
         self, issue_ref: str, unit_attempt_key: str, *, pr_id: str,
         merged_at: str | None = None, head: str | None = None,
@@ -996,7 +1198,8 @@ class FakeForge:
         return ClosePrResult(closed=True, status="closed", pr_id=resolved_pr_id, repo=resolved_repo, detail=reason)
 
     def check_pr_required_ci(
-        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None
+        self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None,
+        allow_no_ci: bool | None = None,
     ) -> tuple[bool, str | None, str]:
         pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
         if pr is None:
@@ -1020,7 +1223,7 @@ class FakeForge:
                 norm = val.strip().lower() if isinstance(val, str) else val
                 if norm == "pass":
                     continue
-                if norm in _FAKE_CI_MISSING:
+                if norm in _FAKE_CI_MISSING or norm == "skipped":
                     missing.append(f"{name}={val}")
                 elif isinstance(norm, str) and norm in _FAKE_CI_PENDING:
                     pending.append(f"{name}={val}")
@@ -1035,6 +1238,10 @@ class FakeForge:
             if missing:
                 return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少必需的 CI 结果：{missing}"
             return True, None, ""
+        if allow_no_ci is False:
+            if _fake_pr_has_other_pending(pr):
+                return False, CI_PENDING_REASON, f"{resolved_pr_id} 主干 PR 必需 CI 尚未上报，当前提交仍有检查运行中"
+            return False, "缺必需的 CI 结果", f"{resolved_pr_id} 主干合并禁止免 CI，缺少绑定当前 HEAD 的非 skipped 必需 CI 检查"
         if "ci" in pr:
             ci_val = pr.get("ci")
             norm = ci_val.strip().lower() if isinstance(ci_val, str) else ci_val

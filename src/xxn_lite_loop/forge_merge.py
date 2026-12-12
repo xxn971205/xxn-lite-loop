@@ -164,6 +164,7 @@ def make_merge_result(
     landed_sha: str = "",
     baseline_tip_sha: str = "",
     merge_method: str = "",
+    merged_at: str = "",
 ) -> MergeResult:
     return MergeResult(
         merged=merged,
@@ -176,6 +177,7 @@ def make_merge_result(
         landed_sha=landed_sha,
         baseline_tip_sha=baseline_tip_sha,
         merge_method=merge_method,
+        merged_at=merged_at,
     )
 
 
@@ -208,6 +210,58 @@ def validate_merge_local_invariants(
             head=expected_head,
             base_branch=str(expected_base_branch or ""),
             detail=f"expected_base_branch 必须以 loop/ 开头，收到 {expected_base_branch!r}",
+        )
+
+    parsed = parse_pr_id(pr_id)
+    pr_repo = parsed[0] if parsed is not None else extract_pr_repo(pr_id)
+    if parsed is None or pr_repo != repo:
+        return None, make_merge_result(
+            "pr_mismatch",
+            pr_id=pr_id,
+            repo=repo,
+            head=expected_head,
+            base_branch=expected_base_branch,
+            detail=f"pr_id {pr_id!r} 与目标仓库 {repo!r} 不匹配或格式非法",
+        )
+
+    if not isinstance(expected_head, str) or not _FULL_SHA_RE.fullmatch(expected_head):
+        return None, make_merge_result(
+            "head_mismatch",
+            pr_id=pr_id,
+            repo=repo,
+            head=str(expected_head or ""),
+            base_branch=expected_base_branch,
+            detail=f"expected_head 必须为完整 40/64 位十六进制 SHA，收到 {expected_head!r}",
+        )
+
+    return parsed[1], None
+
+
+def validate_mainline_merge_local_invariants(
+    platform: PlatformKind,
+    *,
+    repo: str,
+    pr_id: str,
+    expected_head: str,
+    expected_base_branch: str,
+    allow_auto_merge: bool,
+    allow_merge_queue: bool,
+    parse_pr_id: Callable[[str], tuple[str, int] | None],
+) -> tuple[int | None, MergeResult | None]:
+    """Validate local invariants for independent mainline merge (base must be non-`loop/*`)."""
+    if allow_auto_merge or allow_merge_queue:
+        raise ValueError("merge_mainline_pr requires allow_auto_merge=False and allow_merge_queue=False")
+
+    validate_repo_slug(platform, repo)
+
+    if not isinstance(expected_base_branch, str) or not expected_base_branch.strip() or expected_base_branch.startswith("loop/"):
+        return None, make_merge_result(
+            "base_mismatch",
+            pr_id=pr_id,
+            repo=repo,
+            head=expected_head,
+            base_branch=str(expected_base_branch or ""),
+            detail=f"主干合并 expected_base_branch 必须为非 loop/* 主干分支，收到 {expected_base_branch!r}",
         )
 
     parsed = parse_pr_id(pr_id)
@@ -330,6 +384,103 @@ def compute_critical_comment_window(
             max_sec = sec
 
     return CriticalCommentWindow(max_sec=max_sec)
+
+
+def compute_mainline_critical_comment_window(
+    issue: Mapping[str, Any],
+    owner: str,
+    confirm_cid: int | None = None,
+    *,
+    forge: Any | None = None,
+    write_log: Any | None = None,
+    verified_dup_cids: Sequence[int] | set[int] | None = None,
+) -> CriticalCommentWindow:
+    """Compute max whole-second UTC timestamp over mainline-critical comments (independent of `_parse_ua_key`)."""
+    issue_dict = dict(issue)
+    folded, dup_cids = _resolve_hydration_fold(
+        issue_dict,
+        owner,
+        forge=forge,
+        write_log=write_log,
+        verified_dup_cids=verified_dup_cids,
+        ignore_corrupt_log=True,
+    )
+    skip_ids = folded.voided_comment_ids | dup_cids
+    has_confirm_cid = isinstance(confirm_cid, int) and not isinstance(confirm_cid, bool) and confirm_cid > 0
+
+    max_sec: int | None = None
+    for comment in issue_dict.get("comments", []) or ():
+        if not isinstance(comment, Mapping):
+            continue
+        cid = comment.get("id")
+        if not isinstance(cid, int) or isinstance(cid, bool):
+            continue
+        if cid in skip_ids or comment.get("author") != owner:
+            continue
+        parsed = parse_comment_record(dict(comment))
+        if not isinstance(parsed, dict):
+            continue
+        kind = str(parsed.get("kind") or "")
+        key = str(parsed.get("key") or "")
+        is_critical = (
+            (has_confirm_cid and cid >= confirm_cid)
+            or kind in {"plan", "close"}
+            or key.startswith("ask:合并主分支:")
+            or key.startswith("confirm:ask:合并主分支:")
+        )
+        if not is_critical:
+            continue
+        raw_ts = comment.get("created_at") or parsed.get("at")
+        ts = _parse_iso_with_precision(raw_ts)
+        if ts is None:
+            return CriticalCommentWindow(max_sec=None, unparseable_cid=cid)
+        sec = int(ts[0].timestamp())
+        if max_sec is None or sec > max_sec:
+            max_sec = sec
+
+    return CriticalCommentWindow(max_sec=max_sec)
+
+
+def prepare_mainline_merge_server_date_window(
+    *,
+    issue_ref: str,
+    confirm_cid: int | None,
+    issue_owner: str,
+    forge: Any,
+    fetch_issue: Callable[[str], Mapping[str, Any]],
+    probe_target: Callable[[], tuple[int | None, bool]],
+    sleep_fn: Callable[[float], None],
+    recheck_unpinned_owner: Callable[[], str] | None = None,
+) -> tuple[int | None, bool]:
+    """Run Stage-1 mainline critical-comment lookup and server-Date cross-second wait before final pre-merge GET."""
+    issue = run_stage1_read(lambda: fetch_issue(issue_ref))
+    window = compute_mainline_critical_comment_window(issue, issue_owner, confirm_cid, forge=forge)
+    if window.unparseable_cid is not None:
+        raise ForgeNetworkError(
+            f"主干合并关键评论 #{window.unparseable_cid} 缺少可解析时间戳，中止合并（未发送 PUT）", sent=False
+        )
+
+    if window.max_sec is not None:
+        init_sec, exists = run_stage1_read(probe_target)
+        if not exists:
+            return window.max_sec, False
+        if init_sec is None or init_sec <= window.max_sec:
+            def _probe_only() -> int | None:
+                sec, _ = probe_target()
+                return sec
+
+            run_stage1_read(
+                lambda: wait_for_server_second_boundary(
+                    window.max_sec,
+                    initial_server_date_sec=init_sec,
+                    probe_server_date=_probe_only,
+                    sleep_fn=sleep_fn,
+                )
+            )
+
+    if recheck_unpinned_owner is not None:
+        run_stage1_read(recheck_unpinned_owner)
+    return window.max_sec, True
 
 
 def prepare_merge_server_date_window(

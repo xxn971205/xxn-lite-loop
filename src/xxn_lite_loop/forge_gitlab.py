@@ -10,7 +10,8 @@ from urllib.parse import quote
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ClosePrStatus, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, validate_baseline_branch, validate_create_pr_args,
+    MergeResult, MergeStatus, extract_pr_repo, find_pr_auto_close_match, is_owned_loop_issue,
+    validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
 )
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
@@ -24,9 +25,11 @@ from .forge_merge import (
     decode_get_json_response,
     extract_error_message,
     make_merge_result,
+    prepare_mainline_merge_server_date_window,
     prepare_merge_server_date_window,
     resolve_merge_method_policy,
     run_stage1_read,
+    validate_mainline_merge_local_invariants,
     validate_merge_local_invariants,
 )
 from .forge import format_issue_ref, issue_visible_to_owner, parse_issue_ref
@@ -771,7 +774,7 @@ class GitLabForge:
 
     def check_pr_required_ci(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
-        branch: str | None = None, pr_id: str | None = None,
+        branch: str | None = None, pr_id: str | None = None, allow_no_ci: bool | None = None,
     ) -> tuple[bool, str | None, str]:
         resolved_repo, mr_norm, raw_mr = self._resolve_mr_detail(
             issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id
@@ -787,14 +790,15 @@ class GitLabForge:
         enc = _encode_project(resolved_repo)
         head_sha, base_branch = str(mr_norm.get("head") or ""), str(mr_norm.get("base_branch") or "")
         repo_cfg = self._repos_config.get(resolved_repo) or {}
-        allow_no_ci, req_ci = (repo_cfg.get("allow_no_ci") is True), _extract_required_ci(repo_cfg.get("required_ci"))
+        eff_allow_no_ci = False if allow_no_ci is False else (repo_cfg.get("allow_no_ci") is True)
+        req_ci = _extract_required_ci(repo_cfg.get("required_ci"))
 
         head_pipeline = self._hydrate_pipeline(enc, iid, raw_mr)
         if head_pipeline is None:
-            base_prot = self._is_branch_protected(resolved_repo, base_branch) if (allow_no_ci and not req_ci) else None
+            base_prot = self._is_branch_protected(resolved_repo, base_branch) if (eff_allow_no_ci and not req_ci) else None
             return evaluate_gitlab_ci(
                 pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=None, jobs=(),
-                required_ci=req_ci, allow_no_ci=allow_no_ci, base_branch_protected=base_prot,
+                required_ci=req_ci, allow_no_ci=eff_allow_no_ci, base_branch_protected=base_prot,
             )
 
         pid = head_pipeline.get("id")
@@ -831,8 +835,54 @@ class GitLabForge:
 
         return evaluate_gitlab_ci(
             pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=head_pipeline, jobs=jobs, bridges=bridges,
-            required_ci=req_ci, allow_no_ci=allow_no_ci, pipeline_commit_parents=commit_parents, mr_iid=iid,
+            required_ci=req_ci, allow_no_ci=eff_allow_no_ci, pipeline_commit_parents=commit_parents, mr_iid=iid,
         )
+
+    def create_mainline_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        enc = _encode_project(repo)
+        validate_create_mainline_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
+        self._ensure_write_owner()
+        proj_meta = self._client.get_json(f"projects/{enc}")
+        default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+        if not default_branch or base_branch != default_branch:
+            raise ForgeConflictError(
+                f"GitLab create_mainline_pr 目标分支 {base_branch!r} 必须等于仓库默认分支 {default_branch!r}"
+            )
+        payload = {
+            "source_branch": head_branch,
+            "target_branch": base_branch,
+            "title": title.strip(),
+            "description": body,
+        }
+        raw = self._client.write_json(
+            "POST", f"projects/{enc}/merge_requests", json_body=payload, required_keys=("iid",)
+        )
+        assert raw is not None
+        iid = raw.get("iid")
+        if not _is_strict_int(iid) or int(iid) <= 0:
+            raise ForgeNetworkError(f"GitLab create_mainline_pr returned invalid iid={iid!r} (delivery uncertain)", sent=True)
+        iid_int = int(iid)
+        if not _is_same_project_mr(raw):
+            raise ForgeConflictError(f"GitLab create_mainline_pr 返回跨项目 MR，拒绝接受（expected repo={repo!r}）")
+        if not str(raw.get("sha") or "").strip():
+            reread = self._get_raw_mr(repo, iid_int, wait_checking=False)
+            if isinstance(reread, Mapping) and _is_same_project_mr(reread):
+                raw = dict(reread)
+        mr = normalize_gitlab_mr(repo, raw)
+        if mr["head_branch"] != head_branch or mr["base_branch"] != base_branch:
+            raise ForgeConflictError(
+                f"GitLab create_mainline_pr 分支不匹配：期望 {head_branch!r} -> {base_branch!r}，"
+                f"实际 {mr['head_branch']!r} -> {mr['base_branch']!r}"
+            )
+        return mr
 
     def is_pr_merged(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
@@ -1077,6 +1127,170 @@ class GitLabForge:
 
         if resp.status in (405, 406, 409, 422):
             # Stage-3: Wrapped diagnostic re-read (timeout never erases definitive rejection)
+            err_msg = extract_error_message(resp, secrets)
+            reread_pr: dict[str, Any] | None = None
+            reread_raw: dict[str, Any] | None = None
+            try:
+                reread_raw = self._get_raw_mr(repo, iid, wait_checking=False)
+                if reread_raw is not None:
+                    reread_pr = normalize_gitlab_mr(repo, reread_raw)
+            except ForgeError:
+                reread_pr, reread_raw = None, None
+            return classify_merge_rejection(
+                "gitlab", http_status=resp.status, err_msg=err_msg, repo=repo, pr_id=pr_id,
+                expected_head=expected_head, expected_base_branch=expected_base_branch,
+                reread_pr=reread_pr, reread_raw=reread_raw,
+            )
+
+        raise classify_http_error("gitlab", resp, secrets=secrets)
+
+    def merge_mainline_pr(
+        self,
+        issue_ref: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        allow_auto_merge: bool = False,
+        allow_merge_queue: bool = False,
+        merge_method: str | None = None,
+        confirm_cid: int | None = None,
+    ) -> MergeResult:
+        iid, local_err = validate_mainline_merge_local_invariants(
+            "gitlab", repo=repo, pr_id=pr_id, expected_head=expected_head,
+            expected_base_branch=expected_base_branch, allow_auto_merge=allow_auto_merge,
+            allow_merge_queue=allow_merge_queue, parse_pr_id=_try_parse_mr_id,
+        )
+        if local_err is not None:
+            return local_err
+        assert iid is not None
+        resolved_merge_method = self._resolve_merge_method(repo, requested_merge_method=merge_method)
+
+        def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
+            return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
+
+        owner = run_stage1_read(self._ensure_write_owner)
+        enc_proj = _encode_project(repo)
+        proj_meta = run_stage1_read(lambda: self._client.get_json(f"projects/{enc_proj}"))
+        default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+        if not default_branch or expected_base_branch != default_branch:
+            return _res("base_mismatch", f"主干目标分支 {expected_base_branch!r} != 默认分支 {default_branch!r}")
+        max_critical_sec, exists = prepare_mainline_merge_server_date_window(
+            issue_ref=issue_ref,
+            confirm_cid=confirm_cid,
+            issue_owner=self._issue_owner or owner,
+            forge=self,
+            fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
+            probe_target=lambda: self._probe_server_date_for_mr(repo, iid),
+            sleep_fn=self._retry_sleep,
+            recheck_unpinned_owner=(self._ensure_write_owner if not self._client.pinned_token else None),
+        )
+        if not exists:
+            return _res("not_found", f"MR not found: {pr_id}")
+
+        unpinned_recheck = self._ensure_write_owner if not self._client.pinned_token else None
+        raw_mr, final_headers = run_stage1_read(
+            lambda: self._get_raw_mr_with_headers(
+                repo, iid, wait_checking=True, before_retry=unpinned_recheck
+            )
+        )
+        if raw_mr is None:
+            return _res("not_found", f"MR not found: {pr_id}")
+        assert_final_get_after_critical_second(final_headers, max_critical_sec)
+
+        pr = normalize_gitlab_mr(repo, raw_mr)
+        actual_head, actual_base = str(pr["head"]), str(pr["base_branch"])
+        raw_state = str(pr.get("_gitlab_raw_state") or "")
+        dms = str(pr.get("_gitlab_detailed_merge_status") or "").strip().lower()
+        if pr["pr"] != pr_id:
+            return _res("pr_mismatch", f"fetched MR {pr['pr']!r} != {pr_id!r}", head=actual_head, base=actual_base)
+        if raw_state not in {"opened", "locked"}:
+            return _res("not_open", f"MR state is {raw_state or pr['state']!r}", head=actual_head, base=actual_base)
+        if raw_state == "locked":
+            return _res("queued_or_deferred", "MR is currently locked for merge", head=actual_head, base=actual_base)
+        if not str(pr.get("head_branch") or "").startswith("loop/"):
+            return _res("failed", f"主干 MR 源分支必须以 loop/ 开头，收到 {pr.get('head_branch')!r}", head=actual_head, base=actual_base)
+        if actual_base != expected_base_branch or actual_base.startswith("loop/"):
+            return _res("base_mismatch", f"MR target_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
+        if actual_head != expected_head:
+            return _res("head_mismatch", f"MR sha {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
+        if pr["conflict"]:
+            return _res("conflict", "MR has merge conflicts", head=actual_head, base=actual_base)
+        if pr["draft"]:
+            return _res("failed", "MR is draft/WIP", head=actual_head, base=actual_base)
+        if dms == "merge_train_must_be_used":
+            return _res("rejected_auto_merge_or_queue", "GitLab MR requires merge train", head=actual_head, base=actual_base)
+        if pr["auto_merge"] or pr["queued"]:
+            return _res("queued_or_deferred", "MR has auto-merge/MWPS or merge train active", head=actual_head, base=actual_base)
+        hit_ac = find_pr_auto_close_match(str(pr.get("title") or "")) or find_pr_auto_close_match(str(pr.get("body") or ""))
+        if hit_ac is not None:
+            return _res("failed", f"MR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
+
+        enc = _encode_project(repo)
+        secrets = self._client._secrets()
+        merge_body: dict[str, Any] = {
+            "sha": expected_head,
+            "auto_merge": False,
+            "merge_when_pipeline_succeeds": False,
+        }
+        if resolved_merge_method == "squash":
+            merge_body["squash"] = True
+        elif resolved_merge_method == "merge":
+            merge_body["squash"] = False
+        resp = self._client.request(
+            "PUT", f"projects/{enc}/merge_requests/{iid}/merge",
+            json_body=merge_body,
+        )
+        if resp.status is None or resp.status in (401, 403, 429) or (500 <= resp.status <= 599):
+            raise classify_http_error("gitlab", resp, secrets=secrets)
+        if resp.status == 404:
+            return _res("not_found", extract_error_message(resp, secrets) or f"MR not found: {pr_id}", head=actual_head, base=actual_base)
+        if resp.status == 202:
+            if resp.returncode != 0:
+                raise ForgeNetworkError(redact_secrets(f"gitlab merge_mainline_pr HTTP 202 exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            return _res("queued_or_deferred", extract_error_message(resp, secrets) or "merge queued (HTTP 202)", head=actual_head, base=actual_base)
+        if 200 <= resp.status < 300:
+            if resp.returncode != 0:
+                raise ForgeNetworkError(redact_secrets(f"gitlab merge_mainline_pr HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            body = resp.body_json
+            raw_resp_state = body.get("state") if isinstance(body, Mapping) else None
+            if not isinstance(body, Mapping) or not isinstance(raw_resp_state, str) or not raw_resp_state.strip():
+                raise ForgeNetworkError(redact_secrets(f"gitlab merge_mainline_pr HTTP {resp.status} missing 'state' key (delivery uncertain)", secrets), sent=True)
+            r_state = raw_resp_state.strip().lower()
+            r_head = str(body.get("sha") or actual_head)
+            r_base = str(body.get("target_branch") or actual_base)
+            if r_state == "merged":
+                is_sq = bool(body.get("squash") is True) or resolved_merge_method == "squash"
+                sq_sha = str(body.get("squash_commit_sha") or "").strip()
+                mg_sha = str(body.get("merge_commit_sha") or "").strip()
+                landed = sq_sha if is_sq else (mg_sha or (r_head if not sq_sha else ""))
+                merged_at = str(body.get("merged_at") or "").strip()
+                if not merged_at:
+                    srv_sec = parse_server_date_second(resp.headers)
+                    if srv_sec is not None:
+                        from datetime import datetime, timezone
+                        merged_at = datetime.fromtimestamp(srv_sec, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                return make_merge_result(
+                    "merged",
+                    pr_id=pr_id,
+                    repo=repo,
+                    head=r_head,
+                    base_branch=r_base,
+                    detail="merged",
+                    merged=True,
+                    landed_sha=landed,
+                    baseline_tip_sha=r_head,
+                    merge_method=resolved_merge_method or ("squash" if is_sq else "merge"),
+                    merged_at=merged_at,
+                )
+            if r_state == "opened" and (body.get("auto_merge_enabled") or body.get("auto_merge") or body.get("merge_when_pipeline_succeeds")):
+                return _res("queued_or_deferred", "GitLab MR deferred with auto_merge/MWPS", head=r_head, base=r_base)
+            if r_state == "locked":
+                return _res("unknown_outcome", "GitLab MR entered transitional locked state", head=r_head, base=r_base)
+            return _res("unknown_outcome", f"GitLab merge_mainline_pr returned unexpected state={r_state!r}", head=r_head, base=r_base)
+
+        if resp.status in (405, 406, 409, 422):
             err_msg = extract_error_message(resp, secrets)
             reread_pr: dict[str, Any] | None = None
             reread_raw: dict[str, Any] | None = None

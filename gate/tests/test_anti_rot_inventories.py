@@ -442,6 +442,24 @@ class TestCliSubcommandInventory(unittest.TestCase):
             if role != "搭档":
                 self.assertFalse(guard._evaluate_loop_cli(["init", "--env-only", "--confirm"], 0, role)[0])
 
+        # PR 3B: `loop merge --mainline` allowed for 搭档/调度, denied for 巡检/unit roles;
+        # `loop merge --action` remains 调度-only; `--mainline` + `--action` mutually exclusive.
+        for role in ALL_GUARD_ROLES:
+            self.assertEqual(
+                guard._evaluate_loop_cli(["merge", "--mainline", "--issue", "o/r#1"], 0, role)[0],
+                role in {"搭档", "调度"},
+                f"unexpected guard decision for merge --mainline role={role}",
+            )
+            self.assertEqual(
+                guard._evaluate_loop_cli(["merge", "--action", "merge:o/r#1:3.1#1"], 0, role)[0],
+                role == "调度",
+                f"unexpected guard decision for merge --action role={role}",
+            )
+            self.assertFalse(
+                guard._evaluate_loop_cli(["merge", "--mainline", "--action", "merge:o/r#1:3.1#1"], 0, role)[0],
+                f"mutually exclusive merge --mainline --action must be denied for role={role}",
+            )
+
     def test_claim_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()
         top_sub_action = next(
@@ -529,6 +547,9 @@ class TestCliSubcommandInventory(unittest.TestCase):
         self.assertEqual(resolve_main_checkout_command_role("brief"), "调度")
         self.assertEqual(resolve_main_checkout_command_role("stop"), "调度")
         self.assertEqual(resolve_main_checkout_command_role("merge"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("merge", action="merge:o/r#1:3.1#1"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("merge", mainline=True), "搭档")
+        self.assertIsNone(resolve_main_checkout_command_role("merge", action="merge:o/r#1:3.1#1", mainline=True))
         self.assertEqual(resolve_main_checkout_command_role("close", action="close:o/r#1:label_done"), "调度")
         self.assertEqual(resolve_main_checkout_command_role("record", kind="ask"), "调度")
         self.assertEqual(resolve_main_checkout_command_role("record", kind="bell"), "调度")
@@ -1443,10 +1464,12 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
 
     def test_forge_protocol_methods_and_attributes_parity(self) -> None:
         proto_methods = self._protocol_methods(forge.Forge)
-        self.assertGreaterEqual(len(proto_methods), 18, "Forge Protocol method inventory unexpectedly shrank")
+        self.assertGreaterEqual(len(proto_methods), 20, "Forge Protocol method inventory unexpectedly shrank")
         self.assertIn("create_pr", proto_methods)
         self.assertIn("ensure_baseline_branch", proto_methods)
         self.assertIn("inspect_mainline_landing", proto_methods)
+        self.assertIn("create_mainline_pr", proto_methods)
+        self.assertIn("merge_mainline_pr", proto_methods)
         proto_attrs = sorted(name for name in forge.Forge.__annotations__ if not name.startswith("_"))
         self.assertEqual(proto_attrs, ["self_hydrated_prs"])
 

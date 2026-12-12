@@ -18,6 +18,7 @@ MAIN_CHECKOUT_COMMAND_ROLE_TABLE: dict[tuple[str, str | None], ManagementRole] =
     ("brief", None): "调度",
     ("stop", None): "调度",
     ("merge", None): "调度",
+    ("merge", "action"): "调度",
     ("close", "action"): "调度",
     ("record", "action"): "调度",
     ("record", "ask"): "调度",
@@ -34,6 +35,7 @@ MAIN_CHECKOUT_COMMAND_ROLE_TABLE: dict[tuple[str, str | None], ManagementRole] =
     ("ask-downgrade", None): "搭档",
     ("void", None): "搭档",
     ("init", None): "搭档",
+    ("merge", "mainline"): "搭档",
     ("close", "result"): "搭档",
     ("sync", "plain"): "搭档",
     ("sync", "adopt-log"): "搭档",
@@ -77,6 +79,7 @@ def resolve_main_checkout_command_role(
     *,
     variant: str | None = None,
     action: str | None = None,
+    mainline: bool = False,
     kind: str | None = None,
     result: str | None = None,
     cleanup_obsolete_prs: bool = False,
@@ -112,6 +115,16 @@ def resolve_main_checkout_command_role(
         if has_result:
             return MAIN_CHECKOUT_COMMAND_ROLE_TABLE.get(("close", "result"))
         return None
+
+    if cmd == "merge":
+        has_action = bool(action and str(action).strip())
+        if has_action and mainline:
+            return None
+        if mainline:
+            return MAIN_CHECKOUT_COMMAND_ROLE_TABLE.get(("merge", "mainline"))
+        if has_action:
+            return MAIN_CHECKOUT_COMMAND_ROLE_TABLE.get(("merge", "action"))
+        return MAIN_CHECKOUT_COMMAND_ROLE_TABLE.get(("merge", None))
 
     if cmd == "sync":
         if cleanup_obsolete_prs and adopt_log:

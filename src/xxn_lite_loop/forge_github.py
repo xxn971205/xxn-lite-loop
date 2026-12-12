@@ -10,8 +10,9 @@ from urllib.parse import quote
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, is_owned_loop_issue, pr_identity,
-    validate_baseline_branch, validate_create_pr_args,
+    ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, find_pr_auto_close_match,
+    is_owned_loop_issue, pr_identity, validate_baseline_branch, validate_create_mainline_pr_args,
+    validate_create_pr_args,
 )
 from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
@@ -26,9 +27,11 @@ from .forge_merge import (
     decode_get_json_response,
     extract_error_message,
     make_merge_result,
+    prepare_mainline_merge_server_date_window,
     prepare_merge_server_date_window,
     resolve_merge_method_policy,
     run_stage1_read,
+    validate_mainline_merge_local_invariants,
     validate_merge_local_invariants,
 )
 from .forge import format_issue_ref, issue_visible_to_owner, parse_issue_ref
@@ -949,6 +952,7 @@ class GitHubForge:
 
     def check_pr_required_ci(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None,
+        allow_no_ci: bool | None = None,
     ) -> tuple[bool, str | None, str]:
         pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
         if pr is None:
@@ -960,6 +964,8 @@ class GitHubForge:
         if not head_sha:
             return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少 head SHA"
         required_specs, effective_allow_no_ci, protection_unverifiable = self._query_branch_ci_policy(target_repo, str(pr.get("base_branch") or ""))
+        if allow_no_ci is False:
+            effective_allow_no_ci = False
         if protection_unverifiable:
             return False, "缺必需的 CI 结果", f"{resolved_pr_id} 分支保护/规则集策略不可验证，无法确认必需 CI"
         enc_sha = quote(head_sha, safe="")
@@ -977,6 +983,197 @@ class GitHubForge:
             resolved_pr_id, check_runs, commit_statuses,
             required_checks=required_specs, allow_no_ci=effective_allow_no_ci, head_sha=head_sha,
         )
+
+    def create_mainline_pr(
+        self,
+        repo: str,
+        *,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str = "",
+    ) -> dict[str, Any]:
+        validate_repo_slug("github", repo)
+        validate_create_mainline_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
+        self._ensure_write_owner()
+        repo_meta = self._client.get_json(f"repos/{repo}")
+        default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        if not default_branch or base_branch != default_branch:
+            raise ForgeConflictError(
+                f"GitHub create_mainline_pr 目标分支 {base_branch!r} 必须等于仓库默认分支 {default_branch!r}"
+            )
+        payload = {
+            "title": title.strip(),
+            "head": head_branch,
+            "base": base_branch,
+            "body": body,
+            "draft": False,
+        }
+        raw = self._client.write_json("POST", f"repos/{repo}/pulls", json_body=payload, required_keys=("number",))
+        assert raw is not None
+        _require_non_bool_int(raw, "number", "create_mainline_pr")
+        if not _is_same_repo_pr(raw, repo):
+            raise ForgeConflictError(f"GitHub create_mainline_pr 返回跨仓或 fork PR，拒绝接受（expected repo={repo!r}）")
+        pr = _normalize_pr(repo, raw)
+        if pr["head_branch"] != head_branch or pr["base_branch"] != base_branch:
+            raise ForgeConflictError(
+                f"GitHub create_mainline_pr 分支不匹配：期望 {head_branch!r} -> {base_branch!r}，"
+                f"实际 {pr['head_branch']!r} -> {pr['base_branch']!r}"
+            )
+        return pr
+
+    def merge_mainline_pr(
+        self,
+        issue_ref: str,
+        *,
+        repo: str,
+        pr_id: str,
+        expected_head: str,
+        expected_base_branch: str,
+        allow_auto_merge: bool = False,
+        allow_merge_queue: bool = False,
+        merge_method: str | None = None,
+        confirm_cid: int | None = None,
+    ) -> MergeResult:
+        pr_num, local_err = validate_mainline_merge_local_invariants(
+            "github", repo=repo, pr_id=pr_id, expected_head=expected_head,
+            expected_base_branch=expected_base_branch, allow_auto_merge=allow_auto_merge,
+            allow_merge_queue=allow_merge_queue, parse_pr_id=_try_parse_github_pr_id,
+        )
+        if local_err is not None:
+            return local_err
+        assert pr_num is not None
+        resolve_merge_method_policy("github", repo, self._repos_config, cli_merge_method=merge_method)
+
+        def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
+            return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
+
+        owner = run_stage1_read(self._ensure_write_owner)
+        resolved_merge_method = run_stage1_read(
+            lambda: self._resolve_merge_method(repo, requested_merge_method=merge_method)
+        )
+        repo_meta = run_stage1_read(lambda: self._client.get_json(f"repos/{repo}"))
+        default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        if not default_branch or expected_base_branch != default_branch:
+            return _res("base_mismatch", f"主干目标分支 {expected_base_branch!r} != 默认分支 {default_branch!r}")
+        max_critical_sec, exists = prepare_mainline_merge_server_date_window(
+            issue_ref=issue_ref,
+            confirm_cid=confirm_cid,
+            issue_owner=self._issue_owner or owner,
+            forge=self,
+            fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
+            probe_target=lambda: self._probe_server_date_for_pr(repo, pr_num),
+            sleep_fn=self._retry_sleep,
+            recheck_unpinned_owner=(self._ensure_write_owner if not self._client.pinned_token else None),
+        )
+        if not exists:
+            return _res("not_found", f"PR not found: {pr_id}")
+
+        unpinned_recheck = self._ensure_write_owner if not self._client.pinned_token else None
+        raw_pr, final_headers = run_stage1_read(
+            lambda: self._fetch_pr_detail_with_headers(
+                repo, pr_num, retry_mergeable=True, before_retry=unpinned_recheck
+            )
+        )
+        if raw_pr is None or not _is_same_repo_pr(raw_pr, repo):
+            return _res("not_found", f"PR not found: {pr_id}")
+        assert_final_get_after_critical_second(final_headers, max_critical_sec)
+
+        pr = _normalize_pr(repo, raw_pr)
+        actual_head, actual_base = str(pr["head"]), str(pr["base_branch"])
+        if pr["pr"] != pr_id:
+            return _res("pr_mismatch", f"fetched PR {pr['pr']!r} != {pr_id!r}", head=actual_head, base=actual_base)
+        if pr["state"] != "open":
+            return _res("not_open", f"PR state is {pr['state']!r}", head=actual_head, base=actual_base)
+        if not str(pr.get("head_branch") or "").startswith("loop/"):
+            return _res("failed", f"主干 PR 源分支必须以 loop/ 开头，收到 {pr.get('head_branch')!r}", head=actual_head, base=actual_base)
+        if actual_base != expected_base_branch or actual_base.startswith("loop/"):
+            return _res("base_mismatch", f"PR base_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
+        if actual_head != expected_head:
+            return _res("head_mismatch", f"PR head {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
+        if pr["conflict"]:
+            return _res("conflict", "PR has merge conflicts", head=actual_head, base=actual_base)
+        if pr["draft"]:
+            return _res("failed", "PR is draft", head=actual_head, base=actual_base)
+        if pr["auto_merge"] or pr["queued"]:
+            return _res("queued_or_deferred", "PR already has auto-merge or merge queue enabled", head=actual_head, base=actual_base)
+        hit_ac = find_pr_auto_close_match(str(pr.get("title") or "")) or find_pr_auto_close_match(str(pr.get("body") or ""))
+        if hit_ac is not None:
+            return _res("failed", f"PR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
+
+        secrets = self._client._secrets()
+        resp = self._client.request(
+            "PUT", f"repos/{repo}/pulls/{pr_num}/merge",
+            json_body={"sha": expected_head, "merge_method": resolved_merge_method},
+        )
+        if resp.status is None or resp.status == 401 or resp.status == 429 or (500 <= resp.status <= 599):
+            raise classify_http_error("github", resp, secrets=secrets)
+        if resp.status == 403:
+            err = classify_http_error("github", resp, secrets=secrets)
+            if isinstance(err, ForgeRateLimitError):
+                raise err
+            err_msg = extract_error_message(resp, secrets)
+            if _QUEUE_OR_AUTO_RE.search(err_msg):
+                return _res("rejected_auto_merge_or_queue", err_msg, head=actual_head, base=actual_base)
+            raise err
+        if resp.status == 404:
+            return _res("not_found", extract_error_message(resp, secrets) or f"PR not found: {pr_id}", head=actual_head, base=actual_base)
+        if resp.status == 202:
+            if resp.returncode != 0:
+                raise ForgeNetworkError(redact_secrets(f"github merge_mainline_pr HTTP 202 exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            return _res("queued_or_deferred", extract_error_message(resp, secrets) or "merge queued (HTTP 202)", head=actual_head, base=actual_base)
+        if 200 <= resp.status < 300:
+            if resp.returncode != 0:
+                raise ForgeNetworkError(redact_secrets(f"github merge_mainline_pr HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            if not isinstance(resp.body_json, Mapping) or not isinstance(resp.body_json.get("merged"), bool):
+                raise ForgeNetworkError(redact_secrets(f"github merge_mainline_pr HTTP {resp.status} missing boolean 'merged' key (delivery uncertain)", secrets), sent=True)
+            msg = str(resp.body_json.get("message") or "")
+            if resp.body_json["merged"] is True:
+                landed = str(resp.body_json.get("sha") or "").strip()
+                merged_at = ""
+                try:
+                    post_raw = self._fetch_pr_detail(repo, pr_num, retry_mergeable=False)
+                    if isinstance(post_raw, Mapping) and post_raw.get("merged_at"):
+                        merged_at = str(post_raw["merged_at"])
+                except ForgeError:
+                    pass
+                if not merged_at:
+                    srv_sec = parse_server_date_second(resp.headers)
+                    if srv_sec is not None:
+                        from datetime import datetime, timezone
+                        merged_at = datetime.fromtimestamp(srv_sec, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                return make_merge_result(
+                    "merged",
+                    pr_id=pr_id,
+                    repo=repo,
+                    head=actual_head,
+                    base_branch=actual_base,
+                    detail=msg,
+                    merged=True,
+                    landed_sha=landed,
+                    baseline_tip_sha=actual_head,
+                    merge_method=resolved_merge_method,
+                    merged_at=merged_at,
+                )
+            return _res("unknown_outcome", msg or "GitHub merge_mainline_pr returned merged=false", head=actual_head, base=actual_base)
+
+        if resp.status in (405, 406, 409, 422):
+            err_msg = extract_error_message(resp, secrets)
+            reread_pr: dict[str, Any] | None = None
+            reread_raw: dict[str, Any] | None = None
+            try:
+                reread_raw = self._fetch_pr_detail(repo, pr_num, retry_mergeable=False)
+                if reread_raw is not None and _is_same_repo_pr(reread_raw, repo):
+                    reread_pr = _normalize_pr(repo, reread_raw)
+            except ForgeError:
+                reread_pr, reread_raw = None, None
+            return classify_merge_rejection(
+                "github", http_status=resp.status, err_msg=err_msg, repo=repo, pr_id=pr_id,
+                expected_head=expected_head, expected_base_branch=expected_base_branch,
+                reread_pr=reread_pr, reread_raw=reread_raw,
+            )
+
+        raise classify_http_error("github", resp, secrets=secrets)
 
     def _resolve_merge_method(self, repo: str, *, requested_merge_method: str | None = None) -> str:
         policy = resolve_merge_method_policy(

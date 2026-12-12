@@ -87,6 +87,10 @@ from .policies import (
     _merged_pr_order,
     _attempt_done_order,
     is_unit_done,
+    mainline_confirm_context,
+    latest_valid_mainline_ask,
+    mainline_targets_drifted,
+    next_mainline_ask_key,
 )
 from .lifecycle import (
     MAINLINE_ASK_KEY_RE,

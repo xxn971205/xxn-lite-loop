@@ -26,6 +26,7 @@ from .commit_errors import (
     raise_stage_b_write_log_error,
 )
 from .engine import (
+    latest_valid_mainline_ask,
     plan_supports_back_to_planning,
     review_limit_exceeded,
     ruling_policy_for_unit,
@@ -720,6 +721,10 @@ def record_entry(
     if kind == "plan" and owner_folded.plan is not None and rec.get("tier") is None:
         rec["tier"] = owner_folded.effective_plan_tier
 
+    # PR 3B: Mainline ask carrying targets must keep explicit `options: []` (aligned with indep_checker._check_mainline_record)
+    if kind == "ask" and "targets" in rec and "options" not in rec:
+        rec["options"] = []
+
     # Schema + I5 role validation
     validate_record(rec, body)
 
@@ -731,6 +736,12 @@ def record_entry(
                 target_ask = owner_folded.asks[rkey]
                 break
         validate_confirm_against_ask(rec, target_ask)
+        if rec.get("delegate_merge") is True:
+            latest_ml_ask = latest_valid_mainline_ask(owner_folded)
+            if latest_ml_ask is None or target_ask is None or target_ask.get("key") != latest_ml_ask.get("key"):
+                raise ValidationError(
+                    "confirm.delegate_merge=true 必须针对当前有效路线下最新一轮有效主干合并提问（ask:合并主分支:...）"
+                )
 
     elif kind == "receipt":
         brief_rec = verified_brief_rec
