@@ -820,10 +820,15 @@ class FakeForge:
         expected_base_branch: str,
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
+        merge_method: str | None = None,
     ) -> MergeResult:
         """Atomically merge PR iff repo, pr_id, head SHA, and `loop/*` base branch match."""
         if allow_auto_merge or allow_merge_queue:
             raise ValueError("merge_pr requires allow_auto_merge=False and allow_merge_queue=False")
+        if merge_method is not None:
+            m_norm = str(merge_method).strip().lower()
+            if m_norm not in {"merge", "squash", "rebase"}:
+                raise ValueError(f"invalid merge_method: {merge_method!r}")
 
         def _res(
             status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch
@@ -893,6 +898,13 @@ class FakeForge:
             return _res("merged", "merge_no_effect simulated", merged=True, head=actual_head, base=reported_base)
 
         self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base)
+        if merge_method is not None:
+            m_norm = str(merge_method).strip().lower()
+            self._sync_pr_aliases(issue, repo, pr_id, lambda e: e.update({"merge_method": m_norm}))
+            merged_entry = (issue.get("merged_prs") or {}).get(unit_attempt_key)
+            if isinstance(merged_entry, dict):
+                merged_entry["merge_method"] = m_norm
+            self.save()
         return _res("merged", merged=True, head=actual_head, base=reported_base)
 
     def is_pr_merged(

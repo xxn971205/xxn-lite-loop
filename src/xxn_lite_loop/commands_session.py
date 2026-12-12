@@ -788,7 +788,10 @@ def _apply_post_stop_claim_release(
     ua = (getattr(folded, "unit_attempts", None) or {}).get(unit_id, {}).get(attempt) if attempt is not None else None
     had_platform_claim = bool(ua is not None and getattr(ua, "had_any_claim", False))
     if not local_indices and not had_platform_claim:
-        return {}
+        return {
+            "claim_release_required": False,
+            "claim_release_hint": None,
+        }
 
     trusted = bool(getattr(host_snap, "trusted", False))
     sessions = getattr(host_snap, "sessions", None) if trusted else None
@@ -814,12 +817,14 @@ def _apply_post_stop_claim_release(
                     **rel_info,
                 }
             )
-        extra: dict[str, Any] = {}
+        extra: dict[str, Any] = {
+            "claim_release_required": bool(release_warnings),
+            "claim_release_hint": hint_cmd if release_warnings else None,
+        }
         if released_claims:
             extra["released_claims"] = released_claims
         if release_warnings:
             extra["claim_release_warnings"] = release_warnings
-            extra["claim_release_hint"] = hint_cmd
         return extra
 
     has_unreleased_worktree = False
@@ -851,7 +856,10 @@ def _apply_post_stop_claim_release(
             has_unreleased_light = True
 
     if not has_unreleased_worktree and not has_unreleased_light:
-        return {}
+        return {
+            "claim_release_required": False,
+            "claim_release_hint": None,
+        }
 
     reason_prefix = "宿主状态不可信" if not trusted else "宿主显示会话仍在运行"
     if has_unreleased_worktree:
@@ -862,6 +870,7 @@ def _apply_post_stop_claim_release(
         )
         return {
             "claim_marker_retained": True,
+            "claim_release_required": True,
             "claim_release_hint": hint_cmd,
         }
     print(
@@ -870,6 +879,7 @@ def _apply_post_stop_claim_release(
         file=sys.stderr,
     )
     return {
+        "claim_release_required": True,
         "claim_release_hint": hint_cmd,
     }
 
@@ -911,13 +921,17 @@ def cmd_stop(
             return 0
         if st == "已存在":
             assert info is not None
+            rec_exist = info.get("record") if isinstance(info.get("record"), dict) else {}
             out_exist: dict[str, Any] = {
                 "status": "已存在",
                 "stopped": True,
+                "authority_revoked": True,
+                "host_verified": rec_exist.get("host_verified") is not False,
+                "claim_release_required": False,
+                "claim_release_hint": None,
                 "url": info["url"],
                 "key": info["key"],
             }
-            rec_exist = info.get("record") if isinstance(info.get("record"), dict) else {}
             exist_brief = str(
                 rec_exist.get("brief")
                 or (info["key"][len("stopped:") :] if str(info.get("key") or "").startswith("stopped:") else "")
@@ -940,6 +954,8 @@ def cmd_stop(
                     if hstore is not forge and hasattr(hstore, "refresh"):
                         hstore.refresh()
                     exist_snap = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+                    if exist_snap is not None:
+                        out_exist["host_verified"] = bool(getattr(exist_snap, "trusted", False))
                     out_exist.update(
                         _apply_post_stop_claim_release(
                             issue_ref=issue_ref,
@@ -998,6 +1014,10 @@ def cmd_stop(
             out_fail: dict[str, Any] = {
                 "status": res["status"],
                 "stopped": False,
+                "authority_revoked": False,
+                "host_verified": True,
+                "claim_release_required": False,
+                "claim_release_hint": None,
                 "stop_fail": True,
                 "bell_key": res["key"],
                 "url": res["url"],
@@ -1037,6 +1057,8 @@ def cmd_stop(
         out_ok: dict[str, Any] = {
             "status": res["status"],
             "stopped": True,
+            "authority_revoked": True,
+            "host_verified": bool(host_snap.trusted),
             "key": res["key"],
             "url": res["url"],
         }

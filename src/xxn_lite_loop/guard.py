@@ -402,12 +402,12 @@ def _evaluate_loop_cli(
         if has_release:
             if has_resume or has_join:
                 return False, "loop claim --release 不能与 --resume-claim 或 --join 组合使用", "请分开执行"
-            if role == "搭档":
+            if role in {"搭档", "调度"}:
                 return True, "放行", ""
             return (
                 False,
                 f"{role or '未识别角色'}会话禁止执行 loop claim --release（I5）",
-                "已认领单元与调度/巡检禁止释放认领标记，请切回主检出或搭档目录处理",
+                "已认领单元与巡检禁止释放认领标记，请切回主检出或搭档/调度目录处理",
             )
         if not (has_brief or has_resume):
             return False, "loop claim 缺少 --brief / --resume-claim / --release", "请提供完整认领参数"

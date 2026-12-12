@@ -15,6 +15,7 @@ from urllib.parse import urlparse, urlunparse
 from .doctor import run_doctor
 from .forge_factory import _default_host_for, _normalize_real_forge_kind, _repo_config_map, _repo_names
 from .forge_http import validate_repo_slug
+from .forge_merge import normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
 from .init_merge import (
     _lookup_repo_entry,
@@ -327,6 +328,7 @@ def run_init(
     mode: str | None = None,
     extra_repos: Sequence[str] = (),
     allow_no_ci: str | None = None,
+    merge_method: str | None = None,
     verify_cmd: str | None = None,
     confirm: bool = False,
     dry_run: bool = False,
@@ -366,6 +368,11 @@ def run_init(
 
     if will_write_repo and repo_slug:
         validate_repo_slug(forge_kind, repo_slug)
+    normalized_merge_method = (
+        normalize_merge_method(merge_method, platform=forge_kind, field_desc="--merge-method")
+        if merge_method is not None
+        else None
+    )
 
     resolved_extras = [r.strip() for r in extra_repos if r.strip()]
     if mode == "single" and resolved_extras:
@@ -455,6 +462,7 @@ def run_init(
             explicit_owner=explicit_owner,
             allow_no_ci=allow_no_ci_opt,
             allow_no_ci_explicit=allow_no_ci_explicit,
+            merge_method=normalized_merge_method,
             repo_root=repo_root_str,
             origin_remote=origin_remote,
         )
@@ -474,6 +482,7 @@ def run_init(
                     host_override=host_override, owner_override=explicit_owner,
                     mode=mode, resolved_mode=resolved_mode, resolved_extras=resolved_extras,
                     allow_no_ci_arg=allow_no_ci, effective_allow_no_ci=effective_allow_no_ci,
+                    merge_method_arg=normalized_merge_method,
                     verify_cmd_arg=verify_cmd, resolved_verify=resolved_verify,
                     known={"verify_cmd": known_verify_cmd, "allow_no_ci": None, "extra_repos": []},
                 ),
@@ -497,6 +506,7 @@ def run_init(
             forge_override=forge_override, host_override=host_override, owner_override=explicit_owner,
             mode=mode, resolved_mode=resolved_mode, resolved_extras=resolved_extras,
             allow_no_ci_arg=allow_no_ci, effective_allow_no_ci=effective_allow_no_ci,
+            merge_method_arg=normalized_merge_method,
             verify_cmd_arg=verify_cmd, resolved_verify=resolved_verify, known=known_now,
         )
         return {"registration": reg, "known": known_now, "needs_answers": needs, "confirm_argv": confirm_cmd}
@@ -778,6 +788,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         mode=getattr(args, "mode", None),
         extra_repos=list(getattr(args, "extra_repo", None) or []),
         allow_no_ci=getattr(args, "allow_no_ci", None),
+        merge_method=getattr(args, "merge_method", None),
         verify_cmd=getattr(args, "verify_cmd", None),
         confirm=bool(getattr(args, "confirm", False)),
         dry_run=bool(getattr(args, "dry_run", False)),

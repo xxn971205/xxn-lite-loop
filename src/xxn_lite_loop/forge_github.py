@@ -27,6 +27,7 @@ from .forge_merge import (
     extract_error_message,
     make_merge_result,
     prepare_merge_server_date_window,
+    resolve_merge_method_policy,
     run_stage1_read,
     validate_merge_local_invariants,
 )
@@ -977,14 +978,12 @@ class GitHubForge:
             required_checks=required_specs, allow_no_ci=effective_allow_no_ci, head_sha=head_sha,
         )
 
-    def _resolve_merge_method(self, repo: str) -> str:
-        repo_cfg = self._repos_config.get(repo, {})
-        configured = repo_cfg.get("merge_method")
-        if configured is not None:
-            method = str(configured).strip().lower()
-            if method not in {"merge", "squash", "rebase"}:
-                raise ValueError(f"invalid GitHub merge_method for {repo}: {configured!r}")
-            return method
+    def _resolve_merge_method(self, repo: str, *, requested_merge_method: str | None = None) -> str:
+        policy = resolve_merge_method_policy(
+            "github", repo, self._repos_config, cli_merge_method=requested_merge_method
+        )
+        if policy is not None:
+            return policy
         if repo in self._repo_merge_methods:
             return self._repo_merge_methods[repo]
         obj, unreadable = self._optional_get_dict(f"repos/{repo}", "repo merge settings")
@@ -1014,6 +1013,7 @@ class GitHubForge:
     def merge_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
         expected_head: str, expected_base_branch: str, allow_auto_merge: bool = False, allow_merge_queue: bool = False,
+        merge_method: str | None = None,
     ) -> MergeResult:
         pr_num, local_err = validate_merge_local_invariants(
             "github", repo=repo, pr_id=pr_id, expected_head=expected_head,
@@ -1023,6 +1023,8 @@ class GitHubForge:
         if local_err is not None:
             return local_err
         assert pr_num is not None
+        # Validate local repo lock vs CLI override before any remote request.
+        resolve_merge_method_policy("github", repo, self._repos_config, cli_merge_method=merge_method)
 
         def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
@@ -1030,7 +1032,9 @@ class GitHubForge:
         # Stage-1: B7 identity, merge_method, B1 critical-comment server-Date boundary wait, then final pre-merge GET.
         # Every Stage-1 network/rate-limit error is normalized to sent=False (0 PUTs, 0 pending locks).
         owner = run_stage1_read(self._ensure_write_owner)
-        merge_method = run_stage1_read(lambda: self._resolve_merge_method(repo))
+        resolved_merge_method = run_stage1_read(
+            lambda: self._resolve_merge_method(repo, requested_merge_method=merge_method)
+        )
         max_critical_sec, exists = prepare_merge_server_date_window(
             issue_ref=issue_ref,
             unit_attempt_key=unit_attempt_key,
@@ -1076,7 +1080,7 @@ class GitHubForge:
         secrets = self._client._secrets()
         resp = self._client.request(
             "PUT", f"repos/{repo}/pulls/{pr_num}/merge",
-            json_body={"sha": expected_head, "merge_method": merge_method},
+            json_body={"sha": expected_head, "merge_method": resolved_merge_method},
         )
         if resp.status is None or resp.status == 401 or resp.status == 429 or (500 <= resp.status <= 599):
             raise classify_http_error("github", resp, secrets=secrets)

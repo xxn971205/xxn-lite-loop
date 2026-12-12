@@ -478,7 +478,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     ok_rel, reason_rel, _ = guard._evaluate_loop_cli([*prefix, *rel_cmd], 0, role)
                     self.assertEqual(
                         ok_rel,
-                        role == "搭档",
+                        role in {"搭档", "调度"},
                         f"unexpected guard decision for role={role!r} cmd={prefix + rel_cmd}: {reason_rel}",
                     )
 
@@ -539,6 +539,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 f"record {act_kind} --action must map to 调度",
             )
         self.assertEqual(resolve_main_checkout_command_role("sync", cleanup_obsolete_prs=True), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("claim", release=True), "调度")
 
         # Exact D2.3 role assertions: 巡检
         self.assertEqual(resolve_main_checkout_command_role("patrol"), "巡检")
@@ -547,7 +548,6 @@ class TestCliSubcommandInventory(unittest.TestCase):
         # Exact D2.3 role assertions: 搭档
         for partner_cmd in ("new", "design", "reask", "ask-downgrade", "void", "init"):
             self.assertEqual(resolve_main_checkout_command_role(partner_cmd), "搭档")
-        self.assertEqual(resolve_main_checkout_command_role("claim", release=True), "搭档")
         self.assertEqual(resolve_main_checkout_command_role("close", result="暂停"), "搭档")
         self.assertEqual(resolve_main_checkout_command_role("sync"), "搭档")
         self.assertEqual(resolve_main_checkout_command_role("sync", adopt_log=True), "搭档")

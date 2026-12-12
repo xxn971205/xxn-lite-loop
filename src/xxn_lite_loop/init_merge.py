@@ -19,6 +19,7 @@ from .forge_factory import (
     origin_target_defaults,
     resolve_repo_targets,
 )
+from .forge_merge import normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo
 from .onboarding import RepoRegistration, classify_repo_registration
 from .schema import ValidationError
@@ -103,10 +104,16 @@ def _merge_loop_config(
     explicit_owner: str | None,
     allow_no_ci: bool | None,
     allow_no_ci_explicit: bool | None = None,
+    merge_method: str | None = None,
     repo_root: str | None,
     origin_remote: RemoteRepoInfo | None,
 ) -> dict[str, Any]:
     eff_allow_explicit = (allow_no_ci is not None) if allow_no_ci_explicit is None else allow_no_ci_explicit
+    normalized_merge_method = (
+        normalize_merge_method(merge_method, platform=forge, field_desc="--merge-method")
+        if merge_method is not None
+        else None
+    )
 
     prior_by_lower: dict[str, str] = {}
     for name in _repo_names(existing):
@@ -194,6 +201,8 @@ def _merge_loop_config(
                 entry["allow_no_ci"] = bool(prior[name].repo_config.get("allow_no_ci", False))
             else:
                 entry["allow_no_ci"] = False
+            if normalized_merge_method is not None:
+                entry["merge_method"] = normalized_merge_method
             if repo_root:
                 entry["local_path"] = repo_root
         else:
@@ -255,12 +264,12 @@ def compute_registration_summary(
     for name in repos_after:
         after_entry = _lookup_repo_entry(after_cfg, name) or {}
         if name.lower() in added_lower:
-            for key in ("forge", "host", "scheme", "owner", "allow_no_ci", "local_path"):
+            for key in ("forge", "host", "scheme", "owner", "allow_no_ci", "merge_method", "local_path"):
                 if key in after_entry and after_entry[key] is not None:
                     changes.append(f"{name}.{key}: (无) → {_fmt_val(after_entry[key])}")
             continue
         before_entry = _lookup_repo_entry(before_cfg, name) or {}
-        for key in ("forge", "host", "owner", "allow_no_ci", "local_path"):
+        for key in ("forge", "host", "owner", "allow_no_ci", "merge_method", "local_path"):
             old_v, new_v = before_entry.get(key), after_entry.get(key)
             if key == "local_path" and isinstance(old_v, str) and isinstance(new_v, str) and _paths_equal(old_v, new_v):
                 continue
@@ -326,6 +335,7 @@ def build_confirm_argv(
     resolved_extras: Sequence[str],
     allow_no_ci_arg: str | None,
     effective_allow_no_ci: bool,
+    merge_method_arg: str | None = None,
     verify_cmd_arg: str | None,
     resolved_verify: str,
     known: Mapping[str, Any],
@@ -365,6 +375,8 @@ def build_confirm_argv(
     known_allow = known.get("allow_no_ci")
     if allow_no_ci_arg is not None and (known_allow is None or effective_allow_no_ci != known_allow):
         argv.extend(["--allow-no-ci", "yes" if effective_allow_no_ci else "no"])
+    if merge_method_arg is not None:
+        argv.extend(["--merge-method", merge_method_arg])
 
     known_verify = known.get("verify_cmd")
     if verify_cmd_arg is not None and (known_verify is None or resolved_verify != known_verify):

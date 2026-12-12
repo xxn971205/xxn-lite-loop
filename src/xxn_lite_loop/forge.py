@@ -419,6 +419,7 @@ class Forge(Protocol):
         expected_base_branch: str,
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
+        merge_method: str | None = None,
     ) -> MergeResult: ...
 
     def is_pr_merged(

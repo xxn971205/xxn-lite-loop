@@ -1258,6 +1258,299 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
                 self.assertEqual(res.status, expected)
                 self.assertIn(msg, res.detail)
 
+    def test_merge_method_policy_precedence_lock_and_gitlab_squash_and_rebase_rejection(self) -> None:
+        from xxn_lite_loop.forge_merge import resolve_merge_method_policy
+        from xxn_lite_loop.schema import ValidationError
+
+        sha = "7" * 40
+        base = "loop/acme+sub+repo-1"
+
+        # 1) Policy helper precedence: repos_config > CLI > None; conflict rejected; GitLab rejects rebase
+        self.assertEqual(
+            resolve_merge_method_policy("github", "team/api", {"team/api": {"merge_method": "squash"}}, cli_merge_method="squash"),
+            "squash",
+        )
+        self.assertEqual(
+            resolve_merge_method_policy("github", "team/api", {}, cli_merge_method="rebase"),
+            "rebase",
+        )
+        self.assertIsNone(resolve_merge_method_policy("gitlab", "acme/sub/repo", {}, cli_merge_method=None))
+        with self.assertRaisesRegex(ValidationError, "锁定"):
+            resolve_merge_method_policy("github", "team/api", {"team/api": {"merge_method": "squash"}}, cli_merge_method="merge")
+        with self.assertRaisesRegex(ValidationError, "rebase"):
+            resolve_merge_method_policy("gitlab", "acme/sub/repo", {"acme/sub/repo": {"merge_method": "rebase"}})
+        with self.assertRaisesRegex(ValidationError, "rebase"):
+            resolve_merge_method_policy("gitlab", "acme/sub/repo", {}, cli_merge_method="rebase")
+
+        # 2) GitLab squash=True via repos_config, squash=False via CLI merge, rebase rejected with 0 PUTs
+        gl_srv = _OfflineGitLabServer()
+        gl_squash = GitLabForge(
+            host="gitlab.example.local",
+            scheme="http",
+            owner="alice",
+            repos_config={"acme/sub/repo": {"merge_method": "squash"}},
+            runner=gl_srv.runner,
+            base_env={},
+            retry_sleep=lambda _: None,
+        )
+        iss_gl = gl_squash.create_issue("acme/sub/repo", "GL-SQ", "b", "alice", labels=["loop"])
+        mr_sq = gl_srv.seed_mr("acme/sub/repo", number=21, head=sha, head_branch="feat/sq", base_branch=base)
+        # Conflicting CLI override on locked repo -> ValidationError, 0 PUTs
+        with self.assertRaisesRegex(ValidationError, "锁定"):
+            gl_squash.merge_pr(
+                iss_gl["ref"], "3.1#1", repo="acme/sub/repo", pr_id=mr_sq,
+                expected_head=sha, expected_base_branch=base, merge_method="merge",
+            )
+        self.assertEqual([c for c in gl_srv.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")], [])
+
+        res_sq = gl_squash.merge_pr(
+            iss_gl["ref"], "3.1#1", repo="acme/sub/repo", pr_id=mr_sq,
+            expected_head=sha, expected_base_branch=base,
+        )
+        self.assertTrue(res_sq.merged)
+        gl_puts = [c for c in gl_srv.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")]
+        self.assertEqual(len(gl_puts), 1)
+        self.assertEqual(
+            gl_puts[0]["payload"],
+            {"sha": sha, "auto_merge": False, "merge_when_pipeline_succeeds": False, "squash": True},
+        )
+
+        # Unlocked GitLab repo: CLI merge_method="merge" passes squash=False; CLI "rebase" rejected with 0 PUTs
+        gl_unlocked = GitLabForge(
+            host="gitlab.example.local",
+            scheme="http",
+            owner="alice",
+            repos_config={},
+            runner=gl_srv.runner,
+            base_env={},
+            retry_sleep=lambda _: None,
+        )
+        mr_m = gl_srv.seed_mr("acme/sub/repo", number=22, head=sha, head_branch="feat/m", base_branch=base)
+        with self.assertRaisesRegex(ValidationError, "rebase"):
+            gl_unlocked.merge_pr(
+                iss_gl["ref"], "3.2#1", repo="acme/sub/repo", pr_id=mr_m,
+                expected_head=sha, expected_base_branch=base, merge_method="rebase",
+            )
+        self.assertEqual(len([c for c in gl_srv.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")]), 1)
+        res_m = gl_unlocked.merge_pr(
+            iss_gl["ref"], "3.2#1", repo="acme/sub/repo", pr_id=mr_m,
+            expected_head=sha, expected_base_branch=base, merge_method="merge",
+        )
+        self.assertTrue(res_m.merged)
+        gl_puts_after = [c for c in gl_srv.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")]
+        self.assertEqual(len(gl_puts_after), 2)
+        self.assertEqual(gl_puts_after[1]["payload"].get("squash"), False)
+
+        # 3) GitHub locked repo rejects conflicting CLI override with 0 PUTs; unlocked repo honors CLI override
+        gh_srv = MockGitHubServer()
+        gh_locked = GitHubForge(
+            owner="alice",
+            repos_config={"team/locked": {"merge_method": "squash"}},
+            runner=gh_srv,
+            base_env={},
+            retry_sleep=lambda _: None,
+        )
+        iss_gh = gh_locked.create_issue("team/locked", "GH-LK", "b", "alice", labels=["loop"])
+        pr_gh = gh_srv.seed_pr("team/locked", number=31, head=sha, head_branch="feat/lk", base_branch="loop/team+locked-1")
+        with self.assertRaisesRegex(ValidationError, "锁定"):
+            gh_locked.merge_pr(
+                iss_gh["ref"], "3.1#1", repo="team/locked", pr_id=pr_gh,
+                expected_head=sha, expected_base_branch="loop/team+locked-1", merge_method="merge",
+            )
+        self.assertEqual([c for c in gh_srv.calls if c.get("kind") == "api" and c.get("method") == "PUT"], [])
+
+        gh_unlocked = GitHubForge(
+            owner="alice",
+            repos_config={},
+            runner=gh_srv,
+            base_env={},
+            retry_sleep=lambda _: None,
+        )
+        res_gh = gh_unlocked.merge_pr(
+            iss_gh["ref"], "3.1#1", repo="team/locked", pr_id=pr_gh,
+            expected_head=sha, expected_base_branch="loop/team+locked-1", merge_method="rebase",
+        )
+        self.assertTrue(res_gh.merged)
+        gh_puts = [c for c in gh_srv.calls if c.get("kind") == "api" and c.get("method") == "PUT"]
+        self.assertEqual(len(gh_puts), 1)
+        self.assertEqual(gh_puts[0]["body"], {"sha": sha, "merge_method": "rebase"})
+
+    def test_cli_loop_merge_rejects_conflicting_merge_method_at_stage_a_with_zero_writes(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from xxn_lite_loop import loop as loop_cli
+        from xxn_lite_loop.store import FakeForge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / ".xxn-loop"
+            sched_dir = home / "roles" / "调度"
+            sched_dir.mkdir(parents=True, exist_ok=True)
+            store_path = root / "store.json"
+            cfg_path = root / "config.json"
+            repo = "team/api"
+            sha = "9" * 40
+            pr_id = f"{repo}#11"
+            cfg_data = {
+                "owner": "alice",
+                "forge": "github",
+                "repos": [repo],
+                "repos_config": {repo: {"forge": "github", "merge_method": "squash"}},
+            }
+            cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False), encoding="utf-8")
+
+            forge = FakeForge(str(store_path))
+
+            def _seed_pr(expected_base: str, work_branch: str) -> None:
+                forge.set_pr(
+                    f"{repo}#1", "3.1#1", pr_id=pr_id, head=sha, state="open",
+                    repo=repo, branch=work_branch, base_branch=expected_base,
+                    ci="pass", body=f"Loop: {repo}#1\nUnit: 3.1#1",
+                )
+
+            ref, _, _, action_key = _seed_merge_ready_on_real_forge(
+                forge, home, repo=repo, pr_id=pr_id, head=sha, server_seed_pr=_seed_pr
+            )
+            forge.save()
+
+            pre_comments = len(forge.get_issue(ref)["comments"])
+            prev_cwd = os.getcwd()
+            os.chdir(sched_dir)
+            try:
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        rc = loop_cli.main([
+                            "--store", str(store_path), "--config", str(cfg_path),
+                            "merge", "--action", action_key, "--merge-method", "merge",
+                        ])
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertEqual(rc, 1, f"expected Stage A rc=1, got rc={rc} stdout={out_buf.getvalue()} stderr={err_buf.getvalue()}")
+            self.assertIn("锁定", err_buf.getvalue())
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), pre_comments)
+            self.assertFalse(forge.is_pr_merged(ref, "3.1#1", repo=repo, pr_id=pr_id))
+
+            # Matching --merge-method squash passes Stage A and merges cleanly
+            os.chdir(sched_dir)
+            try:
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                    out_ok, err_ok = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_ok), redirect_stderr(err_ok):
+                        rc_ok = loop_cli.main([
+                            "--store", str(store_path), "--config", str(cfg_path),
+                            "merge", "--action", action_key, "--merge-method", "squash",
+                        ])
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertEqual(rc_ok, 0, f"expected rc=0, got rc={rc_ok} stdout={out_ok.getvalue()} stderr={err_ok.getvalue()}")
+            forge.reload()
+            self.assertTrue(forge.is_pr_merged(ref, "3.1#1", repo=repo, pr_id=pr_id))
+
+    def test_cli_loop_merge_auto_gitlab_rebase_and_pending_conflict_zero_remote_writes(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from xxn_lite_loop import forge_factory, loop as loop_cli
+
+        for pending_mode in (False, True):
+            with self.subTest(pending_mode=pending_mode), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "home"
+                scheduler = home / "roles" / "调度"
+                scheduler.mkdir(parents=True)
+                server = _OfflineGitLabServer()
+                repo, sha, pr = "g/api", "3" * 40, "g/api!70"
+                config: dict[str, Any] = {
+                    "forge": "gitlab" if pending_mode else "auto",
+                    "host": "gitlab.example.com",
+                    "owner": "alice",
+                    "repos": [repo],
+                }
+                if pending_mode:
+                    config["repos_config"] = {repo: {"forge": "gitlab", "merge_method": "squash"}}
+                cfg_path = Path(tmp) / "config.json"
+                cfg_path.write_text(json.dumps(config), encoding="utf-8")
+
+                def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    if cmd[0] == "git":
+                        return subprocess.CompletedProcess(list(cmd), 1, stdout=b"", stderr=b"")
+                    if pending_mode and cmd[:2] == ["glab", "api"]:
+                        _, method, endpoint, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if method == "PUT" and endpoint == "projects/g%2Fapi/merge_requests/70/merge":
+                            mr = server.mrs[repo][70]
+                            mr["state"] = "locked"
+                            server.calls.append({"method": "PUT", "endpoint": endpoint})
+                            return subprocess.CompletedProcess(
+                                list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", mr), stderr=b""
+                            )
+                    return server.runner(cmd, **kwargs)
+
+                forge = GitLabForge(
+                    host="gitlab.example.com",
+                    owner="alice",
+                    repos_config=config.get("repos_config", {}),
+                    runner=runner,
+                    base_env={},
+                    retry_sleep=lambda _: None,
+                )
+
+                def _seed(base: str, branch: str) -> None:
+                    server.seed_mr(repo, number=70, head=sha, head_branch=branch, base_branch=base, required_ci={"ci": "pass"})
+                    if not pending_mode:
+                        server.mrs[repo][70]["diff_refs"] = {"start_sha": "a" * 40, "head_sha": sha}
+
+                _, _, _, action = _seed_merge_ready_on_real_forge(
+                    forge, home, repo=repo, pr_id=pr, head=sha, confirm_at="2026-12-06T11:59:50Z", server_seed_pr=_seed
+                )
+                for note in server.notes[(repo, 1)]:
+                    note["created_at"] = "2026-12-06T11:59:50.100Z"
+
+                orig_build = forge_factory.build_cli_runtime
+
+                def _build_offline(args: Any, **kwargs: Any) -> Any:
+                    return orig_build(args, runner=runner, **kwargs)
+
+                def _run_cli(method: str) -> tuple[int, str, str]:
+                    out, err = io.StringIO(), io.StringIO()
+                    old_cwd = os.getcwd()
+                    try:
+                        os.chdir(scheduler)
+                        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}), \
+                             mock.patch.object(forge_factory, "build_cli_runtime", side_effect=_build_offline), \
+                             redirect_stdout(out), redirect_stderr(err):
+                            rc_c = loop_cli.main([
+                                "--config", str(cfg_path), "merge", "--action", action, "--merge-method", method,
+                            ])
+                    finally:
+                        os.chdir(old_cwd)
+                    return rc_c, out.getvalue().strip(), err.getvalue().strip()
+
+                if pending_mode:
+                    rc1, _, err1 = _run_cli("squash")
+                    self.assertEqual(rc1, 3, err1)
+                    server.mrs[repo][70]["state"] = "merged"
+                    server.mrs[repo][70]["merged_at"] = "2026-12-06T12:00:10.456Z"
+
+                before_idx = len(server.calls)
+                rc_bad, out_bad, err_bad = _run_cli("merge" if pending_mode else "rebase")
+                writes = [
+                    (c.get("method"), c.get("endpoint"))
+                    for c in server.calls[before_idx:]
+                    if c.get("method") in ("PUT", "POST", "PATCH", "DELETE")
+                ]
+                self.assertEqual(rc_bad, 1, f"expected rc=1, got rc={rc_bad} out={out_bad} err={err_bad}")
+                self.assertEqual(writes, [], f"Stage A rejection must perform ZERO remote writes, saw: {writes}")
+                if pending_mode:
+                    self.assertIn("锁定", err_bad)
+                    # Matching method still settles the pending merge cleanly
+                    rc_settle, out_settle, err_settle = _run_cli("squash")
+                    self.assertEqual(rc_settle, 0, err_settle)
+                    self.assertTrue(json.loads(out_settle)["settled_from_pending"])
+                else:
+                    self.assertIn("rebase", err_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

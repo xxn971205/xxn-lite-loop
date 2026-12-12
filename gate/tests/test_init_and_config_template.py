@@ -1381,6 +1381,50 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertEqual(rc_ev, 0, p_ev)
             self.assertFalse((repo_empty_v / ".xxn-loop" / "hints.md").exists())
 
+    def test_init_merge_method_persists_and_rejects_gitlab_rebase_and_ci_includes_loop_branches(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('branches: [main, "loop/**"]', ci_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / ".xxn-loop"
+            gh_repo = root / "gh-repo"
+            gl_repo = root / "gl-repo"
+            _init_git_repo(gh_repo, remote_url="https://github.com/acme/gh-app.git", with_ci=True)
+            _init_git_repo(gl_repo, remote_url="https://gitlab.example.com/grp/gl-app.git", with_ci=True)
+
+            with mock.patch("xxn_lite_loop.init_wizard.run_doctor", return_value=(0, {"ok": True, "checks": []})), \
+                 mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(loop_home)}):
+                rc_gh, p_gh = run_init(
+                    repo_dir=gh_repo, mode="single", verify_cmd="", merge_method="squash",
+                    confirm=True, interactive=False, cwd=gh_repo,
+                )
+                self.assertEqual(rc_gh, 0, p_gh)
+                cfg_gh = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg_gh["repos_config"]["acme/gh-app"]["merge_method"], "squash")
+
+                # Re-running dry-run without --merge-method preserves locked merge_method and is noop
+                rc_noop, p_noop = run_init(
+                    repo_dir=gh_repo, dry_run=True, interactive=False, cwd=gh_repo,
+                )
+                self.assertEqual(rc_noop, 0, p_noop)
+                self.assertTrue(p_noop["registration"]["noop"], p_noop["registration"])
+                self.assertEqual(p_noop["planned_config"]["repos_config"]["acme/gh-app"]["merge_method"], "squash")
+
+                # GitLab repo accepts squash and rejects rebase at Stage A
+                with self.assertRaisesRegex(ValidationError, "rebase"):
+                    run_init(
+                        repo_dir=gl_repo, mode="single", verify_cmd="", merge_method="rebase",
+                        confirm=True, interactive=False, cwd=gl_repo,
+                    )
+                rc_gl, p_gl = run_init(
+                    repo_dir=gl_repo, mode="single", verify_cmd="", merge_method="squash",
+                    confirm=True, interactive=False, cwd=gl_repo,
+                )
+                self.assertEqual(rc_gl, 0, p_gl)
+                cfg_gl = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg_gl["repos_config"]["grp/gl-app"]["merge_method"], "squash")
+
 
 if __name__ == "__main__":
     unittest.main()

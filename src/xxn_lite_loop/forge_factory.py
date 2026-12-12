@@ -21,6 +21,7 @@ from .forge import (
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import DEFAULT_HTTP_TIMEOUT_SECONDS, SubprocessRunner, validate_repo_slug
+from .forge_merge import normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url
 from .paths import active_loop_home
 from .schema import ValidationError
@@ -361,6 +362,7 @@ class MultiRepoForge:
         expected_base_branch: str,
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
+        merge_method: str | None = None,
     ) -> MergeResult:
         self._assert_write_owner_configured(repo, "merge_pr")
         return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).merge_pr(
@@ -372,6 +374,7 @@ class MultiRepoForge:
             expected_base_branch=expected_base_branch,
             allow_auto_merge=allow_auto_merge,
             allow_merge_queue=allow_merge_queue,
+            merge_method=merge_method,
         )
 
     def is_pr_merged(
@@ -582,6 +585,10 @@ def resolve_repo_targets(
                 f"repos_config.{rname}.allow_no_ci 必须是布尔值 true/false，收到 {rc['allow_no_ci']!r}"
             )
         r_forge = _normalize_real_forge_kind(rc.get("forge") or default_forge, field_desc=f"repos_config.{rname}.forge")
+        if "merge_method" in rc and rc["merge_method"] is not None:
+            normalize_merge_method(
+                rc["merge_method"], platform=r_forge, field_desc=f"repos_config.{rname}.merge_method"
+            )
         validate_repo_slug(r_forge, rname)
         same_forge = r_forge == default_forge
         repo_host = rc.get("host")

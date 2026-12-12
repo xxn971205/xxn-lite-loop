@@ -187,6 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mg = _add_sub(sub, "merge")
     p_mg.add_argument("--action", required=True)
     p_mg.add_argument("--issue")
+    p_mg.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None)
 
     p_pr = _add_sub(sub, "pr")
     pr_sub = p_pr.add_subparsers(dest="pr_action", required=True)
@@ -259,6 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--mode", choices=["single", "multi"])
     p_init.add_argument("--extra-repo", dest="extra_repo", action="append", default=[])
     p_init.add_argument("--allow-no-ci", dest="allow_no_ci", choices=["yes", "no"])
+    p_init.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None)
     p_init.add_argument("--verify-cmd", dest="verify_cmd")
     p_init.add_argument("--confirm", "--yes", dest="confirm", action="store_true")
     p_init.add_argument("--dry-run", dest="dry_run", action="store_true")

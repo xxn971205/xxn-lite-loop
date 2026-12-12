@@ -32,9 +32,12 @@ from .pr_hydration import (
     _parse_iso_with_precision,
     _resolve_hydration_fold,
 )
-from .schema import parse_comment_record
+from .schema import ValidationError, parse_comment_record
 
 _T = TypeVar("_T")
+
+VALID_MERGE_METHODS: frozenset[str] = frozenset({"merge", "squash", "rebase"})
+GITLAB_VALID_MERGE_METHODS: frozenset[str] = frozenset({"merge", "squash"})
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
 _QUEUE_OR_AUTO_RE = re.compile(
@@ -79,6 +82,74 @@ class CriticalCommentWindow:
 
     max_sec: int | None
     unparseable_cid: int | None = None
+
+
+def lookup_repo_config(
+    repos_config: Mapping[str, Mapping[str, Any]] | None, repo: str
+) -> Mapping[str, Any]:
+    """Lookup per-repo config entry by exact slug first, then case-insensitive fallback."""
+    if not isinstance(repos_config, Mapping) or not repo:
+        return {}
+    exact = repos_config.get(repo)
+    if isinstance(exact, Mapping):
+        return exact
+    needle = repo.strip().lower()
+    for key, val in repos_config.items():
+        if isinstance(key, str) and key.strip().lower() == needle and isinstance(val, Mapping):
+            return val
+    return {}
+
+
+def normalize_merge_method(
+    raw: Any,
+    *,
+    platform: PlatformKind | None = None,
+    field_desc: str = "merge_method",
+) -> str:
+    """Validate and normalize a merge_method value; GitLab uniformly rejects `rebase`."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValidationError(f"{field_desc} 必须为非空字符串（merge / squash / rebase），收到 {raw!r}")
+    method = raw.strip().lower()
+    if method not in VALID_MERGE_METHODS:
+        raise ValidationError(f"{field_desc} 非法：{raw!r}（仅支持 merge / squash / rebase）")
+    if platform == "gitlab" and method not in GITLAB_VALID_MERGE_METHODS:
+        raise ValidationError(f"GitLab 不支持 {field_desc}='rebase'，仅支持 merge 或 squash")
+    return method
+
+
+def resolve_merge_method_policy(
+    platform: PlatformKind | None,
+    repo: str,
+    repos_config: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    cli_merge_method: str | None = None,
+) -> str | None:
+    """Resolve effective merge_method with strict precedence:
+    `repos_config[repo].merge_method > cli_merge_method > None (platform default)`.
+
+    Raises `ValidationError` (Stage A rc=1) when:
+    - configured or requested merge_method is invalid;
+    - platform is GitLab and configured or requested merge_method is `rebase`;
+    - repo has a locked `repos_config[repo].merge_method` and CLI passes a conflicting value.
+    """
+    repo_cfg = lookup_repo_config(repos_config, repo)
+    configured = repo_cfg.get("merge_method")
+    locked: str | None = None
+    if configured is not None:
+        locked = normalize_merge_method(
+            configured, platform=platform, field_desc=f"repos_config.{repo}.merge_method"
+        )
+    requested: str | None = None
+    if cli_merge_method is not None:
+        requested = normalize_merge_method(
+            cli_merge_method, platform=platform, field_desc="--merge-method"
+        )
+    if locked is not None and requested is not None and requested != locked:
+        raise ValidationError(
+            f"仓库 {repo!r} 已在 repos_config 中锁定 merge_method={locked!r}，"
+            f"拒绝与锁定策略冲突的 --merge-method {requested!r}"
+        )
+    return locked if locked is not None else requested
 
 
 def make_merge_result(
