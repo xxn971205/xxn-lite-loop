@@ -448,7 +448,7 @@ def purge_claim_indices_for_issue(
                 worktree_root=data.get("worktree_root"),
                 main_checkout=data.get("main_checkout") if isinstance(data.get("main_checkout"), str) else None,
             )
-            if m_status == "owned":
+            if m_status in {"owned", "corrupt"}:
                 continue
         try:
             idx_p.unlink()

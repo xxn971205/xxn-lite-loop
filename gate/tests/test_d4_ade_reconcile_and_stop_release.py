@@ -579,6 +579,137 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         )
         self.assertEqual(find_claim_indices_for_issue(issue_ref, loop_home=self.home), [])
 
+    def test_d4_corrupt_retained_marker_preserves_index_after_label_done_for_release(self) -> None:
+        """Verifier finding #1: If a retained marker becomes corrupt before `label_done`, index must stay so `--release --brief` can clean it."""
+        issue_ref, b31 = self._seed_stage31_issue("CorruptRetainedMarker")
+        fq_brief = b31["fq_key"]
+        baseline = b31["baseline_branch"]
+
+        main_repo, _ = _init_offline_repo(
+            self.root / "git-corrupt", "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
+        )
+        wt = self.root / "git-corrupt" / "wt-corrupt"
+        _git(main_repo, "worktree", "add", "--detach", str(wt), baseline)
+
+        rc_c, out_c, err_c = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=wt)
+        self.assertEqual(rc_c, 0, err_c)
+        c_data = json.loads(out_c)
+        marker_path = Path(c_data["marker_path"])
+        index_path = Path(c_data["index_path"])
+
+        self.assertEqual(
+            self._run_cli(
+                ["close", "--issue", issue_ref, "--result", "放弃", "--reason", "测试损坏标记保留索引"],
+                cwd=self.home / "roles" / "搭档",
+            )[0],
+            0,
+        )
+        forge = FakeForge(self.store_path)
+        forge.data["host_unavailable"] = True
+        forge.save()
+
+        rc_n, out_n, _ = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=self.home / "roles" / "调度")
+        stop_key = json.loads(out_n)["actions"][0]["key"]
+        rc_st, _, err_st = self._run_cli(["stop", "--action", stop_key], cwd=self.home / "roles" / "调度")
+        self.assertEqual(rc_st, 0, err_st)
+        self.assertTrue(marker_path.is_file())
+
+        # Corrupt the retained marker JSON before `label_done`
+        marker_path.write_text("{corrupt-json", encoding="utf-8")
+
+        done_out: dict[str, Any] | None = None
+        for _ in range(4):
+            rc_n2, out_n2, _ = self._run_cli(["next", "--issue", issue_ref, "--json"], cwd=self.home / "roles" / "调度")
+            acts = json.loads(out_n2)["actions"]
+            if not acts:
+                break
+            rc_s, out_s, err_s = self._run_cli(
+                ["close", "--action", acts[0]["key"]], cwd=self.home / "roles" / "调度"
+            )
+            self.assertEqual(rc_s, 0, err_s)
+            parsed = json.loads(out_s)
+            if parsed.get("step") == "label_done":
+                done_out = parsed
+        self.assertIsNotNone(done_out)
+        assert done_out is not None
+        self.assertTrue(any(w["code"] == "marker_drift" for w in done_out.get("worktree_warnings", [])), done_out)
+
+        # Index MUST still exist because corrupt marker is still on disk blocking Guard!
+        self.assertTrue(index_path.is_file(), "index must be preserved when corrupt marker remains on disk")
+        rc_g_blocked, _, _ = self._run_cli(["guard", "--", "gh", "pr", "merge", "1"], cwd=wt)
+        self.assertEqual(rc_g_blocked, 2)
+
+        # Partner can now run `loop claim --release --brief` to clean up the corrupt marker and restore Guard!
+        rc_rel, _, err_rel = self._run_cli(
+            ["claim", "--release", "--brief", fq_brief, "--json"],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_rel, 0, err_rel)
+        self.assertFalse(marker_path.exists())
+        rc_g_ok, _, err_g_ok = self._run_cli(["guard", "--", "gh", "pr", "merge", "1"], cwd=wt)
+        self.assertEqual(rc_g_ok, 0, err_g_ok)
+
+    def test_d4_unpushed_commits_detected_without_remote_tracking_refs_on_detached_head(self) -> None:
+        """Verifier finding #2: Detached HEAD worktree fetched without `refs/remotes/origin/*` MUST still warn unpushed commits."""
+        issue_ref, b31 = self._seed_stage31_issue("NoRemoteTrackingRefs")
+        fq_brief = b31["fq_key"]
+        baseline = b31["baseline_branch"]
+
+        # Create bare remote with baseline branch
+        _, bare = _init_offline_repo(
+            self.root / "git-seed", "seed", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
+        )
+        # Create a fresh local repo with ZERO `refs/remotes/origin/*` by fetching directly into local branch
+        local_repo = self.root / "git-notrack" / "app-main"
+        local_repo.mkdir(parents=True, exist_ok=True)
+        _git(local_repo, "init", "-b", "main")
+        remote_url = f"https://github.com/{REPO}.git"
+        _git(local_repo, "remote", "add", "origin", remote_url)
+        _git(local_repo, "config", f"url.{bare.as_uri()}.insteadOf", remote_url)
+        _git(local_repo, "fetch", "origin", f"{baseline}:{baseline}")
+        # Explicitly delete remote-tracking ref to reproduce zero `refs/remotes/origin/*`
+        for line in _git(local_repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin").stdout.splitlines():
+            if line.strip():
+                _git(local_repo, "update-ref", "-d", line.strip())
+        # Confirm ZERO refs/remotes/origin/* exist!
+        self.assertEqual(_git(local_repo, "for-each-ref", "refs/remotes/origin").stdout.strip(), "")
+
+        wt = self.root / "git-notrack" / "wt-detached"
+        _git(local_repo, "worktree", "add", "--detach", str(wt), baseline)
+        (wt / "new_work.py").write_text("X = 42\n", encoding="utf-8")
+        _git(wt, "add", "new_work.py")
+        _git(wt, "commit", "-m", "local unpushed commit without tracking refs")
+
+        rc_c, _, err_c = self._run_cli(["claim", "--brief", fq_brief, "--json"], cwd=wt)
+        self.assertEqual(rc_c, 0, err_c)
+
+        rc_cl, out_cl, err_cl = self._run_cli(
+            ["close", "--issue", issue_ref, "--result", "放弃", "--reason", "测试无远端跟踪引用未推提醒"],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_cl, 0, err_cl)
+        cl_payload = json.loads(out_cl)
+        self.assertTrue(
+            any(w["code"] == "unpushed_commits" for w in cl_payload.get("worktree_warnings", [])),
+            cl_payload,
+        )
+
+        # Even if FETCH_HEAD and local baseline branch are both absent -> emit `unpushed_unverified` (never silent!)
+        _git(local_repo, "branch", "-D", baseline)
+        for fh in (local_repo / ".git" / "FETCH_HEAD", Path(_git(wt, "rev-parse", "--absolute-git-dir").stdout.strip()) / "FETCH_HEAD"):
+            if fh.exists():
+                fh.unlink()
+        rc_rec, out_rec, err_rec = self._run_cli(
+            ["reconcile", "--issue", issue_ref],
+            cwd=self.home / "roles" / "搭档",
+        )
+        self.assertEqual(rc_rec, 0, err_rec)
+        rec_rep = json.loads(out_rec)["issues"][0]
+        self.assertTrue(
+            any(w["code"] == "unpushed_unverified" for w in rec_rep.get("warnings", [])),
+            rec_rep,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

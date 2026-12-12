@@ -34,7 +34,7 @@ from .engine import (
 )
 from .forge import is_owned_loop_issue, readonly_forge_guard
 from .paths import active_loop_home, encode_repo_path, encode_unit_dir_segment
-from .pr_hydration import hydrate_issue_prs
+from .pr_hydration import hydrate_issue_prs, resolve_expected_base_branch
 from .write_log import (
     WriteLogStore,
     analyze_issue_write_log,
@@ -154,6 +154,7 @@ def _inspect_worktree_git_warnings(
     target: str,
     claim_id: str,
     repo: str | None,
+    baseline_branch: str | None = None,
 ) -> list[dict[str, Any]]:
     """Read-only offline inspection of an existing ADE linked worktree for dirty files and unpushed commits."""
     if not is_real_git_worktree(wt_root):
@@ -221,11 +222,39 @@ def _inspect_worktree_git_warnings(
 
     try:
         ref_proc = _run_git("for-each-ref", "--count=1", "refs/remotes/origin")
+        rev_proc: subprocess.CompletedProcess[str] | None = None
         if ref_proc.returncode == 0 and ref_proc.stdout.strip():
             rev_proc = _run_git("rev-list", "--max-count=20", "HEAD", "--not", "--remotes=origin")
         else:
-            rev_proc = _run_git("rev-list", "--max-count=20", "@{u}..HEAD")
-        if rev_proc.returncode == 0:
+            up_proc = _run_git("rev-parse", "--verify", "--quiet", "@{u}")
+            if up_proc.returncode == 0 and up_proc.stdout.strip():
+                rev_proc = _run_git("rev-list", "--max-count=20", "@{u}..HEAD")
+            else:
+                not_refs: list[str] = []
+                any_rem = _run_git("for-each-ref", "--count=1", "refs/remotes")
+                if any_rem.returncode == 0 and any_rem.stdout.strip():
+                    not_refs.append("--remotes")
+                for cand in ("FETCH_HEAD", f"refs/heads/{baseline_branch}" if baseline_branch else ""):
+                    if not cand:
+                        continue
+                    chk = _run_git("rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
+                    if chk.returncode == 0 and chk.stdout.strip():
+                        not_refs.append(chk.stdout.strip())
+                if not_refs:
+                    rev_proc = _run_git("rev-list", "--max-count=20", "HEAD", "--not", *not_refs)
+                else:
+                    warnings.append(
+                        {
+                            "category": "worktree_warning",
+                            "code": "unpushed_unverified",
+                            "target": target,
+                            "claim_id": claim_id,
+                            "path": str(wt_root),
+                            "repo": repo,
+                            "reason": f"ADE worktree（{wt_root}）缺少 origin 远端跟踪引用与上游分支，离线无法核实是否存在未推送提交",
+                        }
+                    )
+        if rev_proc is not None and rev_proc.returncode == 0:
             unpushed = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
             if unpushed:
                 warnings.append(
@@ -271,6 +300,7 @@ def _evaluate_ade_claim_worktrees(
     mismatches: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     issue_ref = canonicalize_issue_ref(str(issue.get("ref") or f"{issue['repo']}#{issue['number']}"))
+    baseline_branch = resolve_expected_base_branch(issue)
 
     local_entries = find_claim_indices_for_issue(
         issue_ref,
@@ -410,7 +440,9 @@ def _evaluate_ade_claim_worktrees(
                     if norm_wt not in inspected_wt_paths:
                         inspected_wt_paths.add(norm_wt)
                         warnings.extend(
-                            _inspect_worktree_git_warnings(wt_path, target=bkey, claim_id=cid, repo=repo)
+                            _inspect_worktree_git_warnings(
+                                wt_path, target=bkey, claim_id=cid, repo=repo, baseline_branch=baseline_branch
+                            )
                         )
 
     for cid, idx in sorted(local_by_claim_id.items()):
@@ -459,7 +491,11 @@ def _evaluate_ade_claim_worktrees(
             norm_wt = os.path.normcase(os.path.realpath(str(wt_path)))
             if norm_wt not in inspected_wt_paths:
                 inspected_wt_paths.add(norm_wt)
-                warnings.extend(_inspect_worktree_git_warnings(wt_path, target=bkey, claim_id=cid, repo=repo))
+                warnings.extend(
+                _inspect_worktree_git_warnings(
+                    wt_path, target=bkey, claim_id=cid, repo=repo, baseline_branch=baseline_branch
+                )
+            )
 
     return mismatches, warnings
 
