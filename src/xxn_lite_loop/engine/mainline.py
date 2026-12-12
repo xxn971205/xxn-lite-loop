@@ -198,6 +198,21 @@ def _evaluate_mainline(
 
                 # Path 1 / Path 5 / Path 6: Emit fresh mainline ask when none exists after cutoff or targets drifted.
                 if latest_ml_ask is None or mainline_targets_drifted(folded, latest_ml_ask):
+                    ms = folded.issue.get("mainline_status")
+                    snapshot_required = isinstance(ms, dict) and ms.get("legacy_exempt") is not True and not landed
+                    if snapshot_required and live_targets is None:
+                        waiting.append(
+                            {
+                                "issue": ref,
+                                "on": "搭档",
+                                "ref": format_fq_key(ref, folded.plan["key"]),
+                                "why": (
+                                    f"无法获取完整主干合并目标快照（{landed_why or '基线分支或默认分支读取失败'}），"
+                                    "请排查远端仓库状态后重试"
+                                ),
+                            }
+                        )
+                        return actions, waiting
                     ml_ask_key = next_mainline_ask_key(folded, route="mainline", plan_version=plan_ver)
                     ml_refs = [folded.plan["key"]]
                     if latest_ml_ask is not None and latest_ml_ask["key"] not in ml_refs:

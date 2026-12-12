@@ -15,7 +15,7 @@ from ..schema import (
 
 from .state import (
     delivery_pr_problem,
-    BRIEF_KEY_RE, FoldedIssue, MERGE_FAIL_KEY_RE,
+    BRIEF_KEY_RE, FoldedIssue, MAINLINE_ASK_RE, MERGE_FAIL_KEY_RE,
     RULING_FOLLOW_OPTIONS, RULING_MERGE_FAIL_OPTIONS, RULING_PROBLEM_OPTIONS,
     RULING_UNIT_OPTIONS, RULING_UNRECOGNIZED_OPTIONS, UnitAttempt,
     _design_hash_of, _latest_ruling_for_parent, _problem_pid_from_ruling_trigger,
@@ -507,7 +507,12 @@ def latest_valid_mainline_confirm(folded: FoldedIssue) -> tuple[dict[str, Any], 
 
 
 def mainline_targets_drifted(folded: FoldedIssue, ask_rec: dict[str, Any] | None) -> bool:
-    """Return True iff mainline is not yet landed and live baseline targets drifted from `ask_rec.targets`."""
+    """Return True iff mainline is not yet landed and live baseline targets drifted from `ask_rec.targets`.
+
+    For Phase 5 no-stage-5 asks (`ask:合并主分支:mainline:p<ver>:r<n>`), an existing target-less ask
+    is also treated as drifted once complete `live_targets` become available so the scheduler/partner
+    can re-ask with the recovered snapshot.
+    """
     if not isinstance(ask_rec, dict):
         return False
     ms = folded.issue.get("mainline_status")
@@ -515,8 +520,10 @@ def mainline_targets_drifted(folded: FoldedIssue, ask_rec: dict[str, Any] | None
         return False
     ask_targets = ask_rec.get("targets")
     live_targets = folded.issue.get("mainline_targets")
-    if not is_valid_mainline_targets(ask_targets) or not is_valid_mainline_targets(live_targets):
+    if not is_valid_mainline_targets(live_targets):
         return False
+    if not is_valid_mainline_targets(ask_targets):
+        return bool(MAINLINE_ASK_RE.fullmatch(str(ask_rec.get("key") or "")))
     return live_targets != ask_targets
 
 

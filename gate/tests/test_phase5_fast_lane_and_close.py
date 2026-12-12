@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ for _p in (str(REPO_ROOT), str(SRC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from xxn_lite_loop import commands_session as commands_session_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.config_layers import apply_plan_defaults, maybe_apply_plan_preferences  # noqa: E402
 from xxn_lite_loop.config_schema import DEFAULT_CONFIRM, DEFAULT_GATES, TIER_PLAN_PRESETS  # noqa: E402
@@ -583,6 +585,146 @@ class TestD42MainlineMergeSevenPaths(unittest.TestCase):
         self.assertEqual(len(acts7l), 1)
         self.assertEqual(acts7l[0]["key"], f"close:{REPO}#1:完成")
 
+    def test_missing_mainline_targets_waits_and_recovers_with_reask(self) -> None:
+        cfg = {"owner": OWNER, "repos": [REPO]}
+
+        # 1) When mainline_status is non-legacy, unlanded, and mainline_targets failed to probe -> wait, do NOT emit target-less ask
+        iss_no_snap = self._build_completed_no_stage5_issue(mainline_landed=False)
+        iss_no_snap.pop("mainline_targets", None)
+        iss_no_snap["mainline_status"] = {"verified": False, "errors": ["branch read failed"]}
+        acts_wait, waits_wait = evaluate_issue(fold_issue(iss_no_snap, OWNER), cfg)
+        self.assertEqual(acts_wait, [])
+        self.assertEqual(len(waits_wait), 1)
+        self.assertEqual(waits_wait[0]["on"], "搭档")
+        self.assertIn("目标快照", waits_wait[0]["why"])
+
+        # 2) If a target-less ask:合并主分支:mainline:p1:r1 already existed (even if approved) and snapshot later recovers ->
+        #    mainline_targets_drifted is True, is_mainline_confirm_valid is False, scheduler auto-reasks r2 with targets!
+        ask_r1_no_targets = {
+            "kind": "ask", "key": "ask:合并主分支:mainline:p1:r1", "by": "调度", "stage": "",
+            "refs": ["plan:v1"], "topic": "合并主分支", "options": [],
+        }
+        conf_r1_no_targets = {
+            "kind": "confirm", "key": "confirm:ask:合并主分支:mainline:p1:r1", "by": "用户", "stage": "",
+            "refs": ["ask:合并主分支:mainline:p1:r1"], "decision": "同意",
+        }
+        iss_recovered = self._build_completed_no_stage5_issue(
+            extra_comments=[ask_r1_no_targets, conf_r1_no_targets],
+            mainline_landed=False,
+        )
+        folded_rec = fold_issue(iss_recovered, OWNER)
+        self.assertFalse(is_mainline_confirm_valid(folded_rec, conf_r1_no_targets))
+        acts_rec, _ = evaluate_issue(folded_rec, cfg)
+        self.assertEqual(len(acts_rec), 1)
+        self.assertEqual(acts_rec[0]["key"], f"ask:{REPO}#1:ask:合并主分支:mainline:p1:r2")
+        self.assertEqual(acts_rec[0]["targets"], {REPO: {"base_branch": "main", "head": SHA_STAGE1}})
+
+        # 3) CLI loop reask allows reasking target-less approved ask once snapshot recovers, and blocks when snapshot missing
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "loop-home"
+            partner_dir = home / "roles" / "搭档"
+            partner_dir.mkdir(parents=True)
+            store_path = root / ".fake-forge.json"
+            cfg_path = root / ".loop-config.json"
+            cfg_path.write_text(json.dumps({"owner": OWNER, "repos": [REPO]}), encoding="utf-8")
+            ff = FakeForge(store_path)
+            wl = JsonlWriteLogStore(path=home / "write-log.jsonl")
+            iss = ff.create_issue(REPO, "SnapshotRecoverReask", _design_doc_with_te(), OWNER, labels=["loop"])
+            ref = iss["ref"]
+            ff.data["repos"][REPO]["default_branch"] = "main"
+            ff.data["repos"][REPO]["default_branch_head"] = SHA_ANCHOR
+            ff.data["repos"][REPO]["default_branch_commits"] = [SHA_ANCHOR]
+            ff.data["repos"][REPO]["branch_heads"] = {"main": SHA_ANCHOR, f"loop/team+api-1": SHA_STAGE1}
+            ff.data["repos"][REPO]["baselines"] = {
+                f"loop/team+api-1": {"anchor_sha": SHA_ANCHOR, "tip": SHA_STAGE1, "deleted": False}
+            }
+            ff.save()
+            for rec in (
+                {
+                    "kind": "intake", "key": "intake", "by": "搭档",
+                    "owner": OWNER, "source": "用户", "repos": [REPO],
+                    "brought": {"需求说明": "正文", "设计": "正文", "测试期望": "正文", "阶段拆分": "无"},
+                },
+                {
+                    "kind": "plan", "key": "plan:v1", "by": "搭档", "version": 1, "tier": "直行",
+                    "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+                    "retro": False, "mainline_merge": True,
+                },
+                {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"},
+                {"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "session": "阶段", "title": "3.1", "done_when": ["C1"]},
+                {"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]},
+                {"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "done"},
+                ask_r1_no_targets,
+                conf_r1_no_targets,
+            ):
+                _seed_comment(ff, wl, ref, rec)
+            ff.set_pr(
+                ref, "3.1#1", pr_id=f"{REPO}#31", head=SHA_STAGE1, state="merged", ci="pass",
+                repo=REPO, base_branch="loop/team+api-1", landed_sha=SHA_STAGE1, baseline_tip_sha=SHA_STAGE1,
+                after_comment_id=6,
+            )
+            raw_iss = ff.data["repos"][REPO]["issues"]["1"]
+            raw_iss["merged_prs"] = {
+                "3.1#1": {
+                    "pr": f"{REPO}#31", "repo": REPO, "head": SHA_STAGE1, "base_branch": "loop/team+api-1",
+                    "landed_sha": SHA_STAGE1, "baseline_tip_sha": SHA_STAGE1, "after_comment_id": 6,
+                }
+            }
+            ff.save()
+
+            # Snapshot missing -> reask fails instead of emitting target-less ask
+            orig_inspect = FakeForge.inspect_mainline_landing
+
+            def _missing_tip(self_ff: Any, *a: Any, **kw: Any) -> dict[str, Any]:
+                return {
+                    "verified": False,
+                    "default_branch": "main",
+                    "baseline_branch": "loop/team+api-1",
+                    "baseline_deleted": False,
+                    "baseline_tip": None,
+                    "error": "branch read failed",
+                }
+
+            with mock.patch.object(FakeForge, "inspect_mainline_landing", _missing_tip):
+                rc_fail, _, err_fail = _run_cli(
+                    ["--store", str(store_path), "--config", str(cfg_path), "reask", "--ask", f"{ref}:ask:合并主分支:mainline:p1:r1"],
+                    cwd=partner_dir,
+                    home=home,
+                )
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("目标快照", err_fail)
+
+            # Snapshot recovers -> reask succeeds and emits r2 with full targets
+            def _valid_unlanded(self_ff: Any, *a: Any, **kw: Any) -> dict[str, Any]:
+                return {
+                    "verified": False,
+                    "default_branch": "main",
+                    "baseline_branch": "loop/team+api-1",
+                    "baseline_deleted": False,
+                    "baseline_tip": SHA_STAGE1,
+                    "anchor_sha": SHA_ANCHOR,
+                    "error": "not yet landed",
+                }
+
+            with mock.patch.object(FakeForge, "inspect_mainline_landing", _valid_unlanded):
+                rc_ok, out_ok, err_ok = _run_cli(
+                    ["--store", str(store_path), "--config", str(cfg_path), "reask", "--ask", f"{ref}:ask:合并主分支:mainline:p1:r1"],
+                    cwd=partner_dir,
+                    home=home,
+                )
+            self.assertEqual(rc_ok, 0, err_ok)
+            reask_payload = json.loads(out_ok)
+            self.assertEqual(reask_payload["key"], "ask:合并主分支:mainline:p1:r2")
+            ff.refresh()
+            r2_rec = next(
+                rec for c in ff.get_issue(ref)["comments"]
+                if isinstance((rec := parse_comment_record(c)), dict) and rec.get("key") == "ask:合并主分支:mainline:p1:r2"
+            )
+            self.assertEqual(r2_rec.get("targets"), {REPO: {"base_branch": "main", "head": SHA_STAGE1}})
+            del orig_inspect
+
 
 class TestD43CloseAllSteps(unittest.TestCase):
     def _setup_ready_issue(
@@ -863,12 +1005,77 @@ class TestD43CloseAllSteps(unittest.TestCase):
             self.assertEqual(p_hard["failed_step"], "label_done")
             self.assertIn("--all-steps", p_hard["retry_cmd"])
 
-            # Verbatim retry recovers and finishes label_done
-            rc_ok, out_ok, err_ok = _run_cli(cmd, cwd=partner_dir, home=home)
+            # Verbatim retry using emitted retry_cmd (which preserves --store & --config) recovers and finishes label_done!
+            self.assertIn("--store", p_net["retry_cmd"])
+            self.assertIn("--config", p_net["retry_cmd"])
+            retry_argv = shlex.split(p_hard["retry_cmd"])
+            self.assertEqual(retry_argv[0], "loop")
+            rc_ok, out_ok, err_ok = _run_cli(retry_argv[1:], cwd=partner_dir, home=home)
             self.assertEqual(rc_ok, 0, err_ok)
             p_ok = json.loads(out_ok)
             self.assertTrue(p_ok["ended"])
             self.assertEqual(p_ok["completed_steps"], ["label_done"])
+
+    def test_all_steps_reconcile_oserror_returns_stage_b_rc3_or_rc4_and_windows_retry_quoting(self) -> None:
+        # 1) OSError during stepwise reconcile AFTER close_record landed in same call -> rc=4 + completed_steps + retry_cmd
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, partner_dir, _, cfg_path, ff, _, ref = self._setup_ready_issue(root, retro=False)
+            store_path = root / ".fake-forge.json"
+            cmd = [
+                "--store", str(store_path), "--config", str(cfg_path),
+                "close", "--issue", ref, "--result", "完成", "--reason", "对账异常恢复测试", "--all-steps", "--json",
+            ]
+            orig_reconcile = commands_session_mod.reconcile_issue
+            call_n = 0
+
+            def _fail_second_reconcile(*a: Any, **kw: Any) -> Any:
+                nonlocal call_n
+                call_n += 1
+                if call_n == 2:
+                    raise OSError("simulated write-log read I/O failure")
+                return orig_reconcile(*a, **kw)
+
+            with mock.patch.object(commands_session_mod, "reconcile_issue", _fail_second_reconcile):
+                rc4, out4, _ = _run_cli(cmd, cwd=partner_dir, home=home)
+            self.assertEqual(rc4, 4, out4)
+            p4 = json.loads(out4)
+            self.assertEqual(p4["completed_steps"], ["close_record"])
+            self.assertEqual(p4["failed_step"], "close_issue")
+            self.assertTrue(p4.get("landed_comment_ids"))
+            self.assertIn("--store", p4["retry_cmd"])
+            self.assertIn("--config", p4["retry_cmd"])
+
+            # 2) On retry, close already exists remotely; if stepwise reconcile raises OSError before any write -> rc=3
+            def _fail_first_reconcile(*a: Any, **kw: Any) -> Any:
+                raise OSError("simulated transient write-log I/O failure")
+
+            with mock.patch.object(commands_session_mod, "reconcile_issue", _fail_first_reconcile):
+                rc3, out3, _ = _run_cli(shlex.split(p4["retry_cmd"])[1:], cwd=partner_dir, home=home)
+            self.assertEqual(rc3, 3, out3)
+            p3 = json.loads(out3)
+            self.assertEqual(p3["completed_steps"], [])
+            self.assertEqual(p3["failed_step"], "close_issue")
+            self.assertIn("--store", p3["retry_cmd"])
+
+            # 3) Running emitted retry_cmd verbatim once I/O recovers finishes closing the issue!
+            rc_done, out_done, err_done = _run_cli(shlex.split(p3["retry_cmd"])[1:], cwd=partner_dir, home=home)
+            self.assertEqual(rc_done, 0, err_done)
+            p_done = json.loads(out_done)
+            self.assertTrue(p_done["ended"])
+            self.assertEqual(p_done["completed_steps"], ["close_issue", "label_done"])
+            ff.refresh()
+            self.assertEqual(ff.get_issue(ref)["state"], "closed")
+            self.assertIn("loop:已结束", ff.get_issue(ref)["labels"])
+
+        # 4) Windows quoting uses subprocess.list2cmdline (double quotes, never POSIX single quotes)
+        with mock.patch.object(commands_session_mod.os, "name", "nt"):
+            win_cmd = commands_session_mod._format_cli_command(
+                ["loop", "--store", r"C:\tmp\my store.json", "close", "--issue", "org/app#1", "--reason", "all done", "--all-steps"]
+            )
+        self.assertNotIn("'", win_cmd)
+        self.assertIn('"C:\\tmp\\my store.json"', win_cmd)
+        self.assertIn('"all done"', win_cmd)
 
 
 class TestTweakBBriefTEAttachment(unittest.TestCase):

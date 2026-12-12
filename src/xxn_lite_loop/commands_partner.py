@@ -608,6 +608,22 @@ def cmd_reask(
             require_issue_has_intake(issue_ref, owner_folded, action_label="重问主干合并确认")
             if owner_folded.plan is None:
                 raise ValidationError(f"需求 {issue_ref} 缺少有效路线，无法重问主干合并确认")
+            plan_ver = int(owner_folded.plan.get("version") or 1)
+            route = m_mainline.group(1) or "mainline"
+            live_targets_raw = hyd_issue.get("mainline_targets")
+            live_targets = live_targets_raw if is_valid_mainline_targets(live_targets_raw) else None
+            ms = hyd_issue.get("mainline_status")
+            if (
+                route == "mainline"
+                and isinstance(ms, dict)
+                and ms.get("legacy_exempt") is not True
+                and ms.get("verified") is not True
+                and live_targets is None
+            ):
+                ms_errs = "; ".join(str(e) for e in (ms.get("errors") or []) if e)
+                raise ValidationError(
+                    f"无法获取完整主干合并目标快照（{ms_errs or '基线分支或默认分支读取失败'}），请排查远端仓库状态后重试 loop reask"
+                )
             conf = owner_folded.confirms_by_ask.get(old_ask["key"])
             accepted = latest_valid_mainline_confirm(owner_folded)
             still_valid_approval = (
@@ -621,11 +637,7 @@ def cmd_reask(
                 latest_active = latest_valid_mainline_ask(owner_folded)
                 if latest_active is not None and latest_active.get("key") == old_ask["key"]:
                     raise ValidationError(f"主干合并提问 {old_ask['key']} 尚未答复且未失效，无需 reask")
-            plan_ver = int(owner_folded.plan.get("version") or 1)
-            route = m_mainline.group(1) or "mainline"
             new_key = next_mainline_ask_key(owner_folded, route=route, plan_version=plan_ver)
-            live_targets_raw = hyd_issue.get("mainline_targets")
-            live_targets = live_targets_raw if is_valid_mainline_targets(live_targets_raw) else None
             meta = {
                 "key": new_key,
                 "topic": "合并主分支",

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -543,8 +544,23 @@ def cmd_forbidden_session_cmd(cmd_name: str) -> int:
     raise ValidationError("工作会话与裁决会话禁止直接调用 loop ask；待您裁决统一由调度按裁决记录代记（R5-S1/I5）")
 
 
+def _format_cli_command(command: list[str]) -> str:
+    return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+
+
 def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
-    command = ["loop", "close"]
+    command = ["loop"]
+    if getattr(args, "forge", None):
+        command.extend(["--forge", str(args.forge)])
+    if getattr(args, "_store_explicit", False) and getattr(args, "store", None):
+        command.extend(["--store", str(args.store)])
+    if getattr(args, "_config_explicit", False) and getattr(args, "config", None):
+        command.extend(["--config", str(args.config)])
+    if getattr(args, "host_sessions", None):
+        command.extend(["--host-sessions", str(args.host_sessions)])
+    if getattr(args, "host_terminate_cmd", None):
+        command.extend(["--host-terminate-cmd", str(args.host_terminate_cmd)])
+    command.append("close")
     if args.action:
         command.extend(["--action", args.action])
     else:
@@ -559,7 +575,7 @@ def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
         command.append("--all-steps")
     if getattr(args, "json", False):
         command.append("--json")
-    return shlex.join(command)
+    return _format_cli_command(command)
 
 
 def _cmd_close_all_steps(
@@ -722,10 +738,38 @@ def _cmd_close_all_steps(
             pre_folded=(issue, folded),
             management_command=close_mgmt_cmd,
         )
-        wl_store.verify_writable()
-        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
-        if result_val == "完成" and dry_res["key"] not in folded.by_key:
-            record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
+        try:
+            wl_store.verify_writable()
+            committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+            if result_val == "完成" and dry_res["key"] not in folded.by_key:
+                record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
+        except CommitStageError as exc:
+            exc.details.setdefault("completed_steps", list(completed_steps))
+            exc.details.setdefault("failed_step", "close_record")
+            exc.details.setdefault("retry_cmd", retry_cmd)
+            raise
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            raise CommitStageError(
+                f"阶段 B 收尾前本地状态准备因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": "close_record", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        except (ForgeError, OSError) as exc:
+            raise CommitStageError(
+                f"阶段 B 收尾前本地状态准备失败（{issue_ref}）：{exc}。补救路径：排查异常后原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"排查异常后原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": "close_record", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
         try:
             res = record_entry(
                 forge,
@@ -798,6 +842,14 @@ def _cmd_close_all_steps(
                 host_store=hstore,
                 force_mainline_check=(result_val == "完成"),
             )
+        except CommitStageError as exc:
+            exc.details.setdefault("completed_steps", list(completed_steps))
+            exc.details.setdefault("failed_step", "recheck")
+            exc.details.setdefault("retry_cmd", retry_cmd)
+            for cid in landed_comment_ids:
+                if cid not in exc.landed_comment_ids:
+                    exc.landed_comment_ids.append(cid)
+            raise
         except (ForgeNetworkError, ForgeRateLimitError) as exc:
             raise CommitStageError(
                 f"阶段 B 收尾推进重检因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
@@ -810,11 +862,10 @@ def _cmd_close_all_steps(
                 cause=exc,
             ) from exc
         except (ForgeError, OSError) as exc:
-            if not wrote_this_call:
-                raise
+            exit_c = 4 if wrote_this_call else 3
             raise CommitStageError(
                 f"阶段 B 收尾推进重检失败（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
-                exit_code=4,
+                exit_code=exit_c,
                 stage="B",
                 issue_ref=issue_ref,
                 landed_comment_ids=landed_comment_ids,
@@ -862,19 +913,51 @@ def _cmd_close_all_steps(
 
         step = str(step_act["step"])
         is_mark_ended = step == "label_done" or step_act.get("label_add") == "loop:已结束"
-        report_step = reconcile_issue(
-            issue_cur,
-            owner,
-            write_log=wl_store,
-            forge=forge,
-            config=config,
-            host_store=hstore,
-            check_body=True,
-            check_host=is_mark_ended,
-            check_baseline=True,
-            check_worktrees=True,
-            require_all_worktrees_cleaned=is_mark_ended,
-        )
+        try:
+            report_step = reconcile_issue(
+                issue_cur,
+                owner,
+                write_log=wl_store,
+                forge=forge,
+                config=config,
+                host_store=hstore,
+                check_body=True,
+                check_host=is_mark_ended,
+                check_baseline=True,
+                check_worktrees=True,
+                require_all_worktrees_cleaned=is_mark_ended,
+            )
+        except CommitStageError as exc:
+            exc.details.setdefault("completed_steps", list(completed_steps))
+            exc.details.setdefault("failed_step", step)
+            exc.details.setdefault("retry_cmd", retry_cmd)
+            for cid in landed_comment_ids:
+                if cid not in exc.landed_comment_ids:
+                    exc.landed_comment_ids.append(cid)
+            raise
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            raise CommitStageError(
+                f"阶段 B 收尾步骤 {step} 对账因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": step, "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        except (ForgeError, OSError) as exc:
+            exit_c = 4 if wrote_this_call else 3
+            raise CommitStageError(
+                f"阶段 B 收尾步骤 {step} 对账失败（{issue_ref}）：{exc}。补救路径：排查异常后原样重跑 `{retry_cmd}`",
+                exit_code=exit_c,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_comment_ids,
+                recovery=f"排查异常后原样重跑 `{retry_cmd}`",
+                details={"completed_steps": list(completed_steps), "failed_step": step, "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
         if report_step.warnings:
             all_worktree_warnings.extend(report_step.warnings)
         if not report_step.ok:
@@ -896,10 +979,9 @@ def _cmd_close_all_steps(
                 },
             )
 
-        if report_step.pending_duplicates:
-            commit_pending_duplicates(wl_store, report_step.pending_duplicates, issue_ref=issue_ref)
-
         try:
+            if report_step.pending_duplicates:
+                commit_pending_duplicates(wl_store, report_step.pending_duplicates, issue_ref=issue_ref)
             if step == "close_issue":
                 forge.update_issue(issue_ref, state="closed")
             else:
@@ -921,6 +1003,14 @@ def _cmd_close_all_steps(
                             f"WARNING: 需求 {issue_ref} 打上 loop:已结束 后清理本机认领索引部分失败：{'；'.join(purge_errors)}",
                             file=sys.stderr,
                         )
+        except CommitStageError as exc:
+            exc.details.setdefault("completed_steps", list(completed_steps))
+            exc.details.setdefault("failed_step", step)
+            exc.details.setdefault("retry_cmd", retry_cmd)
+            for cid in landed_comment_ids:
+                if cid not in exc.landed_comment_ids:
+                    exc.landed_comment_ids.append(cid)
+            raise
         except (ForgeNetworkError, ForgeRateLimitError) as exc:
             raise CommitStageError(
                 f"阶段 B 执行收尾步骤 {step} 因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
