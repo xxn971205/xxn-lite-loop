@@ -186,6 +186,9 @@ class TestPatternDetectionAndSanitization(unittest.TestCase):
             "大写 /USERS/ALICE/private.log",
             r'JSON 斜杠转义 {"path":"\/Users\/alice\/private.log"}',
             "URL 参数 https://example.org/?file=/Users/alice/private.txt",
+            "URL 参数 ACP https://example.org/page?file=/opt/antigravity-acp/brain/private.txt",
+            "URL 锚点 site-packages https://example.org/page#/usr/lib/python3.12/site-packages/xxn_lite_loop/secret.py",
+            "URL 参数 userdata https://example.org/page?cfg=/opt/.t3/userdata/providers/a.json",
             "URL 锚点 https://example.org/page#/home/bob/notes.md",
             r'URL 参数转义 https://example.org/?file=\/Users\/alice\/private.txt',
             "URI file:///Users/alice/design.md",
@@ -753,36 +756,43 @@ class TestLegacyBriefWorkdirBoundary(unittest.TestCase):
                             )
                         self.assertEqual(spy2.write_calls, [])
 
-                # 3b) Omitted brief.repos + wrong part_repo workdir MUST be rejected via intake.repos (Finding 4)
-                wrong_part_wd = valid_wd.replace("/team+app/", "/team+other/")
-                self.assertFalse(
-                    is_valid_legacy_brief_workdir(
-                        ref,
-                        {"kind": "brief", "stage": "3.1", "attempt": 2, "workdir": wrong_part_wd},
-                        allowed_repos=["team/app"],
+                # 3b) Omitted brief.repos + matching attempt + wrong part_repo workdir MUST be rejected directly
+                # (including under non-temp/non-Users roots like /private/var/tmp/..., in BOTH dry_run and live write)
+                valid_wd_att2 = default_workdir(issue, "3.1", 2)
+                assert isinstance(valid_wd_att2, str)
+                wrong_part_wd_att2 = valid_wd_att2.replace("/team+app/", "/team+other/")
+                wrong_part_custom_root = "/private/var/tmp/custom-loop-home/work/team+app-1/3.1#2/team+other/"
+                for candidate_bad_wd in (wrong_part_wd_att2, wrong_part_custom_root):
+                    self.assertFalse(
+                        is_valid_legacy_brief_workdir(
+                            ref,
+                            {"kind": "brief", "stage": "3.1", "attempt": 2, "workdir": candidate_bad_wd},
+                            allowed_repos=["team/app"],
+                        )
                     )
-                )
-                spy_omit = _WriteSpyForge(forge)
-                with self.assertRaises(ValidationError) as ctx_omit:
-                    record_entry(
-                        spy_omit, cfg, ref, "brief",
-                        {
-                            "key": "brief:3.1#2",
-                            "stage": "3.1",
-                            "attempt": 2,
-                            "refs": [],
-                            "title": "核心实现",
-                            "session": "阶段",
-                            "done_when": ["通过测试"],
-                            "workdir": wrong_part_wd,
-                        },
-                        "干净正文",
-                        cwd=str(roles["调度"]),
-                        write_log=wl,
-                        management_command=("brief", None),
-                    )
-                self.assertIn("本机绝对/临时路径泄漏", str(ctx_omit.exception))
-                self.assertEqual(spy_omit.write_calls, [])
+                    for is_dry in (True, False):
+                        spy_omit = _WriteSpyForge(forge)
+                        with self.assertRaises(ValidationError) as ctx_omit:
+                            record_entry(
+                                spy_omit, cfg, ref, "brief",
+                                {
+                                    "key": "brief:3.1#2",
+                                    "stage": "3.1",
+                                    "attempt": 2,
+                                    "refs": [],
+                                    "title": "核心实现",
+                                    "session": "阶段",
+                                    "done_when": ["通过测试"],
+                                    "workdir": candidate_bad_wd,
+                                },
+                                "干净正文",
+                                cwd=str(roles["调度"]),
+                                dry_run=is_dry,
+                                write_log=wl,
+                                management_command=("brief", None),
+                            )
+                        self.assertIn("brief.workdir", str(ctx_omit.exception))
+                        self.assertEqual(spy_omit.write_calls, [])
 
                 # 4) Non-brief record MUST NEVER exempt legacy workdir paths
                 spy3 = _WriteSpyForge(forge)
@@ -813,6 +823,8 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     ("干净标题", "详见 /users/alice/private.log"),
                     ("干净标题", r'详见 {"path":"\/Users\/alice\/private.log"}'),
                     ("干净标题", "详见 https://example.org/?file=/Users/alice/private.txt"),
+                    ("干净标题", "详见 https://example.org/page?file=/opt/antigravity-acp/brain/private.txt"),
+                    ("干净标题", "详见 https://example.org/page#/usr/lib/python3.12/site-packages/xxn_lite_loop/secret.py"),
                     ("干净标题", "---\nbrought:\n  需求说明: /home/bob/spec.md\n  设计: 无\n  测试期望: 无\n  阶段拆分: 无\n---\n干净正文"),
                 ):
                     spy.write_calls.clear()
