@@ -18,8 +18,9 @@ from .config_schema import discover_mapped_repo_dirs
 from .engine import (
     _batch_problems_for_unit, check_d1_completion_conditions,
     compute_branch_lineage, current_stage_obj, default_work_branch,
-    is_merge_unit, render_brief_body, resolve_brief_repos,
+    is_merge_unit, render_brief_body,
 )
+from .engine.state import resolve_brief_repos
 from .forge import ForgeError
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
