@@ -56,6 +56,11 @@ from .paths import (
     is_cwd_within_exact_loop_home,
     resolve_ctx_unit_against_briefs,
 )
+from .remote_path_guard import (
+    assert_no_remote_local_path_leaks,
+    prepare_record_for_leak_check,
+    sanitize_local_machine_paths,
+)
 from .schema import (
     DOWNGRADE_ASK_KEY_RE,
     MERGE_ASK_KEY_RE,
@@ -798,6 +803,15 @@ def record_entry(
                         f"路线档位自动只升不降（当前 {old_tier!r} -> {new_tier!r}），降档必须先由用户同意 ask:降档:{new_tier}:*（R5-P3）"
                     )
 
+    # Stage A outbound local-path preflight (runs BEFORE dry_run return & BEFORE any remote write).
+    canonical_issue_ref = str(issue.get("ref") or issue_ref)
+    preview_check_rec = prepare_record_for_leak_check(canonical_issue_ref, rec)
+    preview_rendered = render_record_comment(issue["title"], preview_check_rec, body)
+    assert_no_remote_local_path_leaks(
+        {f"record:{rec['key']}": preview_rendered},
+        context=f"写入记录 {canonical_issue_ref}:{rec['key']}",
+    )
+
     # `fold_issue_for_command(ignore_corrupt_log=False)` above already validated write-log integrity.
     if dry_run:
         return {"url": "", "key": rec["key"], "status": "校验通过", "dedup": False, "record": rec}
@@ -862,6 +876,13 @@ def record_entry(
         fresh_voided = find_voided_follow_commitment_dedup(fresh_issue, owner, fresh_folded.voided_comment_ids, rec)
         if fresh_voided is not None:
             return fresh_voided
+        fresh_ref = str(fresh_issue.get("ref") or issue_ref)
+        fresh_check_rec = prepare_record_for_leak_check(fresh_ref, rec)
+        fresh_check_rendered = render_record_comment(fresh_issue["title"], fresh_check_rec, body)
+        assert_no_remote_local_path_leaks(
+            {f"record:{rec['key']}": fresh_check_rendered},
+            context=f"写入记录 {fresh_ref}:{rec['key']}",
+        )
         rendered = render_record_comment(fresh_issue["title"], rec, body)
         try:
             comment = forge.add_comment(issue_ref, rendered, author=owner)
@@ -931,9 +952,13 @@ def _record_reconcile_mismatch_bell(
     *,
     write_log: WriteLogStore | None = None,
 ) -> dict[str, Any]:
-    cids_tag = ",".join(_format_reconcile_mismatch_tag(m) for m in mismatches)
+    cids_tag = sanitize_local_machine_paths(
+        ",".join(_format_reconcile_mismatch_tag(m) for m in mismatches)
+    )
     action_tag = f"reconcile-mismatch:{issue_ref}:{scope}:{cids_tag}"
-    detail = "；".join(_format_reconcile_mismatch_detail(m) for m in mismatches)
+    detail = sanitize_local_machine_paths(
+        "；".join(_format_reconcile_mismatch_detail(m) for m in mismatches)
+    )
     fields = {
         "key": f"bell:{action_tag}",
         "stage": "",
@@ -992,6 +1017,11 @@ def create_demand_issue_with_intake(
     }
     wl_store = _resolve_write_log(write_log, forge=forge)
     validate_record(dict(intake_fields), f"新建需求 {repo}")
+    intake_preview = render_record_comment(title, dict(intake_fields), f"新建需求 {repo}#0")
+    assert_no_remote_local_path_leaks(
+        {"title": title, "body": body, "intake_comment": intake_preview},
+        context=f"新建需求 {repo}",
+    )
 
     with wl_store.write_session():
         issue = forge.create_issue(

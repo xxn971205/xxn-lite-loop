@@ -14,7 +14,8 @@ from .commit_errors import CommitStageError
 from .engine import _unresolved_reconcile_bell, compute_labels, render_ledger_body
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso
 from .patrol_store import PatrolRuntimeStore
-from .schema import parse_comment_record, render_record_comment
+from .remote_path_guard import assert_no_remote_local_path_leaks
+from .schema import ValidationError, parse_comment_record, render_record_comment
 from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
@@ -192,10 +193,14 @@ def _sync_labels_and_ledger(
     )
     if noop_anchor:
         return {"synced": False, "view_sync_skipped_due_to_anomaly": False}
+    rendered = render_record_comment(issue["title"], ledger_record, ledger_body)
+    preflight_payloads: dict[str, Any] = {"ledger_comment": rendered}
+    if anchor_to_publish is None:
+        preflight_payloads["labels"] = labels
+    assert_no_remote_local_path_leaks(preflight_payloads, context=f"同步台账 {canonical_ref}")
     if anchor_to_publish is None:
         forge.update_issue(canonical_ref, labels=labels)
 
-    rendered = render_record_comment(issue["title"], ledger_record, ledger_body)
     target_ledger_cid = _resolve_safe_ledger_comment_id(issue, owner, folded, logged_issue)
     try:
         if target_ledger_cid is not None:
@@ -237,7 +242,7 @@ def _try_nonfatal_sync_detail(
             write_log_entries=write_log_entries,
         )
         return None, res if isinstance(res, dict) else {}
-    except (ForgeError, CommitStageError) as exc:
+    except (ForgeError, CommitStageError, ValidationError) as exc:
         msg = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue_ref}` 修复：{exc}"
         print(f"WARNING: {msg}", file=sys.stderr)
         return msg, {}

@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .remote_path_guard import find_local_machine_path_leaks
+
 ROOT_CAUSE_CATEGORIES: tuple[str, ...] = (
     "工程规范与基建",
     "个人规范与偏好",
@@ -188,7 +190,15 @@ def _validate_target(item_id: str, dest: str, mode: str, target: Any, errors: li
                 errors.append(f"建议项 {item_id!r}（Loop fork_pr）target.head_branch 不能为空")
 
 
-def _validate_item(idx: int, item: Any, seen_ids: set[str], errors: list[str], warnings: list[str]) -> None:
+def _validate_item(
+    idx: int,
+    item: Any,
+    seen_ids: set[str],
+    errors: list[str],
+    warnings: list[str],
+    *,
+    check_loop_outbound_paths: bool = True,
+) -> None:
     prefix = f"items[{idx}]"
     if not isinstance(item, Mapping):
         errors.append(f"{prefix} 必须是对象")
@@ -268,6 +278,29 @@ def _validate_item(idx: int, item: Any, seen_ids: set[str], errors: list[str], w
             f"建议项 {item_id_label!r} 为 Loop 去向，落地前须补齐已脱敏的 outbound_title 与 outbound_body"
         )
 
+    if dest_valid and dest in {"工程", "Loop"}:
+        check_fields = (
+            ("title", "body", "proposal", "why_not_hardened", "metric_evidence")
+            if dest == "工程"
+            else (
+                ("outbound_title", "outbound_body", "counterexample_summary", "proposal", "why_not_hardened", "metric_evidence")
+                if check_loop_outbound_paths
+                else ("proposal", "why_not_hardened", "metric_evidence")
+            )
+        )
+        for fname in check_fields:
+            fval = item.get(fname)
+            texts = fval if isinstance(fval, list) else ([fval] if isinstance(fval, str) else [])
+            for text_val in texts:
+                if not isinstance(text_val, str):
+                    continue
+                leaks = find_local_machine_path_leaks(text_val)
+                if leaks:
+                    errors.append(
+                        f"建议项 {item_id_label!r} 字段 {fname} 包含未脱敏本机路径（{leaks[0]}），禁止外发到远端"
+                    )
+                    break
+
 
 def _validate_repeated_noncompliance(
     entries: Any, items_by_id: Mapping[str, Mapping[str, Any]], errors: list[str]
@@ -296,7 +329,7 @@ def _validate_repeated_noncompliance(
         summary = entry.get("counterexample_summary")
         if not _is_nonempty_str(summary):
             errors.append(f"{prefix}.counterexample_summary 必须填写 1 条脱敏后的触发反例摘要")
-        elif _RAW_CREDENTIAL_OR_PATH_RE.search(str(summary)):
+        elif _RAW_CREDENTIAL_OR_PATH_RE.search(str(summary)) or find_local_machine_path_leaks(str(summary)):
             errors.append(
                 f"{prefix}.counterexample_summary 疑似包含未脱敏凭据、本机绝对路径或代码块，请先脱敏"
             )
@@ -355,7 +388,11 @@ def _validate_repeated_noncompliance(
     return counts
 
 
-def validate_retro_report(report: Mapping[str, Any]) -> ReportValidationResult:
+def validate_retro_report(
+    report: Mapping[str, Any],
+    *,
+    check_loop_outbound_paths: bool = True,
+) -> ReportValidationResult:
     """Validate a 5.11 deep retrospective report structure and remediation discipline."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -394,7 +431,14 @@ def validate_retro_report(report: Mapping[str, Any]) -> ReportValidationResult:
         errors.append("复盘报告顶层字段 items 必须是列表")
     else:
         for idx, item in enumerate(items):
-            _validate_item(idx, item, seen_ids, errors, warnings)
+            _validate_item(
+                idx,
+                item,
+                seen_ids,
+                errors,
+                warnings,
+                check_loop_outbound_paths=check_loop_outbound_paths,
+            )
             if isinstance(item, Mapping):
                 iid = item.get("id")
                 if _is_nonempty_str(iid) and str(iid).strip() not in items_by_id:

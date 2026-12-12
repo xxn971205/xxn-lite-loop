@@ -19,6 +19,7 @@ from .engine import (
 from .forge import now_iso
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
 from .pr_ownership import verify_pr_ownership
+from .remote_path_guard import normalize_design_origin
 from .schema import (
     ValidationError,
     is_valid_pid,
@@ -173,11 +174,17 @@ def _build_planned_bundle(
         if design_file_cli or design_file_fm:
             raw_df = str(design_file_cli or design_file_fm)
             p_df = Path(raw_df) if Path(raw_df).is_absolute() else Path(cwd) / raw_df
-            design_content, origin_val = p_df.read_text(encoding="utf-8"), raw_df
+            design_content = p_df.read_text(encoding="utf-8")
+            origin_val = normalize_design_origin(None, file_path=raw_df, cwd=cwd)
         elif isinstance(design_obj, dict):
             if not isinstance(design_obj.get("body"), str) or not design_obj["body"].strip():
                 raise ValidationError("回执 design 字段必须为含非空 body 字符串的对象（R5-S1）")
-            design_content, origin_val = design_obj["body"], str(design_obj.get("origin") or args.file)
+            design_content = design_obj["body"]
+            origin_val = normalize_design_origin(
+                str(design_obj.get("origin")) if design_obj.get("origin") is not None else None,
+                file_path=args.file,
+                cwd=cwd,
+            )
         else:
             raise ValidationError("回执 design 字段格式非法，需为 {body, origin?} 对象或使用 --design-file（R5-S1）")
 
@@ -200,7 +207,7 @@ def _build_planned_bundle(
         design_fields = {
             "key": f"design:v{next_ver}", "stage": unit_id, "attempt": attempt, "refs": [bkey],
             "version": next_ver, "hash": full_hash, "design_hash": d_hash, "te_hash": t_hash,
-            "origin": origin_val or args.file, "missing": missing,
+            "origin": origin_val or normalize_design_origin(None, file_path=args.file, cwd=cwd), "missing": missing,
         }
         design_body_msg = f"随阶段 {unit_id} 回执更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
         if validate_live:

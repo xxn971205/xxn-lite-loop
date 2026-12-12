@@ -78,7 +78,7 @@ def apply_retro_plan(
     with _patched_env(env):
         home_canon = _canonical_fs_path(active_loop_home())
 
-    rep_res = validate_retro_report(plan)
+    rep_res = validate_retro_report(plan, check_loop_outbound_paths=False)
     if not rep_res.ok:
         raise ValidationError(f"复盘建议计划校验失败：{'; '.join(rep_res.errors)}")
 

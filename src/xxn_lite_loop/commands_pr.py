@@ -49,6 +49,7 @@ from .pr_ownership import (
     provenance_line as _provenance_line,
     verify_pr_ownership,
 )
+from .remote_path_guard import assert_no_remote_local_path_leaks
 from .schema import ValidationError
 from .write_log import WriteLogStore
 from .write_ops import (
@@ -633,6 +634,10 @@ def cmd_pr_create(
             )
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        assert_no_remote_local_path_leaks(
+            {"pr_title": clean_title, "pr_body": final_body},
+            context=f"创建 PR ({target_repo}: {head_branch} -> {base_branch})",
+        )
 
         fq_brief = format_fq_key(issue_ref, bkey)
         recovery_cmd = _format_pr_recovery_cmd(
