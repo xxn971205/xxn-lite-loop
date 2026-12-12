@@ -17,7 +17,10 @@ from .lifecycle import (
     _stage4_needs_fix_or_retest,
     _unresolved_reconcile_bell,
     check_d1_completion_conditions,
+    check_mainline_landing_status,
     current_stage_obj,
+    latest_valid_mainline_confirm,
+    requires_mainline_landing,
 )
 from .policies import (
     _has_fix_batch_done_after,
@@ -167,8 +170,21 @@ def _evaluate_mainline(
             if rec_bell is not None:
                 waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, rec_bell["key"]), "why": "本机写入日志对账不符，已敲搭档"})
                 return actions, waiting
-            if not check_d1_completion_conditions(folded, host_sessions):
+            d1_errs = check_d1_completion_conditions(folded, host_sessions)
+            if not d1_errs:
                 actions.append(_close_record_action(folded, "完成", "路线里的阶段全部做完"))
+            elif requires_mainline_landing(folded):
+                landed, why = check_mainline_landing_status(folded)
+                accepted = latest_valid_mainline_confirm(folded)
+                if not landed and accepted is not None:
+                    waiting.append(
+                        {
+                            "issue": ref,
+                            "on": "搭档",
+                            "ref": format_fq_key(ref, accepted[1]["key"]),
+                            "why": f"用户已同意合并主分支，等待远端默认分支真实合入落盘（{why}）",
+                        }
+                    )
             return actions, waiting
         plan_key = folded.plan["key"] if folded.plan else "plan"
         act_key = f"plan-incomplete:{ref}:{plan_key}"

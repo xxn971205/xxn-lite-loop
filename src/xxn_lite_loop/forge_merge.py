@@ -161,6 +161,9 @@ def make_merge_result(
     base_branch: str = "",
     detail: str = "",
     merged: bool = False,
+    landed_sha: str = "",
+    baseline_tip_sha: str = "",
+    merge_method: str = "",
 ) -> MergeResult:
     return MergeResult(
         merged=merged,
@@ -170,6 +173,9 @@ def make_merge_result(
         head=head,
         base_branch=base_branch,
         detail=detail,
+        landed_sha=landed_sha,
+        baseline_tip_sha=baseline_tip_sha,
+        merge_method=merge_method,
     )
 
 

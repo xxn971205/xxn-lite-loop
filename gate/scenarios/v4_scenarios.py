@@ -16,6 +16,7 @@ from gate.scenarios.run_scenarios import (
     REPO,
     ROLE_PARTNER,
     Harness,
+    _confirm_md,
     _plan_md,
     _receipt_done_md,
     _run_md,
@@ -447,6 +448,134 @@ def scenario_v4_bootstrap_1(h: Harness) -> None:
     )
 
 
+def scenario_v4_mainline_1(h: Harness) -> None:
+    """V4-MAINLINE-1: D1-A 主干合入实证门禁（同意未落盘阻断 close:完成 -> 主干 Squash 落盘并删基线 -> 不可变 target_ref 核验通过并完成收尾）"""
+    h.require_mainline_evidence = True
+    anchor_sha = "1" * 40
+    src_head_sha = "2" * 40
+    stage_landed_sha = "3" * 40
+    mainline_landed_sha = "4" * 40
+
+    iss = h.new_issue("V4-MAINLINE-1-主干合入实证与删基线收尾", with_design_record=True)
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            1,
+            [("3.1", "实现导出", ["导出通过"]), ("5", "上线准备", ["发布前核对"])],
+            gates={"进入阶段交付": "自动", "进入上线准备": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+
+    # Open 3.1, prepare squash-merged stage PR with distinct source head vs actual landed SHA
+    b31 = h.drain_auto_open(iss)
+    baseline = b31["baseline_branch"]
+
+    def _seed_repo_baseline() -> None:
+        h.forge.reload()
+        repo_obj = h.forge.data["repos"][REPO]
+        repo_obj["default_branch"] = "main"
+        repo_obj["mainline_enforced"] = True
+        repo_obj["branch_heads"] = {"main": anchor_sha, baseline: anchor_sha}
+        repo_obj["ancestry"] = {stage_landed_sha: [anchor_sha]}
+        repo_obj["baselines"] = {
+            baseline: {
+                "tip": stage_landed_sha,
+                "commits": [{"sha": stage_landed_sha, "via_pr": True, "base_branch": baseline}],
+                "require_anchor": True,
+            }
+        }
+        repo_obj["issues"][iss.rsplit("#", 1)[1]]["baseline_anchors"] = {REPO: anchor_sha}
+        h.forge.save()
+
+    _seed_repo_baseline()
+    h.forge.set_pr(
+        iss,
+        "3.1#1",
+        pr_id=f"{REPO}#31",
+        repo=REPO,
+        head=src_head_sha,
+        head_branch=b31["branch"],
+        base_branch=baseline,
+        state="open",
+        required_ci={"build": "pass", "test": "pass"},
+        squash=True,
+        squash_commit_sha=stage_landed_sha,
+        landed_sha=stage_landed_sha,
+        baseline_tip_sha=stage_landed_sha,
+    )
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"], prepare_pr=False)
+    h.drain_merge_auto_confirm(iss, "3.1", 1)
+
+    # Complete stage 5 and record human approval for 合并主分支
+    b5 = h.execute_action(h.next(iss)["actions"][0])
+    assert b5["key"] == "brief:5#1", b5
+    h.submit_receipt(b5["fq_key"], _receipt_done_md(), workdir=b5["workdir"])
+    act_ask = h.next(iss)["actions"][0]
+    assert act_ask["type"] == "记待您确认并敲搭档" and act_ask["topic"] == "合并主分支", act_ask
+    ak5 = h.execute_action(act_ask)["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak5], cwd_role=ROLE_PARTNER)
+
+    # Before mainline landing: next MUST wait on 搭档 (NO close:完成), direct close --result 完成 MUST fail rc=1
+    nxt_unlanded = h.next(iss)
+    assert nxt_unlanded["actions"] == [], nxt_unlanded
+    assert any(w.get("on") == "搭档" and "合并主分支" in str(w.get("why", "")) for w in nxt_unlanded["waiting"]), nxt_unlanded
+    bad_close = h.cli("close", "--issue", iss, "--result", "完成", "--reason", "未合主干偷跑", cwd_role=ROLE_PARTNER, expect_ok=False)
+    assert bad_close.returncode == 1, bad_close.returncode
+
+    # Land baseline onto main via same-repo Squash PR AND delete the baseline branch!
+    # Do NOT hardcode `after_comment_id` here so real timestamp/causal derivation is exercised end-to-end.
+    h.forge.reload()
+    repo_obj = h.forge.data["repos"][REPO]
+    repo_obj["branch_heads"].pop(baseline, None)
+    repo_obj["branch_heads"]["main"] = mainline_landed_sha
+    repo_obj["default_branch_head"] = mainline_landed_sha
+    repo_obj["default_branch_commits"] = [anchor_sha, mainline_landed_sha]
+    repo_obj["ancestry"][mainline_landed_sha] = [anchor_sha]
+    repo_obj["baselines"][baseline]["deleted"] = True
+    repo_obj["baselines"][baseline]["deleted_tip"] = stage_landed_sha
+    from xxn_lite_loop.forge import now_iso
+
+    repo_obj.setdefault("extra_prs", []).append(
+        {
+            "repo": REPO,
+            "pr": f"{REPO}#99",
+            "head": stage_landed_sha,
+            "head_branch": baseline,
+            "base_branch": "main",
+            "same_repo": True,
+            "state": "merged",
+            "merged": True,
+            "squash": True,
+            "merge_commit_sha": mainline_landed_sha,
+            "landed_sha": mainline_landed_sha,
+            "merged_at": now_iso(),
+        }
+    )
+    h.forge.save()
+
+    # Now next emits close:完成 -> stepwise close -> label_done (reconciles deleted baseline via target_ref!)
+    nxt_landed = h.next(iss)
+    assert len(nxt_landed["actions"]) == 1 and nxt_landed["actions"][0]["type"] == "记收尾", nxt_landed
+    assert nxt_landed["actions"][0]["result"] == "完成", nxt_landed
+    h.execute_action(nxt_landed["actions"][0])
+
+    for _ in range(3):
+        nxt_step = h.next(iss)
+        if not nxt_step["actions"]:
+            break
+        h.execute_action(nxt_step["actions"][0])
+
+    final_iss = h.issue_data(iss)
+    assert final_iss["state"] == "closed", final_iss
+    assert "loop:已结束" in final_iss.get("labels", []), final_iss
+    h.check_final(iss)
+
+
 V4_SCENARIOS = [
     (
         "V4-CLAIM-1",
@@ -457,5 +586,10 @@ V4_SCENARIOS = [
         "V4-BOOTSTRAP-1",
         "三层自举闭环（空闲初始态 -> 零兜底模型负对照 -> 显式模型正对照 -> 搭档写命令与重放 wakeup -> 活跃复用 -> 全局空闲退场）",
         scenario_v4_bootstrap_1,
+    ),
+    (
+        "V4-MAINLINE-1",
+        "D1-A 主干合入实证门禁（同意未落盘阻断 close:完成 -> 主干 Squash 落盘并删基线 -> 不可变 target_ref 核验通过并完成收尾）",
+        scenario_v4_mainline_1,
     ),
 ]

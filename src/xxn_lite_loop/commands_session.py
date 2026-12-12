@@ -32,6 +32,7 @@ from .forge import ForgeError
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
+    record_pre_close_mainline_observations,
     resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
 )
 from .reconcile import commit_pending_duplicates, reconcile_issue
@@ -663,7 +664,13 @@ def cmd_close(
             reason_val = args.reason
             refs = []
 
-        issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+        issue, folded = hydrate_and_fold_issue(
+            forge,
+            forge.get_issue(issue_ref),
+            owner,
+            write_log=wl_store,
+            force_mainline_check=(result_val == "完成"),
+        )
         require_issue_has_intake(issue_ref, folded, action_label="记收尾")
         # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & available H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
@@ -710,8 +717,6 @@ def cmd_close(
                 return 0
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
-        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
-
         cur = current_stage_obj(folded)
         at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
         fields = {
@@ -721,6 +726,25 @@ def cmd_close(
             "reason": reason_val,
             "at_stage": at_stage,
         }
+        close_body = f"收尾（{result_val}）：{reason_val}"
+        dry_res = record_entry(
+            forge,
+            config,
+            issue_ref,
+            "close",
+            fields,
+            close_body,
+            cwd=cwd,
+            skip_sync=True,
+            dry_run=True,
+            write_log=wl_store,
+            pre_folded=(issue, folded),
+            management_command=close_mgmt_cmd,
+        )
+        wl_store.verify_writable()
+        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+        if result_val == "完成" and dry_res["key"] not in folded.by_key:
+            record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
         try:
             res = record_entry(
                 forge,
@@ -728,7 +752,7 @@ def cmd_close(
                 issue_ref,
                 "close",
                 fields,
-                f"收尾（{result_val}）：{reason_val}",
+                close_body,
                 cwd=cwd,
                 skip_sync=True,
                 write_log=wl_store,

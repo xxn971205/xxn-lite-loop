@@ -1105,7 +1105,19 @@ class GitHubForge:
                 raise ForgeNetworkError(redact_secrets(f"github merge_pr HTTP {resp.status} missing boolean 'merged' key (delivery uncertain)", secrets), sent=True)
             msg = str(resp.body_json.get("message") or "")
             if resp.body_json["merged"] is True:
-                return _res("merged", msg, merged=True, head=actual_head, base=actual_base)
+                landed = str(resp.body_json.get("sha") or "").strip()
+                return make_merge_result(
+                    "merged",
+                    pr_id=pr_id,
+                    repo=repo,
+                    head=actual_head,
+                    base_branch=actual_base,
+                    detail=msg,
+                    merged=True,
+                    landed_sha=landed,
+                    baseline_tip_sha=landed,
+                    merge_method=resolved_merge_method,
+                )
             return _res("unknown_outcome", msg or "GitHub merge_pr returned merged=false", head=actual_head, base=actual_base)
 
         if resp.status in (405, 406, 409, 422):
@@ -1198,10 +1210,34 @@ class GitHubForge:
 
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
-        expected_commits: Sequence[str] = (), require_anchor: bool = True,
+        expected_commits: Sequence[str] = (), expected_landed_commits: Sequence[str] = (),
+        require_anchor: bool = True, target_ref: str | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_github_baseline_integrity
         return inspect_github_baseline_integrity(
             self._client, repo, baseline_branch, anchor_sha=anchor_sha,
-            expected_commits=expected_commits, max_pages=self._max_pages, require_anchor=require_anchor,
+            expected_commits=expected_commits, expected_landed_commits=expected_landed_commits,
+            max_pages=self._max_pages, require_anchor=require_anchor, target_ref=target_ref,
+        )
+
+    def inspect_mainline_landing(
+        self,
+        repo: str,
+        baseline_branch: str,
+        *,
+        anchor_sha: str | None = None,
+        required_stage_commits: Sequence[str] = (),
+        latest_stage_merged_at: str | None = None,
+        expected_baseline_tip: str | None = None,
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_github_mainline_landing
+        return inspect_github_mainline_landing(
+            self._client,
+            repo,
+            baseline_branch,
+            anchor_sha=anchor_sha,
+            required_stage_commits=required_stage_commits,
+            latest_stage_merged_at=latest_stage_merged_at,
+            expected_baseline_tip=expected_baseline_tip,
+            max_pages=self._max_pages,
         )

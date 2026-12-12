@@ -100,6 +100,11 @@ def _build_pr_entry(
     merge_base_override: str | None = None,
     merge_commit_sha: str | None = None,
     squash_commit_sha: str | None = None,
+    landed_sha: str | None = None,
+    baseline_tip_sha: str | None = None,
+    squash: bool | None = None,
+    same_repo: bool | None = None,
+    after_comment_id: int | None = None,
     flags: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
@@ -123,6 +128,8 @@ def _build_pr_entry(
     for opt_k, opt_v in (
         ("ci", ci), ("ci_head", ci_head), ("error", error), ("detail", detail), ("merge_base_override", merge_base_override),
         ("merge_commit_sha", merge_commit_sha), ("squash_commit_sha", squash_commit_sha),
+        ("landed_sha", landed_sha), ("baseline_tip_sha", baseline_tip_sha),
+        ("squash", squash), ("same_repo", same_repo), ("after_comment_id", after_comment_id),
     ):
         if opt_v is not None:
             entry[opt_k] = opt_v
@@ -599,6 +606,7 @@ class FakeForge:
         self, issue_ref: str, unit_attempt_key: str, *, pr_id: str,
         merged_at: str | None = None, head: str | None = None,
         repo: str | None = None, base_branch: str | None = None,
+        landed_sha: str | None = None, baseline_tip_sha: str | None = None,
     ) -> dict[str, Any]:
         """Mark a unit attempt's PR as merged into baseline and sync all single-PR aliases."""
         issue = self._get_issue_raw(issue_ref)
@@ -608,12 +616,36 @@ class FakeForge:
         current_entry = issue.setdefault("prs", {}).get(unit_attempt_key)
         resolved_repo = repo or (self._entry_repo(current_entry, issue["repo"]) if isinstance(current_entry, dict) else "") or extract_pr_repo(pr_id) or issue["repo"]
         resolved_head = head or (str(current_entry["head"]) if isinstance(current_entry, dict) and current_entry.get("head") else None)
+        resolved_landed = landed_sha
+        if not resolved_landed and isinstance(current_entry, dict):
+            resolved_landed = str(
+                current_entry.get("landed_sha")
+                or (current_entry.get("squash_commit_sha") if current_entry.get("squash") is True else None)
+                or current_entry.get("squash_commit_sha")
+                or current_entry.get("merge_commit_sha")
+                or ""
+            ) or None
+        if not resolved_landed and resolved_head:
+            resolved_landed = resolved_head
+        resolved_tip = baseline_tip_sha or (
+            str(current_entry.get("baseline_tip_sha") or "") if isinstance(current_entry, dict) else ""
+        ) or resolved_landed
         info: dict[str, Any] = {"pr": pr_id, "repo": resolved_repo, "merged_at": ts, "after_comment_id": max_cid}
         if resolved_head:
             info["head"] = resolved_head
+        if resolved_landed:
+            info["landed_sha"] = resolved_landed
+        if resolved_tip:
+            info["baseline_tip_sha"] = resolved_tip
         if base_branch:
             info["base_branch"] = base_branch
         issue.setdefault("merged_prs", {})[unit_attempt_key] = info
+
+        if base_branch and resolved_tip:
+            repo_obj = self._ensure_repo(resolved_repo)
+            heads = repo_obj.get("branch_heads")
+            if isinstance(heads, dict) and base_branch in heads:
+                heads[base_branch] = resolved_tip
 
         def _mark_entry(entry: dict[str, Any], *, force_owner: bool = False) -> None:
             entry.update({"state": "merged", "merged": True, "merged_at": ts, "queued": False, "auto_merge": False})
@@ -623,6 +655,10 @@ class FakeForge:
                 entry.setdefault("merged_by", unit_attempt_key)
             if resolved_head and not entry.get("head"):
                 entry["head"] = resolved_head
+            if resolved_landed and not entry.get("landed_sha"):
+                entry["landed_sha"] = resolved_landed
+            if resolved_tip and not entry.get("baseline_tip_sha"):
+                entry["baseline_tip_sha"] = resolved_tip
             if base_branch and not entry.get("base_branch"):
                 entry["base_branch"] = base_branch
 
@@ -897,15 +933,27 @@ class FakeForge:
         if pr_entry.get("merge_no_effect"):
             return _res("merged", "merge_no_effect simulated", merged=True, head=actual_head, base=reported_base)
 
-        self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base)
+        merged_info = self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base)
+        resolved_method = ""
         if merge_method is not None:
             m_norm = str(merge_method).strip().lower()
+            resolved_method = m_norm
             self._sync_pr_aliases(issue, repo, pr_id, lambda e: e.update({"merge_method": m_norm}))
             merged_entry = (issue.get("merged_prs") or {}).get(unit_attempt_key)
             if isinstance(merged_entry, dict):
                 merged_entry["merge_method"] = m_norm
             self.save()
-        return _res("merged", merged=True, head=actual_head, base=reported_base)
+        return MergeResult(
+            merged=True,
+            status="merged",
+            pr_id=pr_id,
+            repo=repo,
+            head=actual_head,
+            base_branch=reported_base,
+            landed_sha=str(merged_info.get("landed_sha") or ""),
+            baseline_tip_sha=str(merged_info.get("baseline_tip_sha") or ""),
+            merge_method=resolved_method,
+        )
 
     def is_pr_merged(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None
@@ -1005,12 +1053,35 @@ class FakeForge:
 
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
-        expected_commits: Sequence[str] = (), require_anchor: bool = True,
+        expected_commits: Sequence[str] = (), expected_landed_commits: Sequence[str] = (),
+        require_anchor: bool = True, target_ref: str | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_fake_baseline_integrity
         return inspect_fake_baseline_integrity(
             self.data, repo, baseline_branch, anchor_sha=anchor_sha,
-            expected_commits=expected_commits, require_anchor=require_anchor,
+            expected_commits=expected_commits, expected_landed_commits=expected_landed_commits,
+            require_anchor=require_anchor, target_ref=target_ref,
+        )
+
+    def inspect_mainline_landing(
+        self,
+        repo: str,
+        baseline_branch: str,
+        *,
+        anchor_sha: str | None = None,
+        required_stage_commits: Sequence[str] = (),
+        latest_stage_merged_at: str | None = None,
+        expected_baseline_tip: str | None = None,
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_fake_mainline_landing
+        return inspect_fake_mainline_landing(
+            self.data,
+            repo,
+            baseline_branch,
+            anchor_sha=anchor_sha,
+            required_stage_commits=required_stage_commits,
+            latest_stage_merged_at=latest_stage_merged_at,
+            expected_baseline_tip=expected_baseline_tip,
         )
 
     # ------------------------------------------------------------------

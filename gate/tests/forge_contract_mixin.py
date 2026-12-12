@@ -448,6 +448,38 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         else:
             self.assertIn(res["status"], {"ok", "mismatch", "unavailable"})
 
+    def test_contract_inspect_mainline_landing_shape_and_fail_closed(self) -> None:
+        forge = self._forge()
+        repo = self.default_repo()
+        base = "loop/team+api-1"
+        res = forge.inspect_mainline_landing(repo, base, anchor_sha=None, required_stage_commits=())
+        self.assertIsInstance(res, dict)
+        for key in (
+            "repo",
+            "default_branch",
+            "baseline_branch",
+            "baseline_deleted",
+            "baseline_tip",
+            "anchor_sha",
+            "expected_baseline_tip",
+            "required_stage_commits",
+            "latest_stage_merged_at",
+            "baseline_covers_required",
+            "prs",
+            "direct_ancestry",
+            "verified",
+            "method",
+            "legacy_exempt",
+            "error",
+        ):
+            self.assertIn(key, res, f"inspect_mainline_landing missing key {key!r}")
+        self.assertEqual(res["repo"], repo)
+        self.assertEqual(res["baseline_branch"], base)
+        if not forge.self_hydrated_prs:
+            self.assertFalse(res["verified"])
+            self.assertFalse(res["legacy_exempt"])
+            self.assertTrue(bool(res["error"]))
+
     def test_contract_close_pr_carry_over_and_non_merge_is_pr_merged(self) -> None:
         forge = self._forge()
         repo = self.default_repo()
