@@ -231,12 +231,14 @@ def cmd_merge_mainline(
     def _emit(payload: dict[str, Any], *, scheduler_reason: str | None = None) -> None:
         out = dict(payload)
         if ctx.role == "搭档" and scheduler_reason:
+            ml_repo = str(out.get("repo") or "").strip()
             out["wakeup"] = build_wakeup_signals(
                 config=config,
                 cwd=cwd,
                 scheduler_needed=True,
                 scheduler_reason=scheduler_reason,
                 issue_ref=issue_ref,
+                record_key=f"mainline:{ml_repo}" if ml_repo else "mainline",
             )
         print(json.dumps(out, ensure_ascii=False))
 

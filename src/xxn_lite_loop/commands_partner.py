@@ -102,6 +102,7 @@ def cmd_new(
         scheduler_needed=True,
         scheduler_reason="新建需求已落账，需推进调度与巡检",
         issue_ref=str(out.get("issue") or "") or None,
+        record_key=str(out.get("key") or "intake"),
     )
     print(json.dumps(out, ensure_ascii=False))
     return 0
@@ -380,6 +381,7 @@ def cmd_record(
                                     scheduler_needed=True,
                                     scheduler_reason="确认记录已存在，可按需补唤醒调度与巡检",
                                     issue_ref=issue_ref,
+                                    record_key=target_confirm_key,
                                 ),
                             },
                             ensure_ascii=False,
@@ -533,6 +535,7 @@ def cmd_record(
                     scheduler_needed=True,
                     scheduler_reason=f"已落账 {args.kind}（{res['status']}），需推进调度与巡检",
                     issue_ref=issue_ref,
+                    record_key=str(res.get("key") or "") or None,
                 )
             print(json.dumps(out_rec, ensure_ascii=False))
         else:
@@ -671,6 +674,7 @@ def cmd_reask(
                 scheduler_needed=True,
                 scheduler_reason=f"{wakeup_reason}（{res['status']}），需推进调度与巡检",
                 issue_ref=issue_ref,
+                record_key=str(res.get("key") or "") or None,
             ),
         }
         if res.get("sync_warning"):
@@ -746,6 +750,7 @@ def cmd_ask_downgrade(
                 scheduler_needed=True,
                 scheduler_reason=f"已发起降档确认（{res['status']}），需推进调度与巡检",
                 issue_ref=args.issue,
+                record_key=str(res.get("key") or "") or None,
             ),
         }
         if res.get("sync_warning"):
@@ -803,6 +808,7 @@ def cmd_void(
                     scheduler_needed=True,
                     scheduler_reason=f"已作废评论 #{cid}（{res['status']}），需推进调度与巡检",
                     issue_ref=args.issue,
+                    record_key=str(res.get("key") or "") or None,
                 ),
             }
             if res.get("sync_warning"):
@@ -917,6 +923,7 @@ def cmd_design(
                 scheduler_needed=True,
                 scheduler_reason=f"设计文档已更新落账（{res['status']}），需推进调度与巡检",
                 issue_ref=args.issue,
+                record_key=str(res.get("key") or "") or None,
             ),
         }
         if prep.oversized_split is not None:

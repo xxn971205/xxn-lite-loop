@@ -109,6 +109,7 @@ PATROL_FIELDS: frozenset[str] = frozenset(
         "stale_minutes",
         "bell_reminder_minutes",
         "user_wait_reminder_hours",
+        "interval_minutes",
     }
 )
 
@@ -184,6 +185,7 @@ class PatrolPreferences:
     bell_reminder_minutes: int = 15
     user_wait_reminder_hours: int = 24
     ci_pending_grace_seconds: int = 300
+    interval_minutes: int = 15
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -194,6 +196,7 @@ class PatrolPreferences:
             "stale_minutes": self.stale_minutes,
             "bell_reminder_minutes": self.bell_reminder_minutes,
             "user_wait_reminder_hours": self.user_wait_reminder_hours,
+            "interval_minutes": self.interval_minutes,
         }
 
 
@@ -430,6 +433,8 @@ def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int]:
             out[k] = _require_int(v, fpath, min_value=0)
         elif k == "ci_pending_grace_seconds":
             out[k] = _require_int(v, fpath, min_value=0, max_value=3600)
+        elif k == "interval_minutes":
+            out[k] = _require_int(v, fpath, min_value=5, max_value=120)
         elif k == "context_pct":
             out[k] = _require_int(v, fpath, min_value=1, max_value=100)
         else:

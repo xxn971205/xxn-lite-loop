@@ -20,24 +20,31 @@ from .engine import (
     _unresolved_reconcile_bell,
     _valid_patrols_for_attempt,
     all_running_briefs,
+    all_unstopped_briefs,
     fold_issue,
+    is_merge_unit,
     running_session_stop_reason,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .patrol_runtime import (
     PatrolRuntimeStore,
+    _build_issue_cache_fingerprint,
     _collect_management_context_reminders,
     _collect_time_based_reminders_and_handoff,
+    _collect_unverified_session_stale_reminders,
     _elapsed_seconds_since,
+    _ended_anchor_matches,
     _evaluate_view_sync_for_issue,
+    _has_host_running_session_for_issue,
     _is_ended_label_legitimate,
     _parse_iso_dt,
     _patrol_thresholds,
+    _takeover_fingerprint_matches,
 )
 from .pr_hydration import hydrate_issue_prs
 from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
 from .remote_path_guard import sanitize_local_machine_paths, sanitize_local_paths_in_value
-from .schema import ValidationError
+from .schema import ValidationError, parse_comment_record
 from .forge import issue_assignees, issue_visible_to_owner
 from .write_log import (
     WriteLogCorruptedError,
@@ -45,6 +52,7 @@ from .write_log import (
     canonicalize_issue_ref,
     find_verified_duplicate_cids,
     has_non_takeover_void_issue_log,
+    is_issue_takeover_pending,
 )
 from .write_ops import (
     CommitStageError,
@@ -141,6 +149,35 @@ def _is_genuinely_ended_issue(
 ) -> bool:
     """Only skip an issue as ended when `loop:已结束` satisfies full A4 Step ⑤ completion."""
     return "loop:已结束" in set(issue.get("labels") or []) and _is_ended_label_legitimate(issue, folded, host_sessions)
+
+
+def _issue_needs_pr_or_baseline_probe(issue: Mapping[str, Any], owner: str) -> bool:
+    """Hydrate PRs and probe baseline ONLY when the issue has a merge-unit brief, mainline confirm/close/stage-5, or PRs."""
+    if issue.get("merged_prs") or issue.get("prs"):
+        return True
+    for c in issue.get("comments") or []:
+        if not isinstance(c, Mapping) or c.get("author") != owner:
+            continue
+        rec = parse_comment_record(dict(c))
+        if not isinstance(rec, dict):
+            continue
+        kind = rec.get("kind")
+        if kind == "brief":
+            stage = str(rec.get("stage") or "")
+            if is_merge_unit(stage) or stage == "5":
+                return True
+        elif kind == "close" and rec.get("result") == "完成":
+            return True
+        elif kind == "confirm" and str(rec.get("ask") or "").startswith("ask:合并主分支:"):
+            return True
+    return False
+
+
+def _takeover_pending_reason(issue_ref: str) -> str:
+    return (
+        f"本机写入日志无该单非 takeover_void 记录（待接管），已跳过对账不符/失联判定与视图覆盖；"
+        f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {issue_ref}`"
+    )
 
 
 def _run_step2_record_finding(
@@ -336,6 +373,7 @@ def cmd_patrol(
     now_dt = datetime.now(timezone.utc)
 
     explicit_issue = bool(args.issue)
+    screened_by_ref: dict[str, dict[str, Any]] = {}
     if args.issue:
         iss = forge.get_issue(args.issue)
         target_refs = (
@@ -343,10 +381,14 @@ def cmd_patrol(
         )
         scope = "single_issue"
     else:
-        target_refs = [
-            str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
-            for iss in forge.list_loop_issues(config.get("repos", []), owner, include_ended=True)
-        ]
+        screened_list = forge.list_loop_issues(
+            config.get("repos", []), owner, include_ended=True, include_comments=False
+        )
+        target_refs = []
+        for iss in screened_list:
+            ref_str = str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
+            target_refs.append(ref_str)
+            screened_by_ref[ref_str] = iss
         repos_source = str(config.get("_repos_source") or ("explicit" if config.get("repos") else "empty"))
         scope = "global" if (repos_source == "explicit" and bool(config.get("repos"))) else "partial_repo_inferred"
 
@@ -366,7 +408,55 @@ def cmd_patrol(
     inflight_by_issue: dict[str, dict[str, Any]] = {}
     takeover_pending_issues: list[dict[str, Any]] = []
     rt_issue_updates: dict[str, dict[str, Any]] = {}
+    unverified_stale_reminders: list[dict[str, Any]] = []
+    new_unverified_stale_bells: dict[str, str] = {}
+    has_running_cached_session = False
     latest_host_sessions: dict[str, Any] | None = None
+
+    deep_scan_refs: list[str] = list(target_refs)
+    if not explicit_issue and target_refs:
+        initial_wl_entries = wl_store.load_all_entries()
+        initial_host_sessions = query_host_sessions_for_eval(hstore)
+        if initial_host_sessions is not None:
+            latest_host_sessions = initial_host_sessions
+        deep_scan_refs = []
+        for ref_str in target_refs:
+            meta = screened_by_ref.get(ref_str)
+            if not isinstance(meta, Mapping):
+                deep_scan_refs.append(ref_str)
+                continue
+            rt_issue = rt_all["issues"].get(canonicalize_issue_ref(ref_str)) or {}
+            fp = _build_issue_cache_fingerprint(meta, ref_str, initial_wl_entries, comments_loaded=False)
+            if _ended_anchor_matches(
+                rt_issue.get("ended_anchor"),
+                fp,
+                issue_ref=ref_str,
+                host_sessions=initial_host_sessions,
+                now_dt=now_dt,
+            ):
+                continue
+            tfp = rt_issue.get("takeover_fingerprint")
+            if _takeover_fingerprint_matches(
+                tfp,
+                fp,
+                issue_ref=ref_str,
+                wl_entries=initial_wl_entries,
+                now_dt=now_dt,
+            ):
+                takeover_item: dict[str, Any] = {
+                    "issue": ref_str,
+                    "reason": _takeover_pending_reason(ref_str),
+                }
+                cached_anomalies = tfp.get("anomalies") if isinstance(tfp, Mapping) else None
+                if isinstance(cached_anomalies, list) and cached_anomalies:
+                    takeover_item["anomalies"] = list(cached_anomalies)
+                takeover_pending_issues.append(takeover_item)
+                if _has_host_running_session_for_issue(ref_str, initial_host_sessions) or bool(
+                    isinstance(tfp, Mapping) and tfp.get("has_unstopped_briefs")
+                ):
+                    has_running_cached_session = True
+                continue
+            deep_scan_refs.append(ref_str)
 
     def _format_committed_summary() -> str:
         return "、".join(f"{e['issue']}#{e['comment_id']}({e['key']})" for e in committed_entries)
@@ -435,12 +525,76 @@ def cmd_patrol(
         wl_entries = wl_store.load_all_entries()
         dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
         untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
-        iss = hydrate_issue_prs(
-            forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
-        )
         host_sessions = query_host_sessions_for_eval(hstore)
         if host_sessions is not None:
             latest_host_sessions = host_sessions
+
+        rt_issue = rt_all["issues"].get(canonicalize_issue_ref(issue_ref)) or {}
+        if is_issue_takeover_pending(iss, owner, wl_entries):
+            # Takeover-pending: read comments once to confirm platform owner non-ledger records,
+            # fold corrupted records / check body & host anomalies, and skip PR hydration & baseline compare 404.
+            report, folded, exclude_cids = reconcile_issue_with_state(
+                iss,
+                owner,
+                write_log=wl_store,
+                forge=forge,
+                config=config,
+                host_sessions=host_sessions,
+                check_body=True,
+                check_host=True,
+                check_baseline=False,
+                write_log_entries=wl_entries,
+                verified_dup_cids=dup_cids,
+            )
+            takeover_anomalies = list(sanitize_local_paths_in_value(report.mismatches))
+            for bad in folded.corrupted:
+                takeover_anomalies.append(
+                    {
+                        "category": "corrupted_record",
+                        "comment_id": bad.comment_id,
+                        "reason": sanitize_local_machine_paths(str(bad.error)),
+                    }
+                )
+            takeover_item: dict[str, Any] = {
+                "issue": folded.ref,
+                "reason": _takeover_pending_reason(folded.ref),
+            }
+            if takeover_anomalies:
+                takeover_item["anomalies"] = takeover_anomalies
+            takeover_pending_issues.append(takeover_item)
+            if not dry_run:
+                has_host_anomaly = any(
+                    isinstance(m, Mapping) and m.get("category") == "host_contradiction"
+                    for m in report.mismatches
+                )
+                if has_host_anomaly:
+                    if rt_issue.get("takeover_fingerprint") is not None:
+                        rt_issue_updates.setdefault(folded.ref, {})["takeover_fingerprint"] = None
+                else:
+                    fp_full = _build_issue_cache_fingerprint(iss, folded.ref, wl_entries, comments_loaded=True)
+                    rt_issue_updates.setdefault(folded.ref, {})["takeover_fingerprint"] = {
+                        **fp_full,
+                        "verified_at": now_dt.isoformat(),
+                        "anomalies": takeover_anomalies,
+                        "has_unstopped_briefs": bool(all_unstopped_briefs(folded)),
+                    }
+            inflight_by_issue[folded.ref] = {
+                "exclude_cids": exclude_cids,
+                "inflight_briefs": set(),
+                "tampered_cids": set(),
+                "takeover_pending": True,
+            }
+            hydrated_issues.append(iss)
+            return
+
+        if not dry_run and rt_issue.get("takeover_fingerprint") is not None:
+            rt_issue_updates.setdefault(issue_ref, {})["takeover_fingerprint"] = None
+
+        needs_pr_or_baseline = _issue_needs_pr_or_baseline_probe(iss, owner)
+        if needs_pr_or_baseline:
+            iss = hydrate_issue_prs(
+                forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+            )
         report, folded, exclude_cids = reconcile_issue_with_state(
             iss,
             owner,
@@ -450,65 +604,113 @@ def cmd_patrol(
             host_sessions=host_sessions,
             check_body=True,
             check_host=True,
+            check_baseline=(None if needs_pr_or_baseline else False),
             write_log_entries=wl_entries,
             verified_dup_cids=dup_cids,
         )
-        if _is_genuinely_ended_issue(iss, folded, host_sessions) and (
-            not explicit_issue or not has_non_takeover_void_issue_log(issue_ref, wl_entries)
-        ):
-            return
-        if report.takeover_pending:
-            takeover_item: dict[str, Any] = {
-                "issue": folded.ref,
-                "reason": (
-                    f"本机写入日志无该单非 takeover_void 记录（待接管），已跳过对账不符/失联判定与视图覆盖；"
-                    f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {folded.ref}`"
-                ),
-            }
-            if report.mismatches:
-                takeover_item["anomalies"] = list(report.mismatches)
-            takeover_pending_issues.append(takeover_item)
+        rt_issue = rt_all["issues"].get(canonicalize_issue_ref(folded.ref)) or {}
+        if _is_genuinely_ended_issue(iss, folded, host_sessions):
+            if not has_non_takeover_void_issue_log(issue_ref, wl_entries):
+                return
+            if report.ok:
+                if not dry_run and report.pending_duplicates:
+                    commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+                has_existing_anomaly = issue_anomaly_view_freeze_reason(folded) is not None
+                vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
+                    forge=forge,
+                    owner=owner,
+                    wl_store=wl_store,
+                    iss=iss,
+                    folded=folded,
+                    exclude_cids=exclude_cids,
+                    dup_cids=dup_cids,
+                    has_existing_anomaly=has_existing_anomaly,
+                    rt_issue=rt_issue,
+                    dry_run=dry_run,
+                    fallback_dir=fb_dir,
+                    host_sessions=host_sessions,
+                )
+                view_sync_results.append(vs_entry)
+                if rt_patch:
+                    rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
+                if not vs_mismatches:
+                    if not dry_run and vs_entry.get("status") in {"in_sync", "refreshed_round1"}:
+                        fp_full = _build_issue_cache_fingerprint(iss, folded.ref, wl_entries, comments_loaded=True)
+                        rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = {
+                            **fp_full,
+                            "verified_at": now_dt.isoformat(),
+                        }
+                    return
+                if not dry_run and rt_issue.get("ended_anchor") is not None:
+                    rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = None
+                reconcile_issues = list(vs_mismatches)
+            else:
+                if not dry_run and rt_issue.get("ended_anchor") is not None:
+                    rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = None
+                if not explicit_issue:
+                    return
+                reconcile_issues = list(report.mismatches)
+                has_existing_anomaly = True
+                vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
+                    forge=forge,
+                    owner=owner,
+                    wl_store=wl_store,
+                    iss=iss,
+                    folded=folded,
+                    exclude_cids=exclude_cids,
+                    dup_cids=dup_cids,
+                    has_existing_anomaly=has_existing_anomaly,
+                    rt_issue=rt_issue,
+                    dry_run=dry_run,
+                    fallback_dir=fb_dir,
+                    host_sessions=host_sessions,
+                )
+                view_sync_results.append(vs_entry)
+                if rt_patch:
+                    rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
+                reconcile_issues.extend(vs_mismatches)
             inflight_by_issue[folded.ref] = {
                 "exclude_cids": exclude_cids,
                 "inflight_briefs": set(),
                 "tampered_cids": set(),
-                "takeover_pending": True,
+                "takeover_pending": False,
             }
-            hydrated_issues.append(iss)
-            return
-        if folded.intake is None:
-            return
-        inflight_by_issue[folded.ref] = {
-            "exclude_cids": exclude_cids,
-            "inflight_briefs": set(),
-            "tampered_cids": set(),
-            "takeover_pending": False,
-        }
-        if not dry_run and report.ok and report.pending_duplicates:
-            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+            folded_before_patrol_write = folded
+        else:
+            if not dry_run and rt_issue.get("ended_anchor") is not None:
+                rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = None
+            if folded.intake is None:
+                return
+            inflight_by_issue[folded.ref] = {
+                "exclude_cids": exclude_cids,
+                "inflight_briefs": set(),
+                "tampered_cids": set(),
+                "takeover_pending": False,
+            }
+            if not dry_run and report.ok and report.pending_duplicates:
+                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
-        reconcile_issues = list(report.mismatches)
-        rt_issue = rt_all["issues"].get(canonicalize_issue_ref(folded.ref)) or {}
-        has_existing_anomaly = bool(reconcile_issues) or issue_anomaly_view_freeze_reason(folded) is not None
-        folded_before_patrol_write = folded
-        vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
-            forge=forge,
-            owner=owner,
-            wl_store=wl_store,
-            iss=iss,
-            folded=folded,
-            exclude_cids=exclude_cids,
-            dup_cids=dup_cids,
-            has_existing_anomaly=has_existing_anomaly,
-            rt_issue=rt_issue,
-            dry_run=dry_run,
-            fallback_dir=fb_dir,
-            host_sessions=host_sessions,
-        )
-        view_sync_results.append(vs_entry)
-        if rt_patch:
-            rt_issue_updates[folded.ref] = rt_patch
-        reconcile_issues.extend(vs_mismatches)
+            reconcile_issues = list(report.mismatches)
+            has_existing_anomaly = bool(reconcile_issues) or issue_anomaly_view_freeze_reason(folded) is not None
+            folded_before_patrol_write = folded
+            vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
+                forge=forge,
+                owner=owner,
+                wl_store=wl_store,
+                iss=iss,
+                folded=folded,
+                exclude_cids=exclude_cids,
+                dup_cids=dup_cids,
+                has_existing_anomaly=has_existing_anomaly,
+                rt_issue=rt_issue,
+                dry_run=dry_run,
+                fallback_dir=fb_dir,
+                host_sessions=host_sessions,
+            )
+            view_sync_results.append(vs_entry)
+            if rt_patch:
+                rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
+            reconcile_issues.extend(vs_mismatches)
 
         if reconcile_issues:
             sanitized_reconcile_issues = sanitize_local_paths_in_value(reconcile_issues)
@@ -575,112 +777,122 @@ def cmd_patrol(
                 {"issue": folded.ref, "unit": unit_id, "attempt": attempt, "finding": finding_kind, "target": target_bkey, "key": res["key"], "url": res["url"]}
             )
 
-        for unit_id, att in all_running_briefs(folded):
-            assert att.brief is not None
-            pre_att = (folded_before_patrol_write.unit_attempts.get(unit_id) or {}).get(att.attempt)
-            if pre_att is not None and _session_already_pending_stop(folded_before_patrol_write, unit_id, pre_att):
-                continue
-            bkey = att.brief["key"]
-            fq_brief = f"{folded.ref}:{bkey}"
-            sess = hstore.get_session(fq_brief) if hasattr(hstore, "get_session") else None
-            existing_findings = {p.get("finding") for p in att.patrols if p.get("target") == bkey}
-
-            if sess is None:
-                if host_sessions is None:
+        if host_sessions is None:
+            stale_rems, stale_bells = _collect_unverified_session_stale_reminders(
+                folded,
+                folded_before_patrol_write=folded_before_patrol_write,
+                pending_stop_fn=_session_already_pending_stop,
+                thresholds=thresholds,
+                rt_all=rt_all,
+                now_dt=now_dt,
+            )
+            unverified_stale_reminders.extend(stale_rems)
+            new_unverified_stale_bells.update(stale_bells)
+        else:
+            for unit_id, att in all_running_briefs(folded):
+                assert att.brief is not None
+                pre_att = (folded_before_patrol_write.unit_attempts.get(unit_id) or {}).get(att.attempt)
+                if pre_att is not None and _session_already_pending_stop(folded_before_patrol_write, unit_id, pre_att):
                     continue
-                elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
-                if elapsed >= grace_sec and "失联" not in existing_findings:
-                    _emit_session_finding(
-                        unit_id, att.attempt, "失联", bkey,
-                        {"host_state": "missing", "exit_reason": "not_registered_on_host"},
-                        f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（已超宽限期 {grace_sec}s），判定失联",
-                    )
-            elif sess.get("state") != "running":
-                # D1=A: Exited/stopped/crashed sessions report 失联 IMMEDIATELY (grace applies ONLY to `missing`).
-                if "失联" not in existing_findings:
-                    exit_reason = sess.get("exit_reason") or "exited"
-                    _emit_session_finding(
-                        unit_id, att.attempt, "失联", bkey,
-                        {"host_state": sess.get("state"), "exit_reason": exit_reason},
-                        f"查宿主状态发现会话 {fq_brief} 已不在运行（state={sess.get('state')}, exit_reason={exit_reason}）",
-                    )
-            else:
-                ctx_pct = int(sess.get("context_pct") or 0)
-                turns = int(sess.get("turns") or 0)
-                if ctx_pct >= ctx_threshold and "上下文过长" not in existing_findings:
-                    _emit_session_finding(
-                        unit_id, att.attempt, "上下文过长", bkey,
-                        {"context_pct": ctx_pct, "turns": turns},
-                        f"查宿主状态发现会话 {fq_brief} 上下文占用 {ctx_pct}%（阈值 {ctx_threshold}%），已跑 {turns} 轮",
-                    )
+                bkey = att.brief["key"]
+                fq_brief = f"{folded.ref}:{bkey}"
+                sess = hstore.get_session(fq_brief) if hasattr(hstore, "get_session") else None
+                existing_findings = {p.get("finding") for p in att.patrols if p.get("target") == bkey}
 
-                # Step 1B: Zero-LLM suspects for patrol subagent verification
-                obs_at = str(sess.get("last_activity_at") or now_dt.isoformat())
-                if turns > max_turns:
-                    suspects.append(
-                        {
-                            "kind": "excessive_turns",
-                            "suggested_finding": "轮数过多",
-                            "issue": folded.ref,
-                            "unit": unit_id,
-                            "attempt": att.attempt,
-                            "target": bkey,
-                            "turns": turns,
-                            "threshold": max_turns,
-                            "obs_id": f"turns:{bkey}:{turns}",
-                            "observed_at": obs_at,
-                            "subagent_check_mode": "git_and_pr",
-                        }
-                    )
-                last_act = sess.get("last_activity_at")
-                if isinstance(last_act, str) and last_act.strip():
-                    silent_elapsed = _elapsed_seconds_since(last_act, now_dt=now_dt)
-                    if silent_elapsed >= stale_sec:
-                        suspects.append(
-                            {
-                                "kind": "silent_too_long",
-                                "suggested_finding": "失联",
-                                "issue": folded.ref,
-                                "unit": unit_id,
-                                "attempt": att.attempt,
-                                "target": bkey,
-                                "last_activity_at": last_act,
-                                "silent_minutes": round(silent_elapsed / 60.0, 1),
-                                "threshold_minutes": thresholds["stale_minutes"],
-                                "obs_id": f"silent:{bkey}:{last_act}",
-                                "observed_at": now_dt.isoformat(),
-                                "subagent_check_mode": "git_and_pr",
-                            }
+                if sess is None:
+                    elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
+                    if elapsed >= grace_sec and "失联" not in existing_findings:
+                        _emit_session_finding(
+                            unit_id, att.attempt, "失联", bkey,
+                            {"host_state": "missing", "exit_reason": "not_registered_on_host"},
+                            f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（已超宽限期 {grace_sec}s），判定失联",
                         )
-                elif turns == 0:
-                    silent_elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
-                    if silent_elapsed >= stale_sec:
-                        suspects.append(
-                            {
-                                "kind": "silent_too_long",
-                                "suggested_finding": "失联",
-                                "issue": folded.ref,
-                                "unit": unit_id,
-                                "attempt": att.attempt,
-                                "target": bkey,
-                                "last_activity_at": att.brief.get("at"),
-                                "silent_minutes": round(silent_elapsed / 60.0, 1),
-                                "threshold_minutes": thresholds["stale_minutes"],
-                                "obs_id": f"silent:{bkey}:{att.brief.get('at')}",
-                                "observed_at": now_dt.isoformat(),
-                                "subagent_check_mode": "git_and_pr",
-                            }
+                elif sess.get("state") != "running":
+                    # D1=A: Exited/stopped/crashed sessions report 失联 IMMEDIATELY (grace applies ONLY to `missing`).
+                    if "失联" not in existing_findings:
+                        exit_reason = sess.get("exit_reason") or "exited"
+                        _emit_session_finding(
+                            unit_id, att.attempt, "失联", bkey,
+                            {"host_state": sess.get("state"), "exit_reason": exit_reason},
+                            f"查宿主状态发现会话 {fq_brief} 已不在运行（state={sess.get('state')}, exit_reason={exit_reason}）",
                         )
                 else:
-                    session_diagnostics.append(
-                        {
-                            "issue": folded.ref,
-                            "target": bkey,
-                            "activity_unavailable": True,
-                            "turns": turns,
-                            "reason": "宿主会话快照缺少 last_activity_at 且 turns>0，跳过静默超时判定以避免误报",
-                        }
-                    )
+                    ctx_pct = int(sess.get("context_pct") or 0)
+                    turns = int(sess.get("turns") or 0)
+                    if ctx_pct >= ctx_threshold and "上下文过长" not in existing_findings:
+                        _emit_session_finding(
+                            unit_id, att.attempt, "上下文过长", bkey,
+                            {"context_pct": ctx_pct, "turns": turns},
+                            f"查宿主状态发现会话 {fq_brief} 上下文占用 {ctx_pct}%（阈值 {ctx_threshold}%），已跑 {turns} 轮",
+                        )
+
+                    # Step 1B: Zero-LLM suspects for patrol subagent verification
+                    obs_at = str(sess.get("last_activity_at") or now_dt.isoformat())
+                    if turns > max_turns:
+                        suspects.append(
+                            {
+                                "kind": "excessive_turns",
+                                "suggested_finding": "轮数过多",
+                                "issue": folded.ref,
+                                "unit": unit_id,
+                                "attempt": att.attempt,
+                                "target": bkey,
+                                "turns": turns,
+                                "threshold": max_turns,
+                                "obs_id": f"turns:{bkey}:{turns}",
+                                "observed_at": obs_at,
+                                "subagent_check_mode": "git_and_pr",
+                            }
+                        )
+                    last_act = sess.get("last_activity_at")
+                    if isinstance(last_act, str) and last_act.strip():
+                        silent_elapsed = _elapsed_seconds_since(last_act, now_dt=now_dt)
+                        if silent_elapsed >= stale_sec:
+                            suspects.append(
+                                {
+                                    "kind": "silent_too_long",
+                                    "suggested_finding": "失联",
+                                    "issue": folded.ref,
+                                    "unit": unit_id,
+                                    "attempt": att.attempt,
+                                    "target": bkey,
+                                    "last_activity_at": last_act,
+                                    "silent_minutes": round(silent_elapsed / 60.0, 1),
+                                    "threshold_minutes": thresholds["stale_minutes"],
+                                    "obs_id": f"silent:{bkey}:{last_act}",
+                                    "observed_at": now_dt.isoformat(),
+                                    "subagent_check_mode": "git_and_pr",
+                                }
+                            )
+                    elif turns == 0:
+                        silent_elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
+                        if silent_elapsed >= stale_sec:
+                            suspects.append(
+                                {
+                                    "kind": "silent_too_long",
+                                    "suggested_finding": "失联",
+                                    "issue": folded.ref,
+                                    "unit": unit_id,
+                                    "attempt": att.attempt,
+                                    "target": bkey,
+                                    "last_activity_at": att.brief.get("at"),
+                                    "silent_minutes": round(silent_elapsed / 60.0, 1),
+                                    "threshold_minutes": thresholds["stale_minutes"],
+                                    "obs_id": f"silent:{bkey}:{att.brief.get('at')}",
+                                    "observed_at": now_dt.isoformat(),
+                                    "subagent_check_mode": "git_and_pr",
+                                }
+                            )
+                    else:
+                        session_diagnostics.append(
+                            {
+                                "issue": folded.ref,
+                                "target": bkey,
+                                "activity_unavailable": True,
+                                "turns": turns,
+                                "reason": "宿主会话快照缺少 last_activity_at 且 turns>0，跳过静默超时判定以避免误报",
+                            }
+                        )
 
         hydrated_issues.append(iss)
         folded_by_ref[folded.ref] = folded
@@ -688,10 +900,10 @@ def cmd_patrol(
     if dry_run:
         if latest_host_sessions is None:
             latest_host_sessions = query_host_sessions_for_eval(hstore)
-        for issue_ref in target_refs:
+        for issue_ref in deep_scan_refs:
             _scan_single_issue(issue_ref)
     else:
-        for issue_ref in target_refs:
+        for issue_ref in deep_scan_refs:
             try:
                 lock_cm = _issue_lock_for(issue_ref, write_log=wl_store, forge=forge)
                 lock_cm.__enter__()
@@ -724,14 +936,10 @@ def cmd_patrol(
         now_dt=now_dt,
         cooldown_seconds=int(thresholds["bell_reminder_minutes"]) * 60,
     )
-    has_running_patrolled_session = False
-    if isinstance(latest_host_sessions, Mapping):
+    has_running_patrolled_session = has_running_cached_session
+    if not has_running_patrolled_session and isinstance(latest_host_sessions, Mapping):
         for iref in folded_by_ref:
-            prefix = f"{iref}:"
-            if any(
-                isinstance(k, str) and k.startswith(prefix) and isinstance(v, Mapping) and v.get("state") == "running"
-                for k, v in latest_host_sessions.items()
-            ):
+            if _has_host_running_session_for_issue(iref, latest_host_sessions):
                 has_running_patrolled_session = True
                 break
     has_spoofed_ended = any(
@@ -754,8 +962,9 @@ def cmd_patrol(
             inflight_by_issue=inflight_by_issue,
         )
     )
+    reminders.extend(unverified_stale_reminders)
     reminders.extend(time_reminders)
-    all_new_bells = {**new_mgmt_bells, **new_bells}
+    all_new_bells = {**new_mgmt_bells, **new_unverified_stale_bells, **new_bells}
 
     if not dry_run and (rt_issue_updates or all_new_bells or new_waits):
         runtime_store.update(
@@ -767,6 +976,7 @@ def cmd_patrol(
     out_patrol: dict[str, Any] = {
         "dry_run": dry_run,
         "scope": scope,
+        "interval_minutes": thresholds["interval_minutes"],
         "findings": findings,
         "suspects": suspects,
         "reminders": reminders,

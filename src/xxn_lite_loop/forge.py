@@ -364,9 +364,18 @@ class Forge(Protocol):
         ...
 
     def list_loop_issues(
-        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+        self,
+        repos: Sequence[str],
+        owner: str,
+        *,
+        include_ended: bool = False,
+        include_comments: bool = True,
     ) -> list[dict[str, Any]]:
-        """Scan open and closed issues across repos with assignee=owner and label 'loop' (excluding 'loop:已结束' unless `include_ended=True`)."""
+        """Scan open and closed issues across repos with assignee=owner and label 'loop' (excluding 'loop:已结束' unless `include_ended=True`).
+
+        When `include_comments=False`, adapters may return issue metadata only (`comments=[]` with `comments_count` / `updated_at` when available)
+        without fetching per-issue comment lists.
+        """
         ...
 
     def add_comment(

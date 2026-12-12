@@ -276,12 +276,14 @@ class FakeForge:
         repo_obj = self._ensure_repo(repo)
         num = repo_obj["next_issue_number"]
         repo_obj["next_issue_number"] = num + 1
+        now_ts = now_iso()
         issue = {
             "repo": repo, "number": num, "ref": format_issue_ref(repo, num),
             "title": title, "body": body, "assignee": assignee,
             "assignees": [assignee] if assignee else [],
             "labels": sorted(set(labels or [])),
-            "state": "open", "closed_at": None, "merged_prs": {}, "prs": {}, "comments": [],
+            "state": "open", "closed_at": None, "updated_at": now_ts,
+            "merged_prs": {}, "prs": {}, "comments": [],
         }
         repo_obj["issues"][str(num)] = issue
         self.save()
@@ -312,12 +314,28 @@ class FakeForge:
         return self._sanitize_issue_snapshot(self._get_issue_raw(issue_ref))
 
     def list_loop_issues(
-        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+        self,
+        repos: Sequence[str],
+        owner: str,
+        *,
+        include_ended: bool = False,
+        include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         self._raise_if_fault("list_loop_issues", target=",".join(repos))
         if include_ended:
-            return [iss for iss in self.list_all_issues(repos) if owner in issue_assignees(iss) and "loop" in set(iss.get("labels", []))]
-        return [iss for iss in self.list_all_issues(repos) if issue_visible_to_owner(iss, owner)]
+            matched = [iss for iss in self.list_all_issues(repos) if owner in issue_assignees(iss) and "loop" in set(iss.get("labels", []))]
+        else:
+            matched = [iss for iss in self.list_all_issues(repos) if issue_visible_to_owner(iss, owner)]
+        if include_comments:
+            return matched
+        out: list[dict[str, Any]] = []
+        for iss in matched:
+            comments = iss.get("comments") if isinstance(iss.get("comments"), list) else []
+            meta = dict(iss)
+            meta["comments"] = []
+            meta["comments_count"] = len(comments)
+            out.append(meta)
+        return out
 
     def list_all_issues(self, repos: Sequence[str]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
@@ -365,6 +383,7 @@ class FakeForge:
             "url": comment_url(issue["repo"], issue["number"], cid),
         }
         issue["comments"].append(comment)
+        issue["updated_at"] = comment["created_at"]
         self.save()
         if fault and fault.get("persist_before_raise"):
             raise _build_fault_error(fault, landed_comment_id=cid)
@@ -379,6 +398,7 @@ class FakeForge:
             if comment["id"] == comment_id:
                 comment["body"] = body
                 comment["updated_at"] = now_iso()
+                issue["updated_at"] = comment["updated_at"]
                 self.save()
                 if fault and fault.get("persist_before_raise"):
                     raise _build_fault_error(fault)
@@ -420,6 +440,7 @@ class FakeForge:
         if assignees is not None:
             issue["assignees"] = list(assignees)
             issue["assignee"] = assignees[0] if assignees else ""
+        issue["updated_at"] = now_iso()
         self.save()
         if fault and fault.get("persist_before_raise"):
             raise _build_fault_error(fault)

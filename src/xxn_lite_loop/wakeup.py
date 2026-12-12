@@ -158,6 +158,19 @@ def resolve_wakeup_run_dir(
     return raw_cwd
 
 
+def _resolve_patrol_interval_minutes(config: Mapping[str, Any] | None) -> int:
+    if isinstance(config, Mapping):
+        for candidate in (
+            config.get("patrol"),
+            (config.get("preferences") or {}).get("patrol") if isinstance(config.get("preferences"), Mapping) else None,
+        ):
+            if isinstance(candidate, Mapping):
+                raw = candidate.get("interval_minutes")
+                if isinstance(raw, int) and not isinstance(raw, bool) and 5 <= raw <= 120:
+                    return raw
+    return 15
+
+
 def _build_role_signal(
     role: str,
     *,
@@ -168,6 +181,7 @@ def _build_role_signal(
     cwd: str | Path | None,
     repo_dir: str | Path | None,
     issue_ref: str | None,
+    record_key: str | None = None,
 ) -> dict[str, Any]:
     if not needed:
         return {
@@ -180,19 +194,24 @@ def _build_role_signal(
         }
     clean_reason = reason.strip() or ("需要推进需求状态机" if role == "scheduler" else "需要执行全局巡检")
     run_dir = resolve_wakeup_run_dir(role, config=config, cwd=cwd, repo_dir=repo_dir)
-    focus = f"（刚更新 {issue_ref}）" if issue_ref else ""
+    clean_rkey = record_key.strip() if isinstance(record_key, str) and record_key.strip() else None
+    event_anchor = f"{issue_ref}:{clean_rkey}" if (issue_ref and clean_rkey) else (issue_ref or "")
+    focus = f"（事件锚点：{event_anchor}）" if event_anchor else ""
     if role == "scheduler":
         title = f"【Loop 调度】推进 {issue_ref}" if issue_ref else "【Loop 调度】全局推进"
         first_message = (
-            f"你是 Loop 调度会话{focus}。请先运行 `loop next --json` 推进全部待执行动作；"
-            "需要开新单元会话时按动作中的标题、仓库与简报开顶层会话；"
-            "仅当全仓 `loop next --json` 返回 `idle=true` 且复查一次仍无待办与在途会话时，将等待项移交搭档并自行退场。"
+            f"你是 Loop 调度会话{focus}。请遵循 `methods/scheduler.md`，先运行全仓 `loop next --json` 排干全部即时可做动作；"
+            "开新单元会话时按动作中的标题、仓库与简报开顶层会话，启动后休眠等待异步完成回调与门铃事件，禁止短超时循环死等；"
+            "仅当全仓 `loop next --json` 返回 `idle=true` 且复查一次仍无待办与在途会话时，向搭档发送单次结构化业务汇总并自行退场。"
         )
     else:
+        interval_minutes = _resolve_patrol_interval_minutes(config)
         title = f"【Loop 巡检】巡检 {issue_ref}" if issue_ref else "【Loop 巡检】全局巡检"
         first_message = (
-            f"你是 Loop 巡检会话{focus}。请按周期运行 `loop patrol` 对全部已登记仓库做只读筛查与异常复核；"
-            "仅当全仓扫描返回 `patrol_should_stop=true` 且复查一次仍无活跃会话与待办时，移交剩余提醒并自行退场。"
+            f"你是 Loop 巡检会话{focus}。请遵循 `methods/patrol.md`，按每 {interval_minutes} 分钟周期"
+            f"（patrol.interval_minutes={interval_minutes}）对全部已登记仓库做分层只读筛查与异常复核"
+            "（优先 0-token 预筛，有脚本跑脚本、有数据源读数据源、有会话读会话生成标准快照，无数据源则直接跑 `loop patrol` 兜底）；"
+            "仅当全仓扫描返回 `patrol_should_stop=true` 且复查一次仍无活跃会话与待办时，移交剩余等待项并自行退场。"
         )
     return {
         "needed": True,
@@ -215,6 +234,7 @@ def build_wakeup_signals(
     patrol_needed: bool | None = None,
     patrol_reason: str | None = None,
     issue_ref: str | None = None,
+    record_key: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build exact 6-field `wakeup.scheduler` and `wakeup.patrol` signals (zero model fallback)."""
     eff_patrol_needed = scheduler_needed if patrol_needed is None else patrol_needed
@@ -229,6 +249,7 @@ def build_wakeup_signals(
             cwd=cwd,
             repo_dir=repo_dir,
             issue_ref=issue_ref,
+            record_key=record_key,
         ),
         "patrol": _build_role_signal(
             "patrol",
@@ -239,5 +260,6 @@ def build_wakeup_signals(
             cwd=cwd,
             repo_dir=repo_dir,
             issue_ref=issue_ref,
+            record_key=record_key,
         ),
     }

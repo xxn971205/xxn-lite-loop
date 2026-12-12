@@ -156,12 +156,21 @@ def _normalize_gitlab_issue(
         assignees = [single] if single else []
     state = "closed" if str(raw_issue.get("state") or "").strip().lower() == "closed" else "open"
     raw_closed_at, raw_desc = raw_issue.get("closed_at"), raw_issue.get("description")
+    raw_cc = raw_issue.get("user_notes_count")
+    if isinstance(raw_cc, int) and not isinstance(raw_cc, bool):
+        comments_count: int | None = raw_cc
+    elif comments is not None:
+        comments_count = len(comments)
+    else:
+        comments_count = None
+    updated_at = str(raw_issue.get("updated_at") or "") or None
     return {
         "repo": repo, "number": iid_int, "ref": format_issue_ref(repo, iid_int),
         "title": str(raw_issue.get("title") or ""), "body": "" if raw_desc is None else str(raw_desc),
         "assignee": assignees[0] if assignees else "", "assignees": assignees,
         "labels": _extract_labels(raw_issue.get("labels")), "state": state,
         "closed_at": str(raw_closed_at) if (state == "closed" and raw_closed_at) else None,
+        "updated_at": updated_at, "comments_count": comments_count,
         "merged_prs": {}, "prs": {}, "comments": list(comments) if comments is not None else [],
     }
 
@@ -476,7 +485,12 @@ class GitLabForge:
         return _normalize_gitlab_issue(repo, raw, comments=comments)
 
     def list_loop_issues(
-        self, repos: Sequence[str], owner: str, *, include_ended: bool = False
+        self,
+        repos: Sequence[str],
+        owner: str,
+        *,
+        include_ended: bool = False,
+        include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         enc_owner = quote(owner, safe="")
         results: list[dict[str, Any]] = []
@@ -484,9 +498,13 @@ class GitLabForge:
             endpoint = f"projects/{_encode_project(repo)}/issues?state=all&labels=loop&assignee_username={enc_owner}&per_page=100"
             for item in self._client.paginate_list(endpoint, max_pages=self._max_pages):
                 raw = _require_mapping(item, f"list_loop_issues({repo})")
-                norm = _normalize_gitlab_issue(repo, raw, comments=[])
+                norm = _normalize_gitlab_issue(repo, raw, comments=None)
                 if is_owned_loop_issue(norm, owner) if include_ended else issue_visible_to_owner(norm, owner):
-                    norm["comments"] = self._fetch_notes(repo, norm["number"], issue_web_url=str(raw.get("web_url") or ""))
+                    if include_comments:
+                        fetched = self._fetch_notes(repo, norm["number"], issue_web_url=str(raw.get("web_url") or ""))
+                        norm["comments"] = fetched
+                        if norm["comments_count"] is None:
+                            norm["comments_count"] = len(fetched)
                     results.append(norm)
         return results
 

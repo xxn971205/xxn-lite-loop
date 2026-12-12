@@ -85,8 +85,11 @@ class TestCliScaffold(unittest.TestCase):
     def test_doctor_zero_personal_config_and_packaged_methods(self) -> None:
         loop_exe = _resolve_loop_exe()
         md_files = sorted(p.name for p in METHODS_REPO_DIR.glob("*.md"))
-        self.assertEqual(len(md_files), 10)
+        self.assertEqual(len(md_files), 13)
         self.assertIn("common.md", md_files)
+        self.assertIn("partner.md", md_files)
+        self.assertIn("scheduler.md", md_files)
+        self.assertIn("patrol.md", md_files)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

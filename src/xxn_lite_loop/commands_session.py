@@ -782,6 +782,7 @@ def cmd_close(
                 scheduler_needed=True,
                 scheduler_reason=f"需求已记收尾（{result_val}，{res['status']}），需调度执行关单与收尾步骤",
                 issue_ref=issue_ref,
+                record_key=str(res.get("key") or "") or None,
             )
         if report.warnings:
             out_close["worktree_warnings"] = report.warnings

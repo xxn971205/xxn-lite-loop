@@ -60,8 +60,15 @@ class _ExternalForgeProxy:
         stripped["merged_prs"] = {}
         return stripped
 
-    def list_loop_issues(self, repos: Any, owner: str, *, include_ended: bool = False) -> list[dict[str, Any]]:
-        return [self.get_issue(i["ref"]) for i in self._inner.list_loop_issues(repos, owner, include_ended=include_ended)]
+    def list_loop_issues(
+        self, repos: Any, owner: str, *, include_ended: bool = False, include_comments: bool = True
+    ) -> list[dict[str, Any]]:
+        listed = self._inner.list_loop_issues(
+            repos, owner, include_ended=include_ended, include_comments=include_comments
+        )
+        if not include_comments:
+            return listed
+        return [self.get_issue(i["ref"]) for i in listed]
 
     def find_prs(self, repo: str, *, head_branch: str | None = None, base_branch: str | None = None, pr_id: str | None = None, state: str = "all") -> list[dict[str, Any]]:
         if head_branch and head_branch in self._extra_find_prs:
