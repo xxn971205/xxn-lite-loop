@@ -273,6 +273,7 @@ def evaluate_github_ci(
     required_checks: Sequence[RequiredCheckSpec] = (),
     allow_no_ci: bool = False,
     head_sha: str | None = None,
+    require_non_skipped: bool = False,
 ) -> tuple[bool, str | None, str]:
     """Evaluate GitHub PR CI with strict source (check_run vs commit_status) & App ID isolation (B4 + D1=A)."""
     target_sha = head_sha.strip() if isinstance(head_sha, str) and head_sha.strip() else ""
@@ -316,21 +317,24 @@ def evaluate_github_ci(
         failed: list[str] = []
         pending: list[str] = []
         missing: list[str] = []
+        non_skipped_req_passes = 0
         for spec in dedup_specs:
             same_cs = latest_cs.get(spec.context)
             if spec.app_id is None:
-                signals = [(f"check_run({spec.context}, app_id={aid})", st) for (n, aid), (_, st, _) in latest_cr.items() if n == spec.context]
+                signals = [(f"check_run({spec.context}, app_id={aid})", st, sk) for (n, aid), (_, st, sk) in latest_cr.items() if n == spec.context]
                 if same_cs is not None:
-                    signals.append((f"commit_status({spec.context})", same_cs[1]))
+                    signals.append((f"commit_status({spec.context})", same_cs[1], False))
                 if not signals:
                     missing.append(f"{spec.context}=missing")
-                for lbl, st in signals:
+                for lbl, st, sk in signals:
                     if st == "fail":
                         failed.append(f"{lbl}={st}")
                     elif st == "pending":
                         pending.append(f"{lbl}={st}")
                     elif st != "pass":
                         missing.append(f"{lbl}={st}")
+                    elif not sk:
+                        non_skipped_req_passes += 1
             else:
                 if same_cs is not None:
                     if same_cs[1] == "fail":
@@ -347,6 +351,8 @@ def evaluate_github_ci(
                     pending.append(f"check_run({spec.context}, app_id={spec.app_id})=pending")
                 elif matched_cr[1] != "pass":
                     missing.append(f"check_run({spec.context}, app_id={spec.app_id})={matched_cr[1]}")
+                elif not matched_cr[2]:
+                    non_skipped_req_passes += 1
         if failed:
             return False, "CI 不过", f"{pr_id} 必需 CI 未通过：{failed}"
         if pending:
@@ -355,6 +361,8 @@ def evaluate_github_ci(
             return False, CI_PENDING_REASON, f"{pr_id} 必需 CI 尚未上报（{missing}），当前提交仍有检查运行中：{all_pending}"
         if missing:
             return False, "缺必需的 CI 结果", f"{pr_id} 缺少必需的 CI 结果：{missing}"
+        if require_non_skipped and non_skipped_req_passes < 1:
+            return False, "缺必需的 CI 结果", f"{pr_id} 所有必需 CI 检查均为 skipped，主干合并需要至少一项有效非 skipped 通过检查"
         return True, None, ""
 
     all_signals = [(f"check_run({n}, app_id={aid})", st, sk) for (n, aid), (_, st, sk) in latest_cr.items()]
@@ -982,6 +990,7 @@ class GitHubForge:
         return evaluate_github_ci(
             resolved_pr_id, check_runs, commit_statuses,
             required_checks=required_specs, allow_no_ci=effective_allow_no_ci, head_sha=head_sha,
+            require_non_skipped=(allow_no_ci is False),
         )
 
     def create_mainline_pr(

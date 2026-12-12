@@ -609,13 +609,62 @@ def cmd_merge_mainline(
                 {"pr_title": pr_title, "pr_body": pr_body},
                 context=f"创建主干 PR {target_repo} ({issue_ref})",
             )
-            created_pr = forge.create_mainline_pr(
-                target_repo,
-                head_branch=baseline_branch,
-                base_branch=target_base,
-                title=pr_title,
-                body=pr_body,
-            )
+            base_rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {target_repo}"
+            try:
+                created_pr = forge.create_mainline_pr(
+                    target_repo,
+                    head_branch=baseline_branch,
+                    base_branch=target_base,
+                    title=pr_title,
+                    body=pr_body,
+                )
+            except (ForgeNetworkError, ForgeRateLimitError) as exc:
+                if getattr(exc, "sent", None) is False:
+                    _emit(
+                        {
+                            "status": "待重试",
+                            "merged": False,
+                            "retryable": True,
+                            "repo": target_repo,
+                            "head": target_head,
+                            "completed_steps": [],
+                            "recovery_cmd": base_rec_cmd,
+                            "detail": f"连接阶段失败（未创建主干 PR）：{exc}",
+                        }
+                    )
+                    return 3
+                # Response timeout after request may have landed: deduplicate in the SAME call!
+                recovered_pr: dict[str, Any] | None = None
+                try:
+                    dedup_cands = [
+                        p
+                        for p in forge.find_prs(
+                            target_repo, head_branch=baseline_branch, base_branch=target_base, state="open"
+                        )
+                        if isinstance(p, dict)
+                        and p.get("same_repo") is not False
+                        and p.get("is_fork") is not True
+                        and str(p.get("head") or "") == target_head
+                    ]
+                    if len(dedup_cands) == 1:
+                        recovered_pr = dedup_cands[0]
+                except ForgeError:
+                    recovered_pr = None
+                if recovered_pr is None:
+                    _emit(
+                        {
+                            "status": "待重试",
+                            "merged": False,
+                            "retryable": True,
+                            "repo": target_repo,
+                            "head": target_head,
+                            "completed_steps": [],
+                            "recovery_cmd": base_rec_cmd,
+                            "detail": f"创建主干 PR 响应超时，同次查重未定位到唯一开放 PR：{exc}",
+                        }
+                    )
+                    return 3
+                created_pr = recovered_pr
             completed_steps.append("create_mainline_pr")
             target_pr = created_pr
             target_pr_id = str(created_pr["pr"])
@@ -855,19 +904,36 @@ def cmd_merge_mainline(
             )
 
         completed_steps.append("merge_mainline_pr")
-        pending_store.save_mainline(
-            issue_ref,
-            repo=target_repo,
-            pr_id=target_pr_id,
-            expected_head=target_head,
-            expected_base_branch=target_base,
-            phase="executed_verified",
-            confirm_key=str(confirm_rec["key"]),
-            confirm_cid=confirm_cid,
-            merge_method=actual_method,
-            landed_sha=landed_sha,
-            merged_at=merged_at,
-        )
+        try:
+            pending_store.save_mainline(
+                issue_ref,
+                repo=target_repo,
+                pr_id=target_pr_id,
+                expected_head=target_head,
+                expected_base_branch=target_base,
+                phase="executed_verified",
+                confirm_key=str(confirm_rec["key"]),
+                confirm_cid=confirm_cid,
+                merge_method=actual_method,
+                landed_sha=landed_sha,
+                merged_at=merged_at,
+            )
+        except OSError as exc:
+            raise CommitStageError(
+                f"阶段 B 主干合并已成功（{target_pr_id} @ {landed_sha}），但升级本地 executed_verified 待决凭据失败：{exc}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                recovery=rec_cmd,
+                details={
+                    "completed_steps": completed_steps,
+                    "pr": target_pr_id,
+                    "landed_sha": landed_sha,
+                    "merged_at": merged_at,
+                    "merge_method": actual_method,
+                },
+                cause=exc,
+            ) from exc
 
         # ------------------------------------------------------------------
         # Stage B Step B3: Persist MergeWitnessStore & clear MergePendingStore

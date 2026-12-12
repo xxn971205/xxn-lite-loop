@@ -833,7 +833,8 @@ def _evaluate_unit(
                             continue
                     live_targets_raw = folded.issue.get("mainline_targets")
                     live_targets = live_targets_raw if is_valid_mainline_targets(live_targets_raw) else None
-                    plan_ver = int((eff_plan or {}).get("version") or 1)
+                    active_plan = folded.plan or eff_plan
+                    plan_ver = int((active_plan or {}).get("version") or 1)
                     ml_ask_key = next_mainline_ask_key(folded, route=f"5#{att.attempt}", plan_version=plan_ver)
                     ml_summary = (
                         f"请确认单元 5 的「合并主分支」节点：可选 ① 同意（默认人工合入主分支）或 ② 同意并授权 Loop 按当前快照受控代合"

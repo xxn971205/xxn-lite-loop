@@ -709,6 +709,114 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
         self.assertIsNone(win.unparseable_cid)
         self.assertIsNotNone(win.max_sec)
 
+    def test_verifier_r1_regressions_github_skipped_plan_upgrade_pending_upgrade_rc4_and_create_timeout_dedup(self) -> None:
+        # 1. GitHub required check with sole conclusion=skipped MUST fail when allow_no_ci=False
+        from xxn_lite_loop.forge_github import RequiredCheckSpec, evaluate_github_ci
+
+        skipped_runs = [{"id": 1, "name": "build", "status": "completed", "conclusion": "skipped", "head_sha": STAGE_LANDED, "app": {"id": 15368}}]
+        ok_stage, _, _ = evaluate_github_ci(
+            f"{REPO}#55", skipped_runs, [], required_checks=[RequiredCheckSpec("build", None)],
+            allow_no_ci=False, head_sha=STAGE_LANDED, require_non_skipped=False,
+        )
+        self.assertTrue(ok_stage)
+        ok_ml, reason_ml, _ = evaluate_github_ci(
+            f"{REPO}#55", skipped_runs, [], required_checks=[RequiredCheckSpec("build", None)],
+            allow_no_ci=False, head_sha=STAGE_LANDED, require_non_skipped=True,
+        )
+        self.assertFalse(ok_ml)
+        self.assertEqual(reason_ml, "缺必需的 CI 结果")
+
+        # 2. Plan v1 -> v2 upgrade: next emits ask:合并主分支:5#1:p2:r1 (not p1:r1) and confirm succeeds
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, sched_dir, ref, _, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=True, delegate_merge=True,
+            )
+            folded0 = fold_issue(hydrate_issue_prs(forge, forge.get_issue(ref), OWNER), OWNER)
+            plan_v2 = {k: v for k, v in folded0.plan.items() if k not in {"v", "at", "kind", "by"}}
+            plan_v2.update(key="plan:v2", version=2, refs=["plan:v1"])
+            p2_file = root / "plan-v2.md"
+            p2_file.write_text("---\n" + json.dumps(plan_v2, ensure_ascii=False) + "\n---\n升级计划 v2\n", encoding="utf-8")
+            rc_p2, out_p2, err_p2 = _run_cli(partner_dir, store_path, config_path, ["record", "plan", "--issue", ref, "--file", str(p2_file)], env_home=td)
+            self.assertEqual(rc_p2, 0, (out_p2, err_p2))
+
+            rc_n1, out_n1, err_n1 = _run_cli(sched_dir, store_path, config_path, ["next", "--issue", ref], env_home=td)
+            self.assertEqual(rc_n1, 0, (out_n1, err_n1))
+            nxt1 = json.loads(out_n1)
+            self.assertEqual(len(nxt1["actions"]), 1, nxt1)
+            ask_act = nxt1["actions"][0]
+            self.assertEqual(ask_act["local_ask_key"], "ask:合并主分支:5#1:p2:r1")
+            rc_a, out_a, err_a = _run_cli(sched_dir, store_path, config_path, ["record", "ask", "--action", ask_act["key"], "--issue", ref, "--json"], env_home=td)
+            self.assertEqual(rc_a, 0, (out_a, err_a))
+
+            conf_f = root / "confirm-p2.md"
+            conf_f.write_text(
+                "---\n" + json.dumps({"decision": "同意", "delegate_merge": True, "targets": ask_act["targets"], "refs": ["ask:合并主分支:5#1:p2:r1"]}, ensure_ascii=False) + "\n---\n同意 v2 代合\n",
+                encoding="utf-8",
+            )
+            rc_c, out_c, err_c = _run_cli(partner_dir, store_path, config_path, ["record", "confirm", "--issue", ref, "--file", str(conf_f)], env_home=td)
+            self.assertEqual(rc_c, 0, (out_c, err_c))
+            rc_n2, out_n2, _ = _run_cli(sched_dir, store_path, config_path, ["next", "--issue", ref], env_home=td)
+            self.assertEqual(rc_n2, 0)
+            self.assertEqual(json.loads(out_n2)["actions"], [])
+
+        # 3. `executed_verified` pending upgrade OSError after remote merge -> rc=4 with structured JSON & recovery cmd
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, _, _ = _seed_stage5_ready_issue(
+                root, repos_config={REPO: {"merge_method": "squash"}},
+                mainline_pr_required_ci={"build": "pass"}, auto_delete_head_branch=True,
+            )
+            orig_save = MergePendingStore.save_mainline
+
+            def _fail_verified(self_store: MergePendingStore, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                if kwargs.get("phase") == "executed_verified":
+                    raise OSError("disk full on executed_verified")
+                return orig_save(self_store, *args, **kwargs)
+
+            with mock.patch.object(MergePendingStore, "save_mainline", _fail_verified):
+                rc_u, out_u, err_u = _run_cli(
+                    partner_dir, store_path, config_path,
+                    ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"],
+                    env_home=td,
+                )
+            self.assertEqual(rc_u, 4, (out_u, err_u))
+            u_payload = json.loads(out_u)
+            self.assertEqual(u_payload["exit_code"], 4)
+            self.assertIn("merge_mainline_pr", u_payload["completed_steps"])
+            self.assertTrue(u_payload.get("pr"))
+            self.assertEqual(len(u_payload.get("landed_sha") or ""), 40)
+            self.assertIn("loop merge --mainline", u_payload.get("recovery") or "")
+
+        # 4. `create_mainline_pr` response timeout (persist_before_raise=True) -> same-call dedup returns PR + recovery_cmd
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, repos_config={REPO: {"merge_method": "squash"}},
+                mainline_pr_required_ci={"build": "pending"},
+            )
+            forge.inject_fault(
+                "create_mainline_pr",
+                match_key=f"{REPO}:{baseline}->main",
+                error="network",
+                message="response timeout after create",
+                sent=True,
+                persist_before_raise=True,
+            )
+            rc_t, out_t, err_t = _run_cli(
+                partner_dir, store_path, config_path,
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_t, 3, (out_t, err_t))
+            t_payload = json.loads(out_t)
+            self.assertEqual(t_payload["status"], "等待CI")
+            self.assertEqual(t_payload["completed_steps"], ["create_mainline_pr"])
+            self.assertTrue(t_payload.get("pr"))
+            self.assertIn(t_payload["pr"], t_payload.get("recovery_cmd") or "")
+            forge.reload()
+            self.assertEqual(len(forge.data["repos"][REPO].get("extra_prs") or []), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
