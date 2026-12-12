@@ -15,6 +15,7 @@ from .action_recheck import (
     _resolve_fq_record,
 )
 from .claim_auth import normalize_claim_arg, resolve_unit_caller_context
+from .claim_marker import main_checkout_hint
 from .claim_store import parse_local_claim_key
 from .commands_query import _issue_eligible_for_sync, cmd_next, cmd_status, cmd_sync
 from .design_convert import expected_repos_for_issue, prepare_design_submission, write_companion_file
@@ -136,11 +137,18 @@ def cmd_record(
             "跟进" if (ck is not None and ck[0] == "跟进") else "阶段"
         )
         if inferred_role != "跟进" or args.kind != "follow":
+            hint_suffix = (
+                f"；{main_checkout_hint(sess_ctx.main_checkout)}"
+                if sess_ctx.kind == "claimed_worktree"
+                else ""
+            )
             if inferred_role in {"阶段", "修复", "复盘", "裁决"}:
                 raise ValidationError(
-                    f"{inferred_role}会话禁止直接调用 loop record {args.kind}，工作会话全周期只允许调用一次 loop receipt / loop ruling（R5-S1/I5）"
+                    f"{inferred_role}会话禁止直接调用 loop record {args.kind}，工作会话全周期只允许调用一次 loop receipt / loop ruling（R5-S1/I5）{hint_suffix}"
                 )
-            raise ValidationError(f"跟进会话只允许调用 loop record follow，禁止写入 kind={args.kind!r}（R5-S1/I5）")
+            raise ValidationError(
+                f"跟进会话只允许调用 loop record follow，禁止写入 kind={args.kind!r}（R5-S1/I5）{hint_suffix}"
+            )
         caller_role = "跟进"
     else:
         assert legacy_ctx is not None

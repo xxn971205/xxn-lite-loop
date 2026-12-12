@@ -17,6 +17,7 @@ __all__ = [
     "WorktreeInspection",
     "format_worktree_refusal_message",
     "inspect_linked_worktree",
+    "main_checkout_hint",
     "parse_claim_marker_file",
 ]
 
@@ -463,6 +464,13 @@ def inspect_linked_worktree(path: str | os.PathLike[str] | None) -> WorktreeInsp
     return WorktreeInspection(state="not_linked_worktree")
 
 
+def main_checkout_hint(main_checkout: str | None) -> str:
+    """Return the main-checkout redirection hint for claimed-worktree role refusals."""
+    if main_checkout:
+        return f"请切回主检出目录 {main_checkout} 或搭档/调度角色目录"
+    return "无法从独立或裸 Git 数据目录确定主检出路径，请手动切回仓库主检出目录或搭档/调度角色目录"
+
+
 def format_worktree_refusal_message(
     insp: WorktreeInspection,
     *,
@@ -481,11 +489,7 @@ def format_worktree_refusal_message(
         return f"当前目录存在损坏的认领标记（{detail}），fail-closed 拒绝执行 {action_label}{main_hint}（I5）"
     if insp.state == "claimed_worktree" and insp.marker is not None:
         m = insp.marker
-        main_hint = (
-            f"请切回主检出目录 {insp.main_checkout} 或搭档/调度角色目录"
-            if insp.main_checkout
-            else "无法从独立或裸 Git 数据目录确定主检出路径，请手动切回仓库主检出目录或搭档/调度角色目录"
-        )
+        main_hint = main_checkout_hint(insp.main_checkout)
         return f"已认领的单元 worktree（角色={m.role}，认领={m.claim_id}，目录={wt_root}）禁止执行 {action_label}；{main_hint}（I5）"
     main_hint = (
         f"请切回主检出目录 {insp.main_checkout} 后重试"
