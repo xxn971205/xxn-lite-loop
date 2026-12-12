@@ -55,7 +55,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 获取内置方法论与辅助技能路径 | `loop help --skills` / `loop help --skill <名称>` |
 | 获取本机守门 Hook 脚本路径 | `loop guard --print-hook-paths` |
 | 交付/修复会话受控开 PR 或幂等复用 | `loop pr create --brief <简报key> --title <标题>` |
-| 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell>` / `loop design-check --file <路径>` |
+| 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell\|plan\|confirm\|retro>` / `loop design-check --file <路径>` |
 | 需求复盘指标、校验与出仓脱敏 | `loop retro metrics` / `loop retro validate --file <路径>` / `loop retro redact --file <路径>` |
 
 ## 规则优先级与方法论

@@ -188,8 +188,24 @@ def _print_receipt_output(
     status_label: str,
     planned: _PlannedBundle,
     written_comp: str | None,
+    as_json: bool = False,
+    issue_ref: str = "",
+    receipt_key: str = "",
+    fq_brief: str = "",
 ) -> None:
-    if not planned.is_late and planned.oversized_split is not None:
+    if as_json:
+        payload: dict[str, Any] = {
+            "url": url,
+            "status": status_label,
+            "key": receipt_key,
+            "fq_key": f"{issue_ref}:{receipt_key}" if issue_ref and receipt_key else receipt_key,
+            "brief": fq_brief,
+            "late": bool(planned.is_late),
+        }
+        if not planned.is_late and planned.oversized_split is not None:
+            payload["oversized_split"] = {**planned.oversized_split, "companion_out": written_comp}
+        print(json.dumps(payload, ensure_ascii=False))
+    elif not planned.is_late and planned.oversized_split is not None:
         print(
             json.dumps(
                 {
@@ -579,6 +595,10 @@ def cmd_receipt(
                 status_label="已恢复",
                 planned=planned_bf,
                 written_comp=written_comp_bf,
+                as_json=bool(getattr(args, "json", False)),
+                issue_ref=issue_ref,
+                receipt_key=receipt_key,
+                fq_brief=fq_brief,
             )
             return 0
 
@@ -1119,5 +1139,9 @@ def cmd_receipt(
             status_label="新记",
             planned=planned,
             written_comp=written_comp,
+            as_json=bool(getattr(args, "json", False)),
+            issue_ref=issue_ref,
+            receipt_key=receipt_key,
+            fq_brief=fq_brief,
         )
         return 0

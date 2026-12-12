@@ -25,12 +25,18 @@ from .design_validate import (
     validate_design_doc,
 )
 from .messages import (
+    infer_receipt_unit_from_context,
     load_template,
+    parse_brief_unit_and_attempt,
     validate_bell_message,
     validate_brief_text,
+    validate_confirm_input,
+    validate_plan_input,
     validate_receipt_markdown,
+    validate_retro_input,
     validate_ruling_markdown,
 )
+from .schema import parse_markdown_frontmatter
 from .session_context import format_worktree_refusal, resolve_session_context
 
 __all__ = [
@@ -239,21 +245,49 @@ def cmd_template(args: argparse.Namespace) -> int:
                     )
                 )
             elif name == "receipt":
+                raw_unit_arg = getattr(args, "unit", None)
+                raw_brief_arg = getattr(args, "brief", None)
+                try:
+                    rcpt_meta, _ = parse_markdown_frontmatter(text)
+                    inferred_unit, _, _, _ = infer_receipt_unit_from_context(
+                        rcpt_meta, unit_id=raw_unit_arg, brief_key=raw_brief_arg
+                    )
+                    if inferred_unit:
+                        meta["unit"] = inferred_unit
+                except ValidationError:
+                    pass
                 errors.extend(
                     validate_receipt_markdown(
                         text,
-                        unit_id=getattr(args, "unit", None) or "3.1",
+                        unit_id=raw_unit_arg,
+                        brief_key=raw_brief_arg,
                     )
                 )
             elif name == "ruling":
-                errors.extend(
-                    validate_ruling_markdown(
-                        text,
-                        ruling_unit_id=getattr(args, "unit", None) or "裁决:demo",
+                ruling_unit = getattr(args, "unit", None)
+                if not ruling_unit and getattr(args, "brief", None):
+                    parsed_br = parse_brief_unit_and_attempt(getattr(args, "brief", None))
+                    if parsed_br is None:
+                        errors.append(
+                            f"--brief 参数格式非法：{getattr(args, 'brief', None)!r}（应为 <主仓>#<号>:brief:<单元>#<次> 或 brief:<单元>#<次>）"
+                        )
+                    else:
+                        ruling_unit = parsed_br[0]
+                if not errors:
+                    errors.extend(
+                        validate_ruling_markdown(
+                            text,
+                            ruling_unit_id=ruling_unit or "裁决:demo",
+                        )
                     )
-                )
             elif name == "bell":
                 errors.extend(validate_bell_message(text.strip()))
+            elif name == "plan":
+                errors.extend(validate_plan_input(text))
+            elif name == "confirm":
+                errors.extend(validate_confirm_input(text))
+            elif name == "retro":
+                errors.extend(validate_retro_input(text, suffix=file_path.suffix or ".json"))
             else:
                 raise ValidationError(f"未知模板名称 {name!r}")
         else:
@@ -263,6 +297,12 @@ def cmd_template(args: argparse.Namespace) -> int:
                 meta["path"] = tpl["path"]
                 if name == "bell":
                     errors.extend(validate_bell_message(tpl["content"].strip()))
+                elif name == "plan":
+                    errors.extend(validate_plan_input(tpl["content"]))
+                elif name == "confirm":
+                    errors.extend(validate_confirm_input(tpl["content"]))
+                elif name == "retro":
+                    errors.extend(validate_retro_input(tpl["content"], suffix=Path(tpl["path"]).suffix or ".json"))
             except ValidationError as exc:
                 errors.append(str(exc))
 

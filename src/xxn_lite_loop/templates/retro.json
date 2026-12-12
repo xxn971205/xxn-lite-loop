@@ -1,0 +1,40 @@
+{
+  "v": 1,
+  "plan_id": "retro-plan-example-1",
+  "source_issues": [
+    "owner/repo#1"
+  ],
+  "items": [
+    {
+      "id": "R1",
+      "metric_evidence": [
+        "owner/repo#1 阶段 3.1 评审第 1 轮出现 1 个契约字段遗漏阻塞项，总返工 1 轮"
+      ],
+      "root_cause_category": "工程规范与基建",
+      "fix_layer": "工程结构/校验/CI",
+      "destination": "工程",
+      "delivery_mode": "issue",
+      "proposal": "在仓库单测中补充契约字段一致性静态校验，避免人工遗漏同步更新。",
+      "target": {
+        "forge_kind": "github",
+        "host": "github.com",
+        "repo": "owner/repo"
+      },
+      "title": "补充契约字段一致性静态校验",
+      "body": "基于复盘事实，将跨模块契约同步检查固化为单测与 CI 门禁。"
+    },
+    {
+      "id": "R2",
+      "metric_evidence": "巡检默认间隔偏短导致常规空闲窗口多出 2 次无效巡检",
+      "root_cause_category": "个人规范与偏好",
+      "fix_layer": "硬配置",
+      "destination": "个人",
+      "delivery_mode": "update_personal_config",
+      "proposal": "将个人 preferences.yaml 中的 patrol.interval_minutes 调整为 20 分钟。",
+      "target": {
+        "file": "preferences.yaml"
+      }
+    }
+  ],
+  "repeated_noncompliance": []
+}

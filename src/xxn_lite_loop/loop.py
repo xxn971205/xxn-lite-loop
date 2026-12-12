@@ -84,11 +84,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--file", required=True)
     p_new.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_rec = _add_sub(sub, "record")
+    p_rec = _add_sub(
+        sub,
+        "record",
+        description="写入 Loop 结构化记录（--file 同时支持 YAML frontmatter 与纯 JSON 对象）",
+        epilog="查看与离线校验模板：loop template <plan|confirm|receipt|ruling|retro> [--validate --file <路径>]",
+    )
     p_rec.add_argument("kind")
     p_rec.add_argument("--issue")
     p_rec.add_argument("--action")
-    p_rec.add_argument("--file")
+    p_rec.add_argument("--file", help="记录文件路径，支持 YAML frontmatter（---）或纯 JSON 对象（{...}）；可运行 loop template plan|confirm 获取示例")
     p_rec.add_argument("--body")
     p_rec.add_argument("--key")
     p_rec.add_argument("--stage")
@@ -108,12 +113,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rcpt.add_argument("--companion-out", dest="companion_out")
     p_rcpt.add_argument("--refs")
     p_rcpt.add_argument("--claim")
+    p_rcpt.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_rul = _add_sub(sub, "ruling")
     p_rul.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:裁决:...#<att>")
     p_rul.add_argument("--file", required=True)
     p_rul.add_argument("--refs")
     p_rul.add_argument("--claim")
+    p_rul.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_clm = _add_sub(sub, "claim")
     p_clm.add_argument("--brief", help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
@@ -135,6 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop = _add_sub(sub, "stop")
     p_stop.add_argument("--action", required=True)
     p_stop.add_argument("--issue")
+    p_stop.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_pat = _add_sub(sub, "patrol")
     p_pat.add_argument("--issue")
@@ -172,6 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--refs", default="")
     p_br.add_argument("--title")
     p_br.add_argument("--workdir")
+    p_br.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_des = _add_sub(sub, "design")
     p_des.add_argument("--issue", required=True)
@@ -210,6 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--result", choices=["完成", "暂停", "放弃"])
     p_cl.add_argument("--reason")
     p_cl.add_argument("--at-stage")
+    p_cl.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_sy = _add_sub(sub, "sync")
     p_sy.add_argument("--issue")
@@ -346,10 +356,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--json", action="store_true")
 
     p_tpl = _add_sub(sub, "template")
-    p_tpl.add_argument("name", choices=["design", "brief", "receipt", "ruling", "bell"])
+    p_tpl.add_argument("name", choices=["design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro"])
     p_tpl.add_argument("--repo-dir", dest="repo_dir")
     p_tpl.add_argument("--validate", action="store_true")
     p_tpl.add_argument("--file")
+    p_tpl.add_argument("--brief", help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att> for offline validation")
     p_tpl.add_argument("--session")
     p_tpl.add_argument("--unit")
     p_tpl.add_argument("--json", action="store_true")

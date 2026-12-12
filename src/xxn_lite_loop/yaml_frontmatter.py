@@ -294,3 +294,34 @@ def parse_markdown_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         body_start += 1
     body = normalized[body_start:].strip()
     return parse_yaml_document(yaml_text), body
+
+
+def parse_record_file_content(text: str) -> tuple[dict[str, Any], str]:
+    """Parse a record file supporting both YAML frontmatter (`---`) and pure JSON object (`{...}`)."""
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n")
+    stripped = normalized.lstrip()
+    if stripped.startswith("{"):
+        leading_prefix = normalized[: len(normalized) - len(stripped)]
+        line_offset = leading_prefix.count("\n")
+        col_offset = len(leading_prefix.rsplit("\n", 1)[-1])
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            err_line = exc.lineno + line_offset
+            err_col = exc.colno + (col_offset if exc.lineno == 1 else 0)
+            raise ValidationError(
+                f"JSON 记录文件语法错误（第 {err_line} 行第 {err_col} 列：{exc.msg}）；"
+                "`--file` 支持两种格式：1) 纯 JSON 对象（以 `{` 开头，如 `{\"version\": 1, ...}`）；"
+                "2) Markdown + YAML frontmatter（以 `---` 包裹字段，正文写在 `---` 下方）。"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValidationError(
+                "JSON 记录文件顶层必须为 JSON 对象（`{...}`）；"
+                "`--file` 支持纯 JSON 对象或 Markdown + YAML frontmatter（`---`）两种格式。"
+            )
+        meta = dict(parsed)
+        body = ""
+        if isinstance(meta.get("body"), str):
+            body = meta.pop("body").strip()
+        return meta, body
+    return parse_markdown_frontmatter(text)
