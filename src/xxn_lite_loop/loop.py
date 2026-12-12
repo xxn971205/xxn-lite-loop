@@ -97,6 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--repo-dir", dest="repo_dir")
     p_rec.add_argument("--claim")
     p_rec.add_argument("--no-apply-preferences", dest="no_apply_preferences", action="store_true")
+    p_rec.add_argument("--json", action="store_true", help="Output structured JSON including wakeup signals")
 
     p_rcpt = _add_sub(sub, "receipt")
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
@@ -159,6 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_void.add_argument("--issue", required=True)
     p_void.add_argument("--comment", required=True, type=int)
     p_void.add_argument("--reason", required=True)
+    p_void.add_argument("--json", action="store_true", help="Output structured JSON including wakeup signals")
 
     p_br = _add_sub(sub, "brief")
     p_br.add_argument("--action")

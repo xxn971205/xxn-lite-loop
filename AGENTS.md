@@ -23,6 +23,8 @@
 | PR CI | 每次 PR：`Fast Gate` + 双平台 wheel 洁净舱冷装；改动引擎路径（`src/`、`gate/checker/`、`gate/scenarios/`、`gate/exhaustive/`、`gate/run.py`，仅改 `src/xxn_lite_loop/__init__.py` 版本号除外）时追加 `Full Gate`（Scenarios + Exhaustive） | 在 `macos-latest` 与 `windows-latest` 执行；`CI Result` 汇总为唯一必过检查，合并前分支须与 `main` 同步，PR 验证即主干验证，合入后不再重跑 |
 | 手动 CI | `workflow_dispatch` | 改动 CI 自身，或需在任意分支复核全量时手动触发 |
 
+- **日常 PR 推进节奏**：本地仅跑 `fast` 与改动定向单测（不与 CI 重复跑全量场景），并在本地独立分支/工作树完成非作者独立验证、修完阻断项后再一次性推送开 PR 触发双平台 CI，避免未验先推导致 CI 反复取消重跑。
+
 ## 4. 5 类高危风险面
 
 以下 5 类改动触及安全与数据一致性，修改时须补齐可复现验证并由非作者独立复核（具体验证、止损与按需深审遵循上层协作流程，本仓不另设多轮审稿阶梯）：

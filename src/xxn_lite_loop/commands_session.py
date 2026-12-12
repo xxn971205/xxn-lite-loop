@@ -36,6 +36,7 @@ from .pr_hydration import (
 )
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError, is_fix_batch_unit, parse_markdown_frontmatter, unit_to_session_role
+from .wakeup import build_wakeup_signals
 from .forge import parse_fq_key
 from .write_log import WriteLogStore, canonicalize_issue_ref
 from .write_ops import (
@@ -750,6 +751,14 @@ def cmd_close(
             ) from exc
         sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
         out_close: dict[str, Any] = {"status": res["status"], "url": res["url"], "key": res["key"]}
+        if ctx.role == "搭档" and not args.action:
+            out_close["wakeup"] = build_wakeup_signals(
+                config=config,
+                cwd=cwd,
+                scheduler_needed=True,
+                scheduler_reason=f"需求已记收尾（{result_val}，{res['status']}），需调度执行关单与收尾步骤",
+                issue_ref=issue_ref,
+            )
         if report.warnings:
             out_close["worktree_warnings"] = report.warnings
         if sync_warn:

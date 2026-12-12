@@ -34,6 +34,7 @@ from .schema import (
     is_valid_pid,
     parse_markdown_frontmatter,
 )
+from .wakeup import build_wakeup_signals
 from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
@@ -74,6 +75,7 @@ def cmd_new(
     *,
     write_log: WriteLogStore | None = None,
 ) -> int:
+    cwd = os.getcwd()
     raw = Path(args.file).read_text(encoding="utf-8")
     out = create_demand_issue_with_intake(
         forge,
@@ -81,8 +83,16 @@ def cmd_new(
         repo=args.repo,
         title=args.title,
         raw_markdown=raw,
-        cwd=os.getcwd(),
+        cwd=cwd,
         write_log=write_log,
+    )
+    out = dict(out)
+    out["wakeup"] = build_wakeup_signals(
+        config=config,
+        cwd=cwd,
+        scheduler_needed=True,
+        scheduler_reason="新建需求已落账，需推进调度与巡检",
+        issue_ref=str(out.get("issue") or "") or None,
     )
     print(json.dumps(out, ensure_ascii=False))
     return 0
@@ -174,16 +184,23 @@ def cmd_record(
             action_label=f"写入 {args.kind}",
         )
 
+        as_json = bool(getattr(args, "json", False))
         if args.action:
             st, resolved_issue, act = _recheck_action(
                 forge, config, args.action, args.issue, host_store=host_store, write_log=wl_store
             )
             issue_ref = resolved_issue
             if st == "已失效":
-                print("\t已失效")
+                if as_json:
+                    print(json.dumps({"url": "", "status": "已失效", "action": args.action}, ensure_ascii=False))
+                else:
+                    print("\t已失效")
                 return 0
             if st == "已存在":
-                print(f"{act['url']}\t已存在")
+                if as_json:
+                    print(json.dumps({"url": act["url"], "status": "已存在", "action": args.action}, ensure_ascii=False))
+                else:
+                    print(f"{act['url']}\t已存在")
                 return 0
             assert act is not None
             if args.kind == "ask":
@@ -309,7 +326,26 @@ def cmd_record(
             if target_confirm_key and target_confirm_key in owner_folded.by_key:
                 wl_store.verify_writable()
                 existing_url = owner_folded.comment_url_by_key[target_confirm_key]
-                print(f"{existing_url}\t已存在")
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "url": existing_url,
+                                "key": target_confirm_key,
+                                "status": "已存在",
+                                "wakeup": build_wakeup_signals(
+                                    config=config,
+                                    cwd=cwd,
+                                    scheduler_needed=True,
+                                    scheduler_reason="确认记录已存在，可按需补唤醒调度与巡检",
+                                    issue_ref=issue_ref,
+                                ),
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                else:
+                    print(f"{existing_url}\t已存在")
                 return 0
             if raw_probs is not None:
                 if meta.get("decision") != "拒绝":
@@ -441,7 +477,25 @@ def cmd_record(
                 write_log=wl_store,
                 management_command=record_mgmt_cmd,
             )
-        print(f"{res['url']}\t{res['status']}")
+        if as_json:
+            out_rec: dict[str, Any] = {
+                "url": res["url"],
+                "key": res["key"],
+                "status": res["status"],
+            }
+            if res.get("sync_warning"):
+                out_rec["sync_warning"] = res["sync_warning"]
+            if caller_role == "搭档" and not args.action:
+                out_rec["wakeup"] = build_wakeup_signals(
+                    config=config,
+                    cwd=cwd,
+                    scheduler_needed=True,
+                    scheduler_reason=f"已落账 {args.kind}（{res['status']}），需推进调度与巡检",
+                    issue_ref=issue_ref,
+                )
+            print(json.dumps(out_rec, ensure_ascii=False))
+        else:
+            print(f"{res['url']}\t{res['status']}")
         return 0
 
 
@@ -516,6 +570,13 @@ def cmd_reask(
             "key": res["key"],
             "fq_key": f"{issue_ref}:{res['key']}",
             "status": res["status"],
+            "wakeup": build_wakeup_signals(
+                config=config,
+                cwd=cwd,
+                scheduler_needed=True,
+                scheduler_reason=f"已重问入口卡点（{res['status']}），需推进调度与巡检",
+                issue_ref=issue_ref,
+            ),
         }
         if res.get("sync_warning"):
             out["sync_warning"] = res["sync_warning"]
@@ -584,6 +645,13 @@ def cmd_ask_downgrade(
             "key": res["key"],
             "fq_key": f"{args.issue}:{res['key']}",
             "status": res["status"],
+            "wakeup": build_wakeup_signals(
+                config=config,
+                cwd=cwd,
+                scheduler_needed=True,
+                scheduler_reason=f"已发起降档确认（{res['status']}），需推进调度与巡检",
+                issue_ref=args.issue,
+            ),
         }
         if res.get("sync_warning"):
             out["sync_warning"] = res["sync_warning"]
@@ -629,7 +697,24 @@ def cmd_void(
             write_log=wl_store,
             management_command=("void", None),
         )
-        print(f"{res['url']}\t{res['status']}")
+        if getattr(args, "json", False):
+            out_void: dict[str, Any] = {
+                "url": res["url"],
+                "key": res["key"],
+                "status": res["status"],
+                "wakeup": build_wakeup_signals(
+                    config=config,
+                    cwd=cwd,
+                    scheduler_needed=True,
+                    scheduler_reason=f"已作废评论 #{cid}（{res['status']}），需推进调度与巡检",
+                    issue_ref=args.issue,
+                ),
+            }
+            if res.get("sync_warning"):
+                out_void["sync_warning"] = res["sync_warning"]
+            print(json.dumps(out_void, ensure_ascii=False))
+        else:
+            print(f"{res['url']}\t{res['status']}")
         return 0
 
 
@@ -726,6 +811,13 @@ def cmd_design(
             "url": res["url"], "key": res["key"], "hash": full_hash,
             "design_hash": d_hash, "te_hash": t_hash, "missing": missing,
             **build_design_cli_summary(prep.report),
+            "wakeup": build_wakeup_signals(
+                config=config,
+                cwd=cwd,
+                scheduler_needed=True,
+                scheduler_reason=f"设计文档已更新落账（{res['status']}），需推进调度与巡检",
+                issue_ref=args.issue,
+            ),
         }
         if prep.oversized_split is not None:
             out["oversized_split"] = {**prep.oversized_split, "companion_out": written_comp}
