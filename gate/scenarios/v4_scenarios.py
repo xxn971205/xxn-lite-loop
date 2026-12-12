@@ -1,0 +1,234 @@
+"""v4.0.0 core black-box contract scenarios (V4-CLAIM-1; PR-1.5+).
+
+Imported and executed by run_scenarios.py under the unconditional independent checker hook.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from gate.scenarios.run_scenarios import (
+    REPO,
+    ROLE_PARTNER,
+    Harness,
+    _plan_md,
+    _receipt_done_md,
+    _run_md,
+)
+
+SEC_REPO = "xiet0104/web"
+
+MULTI_REPO_DESIGN_MD = f"""# 双仓 ADE Worktree 测试需求
+
+## 需求目标
+验证 v4.0.0 原生 worktree 认领、多仓协作与 D4 收尾释放闭环。
+
+## 范围
+### 做
+- 双仓原生 linked worktree 认领与交付
+### 不做
+- 无
+
+## 验收标准
+- AC-1 仅最新根认领可开 PR 与交回执，收尾保留 ADE worktree 并输出脏文件与未推送提醒
+
+## 测试期望
+| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 |
+| --- | --- | --- | --- | --- | --- |
+| TE-1 | ADE 双仓认领收尾 | 认领、并发覆盖、join、交回、收尾 | 全链路通过 | 场景 | AC-1 |
+
+## 阶段拆分
+| 编号 | 任务 | 完成判定 | 仓库 |
+| --- | --- | --- | --- |
+| S-1 | 交付双仓改动 | 判定1 | {REPO} |
+
+## 涉及仓库
+- 主仓：{REPO}
+- 协作仓：{SEC_REPO}
+"""
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+    }
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+
+
+def _init_offline_repo(root: Path, name: str, *, remote_url: str, baseline_branch: str) -> tuple[Path, Path]:
+    bare = root / f"{name}.bare.git"
+    bare.mkdir(parents=True, exist_ok=True)
+    _git(bare, "init", "--bare", "-b", "main")
+
+    main_repo = root / f"{name}-main"
+    main_repo.mkdir(parents=True, exist_ok=True)
+    _git(main_repo, "init", "-b", "main")
+    (main_repo / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+    _git(main_repo, "add", "README.md")
+    _git(main_repo, "commit", "-m", "init")
+    _git(main_repo, "remote", "add", "origin", remote_url)
+    _git(main_repo, "config", f"url.{bare.as_uri()}.insteadOf", remote_url)
+    _git(main_repo, "push", "origin", "HEAD:refs/heads/main", f"HEAD:refs/heads/{baseline_branch}")
+    return main_repo, bare
+
+
+def scenario_v4_claim_1(h: Harness) -> None:
+    """V4-CLAIM-1: ADE 原生 worktree（含 detached HEAD）多仓 --join、双会话竞态覆盖、已认领拒管理命令、D4 释放与 close worktree_warnings 闭环"""
+    cfg = json.loads(h.config.read_text(encoding="utf-8"))
+    cfg["repos"] = [REPO, SEC_REPO]
+    h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    intake_md = (
+        f"---\nsource: 用户\nrepos:\n  - {REPO}\n  - {SEC_REPO}\n---\n"
+        + MULTI_REPO_DESIGN_MD
+    )
+    iss = h.new_issue("V4-CLAIM-1-ADE双仓与D4收尾", design_body=intake_md, with_design_record=False)
+    d_res = h.record_design(iss, MULTI_REPO_DESIGN_MD)
+    assert d_res["missing"] == [], d_res
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            1,
+            [("3.1", "双仓交付", ["交付完成"])],
+            gates={"进入阶段交付": "自动"},
+            confirm={"确认开工": "关", "合并进基线": "关"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+    b31 = h.drain_auto_open(iss)
+    fq_brief = b31["fq_key"]
+    baseline = b31["baseline_branch"]
+    branch = b31["branch"]
+    assert b31["repos"] == [REPO, SEC_REPO], b31
+    assert b31["claim_command"] == f"loop claim --brief {fq_brief}", b31
+    assert f"git push origin HEAD:refs/heads/{branch}" in b31["brief"], b31["brief"]
+    assert "--join" in b31["brief"], b31["brief"]
+
+    # Prepare offline Git repos & ADE native linked worktrees (including detached HEAD!)
+    git_root = h.dir / "ade-git"
+    main_a, _ = _init_offline_repo(
+        git_root, "demo", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
+    )
+    main_b, _ = _init_offline_repo(
+        git_root, "web", remote_url=f"https://github.com/{SEC_REPO}.git", baseline_branch=baseline
+    )
+    wt_a1 = git_root / "wt-a1-detached"
+    wt_a2 = git_root / "wt-a2-branch"
+    wt_b = git_root / "wt-b-detached"
+    _git(main_a, "worktree", "add", "--detach", str(wt_a1), "HEAD")
+    _git(main_a, "worktree", "add", "-b", "ade/custom-local", str(wt_a2), "HEAD")
+    _git(main_b, "worktree", "add", "--detach", str(wt_b), "HEAD")
+
+    # 1) Dual-session claim supersede: wt_a1 (detached) claims seq=1, then wt_a2 claims seq=2
+    c1 = json.loads(h.cli("claim", "--brief", fq_brief, "--json", real_cwd=wt_a1).stdout)
+    assert c1["claim_id"] == "claim:3.1#1:1" and c1["mode"] == "worktree", c1
+    c2 = json.loads(h.cli("claim", "--brief", fq_brief, "--json", real_cwd=wt_a2).stdout)
+    assert c2["claim_id"] == "claim:3.1#1:2" and c2["mode"] == "worktree", c2
+
+    # Stale claim wt_a1 CANNOT create PR
+    h.cli("pr", "create", "--brief", fq_brief, "--title", "stale pr", real_cwd=wt_a1, expect_ok=False)
+
+    # 2) Multi-repo --join on secondary repo wt_b (detached): joins seq=2, CANNOT create PR
+    c3 = json.loads(
+        h.cli("claim", "--brief", fq_brief, "--join", c2["fq_claim_id"], "--json", real_cwd=wt_b).stdout
+    )
+    assert c3["claim_id"] == "claim:3.1#1:3" and c3["parent_claim"] == c2["claim_id"], c3
+    h.cli("pr", "create", "--brief", fq_brief, "--title", "join pr", real_cwd=wt_b, expect_ok=False)
+
+    # 3) Claimed worktree CANNOT run management commands
+    h.cli("close", "--issue", iss, "--result", "放弃", "--reason", "越权尝试", real_cwd=wt_a2, expect_ok=False)
+
+    # 4) Active root wt_a2 commits, pushes via refspec, creates PR, and submits receipt (leave session unstopped yet!)
+    (wt_a2 / "feature.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(wt_a2, "add", "feature.py")
+    _git(wt_a2, "commit", "-m", "feat: deliver 3.1")
+    _git(wt_a2, "push", "origin", f"HEAD:refs/heads/{branch}")
+    pr_out = json.loads(
+        h.cli("pr", "create", "--brief", fq_brief, "--title", "deliver 3.1", "--json", real_cwd=wt_a2).stdout
+    )
+    assert pr_out["status"] == "新创建" and pr_out["repo"] == REPO, pr_out
+    h.forge.reload()
+    h.forge.set_pr(
+        iss,
+        "3.1#1",
+        pr_id=pr_out["pr"],
+        head=pr_out["head"],
+        repo=REPO,
+        head_branch=branch,
+        base_branch=baseline,
+        required_ci={"build": "pass", "test": "pass"},
+    )
+    h.submit_receipt(fq_brief, _receipt_done_md(), real_cwd=wt_a2, auto_stop=False, prepare_pr=False)
+
+    # Leave an unpushed local commit + dirty untracked file in wt_a2 BEFORE reconcile/stop/close
+    (wt_a2 / "extra.py").write_text("EXTRA = 2\n", encoding="utf-8")
+    _git(wt_a2, "add", "extra.py")
+    _git(wt_a2, "commit", "-m", "wip: unpushed local commit")
+    (wt_a2 / "scratch.tmp").write_text("dirty\n", encoding="utf-8")
+
+    # 5) D4.4: Reconcile before stop MUST pass worktrees (only warnings, NEVER mismatch!)
+    rec_out = json.loads(h.cli("reconcile", "--issue", iss, cwd_role=ROLE_PARTNER).stdout)
+    rep = rec_out["issues"][0]
+    assert rep["ok"] is True and rep["checks"]["worktrees"] == "pass", rep
+    warn_codes = {w["code"] for w in rep.get("warnings", [])}
+    assert {"dirty_worktree", "unpushed_commits"}.issubset(warn_codes), rep
+
+    # 6) Scheduler stops 3.1#1 (trusted host confirms exited -> deletes markers, keeps index with released_at!)
+    stop_res = h.stop_delivered(fq_brief)
+    assert stop_res["stopped"] is True, stop_res
+    assert not Path(c2["marker_path"]).exists(), "trusted stop must remove wt_a2 marker"
+    assert not Path(c3["marker_path"]).exists(), "trusted stop must remove wt_b marker"
+    assert not (Path(c1["marker_path"]).exists()), "trusted stop must remove wt_a1 marker"
+    idx2 = json.loads(Path(c2["index_path"]).read_text(encoding="utf-8"))
+    assert idx2.get("released_at"), f"index must stay retained with released_at until loop:已结束: {idx2}"
+
+    # 7) Merge PR and complete close -> close_issue -> label_done (ADE worktree stays on disk, NOT blocked!)
+    h.drain_merge_auto_confirm(iss, "3.1", 1)
+    out_close = h.next(iss)
+    close_res = h.execute_action(out_close["actions"][0])
+    assert close_res["status"] == "新记", close_res
+    assert {"dirty_worktree", "unpushed_commits"}.issubset(
+        {w["code"] for w in close_res.get("worktree_warnings", [])}
+    ), close_res
+
+    # Drain close_issue and label_done
+    step_outputs: list[dict[str, Any]] = []
+    for _ in range(4):
+        nxt = h.next(iss)
+        if not nxt["actions"]:
+            break
+        step_outputs.append(h.execute_action(nxt["actions"][0]))
+    label_done_out = next((o for o in step_outputs if o.get("step") == "label_done"), None)
+    assert label_done_out is not None and label_done_out["status"] == "新记", step_outputs
+    done_warn_codes = {w["code"] for w in label_done_out.get("worktree_warnings", [])}
+    assert {"dirty_worktree", "unpushed_commits"}.issubset(done_warn_codes), label_done_out
+    assert wt_a2.is_dir(), "ADE worktree directory must remain intact on disk"
+    assert not Path(c2["index_path"]).exists(), "released claim index must be cleaned after loop:已结束"
+
+
+V4_SCENARIOS = [
+    (
+        "V4-CLAIM-1",
+        "ADE 原生 worktree（含 detached HEAD）多仓 --join、双会话竞态覆盖、已认领拒管理命令、D4 释放与 close worktree_warnings 闭环",
+        scenario_v4_claim_1,
+    ),
+]

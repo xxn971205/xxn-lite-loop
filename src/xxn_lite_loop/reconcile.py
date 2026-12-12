@@ -4,8 +4,9 @@ import argparse
 import json
 import os
 import stat
+import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,10 @@ from .baseline_integrity import (
 from .body_hash import (
     issue_body_matches_hash,
     issue_body_sha256,
+)
+from .claim_store import (
+    find_claim_indices_for_issue,
+    is_claim_marker_owned_by,
 )
 from .engine import (
     FoldedIssue,
@@ -47,6 +52,7 @@ __all__ = [
     "cmd_reconcile",
     "commit_pending_duplicates",
     "evaluate_issue_worktrees",
+    "evaluate_issue_worktrees_with_warnings",
     "is_real_git_worktree",
     "reconcile_issue",
 ]
@@ -142,14 +148,333 @@ def _iter_git_worktree_dirs_under(root_dir: Path) -> tuple[list[Path], list[str]
     return found, errors
 
 
-def evaluate_issue_worktrees(
+def _inspect_worktree_git_warnings(
+    wt_root: Path,
+    *,
+    target: str,
+    claim_id: str,
+    repo: str | None,
+) -> list[dict[str, Any]]:
+    """Read-only offline inspection of an existing ADE linked worktree for dirty files and unpushed commits."""
+    if not is_real_git_worktree(wt_root):
+        return []
+    warnings: list[dict[str, Any]] = []
+
+    def _run_git(*git_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *git_args],
+            cwd=str(wt_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5.0,
+        )
+
+    try:
+        st_proc = _run_git("status", "--porcelain")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warnings.append(
+            {
+                "category": "worktree_warning",
+                "code": "git_inspect_failed",
+                "target": target,
+                "claim_id": claim_id,
+                "path": str(wt_root),
+                "repo": repo,
+                "reason": f"检查 ADE worktree（{wt_root}）状态失败：{exc}",
+            }
+        )
+        return warnings
+
+    if st_proc.returncode != 0:
+        err_text = (st_proc.stderr or st_proc.stdout or "").strip()
+        warnings.append(
+            {
+                "category": "worktree_warning",
+                "code": "git_inspect_failed",
+                "target": target,
+                "claim_id": claim_id,
+                "path": str(wt_root),
+                "repo": repo,
+                "reason": f"检查 ADE worktree（{wt_root}）状态返回 rc={st_proc.returncode}：{err_text}",
+            }
+        )
+        return warnings
+
+    dirty_lines = [line for line in st_proc.stdout.splitlines() if line.strip()]
+    if dirty_lines:
+        warnings.append(
+            {
+                "category": "worktree_warning",
+                "code": "dirty_worktree",
+                "target": target,
+                "claim_id": claim_id,
+                "path": str(wt_root),
+                "repo": repo,
+                "dirty_count": len(dirty_lines),
+                "dirty_files": dirty_lines[:20],
+                "reason": f"ADE worktree（{wt_root}）存在 {len(dirty_lines)} 项未提交改动或未跟踪文件",
+            }
+        )
+
+    try:
+        ref_proc = _run_git("for-each-ref", "--count=1", "refs/remotes/origin")
+        if ref_proc.returncode == 0 and ref_proc.stdout.strip():
+            rev_proc = _run_git("rev-list", "--max-count=20", "HEAD", "--not", "--remotes=origin")
+        else:
+            rev_proc = _run_git("rev-list", "--max-count=20", "@{u}..HEAD")
+        if rev_proc.returncode == 0:
+            unpushed = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
+            if unpushed:
+                warnings.append(
+                    {
+                        "category": "worktree_warning",
+                        "code": "unpushed_commits",
+                        "target": target,
+                        "claim_id": claim_id,
+                        "path": str(wt_root),
+                        "repo": repo,
+                        "unpushed_count": len(unpushed),
+                        "unpushed_commits": [sha[:12] for sha in unpushed],
+                        "reason": f"ADE worktree（{wt_root}）存在 {len(unpushed)} 个尚未推送至 origin 的本地提交",
+                    }
+                )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warnings.append(
+            {
+                "category": "worktree_warning",
+                "code": "git_inspect_failed",
+                "target": target,
+                "claim_id": claim_id,
+                "path": str(wt_root),
+                "repo": repo,
+                "reason": f"检查 ADE worktree（{wt_root}）未推送提交失败：{exc}",
+            }
+        )
+    return warnings
+
+
+def _evaluate_ade_claim_worktrees(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
     *,
     loop_home: Path | None = None,
+    fallback_dir: Path | None = None,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
     require_all_cleaned: bool = False,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Pure read-only Check #5: detect leftover real `.git` worktrees across brief.workdir and `<loop_home>/work/`."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """D4 ADE Check #5 track: block ONLY unrevoked (`not stopped`) active claims at `loop:已结束`;
+    all progression/drift/cross-machine/dirty/unpushed observations go strictly to `warnings`."""
+    mismatches: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    issue_ref = canonicalize_issue_ref(str(issue.get("ref") or f"{issue['repo']}#{issue['number']}"))
+
+    local_entries = find_claim_indices_for_issue(
+        issue_ref,
+        fallback_dir=fallback_dir,
+        write_log=write_log,
+        forge=forge,
+        loop_home=loop_home,
+    )
+    local_by_claim_id: dict[str, dict[str, Any]] = {}
+    for _, idx_data in local_entries:
+        cid_key = str(idx_data.get("claim_id") or "")
+        if cid_key:
+            local_by_claim_id[cid_key] = idx_data
+
+    seen_claim_ids: set[str] = set()
+    inspected_wt_paths: set[str] = set()
+
+    for unit_id, attempts_map in sorted(folded.unit_attempts.items()):
+        for att_num, att in sorted(attempts_map.items()):
+            bkey = f"brief:{unit_id}#{att_num}"
+            is_stopped = (att.stopped is not None) or (f"stopped:{bkey}" in folded.by_key)
+            active_claims = getattr(att, "active_claims", None) or {}
+
+            if require_all_cleaned and not is_stopped and active_claims:
+                for cid, c_rec in sorted(active_claims.items()):
+                    mismatches.append(
+                        {
+                            "category": "worktrees",
+                            "target": f"claim:{cid}",
+                            "brief": bkey,
+                            "repo": c_rec.get("repo"),
+                            "mode": c_rec.get("mode"),
+                            "reason": (
+                                f"收尾打 loop:已结束前存在未撤销（未记 stopped）的认领 {cid}"
+                                f"（简报 {bkey}，仓 {c_rec.get('repo')}）"
+                            ),
+                        }
+                    )
+
+            for c_rec in getattr(att, "claims", None) or ():
+                cid = str(c_rec.get("key") or "")
+                if not cid or cid in seen_claim_ids:
+                    continue
+                seen_claim_ids.add(cid)
+                mode = str(c_rec.get("mode") or "")
+                repo = str(c_rec.get("repo") or "")
+                if mode != "worktree":
+                    continue
+                is_active_claim = cid in active_claims
+                idx = local_by_claim_id.get(cid)
+                if idx is None:
+                    warnings.append(
+                        {
+                            "category": "worktree_warning",
+                            "code": "cross_machine_unverified",
+                            "target": bkey,
+                            "claim_id": cid,
+                            "repo": repo,
+                            "mode": mode,
+                            "reason": (
+                                f"认领 {cid}（简报 {bkey}，仓 {repo}）缺少本机索引，可能由其他机器创建，"
+                                "本机无法核实 worktree 脏文件与未推送提交（跨机无法核实）"
+                            ),
+                        }
+                    )
+                    continue
+
+                raw_mp = idx.get("marker_path")
+                raw_wt = idx.get("worktree_root")
+                main_co = idx.get("main_checkout") if isinstance(idx.get("main_checkout"), str) else None
+                if isinstance(raw_mp, str) and raw_mp.strip():
+                    mp = Path(raw_mp)
+                    m_status, m_detail = is_claim_marker_owned_by(
+                        mp,
+                        issue_ref=issue_ref,
+                        local_claim_id=cid,
+                        worktree_root=raw_wt,
+                        main_checkout=main_co,
+                    )
+                    if is_stopped:
+                        if m_status == "owned":
+                            warnings.append(
+                                {
+                                    "category": "worktree_warning",
+                                    "code": "marker_retained",
+                                    "target": bkey,
+                                    "claim_id": cid,
+                                    "path": str(mp),
+                                    "repo": repo,
+                                    "reason": (
+                                        f"简报 {bkey} 已记 stopped，但 worktree 认领标记仍保留（路径：{mp}）；"
+                                        f"确认会话已停后可执行 `loop claim --release --brief {issue_ref}:{bkey}` 释放标记"
+                                    ),
+                                }
+                            )
+                        elif m_status == "corrupt":
+                            warnings.append(
+                                {
+                                    "category": "worktree_warning",
+                                    "code": "marker_drift",
+                                    "target": bkey,
+                                    "claim_id": cid,
+                                    "path": str(mp),
+                                    "repo": repo,
+                                    "reason": f"简报 {bkey} 对应 worktree 认领标记损坏（{m_detail}，路径：{mp}）",
+                                }
+                            )
+                    elif is_active_claim:
+                        if m_status == "missing":
+                            warnings.append(
+                                {
+                                    "category": "worktree_warning",
+                                    "code": "marker_drift",
+                                    "target": bkey,
+                                    "claim_id": cid,
+                                    "path": str(mp),
+                                    "repo": repo,
+                                    "reason": f"活跃认领 {cid} 的 worktree 认领标记已缺失（标记漂移，路径：{mp}）",
+                                }
+                            )
+                        elif m_status in {"other", "corrupt"}:
+                            warnings.append(
+                                {
+                                    "category": "worktree_warning",
+                                    "code": "marker_drift",
+                                    "target": bkey,
+                                    "claim_id": cid,
+                                    "path": str(mp),
+                                    "repo": repo,
+                                    "reason": f"活跃认领 {cid} 的 worktree 认领标记发生漂移或损坏（{m_detail}，路径：{mp}）",
+                                }
+                            )
+
+                if isinstance(raw_wt, str) and raw_wt.strip():
+                    wt_path = Path(raw_wt)
+                    norm_wt = os.path.normcase(os.path.realpath(str(wt_path)))
+                    if norm_wt not in inspected_wt_paths:
+                        inspected_wt_paths.add(norm_wt)
+                        warnings.extend(
+                            _inspect_worktree_git_warnings(wt_path, target=bkey, claim_id=cid, repo=repo)
+                        )
+
+    for cid, idx in sorted(local_by_claim_id.items()):
+        if cid in seen_claim_ids or idx.get("mode") != "worktree":
+            continue
+        bkey = str(idx.get("brief_key") or cid)
+        repo = str(idx.get("repo") or "")
+        raw_mp = idx.get("marker_path")
+        raw_wt = idx.get("worktree_root")
+        main_co = idx.get("main_checkout") if isinstance(idx.get("main_checkout"), str) else None
+        if isinstance(raw_mp, str) and raw_mp.strip():
+            mp = Path(raw_mp)
+            m_status, m_detail = is_claim_marker_owned_by(
+                mp,
+                issue_ref=issue_ref,
+                local_claim_id=cid,
+                worktree_root=raw_wt,
+                main_checkout=main_co,
+            )
+            if m_status == "owned":
+                warnings.append(
+                    {
+                        "category": "worktree_warning",
+                        "code": "marker_drift",
+                        "target": bkey,
+                        "claim_id": cid,
+                        "path": str(mp),
+                        "repo": repo,
+                        "reason": f"已作废或失效认领 {cid} 的 worktree 认领标记仍保留（路径：{mp}）",
+                    }
+                )
+            elif m_status == "corrupt":
+                warnings.append(
+                    {
+                        "category": "worktree_warning",
+                        "code": "marker_drift",
+                        "target": bkey,
+                        "claim_id": cid,
+                        "path": str(mp),
+                        "repo": repo,
+                        "reason": f"已作废或失效认领 {cid} 的 worktree 认领标记损坏（{m_detail}，路径：{mp}）",
+                    }
+                )
+        if isinstance(raw_wt, str) and raw_wt.strip():
+            wt_path = Path(raw_wt)
+            norm_wt = os.path.normcase(os.path.realpath(str(wt_path)))
+            if norm_wt not in inspected_wt_paths:
+                inspected_wt_paths.add(norm_wt)
+                warnings.extend(_inspect_worktree_git_warnings(wt_path, target=bkey, claim_id=cid, repo=repo))
+
+    return mismatches, warnings
+
+
+def evaluate_issue_worktrees_with_warnings(
+    issue: Mapping[str, Any],
+    folded: FoldedIssue,
+    *,
+    loop_home: Path | None = None,
+    fallback_dir: Path | None = None,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+    require_all_cleaned: bool = False,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pure read-only dual-track Check #5: legacy `brief.workdir` + `<loop_home>/work/` AND ADE claim worktrees."""
     mismatches: list[dict[str, Any]] = []
     checked_paths: set[str] = set()
     base_home = Path(loop_home) if loop_home is not None else Path(active_loop_home())
@@ -244,7 +569,35 @@ def evaluate_issue_worktrees(
                     {"category": "worktrees", "target": f"worktree:{dir_name}", "path": str(wt_dir), "reason": f"{reason}（路径：{wt_dir}）"}
                 )
 
-    return ("fail" if mismatches else "pass"), mismatches
+    ade_mismatches, warnings = _evaluate_ade_claim_worktrees(
+        issue,
+        folded,
+        loop_home=loop_home,
+        fallback_dir=fallback_dir,
+        write_log=write_log,
+        forge=forge,
+        require_all_cleaned=require_all_cleaned,
+    )
+    mismatches.extend(ade_mismatches)
+
+    return ("fail" if mismatches else "pass"), mismatches, warnings
+
+
+def evaluate_issue_worktrees(
+    issue: Mapping[str, Any],
+    folded: FoldedIssue,
+    *,
+    loop_home: Path | None = None,
+    require_all_cleaned: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Pure read-only Check #5: detect leftover real `.git` worktrees across legacy paths and ADE claims."""
+    status, mismatches, _ = evaluate_issue_worktrees_with_warnings(
+        issue,
+        folded,
+        loop_home=loop_home,
+        require_all_cleaned=require_all_cleaned,
+    )
+    return status, mismatches
 
 
 @dataclass(frozen=True)
@@ -258,6 +611,7 @@ class ReconcileReport:
     pending_duplicates: list[dict[str, Any]]
     checks: dict[str, str]
     takeover_pending: bool = False
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -266,6 +620,7 @@ class ReconcileReport:
             "takeover_pending": self.takeover_pending,
             "snapshot_max_comment_id": self.snapshot_max_comment_id,
             "mismatches": [dict(m) for m in self.mismatches],
+            "warnings": [dict(w) for w in self.warnings],
             "pending_duplicates": [dict(d) for d in self.pending_duplicates],
             "checks": dict(self.checks),
         }
@@ -421,14 +776,19 @@ def reconcile_issue_with_state(
         mismatches.extend(bl_mismatches)
 
     worktrees_check = "skipped"
+    warnings: list[dict[str, Any]] = []
     if check_worktrees:
-        worktrees_check, wt_mismatches = evaluate_issue_worktrees(
+        worktrees_check, wt_mismatches, wt_warnings = evaluate_issue_worktrees_with_warnings(
             issue,
             folded,
             loop_home=loop_home,
+            fallback_dir=resolved_fb,
+            write_log=wl_store,
+            forge=forge,
             require_all_cleaned=require_all_worktrees_cleaned,
         )
         mismatches.extend(wt_mismatches)
+        warnings.extend(wt_warnings)
 
     snapshot_max_comment_id = max(
         (
@@ -453,6 +813,7 @@ def reconcile_issue_with_state(
         pending_duplicates=analysis.pending_duplicates,
         checks=checks,
         takeover_pending=analysis.takeover_pending,
+        warnings=warnings,
     )
     return report, folded, exclude_cids
 

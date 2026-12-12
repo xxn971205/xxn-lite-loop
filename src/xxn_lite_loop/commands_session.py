@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,12 @@ from .action_recheck import (
     _resolve_fq_record,
 )
 from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
+from .claim_store import (
+    find_claim_indices_for_brief,
+    is_claim_marker_owned_by,
+    purge_claim_indices_for_issue,
+    release_claim_local,
+)
 from .config_schema import discover_mapped_repo_dirs
 from .engine import (
     _batch_problems_for_unit, check_d1_completion_conditions,
@@ -604,18 +611,16 @@ def cmd_close(
                         cwd,
                         write_log=wl_store,
                     )
-                    print(
-                        json.dumps(
-                            {
-                                "status": "对账不符",
-                                "closed": False,
-                                "step": step,
-                                "bell_key": bell_res["key"],
-                                "mismatches": report_step.mismatches,
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
+                    out_mismatch: dict[str, Any] = {
+                        "status": "对账不符",
+                        "closed": False,
+                        "step": step,
+                        "bell_key": bell_res["key"],
+                        "mismatches": report_step.mismatches,
+                    }
+                    if report_step.warnings:
+                        out_mismatch["worktree_warnings"] = report_step.warnings
+                    print(json.dumps(out_mismatch, ensure_ascii=False))
                     return 0
                 if report_step.pending_duplicates:
                     commit_pending_duplicates(wl_store, report_step.pending_duplicates, issue_ref=issue_ref)
@@ -628,8 +633,22 @@ def cmd_close(
                     if act.get("label_add"):
                         labels.add(act["label_add"])
                     forge.update_issue(issue_ref, labels=sorted(labels))
+                    if is_mark_ended:
+                        _, purge_errors = purge_claim_indices_for_issue(
+                            issue_ref,
+                            fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
+                            write_log=wl_store,
+                            forge=forge,
+                        )
+                        if purge_errors:
+                            print(
+                                f"WARNING: 需求 {issue_ref} 打上 loop:已结束 后清理本机认领索引部分失败：{'；'.join(purge_errors)}",
+                                file=sys.stderr,
+                            )
                 sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
                 out_step: dict[str, Any] = {"status": "新记", "step": step, "issue": issue_ref}
+                if report_step.warnings:
+                    out_step["worktree_warnings"] = report_step.warnings
                 if sync_warn:
                     out_step["sync_warning"] = sync_warn
                 print(json.dumps(out_step, ensure_ascii=False))
@@ -731,10 +750,119 @@ def cmd_close(
             ) from exc
         sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
         out_close: dict[str, Any] = {"status": res["status"], "url": res["url"], "key": res["key"]}
+        if report.warnings:
+            out_close["worktree_warnings"] = report.warnings
         if sync_warn:
             out_close["sync_warning"] = sync_warn
         print(json.dumps(out_close, ensure_ascii=False))
         return 0
+
+
+def _apply_post_stop_claim_release(
+    *,
+    issue_ref: str,
+    local_brief_key: str,
+    fq_brief: str,
+    unit_id: str,
+    attempt: int | None,
+    folded: Any,
+    host_snap: Any,
+    wl_store: WriteLogStore,
+    forge: Any,
+) -> dict[str, Any]:
+    """D4.2/D4.3: After `stopped` is recorded, release local claim markers ONLY when host confirms exited;
+    when host snapshot is untrusted, keep markers & Guard intact and emit `loop claim --release` hint."""
+    fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
+    local_indices = find_claim_indices_for_brief(
+        issue_ref, local_brief_key, fallback_dir=fb_dir, write_log=wl_store, forge=forge
+    )
+    ua = (getattr(folded, "unit_attempts", None) or {}).get(unit_id, {}).get(attempt) if attempt is not None else None
+    had_platform_claim = bool(ua is not None and getattr(ua, "had_any_claim", False))
+    if not local_indices and not had_platform_claim:
+        return {}
+
+    trusted = bool(getattr(host_snap, "trusted", False))
+    sessions = getattr(host_snap, "sessions", None) if trusted else None
+    sess_entry = sessions.get(fq_brief) if isinstance(sessions, dict) else None
+    host_confirmed_stopped = trusted and not (isinstance(sess_entry, dict) and sess_entry.get("state") == "running")
+
+    hint_cmd = f"loop claim --release --brief {fq_brief}"
+    if host_confirmed_stopped:
+        released_claims: list[dict[str, Any]] = []
+        release_warnings: list[str] = []
+        for idx_p, data in local_indices:
+            try:
+                rel_info = release_claim_local(idx_p, data)
+            except (OSError, ValidationError) as exc:
+                msg = f"释放认领 {data.get('claim_id')} 失败（不影响 stopped 收尾）：{exc}"
+                release_warnings.append(msg)
+                print(f"WARNING: {msg}；可手动执行 `{hint_cmd}`", file=sys.stderr)
+                continue
+            released_claims.append(
+                {
+                    "claim_id": data.get("claim_id"),
+                    "fq_claim_id": f"{issue_ref}:{data.get('claim_id')}",
+                    **rel_info,
+                }
+            )
+        extra: dict[str, Any] = {}
+        if released_claims:
+            extra["released_claims"] = released_claims
+        if release_warnings:
+            extra["claim_release_warnings"] = release_warnings
+            extra["claim_release_hint"] = hint_cmd
+        return extra
+
+    has_unreleased_worktree = False
+    has_unreleased_light = False
+    if local_indices:
+        for _, data in local_indices:
+            mode_val = str(data.get("mode") or "")
+            raw_mp = data.get("marker_path")
+            if mode_val == "worktree":
+                if not data.get("released_at"):
+                    has_unreleased_worktree = True
+                elif isinstance(raw_mp, str) and raw_mp.strip():
+                    m_status, _ = is_claim_marker_owned_by(
+                        Path(raw_mp),
+                        issue_ref=issue_ref,
+                        local_claim_id=str(data.get("claim_id") or ""),
+                        worktree_root=data.get("worktree_root"),
+                        main_checkout=data.get("main_checkout") if isinstance(data.get("main_checkout"), str) else None,
+                    )
+                    if m_status in {"owned", "corrupt"}:
+                        has_unreleased_worktree = True
+            elif not data.get("released_at"):
+                has_unreleased_light = True
+    elif had_platform_claim:
+        platform_claims = getattr(ua, "claims", None) or ()
+        if any(str(c.get("mode") or "") == "worktree" for c in platform_claims):
+            has_unreleased_worktree = True
+        else:
+            has_unreleased_light = True
+
+    if not has_unreleased_worktree and not has_unreleased_light:
+        return {}
+
+    reason_prefix = "宿主状态不可信" if not trusted else "宿主显示会话仍在运行"
+    if has_unreleased_worktree:
+        print(
+            f"提示：{reason_prefix}，已保留 {fq_brief} 的工作区认领标记与 Guard 拦截；"
+            f"确认会话已停止后可执行 `{hint_cmd}` 释放标记。",
+            file=sys.stderr,
+        )
+        return {
+            "claim_marker_retained": True,
+            "claim_release_hint": hint_cmd,
+        }
+    print(
+        f"提示：{reason_prefix}，已保留 {fq_brief} 的本机认领缓存；"
+        f"确认会话已停止后可执行 `{hint_cmd}` 释放。",
+        file=sys.stderr,
+    )
+    return {
+        "claim_release_hint": hint_cmd,
+    }
 
 
 def cmd_stop(
@@ -774,12 +902,49 @@ def cmd_stop(
             return 0
         if st == "已存在":
             assert info is not None
-            print(
-                json.dumps(
-                    {"status": "已存在", "stopped": True, "url": info["url"], "key": info["key"]},
-                    ensure_ascii=False,
-                )
+            out_exist: dict[str, Any] = {
+                "status": "已存在",
+                "stopped": True,
+                "url": info["url"],
+                "key": info["key"],
+            }
+            rec_exist = info.get("record") if isinstance(info.get("record"), dict) else {}
+            exist_brief = str(
+                rec_exist.get("brief")
+                or (info["key"][len("stopped:") :] if str(info.get("key") or "").startswith("stopped:") else "")
             )
+            exist_unit = str(rec_exist.get("stage") or "")
+            exist_att = rec_exist.get("attempt") if isinstance(rec_exist.get("attempt"), int) else None
+            if exist_brief:
+                fb_dir_exist = _resolve_fallback_dir(wl_store, forge=forge)
+                has_local_exist = bool(
+                    find_claim_indices_for_brief(
+                        issue_ref, exist_brief, fallback_dir=fb_dir_exist, write_log=wl_store, forge=forge
+                    )
+                )
+                ua_exist = (
+                    (stop_folded.unit_attempts.get(exist_unit) or {}).get(exist_att)
+                    if exist_unit and exist_att is not None
+                    else None
+                )
+                if has_local_exist or (ua_exist is not None and getattr(ua_exist, "had_any_claim", False)):
+                    if hstore is not forge and hasattr(hstore, "refresh"):
+                        hstore.refresh()
+                    exist_snap = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+                    out_exist.update(
+                        _apply_post_stop_claim_release(
+                            issue_ref=issue_ref,
+                            local_brief_key=exist_brief,
+                            fq_brief=f"{issue_ref}:{exist_brief}",
+                            unit_id=exist_unit,
+                            attempt=exist_att,
+                            folded=stop_folded,
+                            host_snap=exist_snap,
+                            wl_store=wl_store,
+                            forge=forge,
+                        )
+                    )
+            print(json.dumps(out_exist, ensure_ascii=False))
             return 0
 
         assert info is not None
@@ -866,6 +1031,19 @@ def cmd_stop(
             "key": res["key"],
             "url": res["url"],
         }
+        out_ok.update(
+            _apply_post_stop_claim_release(
+                issue_ref=issue_ref,
+                local_brief_key=local_brief_key,
+                fq_brief=fq_brief,
+                unit_id=unit_id,
+                attempt=attempt,
+                folded=stop_folded,
+                host_snap=host_snap,
+                wl_store=wl_store,
+                forge=forge,
+            )
+        )
         if res.get("sync_warning"):
             out_ok["sync_warning"] = res["sync_warning"]
         print(json.dumps(out_ok, ensure_ascii=False))

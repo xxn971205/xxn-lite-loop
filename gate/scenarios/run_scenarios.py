@@ -47,6 +47,7 @@ from gate.cli_worker import (
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
+from xxn_lite_loop.claim_marker import inspect_linked_worktree
 from xxn_lite_loop.config_layers import resolve_layered_config
 from xxn_lite_loop.engine import fold_issue, is_merge_unit
 from xxn_lite_loop.paths import default_workdir
@@ -99,6 +100,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ7-RETRO-1",
         "REQ7-RETRO-2",
         "REQ7-RETRO-3",
+        "V4-CLAIM-1",
     }
 )
 
@@ -741,6 +743,21 @@ class Harness:
         pre_intents = _snapshot_intents(home_raw)
         pre_log = _snapshot_write_log(home_raw)
         target_cwd = self._resolve_target_cwd(cwd_role, real_cwd)
+        pre_claim_ctx: dict[str, Any] | None = None
+        if args and args[0] == "claim":
+            pre_insp = inspect_linked_worktree(target_cwd)
+            if pre_insp.state == "claimed_worktree" and pre_insp.marker is not None:
+                m = pre_insp.marker
+                pre_claim_ctx = {
+                    "kind": "claimed_worktree",
+                    "claim_id": m.claim_id,
+                    "issue_ref": m.issue_ref,
+                    "brief_key": m.brief_key,
+                    "role": m.role,
+                    "repo": m.repo,
+                }
+            elif pre_insp.state == "unclaimed_linked_worktree":
+                pre_claim_ctx = {"kind": "unclaimed_linked_worktree"}
         worker = self.cli_worker or get_shared_worker()
         proc = worker.run(cli_args, cwd=target_cwd, env=env)
 
@@ -755,24 +772,27 @@ class Harness:
             body_changed = bool(body_changed_issues)
             post_prs = _snapshot_prs(self.store)
             log_delta = _diff_write_log(pre_log, _snapshot_write_log(home_raw))
+            checker_result: dict[str, Any] = {
+                "rc": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "written_records": written,
+                "body_changed": body_changed,
+                "body_changed_issues": body_changed_issues,
+                "pre_prs": pre_prs,
+                "post_prs": post_prs,
+                "pre_intents": pre_intents,
+                "log_delta": log_delta,
+            }
+            if pre_claim_ctx is not None:
+                checker_result["pre_context"] = pre_claim_ctx
             check_after_write(
                 self.forge,
                 home_raw,
                 OWNER,
                 ["loop", *args],
                 str(target_cwd),
-                {
-                    "rc": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                    "written_records": written,
-                    "body_changed": body_changed,
-                    "body_changed_issues": body_changed_issues,
-                    "pre_prs": pre_prs,
-                    "post_prs": post_prs,
-                    "pre_intents": pre_intents,
-                    "log_delta": log_delta,
-                },
+                checker_result,
                 step,
                 config=self._effective_config_for_checker(home_dir=home_raw),
                 features=("claim", "no_workdir"),
@@ -3476,6 +3496,7 @@ def build_all_scenarios() -> list[tuple[str, str, Any]]:
     from gate.scenarios.req7_retro_scenarios import REQ7_RETRO_SCENARIOS
     from gate.scenarios.status_scenarios import STATUS_SCENARIOS
     from gate.scenarios.v3_core_scenarios import V3_CORE_SCENARIOS
+    from gate.scenarios.v4_scenarios import V4_SCENARIOS
 
     return (
         list(SCENARIOS)
@@ -3491,6 +3512,7 @@ def build_all_scenarios() -> list[tuple[str, str, Any]]:
         + list(REQ5_FOLLOW_SCENARIOS)
         + list(REQ7_HELP_SCENARIOS)
         + list(REQ7_RETRO_SCENARIOS)
+        + list(V4_SCENARIOS)
     )
 
 
@@ -3544,6 +3566,7 @@ def main(argv: list[str] | None = None) -> int:
     from gate.scenarios.req7_retro_scenarios import REQ7_RETRO_SCENARIOS
     from gate.scenarios.status_scenarios import STATUS_SCENARIOS
     from gate.scenarios.v3_core_scenarios import V3_CORE_SCENARIOS
+    from gate.scenarios.v4_scenarios import V4_SCENARIOS
 
     if args.core:
         all_scenarios = [s for s in all_scenarios if s[0] in CORE_SCENARIO_IDS]
@@ -3602,7 +3625,8 @@ def main(argv: list[str] | None = None) -> int:
     req5_fol_n = len(REQ5_FOLLOW_SCENARIOS)
     req7_hlp_n = len(REQ7_HELP_SCENARIOS)
     req7_ret_n = len(REQ7_RETRO_SCENARIOS)
-    print(f"\nSummary: {passed}/{len(all_scenarios)} PASS (原有 {orig_n} + R2 {r2_n} + R4 {r4_n} + R5 {r5_n} + V3 {v3_n} + REQ6 {req6_n} + REQ5-CFG {req5_cfg_n} + REQ5-PATROL {req5_pat_n} + REQ5-FOLLOW {req5_fol_n} + REQ7-HELP {req7_hlp_n} + REQ7-RETRO {req7_ret_n}), {blocked} BLOCKED-DOC, {failed} FAIL")
+    v4_n = len(V4_SCENARIOS)
+    print(f"\nSummary: {passed}/{len(all_scenarios)} PASS (原有 {orig_n} + R2 {r2_n} + R4 {r4_n} + R5 {r5_n} + V3 {v3_n} + REQ6 {req6_n} + REQ5-CFG {req5_cfg_n} + REQ5-PATROL {req5_pat_n} + REQ5-FOLLOW {req5_fol_n} + REQ7-HELP {req7_hlp_n} + REQ7-RETRO {req7_ret_n} + V4 {v4_n}), {blocked} BLOCKED-DOC, {failed} FAIL")
     if len(timings) >= 5:
         top10 = sorted(timings, reverse=True)[:10]
         top_str = ", ".join(f"{sid}={ms:.0f}ms/{calls}cli" for ms, sid, calls in top10)

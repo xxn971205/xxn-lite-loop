@@ -34,14 +34,17 @@ __all__ = [
     "claims_dir",
     "compute_claim_high_water_seq",
     "find_claim_indices_for_brief",
+    "find_claim_indices_for_issue",
     "find_local_light_claims_for_issue_and_dir",
     "format_eperm_guidance",
     "is_claim_logged_in_entries",
+    "is_claim_marker_owned_by",
     "is_permission_oserror",
     "load_claim_index",
     "parse_local_claim_key",
     "probe_claim_stage_a_writable",
     "probe_dir_writable",
+    "purge_claim_indices_for_issue",
     "release_claim_local",
     "write_claim_index",
     "write_claim_marker",
@@ -328,15 +331,20 @@ def load_claim_index(
     return data if isinstance(data, dict) else None
 
 
-def find_claim_indices_for_brief(
+def find_claim_indices_for_issue(
     issue_ref: str,
-    local_brief_key: str,
     *,
     fallback_dir: Path | None = None,
     write_log: WriteLogStore | None = None,
     forge: Any | None = None,
+    loop_home: Path | None = None,
 ) -> list[tuple[Path, dict[str, Any]]]:
-    cdir = claims_dir(fallback_dir=fallback_dir, write_log=write_log, forge=forge)
+    """Return all local claim index `(path, payload)` entries belonging to `issue_ref`."""
+    cdir = (
+        Path(loop_home) / CLAIMS_DIRNAME
+        if loop_home is not None
+        else claims_dir(fallback_dir=fallback_dir, write_log=write_log, forge=forge)
+    )
     if not cdir.is_dir():
         return []
     canon = canonicalize_issue_ref(issue_ref).lower()
@@ -349,13 +357,107 @@ def find_claim_indices_for_brief(
         if not isinstance(data, dict):
             continue
         raw_iss = str(data.get("issue_ref") or "")
-        if canonicalize_issue_ref(raw_iss).lower() != canon:
+        if not raw_iss or canonicalize_issue_ref(raw_iss).lower() != canon:
             continue
+        found.append((p, data))
+    found.sort(key=lambda item: (str(item[1].get("brief_key") or ""), int(item[1].get("seq") or 0)))
+    return found
+
+
+def find_claim_indices_for_brief(
+    issue_ref: str,
+    local_brief_key: str,
+    *,
+    fallback_dir: Path | None = None,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+) -> list[tuple[Path, dict[str, Any]]]:
+    found: list[tuple[Path, dict[str, Any]]] = []
+    for p, data in find_claim_indices_for_issue(
+        issue_ref, fallback_dir=fallback_dir, write_log=write_log, forge=forge
+    ):
         bk = str(data.get("brief_key") or "")
         if bk == local_brief_key or bk == f"{issue_ref}:{local_brief_key}":
             found.append((p, data))
     found.sort(key=lambda item: int(item[1].get("seq") or 0))
     return found
+
+
+def is_claim_marker_owned_by(
+    marker_path: Path,
+    *,
+    issue_ref: str,
+    local_claim_id: str,
+    worktree_root: str | Path | None = None,
+    main_checkout: str | None = None,
+) -> tuple[str, str | None]:
+    """Inspect `marker_path` ownership relative to `(issue_ref, local_claim_id)`.
+
+    Returns `(status, detail)` where `status` is one of:
+    - `"missing"`: marker does not exist (nor symlink)
+    - `"owned"`: valid marker owned by `(issue_ref, local_claim_id)`
+    - `"other"`: valid marker owned by a different issue or claim_id
+    - `"corrupt"`: marker exists/is symlink but fails validation
+    """
+    if not (marker_path.exists() or marker_path.is_symlink()):
+        return "missing", None
+    git_dir = marker_path.parent
+    wt_root = Path(str(worktree_root or git_dir))
+    parsed_m, err = parse_claim_marker_file(
+        marker_path,
+        git_dir=git_dir,
+        worktree_root=wt_root,
+        main_checkout=main_checkout,
+    )
+    if parsed_m is None:
+        return "corrupt", err or f"认领标记无效: {marker_path}"
+    m_local = (
+        parsed_m.claim_id.split(":", 1)[1]
+        if ":claim:" in parsed_m.claim_id and "#" in parsed_m.claim_id.split(":", 1)[0]
+        else parsed_m.claim_id
+    )
+    same_issue = (
+        not issue_ref
+        or canonicalize_issue_ref(parsed_m.issue_ref).lower() == canonicalize_issue_ref(issue_ref).lower()
+    )
+    if same_issue and (not local_claim_id or m_local == local_claim_id):
+        return "owned", None
+    return "other", f"{parsed_m.issue_ref}:{m_local}"
+
+
+def purge_claim_indices_for_issue(
+    issue_ref: str,
+    *,
+    fallback_dir: Path | None = None,
+    write_log: WriteLogStore | None = None,
+    forge: Any | None = None,
+    loop_home: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """D4.3: Remove claim index files after `loop:已结束`, keeping any index whose worktree marker still exists."""
+    purged: list[str] = []
+    errors: list[str] = []
+    for idx_p, data in find_claim_indices_for_issue(
+        issue_ref, fallback_dir=fallback_dir, write_log=write_log, forge=forge, loop_home=loop_home
+    ):
+        raw_mp = data.get("marker_path")
+        if data.get("mode") == "worktree" and isinstance(raw_mp, str) and raw_mp.strip():
+            m_status, _ = is_claim_marker_owned_by(
+                Path(raw_mp),
+                issue_ref=str(data.get("issue_ref") or issue_ref),
+                local_claim_id=str(data.get("claim_id") or ""),
+                worktree_root=data.get("worktree_root"),
+                main_checkout=data.get("main_checkout") if isinstance(data.get("main_checkout"), str) else None,
+            )
+            if m_status == "owned":
+                continue
+        try:
+            idx_p.unlink()
+            purged.append(str(idx_p))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append(f"{idx_p}: {exc}")
+    return purged, errors
 
 
 def find_local_light_claims_for_issue_and_dir(
@@ -471,7 +573,7 @@ def release_claim_local(
                 raise ValidationError(f"移除认领标记失败（{target_marker}）：{exc}") from exc
 
     updated = dict(index_payload)
-    updated["released_at"] = released_at or now_iso()
+    updated["released_at"] = released_at or index_payload.get("released_at") or now_iso()
     try:
         write_claim_index(index_path, updated)
     except OSError as exc:
