@@ -9,6 +9,7 @@ from typing import Any
 
 from .claim_marker import inspect_linked_worktree
 from .paths import parse_loop_workdir
+from .session_context import classify_path_context
 
 __all__ = [
     "WAKEUP_ROLES",
@@ -49,36 +50,101 @@ def resolve_wakeup_model(
     return None
 
 
+def _iter_registered_repo_dirs(config: Mapping[str, Any] | None) -> list[Path]:
+    if not isinstance(config, Mapping):
+        return []
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    repo_dirs = config.get("repo_dirs")
+    if isinstance(repo_dirs, Mapping):
+        for raw in repo_dirs.values():
+            if isinstance(raw, str) and raw.strip():
+                key = raw.strip()
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(Path(key))
+    repos_cfg = config.get("repos_config")
+    if isinstance(repos_cfg, Mapping):
+        for entry in repos_cfg.values():
+            if isinstance(entry, Mapping):
+                for key_name in ("local_path", "path", "dir"):
+                    raw = entry.get(key_name)
+                    if isinstance(raw, str) and raw.strip():
+                        key = raw.strip()
+                        if key not in seen:
+                            seen.add(key)
+                            candidates.append(Path(key))
+    return candidates
+
+
+def _is_registered_main_checkout(path: str | Path, config: Mapping[str, Any] | None) -> bool:
+    if not isinstance(config, Mapping):
+        return False
+    return classify_path_context(str(path), config=config).kind == "registered_main_checkout"
+
+
+def _find_registered_main_checkout(
+    config: Mapping[str, Any] | None,
+    *,
+    preferred: str | Path | None = None,
+) -> str | None:
+    if not isinstance(config, Mapping):
+        return None
+    if preferred is not None:
+        p = Path(preferred)
+        insp = inspect_linked_worktree(p)
+        cand = Path(insp.main_checkout) if insp.main_checkout else p
+        if cand.is_dir() and _is_registered_main_checkout(cand, config):
+            return str(cand)
+    for cand in _iter_registered_repo_dirs(config):
+        if cand.is_dir() and _is_registered_main_checkout(cand, config):
+            return str(cand)
+    return None
+
+
 def resolve_wakeup_run_dir(
     role: str,
     *,
+    config: Mapping[str, Any] | None = None,
     cwd: str | Path | None = None,
     repo_dir: str | Path | None = None,
 ) -> str:
-    """Return a legal directory for launching or resuming `scheduler`/`patrol` (never a linked worktree)."""
+    """Return a legal directory for launching or resuming `scheduler`/`patrol` (never an unregistered repo or `roles/搭档`)."""
     raw_cwd = str(cwd) if cwd is not None else os.getcwd()
     wctx = parse_loop_workdir(raw_cwd)
     target_role_name = _LEGACY_ROLE_DIR_NAME.get(role)
     if target_role_name:
         cwd_path = Path(raw_cwd)
+        partner_dir: Path | None = None
         if wctx is not None and wctx.role == "搭档":
             for cand in (cwd_path, *cwd_path.parents):
                 if cand.name == "搭档" and cand.parent.name == "roles":
-                    sibling = cand.parent / target_role_name
-                    if sibling.is_dir():
-                        return str(sibling)
+                    partner_dir = cand
                     break
-            return raw_cwd
-        if cwd_path.name == "搭档" and cwd_path.parent.name == "roles":
-            sibling = cwd_path.parent / target_role_name
+        elif cwd_path.name == "搭档" and cwd_path.parent.name == "roles":
+            partner_dir = cwd_path
+        if partner_dir is not None:
+            sibling = partner_dir.parent / target_role_name
             if sibling.is_dir():
                 return str(sibling)
-            return raw_cwd
+            reg_dir = _find_registered_main_checkout(config, preferred=repo_dir)
+            if reg_dir is not None:
+                return reg_dir
+            return str(sibling)
 
     insp = inspect_linked_worktree(raw_cwd)
     if insp.state in {"unclaimed_linked_worktree", "claimed_worktree", "corrupt_claim_marker"}:
         if insp.main_checkout:
-            return insp.main_checkout
+            if not isinstance(config, Mapping) or _is_registered_main_checkout(insp.main_checkout, config):
+                return insp.main_checkout
+
+    if isinstance(config, Mapping):
+        if _is_registered_main_checkout(raw_cwd, config):
+            return raw_cwd
+        reg_dir = _find_registered_main_checkout(config, preferred=repo_dir)
+        if reg_dir is not None:
+            return reg_dir
+        return raw_cwd
 
     if repo_dir is not None:
         rpath = Path(repo_dir)
@@ -98,6 +164,7 @@ def _build_role_signal(
     needed: bool,
     reason: str,
     model: str | None,
+    config: Mapping[str, Any] | None,
     cwd: str | Path | None,
     repo_dir: str | Path | None,
     issue_ref: str | None,
@@ -112,7 +179,7 @@ def _build_role_signal(
             "first_message": None,
         }
     clean_reason = reason.strip() or ("需要推进需求状态机" if role == "scheduler" else "需要执行全局巡检")
-    run_dir = resolve_wakeup_run_dir(role, cwd=cwd, repo_dir=repo_dir)
+    run_dir = resolve_wakeup_run_dir(role, config=config, cwd=cwd, repo_dir=repo_dir)
     focus = f"（刚更新 {issue_ref}）" if issue_ref else ""
     if role == "scheduler":
         title = f"【Loop 调度】推进 {issue_ref}" if issue_ref else "【Loop 调度】全局推进"
@@ -158,6 +225,7 @@ def build_wakeup_signals(
             needed=bool(scheduler_needed),
             reason=scheduler_reason,
             model=resolve_wakeup_model("scheduler", config=config, models=models),
+            config=config,
             cwd=cwd,
             repo_dir=repo_dir,
             issue_ref=issue_ref,
@@ -167,6 +235,7 @@ def build_wakeup_signals(
             needed=bool(eff_patrol_needed),
             reason=eff_patrol_reason,
             model=resolve_wakeup_model("patrol", config=config, models=models),
+            config=config,
             cwd=cwd,
             repo_dir=repo_dir,
             issue_ref=issue_ref,

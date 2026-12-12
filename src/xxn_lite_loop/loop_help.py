@@ -719,6 +719,7 @@ def run_help(
     machine_facts: MachineFacts | None = None
     repo_facts: RepoFacts | None = None
     decision: EntryDecision | None = None
+    trusted_cfg: Mapping[str, Any] | None = None
 
     if not skill_only_mode:
         trusted_cfg = _load_trusted_config(cfg_path, config_explicit, local_home)
@@ -774,6 +775,7 @@ def run_help(
         sched_needed = not bool(st_summary.get("idle", True))
         patrol_needed = bool(st_summary.get("patrol_needed", False))
     wakeup_payload = build_wakeup_signals(
+        config=runtime_config if isinstance(runtime_config, Mapping) else trusted_cfg,
         models=effective_models,
         cwd=eff_cwd,
         repo_dir=resolved_repo_dir,

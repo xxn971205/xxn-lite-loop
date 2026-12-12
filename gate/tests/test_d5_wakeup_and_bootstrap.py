@@ -439,6 +439,166 @@ class TestPartnerCommandsWakeupAndHelpReuse(unittest.TestCase):
             self.assertFalse(payload["wakeup"]["scheduler"]["needed"])
             self.assertFalse(payload["wakeup"]["patrol"]["needed"])
 
+    def test_cross_repo_help_with_unregistered_repo_dir_keeps_registered_main_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            loop_home = root / ".xxn-loop"
+            loop_home.mkdir()
+            repo_a = root / "repo-A"
+            repo_b = root / "repo-B"
+            for repo_dir, slug in ((repo_a, "team/A"), (repo_b, "team/B")):
+                repo_dir.mkdir()
+                _git(repo_dir, "init", "-b", "main")
+                _git(repo_dir, "remote", "add", "origin", f"https://github.com/{slug}.git")
+            cfg_path = root / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {"owner": OWNER, "repos": ["team/A"], "repo_dirs": {"team/A": str(repo_a)}},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            store_path = root / "store.json"
+            FakeForge(store_path).save()
+
+            intake_f = root / "intake.md"
+            intake_f.write_text("---\nsource: 用户\n---\n跨仓探针\n", encoding="utf-8")
+            p_new = _run_cli(
+                ["new", "--repo", "team/A", "--title", "跨仓目录回归", "--file", str(intake_f)],
+                cwd=repo_a,
+                loop_home=loop_home,
+                config_path=cfg_path,
+                store_path=store_path,
+            )
+            self.assertEqual(p_new.returncode, 0, p_new.stderr)
+            iss = json.loads(p_new.stdout)["issue"]
+            plan_f = root / "plan.md"
+            plan_f.write_text(
+                "---\nversion: 1\ntier: 定型\nstages:\n  - id: '3.1'\n    name: 实施\n    task: 实施\n    done_when: [完成]\n"
+                "gates:\n  进入阶段交付: 停\nconfirm:\n  确认开工: 开\n  合并进基线: 关\nretro: false\n---\n计划\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _run_cli(
+                    ["record", "plan", "--issue", iss, "--file", str(plan_f), "--json"],
+                    cwd=repo_a,
+                    loop_home=loop_home,
+                    config_path=cfg_path,
+                    store_path=store_path,
+                ).returncode,
+                0,
+            )
+            run_f = root / "run.md"
+            run_f.write_text("---\nstate: on\n---\n开始\n", encoding="utf-8")
+            self.assertEqual(
+                _run_cli(
+                    ["record", "run", "--issue", iss, "--file", str(run_f), "--json"],
+                    cwd=repo_a,
+                    loop_home=loop_home,
+                    config_path=cfg_path,
+                    store_path=store_path,
+                ).returncode,
+                0,
+            )
+
+            # Querying unregistered repo_b from registered repo_a MUST keep run_dir on repo_a!
+            p_help_a = _run_cli(
+                ["help", "--repo-dir", str(repo_b), "--json"],
+                cwd=repo_a,
+                loop_home=loop_home,
+                config_path=cfg_path,
+                store_path=store_path,
+            )
+            self.assertEqual(p_help_a.returncode, 0, p_help_a.stderr)
+            d_help_a = json.loads(p_help_a.stdout)
+            self.assertTrue(d_help_a["wakeup"]["scheduler"]["needed"])
+            run_dir = Path(d_help_a["wakeup"]["scheduler"]["run_dir"]).resolve()
+            self.assertEqual(run_dir, repo_a.resolve())
+
+            # Querying unregistered repo_b from an unrelated directory ALSO resolves to registered repo_a!
+            other_dir = root / "unrelated"
+            other_dir.mkdir()
+            p_help_u = _run_cli(
+                ["help", "--repo-dir", str(repo_b), "--json"],
+                cwd=other_dir,
+                loop_home=loop_home,
+                config_path=cfg_path,
+                store_path=store_path,
+            )
+            self.assertEqual(p_help_u.returncode, 0, p_help_u.stderr)
+            d_help_u = json.loads(p_help_u.stdout)
+            self.assertEqual(Path(d_help_u["wakeup"]["scheduler"]["run_dir"]).resolve(), repo_a.resolve())
+
+            # Scheduler action MUST succeed when executed in the returned run_dir
+            p_nx = _run_cli(
+                ["next", "--issue", iss, "--json"],
+                cwd=run_dir,
+                loop_home=loop_home,
+                config_path=cfg_path,
+                store_path=store_path,
+            )
+            self.assertEqual(p_nx.returncode, 0, p_nx.stderr)
+            act = json.loads(p_nx.stdout)["actions"][0]
+            p_act = _run_cli(
+                ["record", "bell", "--action", act["key"], "--json"],
+                cwd=run_dir,
+                loop_home=loop_home,
+                config_path=cfg_path,
+                store_path=store_path,
+            )
+            self.assertEqual(p_act.returncode, 0, p_act.stderr)
+
+    def test_legacy_partner_missing_sibling_never_falls_back_to_partner_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            loop_home = root / ".xxn-loop"
+            partner_dir = loop_home / "roles" / "搭档"
+            sched_dir = loop_home / "roles" / "调度"
+            patrol_dir = loop_home / "roles" / "巡检"
+            partner_dir.mkdir(parents=True)
+
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({"owner": OWNER, "repos": [REPO]}, ensure_ascii=False), encoding="utf-8")
+            store_path = root / "store.json"
+            FakeForge(store_path).save()
+
+            intake_f = root / "intake.md"
+            intake_f.write_text("---\nsource: 用户\n---\n缺同级目录回归\n", encoding="utf-8")
+            p_new = _run_cli(
+                ["new", "--repo", REPO, "--title", "缺同级目录", "--file", str(intake_f)],
+                cwd=partner_dir,
+                loop_home=loop_home,
+                config_path=cfg_path,
+                store_path=store_path,
+            )
+            self.assertEqual(p_new.returncode, 0, p_new.stderr)
+            d_new = json.loads(p_new.stdout)
+            self.assertEqual(Path(d_new["wakeup"]["scheduler"]["run_dir"]), sched_dir)
+            self.assertEqual(Path(d_new["wakeup"]["patrol"]["run_dir"]), patrol_dir)
+            self.assertNotEqual(Path(d_new["wakeup"]["scheduler"]["run_dir"]).resolve(), partner_dir.resolve())
+            self.assertFalse(sched_dir.exists(), "wakeup resolution must remain strictly read-only (no mkdir)")
+            self.assertFalse(patrol_dir.exists(), "wakeup resolution must remain strictly read-only (no mkdir)")
+
+            # When a registered main checkout exists in config, prefer that existing legal directory
+            main_repo = root / "demo-main"
+            main_repo.mkdir()
+            _git(main_repo, "init", "-b", "main")
+            _git(main_repo, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+            cfg_with_repo = {
+                "owner": OWNER,
+                "repos": [REPO],
+                "repo_dirs": {REPO: str(main_repo)},
+                "_repos_source": "explicit",
+            }
+            self.assertEqual(
+                Path(resolve_wakeup_run_dir("scheduler", config=cfg_with_repo, cwd=partner_dir)).resolve(),
+                main_repo.resolve(),
+            )
+            self.assertEqual(
+                Path(resolve_wakeup_run_dir("patrol", config=cfg_with_repo, cwd=partner_dir)).resolve(),
+                main_repo.resolve(),
+            )
+
     def test_retro_method_and_agents_md_comply_with_d5_and_contract_18(self) -> None:
         retro_text = (METHODS_REPO_DIR / "retro.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(retro_text.splitlines()), 30)

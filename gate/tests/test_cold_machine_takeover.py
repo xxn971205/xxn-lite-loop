@@ -267,7 +267,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertIn("待接管", w["why"])
         self.assertIn("整体拷入该需求的全部条目", w["why"])
         # Cross-check with independent checker
-        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, ref, nx, step="cold-next")
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, ref, nx, step="cold-next",
+            features=("claim", "no_workdir", "wakeup"),
+        )
 
         # 2) `loop patrol` on cold machine with missing host session -> 0 findings (NO 对账不符, NO 失联), 0 Git writes
         rc_pat, out_pat, err_pat, _ = self.h.run_cli(
@@ -357,7 +360,10 @@ class TestColdMachineTakeover(unittest.TestCase):
                 self.assertEqual(nx["waiting"][0]["ref"], f"{target_ref}:intake")
                 self.assertIn("待接管", nx["waiting"][0]["why"])
                 self.assertIn(expected_hint, nx["waiting"][0]["why"])
-                indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, target_ref, nx, step=f"cold-{expected_hint}")
+                indep_checker.check_after_next(
+                    self.h.store_path, self.h.cold_home, OWNER, target_ref, nx, step=f"cold-{expected_hint}",
+                    features=("claim", "no_workdir", "wakeup"),
+                )
 
                 # Patrol must NOT record any bell/patrol finding for these cold anomalies
                 rc_p, out_p, err_p, _ = self.h.run_cli(
@@ -377,7 +383,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(nx_cl["actions"], [])
         self.assertEqual(nx_cl["waiting"][0]["ref"], f"{ref_closing}:intake")
         self.assertIn("待接管", nx_cl["waiting"][0]["why"])
-        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, ref_closing, nx_cl, step="cold-closing")
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, ref_closing, nx_cl, step="cold-closing",
+            features=("claim", "no_workdir", "wakeup"),
+        )
 
         # Ended issue has 0 actions and 0 waiting (not takeover_pending)
         rc_end, out_end, err_end, _ = self.h.run_cli(["next", "--issue", ref_end], home=self.h.cold_home)
@@ -413,6 +422,7 @@ class TestColdMachineTakeover(unittest.TestCase):
             self.h.role_dir(self.h.cold_home, "搭档"),
             {"rc": rc_ad, "stdout": out_ad, "log_delta": delta},
             step="adopt-voided-history",
+            features=("claim", "no_workdir", "wakeup"),
         )
 
     # ------------------------------------------------------------------
@@ -441,7 +451,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(rc_pre, 0, err_pre)
         nx_pre = json.loads(out_pre)
         self.assertEqual(nx_pre["actions"], [])
-        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, ref, nx_pre, step="inflight-cold-pre")
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, ref, nx_pre, step="inflight-cold-pre",
+            features=("claim", "no_workdir", "wakeup"),
+        )
 
         # Partner runs `--adopt-log`
         store_before = self.h.store_path.read_bytes()
@@ -456,6 +469,7 @@ class TestColdMachineTakeover(unittest.TestCase):
             self.h.role_dir(self.h.cold_home, "搭档"),
             {"rc": rc_ad, "stdout": out_ad, "log_delta": delta},
             step="adopt-inflight-subcomment",
+            features=("claim", "no_workdir", "wakeup"),
         )
 
         # Inspect adopted log entry for rev_c: MUST have brief_key & semantic_hash, MUST NOT fabricate pre_write_max_comment_id or plan_hash
@@ -478,7 +492,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(rc_post, 0, err_post)
         nx_post = json.loads(out_post)
         self.assertFalse(any(a.get("type") == "结束会话" for a in nx_post["actions"]), nx_post)
-        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, ref, nx_post, step="inflight-cold-post")
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, ref, nx_post, step="inflight-cold-post",
+            features=("claim", "no_workdir", "wakeup"),
+        )
 
         # Idempotent second run -> status="已存在", 0 writes
         wl_bytes_before = (self.h.cold_home / "write-log.jsonl").read_bytes()
@@ -545,6 +562,7 @@ class TestColdMachineTakeover(unittest.TestCase):
             self.h.role_dir(self.h.cold_home, "搭档"),
             {"rc": rc_void, "stdout": out_void, "written_records": [void_rec_written], "log_delta": delta_void},
             step="takeover-void",
+            features=("claim", "no_workdir", "wakeup"),
         )
 
         # 3) Issue is STILL takeover_pending when only `takeover_void` entry exists
@@ -555,7 +573,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         nx2 = json.loads(out_nx2)
         self.assertEqual(nx2["actions"], [])
         self.assertIn("待接管", nx2["waiting"][0]["why"])
-        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, ref, nx2, step="post-takeover-void-still-cold")
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, ref, nx2, step="post-takeover-void-still-cold",
+            features=("claim", "no_workdir", "wakeup"),
+        )
 
         # 4) Now `--adopt-log` succeeds, keeping the existing `takeover_void` line without duplicating comment_id
         rc_ad, out_ad, err_ad, delta_ad = self.h.run_cli(["sync", "--adopt-log", "--issue", ref], home=self.h.cold_home)
@@ -572,6 +593,7 @@ class TestColdMachineTakeover(unittest.TestCase):
             self.h.role_dir(self.h.cold_home, "搭档"),
             {"rc": rc_ad, "stdout": out_ad, "log_delta": delta_ad},
             step="adopt-after-takeover-void",
+            features=("claim", "no_workdir", "wakeup"),
         )
 
         # 5) Strict Attack 1/2/3 is restored immediately after adopt; tampering fails reconcile & `--adopt-log` rejects washing
@@ -862,6 +884,7 @@ class TestColdMachineTakeover(unittest.TestCase):
             self.h.role_dir(self.h.cold_home, "搭档"),
             {"rc": rc_ad, "stdout": out_ad, "log_delta": delta_ad},
             step="adopt-no-intake",
+            features=("claim", "no_workdir", "wakeup"),
         )
         rc_in2, out_in2, err_in2, _ = self.h.run_cli(["record", "intake", "--issue", ref], home=self.h.cold_home)
         self.assertEqual(rc_in2, 0, err_in2)
@@ -918,7 +941,8 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(nx3["waiting"][0]["ref"], f"{ref3}:intake")
         self.assertIn("待接管", nx3["waiting"][0]["why"])
         indep_checker.check_after_next(
-            self.h.store_path, self.h.cold_home, OWNER, ref3, nx3, step="only-unclosed-loop-block"
+            self.h.store_path, self.h.cold_home, OWNER, ref3, nx3, step="only-unclosed-loop-block",
+            features=("claim", "no_workdir", "wakeup"),
         )
 
     def test_cross_issue_brief_ref_and_malformed_run_state_rejected_without_crashing_queries(self) -> None:
@@ -968,7 +992,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(nb["waiting"][0]["on"], "搭档")
         self.assertIn("待接管", nb["waiting"][0]["why"])
         self.assertIn("坏记录", nb["waiting"][0]["why"])
-        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, iss_b, nb, step="bad-run-cold-next")
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, iss_b, nb, step="bad-run-cold-next",
+            features=("claim", "no_workdir", "wakeup"),
+        )
 
         rc_hot_n, out_hot_n, err_hot_n, _ = self.h.run_cli(["next", "--issue", ref_hot], home=self.h.cold_home)
         self.assertEqual(rc_hot_n, 0, err_hot_n)
@@ -1194,6 +1221,7 @@ class TestColdMachineTakeover(unittest.TestCase):
                 self.h.role_dir(self.h.cold_home, "搭档"),
                 {"rc": rc, "stdout": out, "log_delta": delta},
                 step=step,
+                features=("claim", "no_workdir", "wakeup"),
             )
 
         def _check_intake_ok(ref: str, step: str) -> None:
@@ -1216,6 +1244,7 @@ class TestColdMachineTakeover(unittest.TestCase):
                     "log_delta": delta,
                 },
                 step=step,
+                features=("claim", "no_workdir", "wakeup"),
             )
 
         def _assert_reconcile_ok(ref: str) -> None:
@@ -1236,7 +1265,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(n1["actions"], [])
         self.assertIn("待接管", n1["waiting"][0]["why"])
         self.assertIn("须先处理才能接管，接管命令会给出办法", n1["waiting"][0]["why"])
-        indep_checker.check_after_next(self.h.store_path, self.h.cold_home, OWNER, ref1, n1, step="no-intake-1-next")
+        indep_checker.check_after_next(
+            self.h.store_path, self.h.cold_home, OWNER, ref1, n1, step="no-intake-1-next",
+            features=("claim", "no_workdir", "wakeup"),
+        )
 
         rc_in1, _, err_in1, _ = self.h.run_cli(["record", "intake", "--issue", ref1], home=self.h.cold_home)
         self.assertEqual(rc_in1, 1)
