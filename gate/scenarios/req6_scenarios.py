@@ -123,7 +123,9 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     assert "中途发生上下文压缩须先重读本简报和本阶段记录。" in brief1, brief1
     assert "全局个人规则若与 Loop 规范或工程规范冲突" in brief1, brief1
     assert d1["design_hash"] in brief1 and d1["te_hash"] in brief1, brief1
-    assert "{" not in brief1.splitlines()[0] and "org/backend ->" in brief1 and "org/frontend ->" in brief1, brief1
+    assert "{" not in brief1.splitlines()[0] and "仓库：org/backend、org/frontend" in brief1.splitlines()[0], brief1
+    assert "工作目录：" not in brief1, brief1
+    assert f"loop claim --brief {b1['fq_key']}" in brief1, brief1
     assert "hints.md" in brief1, brief1
     assert check_no_host_call_table(brief1) == [], brief1
 
@@ -148,7 +150,10 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     assert b31["key"] == "brief:3.1#1"
     brief31 = b31["brief"]
     assert validate_brief_text(brief31, session="阶段", unit_id="3.1") == [], brief31
-    assert "org/backend ->" in brief31 and "org/frontend ->" in brief31, brief31
+    assert "{" not in brief31.splitlines()[0] and "仓库：org/backend、org/frontend" in brief31.splitlines()[0], brief31
+    assert "工作目录：" not in brief31, brief31
+    assert f"loop claim --brief {b31['fq_key']}" in brief31, brief31
+    assert f"git push origin HEAD:refs/heads/{b31['branch']}" in brief31, brief31
     assert b31["branch"] in brief31, brief31
     h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"]["org/backend"])
     h.drain_merge_auto_confirm(iss, "3.1", 1)

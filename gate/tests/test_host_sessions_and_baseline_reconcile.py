@@ -671,8 +671,9 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
 
     def test_reconcile_reports_permission_error_on_worktree_entry(self) -> None:
         issue_ref, brief = self._create_issue_with_stage31("ProtectedWorktree")
-        raw_workdir = brief["workdir"]
-        workdir = self.home.parent / raw_workdir.removeprefix("~/") if raw_workdir.startswith("~/") else Path(raw_workdir)
+        self.assertNotIn("workdir", brief)
+        repo_part, num_part = issue_ref.rsplit("#", 1)
+        workdir = self.home.resolve() / "work" / f"{repo_part.replace('/', '+')}-{num_part}" / "3.1#1" / repo_part.replace("/", "+")
         workdir.mkdir(parents=True, exist_ok=True)
         original_stat = Path.stat
         for inaccessible in (workdir, workdir / ".git"):
@@ -745,7 +746,7 @@ class TestFiveCheckReconcileAndCloseHardGate(unittest.TestCase):
         # Clear baseline fault; test worktree rules: plain empty dir MUST NOT false-flag!
         forge.data["repos"][REPO].pop("baselines", None)
         forge.save()
-        wd = Path(b1["workdir"].replace("~", str(self.home.parent), 1)) if b1["workdir"].startswith("~") else Path(b1["workdir"])
+        self.assertNotIn("workdir", b1)
         # Active running worktree with real `.git` is allowed
         wd_real = self.home / "work" / "org+app-1" / "3.1#1"
         wd_real.mkdir(parents=True, exist_ok=True)

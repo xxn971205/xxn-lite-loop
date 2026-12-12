@@ -255,6 +255,19 @@ class ReconcileFixture(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         return issue_ref
 
+    def _legacy_brief_dir(self, issue_ref: str, brief_key: str) -> Path:
+        repo_part, num_part = issue_ref.rsplit("#", 1)
+        unit_part, att_part = brief_key.removeprefix("brief:").rsplit("#", 1)
+        wd = (
+            self.home
+            / "work"
+            / f"{repo_part.replace('/', '+')}-{num_part}"
+            / f"{unit_part.replace(':', '+')}#{att_part}"
+            / repo_part.replace("/", "+")
+        )
+        wd.mkdir(parents=True, exist_ok=True)
+        return wd
+
     def _advance_to_merge_ready(self, issue_ref: str) -> tuple[dict[str, Any], str]:
         """Advance issue through stage 1 -> stage 3.1 receipt + open PR + auto-confirm so merge action is ready."""
         sched = self.home / "roles" / "调度"
@@ -265,10 +278,11 @@ class ReconcileFixture(unittest.TestCase):
         rc, out, err = self._run_cli(["brief", "--action", act1["key"]], cwd=sched)
         self.assertEqual(rc, 0, err)
         b1 = json.loads(out)
-        Path(b1["workdir"]).mkdir(parents=True, exist_ok=True)
+        self.assertNotIn("workdir", b1)
+        b1_dir = self._legacy_brief_dir(issue_ref, b1["key"])
         rc, _, err = self._run_cli(
             ["receipt", "--brief", b1["fq_key"], "--file", str(self._write_md("r1", _receipt_done_md()))],
-            cwd=Path(b1["workdir"]),
+            cwd=b1_dir,
         )
         self.assertEqual(rc, 0, err)
         # Stop stage 1
@@ -294,7 +308,8 @@ class ReconcileFixture(unittest.TestCase):
         rc, out, err = self._run_cli(["brief", "--action", act31["key"]], cwd=sched)
         self.assertEqual(rc, 0, err)
         b31 = json.loads(out)
-        Path(b31["workdir"]).mkdir(parents=True, exist_ok=True)
+        self.assertNotIn("workdir", b31)
+        b31_dir = self._legacy_brief_dir(issue_ref, b31["key"])
         # Register open PR for 3.1#1
         forge = FakeForge(self.store_path)
         expected_base = default_baseline_branch(forge.get_issue(issue_ref))
@@ -311,7 +326,7 @@ class ReconcileFixture(unittest.TestCase):
         # Submit receipt 3.1#1
         rc, _, err = self._run_cli(
             ["receipt", "--brief", b31["fq_key"], "--file", str(self._write_md("r31", _receipt_done_md()))],
-            cwd=Path(b31["workdir"]),
+            cwd=b31_dir,
         )
         self.assertEqual(rc, 0, err)
         # Stop delivered 3.1#1

@@ -215,8 +215,8 @@ class TestReconcileRegressions(ReconcileFixture):
         rc, out, err = self._run_cli(["brief", "--action", open_act["key"]], cwd=sched)
         self.assertEqual(rc, 0, err)
         brief_info = json.loads(out)
-        brief_dir = Path(brief_info["workdir"])
-        brief_dir.mkdir(parents=True, exist_ok=True)
+        self.assertNotIn("workdir", brief_info)
+        brief_dir = self._legacy_brief_dir(issue_ref, brief_info["key"])
         fq_brief = f"{issue_ref}:{brief_info['key']}"
 
         forge = FakeForge(self.store_path)
@@ -257,8 +257,8 @@ class TestReconcileRegressions(ReconcileFixture):
         rc, out, err = self._run_cli(["brief", "--action", open_act2["key"]], cwd=sched)
         self.assertEqual(rc, 0, err)
         brief_info2 = json.loads(out)
-        brief_dir2 = Path(brief_info2["workdir"])
-        brief_dir2.mkdir(parents=True, exist_ok=True)
+        self.assertNotIn("workdir", brief_info2)
+        brief_dir2 = self._legacy_brief_dir(issue_ref2, brief_info2["key"])
         fq_brief2 = f"{issue_ref2}:{brief_info2['key']}"
 
         forge2 = FakeForge(self.store_path)
@@ -477,8 +477,8 @@ class TestReconcileRegressions(ReconcileFixture):
         rc, out, err = self._run_cli(["brief", "--action", open_act["key"]], cwd=sched)
         self.assertEqual(rc, 0, err)
         brief_info = json.loads(out)
-        brief_dir = Path(brief_info["workdir"])
-        brief_dir.mkdir(parents=True, exist_ok=True)
+        self.assertNotIn("workdir", brief_info)
+        brief_dir = self._legacy_brief_dir(issue_ref, brief_info["key"])
         fq_brief = f"{issue_ref}:{brief_info['key']}"
 
         rcpt_md = self._write_md("rcpt_readback_eio", _receipt_done_md())
@@ -520,8 +520,8 @@ class TestReconcileRegressions(ReconcileFixture):
         rc, out, err = self._run_cli(["brief", "--action", open_act["key"]], cwd=sched)
         self.assertEqual(rc, 0, err)
         brief_info = json.loads(out)
-        brief_dir = Path(brief_info["workdir"])
-        brief_dir.mkdir(parents=True, exist_ok=True)
+        self.assertNotIn("workdir", brief_info)
+        brief_dir = self._legacy_brief_dir(issue_ref, brief_info["key"])
         fq_brief = f"{issue_ref}:{brief_info['key']}"
 
         rcpt_md = self._write_md("rcpt_real_inflight", _receipt_done_md())

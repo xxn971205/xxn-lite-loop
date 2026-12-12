@@ -398,7 +398,7 @@ def scenario_r2_a_nb2_retro_exit(h: Harness) -> None:
     h.cli("close", "--issue", iss, "--result", "暂停", "--reason", "进入复盘", cwd_role=ROLE_PARTNER)
     h.drain_actions(iss)  # close_issue -> label_retro -> brief:6#1
 
-    b6_wd = fold_issue(h.issue_data(iss), OWNER).by_key["brief:6#1"]["workdir"]
+    b6_wd = h.legacy_workdir(iss, "6", 1)
     h.submit_receipt(f"{iss}:brief:6#1", _receipt_stuck_md("争议"), workdir=b6_wd)
     rb = h.execute_action(h.next(iss)["actions"][0])
     h.submit_ruling(rb["fq_key"], '---\noutcome: 超出授权\ninstructions: "跳过复盘"\n---\n超出授权', workdir=rb["workdir"])
@@ -502,7 +502,7 @@ def scenario_n2b(h: Harness) -> None:
     b2 = h.execute_action(h.next(iss3)["actions"][0])
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     h.drain_actions(iss3)
-    b4_3_wd = fold_issue(h.issue_data(iss3), OWNER).by_key["brief:4#1"]["workdir"]
+    b4_3_wd = h.legacy_workdir(iss3, "4", 1)
     h.submit_receipt(
         f"{iss3}:brief:4#1",
         _receipt_done_md(result="有问题", problems=[{"pid": "P2", "triage": "有争议", "state": "待修", "baseline": "s1", "body": "争议"}]),

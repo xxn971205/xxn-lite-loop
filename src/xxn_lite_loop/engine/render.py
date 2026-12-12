@@ -24,8 +24,8 @@ from .state import (
     _branch_reset_requested,
     _expected_issue_base_branch,
     _latest_ruling_for_parent,
-    default_workdir,
     is_merge_unit,
+    resolve_brief_repos,
     session_title,
     stage_to_label,
 )
@@ -166,14 +166,6 @@ def load_methods_for_unit(
     }
 
 
-def _format_workdir_display(wd: str | dict[str, str] | list[str]) -> str:
-    if isinstance(wd, dict):
-        return "；".join(f"{repo} -> {path}" for repo, path in wd.items())
-    if isinstance(wd, list):
-        return "；".join(str(x) for x in wd)
-    return str(wd)
-
-
 def _format_design_info(folded: FoldedIssue) -> str:
     if not folded.design:
         return "见 issue 正文"
@@ -225,7 +217,6 @@ def render_brief_body(
     unit_id: str,
     attempt: int,
     refs: list[str],
-    workdir: str | dict[str, str] = "",
     reason_label: str = "",
     problems: list[str] | None = None,
     branch: str | None = None,
@@ -238,28 +229,21 @@ def render_brief_body(
     """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
     issue_title = folded.issue["title"]
     issue_ref = folded.ref
-    repos = (folded.intake or {}).get("repos")
-    wd = workdir or default_workdir(folded.issue, unit_id, attempt, repos=repos)
-    wd_str = _format_workdir_display(wd)
+    brief_repos = resolve_brief_repos(folded)
+    repos_str = "、".join(brief_repos)
     batch_problems = _batch_problems_for_unit(folded, unit_id, problems) if is_fix_batch_unit(unit_id) else None
     task, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems)
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief_key = format_fq_key(issue_ref, brief_key)
+    claim_part = f"仓库：{repos_str} | 认领：`loop claim --brief {fq_brief_key}`"
+    multi_repo_extra = (
+        f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 `loop claim --brief {fq_brief_key} --join <根认领 ID>`。"
+        if len(brief_repos) > 1
+        else ""
+    )
     title = session_title(issue_title, unit_id, attempt, stage_name=st_name, reason_label=reason_label)
     tier = folded.effective_plan_tier
-    inferred_repo_dir: str | Path | None = repo_dir
-    if inferred_repo_dir is None:
-        cand_path: str | None = None
-        if isinstance(wd, str):
-            cand_path = wd
-        elif isinstance(wd, dict) and wd:
-            main_r = folded.issue.get("repo")
-            cand_path = str(wd.get(main_r) or next(iter(wd.values())))
-        if cand_path and not (os.name != "nt" and is_windows_style_path(cand_path)):
-            p_cand = Path(os.path.expanduser(cand_path))
-            if (p_cand / ".xxn-loop" / "hints.md").is_file():
-                inferred_repo_dir = p_cand
-    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home, repo_dir=inferred_repo_dir)
+    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home, repo_dir=repo_dir)
     design_info = _format_design_info(folded)
 
     if session == "裁决":
@@ -273,9 +257,9 @@ def render_brief_body(
         design_part = f"；设计版本 {design_info}" if folded.design else ""
         body = "\n".join(
             [
-                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
                 f"2. 要裁的事：refs={refs}{design_part}",
-                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。{release_notice}",
+                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。{release_notice}{multi_repo_extra}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --file 裁决.md`；"
@@ -295,13 +279,13 @@ def render_brief_body(
         interval_part = f" | 拉取间隔：{f_interval}分钟"
         body = "\n".join(
             [
-                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}{group_part}{cursor_part}{interval_part}",
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}{group_part}{cursor_part}{interval_part}",
                 f"2. 任务：{task}",
                 f"3. 依据：refs={refs}{design_part}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：在未记 stopped 前，有摘要或新承诺时记 `loop record follow --issue {issue_ref}`，新承诺敲搭档。"
-                    f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。"
+                    f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。{multi_repo_extra}"
                     f"{COMPACTION_REREAD_CLAUSE}"
                 ),
             ]
@@ -407,8 +391,9 @@ def render_brief_body(
             ref_notes.append("请只推送到新分支，并逐条处理旧 PR 的审查意见")
     ref_detail = ("；" + "；".join(ref_notes)) if ref_notes else ""
 
+    push_branch = branch or "loopwork/..."
     boundary_extra = (
-        f"交付小阶段和修复会话先推送干活分支，再用 `loop pr create --brief {fq_brief_key} --title <标题>` 创建或复用指向需求基线 `loop/*` 的 PR（禁止直调裸平台建 PR 命令）。PR 可合（CI 过、评审无阻塞）后交回，由调度确认并合并交回时的提交，算同一次 attempt。"
+        f"交付小阶段和修复会话先用 `git push origin HEAD:refs/heads/{push_branch}` 推送干活分支，再用 `loop pr create --brief {fq_brief_key} --title <标题>` 创建或复用指向需求基线 `loop/*` 的 PR（禁止直调裸平台建 PR 命令）。PR 可合（CI 过、评审无阻塞）后交回，由调度确认并合并交回时的提交，算同一次 attempt。"
         if is_merge_unit(unit_id)
         else ""
     )
@@ -423,12 +408,12 @@ def render_brief_body(
     head_branch_str = f" | 分支：{branch}" if branch else ""
     body = "\n".join(
         [
-            f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | 工作目录：{wd_str}{head_branch_str} | 身份：{session}会话 | 第 {attempt} 次 | 档位：{tier}",
+            f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part}{head_branch_str} | 身份：{session}会话 | 第 {attempt} 次 | 档位：{tier}",
             f"2. 任务：{task}",
             f"3. 完成判定：\n{dw_lines}",
             f"4. 依据：设计版本 {design_info}；关联记录 refs={refs}{ref_detail}",
             f"5. 做法与方法论：\n{methods_block}",
-            f"6. 边界：Git 操作只走 loop 脚本；工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。{boundary_extra}",
+            f"6. 边界：Git 操作只走 loop 脚本；工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。{boundary_extra}{multi_repo_extra}",
             (
                 f"7. 交回：写回执文件并只运行一次 `loop receipt --brief {fq_brief_key} --file 回执.md`{bundle_hint}；"
                 f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"

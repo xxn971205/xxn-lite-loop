@@ -544,8 +544,10 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         )
         self.assertEqual(rc_b, 0, err_b)
         binfo = json.loads(out_b)
+        self.assertNotIn("workdir", binfo)
         fq_brief = binfo["fq_key"]
-        work_dir = Path(binfo["workdir"].replace("~", str(self.home.parent)).replace("/.xxn-loop/", f"/{self.home.name}/"))
+        repo_part, num_part = issue_ref.rsplit("#", 1)
+        work_dir = self.home / "work" / f"{repo_part.replace('/', '+')}-{num_part}" / "1#1" / repo_part.replace("/", "+")
         work_dir.mkdir(parents=True, exist_ok=True)
 
         design_doc = work_dir / "design.md"
@@ -596,7 +598,9 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         )
         self.assertEqual(rc_b2, 0, err_b2)
         binfo2 = json.loads(out_b2)
-        work_dir2 = Path(binfo2["workdir"].replace("~", str(self.home.parent)).replace("/.xxn-loop/", f"/{self.home.name}/"))
+        self.assertNotIn("workdir", binfo2)
+        repo2, num2 = issue2.rsplit("#", 1)
+        work_dir2 = self.home / "work" / f"{repo2.replace('/', '+')}-{num2}" / "1#1" / repo2.replace("/", "+")
         work_dir2.mkdir(parents=True, exist_ok=True)
         (work_dir2 / "receipt.md").write_text(rcpt_md.read_text(encoding="utf-8"), encoding="utf-8")
 
@@ -705,7 +709,9 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         )
         self.assertEqual(rc_br, 0, err_br)
         binfo_r2 = json.loads(out_br)
-        wd_r2 = Path(binfo_r2["workdir"].replace("~", str(self.home.parent)).replace("/.xxn-loop/", f"/{self.home.name}/"))
+        self.assertNotIn("workdir", binfo_r2)
+        repo_r2, num_r2 = created_ref.rsplit("#", 1)
+        wd_r2 = self.home / "work" / f"{repo_r2.replace('/', '+')}-{num_r2}" / "1#1" / repo_r2.replace("/", "+")
         wd_r2.mkdir(parents=True, exist_ok=True)
         dfile_r2 = wd_r2 / "design.md"
         dfile_r2.write_text("# 需求说明\n内容\n# 设计\n内容\n# 测试期望\n内容\n", encoding="utf-8")

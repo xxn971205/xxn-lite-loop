@@ -14,11 +14,13 @@ from .action_recheck import (
     _resolve_fq_record,
 )
 from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
+from .config_schema import discover_mapped_repo_dirs
 from .engine import (
     _batch_problems_for_unit, check_d1_completion_conditions,
-    compute_branch_lineage, current_stage_obj, default_work_branch, default_workdir,
+    compute_branch_lineage, current_stage_obj, default_work_branch,
     is_merge_unit, render_brief_body,
 )
+from .engine.state import resolve_brief_repos
 from .forge import ForgeError
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
@@ -40,6 +42,23 @@ __all__ = [
     "cmd_brief", "cmd_close",
     "cmd_forbidden_session_cmd", "cmd_ruling", "cmd_stop",
 ]
+
+
+def _resolve_brief_hints_repo_dir(
+    config: dict[str, Any],
+    folded: Any,
+    unit_id: str,
+    main_repo: str,
+) -> Path | None:
+    mapped = dict(discover_mapped_repo_dirs(config))
+    if not mapped:
+        return None
+    target_repo = resolve_target_repo(folded, unit_id, None)
+    if target_repo and target_repo in mapped:
+        return mapped[target_repo]
+    if main_repo and main_repo in mapped:
+        return mapped[main_repo]
+    return None
 
 
 def _brief_retry_command(args: argparse.Namespace) -> str:
@@ -97,17 +116,24 @@ def cmd_brief(
                 return 0
             if st == "已存在":
                 rec = info["record"]
+                fq_brief_exist = f"{issue_ref}:{info['key']}"
+                unit_id_exist = str(rec.get("stage") or "")
                 out_exist: dict[str, Any] = {
                     "status": "已存在",
                     "url": info["url"],
                     "key": info["key"],
-                    "fq_key": f"{issue_ref}:{info['key']}",
+                    "fq_key": fq_brief_exist,
                     "dedup": True,
                     "title": rec.get("title", ""),
-                    "workdir": rec.get("workdir", ""),
+                    "repos": resolve_brief_repos(pre_brief_folded, rec),
+                    "claim_command": f"loop claim --brief {fq_brief_exist}",
                     "done_when": rec.get("done_when", []),
                     "brief": info.get("body", ""),
                 }
+                if rec.get("workdir") is not None:
+                    out_exist["workdir"] = rec["workdir"]
+                if is_merge_unit(unit_id_exist):
+                    out_exist["baseline_branch"] = resolve_expected_base_branch(pre_brief_raw)
                 if rec.get("branch"):
                     out_exist["branch"] = rec["branch"]
                 if rec.get("problems"):
@@ -119,7 +145,7 @@ def cmd_brief(
             attempt = info["attempt"]
             session = info["session"]
             refs = info.get("refs", [])
-            workdir = info.get("workdir", "")
+            workdir = ""
             key = info.get("local_brief_key") or (
                 info["brief_key"].split(":", 1)[1] if info["brief_key"].startswith(issue_ref + ":") else info["brief_key"]
             )
@@ -138,17 +164,15 @@ def cmd_brief(
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         require_issue_has_intake(issue_ref, folded, action_label="创建简报")
-        repos = (folded.intake or {}).get("repos")
+        brief_repos = resolve_brief_repos(folded)
         if workdir and not args.action:
             work_ctx = parse_loop_workdir(workdir, allow_tilde_logical=True)
             if work_ctx is None or not workdir_matches_attempt(
-                work_ctx, unit_id, attempt, issue_ref=folded.ref, repos=repos or [issue["repo"]],
+                work_ctx, unit_id, attempt, issue_ref=folded.ref, repos=brief_repos,
             ):
                 raise ValidationError(
                     f"--workdir 的工作目录单元/尝试、需求或参与仓与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
                 )
-        if not workdir:
-            workdir = default_workdir(issue, unit_id, attempt, repos=repos)
         batch_problems = _batch_problems_for_unit(folded, unit_id, problems_override) if is_fix_batch_unit(unit_id) else None
 
         # R5-R5 & R5-R8: Branch lineage & open PR carry-over
@@ -162,16 +186,17 @@ def cmd_brief(
             else (None, "", "")
         )
 
+        hints_repo_dir = _resolve_brief_hints_repo_dir(config, folded, unit_id, issue["repo"])
         title, brief_body, done_when = render_brief_body(
             folded,
             session,
             unit_id,
             attempt,
             refs,
-            workdir=workdir,
             problems=batch_problems,
             branch=branch,
             carried_over_pr=carried_over_pr,
+            repo_dir=hints_repo_dir,
             unverified_stop=unverified_stop,
         )
         if title_override:
@@ -182,7 +207,7 @@ def cmd_brief(
         if is_merge_unit(unit_id) and key not in folded.by_key:
             baseline = resolve_expected_base_branch(issue)
             planned_repo = resolve_target_repo(folded, unit_id, None)
-            baseline_repos = list(dict.fromkeys([*(repos or [issue["repo"]]), planned_repo]))
+            baseline_repos = list(dict.fromkeys([*brief_repos, planned_repo]))
             if hasattr(forge, "assert_configured_write_repo"):
                 for repo in baseline_repos:
                     forge.assert_configured_write_repo(repo, "ensure_baseline_branch", case_insensitive=ctx.is_windows)
@@ -194,7 +219,7 @@ def cmd_brief(
             a_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
             remote_anchors = extract_trusted_remote_anchors(issue, folded)
             cfg_anchors = config.get("baseline_anchors") if isinstance(config.get("baseline_anchors"), dict) else {}
-            for r_name in (repos or [issue["repo"]]):
+            for r_name in brief_repos:
                 if not isinstance(r_name, str) or not r_name.strip():
                     continue
                 eff_anchor = a_store.get_anchor(issue_ref, r_name, baseline_branch=bl_branch) or remote_anchors.get(r_name)
@@ -212,9 +237,11 @@ def cmd_brief(
             "refs": refs,
             "title": title,
             "session": session,
-            "workdir": workdir,
+            "repos": brief_repos,
             "done_when": done_when,
         }
+        if workdir:
+            fields["workdir"] = workdir
         if branch:
             fields["branch"] = branch
         if batch_problems is not None:
@@ -297,26 +324,41 @@ def cmd_brief(
                     )
                 emit_obsolete_pr_warnings(obsolete_pr_close_warnings, label="关闭废弃旧 PR 告警")
         persisted_brief = brief_body.strip()
+        existing_rec: dict[str, Any] | None = None
         if res["dedup"]:
+            if res["key"] in folded.by_key:
+                existing_rec = folded.by_key[res["key"]]
             if res["key"] in folded.comment_body_by_key:
                 persisted_brief = folded.comment_body_by_key[res["key"]]
             else:
                 _, post_folded = hydrate_and_fold_issue(
                     forge, forge.get_issue(issue_ref), owner, write_log=wl_store
                 )
+                if existing_rec is None and res["key"] in post_folded.by_key:
+                    existing_rec = post_folded.by_key[res["key"]]
                 if res["key"] in post_folded.comment_body_by_key:
                     persisted_brief = post_folded.comment_body_by_key[res["key"]]
+        fq_brief_out = f"{issue_ref}:{res['key']}"
+        out_repos = resolve_brief_repos(folded, existing_rec)
         out_new: dict[str, Any] = {
             "status": res["status"],
             "url": res["url"],
             "key": res["key"],
-            "fq_key": f"{issue_ref}:{res['key']}",
+            "fq_key": fq_brief_out,
             "dedup": res["dedup"],
-            "title": title,
-            "workdir": workdir,
-            "done_when": done_when,
+            "title": existing_rec.get("title", title) if existing_rec else title,
+            "repos": out_repos,
+            "claim_command": f"loop claim --brief {fq_brief_out}",
+            "done_when": existing_rec.get("done_when", done_when) if existing_rec else done_when,
             "brief": persisted_brief,
         }
+        if existing_rec is not None:
+            if existing_rec.get("workdir") is not None:
+                out_new["workdir"] = existing_rec["workdir"]
+        elif workdir:
+            out_new["workdir"] = workdir
+        if is_merge_unit(unit_id):
+            out_new["baseline_branch"] = resolve_expected_base_branch(issue)
         if branch:
             out_new["branch"] = branch
         if carried_over_pr is not None:

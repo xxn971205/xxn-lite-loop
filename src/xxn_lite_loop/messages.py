@@ -192,7 +192,6 @@ def validate_brief_text(text: str, *, session: str, unit_id: str) -> list[str]:
     for token, label in (
         ("需求：", "需求编号"),
         ("简报：", "简报全限定键"),
-        ("工作目录：", "工作目录"),
         ("身份：", "会话身份"),
         ("档位：", "当前路线档位"),
         (PRIORITY_DECLARATION, "四层规则优先级声明"),
@@ -202,6 +201,12 @@ def validate_brief_text(text: str, *, session: str, unit_id: str) -> list[str]:
     ):
         if token not in text:
             errors.append(f"简报缺少必备要素：{label}")
+
+    if "工作目录：" not in text:
+        if "仓库：" not in text:
+            errors.append("简报缺少必备要素：参与仓库")
+        if "loop claim --brief " not in text:
+            errors.append("简报缺少必备要素：认领命令")
 
     if session == "裁决":
         if "要裁的事：" not in text:
