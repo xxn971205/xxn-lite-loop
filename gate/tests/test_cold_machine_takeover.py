@@ -42,7 +42,9 @@ from xxn_lite_loop.engine import (  # noqa: E402
     loop_status,
 )
 from xxn_lite_loop.paths import encode_unit_dir_segment  # noqa: E402
-from xxn_lite_loop.reconcile import reconcile_issue  # noqa: E402
+from xxn_lite_loop.patrol_runtime import _is_ended_label_legitimate  # noqa: E402
+from xxn_lite_loop.pr_hydration import MergePendingStore  # noqa: E402
+from xxn_lite_loop.reconcile import reconcile_issue, reconcile_issue_with_state  # noqa: E402
 from xxn_lite_loop.schema import COMMON_FIELDS, KIND_SCHEMAS, ValidationError, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import (  # noqa: E402
@@ -52,6 +54,7 @@ from xxn_lite_loop.write_log import (  # noqa: E402
     derive_write_log_inflight,
     is_issue_takeover_pending,
 )
+from xxn_lite_loop.write_log_reconcile import _analyze_issue_write_log_entries  # noqa: E402
 
 OWNER = "alice"
 REPO = "team/api"
@@ -1543,6 +1546,400 @@ class TestColdMachineTakeover(unittest.TestCase):
         self.assertEqual(by_ref[ref_end]["lifecycle"], "已结束")
         self.assertEqual(by_ref[ref_end]["pending_actions"], [])
         self.assertEqual(by_ref[ref_end]["waiting"], [])
+
+    # ------------------------------------------------------------------
+    # Issue #143: Cold-machine patrol on legitimately ended issue with historical void
+    # ------------------------------------------------------------------
+    def test_issue_143_pure_analyze_ended_issue_cold_vs_hot_void_trust(self) -> None:
+        """Pure unit test: ended issue + empty log trusts owner void; adding one non-takeover_void
+        local log entry immediately switches back to strict `require_logged=True`."""
+        iss = self.h.forge.create_issue(REPO, "PureEndedVoidSwitch", "body", OWNER, ["loop", "loop:已结束"])
+        ref = iss["ref"]
+        num = int(iss["number"])
+        work_dir = self.h.unit_dir(self.h.old_home, num, "3.1", 1)
+
+        intake_c = self.h.seed_comment(ref, _intake_rec(), home=None)
+        target_c = self.h.seed_comment(ref, _brief_rec("3.1", 1, str(work_dir)), home=None)
+        void_c = self.h.seed_comment(
+            ref,
+            {
+                "v": 1,
+                "kind": "void",
+                "key": f"void:{target_c['id']}",
+                "by": "搭档",
+                "stage": "",
+                "refs": [],
+                "at": TS,
+                "comment": target_c["id"],
+                "reason": "历史作废",
+            },
+            home=None,
+        )
+        fresh = self.h.forge.get_issue(ref)
+        target_cid = int(target_c["id"])
+        void_cid = int(void_c["id"])
+
+        # Cold machine (empty log): void is trusted, no untrusted void, not takeover_pending
+        cold_analysis = _analyze_issue_write_log_entries(fresh, OWNER, {})
+        self.assertIn(target_cid, cold_analysis.trusted_voided_ids)
+        self.assertEqual(cold_analysis.untrusted_void_cids, set())
+        self.assertIs(cold_analysis.takeover_pending, False)
+        # Write-log mismatches for unvoided comments are still computed (zero relaxation for write gates)
+        self.assertTrue(cold_analysis.mismatches)
+
+        # Hot machine (same issue with one non-takeover_void local log entry, void itself unlogged):
+        # strictly flags void_cid as untrusted and does NOT void target_cid
+        hot_logged = {
+            int(intake_c["id"]): {
+                "issue": ref,
+                "comment_id": int(intake_c["id"]),
+                "key": "intake",
+                "kind": "intake",
+                "digest": content_digest(str(intake_c["body"])),
+                "at": TS,
+            }
+        }
+        hot_analysis = _analyze_issue_write_log_entries(fresh, OWNER, hot_logged)
+        self.assertEqual(hot_analysis.untrusted_void_cids, {void_cid})
+        self.assertNotIn(target_cid, hot_analysis.trusted_voided_ids)
+        self.assertIs(hot_analysis.takeover_pending, False)
+
+    def test_issue_143_cold_machine_legitimately_ended_issue_with_historical_void_patrol_and_next(self) -> None:
+        """Cold machine must trust historical owner `void` on a genuinely ended `loop:已结束` issue
+        so that voided unstopped briefs do not resurrect and deadlock global/explicit patrol."""
+        body = "## 需求说明\n历史需求\n"
+        iss = self.h.forge.create_issue(REPO, "ColdEndedWithVoid", body, OWNER, ["loop", "loop:已结束"])
+        ref = iss["ref"]
+        num = int(iss["number"])
+        work_dir = self.h.unit_dir(self.h.old_home, num, "3.1", 1)
+        branch = default_work_branch(iss, "3.1", 1)
+
+        self.h.seed_comment(ref, _intake_rec(), home=self.h.old_home)
+        self.h.seed_comment(ref, _design_rec(body), home=self.h.old_home)
+        self.h.seed_comment(ref, _plan_rec(retro=False), home=self.h.old_home)
+        self.h.seed_comment(
+            ref,
+            {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "at": TS, "state": "on"},
+            home=self.h.old_home,
+        )
+        # Voided brief that was NEVER stopped: if this void is ignored, `_is_ended_label_legitimate` returns False.
+        voided_brief = self.h.seed_comment(ref, _brief_rec("3.1", 1, str(work_dir), branch=branch), home=self.h.old_home)
+        self.h.seed_comment(
+            ref,
+            {
+                "v": 1,
+                "kind": "void",
+                "key": f"void:{voided_brief['id']}",
+                "by": "搭档",
+                "stage": "",
+                "refs": [],
+                "at": TS,
+                "comment": voided_brief["id"],
+                "reason": "历史误派简报作废",
+            },
+            home=self.h.old_home,
+        )
+        self.h.seed_comment(
+            ref,
+            {
+                "v": 1,
+                "kind": "close",
+                "key": "close:1",
+                "by": "搭档",
+                "stage": "",
+                "refs": [],
+                "at": TS,
+                "result": "放弃",
+                "reason": "历史完成",
+                "at_stage": "",
+            },
+            home=self.h.old_home,
+        )
+        self.h.forge.update_issue(ref, state="closed")
+
+        before_store = self.h.store_path.read_bytes()
+        before_comment_cnt = len(self.h.forge.get_issue(ref)["comments"])
+        patrol_cwd = self.h.role_dir(self.h.cold_home, "巡检")
+
+        # 1) Global patrol on cold machine: 0 findings, patrol_should_stop is True, 0 platform comments added
+        rc_gp, out_gp, err_gp, delta_gp = self.h.run_cli(["patrol"], home=self.h.cold_home, cwd=patrol_cwd)
+        self.assertEqual(rc_gp, 0, err_gp)
+        gp = json.loads(out_gp)
+        self.assertEqual(gp["findings"], [], gp)
+        self.assertIs(gp["patrol_should_stop"], True, gp)
+        self.assertEqual(len(self.h.forge.get_issue(ref)["comments"]), before_comment_cnt)
+        self.assertEqual(self.h.store_path.read_bytes(), before_store)
+        self.assertEqual(delta_gp, [])
+        indep_checker.check_after_write(
+            self.h.store_path,
+            self.h.cold_home,
+            OWNER,
+            ["loop", "patrol"],
+            patrol_cwd,
+            {"rc": rc_gp, "stdout": out_gp, "log_delta": delta_gp},
+            step="issue143-cold-global-patrol",
+            config=self.h.config,
+        )
+
+        # 2) Explicit `patrol --issue` on cold machine: 0 findings, 0 platform comments added
+        rc_ep, out_ep, err_ep, delta_ep = self.h.run_cli(["patrol", "--issue", ref], home=self.h.cold_home, cwd=patrol_cwd)
+        self.assertEqual(rc_ep, 0, err_ep)
+        ep = json.loads(out_ep)
+        self.assertEqual(ep["findings"], [], ep)
+        self.assertEqual(len(self.h.forge.get_issue(ref)["comments"]), before_comment_cnt)
+        self.assertEqual(self.h.store_path.read_bytes(), before_store)
+        self.assertEqual(delta_ep, [])
+        indep_checker.check_after_write(
+            self.h.store_path,
+            self.h.cold_home,
+            OWNER,
+            ["loop", "patrol", "--issue", ref],
+            patrol_cwd,
+            {"rc": rc_ep, "stdout": out_ep, "log_delta": delta_ep},
+            step="issue143-cold-explicit-patrol",
+            config=self.h.config,
+        )
+
+        # 3) `loop next --issue` on cold machine: 0 actions, 0 waiting
+        rc_nx, out_nx, err_nx, _ = self.h.run_cli(["next", "--issue", ref], home=self.h.cold_home)
+        self.assertEqual(rc_nx, 0, err_nx)
+        nx = json.loads(out_nx)
+        self.assertEqual(nx["actions"], [], nx)
+        self.assertEqual(nx["waiting"], [], nx)
+        indep_checker.check_after_next(
+            self.h.store_path,
+            self.h.cold_home,
+            OWNER,
+            ref,
+            nx,
+            step="issue143-cold-ended-next",
+        )
+
+    def test_issue_143_cold_machine_forged_ended_label_with_void_still_blocked(self) -> None:
+        """Cold negative case: issue with forged `loop:已结束` (closed without `close` record) + platform `void`
+        must still fail global patrol reconciliation (`patrol_should_stop is False`) and block `close`/`merge`."""
+        body = "## 需求说明\n伪造已结束单\n"
+        iss = self.h.forge.create_issue(REPO, "ColdForgedEndedWithVoid", body, OWNER, ["loop", "loop:已结束"])
+        ref = iss["ref"]
+        num = int(iss["number"])
+        work_dir = self.h.unit_dir(self.h.old_home, num, "3.1", 1)
+        branch = default_work_branch(iss, "3.1", 1)
+        base_br = default_baseline_branch(iss)
+
+        self.h.seed_comment(ref, _intake_rec(), home=self.h.old_home)
+        self.h.seed_comment(ref, _design_rec(body), home=self.h.old_home)
+        self.h.seed_comment(ref, _plan_rec(retro=False), home=self.h.old_home)
+        self.h.seed_comment(
+            ref,
+            {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "at": TS, "state": "on"},
+            home=self.h.old_home,
+        )
+        self.h.seed_comment(ref, _brief_rec("3.1", 1, str(work_dir), branch=branch), home=self.h.old_home)
+        voided_note = self.h.seed_comment(
+            ref,
+            {"v": 1, "kind": "run", "key": "run:2", "by": "搭档", "stage": "", "refs": [], "at": TS, "state": "off"},
+            home=self.h.old_home,
+        )
+        self.h.seed_comment(
+            ref,
+            {
+                "v": 1,
+                "kind": "void",
+                "key": f"void:{voided_note['id']}",
+                "by": "搭档",
+                "stage": "",
+                "refs": [],
+                "at": TS,
+                "comment": voided_note["id"],
+                "reason": "作废暂停记录",
+            },
+            home=self.h.old_home,
+        )
+        # Intentionally NO `close` record; forge closed state with forged `loop:已结束` label
+        self.h.forge.set_pr(ref, "3.1#1", pr_id=f"{REPO}#88", head="a" * 40, repo=REPO, branch=branch, base_branch=base_br)
+        self.h.forge.update_issue(ref, state="closed")
+
+        # 1) Global patrol on cold machine reports reconciliation mismatch and patrol_should_stop is False
+        patrol_cwd = self.h.role_dir(self.h.cold_home, "巡检")
+        rc_gp, out_gp, err_gp, _ = self.h.run_cli(["patrol"], home=self.h.cold_home, cwd=patrol_cwd)
+        self.assertEqual(rc_gp, 0, err_gp)
+        gp = json.loads(out_gp)
+        self.assertTrue(
+            any(f.get("issue") == ref and f.get("finding") == "对账不符" for f in gp["findings"]),
+            gp,
+        )
+        self.assertIs(gp["patrol_should_stop"], False, gp)
+
+        # 2) Write-gate reconciliation itself still fails (zero relaxation)
+        wl_cold = JsonlWriteLogStore(path=self.h.cold_home / "write-log.jsonl")
+        rep = reconcile_issue(self.h.forge.get_issue(ref), OWNER, write_log=wl_cold, check_body=True, check_worktrees=False)
+        self.assertFalse(rep.ok)
+        self.assertEqual(rep.checks["write_log"], "fail")
+
+        # 3) `loop close` is still blocked by reconciliation mismatch
+        rc_cl, _, err_cl, _ = self.h.run_cli(
+            ["close", "--issue", ref, "--result", "放弃", "--reason", "试图补记收尾"],
+            home=self.h.cold_home,
+            cwd=self.h.role_dir(self.h.cold_home, "搭档"),
+        )
+        self.assertEqual(rc_cl, 1)
+        self.assertIn("对账不符", err_cl)
+
+        # 4) `loop merge` never merges on regular path and is explicitly blocked by 对账不符 on pending re-entry
+        sched_cwd = self.h.role_dir(self.h.cold_home, "调度")
+        rc_mg_reg, out_mg_reg, err_mg_reg, _ = self.h.run_cli(
+            ["merge", "--action", f"merge:{ref}:3.1#1"],
+            home=self.h.cold_home,
+            cwd=sched_cwd,
+        )
+        self.assertEqual(rc_mg_reg, 0, err_mg_reg)
+        mg_reg = json.loads(out_mg_reg)
+        self.assertFalse(mg_reg.get("merged", False), mg_reg)
+        self.assertEqual(self.h.forge.get_pr(ref, "3.1#1")["state"], "open")
+
+        pending_store = MergePendingStore(fallback_dir=self.h.cold_home)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.h.cold_home)}):
+            pending_store.save(
+                ref,
+                "3.1#1",
+                unit="3.1",
+                attempt=1,
+                repo=REPO,
+                pr_id=f"{REPO}#88",
+                expected_head="a" * 40,
+                expected_base_branch=base_br,
+                status="unknown_outcome",
+                detail="timeout",
+            )
+        self.h.forge.set_pr(
+            ref,
+            "3.1#1",
+            pr_id=f"{REPO}#88",
+            head="a" * 40,
+            state="closed",
+            repo=REPO,
+            branch=branch,
+            base_branch=base_br,
+        )
+        rc_mg, out_mg, err_mg, _ = self.h.run_cli(
+            ["merge", "--action", f"merge:{ref}:3.1#1"],
+            home=self.h.cold_home,
+            cwd=sched_cwd,
+        )
+        self.assertEqual(rc_mg, 0, err_mg)
+        mg = json.loads(out_mg)
+        self.assertEqual(mg["status"], "对账不符", mg)
+        self.assertFalse(mg["merged"])
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.h.cold_home)}):
+            self.assertIsNotNone(pending_store.load(ref, "3.1#1"))
+        self.assertNotIn("merge:3.1#1:失败", fold_issue(self.h.forge.get_issue(ref), OWNER).by_key)
+
+    def test_issue_143_hot_machine_ended_issue_unlogged_void_detected_and_excluded(self) -> None:
+        """Hot negative case: on a machine with local logs for a legitimately ended issue, injecting an
+        unlogged owner `void` targeting `stopped` must be flagged by explicit `patrol --issue` with that
+        void comment_id while excluding the untrusted void so ended legitimacy stays intact."""
+        body = "## 需求说明\n热机合法已结束单\n"
+        iss = self.h.forge.create_issue(REPO, "HotEndedUnloggedVoid", body, OWNER, ["loop", "loop:已结束"])
+        ref = iss["ref"]
+        num = int(iss["number"])
+        work_dir = self.h.unit_dir(self.h.old_home, num, "3.1", 1)
+        branch = default_work_branch(iss, "3.1", 1)
+
+        self.h.seed_comment(ref, _intake_rec(), home=self.h.old_home)
+        self.h.seed_comment(ref, _design_rec(body), home=self.h.old_home)
+        self.h.seed_comment(ref, _plan_rec(retro=False), home=self.h.old_home)
+        self.h.seed_comment(
+            ref,
+            {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "at": TS, "state": "on"},
+            home=self.h.old_home,
+        )
+        self.h.seed_comment(ref, _brief_rec("3.1", 1, str(work_dir), branch=branch), home=self.h.old_home)
+        stopped_c = self.h.seed_comment(
+            ref,
+            {
+                "v": 1,
+                "kind": "stopped",
+                "key": "stopped:brief:3.1#1",
+                "by": "调度",
+                "stage": "3.1",
+                "attempt": 1,
+                "brief": "brief:3.1#1",
+                "reason": "收尾停止",
+                "refs": ["brief:3.1#1"],
+                "at": TS,
+            },
+            home=self.h.old_home,
+        )
+        self.h.seed_comment(
+            ref,
+            {
+                "v": 1,
+                "kind": "close",
+                "key": "close:1",
+                "by": "搭档",
+                "stage": "",
+                "refs": [],
+                "at": TS,
+                "result": "放弃",
+                "reason": "正常完结",
+                "at_stage": "",
+            },
+            home=self.h.old_home,
+        )
+        self.h.forge.update_issue(ref, state="closed")
+
+        # Tamper on platform: inject an UNLOGGED owner `void` trying to void `stopped:brief:3.1#1`
+        forged_void_c = self.h.seed_comment(
+            ref,
+            {
+                "v": 1,
+                "kind": "void",
+                "key": f"void:{stopped_c['id']}",
+                "by": "搭档",
+                "stage": "",
+                "refs": [],
+                "at": TS,
+                "comment": stopped_c["id"],
+                "reason": "未登账伪造作废stopped",
+            },
+            home=None,
+        )
+        forged_void_cid = int(forged_void_c["id"])
+
+        # Verify excluded untrusted void leaves legitimacy & stopped record intact
+        wl_hot = JsonlWriteLogStore(path=self.h.old_home / "write-log.jsonl")
+        rep, folded, exclude_cids = reconcile_issue_with_state(
+            self.h.forge.get_issue(ref),
+            OWNER,
+            write_log=wl_hot,
+            forge=self.h.forge,
+            config=self.h.config,
+            host_sessions={},
+            check_body=True,
+            check_host=True,
+        )
+        self.assertFalse(rep.ok)
+        self.assertIn(forged_void_cid, exclude_cids)
+        self.assertNotIn(int(stopped_c["id"]), exclude_cids)
+        att = (folded.unit_attempts.get("3.1") or {}).get(1)
+        self.assertIsNotNone(att)
+        self.assertIsNotNone(att.stopped)
+        self.assertTrue(_is_ended_label_legitimate(self.h.forge.get_issue(ref), folded, {}))
+
+        # Explicit `patrol --issue` on hot machine MUST detect and report forged_void_cid
+        patrol_cwd = self.h.role_dir(self.h.old_home, "巡检")
+        rc_ep, out_ep, err_ep, _ = self.h.run_cli(["patrol", "--issue", ref], home=self.h.old_home, cwd=patrol_cwd)
+        self.assertEqual(rc_ep, 0, err_ep)
+        ep = json.loads(out_ep)
+        reconcile_findings = [f for f in ep["findings"] if f.get("issue") == ref and f.get("finding") == "对账不符"]
+        self.assertTrue(reconcile_findings, ep)
+        reported_cids = {
+            ev.get("comment_id")
+            for f in reconcile_findings
+            for ev in (f.get("evidence") or [])
+            if isinstance(ev, dict)
+        }
+        self.assertIn(forged_void_cid, reported_cids, reconcile_findings)
 
 
 if __name__ == "__main__":
