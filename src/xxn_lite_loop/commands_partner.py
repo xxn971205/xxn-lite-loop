@@ -29,6 +29,7 @@ from .forge import (
     now_iso,
     parse_fq_key,
 )
+from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
 from .schema import (
     VALID_TIERS,
     ValidationError,
@@ -776,11 +777,16 @@ def cmd_design(
         fields: dict[str, Any] = {
             "key": f"design:v{next_ver}", "stage": args.stage or "", "version": next_ver,
             "hash": full_hash, "design_hash": d_hash, "te_hash": t_hash,
-            "origin": args.origin or args.file, "missing": missing,
+            "origin": normalize_design_origin(args.origin, file_path=args.file, cwd=cwd), "missing": missing,
             "refs": [r.strip() for r in str(getattr(args, "refs", "") or "").split(",") if r.strip()],
         }
         body_msg = f"更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
 
+        # Preflight issue body + design comment BEFORE writing companion file or mutating issue["body"]!
+        assert_no_remote_local_path_leaks(
+            {"design_body": prep.content},
+            context=f"更新设计正文 {args.issue}",
+        )
         # Atomicity: dry-run validate + write companion file BEFORE mutating issue["body"]!
         record_entry(
             forge,

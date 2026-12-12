@@ -180,6 +180,20 @@ def _format_design_info(folded: FoldedIssue) -> str:
     return f"v{folded.design['version']} (hash={full_h}, design_hash={d_h}, te_hash={t_h})"
 
 
+def _logical_method_asset_ref(filename: str, source: str) -> str:
+    if source == "个人":
+        return f"<loop_home>/methods/{filename}"
+    return f"methods/{filename}"
+
+
+def _logical_hint_asset_ref(source: str) -> str:
+    if source == "仓库":
+        return ".xxn-loop/hints.md"
+    if source == "个人":
+        return "<loop_home>/hints.md"
+    return "hints.md"
+
+
 def _render_methods_block(
     session: str,
     unit_id: str,
@@ -189,6 +203,8 @@ def _render_methods_block(
 ) -> str:
     m = load_methods_for_unit(session, unit_id, loop_home=loop_home)
     hints = load_hints(repo_dir=repo_dir, loop_home=loop_home)
+    common_ref = _logical_method_asset_ref(m["common_file"], m["common_source"])
+    stage_ref = _logical_method_asset_ref(m["stage_file"], m["stage_source"])
     lines = [
         f"档位：{tier}（三档：直行 / 定型 / 实证）",
         "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
@@ -196,15 +212,16 @@ def _render_methods_block(
         "个人 `common.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
         "个人 `<阶段>.md` 优先于默认 `common.md`。",
         "冲突声明：全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。",
-        f"--- 方法论：{m['common_file']}（来源：{m['common_source']}，路径：{m['common_path']}） ---",
+        f"--- 方法论：{m['common_file']}（来源：{m['common_source']}，资产：{common_ref}） ---",
         m["common_text"] or "（空）",
-        f"--- 方法论：{m['stage_file']}（来源：{m['stage_source']}，路径：{m['stage_path']}） ---",
+        f"--- 方法论：{m['stage_file']}（来源：{m['stage_source']}，资产：{stage_ref}） ---",
         m["stage_text"] or "（空）",
     ]
     if hints:
         lines.append("提示词说明：以下 hints.md 仅作提醒，若与 Loop 规范或工程规范冲突一律让位于前两者。")
         for h_item in hints:
-            lines.append(f"--- 提示词：hints.md（来源：{h_item['source']}，路径：{h_item['path']}） ---")
+            hint_ref = _logical_hint_asset_ref(h_item["source"])
+            lines.append(f"--- 提示词：hints.md（来源：{h_item['source']}，资产：{hint_ref}） ---")
             lines.append(h_item["content"])
     else:
         lines.append("提示词（hints.md）：无（零个人配置默认运行）。")

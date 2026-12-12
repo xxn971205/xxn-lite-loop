@@ -20,6 +20,7 @@ from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import _normalize_github_cli_host
 from .retro_domains import forge_private_hosts
+from .remote_path_guard import assert_no_remote_local_path_leaks
 from .session_context import require_partner_or_outside_session
 from .retro_redact import (
     RedactConfig,
@@ -381,6 +382,10 @@ def _preflight_engineering_item(
         if not title or not body:
             raise ValidationError(f"工程 issue 项 {iid!r} 必须提供非空 title 与 body")
         labels = _validate_engineering_issue_labels(item.get("labels"), iid)
+        assert_no_remote_local_path_leaks(
+            {"title": title, "body": body, "labels": labels},
+            context=f"retro apply 工程 issue {iid}",
+        )
         _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         return {
             "repo": repo,
@@ -399,6 +404,7 @@ def _preflight_engineering_item(
         body = str(item.get("body") or "").strip()
         if not title or not body:
             raise ValidationError(f"工程 new_loop_demand 项 {iid!r} 必须提供非空 title 与 body")
+        assert_no_remote_local_path_leaks({"title": title, "body": body}, context=f"retro apply 新需求 {iid}")
         eff_cwd = os.getcwd() if cwd is None else cwd
         if not Path(eff_cwd).is_dir():
             raise ValidationError(f"工程 new_loop_demand 项 {iid!r} 的工作目录 {eff_cwd!r} 不存在或不是目录")
@@ -520,6 +526,10 @@ def _preflight_loop_item(
             f"Loop 去向项 {iid!r} 出仓脱敏硬复检拦截（命中 {len(check.violations)} 项未脱敏内容）",
             violations=check.violations,
         )
+    assert_no_remote_local_path_leaks(
+        {"outbound_title": out_title, "outbound_body": out_body, "counterexample_summary": counterexample},
+        context=f"retro apply Loop 项 {iid}",
+    )
 
     if require_confirm_flags and approval_entry.get("user_reviewed_redacted") is not True:
         raise ValidationError(f"Loop 去向项 {iid!r} 必须经用户过目脱敏全文并设置 user_reviewed_redacted=true")

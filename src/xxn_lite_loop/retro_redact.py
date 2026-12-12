@@ -14,6 +14,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from .engine import FoldedIssue
 from .paths import active_loop_home, canonicalize_posix_path
+from .remote_path_guard import find_local_machine_path_leaks, sanitize_local_machine_paths
 from .retro_domains import (
     domain_spellings, iter_internal_host_spans, normalize_host, private_host, replace_internal_hosts, scan_source_hosts,
 )
@@ -555,6 +556,14 @@ def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
     _sub_pattern(_CREDENTIAL_RE, "[已脱敏凭据]", "credential")
     _sub_pattern(_EMAIL_RE, "[已脱敏邮箱]", "email")
     _sub_pattern(_LOCAL_ABS_PATH_RE, "[已脱敏本机路径]", "local_path")
+    extra_path_leaks = find_local_machine_path_leaks(result)
+    if extra_path_leaks:
+        result = sanitize_local_machine_paths(result, replacement="[已脱敏本机路径]")
+        total_count += len(extra_path_leaks)
+        audit.extend(
+            {"category": "local_path", "original": orig, "replacement": "[已脱敏本机路径]"}
+            for orig in extra_path_leaks
+        )
     _sub_pattern(_PRIVATE_IPV4_RE, "[已脱敏内网地址]", "private_ip")
 
     # Stage 2: Fenced business code blocks
@@ -632,6 +641,11 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         for m in pat.finditer(text):
             _add(rule, f"命中未脱敏高危信息（{rule}）", line=_line_of(m.start()))
             break
+    if not any(v["rule"] == "local_abs_path" for v in violations):
+        extra_leaks = find_local_machine_path_leaks(text)
+        if extra_leaks:
+            pos = text.find(extra_leaks[0])
+            _add("local_abs_path", "命中未脱敏高危信息（local_abs_path）", line=_line_of(max(pos, 0)))
     if first_internal := next(iter_internal_host_spans(text), None):
         _add("internal_domain", "命中未脱敏高危信息（internal_domain）", line=_line_of(first_internal[0]))
 

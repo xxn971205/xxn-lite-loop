@@ -36,6 +36,7 @@ from .patrol_runtime import (
 )
 from .pr_hydration import hydrate_issue_prs
 from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
+from .remote_path_guard import sanitize_local_machine_paths, sanitize_local_paths_in_value
 from .schema import ValidationError
 from .forge import issue_assignees, issue_visible_to_owner
 from .write_log import (
@@ -169,7 +170,9 @@ def _run_step2_record_finding(
     issue_ref = canonicalize_issue_ref(str(issue_arg))
 
     def _verify_and_maybe_write() -> dict[str, Any]:
-        evidence_obj, ev_sig = _normalize_step2_evidence(raw_ev, obs_id, observed_at_raw)
+        raw_evidence_obj, _ = _normalize_step2_evidence(raw_ev, obs_id, observed_at_raw)
+        sanitized_evidence = sanitize_local_paths_in_value(raw_evidence_obj)
+        ev_sig = _canonical_step2_sig(sanitized_evidence)
         forge.refresh()
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
@@ -211,7 +214,7 @@ def _run_step2_record_finding(
                 if isinstance(p_ev, Mapping) and str(p_ev.get("obs_id") or "") == obs_id:
                     return {"status": "已存在", "recorded": False, "key": p["key"], "reason": f"相同观察 {obs_id} 已记账"}
             else:
-                if _canonical_step2_sig(p_ev) == ev_sig:
+                if _canonical_step2_sig(sanitize_local_paths_in_value(p_ev)) == ev_sig:
                     return {"status": "已存在", "recorded": False, "key": p["key"], "reason": f"相同证据观察（sig={ev_sig}）已记账"}
 
         if _session_already_pending_stop(folded, unit_id, att):
@@ -254,7 +257,7 @@ def _run_step2_record_finding(
                 "issue": folded.ref,
                 "target": target,
                 "finding": finding,
-                "evidence": evidence_obj,
+                "evidence": sanitized_evidence,
             }
 
         fields = {
@@ -263,7 +266,7 @@ def _run_step2_record_finding(
             "refs": [target],
             "finding": finding,
             "target": target,
-            "evidence": evidence_obj,
+            "evidence": sanitized_evidence,
         }
         res = record_entry(
             forge,
@@ -271,7 +274,7 @@ def _run_step2_record_finding(
             folded.ref,
             "patrol",
             fields,
-            f"巡检复核确认 {folded.ref}:{target} 存在「{finding}」：{json.dumps(evidence_obj, ensure_ascii=False)}",
+            f"巡检复核确认 {folded.ref}:{target} 存在「{finding}」：{json.dumps(sanitized_evidence, ensure_ascii=False)}",
             cwd=cwd,
             write_log=wl_store,
             management_command=("patrol", None),
@@ -508,9 +511,10 @@ def cmd_patrol(
         reconcile_issues.extend(vs_mismatches)
 
         if reconcile_issues:
-            ev_sig = _canonical_reconcile_evidence_sig(reconcile_issues)
+            sanitized_reconcile_issues = sanitize_local_paths_in_value(reconcile_issues)
+            ev_sig = _canonical_reconcile_evidence_sig(sanitized_reconcile_issues)
             already_reported = any(
-                _canonical_reconcile_evidence_sig(p.get("evidence")) == ev_sig
+                _canonical_reconcile_evidence_sig(sanitize_local_paths_in_value(p.get("evidence"))) == ev_sig
                 for p in folded.reconcile_patrols
             )
             if not already_reported:
@@ -519,20 +523,20 @@ def cmd_patrol(
                     "refs": [],
                     "finding": "对账不符",
                     "target": "issue",
-                    "evidence": reconcile_issues,
+                    "evidence": sanitized_reconcile_issues,
                 }
                 if dry_run:
                     would_record.append(
-                        {"issue": folded.ref, "finding": "对账不符", "target": "issue", "evidence": reconcile_issues}
+                        {"issue": folded.ref, "finding": "对账不符", "target": "issue", "evidence": sanitized_reconcile_issues}
                     )
                 else:
-                    res = _record_patrol(folded.ref, fields, f"巡检对账发现异常：{reconcile_issues}")
+                    res = _record_patrol(folded.ref, fields, f"巡检对账发现异常：{sanitized_reconcile_issues}")
                     findings.append(
                         {
                             "issue": folded.ref,
                             "finding": "对账不符",
                             "target": "issue",
-                            "evidence": reconcile_issues,
+                            "evidence": sanitized_reconcile_issues,
                             "key": res["key"],
                             "url": res["url"],
                         }
@@ -555,16 +559,18 @@ def cmd_patrol(
             evidence: dict[str, Any],
             body_msg: str,
         ) -> None:
+            clean_evidence = sanitize_local_paths_in_value(evidence)
+            clean_body_msg = sanitize_local_machine_paths(body_msg)
             if dry_run:
                 would_record.append(
-                    {"issue": folded.ref, "unit": unit_id, "attempt": attempt, "finding": finding_kind, "target": target_bkey, "evidence": evidence}
+                    {"issue": folded.ref, "unit": unit_id, "attempt": attempt, "finding": finding_kind, "target": target_bkey, "evidence": clean_evidence}
                 )
                 return
             fields = {
                 "stage": unit_id, "attempt": attempt, "refs": [target_bkey],
-                "finding": finding_kind, "target": target_bkey, "evidence": evidence,
+                "finding": finding_kind, "target": target_bkey, "evidence": clean_evidence,
             }
-            res = _record_patrol(folded.ref, fields, body_msg)
+            res = _record_patrol(folded.ref, fields, clean_body_msg)
             findings.append(
                 {"issue": folded.ref, "unit": unit_id, "attempt": attempt, "finding": finding_kind, "target": target_bkey, "key": res["key"], "url": res["url"]}
             )

@@ -24,6 +24,7 @@ from .forge import (
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir
 from .pr_hydration import hydrate_issue_prs
 from .receipt_bundle import _PlannedBundle, _build_planned_bundle, _collect_unit_attempt_comments
+from .remote_path_guard import assert_no_remote_local_path_leaks
 from .schema import (
     ValidationError,
     parse_comment_record,
@@ -700,6 +701,19 @@ def cmd_receipt(
                         )
                     raise ValidationError("提交设计回执前检测到需求正文与当前有效设计不符，拒绝覆写（B3/B5）")
 
+        render_title = str(issue.get("title") or "")
+
+        def _assert_planned_no_leaks(bundle: _PlannedBundle) -> None:
+            payloads: dict[str, str] = {}
+            if not bundle.is_late and bundle.design_content is not None:
+                payloads["design_content"] = bundle.design_content
+            for idx, (rec_obj, rec_body) in enumerate(bundle.comments):
+                key_lbl = str(rec_obj.get("key") or f"comment#{idx}")
+                payloads[key_lbl] = render_record_comment(render_title, rec_obj, rec_body)
+            assert_no_remote_local_path_leaks(payloads, context=f"提交回执 {issue_ref}")
+
+        _assert_planned_no_leaks(planned)
+
         written_comp = (
             write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
             if (not planned.is_late and planned.oversized_split is not None)
@@ -729,7 +743,6 @@ def cmd_receipt(
             and any(k.startswith("design:") for k in logged_partials_by_key)
             and issue_body_matches_sha256(issue.get("body"), planned.target_body_sha256)
         )
-        render_title = str(issue.get("title") or "")
 
         def _raise_stage_b_forge_error(exc: ForgeError, *, context_msg: str) -> NoReturn:
             if isinstance(exc, (ForgeNetworkError, ForgeRateLimitError)):
@@ -1062,6 +1075,7 @@ def cmd_receipt(
                     is_late=True,
                     render_title=render_title,
                 )
+                _assert_planned_no_leaks(planned)
                 return
             rec_msg = format_void_recovery(issue_ref, landed_cids) if landed_cids else f"需求 {issue_ref} 封口前发生叫停，请由搭档介入处理"
             raise CommitStageError(

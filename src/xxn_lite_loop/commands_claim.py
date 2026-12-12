@@ -41,6 +41,7 @@ from .forge import (
 from .forge_remote import parse_git_remote_url
 from .paths import is_merge_unit, unit_to_session_role
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
+from .remote_path_guard import assert_no_remote_local_path_leaks
 from .schema import render_record_comment, validate_record
 from .session_context import classify_path_context, resolve_management_caller_ctx, resolve_session_context
 from .write_log import WriteLogStore, canonicalize_issue_ref, load_write_log_entries
@@ -907,6 +908,10 @@ def cmd_claim(
             body_text = "\n".join(body_lines)
             validate_record(rec, body_text)
             rendered = render_record_comment(issue.get("title", ""), rec, body_text)
+            assert_no_remote_local_path_leaks(
+                {"claim_comment": rendered},
+                context=f"认领简报 {issue_ref}:{local_brief}",
+            )
 
             # Stage B Step 1: Platform claim comment
             try:
