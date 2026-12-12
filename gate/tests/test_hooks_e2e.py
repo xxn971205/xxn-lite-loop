@@ -646,6 +646,14 @@ class TestPosixHookEndToEnd(unittest.TestCase):
         r_c8_miss = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "decision-json"], cwd=outside, env=miss_env, stdin_bytes=c8_clean_payload)
         self.assertEqual((r_c8_miss.returncode, decode_utf8(r_c8_miss.stdout).strip()), (0, '{"decision":"allow"}'))
 
+        # 5. Invalid timeout in managed pwd + clean payload cwd preserves specific `_DIR_FAIL_REASON`
+        inv_to_env = {**miss_env, "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0"}
+        clean_cwd_payload = json.dumps({"hookEventName": "PreToolUse", "cwd": str(outside)}).encode("utf-8")
+        r_reason = run_posix_hook(sh_exe, POSIX_HOOK, [], cwd=self.dirs["stage"], env=inv_to_env, stdin_bytes=clean_cwd_payload)
+        self.assertEqual(r_reason.returncode, 0)
+        self.assertEqual(json.loads(decode_utf8(r_reason.stdout))["decision"], "deny")
+        self.assertIn("inside Loop home", decode_utf8(r_reason.stderr))
+
 
 if __name__ == "__main__":
     unittest.main()

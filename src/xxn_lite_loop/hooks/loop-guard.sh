@@ -310,7 +310,7 @@ inspect_payload_fast() {
         [ "$_need_py" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_PAYLOAD_UNCERTAIN" -eq 0 ]
         return $?
     fi
-    _PAYLOAD_INSPECTED=1; _need_py=0; _exp_clean=0; _exp_bad=0; _wp_managed=0; _glob_unc=0; _fail_reason=""; _wp_reason=""
+    _PAYLOAD_INSPECTED=1; _need_py=0; _exp_clean=0; _exp_bad=0; _wp_managed=0; _glob_unc=0; _fail_reason=$_DIR_FAIL_REASON; _wp_reason=""
     case "$_RAW_IN" in *'session_root'*) _need_py=1; _PAYLOAD_MANAGED=1; _SCOPE_SIGNAL=1; _fail_reason="stdin session_root" ;; esac
     case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'\"workspacePaths\"'*) _need_py=1; _glob_unc=1; _exp_bad=1; _SCOPE_SIGNAL=1 ;; esac
     for _k in '"cwd"' '"Cwd"'; do
