@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..forge import HostSessionSnapshot
@@ -29,6 +30,102 @@ from .state import (
     is_stage_unit,
     plan_has_stage3_or_later,
 )
+
+MAINLINE_ASK_KEY_RE = re.compile(
+    r"^ask:合并主分支:(?:(5#\d+)(?::p(\d+):r([1-9]\d*))?|mainline:p(\d+):r([1-9]\d*))$"
+)
+
+
+def requires_mainline_landing(folded: FoldedIssue) -> bool:
+    """Return True iff the effective plan includes stage 5 or `mainline_merge: True`."""
+    plan = folded.plan
+    if not isinstance(plan, dict):
+        return False
+    if plan.get("mainline_merge") is True:
+        return True
+    return any(str(st.get("id")) == "5" for st in (plan.get("stages") or []) if isinstance(st, dict))
+
+
+def latest_valid_mainline_confirm(folded: FoldedIssue) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Shared latest-round mainline confirm predicate (aligned with indep_checker._latest_valid_mainline_confirm)."""
+    plan = folded.plan
+    if not isinstance(plan, dict):
+        return None
+    has_stage5 = any(str(st.get("id")) == "5" for st in (plan.get("stages") or []) if isinstance(st, dict))
+    if not has_stage5 and plan.get("mainline_merge") is not True:
+        return None
+
+    cutoff = folded.comment_id_by_key.get(plan["key"], -1)
+    plan_stage_ids = {str(st.get("id")) for st in (plan.get("stages") or []) if isinstance(st, dict)}
+    for uid in folded.unit_attempts:
+        if not is_merge_unit(uid):
+            continue
+        if not is_fix_batch_unit(uid) and uid not in plan_stage_ids:
+            continue
+        att = folded.effective_latest_attempt(uid)
+        if att is None:
+            continue
+        info = folded.merged_prs.get(f"{uid}#{att.attempt}")
+        if isinstance(info, dict):
+            cid = info.get("after_comment_id")
+            if isinstance(cid, int) and not isinstance(cid, bool):
+                cutoff = max(cutoff, cid)
+
+    expected_route: str | None = None
+    if has_stage5:
+        att5 = folded.effective_latest_attempt("5")
+        basis = _completion_basis_info(folded, "5", att5) if att5 is not None else None
+        if att5 is None or basis is None:
+            return None
+        cutoff = max(cutoff, basis[0][0])
+        redo_idx = folded.cutoff_for("5")
+        if 0 <= redo_idx < len(folded.records):
+            redo_cid = folded.comment_id_by_key.get(folded.records[redo_idx]["key"], -1)
+            cutoff = max(cutoff, redo_cid)
+        expected_route = f"5#{att5.attempt}"
+
+    for rec in reversed(folded.records):
+        if rec.get("kind") != "ask":
+            continue
+        ask_key = str(rec.get("key") or "")
+        ask_cid = folded.comment_id_by_key.get(ask_key, -1)
+        m = MAINLINE_ASK_KEY_RE.fullmatch(ask_key)
+        if ask_cid <= cutoff or not m or m.group(1) != expected_route:
+            continue
+        ver = m.group(2) or m.group(4)
+        if ver is not None and int(ver) != plan.get("version"):
+            continue
+        conf = folded.confirms_by_ask.get(ask_key)
+        conf_cid = folded.comment_id_by_key.get(conf["key"], -1) if isinstance(conf, dict) else -1
+        if (
+            isinstance(conf, dict)
+            and conf_cid > ask_cid
+            and conf.get("by") in {"用户", "模拟用户"}
+            and (
+                conf.get("decision") == "同意"
+                or (not ver and conf.get("decision") is None and conf.get("choice") in {"同意", "通过"})
+            )
+        ):
+            return rec, conf
+        # Never skip a newer unanswered or rejected round to reuse an older approval.
+        return None
+    return None
+
+
+def check_mainline_landing_status(folded: FoldedIssue) -> tuple[bool, str]:
+    """Return `(landed_verified, reason)` for D1-A completion gate."""
+    if not requires_mainline_landing(folded):
+        return True, ""
+    status = folded.issue.get("mainline_status")
+    if isinstance(status, dict):
+        if status.get("verified") is True:
+            return True, ""
+        errs = status.get("errors")
+        if isinstance(errs, list) and errs:
+            return False, "；".join(str(e) for e in errs if e)
+        reason = str(status.get("reason") or status.get("error") or "").strip()
+        return False, reason or "远端默认分支尚未核实已真实合入落盘"
+    return False, "缺少主干合入落盘核验状态（未核实远端默认分支已真实落盘）"
 
 
 def _resolve_host_snapshot(host_snapshot: HostSessionSnapshot | dict[str, Any] | None) -> tuple[bool, dict[str, Any]]:
@@ -84,6 +181,13 @@ def check_d1_completion_conditions(
         host_mainline = [fq for fq, h_u, _ in _host_running_briefs_for_issue(folded, sessions) if is_mainline_unit(h_u)]
         if host_mainline:
             errors.append(f"宿主上仍有运行中的主线会话：{host_mainline}")
+    if requires_mainline_landing(folded):
+        plan_stage_ids = {str(st.get("id")) for st in ((folded.plan or {}).get("stages") or []) if isinstance(st, dict)}
+        if "5" not in plan_stage_ids and latest_valid_mainline_confirm(folded) is None:
+            errors.append("缺少最新一轮合并主分支确认")
+        landed, landed_why = check_mainline_landing_status(folded)
+        if not landed:
+            errors.append(f"主干分支尚未核实真实落盘：{landed_why}")
     return errors
 
 

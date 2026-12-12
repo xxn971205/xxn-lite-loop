@@ -296,6 +296,9 @@ class MergeResult:
     head: str = ""
     base_branch: str = ""
     detail: str = ""
+    landed_sha: str = ""
+    baseline_tip_sha: str = ""
+    merge_method: str = ""
 
 
 ClosePrStatus = Literal["closed", "already_closed", "already_merged", "not_found"]
@@ -460,9 +463,24 @@ class Forge(Protocol):
         *,
         anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (),
+        expected_landed_commits: Sequence[str] = (),
         require_anchor: bool = True,
+        target_ref: str | None = None,
     ) -> dict[str, Any]:
-        """Read-only baseline integrity check from immutable `anchor_sha...baseline_branch`."""
+        """Read-only baseline integrity check from immutable `anchor_sha...(target_ref or baseline_branch)`."""
+        ...
+
+    def inspect_mainline_landing(
+        self,
+        repo: str,
+        baseline_branch: str,
+        *,
+        anchor_sha: str | None = None,
+        required_stage_commits: Sequence[str] = (),
+        latest_stage_merged_at: str | None = None,
+        expected_baseline_tip: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only verification that `baseline_branch` landed on `repo`'s default branch."""
         ...
 
 

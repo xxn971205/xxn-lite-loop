@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import ParseResult, urlparse
 
-from .baseline_probe import _clean_sha
-from .engine import FoldedIssue, is_merge_unit
+from .baseline_probe import _clean_sha, _is_full_sha40
+from .engine import FoldedIssue, default_baseline_branch, is_merge_unit
 from .file_locks import atomic_write_json
 from .forge import ForgeError, extract_pr_repo, now_iso
-from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
+from .pr_ownership import resolve_unit_target_repo
 from .schema import parse_comment_record
 from .write_log import canonicalize_issue_ref, file_lock, resolve_loop_storage_dir
 
@@ -195,6 +195,13 @@ def extract_trusted_remote_anchors(
     return anchors
 
 
+def _resolve_issue_baseline_branch(issue: Mapping[str, Any]) -> str:
+    explicit = issue.get("baseline_branch")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return default_baseline_branch(dict(issue))
+
+
 def collect_issue_anchors(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
@@ -204,7 +211,7 @@ def collect_issue_anchors(
 ) -> dict[str, str]:
     """Resolve immutable anchors per repo combining local store, issue metadata, and trusted remote records."""
     store = anchor_store or BaselineAnchorStore(fallback_dir=fallback_dir)
-    baseline_branch = resolve_expected_base_branch(dict(issue))
+    baseline_branch = _resolve_issue_baseline_branch(issue)
     anchors: dict[str, str] = {}
 
     # 1. Local locked immutable anchor store (highest priority on the machine that recorded it)
@@ -350,21 +357,36 @@ def _iter_hydrated_pr_entries(raw_entry: Any) -> list[Mapping[str, Any]]:
     return [raw_entry]
 
 
+def _extract_actual_landed_sha(pr: Mapping[str, Any]) -> str:
+    """Resolve the actual landed commit SHA on the baseline branch for a merged PR (B03)."""
+    for fld in ("landed_sha",):
+        if s := _clean_sha(pr.get(fld)):
+            return s
+    if pr.get("squash") is True:
+        if s := _clean_sha(pr.get("squash_commit_sha")):
+            return s
+    for fld in ("squash_commit_sha", "merge_commit_sha"):
+        if s := _clean_sha(pr.get(fld)):
+            return s
+    return _clean_sha(pr.get("head"))
+
+
 def _collect_issue_baseline_inputs(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
     anchor_store: BaselineAnchorStore,
     *,
     accept_claim_host: Callable[[str, str, str], bool],
-) -> tuple[list[str], dict[str, str], dict[str, list[str]], dict[str, list[str]], set[str]]:
-    """Single-pass extraction returning `(repos, anchors, expected_commits, claimed_prs, merged_repos)`."""
+) -> tuple[list[str], dict[str, str], dict[str, list[str]], dict[str, list[str]], dict[str, list[str]], set[str]]:
+    """Single-pass extraction returning `(repos, anchors, source_commits, landed_commits, claimed_prs, merged_repos)`."""
     main_repo = str(issue.get("repo") or "")
     repos: list[str] = [main_repo] if main_repo else []
     for r in (folded.intake or {}).get("repos") or []:
         if isinstance(r, str) and r.strip() and r.strip() not in repos:
             repos.append(r.strip())
 
-    expected_by_repo: dict[str, list[str]] = {r: [] for r in repos}
+    source_by_repo: dict[str, list[str]] = {r: [] for r in repos}
+    landed_by_repo: dict[str, list[str]] = {r: [] for r in repos}
     claimed_prs_by_repo: dict[str, list[str]] = {r: [] for r in repos}
     merged_repos: set[str] = set()
 
@@ -372,16 +394,26 @@ def _collect_issue_baseline_inputs(
         resolved = target_repo or main_repo
         if resolved and resolved not in repos:
             repos.append(resolved)
-            expected_by_repo[resolved] = []
+            source_by_repo[resolved] = []
+            landed_by_repo[resolved] = []
             claimed_prs_by_repo[resolved] = []
         return resolved
 
-    def _add_expected(target_repo: str, sha: Any, url_host: str = "") -> None:
+    def _add_source(target_repo: str, sha: Any, url_host: str = "") -> None:
         s = _clean_sha(sha)
         if not s or (url_host and not accept_claim_host(target_repo, s, url_host)):
             return
         r = _ensure_repo(target_repo)
-        bucket = expected_by_repo.setdefault(r, [])
+        bucket = source_by_repo.setdefault(r, [])
+        if s not in bucket:
+            bucket.append(s)
+
+    def _add_landed(target_repo: str, sha: Any) -> None:
+        s = _clean_sha(sha)
+        if not s:
+            return
+        r = _ensure_repo(target_repo)
+        bucket = landed_by_repo.setdefault(r, [])
         if s not in bucket:
             bucket.append(s)
 
@@ -394,23 +426,37 @@ def _collect_issue_baseline_inputs(
         if p not in bucket:
             bucket.append(p)
 
-    # 1. Single pass over hydrated PR & merged_prs snapshots (including merged candidates in ambiguous entries)
-    for pr_map_key in ("merged_prs", "prs"):
-        pr_map = issue.get(pr_map_key)
-        if not isinstance(pr_map, Mapping):
-            continue
-        for raw_pr in pr_map.values():
-            for pr in _iter_hydrated_pr_entries(raw_pr):
-                pr_repo = str(pr.get("repo") or extract_pr_repo(str(pr.get("pr") or "")) or main_repo)
-                if pr_map_key == "merged_prs" or pr.get("state") == "merged" or pr.get("merged") is True:
-                    if pr_repo:
-                        _ensure_repo(pr_repo)
-                        merged_repos.add(pr_repo)
-                    _add_expected(pr_repo, pr.get("head"))
-                    _add_expected(pr_repo, pr.get("merge_commit_sha"))
-                    _add_expected(pr_repo, pr.get("squash_commit_sha"))
+    # 1. Single pass over hydrated PR & merged_prs snapshots (B03: split source head vs actual landed SHA)
+    merged_prs_map = issue.get("merged_prs") if isinstance(issue.get("merged_prs"), Mapping) else {}
+    prs_map = issue.get("prs") if isinstance(issue.get("prs"), Mapping) else {}
+    seen_landed_uas: set[str] = set()
+    for ua_key, raw_pr in merged_prs_map.items():
+        for pr in _iter_hydrated_pr_entries(raw_pr):
+            pr_repo = str(pr.get("repo") or extract_pr_repo(str(pr.get("pr") or "")) or main_repo)
+            if pr_repo:
+                _ensure_repo(pr_repo)
+                merged_repos.add(pr_repo)
+            _add_source(pr_repo, pr.get("head"))
+            landed = _extract_actual_landed_sha(pr)
+            if not landed and isinstance(prs_map.get(ua_key), Mapping):
+                landed = _extract_actual_landed_sha(prs_map[ua_key])
+            if landed:
+                _add_landed(pr_repo, landed)
+                seen_landed_uas.add(str(ua_key))
 
-    # 2. Receipt-claimed PRs and commits from real schema field `receipt.outputs` routed via `resolve_target_repo`
+    for ua_key, raw_pr in prs_map.items():
+        for pr in _iter_hydrated_pr_entries(raw_pr):
+            pr_repo = str(pr.get("repo") or extract_pr_repo(str(pr.get("pr") or "")) or main_repo)
+            if pr.get("state") == "merged" or pr.get("merged") is True:
+                if pr_repo:
+                    _ensure_repo(pr_repo)
+                    merged_repos.add(pr_repo)
+                _add_source(pr_repo, pr.get("head"))
+                if str(ua_key) not in seen_landed_uas:
+                    if landed := _extract_actual_landed_sha(pr):
+                        _add_landed(pr_repo, landed)
+
+    # 2. Receipt-claimed PRs and source commits from `receipt.outputs` routed via `resolve_unit_target_repo`
     for unit_id, attempts in folded.unit_attempts.items():
         if not is_merge_unit(unit_id):
             continue
@@ -418,13 +464,13 @@ def _collect_issue_baseline_inputs(
             rcpt = att.receipt
             if not isinstance(rcpt, Mapping) or att.late_delivery:
                 continue
-            target_repo = resolve_target_repo(folded, unit_id, att) or main_repo
+            target_repo = resolve_unit_target_repo(folded, unit_id, att) or main_repo
             outputs = rcpt.get("outputs")
             if outputs is not None:
                 _collect_claims_from_output_item(
                     outputs,
                     default_repo=target_repo,
-                    add_commit=_add_expected,
+                    add_commit=_add_source,
                     add_pr=_add_claimed_pr,
                 )
 
@@ -432,7 +478,26 @@ def _collect_issue_baseline_inputs(
     all_anchors = collect_issue_anchors(issue, folded, anchor_store=anchor_store)
     anchors = {r: all_anchors[r] for r in repos if r in all_anchors}
 
-    return repos, anchors, expected_by_repo, claimed_prs_by_repo, merged_repos
+    return repos, anchors, source_by_repo, landed_by_repo, claimed_prs_by_repo, merged_repos
+
+
+def _verified_deleted_baseline_target_ref(issue: Mapping[str, Any], repo: str) -> str | None:
+    """Return proven immutable `baseline_tip_sha` ONLY when baseline is deleted AND mainline landing verified it."""
+    ev_map = issue.get("mainline_evidence")
+    st_map = issue.get("mainline_status")
+    if not isinstance(ev_map, Mapping) or not isinstance(st_map, Mapping):
+        return None
+    if st_map.get("verified") is not True:
+        return None
+    raw_ev = ev_map.get(repo)
+    if not isinstance(raw_ev, Mapping) or raw_ev.get("baseline_deleted") is not True:
+        return None
+    repo_st = (st_map.get("repos") or {}).get(repo) if isinstance(st_map.get("repos"), Mapping) else None
+    if isinstance(repo_st, Mapping) and repo_st.get("verified") is True:
+        tip = _clean_sha(repo_st.get("verified_baseline_tip"))
+        if _is_full_sha40(tip):
+            return tip
+    return None
 
 
 def evaluate_issue_baseline_integrity(
@@ -476,9 +541,9 @@ def evaluate_issue_baseline_integrity(
             mismatches.append(mismatch)
         return False
 
-    baseline_branch = resolve_expected_base_branch(dict(issue))
+    baseline_branch = _resolve_issue_baseline_branch(issue)
     store = anchor_store or BaselineAnchorStore(fallback_dir=fallback_dir)
-    repos, anchors, expected_by_repo, claimed_prs_by_repo, merged_repos = _collect_issue_baseline_inputs(
+    repos, anchors, source_by_repo, landed_by_repo, claimed_prs_by_repo, merged_repos = _collect_issue_baseline_inputs(
         issue, folded, store, accept_claim_host=_accept_claim_host
     )
     is_fake = bool(getattr(forge, "self_hydrated_prs", False))
@@ -501,7 +566,8 @@ def evaluate_issue_baseline_integrity(
                 )
 
     for repo in repos:
-        exp_commits = expected_by_repo.get(repo, [])
+        exp_commits = source_by_repo.get(repo, [])
+        landed_commits = landed_by_repo.get(repo, [])
         claimed_prs = claimed_prs_by_repo.get(repo, [])
         anchor_sha = anchors.get(repo)
 
@@ -530,15 +596,24 @@ def evaluate_issue_baseline_integrity(
                 )
 
         pre_first_merge = not is_fake and repo not in merged_repos and not anchor_sha
-        if pre_first_merge and not exp_commits:
+        if pre_first_merge and not exp_commits and not landed_commits:
             continue
+
+        target_ref = _verified_deleted_baseline_target_ref(issue, repo)
+        inspect_kwargs: dict[str, Any] = {
+            "anchor_sha": anchor_sha,
+            "expected_commits": tuple(exp_commits),
+            "require_anchor": not pre_first_merge,
+        }
+        if landed_commits:
+            inspect_kwargs["expected_landed_commits"] = tuple(landed_commits)
+        if target_ref is not None:
+            inspect_kwargs["target_ref"] = target_ref
 
         res = forge.inspect_baseline_integrity(
             repo,
             baseline_branch,
-            anchor_sha=anchor_sha,
-            expected_commits=tuple(exp_commits),
-            require_anchor=not pre_first_merge,
+            **inspect_kwargs,
         )
         st = str(res.get("status") or "unavailable")
         if st == "unavailable":

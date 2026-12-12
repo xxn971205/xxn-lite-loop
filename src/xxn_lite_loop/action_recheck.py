@@ -116,6 +116,7 @@ def hydrate_and_fold_issue(
     verified_dup_cids: Iterable[int] | None = None,
     untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
+    force_mainline_check: bool = False,
 ) -> tuple[dict[str, Any], FoldedIssue]:
     entries: list[dict[str, Any]] | None = write_log_entries
     if verified_dup_cids is None or untrusted_void_cids is None:
@@ -149,6 +150,7 @@ def hydrate_and_fold_issue(
         verified_dup_cids=dup_cids,
         untrusted_void_cids=untrusted_voids,
         ignore_corrupt_log=ignore_corrupt_log,
+        force_mainline_check=force_mainline_check,
     )
     folded = fold_issue_for_command(
         hydrated,

@@ -306,7 +306,11 @@ def cmd_record(
             if hstore is not forge and hasattr(hstore, "refresh"):
                 hstore.refresh()
             hydrated_iss, folded_close = hydrate_and_fold_issue(
-                forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store
+                forge,
+                forge.get_issue(issue_ref),
+                config["owner"],
+                write_log=wl_store,
+                force_mainline_check=True,
             )
             require_issue_has_intake(issue_ref, folded_close, action_label="记收尾")
             replay_key = meta.get("key")

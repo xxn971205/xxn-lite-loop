@@ -39,6 +39,7 @@ from gate.checker.indep_checker import (
     CheckerViolation,
     check_after_next,
     check_after_write,
+    check_final_state,
 )
 from gate.cli_worker import (
     CliBudgetExceededError,
@@ -51,8 +52,15 @@ from xxn_lite_loop.claim_marker import inspect_linked_worktree
 from xxn_lite_loop.config_layers import resolve_layered_config
 from xxn_lite_loop.engine import fold_issue, is_merge_unit
 from xxn_lite_loop.paths import default_workdir
+from xxn_lite_loop.pr_hydration import (
+    MergePendingStore,
+    MergeWitnessStore,
+    hydrate_issue_prs,
+    resolve_expected_base_branch,
+)
 from xxn_lite_loop.schema import ValidationError, parse_comment_record
 from xxn_lite_loop.store import FakeForge
+from xxn_lite_loop.write_log import JsonlWriteLogStore
 
 ROOT = Path(__file__).resolve().parent
 OWNER = "xiet0104"
@@ -102,6 +110,7 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
         "REQ7-RETRO-3",
         "V4-CLAIM-1",
         "V4-BOOTSTRAP-1",
+        "V4-MAINLINE-1",
     }
 )
 
@@ -601,6 +610,7 @@ class Harness:
         self._close_seq = 0
         self._head_seq = 0
         self.cli_call_count = 0
+        self.require_mainline_evidence = False
         self.config.write_text(
             json.dumps(
                 {
@@ -717,6 +727,80 @@ class Harness:
         p.write_text(content.strip() + "\n", encoding="utf-8")
         return p
 
+    @staticmethod
+    def _cli_flag_value(args: tuple[str, ...], flag: str) -> str | None:
+        for i, tok in enumerate(args):
+            if tok == flag and i + 1 < len(args):
+                return args[i + 1]
+            if tok.startswith(flag + "="):
+                return tok.split("=", 1)[1]
+        return None
+
+    def _snapshot_mainline_targets(self, issue_ref: str, target_repo: str) -> dict[str, dict[str, str]] | None:
+        if not self.store.exists():
+            return None
+        self.forge.reload()
+        data = self.forge.data
+        repos_map = data.get("repos") if isinstance(data.get("repos"), dict) else {}
+        try:
+            issue = self.forge.get_issue(issue_ref)
+        except Exception:
+            return None
+        baseline = resolve_expected_base_branch(issue)
+        folded = fold_issue(issue, OWNER)
+        target_repos: list[str] = []
+        for rec in reversed(folded.records):
+            if rec.get("kind") == "ask" and isinstance(rec.get("targets"), dict) and rec["targets"]:
+                target_repos = list(rec["targets"].keys())
+                break
+        if not target_repos and target_repo:
+            target_repos = [target_repo]
+        out: dict[str, dict[str, str]] = {}
+        for rname in target_repos:
+            r_obj = repos_map.get(rname) if isinstance(repos_map.get(rname), dict) else {}
+            ml = r_obj.get("mainline") if isinstance(r_obj.get("mainline"), dict) else {}
+            default_br = str(ml.get("default_branch") or r_obj.get("default_branch") or "main")
+            heads = r_obj.get("branch_heads") if isinstance(r_obj.get("branch_heads"), dict) else {}
+            baselines = r_obj.get("baselines") if isinstance(r_obj.get("baselines"), dict) else {}
+            bl_entry = baselines.get(baseline) if isinstance(baselines.get(baseline), dict) else {}
+            deleted = bool(ml.get("baseline_deleted") is True or bl_entry.get("deleted") is True)
+            tip = None if deleted else (ml.get("baseline_tip") or heads.get(baseline) or bl_entry.get("tip"))
+            if isinstance(tip, str) and tip.strip():
+                out[rname] = {"base_branch": default_br, "head": tip.strip()}
+        return out or None
+
+    def _checker_store_snapshot(self, home_raw: str) -> Any:
+        if not self.require_mainline_evidence:
+            return self.forge
+        self.forge.reload()
+        data_copy = copy.deepcopy(self.forge.data)
+        wl_path = Path(home_raw) / "write-log.jsonl"
+        wl = JsonlWriteLogStore(path=wl_path)
+        w_store = MergeWitnessStore(fallback_dir=Path(home_raw))
+        p_store = MergePendingStore(fallback_dir=Path(home_raw))
+        for repo_name, r_obj in (data_copy.get("repos") or {}).items():
+            if not isinstance(r_obj, dict):
+                continue
+            for num_str, iss in (r_obj.get("issues") or {}).items():
+                if not isinstance(iss, dict):
+                    continue
+                hydrated = hydrate_issue_prs(
+                    self.forge,
+                    iss,
+                    OWNER,
+                    pending_store=p_store,
+                    witness_store=w_store,
+                    write_log=wl,
+                    force_mainline_check=True,
+                )
+                if "mainline_evidence" in hydrated:
+                    iss["mainline_evidence"] = hydrated["mainline_evidence"]
+                if "mainline_status" in hydrated:
+                    iss["mainline_status"] = hydrated["mainline_status"]
+                if isinstance(hydrated.get("merged_prs"), dict):
+                    iss["merged_prs"] = hydrated["merged_prs"]
+        return data_copy
+
     def cli(
         self,
         *args: str,
@@ -743,6 +827,21 @@ class Harness:
         home_raw = os.path.expanduser(env["XXN_LOOP_HOME"])
         pre_intents = _snapshot_intents(home_raw)
         pre_log = _snapshot_write_log(home_raw)
+        is_mainline_merge = bool(args and args[0] == "merge" and "--mainline" in args)
+        ml_ref = self._cli_flag_value(args, "--issue") if is_mainline_merge else None
+        ml_repo = (
+            self._cli_flag_value(args, "--repo") or (ml_ref.rsplit("#", 1)[0] if ml_ref and "#" in ml_ref else "")
+        ) if is_mainline_merge else ""
+        ml_pending_before: dict[str, Any] | None = None
+        ml_witness_before: dict[str, Any] | None = None
+        ml_targets_before: dict[str, dict[str, str]] | None = None
+        if is_mainline_merge and ml_ref and ml_repo:
+            try:
+                ml_pending_before = MergePendingStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+            except ValidationError:
+                ml_pending_before = None
+            ml_witness_before = MergeWitnessStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+            ml_targets_before = self._snapshot_mainline_targets(ml_ref, ml_repo)
         target_cwd = self._resolve_target_cwd(cwd_role, real_cwd)
         pre_claim_ctx: dict[str, Any] | None = None
         if args:
@@ -787,8 +886,20 @@ class Harness:
             }
             if pre_claim_ctx is not None:
                 checker_result["pre_context"] = pre_claim_ctx
+            if is_mainline_merge and ml_ref and ml_repo:
+                try:
+                    ml_pending_after = MergePendingStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+                except ValidationError:
+                    ml_pending_after = None
+                ml_witness_after = MergeWitnessStore(fallback_dir=Path(home_raw)).load(ml_ref, f"mainline:{ml_repo}")
+                checker_result["mainline_pending_before"] = ml_pending_before
+                checker_result["mainline_pending_after"] = ml_pending_after
+                checker_result["mainline_witness_before"] = ml_witness_before
+                checker_result["mainline_witness_after"] = ml_witness_after
+                if ml_targets_before is not None:
+                    checker_result["mainline_targets_before"] = ml_targets_before
             check_after_write(
-                self.forge,
+                self._checker_store_snapshot(home_raw),
                 home_raw,
                 OWNER,
                 ["loop", *args],
@@ -796,6 +907,7 @@ class Harness:
                 checker_result,
                 step,
                 config=self._effective_config_for_checker(home_dir=home_raw),
+                require_mainline_evidence=self.require_mainline_evidence,
             )
 
         if expect_ok is True and proc.returncode != 0:
@@ -1033,15 +1145,29 @@ class Harness:
         if not _skip_indep_checker():
             self.forge.reload()
             check_after_next(
-                self.forge,
+                self._checker_store_snapshot(self.real_home),
                 self.real_home,
                 OWNER,
                 issue,
                 out,
                 step,
                 config=self._effective_config_for_checker(),
+                require_mainline_evidence=self.require_mainline_evidence,
             )
         return out
+
+    def check_final(self, issue: str | None = None) -> None:
+        if _skip_indep_checker():
+            return
+        step = self._next_step(f"final({issue or 'ALL'})")
+        check_final_state(
+            self._checker_store_snapshot(self.real_home),
+            self.real_home,
+            OWNER,
+            issue,
+            step,
+            require_mainline_evidence=self.require_mainline_evidence,
+        )
 
     def issue_data(self, issue_ref: str) -> dict[str, Any]:
         data = json.loads(self.store.read_text(encoding="utf-8"))

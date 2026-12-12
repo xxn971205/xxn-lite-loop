@@ -663,7 +663,13 @@ def cmd_close(
             reason_val = args.reason
             refs = []
 
-        issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
+        issue, folded = hydrate_and_fold_issue(
+            forge,
+            forge.get_issue(issue_ref),
+            owner,
+            write_log=wl_store,
+            force_mainline_check=(result_val == "完成"),
+        )
         require_issue_has_intake(issue_ref, folded, action_label="记收尾")
         # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & available H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.

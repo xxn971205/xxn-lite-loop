@@ -429,6 +429,20 @@ def cmd_merge(
                                 recovery=f"修复本机磁盘/权限后核对平台 PR {pr_id} 合并时间顺序，勿重复合并，再重跑 `loop merge --action {args.action}`",
                             )
                     reread_merged_at = reread.get("merged_at")
+                    reread_landed = str(
+                        reread.get("landed_sha")
+                        or (reread.get("squash_commit_sha") if reread.get("squash") is True else None)
+                        or reread.get("squash_commit_sha")
+                        or reread.get("merge_commit_sha")
+                        or ""
+                    ).strip() or None
+                    reread_tip = str(
+                        reread.get("baseline_tip_sha")
+                        or reread.get("merge_commit_sha")
+                        or reread.get("squash_commit_sha")
+                        or reread_landed
+                        or ""
+                    ).strip() or None
                     if isinstance(reread_merged_at, str) and reread_merged_at.strip():
                         try:
                             witness_store.update_merged_at(
@@ -439,6 +453,8 @@ def cmd_merge(
                                 head=expected_head,
                                 base_branch=expected_base,
                                 merged_at=reread_merged_at.strip(),
+                                landed_sha=reread_landed,
+                                baseline_tip_sha=reread_tip,
                             )
                         except OSError as exc:
                             print(
@@ -974,6 +990,10 @@ def cmd_merge(
                         head=confirmed_head,
                         base_branch=expected_base,
                         confirm_cid=confirm_cid,
+                        landed_sha=merge_res.landed_sha or None,
+                        baseline_tip_sha=merge_res.baseline_tip_sha or merge_res.landed_sha or None,
+                        merge_method=merge_res.merge_method or resolved_merge_method or None,
+                        confirm_key=str(valid_conf.get("key") or "") or None,
                     )
                 except OSError as exc:
                     print(

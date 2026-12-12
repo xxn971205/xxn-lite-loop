@@ -84,10 +84,24 @@ class _NoAttrForgeWrapper:
 
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
-        expected_commits: Any = (), require_anchor: bool = True,
+        expected_commits: Any = (), expected_landed_commits: Any = (),
+        require_anchor: bool = True, target_ref: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.inspect_baseline_integrity(
-            repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits, require_anchor=require_anchor
+            repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits,
+            expected_landed_commits=expected_landed_commits, require_anchor=require_anchor, target_ref=target_ref,
+        )
+
+    def inspect_mainline_landing(
+        self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
+        required_stage_commits: Any = (), latest_stage_merged_at: str | None = None,
+        expected_baseline_tip: str | None = None,
+    ) -> dict[str, Any]:
+        return self._inner.inspect_mainline_landing(
+            repo, baseline_branch, anchor_sha=anchor_sha,
+            required_stage_commits=required_stage_commits,
+            latest_stage_merged_at=latest_stage_merged_at,
+            expected_baseline_tip=expected_baseline_tip,
         )
 
 
