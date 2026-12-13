@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import json
 import os
 import shutil
@@ -27,6 +28,10 @@ DEFAULT_TESTS_DIR = REPO_ROOT / "gate" / "tests"
 MIN_UNIT_JOBS = 1
 MAX_UNIT_JOBS = 4
 DEFAULT_BUCKET_TIMEOUT_SECONDS = 600.0
+
+# Scheduling hints for wall-clock microbenchmark modules that must execute in an
+# exclusive serial tail bucket after all parallel worker buckets have exited.
+SERIAL_MODULES: tuple[str, ...] = ("test_hooks_fastpath_bench",)
 
 # Scheduling hints only (seconds measured in #157 Phase 0). Unknown files always run
 # and receive the median weight; this table never filters which test files execute.
@@ -461,24 +466,204 @@ def build_worker_env(
     return env
 
 
-def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_s: float = 1.0) -> None:
-    """Reap a worker process and its entire descendant tree on POSIX or Windows."""
-    if proc.poll() is not None:
-        return
+_WIN32_JOB_OBJECT_BASIC_ACCOUNTING_INFO = 1
+_WIN32_JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+_WIN32_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+class _Win32JobBasicAccountingInfo(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", ctypes.c_uint32),
+        ("TotalProcesses", ctypes.c_uint32),
+        ("ActiveProcesses", ctypes.c_uint32),
+        ("TotalTerminatedProcesses", ctypes.c_uint32),
+    ]
+
+
+class _Win32JobBasicLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _Win32IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _Win32JobExtendedLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _Win32JobBasicLimitInfo),
+        ("IoInfo", _Win32IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _win32_kernel32() -> Any:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.QueryInformationJobObject.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    kernel32.QueryInformationJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+def _create_windows_job_for_process(proc: subprocess.Popen[Any]) -> int | None:
+    """Attach a Windows worker subprocess to a dedicated Win32 Job Object so descendants are tracked."""
+    if os.name != "nt":
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not proc_handle:
+        return None
+    try:
+        kernel32 = _win32_kernel32()
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _Win32JobExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = _WIN32_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject(
+            job,
+            _WIN32_JOB_OBJECT_EXTENDED_LIMIT_INFO,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not kernel32.AssignProcessToJobObject(job, ctypes.c_void_p(int(proc_handle))):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _win32_job_active_processes(kernel32: Any, job_handle: int) -> int | None:
+    info = _Win32JobBasicAccountingInfo()
+    returned = ctypes.c_uint32(0)
+    ok = kernel32.QueryInformationJobObject(
+        ctypes.c_void_p(job_handle),
+        _WIN32_JOB_OBJECT_BASIC_ACCOUNTING_INFO,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+        ctypes.byref(returned),
+    )
+    if not ok:
+        return None
+    return int(info.ActiveProcesses)
+
+
+def _reap_windows_job_object(job_handle: int, *, force_terminate: bool) -> None:
+    """Terminate any lingering descendants in a Windows Job Object, wait until empty, then close handle."""
+    kernel32 = _win32_kernel32()
+    try:
+        active = _win32_job_active_processes(kernel32, job_handle)
+        if force_terminate or active is None or active > 0:
+            kernel32.TerminateJobObject(ctypes.c_void_p(job_handle), 1)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                remaining = _win32_job_active_processes(kernel32, job_handle)
+                if remaining == 0:
+                    break
+                time.sleep(0.02)
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+
+
+def _reap_exited_process_group(pgid: int, *, grace_s: float = 0.25) -> None:
+    """Ensure no lingering same-pgrp descendants remain after a POSIX worker leader exits."""
     if os.name == "nt":
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-                check=False,
-            )
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
+        return
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGTERM)
+    if grace_s > 0:
+        grace_deadline = time.monotonic() + min(grace_s, 0.25)
+        while time.monotonic() < grace_deadline:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.01)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.02)
+
+
+def terminate_process_tree(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_s: float = 1.0,
+    job_handle: int | None = None,
+) -> None:
+    """Reap a worker process and its entire descendant tree on POSIX or Windows."""
+    if os.name == "nt":
+        still_alive = proc.poll() is None
+        if job_handle is not None:
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                _reap_windows_job_object(job_handle, force_terminate=still_alive)
+        if still_alive:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                        check=False,
+                    )
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
+        return
+
+    if proc.poll() is not None:
+        _reap_exited_process_group(proc.pid, grace_s=min(grace_s, 0.25))
         return
 
     # Leader is still unreaped, so its PID/PGID cannot be recycled before proc.wait().
@@ -833,43 +1018,23 @@ def _resolve_bucket_timeout(timeout_s: float | None, env: Mapping[str, str]) -> 
     return DEFAULT_BUCKET_TIMEOUT_SECONDS
 
 
-def run_unit_suite(
+def _execute_phase_plans(
+    phase_plans: Sequence[BucketPlan],
     *,
-    jobs: int | None = None,
-    tests_dir: Path = DEFAULT_TESTS_DIR,
-    repo_root: Path = REPO_ROOT,
-    cold_spawn: bool = False,
-    bucket_timeout_s: float | None = None,
-    weights: Mapping[str, float] | None = None,
-    base_env: Mapping[str, str] | None = None,
-    modules: Sequence[str] | None = None,
-    replay_logs: bool = True,
-    stream: Any = None,
-    err_stream: Any = None,
-) -> UnitRunSummary:
-    """Discover, partition, execute, verify, and clean up the unit test suite."""
-    env_source = os.environ if base_env is None else base_env
-    effective_jobs = resolve_unit_jobs(jobs, env=env_source)
-    timeout_s = _resolve_bucket_timeout(bucket_timeout_s, env_source)
-    out = sys.stdout if stream is None else stream
-    err_out = (sys.stderr if stream is None else stream) if err_stream is None else err_stream
-
-    resolved_tests_dir = Path(tests_dir).resolve()
-    resolved_repo_root = Path(repo_root).resolve()
-    target_modules = list(modules) if modules is not None else discover_test_modules(resolved_tests_dir)
-    plans = plan_buckets(target_modules, effective_jobs, weights=weights)
-
-    # Resolve parent UV caches BEFORE overriding per-bucket HOME/USERPROFILE.
-    uv_cache_dir = resolve_uv_cache_dir(env_source)
-    uv_python_install_dir = resolve_uv_python_install_dir(env_source)
-
-    run_root = Path(tempfile.mkdtemp(prefix="loop_unit_runner_"))
-    start_all = time.perf_counter()
-    active: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float]] = []
-    results_by_index: dict[int, BucketResult] = {}
-
+    run_root: Path,
+    env_source: Mapping[str, str],
+    resolved_repo_root: Path,
+    resolved_tests_dir: Path,
+    cold_spawn: bool,
+    uv_cache_dir: str | None,
+    uv_python_install_dir: str | None,
+    timeout_s: float,
+    results_by_index: dict[int, BucketResult],
+) -> None:
+    """Launch all buckets in one phase, wait/reap every worker tree before returning."""
+    active: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float, list[int | None]]] = []
     try:
-        for plan in plans:
+        for plan in phase_plans:
             bucket_root = run_root / f"bucket_{plan.index}"
             bucket_root.mkdir(parents=True, exist_ok=True)
             plan_file = bucket_root / "plan.json"
@@ -924,17 +1089,20 @@ def run_unit_suite(
             except BaseException:
                 log_handle.close()
                 raise
-            active.append((plan, proc, result_file, log_file, log_handle, time.perf_counter()))
+            job_slot: list[int | None] = [_create_windows_job_for_process(proc)]
+            active.append((plan, proc, result_file, log_file, log_handle, time.perf_counter(), job_slot))
 
-        # Poll all workers until completion or per-bucket timeout.
         remaining = list(active)
         while remaining:
-            still_running: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float]] = []
+            still_running: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float, list[int | None]]] = []
             for entry in remaining:
-                plan, proc, result_file, log_file, log_handle, started_at = entry
+                plan, proc, result_file, log_file, log_handle, started_at, job_slot = entry
                 rc = proc.poll()
                 now = time.perf_counter()
                 if rc is not None:
+                    job_handle = job_slot[0]
+                    job_slot[0] = None
+                    terminate_process_tree(proc, job_handle=job_handle)
                     log_handle.close()
                     results_by_index[plan.index] = _parse_bucket_result(
                         plan,
@@ -944,7 +1112,9 @@ def run_unit_suite(
                         now - started_at,
                     )
                 elif now - started_at >= timeout_s:
-                    terminate_process_tree(proc)
+                    job_handle = job_slot[0]
+                    job_slot[0] = None
+                    terminate_process_tree(proc, job_handle=job_handle)
                     log_handle.close()
                     final_rc = proc.returncode if proc.returncode is not None else -1
                     results_by_index[plan.index] = _parse_bucket_result(
@@ -962,20 +1132,96 @@ def run_unit_suite(
             remaining = still_running
             if remaining:
                 time.sleep(0.05)
-    except BaseException:
-        for _plan, proc, _result_file, _log_file, log_handle, _started_at in active:
-            with contextlib.suppress(BaseException):
-                terminate_process_tree(proc)
-            with contextlib.suppress(BaseException):
-                log_handle.close()
-        raise
     finally:
-        for _plan, proc, _result_file, _log_file, log_handle, _started_at in active:
-            if proc.poll() is None:
+        for _plan, proc, _result_file, _log_file, log_handle, _started_at, job_slot in active:
+            job_handle = job_slot[0]
+            job_slot[0] = None
+            if proc.poll() is None or job_handle is not None:
                 with contextlib.suppress(BaseException):
-                    terminate_process_tree(proc)
+                    terminate_process_tree(proc, job_handle=job_handle)
             with contextlib.suppress(BaseException):
                 log_handle.close()
+
+
+def run_unit_suite(
+    *,
+    jobs: int | None = None,
+    tests_dir: Path = DEFAULT_TESTS_DIR,
+    repo_root: Path = REPO_ROOT,
+    cold_spawn: bool = False,
+    bucket_timeout_s: float | None = None,
+    weights: Mapping[str, float] | None = None,
+    base_env: Mapping[str, str] | None = None,
+    modules: Sequence[str] | None = None,
+    serial_modules: Sequence[str] | None = None,
+    replay_logs: bool = True,
+    stream: Any = None,
+    err_stream: Any = None,
+) -> UnitRunSummary:
+    """Discover, partition, execute, verify, and clean up the unit test suite."""
+    env_source = os.environ if base_env is None else base_env
+    effective_jobs = resolve_unit_jobs(jobs, env=env_source)
+    timeout_s = _resolve_bucket_timeout(bucket_timeout_s, env_source)
+    out = sys.stdout if stream is None else stream
+    err_out = (sys.stderr if stream is None else stream) if err_stream is None else err_stream
+
+    resolved_tests_dir = Path(tests_dir).resolve()
+    resolved_repo_root = Path(repo_root).resolve()
+    target_modules = list(modules) if modules is not None else discover_test_modules(resolved_tests_dir)
+    if not target_modules:
+        raise ValueError("cannot plan buckets for an empty module list")
+    if len(target_modules) != len(set(target_modules)):
+        raise ValueError("duplicate modules in run_unit_suite input")
+
+    serial_set = set(SERIAL_MODULES if serial_modules is None else serial_modules)
+    hit_serial_modules = sorted(m for m in target_modules if m in serial_set)
+    parallel_modules = [m for m in target_modules if m not in serial_set]
+
+    has_serial_tail = False
+    if effective_jobs == 1 or not parallel_modules:
+        plans = plan_buckets(target_modules, 1, weights=weights)
+        phases: list[list[BucketPlan]] = [plans]
+        parallel_bucket_count = 1
+    elif not hit_serial_modules:
+        plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        phases = [plans]
+        parallel_bucket_count = len(plans)
+    else:
+        parallel_plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        serial_template = plan_buckets(hit_serial_modules, 1, weights=weights)[0]
+        serial_plan = BucketPlan(
+            index=len(parallel_plans),
+            modules=serial_template.modules,
+            estimated_weight=serial_template.estimated_weight,
+        )
+        plans = [*parallel_plans, serial_plan]
+        phases = [parallel_plans, [serial_plan]]
+        has_serial_tail = True
+        parallel_bucket_count = len(parallel_plans)
+
+    # Resolve parent UV caches BEFORE overriding per-bucket HOME/USERPROFILE.
+    uv_cache_dir = resolve_uv_cache_dir(env_source)
+    uv_python_install_dir = resolve_uv_python_install_dir(env_source)
+
+    run_root = Path(tempfile.mkdtemp(prefix="loop_unit_runner_"))
+    start_all = time.perf_counter()
+    results_by_index: dict[int, BucketResult] = {}
+
+    try:
+        for phase_plans in phases:
+            _execute_phase_plans(
+                phase_plans,
+                run_root=run_root,
+                env_source=env_source,
+                resolved_repo_root=resolved_repo_root,
+                resolved_tests_dir=resolved_tests_dir,
+                cold_spawn=cold_spawn,
+                uv_cache_dir=uv_cache_dir,
+                uv_python_install_dir=uv_python_install_dir,
+                timeout_s=timeout_s,
+                results_by_index=results_by_index,
+            )
+    finally:
         _cleanup_directory(run_root)
 
     ordered_buckets = tuple(results_by_index[p.index] for p in plans)
@@ -1019,7 +1265,12 @@ def run_unit_suite(
                     out.write("\n")
                 out.flush()
 
-    mode_label = "serial" if len(ordered_buckets) == 1 else f"parallel({len(ordered_buckets)} buckets)"
+    if len(ordered_buckets) == 1:
+        mode_label = "serial"
+    elif has_serial_tail:
+        mode_label = f"parallel({parallel_bucket_count} buckets + 1 serial)"
+    else:
+        mode_label = f"parallel({len(ordered_buckets)} buckets)"
     print(
         f"[unit-runner] mode={mode_label} jobs={effective_jobs} "
         f"modules={len(target_modules)} discovered={len(all_discovered)} "

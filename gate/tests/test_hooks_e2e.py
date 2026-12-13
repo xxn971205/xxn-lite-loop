@@ -10,7 +10,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -258,29 +257,6 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     cwd=self.dirs["outside"], env={**miss_env, "XXN_LOOP_HOME": str(dangling_home)}, stdin_bytes=ec_in,
                 )
                 self.assertEqual(r_dang.returncode, 2)
-
-        # 5. Performance & zero-Python proof: outside thin-shell fallback never invokes python and stays fast
-        sh_exe = self.shells[0][1]
-        spy_dir = self.root / "spy-python-bin"
-        spy_dir.mkdir(exist_ok=True)
-        spy_marker = self.root / "outside-python-invoked.marker"
-        for py_name in ("python", "python3"):
-            spy_py = spy_dir / py_name
-            spy_py.write_text(f"#!/bin/sh\necho invoked > '{spy_marker}'\nexit 99\n", encoding="utf-8")
-            spy_py.chmod(0o755)
-        spy_env = {**miss_env, "PATH": f"{spy_dir}{os.pathsep}{miss_env.get('PATH', '')}"}
-        run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["outside"], env=spy_env, stdin_bytes=ec_in)
-        self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback must not invoke python")
-        runs = 5
-        samples: list[float] = []
-        for _ in range(runs):
-            t0 = time.perf_counter()
-            r_perf = run_posix_hook(sh_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["outside"], env=spy_env, stdin_bytes=ec_in)
-            samples.append((time.perf_counter() - t0) * 1000.0)
-            self.assertEqual(r_perf.returncode, 0)
-        self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback invoked python")
-        median_ms = sorted(samples)[len(samples) // 2]
-        self.assertLess(median_ms, 50.0, f"Outside thin-shell dry-run median {median_ms:.1f}ms (budget < 50ms)")
 
     def test_fastpath_unmarked_dirs_zero_loop_invocations_across_protocols(self) -> None:
         wt = setup_worktree_fixtures(self.root)
@@ -582,26 +558,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     self.assertEqual((r.returncode, decode_utf8(r.stdout).strip(), r.stderr), (0, '{"decision":"allow"}', b""))
                     self.assertEqual(read_spy_count(counter), before, f"{label} must stay on zero-Python fast-path")
 
-        # 2. Fake python/python3 proof: clean workspacePaths outside repo allows in <50ms with zero Python
-        spy_py_dir = self.root / "fake-python-wp"
-        spy_py_dir.mkdir(exist_ok=True)
-        py_marker = self.root / "wp-python-invoked.marker"
-        for py_name in ("python", "python3"):
-            p = spy_py_dir / py_name
-            p.write_text(f"#!/bin/sh\necho invoked > '{py_marker}'\nexit 99\n", encoding="utf-8")
-            p.chmod(0o755)
-        fake_py_env = {**miss_env, "PATH": f"{spy_py_dir}{os.pathsep}{miss_env.get('PATH', '')}"}
-        samples: list[float] = []
-        for _ in range(5):
-            t0 = time.perf_counter()
-            r_perf = run_posix_hook(sh_exe, POSIX_HOOK, [], cwd=outside, env=fake_py_env, stdin_bytes=clean_payloads[0][1])
-            samples.append((time.perf_counter() - t0) * 1000.0)
-            self.assertEqual((r_perf.returncode, decode_utf8(r_perf.stdout).strip()), (0, '{"decision":"allow"}'))
-        self.assertFalse(py_marker.exists(), "Clean workspacePaths fast-path must never invoke python/python3")
-        median_ms = sorted(samples)[len(samples) // 2]
-        self.assertLess(median_ms, 50.0, f"Clean workspacePaths fast-path median {median_ms:.1f}ms >= 50ms")
-
-        # 3. Managed / uncertain workspacePaths: monotonic (never cleared by clean sibling) & fail-closed on fallback
+        # 2. Managed / uncertain workspacePaths: monotonic (never cleared by clean sibling) & fail-closed on fallback
         crash_stub = self.root / "crash-wp"
         crash_stub.write_text("#!/bin/sh\nexit 19\n", encoding="utf-8")
         crash_stub.chmod(0o755)

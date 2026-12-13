@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -402,6 +403,227 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
             time.sleep(post_wait)
             self.assertTrue(started_marker.is_file(), "grandchild must have started before timeout")
             self.assertFalse(late_marker.exists(), "timed-out grandchild survived reaping and wrote late marker")
+
+    def test_serial_tail_phase_zero_overlap_isolation_and_global_count_closure(self) -> None:
+        self.assertIn("test_hooks_fastpath_bench", unit_runner.SERIAL_MODULES)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            trace_dir = root / "trace"
+            trace_dir.mkdir()
+
+            def _make_timed_module(mod_name: str, sleep_s: float) -> str:
+                return (
+                    "import json, os, time, unittest\n"
+                    "from pathlib import Path\n"
+                    f"class Test_{mod_name}(unittest.TestCase):\n"
+                    "    def test_run(self):\n"
+                    "        t_start = time.time_ns()\n"
+                    f"        time.sleep({sleep_s})\n"
+                    "        t_end = time.time_ns()\n"
+                    "        payload = {\n"
+                    "            'start_ns': t_start,\n"
+                    "            'end_ns': t_end,\n"
+                    "            'home': os.environ['HOME'],\n"
+                    "            'cold': os.environ.get('LOOP_GATE_COLD_SPAWN'),\n"
+                    "        }\n"
+                    f"        Path({str(trace_dir)!r}, {f'{mod_name}.json'!r}).write_text(json.dumps(payload), encoding='utf-8')\n"
+                )
+
+            for mod in ("test_par_0", "test_par_1", "test_par_2"):
+                self._write_module(tests_dir, mod, _make_timed_module(mod, 0.15))
+            for mod in ("test_ser_a", "test_ser_b"):
+                self._write_module(tests_dir, mod, _make_timed_module(mod, 0.05))
+
+            serial_spec = ("test_ser_a", "test_ser_b", "test_unmatched_serial")
+
+            out_par = io.StringIO()
+            s_par = unit_runner.run_unit_suite(
+                jobs=3,
+                tests_dir=tests_dir,
+                cold_spawn=True,
+                serial_modules=serial_spec,
+                replay_logs=False,
+                stream=out_par,
+            )
+            self.assertTrue(s_par.passed, s_par.integrity_errors)
+            self.assertEqual(len(s_par.buckets), 4)
+            self.assertEqual(s_par.buckets[3].bucket_index, 3)
+            self.assertEqual(s_par.buckets[3].modules, ("test_ser_a", "test_ser_b"))
+            self.assertIn("mode=parallel(3 buckets + 1 serial)", out_par.getvalue())
+            self.assertEqual(len(s_par.discovered), 5)
+            self.assertEqual(Counter(s_par.discovered), Counter(s_par.started))
+            self.assertEqual(Counter(s_par.started), Counter(s_par.stopped))
+
+            par_traces = [json.loads((trace_dir / f"test_par_{i}.json").read_text(encoding="utf-8")) for i in range(3)]
+            ser_traces = [json.loads((trace_dir / f"test_ser_{s}.json").read_text(encoding="utf-8")) for s in ("a", "b")]
+
+            max_par_end = max(t["end_ns"] for t in par_traces)
+            min_ser_start = min(t["start_ns"] for t in ser_traces)
+            self.assertGreaterEqual(
+                min_ser_start,
+                max_par_end,
+                f"Serial tail started before parallel phase exited: min_ser_start={min_ser_start} < max_par_end={max_par_end}",
+            )
+            # Both serial modules execute sequentially inside the single exclusive tail bucket.
+            self.assertEqual(ser_traces[0]["home"], ser_traces[1]["home"])
+            self.assertNotIn(ser_traces[0]["home"], {t["home"] for t in par_traces})
+            self.assertTrue(all(t["cold"] == "1" for t in par_traces + ser_traces))
+
+            # Jobs=1 vs Jobs=3 parity on identical module set.
+            out_s1 = io.StringIO()
+            s1 = unit_runner.run_unit_suite(
+                jobs=1,
+                tests_dir=tests_dir,
+                cold_spawn=True,
+                serial_modules=serial_spec,
+                replay_logs=False,
+                stream=out_s1,
+            )
+            self.assertTrue(s1.passed, s1.integrity_errors)
+            self.assertEqual(len(s1.buckets), 1)
+            self.assertIn("mode=serial", out_s1.getvalue())
+            self.assertEqual(Counter(s1.discovered), Counter(s_par.discovered))
+            self.assertEqual(Counter(s1.started), Counter(s_par.started))
+            self.assertEqual(Counter(s1.stopped), Counter(s_par.stopped))
+            self.assertEqual(Counter(s1.skipped), Counter(s_par.skipped))
+
+    def test_all_serial_input_degrades_to_single_bucket_without_splitting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir = Path(tmp)
+            for mod in ("test_only_ser_a", "test_only_ser_b"):
+                self._write_module(
+                    tests_dir,
+                    mod,
+                    f"import unittest\nclass T_{mod}(unittest.TestCase):\n    def test_ok(self): pass\n",
+                )
+
+            out = io.StringIO()
+            summary = unit_runner.run_unit_suite(
+                jobs=4,
+                tests_dir=tests_dir,
+                serial_modules=("test_only_ser_a", "test_only_ser_b", "test_missing_not_loaded"),
+                replay_logs=False,
+                stream=out,
+            )
+            self.assertTrue(summary.passed, summary.integrity_errors)
+            self.assertEqual(len(summary.buckets), 1)
+            self.assertEqual(summary.buckets[0].bucket_index, 0)
+            self.assertEqual(summary.buckets[0].modules, ("test_only_ser_a", "test_only_ser_b"))
+            self.assertEqual(len(summary.discovered), 2)
+            self.assertIn("mode=serial", out.getvalue())
+
+    def test_serial_tail_reaps_surviving_parallel_descendant_before_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            traces = root / "traces"
+            tests_dir.mkdir()
+            traces.mkdir()
+
+            started_file = str(traces / "child_started")
+            finished_file = str(traces / "child_finished")
+            self._write_module(
+                tests_dir,
+                "test_parallel_orphan",
+                (
+                    "import os, subprocess, sys, time, unittest\n"
+                    "from pathlib import Path\n"
+                    "class ParallelOrphan(unittest.TestCase):\n"
+                    "    def test_spawn_lingering_child(self):\n"
+                    f"        traces = Path({str(traces)!r})\n"
+                    "        child_code = (\n"
+                    "            'import os, signal, sys, time\\n'\n"
+                    "            'from pathlib import Path\\n'\n"
+                    "            'if os.name != \"nt\":\\n'\n"
+                    "            '    signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                    "            'Path(sys.argv[1]).write_text(\"1\", encoding=\"utf-8\")\\n'\n"
+                    "            'time.sleep(5.0)\\n'\n"
+                    "            'Path(sys.argv[2]).write_text(\"1\", encoding=\"utf-8\")\\n'\n"
+                    "        )\n"
+                    "        child = subprocess.Popen(\n"
+                    f"            [sys.executable, '-c', child_code, {started_file!r}, {finished_file!r}],\n"
+                    "            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                    "        )\n"
+                    "        (traces / 'child_pid').write_text(str(child.pid), encoding='utf-8')\n"
+                    "        deadline = time.monotonic() + 2.0\n"
+                    "        while not (traces / 'child_started').exists() and time.monotonic() < deadline:\n"
+                    "            time.sleep(0.01)\n"
+                    "        self.assertTrue((traces / 'child_started').exists())\n"
+                ),
+            )
+            self._write_module(
+                tests_dir,
+                "test_serial_observer",
+                (
+                    "import ctypes, json, os, unittest\n"
+                    "from pathlib import Path\n"
+                    "def _pid_alive(pid: int) -> bool:\n"
+                    "    if os.name == 'nt':\n"
+                    "        k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+                    "        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n"
+                    "        k32.OpenProcess.restype = ctypes.c_void_p\n"
+                    "        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]\n"
+                    "        k32.GetExitCodeProcess.restype = ctypes.c_int\n"
+                    "        k32.CloseHandle.argtypes = [ctypes.c_void_p]\n"
+                    "        k32.CloseHandle.restype = ctypes.c_int\n"
+                    "        handle = k32.OpenProcess(0x1000, 0, pid)\n"
+                    "        if not handle:\n"
+                    "            return False\n"
+                    "        try:\n"
+                    "            code = ctypes.c_uint32(0)\n"
+                    "            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):\n"
+                    "                return False\n"
+                    "            return code.value == 259\n"
+                    "        finally:\n"
+                    "            k32.CloseHandle(handle)\n"
+                    "    try:\n"
+                    "        os.kill(pid, 0)\n"
+                    "        return True\n"
+                    "    except ProcessLookupError:\n"
+                    "        return False\n"
+                    "class SerialObserver(unittest.TestCase):\n"
+                    "    def test_parallel_descendant_already_dead(self):\n"
+                    f"        traces = Path({str(traces)!r})\n"
+                    "        pid = int((traces / 'child_pid').read_text(encoding='utf-8'))\n"
+                    "        alive = _pid_alive(pid)\n"
+                    "        (traces / 'obs.json').write_text(json.dumps({'alive': alive}), encoding='utf-8')\n"
+                    "        self.assertFalse(alive, f'parallel descendant pid={pid} still alive in serial phase')\n"
+                ),
+            )
+
+            summary = unit_runner.run_unit_suite(
+                jobs=2,
+                tests_dir=tests_dir,
+                serial_modules=("test_serial_observer",),
+                replay_logs=False,
+                stream=io.StringIO(),
+            )
+            self.assertTrue(summary.passed, summary.integrity_errors)
+            obs = json.loads((traces / "obs.json").read_text(encoding="utf-8"))
+            self.assertFalse(obs["alive"])
+            self.assertFalse((traces / "child_finished").exists())
+
+    def test_windows_job_reap_contract_for_exited_worker_with_descendants(self) -> None:
+        fake_k32 = mock.MagicMock()
+        active_seq = iter([1, 0])
+        with (
+            mock.patch.object(unit_runner, "_win32_kernel32", return_value=fake_k32),
+            mock.patch.object(unit_runner, "_win32_job_active_processes", side_effect=lambda _k, _h: next(active_seq)),
+        ):
+            unit_runner._reap_windows_job_object(12345, force_terminate=False)
+        fake_k32.TerminateJobObject.assert_called_once()
+        fake_k32.CloseHandle.assert_called_once()
+
+        fake_k32_clean = mock.MagicMock()
+        with (
+            mock.patch.object(unit_runner, "_win32_kernel32", return_value=fake_k32_clean),
+            mock.patch.object(unit_runner, "_win32_job_active_processes", return_value=0),
+        ):
+            unit_runner._reap_windows_job_object(67890, force_terminate=False)
+        fake_k32_clean.TerminateJobObject.assert_not_called()
+        fake_k32_clean.CloseHandle.assert_called_once()
 
 
 if __name__ == "__main__":
