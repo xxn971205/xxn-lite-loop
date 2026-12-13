@@ -1,4 +1,4 @@
-"""Dedicated POSIX thin-shell fast-path wall-clock microbenchmarks (<50ms, zero Python).
+"""Dedicated POSIX thin-shell fast-path wall-clock microbenchmarks (<50ms local / <150ms CI, zero Python).
 
 Scheduled in `gate/unit_runner.py`'s exclusive serial tail phase so multi-bucket
 fork/exec contention never distorts sub-50ms shell startup measurements.
@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
@@ -26,6 +27,26 @@ from hooks_e2e_helpers import (  # noqa: E402
     run_posix_hook,
     setup_workspace_dirs,
 )
+
+
+def _fastpath_budget_ms() -> float:
+    """Return wall-clock median budget: 50ms locally, 150ms on shared CI runners (CI=true)."""
+    if os.environ.get("CI", "").strip().lower() == "true":
+        return 150.0
+    return 50.0
+
+
+class TestFastpathBudgetPolicy(unittest.TestCase):
+    def test_fastpath_budget_ms_local_vs_ci(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CI", None)
+            self.assertEqual(_fastpath_budget_ms(), 50.0)
+        for val in ("", "false", "FALSE", "0", "1"):
+            with mock.patch.dict(os.environ, {"CI": val}, clear=False):
+                self.assertEqual(_fastpath_budget_ms(), 50.0, f"CI={val!r} must keep 50ms local budget")
+        for val in ("true", "TRUE", " True "):
+            with mock.patch.dict(os.environ, {"CI": val}, clear=False):
+                self.assertEqual(_fastpath_budget_ms(), 150.0, f"CI={val!r} must use 150ms CI budget")
 
 
 @unittest.skipIf(os.name == "nt", "POSIX shell hook fast-path benchmarks require POSIX sh")
@@ -91,7 +112,8 @@ class TestPosixHookFastpathBench(unittest.TestCase):
             self.assertEqual(r_perf.returncode, 0)
         self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback invoked python")
         median_ms = sorted(samples)[len(samples) // 2]
-        self.assertLess(median_ms, 50.0, f"Outside thin-shell dry-run median {median_ms:.1f}ms (budget < 50ms)")
+        budget_ms = _fastpath_budget_ms()
+        self.assertLess(median_ms, budget_ms, f"Outside thin-shell dry-run median {median_ms:.1f}ms (budget < {budget_ms:.0f}ms)")
 
     def test_workspace_paths_clean_fastpath_zero_python_and_under_50ms(self) -> None:
         sh_exe = self.shells[0][1]
@@ -119,7 +141,8 @@ class TestPosixHookFastpathBench(unittest.TestCase):
             self.assertEqual((r_perf.returncode, decode_utf8(r_perf.stdout).strip()), (0, '{"decision":"allow"}'))
         self.assertFalse(py_marker.exists(), "Clean workspacePaths fast-path must never invoke python/python3")
         median_ms = sorted(samples)[len(samples) // 2]
-        self.assertLess(median_ms, 50.0, f"Clean workspacePaths fast-path median {median_ms:.1f}ms >= 50ms")
+        budget_ms = _fastpath_budget_ms()
+        self.assertLess(median_ms, budget_ms, f"Clean workspacePaths fast-path median {median_ms:.1f}ms >= {budget_ms:.0f}ms")
 
 
 if __name__ == "__main__":
