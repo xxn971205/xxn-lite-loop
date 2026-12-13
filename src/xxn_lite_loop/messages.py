@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .config_layers import apply_plan_defaults
+from .config_schema import TIER_PLAN_PRESETS
 from .design_convert import load_design_template
 from .design_validate import (
     TEMPLATES_REPO_DIR,
@@ -546,17 +548,23 @@ def validate_plan_input(raw_text: str) -> list[str]:
     if "by" in meta:
         errors.append("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
         return errors
-    ver = meta.get("version")
+    raw_tier = meta.get("tier")
+    effective_meta = (
+        apply_plan_defaults(meta, tier=raw_tier)
+        if isinstance(raw_tier, str) and raw_tier in TIER_PLAN_PRESETS
+        else meta
+    )
+    ver = effective_meta.get("version")
     default_key = f"plan:v{ver}" if isinstance(ver, int) and not isinstance(ver, bool) else "plan:v1"
     rec: dict[str, Any] = {
         "v": 1,
         "kind": "plan",
-        "key": meta.get("key") or default_key,
+        "key": effective_meta.get("key") or default_key,
         "by": "搭档",
         "stage": "",
-        "refs": meta.get("refs") if isinstance(meta.get("refs"), list) else [],
+        "refs": effective_meta.get("refs") if isinstance(effective_meta.get("refs"), list) else [],
         "at": "2026-01-01T00:00:00+00:00",
-        **meta,
+        **effective_meta,
     }
     try:
         validate_record(rec, body)

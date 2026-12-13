@@ -370,9 +370,8 @@ class MultiRepoForge:
         title: str,
         body: str = "",
     ) -> dict[str, Any]:
-        self._assert_write_owner_configured(repo, "create_mainline_pr")
-        adapter, canonical_repo = self._resolve_repo_adapter(repo)
-        return adapter.create_mainline_pr(
+        canonical_repo = self.assert_configured_write_repo(repo, "create_mainline_pr", case_insensitive=(os.name == "nt"))
+        return self._repo_adapters[canonical_repo].create_mainline_pr(
             canonical_repo,
             head_branch=head_branch,
             base_branch=base_branch,

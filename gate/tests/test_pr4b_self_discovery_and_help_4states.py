@@ -98,6 +98,195 @@ class TestPhase4BTemplatesAndValidation(unittest.TestCase):
             self.assertTrue(retro_res.ok, retro_res.errors)
             self.assertEqual(retro_res.warnings, ())
 
+    def test_template_plan_validate_applies_tier_presets_and_keeps_strict_required_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            # Plant a broken personal preferences.yaml to prove offline validate stays pure & does not read it
+            (home / "preferences.yaml").write_text("gates:\n  非法卡点: 停\n", encoding="utf-8")
+            env = {"XXN_LOOP_HOME": str(home)}
+
+            # 1) Minimal 直行 Markdown (only version + tier + stages, omitting gates/confirm/retro/prod_verify/mainline_merge)
+            zhixing_md = root / "plan-zhixing.md"
+            zhixing_md.write_text(
+                "---\n"
+                "version: 1\n"
+                "tier: 直行\n"
+                "stages:\n"
+                "  - id: '3.1'\n"
+                "    name: 核心交付\n"
+                "    task: 实现并自测\n"
+                "    done_when:\n"
+                "      - TE-1 通过\n"
+                "---\n"
+                "直行最小模板\n",
+                encoding="utf-8",
+            )
+            rc, out, err = _run_cli(
+                ["template", "plan", "--validate", "--file", str(zhixing_md), "--json"],
+                cwd=root,
+                env_overrides=env,
+            )
+            self.assertEqual(rc, 0, f"{out}\n{err}")
+            self.assertTrue(json.loads(out)["ok"], out)
+
+            # 2) Minimal 直行 pure JSON (exact #147 Phase 6 repro)
+            zhixing_json = root / "plan-zhixing.json"
+            zhixing_json.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "tier": "直行",
+                        "stages": [
+                            {
+                                "id": "3.1",
+                                "name": "核心交付",
+                                "task": "实现并自测",
+                                "done_when": ["TE-1 通过"],
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            rc_j, out_j, err_j = _run_cli(
+                ["template", "plan", "--validate", "--file", str(zhixing_json), "--json"],
+                cwd=root,
+                env_overrides=env,
+            )
+            self.assertEqual(rc_j, 0, f"{out_j}\n{err_j}")
+            self.assertTrue(json.loads(out_j)["ok"], out_j)
+
+            # 3) Explicit valid overrides on top of tier preset pass
+            override_ok = root / "plan-override-ok.json"
+            override_ok.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "tier": "直行",
+                        "gates": {"进入阶段交付": "停"},
+                        "confirm": {"确认开工": "开"},
+                        "retro": True,
+                        "mainline_merge": False,
+                        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            rc_ov, out_ov, err_ov = _run_cli(
+                ["template", "plan", "--validate", "--file", str(override_ok), "--json"],
+                cwd=root,
+                env_overrides=env,
+            )
+            self.assertEqual(rc_ov, 0, f"{out_ov}\n{err_ov}")
+            self.assertTrue(json.loads(out_ov)["ok"], out_ov)
+
+            # 4) Explicit INVALID overrides MUST NOT be clobbered by tier preset
+            invalid_cases: list[tuple[str, dict[str, Any], str]] = [
+                (
+                    "invalid-mainline-confirm",
+                    {
+                        "version": 1,
+                        "tier": "直行",
+                        "confirm": {"合并主分支": "关"},
+                        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    },
+                    "合并主分支",
+                ),
+                (
+                    "explicit-null-gates",
+                    {
+                        "version": 1,
+                        "tier": "直行",
+                        "gates": None,
+                        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    },
+                    "gates",
+                ),
+                (
+                    "unknown-gate-key",
+                    {
+                        "version": 1,
+                        "tier": "直行",
+                        "gates": {"未知卡点": "停"},
+                        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    },
+                    "未知卡点",
+                ),
+                (
+                    "bad-retro-type",
+                    {
+                        "version": 1,
+                        "tier": "直行",
+                        "retro": "yes",
+                        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    },
+                    "retro",
+                ),
+                # 5) Negative cases: no tier missing gates; 定型/实证 missing required fields
+                (
+                    "no-tier-missing-gates",
+                    {
+                        "version": 1,
+                        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    },
+                    "gates",
+                ),
+                (
+                    "dingxing-missing-stages",
+                    {
+                        "version": 1,
+                        "tier": "定型",
+                    },
+                    "stages",
+                ),
+                (
+                    "dingxing-missing-version",
+                    {
+                        "tier": "定型",
+                        "stages": [{"id": "1", "name": "承接", "task": "t", "done_when": ["C1"]}],
+                    },
+                    "version",
+                ),
+                (
+                    "shizheng-stage-missing-done-when",
+                    {
+                        "version": 1,
+                        "tier": "实证",
+                        "stages": [{"id": "1", "name": "承接", "task": "t"}],
+                    },
+                    "done_when",
+                ),
+                (
+                    "unknown-tier-missing-gates",
+                    {
+                        "version": 1,
+                        "tier": "未知档位",
+                        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"]}],
+                    },
+                    "gates",
+                ),
+            ]
+            for label, payload, expect_substr in invalid_cases:
+                p = root / f"{label}.json"
+                p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                rc_bad, out_bad, _ = _run_cli(
+                    ["template", "plan", "--validate", "--file", str(p), "--json"],
+                    cwd=root,
+                    env_overrides=env,
+                )
+                self.assertEqual(rc_bad, 1, f"{label} unexpectedly passed: {out_bad}")
+                parsed_bad = json.loads(out_bad)
+                self.assertFalse(parsed_bad["ok"], f"{label}: {parsed_bad}")
+                self.assertTrue(
+                    any(expect_substr in e for e in parsed_bad["errors"]),
+                    f"{label}: expected {expect_substr!r} in {parsed_bad['errors']}",
+                )
+
     def test_template_receipt_validate_unit_inference_priority_and_no_silent_3_1(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
