@@ -7,5 +7,5 @@
   - **直行**：按需用 `tdd` 锁定关键路径，提交前做 `deslop` 与 `no-comments` 清理，交 1 位独立评审（`thermo-nuclear-review`）。
   - **定型（默认）**：先定清边界与契约再 `tdd` 落地，提交前做 `deslop` 与 `no-comments`，交 `thermos` 双独立评审并行（安全正确性 + 可维护性）。
   - **实证**：按可验证小单元逐步推进并真跑实证，提交前经 `thermos` 与 `interrogate` 严审。
-- 无独立审稿写子命令：若沿用原分支与原 PR 接着改，先逐条响应既有审查意见再推新提交；逐轮评审结论须写入回执 `reviews` 列表（含 round/pass/blocking/summary），交回前先按简报交回段执行 `loop template receipt` 离线校验，再执行 `loop receipt`（详见 `loop receipt --help`）一次交回。
+- 无独立审稿写子命令：若沿用原分支与原 PR 接着改，先逐条响应既有审查意见再推新提交；逐轮评审结论须写入回执 `reviews` 列表（含 round/pass/blocking/summary），交回前先按简报交回段执行 `loop template receipt` 离线校验，再按简报第 7 段执行 `loop receipt`（可用 `--help` 查看回执必填字段）一次交回。
 - 当路线不含阶段 `"4"`（如直行单干活单元）时，简报会自动附带测试期望（TE）全文；交付须让 `done_when` 逐条对应 TE 实测并附真实运行证据，严禁省窗口漏验。

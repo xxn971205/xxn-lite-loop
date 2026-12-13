@@ -431,10 +431,12 @@ class TestP1MainChainDocsAndExternalProtocols(unittest.TestCase):
                 with self.subTest(method=fname, cmd=raw_cmd):
                     parse_doc_cli_command(raw_cmd)
 
-        # Unit methods embedded in rendered briefs must NOT contain placeholder `--brief/--action/--ask <...>` (I6).
+        # Unit methods embedded in rendered briefs must NOT contain placeholder `--brief/--action/--ask <...>` (I6)
+        # nor backticked `loop receipt ...` snippets that shadow section 7's exact receipt command in briefs.
         for fname in ("common.md", "delivery.md"):
             text = (METHODS_REPO_DIR / fname).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"--(?:brief|action|ask)\s+<", f"{fname} must not embed I6 placeholder keys")
+            self.assertNotRegex(text, r"`loop receipt [^`]+`", f"{fname} must not shadow brief section 7 receipt command")
 
     def test_host_sessions_json_examples_are_documented_and_accepted_live(self) -> None:
         sources = {

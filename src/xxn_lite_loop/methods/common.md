@@ -19,4 +19,4 @@
 
 - 顶层角色分别遵循 `methods/partner.md`（搭档对客大白话、只读预览与接单闭环）、`methods/scheduler.md`（三层异步调度）与 `methods/patrol.md`（分层巡检规程）；宿主已装辅助 skill 直调，未装时运行 `loop help --skill <技能名>` 定位随包复刻件（优先个人覆盖，零 Git 写入）；搭档沟通可按需选用 `bro`、`ketchup`，不确定下一步可先用 `xxn-lite-loop-help`。
 - 任何子代理严禁写 Git、严禁对外说话；所有台账变更均由本会话经授权 `loop` 命令统一落盘。
-- 命令行自发现入口：各写命令字段与示例以 `loop record --help`、`loop receipt --help`、`loop merge --help`、`loop close --help`、`loop guard --help` 及 `loop template <design|brief|receipt|ruling|bell|plan|confirm|retro>` 为准；传入外部会话快照时，全局选项 `--host-sessions` 须置于子命令之前（如 `loop --host-sessions <快照.json> help --json`）。
+- 命令行自发现入口：各写命令字段与示例以各子命令 `--help`（如 `loop record --help`、`loop merge --help`、`loop close --help`、`loop guard --help` 及回执/裁决帮助）与 `loop template <design|brief|receipt|ruling|bell|plan|confirm|retro>` 为准；传入外部会话快照时，全局选项 `--host-sessions` 须置于子命令之前（如 `loop --host-sessions <快照.json> help --json`）。
