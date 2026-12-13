@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "lastCheckedSha": "7f2887e75292694a6a4383a987e3923700333b02",
+  "lastCheckedDate": "2026-12-13",
+  "lastCheckedIssue": 157,
+  "lastCheckedMilestone": "v4.0",
+  "nextRequiredMilestone": "v4.1",
+  "rulingCommentId": "7664722668",
+  "thresholds": {
+    "maxPrsSinceLastCheck": 25,
+    "ciFastWarnSeconds": {
+      "macos": 420,
+      "windows": 540
+    }
+  },
+  "waiver": null
+}

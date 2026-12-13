@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Detect engine changes
         id: detect
@@ -31,10 +31,42 @@ jobs:
           files="$(git diff --name-only HEAD^1 HEAD)"
           printf '%s\n' "$files"
           engine_files="$(grep -Ev '^src/xxn_lite_loop/__init__\.py$' <<< "$files" || true)"
-          if grep -Eq '^(src/|gate/checker/|gate/scenarios/|gate/exhaustive/|gate/run\.py$|gate/unit_runner\.py$|\.github/workflows/ci\.yml$)' <<< "$engine_files"; then
+          if grep -Eq '^(src/|gate/checker/|gate/scenarios/|gate/exhaustive/|gate/run\.py$|gate/unit_runner\.py$|gate/health_gate\.py$|\.github/workflows/ci\.yml$)' <<< "$engine_files"; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
           else
             echo "engine=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify health-check policy (trusted base)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+            SCRIPT="gate/health_gate.py"
+            TMP_SCRIPT=""
+            trap 'if [ -n "$TMP_SCRIPT" ]; then rm -f "$TMP_SCRIPT"; fi' EXIT
+            if git cat-file -e "${BASE_SHA}:gate/health_gate.py" 2>/dev/null; then
+              TMP_SCRIPT="$(mktemp "${RUNNER_TEMP:-/tmp}/trusted-health-gate.XXXXXX.py")"
+              git show "${BASE_SHA}:gate/health_gate.py" > "$TMP_SCRIPT"
+              SCRIPT="$TMP_SCRIPT"
+            fi
+            python3 "$SCRIPT" verify-policy \
+              --repo-root "${GITHUB_WORKSPACE}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base-sha "$BASE_SHA" \
+              --head-sha "$HEAD_SHA" \
+              --event pull_request
+          else
+            python3 gate/health_gate.py verify-policy \
+              --repo-root "${GITHUB_WORKSPACE}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --head-sha "$HEAD_SHA" \
+              --event "${GITHUB_EVENT_NAME}"
           fi
 
   fast-gate:

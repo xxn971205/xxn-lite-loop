@@ -24,6 +24,7 @@
 | 手动 CI | `workflow_dispatch` | 改动 CI 自身，或需在任意分支复核全量时手动触发 |
 
 - **日常 PR 推进节奏**：本地仅跑 `fast` 与改动定向单测（不与 CI 重复跑全量场景），并在本地独立分支/工作树完成非作者独立验证、修完阻断项后再一次性推送开 PR 触发双平台 CI，避免未验先推导致 CI 反复取消重跑。
+- **工程体检与「软途硬关」入口**：唯一规范见 `docs/testing-health-standard.md`，受保护基线见 `policy/health-check.json`，执行脚本见 `gate/health_gate.py`。日常 `gate/run.py fast` 尾部仅离线观测提醒；新业务需求启动前必跑 `uv run --locked python gate/health_gate.py check --target-issue <N> --milestone <vM.m>`，越线或取证不全返回 `2` 阻断；CI `changes` 作业运行受信基线 `verify-policy` 守护受保护文件。
 
 ## 4. 5 类高危风险面
 
