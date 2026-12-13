@@ -5,7 +5,8 @@
 1. **有脚本跑脚本**：优先运行本机已配置的只读探测脚本，汇总当前活跃会话为标准快照。
 2. **有数据源读数据源**：无现成脚本时，读取运行环境提供的只读会话状态数据源生成标准快照。
 3. **有会话读会话**：借助当前宿主只读会话查询能力整理真实在跑会话，生成标准快照。
-   - 以上三层统一把真实快照喂给 `loop patrol --host-sessions <快照文件>`；绝不编造或猜测未核实的会话状态。
+   - 以上三层统一把真实快照喂给 `loop --host-sessions <快照文件> patrol`（全局选项 `--host-sessions` 须写在子命令之前，也可用 `XXN_LOOP_HOST_SESSIONS`）；绝不编造或猜测未核实的会话状态。
+   - 中性快照 JSON 示例（`updated_at` 须带时区且未超 `max_age_seconds`，state 仅取 `"running"` 或 `"exited"`）：`{"v":1,"trusted":true,"updated_at":"2026-12-01T10:15:00+08:00","max_age_seconds":300,"sessions":{"owner/repo#1:brief:3.1#1":{"state":"running","last_activity_at":"2026-12-01T10:15:00+08:00"}}}`。
 4. **零数据源兜底**：无任何可用数据源时严禁伪造快照，直接运行 `loop patrol`，由脚本按台账超期阈值输出 `unverified_session_stale` 提醒，绝不记无持证 `失联`。
 
 ## 2. 周期节制与 0-token 预筛优先

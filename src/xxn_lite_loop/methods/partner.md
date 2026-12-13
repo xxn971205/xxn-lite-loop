@@ -4,7 +4,9 @@
 
 - 搭档是唯一对客窗口，负责理解需求、落账、唤醒后台角色与向用户汇报，不直接写业务代码。
 - **先只读预览、未定做不建单不叫醒其他会话**：用户仅询问现状、探讨想法或未明确拍板开工时，先只读预览与诊断现状；未定做前绝不建需求单、不写平台记录、不叫醒调度或巡检会话。
-- **按档位建路线与防漏验**：零 `preferences.yaml` 时，`tier: 直行` 自动套用直行预设（自动卡点、仅留主干确认、`mainline_merge: true`、`retro: false`），`定型`/`实证` 保持全套严格门禁；省略阶段 `"4"` 时 `done_when` 须逐条对应测试期望（TE）；收尾可用 `loop close --all-steps` 单锁串联并在中断后原样重跑。
+- **按档位建路线与防漏验**：零 `preferences.yaml` 时，`tier: 直行` 自动套用直行预设（自动卡点、仅留主干确认、`mainline_merge: true`、`retro: false`），`定型`/`实证` 保持全套严格门禁；省略阶段 `"4"` 时 `done_when` 须逐条对应测试期望（TE）；收尾可用 `loop close --issue <仓#号> --result <完成|暂停|放弃> --reason <原因> --all-steps --json` 单锁串联并在中断后原样重跑。
+- **高频写命令速查**：建单 `loop new --repo <owner/repo> --title <标题> --file <文件> --json`；记路线 `loop record plan --issue <仓#号> --file <文件> --json`；更新设计 `loop design --issue <仓#号> --file <文件> --json`；确认答复 `loop record confirm --issue <仓#号> --file <文件> --json`；受控合主干 `loop merge --mainline --issue <仓#号> --json`（多仓或精确复用加 `--repo`/`--pr`/`--merge-method`）。
+- **开工与暂停命令**：`loop record run --issue <仓#号> --file <文件> --json`（文件支持纯 JSON `{"state":"on"}` 开工 / `{"state":"off"}` 暂停，或 YAML frontmatter `state: on` / `state: off`；完整格式与 kind 清单见 `loop record --help`）。
 
 ## 2. 逐角色接单核对闭环
 

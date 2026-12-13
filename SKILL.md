@@ -53,10 +53,64 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 同步技能目录或原地升级工具 | `loop-install --dry-run` / `loop-install` / `loop-install --upgrade --dry-run` |
 | 查看需求状态与待执行动作 | `loop status --json` / `loop next --json` |
 | 获取内置方法论与辅助技能路径 | `loop help --skills` / `loop help --skill <名称>` |
-| 获取本机守门 Hook 脚本路径 | `loop guard --print-hook-paths` |
+| 获取本机守门 Hook 脚本路径与协议说明 | `loop guard --print-hook-paths` / `loop guard --help` |
 | 交付/修复会话受控开 PR 或幂等复用 | `loop pr create --brief <简报key> --title <标题>` |
 | 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell\|plan\|confirm\|retro>` / `loop design-check --file <路径>` |
 | 需求复盘指标、校验与出仓脱敏 | `loop retro metrics` / `loop retro validate --file <路径>` / `loop retro redact --file <路径>` |
+
+## 主链路高频写命令与必填字段速查
+
+仅凭以下公开入口与各子命令 `--help`（如 `loop record --help`、`loop receipt --help`、`loop merge --help`、`loop close --help`）即可走通完整需求闭环：
+
+1. **建单（搭档）**：`loop new --repo <owner/repo> --title <标题> --file <设计或说明.md> --json`（6 节设计模板见 `loop template design`）。
+2. **记推进路线（搭档）**：`loop record plan --issue <仓#号> --file <plan.md> --json`（`--file` 同时支持 YAML frontmatter 与纯 JSON；必填 `version`、`stages` 每项含 `id`/`name`/`task`/`done_when`，有 `tier` 且零个人偏好时自动套用档位预设，无 `tier` 时必填 `gates`；离线校验 `loop template plan --validate --file <plan.md>`）。
+3. **更新需求设计（搭档）**：`loop design --issue <仓#号> --file <design.md> --json`（离线校验 `loop design-check --file <design.md>`；阶段 1/2 单元会话通过 `loop receipt --brief <简报key> --file <回执.md> --design-file <design.md>` 随回执提交）。
+4. **需求开工与暂停（搭档）**：`loop record run --issue <仓#号> --file <run.json> --json`（可选追加 `--body <说明>` 覆盖正文，但必填字段 `state` 须通过 `--file` 传入，仅支持 `on` / `off`）：
+   - 开工纯 JSON：`{"state": "on", "body": "确认路线，开始推进"}`（或 YAML frontmatter `---` 块内写 `state: on`）；
+   - 暂停纯 JSON：`{"state": "off", "body": "暂停推进"}`（或 YAML frontmatter `---` 块内写 `state: off`）。
+5. **调度查动作、写简报与停会话（调度）**：`loop next --json` → `loop brief --action <动作key> --json`（交付/修复自动准备 `loop/*` 基线分支）；提问/自动确认/门铃/停跟用 `loop record <ask|confirm|bell|follow> --action <动作key> --json`；停会用 `loop stop --action <动作key> --json`。
+6. **单元认领（单元会话）**：交付/修复在基于远端 `loop/*` 基线创建的独立 Git linked worktree 内执行 `loop claim --brief <简报key> --json`（多仓附加仓加 `--join <根claim_id>`）；非代码单元轻量认领执行 `loop claim --brief <简报key> --mode light --json`；已停简报释放用 `loop claim --release --brief <简报key> --json`。
+7. **交付推送、受控开 PR、审稿与交回执（单元会话）**：
+   - 先推送干活分支 `git push origin HEAD:refs/heads/loopwork/...`，再执行 `loop pr create --brief <简报key> --title <标题> --json`（可加 `--body <正文>` 或 `--body-file <工作目录内文件>`，严禁直调平台建 PR 命令）；
+   - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮独立审稿结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`），随 `loop receipt --brief <简报key> --file <回执.md> --json` 一次原子落盘；
+   - 回执其余核心字段：`status`（`完成`/`卡住`/`待确认`）、`checks`（交完成必填且全部 `ok: true` 覆盖简报 `done_when`）、修复批次必填 `fixes`、阶段 4 必填 `result`（有问题时附 `problems`）；**交付/修复回执记录的 `delivery_pr`（`{pr, head}`）由回执提交命令自动读取平台 PR 填充，严禁在回执文件中手写 `delivery_pr` 或 `by`**（交回前离线校验 `loop template receipt --validate --brief <简报key> --file <回执.md>`）；裁决单元用 `loop ruling --brief <简报key> --file <裁决.md> --json`（必填 `outcome`、`instructions`）。
+8. **确认答复与合并（搭档 / 调度）**：
+   - 确认答复：`loop record confirm --issue <仓#号> --key <confirm键> --refs <ask本地键> --file <confirm.md> --json`（模板 `loop template confirm`；受控代合主干须写 `decision: 同意`、`delegate_merge: true` 及与提问完全一致的 `targets`）；
+   - 阶段 PR 合进 `loop/*` 基线（仅调度）：`loop merge --action <动作key> --merge-method <merge|squash|rebase> --json`；
+   - 受控合进主干默认分支（搭档/调度，与 `--action` 互斥）：`loop merge --mainline --issue <仓#号> --repo <owner/repo> --pr <PR号> --merge-method <merge|squash|rebase> --json`（`--repo`/`--pr`/`--merge-method` 按需选传）。
+9. **一键关单 / 串联收尾（搭档 / 调度）**：`loop close --issue <仓#号> --result <完成|暂停|放弃> --reason <原因> --all-steps --json`（单锁串联执行表 A4 全步骤，中断后可原样幂等重跑；调度按动作逐步执行用 `loop close --action <动作key> --json`）。
+
+## 宿主中立外部协议示例
+
+- **`--host-sessions` 中性会话快照（全局选项，须写在子命令之前）**：`loop --host-sessions <快照.json> help --json` 或 `loop --host-sessions <快照.json> patrol --dry-run`（也可经环境变量 `XXN_LOOP_HOST_SESSIONS` 指定）。`updated_at` 须带时区且未超 `max_age_seconds`，`sessions` 键为全限定简报 key，`state` 仅取 `running` 或 `exited`：
+
+```json
+{
+  "v": 1,
+  "trusted": true,
+  "updated_at": "2026-12-01T10:15:00+08:00",
+  "max_age_seconds": 300,
+  "sessions": {
+    "owner/repo#1:brief:3.1#1": {
+      "state": "running",
+      "last_activity_at": "2026-12-01T10:15:00+08:00"
+    }
+  }
+}
+```
+
+- **打包守门 Hook（`hooks/loop-guard.sh` / `hooks/loop-guard.ps1`）宿主中立 stdin JSON 协议**：运行 `loop guard --print-hook-paths` 获取脚本路径后，按协议通过 stdin 传入 JSON（详情见 `loop guard --help`）：
+  - `exit-code` 协议（`--protocol exit-code`，退出码 `0` 放行且 stdout 洁净、`2` 拦截）：
+
+```json
+{"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/managed/dir", "tool_input": {"command": "git push --force origin main"}}
+```
+
+  - `decision-json` 协议与外仓 `workspacePaths` 零 Python 快路径（`--protocol decision-json`，退出码 `0` 且 stdout 输出 `{"decision":"allow"}` 或 `{"decision":"deny","reason":"..."}`；当 `cwd` 与 `workspacePaths` 均在 Loop 根目录外非认领目录且无 `session_root` 时，薄壳不启动 Python 直接放行）：
+
+```json
+{"hookEventName": "pre_tool_use", "workspacePaths": ["/path/to/outside-repo"], "toolCall": {"name": "shell", "args": {"CommandLine": "git status", "Cwd": "/path/to/outside-repo"}}}
+```
 
 ## 规则优先级与方法论
 

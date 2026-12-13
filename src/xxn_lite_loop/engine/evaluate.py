@@ -502,7 +502,10 @@ def evaluate_issue(
                 "issue": ref,
                 "on": "搭档",
                 "ref": format_fq_key(ref, ref_key),
-                "why": "需求未开工或已停，等搭档开工",
+                "why": (
+                    f"需求未开工或已停，等搭档开工（确认路线后由搭档执行 "
+                    f"`loop record run --issue {ref} --file <含 state: on 的 JSON/YAML 文件> --json`，详见 `loop record --help`）"
+                ),
             }
         )
         # First stop any delivered-unstopped or non-current (deleted stage / redo / superseded) unstopped sessions!

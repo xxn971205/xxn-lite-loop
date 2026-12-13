@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--host-sessions",
         dest="host_sessions",
         default=None,
-        help="Path to neutral H6 host sessions JSON snapshot (overrides XXN_LOOP_HOST_SESSIONS)",
+        help="全局选项（须写在子命令之前，如 `loop --host-sessions <快照.json> help|patrol`）：中性宿主会话 JSON 快照路径（覆盖 XXN_LOOP_HOST_SESSIONS）",
     )
     p.add_argument(
         "--host-terminate-cmd",
@@ -78,23 +78,55 @@ def build_parser() -> argparse.ArgumentParser:
         kwargs.setdefault("allow_abbrev", False)
         return parent_sub.add_parser(name, **kwargs)
 
-    p_new = _add_sub(sub, "new")
-    p_new.add_argument("--repo", required=True)
-    p_new.add_argument("--title", required=True)
-    p_new.add_argument("--file", required=True)
+    p_new = _add_sub(
+        sub,
+        "new",
+        description="由搭档新建需求单并落账初始 intake（--file 为需求说明或 6 节设计文档，模板见 loop template design）",
+    )
+    p_new.add_argument("--repo", required=True, help="主仓库标识（如 owner/repo）")
+    p_new.add_argument("--title", required=True, help="需求单标题")
+    p_new.add_argument("--file", required=True, help="需求说明或设计文档 Markdown 路径（见 loop template design）")
     p_new.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     p_rec = _add_sub(
         sub,
         "record",
-        description="写入 Loop 结构化记录（--file 同时支持 YAML frontmatter 与纯 JSON 对象）",
-        epilog="查看与离线校验模板：loop template <plan|confirm|receipt|ruling|retro> [--validate --file <路径>]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "写入 Loop 结构化记录（--file 同时支持 YAML frontmatter 与纯 JSON 对象；结构化字段须通过 --file 传入，--body 仅设置或覆盖说明正文）。\n\n"
+            "受支持的直接写入 kind（按角色权限）：\n"
+            "  - 搭档：intake / plan / run / confirm / follow / problem\n"
+            "  - 调度（配合 --action <动作key>）：ask / confirm / bell / follow\n"
+            "  - 巡检：patrol\n"
+            "  - 跟进会话：follow\n\n"
+            "专用子命令（禁止直接调用 loop record 写入）：\n"
+            "  - design -> `loop design --issue <仓#号> --file <设计.md>`\n"
+            "  - receipt（含 review 逐轮审稿结论 reviews，delivery_pr 自动读取平台 PR）-> `loop receipt --brief <简报key> --file <回执.md>`\n"
+            "  - ruling -> `loop ruling --brief <简报key> --file <裁决.md>`\n"
+            "  - retro -> `loop retro <metrics|validate|redact|apply>`（模板见 `loop template retro`）\n"
+            "  - stopped -> `loop stop --action <动作key>`\n"
+            "  - brief / claim / merge / void / close -> 对应同名子命令"
+        ),
+        epilog=(
+            "常用示例：\n"
+            "  1) 需求开工（run，纯 JSON 文件 run-on.json）：\n"
+            '     {"state": "on", "body": "确认路线，开始推进"}\n'
+            "     loop record run --issue <仓#号> --file run-on.json --json\n"
+            "     （或用 --body 覆盖说明：loop record run --issue <仓#号> --file run-on.json --body \"确认开工\" --json）\n"
+            "  2) 需求暂停（run，纯 JSON 文件 run-off.json 或 YAML frontmatter `---\\nstate: off\\n---`）：\n"
+            '     {"state": "off", "body": "暂停推进"}\n'
+            "     loop record run --issue <仓#号> --file run-off.json --json\n"
+            "  3) 推进路线与确认答复：\n"
+            "     loop record plan --issue <仓#号> --file plan.md --json\n"
+            "     loop record confirm --issue <仓#号> --key confirm:<ask本地key> --refs <ask本地key> --file confirm.md --json\n\n"
+            "查看与离线校验模板：loop template <plan|confirm|receipt|ruling|retro> [--validate --file <路径>]"
+        ),
     )
-    p_rec.add_argument("kind")
-    p_rec.add_argument("--issue")
-    p_rec.add_argument("--action")
+    p_rec.add_argument("kind", help="记录类型（搭档：intake|plan|run|confirm|follow|problem；调度 --action：ask|confirm|bell|follow；巡检：patrol）")
+    p_rec.add_argument("--issue", help="全限定需求号（如 owner/repo#1）")
+    p_rec.add_argument("--action", help="调度动作 key（来自 loop next --json，适用于 ask/confirm/bell/follow）")
     p_rec.add_argument("--file", help="记录文件路径，支持 YAML frontmatter（---）或纯 JSON 对象（{...}）；可运行 loop template plan|confirm 获取示例")
-    p_rec.add_argument("--body")
+    p_rec.add_argument("--body", help="可选说明正文（覆盖 --file 正文；不解析结构化字段，如 run 的 state 仍须通过 --file 传入）")
     p_rec.add_argument("--key")
     p_rec.add_argument("--stage")
     p_rec.add_argument("--attempt", type=int)
@@ -104,9 +136,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--no-apply-preferences", dest="no_apply_preferences", action="store_true")
     p_rec.add_argument("--json", action="store_true", help="Output structured JSON including wakeup signals")
 
-    p_rcpt = _add_sub(sub, "receipt")
+    p_rcpt = _add_sub(
+        sub,
+        "receipt",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "由工作会话（阶段/修复/复盘）提交单元回执（全周期仅允许提交一次）。\n"
+            "注意：无独立 `loop review` 子命令；交付（3.x）与修复（3.修-B<k>）的逐轮独立审稿结论须写入回执 frontmatter 的 `reviews` 列表。\n"
+            "交付/修复回执的 `delivery_pr` 字段由本命令自动读取已创建的平台 PR 填充，严禁在回执文件中手写 `delivery_pr` 或 `by`。"
+        ),
+        epilog=(
+            "必填字段速查（完整模板见 `loop template receipt`）：\n"
+            "  - status: 完成 | 卡住 | 待确认\n"
+            "  - checks: status=完成 时必填列表，覆盖简报 done_when 全部条目（每项含 id / ok / evidence）\n"
+            "  - reviews: 交付（3.x）与修复（3.修-B<k>）交完成时必填列表（每项含 round / pass / blocking / summary）\n"
+            "  - fixes: 修复批次必填映射 {<pid>: 修好|没修好}；result: 阶段 4 必填 通过|有问题\n\n"
+            "交回前离线校验：loop template receipt --validate --brief <简报key> --file <回执.md>"
+        ),
+    )
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
-    p_rcpt.add_argument("--file", required=True)
+    p_rcpt.add_argument("--file", required=True, help="回执 Markdown 文件路径（YAML frontmatter + 正文）")
     p_rcpt.add_argument("--design-file", dest="design_file")
     p_rcpt.add_argument("--max-chars", dest="max_chars", type=int)
     p_rcpt.add_argument("--detail-link", dest="detail_link")
@@ -115,14 +164,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_rcpt.add_argument("--claim")
     p_rcpt.add_argument("--json", action="store_true", help="Output structured JSON")
 
-    p_rul = _add_sub(sub, "ruling")
+    p_rul = _add_sub(
+        sub,
+        "ruling",
+        description="由裁决会话提交裁决结论（必填 outcome 与 instructions；模板与校验见 loop template ruling）",
+    )
     p_rul.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:裁决:...#<att>")
-    p_rul.add_argument("--file", required=True)
+    p_rul.add_argument("--file", required=True, help="裁决 Markdown 文件路径（YAML frontmatter + 正文）")
     p_rul.add_argument("--refs")
     p_rul.add_argument("--claim")
     p_rul.add_argument("--json", action="store_true", help="Output structured JSON")
 
-    p_clm = _add_sub(sub, "claim")
+    p_clm = _add_sub(
+        sub,
+        "claim",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="认领或释放单元简报：交付/修复在独立 linked worktree 认领（mode=worktree），非代码单元轻量认领（mode=light）",
+        epilog=(
+            "常用示例：\n"
+            "  - 交付/修复 worktree 认领：loop claim --brief <仓#号>:brief:3.1#1 --json\n"
+            "  - 非代码单元轻量认领：loop claim --brief <仓#号>:brief:1#1 --mode light --json\n"
+            "  - 多仓附加仓加入：loop claim --brief <简报key> --join <根claim_id> --json\n"
+            "  - 已停简报释放认领：loop claim --release --brief <简报key> --json"
+        ),
+    )
     p_clm.add_argument("--brief", help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_clm.add_argument("--join", help="Active root claim ID for multi-repo secondary worktree join")
     p_clm.add_argument("--resume-claim", dest="resume_claim", help="Existing logged active claim ID to resume index/marker")
@@ -144,7 +209,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--issue")
     p_stop.add_argument("--json", action="store_true", help="Output structured JSON")
 
-    p_pat = _add_sub(sub, "patrol")
+    p_pat = _add_sub(
+        sub,
+        "patrol",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="巡检当前活跃需求与会话状态（--dry-run 仅只读预演不写缓存与台账；传入外部会话快照时须把全局选项 --host-sessions 写在 patrol 之前）",
+        epilog=(
+            "传入宿主中立会话快照（--host-sessions 为全局选项，也可通过 XXN_LOOP_HOST_SESSIONS 指定）：\n"
+            "  loop --host-sessions /path/to/host-sessions.json patrol [--dry-run] [--issue <仓#号>]\n\n"
+            "中性会话快照 JSON 示例（updated_at 须带时区且在 max_age_seconds 有效期内；state 仅取 running 或 exited）：\n"
+            '  {"v": 1, "trusted": true, "updated_at": "2026-12-01T10:15:00+08:00", "max_age_seconds": 300, '
+            '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}'
+        ),
+    )
     p_pat.add_argument("--issue")
     p_pat.add_argument("--ignore-grace", action="store_true")
     p_pat.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -170,7 +247,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_void.add_argument("--reason", required=True)
     p_void.add_argument("--json", action="store_true", help="Output structured JSON including wakeup signals")
 
-    p_br = _add_sub(sub, "brief")
+    p_br = _add_sub(
+        sub,
+        "brief",
+        description="由调度按 loop next 动作落账单元简报（交付/修复单元自动准备 loop/* 基线分支）",
+    )
     p_br.add_argument("--action")
     p_br.add_argument("--issue")
     p_br.add_argument("--stage", default="")
@@ -182,7 +263,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--workdir")
     p_br.add_argument("--json", action="store_true", help="Output structured JSON")
 
-    p_des = _add_sub(sub, "design")
+    p_des = _add_sub(
+        sub,
+        "design",
+        description="由搭档更新需求正文并落账新版 design 记录（6 节完整模板见 loop template design，离线校验见 loop design-check）",
+    )
     p_des.add_argument("--issue", required=True)
     p_des.add_argument("--file", required=True)
     p_des.add_argument("--origin")
@@ -193,18 +278,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_des.add_argument("--companion-out", dest="companion_out")
     p_des.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_mg = _add_sub(sub, "merge")
-    p_mg.add_argument("--action")
-    p_mg.add_argument("--mainline", action="store_true")
-    p_mg.add_argument("--issue")
-    p_mg.add_argument("--repo")
-    p_mg.add_argument("--pr")
-    p_mg.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None)
+    p_mg = _add_sub(
+        sub,
+        "merge",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="受控原子合并：阶段 PR 合进需求基线（--action，仅调度）或受控合进主干默认分支（--mainline，搭档/调度，与 --action 互斥）",
+        epilog=(
+            "两种模式示例：\n"
+            "  1) 阶段 PR 合进 loop/* 基线（仅调度，动作 key 来自 loop next --json）：\n"
+            "     loop merge --action merge:<仓#号>:<单元>#<尝试> [--merge-method merge|squash|rebase] --json\n"
+            "  2) 受控合进主干默认分支（须先落账含 delegate_merge: true 与完整 targets 快照的主干 confirm）：\n"
+            "     loop merge --mainline --issue <仓#号> [--repo <owner/repo>] [--pr <PR号或URL>] [--merge-method merge|squash|rebase] --json"
+        ),
+    )
+    p_mg.add_argument("--action", help="阶段合基线动作 key（来自 loop next --json，仅调度，与 --mainline 互斥）")
+    p_mg.add_argument("--mainline", action="store_true", help="执行受控主干合并（搭档/调度，须配合 --issue 且需有效 delegate_merge=true 主干确认）")
+    p_mg.add_argument("--issue", help="全限定需求号（--mainline 模式必填）")
+    p_mg.add_argument("--repo", help="目标仓库 slug（多仓或显式指定主干合并目标仓）")
+    p_mg.add_argument("--pr", help="已有主干 PR 编号或 URL（按需精确复用或恢复待决合并）")
+    p_mg.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None, help="合并方式（默认遵循仓库配置）")
     p_mg.add_argument("--json", action="store_true")
 
-    p_pr = _add_sub(sub, "pr")
+    p_pr = _add_sub(sub, "pr", description="交付/修复会话受控 PR 管理（仅支持 create）")
     pr_sub = p_pr.add_subparsers(dest="pr_action", required=True)
-    p_prc = _add_sub(pr_sub, "create")
+    p_prc = _add_sub(
+        pr_sub,
+        "create",
+        description="由交付（3.x）或修复（3.修-B<k>）会话在推送 loopwork/* 分支后创建或幂等复用指向 loop/* 基线的 PR（交回前执行，供 loop receipt 自动读取 delivery_pr）",
+    )
     p_prc.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_prc.add_argument("--title", required=True)
     pr_body_grp = p_prc.add_mutually_exclusive_group()
@@ -213,7 +314,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_prc.add_argument("--claim")
     p_prc.add_argument("--json", action="store_true")
 
-    p_cl = _add_sub(sub, "close")
+    p_cl = _add_sub(
+        sub,
+        "close",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="需求收尾与一键关单：支持 --all-steps 单锁串联执行全部收尾步骤，或按 --action 逐步执行（--action 与 --result 互斥）",
+        epilog=(
+            "常用示例：\n"
+            "  - 一键收尾关单（推荐，中断后可原样幂等重跑）：\n"
+            '    loop close --issue <仓#号> --result 完成 --reason "主干已合入并验证" --all-steps --json\n'
+            "  - 中途暂停或放弃：\n"
+            '    loop close --issue <仓#号> --result 暂停 --reason "暂停说明" --all-steps --json\n'
+            "  - 调度逐步执行收尾动作：\n"
+            "    loop close --action <动作key> [--all-steps] --json"
+        ),
+    )
     p_cl.add_argument("--action")
     p_cl.add_argument("--issue")
     p_cl.add_argument("--result", choices=["完成", "暂停", "放弃"])
@@ -237,7 +352,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_nx.add_argument("--issue")
     p_nx.add_argument("--json", action="store_true")
 
-    p_gd = _add_sub(sub, "guard")
+    p_gd = _add_sub(
+        sub,
+        "guard",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="命令执行前守门检查与打包 Hook 入口协议说明（支持 CLI 直接校验或 --stdin-json 宿主中立协议）",
+        epilog=(
+            "打包守门 Hook 脚本（hooks/loop-guard.sh 与 hooks/loop-guard.ps1）获取与挂载：\n"
+            "  loop guard --print-hook-paths\n\n"
+            "宿主中立 stdin JSON 协议示例（直接通过管道喂给 loop-guard.sh / loop-guard.ps1 或 loop guard --stdin-json）：\n"
+            "  1) exit-code 协议（--protocol exit-code；退出码 0 放行且 stdout 洁净，退出码 2 拦截）：\n"
+            '     受管目录拦截示例：{"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/managed/dir", "tool_input": {"command": "git push --force origin main"}}\n'
+            '     外仓快路径示例：  {"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/outside-repo", "workspacePaths": ["/path/to/outside-repo"], "tool_input": {"command": "git status"}}\n'
+            "  2) decision-json 协议（--protocol decision-json；退出码 0，stdout 输出单行 {\"decision\":\"allow\"} 或 {\"decision\":\"deny\",\"reason\":\"...\"}）：\n"
+            '     受管目录拦截示例：{"hookEventName": "pre_tool_use", "workspacePaths": ["/path/to/managed/dir"], "toolCall": {"name": "shell", "args": {"CommandLine": "git push --force origin main", "Cwd": "/path/to/managed/dir"}}}\n'
+            '     外仓零 Python 快路径示例（cwd 与 workspacePaths 均在 Loop 根目录外且无 session_root，薄壳直接放行不启动 Python）：\n'
+            '     {"hookEventName": "pre_tool_use", "workspacePaths": ["/path/to/outside-repo"], "toolCall": {"name": "shell", "args": {"CommandLine": "git status", "Cwd": "/path/to/outside-repo"}}}'
+        ),
+    )
     p_gd.add_argument("--shell", default="auto", choices=["auto", "posix", "powershell", "cmd"])
     p_gd.add_argument("--protocol", dest="protocol", default=None, choices=["auto", "cli", "exit-code", "decision-json"])
     p_gd.add_argument("--session-root", dest="session_root", default=None)
@@ -366,7 +498,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_tpl.add_argument("--unit")
     p_tpl.add_argument("--json", action="store_true")
 
-    p_hlp = _add_sub(sub, "help")
+    p_hlp = _add_sub(
+        sub,
+        "help",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="只读向导：聚合环境体检、分层配置、需求状态与随包辅助技能（传入外部会话快照时须把全局选项 --host-sessions 写在 help 之前）",
+        epilog=(
+            "传入宿主中立会话快照以区分「会话在跑 / 无可信快照 / 退出待巡检 / 新机待接管」四情境：\n"
+            "  loop --host-sessions /path/to/host-sessions.json help [--issue <仓#号>] --json\n\n"
+            "中性会话快照 JSON 示例（updated_at 须带时区且在 max_age_seconds 有效期内；state 仅取 running 或 exited）：\n"
+            '  {"v": 1, "trusted": true, "updated_at": "2026-12-01T10:15:00+08:00", "max_age_seconds": 300, '
+            '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}'
+        ),
+    )
     p_hlp.add_argument("--issue")
     p_hlp.add_argument("--include-ended", action="store_true")
     p_hlp.add_argument(

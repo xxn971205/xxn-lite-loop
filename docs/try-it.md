@@ -75,9 +75,9 @@ loop guard --print-hook-paths
 
 **守门协议选择与挂载建议**：
 
-- **协议选择**：正式挂钩时显式传入 `--protocol`（也可通过环境变量 `XXN_LOOP_GUARD_PROTOCOL` 指定；默认 `auto` 仅作兼容兜底）：
-  - 工具按退出码判定拦截（退出码 `0` 放行、`2` 拦截且要求放行 stdout 洁净）时，挂 `--protocol exit-code`；
-  - 工具要求退出码 `0` 且通过标准输出决策 JSON（`{"decision":"allow"}` / `{"decision":"deny","reason":"..."}`）判定拦截时，挂 `--protocol decision-json`；
+- **协议选择**：正式挂钩时显式传入 `--protocol`（也可通过环境变量 `XXN_LOOP_GUARD_PROTOCOL` 指定；默认 `auto` 仅作兼容兜底；完整 stdin JSON 协议示例亦可见 `loop guard --help`）：
+  - 工具按退出码判定拦截（退出码 `0` 放行、`2` 拦截且要求放行 stdout 洁净）时，挂 `--protocol exit-code`；宿主中立 stdin JSON 示例：`{"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/managed/dir", "tool_input": {"command": "git push --force origin main"}}`；
+  - 工具要求退出码 `0` 且通过标准输出决策 JSON（`{"decision":"allow"}` / `{"decision":"deny","reason":"..."}`）判定拦截时，挂 `--protocol decision-json`；含外仓 `workspacePaths` 零 Python 快路径示例：`{"hookEventName": "pre_tool_use", "workspacePaths": ["/path/to/outside-repo"], "toolCall": {"name": "shell", "args": {"CommandLine": "git status", "Cwd": "/path/to/outside-repo"}}}`；
   - Windows PowerShell 挂钩请使用 `-NoProfile -ExecutionPolicy Bypass -File <loop-guard.ps1路径> --protocol <exit-code|decision-json>`，不要使用 `-Command` 拼接；
   - 守门超时预算可通过 `XXN_LOOP_GUARD_TIMEOUT_SECONDS` 调整（默认 `8` 秒）：内部截止时间先触发并拒绝；外层超时会强杀进程树，Loop 目录内或有显式会话根时拒绝，外仓放行。
 - **缺失 `loop` 时的降级兜底与挂载建议**：当非交互终端找不到可执行 `loop` 或其异常退出时，薄壳守门会先检查是否携带 `--session-root` / `XXN_LOOP_SESSION_ROOT` 或当前物理工作目录是否落入 Loop 根目录（默认 `~/.xxn-loop`）：在 Loop 根目录内或携带显式会话根时继续按协议 fail-closed（`exit-code` 返回退出码 `2`，`decision-json` 返回拒绝决策 JSON）；确认位于 Loop 根目录外仓时则按协议放行（`exit-code` 静默退出码 `0`，`decision-json` 返回 `{"decision":"allow"}`），不会误伤普通外仓。为确保正常路径始终走完整 C8 作用域解析，启用全局挂载前仍建议确认非交互终端可直接执行 `loop --version`（或按需挂载到对应工作区配置）。

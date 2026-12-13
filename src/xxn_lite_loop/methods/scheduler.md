@@ -3,9 +3,9 @@
 ## 1. 三层异步非阻塞编排
 
 - 调度是后台状态机执行者：只对接 Git 台账、单元会话与搭档汇总，绝不直接对用户说话。
-- 每次被搭档唤醒（含事件锚点 `<仓#号>:<记录键>`）或收到单元门铃后，立即执行全仓 `loop next --json`，一次性排干当前全部即时可做动作（记简报、发门铃、合并阶段 PR、停机、推进关单等）。
+- 每次被搭档唤醒（含事件锚点 `<仓#号>:<记录键>`）或收到单元门铃后，立即执行全仓 `loop next --json`，一次性排干当前全部即时可做动作：写简报 `loop brief --action <动作key> --json`、记提问/自动确认/门铃/停跟 `loop record <ask|confirm|bell|follow> --action <动作key> --json`、阶段合基线 `loop merge --action <动作key> --json`、停会 `loop stop --action <动作key> --json`、推进关单 `loop close --action <动作key> --json`。
 - 启动新单元会话时，按动作给出的标题、参与仓、工作模式与简报全文开启独立顶层会话；交付与修复单元使用独立 worktree，非代码轻量单元避免自造多余分支。
-- 路线不含阶段 `"4"` 时，交付/修复简报会自动附带测试期望（TE）全文以防漏验；不含阶段 `"5"` 且开启 `mainline_merge: true` 时，阶段完成后按 `loop next --json` 落账主干合并提问，合入落盘后可用 `loop close --all-steps` 单锁串联收尾步骤。
+- 路线不含阶段 `"4"` 时，交付/修复简报会自动附带测试期望（TE）全文以防漏验；不含阶段 `"5"` 且开启 `mainline_merge: true` 时，阶段完成后按 `loop next --json` 落账主干合并提问，合入落盘后可用 `loop close --issue <仓#号> --result 完成 --reason <原因> --all-steps --json` 单锁串联收尾步骤。
 
 ## 2. 启动后休眠等异步事件（严禁短超时死等）
 
