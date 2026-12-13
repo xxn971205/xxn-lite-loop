@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
+from gate.cli_worker import RotatingCliWorker  # noqa: E402
 from xxn_lite_loop.commands_partner import cmd_status  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, loop_next  # noqa: E402
 from xxn_lite_loop.forge import HostSessionSnapshot  # noqa: E402
@@ -398,9 +403,27 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         self.config: dict[str, Any] = {"owner": OWNER, "repos": [REPO]}
         self.config_path.write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
         self.forge = FakeForge(self.store_path)
+        self._scoped_cli_worker: RotatingCliWorker | None = None
+        self._cli_call_log: list[tuple[tuple[str, ...], int]] | None = None
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    @contextlib.contextmanager
+    def _use_scoped_cli_worker(
+        self,
+        *,
+        cold_spawn: bool | None = None,
+    ) -> Iterator[RotatingCliWorker]:
+        """Reuse a RotatingCliWorker within a single test scope and always close it on exit."""
+        worker = RotatingCliWorker(cold_spawn=cold_spawn)
+        prev_worker = self._scoped_cli_worker
+        self._scoped_cli_worker = worker
+        try:
+            yield worker
+        finally:
+            self._scoped_cli_worker = prev_worker
+            worker.close()
 
     def _run_cli(
         self,
@@ -416,23 +439,26 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             "PYTHONIOENCODING": "utf-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "xxn_lite_loop",
-                "--store",
-                str(self.store_path),
-                "--config",
-                str(config_path if config_path is not None else self.config_path),
-                *args,
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-            cwd=str(self.root),
-        )
+        cli_args = [
+            "--store",
+            str(self.store_path),
+            "--config",
+            str(config_path if config_path is not None else self.config_path),
+            *args,
+        ]
+        if self._scoped_cli_worker is not None:
+            proc = self._scoped_cli_worker.run(cli_args, cwd=self.root, env=env)
+        else:
+            proc = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", *cli_args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                cwd=str(self.root),
+            )
+        if self._cli_call_log is not None:
+            self._cli_call_log.append((tuple(args), proc.returncode))
         return proc.returncode, proc.stdout, proc.stderr
 
     def _cli_status_json(self, *extra: str, config_path: Path | None = None, home_dir: Path | None = None) -> dict[str, Any]:
@@ -752,155 +778,192 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     # 4. All blocker kinds coverage
     # ------------------------------------------------------------------
 
+    def _run_all_blocker_kinds_matrix(
+        self,
+        *,
+        cold_spawn: bool | None = None,
+    ) -> tuple[list[tuple[tuple[str, ...], int]], list[tuple[tuple[str, ...], int]], RotatingCliWorker, Any]:
+        expected_calls: list[tuple[tuple[str, ...], int]] = []
+        observed_calls: list[tuple[tuple[str, ...], int]] = []
+        worker_proc: Any = None
+        prev_log = self._cli_call_log
+        self._cli_call_log = observed_calls
+        try:
+            with self._use_scoped_cli_worker(cold_spawn=cold_spawn) as worker:
+                # 4a. corrupted_record
+                i_cor = self.forge.create_issue(REPO, "坏记录", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_cor["ref"], _intake_rec())
+                self.forge.add_comment(i_cor["ref"], "<!-- loop:v1\n{not json}\n-->", author=OWNER)
+                st = self._cli_status_json("--issue", i_cor["ref"])
+                nx = self._cli_next_json("--issue", i_cor["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_cor["ref"]), 0), (("next", "--json", "--issue", i_cor["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("corrupted_record", [b["kind"] for b in st["issues"][0]["blockers"]])
+
+                # 4b. external_close
+                i_ext = self.forge.create_issue(REPO, "外部关单", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_ext["ref"], _intake_rec())
+                self.forge.update_issue(i_ext["ref"], state="closed", closed_at=TS)
+                st = self._cli_status_json("--issue", i_ext["ref"])
+                nx = self._cli_next_json("--issue", i_ext["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_ext["ref"]), 0), (("next", "--json", "--issue", i_ext["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertEqual(st["issues"][0]["lifecycle"], "被外部关闭")
+                self.assertIn("external_close", [b["kind"] for b in st["issues"][0]["blockers"]])
+
+                # 4c. host_contradiction
+                i_hc = self.forge.create_issue(REPO, "宿主矛盾", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_hc["ref"], _intake_rec())
+                _add_rec(self.forge, i_hc["ref"], _plan_rec(1))
+                _add_rec(self.forge, i_hc["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                self.forge.set_session(f"{i_hc['ref']}:brief:3.1#1", state="running")
+                st = self._cli_status_json("--issue", i_hc["ref"])
+                nx = self._cli_next_json("--issue", i_hc["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_hc["ref"]), 0), (("next", "--json", "--issue", i_hc["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("host_contradiction", [b["kind"] for b in st["issues"][0]["blockers"]])
+                self.forge.set_session(f"{i_hc['ref']}:brief:3.1#1", state="exited")
+
+                # 4d. reconcile_mismatch (patrol & bell)
+                i_rm = self.forge.create_issue(REPO, "对账不符", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_rm["ref"], _intake_rec())
+                _add_rec(self.forge, i_rm["ref"], _plan_rec(1))
+                _add_rec(self.forge, i_rm["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                _add_rec(self.forge, i_rm["ref"], {
+                    "kind": "patrol", "key": "patrol:reconcile:对账不符:1", "by": "巡检",
+                    "target": "write-log", "finding": "对账不符", "evidence": "缺本地日志",
+                })
+                st = self._cli_status_json("--issue", i_rm["ref"])
+                nx = self._cli_next_json("--issue", i_rm["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_rm["ref"]), 0), (("next", "--json", "--issue", i_rm["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("reconcile_mismatch", [b["kind"] for b in st["issues"][0]["blockers"]])
+
+                # 4e. merge_evidence
+                i_me = self.forge.create_issue(REPO, "合并证据异常", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_me["ref"], _intake_rec())
+                _add_rec(self.forge, i_me["ref"], _design_rec(1))
+                _add_rec(self.forge, i_me["ref"], _plan_rec(1))
+                _add_rec(self.forge, i_me["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                _add_rec(self.forge, i_me["ref"], _brief_rec("3.1", 1, branch="loopwork/team+api-5-3.1-r1"))
+                _add_rec(self.forge, i_me["ref"], {
+                    "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                    "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                })
+                _add_rec(self.forge, i_me["ref"], _stopped_rec("3.1", 1))
+                self.forge.set_pr(i_me["ref"], "3.1#1", pr_id="team/api#55", head="b" * 40, error="找到多个匹配 PR")
+                st = self._cli_status_json("--issue", i_me["ref"])
+                nx = self._cli_next_json("--issue", i_me["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_me["ref"]), 0), (("next", "--json", "--issue", i_me["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("merge_evidence", [b["kind"] for b in st["issues"][0]["blockers"]])
+
+                # 4f. stop_fail
+                i_sf = self.forge.create_issue(REPO, "停会话失败", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_sf["ref"], _intake_rec())
+                _add_rec(self.forge, i_sf["ref"], _design_rec(1))
+                _add_rec(self.forge, i_sf["ref"], _plan_rec(1))
+                _add_rec(self.forge, i_sf["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                _add_rec(self.forge, i_sf["ref"], _brief_rec("3.1", 1))
+                self.forge.set_session(f"{i_sf['ref']}:brief:3.1#1", state="running")
+                _add_rec(self.forge, i_sf["ref"], {
+                    "kind": "bell", "key": f"bell:stop-fail:{i_sf['ref']}:3.1#1", "by": "调度",
+                    "stage": "3.1", "attempt": 1, "to": "搭档", "for": f"stop-fail:{i_sf['ref']}:3.1#1",
+                    "refs": ["brief:3.1#1"],
+                })
+                st = self._cli_status_json("--issue", i_sf["ref"])
+                nx = self._cli_next_json("--issue", i_sf["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_sf["ref"]), 0), (("next", "--json", "--issue", i_sf["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("stop_fail", [b["kind"] for b in st["issues"][0]["blockers"]])
+                self.assertTrue(st["issues"][0]["active_sessions"][0]["stop_fail"])
+                self.assertEqual(st["issues"][0]["current_unit"]["status"], "blocked")
+
+                # 4g. missing_plan
+                i_mp = self.forge.create_issue(REPO, "缺路线", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_mp["ref"], _intake_rec())
+                _add_rec(self.forge, i_mp["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                st = self._cli_status_json("--issue", i_mp["ref"])
+                nx = self._cli_next_json("--issue", i_mp["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_mp["ref"]), 0), (("next", "--json", "--issue", i_mp["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("missing_plan", [b["kind"] for b in st["issues"][0]["blockers"]])
+
+                # 4h. review_limit_locked
+                i_rl = self.forge.create_issue(REPO, "评审上限锁死", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_rl["ref"], _intake_rec())
+                _add_rec(self.forge, i_rl["ref"], _design_rec(1))
+                _add_rec(self.forge, i_rl["ref"], _plan_rec(1, review_limit=1))
+                _add_rec(self.forge, i_rl["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                _add_rec(self.forge, i_rl["ref"], _brief_rec("3.1", 1))
+                _add_rec(self.forge, i_rl["ref"], {
+                    "kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                    "refs": ["brief:3.1#1"], "round": 1, "pass": False, "blocking": 2,
+                })
+                _add_rec(self.forge, i_rl["ref"], {
+                    "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                    "refs": ["brief:3.1#1"], "status": "卡住", "reason": "评审未过",
+                })
+                _add_rec(self.forge, i_rl["ref"], _stopped_rec("3.1", 1))
+                st = self._cli_status_json("--issue", i_rl["ref"])
+                nx = self._cli_next_json("--issue", i_rl["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_rl["ref"]), 0), (("next", "--json", "--issue", i_rl["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                kinds = [b["kind"] for b in st["issues"][0]["blockers"]]
+                self.assertIn("review_limit_locked", kinds)
+                self.assertEqual(st["issues"][0]["history"]["review_rounds"], 1)
+                self.assertEqual(st["issues"][0]["history"]["review_blocking_rounds"], 1)
+
+                # 4i. unit_stuck
+                i_sk = self.forge.create_issue(REPO, "单元卡住", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_sk["ref"], _intake_rec())
+                _add_rec(self.forge, i_sk["ref"], _design_rec(1))
+                _add_rec(self.forge, i_sk["ref"], _plan_rec(1))
+                _add_rec(self.forge, i_sk["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                _add_rec(self.forge, i_sk["ref"], _brief_rec("3.1", 1))
+                _add_rec(self.forge, i_sk["ref"], {
+                    "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                    "refs": ["brief:3.1#1"], "status": "卡住", "reason": "缺外部凭据",
+                })
+                _add_rec(self.forge, i_sk["ref"], _stopped_rec("3.1", 1))
+                st = self._cli_status_json("--issue", i_sk["ref"])
+                nx = self._cli_next_json("--issue", i_sk["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_sk["ref"]), 0), (("next", "--json", "--issue", i_sk["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("unit_stuck", [b["kind"] for b in st["issues"][0]["blockers"]])
+
+                # 4j. unrecognized_state (simulate an active unrecognized ruling unit)
+                i_ur = self.forge.create_issue(REPO, "认不出状态", "body", OWNER, ["loop"])
+                _add_rec(self.forge, i_ur["ref"], _intake_rec())
+                _add_rec(self.forge, i_ur["ref"], _design_rec(1))
+                _add_rec(self.forge, i_ur["ref"], _plan_rec(1))
+                _add_rec(self.forge, i_ur["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
+                ru_id = "裁决:认不出:deadbeef"
+                _add_rec(self.forge, i_ur["ref"], _brief_rec(ru_id, 1, session="裁决"))
+                self.forge.set_session(f"{i_ur['ref']}:brief:{ru_id}#1", state="running")
+                st = self._cli_status_json("--issue", i_ur["ref"])
+                nx = self._cli_next_json("--issue", i_ur["ref"])
+                expected_calls.extend([(("status", "--json", "--issue", i_ur["ref"]), 0), (("next", "--json", "--issue", i_ur["ref"]), 0)])
+                assert_status_matches_next(st, nx)
+                self.assertIn("unrecognized_state", [b["kind"] for b in st["issues"][0]["blockers"]])
+                self.assertEqual(st["issues"][0]["current_unit"]["id"], ru_id)
+                self.assertEqual(st["issues"][0]["current_unit"]["kind"], "ruling")
+                worker_proc = worker._proc
+        finally:
+            self._cli_call_log = prev_log
+        return expected_calls, observed_calls, worker, worker_proc
+
     def test_all_blocker_kinds(self) -> None:
-        # 4a. corrupted_record
-        i_cor = self.forge.create_issue(REPO, "坏记录", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_cor["ref"], _intake_rec())
-        self.forge.add_comment(i_cor["ref"], "<!-- loop:v1\n{not json}\n-->", author=OWNER)
-        st = self._cli_status_json("--issue", i_cor["ref"])
-        nx = self._cli_next_json("--issue", i_cor["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("corrupted_record", [b["kind"] for b in st["issues"][0]["blockers"]])
-
-        # 4b. external_close
-        i_ext = self.forge.create_issue(REPO, "外部关单", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_ext["ref"], _intake_rec())
-        self.forge.update_issue(i_ext["ref"], state="closed", closed_at=TS)
-        st = self._cli_status_json("--issue", i_ext["ref"])
-        nx = self._cli_next_json("--issue", i_ext["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertEqual(st["issues"][0]["lifecycle"], "被外部关闭")
-        self.assertIn("external_close", [b["kind"] for b in st["issues"][0]["blockers"]])
-
-        # 4c. host_contradiction
-        i_hc = self.forge.create_issue(REPO, "宿主矛盾", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_hc["ref"], _intake_rec())
-        _add_rec(self.forge, i_hc["ref"], _plan_rec(1))
-        _add_rec(self.forge, i_hc["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        self.forge.set_session(f"{i_hc['ref']}:brief:3.1#1", state="running")
-        st = self._cli_status_json("--issue", i_hc["ref"])
-        nx = self._cli_next_json("--issue", i_hc["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("host_contradiction", [b["kind"] for b in st["issues"][0]["blockers"]])
-        self.forge.set_session(f"{i_hc['ref']}:brief:3.1#1", state="exited")
-
-        # 4d. reconcile_mismatch (patrol & bell)
-        i_rm = self.forge.create_issue(REPO, "对账不符", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_rm["ref"], _intake_rec())
-        _add_rec(self.forge, i_rm["ref"], _plan_rec(1))
-        _add_rec(self.forge, i_rm["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        _add_rec(self.forge, i_rm["ref"], {
-            "kind": "patrol", "key": "patrol:reconcile:对账不符:1", "by": "巡检",
-            "target": "write-log", "finding": "对账不符", "evidence": "缺本地日志",
-        })
-        st = self._cli_status_json("--issue", i_rm["ref"])
-        nx = self._cli_next_json("--issue", i_rm["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("reconcile_mismatch", [b["kind"] for b in st["issues"][0]["blockers"]])
-
-        # 4e. merge_evidence
-        i_me = self.forge.create_issue(REPO, "合并证据异常", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_me["ref"], _intake_rec())
-        _add_rec(self.forge, i_me["ref"], _design_rec(1))
-        _add_rec(self.forge, i_me["ref"], _plan_rec(1))
-        _add_rec(self.forge, i_me["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        _add_rec(self.forge, i_me["ref"], _brief_rec("3.1", 1, branch="loopwork/team+api-5-3.1-r1"))
-        _add_rec(self.forge, i_me["ref"], {
-            "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
-            "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
-        })
-        _add_rec(self.forge, i_me["ref"], _stopped_rec("3.1", 1))
-        self.forge.set_pr(i_me["ref"], "3.1#1", pr_id="team/api#55", head="b" * 40, error="找到多个匹配 PR")
-        st = self._cli_status_json("--issue", i_me["ref"])
-        nx = self._cli_next_json("--issue", i_me["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("merge_evidence", [b["kind"] for b in st["issues"][0]["blockers"]])
-
-        # 4f. stop_fail
-        i_sf = self.forge.create_issue(REPO, "停会话失败", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_sf["ref"], _intake_rec())
-        _add_rec(self.forge, i_sf["ref"], _design_rec(1))
-        _add_rec(self.forge, i_sf["ref"], _plan_rec(1))
-        _add_rec(self.forge, i_sf["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        _add_rec(self.forge, i_sf["ref"], _brief_rec("3.1", 1))
-        self.forge.set_session(f"{i_sf['ref']}:brief:3.1#1", state="running")
-        _add_rec(self.forge, i_sf["ref"], {
-            "kind": "bell", "key": f"bell:stop-fail:{i_sf['ref']}:3.1#1", "by": "调度",
-            "stage": "3.1", "attempt": 1, "to": "搭档", "for": f"stop-fail:{i_sf['ref']}:3.1#1",
-            "refs": ["brief:3.1#1"],
-        })
-        st = self._cli_status_json("--issue", i_sf["ref"])
-        nx = self._cli_next_json("--issue", i_sf["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("stop_fail", [b["kind"] for b in st["issues"][0]["blockers"]])
-        self.assertTrue(st["issues"][0]["active_sessions"][0]["stop_fail"])
-        self.assertEqual(st["issues"][0]["current_unit"]["status"], "blocked")
-
-        # 4g. missing_plan
-        i_mp = self.forge.create_issue(REPO, "缺路线", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_mp["ref"], _intake_rec())
-        _add_rec(self.forge, i_mp["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        st = self._cli_status_json("--issue", i_mp["ref"])
-        nx = self._cli_next_json("--issue", i_mp["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("missing_plan", [b["kind"] for b in st["issues"][0]["blockers"]])
-
-        # 4h. review_limit_locked
-        i_rl = self.forge.create_issue(REPO, "评审上限锁死", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_rl["ref"], _intake_rec())
-        _add_rec(self.forge, i_rl["ref"], _design_rec(1))
-        _add_rec(self.forge, i_rl["ref"], _plan_rec(1, review_limit=1))
-        _add_rec(self.forge, i_rl["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        _add_rec(self.forge, i_rl["ref"], _brief_rec("3.1", 1))
-        _add_rec(self.forge, i_rl["ref"], {
-            "kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1,
-            "refs": ["brief:3.1#1"], "round": 1, "pass": False, "blocking": 2,
-        })
-        _add_rec(self.forge, i_rl["ref"], {
-            "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
-            "refs": ["brief:3.1#1"], "status": "卡住", "reason": "评审未过",
-        })
-        _add_rec(self.forge, i_rl["ref"], _stopped_rec("3.1", 1))
-        st = self._cli_status_json("--issue", i_rl["ref"])
-        nx = self._cli_next_json("--issue", i_rl["ref"])
-        assert_status_matches_next(st, nx)
-        kinds = [b["kind"] for b in st["issues"][0]["blockers"]]
-        self.assertIn("review_limit_locked", kinds)
-        self.assertEqual(st["issues"][0]["history"]["review_rounds"], 1)
-        self.assertEqual(st["issues"][0]["history"]["review_blocking_rounds"], 1)
-
-        # 4i. unit_stuck
-        i_sk = self.forge.create_issue(REPO, "单元卡住", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_sk["ref"], _intake_rec())
-        _add_rec(self.forge, i_sk["ref"], _design_rec(1))
-        _add_rec(self.forge, i_sk["ref"], _plan_rec(1))
-        _add_rec(self.forge, i_sk["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        _add_rec(self.forge, i_sk["ref"], _brief_rec("3.1", 1))
-        _add_rec(self.forge, i_sk["ref"], {
-            "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
-            "refs": ["brief:3.1#1"], "status": "卡住", "reason": "缺外部凭据",
-        })
-        _add_rec(self.forge, i_sk["ref"], _stopped_rec("3.1", 1))
-        st = self._cli_status_json("--issue", i_sk["ref"])
-        nx = self._cli_next_json("--issue", i_sk["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("unit_stuck", [b["kind"] for b in st["issues"][0]["blockers"]])
-
-        # 4j. unrecognized_state (simulate an active unrecognized ruling unit)
-        i_ur = self.forge.create_issue(REPO, "认不出状态", "body", OWNER, ["loop"])
-        _add_rec(self.forge, i_ur["ref"], _intake_rec())
-        _add_rec(self.forge, i_ur["ref"], _design_rec(1))
-        _add_rec(self.forge, i_ur["ref"], _plan_rec(1))
-        _add_rec(self.forge, i_ur["ref"], {"kind": "run", "key": "run:1", "by": "搭档", "state": "on"})
-        ru_id = "裁决:认不出:deadbeef"
-        _add_rec(self.forge, i_ur["ref"], _brief_rec(ru_id, 1, session="裁决"))
-        self.forge.set_session(f"{i_ur['ref']}:brief:{ru_id}#1", state="running")
-        st = self._cli_status_json("--issue", i_ur["ref"])
-        nx = self._cli_next_json("--issue", i_ur["ref"])
-        assert_status_matches_next(st, nx)
-        self.assertIn("unrecognized_state", [b["kind"] for b in st["issues"][0]["blockers"]])
-        self.assertEqual(st["issues"][0]["current_unit"]["id"], ru_id)
-        self.assertEqual(st["issues"][0]["current_unit"]["kind"], "ruling")
+        expected_calls, observed_calls, worker, worker_proc = self._run_all_blocker_kinds_matrix()
+        self.assertEqual(len(observed_calls), 20)
+        self.assertEqual(observed_calls, expected_calls)
+        self.assertEqual(worker.total_runs, 20)
+        self.assertIsNone(self._scoped_cli_worker)
+        self.assertIsNone(worker._proc)
+        if not worker.cold_spawn:
+            self.assertIsNotNone(worker.last_pid)
+            self.assertIsNotNone(worker_proc)
+            self.assertIsNotNone(worker_proc.poll(), "Scoped RotatingCliWorker subprocess must exit cleanly")
 
     # ------------------------------------------------------------------
     # 5. Fix batch, problems summary, closing, retro, ended & filters

@@ -25,6 +25,10 @@ from xxn_lite_loop.config_schema import (  # noqa: E402
     validate_loop_home_layout,
 )
 from xxn_lite_loop.design_validate import ValidationError  # noqa: E402
+from xxn_lite_loop.engine import fold_issue  # noqa: E402
+from xxn_lite_loop.engine.actions import _open_unit_action  # noqa: E402
+from xxn_lite_loop.schema import render_record_comment  # noqa: E402
+from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.skills_catalog import (  # noqa: E402
     ALL_BUNDLED_SKILLS,
     BUNDLED_MIT_SKILLS,
@@ -499,6 +503,68 @@ class TestNegativeViolationDetection(unittest.TestCase):
             "patrol.interval_minutes",
         ):
             self.assertIn(required_phrase, text, f"Root SKILL.md missing three-layer SOP anchor: {required_phrase}")
+
+    def test_root_skill_md_workspace_mode_consistency_with_scheduler_and_actions(self) -> None:
+        skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        scheduler_text = (METHODS_REPO_DIR / "scheduler.md").read_text(encoding="utf-8")
+
+        self.assertNotIn("单元会话在各自独立 worktree 中先运行", skill_text)
+        for anchor in ("交付、修复单元在独立 worktree", "非代码单元按 `workspace_mode=light` 轻量认领", "无需新建工作树或分支"):
+            self.assertIn(anchor, skill_text, f"Root SKILL.md missing workspace_mode guidance: {anchor}")
+
+        self.assertIn("交付与修复单元使用独立 worktree", scheduler_text)
+        self.assertIn("非代码轻量单元避免自造多余分支", scheduler_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = FakeForge(Path(tmp) / "forge.json")
+            issue = forge.create_issue("team/api", "工作模式一致性", "body", "alice", ["loop"])
+            ref = issue["ref"]
+            forge.add_comment(
+                ref,
+                "alice",
+                render_record_comment(
+                    "承接",
+                    {
+                        "kind": "intake",
+                        "key": "intake",
+                        "by": "搭档",
+                        "owner": "alice",
+                        "source": "用户",
+                        "repos": ["team/api"],
+                        "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                    },
+                    "intake",
+                ),
+            )
+            forge.add_comment(
+                ref,
+                "alice",
+                render_record_comment(
+                    "路线",
+                    {
+                        "kind": "plan",
+                        "key": "plan:v1",
+                        "by": "搭档",
+                        "version": 1,
+                        "tier": "定型",
+                        "route": ["1", "2", "3", "4", "5", "6"],
+                        "confirm": {},
+                        "stages": [{"id": "3.1", "name": "交付1", "task": "实现", "done_when": ["C1"]}],
+                    },
+                    "plan",
+                ),
+            )
+            folded = fold_issue(forge.get_issue(ref), "alice")
+
+            for merge_unit in ("3.1", "3.修-B1"):
+                act = _open_unit_action(folded, {"models": {}}, merge_unit, 1, ["plan:v1"])
+                self.assertEqual(act["workspace_mode"], "worktree", f"{merge_unit} must use worktree mode")
+
+            for light_unit in ("1", "2", "4", "5", "6"):
+                act = _open_unit_action(folded, {"models": {}}, light_unit, 1, ["plan:v1"])
+                self.assertEqual(act["workspace_mode"], "light", f"{light_unit} must use light mode")
+                self.assertIn("workspace_mode=light", act["then"])
+                self.assertIn("禁止自造多余 worktree", act["then"])
 
     def test_validator_catches_dangling_links_mjs_missing_license_and_line_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -466,17 +466,6 @@ def _load_status_readonly_with_meta(
     return status_payload, issue_meta
 
 
-def _load_status_readonly(
-    forge: Any, config: dict[str, Any], *, issue_ref: str | None,
-    include_ended: bool, write_log: Any, host_store: Any,
-) -> dict[str, Any]:
-    status_payload, _ = _load_status_readonly_with_meta(
-        forge, config, issue_ref=issue_ref, include_ended=include_ended,
-        write_log=write_log, host_store=host_store,
-    )
-    return status_payload
-
-
 def _detect_question_intent(question: str | None) -> str | None:
     text = (question or "").strip().lower()
     if not text:

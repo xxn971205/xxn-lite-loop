@@ -15,11 +15,15 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from help_record_helpers import seed_record as _seed_record  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import loop_help  # noqa: E402
 from xxn_lite_loop import messages  # noqa: E402
@@ -27,10 +31,9 @@ from xxn_lite_loop.engine import fold_issue, render_brief_body  # noqa: E402
 from xxn_lite_loop.engine.actions import _auto_confirm_action, _open_unit_action  # noqa: E402
 from xxn_lite_loop.host_sessions import FileHostSessionStore  # noqa: E402
 from xxn_lite_loop.retro_report import parse_retro_report_text, validate_retro_report  # noqa: E402
-from xxn_lite_loop.schema import parse_record_file_content, render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import parse_record_file_content  # noqa: E402
 from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
-from xxn_lite_loop.write_log import JsonlWriteLogStore, content_digest  # noqa: E402
 
 _INTERNAL_CODE_LEAK_RE = re.compile(
     r"(?:brief|ask|bell|confirm|ruling|patrol|receipt|stopped|void|plan|design):[^\s]+|loopwork/[^\s]+|\brun=(?:on|off)\b|\bH6\b",
@@ -62,33 +65,6 @@ def _run_cli(argv: list[str], *, cwd: Path, env_overrides: dict[str, str]) -> tu
     finally:
         os.chdir(prev_cwd)
     return rc, out_buf.getvalue(), err_buf.getvalue()
-
-
-def _seed_record(
-    forge: FakeForge,
-    issue_ref: str,
-    owner: str,
-    rec: dict[str, Any],
-    human: str = "说明",
-    *,
-    write_log_home: Path | None = None,
-) -> dict[str, Any]:
-    body = render_record_comment(human, rec, rec["kind"])
-    comment = forge.add_comment(issue_ref, owner, body)
-    if write_log_home is not None:
-        write_log_home.mkdir(parents=True, exist_ok=True)
-        JsonlWriteLogStore(path=write_log_home / "write-log.jsonl").append_entry(
-            {
-                "v": 1,
-                "issue": issue_ref,
-                "comment_id": comment["id"],
-                "key": rec["key"],
-                "kind": rec["kind"],
-                "digest": content_digest(body),
-                "at": rec.get("at") or "2026-12-01T10:00:00+08:00",
-            }
-        )
-    return comment
 
 
 class TestPhase4BTemplatesAndValidation(unittest.TestCase):
