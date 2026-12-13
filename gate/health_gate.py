@@ -645,48 +645,41 @@ def verify_waiver_live(
     return evidence
 
 
+_METRIC_LABEL_PATTERNS: dict[str, str] = {
+    "maxPrsSinceLastCheck": (
+        r"(?:maxPrsSinceLastCheck|max_prs|累计[^，。,;；\n]{0,12}PR\s*数?|合入\s*PR\s*数?|PR\s*数(?:上限|阈值)?)"
+    ),
+    "ciFastWarnSeconds.macos": r"\bmacos\b",
+    "ciFastWarnSeconds.windows": r"\bwindows\b",
+}
+_METRIC_GUARD_EXTRAS: dict[str, tuple[str, ...]] = {
+    "maxPrsSinceLastCheck": (r"\bciFastWarnSeconds\b",),
+    "ciFastWarnSeconds.macos": (r"\bPRs?\b",),
+    "ciFastWarnSeconds.windows": (r"\bPRs?\b",),
+}
+
+
 def _ruling_mentions_metric_value(ruling_body: str, metric_name: str, new_val: int) -> bool:
     """Verify the ruling body explicitly binds `new_val` to the specific relaxed threshold field."""
     num_pat = rf"(?<!\d){new_val}(?!\d)"
+    label_pattern = _METRIC_LABEL_PATTERNS.get(metric_name)
+    if label_pattern is None:
+        return bool(re.search(num_pat, ruling_body))
+
+    label_re = re.compile(label_pattern, re.IGNORECASE)
+    other_parts = [pat for key, pat in _METRIC_LABEL_PATTERNS.items() if key != metric_name]
+    other_parts.extend(_METRIC_GUARD_EXTRAS.get(metric_name, ()))
+    other_parts.append(r"[。；;]")
+    barrier_re = re.compile("|".join(other_parts), re.IGNORECASE)
+
     lines = ruling_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-
-    if metric_name == "maxPrsSinceLastCheck":
-        label_re = re.compile(
-            r"(?:maxPrsSinceLastCheck|max_prs|累计[^，。,;\n]{0,12}PR\s*数?|合入\s*PR\s*数?|PR\s*数(?:上限|阈值)?)",
-            re.IGNORECASE,
-        )
-        other_re = re.compile(r"\b(?:macos|windows|ciFastWarnSeconds)\b", re.IGNORECASE)
-        for line in lines:
-            for match in label_re.finditer(line):
-                tail = line[match.end() :]
-                num_match = re.search(num_pat, tail)
-                if num_match and not other_re.search(tail[: num_match.start()]):
-                    return True
-        return False
-
-    if metric_name == "ciFastWarnSeconds.macos":
-        label_re = re.compile(r"\bmacos\b", re.IGNORECASE)
-        other_re = re.compile(r"\b(?:windows|maxPrsSinceLastCheck)\b", re.IGNORECASE)
-        for line in lines:
-            for match in label_re.finditer(line):
-                tail = line[match.end() :]
-                num_match = re.search(num_pat, tail)
-                if num_match and not other_re.search(tail[: num_match.start()]):
-                    return True
-        return False
-
-    if metric_name == "ciFastWarnSeconds.windows":
-        label_re = re.compile(r"\bwindows\b", re.IGNORECASE)
-        other_re = re.compile(r"\b(?:macos|maxPrsSinceLastCheck)\b", re.IGNORECASE)
-        for line in lines:
-            for match in label_re.finditer(line):
-                tail = line[match.end() :]
-                num_match = re.search(num_pat, tail)
-                if num_match and not other_re.search(tail[: num_match.start()]):
-                    return True
-        return False
-
-    return bool(re.search(num_pat, ruling_body))
+    for line in lines:
+        for match in label_re.finditer(line):
+            tail = line[match.end() :]
+            num_match = re.search(num_pat, tail)
+            if num_match and not barrier_re.search(tail[: num_match.start()]):
+                return True
+    return False
 
 
 def _check_threshold_monotonicity(

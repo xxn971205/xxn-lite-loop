@@ -618,6 +618,67 @@ class TestVerifyPolicyHardGate(unittest.TestCase):
                 self.assertEqual(rc_mh, 2, payload_mh)
                 self.assertIn("ciFastWarnSeconds.macos", "\n".join(payload_mh["errors"]))
 
+            # Cross-metric hijack #3/#4: macOS/Windows must NOT borrow numbers bound to Chinese 'PR 数上限'
+            _git(work, "reset", "--hard", s_main)
+            s_mac_from_pr = _commit_files(
+                work,
+                {"policy/health-check.json": json.dumps(_base_policy(s_main, macos_s=540, windows_s=540), indent=2) + "\n"},
+                "hijack macos from PR count alias",
+            )
+            pr_alias_mac_routes = {
+                "/repos/xxn971205/xxn-lite-loop/issues/comments/7664722668": (
+                    200,
+                    _ruling_comment_obj(
+                        body=(
+                            '<!-- lh:v1 {"kind":"ruling","decisions":["D1"],"allow_threshold_relax":true} -->\n'
+                            "总镖头裁决：macOS 上限 420 秒，PR 数上限 540。"
+                        )
+                    ),
+                ),
+                "/repos/xxn971205/xxn-lite-loop/issues/157": (200, {"number": 157, "state": "open"}),
+            }
+            with _LocalGitHubServer(pr_alias_mac_routes) as srv:
+                rc_mp, payload_mp = health_gate.verify_policy(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    base_sha=s_main,
+                    head_sha=s_mac_from_pr,
+                    event="pull_request",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                )
+                self.assertEqual(rc_mp, 2, payload_mp)
+                self.assertIn("ciFastWarnSeconds.macos", "\n".join(payload_mp["errors"]))
+
+            _git(work, "reset", "--hard", s_main)
+            s_win_from_pr = _commit_files(
+                work,
+                {"policy/health-check.json": json.dumps(_base_policy(s_main, macos_s=420, windows_s=600), indent=2) + "\n"},
+                "hijack windows from PR count alias",
+            )
+            pr_alias_win_routes = {
+                "/repos/xxn971205/xxn-lite-loop/issues/comments/7664722668": (
+                    200,
+                    _ruling_comment_obj(
+                        body=(
+                            '<!-- lh:v1 {"kind":"ruling","decisions":["D1"],"allow_threshold_relax":true} -->\n'
+                            "总镖头裁决：Windows 上限 540 秒，PR 数上限 600。"
+                        )
+                    ),
+                ),
+                "/repos/xxn971205/xxn-lite-loop/issues/157": (200, {"number": 157, "state": "open"}),
+            }
+            with _LocalGitHubServer(pr_alias_win_routes) as srv:
+                rc_wp, payload_wp = health_gate.verify_policy(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    base_sha=s_main,
+                    head_sha=s_win_from_pr,
+                    event="pull_request",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                )
+                self.assertEqual(rc_wp, 2, payload_wp)
+                self.assertIn("ciFastWarnSeconds.windows", "\n".join(payload_wp["errors"]))
+
             # Modifying docs/testing-health-standard.md alone on CLOSED issue -> exit 2
             _git(work, "reset", "--hard", s_main)
             s_doc_edit = _commit_files(
