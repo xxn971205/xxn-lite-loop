@@ -1,0 +1,408 @@
+"""Unit tests for the cross-platform parallel unit test runner (gate/unit_runner.py)."""
+
+from __future__ import annotations
+
+import io
+import os
+import sys
+import tempfile
+import time
+import unittest
+from collections import Counter
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest import mock
+
+from gate import unit_runner
+
+
+class TestUnitJobsAndBucketPlanning(unittest.TestCase):
+    def test_resolve_unit_jobs_precedence_and_defaults(self) -> None:
+        self.assertEqual(unit_runner.resolve_unit_jobs(1, env={"LOOP_UNIT_JOBS": "4"}, cpu_count=16), 1)
+        self.assertEqual(unit_runner.resolve_unit_jobs(4, env={"LOOP_UNIT_JOBS": "bad"}, cpu_count=1), 4)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": " 3 "}, cpu_count=16), 3)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": ""}, cpu_count=8), 4)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": "   "}, cpu_count=2), 2)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=1), 1)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=3), 3)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=16), 4)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=0), 1)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=None), min(4, max(1, os.cpu_count() or 1)))
+
+    def test_resolve_unit_jobs_rejects_out_of_range_and_non_int(self) -> None:
+        for bad_cli in (0, -1, 5, 99, True, False):
+            with self.subTest(bad_cli=bad_cli):
+                with self.assertRaises(ValueError):
+                    unit_runner.resolve_unit_jobs(bad_cli)  # type: ignore[arg-type]
+
+        for bad_env in ("0", "-2", "5", "abc", "2.5", "true"):
+            with self.subTest(bad_env=bad_env):
+                with self.assertRaises(ValueError):
+                    unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": bad_env}, cpu_count=4)
+
+    def test_cli_invalid_jobs_exits_with_code_2(self) -> None:
+        for argv in (["--unit-jobs", "0"], ["--unit-jobs", "5"], ["--jobs", "-1"]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    unit_runner.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"LOOP_UNIT_JOBS": "9"}, clear=False):
+            with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                unit_runner.main([])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("LOOP_UNIT_JOBS", err.getvalue())
+
+    def test_plan_buckets_lpt_balancing_unknown_median_and_order(self) -> None:
+        weights = {"test_a": 10.0, "test_b": 6.0, "test_c": 4.0, "test_d": 2.0}
+        # Median of [10, 6, 4, 2] is 5.0; test_unknown gets 5.0 and MUST be included.
+        plans = unit_runner.plan_buckets(
+            ["test_d", "test_unknown", "test_a", "test_c", "test_b"],
+            jobs=2,
+            weights=weights,
+        )
+        self.assertEqual(len(plans), 2)
+        all_mods = [m for p in plans for m in p.modules]
+        self.assertEqual(Counter(all_mods), Counter(["test_a", "test_b", "test_c", "test_d", "test_unknown"]))
+        for p in plans:
+            self.assertEqual(list(p.modules), sorted(p.modules))
+        # Bucket loads: {10 + 4 = 14} vs {6 + 5 + 2 = 13}
+        self.assertAlmostEqual(plans[0].estimated_weight, 14.0)
+        self.assertAlmostEqual(plans[1].estimated_weight, 13.0)
+
+        # Single-module input creates at most 1 bucket even when jobs=4.
+        single = unit_runner.plan_buckets(["test_only"], jobs=4, weights=weights)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(single[0].modules, ("test_only",))
+
+    def test_plan_buckets_rejects_empty_and_duplicates(self) -> None:
+        with self.assertRaises(ValueError):
+            unit_runner.plan_buckets([], jobs=2)
+        with self.assertRaises(ValueError):
+            unit_runner.plan_buckets(["test_a", "test_a"], jobs=2)
+
+    def test_discover_test_modules_rejects_empty_or_missing_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                unit_runner.discover_test_modules(root / "missing")
+            with self.assertRaises(ValueError):
+                unit_runner.discover_test_modules(root)
+
+
+class TestWorkerEnvIsolation(unittest.TestCase):
+    def test_build_worker_env_preserves_os_and_uv_caches_while_isolating_bucket_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bucket_root = root / "bucket_0"
+            base_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "SystemRoot": r"C:\Windows",
+                "WINDIR": r"C:\Windows",
+                "COMSPEC": r"C:\Windows\System32\cmd.exe",
+                "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+                "HOME": "/original/home",
+                "USERPROFILE": r"C:\Users\orig",
+                "TMPDIR": "/original/tmp",
+                "TEMP": "/original/temp",
+                "TMP": "/original/tmp2",
+                "XXN_LOOP_HOME": "/original/loop-home",
+                "UV_CACHE_DIR": "/parent/uv-cache",
+                "UV_PYTHON_INSTALL_DIR": "/parent/uv-python",
+                "PYTHONPATH": "/existing/extra",
+            }
+            uv_cache = unit_runner.resolve_uv_cache_dir(base_env)
+            uv_py = unit_runner.resolve_uv_python_install_dir(base_env)
+            self.assertEqual(uv_cache, "/parent/uv-cache")
+            self.assertEqual(uv_py, "/parent/uv-python")
+
+            worker_env = unit_runner.build_worker_env(
+                base_env,
+                bucket_root,
+                repo_root=root / "repo",
+                tests_dir=root / "repo" / "gate" / "tests",
+                cold_spawn=True,
+                uv_cache_dir=uv_cache,
+                uv_python_install_dir=uv_py,
+            )
+
+            self.assertEqual(worker_env["SystemRoot"], r"C:\Windows")
+            self.assertEqual(worker_env["WINDIR"], r"C:\Windows")
+            self.assertEqual(worker_env["COMSPEC"], r"C:\Windows\System32\cmd.exe")
+            self.assertEqual(worker_env["PATHEXT"], ".COM;.EXE;.BAT;.CMD")
+            self.assertEqual(worker_env["UV_CACHE_DIR"], "/parent/uv-cache")
+            self.assertEqual(worker_env["UV_PYTHON_INSTALL_DIR"], "/parent/uv-python")
+            self.assertEqual(worker_env["PYTHONDONTWRITEBYTECODE"], "1")
+            self.assertEqual(worker_env["LOOP_GATE_COLD_SPAWN"], "1")
+            self.assertEqual(worker_env["HOME"], str(bucket_root / "home"))
+            self.assertEqual(worker_env["USERPROFILE"], str(bucket_root / "home"))
+            self.assertEqual(worker_env["TMPDIR"], str(bucket_root / "tmp"))
+            self.assertEqual(worker_env["TEMP"], str(bucket_root / "tmp"))
+            self.assertEqual(worker_env["TMP"], str(bucket_root / "tmp"))
+            self.assertNotIn("XXN_LOOP_HOME", worker_env)
+
+            py_entries = worker_env["PYTHONPATH"].split(os.pathsep)
+            self.assertEqual(py_entries[0], str(root / "repo"))
+            self.assertEqual(py_entries[1], str(root / "repo" / "src"))
+            self.assertEqual(py_entries[2], str(root / "repo" / "gate" / "tests"))
+            self.assertIn("/existing/extra", py_entries)
+
+
+class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
+    def _write_module(self, tests_dir: Path, name: str, source: str) -> None:
+        (tests_dir / f"{name}.py").write_text(source, encoding="utf-8")
+
+    def test_serial_vs_parallel_parity_unknown_file_and_cold_spawn_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir = Path(tmp)
+            marker_dir = Path(tmp) / "markers"
+            marker_dir.mkdir()
+            for idx in range(4):
+                self._write_module(
+                    tests_dir,
+                    f"test_mod_{idx}",
+                    (
+                        "import os, pathlib, unittest\n"
+                        f"class TestMod{idx}(unittest.TestCase):\n"
+                        "    def test_ok(self):\n"
+                        "        self.assertEqual(os.environ.get('PYTHONDONTWRITEBYTECODE'), '1')\n"
+                        f"        pathlib.Path({str(marker_dir)!r}, f'home_{idx}.txt').write_text(os.environ['HOME'], encoding='utf-8')\n"
+                        "    def test_cold_env(self):\n"
+                        "        self.assertEqual(os.environ.get('LOOP_GATE_COLD_SPAWN'), '1')\n"
+                        f"    @unittest.skip('expected skip {idx}')\n"
+                        "    def test_skipped(self):\n"
+                        "        pass\n"
+                    ),
+                )
+
+            s1 = unit_runner.run_unit_suite(
+                jobs=1,
+                tests_dir=tests_dir,
+                cold_spawn=True,
+                replay_logs=False,
+                stream=io.StringIO(),
+            )
+            self.assertTrue(s1.passed, s1.integrity_errors)
+            self.assertEqual(len(s1.buckets), 1)
+
+            s4 = unit_runner.run_unit_suite(
+                jobs=4,
+                tests_dir=tests_dir,
+                cold_spawn=True,
+                replay_logs=False,
+                stream=io.StringIO(),
+            )
+            self.assertTrue(s4.passed, s4.integrity_errors)
+            self.assertEqual(len(s4.buckets), 4)
+
+            self.assertEqual(Counter(s1.discovered), Counter(s4.discovered))
+            self.assertEqual(Counter(s1.started), Counter(s4.started))
+            self.assertEqual(Counter(s1.stopped), Counter(s4.stopped))
+            self.assertEqual(Counter(s1.skipped), Counter(s4.skipped))
+            self.assertEqual(len(s4.discovered), 12)
+            self.assertEqual(len(s4.skipped), 4)
+
+            homes = {
+                (marker_dir / f"home_{idx}.txt").read_text(encoding="utf-8")
+                for idx in range(4)
+            }
+            self.assertEqual(len(homes), 4, "each bucket must receive a distinct HOME")
+
+    def test_import_failure_and_syntax_error_fail_closed_never_false_green(self) -> None:
+        for label, bad_src in (
+            ("import_error", "import nonexistent_module_xyz_12345\n"),
+            ("syntax_error", "def broken(:\n    pass\n"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tests_dir = Path(tmp)
+                self._write_module(
+                    tests_dir,
+                    "test_good",
+                    "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n",
+                )
+                self._write_module(tests_dir, "test_broken", bad_src)
+                summary = unit_runner.run_unit_suite(
+                    jobs=2,
+                    tests_dir=tests_dir,
+                    replay_logs=False,
+                    stream=io.StringIO(),
+                )
+                self.assertFalse(summary.passed)
+                self.assertTrue(
+                    any(b.loader_errors or b.failed_tests for b in summary.buckets),
+                    f"expected loader/failed test evidence, got: {summary.integrity_errors}",
+                )
+
+    def test_setup_class_setup_module_and_subtest_failures_are_captured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir = Path(tmp)
+            self._write_module(
+                tests_dir,
+                "test_setup_class_boom",
+                (
+                    "import unittest\n"
+                    "class BoomClass(unittest.TestCase):\n"
+                    "    @classmethod\n"
+                    "    def setUpClass(cls):\n"
+                    "        raise RuntimeError('class boom')\n"
+                    "    def test_never_runs(self):\n"
+                    "        pass\n"
+                ),
+            )
+            self._write_module(
+                tests_dir,
+                "test_setup_module_boom",
+                (
+                    "import unittest\n"
+                    "def setUpModule():\n"
+                    "    raise RuntimeError('module boom')\n"
+                    "class BoomMod(unittest.TestCase):\n"
+                    "    def test_never_runs(self):\n"
+                    "        pass\n"
+                ),
+            )
+            self._write_module(
+                tests_dir,
+                "test_subtest_boom",
+                (
+                    "import unittest\n"
+                    "class SubTestCase(unittest.TestCase):\n"
+                    "    def test_subtests(self):\n"
+                    "        with self.subTest(case='fail'):\n"
+                    "            self.assertEqual(1, 2)\n"
+                    "        with self.subTest(case='err'):\n"
+                    "            raise ValueError('subtest err')\n"
+                ),
+            )
+
+            summary = unit_runner.run_unit_suite(
+                jobs=2,
+                tests_dir=tests_dir,
+                replay_logs=False,
+                stream=io.StringIO(),
+            )
+            self.assertFalse(summary.passed)
+            error_kinds = [e["kind"] for b in summary.buckets for e in b.errors]
+            failure_kinds = [f["kind"] for b in summary.buckets for f in b.failures]
+            self.assertIn("error_holder", error_kinds)
+            self.assertIn("subtest_error", error_kinds)
+            self.assertIn("subtest_failure", failure_kinds)
+
+    def test_worker_crash_without_json_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir = Path(tmp)
+            self._write_module(
+                tests_dir,
+                "test_hard_crash",
+                (
+                    "import os, unittest\n"
+                    "class Crash(unittest.TestCase):\n"
+                    "    def test_exit_immediately(self):\n"
+                    "        os._exit(7)\n"
+                ),
+            )
+            summary = unit_runner.run_unit_suite(
+                jobs=1,
+                tests_dir=tests_dir,
+                replay_logs=False,
+                stream=io.StringIO(),
+            )
+            self.assertFalse(summary.passed)
+            joined = "\n".join(summary.integrity_errors)
+            self.assertIn("missing worker result JSON", joined)
+            self.assertIn("exited with code 7", joined)
+
+    def test_duplicate_test_id_reporting_rejected_by_integrity_verifier(self) -> None:
+        b0 = unit_runner.BucketResult(
+            bucket_index=0,
+            modules=("test_a",),
+            discovered=("test_a.T.test_1",),
+            started=("test_a.T.test_1",),
+            stopped=("test_a.T.test_1",),
+            skipped=(),
+            expected_failures=(),
+            unexpected_successes=(),
+            failures=(),
+            errors=(),
+            loader_errors=(),
+            failed_tests=(),
+            tests_run=1,
+            elapsed_s=0.1,
+            returncode=0,
+            log_text="",
+        )
+        b1 = unit_runner.BucketResult(
+            bucket_index=1,
+            modules=("test_b",),
+            discovered=("test_a.T.test_1",),
+            started=("test_a.T.test_1",),
+            stopped=("test_a.T.test_1",),
+            skipped=(),
+            expected_failures=(),
+            unexpected_successes=(),
+            failures=(),
+            errors=(),
+            loader_errors=(),
+            failed_tests=(),
+            tests_run=1,
+            elapsed_s=0.1,
+            returncode=0,
+            log_text="",
+        )
+        errs = unit_runner.verify_run_integrity(["test_a", "test_b"], [b0, b1])
+        self.assertTrue(any("duplicate test IDs" in e for e in errs), errs)
+
+    def test_bucket_timeout_reaps_descendant_tree_and_prevents_late_write(self) -> None:
+        is_win = os.name == "nt"
+        timeout_s = 1.2 if is_win else 0.5
+        grandchild_sleep = 3.0 if is_win else 1.5
+        post_wait = 3.2 if is_win else 1.7
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            started_marker = root / "grandchild_started"
+            late_marker = root / "late_write"
+            self._write_module(
+                tests_dir,
+                "test_hang_tree",
+                (
+                    "import subprocess, sys, time, unittest\n"
+                    "from pathlib import Path\n"
+                    "class HangTree(unittest.TestCase):\n"
+                    "    def test_spawn_grandchild_and_hang(self):\n"
+                    "        script = (\n"
+                    "            'import os, signal, sys, time\\n'\n"
+                    "            'from pathlib import Path\\n'\n"
+                    "            'if os.name != \"nt\":\\n'\n"
+                    "            '    signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                    "            'Path(sys.argv[1]).write_text(\"started\", encoding=\"utf-8\")\\n'\n"
+                    f"            'time.sleep({grandchild_sleep})\\n'\n"
+                    "            'Path(sys.argv[2]).write_text(\"late\", encoding=\"utf-8\")\\n'\n"
+                    "        )\n"
+                    f"        p = subprocess.Popen([sys.executable, '-c', script, {str(started_marker)!r}, {str(late_marker)!r}])\n"
+                    "        p.wait()\n"
+                    "        self.assertEqual(p.returncode, 0)\n"
+                ),
+            )
+            summary = unit_runner.run_unit_suite(
+                jobs=1,
+                tests_dir=tests_dir,
+                bucket_timeout_s=timeout_s,
+                replay_logs=False,
+                stream=io.StringIO(),
+            )
+            self.assertFalse(summary.passed)
+            self.assertTrue(
+                any("timed out" in e for e in summary.integrity_errors),
+                summary.integrity_errors,
+            )
+            time.sleep(post_wait)
+            self.assertTrue(started_marker.is_file(), "grandchild must have started before timeout")
+            self.assertFalse(late_marker.exists(), "timed-out grandchild survived reaping and wrote late marker")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -3657,6 +3658,27 @@ def build_all_scenarios() -> list[tuple[str, str, Any]]:
     )
 
 
+def select_scenarios(
+    all_scenarios: Sequence[tuple[str, str, Any]],
+    *,
+    core: bool = False,
+    non_core: bool = False,
+    filters: Sequence[str] | None = None,
+) -> list[tuple[str, str, Any]]:
+    """Select scenarios preserving registration order; core and non_core are mutually exclusive."""
+    if core and non_core:
+        raise ValueError("--core and --non-core are mutually exclusive")
+    selected = list(all_scenarios)
+    if core:
+        selected = [s for s in selected if s[0] in CORE_SCENARIO_IDS]
+    elif non_core:
+        selected = [s for s in selected if s[0] not in CORE_SCENARIO_IDS]
+    if filters:
+        filter_set = set(filters)
+        selected = [s for s in selected if s[0] in filter_set]
+    return selected
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8_stdio()
     sys.modules.setdefault("gate.scenarios.run_scenarios", sys.modules[__name__])
@@ -3665,10 +3687,16 @@ def main(argv: list[str] | None = None) -> int:
         prog="python gate/scenarios/run_scenarios.py",
         description="Run xxn-lite-loop R5 black-box contract scenarios.",
     )
-    parser.add_argument(
+    subset_group = parser.add_mutually_exclusive_group()
+    subset_group.add_argument(
         "--core",
         action="store_true",
         help=f"Run the {len(CORE_SCENARIO_IDS)} curated core scenarios for fast cross-platform gating.",
+    )
+    subset_group.add_argument(
+        "--non-core",
+        action="store_true",
+        help="Run the complementary non-core scenarios (all registered scenarios outside CORE_SCENARIO_IDS).",
     )
     parser.add_argument(
         "--cold-spawn",
@@ -3709,11 +3737,12 @@ def main(argv: list[str] | None = None) -> int:
     from gate.scenarios.v3_core_scenarios import V3_CORE_SCENARIOS
     from gate.scenarios.v4_scenarios import V4_SCENARIOS
 
-    if args.core:
-        all_scenarios = [s for s in all_scenarios if s[0] in CORE_SCENARIO_IDS]
-    if args.filters:
-        filters = set(args.filters)
-        all_scenarios = [s for s in all_scenarios if s[0] in filters]
+    all_scenarios = select_scenarios(
+        all_scenarios,
+        core=args.core,
+        non_core=args.non_core,
+        filters=args.filters,
+    )
     passed = 0
     blocked = 0
     failed = 0

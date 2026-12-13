@@ -31,7 +31,7 @@ jobs:
           files="$(git diff --name-only HEAD^1 HEAD)"
           printf '%s\n' "$files"
           engine_files="$(grep -Ev '^src/xxn_lite_loop/__init__\.py$' <<< "$files" || true)"
-          if grep -Eq '^(src/|gate/checker/|gate/scenarios/|gate/exhaustive/|gate/run\.py$)' <<< "$engine_files"; then
+          if grep -Eq '^(src/|gate/checker/|gate/scenarios/|gate/exhaustive/|gate/run\.py$|gate/unit_runner\.py$|\.github/workflows/ci\.yml$)' <<< "$engine_files"; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
           else
             echo "engine=false" >> "$GITHUB_OUTPUT"
@@ -39,7 +39,6 @@ jobs:
 
   fast-gate:
     name: Fast Gate (${{ matrix.os }})
-    needs: [wheel-cleanroom]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -422,7 +421,7 @@ jobs:
 
   full-gate-scenarios:
     name: Full Gate - Scenarios (${{ matrix.os }})
-    needs: [changes, fast-gate]
+    needs: [changes]
     if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -446,8 +445,8 @@ jobs:
       - name: Sync dependencies
         run: uv sync --locked
 
-      - name: Run full scenarios gate
-        run: uv run --locked python gate/run.py --lane scenarios
+      - name: Run non-core scenarios gate
+        run: uv run --locked python gate/run.py --lane noncore-scenarios
 
   full-gate-exhaustive:
     name: Full Gate - Exhaustive (ubuntu-latest)

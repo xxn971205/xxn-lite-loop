@@ -36,6 +36,7 @@ LANES: tuple[str, ...] = (
     "unit",
     "checker",
     "core-scenarios",
+    "noncore-scenarios",
     "scenarios",
     "exhaustive",
 )
@@ -264,6 +265,23 @@ def _resolve_exhaustive_jobs(
     return None
 
 
+def _resolve_unit_jobs(
+    cli_jobs: int | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    check_env: bool = True,
+) -> int | None:
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from gate.unit_runner import resolve_unit_jobs
+
+    if cli_jobs is not None:
+        return resolve_unit_jobs(cli_jobs, env=env)
+    if not check_env:
+        return None
+    return resolve_unit_jobs(None, env=env)
+
+
 def _run_subprocess(cmd: list[str], *, cold_spawn: bool = False) -> tuple[bool, str]:
     env = _subprocess_env(cold_spawn=True) if cold_spawn else _subprocess_env()
     proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=False)
@@ -277,6 +295,7 @@ def _run_lane(
     *,
     exhaustive_seconds: int = EXHAUSTIVE_DEFAULT_SECONDS,
     exhaustive_jobs: int | None = None,
+    unit_jobs: int | None = None,
     cold_spawn: bool = False,
 ) -> LaneResult:
     print(f"=== [gate] lane: {lane} ===", flush=True)
@@ -293,10 +312,19 @@ def _run_lane(
         return LaneResult(lane=lane, passed=True, elapsed_s=elapsed, detail="isolated")
 
     if lane == "unit":
-        ok, detail = _run_subprocess(
-            [sys.executable, "-m", "unittest", "discover", "-s", "gate/tests", "-p", "test_*.py", "-v"],
-            cold_spawn=cold_spawn,
-        )
+        effective_unit_jobs = _resolve_unit_jobs(unit_jobs, check_env=True)
+        assert effective_unit_jobs is not None
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "gate.unit_runner",
+            "--jobs",
+            str(effective_unit_jobs),
+        ]
+        if cold_spawn:
+            cmd.append("--cold-spawn")
+        ok, detail = _run_subprocess(cmd, cold_spawn=cold_spawn)
         return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
 
     if lane == "checker":
@@ -320,6 +348,20 @@ def _run_lane(
             )
             return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="not wired (PR 2)")
         cmd = [sys.executable, str(SCENARIOS_SCRIPT), "--core"]
+        if cold_spawn:
+            cmd.append("--cold-spawn")
+        ok, detail = _run_subprocess(cmd, cold_spawn=cold_spawn)
+        return LaneResult(lane=lane, passed=ok, elapsed_s=time.perf_counter() - start, detail=detail)
+
+    if lane == "noncore-scenarios":
+        if not SCENARIOS_SCRIPT.is_file():
+            elapsed = time.perf_counter() - start
+            print(
+                f"  ERROR: lane 'noncore-scenarios' 尚未接入（等待 PR 2 添加 {SCENARIOS_SCRIPT.relative_to(REPO_ROOT).as_posix()}）",
+                file=sys.stderr,
+            )
+            return LaneResult(lane=lane, passed=False, elapsed_s=elapsed, detail="not wired (PR 2)")
+        cmd = [sys.executable, str(SCENARIOS_SCRIPT), "--non-core"]
         if cold_spawn:
             cmd.append("--cold-spawn")
         ok, detail = _run_subprocess(cmd, cold_spawn=cold_spawn)
@@ -406,6 +448,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Worker process count for the exhaustive lane (default: LOOP_EXHAUSTIVE_JOBS, CI up to 15, or local <= 4)",
     )
     parser.add_argument(
+        "--unit-jobs",
+        type=int,
+        default=None,
+        help="Worker process count for the unit lane (1..4; default: LOOP_UNIT_JOBS or min(4, cpu_count))",
+    )
+    parser.add_argument(
         "--cold-spawn",
         action="store_true",
         help="Disable rotating CLI worker and spawn a fresh subprocess per CLI call",
@@ -439,6 +487,10 @@ def main(argv: list[str] | None = None) -> int:
             args.exhaustive_jobs,
             check_env="exhaustive" in target_lanes,
         )
+        unit_jobs = _resolve_unit_jobs(
+            args.unit_jobs,
+            check_env="unit" in target_lanes,
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -446,6 +498,8 @@ def main(argv: list[str] | None = None) -> int:
         "exhaustive_seconds": exhaustive_seconds,
         "exhaustive_jobs": exhaustive_jobs,
     }
+    if args.unit_jobs is not None:
+        lane_kwargs["unit_jobs"] = unit_jobs
     if args.cold_spawn:
         lane_kwargs["cold_spawn"] = True
     results = [_run_lane(lane, **lane_kwargs) for lane in target_lanes]

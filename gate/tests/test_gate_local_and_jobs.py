@@ -334,6 +334,77 @@ class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
     def test_explore_script_passes_exhaustive_boundary_check(self) -> None:
         self.assertEqual(gate_run.check_exhaustive_boundary(gate_run.EXHAUSTIVE_SCRIPT), [])
 
+    def test_unit_lane_uses_unit_runner_with_cli_and_env_precedence(self) -> None:
+        captured: list[tuple[list[str], dict[str, str]]] = []
+
+        def _fake_subprocess_run(cmd, *, cwd, env, check):
+            captured.append((list(cmd), dict(env)))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.dict(os.environ, {"LOOP_UNIT_JOBS": "3"}, clear=False):
+            with mock.patch.object(gate_run.subprocess, "run", side_effect=_fake_subprocess_run), redirect_stdout(io.StringIO()):
+                rc = gate_run.main(["--lane", "unit"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured[-1][0], [sys.executable, "-B", "-m", "gate.unit_runner", "--jobs", "3"])
+
+        captured.clear()
+        with mock.patch.dict(os.environ, {"LOOP_UNIT_JOBS": "bad"}, clear=False):
+            with mock.patch.object(gate_run.subprocess, "run", side_effect=_fake_subprocess_run), redirect_stdout(io.StringIO()):
+                rc = gate_run.main(["--lane", "unit", "--unit-jobs", "1", "--cold-spawn"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            captured[-1][0],
+            [sys.executable, "-B", "-m", "gate.unit_runner", "--jobs", "1", "--cold-spawn"],
+        )
+        self.assertEqual(captured[-1][1].get("LOOP_GATE_COLD_SPAWN"), "1")
+
+    def test_invalid_unit_jobs_cli_or_env_exits_2_without_blocking_other_lanes(self) -> None:
+        for bad in ("0", "5", "-1"):
+            with self.subTest(bad=bad):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    gate_run.main(["--lane", "unit", "--unit-jobs", bad])
+                self.assertEqual(ctx.exception.code, 2)
+
+        for argv in (["--lane", "unit"], ["fast"], ["local"]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"LOOP_UNIT_JOBS": "9"}, clear=False):
+                    with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                        gate_run.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("LOOP_UNIT_JOBS", err.getvalue())
+
+        called: list[str] = []
+
+        def _fake_run_lane(lane: str, **_kwargs):
+            called.append(lane)
+            return gate_run.LaneResult(lane=lane, passed=True, elapsed_s=0.01, detail="ok")
+
+        with mock.patch.dict(os.environ, {"LOOP_UNIT_JOBS": "bad"}, clear=False):
+            with mock.patch.object(gate_run, "_run_lane", side_effect=_fake_run_lane), redirect_stdout(io.StringIO()):
+                rc = gate_run.main(["--lane", "boundary"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, ["boundary"])
+
+    def test_noncore_scenarios_lane_invokes_non_core_flag_while_scenarios_stays_full(self) -> None:
+        captured: list[list[str]] = []
+
+        def _fake_subprocess_run(cmd, *, cwd, env, check):
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(gate_run.subprocess, "run", side_effect=_fake_subprocess_run), redirect_stdout(io.StringIO()):
+            rc = gate_run.main(["--lane", "noncore-scenarios", "--lane", "scenarios", "--cold-spawn"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            captured,
+            [
+                [sys.executable, str(gate_run.SCENARIOS_SCRIPT), "--non-core", "--cold-spawn"],
+                [sys.executable, str(gate_run.SCENARIOS_SCRIPT), "--cold-spawn"],
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

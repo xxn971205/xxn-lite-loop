@@ -545,7 +545,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertIn("fast     -> boundary, unit, checker, core-scenarios", res.stdout)
         self.assertIn("local    -> boundary, unit, checker, scenarios", res.stdout)
         self.assertIn("full     -> boundary, unit, checker, scenarios, exhaustive", res.stdout)
-        for lane in ("boundary", "unit", "checker", "core-scenarios", "scenarios", "exhaustive"):
+        for lane in ("boundary", "unit", "checker", "core-scenarios", "noncore-scenarios", "scenarios", "exhaustive"):
             self.assertIn(f"  {lane}", res.stdout)
 
     def test_gate_run_repeatable_lane_order_dedup_and_mutual_exclusion(self) -> None:
@@ -576,18 +576,54 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
 
     def test_ci_workflow_runs_once_on_pr_with_path_gated_full_gate(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("fast-gate:", ci_text)
-        self.assertIn("needs: [wheel-cleanroom]", ci_text)
-        self.assertIn("full-gate-scenarios:", ci_text)
-        self.assertIn("needs: [changes, fast-gate]", ci_text)
-        self.assertIn("Full Gate - Scenarios (${{ matrix.os }})", ci_text)
-        self.assertIn("timeout-minutes: 45", ci_text)
-        self.assertIn("uv run --locked python gate/run.py --lane scenarios", ci_text)
-        self.assertIn("full-gate-exhaustive:", ci_text)
-        self.assertIn("Full Gate - Exhaustive (ubuntu-latest)", ci_text)
-        self.assertIn("timeout-minutes: 90", ci_text)
-        self.assertIn('LOOP_EXHAUSTIVE_SECONDS: "4200"', ci_text)
-        self.assertIn("uv run --locked python gate/run.py --lane exhaustive", ci_text)
+
+        def _job_block(job_key: str) -> str:
+            marker = f"\n  {job_key}:\n"
+            start = ci_text.find(marker)
+            self.assertNotEqual(start, -1, f"missing CI job {job_key}")
+            rest = ci_text[start + len(marker) :]
+            end = len(rest)
+            for idx, line in enumerate(rest.splitlines(keepends=True)):
+                if idx > 0 and line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                    end = sum(len(l) for l in rest.splitlines(keepends=True)[:idx])
+                    break
+            return rest[:end]
+
+        changes_block = _job_block("changes")
+        self.assertIn("gate/unit_runner\\.py$", changes_block)
+        self.assertIn("\\.github/workflows/ci\\.yml$", changes_block)
+
+        fast_block = _job_block("fast-gate")
+        self.assertNotIn("needs:", fast_block, "fast-gate must start concurrently without waiting on wheel-cleanroom")
+        self.assertIn("timeout-minutes: 15", fast_block)
+        self.assertIn("fail-fast: false", fast_block)
+        self.assertIn("uv run --locked python gate/run.py fast", fast_block)
+
+        scenarios_block = _job_block("full-gate-scenarios")
+        self.assertIn("needs: [changes]", scenarios_block)
+        self.assertNotIn("fast-gate", scenarios_block)
+        self.assertIn("if: needs.changes.outputs.engine == 'true'", scenarios_block)
+        self.assertIn("Full Gate - Scenarios (${{ matrix.os }})", scenarios_block)
+        self.assertIn("timeout-minutes: 45", scenarios_block)
+        self.assertIn("uv run --locked python gate/run.py --lane noncore-scenarios", scenarios_block)
+
+        exhaustive_block = _job_block("full-gate-exhaustive")
+        self.assertIn("needs: changes", exhaustive_block)
+        self.assertIn("if: needs.changes.outputs.engine == 'true'", exhaustive_block)
+        self.assertIn("Full Gate - Exhaustive (ubuntu-latest)", exhaustive_block)
+        self.assertIn("timeout-minutes: 90", exhaustive_block)
+        self.assertIn('LOOP_EXHAUSTIVE_SECONDS: "4200"', exhaustive_block)
+        self.assertIn("uv run --locked python gate/run.py --lane exhaustive", exhaustive_block)
+
+        result_block = _job_block("ci-result")
+        self.assertIn("name: CI Result", result_block)
+        self.assertIn("if: always()", result_block)
+        self.assertIn(
+            "needs: [changes, fast-gate, wheel-cleanroom, full-gate-scenarios, full-gate-exhaustive]",
+            result_block,
+        )
+        self.assertIn('if [ "$r" != "success" ]; then', result_block)
+
         # CI runs once, on the PR: fast gate always, full gate only when engine paths change, one required result
         self.assertNotIn("push:", ci_text)
         self.assertIn("pull_request:", ci_text)
@@ -595,9 +631,6 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertIn("concurrency:", ci_text)
         self.assertIn("cancel-in-progress:", ci_text)
         self.assertEqual(ci_text.count("if: needs.changes.outputs.engine == 'true'"), 2)
-        self.assertIn("name: CI Result", ci_text)
-        self.assertIn("needs: [changes, fast-gate, wheel-cleanroom, full-gate-scenarios, full-gate-exhaustive]", ci_text)
-        self.assertIn('if [ "$r" != "success" ]; then', ci_text)
 
 
 if __name__ == "__main__":
