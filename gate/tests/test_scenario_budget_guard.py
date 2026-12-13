@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -125,6 +125,40 @@ class TestScenarioBudgetGuard(unittest.TestCase):
             MAX_CORE_SCENARIOS,
             f"CORE_SCENARIO_IDS size {len(run_scenarios.CORE_SCENARIO_IDS)} exceeded ceiling {MAX_CORE_SCENARIOS}",
         )
+
+    def test_core_and_non_core_scenarios_are_exact_disjoint_complement_and_mutually_exclusive(self) -> None:
+        all_scenarios = run_scenarios.build_all_scenarios()
+        core_scenarios = run_scenarios.select_scenarios(all_scenarios, core=True)
+        non_core_scenarios = run_scenarios.select_scenarios(all_scenarios, non_core=True)
+
+        core_ids = [sid for sid, _, _ in core_scenarios]
+        non_core_ids = [sid for sid, _, _ in non_core_scenarios]
+        all_ids = [sid for sid, _, _ in all_scenarios]
+
+        self.assertTrue(core_ids)
+        self.assertTrue(non_core_ids)
+        self.assertEqual(set(core_ids) & set(non_core_ids), set(), "core and non-core scenarios must be disjoint")
+        self.assertEqual(set(core_ids) | set(non_core_ids), set(all_ids), "core U non-core must cover all scenarios")
+        self.assertEqual(len(core_ids) + len(non_core_ids), len(all_ids))
+        self.assertEqual(len(core_ids), len(run_scenarios.CORE_SCENARIO_IDS))
+
+        # Preserve exact registration order inside each subset.
+        order_index = {sid: idx for idx, sid in enumerate(all_ids)}
+        self.assertEqual(core_ids, sorted(core_ids, key=order_index.__getitem__))
+        self.assertEqual(non_core_ids, sorted(non_core_ids, key=order_index.__getitem__))
+
+        # Functions remain unique across the union.
+        union_fns = [fn for _, _, fn in core_scenarios] + [fn for _, _, fn in non_core_scenarios]
+        self.assertEqual(len(union_fns), len(set(union_fns)))
+
+        with self.assertRaises(ValueError):
+            run_scenarios.select_scenarios(all_scenarios, core=True, non_core=True)
+
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            run_scenarios.main(["--core", "--non-core"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("not allowed with argument", err.getvalue())
 
     def test_zero_alias_shell_scenarios(self) -> None:
         shells: list[str] = []
