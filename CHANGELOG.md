@@ -2,6 +2,33 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/) 规范记录 `xxn-lite-loop` 各正式版本的主要变化，版本号遵循语义化版本（SemVer）。
 
+## [4.0.0] - 2026-12-13
+
+### 新增
+- 工作区解耦与按标记守门（`loop claim`）：新增 `loop claim` 命令与第 20 类台账记录 `claim`，由交付或修复会话在已切换的工作树内写入 Git 私有认领标记（`claim_marker.py`）并登记台账归属；新建简报不再写入 `workdir`，改为按认领标记与注册主检出目录（`registered_main_checkout`）+ 静态命令-角色权限表校验写权限；守门脚本（`loop-guard.sh`、`loop-guard.ps1`）新增无 Python 快速路径（含 POSIX `workspacePaths` 扫描与有界标准输入读取）并统一全部守门入口的 fail-closed 行为；双向对账 Check #5 适配工作树认领、宿主状态门控的停机认领释放及结束态核验。
+- 三层自举闭环与模型槽位透传：落地「搭档 → 调度（`scheduler`）/ 巡检（`patrol`）→ 无活自动退场移交搭档」三层闭环与唤醒（`wakeup`）协议，巡检与调度支持复用在途会话或在已退场时按偏好模型重拉新一轮；CLI 与简报渲染真实消费并结构化透传 `models.scheduler` 与 `models.patrol`（共 7 个角色槽位）；随包方法论扩充至 13 份（纳入 `partner.md`、`scheduler.md`、`patrol.md` 等）并补齐异步轮询规程。
+- 主干落盘实证硬闸与受控主干合入（`loop merge --mainline`）：需求收尾与关单强制核实需求基线变更已真实落盘目标主干分支（校验合并提交 SHA 与主干祖先关系，阻断仅凭台账自报放行）；新增受控 `loop merge --mainline`、`create_mainline_pr` 与 `inspect_mainline_landing`（覆盖 GitHub 与 GitLab），支持快照绑定重问、`loop/**` CI 触发、合并方式锁定（`merge_method`）与 GitLab 阶段合并请求 `squash=True`；无必需 CI 结果或远端已落盘（`already_landed`）时拒绝合并且不伪造合并见证。
+- 单人体验降负与按档位直行预设：新增按档位直行预设（`plan --validate` 校验预设）、去阶段 5 化的主干合入闭环（`mainline_merge`）、一键收尾推进 `loop close --all-steps`、轻量模式（`light`）以及测试/验收线索简报附带；新增 `loop record` JSON 读写支持并拉齐各子命令 `--json` 契约。
+- `loop help` 四情境首屏与公开入口自发现补齐：`loop help` 升级为四情境首屏引导，补齐 `loop template` 自发现模板以及 `loop run`、主链命令、宿主会话查询与守门脚本挂钩的帮助说明，明确 `stopped` 记录类型在 `loop record --help` 中对应 `loop stop`，并避免内嵌方法论遮蔽简报第 7 节回执命令。
+- 工程体检硬闸与并行测试车道：新增按文件分桶的并行单测执行器 `gate/unit_runner.py`（`--unit-jobs`）并解耦 CI 车道；建立工程体检规范（`docs/testing-health-standard.md`）、受保护基线（`policy/health-check.json`）与「日常离线观测 + 启动前硬闸」工具 `gate/health_gate.py`，CI `changes` 作业通过受信基线 `verify-policy` 守护受保护文件。
+
+### 变更
+- 独立检查器（`gate/checker/indep_checker.py`）将 v4 认领（`claim`）、无 `workdir`、唤醒（`wakeup`）、主干落盘与管理写权限审计升级为无条件默认契约。
+- 优化巡检平台查询开销，统一支持 `interval_minutes` 配置与异步巡检规程，并完成 `gate/` 热点测试复用、辅助函数去重与无用封装清理。
+- 同步版本号、锁定文件、随包文档与双平台洁净舱 CI 断言至 `4.0.0`。
+
+### 修复与安全
+- 远端本地路径脱敏与零写入预检：写入平台前清洗本机绝对路径泄露风险，确保预检失败时不向远端产生任何写入。
+- 修复多仓适配器 `MultiRepoForge.create_mainline_pr` 路由缺口与 `plan --validate` 档位预设校验问题（`#162`），在保持本地 50ms 上限的同时为共享 CI 放宽守门快速路径计时预算（150ms）。
+- 修复巡检在已结束且含历史作废记录需求上的冷机死锁问题（`#144`），在已认领工作树拒写提示中补充 `main_checkout_hint` 指引（`#146`）。
+- 加固 Windows 时钟粒度与 CI 调度抖动相关的计时断言（`#133`），并完善并行测试在 POSIX 进程组与 Windows Job Object 下的子进程回收。
+
+### 升级与验证说明
+- 升级说明：升级至 `4.0.0` 后，新建简报不再写入 `workdir`，交付与修复会话须在独立工作树内先执行 `loop claim`；升级命令行工具后请运行 `loop-install` 同步随包技能目录（可运行 `loop-install --check` 确认无漂移）。
+- 双平台实机验证边界说明：
+  1. GitLab 14.0.12 实机演练仓未配置 GitLab CI Runner（`shared_runners_enabled=false`、`runners=[]`），该仓实机验收覆盖了 `create_mainline_pr`、主干无 CI 拒合、`already_landed`（`platform_only` 且不伪造见证）、`inspect_mainline_landing` 及阶段 MR `squash=True`；CI 通过后的原生主干合并与 `merge-witness` 落盘由 GitHub 实机验收及全量 GitLab 14.0.12 协议回归单测覆盖。
+  2. GitLab 实机验收的 22 条写命令检查器中，前 17 条沿用前序交接汇总，后 5 条及清理前后 2 次完成态检查为终棒实测，全部 0 违规。
+
 ## [3.3.1] - 2026-12-11
 
 ### 新增
