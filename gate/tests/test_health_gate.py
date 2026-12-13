@@ -1354,10 +1354,12 @@ class TestOfflineObserveAndHygiene(unittest.TestCase):
             elapsed_s = time.perf_counter() - t0
             self.assertEqual(rc_real, 0)
             self.assertEqual(payload_real["mode"], "observe")
-            self.assertIn(payload_real["status"], ("ok", "due"))
+            allowed_statuses = ("ok", "due", "unknown") if health_gate.git_is_shallow(REPO_ROOT) else ("ok", "due")
+            self.assertIn(payload_real["status"], allowed_statuses)
             self.assertTrue(
                 line_real.startswith("health-check observe: ok")
-                or line_real.startswith("WARNING: health-check due ("),
+                or line_real.startswith("WARNING: health-check due (")
+                or (health_gate.git_is_shallow(REPO_ROOT) and line_real.startswith("WARNING: health-check observe unknown")),
                 line_real,
             )
             self.assertLess(elapsed_s, 1.0, f"in-process observe unexpectedly slow: {elapsed_s:.3f}s")
