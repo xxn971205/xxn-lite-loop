@@ -55,7 +55,14 @@ class TestPosixHookFastpathBench(unittest.TestCase):
     def test_outside_thin_shell_dry_run_zero_python_and_under_50ms(self) -> None:
         sh_exe = self.shells[0][1]
         spy_env, spy_marker = self._create_fake_python_env("spy-python-bin", "outside-python-invoked.marker")
-        ec_in = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}}).encode("utf-8")
+        ec_in = json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "cwd": str(self.dirs["outside"]),
+                "tool_input": {"command": "git status"},
+            }
+        ).encode("utf-8")
 
         # 1 untimed warmup to eliminate cold page-cache jitter.
         warmup = run_posix_hook(

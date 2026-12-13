@@ -514,6 +514,77 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
             self.assertEqual(len(summary.discovered), 2)
             self.assertIn("mode=serial", out.getvalue())
 
+    @unittest.skipIf(os.name == "nt", "POSIX process-group orphan reaping test requires POSIX killpg")
+    def test_serial_tail_reaps_surviving_parallel_descendant_before_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            traces = root / "traces"
+            tests_dir.mkdir()
+            traces.mkdir()
+
+            started_file = str(traces / "child_started")
+            finished_file = str(traces / "child_finished")
+            self._write_module(
+                tests_dir,
+                "test_parallel_orphan",
+                (
+                    "import os, subprocess, sys, time, unittest\n"
+                    "from pathlib import Path\n"
+                    "class ParallelOrphan(unittest.TestCase):\n"
+                    "    def test_spawn_lingering_child(self):\n"
+                    f"        traces = Path({str(traces)!r})\n"
+                    "        child_code = (\n"
+                    "            'import signal, sys, time\\n'\n"
+                    "            'from pathlib import Path\\n'\n"
+                    "            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                    "            'Path(sys.argv[1]).write_text(\"1\", encoding=\"utf-8\")\\n'\n"
+                    "            'time.sleep(5.0)\\n'\n"
+                    "            'Path(sys.argv[2]).write_text(\"1\", encoding=\"utf-8\")\\n'\n"
+                    "        )\n"
+                    "        child = subprocess.Popen(\n"
+                    f"            [sys.executable, '-c', child_code, {started_file!r}, {finished_file!r}],\n"
+                    "            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                    "        )\n"
+                    "        (traces / 'child_pid').write_text(str(child.pid), encoding='utf-8')\n"
+                    "        deadline = time.monotonic() + 2.0\n"
+                    "        while not (traces / 'child_started').exists() and time.monotonic() < deadline:\n"
+                    "            time.sleep(0.01)\n"
+                    "        self.assertTrue((traces / 'child_started').exists())\n"
+                ),
+            )
+            self._write_module(
+                tests_dir,
+                "test_serial_observer",
+                (
+                    "import json, os, unittest\n"
+                    "from pathlib import Path\n"
+                    "class SerialObserver(unittest.TestCase):\n"
+                    "    def test_parallel_descendant_already_dead(self):\n"
+                    f"        traces = Path({str(traces)!r})\n"
+                    "        pid = int((traces / 'child_pid').read_text(encoding='utf-8'))\n"
+                    "        try:\n"
+                    "            os.kill(pid, 0)\n"
+                    "            alive = True\n"
+                    "        except ProcessLookupError:\n"
+                    "            alive = False\n"
+                    "        (traces / 'obs.json').write_text(json.dumps({'alive': alive}), encoding='utf-8')\n"
+                    "        self.assertFalse(alive, f'parallel descendant pid={pid} still alive in serial phase')\n"
+                ),
+            )
+
+            summary = unit_runner.run_unit_suite(
+                jobs=2,
+                tests_dir=tests_dir,
+                serial_modules=("test_serial_observer",),
+                replay_logs=False,
+                stream=io.StringIO(),
+            )
+            self.assertTrue(summary.passed, summary.integrity_errors)
+            obs = json.loads((traces / "obs.json").read_text(encoding="utf-8"))
+            self.assertFalse(obs["alive"])
+            self.assertFalse((traces / "child_finished").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -465,9 +465,39 @@ def build_worker_env(
     return env
 
 
+def _reap_exited_process_group(pgid: int, *, grace_s: float = 0.25) -> None:
+    """Ensure no lingering same-pgrp descendants remain after a POSIX worker leader exits."""
+    if os.name == "nt":
+        return
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGTERM)
+    if grace_s > 0:
+        grace_deadline = time.monotonic() + min(grace_s, 0.25)
+        while time.monotonic() < grace_deadline:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.01)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.02)
+
+
 def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_s: float = 1.0) -> None:
     """Reap a worker process and its entire descendant tree on POSIX or Windows."""
     if proc.poll() is not None:
+        _reap_exited_process_group(proc.pid, grace_s=min(grace_s, 0.25))
         return
     if os.name == "nt":
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -918,6 +948,7 @@ def _execute_phase_plans(
                 rc = proc.poll()
                 now = time.perf_counter()
                 if rc is not None:
+                    terminate_process_tree(proc)
                     log_handle.close()
                     results_by_index[plan.index] = _parse_bucket_result(
                         plan,
