@@ -10,6 +10,7 @@ from .engine import (
     evaluate_issue,
     fold_issue,
     has_stop_trigger_before_delivery,
+    issue_lifecycle,
     loop_next,
     parse_session_limit,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "fold_issue_for_command",
     "hydrate_and_fold_issue",
     "query_host_sessions_for_eval",
+    "recheck_close_all_steps_state",
 ]
 
 
@@ -649,6 +651,44 @@ def _recheck_action(
             return "新记", issue_ref, act
 
     return "已失效", issue_ref, None
+
+
+def recheck_close_all_steps_state(
+    forge: Any,
+    config: dict[str, Any],
+    issue_ref: str,
+    *,
+    write_log: WriteLogStore | None = None,
+    host_store: Any | None = None,
+    force_mainline_check: bool = False,
+) -> tuple[dict[str, Any], FoldedIssue, str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    """Re-fetch, hydrate, fold, and evaluate one Table A4 step for `loop close --all-steps`."""
+    forge.refresh()
+    hstore = host_store if host_store is not None else forge
+    if hstore is not forge and hasattr(hstore, "refresh"):
+        hstore.refresh()
+    owner = config["owner"]
+    wl_store = resolve_write_log_store(write_log, forge=forge)
+    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+    raw_issue = forge.get_issue(issue_ref)
+    hydrated_issue, folded = hydrate_and_fold_issue(
+        forge,
+        raw_issue,
+        owner,
+        write_log=wl_store,
+        write_log_entries=wl_entries,
+        ignore_corrupt_log=False,
+        force_mainline_check=force_mainline_check,
+    )
+    host_sessions = query_host_sessions_for_eval(hstore)
+    lifecycle = issue_lifecycle(folded)
+    actions, waiting = evaluate_issue(
+        folded,
+        config,
+        host_sessions=host_sessions,
+        takeover_pending=is_issue_takeover_pending(hydrated_issue, owner, wl_entries),
+    )
+    return hydrated_issue, folded, lifecycle, actions, waiting, host_sessions
 
 
 def _is_late_before_delivery(

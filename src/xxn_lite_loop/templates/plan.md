@@ -2,22 +2,23 @@
 # 推进路线（plan）模板：`loop record plan --issue <主仓>#<号> --file plan.md`
 # 也支持传入纯 JSON 对象文件（以 `{` 开头）。
 # 注意：`stages` 每项必须是包含 id / name / task / done_when 的完整对象。
+# 说明：
+# - 零 preferences.yaml 时，填好 `tier` 后引擎按档位预设自动补齐未声明的 gates/confirm/retro/prod_verify/mainline_merge；
+# - 叠加优先级：档位预设 < 个人 YAML 显式键 < 工程 YAML 显式键 < plan 显式键；
+# - `mainline_merge: true` 用于不含阶段 "5" 的直行路线，阶段全部完成后由调度自动发起主干合并确认并校验真实落盘；
+# - 当路线不含阶段 "4" 时，交付简报会自动附带测试期望（TE）全文，`done_when` 必须逐条对应 TE 防止漏验。
 version: 1
 tier: 直行
-# 示例 1（直行快车道：直接阶段交付 3.1，按需配阶段 4 环境验证）：
+# 示例 1（直行快车道：单干活单元 3.1 + mainline_merge: true，按需可追加阶段 4）：
 stages:
   - id: "3.1"
     name: "核心实现"
-    task: "实现目标功能并补齐自动化单测与独立评审"
+    task: "实现目标功能，逐条对照测试期望（TE）自测验证并完成独立评审"
     done_when:
-      - "核心功能行为与验收标准一致"
+      - "TE-1：核心功能行为与验收标准一致（附真实运行证据）"
       - "定向单测与快速门禁全部通过"
       - "独立评审零阻塞"
-  - id: "4"
-    name: "环境验证"
-    task: "在目标环境逐条核验测试期望（TE）并给出真实运行证据"
-    done_when:
-      - "所有测试期望（TE）逐条实测通过"
+mainline_merge: true
 gates:
   进入需求规划: 自动
   进入阶段交付: 自动

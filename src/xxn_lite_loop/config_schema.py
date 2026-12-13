@@ -41,9 +41,11 @@ __all__ = [
     "PERSONAL_TOP_LEVEL_KEYS",
     "PatrolPreferences",
     "REPO_TOP_LEVEL_KEYS",
+    "TIER_PLAN_PRESETS",
     "UNCLOSABLE_BASELINES",
     "VALID_MODEL_ROLES",
     "ConcurrencyPreferences",
+    "copy_tier_plan_presets",
     "discover_mapped_repo_dirs",
     "find_legacy_json_preference_keys",
     "load_preferences_file",
@@ -99,6 +101,56 @@ DEFAULT_GATES: dict[str, str] = {
     "进入环境验证": "停",
     "进入上线准备": "停",
 }
+
+TIER_PLAN_PRESETS: dict[str, dict[str, Any]] = {
+    "直行": {
+        "gates": {
+            "进入需求规划": "自动",
+            "进入阶段交付": "自动",
+            "进入环境验证": "自动",
+            "进入上线准备": "自动",
+        },
+        "confirm": {
+            "承接": "关",
+            "需求设计": "关",
+            "测试期望": "关",
+            "确认开工": "关",
+            "合并进基线": "关",
+            "合并主分支": "开",
+        },
+        "retro": False,
+        "prod_verify": False,
+        "mainline_merge": True,
+    },
+    "定型": {
+        "gates": dict(DEFAULT_GATES),
+        "confirm": dict(DEFAULT_CONFIRM),
+        "retro": True,
+        "prod_verify": False,
+    },
+    "实证": {
+        "gates": dict(DEFAULT_GATES),
+        "confirm": dict(DEFAULT_CONFIRM),
+        "retro": True,
+        "prod_verify": False,
+    },
+}
+
+
+def copy_tier_plan_presets() -> dict[str, dict[str, Any]]:
+    """Return a fresh deep copy of built-in `TIER_PLAN_PRESETS` for safe mutation/serialization."""
+    out: dict[str, dict[str, Any]] = {}
+    for tier_name, preset in TIER_PLAN_PRESETS.items():
+        copied: dict[str, Any] = {
+            "gates": dict(preset["gates"]),
+            "confirm": dict(preset["confirm"]),
+            "retro": bool(preset["retro"]),
+            "prod_verify": bool(preset["prod_verify"]),
+        }
+        if "mainline_merge" in preset:
+            copied["mainline_merge"] = bool(preset["mainline_merge"])
+        out[tier_name] = copied
+    return out
 
 PATROL_FIELDS: frozenset[str] = frozenset(
     {

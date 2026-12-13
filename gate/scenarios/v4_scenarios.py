@@ -19,6 +19,7 @@ from gate.scenarios.run_scenarios import (
     _confirm_md,
     _plan_md,
     _receipt_done_md,
+    _receipt_fix_md,
     _run_md,
 )
 
@@ -712,6 +713,324 @@ def scenario_v4_mainline_merge_1(h: Harness) -> None:
     h.check_final(iss)
 
 
+def scenario_v4_fast_lane_1(h: Harness) -> None:
+    """Phase 5: 零 preferences.yaml 直行预设 + 无阶段 4 简报附 TE 全文 + 无阶段 5 mainline_merge 拒绝附题修复重问 + 受控代合 + close --all-steps 闭环。"""
+    h.require_mainline_evidence = True
+    anchor_sha = "1" * 40
+    stage_src_sha = "2" * 40
+    stage_landed_sha = "3" * 40
+    fix_src_sha = "4" * 40
+    fix_landed_sha = "5" * 40
+
+    cfg = json.loads(h.config.read_text(encoding="utf-8"))
+    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash"}
+    h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    iss = h.new_issue("V4-FAST-LANE-1-直行预设与一键关单", with_design_record=True)
+
+    # Minimal 直行 plan (omits gates/confirm/retro/prod_verify/mainline_merge -> auto-filled by TIER_PLAN_PRESETS["直行"])
+    minimal_plan_md = (
+        "---\n"
+        "version: 1\n"
+        "tier: 直行\n"
+        "stages:\n"
+        "  - id: '3.1'\n"
+        "    name: 核心交付\n"
+        "    task: 实现功能并逐条验证 TE\n"
+        "    done_when:\n"
+        "      - 'TE-1 实测通过'\n"
+        "---\n"
+        "直行单干活单元路线\n"
+    )
+    h.record("plan", iss, minimal_plan_md, cwd_role=ROLE_PARTNER)
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+
+    b31 = h.drain_auto_open(iss)
+    assert b31["key"] == "brief:3.1#1", b31
+    assert "TE-1" in b31["brief"] and "当前路线不含阶段 4" in b31["brief"], b31["brief"]
+    baseline = b31["baseline_branch"]
+
+    h.forge.reload()
+    repo_obj = h.forge.data["repos"][REPO]
+    repo_obj["default_branch"] = "main"
+    repo_obj["mainline_enforced"] = True
+    repo_obj["auto_delete_head_branch"] = True
+    repo_obj["mainline_pr_required_ci"] = {"build": "pass", "test": "pass"}
+    repo_obj["branch_heads"] = {"main": anchor_sha, baseline: stage_landed_sha}
+    repo_obj["ancestry"] = {stage_landed_sha: [anchor_sha]}
+    repo_obj["baselines"] = {
+        baseline: {
+            "tip": stage_landed_sha,
+            "commits": [{"sha": stage_landed_sha, "via_pr": True, "base_branch": baseline}],
+            "require_anchor": True,
+        }
+    }
+    repo_obj["issues"][iss.rsplit("#", 1)[1]]["baseline_anchors"] = {REPO: anchor_sha}
+    h.forge.save()
+
+    h.forge.set_pr(
+        iss, "3.1#1", pr_id=f"{REPO}#31", repo=REPO, head=stage_src_sha,
+        head_branch=b31["branch"], base_branch=baseline, state="open",
+        required_ci={"build": "pass", "test": "pass"},
+        squash=True, squash_commit_sha=stage_landed_sha,
+        landed_sha=stage_landed_sha, baseline_tip_sha=stage_landed_sha,
+    )
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"], prepare_pr=False)
+    h.drain_merge_auto_confirm(iss, "3.1", 1)
+
+    # Path 1: No stage 5, mainline_merge: true -> scheduler emits ask:合并主分支:mainline:p1:r1 with full targets
+    act_r1 = h.next(iss)["actions"][0]
+    assert act_r1["local_ask_key"] == "ask:合并主分支:mainline:p1:r1", act_r1
+    assert act_r1["targets"] == {REPO: {"base_branch": "main", "head": stage_landed_sha}}, act_r1
+    ak_r1 = h.execute_action(act_r1)["ask_key"]
+
+    # Path 4 (no stage 4): User rejects r1 WITH attached problem -> triggers 3.修-B1
+    reject_with_prob = json.dumps(
+        {
+            "decision": "拒绝",
+            "refs": [ak_r1],
+            "answer": "边界用例有缺陷，请修复后重问",
+            "problems": [{"pid": "P1", "baseline": stage_landed_sha[:8], "repro": "边界空输入失败"}],
+        },
+        ensure_ascii=False,
+    )
+    h.record("confirm", iss, f"---\n{reject_with_prob}\n---\n拒绝并附 P1", cwd_role=ROLE_PARTNER)
+
+    b_fix = h.execute_action(h.next(iss)["actions"][0])
+    assert b_fix["key"] == "brief:3.修-B1#1", b_fix
+    assert "TE-1" in b_fix["brief"], b_fix["brief"]
+
+    h.forge.reload()
+    repo_obj = h.forge.data["repos"][REPO]
+    repo_obj["branch_heads"][baseline] = fix_landed_sha
+    repo_obj["ancestry"][fix_landed_sha] = [stage_landed_sha, anchor_sha]
+    repo_obj["baselines"][baseline]["tip"] = fix_landed_sha
+    repo_obj["baselines"][baseline]["commits"].append({"sha": fix_landed_sha, "via_pr": True, "base_branch": baseline})
+    h.forge.save()
+
+    h.forge.set_pr(
+        iss, "3.修-B1#1", pr_id=f"{REPO}#32", repo=REPO, head=fix_src_sha,
+        head_branch=b_fix["branch"], base_branch=baseline, state="open",
+        required_ci={"build": "pass", "test": "pass"},
+        squash=True, squash_commit_sha=fix_landed_sha,
+        landed_sha=fix_landed_sha, baseline_tip_sha=fix_landed_sha,
+    )
+    h.submit_receipt(b_fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=b_fix["workdir"], prepare_pr=False)
+    h.drain_merge_auto_confirm(iss, "3.修-B1", 1)
+
+    # Path 5 (no stage 4): Fix merged -> auto-emits ask:合并主分支:mainline:p1:r2 with updated baseline SHA!
+    act_r2 = h.next(iss)["actions"][0]
+    assert act_r2["local_ask_key"] == "ask:合并主分支:mainline:p1:r2", act_r2
+    expected_r2_targets = {REPO: {"base_branch": "main", "head": fix_landed_sha}}
+    assert act_r2["targets"] == expected_r2_targets, act_r2
+    ak_r2 = h.execute_action(act_r2)["ask_key"]
+
+    # Path 7: User approves r2 with delegate_merge=True -> controlled `loop merge --mainline` lands Squash PR
+    approve_r2 = json.dumps(
+        {
+            "decision": "同意",
+            "delegate_merge": True,
+            "targets": expected_r2_targets,
+            "refs": [ak_r2],
+            "answer": "同意并授权受控代合",
+        },
+        ensure_ascii=False,
+    )
+    h.record("confirm", iss, f"---\n{approve_r2}\n---\n同意并授权代合", cwd_role=ROLE_PARTNER)
+
+    # Before landing: waiting(on="搭档"), not close:完成
+    nxt_unlanded = h.next(iss)
+    assert nxt_unlanded["actions"] == [] and any(w.get("on") == "搭档" for w in nxt_unlanded["waiting"]), nxt_unlanded
+
+    res_merge = h.cli(
+        "merge", "--mainline", "--issue", iss, "--repo", REPO, "--json",
+        cwd_role=ROLE_PARTNER, expect_ok=True,
+    )
+    merge_out = json.loads(res_merge.stdout)
+    assert merge_out["merged"] is True and merge_out["merge_method"] == "squash", merge_out
+
+    # D4.3: Single-lock `loop close --all-steps` finishes close_record -> close_issue -> label_done in one shot!
+    res_close = h.cli(
+        "close", "--issue", iss, "--result", "完成", "--reason", "直行交付与主干合并全部完成", "--all-steps", "--json",
+        cwd_role=ROLE_PARTNER, expect_ok=True,
+    )
+    close_out = json.loads(res_close.stdout)
+    assert close_out["ended"] is True and close_out["completed_steps"] == ["close_record", "close_issue", "label_done"], close_out
+    assert close_out["wakeup"]["scheduler"]["needed"] is False, close_out
+
+    final_iss = h.issue_data(iss)
+    assert final_iss["state"] == "closed" and "loop:已结束" in final_iss.get("labels", []), final_iss
+    h.check_final(iss)
+
+
+def scenario_v4_fast_lane_2(h: Harness) -> None:
+    """Phase 5 (B07 + D4.3): 含阶段 4 无阶段 5 mainline_merge 拒绝无附题 reask + 拒绝附题修复后先复测阶段 4 再重问 + retro=True 两段 close --all-steps。"""
+    h.require_mainline_evidence = True
+    anchor_sha = "a" * 40
+    stage_src_sha = "b" * 40
+    stage_landed_sha = "c" * 40
+    fix_src_sha = "d" * 40
+    fix_landed_sha = "e" * 40
+
+    cfg = json.loads(h.config.read_text(encoding="utf-8"))
+    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash"}
+    h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    iss = h.new_issue("V4-FAST-LANE-2-阶段4复测与复盘一键关单", with_design_record=True)
+    plan_md = (
+        "---\n"
+        "version: 1\n"
+        "tier: 直行\n"
+        "stages:\n"
+        "  - id: '3.1'\n"
+        "    name: 核心交付\n"
+        "    task: 核心开发\n"
+        "    done_when: ['单测通过']\n"
+        "  - id: '4'\n"
+        "    name: 环境验证\n"
+        "    task: 逐条验证 TE\n"
+        "    done_when: ['TE 全部通过']\n"
+        "retro: true\n"
+        "mainline_merge: true\n"
+        "---\n"
+        "含阶段 4 且开启复盘的直行路线\n"
+    )
+    h.record("plan", iss, plan_md, cwd_role=ROLE_PARTNER)
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+
+    b31 = h.drain_auto_open(iss)
+    assert b31["key"] == "brief:3.1#1" and "测试期望（TE，当前路线不含阶段 4" not in b31["brief"], b31["brief"]
+    baseline = b31["baseline_branch"]
+
+    h.forge.reload()
+    repo_obj = h.forge.data["repos"][REPO]
+    repo_obj["default_branch"] = "main"
+    repo_obj["mainline_enforced"] = True
+    repo_obj["auto_delete_head_branch"] = True
+    repo_obj["mainline_pr_required_ci"] = {"build": "pass", "test": "pass"}
+    repo_obj["branch_heads"] = {"main": anchor_sha, baseline: stage_landed_sha}
+    repo_obj["ancestry"] = {stage_landed_sha: [anchor_sha]}
+    repo_obj["baselines"] = {
+        baseline: {
+            "tip": stage_landed_sha,
+            "commits": [{"sha": stage_landed_sha, "via_pr": True, "base_branch": baseline}],
+            "require_anchor": True,
+        }
+    }
+    repo_obj["issues"][iss.rsplit("#", 1)[1]]["baseline_anchors"] = {REPO: anchor_sha}
+    h.forge.save()
+
+    h.forge.set_pr(
+        iss, "3.1#1", pr_id=f"{REPO}#41", repo=REPO, head=stage_src_sha,
+        head_branch=b31["branch"], base_branch=baseline, state="open",
+        required_ci={"build": "pass", "test": "pass"},
+        squash=True, squash_commit_sha=stage_landed_sha,
+        landed_sha=stage_landed_sha, baseline_tip_sha=stage_landed_sha,
+    )
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"], prepare_pr=False)
+    h.drain_merge_auto_confirm(iss, "3.1", 1)
+
+    b4_1 = h.execute_action(h.next(iss)["actions"][0])
+    assert b4_1["key"] == "brief:4#1" and "测试期望（TE）：" in b4_1["brief"], b4_1["brief"]
+    h.submit_receipt(b4_1["fq_key"], _receipt_done_md(result="通过"), workdir=b4_1["workdir"])
+
+    # r1 -> user rejects WITHOUT problems -> waiting(on="搭档") -> partner runs `loop reask` -> r2!
+    act_r1 = h.next(iss)["actions"][0]
+    assert act_r1["local_ask_key"] == "ask:合并主分支:mainline:p1:r1", act_r1
+    ak_r1 = h.execute_action(act_r1)["ask_key"]
+    h.record("confirm", iss, _confirm_md(decision="拒绝", answer="稍后再确认"), refs=[ak_r1], cwd_role=ROLE_PARTNER)
+    nxt_rej = h.next(iss)
+    assert nxt_rej["actions"] == [] and any(w.get("on") == "搭档" for w in nxt_rej["waiting"]), nxt_rej
+
+    reask_res = h.cli("reask", "--ask", f"{iss}:{ak_r1}", "--json", cwd_role=ROLE_PARTNER, expect_ok=True)
+    reask_out = json.loads(reask_res.stdout)
+    assert reask_out["key"] == "ask:合并主分支:mainline:p1:r2", reask_out
+    ak_r2 = reask_out["key"]
+
+    # B07: Reject r2 WITH problem -> 3.修-B1 -> MUST retest stage 4#2 FIRST -> then auto-emit r3!
+    reject_r2 = json.dumps(
+        {
+            "decision": "拒绝",
+            "refs": [ak_r2],
+            "answer": "验收发现问题 P1",
+            "problems": [{"pid": "P1", "baseline": stage_landed_sha[:8], "repro": "页面提示错位"}],
+        },
+        ensure_ascii=False,
+    )
+    h.record("confirm", iss, f"---\n{reject_r2}\n---\n附问题拒绝", cwd_role=ROLE_PARTNER)
+
+    b_fix = h.execute_action(h.next(iss)["actions"][0])
+    assert b_fix["key"] == "brief:3.修-B1#1", b_fix
+
+    h.forge.reload()
+    repo_obj = h.forge.data["repos"][REPO]
+    repo_obj["branch_heads"][baseline] = fix_landed_sha
+    repo_obj["ancestry"][fix_landed_sha] = [stage_landed_sha, anchor_sha]
+    repo_obj["baselines"][baseline]["tip"] = fix_landed_sha
+    repo_obj["baselines"][baseline]["commits"].append({"sha": fix_landed_sha, "via_pr": True, "base_branch": baseline})
+    h.forge.save()
+
+    h.forge.set_pr(
+        iss, "3.修-B1#1", pr_id=f"{REPO}#42", repo=REPO, head=fix_src_sha,
+        head_branch=b_fix["branch"], base_branch=baseline, state="open",
+        required_ci={"build": "pass", "test": "pass"},
+        squash=True, squash_commit_sha=fix_landed_sha,
+        landed_sha=fix_landed_sha, baseline_tip_sha=fix_landed_sha,
+    )
+    h.submit_receipt(b_fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=b_fix["workdir"], prepare_pr=False)
+    h.drain_merge_auto_confirm(iss, "3.修-B1", 1)
+
+    b4_2 = h.execute_action(h.next(iss)["actions"][0])
+    assert b4_2["key"] == "brief:4#2", b4_2
+    h.submit_receipt(b4_2["fq_key"], _receipt_done_md(result="通过"), workdir=b4_2["workdir"])
+
+    act_r3 = h.next(iss)["actions"][0]
+    assert act_r3["local_ask_key"] == "ask:合并主分支:mainline:p1:r3", act_r3
+    expected_r3_targets = {REPO: {"base_branch": "main", "head": fix_landed_sha}}
+    assert act_r3["targets"] == expected_r3_targets, act_r3
+    ak_r3 = h.execute_action(act_r3)["ask_key"]
+
+    approve_r3 = json.dumps(
+        {
+            "decision": "同意",
+            "delegate_merge": True,
+            "targets": expected_r3_targets,
+            "refs": [ak_r3],
+            "answer": "复测通过，授权受控代合",
+        },
+        ensure_ascii=False,
+    )
+    h.record("confirm", iss, f"---\n{approve_r3}\n---\n同意并授权代合", cwd_role=ROLE_PARTNER)
+    res_merge = h.cli("merge", "--mainline", "--issue", iss, "--repo", REPO, "--json", cwd_role=ROLE_PARTNER, expect_ok=True)
+    assert json.loads(res_merge.stdout)["merged"] is True
+
+    # Two-phase `loop close --all-steps` with retro=True: pauses at loop:待复盘, rejects conflicting result, finishes after retro!
+    close_cmd = ["close", "--issue", iss, "--result", "完成", "--reason", "复测合入完成", "--all-steps", "--json"]
+    res_c1 = h.cli(*close_cmd, cwd_role=ROLE_PARTNER, expect_ok=True)
+    c1_out = json.loads(res_c1.stdout)
+    assert c1_out["ended"] is False and c1_out["next_required"] == "retro", c1_out
+    assert c1_out["completed_steps"] == ["close_record", "close_issue", "label_retro"], c1_out
+
+    res_conflict = h.cli(
+        "close", "--issue", iss, "--result", "放弃", "--reason", "冲突", "--all-steps", "--json",
+        cwd_role=ROLE_PARTNER, expect_ok=False,
+    )
+    assert res_conflict.returncode == 1, res_conflict.returncode
+
+    b6 = h.execute_action(h.next(iss)["actions"][0])
+    assert b6["key"] == "brief:6#1", b6
+    h.submit_receipt(b6["fq_key"], _receipt_done_md(), workdir=b6["workdir"])
+
+    res_c2 = h.cli(*close_cmd, cwd_role=ROLE_PARTNER, expect_ok=True)
+    c2_out = json.loads(res_c2.stdout)
+    assert c2_out["ended"] is True and c2_out["completed_steps"] == ["label_done"], c2_out
+
+    final_iss = h.issue_data(iss)
+    assert final_iss["state"] == "closed", final_iss
+    assert "loop:已结束" in final_iss.get("labels", []) and "loop:待复盘" not in final_iss.get("labels", []), final_iss
+    h.check_final(iss)
+
+
 V4_SCENARIOS = [
     (
         "V4-CLAIM-1",
@@ -732,5 +1051,15 @@ V4_SCENARIOS = [
         "V4-MAINLINE-MERGE-1",
         "受控 loop merge --mainline 全闭环（ask.targets/confirm.delegate_merge 强一致 -> 建PR待CI rc=3 -> 强制CI绿Squash合入删基线 -> 收尾终审）",
         scenario_v4_mainline_merge_1,
+    ),
+    (
+        "V4-FAST-LANE-1",
+        "直行预设 + 无阶段 4 简报附 TE + 无阶段 5 mainline_merge 拒绝修复重问 + 受控代合 + 单锁 close --all-steps 闭环",
+        scenario_v4_fast_lane_1,
+    ),
+    (
+        "V4-FAST-LANE-2",
+        "含阶段 4 无阶段 5 mainline_merge 拒绝 reask 与修复后复测闭环 + retro=True 两段 close --all-steps 冲突与幂等",
+        scenario_v4_fast_lane_2,
     ),
 ]

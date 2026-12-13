@@ -459,6 +459,11 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 guard._evaluate_loop_cli(["merge", "--mainline", "--action", "merge:o/r#1:3.1#1"], 0, role)[0],
                 f"mutually exclusive merge --mainline --action must be denied for role={role}",
             )
+            self.assertEqual(
+                guard._evaluate_loop_cli(["close", "--issue", "o/r#1", "--result", "完成", "--reason", "ok", "--all-steps"], 0, role)[0],
+                role in {"搭档", "调度"},
+                f"unexpected guard decision for close --all-steps role={role}",
+            )
 
     def test_claim_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()
@@ -1236,6 +1241,8 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
             self.assertIn(kind_name, all_kinds, f"ENUM_RULES references unknown kind {kind_name!r}")
             allowed_fields = schema.KIND_SCHEMAS[kind_name]["required"] | schema.KIND_SCHEMAS[kind_name]["optional"]
             self.assertIn(field_name, allowed_fields, f"ENUM_RULES({kind_name}, {field_name}) not in KIND_SCHEMAS")
+
+        self.assertIn("mainline_merge", schema.KIND_SCHEMAS["plan"]["optional"])
 
         validate_tree = _parse_module("record_validate.py")
         auth_fn = _find_func(validate_tree, "check_record_role_authorization")

@@ -15,7 +15,7 @@ from ..schema import (
 
 from .state import (
     delivery_pr_problem,
-    BRIEF_KEY_RE, FoldedIssue, MERGE_FAIL_KEY_RE,
+    BRIEF_KEY_RE, FoldedIssue, MAINLINE_ASK_RE, MERGE_FAIL_KEY_RE,
     RULING_FOLLOW_OPTIONS, RULING_MERGE_FAIL_OPTIONS, RULING_PROBLEM_OPTIONS,
     RULING_UNIT_OPTIONS, RULING_UNRECOGNIZED_OPTIONS, UnitAttempt,
     _design_hash_of, _latest_ruling_for_parent, _problem_pid_from_ruling_trigger,
@@ -507,17 +507,46 @@ def latest_valid_mainline_confirm(folded: FoldedIssue) -> tuple[dict[str, Any], 
 
 
 def mainline_targets_drifted(folded: FoldedIssue, ask_rec: dict[str, Any] | None) -> bool:
-    """Return True iff mainline is not yet landed and live baseline targets drifted from `ask_rec.targets`."""
+    """Return True iff live baseline targets drifted from `ask_rec.targets`.
+
+    For Phase 5 no-stage-5 asks (`ask:合并主分支:mainline:p<ver>:r<n>`), an existing target-less ask
+    in non-legacy mode is treated as drifted whenever complete `live_targets` are available (even if
+    `mainline_status.verified` is already True), so a pre-snapshot approval cannot bypass snapshot
+    binding once targets recover.
+    """
     if not isinstance(ask_rec, dict):
         return False
     ms = folded.issue.get("mainline_status")
-    if isinstance(ms, dict) and (ms.get("verified") is True or ms.get("legacy_exempt") is True):
+    if isinstance(ms, dict) and ms.get("legacy_exempt") is True:
         return False
     ask_targets = ask_rec.get("targets")
     live_targets = folded.issue.get("mainline_targets")
+    if (
+        MAINLINE_ASK_RE.fullmatch(str(ask_rec.get("key") or ""))
+        and not is_valid_mainline_targets(ask_targets)
+        and is_valid_mainline_targets(live_targets)
+    ):
+        return True
+    if isinstance(ms, dict) and ms.get("verified") is True:
+        return False
     if not is_valid_mainline_targets(ask_targets) or not is_valid_mainline_targets(live_targets):
         return False
     return live_targets != ask_targets
+
+
+def is_mainline_confirm_valid(folded: FoldedIssue, confirm: dict[str, Any] | None) -> bool:
+    """Shared latest-round mainline confirm validator (stage 5 and no-stage-5 `mainline_merge: true`)."""
+    if not isinstance(confirm, dict):
+        return False
+    accepted = latest_valid_mainline_confirm(folded)
+    if accepted is None:
+        return False
+    ask_rec, valid_conf = accepted
+    if valid_conf.get("key") != confirm.get("key"):
+        return False
+    if mainline_targets_drifted(folded, ask_rec):
+        return False
+    return True
 
 
 def next_mainline_ask_key(folded: FoldedIssue, *, route: str, plan_version: int) -> str:
@@ -563,12 +592,10 @@ def _all_confirm_nodes_approved(
             continue
         if node == "合并主分支" and unit_id == "5":
             accepted = latest_valid_mainline_confirm(folded)
-            if accepted is None:
+            if accepted is None or not is_mainline_confirm_valid(folded, accepted[1]):
                 return False
             m = MAINLINE_ASK_KEY_RE.fullmatch(str(accepted[0].get("key") or ""))
             if not m or m.group(1) != f"5#{att.attempt}":
-                return False
-            if mainline_targets_drifted(folded, accepted[0]):
                 return False
             continue
         node_off = is_confirm_node_off(plan_to_use, node)
@@ -798,3 +825,10 @@ def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
     if att.brief and att.brief["key"] in folded.inflight_briefs and att.stopped is None:
         return False
     return _attempt_done_order(folded, unit_id, att) is not None
+
+
+FoldedIssue.bind_design_policies(
+    is_attempt_design_blocked=_is_attempt_design_blocked,
+    is_attempt_invalidated_by_design=is_attempt_invalidated_by_design,
+    latest_valid_mainline_ask=latest_valid_mainline_ask,
+)

@@ -864,13 +864,29 @@ def _hydrate_mainline_landing(
     has_close_complete = folded.close is not None and folded.close.get("result") == "完成"
     has_confirm = latest_valid_mainline_confirm(folded) is not None
     att5 = folded.effective_latest_attempt("5")
-    from .engine import _completion_basis_info, latest_valid_mainline_ask
+    from .engine import (
+        _completion_basis_info,
+        current_stage_obj,
+        latest_valid_mainline_ask,
+        plan_has_stage3_or_later,
+    )
     stage5_needs_ask = (
         att5 is not None
         and _completion_basis_info(folded, "5", att5) is not None
         and latest_valid_mainline_ask(folded) is None
     )
-    if not (force_mainline_check or has_close_complete or has_confirm or stage5_needs_ask):
+    plan_stage_ids = {
+        str(st.get("id"))
+        for st in ((folded.plan or {}).get("stages") or [])
+        if isinstance(st, dict)
+    }
+    no_stage5_ready = (
+        "5" not in plan_stage_ids
+        and (folded.plan or {}).get("mainline_merge") is True
+        and plan_has_stage3_or_later(folded.plan)
+        and current_stage_obj(folded) is None
+    )
+    if not (force_mainline_check or has_close_complete or has_confirm or stage5_needs_ask or no_stage5_ready):
         return issue
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")

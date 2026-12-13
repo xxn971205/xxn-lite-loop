@@ -75,6 +75,7 @@ def _plan_md(
         "---",
         f"version: {version}",
         "tier: 直行",
+        "mainline_merge: false",
         f"retro: {'true' if retro else 'false'}",
         "gates:",
         "  进入阶段交付: 自动",

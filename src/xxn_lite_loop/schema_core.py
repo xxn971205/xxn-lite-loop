@@ -108,6 +108,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
             "follow_interval_minutes",
             "redo",
             "tier",
+            "mainline_merge",
         },
     },
     "run": {
@@ -520,6 +521,8 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
                 return f"plan.tier 必须为字符串，收到 {tier!r}"
             if strict and tier not in ENUM_RULES[("plan", "tier")]:
                 return f"plan.tier 非法：{tier!r}"
+        if "mainline_merge" in record and type(record["mainline_merge"]) is not bool:
+            return f"plan.mainline_merge 必须为布尔值，收到 {record['mainline_merge']!r}"
     elif kind == "design":
         if not _is_strict_int(record.get("version")):
             return f"design.version 必须为整数，收到 {record.get('version')!r}"

@@ -18,6 +18,7 @@ from ..schema import (
     CorruptedRecord,
     DOWNGRADE_ASK_KEY_RE,
     LOOP_BLOCK_RE,
+    MAINLINE_ASK_KEY_RE,
     MERGE_ASK_KEY_RE,
     TIER_ORDER,
     pr_token,
@@ -51,6 +52,8 @@ DEFAULT_CONFIRM: dict[str, str] = {
 
 
 ENTRY_ASK_RE = re.compile(r"^ask:入口:([^:]+):p(\d+):r(\d+)$")
+
+MAINLINE_ASK_RE = re.compile(r"^ask:合并主分支:mainline:p(\d+):r([1-9]\d*)$")
 
 
 BRIEF_KEY_RE = re.compile(r"^brief:(.+)#(\d+)$")
@@ -376,6 +379,7 @@ class FoldedIssue:
     redo_cutoff: dict[str, int] = field(default_factory=dict)
     _design_blocked_policy: ClassVar[Callable[[FoldedIssue, str, UnitAttempt | None], bool] | None] = None
     _design_invalidated_policy: ClassVar[Callable[[FoldedIssue, str, UnitAttempt | None], bool] | None] = None
+    _latest_mainline_ask_policy: ClassVar[Callable[[FoldedIssue], dict[str, Any] | None] | None] = None
 
     @classmethod
     def bind_design_policies(
@@ -383,10 +387,13 @@ class FoldedIssue:
         *,
         is_attempt_design_blocked: Callable[[FoldedIssue, str, UnitAttempt | None], bool],
         is_attempt_invalidated_by_design: Callable[[FoldedIssue, str, UnitAttempt | None], bool],
+        latest_valid_mainline_ask: Callable[[FoldedIssue], dict[str, Any] | None] | None = None,
     ) -> None:
-        """Register design-invalidation policies from `engine.policies` without cyclic imports."""
+        """Register design & mainline policies from `engine.policies` without cyclic imports."""
         cls._design_blocked_policy = staticmethod(is_attempt_design_blocked)
         cls._design_invalidated_policy = staticmethod(is_attempt_invalidated_by_design)
+        if latest_valid_mainline_ask is not None:
+            cls._latest_mainline_ask_policy = staticmethod(latest_valid_mainline_ask)
     redo_plan_version: dict[str, int] = field(default_factory=dict)
 
     problems: dict[str, FoldedProblem] = field(default_factory=dict)
@@ -537,6 +544,10 @@ class FoldedIssue:
                 continue
             if self.is_merge_ask_superseded(k):
                 continue
+            if MAINLINE_ASK_KEY_RE.fullmatch(k) and self._latest_mainline_ask_policy is not None:
+                latest_ml = self._latest_mainline_ask_policy(self)
+                if latest_ml is None or latest_ml.get("key") != k:
+                    continue
             st = a.get("stage") or ""
             att_n = a.get("attempt")
             if st and att_n is not None:

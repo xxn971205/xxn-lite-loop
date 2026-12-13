@@ -34,6 +34,7 @@ from .state import (
     BRIEF_KEY_RE,
     ENTRY_ASK_RE,
     FoldedIssue,
+    MAINLINE_ASK_RE,
     RECEIPT_KEY_RE,
     REVIEW_KEY_RE,
     UnitAttempt,
@@ -957,6 +958,7 @@ def _fold_clean_records(
                 and not key.startswith("ask:验证未过:")
                 and not DESIGN_RECONFIRM_ASK_KEY_RE.match(key)
                 and not DOWNGRADE_ASK_KEY_RE.match(key)
+                and not MAINLINE_ASK_RE.match(key)
             ):
                 _ensure_attempt(stage, attempt, idx).asks[key] = rec
         elif kind == "confirm":
