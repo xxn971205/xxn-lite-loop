@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import json
 import os
 import shutil
@@ -465,6 +466,144 @@ def build_worker_env(
     return env
 
 
+_WIN32_JOB_OBJECT_BASIC_ACCOUNTING_INFO = 1
+_WIN32_JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+_WIN32_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+class _Win32JobBasicAccountingInfo(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", ctypes.c_uint32),
+        ("TotalProcesses", ctypes.c_uint32),
+        ("ActiveProcesses", ctypes.c_uint32),
+        ("TotalTerminatedProcesses", ctypes.c_uint32),
+    ]
+
+
+class _Win32JobBasicLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _Win32IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _Win32JobExtendedLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _Win32JobBasicLimitInfo),
+        ("IoInfo", _Win32IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _win32_kernel32() -> Any:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.QueryInformationJobObject.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    kernel32.QueryInformationJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+def _create_windows_job_for_process(proc: subprocess.Popen[Any]) -> int | None:
+    """Attach a Windows worker subprocess to a dedicated Win32 Job Object so descendants are tracked."""
+    if os.name != "nt":
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not proc_handle:
+        return None
+    try:
+        kernel32 = _win32_kernel32()
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _Win32JobExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = _WIN32_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject(
+            job,
+            _WIN32_JOB_OBJECT_EXTENDED_LIMIT_INFO,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not kernel32.AssignProcessToJobObject(job, ctypes.c_void_p(int(proc_handle))):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _win32_job_active_processes(kernel32: Any, job_handle: int) -> int | None:
+    info = _Win32JobBasicAccountingInfo()
+    returned = ctypes.c_uint32(0)
+    ok = kernel32.QueryInformationJobObject(
+        ctypes.c_void_p(job_handle),
+        _WIN32_JOB_OBJECT_BASIC_ACCOUNTING_INFO,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+        ctypes.byref(returned),
+    )
+    if not ok:
+        return None
+    return int(info.ActiveProcesses)
+
+
+def _reap_windows_job_object(job_handle: int, *, force_terminate: bool) -> None:
+    """Terminate any lingering descendants in a Windows Job Object, wait until empty, then close handle."""
+    kernel32 = _win32_kernel32()
+    try:
+        active = _win32_job_active_processes(kernel32, job_handle)
+        if force_terminate or active is None or active > 0:
+            kernel32.TerminateJobObject(ctypes.c_void_p(job_handle), 1)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                remaining = _win32_job_active_processes(kernel32, job_handle)
+                if remaining == 0:
+                    break
+                time.sleep(0.02)
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+
+
 def _reap_exited_process_group(pgid: int, *, grace_s: float = 0.25) -> None:
     """Ensure no lingering same-pgrp descendants remain after a POSIX worker leader exits."""
     if os.name == "nt":
@@ -494,25 +633,37 @@ def _reap_exited_process_group(pgid: int, *, grace_s: float = 0.25) -> None:
         time.sleep(0.02)
 
 
-def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_s: float = 1.0) -> None:
+def terminate_process_tree(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_s: float = 1.0,
+    job_handle: int | None = None,
+) -> None:
     """Reap a worker process and its entire descendant tree on POSIX or Windows."""
+    if os.name == "nt":
+        still_alive = proc.poll() is None
+        if job_handle is not None:
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                _reap_windows_job_object(job_handle, force_terminate=still_alive)
+        if still_alive:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                        check=False,
+                    )
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
+        return
+
     if proc.poll() is not None:
         _reap_exited_process_group(proc.pid, grace_s=min(grace_s, 0.25))
-        return
-    if os.name == "nt":
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-                check=False,
-            )
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
         return
 
     # Leader is still unreaped, so its PID/PGID cannot be recycled before proc.wait().
@@ -881,7 +1032,7 @@ def _execute_phase_plans(
     results_by_index: dict[int, BucketResult],
 ) -> None:
     """Launch all buckets in one phase, wait/reap every worker tree before returning."""
-    active: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float]] = []
+    active: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float, list[int | None]]] = []
     try:
         for plan in phase_plans:
             bucket_root = run_root / f"bucket_{plan.index}"
@@ -938,17 +1089,20 @@ def _execute_phase_plans(
             except BaseException:
                 log_handle.close()
                 raise
-            active.append((plan, proc, result_file, log_file, log_handle, time.perf_counter()))
+            job_slot: list[int | None] = [_create_windows_job_for_process(proc)]
+            active.append((plan, proc, result_file, log_file, log_handle, time.perf_counter(), job_slot))
 
         remaining = list(active)
         while remaining:
-            still_running: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float]] = []
+            still_running: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float, list[int | None]]] = []
             for entry in remaining:
-                plan, proc, result_file, log_file, log_handle, started_at = entry
+                plan, proc, result_file, log_file, log_handle, started_at, job_slot = entry
                 rc = proc.poll()
                 now = time.perf_counter()
                 if rc is not None:
-                    terminate_process_tree(proc)
+                    job_handle = job_slot[0]
+                    job_slot[0] = None
+                    terminate_process_tree(proc, job_handle=job_handle)
                     log_handle.close()
                     results_by_index[plan.index] = _parse_bucket_result(
                         plan,
@@ -958,7 +1112,9 @@ def _execute_phase_plans(
                         now - started_at,
                     )
                 elif now - started_at >= timeout_s:
-                    terminate_process_tree(proc)
+                    job_handle = job_slot[0]
+                    job_slot[0] = None
+                    terminate_process_tree(proc, job_handle=job_handle)
                     log_handle.close()
                     final_rc = proc.returncode if proc.returncode is not None else -1
                     results_by_index[plan.index] = _parse_bucket_result(
@@ -977,10 +1133,12 @@ def _execute_phase_plans(
             if remaining:
                 time.sleep(0.05)
     finally:
-        for _plan, proc, _result_file, _log_file, log_handle, _started_at in active:
-            if proc.poll() is None:
+        for _plan, proc, _result_file, _log_file, log_handle, _started_at, job_slot in active:
+            job_handle = job_slot[0]
+            job_slot[0] = None
+            if proc.poll() is None or job_handle is not None:
                 with contextlib.suppress(BaseException):
-                    terminate_process_tree(proc)
+                    terminate_process_tree(proc, job_handle=job_handle)
             with contextlib.suppress(BaseException):
                 log_handle.close()
 

@@ -514,7 +514,6 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
             self.assertEqual(len(summary.discovered), 2)
             self.assertIn("mode=serial", out.getvalue())
 
-    @unittest.skipIf(os.name == "nt", "POSIX process-group orphan reaping test requires POSIX killpg")
     def test_serial_tail_reaps_surviving_parallel_descendant_before_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -535,9 +534,10 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
                     "    def test_spawn_lingering_child(self):\n"
                     f"        traces = Path({str(traces)!r})\n"
                     "        child_code = (\n"
-                    "            'import signal, sys, time\\n'\n"
+                    "            'import os, signal, sys, time\\n'\n"
                     "            'from pathlib import Path\\n'\n"
-                    "            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                    "            'if os.name != \"nt\":\\n'\n"
+                    "            '    signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
                     "            'Path(sys.argv[1]).write_text(\"1\", encoding=\"utf-8\")\\n'\n"
                     "            'time.sleep(5.0)\\n'\n"
                     "            'Path(sys.argv[2]).write_text(\"1\", encoding=\"utf-8\")\\n'\n"
@@ -557,17 +557,37 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
                 tests_dir,
                 "test_serial_observer",
                 (
-                    "import json, os, unittest\n"
+                    "import ctypes, json, os, unittest\n"
                     "from pathlib import Path\n"
+                    "def _pid_alive(pid: int) -> bool:\n"
+                    "    if os.name == 'nt':\n"
+                    "        k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+                    "        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n"
+                    "        k32.OpenProcess.restype = ctypes.c_void_p\n"
+                    "        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]\n"
+                    "        k32.GetExitCodeProcess.restype = ctypes.c_int\n"
+                    "        k32.CloseHandle.argtypes = [ctypes.c_void_p]\n"
+                    "        k32.CloseHandle.restype = ctypes.c_int\n"
+                    "        handle = k32.OpenProcess(0x1000, 0, pid)\n"
+                    "        if not handle:\n"
+                    "            return False\n"
+                    "        try:\n"
+                    "            code = ctypes.c_uint32(0)\n"
+                    "            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):\n"
+                    "                return False\n"
+                    "            return code.value == 259\n"
+                    "        finally:\n"
+                    "            k32.CloseHandle(handle)\n"
+                    "    try:\n"
+                    "        os.kill(pid, 0)\n"
+                    "        return True\n"
+                    "    except ProcessLookupError:\n"
+                    "        return False\n"
                     "class SerialObserver(unittest.TestCase):\n"
                     "    def test_parallel_descendant_already_dead(self):\n"
                     f"        traces = Path({str(traces)!r})\n"
                     "        pid = int((traces / 'child_pid').read_text(encoding='utf-8'))\n"
-                    "        try:\n"
-                    "            os.kill(pid, 0)\n"
-                    "            alive = True\n"
-                    "        except ProcessLookupError:\n"
-                    "            alive = False\n"
+                    "        alive = _pid_alive(pid)\n"
                     "        (traces / 'obs.json').write_text(json.dumps({'alive': alive}), encoding='utf-8')\n"
                     "        self.assertFalse(alive, f'parallel descendant pid={pid} still alive in serial phase')\n"
                 ),
@@ -584,6 +604,26 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
             obs = json.loads((traces / "obs.json").read_text(encoding="utf-8"))
             self.assertFalse(obs["alive"])
             self.assertFalse((traces / "child_finished").exists())
+
+    def test_windows_job_reap_contract_for_exited_worker_with_descendants(self) -> None:
+        fake_k32 = mock.MagicMock()
+        active_seq = iter([1, 0])
+        with (
+            mock.patch.object(unit_runner, "_win32_kernel32", return_value=fake_k32),
+            mock.patch.object(unit_runner, "_win32_job_active_processes", side_effect=lambda _k, _h: next(active_seq)),
+        ):
+            unit_runner._reap_windows_job_object(12345, force_terminate=False)
+        fake_k32.TerminateJobObject.assert_called_once()
+        fake_k32.CloseHandle.assert_called_once()
+
+        fake_k32_clean = mock.MagicMock()
+        with (
+            mock.patch.object(unit_runner, "_win32_kernel32", return_value=fake_k32_clean),
+            mock.patch.object(unit_runner, "_win32_job_active_processes", return_value=0),
+        ):
+            unit_runner._reap_windows_job_object(67890, force_terminate=False)
+        fake_k32_clean.TerminateJobObject.assert_not_called()
+        fake_k32_clean.CloseHandle.assert_called_once()
 
 
 if __name__ == "__main__":
