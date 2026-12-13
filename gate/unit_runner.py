@@ -481,15 +481,24 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_s: float = 1.0)
             proc.wait(timeout=5.0)
         return
 
+    # Leader is still unreaped, so its PID/PGID cannot be recycled before proc.wait().
+    # Always follow SIGTERM with SIGKILL on the process group so descendants that ignore
+    # SIGTERM cannot survive after the leader exits.
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGTERM)
+    if grace_s > 0:
+        time.sleep(min(grace_s, 0.25))
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=grace_s)
-    if proc.poll() is None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
+        proc.wait(timeout=5.0)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.02)
 
 
 def _cleanup_directory(path: Path) -> None:

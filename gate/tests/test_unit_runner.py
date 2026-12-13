@@ -374,13 +374,17 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
                     "class HangTree(unittest.TestCase):\n"
                     "    def test_spawn_grandchild_and_hang(self):\n"
                     "        script = (\n"
-                    "            'import sys, time; from pathlib import Path; '\n"
-                    "            'Path(sys.argv[1]).write_text(\"started\", encoding=\"utf-8\"); '\n"
-                    f"            'time.sleep({grandchild_sleep}); '\n"
-                    "            'Path(sys.argv[2]).write_text(\"late\", encoding=\"utf-8\")'\n"
+                    "            'import os, signal, sys, time\\n'\n"
+                    "            'from pathlib import Path\\n'\n"
+                    "            'if os.name != \"nt\":\\n'\n"
+                    "            '    signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                    "            'Path(sys.argv[1]).write_text(\"started\", encoding=\"utf-8\")\\n'\n"
+                    f"            'time.sleep({grandchild_sleep})\\n'\n"
+                    "            'Path(sys.argv[2]).write_text(\"late\", encoding=\"utf-8\")\\n'\n"
                     "        )\n"
                     f"        p = subprocess.Popen([sys.executable, '-c', script, {str(started_marker)!r}, {str(late_marker)!r}])\n"
                     "        p.wait()\n"
+                    "        self.assertEqual(p.returncode, 0)\n"
                 ),
             )
             summary = unit_runner.run_unit_suite(
