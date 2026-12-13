@@ -736,7 +736,7 @@ def _build_recommendations_and_summary(
                 else:
                     recs.append(HelpRecommendation(
                         "medium", f"需求 {_issue_label(item)} 当前处于「{lc or '未开工/已停'}」状态",
-                        "如需启动或恢复推进，请先让搭档核对推进路线与卡点再确认开工",
+                        f"如需启动或恢复推进，请先让搭档核对推进路线与卡点，确认后由搭档执行 `loop record run --issue {ref} --file <含 state: on 的文件> --json` 开工（格式见 `loop record --help`）",
                         f"需求 {ref} 目前处于暂停或未开工状态，请先帮我核对当前进展和路线，确认后再决定是否继续推进。",
                         f"loop status --issue {ref} --json",
                     ))
@@ -800,7 +800,11 @@ def _build_recommendations_and_summary(
             if first_lc == "已结束":
                 summary = f"查询到的需求 {_issue_label(first_idle)} 已结束归档，当前无待处理的活跃操作；如需回顾或立项后续需求，可将下方话术发给搭档。"
             else:
-                summary = f"查询到的需求 {_issue_label(first_idle)} 当前处于「{first_lc or '未开工/已停'}」状态，暂未在推进；如需启动或恢复，请先与搭档确认路线。"
+                first_idle_ref = str(first_idle.get("issue") or "")
+                summary = (
+                    f"查询到的需求 {_issue_label(first_idle)} 当前处于「{first_lc or '未开工/已停'}」状态，暂未在推进；"
+                    f"如需启动或恢复，请先与搭档确认路线并由搭档执行 `loop record run --issue {first_idle_ref} --file <含 state: on 的文件> --json` 开工。"
+                )
         else:
             summary = "当前没有进行中或待你拍板的活跃需求，环境状态清晰，随时可以向搭档发起新需求。"
 

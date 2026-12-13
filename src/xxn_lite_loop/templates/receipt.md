@@ -1,5 +1,7 @@
 ---
 # 状态只能是：完成 / 卡住 / 待确认
+# 注意：公共字段 by 及交付/修复的 delivery_pr（{pr, head}）均由 loop receipt 自动填写，严禁手写；
+# 交付（3.x）与修复（3.修-B<k>）交回前须先推干活分支并执行 loop pr create，且无独立审稿子命令，逐轮审稿结论统一填下方 reviews。
 status: 完成
 # 完成判定逐条给真实命令或产物证据；status=完成 时全部 ok 必须为 true，且 evidence 不得留空或占位符
 checks:
