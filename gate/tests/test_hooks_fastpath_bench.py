@@ -1,0 +1,119 @@
+"""Dedicated POSIX thin-shell fast-path wall-clock microbenchmarks (<50ms, zero Python).
+
+Scheduled in `gate/unit_runner.py`'s exclusive serial tail phase so multi-bucket
+fork/exec contention never distorts sub-50ms shell startup measurements.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from hooks_e2e_helpers import (  # noqa: E402
+    POSIX_HOOK,
+    available_posix_shells,
+    base_env,
+    decode_utf8,
+    run_posix_hook,
+    setup_workspace_dirs,
+)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell hook fast-path benchmarks require POSIX sh")
+class TestPosixHookFastpathBench(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.dirs = setup_workspace_dirs(self.root)
+        self.shells = available_posix_shells()
+        self.assertTrue(self.shells, "At least /bin/sh must exist on POSIX")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _create_fake_python_env(self, dirname: str, marker_name: str) -> tuple[dict[str, str], Path]:
+        miss_env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop-missing", clear_path=True)
+        spy_dir = self.root / dirname
+        spy_dir.mkdir(exist_ok=True)
+        spy_marker = self.root / marker_name
+        for py_name in ("python", "python3"):
+            spy_py = spy_dir / py_name
+            spy_py.write_text(f"#!/bin/sh\necho invoked > '{spy_marker}'\nexit 99\n", encoding="utf-8")
+            spy_py.chmod(0o755)
+        spy_env = {**miss_env, "PATH": f"{spy_dir}{os.pathsep}{miss_env.get('PATH', '')}"}
+        return spy_env, spy_marker
+
+    def test_outside_thin_shell_dry_run_zero_python_and_under_50ms(self) -> None:
+        sh_exe = self.shells[0][1]
+        spy_env, spy_marker = self._create_fake_python_env("spy-python-bin", "outside-python-invoked.marker")
+        ec_in = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}}).encode("utf-8")
+
+        # 1 untimed warmup to eliminate cold page-cache jitter.
+        warmup = run_posix_hook(
+            sh_exe,
+            POSIX_HOOK,
+            ["--protocol", "exit-code"],
+            cwd=self.dirs["outside"],
+            env=spy_env,
+            stdin_bytes=ec_in,
+        )
+        self.assertEqual(warmup.returncode, 0)
+        self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback must not invoke python")
+
+        samples: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            r_perf = run_posix_hook(
+                sh_exe,
+                POSIX_HOOK,
+                ["--protocol", "exit-code"],
+                cwd=self.dirs["outside"],
+                env=spy_env,
+                stdin_bytes=ec_in,
+            )
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(r_perf.returncode, 0)
+        self.assertFalse(spy_marker.exists(), "Outside thin-shell fallback invoked python")
+        median_ms = sorted(samples)[len(samples) // 2]
+        self.assertLess(median_ms, 50.0, f"Outside thin-shell dry-run median {median_ms:.1f}ms (budget < 50ms)")
+
+    def test_workspace_paths_clean_fastpath_zero_python_and_under_50ms(self) -> None:
+        sh_exe = self.shells[0][1]
+        outside = self.dirs["outside"]
+        fake_py_env, py_marker = self._create_fake_python_env("fake-python-wp", "wp-python-invoked.marker")
+        payload = json.dumps(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(outside),
+                "workspacePaths": [str(outside)],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }
+        ).encode("utf-8")
+
+        # 1 untimed warmup to eliminate cold page-cache jitter.
+        warmup = run_posix_hook(sh_exe, POSIX_HOOK, [], cwd=outside, env=fake_py_env, stdin_bytes=payload)
+        self.assertEqual((warmup.returncode, decode_utf8(warmup.stdout).strip()), (0, '{"decision":"allow"}'))
+        self.assertFalse(py_marker.exists(), "Clean workspacePaths fast-path must never invoke python/python3")
+
+        samples: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            r_perf = run_posix_hook(sh_exe, POSIX_HOOK, [], cwd=outside, env=fake_py_env, stdin_bytes=payload)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual((r_perf.returncode, decode_utf8(r_perf.stdout).strip()), (0, '{"decision":"allow"}'))
+        self.assertFalse(py_marker.exists(), "Clean workspacePaths fast-path must never invoke python/python3")
+        median_ms = sorted(samples)[len(samples) // 2]
+        self.assertLess(median_ms, 50.0, f"Clean workspacePaths fast-path median {median_ms:.1f}ms >= 50ms")
+
+
+if __name__ == "__main__":
+    unittest.main()

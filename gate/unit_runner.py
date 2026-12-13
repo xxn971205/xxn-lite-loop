@@ -28,6 +28,10 @@ MIN_UNIT_JOBS = 1
 MAX_UNIT_JOBS = 4
 DEFAULT_BUCKET_TIMEOUT_SECONDS = 600.0
 
+# Scheduling hints for wall-clock microbenchmark modules that must execute in an
+# exclusive serial tail bucket after all parallel worker buckets have exited.
+SERIAL_MODULES: tuple[str, ...] = ("test_hooks_fastpath_bench",)
+
 # Scheduling hints only (seconds measured in #157 Phase 0). Unknown files always run
 # and receive the median weight; this table never filters which test files execute.
 MODULE_WEIGHT_SECONDS: dict[str, float] = {
@@ -833,43 +837,23 @@ def _resolve_bucket_timeout(timeout_s: float | None, env: Mapping[str, str]) -> 
     return DEFAULT_BUCKET_TIMEOUT_SECONDS
 
 
-def run_unit_suite(
+def _execute_phase_plans(
+    phase_plans: Sequence[BucketPlan],
     *,
-    jobs: int | None = None,
-    tests_dir: Path = DEFAULT_TESTS_DIR,
-    repo_root: Path = REPO_ROOT,
-    cold_spawn: bool = False,
-    bucket_timeout_s: float | None = None,
-    weights: Mapping[str, float] | None = None,
-    base_env: Mapping[str, str] | None = None,
-    modules: Sequence[str] | None = None,
-    replay_logs: bool = True,
-    stream: Any = None,
-    err_stream: Any = None,
-) -> UnitRunSummary:
-    """Discover, partition, execute, verify, and clean up the unit test suite."""
-    env_source = os.environ if base_env is None else base_env
-    effective_jobs = resolve_unit_jobs(jobs, env=env_source)
-    timeout_s = _resolve_bucket_timeout(bucket_timeout_s, env_source)
-    out = sys.stdout if stream is None else stream
-    err_out = (sys.stderr if stream is None else stream) if err_stream is None else err_stream
-
-    resolved_tests_dir = Path(tests_dir).resolve()
-    resolved_repo_root = Path(repo_root).resolve()
-    target_modules = list(modules) if modules is not None else discover_test_modules(resolved_tests_dir)
-    plans = plan_buckets(target_modules, effective_jobs, weights=weights)
-
-    # Resolve parent UV caches BEFORE overriding per-bucket HOME/USERPROFILE.
-    uv_cache_dir = resolve_uv_cache_dir(env_source)
-    uv_python_install_dir = resolve_uv_python_install_dir(env_source)
-
-    run_root = Path(tempfile.mkdtemp(prefix="loop_unit_runner_"))
-    start_all = time.perf_counter()
+    run_root: Path,
+    env_source: Mapping[str, str],
+    resolved_repo_root: Path,
+    resolved_tests_dir: Path,
+    cold_spawn: bool,
+    uv_cache_dir: str | None,
+    uv_python_install_dir: str | None,
+    timeout_s: float,
+    results_by_index: dict[int, BucketResult],
+) -> None:
+    """Launch all buckets in one phase, wait/reap every worker tree before returning."""
     active: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float]] = []
-    results_by_index: dict[int, BucketResult] = {}
-
     try:
-        for plan in plans:
+        for plan in phase_plans:
             bucket_root = run_root / f"bucket_{plan.index}"
             bucket_root.mkdir(parents=True, exist_ok=True)
             plan_file = bucket_root / "plan.json"
@@ -926,7 +910,6 @@ def run_unit_suite(
                 raise
             active.append((plan, proc, result_file, log_file, log_handle, time.perf_counter()))
 
-        # Poll all workers until completion or per-bucket timeout.
         remaining = list(active)
         while remaining:
             still_running: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float]] = []
@@ -962,13 +945,6 @@ def run_unit_suite(
             remaining = still_running
             if remaining:
                 time.sleep(0.05)
-    except BaseException:
-        for _plan, proc, _result_file, _log_file, log_handle, _started_at in active:
-            with contextlib.suppress(BaseException):
-                terminate_process_tree(proc)
-            with contextlib.suppress(BaseException):
-                log_handle.close()
-        raise
     finally:
         for _plan, proc, _result_file, _log_file, log_handle, _started_at in active:
             if proc.poll() is None:
@@ -976,6 +952,87 @@ def run_unit_suite(
                     terminate_process_tree(proc)
             with contextlib.suppress(BaseException):
                 log_handle.close()
+
+
+def run_unit_suite(
+    *,
+    jobs: int | None = None,
+    tests_dir: Path = DEFAULT_TESTS_DIR,
+    repo_root: Path = REPO_ROOT,
+    cold_spawn: bool = False,
+    bucket_timeout_s: float | None = None,
+    weights: Mapping[str, float] | None = None,
+    base_env: Mapping[str, str] | None = None,
+    modules: Sequence[str] | None = None,
+    serial_modules: Sequence[str] | None = None,
+    replay_logs: bool = True,
+    stream: Any = None,
+    err_stream: Any = None,
+) -> UnitRunSummary:
+    """Discover, partition, execute, verify, and clean up the unit test suite."""
+    env_source = os.environ if base_env is None else base_env
+    effective_jobs = resolve_unit_jobs(jobs, env=env_source)
+    timeout_s = _resolve_bucket_timeout(bucket_timeout_s, env_source)
+    out = sys.stdout if stream is None else stream
+    err_out = (sys.stderr if stream is None else stream) if err_stream is None else err_stream
+
+    resolved_tests_dir = Path(tests_dir).resolve()
+    resolved_repo_root = Path(repo_root).resolve()
+    target_modules = list(modules) if modules is not None else discover_test_modules(resolved_tests_dir)
+    if not target_modules:
+        raise ValueError("cannot plan buckets for an empty module list")
+    if len(target_modules) != len(set(target_modules)):
+        raise ValueError("duplicate modules in run_unit_suite input")
+
+    serial_set = set(SERIAL_MODULES if serial_modules is None else serial_modules)
+    hit_serial_modules = sorted(m for m in target_modules if m in serial_set)
+    parallel_modules = [m for m in target_modules if m not in serial_set]
+
+    has_serial_tail = False
+    if effective_jobs == 1 or not parallel_modules:
+        plans = plan_buckets(target_modules, 1, weights=weights)
+        phases: list[list[BucketPlan]] = [plans]
+        parallel_bucket_count = 1
+    elif not hit_serial_modules:
+        plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        phases = [plans]
+        parallel_bucket_count = len(plans)
+    else:
+        parallel_plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        serial_template = plan_buckets(hit_serial_modules, 1, weights=weights)[0]
+        serial_plan = BucketPlan(
+            index=len(parallel_plans),
+            modules=serial_template.modules,
+            estimated_weight=serial_template.estimated_weight,
+        )
+        plans = [*parallel_plans, serial_plan]
+        phases = [parallel_plans, [serial_plan]]
+        has_serial_tail = True
+        parallel_bucket_count = len(parallel_plans)
+
+    # Resolve parent UV caches BEFORE overriding per-bucket HOME/USERPROFILE.
+    uv_cache_dir = resolve_uv_cache_dir(env_source)
+    uv_python_install_dir = resolve_uv_python_install_dir(env_source)
+
+    run_root = Path(tempfile.mkdtemp(prefix="loop_unit_runner_"))
+    start_all = time.perf_counter()
+    results_by_index: dict[int, BucketResult] = {}
+
+    try:
+        for phase_plans in phases:
+            _execute_phase_plans(
+                phase_plans,
+                run_root=run_root,
+                env_source=env_source,
+                resolved_repo_root=resolved_repo_root,
+                resolved_tests_dir=resolved_tests_dir,
+                cold_spawn=cold_spawn,
+                uv_cache_dir=uv_cache_dir,
+                uv_python_install_dir=uv_python_install_dir,
+                timeout_s=timeout_s,
+                results_by_index=results_by_index,
+            )
+    finally:
         _cleanup_directory(run_root)
 
     ordered_buckets = tuple(results_by_index[p.index] for p in plans)
@@ -1019,7 +1076,12 @@ def run_unit_suite(
                     out.write("\n")
                 out.flush()
 
-    mode_label = "serial" if len(ordered_buckets) == 1 else f"parallel({len(ordered_buckets)} buckets)"
+    if len(ordered_buckets) == 1:
+        mode_label = "serial"
+    elif has_serial_tail:
+        mode_label = f"parallel({parallel_bucket_count} buckets + 1 serial)"
+    else:
+        mode_label = f"parallel({len(ordered_buckets)} buckets)"
     print(
         f"[unit-runner] mode={mode_label} jobs={effective_jobs} "
         f"modules={len(target_modules)} discovered={len(all_discovered)} "
