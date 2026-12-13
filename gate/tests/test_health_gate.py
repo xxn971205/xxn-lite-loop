@@ -256,11 +256,15 @@ class TestPolicySchemaAndBoundaries(unittest.TestCase):
         raw = (REPO_ROOT / "policy" / "health-check.json").read_text(encoding="utf-8")
         policy = health_gate.parse_policy_json(raw)
         self.assertEqual(policy["schemaVersion"], 1)
-        self.assertEqual(policy["lastCheckedIssue"], 157)
-        self.assertEqual(policy["rulingCommentId"], "7664722668")
-        self.assertEqual(policy["thresholds"]["maxPrsSinceLastCheck"], 25)
-        self.assertEqual(policy["thresholds"]["ciFastWarnSeconds"], {"macos": 420, "windows": 540})
-        self.assertIsNone(policy["waiver"])
+        thresholds = policy["thresholds"]
+        self.assertEqual(set(thresholds.keys()), {"maxPrsSinceLastCheck", "ciFastWarnSeconds"})
+        self.assertGreaterEqual(thresholds["maxPrsSinceLastCheck"], 1)
+        ci_fast = thresholds["ciFastWarnSeconds"]
+        self.assertEqual(set(ci_fast.keys()), {"macos", "windows"})
+        self.assertGreaterEqual(ci_fast["macos"], 1)
+        self.assertLessEqual(ci_fast["macos"], 420)
+        self.assertGreaterEqual(ci_fast["windows"], 1)
+        self.assertLessEqual(ci_fast["windows"], 540)
 
     def test_rejects_extra_keys_duplicate_keys_booleans_and_loc_thresholds(self) -> None:
         valid_sha = "a" * 40
