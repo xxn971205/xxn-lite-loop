@@ -104,7 +104,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  - receipt（含 review 逐轮审稿结论 reviews，delivery_pr 自动读取平台 PR）-> `loop receipt --brief <简报key> --file <回执.md>`\n"
             "  - ruling -> `loop ruling --brief <简报key> --file <裁决.md>`\n"
             "  - retro -> `loop retro <metrics|validate|redact|apply>`（模板见 `loop template retro`）\n"
-            "  - brief / claim / merge / stopped / void / close -> 对应同名子命令"
+            "  - stopped -> `loop stop --action <动作key>`\n"
+            "  - brief / claim / merge / void / close -> 对应同名子命令"
         ),
         epilog=(
             "常用示例：\n"

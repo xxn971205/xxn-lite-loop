@@ -149,8 +149,28 @@ class TestP0RunStartSelfDiscovery(unittest.TestCase):
             "--file",
             "--body",
             "loop record run",
+            "stopped -> `loop stop --action <动作key>`",
         ):
             self.assertIn(token, rec_help, f"loop record --help missing {token!r}")
+
+        # Every dedicated subcommand referenced in `loop record --help` (explicit or `对应同名子命令`) must exist.
+        valid_subcommands = set(loop_mod.build_parser()._subparsers._group_actions[0].choices.keys())
+        same_name_match = re.search(r"-\s*([a-z0-9_/\s-]+?)\s*->\s*对应同名子命令", rec_help)
+        self.assertIsNotNone(same_name_match, f"missing same-name mapping line in loop record --help:\n{rec_help}")
+        same_name_cmds = [part.strip() for part in same_name_match.group(1).split("/") if part.strip()]
+        self.assertTrue(same_name_cmds)
+        for cmd_name in same_name_cmds:
+            self.assertIn(
+                cmd_name,
+                valid_subcommands,
+                f"loop record --help lists non-existent same-name subcommand {cmd_name!r}",
+            )
+        for ref_cmd in re.findall(r"`loop\s+([a-z][a-z0-9-]*)\b", rec_help):
+            self.assertIn(
+                ref_cmd,
+                valid_subcommands,
+                f"loop record --help references non-existent subcommand `loop {ref_cmd}`",
+            )
 
         # Extract the documented JSON examples for `run` on & off and execute them live!
         objs = _extract_json_objects(rec_help)
