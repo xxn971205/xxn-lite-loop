@@ -545,7 +545,7 @@ class TestVerifyPolicyHardGate(unittest.TestCase):
                 )
                 self.assertEqual(rc_miss_num, 2)
 
-            # Relaxation WITH flag AND explicit new number 450 in body -> exit 0
+            # Relaxation WITH flag AND explicit new number 450 bound to macOS -> exit 0
             relax_explicit = {
                 "/repos/xxn971205/xxn-lite-loop/issues/comments/7664722668": (
                     200,
@@ -565,6 +565,58 @@ class TestVerifyPolicyHardGate(unittest.TestCase):
                     client=health_gate.GitHubClient(api_base=srv.base_url),
                 )
                 self.assertEqual(rc_ok_relax, 0, payload_ok_relax)
+
+            # Cross-metric hijack: ruling authorizes {"macos": 420, "windows": 540} (NOT maxPrsSinceLastCheck=540) -> exit 2
+            _git(work, "reset", "--hard", s_main)
+            hijack_policy = _base_policy(s_main, max_prs=540, macos_s=420, windows_s=540)
+            s_hijack = _commit_files(
+                work,
+                {"policy/health-check.json": json.dumps(hijack_policy, indent=2) + "\n"},
+                "hijack maxPrsSinceLastCheck with windows number 540",
+            )
+            cross_metric_routes = {
+                "/repos/xxn971205/xxn-lite-loop/issues/comments/7664722668": (
+                    200,
+                    _ruling_comment_obj(
+                        body=(
+                            '<!-- lh:v1 {"kind":"ruling","decisions":["D1"],"allow_threshold_relax":true} -->\n'
+                            '总镖头裁决：Phase 3 建档上限初值修订为 {"macos": 420, "windows": 540}。'
+                        )
+                    ),
+                ),
+                "/repos/xxn971205/xxn-lite-loop/issues/157": (200, {"number": 157, "state": "open"}),
+            }
+            with _LocalGitHubServer(cross_metric_routes) as srv:
+                rc_hijack, payload_hijack = health_gate.verify_policy(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    base_sha=s_main,
+                    head_sha=s_hijack,
+                    event="pull_request",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                )
+                self.assertEqual(rc_hijack, 2, payload_hijack)
+                self.assertIn("maxPrsSinceLastCheck", "\n".join(payload_hijack["errors"]))
+
+            # Cross-metric hijack #2: relaxing macOS to 540 using a ruling that binds 540 to windows -> exit 2
+            _git(work, "reset", "--hard", s_main)
+            mac_hijack_policy = _base_policy(s_main, max_prs=25, macos_s=540, windows_s=540)
+            s_mac_hijack = _commit_files(
+                work,
+                {"policy/health-check.json": json.dumps(mac_hijack_policy, indent=2) + "\n"},
+                "hijack macos with windows number 540",
+            )
+            with _LocalGitHubServer(cross_metric_routes) as srv:
+                rc_mh, payload_mh = health_gate.verify_policy(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    base_sha=s_main,
+                    head_sha=s_mac_hijack,
+                    event="pull_request",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                )
+                self.assertEqual(rc_mh, 2, payload_mh)
+                self.assertIn("ciFastWarnSeconds.macos", "\n".join(payload_mh["errors"]))
 
             # Modifying docs/testing-health-standard.md alone on CLOSED issue -> exit 2
             _git(work, "reset", "--hard", s_main)
@@ -1183,6 +1235,47 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
             self.assertEqual(rc_drift, 2, payload_drift)
             self.assertEqual(payload_drift["status"], "unknown")
 
+    def test_check_accepts_head_workflow_dispatch_even_when_associated_pr_tree_differs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, head_sha, commits, tree_sha = self._build_synced_repo(Path(tmp), extra_commits=1, max_prs=25)
+            routes = self._standard_routes(
+                head_sha=head_sha,
+                commits=commits,
+                tree_sha=tree_sha,
+                remote_tree_sha="f" * 40,
+            )
+            routes[
+                f"/repos/xxn971205/xxn-lite-loop/actions/workflows/ci.yml/runs?head_sha={head_sha}&event=workflow_dispatch&status=completed&per_page=20"
+            ] = (
+                200,
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 7001,
+                            "head_sha": head_sha,
+                            "conclusion": "success",
+                            "created_at": "2026-12-13T06:00:00Z",
+                        }
+                    ]
+                },
+            )
+            routes["/repos/xxn971205/xxn-lite-loop/actions/runs/7001/jobs?per_page=100"] = (
+                200,
+                _fast_jobs_payload(mac_seconds=200, win_seconds=300),
+            )
+            with _LocalGitHubServer(routes) as srv:
+                rc, payload = health_gate.run_check(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    target_issue=200,
+                    milestone="v4.0",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                )
+                self.assertEqual(rc, 0, payload)
+                self.assertEqual(payload["status"], "pass")
+                self.assertEqual(payload["fastMs"], {"macos": 200_000, "windows": 300_000})
+                self.assertEqual(payload["errors"], [])
+
 
 class TestOfflineObserveAndHygiene(unittest.TestCase):
     def test_observe_is_strictly_offline_in_process_and_always_exits_0(self) -> None:
@@ -1190,38 +1283,81 @@ class TestOfflineObserveAndHygiene(unittest.TestCase):
             raise AssertionError("observe must never access the network")
 
         with mock.patch("urllib.request.urlopen", side_effect=_forbid_network):
+            # On real repo: only assert Soft-in-Flight invariants that stay green even when cadence later becomes due
             t0 = time.perf_counter()
-            rc_ok, payload_ok, line_ok = health_gate.observe_health(
+            rc_real, payload_real, line_real = health_gate.observe_health(
                 repo_root=REPO_ROOT,
                 fast_seconds=120.0,
                 platform_override="macos",
             )
             elapsed_s = time.perf_counter() - t0
-            self.assertEqual(rc_ok, 0)
-            self.assertEqual(payload_ok["mode"], "observe")
-            self.assertEqual(payload_ok["status"], "ok")
-            self.assertEqual(payload_ok["triggers"], [])
-            self.assertIn("health-check observe: ok", line_ok)
+            self.assertEqual(rc_real, 0)
+            self.assertEqual(payload_real["mode"], "observe")
+            self.assertIn(payload_real["status"], ("ok", "due"))
+            self.assertTrue(
+                line_real.startswith("health-check observe: ok")
+                or line_real.startswith("WARNING: health-check due ("),
+                line_real,
+            )
             self.assertLess(elapsed_s, 1.0, f"in-process observe unexpectedly slow: {elapsed_s:.3f}s")
 
             # Soft LOC evidence present and never generates hard triggers
-            loc_ev = next((e for e in payload_ok["evidence"] if e.get("id") == "soft_loc"), None)
+            loc_ev = next((e for e in payload_real["evidence"] if e.get("id") == "soft_loc"), None)
             self.assertIsNotNone(loc_ev)
             assert loc_ev is not None
             self.assertGreater(loc_ev["prodLoc"], 0)
             self.assertGreater(loc_ev["unitLoc"], 0)
             self.assertIsNotNone(loc_ev["testToProdRatio"])
 
-            # Exceeding fast threshold -> due warning but still rc=0
-            rc_due, payload_due, line_due = health_gate.observe_health(
-                repo_root=REPO_ROOT,
-                fast_seconds=425.0,
-                platform_override="macos",
-            )
-            self.assertEqual(rc_due, 0)
-            self.assertEqual(payload_due["status"], "due")
-            self.assertEqual(payload_due["triggers"], ["fast_macos"])
-            self.assertTrue(line_due.startswith("WARNING: health-check due ("))
+            # Deterministic ok / fast-due / cadence-due checks in isolated temp git repo (never rots with repo history)
+            with tempfile.TemporaryDirectory() as tmp:
+                work, _ = _init_repo_with_origin(Path(tmp))
+                base_sha = _commit_files(
+                    work,
+                    {
+                        "src/xxn_lite_loop/mod.py": "x = 1\n" * 10,
+                        "gate/tests/test_mod.py": "y = 1\n" * 5,
+                    },
+                    "init",
+                )
+                pol = _base_policy(base_sha, max_prs=3, macos_s=420, windows_s=540)
+                _commit_files(work, {"policy/health-check.json": json.dumps(pol) + "\n"}, "add policy")
+
+                rc_ok, payload_ok, line_ok = health_gate.observe_health(
+                    repo_root=work,
+                    fast_seconds=120.0,
+                    platform_override="macos",
+                )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(payload_ok["status"], "ok")
+                self.assertEqual(payload_ok["prCount"], 1)
+                self.assertEqual(payload_ok["triggers"], [])
+                self.assertIn("health-check observe: ok", line_ok)
+
+                # Exceeding fast threshold -> due warning with exact fast_macos trigger, still rc=0
+                rc_due, payload_due, line_due = health_gate.observe_health(
+                    repo_root=work,
+                    fast_seconds=425.0,
+                    platform_override="macos",
+                )
+                self.assertEqual(rc_due, 0)
+                self.assertEqual(payload_due["status"], "due")
+                self.assertEqual(payload_due["triggers"], ["fast_macos"])
+                self.assertTrue(line_due.startswith("WARNING: health-check due ("))
+
+                # Reaching cadence threshold (3 commits >= maxPrsSinceLastCheck=3) -> due warning, still rc=0
+                _commit_files(work, {"a.txt": "2\n"}, "c2")
+                _commit_files(work, {"b.txt": "3\n"}, "c3")
+                rc_cad, payload_cad, line_cad = health_gate.observe_health(
+                    repo_root=work,
+                    fast_seconds=120.0,
+                    platform_override="macos",
+                )
+                self.assertEqual(rc_cad, 0)
+                self.assertEqual(payload_cad["status"], "due")
+                self.assertEqual(payload_cad["prCount"], 3)
+                self.assertEqual(payload_cad["triggers"], ["cadence_prs"])
+                self.assertTrue(line_cad.startswith("WARNING: health-check due ("))
 
             # Missing policy -> unknown warning but still rc=0
             with tempfile.TemporaryDirectory() as tmp:

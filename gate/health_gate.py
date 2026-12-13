@@ -645,6 +645,50 @@ def verify_waiver_live(
     return evidence
 
 
+def _ruling_mentions_metric_value(ruling_body: str, metric_name: str, new_val: int) -> bool:
+    """Verify the ruling body explicitly binds `new_val` to the specific relaxed threshold field."""
+    num_pat = rf"(?<!\d){new_val}(?!\d)"
+    lines = ruling_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    if metric_name == "maxPrsSinceLastCheck":
+        label_re = re.compile(
+            r"(?:maxPrsSinceLastCheck|max_prs|累计[^，。,;\n]{0,12}PR\s*数?|合入\s*PR\s*数?|PR\s*数(?:上限|阈值)?)",
+            re.IGNORECASE,
+        )
+        other_re = re.compile(r"\b(?:macos|windows|ciFastWarnSeconds)\b", re.IGNORECASE)
+        for line in lines:
+            for match in label_re.finditer(line):
+                tail = line[match.end() :]
+                num_match = re.search(num_pat, tail)
+                if num_match and not other_re.search(tail[: num_match.start()]):
+                    return True
+        return False
+
+    if metric_name == "ciFastWarnSeconds.macos":
+        label_re = re.compile(r"\bmacos\b", re.IGNORECASE)
+        other_re = re.compile(r"\b(?:windows|maxPrsSinceLastCheck)\b", re.IGNORECASE)
+        for line in lines:
+            for match in label_re.finditer(line):
+                tail = line[match.end() :]
+                num_match = re.search(num_pat, tail)
+                if num_match and not other_re.search(tail[: num_match.start()]):
+                    return True
+        return False
+
+    if metric_name == "ciFastWarnSeconds.windows":
+        label_re = re.compile(r"\bwindows\b", re.IGNORECASE)
+        other_re = re.compile(r"\b(?:macos|maxPrsSinceLastCheck)\b", re.IGNORECASE)
+        for line in lines:
+            for match in label_re.finditer(line):
+                tail = line[match.end() :]
+                num_match = re.search(num_pat, tail)
+                if num_match and not other_re.search(tail[: num_match.start()]):
+                    return True
+        return False
+
+    return bool(re.search(num_pat, ruling_body))
+
+
 def _check_threshold_monotonicity(
     base_policy: dict[str, Any],
     cand_policy: dict[str, Any],
@@ -683,9 +727,9 @@ def _check_threshold_monotonicity(
         )
 
     for name, old_val, new_val in relaxed:
-        if not re.search(rf"(?<!\d){new_val}(?!\d)", ruling_body):
+        if not _ruling_mentions_metric_value(ruling_body, name, new_val):
             raise PolicyError(
-                f"阈值放宽 {name} ({old_val}->{new_val}) 未在裁决正文中显式写明新数值 {new_val}"
+                f"阈值放宽 {name} ({old_val}->{new_val}) 未在裁决正文中明确绑定该字段与新数值 {new_val}"
             )
     if relaxed_milestone is not None:
         old_ms, new_ms = relaxed_milestone
@@ -1136,6 +1180,7 @@ def _fetch_trusted_fast_timings(
         if len(matched_head_prs) == 1:
             head_pr = matched_head_prs[0]
 
+    pr_mismatch_reason: str | None = None
     if head_pr is not None:
         pr_head = head_pr.get("head")
         pr_head_sha = pr_head.get("sha") if isinstance(pr_head, dict) else None
@@ -1147,7 +1192,7 @@ def _fetch_trusted_fast_timings(
                 else None
             )
             if remote_tree_sha != local_tree_sha:
-                errors.append(
+                pr_mismatch_reason = (
                     f"ci_fast: PR #{head_pr.get('number')} head {pr_head_sha[:12]} tree "
                     f"({remote_tree_sha}) 与本地 HEAD^{{tree}} ({local_tree_sha}) 不等价"
                 )
@@ -1166,7 +1211,9 @@ def _fetch_trusted_fast_timings(
                             )
 
     if not candidates:
-        if not errors:
+        if pr_mismatch_reason is not None:
+            errors.append(pr_mismatch_reason)
+        elif not errors:
             errors.append(f"ci_fast: 未找到匹配 {head_sha[:12]}（同树）的成功 CI 运行")
         return fast_ms, errors, evidence
 
