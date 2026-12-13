@@ -400,7 +400,20 @@ def _run_lane(
     return LaneResult(lane=lane, passed=False, elapsed_s=time.perf_counter() - start, detail=f"unknown lane: {lane}")
 
 
-def _print_summary(results: list[LaneResult]) -> None:
+def _emit_fast_health_observe(total_s: float) -> None:
+    """Emit offline non-blocking health observation at the tail of `fast` (never changes exit code)."""
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from gate.health_gate import observe_health
+
+        _, _, line = observe_health(repo_root=REPO_ROOT, fast_seconds=total_s)
+        print(line, flush=True)
+    except Exception as exc:
+        print(f"WARNING: health-check observe failed: {exc}", file=sys.stderr, flush=True)
+
+
+def _print_summary(results: list[LaneResult]) -> float:
     total_s = sum(r.elapsed_s for r in results)
     all_passed = all(r.passed for r in results)
     print("\n=== [gate] summary ===", flush=True)
@@ -410,6 +423,7 @@ def _print_summary(results: list[LaneResult]) -> None:
         print(f"  {status:4s}  {res.lane:<16s}  {res.elapsed_s:6.2f}s{suffix}", flush=True)
     verdict = "PASS" if all_passed else "FAIL"
     print(f"OVERALL: {verdict} ({len(results)} lane(s), {total_s:.2f}s)", flush=True)
+    return total_s
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -503,7 +517,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cold_spawn:
         lane_kwargs["cold_spawn"] = True
     results = [_run_lane(lane, **lane_kwargs) for lane in target_lanes]
-    _print_summary(results)
+    total_s = _print_summary(results)
+    if args.profile == "fast":
+        _emit_fast_health_observe(total_s)
     return 0 if all(r.passed for r in results) else 1
 
 

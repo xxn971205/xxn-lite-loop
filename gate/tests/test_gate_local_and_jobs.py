@@ -405,6 +405,50 @@ class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
             ],
         )
 
+    def test_fast_profile_runs_offline_health_observe_without_changing_exit_code(self) -> None:
+        observed_seconds: list[float] = []
+
+        def _fake_run_lane(lane: str, **_kwargs):
+            return gate_run.LaneResult(lane=lane, passed=True, elapsed_s=1.25, detail="ok")
+
+        def _fake_observe(*, repo_root, fast_seconds=None, **_kwargs):
+            observed_seconds.append(float(fast_seconds))
+            return 0, {"status": "due"}, "WARNING: health-check due (triggers=cadence_prs)"
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(gate_run, "_run_lane", side_effect=_fake_run_lane),
+            mock.patch("gate.health_gate.observe_health", side_effect=_fake_observe),
+            redirect_stdout(stdout_buf),
+        ):
+            rc = gate_run.main(["fast"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed_seconds, [5.0])
+        self.assertIn("WARNING: health-check due", stdout_buf.getvalue())
+
+        # Failing lane must stay rc=1 even when observe succeeds, and observe raising must not alter rc=0
+        def _failing_lane(lane: str, **_kwargs):
+            return gate_run.LaneResult(lane=lane, passed=(lane != "unit"), elapsed_s=0.5, detail="fail")
+
+        with (
+            mock.patch.object(gate_run, "_run_lane", side_effect=_failing_lane),
+            mock.patch("gate.health_gate.observe_health", side_effect=_fake_observe),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc_fail = gate_run.main(["fast"])
+        self.assertEqual(rc_fail, 1)
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(gate_run, "_run_lane", side_effect=_fake_run_lane),
+            mock.patch("gate.health_gate.observe_health", side_effect=RuntimeError("boom")),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr_buf),
+        ):
+            rc_err = gate_run.main(["fast"])
+        self.assertEqual(rc_err, 0)
+        self.assertIn("WARNING: health-check observe failed: boom", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

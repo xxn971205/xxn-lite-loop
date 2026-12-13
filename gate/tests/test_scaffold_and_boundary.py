@@ -590,8 +590,12 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             return rest[:end]
 
         changes_block = _job_block("changes")
+        self.assertIn("fetch-depth: 0", changes_block)
         self.assertIn("gate/unit_runner\\.py$", changes_block)
+        self.assertIn("gate/health_gate\\.py$", changes_block)
         self.assertIn("\\.github/workflows/ci\\.yml$", changes_block)
+        self.assertIn('git show "${BASE_SHA}:gate/health_gate.py"', changes_block)
+        self.assertIn("verify-policy", changes_block)
 
         fast_block = _job_block("fast-gate")
         self.assertNotIn("needs:", fast_block, "fast-gate must start concurrently without waiting on wheel-cleanroom")
