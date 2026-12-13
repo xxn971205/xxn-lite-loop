@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
-  "lastCheckedSha": "7f2887e75292694a6a4383a987e3923700333b02",
+  "lastCheckedSha": "39592913102c97ea0c7c13f9c223c98f942dd3d2",
   "lastCheckedDate": "2026-12-13",
   "lastCheckedIssue": 157,
   "lastCheckedMilestone": "v4.0",
   "nextRequiredMilestone": "v4.1",
-  "rulingCommentId": "7664722668",
+  "rulingCommentId": "7666655196",
   "thresholds": {
     "maxPrsSinceLastCheck": 25,
     "ciFastWarnSeconds": {
-      "macos": 420,
-      "windows": 540
+      "macos": 380,
+      "windows": 450
     }
   },
   "waiver": null
