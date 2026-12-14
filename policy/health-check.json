@@ -13,5 +13,16 @@
       "windows": 450
     }
   },
-  "waiver": null
+  "waiver": {
+    "rulingIssue": 168,
+    "rulingCommentId": "7701517672",
+    "targetIssue": 168,
+    "milestone": "v4.0",
+    "triggers": [
+      "fast_windows",
+      "fast_macos"
+    ],
+    "reason": "总镖头裁决优先推进 #168（v4.0.1 子阶段模型细化），Windows/macOS 快检提速安排在 #168 之后独立工程体检处理",
+    "expiresAt": "2026-12-21"
+  }
 }
