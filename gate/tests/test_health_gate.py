@@ -1780,6 +1780,40 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                 ),
             ),
             (
+                "non-first-line header with backticks in JSON strings around waiver",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        "先写说明再放标头\n"
+                        '<!-- lh:v1 {"kind":"ruling","before":"`","waiver":null,"after":"`"} -->\n总镖头裁决：撤销 #200'
+                    ),
+                ),
+            ),
+            (
+                "non-first-line header with embedded --> inside JSON string before waiver",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        "先写说明再放标头\n"
+                        '<!-- lh:v1 {"kind":"ruling","context":"输入含 --> 标记","waiver":null} -->\n总镖头裁决：撤销 #200'
+                    ),
+                ),
+            ),
+            (
+                "unclosed quoted fence does not swallow unquoted header on next line",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        "> ```json\n"
+                        "> 引用里未闭合示例\n"
+                        '<!-- lh:v1 {"kind":"ruling","waiver":null} -->\n总镖头裁决：撤销 #200'
+                    ),
+                ),
+            ),
+            (
                 "oversized 4301-digit milestone in comment waiver",
                 self._comment_waiver_obj(
                     issue=200,
@@ -1877,6 +1911,27 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
             comment_id=95006,
             body='<!-- lh:v1 {"kind":"ruling","scope": waiver} -->\n值位置裸词非键',
         )
+        ordinary_value_with_extra_colon_unquoted = _ruling_comment_obj(
+            issue=200,
+            comment_id=95009,
+            body='<!-- lh:v1 {"kind":"ruling","scope":waiver:null} -->\n值后多余冒号非键',
+        )
+        ordinary_value_with_extra_colon_quoted = _ruling_comment_obj(
+            issue=200,
+            comment_id=95010,
+            body='<!-- lh:v1 {"kind":"ruling","scope":"waiver":null} -->\n引号值后多余冒号非键',
+        )
+        owner_blockquoted_fenced_example = {
+            "id": 95011,
+            "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
+            "user": {"login": "xxn971205"},
+            "author_association": "OWNER",
+            "body": (
+                "> ```json\n"
+                '> <!-- lh:v1 {"kind":"ruling","waiver":null} -->\n'
+                "> ```\n"
+            ),
+        }
         stage_receipt_inline_backtick_example = {
             "id": 95007,
             "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
@@ -2028,8 +2083,11 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
             ordinary_object_array_waiver_broken,
             ordinary_nested_waiver_key_broken,
             ordinary_unquoted_waiver_value,
+            ordinary_value_with_extra_colon_unquoted,
+            ordinary_value_with_extra_colon_quoted,
             stage_receipt_inline_backtick_example,
             owner_fenced_code_example,
+            owner_blockquoted_fenced_example,
             non_owner_forged_waiver,
             wrong_login_owner_waiver,
             contributor_lh_terminal,

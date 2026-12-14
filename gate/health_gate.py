@@ -114,6 +114,7 @@ LH_V1_RE = re.compile(r"^<!--\s*lh:v1\s+(\{.*\})\s*-->$")
 LH_V_HEADER_OPEN_RE = re.compile(r"<!--\s*lh:v\d+\b", re.IGNORECASE)
 LOOP_V1_OPEN_RE = re.compile(r"<!--\s*loop:v1\b")
 LOOP_V1_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
+BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]*(?:>[ \t]*)+")
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 GITHUB_REMOTE_RE = re.compile(
@@ -768,13 +769,23 @@ def _strip_loop_v1_blocks(text: str) -> str:
     return "".join(out)
 
 
+def _split_blockquote_prefix(line: str) -> tuple[int, str]:
+    match = BLOCKQUOTE_PREFIX_RE.match(line)
+    if not match:
+        return 0, line
+    prefix = match.group(0)
+    return prefix.count(">"), line[match.end() :]
+
+
 def _strip_fenced_code_blocks(text: str) -> str:
     lines = text.split("\n")
+    parsed_lines = [_split_blockquote_prefix(line) for line in lines]
     kept: list[str] = []
     i = 0
     total = len(lines)
     while i < total:
-        match = FENCE_OPEN_RE.match(lines[i])
+        open_depth, inner_line = parsed_lines[i]
+        match = FENCE_OPEN_RE.match(inner_line)
         if match:
             fence = match.group(1)
             info = match.group(2)
@@ -786,10 +797,14 @@ def _strip_fenced_code_blocks(text: str) -> str:
                 continue
             close_idx: int | None = None
             for j in range(i + 1, total):
-                stripped = lines[j].strip(" \t")
-                if len(stripped) >= fence_len and set(stripped) == {fence_char}:
-                    close_idx = j
+                q_depth, q_inner = parsed_lines[j]
+                if q_depth < open_depth:
                     break
+                if q_depth == open_depth:
+                    stripped = q_inner.strip(" \t")
+                    if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                        close_idx = j
+                        break
             if close_idx is not None:
                 i = close_idx + 1
                 continue
@@ -798,55 +813,111 @@ def _strip_fenced_code_blocks(text: str) -> str:
     return "\n".join(kept)
 
 
-def _strip_inline_code_spans_line(line: str) -> str:
-    out: list[str] = []
-    missing_lengths: set[int] = set()
-    i = 0
-    n = len(line)
+def _find_lh_header_close(text: str, start: int) -> int:
+    n = len(text)
+    cursor = start
+    while cursor < n and text[cursor].isspace():
+        cursor += 1
+    if cursor < n and text[cursor] == "{":
+        try:
+            _, json_end = json.JSONDecoder().raw_decode(text, cursor)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            json_end = None
+        if json_end is not None:
+            tail = json_end
+            while tail < n and text[tail].isspace():
+                tail += 1
+            if text.startswith("-->", tail):
+                return tail
+    in_string = False
+    i = start
     while i < n:
-        if line[i] != "`":
-            out.append(line[i])
+        ch = text[i]
+        if in_string:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
             i += 1
             continue
-        run_end = i
-        while run_end < n and line[run_end] == "`":
-            run_end += 1
-        tick_len = run_end - i
-        closed_end: int | None = None
-        if tick_len not in missing_lengths:
-            search = run_end
-            while search < n:
-                if line[search] != "`":
-                    search += 1
-                    continue
-                cand_end = search
-                while cand_end < n and line[cand_end] == "`":
-                    cand_end += 1
-                if cand_end - search == tick_len:
-                    closed_end = cand_end
-                    break
-                search = cand_end
-            if closed_end is None:
-                missing_lengths.add(tick_len)
-        if closed_end is not None:
-            i = closed_end
-        else:
-            out.append(line[i:run_end])
-            i = run_end
-    return "".join(out)
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if text.startswith("-->", i):
+            return i
+        i += 1
+    return -1
 
 
-def _strip_non_header_literals(body: str) -> str:
+def _iter_lh_header_fragments(body: str) -> list[str]:
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     without_loop = _strip_loop_v1_blocks(normalized)
-    without_fences = _strip_fenced_code_blocks(without_loop)
-    return "\n".join(_strip_inline_code_spans_line(line) for line in without_fences.split("\n"))
+    text = _strip_fenced_code_blocks(without_loop)
+    fragments: list[str] = []
+    n = len(text)
+    i = 0
+    line_end = text.find("\n")
+    if line_end == -1:
+        line_end = n
+    missing_lengths: set[int] = set()
+
+    while i < n:
+        if i >= line_end:
+            if text[i] == "\n":
+                i += 1
+            line_end = text.find("\n", i)
+            if line_end == -1:
+                line_end = n
+            missing_lengths.clear()
+            continue
+        if text[i] == "`":
+            run_end = i
+            while run_end < line_end and text[run_end] == "`":
+                run_end += 1
+            tick_len = run_end - i
+            closed_end: int | None = None
+            if tick_len not in missing_lengths:
+                search = run_end
+                while search < line_end:
+                    if text[search] != "`":
+                        search += 1
+                        continue
+                    cand_end = search
+                    while cand_end < line_end and text[cand_end] == "`":
+                        cand_end += 1
+                    if cand_end - search == tick_len:
+                        closed_end = cand_end
+                        break
+                    search = cand_end
+                if closed_end is None:
+                    missing_lengths.add(tick_len)
+            i = closed_end if closed_end is not None else run_end
+            continue
+        if text[i] == "<":
+            match = LH_V_HEADER_OPEN_RE.match(text, i)
+            if match:
+                close_idx = _find_lh_header_close(text, match.end())
+                if close_idx != -1:
+                    fragments.append(text[match.end() : close_idx])
+                    i = close_idx + 3
+                    if i > line_end:
+                        line_end = text.find("\n", i)
+                        if line_end == -1:
+                            line_end = n
+                        missing_lengths.clear()
+                    continue
+                fragments.append(text[match.end() :])
+                break
+        i += 1
+    return fragments
 
 
 def _scan_top_level_object_waiver_key(fragment: str) -> bool:
     brace_depth = 0
     bracket_depth = 0
-    expect_top_key = False
+    top_state = "key"
     seen_top_object = False
     i = 0
     n = len(fragment)
@@ -874,29 +945,32 @@ def _scan_top_level_object_waiver_key(fragment: str) -> bool:
                 i += 1
             token = fragment[start:i]
             if brace_depth == 1 and bracket_depth == 0:
-                if expect_top_key or _next_non_space(i) == ":":
+                if top_state == "key" or (top_state == "after_value" and _next_non_space(i) == ":"):
                     try:
                         decoded = json.loads(token)
                     except (json.JSONDecodeError, ValueError, RecursionError):
                         decoded = None
                     if decoded == "waiver":
                         return True
-                    expect_top_key = False
+                    top_state = "after_key"
+                else:
+                    top_state = "after_value"
             continue
         if ch == "{":
             brace_depth += 1
             if brace_depth == 1 and bracket_depth == 0:
                 seen_top_object = True
-                expect_top_key = True
+                top_state = "key"
             i += 1
             continue
         if ch == "}":
             if brace_depth > 0:
                 brace_depth -= 1
                 if brace_depth == 0 and bracket_depth == 0:
-                    expect_top_key = False
                     if seen_top_object:
                         break
+                elif brace_depth == 1 and bracket_depth == 0:
+                    top_state = "after_value"
             i += 1
             continue
         if ch == "[":
@@ -906,16 +980,18 @@ def _scan_top_level_object_waiver_key(fragment: str) -> bool:
         if ch == "]":
             if bracket_depth > 0:
                 bracket_depth -= 1
+                if brace_depth == 1 and bracket_depth == 0:
+                    top_state = "after_value"
             i += 1
             continue
         if ch == ",":
             if brace_depth == 1 and bracket_depth == 0:
-                expect_top_key = True
+                top_state = "key"
             i += 1
             continue
         if ch == ":":
             if brace_depth == 1 and bracket_depth == 0:
-                expect_top_key = False
+                top_state = "value"
             i += 1
             continue
         if ch == "_" or ch.isalpha():
@@ -925,13 +1001,15 @@ def _scan_top_level_object_waiver_key(fragment: str) -> bool:
                 i += 1
             ident = fragment[start:i]
             if brace_depth == 1 and bracket_depth == 0:
-                if expect_top_key or _next_non_space(i) == ":":
+                if top_state == "key" or (top_state == "after_value" and _next_non_space(i) == ":"):
                     if ident == "waiver":
                         return True
-                    expect_top_key = False
+                    top_state = "after_key"
+                else:
+                    top_state = "after_value"
             continue
         if brace_depth == 1 and bracket_depth == 0:
-            expect_top_key = False
+            top_state = "after_value"
         i += 1
     return False
 
@@ -948,10 +1026,7 @@ def _has_waiver_intent(body: str) -> bool:
     first_meta = parse_lh_v1_header(body)
     if first_meta is not None:
         return "waiver" in first_meta
-    scan_body = _strip_non_header_literals(body)
-    for match in LH_V_HEADER_OPEN_RE.finditer(scan_body):
-        close_idx = scan_body.find("-->", match.end())
-        fragment = scan_body[match.end() : close_idx] if close_idx != -1 else scan_body[match.end() :]
+    for fragment in _iter_lh_header_fragments(body):
         if _header_fragment_has_waiver_key(fragment):
             return True
     return False
