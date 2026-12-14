@@ -112,8 +112,9 @@ DIGITS_RE = re.compile(r"^[1-9]\d*$")
 MILESTONE_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 LH_V1_RE = re.compile(r"^<!--\s*lh:v1\s+(\{.*\})\s*-->$")
 LH_V_HEADER_OPEN_RE = re.compile(r"<!--\s*lh:v\d+\b", re.IGNORECASE)
-JSON_KEY_TOKEN_RE = re.compile(r'("(?:\\.|[^"\\])*")\s*:')
+LOOP_V1_OPEN_RE = re.compile(r"<!--\s*loop:v1\b")
 LOOP_V1_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
+FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 GITHUB_REMOTE_RE = re.compile(
     r"(?:https?://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
@@ -174,7 +175,11 @@ def parse_milestone(value: str) -> tuple[int, int]:
     match = MILESTONE_RE.match(value)
     if not match:
         raise PolicyError(f"里程碑格式非法（须匹配 ^v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$）: {value!r}")
-    return int(match.group(1)), int(match.group(2))
+    try:
+        return int(match.group(1)), int(match.group(2))
+    except ValueError as exc:
+        preview = f"{value[:32]}...(len={len(value)})" if len(value) > 64 else value
+        raise PolicyError(f"里程碑版本号超出整数转换上限: {preview!r}") from exc
 
 
 def parse_iso_date(value: Any, *, field_name: str) -> dt.date:
@@ -726,31 +731,227 @@ def _format_terminal_signal_error(issue_number: int, signal: TerminalSignal) -> 
     )
 
 
-def _header_fragment_has_waiver_key(fragment: str) -> bool:
-    stripped = fragment.strip()
-    try:
-        parsed = parse_strict_json(stripped)
-    except PolicyError:
-        parsed = None
-    if isinstance(parsed, dict):
-        return "waiver" in parsed
-    for match in JSON_KEY_TOKEN_RE.finditer(fragment):
-        try:
-            key = json.loads(match.group(1))
-        except (json.JSONDecodeError, ValueError, RecursionError):
+def _strip_loop_v1_blocks(text: str) -> str:
+    decoder = json.JSONDecoder()
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for match in LOOP_V1_OPEN_RE.finditer(text):
+        if match.start() < pos:
             continue
-        if key == "waiver":
-            return True
+        out.append(text[pos : match.start()])
+        cursor = match.end()
+        while cursor < n and text[cursor].isspace():
+            cursor += 1
+        close_end: int | None = None
+        if cursor < n and text[cursor] == "{":
+            try:
+                _, json_end = decoder.raw_decode(text, cursor)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                json_end = None
+            if json_end is not None:
+                tail = json_end
+                while tail < n and text[tail].isspace():
+                    tail += 1
+                if text.startswith("-->", tail):
+                    close_end = tail + 3
+        if close_end is None:
+            close_idx = text.find("-->", match.end())
+            if close_idx != -1 and not LH_V_HEADER_OPEN_RE.search(text, match.end(), close_idx):
+                close_end = close_idx + 3
+        if close_end is None:
+            out.append(text[match.start() : match.end()])
+            pos = match.end()
+        else:
+            pos = close_end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    lines = text.split("\n")
+    kept: list[str] = []
+    i = 0
+    total = len(lines)
+    while i < total:
+        match = FENCE_OPEN_RE.match(lines[i])
+        if match:
+            fence = match.group(1)
+            info = match.group(2)
+            fence_char = fence[0]
+            fence_len = len(fence)
+            if fence_char == "`" and "`" in info:
+                kept.append(lines[i])
+                i += 1
+                continue
+            close_idx: int | None = None
+            for j in range(i + 1, total):
+                stripped = lines[j].strip(" \t")
+                if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                    close_idx = j
+                    break
+            if close_idx is not None:
+                i = close_idx + 1
+                continue
+        kept.append(lines[i])
+        i += 1
+    return "\n".join(kept)
+
+
+def _strip_inline_code_spans_line(line: str) -> str:
+    out: list[str] = []
+    missing_lengths: set[int] = set()
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i])
+            i += 1
+            continue
+        run_end = i
+        while run_end < n and line[run_end] == "`":
+            run_end += 1
+        tick_len = run_end - i
+        closed_end: int | None = None
+        if tick_len not in missing_lengths:
+            search = run_end
+            while search < n:
+                if line[search] != "`":
+                    search += 1
+                    continue
+                cand_end = search
+                while cand_end < n and line[cand_end] == "`":
+                    cand_end += 1
+                if cand_end - search == tick_len:
+                    closed_end = cand_end
+                    break
+                search = cand_end
+            if closed_end is None:
+                missing_lengths.add(tick_len)
+        if closed_end is not None:
+            i = closed_end
+        else:
+            out.append(line[i:run_end])
+            i = run_end
+    return "".join(out)
+
+
+def _strip_non_header_literals(body: str) -> str:
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    without_loop = _strip_loop_v1_blocks(normalized)
+    without_fences = _strip_fenced_code_blocks(without_loop)
+    return "\n".join(_strip_inline_code_spans_line(line) for line in without_fences.split("\n"))
+
+
+def _scan_top_level_object_waiver_key(fragment: str) -> bool:
+    brace_depth = 0
+    bracket_depth = 0
+    expect_top_key = False
+    seen_top_object = False
+    i = 0
+    n = len(fragment)
+
+    def _next_non_space(idx: int) -> str | None:
+        while idx < n and fragment[idx].isspace():
+            idx += 1
+        return fragment[idx] if idx < n else None
+
+    while i < n:
+        ch = fragment[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if fragment[i] == "\\":
+                    i += 2
+                    continue
+                if fragment[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            token = fragment[start:i]
+            if brace_depth == 1 and bracket_depth == 0:
+                if expect_top_key or _next_non_space(i) == ":":
+                    try:
+                        decoded = json.loads(token)
+                    except (json.JSONDecodeError, ValueError, RecursionError):
+                        decoded = None
+                    if decoded == "waiver":
+                        return True
+                    expect_top_key = False
+            continue
+        if ch == "{":
+            brace_depth += 1
+            if brace_depth == 1 and bracket_depth == 0:
+                seen_top_object = True
+                expect_top_key = True
+            i += 1
+            continue
+        if ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+                if brace_depth == 0 and bracket_depth == 0:
+                    expect_top_key = False
+                    if seen_top_object:
+                        break
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            i += 1
+            continue
+        if ch == ",":
+            if brace_depth == 1 and bracket_depth == 0:
+                expect_top_key = True
+            i += 1
+            continue
+        if ch == ":":
+            if brace_depth == 1 and bracket_depth == 0:
+                expect_top_key = False
+            i += 1
+            continue
+        if ch == "_" or ch.isalpha():
+            start = i
+            i += 1
+            while i < n and (fragment[i] == "_" or fragment[i].isalnum()):
+                i += 1
+            ident = fragment[start:i]
+            if brace_depth == 1 and bracket_depth == 0:
+                if expect_top_key or _next_non_space(i) == ":":
+                    if ident == "waiver":
+                        return True
+                    expect_top_key = False
+            continue
+        if brace_depth == 1 and bracket_depth == 0:
+            expect_top_key = False
+        i += 1
     return False
+
+
+def _header_fragment_has_waiver_key(fragment: str) -> bool:
+    try:
+        parsed = parse_strict_json(fragment.strip())
+    except PolicyError:
+        return _scan_top_level_object_waiver_key(fragment)
+    return isinstance(parsed, dict) and "waiver" in parsed
 
 
 def _has_waiver_intent(body: str) -> bool:
     first_meta = parse_lh_v1_header(body)
     if first_meta is not None:
         return "waiver" in first_meta
-    for match in LH_V_HEADER_OPEN_RE.finditer(body):
-        close_idx = body.find("-->", match.end())
-        fragment = body[match.end() : close_idx] if close_idx != -1 else body[match.end() :]
+    scan_body = _strip_non_header_literals(body)
+    for match in LH_V_HEADER_OPEN_RE.finditer(scan_body):
+        close_idx = scan_body.find("-->", match.end())
+        fragment = scan_body[match.end() : close_idx] if close_idx != -1 else scan_body[match.end() :]
         if _header_fragment_has_waiver_key(fragment):
             return True
     return False

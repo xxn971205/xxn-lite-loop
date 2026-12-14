@@ -1726,6 +1726,68 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                 ),
             ),
             (
+                "missing colon after waiver key",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override='<!-- lh:v1 {"kind":"ruling","waiver" null} -->\n总镖头裁决：撤销 #200 豁免',
+                ),
+            ),
+            (
+                "missing colon with unicode-escaped waiver key",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override='<!-- lh:v1 {"kind":"ruling","\\u0077aiver" null} -->\n总镖头裁决：撤销 #200 豁免',
+                ),
+            ),
+            (
+                "bare quoted waiver key",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override='<!-- lh:v1 {"kind":"ruling","waiver"} -->\n总镖头裁决：#200',
+                ),
+            ),
+            (
+                "bare unquoted waiver identifier key",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override='<!-- lh:v1 {"kind":"ruling", waiver: null} -->\n总镖头裁决：#200',
+                ),
+            ),
+            (
+                "unclosed inline backtick on line 1 does not swallow line 2 header",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        "说明含未闭合反引号 `\n"
+                        '<!-- lh:v1 {"kind":"ruling","waiver":null} -->\n总镖头裁决：撤销 #200'
+                    ),
+                ),
+            ),
+            (
+                "unclosed markdown fence on line 1 does not swallow line 2 header",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        "```json\n"
+                        '<!-- lh:v1 {"kind":"ruling","waiver":null} -->\n总镖头裁决：撤销 #200'
+                    ),
+                ),
+            ),
+            (
+                "oversized 4301-digit milestone in comment waiver",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    milestone="v" + ("1" * 4301) + ".0",
+                ),
+            ),
+            (
                 "explicit waiver=null revocation",
                 self._comment_waiver_obj(issue=200, comment_id=9100, waiver_override=None),
             ),
@@ -1795,6 +1857,68 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
             comment_id=95002,
             body='<!-- lh:v1 {"kind":"ruling","scope":"waiver", broken} -->\n普通非豁免说明',
         )
+        ordinary_array_waiver_literal = _ruling_comment_obj(
+            issue=200,
+            comment_id=95003,
+            body='<!-- lh:v1 ["a", "waiver"] -->\n数组字面量非豁免对象',
+        )
+        ordinary_object_array_waiver_broken = _ruling_comment_obj(
+            issue=200,
+            comment_id=95004,
+            body='<!-- lh:v1 {"kind":"ruling","tags":["a","waiver"], broken} -->\n数组元素非顶层键',
+        )
+        ordinary_nested_waiver_key_broken = _ruling_comment_obj(
+            issue=200,
+            comment_id=95005,
+            body='<!-- lh:v1 {"kind":"ruling","meta":{"waiver":true}, broken} -->\n嵌套对象键非顶层键',
+        )
+        ordinary_unquoted_waiver_value = _ruling_comment_obj(
+            issue=200,
+            comment_id=95006,
+            body='<!-- lh:v1 {"kind":"ruling","scope": waiver} -->\n值位置裸词非键',
+        )
+        stage_receipt_inline_backtick_example = {
+            "id": 95007,
+            "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
+            "user": {"login": "xxn971205"},
+            "author_association": "OWNER",
+            "body": (
+                "**【Loop】回执 · 2 · 完成**\n\n"
+                '支持直读 `<!-- lh:v1 {"kind":"ruling","waiver":{...}} -->` 豁免评论，'
+                '并引用双反引号示例 `` `<!-- lh:v1 {"kind":"ruling","waiver":{...}} -->` ``。\n\n'
+                "<!-- loop:v1\n"
+                + json.dumps(
+                    {
+                        "v": 1,
+                        "kind": "receipt",
+                        "key": "receipt:2#1",
+                        "by": "阶段",
+                        "status": "完成",
+                        "evidence": (
+                            '校验 `<!-- lh:v1 {"kind":"ruling","waiver":{...}} -->` 与 '
+                            '<!-- lh:v1 {"kind":"ruling","waiver":null} --> 双示例'
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n-->"
+            ),
+        }
+        owner_fenced_code_example = {
+            "id": 95008,
+            "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
+            "user": {"login": "xxn971205"},
+            "author_association": "OWNER",
+            "body": (
+                "文档模板示例：\n"
+                "```json\n"
+                '<!-- lh:v1 {"kind":"ruling","waiver":{"targetIssue":200}} -->\n'
+                "```\n"
+                "~~~markdown\n"
+                '<!-- lh:v2 {"kind":"ruling","waiver" null} -->\n'
+                "~~~\n"
+            ),
+        }
         non_owner_forged_waiver = self._comment_waiver_obj(
             issue=200,
             comment_id=9501,
@@ -1900,6 +2024,12 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
             ordinary_auth_comment,
             ordinary_lh_v2_waiver_value,
             ordinary_broken_waiver_value,
+            ordinary_array_waiver_literal,
+            ordinary_object_array_waiver_broken,
+            ordinary_nested_waiver_key_broken,
+            ordinary_unquoted_waiver_value,
+            stage_receipt_inline_backtick_example,
+            owner_fenced_code_example,
             non_owner_forged_waiver,
             wrong_login_owner_waiver,
             contributor_lh_terminal,
@@ -2089,6 +2219,63 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                 )
                 self.assertEqual(rc_f, 2, payload_f)
                 self.assertEqual(payload_f["status"], "due")
+
+    def test_oversized_milestone_returns_controlled_policy_error_in_cli_and_observe(self) -> None:
+        huge_milestone = "v" + ("1" * 4301) + ".0"
+        expected_keys = {
+            "schemaVersion",
+            "mode",
+            "status",
+            "headSha",
+            "targetIssue",
+            "milestone",
+            "baselineSha",
+            "prCount",
+            "fastMs",
+            "triggers",
+            "errors",
+            "waiverCommentId",
+            "evidence",
+        }
+        with self.assertRaises(health_gate.PolicyError):
+            health_gate.parse_milestone(huge_milestone)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, _, _, _ = self._build_synced_repo(Path(tmp), extra_commits=1, waiver=None)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = health_gate.main(
+                    [
+                        "check",
+                        "--repo-root",
+                        str(work),
+                        "--target-issue",
+                        "200",
+                        "--milestone",
+                        huge_milestone,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(set(payload.keys()), expected_keys)
+            self.assertEqual(payload["status"], "unknown")
+            self.assertTrue(payload["errors"], payload)
+
+            bad_policy = _base_policy("a" * 40, next_ms=huge_milestone)
+            (work / "policy" / "health-check.json").write_text(
+                json.dumps(bad_policy, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            rc_obs, payload_obs, line_obs = health_gate.observe_health(
+                repo_root=work,
+                fast_seconds=10.0,
+                platform_override="macos",
+            )
+            self.assertEqual(rc_obs, 0)
+            self.assertEqual(set(payload_obs.keys()), expected_keys)
+            self.assertEqual(payload_obs["status"], "unknown")
+            self.assertTrue(line_obs.startswith("WARNING: health-check observe unknown"))
 
     def test_verify_policy_two_hop_protected_upgrade_and_post_close_prs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
