@@ -54,9 +54,121 @@ def _same_ref(value, local_key, issue):
 def _refs(rec):
     return rec.get("refs",[]) if isinstance(rec.get("refs",[]),list) else []
 
+_DELIVERY_SUBSTAGE_RE = re.compile(r"3\.[1-9]\d*\Z")
+_FIX_BATCH_RE = re.compile(r"3\.修-B[1-9]\d*\Z")
+_STAGE_SUBSTAGE_MODEL_MAP = {
+    "1": "intake",
+    "2": "planning",
+    "4": "verification",
+    "5": "release",
+}
+_NON_STAGE_ROLE_MODEL_MAP = {
+    "修复": "fix",
+    "裁决": "ruling",
+    "跟进": "follow",
+    "复盘": "retro",
+}
+_MODEL_CANDIDATE_KEYS = frozenset({"model", "use"})
+_FAKE_OPEN_MODEL_RE = re.compile(r"default-(?:stage|fix|ruling|follow|retro)-model\Z")
+_FAKE_WAKEUP_MODELS = frozenset({"default-scheduler-model", "default-patrol-model"})
+
 def _valid_unit(unit):
     return (isinstance(unit, str) and bool(unit) and not re.search(r'[/+\\*?"<>|]', unit) and
             (":" not in unit or unit.startswith("裁决:")))
+
+def _valid_open_unit(unit):
+    if not isinstance(unit, str) or not unit or "\n" in unit or "\r" in unit:
+        return False
+    if unit in _STAGE_SUBSTAGE_MODEL_MAP or unit in {"6", "跟进"}:
+        return True
+    if _DELIVERY_SUBSTAGE_RE.fullmatch(unit) or _FIX_BATCH_RE.fullmatch(unit):
+        return True
+    return unit.startswith("裁决:") and len(unit) > len("裁决:") and _valid_unit(unit)
+
+def _stage_substage_model_key(unit):
+    if not isinstance(unit, str):
+        return None
+    if unit in _STAGE_SUBSTAGE_MODEL_MAP:
+        return _STAGE_SUBSTAGE_MODEL_MAP[unit]
+    if _DELIVERY_SUBSTAGE_RE.fullmatch(unit):
+        return "delivery"
+    return None
+
+def _resolve_model_slot_spec(raw):
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return (cleaned, None) if cleaned else (None, None)
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None, None
+        items = []
+        seen = set()
+        for entry in raw:
+            if isinstance(entry, str):
+                model = entry.strip()
+                if not model or model in seen:
+                    return None, None
+                seen.add(model)
+                items.append({"model": model})
+            elif isinstance(entry, dict):
+                if (any(not isinstance(k, str) for k in entry) or
+                        not set(entry).issubset(_MODEL_CANDIDATE_KEYS) or
+                        "model" not in entry):
+                    return None, None
+                raw_model = entry["model"]
+                if not isinstance(raw_model, str) or not raw_model.strip():
+                    return None, None
+                model = raw_model.strip()
+                if model in seen:
+                    return None, None
+                item = {"model": model}
+                if "use" in entry and entry["use"] is not None:
+                    raw_use = entry["use"]
+                    if not isinstance(raw_use, str) or not raw_use.strip():
+                        return None, None
+                    item["use"] = raw_use.strip()
+                seen.add(model)
+                items.append(item)
+            else:
+                return None, None
+        return items[0]["model"], items
+    return None, None
+
+def _expected_open_model_spec(models_cfg, role, unit):
+    if role == "阶段":
+        sub_key = _stage_substage_model_key(unit)
+        if sub_key is not None:
+            sub_model, sub_cands = _resolve_model_slot_spec(models_cfg.get(sub_key))
+            if sub_model is not None:
+                return sub_model, sub_cands
+        return _resolve_model_slot_spec(models_cfg.get("stage"))
+    role_key = _NON_STAGE_ROLE_MODEL_MAP.get(role)
+    if not role_key:
+        return None, None
+    return _resolve_model_slot_spec(models_cfg.get(role_key))
+
+def _validate_model_candidates_payload(raw, primary_model, label, step):
+    if not isinstance(raw, list) or not raw:
+        _fail("I5", step, f"{label}.model_candidates 必须为非空列表")
+    seen = set()
+    for entry in raw:
+        if (not isinstance(entry, dict) or
+                any(not isinstance(k, str) for k in entry) or
+                not set(entry).issubset(_MODEL_CANDIDATE_KEYS) or
+                "model" not in entry):
+            _fail("I5", step, f"{label}.model_candidates 项结构无效: {entry!r}")
+        model = entry["model"]
+        if not isinstance(model, str) or not model.strip() or model != model.strip() or model in seen:
+            _fail("I5", step, f"{label}.model_candidates.model 无效或重复: {model!r}")
+        if "use" in entry:
+            use = entry["use"]
+            if not isinstance(use, str) or not use.strip() or use != use.strip():
+                _fail("I5", step, f"{label}.model_candidates.use 无效: {use!r}")
+        seen.add(model)
+    if raw[0]["model"] != primary_model:
+        _fail("I5", step, f"{label}.model ({primary_model!r}) 必须与 model_candidates 首项一致 ({raw[0]['model']!r})")
 
 def _valid_pid(pid):
     return isinstance(pid, str) and bool(re.fullmatch(r"[A-Za-z0-9._-]+", pid))
@@ -2125,21 +2237,35 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
             if brief.get("workdir") is not None:
                 unit,attempt=_unit_attempt(brief)
                 _check_workdirs(home,brief["workdir"],state.ref,unit,attempt,step)
-    role_map={"阶段":"stage","修复":"fix","裁决":"ruling","跟进":"follow","复盘":"retro"}
-    models_cfg=cfg.get("models") if isinstance(cfg,dict) else None
-    for action in next_out.get("actions",[]):
-        if action.get("type")!="开会话": continue
-        if re.fullmatch(r"default-(?:stage|fix|ruling|follow|retro)-model",str(action.get("model") or "")):
-            _fail("I5",step,"未配置模型时不能使用假占位模型")
-        unit=str(action.get("unit") or action.get("stage") or "")
-        if not _valid_unit(unit): _fail("I5",step,f"非法逻辑单元 ID: {unit!r}")
-        if isinstance(models_cfg,dict):
-            role=action.get("session") or _unit_role(unit)
-            role_key=role_map.get(role)
-            raw_model=models_cfg.get(role_key) if role_key else None
-            expected_model=raw_model.strip() if isinstance(raw_model,str) and raw_model.strip() else None
-            if action.get("model")!=expected_model:
-                _fail("I5",step,f"开会话角色 {role!r} 的 model 应为 {expected_model!r}，实际为 {action.get('model')!r}")
+    models_cfg = cfg.get("models") if isinstance(cfg, dict) and isinstance(cfg.get("models"), dict) else {}
+    for action in next_out.get("actions", []):
+        if action.get("type") != "开会话":
+            continue
+        raw_unit = action["unit"] if "unit" in action else action.get("stage")
+        if not _valid_open_unit(raw_unit):
+            _fail("I5", step, f"非法逻辑单元 ID: {raw_unit!r}")
+        unit = raw_unit
+        expected_role = _unit_role(unit)
+        if action.get("session") != expected_role:
+            _fail("I5", step, f"开会话单元 {unit!r} 的 session 应为 {expected_role!r}，实际为 {action.get('session')!r}")
+        if "model" not in action:
+            _fail("I5", step, f"开会话单元 {unit!r} 缺少 model 字段")
+        actual_model = action["model"]
+        if actual_model is not None and (not isinstance(actual_model, str) or not actual_model.strip()):
+            _fail("I5", step, f"开会话单元 {unit!r} 的 model 无效: {actual_model!r}")
+        has_candidates = "model_candidates" in action
+        if has_candidates:
+            _validate_model_candidates_payload(action["model_candidates"], actual_model, f"开会话({unit})", step)
+        expected_model, expected_candidates = _expected_open_model_spec(models_cfg, expected_role, unit)
+        if expected_model is None and _FAKE_OPEN_MODEL_RE.fullmatch(str(actual_model or "").strip()):
+            _fail("I5", step, "未配置模型时不能使用假占位模型")
+        if actual_model != expected_model:
+            _fail("I5", step, f"开会话角色 {expected_role!r} ({unit}) 的 model 应为 {expected_model!r}，实际为 {actual_model!r}")
+        if expected_candidates is None:
+            if has_candidates:
+                _fail("I5", step, f"开会话角色 {expected_role!r} ({unit}) 非候选池模式，不得包含 model_candidates")
+        elif not has_candidates or action["model_candidates"] != expected_candidates:
+            _fail("I5", step, f"开会话角色 {expected_role!r} ({unit}) 的 model_candidates 与配置不符")
         branch=action.get("branch")
         if branch is not None and branch != "":
             state=states.get(_action_issue(action))
@@ -4080,7 +4206,9 @@ def _platform_changed(result):
 def _check_wakeup(argv, result, config, context, step):
     command, rest = _extract_subcmd(argv)
     _, flags = _cli_action_and_flags(rest)
-    if (command not in {"new", "design", "reask", "ask-downgrade", "record", "void", "close", "sync", "help"} or
+    is_mainline_merge = command == "merge" and "--mainline" in flags
+    if (command not in {"new", "design", "reask", "ask-downgrade", "record", "void", "close", "sync", "help", "merge"} or
+            (command == "merge" and (not is_mainline_merge or _arg_value(rest, "--action") is not None)) or
             (context or {}).get("role") in _UNIT_ROLES | {"调度", "巡检"} or
             (command in {"record", "close"} and _arg_value(rest, "--action") is not None) or
             (command == "sync" and "--adopt-log" not in flags) or
@@ -4090,36 +4218,46 @@ def _check_wakeup(argv, result, config, context, step):
     payloads.extend(result.get(field) for field in ("stdout", "result", "payload", "json"))
     if "wakeup" in result or ("status" in result and not any(isinstance(p, dict) for p in payloads)):
         payloads.append(result)
-    models = config.get("models") if isinstance(config, dict) else None
+    dict_payloads = [p for p in payloads if isinstance(p, dict)]
+    if is_mainline_merge and not dict_payloads:
+        dict_payloads = [result]
+    models = config.get("models") if isinstance(config, dict) and isinstance(config.get("models"), dict) else {}
     roles = {"scheduler", "patrol"}
-    fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
-    for payload in payloads:
-        if not isinstance(payload, dict):
-            continue
+    base_fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
+    pool_fields = base_fields | {"model_candidates"}
+    for payload in dict_payloads:
         if command == "record" and "--json" not in flags and "wakeup" not in payload:
             continue
         wakeup = payload.get("wakeup")
         if not isinstance(wakeup, dict) or set(wakeup) != roles:
             _fail("I5", step, "wakeup 必须包含 scheduler 和 patrol")
         for role, signal in wakeup.items():
-            if not isinstance(signal, dict) or set(signal) != fields:
+            if not isinstance(signal, dict):
+                _fail("I5", step, f"wakeup.{role} 字段不符合契约")
+            expected_model, expected_candidates = _resolve_model_slot_spec(models.get(role))
+            wanted_fields = pool_fields if expected_candidates is not None else base_fields
+            if set(signal) != wanted_fields:
                 _fail("I5", step, f"wakeup.{role} 字段不符合契约")
             needed, reason, model = signal["needed"], signal["reason"], signal["model"]
             if not isinstance(needed, bool) or not isinstance(reason, str) or (needed and not reason.strip()):
                 _fail("I5", step, f"wakeup.{role} 的 needed 或 reason 无效")
-            if model is not None and (not isinstance(model, str) or not model.strip() or
-                    model.strip() in {"default-scheduler-model", "default-patrol-model"}):
+            if model is not None and (not isinstance(model, str) or not model.strip()):
                 _fail("I5", step, f"wakeup.{role}.model 无效")
-            if isinstance(models, dict):
-                configured = models.get(role)
-                expected = (configured.strip() or None) if isinstance(configured, str) else None
-                if model != expected:
-                    _fail("I5", step, f"wakeup.{role}.model 应为 {expected!r}，实际为 {model!r}")
+            if expected_model is None and isinstance(model, str) and model.strip() in _FAKE_WAKEUP_MODELS:
+                _fail("I5", step, f"wakeup.{role}.model 无效")
+            if model != expected_model:
+                _fail("I5", step, f"wakeup.{role}.model 应为 {expected_model!r}，实际为 {model!r}")
+            if expected_candidates is not None:
+                _validate_model_candidates_payload(signal["model_candidates"], model, f"wakeup.{role}", step)
+                if signal["model_candidates"] != expected_candidates:
+                    _fail("I5", step, f"wakeup.{role}.model_candidates 与配置不符")
             for field in ("title", "run_dir", "first_message"):
                 value = signal[field]
                 if ((value is not None and not isinstance(value, str)) or
                         (needed and (value is None or not value.strip()))):
                     _fail("I5", step, f"wakeup.{role}.{field} 无效")
+        if is_mainline_merge and wakeup["scheduler"]["needed"] is not True:
+            _fail("I5", step, "搭档主干合并成功后 wakeup.scheduler.needed 必须为 True")
 
 def _worktree_context(cwd):
     normalized = _normalized_path(cwd)

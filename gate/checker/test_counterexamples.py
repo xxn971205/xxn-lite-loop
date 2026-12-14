@@ -158,6 +158,9 @@ class Fixture:
 
     def action(self,unit,typ="开会话",extra=None):
         a={"key":f"open:{self.ref}:{unit}#1","type":typ,"issue":self.ref,"unit":unit}
+        if typ=="开会话":
+            a["session"]=checker._unit_role(unit) if isinstance(unit,str) else None
+            a["model"]=None
         if extra: a.update(extra)
         return a
 
@@ -2532,7 +2535,7 @@ class R5Contract(unittest.TestCase):
                 f.next(f.out([f.action(unit)]))
 
     def test_C1_first_delivery_merged_entry_question_satisfies_both_gates(self):
-        for unit,target in (("3.1","3.1"),("3.1","3"),("3","3")):
+        for unit,target in (("3.1","3.1"),("3.1","3")):
             for topic in ("确认开工","进入阶段交付","进入阶段交付 + 确认开工"):
                 for author in ("用户","模拟用户"):
                     with self.subTest(unit=unit,target=target,topic=topic,author=author):
@@ -6903,6 +6906,14 @@ class Phase1MainlineContract(unittest.TestCase):
         }}
         f.issue["mainline_status"] = {"verified": True}
 
+    def wakeup(self):
+        return {
+            "scheduler": {"needed": True, "reason": "主干合并完成，需推进收尾", "model": None,
+                          "title": "调度", "run_dir": "/repo", "first_message": "开始调度"},
+            "patrol": {"needed": True, "reason": "主干合并完成，需执行巡检", "model": None,
+                       "title": "巡检", "run_dir": "/repo", "first_message": "开始巡检"},
+        }
+
     def close_action(self, f):
         return f.action("", "记收尾", {"result": "完成", "key": f"close:{f.ref}:完成"})
 
@@ -7082,7 +7093,7 @@ class Phase1MainlineContract(unittest.TestCase):
                    "merged_at": self.MERGED_AT}
         self.evidence(f, pr=merged)
         result = {"merged": True, "pr": "17", "head": self.HEAD, "landed_sha": self.LANDED,
-                  "merge_method": "squash", "delegated": True}
+                  "merge_method": "squash", "delegated": True, "wakeup": self.wakeup()}
         self.write(f, args, result=result, mainline_witness_after=witness,
                    pre_prs={"__repo_prs__": {f.repo: [target]}},
                    post_prs={"__repo_prs__": {f.repo: [merged]}})
@@ -7104,12 +7115,14 @@ class Phase1MainlineContract(unittest.TestCase):
         pending = {"phase": "prepared", "repo": f.repo, "pr_id": "17", "expected_head": self.HEAD,
                    "expected_base_branch": "main", "confirm_key": "confirm:" + key,
                    "confirm_cid": f.i, "merge_method": "squash"}
-        neutral = {"already_landed": True, "delegated": None, "attribution": "unknown", "pr": "17"}
+        neutral = {"already_landed": True, "delegated": None, "attribution": "unknown", "pr": "17",
+                   "wakeup": self.wakeup()}
         self.write(f, args, result=neutral, mainline_pending_before=pending, **snapshots)
         self.write(f, args, result={**neutral, "attribution": "platform_only"}, **snapshots)
         credential = {**pending, "phase": "executed_verified", "landed_sha": self.LANDED,
                       "merged_at": self.MERGED_AT}
-        recovery = {"merged": True, "recovered": True, "delegated": True, "pr": "17", "head": self.HEAD}
+        recovery = {"merged": True, "recovered": True, "delegated": True, "pr": "17", "head": self.HEAD,
+                    "wakeup": self.wakeup()}
         self.write(f, args, result=recovery, mainline_pending_before=credential,
                    mainline_witness_after=credential, **snapshots)
         for rc in (0, 3, 4):
@@ -7124,7 +7137,8 @@ class Phase1MainlineContract(unittest.TestCase):
         self.evidence(f, pr=pr)
         args = ["merge", "--mainline", "--issue", f.ref, "--repo", f.repo, "--pr", "17"]
         snapshot = {"__repo_prs__": {f.repo: [pr]}}
-        result = {"already_landed": True, "delegated": None, "attribution": "platform_only", "pr": "17"}
+        result = {"already_landed": True, "delegated": None, "attribution": "platform_only", "pr": "17",
+                  "wakeup": self.wakeup()}
         self.write(f, args, pre_prs=snapshot, post_prs=snapshot, result=result)
         other = {**pr, "pr": "18", "compare_valid": False}
         f.issue["mainline_evidence"][f.repo]["prs"].append(other)
@@ -7151,6 +7165,387 @@ class Phase1MainlineContract(unittest.TestCase):
                 f.brief("1")
                 with self.assertRaisesRegex(CheckerViolation, "I4"):
                     self.write(f, args, rc=rc)
+
+
+class V401SubstageModelAndCandidatePoolContract(unittest.TestCase):
+    """TE-5: open-unit/session/model guards, substage fallback, zero non-stage fallback, candidate pools/use, and mainline wakeup."""
+
+    HEAD = "1" * 40
+    LANDED = "2" * 40
+    STAGE = "3" * 40
+    ANCHOR = "4" * 40
+    MERGED_AT = "2026-12-05T11:00:00Z"
+
+    def _stage_fixture(self, unit):
+        f = Fixture(self)
+        f.plan([unit])
+        if unit.startswith("3."):
+            f.add("design", "design:v1", hash="h", missing=[])
+            f.confirm("确认开工", unit)
+        return f
+
+    def _fix_fixture(self):
+        f = Fixture(self)
+        f.plan(["4"])
+        f.brief("4")
+        f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修")
+        f.receipt("4", result="有问题", stop=True)
+        return f
+
+    def _ruling_fixture(self):
+        f = Fixture(self)
+        f.plan(["1"])
+        f.brief("1")
+        f.receipt("1", status="卡住", stop=True)
+        return f, "裁决:receipt:1#1"
+
+    def _follow_fixture(self):
+        f = Fixture(self)
+        f.plan(["1"])
+        f.add("follow", "follow:1", action="开始")
+        return f
+
+    def _retro_fixture(self):
+        f = Fixture(self)
+        f.plan(["4"])
+        f.brief("4")
+        f.receipt("4", result="通过", stop=True)
+        f.add("close", "close:1", result="暂停")
+        f.issue["state"] = "closed"
+        return f
+
+    def _wakeup(self, *, sched_needed=True, patrol_needed=False, sched_model=None, patrol_model=None,
+                sched_candidates=None, patrol_candidates=None):
+        def _sig(needed, model, cands, role_label):
+            sig = {
+                "needed": needed,
+                "reason": f"需要{role_label}" if needed else "",
+                "model": model,
+                "title": role_label if needed else None,
+                "run_dir": "/repo" if needed else None,
+                "first_message": f"开始{role_label}" if needed else None,
+            }
+            if cands is not None:
+                sig["model_candidates"] = cands
+            return sig
+
+        return {
+            "scheduler": _sig(sched_needed, sched_model, sched_candidates, "调度"),
+            "patrol": _sig(patrol_needed, patrol_model, patrol_candidates, "巡检"),
+        }
+
+    def test_open_unit_session_model_guards_and_explicit_same_name_passthrough(self):
+        f = self._stage_fixture("3.1")
+        for bad_unit in ("3", "3.0", "3.01", "3.1\n", "3.修-foo", "3.修-B0", "3.修-B01", "3.修-B1\n", "裁决:", "", None, 1):
+            with self.subTest(bad_unit=bad_unit), self.assertRaisesRegex(CheckerViolation, "I5"):
+                f.next(f.out([f.action(bad_unit, extra={"session": "阶段", "model": None})]))
+
+        no_session = f.action("3.1")
+        del no_session["session"]
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f.next(f.out([no_session]))
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f.next(f.out([f.action("3.1", extra={"session": "修复"})]))
+
+        f_fix = self._fix_fixture()
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f_fix.next(f_fix.out([f_fix.action("3.修-B1", extra={"session": "阶段", "problems": ["P1"]})]))
+
+        f_ret = self._retro_fixture()
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f_ret.next(f_ret.out([f_ret.action("6", extra={"session": "阶段"})]))
+
+        no_model = f.action("3.1")
+        del no_model["model"]
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f.next(f.out([no_model]))
+        for bad_model in ("", "   ", 123):
+            with self.subTest(bad_model=bad_model), self.assertRaisesRegex(CheckerViolation, "I5"):
+                f.next(f.out([f.action("3.1", extra={"model": bad_model})]))
+
+        for fake_model in ("default-stage-model", " default-stage-model "):
+            with self.subTest(fake_model=fake_model), self.assertRaisesRegex(CheckerViolation, "I5"):
+                f.next(f.out([f.action("3.1", extra={"model": fake_model})]))
+            with self.subTest(fake_model=fake_model), self.assertRaisesRegex(CheckerViolation, "I5"):
+                f.next(f.out([f.action("3.1", extra={"model": fake_model})]), config={"models": {}})
+        f.next(
+            f.out([f.action("3.1", extra={"model": "default-stage-model"})]),
+            config={"models": {"stage": "default-stage-model"}},
+        )
+        f.next(
+            f.out([f.action("3.1", extra={"model": "default-stage-model"})]),
+            config={"models": {"delivery": "default-stage-model"}},
+        )
+        f_fix.next(
+            f_fix.out([f_fix.action("3.修-B1", extra={"problems": ["P1"], "model": "default-fix-model"})]),
+            config={"models": {"fix": "default-fix-model"}},
+        )
+
+    def test_substage_models_fallback_and_non_stage_zero_fallback(self):
+        substage_cases = (
+            ("1", "intake", "m-intake"),
+            ("2", "planning", "m-planning"),
+            ("3.1", "delivery", "m-delivery"),
+            ("3.2", "delivery", "m-delivery"),
+            ("4", "verification", "m-verify"),
+            ("5", "release", "m-release"),
+        )
+        all_substages = {
+            "stage": "m-stage-base",
+            "intake": "m-intake",
+            "planning": "m-planning",
+            "delivery": "m-delivery",
+            "verification": "m-verify",
+            "release": "m-release",
+        }
+        for unit, slot, expected in substage_cases:
+            with self.subTest(unit=unit, slot=slot):
+                f = self._stage_fixture(unit)
+                f.next(f.out([f.action(unit, extra={"model": "m-stage-base"})]), config={"models": {"stage": "m-stage-base"}})
+                f.next(f.out([f.action(unit, extra={"model": expected})]), config={"models": all_substages})
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    f.next(f.out([f.action(unit, extra={"model": "m-stage-base"})]), config={"models": all_substages})
+                for bad_sub in ("", "   ", None, [], [""], ["m1", "m1"], [{"use": "only"}], [{"model": "m1", "x": "y"}]):
+                    cfg = {"models": {"stage": "m-stage-base", slot: bad_sub}}
+                    f.next(f.out([f.action(unit, extra={"model": "m-stage-base"})]), config=cfg)
+
+        pool_stage_and_subs = {
+            "stage": ["s-1", "s-2"],
+            "intake": [{"model": "i-1", "use": "承接"}],
+            "planning": "p-1",
+            "delivery": [{"model": "d-1", "use": "交付"}, "d-2"],
+            "verification": "v-1",
+            "release": ["r-1"],
+        }
+        f_fix = self._fix_fixture()
+        f_fix.next(f_fix.out([f_fix.action("3.修-B1", extra={"problems": ["P1"], "model": None})]),
+                   config={"models": pool_stage_and_subs})
+        for leaked in (
+            {"model": "s-1"},
+            {"model": "d-1"},
+            {"model": "s-1", "model_candidates": [{"model": "s-1"}, {"model": "s-2"}]},
+            {"model": "d-1", "model_candidates": [{"model": "d-1", "use": "交付"}, {"model": "d-2"}]},
+        ):
+            with self.subTest(role="修复", leaked=leaked), self.assertRaisesRegex(CheckerViolation, "I5"):
+                f_fix.next(f_fix.out([f_fix.action("3.修-B1", extra={"problems": ["P1"], **leaked})]),
+                           config={"models": pool_stage_and_subs})
+
+        f_rul, ru = self._ruling_fixture()
+        f_rul.next(f_rul.out([f_rul.action(ru, extra={"model": None})]), config={"models": pool_stage_and_subs})
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f_rul.next(f_rul.out([f_rul.action(ru, extra={"model": "s-1", "model_candidates": [{"model": "s-1"}, {"model": "s-2"}]})]),
+                       config={"models": pool_stage_and_subs})
+
+        f_fol = self._follow_fixture()
+        f_fol.next(f_fol.out([f_fol.action("跟进", extra={"model": None})]), config={"models": pool_stage_and_subs})
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f_fol.next(f_fol.out([f_fol.action("跟进", extra={"model": "s-1"})]), config={"models": pool_stage_and_subs})
+
+        f_ret = self._retro_fixture()
+        f_ret.next(f_ret.out([f_ret.action("6", extra={"model": None})]), config={"models": pool_stage_and_subs})
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f_ret.next(f_ret.out([f_ret.action("6", extra={"model": "r-1", "model_candidates": [{"model": "r-1"}]})]),
+                       config={"models": pool_stage_and_subs})
+
+    def test_open_action_candidate_pools_use_and_override_isolation(self):
+        f = self._stage_fixture("3.1")
+        cfg_pool = {
+            "models": {
+                "stage": ["s-1", "s-2"],
+                "delivery": [
+                    {"model": " m-fast ", "use": " 常规交付 "},
+                    {"model": "m-deep", "use": None},
+                    "m-fallback",
+                ],
+            }
+        }
+        expected_cands = [
+            {"model": "m-fast", "use": "常规交付"},
+            {"model": "m-deep"},
+            {"model": "m-fallback"},
+        ]
+        f.next(
+            f.out([f.action("3.1", extra={"model": "m-fast", "model_candidates": expected_cands})]),
+            config=cfg_pool,
+        )
+        f.next(
+            f.out([f.action("3.1", extra={"model": "solo", "model_candidates": [{"model": "solo", "use": "唯一"}]})]),
+            config={"models": {"delivery": [{"model": "solo", "use": "唯一"}]}},
+        )
+        f.next(
+            f.out([f.action("3.1", extra={"model": "s-1", "model_candidates": [{"model": "s-1"}, {"model": "s-2"}]})]),
+            config={"models": {"stage": ["s-1", "s-2"]}},
+        )
+        cfg_scalar_over_pool = {"models": {"stage": ["s-1", "s-2"], "delivery": "d-scalar"}}
+        f.next(f.out([f.action("3.1", extra={"model": "d-scalar"})]), config=cfg_scalar_over_pool)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f.next(
+                f.out([f.action("3.1", extra={"model": "d-scalar", "model_candidates": [{"model": "s-1"}, {"model": "s-2"}]})]),
+                config=cfg_scalar_over_pool,
+            )
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            f.next(
+                f.out([f.action("3.1", extra={"model": "d-scalar", "model_candidates": [{"model": "d-scalar"}]})]),
+                config=cfg_scalar_over_pool,
+            )
+
+        bad_payloads = [
+            ("missing_pool", {"model": "m-fast"}),
+            ("primary_mismatch", {"model": "m-deep", "model_candidates": expected_cands}),
+            ("reordered", {"model": "m-deep", "model_candidates": [expected_cands[1], expected_cands[0], expected_cands[2]]}),
+            ("dropped_use", {"model": "m-fast", "model_candidates": [{"model": "m-fast"}, {"model": "m-deep"}, {"model": "m-fallback"}]}),
+            ("mutated_use", {"model": "m-fast", "model_candidates": [{"model": "m-fast", "use": "改写"}, {"model": "m-deep"}, {"model": "m-fallback"}]}),
+            ("null_use_field", {"model": "m-fast", "model_candidates": [{"model": "m-fast", "use": "常规交付"}, {"model": "m-deep", "use": None}, {"model": "m-fallback"}]}),
+            ("unknown_key", {"model": "m-fast", "model_candidates": [{"model": "m-fast", "use": "常规交付", "extra": "bad"}, {"model": "m-deep"}, {"model": "m-fallback"}]}),
+            ("outside_pool_injected", {"model": "m-fast", "model_candidates": [*expected_cands, {"model": "m-rogue"}]}),
+        ]
+        for label, extra in bad_payloads:
+            with self.subTest(label=label), self.assertRaisesRegex(CheckerViolation, "I5"):
+                f.next(f.out([f.action("3.1", extra=extra)]), config=cfg_pool)
+
+        for dirty_cands in ([], [{"model": "m1", "bad": "k"}], [{"model": "m1"}, {"model": "m1"}],
+                            [{"model": "m1", "use": "  "}], [{"model": "m2"}]):
+            with self.subTest(dirty_cands=dirty_cands), self.assertRaisesRegex(CheckerViolation, "I5"):
+                f.next(f.out([f.action("3.1", extra={"model": "m1", "model_candidates": dirty_cands})]))
+
+        for empty_cfg in ({}, {"models": None}, None):
+            with self.subTest(empty_cfg=empty_cfg):
+                f.next(f.out([f.action("3.1", extra={"model": None})]), config=empty_cfg)
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    f.next(f.out([f.action("3.1", extra={"model": "rogue-model"})]), config=empty_cfg)
+                with self.assertRaisesRegex(CheckerViolation, "I5"):
+                    f.next(
+                        f.out([f.action("3.1", extra={"model": "rogue-model", "model_candidates": [{"model": "rogue-model"}]})]),
+                        config=empty_cfg,
+                    )
+
+    def test_wakeup_candidate_pools_and_explicit_same_name_passthrough(self):
+        f = Fixture(self)
+        partner = f.directory(role="搭档")
+
+        def run_help(wakeup, config=None):
+            check_after_write(
+                f.data, f.home, OWNER, ["loop", "help", "--json"], partner,
+                {"rc": 0, "stdout": json.dumps({"wakeup": wakeup})}, "test", config=config,
+            )
+
+        cfg_stage_pools = {"models": {"stage": ["s-1", "s-2"], "delivery": [{"model": "d-1", "use": "交付"}]}}
+        run_help(self._wakeup(), config=cfg_stage_pools)
+        for role in ("scheduler", "patrol"):
+            leaked = self._wakeup()
+            leaked[role]["model"] = "s-1"
+            leaked[role]["model_candidates"] = [{"model": "s-1"}, {"model": "s-2"}]
+            with self.subTest(role=role), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                run_help(leaked, config=cfg_stage_pools)
+
+        cfg_same_name = {"models": {"scheduler": "default-scheduler-model", "patrol": "default-patrol-model"}}
+        wk_same = self._wakeup(sched_model="default-scheduler-model", patrol_model="default-patrol-model")
+        run_help(wk_same, config=cfg_same_name)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+            run_help(wk_same, config={"models": {}})
+
+        cfg_wk_pools = {
+            "models": {
+                "scheduler": [{"model": "sched-1", "use": "复杂卡点"}, "sched-2"],
+                "patrol": [{"model": "pat-1", "use": "轻量巡检"}],
+            }
+        }
+        s_cands = [{"model": "sched-1", "use": "复杂卡点"}, {"model": "sched-2"}]
+        p_cands = [{"model": "pat-1", "use": "轻量巡检"}]
+        for sched_needed, patrol_needed in ((True, True), (False, False), (True, False)):
+            with self.subTest(sched_needed=sched_needed, patrol_needed=patrol_needed):
+                run_help(
+                    self._wakeup(
+                        sched_needed=sched_needed, patrol_needed=patrol_needed,
+                        sched_model="sched-1", patrol_model="pat-1",
+                        sched_candidates=s_cands, patrol_candidates=p_cands,
+                    ),
+                    config=cfg_wk_pools,
+                )
+
+        bad_wakeups = [
+            ("missing_on_needed_true", self._wakeup(sched_needed=True, sched_model="sched-1", patrol_model="pat-1", patrol_candidates=p_cands)),
+            ("missing_on_needed_false", self._wakeup(sched_needed=False, patrol_needed=False, sched_model="sched-1", patrol_model="pat-1", sched_candidates=s_cands)),
+            ("primary_mismatch", self._wakeup(sched_model="sched-2", patrol_model="pat-1", sched_candidates=s_cands, patrol_candidates=p_cands)),
+            ("reordered", self._wakeup(sched_model="sched-2", patrol_model="pat-1", sched_candidates=[s_cands[1], s_cands[0]], patrol_candidates=p_cands)),
+            ("mutated_use", self._wakeup(sched_model="sched-1", patrol_model="pat-1", sched_candidates=[{"model": "sched-1", "use": "篡改"}, {"model": "sched-2"}], patrol_candidates=p_cands)),
+            ("outside_pool", self._wakeup(sched_model="sched-1", patrol_model="pat-1", sched_candidates=[*s_cands, {"model": "sched-3"}], patrol_candidates=p_cands)),
+            ("unknown_key", self._wakeup(sched_model="sched-1", patrol_model="pat-1", sched_candidates=[{"model": "sched-1", "use": "复杂卡点", "k": "v"}, {"model": "sched-2"}], patrol_candidates=p_cands)),
+        ]
+        for label, bad_wk in bad_wakeups:
+            with self.subTest(label=label), self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                run_help(bad_wk, config=cfg_wk_pools)
+
+        with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+            run_help(
+                self._wakeup(sched_model="sched-1", sched_candidates=[{"model": "sched-1"}]),
+                config={"models": {"scheduler": "sched-1"}},
+            )
+        for empty_cfg in ({}, {"models": None}, None):
+            with self.subTest(empty_cfg=empty_cfg):
+                run_help(self._wakeup(), config=empty_cfg)
+                with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                    run_help(self._wakeup(sched_model="rogue-model"), config=empty_cfg)
+                with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                    run_help(
+                        self._wakeup(sched_model="rogue-model", sched_candidates=[{"model": "rogue-model"}]),
+                        config=empty_cfg,
+                    )
+
+    def test_partner_mainline_merge_rc0_requires_scheduler_wakeup(self):
+        cfg_wk_pools = {
+            "models": {
+                "scheduler": [{"model": "sched-1", "use": "复杂卡点"}, "sched-2"],
+                "patrol": [{"model": "pat-1", "use": "轻量巡检"}],
+            }
+        }
+        s_cands = [{"model": "sched-1", "use": "复杂卡点"}, {"model": "sched-2"}]
+        p_cands = [{"model": "pat-1", "use": "轻量巡检"}]
+        ml = Phase1MainlineContract()
+        ml._testMethodName = self._testMethodName
+        mf = ml.fixture()
+        key = ml.ask(mf, delegate=True)
+        target = ml.pr(mf, landed=False)
+        target["required_ci"] = {"required": "pass"}
+        merged = {**ml.pr(mf), "required_ci": target["required_ci"]}
+        ml.evidence(mf, pr=merged)
+        witness = {
+            "phase": "executed_verified", "repo": mf.repo, "pr_id": "17",
+            "expected_head": self.HEAD, "expected_base_branch": "main",
+            "confirm_key": "confirm:" + key, "confirm_cid": mf.i,
+            "merge_method": "squash", "landed_sha": self.LANDED, "merged_at": self.MERGED_AT,
+        }
+        args = ["merge", "--merge-method", "squash", "--mainline", "--issue", mf.ref, "--repo", mf.repo]
+        base_res = {
+            "merged": True, "pr": "17", "head": self.HEAD, "landed_sha": self.LANDED,
+            "merge_method": "squash", "delegated": True,
+        }
+        snaps = {
+            "pre_prs": {"__repo_prs__": {mf.repo: [target]}},
+            "post_prs": {"__repo_prs__": {mf.repo: [merged]}},
+            "mainline_witness_after": witness,
+        }
+
+        with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+            ml.write(mf, args, result=base_res, **snaps)
+        with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+            ml.write(mf, args, result={**base_res, "wakeup": self._wakeup(sched_needed=False)}, **snaps)
+        ml.write(
+            mf, args,
+            result={**base_res, "wakeup": self._wakeup(
+                sched_needed=True, patrol_needed=True,
+                sched_model="sched-1", patrol_model="pat-1",
+                sched_candidates=s_cands, patrol_candidates=p_cands,
+            )},
+            config=cfg_wk_pools,
+            **snaps,
+        )
+        ml.write(mf, args, role="调度", result=base_res, **snaps)
+        ml.write(
+            mf, args, rc=3,
+            result={"status": "等待CI", "completed_steps": ["create_mainline_pr"], "pr": "17"},
+            pre_prs={mf.ref: {}}, post_prs={"__repo_prs__": {mf.repo: [target]}},
+        )
 
 
 if __name__ == "__main__":

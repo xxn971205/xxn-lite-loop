@@ -634,7 +634,7 @@ class Harness:
         self,
         *,
         yaml_text: str | None = None,
-        models: dict[str, str | None] | None = None,
+        models: dict[str, Any] | None = None,
         concurrency: dict[str, int | None] | None = None,
         patrol: dict[str, int] | None = None,
     ) -> Path:
@@ -647,7 +647,26 @@ class Harness:
             if models:
                 lines.append("models:")
                 for k, v in models.items():
-                    lines.append(f"  {k}: {'null' if v is None else json.dumps(v, ensure_ascii=False)}")
+                    if v is None:
+                        lines.append(f"  {k}: null")
+                    elif isinstance(v, (list, tuple)):
+                        if not v:
+                            lines.append(f"  {k}: []")
+                        else:
+                            lines.append(f"  {k}:")
+                            for item in v:
+                                if isinstance(item, dict) and item:
+                                    entries = list(item.items())
+                                    first_k, first_v = entries[0]
+                                    fmt_first = "null" if first_v is None else json.dumps(first_v, ensure_ascii=False)
+                                    lines.append(f"    - {first_k}: {fmt_first}")
+                                    for sub_k, sub_v in entries[1:]:
+                                        fmt_sub = "null" if sub_v is None else json.dumps(sub_v, ensure_ascii=False)
+                                        lines.append(f"      {sub_k}: {fmt_sub}")
+                                else:
+                                    lines.append(f"    - {json.dumps(item, ensure_ascii=False)}")
+                    else:
+                        lines.append(f"  {k}: {json.dumps(v, ensure_ascii=False)}")
             else:
                 lines.append("models: {}")
         if concurrency is not None:
@@ -682,7 +701,7 @@ class Harness:
         except (ValidationError, ValueError, OSError):
             return cfg
         eff = layered.effective
-        cfg["models"] = {k: v for k, v in eff.models.items() if v is not None}
+        cfg["models"] = {k: v for k, v in eff.to_dict()["models"].items() if v is not None}
         if eff.concurrency.max_mainline_sessions is not None:
             cfg["max_mainline_sessions"] = eff.concurrency.max_mainline_sessions
         else:
