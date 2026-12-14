@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .claim_marker import inspect_linked_worktree
+from .config_schema import resolve_runtime_model_slot
 from .paths import parse_loop_workdir
 from .session_context import classify_path_context
 
@@ -15,6 +16,7 @@ __all__ = [
     "WAKEUP_ROLES",
     "build_wakeup_signals",
     "resolve_wakeup_model",
+    "resolve_wakeup_model_spec",
     "resolve_wakeup_run_dir",
 ]
 
@@ -25,13 +27,13 @@ _LEGACY_ROLE_DIR_NAME: dict[str, str] = {
 }
 
 
-def resolve_wakeup_model(
+def resolve_wakeup_model_spec(
     role: str,
     *,
     config: Mapping[str, Any] | None = None,
     models: Mapping[str, Any] | None = None,
-) -> str | None:
-    """Resolve `models.<role>` strictly without fallback to `models.stage` or placeholders."""
+) -> tuple[str | None, list[dict[str, str]] | None]:
+    """Resolve `(primary_model, model_candidates)` for `models.<role>` with zero fallback to `stage` or substages."""
     source: Mapping[str, Any] | None = models
     if source is None and isinstance(config, Mapping):
         raw_models = config.get("models")
@@ -42,12 +44,19 @@ def resolve_wakeup_model(
             if isinstance(prefs, Mapping) and isinstance(prefs.get("models"), Mapping):
                 source = prefs["models"]
     if not isinstance(source, Mapping):
-        return None
-    raw = source.get(role)
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        return cleaned if cleaned else None
-    return None
+        return None, None
+    return resolve_runtime_model_slot(source.get(role))
+
+
+def resolve_wakeup_model(
+    role: str,
+    *,
+    config: Mapping[str, Any] | None = None,
+    models: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Resolve `models.<role>` primary model strictly without fallback to `models.stage` or substages."""
+    primary, _ = resolve_wakeup_model_spec(role, config=config, models=models)
+    return primary
 
 
 def _iter_registered_repo_dirs(config: Mapping[str, Any] | None) -> list[Path]:
@@ -177,6 +186,7 @@ def _build_role_signal(
     needed: bool,
     reason: str,
     model: str | None,
+    model_candidates: list[dict[str, str]] | None = None,
     config: Mapping[str, Any] | None,
     cwd: str | Path | None,
     repo_dir: str | Path | None,
@@ -184,7 +194,7 @@ def _build_role_signal(
     record_key: str | None = None,
 ) -> dict[str, Any]:
     if not needed:
-        return {
+        sig: dict[str, Any] = {
             "needed": False,
             "reason": "",
             "model": model,
@@ -192,6 +202,9 @@ def _build_role_signal(
             "run_dir": None,
             "first_message": None,
         }
+        if model_candidates is not None:
+            sig["model_candidates"] = model_candidates
+        return sig
     clean_reason = reason.strip() or ("需要推进需求状态机" if role == "scheduler" else "需要执行全局巡检")
     run_dir = resolve_wakeup_run_dir(role, config=config, cwd=cwd, repo_dir=repo_dir)
     clean_rkey = record_key.strip() if isinstance(record_key, str) and record_key.strip() else None
@@ -201,7 +214,10 @@ def _build_role_signal(
         title = f"【Loop 调度】推进 {issue_ref}" if issue_ref else "【Loop 调度】全局推进"
         first_message = (
             f"你是 Loop 调度会话{focus}。请遵循 `methods/scheduler.md`，先运行全仓 `loop next --json` 排干全部即时可做动作；"
-            "开新单元会话时按动作中的标题、仓库与简报开顶层会话，启动后休眠等待异步完成回调与门铃事件，禁止短超时循环死等；"
+            "开新单元会话时按动作中的标题、仓库、简报与模型规则开顶层会话：无候选池时应用动作返回的 `model`（非空选用、空值沿用当前默认）；"
+            "提供候选池 `model_candidates` 时，若有带用途说明（use）且与当前卡点/阶段/任务语义明显匹配的候选则优先选用，否则按列表顺位取首选（即 `model`）；"
+            "所选不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档；"
+            "启动后休眠等待异步完成回调与门铃事件，禁止短超时循环死等；"
             "仅当全仓 `loop next --json` 返回 `idle=true` 且复查一次仍无待办与在途会话时，向搭档发送单次结构化业务汇总并自行退场。"
         )
     else:
@@ -213,7 +229,7 @@ def _build_role_signal(
             "（优先 0-token 预筛，有脚本跑脚本、有数据源读数据源、有会话读会话生成标准快照，无数据源则直接跑 `loop patrol` 兜底）；"
             "仅当全仓扫描返回 `patrol_should_stop=true` 且复查一次仍无活跃会话与待办时，移交剩余等待项并自行退场。"
         )
-    return {
+    sig = {
         "needed": True,
         "reason": clean_reason,
         "model": model,
@@ -221,6 +237,9 @@ def _build_role_signal(
         "run_dir": run_dir,
         "first_message": first_message,
     }
+    if model_candidates is not None:
+        sig["model_candidates"] = model_candidates
+    return sig
 
 
 def build_wakeup_signals(
@@ -236,15 +255,18 @@ def build_wakeup_signals(
     issue_ref: str | None = None,
     record_key: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Build exact 6-field `wakeup.scheduler` and `wakeup.patrol` signals (zero model fallback)."""
+    """Build `wakeup.scheduler` and `wakeup.patrol` signals (6 fields normally; additive 7th `model_candidates` for pools)."""
     eff_patrol_needed = scheduler_needed if patrol_needed is None else patrol_needed
     eff_patrol_reason = scheduler_reason if patrol_reason is None else patrol_reason
+    sched_model, sched_candidates = resolve_wakeup_model_spec("scheduler", config=config, models=models)
+    patrol_model, patrol_candidates = resolve_wakeup_model_spec("patrol", config=config, models=models)
     return {
         "scheduler": _build_role_signal(
             "scheduler",
             needed=bool(scheduler_needed),
             reason=scheduler_reason,
-            model=resolve_wakeup_model("scheduler", config=config, models=models),
+            model=sched_model,
+            model_candidates=sched_candidates,
             config=config,
             cwd=cwd,
             repo_dir=repo_dir,
@@ -255,7 +277,8 @@ def build_wakeup_signals(
             "patrol",
             needed=bool(eff_patrol_needed),
             reason=eff_patrol_reason,
-            model=resolve_wakeup_model("patrol", config=config, models=models),
+            model=patrol_model,
+            model_candidates=patrol_candidates,
             config=config,
             cwd=cwd,
             repo_dir=repo_dir,

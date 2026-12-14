@@ -36,11 +36,15 @@ __all__ = [
     "FollowPreferences",
     "LEGACY_JSON_PREFERENCE_KEYS",
     "LegacyJsonPreferenceError",
+    "MODEL_CANDIDATE_KEYS",
     "MODEL_ROLE_KEYS",
+    "ModelCandidate",
+    "ModelSlotValue",
     "PATROL_FIELDS",
     "PERSONAL_TOP_LEVEL_KEYS",
     "PatrolPreferences",
     "REPO_TOP_LEVEL_KEYS",
+    "STAGE_SUBSTAGE_MODEL_KEYS",
     "TIER_PLAN_PRESETS",
     "UNCLOSABLE_BASELINES",
     "VALID_MODEL_ROLES",
@@ -51,6 +55,8 @@ __all__ = [
     "load_preferences_file",
     "parse_preferences_yaml",
     "reject_legacy_json_preferences",
+    "resolve_runtime_model_slot",
+    "serialize_model_slot_value",
     "validate_asset_rel_paths",
     "validate_loop_home_layout",
     "validate_preferences_for_doctor",
@@ -58,8 +64,16 @@ __all__ = [
     "validate_work_hours",
 ]
 
+STAGE_SUBSTAGE_MODEL_KEYS: tuple[str, ...] = (
+    "intake",
+    "planning",
+    "delivery",
+    "verification",
+    "release",
+)
 MODEL_ROLE_KEYS: tuple[str, ...] = (
     "stage",
+    *STAGE_SUBSTAGE_MODEL_KEYS,
     "fix",
     "ruling",
     "follow",
@@ -69,6 +83,7 @@ MODEL_ROLE_KEYS: tuple[str, ...] = (
 )
 VALID_MODEL_ROLES: frozenset[str] = frozenset(MODEL_ROLE_KEYS)
 DEPRECATED_MODEL_ROLES: frozenset[str] = frozenset({"partner"})
+MODEL_CANDIDATE_KEYS: frozenset[str] = frozenset({"model", "use"})
 LEGACY_JSON_PREFERENCE_KEYS: frozenset[str] = frozenset(
     {
         "confirm",
@@ -281,6 +296,30 @@ class ConcurrencyPreferences:
 
 
 @dataclass(frozen=True)
+class ModelCandidate:
+    model: str
+    use: str | None = None
+
+    def to_dict(self) -> dict[str, str]:
+        out: dict[str, str] = {"model": self.model}
+        if self.use is not None:
+            out["use"] = self.use
+        return out
+
+
+ModelSlotValue = str | tuple[ModelCandidate, ...] | None
+
+
+def serialize_model_slot_value(value: ModelSlotValue) -> str | list[dict[str, str]] | None:
+    """Serialize a validated `ModelSlotValue` into JSON-safe form (`None` / `str` / `list[dict[str, str]]`)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return [candidate.to_dict() for candidate in value]
+
+
+@dataclass(frozen=True)
 class EffectivePreferences:
     confirm: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CONFIRM))
     gates: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_GATES))
@@ -288,7 +327,7 @@ class EffectivePreferences:
     prod_verify: bool = False
     review_limit: int | None = None
     concurrency: ConcurrencyPreferences = field(default_factory=ConcurrencyPreferences)
-    models: dict[str, str | None] = field(default_factory=lambda: {k: None for k in MODEL_ROLE_KEYS})
+    models: dict[str, ModelSlotValue] = field(default_factory=lambda: {k: None for k in MODEL_ROLE_KEYS})
     patrol: PatrolPreferences = field(default_factory=PatrolPreferences)
     follow: FollowPreferences = field(default_factory=FollowPreferences)
 
@@ -300,7 +339,7 @@ class EffectivePreferences:
             "prod_verify": self.prod_verify,
             "review_limit": self.review_limit,
             "concurrency": self.concurrency.to_dict(),
-            "models": dict(self.models),
+            "models": {k: serialize_model_slot_value(self.models.get(k)) for k in MODEL_ROLE_KEYS},
             "patrol": self.patrol.to_dict(),
             "follow": self.follow.to_dict(),
         }
@@ -448,14 +487,91 @@ def _validate_concurrency_map(raw: Any, *, source_label: str) -> dict[str, int |
     return out
 
 
-def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, str | None]:
+def _validate_model_candidate(item: Any, *, field_path: str) -> ModelCandidate:
+    if isinstance(item, ModelCandidate):
+        if not isinstance(item.model, str) or not item.model.strip():
+            raise ValidationError(f"{field_path} 的 model 必须为非空字符串")
+        model_name = item.model.strip()
+        if item.use is None:
+            return ModelCandidate(model=model_name, use=None)
+        if not isinstance(item.use, str) or not item.use.strip():
+            raise ValidationError(f"{field_path} 的 use={item.use!r} 非法：非 null 时必须为非空字符串")
+        return ModelCandidate(model=model_name, use=item.use.strip())
+    if isinstance(item, str):
+        model_name = item.strip()
+        if not model_name:
+            raise ValidationError(f"{field_path}={item!r} 非法：模型名不能为空或纯空白")
+        return ModelCandidate(model=model_name, use=None)
+    if isinstance(item, Mapping):
+        non_str_keys = [k for k in item.keys() if not isinstance(k, str)]
+        if non_str_keys:
+            raise ValidationError(f"{field_path} 包含非字符串键：{non_str_keys!r}")
+        unknown_keys = sorted(k for k in item.keys() if k not in MODEL_CANDIDATE_KEYS)
+        if unknown_keys:
+            raise ValidationError(
+                f"{field_path} 包含未知字段：{unknown_keys}（仅允许 model / use）"
+            )
+        if "model" not in item:
+            raise ValidationError(f"{field_path} 缺少必填字段 model")
+        raw_model = item["model"]
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            raise ValidationError(f"{field_path}.model={raw_model!r} 非法：必须为非空字符串")
+        model_name = raw_model.strip()
+        if "use" not in item or item["use"] is None:
+            use_val: str | None = None
+        else:
+            raw_use = item["use"]
+            if not isinstance(raw_use, str) or not raw_use.strip():
+                raise ValidationError(f"{field_path}.use={raw_use!r} 非法：非 null 时必须为非空字符串")
+            use_val = raw_use.strip()
+        return ModelCandidate(model=model_name, use=use_val)
+    raise ValidationError(f"{field_path}={item!r} 非法：候选池项仅允许非空字符串或 {{model, use}} 对象")
+
+
+def _validate_model_pool(raw_pool: list[Any] | tuple[Any, ...], *, field_path: str) -> tuple[ModelCandidate, ...]:
+    if len(raw_pool) == 0:
+        raise ValidationError(f"{field_path} 非法：模型候选池不能为空列表（请改为 null 或提供至少 1 个候选）")
+    candidates: list[ModelCandidate] = []
+    seen_models: set[str] = set()
+    for idx, item in enumerate(raw_pool):
+        candidate = _validate_model_candidate(item, field_path=f"{field_path}[{idx}]")
+        if candidate.model in seen_models:
+            raise ValidationError(f"{field_path} 存在重复模型名：{candidate.model!r}")
+        seen_models.add(candidate.model)
+        candidates.append(candidate)
+    return tuple(candidates)
+
+
+def resolve_runtime_model_slot(raw: Any) -> tuple[str | None, list[dict[str, str]] | None]:
+    """Resolve a runtime model slot into `(primary_model, model_candidates)` without raising.
+
+    Single non-blank string returns `(s, None)`; a valid non-empty deduplicated candidate sequence
+    returns `(items[0]["model"], items)`; anything else or any dirty/duplicate item degrades the
+    whole slot cleanly to `(None, None)`.
+    """
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return (cleaned, None) if cleaned else (None, None)
+    if isinstance(raw, (list, tuple)):
+        try:
+            pool = _validate_model_pool(raw, field_path="models")
+        except (ValidationError, TypeError):
+            return None, None
+        items = [c.to_dict() for c in pool]
+        return items[0]["model"], items
+    return None, None
+
+
+def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, ModelSlotValue]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 models")
     unknown = set(mapping.keys()) - VALID_MODEL_ROLES - DEPRECATED_MODEL_ROLES
     if unknown:
         raise ValidationError(
             f"{source_label} 中的 models 包含未知角色键：{sorted(unknown)}（允许值：{list(MODEL_ROLE_KEYS)}）"
         )
-    out: dict[str, str | None] = {}
+    out: dict[str, ModelSlotValue] = {}
     for k, v in mapping.items():
         if k in DEPRECATED_MODEL_ROLES:
             if v is None or (isinstance(v, str) and not v.strip()):
@@ -466,10 +582,16 @@ def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, str | None
         if v is None:
             out[k] = None
             continue
-        if not isinstance(v, str):
-            raise ValidationError(f"{source_label} 中的 models.{k}={v!r} 非法：必须为字符串或 null")
-        stripped = v.strip()
-        out[k] = stripped or None
+        if isinstance(v, str):
+            stripped = v.strip()
+            out[k] = stripped or None
+            continue
+        if isinstance(v, (list, tuple)):
+            out[k] = _validate_model_pool(v, field_path=f"{source_label} 中的 models.{k}")
+            continue
+        raise ValidationError(
+            f"{source_label} 中的 models.{k}={v!r} 非法：必须为字符串、非空候选列表或 null"
+        )
     return out
 
 

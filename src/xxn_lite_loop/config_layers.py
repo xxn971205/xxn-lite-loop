@@ -20,6 +20,7 @@ from .config_schema import (
     ConcurrencyPreferences,
     EffectivePreferences,
     FollowPreferences,
+    ModelCandidate,
     PatrolPreferences,
     _discover_repo_dir_from_cwd,
     _lookup_repo_dir_in_config,
@@ -31,6 +32,7 @@ from .config_schema import (
     discover_mapped_repo_dirs,
     load_preferences_file,
     reject_legacy_json_preferences,
+    serialize_model_slot_value,
     validate_loop_home_layout,
 )
 from .design_validate import ValidationError, check_no_host_call_table
@@ -66,6 +68,8 @@ GENERIC_RULE_ISOLATION_GUIDANCE: str = (
 
 
 def _json_safe(val: Any) -> Any:
+    if isinstance(val, ModelCandidate):
+        return val.to_dict()
     if isinstance(val, tuple):
         return [_json_safe(x) for x in val]
     if isinstance(val, list):
@@ -443,7 +447,7 @@ def hydrate_runtime_config(
     )
 
     eff = result.effective
-    non_empty_models = {k: v for k, v in eff.models.items() if v is not None}
+    non_empty_models = {k: serialize_model_slot_value(v) for k, v in eff.models.items() if v is not None}
     if non_empty_models or "models" in config:
         config["models"] = non_empty_models
 

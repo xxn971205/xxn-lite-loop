@@ -46,27 +46,45 @@ def _assert_role_model_matrix(
     role: str,
     unit_prefix: str,
     expected_configured: str,
+    expected_candidates: list[dict[str, str]] | None = None,
     is_stage_role: bool = False,
 ) -> dict[str, Any]:
-    """Verify Opus Note 7 for one role:
-    1) stage-only config -> stage gets stage model, all other 4 roles get None (NEVER stage fallback).
-    2) empty / whitespace / None values -> None.
-    3) all 5 roles independently configured -> exact per-role model.
+    """Verify per-role model isolation & candidate pool passthrough:
+    1) stage + substage pools configured -> stage gets stage pool, all non-stage roles get None (zero fallback, zero pool leak).
+    2) empty / whitespace / None values -> None without model_candidates.
+    3) all roles independently configured (scalar or pool with use) -> exact per-role model & model_candidates.
     Returns the positive-control action so the scenario can execute it.
     """
-    # 1) Stage-only config (no fallback to models.stage for non-stage roles)
-    h.set_preferences(models={"stage": "only-stage-model"})
+    stage_pool_cfg: dict[str, Any] = {
+        "stage": ["only-stage-1", "only-stage-2"],
+        "intake": [{"model": "only-intake", "use": "承接"}],
+        "planning": "only-planning",
+        "verification": "only-verify",
+        "release": ["only-release"],
+    }
+    if not is_stage_role:
+        stage_pool_cfg["delivery"] = [{"model": "only-delivery", "use": "交付"}]
+    h.set_preferences(models=stage_pool_cfg)
     out_stage_only = h.next(iss)
     act_stage_only = _find_open_action(out_stage_only, unit_prefix=unit_prefix, session=role)
-    expected_stage_only = "only-stage-model" if is_stage_role else None
-    assert act_stage_only["model"] == expected_stage_only, (
-        f"role={role}: stage-only config expected model={expected_stage_only!r}, got {act_stage_only['model']!r}"
-    )
+    if is_stage_role:
+        assert act_stage_only["model"] == "only-stage-1", act_stage_only
+        assert act_stage_only.get("model_candidates") == [
+            {"model": "only-stage-1"},
+            {"model": "only-stage-2"},
+        ], act_stage_only
+    else:
+        assert act_stage_only["model"] is None, (
+            f"role={role}: stage/substage pools expected model=None, got {act_stage_only['model']!r}"
+        )
+        assert "model_candidates" not in act_stage_only, (
+            f"role={role}: stage/substage pools must not leak model_candidates: {act_stage_only}"
+        )
 
-    # 2) Blank / whitespace / None values -> None
     h.set_preferences(
         models={
             "stage": "   ",
+            "delivery": "",
             "fix": "",
             "ruling": None,
             "follow": "\t ",
@@ -75,14 +93,17 @@ def _assert_role_model_matrix(
     )
     out_blank = h.next(iss)
     act_blank = _find_open_action(out_blank, unit_prefix=unit_prefix, session=role)
-    assert act_blank["model"] is None, f"role={role}: blank/None config expected model=None, got {act_blank['model']!r}"
+    assert act_blank["model"] is None and "model_candidates" not in act_blank, (
+        f"role={role}: blank/None config expected model=None without pool, got {act_blank!r}"
+    )
 
-    # 3) All five roles independently configured -> exact positive control
     h.set_preferences(
         models={
-            "stage": "m-stage",
-            "fix": "m-fix",
-            "ruling": "m-ruling",
+            "stage": ["m-stage-1", "m-stage-2"],
+            "delivery": [{"model": "m-delivery-1", "use": "常规交付"}, "m-delivery-2"],
+            "verification": "m-verify",
+            "fix": [{"model": "m-fix-1", "use": "问题修复"}, "m-fix-2"],
+            "ruling": [{"model": "m-ruling-1", "use": "争议裁决"}],
             "follow": "m-follow",
             "retro": "m-retro",
         }
@@ -92,15 +113,20 @@ def _assert_role_model_matrix(
     assert act_pos["model"] == expected_configured, (
         f"role={role}: full models config expected {expected_configured!r}, got {act_pos['model']!r}"
     )
+    if expected_candidates is None:
+        assert "model_candidates" not in act_pos, f"role={role}: scalar slot leaked model_candidates: {act_pos}"
+    else:
+        assert act_pos.get("model_candidates") == expected_candidates, (
+            f"role={role}: expected model_candidates={expected_candidates!r}, got {act_pos.get('model_candidates')!r}"
+        )
     return act_pos
 
 
 # ===========================================================================
-# V3-M7: Opus Note 7 — Unconfigured role model falls back to host default (None)
 # ===========================================================================
 
 def scenario_v3_m7_models_no_stage_fallback(h: Harness) -> None:
-    """V3-M7: 五角色各自独立非空正对照 + 仅配 stage 其余四角色返 model=None + 空串/空白/None 返 None"""
+    """V3-M7: 12 槽位子阶段覆盖、单串覆盖池型零泄漏、候选池/use 透传、非阶段零回退与 brief 零泄漏"""
     iss = h.new_issue("V3-M7-模型回退宿主默认", with_design_record=True)
     h.record(
         "plan",
@@ -122,11 +148,28 @@ def scenario_v3_m7_models_no_stage_fallback(h: Harness) -> None:
         if act["type"] == "记确认（自动通过）":
             h.execute_action(act)
 
-    # 1) Role 阶段 (stage)
+    h.set_preferences(models={"stage": ["m-stage-1", "m-stage-2"], "delivery": "m-delivery-scalar"})
+    act_scalar_override = _find_open_action(h.next(iss), unit_prefix="3.1", session="阶段")
+    assert act_scalar_override["model"] == "m-delivery-scalar" and "model_candidates" not in act_scalar_override, (
+        act_scalar_override
+    )
+
+    delivery_cands = [{"model": "m-delivery-1", "use": "常规交付"}, {"model": "m-delivery-2"}]
     act_stage = _assert_role_model_matrix(
-        h, iss, role="阶段", unit_prefix="3.1", expected_configured="m-stage", is_stage_role=True
+        h,
+        iss,
+        role="阶段",
+        unit_prefix="3.1",
+        expected_configured="m-delivery-1",
+        expected_candidates=delivery_cands,
+        is_stage_role=True,
     )
     b31 = h.execute_action(act_stage)
+    assert "model_candidates" not in b31, b31
+    latest_brief_body = h.issue_data(iss)["comments"][-1]["body"]
+    assert "model_candidates" not in latest_brief_body and "常规交付" not in latest_brief_body and "m-delivery-1" not in latest_brief_body, (
+        latest_brief_body
+    )
 
     # 2) Role 跟进 (follow) — trigger follow(开始) while 3.1 runs
     h.record(
@@ -143,7 +186,12 @@ def scenario_v3_m7_models_no_stage_fallback(h: Harness) -> None:
     # 3) Role 裁决 (ruling) — 3.1#1 submits 卡住 -> triggers 裁决:卡住:3.1#1
     h.submit_receipt(b31["fq_key"], _receipt_stuck_md(), workdir=b31["workdir"])
     act_ruling = _assert_role_model_matrix(
-        h, iss, role="裁决", unit_prefix="裁决:", expected_configured="m-ruling"
+        h,
+        iss,
+        role="裁决",
+        unit_prefix="裁决:",
+        expected_configured="m-ruling-1",
+        expected_candidates=[{"model": "m-ruling-1", "use": "争议裁决"}],
     )
     b_rul = h.execute_action(act_ruling)
     h.submit_ruling(
@@ -157,12 +205,13 @@ def scenario_v3_m7_models_no_stage_fallback(h: Harness) -> None:
     h.submit_receipt(b31_2["fq_key"], _receipt_done_md(), workdir=b31_2["workdir"])
     h.drain_merge_auto_confirm(iss, "3.1", 2)
 
-    # Open stage 4 and report a fixable problem P1 -> triggers 3.修-b1#1 (role 修复)
     out_before_4 = h.next(iss)
     for act in out_before_4["actions"]:
         if act["type"] == "记确认（自动通过）":
             h.execute_action(act)
-    b4 = h.execute_action(_find_open_action(h.next(iss), unit_prefix="4", session="阶段"))
+    act_stage4 = _find_open_action(h.next(iss), unit_prefix="4", session="阶段")
+    assert act_stage4["model"] == "m-verify" and "model_candidates" not in act_stage4, act_stage4
+    b4 = h.execute_action(act_stage4)
     stage4_problem_md = """---
 status: 完成
 result: 有问题
@@ -183,7 +232,12 @@ problems:
 
     # 4) Role 修复 (fix)
     act_fix = _assert_role_model_matrix(
-        h, iss, role="修复", unit_prefix="3.修-", expected_configured="m-fix"
+        h,
+        iss,
+        role="修复",
+        unit_prefix="3.修-",
+        expected_configured="m-fix-1",
+        expected_candidates=[{"model": "m-fix-1", "use": "问题修复"}, {"model": "m-fix-2"}],
     )
     h.execute_action(act_fix)
 
@@ -1364,7 +1418,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
 
 
 V3_CORE_SCENARIOS = [
-    ("V3-M7", "V3-M7: Opus 注记 7 — models 五角色独立正对照、仅配 stage 其余返 None、空串/空白/None 返 None", scenario_v3_m7_models_no_stage_fallback),
+    ("V3-M7", "V3-M7: 12 槽位子阶段覆盖、单串覆盖池型零泄漏、候选池/use 透传、非阶段零回退与 brief 零泄漏", scenario_v3_m7_models_no_stage_fallback),
     ("V3-B2", "V3-B2: Astra B2 — 完成收尾核对未停主线会话与可信 H6，放行跟进与暂停/放弃，收尾后 void 不破历史 D1", scenario_v3_b2_close_completion_checks_mainline_and_h6),
     ("V3-P12", "V3-P12: Opus 注记 12 — 切新血统关闭废弃旧开放 PR（含别名/已合保护/歧义告警）与 sync --cleanup-obsolete-prs 幂等补偿", scenario_v3_p12_new_lineage_closes_obsolete_open_prs),
     ("V3-B3-1", "V3-B3-1: Astra B3 — 5 类故障夹具、trusted_inflight（含 landed_unlogged）与 patrol/next/sync 协同、R5-H1 冻结", scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop),

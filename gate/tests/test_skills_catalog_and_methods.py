@@ -117,11 +117,21 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                         "45 秒",
                         "idle=true",
                         "单次结构化业务汇总",
+                        "model_candidates",
+                        "用途说明（use）",
+                        "按池内剩余顺位降级",
+                        "严禁越权调用池外模型",
+                        "全池不可用则停止启动并告知搭档",
                     ):
                         self.assertIn(anchor, text, f"methods/scheduler.md missing required clause: {anchor}")
                 elif fname == "partner.md":
                     for anchor in (
                         "先只读预览",
+                        "轻触探",
+                        "models.intake",
+                        "models.stage",
+                        "model_candidates",
+                        "严禁越权调用池外模型",
                         "wakeup.scheduler",
                         "wakeup.patrol",
                         "patrol_needed=false",
@@ -139,6 +149,9 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                         "ketchup",
                     ):
                         self.assertIn(anchor, text, f"methods/partner.md missing required clause: {anchor}")
+                elif fname == "intake.md":
+                    for anchor in ("深度可行性", "波及面", "风险评估"):
+                        self.assertIn(anchor, text, f"methods/intake.md missing required clause: {anchor}")
 
             if fname == "common.md":
                 self.assertIn("loop help --skill", text)
@@ -501,6 +514,9 @@ class TestNegativeViolationDetection(unittest.TestCase):
             "methods/scheduler.md",
             "methods/patrol.md",
             "patrol.interval_minutes",
+            "models.intake",
+            "model_candidates",
+            "严禁越权调用池外模型",
         ):
             self.assertIn(required_phrase, text, f"Root SKILL.md missing three-layer SOP anchor: {required_phrase}")
 

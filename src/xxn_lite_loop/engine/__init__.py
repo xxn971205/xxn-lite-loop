@@ -117,6 +117,8 @@ from .lifecycle import (
 from .actions import (
     _batch_problems_for_unit,
     _unit_task_and_done_when,
+    _stage_substage_model_key,
+    _model_spec_for_role,
     _model_for_role,
     _open_unit_action,
     _ask_action,
@@ -278,6 +280,8 @@ __all__ = [
     "_has_active_stop_fail",
     "_batch_problems_for_unit",
     "_unit_task_and_done_when",
+    "_stage_substage_model_key",
+    "_model_spec_for_role",
     "_model_for_role",
     "_open_unit_action",
     "_ask_action",

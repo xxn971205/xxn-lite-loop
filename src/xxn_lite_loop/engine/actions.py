@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
+from ..config_schema import resolve_runtime_model_slot
 from ..forge import format_fq_key
 from ..messages import render_bell_message
-from ..schema import ValidationError, is_fix_batch_unit, unit_to_session_role
+from ..schema import ValidationError, is_delivery_substage, is_fix_batch_unit, unit_to_session_role
 
 from .state import (
     ENTRY_ASK_RE,
@@ -88,20 +90,56 @@ def _unit_task_and_done_when(
     return f"执行单元 {unit_id}", [f"完成 {unit_id}"], stage_to_label(unit_id)
 
 
-def _model_for_role(config: dict[str, Any], role: str) -> str | None:
-    """Opus Note 7 / R5-P1: Return configured non-blank string model for role, or None (host default)."""
+_STAGE_SUBSTAGE_MODEL_MAP: dict[str, str] = {
+    "1": "intake",
+    "2": "planning",
+    "3": "delivery",
+    "4": "verification",
+    "5": "release",
+}
+_NON_STAGE_ROLE_MODEL_MAP: dict[str, str] = {
+    "修复": "fix",
+    "裁决": "ruling",
+    "跟进": "follow",
+    "复盘": "retro",
+}
+
+
+def _stage_substage_model_key(unit_id: Any) -> str | None:
+    if not isinstance(unit_id, str):
+        return None
+    mapped = _STAGE_SUBSTAGE_MODEL_MAP.get(unit_id)
+    if mapped is not None:
+        return mapped
+    if is_delivery_substage(unit_id):
+        return "delivery"
+    return None
+
+
+def _model_spec_for_role(
+    config: Mapping[str, Any],
+    role: str,
+    unit_id: str | None = None,
+) -> tuple[str | None, list[dict[str, str]] | None]:
     models = config.get("models")
-    if not isinstance(models, dict) or not models:
-        return None
-    mapping = {"阶段": "stage", "修复": "fix", "裁决": "ruling", "跟进": "follow", "复盘": "retro"}
-    key = mapping.get(role)
+    if not isinstance(models, Mapping) or not models:
+        return None, None
+    if role == "阶段":
+        sub_key = _stage_substage_model_key(unit_id)
+        if sub_key is not None:
+            sub_model, sub_candidates = resolve_runtime_model_slot(models.get(sub_key))
+            if sub_model is not None:
+                return sub_model, sub_candidates
+        return resolve_runtime_model_slot(models.get("stage"))
+    key = _NON_STAGE_ROLE_MODEL_MAP.get(role)
     if key is None:
-        return None
-    val = models.get(key)
-    if not isinstance(val, str):
-        return None
-    text = val.strip()
-    return text or None
+        return None, None
+    return resolve_runtime_model_slot(models.get(key))
+
+
+def _model_for_role(config: Mapping[str, Any], role: str, unit_id: str | None = None) -> str | None:
+    primary, _ = _model_spec_for_role(config, role, unit_id=unit_id)
+    return primary
 
 
 def _open_unit_action(
@@ -129,6 +167,7 @@ def _open_unit_action(
         if workspace_mode == "worktree"
         else "用 record 打印的简报全文开一个顶层会话，标题如上；非代码单元走轻量认领（workspace_mode=light），直接执行简报中的认领命令，禁止自造多余 worktree 或干活分支"
     )
+    primary_model, model_candidates = _model_spec_for_role(config, role, unit_id=unit_id)
     act: dict[str, Any] = {
         "key": action_key,
         "brief_key": fq_brief,
@@ -146,10 +185,12 @@ def _open_unit_action(
         "repos": brief_repos,
         "workspace_mode": workspace_mode,
         "claim_command": f"loop claim --brief {fq_brief}",
-        "model": _model_for_role(config, role),
+        "model": primary_model,
         "record": f"loop brief --action {action_key}",
         "then": note or default_then,
     }
+    if model_candidates is not None:
+        act["model_candidates"] = model_candidates
     lineage_round, _, _ = compute_branch_lineage(folded, unit_id, attempt)
     branch = default_work_branch(folded.issue, unit_id, lineage_round)
     if branch:

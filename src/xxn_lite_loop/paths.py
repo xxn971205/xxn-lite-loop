@@ -19,9 +19,9 @@ else:
     fcntl = None  # type: ignore[assignment]
     _DARWIN_F_GETPATH = 50
 
-DELIVERY_SUBSTAGE_RE = re.compile(r"^3\.([1-9]\d*)$")
-FIX_BATCH_RE = re.compile(r"^3\.修-B([1-9]\d*)$")
-FIX_BATCH_CI_RE = re.compile(r"^3\.修-[Bb]([1-9]\d*)$")
+DELIVERY_SUBSTAGE_RE = re.compile(r"^3\.([1-9]\d*)\Z")
+FIX_BATCH_RE = re.compile(r"^3\.修-B([1-9]\d*)\Z")
+FIX_BATCH_CI_RE = re.compile(r"^3\.修-[Bb]([1-9]\d*)\Z")
 
 WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
