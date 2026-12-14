@@ -235,18 +235,23 @@ def _assert_wakeup_contract(
     patrol_needed: bool,
     sched_model: str | None,
     patrol_model: str | None,
+    sched_candidates: list[dict[str, str]] | None = None,
+    patrol_candidates: list[dict[str, str]] | None = None,
 ) -> None:
     wakeup = payload.get("wakeup")
     assert isinstance(wakeup, dict) and set(wakeup) == {"scheduler", "patrol"}, payload
-    expected_fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
-    for role, needed, model in (
-        ("scheduler", sched_needed, sched_model),
-        ("patrol", patrol_needed, patrol_model),
+    base_fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
+    for role, needed, model, cands in (
+        ("scheduler", sched_needed, sched_model, sched_candidates),
+        ("patrol", patrol_needed, patrol_model, patrol_candidates),
     ):
         sig = wakeup[role]
+        expected_fields = base_fields | {"model_candidates"} if cands is not None else base_fields
         assert isinstance(sig, dict) and set(sig) == expected_fields, (role, sig)
         assert sig["needed"] is needed, (role, sig)
         assert sig["model"] == model, (role, model, sig)
+        if cands is not None:
+            assert sig["model_candidates"] == cands, (role, cands, sig)
         if needed:
             for key in ("reason", "title", "run_dir", "first_message"):
                 assert isinstance(sig[key], str) and sig[key].strip(), (role, key, sig)
@@ -281,8 +286,13 @@ def scenario_v4_bootstrap_1(h: Harness) -> None:
     assert pat_idle["patrol_should_stop"] is True, pat_idle
     assert "role_models" not in pat_idle, pat_idle
 
-    # 2) Negative control: ONLY models.stage configured -> wakeup.scheduler/patrol.model MUST stay None (zero fallback!)
-    h.set_preferences(models={"stage": "only-stage-model"})
+    h.set_preferences(
+        models={
+            "stage": ["only-stage-1", "only-stage-2"],
+            "intake": [{"model": "only-intake", "use": "承接"}],
+            "delivery": ["only-delivery-1", "only-delivery-2"],
+        }
+    )
     new_file = _write_tmp(h.dir, "v4-bootstrap-new.md", "---\nsource: 用户\n---\n验证 D5 三层自举闭环\n")
     new_out = json.loads(
         h.cli("new", "--repo", REPO, "--title", "V4-BOOTSTRAP-1-三层自举", "--file", str(new_file), cwd_role=ROLE_PARTNER).stdout
@@ -407,6 +417,27 @@ def scenario_v4_bootstrap_1(h: Harness) -> None:
         sched_model="sched-model-v4",
         patrol_model="patrol-model-v4",
     )
+    assert "model_candidates" in help_active["wakeup"]["scheduler"]["first_message"], help_active
+
+    sched_pool = [{"model": "sched-pool-1", "use": "复杂卡点调度"}, {"model": "sched-pool-2"}]
+    patrol_pool = [{"model": "patrol-pool-1", "use": "常规巡检"}]
+    h.set_preferences(
+        models={
+            "stage": ["only-stage-1", "only-stage-2"],
+            "scheduler": [{"model": "sched-pool-1", "use": "复杂卡点调度"}, "sched-pool-2"],
+            "patrol": [{"model": "patrol-pool-1", "use": "常规巡检"}],
+        }
+    )
+    help_pool_active = json.loads(h.cli("help", "--json", cwd_role=ROLE_PARTNER).stdout)
+    _assert_wakeup_contract(
+        help_pool_active,
+        sched_needed=True,
+        patrol_needed=True,
+        sched_model="sched-pool-1",
+        patrol_model="patrol-pool-1",
+        sched_candidates=sched_pool,
+        patrol_candidates=patrol_pool,
+    )
     nxt_active = h.next()
     assert nxt_active["idle"] is False and nxt_active["patrol_needed"] is True, nxt_active
     assert "role_models" not in nxt_active, nxt_active
@@ -414,7 +445,6 @@ def scenario_v4_bootstrap_1(h: Harness) -> None:
     assert pat_active["patrol_should_stop"] is False, pat_active
     assert "role_models" not in pat_active, pat_active
 
-    # 5) Partner close emits wakeup -> scheduler drains close_issue & label_done -> global idle exit
     close_out = json.loads(
         h.cli("close", "--issue", iss, "--result", "放弃", "--reason", "三层自举收尾验证", cwd_role=ROLE_PARTNER).stdout
     )
@@ -423,8 +453,10 @@ def scenario_v4_bootstrap_1(h: Harness) -> None:
         close_out,
         sched_needed=True,
         patrol_needed=True,
-        sched_model="sched-model-v4",
-        patrol_model="patrol-model-v4",
+        sched_model="sched-pool-1",
+        patrol_model="patrol-pool-1",
+        sched_candidates=sched_pool,
+        patrol_candidates=patrol_pool,
     )
     for _ in range(4):
         nxt_step = h.next(iss)
@@ -444,8 +476,10 @@ def scenario_v4_bootstrap_1(h: Harness) -> None:
         help_done,
         sched_needed=False,
         patrol_needed=False,
-        sched_model="sched-model-v4",
-        patrol_model="patrol-model-v4",
+        sched_model="sched-pool-1",
+        patrol_model="patrol-pool-1",
+        sched_candidates=sched_pool,
+        patrol_candidates=patrol_pool,
     )
 
 
@@ -1031,6 +1065,138 @@ def scenario_v4_fast_lane_2(h: Harness) -> None:
     h.check_final(iss)
 
 
+def scenario_v4_models_1(h: Harness) -> None:
+    """V4-MODELS-1: 全部 5 个阶段子阶段（1/2/3.x/4/5）端到端模型解析、占位 3 不开会话、单串/池型互覆与 brief 零泄漏"""
+    iss = h.new_issue("V4-MODELS-1-五子阶段候选池闭环", with_design_record=True)
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            1,
+            [
+                ("1", "需求承接"),
+                ("2", "需求规划"),
+                ("3", "阶段交付占位"),
+                ("4", "环境验证"),
+                ("5", "上线准备"),
+            ],
+            gates={"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            confirm={"承接": "关", "需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
+
+    def _single_open(unit: str) -> dict[str, Any]:
+        out = h.next(iss)
+        opens = [a for a in out["actions"] if a.get("type") == "开会话" and a.get("unit") == unit]
+        assert len(opens) == 1, f"Expected single 开会话 for {unit}, got: {out}"
+        return opens[0]
+
+    def _drain_auto_confirms() -> None:
+        out = h.next(iss)
+        for act in out["actions"]:
+            if act.get("type") == "记确认（自动通过）":
+                h.execute_action(act)
+
+    h.set_preferences(
+        models={
+            "stage": "m-stage-scalar",
+            "intake": [{"model": "m-intake-1", "use": "深度可行性评估"}, "m-intake-2"],
+        }
+    )
+    act1 = _single_open("1")
+    assert act1["model"] == "m-intake-1", act1
+    assert act1["model_candidates"] == [
+        {"model": "m-intake-1", "use": "深度可行性评估"},
+        {"model": "m-intake-2"},
+    ], act1
+    b1 = h.execute_action(act1)
+    b1_body = h.issue_data(iss)["comments"][-1]["body"]
+    assert "model_candidates" not in b1 and "model_candidates" not in b1_body and "深度可行性评估" not in b1_body
+    h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"])
+    _drain_auto_confirms()
+
+    h.set_preferences(
+        models={
+            "stage": ["m-stage-p1", "m-stage-p2"],
+            "planning": "m-plan-scalar",
+        }
+    )
+    act2 = _single_open("2")
+    assert act2["model"] == "m-plan-scalar" and "model_candidates" not in act2, act2
+    b2 = h.execute_action(act2)
+    h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
+    _drain_auto_confirms()
+
+    _drain_auto_confirms()
+    out3_placeholder = h.next(iss)
+    assert not any(a.get("type") == "开会话" for a in out3_placeholder["actions"]), out3_placeholder
+    assert any(a.get("type") == "记门铃并敲门铃" for a in out3_placeholder["actions"]), out3_placeholder
+    h.record(
+        "plan",
+        iss,
+        _plan_md(
+            2,
+            [
+                ("1", "需求承接"),
+                ("2", "需求规划"),
+                ("3.1", "实现核心改动"),
+                ("4", "环境验证"),
+                ("5", "上线准备"),
+            ],
+            gates={"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            confirm={"承接": "关", "需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+            retro=False,
+        ),
+        cwd_role=ROLE_PARTNER,
+    )
+    _drain_auto_confirms()
+    h.set_preferences(
+        models={
+            "stage": "m-stage-scalar",
+            "delivery": [{"model": "m-del-1", "use": "后端核心交付"}, "m-del-2"],
+        }
+    )
+    act31 = _single_open("3.1")
+    assert act31["model"] == "m-del-1", act31
+    assert act31["model_candidates"] == [
+        {"model": "m-del-1", "use": "后端核心交付"},
+        {"model": "m-del-2"},
+    ], act31
+    b31 = h.execute_action(act31)
+    h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
+    h.drain_merge_auto_confirm(iss, "3.1", 1)
+
+    h.set_preferences(models={"stage": ["m-stage-p1", "m-stage-p2"]})
+    act4_fallback = _single_open("4")
+    assert act4_fallback["model"] == "m-stage-p1", act4_fallback
+    assert act4_fallback["model_candidates"] == [{"model": "m-stage-p1"}, {"model": "m-stage-p2"}], act4_fallback
+    h.set_preferences(models={"stage": ["m-stage-p1", "m-stage-p2"], "verification": "m-verify-scalar"})
+    act4 = _single_open("4")
+    assert act4["model"] == "m-verify-scalar" and "model_candidates" not in act4, act4
+    b4 = h.execute_action(act4)
+    h.submit_receipt(
+        b4["fq_key"],
+        "---\nstatus: 完成\nresult: 通过\nchecks:\n  - id: C1\n    ok: true\n    evidence: 环境验证通过\n---\n通过",
+        workdir=b4["workdir"],
+    )
+
+    h.set_preferences(
+        models={
+            "stage": "m-stage-scalar",
+            "release": [{"model": "m-rel-only", "use": "上线清单核对"}],
+        }
+    )
+    act5 = _single_open("5")
+    assert act5["model"] == "m-rel-only", act5
+    assert act5["model_candidates"] == [{"model": "m-rel-only", "use": "上线清单核对"}], act5
+    b5 = h.execute_action(act5)
+    b5_body = h.issue_data(iss)["comments"][-1]["body"]
+    assert "model_candidates" not in b5 and "上线清单核对" not in b5_body
+
+
 V4_SCENARIOS = [
     (
         "V4-CLAIM-1",
@@ -1039,7 +1205,7 @@ V4_SCENARIOS = [
     ),
     (
         "V4-BOOTSTRAP-1",
-        "三层自举闭环（空闲初始态 -> 零兜底模型负对照 -> 显式模型正对照 -> 搭档写命令与重放 wakeup -> 活跃复用 -> 全局空闲退场）",
+        "三层自举闭环（空闲初始态 -> 零兜底模型负对照 -> 显式模型正对照 -> 搭档写命令与重放 wakeup -> 候选池活跃与空闲透传 -> 全局空闲退场）",
         scenario_v4_bootstrap_1,
     ),
     (
@@ -1061,5 +1227,10 @@ V4_SCENARIOS = [
         "V4-FAST-LANE-2",
         "含阶段 4 无阶段 5 mainline_merge 拒绝 reask 与修复后复测闭环 + retro=True 两段 close --all-steps 冲突与幂等",
         scenario_v4_fast_lane_2,
+    ),
+    (
+        "V4-MODELS-1",
+        "全 5 阶段子阶段（1/2/3.x/4/5）端到端模型解析、占位 3 门铃、单串/池型互覆、单元素池与 brief 零泄漏",
+        scenario_v4_models_1,
     ),
 ]
