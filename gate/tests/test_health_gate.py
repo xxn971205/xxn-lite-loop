@@ -138,7 +138,7 @@ class _LocalGitHubServer:
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
 
     def __enter__(self) -> "_LocalGitHubServer":
         self._thread.start()
@@ -1201,6 +1201,7 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
             routes: dict[str, tuple[int, Any]] = {
                 "/repos/xxn971205/xxn-lite-loop/git/ref/heads/main": (200, {"object": {"sha": head_sha}}),
                 "/repos/xxn971205/xxn-lite-loop/issues/200": (200, {"number": 200, "state": "open"}),
+                "/repos/xxn971205/xxn-lite-loop/issues/200/comments?per_page=100": (200, []),
                 "/repos/xxn971205/xxn-lite-loop/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100": (
                     200,
                     [
@@ -1340,6 +1341,907 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                 self.assertEqual(payload["status"], "pass")
                 self.assertEqual(payload["fastMs"], {"macos": 200_000, "windows": 300_000})
                 self.assertEqual(payload["errors"], [])
+
+    def _comment_waiver_obj(
+        self,
+        *,
+        issue: int = 200,
+        comment_id: int = 9101,
+        login: str = "xxn971205",
+        assoc: str = "OWNER",
+        milestone: str = "v4.1",
+        triggers: list[str] | None = None,
+        reason: str = "紧急先放行",
+        expires_at: str = "2026-12-20",
+        kind: str = "ruling",
+        waiver_override: Any = ...,
+        body_override: str | None = None,
+        issue_url_override: str | None = None,
+    ) -> dict[str, Any]:
+        if body_override is None:
+            waiver_payload: Any = (
+                {
+                    "targetIssue": issue,
+                    "milestone": milestone,
+                    "triggers": list(triggers or ["cadence_milestone", "fast_macos"]),
+                    "reason": reason,
+                    "expiresAt": expires_at,
+                }
+                if waiver_override is ...
+                else waiver_override
+            )
+            meta = {"kind": kind, "waiver": waiver_payload}
+            body = f"<!-- lh:v1 {json.dumps(meta, ensure_ascii=False)} -->\n总镖头裁决：批准 #{issue} 一次性工程体检豁免。"
+        else:
+            body = body_override
+        return {
+            "id": comment_id,
+            "issue_url": issue_url_override or f"https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/{issue}",
+            "user": {"login": login},
+            "author_association": assoc,
+            "body": body,
+        }
+
+    def _loop_v1_comment(
+        self,
+        *,
+        comment_id: int,
+        record: dict[str, Any],
+        issue: int = 200,
+        login: str = "xxn971205",
+        assoc: str = "OWNER",
+        trailing: str = "",
+    ) -> dict[str, Any]:
+        body = f"**【Loop】记录**\n\n<!-- loop:v1\n{json.dumps(record, ensure_ascii=False)}\n-->{trailing}"
+        return {
+            "id": comment_id,
+            "issue_url": f"https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/{issue}",
+            "user": {"login": login},
+            "author_association": assoc,
+            "body": body,
+        }
+
+    def test_comment_waiver_direct_pass_and_numeric_id_multipage_ordering(self) -> None:
+        expected_keys = {
+            "schemaVersion",
+            "mode",
+            "status",
+            "headSha",
+            "targetIssue",
+            "milestone",
+            "baselineSha",
+            "prCount",
+            "fastMs",
+            "triggers",
+            "errors",
+            "waiverCommentId",
+            "evidence",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, head_sha, commits, tree_sha = self._build_synced_repo(Path(tmp), extra_commits=1, waiver=None)
+
+            good = self._comment_waiver_obj(issue=200, comment_id=9101)
+            routes = self._standard_routes(
+                head_sha=head_sha,
+                commits=commits,
+                tree_sha=tree_sha,
+                target_issue=200,
+                mac_seconds=450,
+                win_seconds=350,
+                target_comments=[good],
+            )
+            with _LocalGitHubServer(routes) as srv:
+                rc, payload = health_gate.run_check(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    target_issue=200,
+                    milestone="v4.1",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                    today_utc=dt.date(2026, 12, 20),
+                )
+                self.assertEqual(rc, 0, payload)
+                self.assertEqual(set(payload.keys()), expected_keys)
+                self.assertEqual(payload["status"], "waived")
+                self.assertEqual(payload["waiverCommentId"], "9101")
+                self.assertIsInstance(payload["waiverCommentId"], str)
+                self.assertTrue(
+                    any("source=issue_comment" in str(ev.get("summary")) for ev in payload["evidence"]),
+                    payload["evidence"],
+                )
+                comment_fetches = [c for c in srv.calls if "/issues/200/comments" in c]
+                self.assertEqual(len(comment_fetches), 1, comment_fetches)
+
+            older_invalid = self._comment_waiver_obj(
+                issue=200,
+                comment_id=999,
+                triggers=["fast_macos"],
+            )
+            newest_valid = self._comment_waiver_obj(
+                issue=200,
+                comment_id=1000,
+                triggers=["cadence_milestone", "fast_macos"],
+            )
+            middle_revoked = self._comment_waiver_obj(
+                issue=200,
+                comment_id=950,
+                waiver_override=None,
+            )
+            mp_routes = self._standard_routes(
+                head_sha=head_sha,
+                commits=commits,
+                tree_sha=tree_sha,
+                target_issue=200,
+                mac_seconds=450,
+                win_seconds=350,
+            )
+            with _LocalGitHubServer(mp_routes) as srv:
+                mp_routes["/repos/xxn971205/xxn-lite-loop/issues/200/comments?per_page=100"] = (
+                    200,
+                    [newest_valid, middle_revoked],
+                    {"Link": f'<{srv.base_url}/repos/xxn971205/xxn-lite-loop/issues/200/comments?per_page=100&page=2>; rel="next"'},
+                )
+                mp_routes["/repos/xxn971205/xxn-lite-loop/issues/200/comments?per_page=100&page=2"] = (
+                    200,
+                    [older_invalid],
+                )
+                rc_mp, payload_mp = health_gate.run_check(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    target_issue=200,
+                    milestone="v4.1",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                    today_utc=dt.date(2026, 12, 15),
+                )
+                self.assertEqual(rc_mp, 0, payload_mp)
+                self.assertEqual(payload_mp["status"], "waived")
+                self.assertEqual(payload_mp["waiverCommentId"], "1000")
+
+    def test_comment_waiver_latest_invalid_or_revoked_blocks_without_fallback(self) -> None:
+        file_waiver = _sample_waiver(
+            ruling_issue=200,
+            ruling_comment_id="8001",
+            target_issue=200,
+            milestone="v4.1",
+            triggers=["cadence_milestone", "fast_macos"],
+            expires_at="2026-12-20",
+        )
+        file_ruling = _ruling_comment_obj(
+            issue=200,
+            comment_id=8001,
+            body='<!-- lh:v1 {"kind":"ruling","decisions":["W1"]} -->\n总镖头裁决：批准 #200 一次性豁免。',
+        )
+        older_valid_comment = self._comment_waiver_obj(issue=200, comment_id=9001)
+
+        bad_latest_cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                "broken JSON in lh:v1",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override='<!-- lh:v1 {"kind":"ruling","waiver":{bad}} -->\n总镖头裁决：#200',
+                ),
+            ),
+            (
+                "duplicate JSON key in lh:v1",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        '<!-- lh:v1 {"kind":"ruling","kind":"ruling","waiver":{"targetIssue":200,'
+                        '"milestone":"v4.1","triggers":["cadence_milestone","fast_macos"],'
+                        '"reason":"ok","expiresAt":"2026-12-20"}} -->\n总镖头裁决：#200'
+                    ),
+                ),
+            ),
+            (
+                "lh:v2 header",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        '<!-- lh:v2 {"kind":"ruling","waiver":{"targetIssue":200,'
+                        '"milestone":"v4.1","triggers":["cadence_milestone","fast_macos"],'
+                        '"reason":"ok","expiresAt":"2026-12-20"}} -->\n总镖头裁决：#200'
+                    ),
+                ),
+            ),
+            (
+                "non-first-line lh:v1 header",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        "先写说明再放标头\n"
+                        '<!-- lh:v1 {"kind":"ruling","waiver":{"targetIssue":200,'
+                        '"milestone":"v4.1","triggers":["cadence_milestone","fast_macos"],'
+                        '"reason":"ok","expiresAt":"2026-12-20"}} -->\n总镖头裁决：#200'
+                    ),
+                ),
+            ),
+            (
+                "multiline unclosed lh:v1 header",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        '<!-- lh:v1 {\n  "kind": "ruling",\n  "waiver": {\n    "targetIssue": 200\n'
+                        "总镖头裁决：#200"
+                    ),
+                ),
+            ),
+            (
+                "wrong kind",
+                self._comment_waiver_obj(issue=200, comment_id=9100, kind="kickoff"),
+            ),
+            (
+                "missing ruling marker",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        '<!-- lh:v1 {"kind":"ruling","waiver":{"targetIssue":200,'
+                        '"milestone":"v4.1","triggers":["cadence_milestone","fast_macos"],'
+                        '"reason":"ok","expiresAt":"2026-12-20"}} -->\n批准 #200 豁免。'
+                    ),
+                ),
+            ),
+            (
+                "missing #200 reference",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        '<!-- lh:v1 {"kind":"ruling","waiver":{"targetIssue":200,'
+                        '"milestone":"v4.1","triggers":["cadence_milestone","fast_macos"],'
+                        '"reason":"ok","expiresAt":"2026-12-20"}} -->\n总镖头裁决：批准 #2001 豁免。'
+                    ),
+                ),
+            ),
+            (
+                "extra key in 5-key whitelist",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    waiver_override={
+                        "targetIssue": 200,
+                        "milestone": "v4.1",
+                        "triggers": ["cadence_milestone", "fast_macos"],
+                        "reason": "ok",
+                        "expiresAt": "2026-12-20",
+                        "rulingIssue": 200,
+                    },
+                ),
+            ),
+            (
+                "missing key in 5-key whitelist",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    waiver_override={
+                        "targetIssue": 200,
+                        "milestone": "v4.1",
+                        "triggers": ["cadence_milestone", "fast_macos"],
+                        "expiresAt": "2026-12-20",
+                    },
+                ),
+            ),
+            (
+                "non-dict waiver scalar",
+                self._comment_waiver_obj(issue=200, comment_id=9100, waiver_override="yes"),
+            ),
+            (
+                "float targetIssue 200.0",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    waiver_override={
+                        "targetIssue": 200.0,
+                        "milestone": "v4.1",
+                        "triggers": ["cadence_milestone", "fast_macos"],
+                        "reason": "ok",
+                        "expiresAt": "2026-12-20",
+                    },
+                ),
+            ),
+            (
+                "bool targetIssue True",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    waiver_override={
+                        "targetIssue": True,
+                        "milestone": "v4.1",
+                        "triggers": ["cadence_milestone", "fast_macos"],
+                        "reason": "ok",
+                        "expiresAt": "2026-12-20",
+                    },
+                ),
+            ),
+            (
+                "targetIssue mismatch",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    waiver_override={
+                        "targetIssue": 201,
+                        "milestone": "v4.1",
+                        "triggers": ["cadence_milestone", "fast_macos"],
+                        "reason": "ok",
+                        "expiresAt": "2026-12-20",
+                    },
+                ),
+            ),
+            (
+                "milestone mismatch",
+                self._comment_waiver_obj(issue=200, comment_id=9100, milestone="v4.2"),
+            ),
+            (
+                "expired comment waiver",
+                self._comment_waiver_obj(issue=200, comment_id=9100, expires_at="2026-12-14"),
+            ),
+            (
+                "duplicate triggers",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    triggers=["cadence_milestone", "fast_macos", "fast_macos"],
+                ),
+            ),
+            (
+                "missing active trigger",
+                self._comment_waiver_obj(issue=200, comment_id=9100, triggers=["fast_macos"]),
+            ),
+            (
+                "blank reason",
+                self._comment_waiver_obj(issue=200, comment_id=9100, reason="   "),
+            ),
+            (
+                "lh:v2 header with unicode-escaped waiver key",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override='<!-- lh:v2 {"kind":"ruling","\\u0077aiver":null} -->\n总镖头裁决：#200',
+                ),
+            ),
+            (
+                "broken JSON with unicode-escaped waiver key",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override='<!-- lh:v1 {"kind":"ruling","\\u0077aiver":{bad}} -->\n总镖头裁决：#200',
+                ),
+            ),
+            (
+                "deeply nested JSON recursion overflow in waiver header",
+                self._comment_waiver_obj(
+                    issue=200,
+                    comment_id=9100,
+                    body_override=(
+                        '<!-- lh:v1 {"kind":"ruling","waiver":'
+                        + ("[" * 1200)
+                        + "1"
+                        + ("]" * 1200)
+                        + "} -->\n总镖头裁决：#200"
+                    ),
+                ),
+            ),
+            (
+                "explicit waiver=null revocation",
+                self._comment_waiver_obj(issue=200, comment_id=9100, waiver_override=None),
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, head_sha, commits, tree_sha = self._build_synced_repo(
+                Path(tmp),
+                extra_commits=1,
+                waiver=file_waiver,
+            )
+            for label, bad_latest in bad_latest_cases:
+                with self.subTest(case=label):
+                    routes = self._standard_routes(
+                        head_sha=head_sha,
+                        commits=commits,
+                        tree_sha=tree_sha,
+                        target_issue=200,
+                        mac_seconds=450,
+                        win_seconds=350,
+                        waiver_comment=file_ruling,
+                        target_comments=[older_valid_comment, bad_latest],
+                    )
+                    with _LocalGitHubServer(routes) as srv:
+                        rc, payload = health_gate.run_check(
+                            repo_root=work,
+                            repo="xxn971205/xxn-lite-loop",
+                            target_issue=200,
+                            milestone="v4.1",
+                            client=health_gate.GitHubClient(api_base=srv.base_url),
+                            today_utc=dt.date(2026, 12, 15),
+                        )
+                        self.assertEqual(rc, 2, f"{label}: expected exit 2, got {payload}")
+                        self.assertEqual(payload["status"], "due", f"{label}: {payload}")
+
+    def test_dual_path_allow_and_terminal_invalidation_with_single_fetch(self) -> None:
+        file_waiver = _sample_waiver(
+            ruling_issue=200,
+            ruling_comment_id="8001",
+            target_issue=200,
+            milestone="v4.1",
+            triggers=["cadence_milestone", "fast_macos"],
+            expires_at="2026-12-20",
+        )
+        file_ruling = _ruling_comment_obj(
+            issue=200,
+            comment_id=8001,
+            body='<!-- lh:v1 {"kind":"ruling","decisions":["W1"]} -->\n总镖头裁决：批准 #200 一次性豁免。',
+        )
+        comment_waiver = self._comment_waiver_obj(issue=200, comment_id=9001)
+
+        ordinary_auth_comment = _ruling_comment_obj(
+            issue=200,
+            comment_id=9500,
+            body=(
+                '<!-- lh:v1 {"v":1,"kind":"ruling","scope":"protected-health-gate-files","issue":200} -->\n'
+                '总镖头裁决：批准修改受保护文件，原 "waiver" 字段保留不变。'
+            ),
+        )
+        ordinary_lh_v2_waiver_value = _ruling_comment_obj(
+            issue=200,
+            comment_id=95001,
+            body='<!-- lh:v2 {"kind":"ruling","scope":"waiver"} -->\n普通非豁免说明',
+        )
+        ordinary_broken_waiver_value = _ruling_comment_obj(
+            issue=200,
+            comment_id=95002,
+            body='<!-- lh:v1 {"kind":"ruling","scope":"waiver", broken} -->\n普通非豁免说明',
+        )
+        non_owner_forged_waiver = self._comment_waiver_obj(
+            issue=200,
+            comment_id=9501,
+            login="other-user",
+            assoc="MEMBER",
+            waiver_override=None,
+        )
+        wrong_login_owner_waiver = self._comment_waiver_obj(
+            issue=200,
+            comment_id=9502,
+            login="spoofed-owner",
+            assoc="OWNER",
+            waiver_override=None,
+        )
+        contributor_lh_terminal = {
+            "id": 9503,
+            "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
+            "user": {"login": "contrib"},
+            "author_association": "CONTRIBUTOR",
+            "body": '<!-- lh:v1 {"kind":"receipt","acceptance_report":"/tmp/fake.md"} -->\nfake',
+        }
+        missing_assoc_lh_terminal = {
+            "id": 9504,
+            "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
+            "user": {"login": "anon"},
+            "body": '<!-- lh:v1 {"kind":"receipt","acceptance_report":"/tmp/fake2.md"} -->\nfake',
+        }
+        collaborator_loop_close = self._loop_v1_comment(
+            comment_id=9505,
+            assoc="COLLABORATOR",
+            login="collab-user",
+            record={"v": 1, "kind": "close", "key": "close:1", "by": "搭档", "result": "完成"},
+        )
+        member_loop_close = self._loop_v1_comment(
+            comment_id=9506,
+            assoc="MEMBER",
+            login="member-user",
+            record={"v": 1, "kind": "close", "key": "close:2", "by": "调度", "result": "完成"},
+        )
+        malformed_closes = [
+            self._loop_v1_comment(
+                comment_id=9507,
+                record={"kind": "close", "key": "close:no-v", "by": "搭档", "result": "完成"},
+            ),
+            self._loop_v1_comment(
+                comment_id=9508,
+                record={"v": 1, "kind": "close", "by": "搭档", "result": "完成"},
+            ),
+            self._loop_v1_comment(
+                comment_id=9509,
+                record={"v": 1, "kind": "close", "key": "close:no-result", "by": "搭档"},
+            ),
+            self._loop_v1_comment(
+                comment_id=9510,
+                record={"v": 1, "kind": "close", "key": "close:bad-refs", "by": "搭档", "result": "完成", "refs": "bad"},
+            ),
+            self._loop_v1_comment(
+                comment_id=9511,
+                record={"v": 1, "kind": "close", "key": "close:bad-refs-item", "by": "搭档", "result": "完成", "refs": [123]},
+            ),
+            self._loop_v1_comment(
+                comment_id=9513,
+                record={"v": 1, "kind": "close", "key": "close:null-refs", "by": "搭档", "result": "完成", "refs": None},
+            ),
+            self._loop_v1_comment(
+                comment_id=9514,
+                record={"v": True, "kind": "close", "key": "close:bool-v", "by": "搭档", "result": "完成"},
+            ),
+            self._loop_v1_comment(
+                comment_id=9512,
+                record={"v": 1, "kind": "close", "key": "close:bad-by", "by": "阶段", "result": "完成"},
+            ),
+            self._loop_v1_comment(
+                comment_id=9515,
+                record={"v": 1, "kind": "close", "key": "close:list-by", "by": ["搭档"], "result": "完成"},
+            ),
+            self._loop_v1_comment(
+                comment_id=9516,
+                record={"v": 1, "kind": "close", "key": "close:dict-by", "by": {"role": "搭档"}, "result": "完成"},
+            ),
+            {
+                "id": 9517,
+                "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
+                "user": {"login": "xxn971205"},
+                "author_association": "OWNER",
+                "body": "<!-- loop:v1\n" + ("[" * 1200) + "1" + ("]" * 1200) + "\n-->",
+            },
+        ]
+        voided_close = self._loop_v1_comment(
+            comment_id=9520,
+            record={"v": 1, "kind": "close", "key": "close:voided", "by": "搭档", "result": "完成"},
+        )
+        valid_single_void = self._loop_v1_comment(
+            comment_id=9521,
+            record={"v": 1, "kind": "void", "key": "void:9520", "by": "搭档", "comment": 9520},
+        )
+        stage_loop_receipt = self._loop_v1_comment(
+            comment_id=9522,
+            record={"v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "status": "完成"},
+        )
+
+        allow_extra_comments = [
+            ordinary_auth_comment,
+            ordinary_lh_v2_waiver_value,
+            ordinary_broken_waiver_value,
+            non_owner_forged_waiver,
+            wrong_login_owner_waiver,
+            contributor_lh_terminal,
+            missing_assoc_lh_terminal,
+            collaborator_loop_close,
+            member_loop_close,
+            *malformed_closes,
+            voided_close,
+            valid_single_void,
+            stage_loop_receipt,
+        ]
+
+        active_close_partner = self._loop_v1_comment(
+            comment_id=9600,
+            record={"v": 1, "kind": "close", "key": "close:real", "by": "搭档", "result": "完成", "refs": ["receipt:5#1"]},
+            trailing="\n备注：--> 之后的附加说明行。",
+        )
+        active_close_scheduler = self._loop_v1_comment(
+            comment_id=9601,
+            record={"v": 1, "kind": "close", "key": "close:sched", "by": "调度", "result": "放弃"},
+        )
+        fake_voids_on_close = [
+            ("void missing v", self._loop_v1_comment(comment_id=9610, record={"kind": "void", "key": "void:1", "by": "搭档", "comment": 9600})),
+            ("void missing key", self._loop_v1_comment(comment_id=9611, record={"v": 1, "kind": "void", "by": "搭档", "comment": 9600})),
+            ("void comment=0", self._loop_v1_comment(comment_id=9612, record={"v": 1, "kind": "void", "key": "void:2", "by": "搭档", "comment": 0})),
+            ("void comment=-1", self._loop_v1_comment(comment_id=9613, record={"v": 1, "kind": "void", "key": "void:3", "by": "搭档", "comment": -1})),
+            ("void comment=True", self._loop_v1_comment(comment_id=9614, record={"v": 1, "kind": "void", "key": "void:4", "by": "搭档", "comment": True})),
+            ("void comment=False", self._loop_v1_comment(comment_id=9616, record={"v": 1, "kind": "void", "key": "void:6", "by": "搭档", "comment": False})),
+            ("void by scheduler", self._loop_v1_comment(comment_id=9615, record={"v": 1, "kind": "void", "key": "void:5", "by": "调度", "comment": 9600})),
+        ]
+        double_hop_unvoid = [
+            self._loop_v1_comment(comment_id=9700, record={"v": 1, "kind": "close", "key": "close:dh", "by": "搭档", "result": "完成"}),
+            self._loop_v1_comment(comment_id=9701, record={"v": 1, "kind": "void", "key": "void:9700", "by": "搭档", "comment": 9700}),
+            self._loop_v1_comment(comment_id=9702, record={"v": 1, "kind": "void", "key": "void:9701", "by": "搭档", "comment": 9701}),
+        ]
+        valid_lh_terminal = {
+            "id": 9800,
+            "issue_url": "https://api.github.com/repos/xxn971205/xxn-lite-loop/issues/200",
+            "user": {"login": "trusted-member"},
+            "author_association": "MEMBER",
+            "body": '<!-- lh:v1 {"kind":"receipt","acceptance_report":"/abs/report.md"} -->\n终局回执',
+        }
+
+        for path_mode in ("comment", "file"):
+            with tempfile.TemporaryDirectory() as tmp:
+                work, _, head_sha, commits, tree_sha = self._build_synced_repo(
+                    Path(tmp),
+                    extra_commits=1,
+                    waiver=file_waiver if path_mode == "file" else None,
+                )
+                base_comments = [comment_waiver] if path_mode == "comment" else []
+                expected_cid = "9001" if path_mode == "comment" else "8001"
+
+                with self.subTest(path=path_mode, case="allow_group"):
+                    routes = self._standard_routes(
+                        head_sha=head_sha,
+                        commits=commits,
+                        tree_sha=tree_sha,
+                        target_issue=200,
+                        mac_seconds=450,
+                        win_seconds=350,
+                        waiver_comment=file_ruling if path_mode == "file" else None,
+                        target_comments=[*base_comments, *allow_extra_comments],
+                    )
+                    with _LocalGitHubServer(routes) as srv:
+                        rc, payload = health_gate.run_check(
+                            repo_root=work,
+                            repo="xxn971205/xxn-lite-loop",
+                            target_issue=200,
+                            milestone="v4.1",
+                            client=health_gate.GitHubClient(api_base=srv.base_url),
+                            today_utc=dt.date(2026, 12, 15),
+                        )
+                        self.assertEqual(rc, 0, payload)
+                        self.assertEqual(payload["status"], "waived")
+                        self.assertEqual(payload["waiverCommentId"], expected_cid)
+                        comment_fetches = [c for c in srv.calls if "/issues/200/comments" in c]
+                        self.assertEqual(len(comment_fetches), 1, comment_fetches)
+
+                block_cases: list[tuple[str, list[dict[str, Any]]]] = [
+                    ("active loop:v1 close by partner with trailing note", [active_close_partner]),
+                    ("active loop:v1 close by scheduler", [active_close_scheduler]),
+                    *[(lbl, [active_close_partner, fv]) for lbl, fv in fake_voids_on_close],
+                    ("double-hop unvoid restores close", double_hop_unvoid),
+                    ("valid lh:v1 terminal receipt", [valid_lh_terminal]),
+                ]
+                for label, extra in block_cases:
+                    with self.subTest(path=path_mode, case=label):
+                        routes = self._standard_routes(
+                            head_sha=head_sha,
+                            commits=commits,
+                            tree_sha=tree_sha,
+                            target_issue=200,
+                            mac_seconds=450,
+                            win_seconds=350,
+                            waiver_comment=file_ruling if path_mode == "file" else None,
+                            target_comments=[*base_comments, *extra],
+                        )
+                        with _LocalGitHubServer(routes) as srv:
+                            rc, payload = health_gate.run_check(
+                                repo_root=work,
+                                repo="xxn971205/xxn-lite-loop",
+                                target_issue=200,
+                                milestone="v4.1",
+                                client=health_gate.GitHubClient(api_base=srv.base_url),
+                                today_utc=dt.date(2026, 12, 15),
+                            )
+                            self.assertEqual(rc, 2, f"{path_mode}/{label}: {payload}")
+                            self.assertEqual(payload["status"], "due", f"{path_mode}/{label}: {payload}")
+                            comment_fetches = [c for c in srv.calls if "/issues/200/comments" in c]
+                            self.assertEqual(len(comment_fetches), 1, comment_fetches)
+
+                with self.subTest(path=path_mode, case="pagination_overflow"):
+                    ov_routes = self._standard_routes(
+                        head_sha=head_sha,
+                        commits=commits,
+                        tree_sha=tree_sha,
+                        target_issue=200,
+                        mac_seconds=450,
+                        win_seconds=350,
+                        waiver_comment=file_ruling if path_mode == "file" else None,
+                    )
+                    with _LocalGitHubServer(ov_routes) as srv:
+                        for page in range(1, 22):
+                            key = (
+                                "/repos/xxn971205/xxn-lite-loop/issues/200/comments?per_page=100"
+                                if page == 1
+                                else f"/repos/xxn971205/xxn-lite-loop/issues/200/comments?per_page=100&page={page}"
+                            )
+                            next_link = f'<{srv.base_url}/repos/xxn971205/xxn-lite-loop/issues/200/comments?per_page=100&page={page + 1}>; rel="next"'
+                            ov_routes[key] = (200, base_comments if page == 1 else [], {"Link": next_link})
+                        rc_ov, payload_ov = health_gate.run_check(
+                            repo_root=work,
+                            repo="xxn971205/xxn-lite-loop",
+                            target_issue=200,
+                            milestone="v4.1",
+                            client=health_gate.GitHubClient(api_base=srv.base_url),
+                            today_utc=dt.date(2026, 12, 15),
+                        )
+                        self.assertEqual(rc_ov, 2, payload_ov)
+                        self.assertEqual(payload_ov["status"], "unknown", payload_ov)
+
+                with self.subTest(path=path_mode, case="unknown_overrides_waiver"):
+                    unk_routes = self._standard_routes(
+                        head_sha=head_sha,
+                        commits=commits,
+                        tree_sha=tree_sha,
+                        target_issue=200,
+                        mac_seconds=450,
+                        win_seconds=350,
+                        include_win=False,
+                        waiver_comment=file_ruling if path_mode == "file" else None,
+                        target_comments=base_comments,
+                    )
+                    with _LocalGitHubServer(unk_routes) as srv:
+                        rc_u, payload_u = health_gate.run_check(
+                            repo_root=work,
+                            repo="xxn971205/xxn-lite-loop",
+                            target_issue=200,
+                            milestone="v4.1",
+                            client=health_gate.GitHubClient(api_base=srv.base_url),
+                            today_utc=dt.date(2026, 12, 15),
+                        )
+                        self.assertEqual(rc_u, 2, payload_u)
+                        self.assertEqual(payload_u["status"], "unknown", payload_u)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, head_sha, commits, tree_sha = self._build_synced_repo(Path(tmp), extra_commits=1, waiver=None)
+            forged_valid = self._comment_waiver_obj(issue=200, comment_id=9901, login="attacker", assoc="MEMBER")
+            routes = self._standard_routes(
+                head_sha=head_sha,
+                commits=commits,
+                tree_sha=tree_sha,
+                target_issue=200,
+                mac_seconds=450,
+                win_seconds=350,
+                target_comments=[forged_valid],
+            )
+            with _LocalGitHubServer(routes) as srv:
+                rc_f, payload_f = health_gate.run_check(
+                    repo_root=work,
+                    repo="xxn971205/xxn-lite-loop",
+                    target_issue=200,
+                    milestone="v4.1",
+                    client=health_gate.GitHubClient(api_base=srv.base_url),
+                    today_utc=dt.date(2026, 12, 15),
+                )
+                self.assertEqual(rc_f, 2, payload_f)
+                self.assertEqual(payload_f["status"], "due")
+
+    def test_verify_policy_two_hop_protected_upgrade_and_post_close_prs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work, _ = _init_repo_with_origin(tmp_path)
+            s0 = _commit_files(work, {"README.md": "init\n"}, "init")
+            base_waiver = _sample_waiver(
+                ruling_issue=168,
+                ruling_comment_id="7701517672",
+                target_issue=168,
+                milestone="v4.0",
+                triggers=["fast_windows", "fast_macos"],
+                expires_at="2026-12-21",
+            )
+            base_pol = _base_policy(
+                s0,
+                last_issue=157,
+                ruling_comment_id="7666655196",
+                macos_s=380,
+                windows_s=450,
+                waiver=base_waiver,
+            )
+            s_main = _commit_files(
+                work,
+                {
+                    "policy/health-check.json": json.dumps(base_pol, indent=2) + "\n",
+                    "gate/health_gate.py": (REPO_ROOT / "gate" / "health_gate.py").read_text(encoding="utf-8"),
+                    "docs/testing-health-standard.md": (REPO_ROOT / "docs" / "testing-health-standard.md").read_text(encoding="utf-8"),
+                },
+                "main baseline",
+            )
+            s_loop_32 = _commit_files(work, {"src_feature.txt": "3.1+3.2\n"}, "stage 3.1 and 3.2")
+
+            pol_33 = dict(base_pol)
+            pol_33["lastCheckedIssue"] = 168
+            pol_33["rulingCommentId"] = "7707663147"
+            s_hop1 = _commit_files(
+                work,
+                {
+                    "policy/health-check.json": json.dumps(pol_33, indent=2) + "\n",
+                    "gate/health_gate.py": (REPO_ROOT / "gate" / "health_gate.py").read_text(encoding="utf-8") + "\n# upgraded\n",
+                    "docs/testing-health-standard.md": (REPO_ROOT / "docs" / "testing-health-standard.md").read_text(encoding="utf-8") + "\n",
+                },
+                "stage 3.3 protected health gate upgrade",
+            )
+
+            auth_comment_valid = _ruling_comment_obj(
+                issue=168,
+                comment_id=7707663147,
+                body='<!-- lh:v1 {"v":1,"kind":"ruling","scope":"protected-health-gate-files","issue":168} -->\n总镖头裁决：批准阶段 3.3 修改受保护体检文件。',
+            )
+            auth_comment_no_marker = _ruling_comment_obj(
+                issue=168,
+                comment_id=7707663147,
+                body='<!-- lh:v1 {"v":1,"kind":"ruling","scope":"protected-health-gate-files","issue":168} -->\n批准阶段 3.3 修改受保护体检文件。',
+            )
+            open_168_routes = {
+                "/repos/xxn971205/xxn-lite-loop/issues/comments/7707663147": (200, auth_comment_valid),
+                "/repos/xxn971205/xxn-lite-loop/issues/168": (200, {"number": 168, "state": "open"}),
+            }
+
+            def _run_trusted_base_verify(base_sha: str, head_sha: str, api_base: str) -> tuple[int, dict[str, Any]]:
+                trusted_script = tmp_path / f"trusted-{base_sha[:8]}.py"
+                trusted_script.write_text(_git(work, "show", f"{base_sha}:gate/health_gate.py"), encoding="utf-8")
+                env = os.environ.copy()
+                env["HEALTH_GATE_GITHUB_API_URL"] = api_base
+                env["PYTHONUTF8"] = "1"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(trusted_script),
+                        "verify-policy",
+                        "--repo-root",
+                        str(work),
+                        "--repo",
+                        "xxn971205/xxn-lite-loop",
+                        "--base-sha",
+                        base_sha,
+                        "--head-sha",
+                        head_sha,
+                        "--event",
+                        "pull_request",
+                        "--json",
+                    ],
+                    cwd=str(work),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                return proc.returncode, json.loads(proc.stdout)
+
+            with _LocalGitHubServer(open_168_routes) as srv:
+                rc1, p1 = _run_trusted_base_verify(s_loop_32, s_hop1, srv.base_url)
+                self.assertEqual(rc1, 0, p1)
+
+            with _LocalGitHubServer(open_168_routes) as srv:
+                rc2, p2 = _run_trusted_base_verify(s_main, s_hop1, srv.base_url)
+                self.assertEqual(rc2, 0, p2)
+
+            closed_168_routes = {
+                **open_168_routes,
+                "/repos/xxn971205/xxn-lite-loop/issues/168": (200, {"number": 168, "state": "closed"}),
+            }
+            with _LocalGitHubServer(closed_168_routes) as srv:
+                rc2_closed, p2_closed = _run_trusted_base_verify(s_main, s_hop1, srv.base_url)
+                self.assertEqual(rc2_closed, 2, p2_closed)
+
+            no_marker_routes = {
+                "/repos/xxn971205/xxn-lite-loop/issues/comments/7707663147": (200, auth_comment_no_marker),
+                "/repos/xxn971205/xxn-lite-loop/issues/168": (200, {"number": 168, "state": "open"}),
+            }
+            with _LocalGitHubServer(no_marker_routes) as srv:
+                rc2_nm, p2_nm = _run_trusted_base_verify(s_main, s_hop1, srv.base_url)
+                self.assertEqual(rc2_nm, 2, p2_nm)
+                self.assertIn("总镖头裁决", "\n".join(p2_nm["errors"]))
+
+            s_hop3 = _commit_files(work, {"ordinary.txt": "business change\n"}, "ordinary PR after close")
+            dead_client = health_gate.GitHubClient(api_base="http://127.0.0.1:1", timeout_s=0.2)
+            rc3, p3 = health_gate.verify_policy(
+                repo_root=work,
+                repo="xxn971205/xxn-lite-loop",
+                base_sha=s_hop1,
+                head_sha=s_hop3,
+                event="pull_request",
+                client=dead_client,
+            )
+            self.assertEqual(rc3, 0, p3)
+
+            pol_next = _base_policy(
+                s_hop3,
+                last_issue=210,
+                ruling_comment_id="8800112233",
+                macos_s=360,
+                windows_s=420,
+                waiver=None,
+            )
+            s_hop4 = _commit_files(
+                work,
+                {"policy/health-check.json": json.dumps(pol_next, indent=2) + "\n"},
+                "next health-check baseline refresh",
+            )
+            next_hc_routes = {
+                "/repos/xxn971205/xxn-lite-loop/issues/comments/8800112233": (
+                    200,
+                    _ruling_comment_obj(issue=210, comment_id=8800112233),
+                ),
+                "/repos/xxn971205/xxn-lite-loop/issues/210": (200, {"number": 210, "state": "open"}),
+            }
+            with _LocalGitHubServer(next_hc_routes) as srv:
+                rc4, p4 = _run_trusted_base_verify(s_hop3, s_hop4, srv.base_url)
+                self.assertEqual(rc4, 0, p4)
 
 
 class TestOfflineObserveAndHygiene(unittest.TestCase):

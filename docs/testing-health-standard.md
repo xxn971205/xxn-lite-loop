@@ -6,7 +6,7 @@
 
 - **独立工程门禁边界**：`gate/health_gate.py` 仅作本仓库工程门禁使用，采用纯标准库 Python `>=3.11`（零第三方依赖，兼容 macOS 与 Windows），不进入发行 wheel、不被 `src/xxn_lite_loop/` 导入、不扩展产品 CLI 子命令或四张防老化清单，也不触碰用户级运行目录。
 - **软途（Soft-in-Flight）**：日常在途 PR 不因体检到期被阻断。`gate/run.py fast` 在汇总尾部离线调用 `observe`，越线仅打印单行非阻断 `WARNING: health-check due (...)`，耗时 `< 50ms`、零网络、永不改变 `fast` 退出码、严禁递归调用 `fast`；未修改受保护文件的普通 PR 在 CI `verify-policy` 中仅做静态合法性校验即放行。
-- **硬关（Hard-at-Gate）**：启动新业务需求前必须运行 `uv run --locked python gate/health_gate.py check --target-issue <N> --milestone <vM.m> [--json]`（未传必要参数时 fail-closed 返回 `2`）。越过任一硬信号且无有效书面一次性 `waiver`，或任一可信取证缺失（`unknown`），一律返回退出码 `2` 硬拦截；唯一解锁路径为完成独立工程体检并刷新 `lastCheckedSha`，或获仓库所有者书面一次性 `waiver`。
+- **硬关（Hard-at-Gate）**：启动新业务需求前必须运行 `uv run --locked python gate/health_gate.py check --target-issue <N> --milestone <vM.m> [--json]`（未传必要参数时 fail-closed 返回 `2`）。越过任一硬信号且无有效书面一次性 `waiver`，或任一可信取证缺失（`unknown`），一律返回退出码 `2` 硬拦截；唯一解锁路径为完成独立工程体检并刷新 `lastCheckedSha`，或在目标 `OPEN` Issue 上由仓库所有者直接发布书面豁免评论（免改 `policy/health-check.json` 与免开 PR/CI；旧策略文件 `waiver` 保持兼容）。
 
 ## 2. 两类客观硬信号与观测边界
 
@@ -46,7 +46,7 @@ JSON 解析严格拒绝重复键、额外字段、缺失字段、非有限数、
 ```
 
 - `schemaVersion` 必须为整数 `1`；`nextRequiredMilestone` 必须严格大于 `lastCheckedMilestone`；所有阈值必须为正整数。
-- 非空 `waiver` 精确包含 7 个必填键（零额外键）：`rulingIssue`（正整数）、`rulingCommentId`（正整数数字串）、`targetIssue`（正整数）、`milestone`（合法 `vM.m`）、`triggers`（非空、无重复，元素仅限 `cadence_prs`、`cadence_milestone`、`fast_macos`、`fast_windows`）、`reason`（非空字符串）、`expiresAt`（合法日历日 `YYYY-MM-DD`）。
+- 非空 `waiver`（兼容旧文件模式；新一次性豁免优先走 §3.3 目标 Issue 评论直读）精确包含 7 个必填键（零额外键）：`rulingIssue`（正整数）、`rulingCommentId`（正整数数字串）、`targetIssue`（正整数）、`milestone`（合法 `vM.m`）、`triggers`（非空、无重复，元素仅限 `cadence_prs`、`cadence_milestone`、`fast_macos`、`fast_windows`）、`reason`（非空字符串）、`expiresAt`（合法日历日 `YYYY-MM-DD`）。
 
 ### 3.2 四重机械防擅改硬闸（`verify-policy`）
 
@@ -58,7 +58,21 @@ JSON 解析严格拒绝重复键、额外字段、缺失字段、非有限数、
    - 阈值仅允许不变或收紧（新 `maxPrsSinceLastCheck` 与 `ciFastWarnSeconds.{macos,windows}` 须 `<=` 基线值）；任何上调默认 `exit 2` 硬拒，除非所指裁决评论首非空行 `lh:v1` JSON 显式带 `"allow_threshold_relax": true` 且正文写明对应新数值。
    - 通过 GitHub API 实读 `issues/comments/{rulingCommentId}`，核验：① 属本仓对应 Issue（`#lastCheckedIssue` 或 `#waiver.rulingIssue`）；② 作者为仓库所有者（`user.login == "xxn971205"` 且 `author_association == "OWNER"`）；③ 首非空行匹配 `<!-- lh:v1 {...} -->` 且 `"kind": "ruling"`；④ 正文包含 `"总镖头裁决"`。
    - 推进 `lastCheckedSha` 须沿 `main` 首父链严格前移；除纯 `waiver` 变更外，任何受保护文件变更均要求对应 `#lastCheckedIssue` 在 PR 校验时刻处于 `OPEN` 状态，关单后旧 `rulingCommentId` 永久不可重放。
-4. **一次性 `waiver` 完结即死**：`waiver` 所指裁决正文必须显式提及 `#<targetIssue>`；`check` 与 `verify-policy` 放行前 fail-closed 实查 `#<targetIssue>`：一旦当日（UTC）晚于 `expiresAt`、目标单号或里程碑不符、触发项未全覆盖、目标 Issue 已 `CLOSED` 或已发含非空 `acceptance_report` 的终局 `lh:v1` `receipt`，豁免立即失效返回 `exit 2`。
+4. **一次性 `waiver` 完结即死**：`waiver` 所指裁决正文必须显式提及 `#<targetIssue>`；`check` 与 `verify-policy` 放行前 fail-closed 实查 `#<targetIssue>`：一旦当日（UTC）晚于 `expiresAt`、目标单号或里程碑不符、触发项未全覆盖、目标 Issue 已 `CLOSED`、已发可信 `lh:v1` 终局 `receipt`（非空 `acceptance_report`，作者归属限定 `OWNER`/`MEMBER`/`COLLABORATOR`，排除 `CONTRIBUTOR` 与缺失值）或未作废的 `OWNER` `loop:v1` `close` 记录，豁免立即失效返回 `exit 2`。
+
+### 3.3 目标 Issue 评论直读豁免与统一终局校验
+
+为避免一次性豁免反复修改 `policy/health-check.json` 与重跑双平台 CI，`check` 在取证完整且命中硬信号后，单次分页读取目标 `#<targetIssue>` 评论（`per_page=100`、`max_pages=20`；分页超限或 API 错误 fail-closed 返回 `exit 2`、`status="unknown"`，单单超 20 页时迁新单重跑），并按以下优先级校验：
+
+1. **来源 1（直读目标 Issue 书面豁免评论，优先）**：
+   - **候选识别**：仅筛选属于 `#<targetIssue>`、作者为仓库所有者（`user.login == "xxn971205"` 且 `author_association == "OWNER"`）且 `id` 为正整数的评论。若首非空行是合法 `lh:v1` JSON 对象，则仅当顶层含 `"waiver"` 键时纳入候选（绝不扫描正文自然语言，避免正文提及 `waiver` 字段的普通授权裁决误顶旧豁免）；若首非空行非合法 `lh:v1` JSON，则扫描正文任意位置 `<!-- lh:v<N>` 标头片段（有 `-->` 截到 `-->`，缺 `-->` 截到文尾以捕获跨行未闭合标头），可解析对象按解码后顶层键含 `"waiver"` 判定，坏 JSON 或未闭合标头按字段名位置解码含 `"waiver"` 键时纳入候选。
+   - **数值最新 + 严格首行裁定（防回滚）**：按数值 `int(id)` 升序取最新一条候选并严格校验：首非空行须为合法 `lh:v1` JSON 且 `"kind": "ruling"`，正文须含 `"总镖头裁决"` 与 `#<targetIssue>`；`"waiver": null` 表示撤销，非空 `"waiver"` 须严格满足 5 键白名单（`targetIssue` 严格正整数且匹配、`milestone` 合法且匹配、`triggers` 非空无重复且覆盖全部当前触发项、`reason` 非空、`expiresAt` 合法且未过期）。任一项失败直接返回 `exit 2`（`status="due"`），**绝不回退**旧评论或策略文件 `waiver`。撤销评论豁免须追加 `"waiver": null` 评论，不依赖删评。
+   - 校验通过返回 `exit 0`、`status="waived"`、`waiverCommentId="<id>"`（字符串），`check --json` 保持既有 13 顶层键不变，并记录 `source=issue_comment` 证据。
+2. **来源 2（旧文件 `policy/health-check.json` `waiver` 兼容）**：仅当目标 Issue 无任何可识别 `OWNER` 豁免意图评论时，回退校验 `policy/health-check.json` 既有 `waiver`，复用同一次评论拉取与同一终局判定。
+3. **统一终局失效判定（双路径共享）**：
+   - `lh:v1` 终局 `receipt`（非空 `acceptance_report`）：作者归属须命中 `OWNER`/`MEMBER`/`COLLABORATOR`，含 `issue_url` 时匹配 `#<targetIssue>`，`OWNER` 且含 `user` 时校验 `user.login == "xxn971205"`。
+   - `loop:v1` 真实收尾 `close`（纯标准库独立边界，不复刻跨记录占键折叠）：从 `OWNER` 评论提取 `<!-- loop:v1 ... -->`（允许 `-->` 后带备注）合法 JSON（`v == 1`、非空 `kind`/`key`）；先按逆序计算 `kind == "void"`（`by == "搭档"`、严格正整数 `comment`）作废链，再对未作废 `kind == "close"` 校验自身字段（`by` 为 `搭档` 或 `调度`、非空 `result`、可选字符串列表 `refs`），命中即判豁免失效（普通阶段 `receipt` 与字段不全的伪记录不误杀；误发 `close` 按规范执行 `loop void` 撤销）。
+4. **受保护文件改造两跳合规边界**：改动受保护体检文件（且不推进 `lastCheckedSha`、不放宽阈值）时，仓库所有者须在 `OPEN` 需求单发布专用授权 `OWNER` `lh:v1` `ruling` 评论（正文含 `"总镖头裁决"`，与豁免评论职责分离），策略文件仅更新 `lastCheckedIssue` 与 `rulingCommentId`；合入 `main` 落盘前保持该需求单 `OPEN`，落盘后再关单。
 
 ## 4. 轻量可信取证算法
 

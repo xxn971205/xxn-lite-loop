@@ -89,11 +89,20 @@ WAIVER_KEYS: frozenset[str] = frozenset(
         "expiresAt",
     }
 )
-UNTRUSTED_ASSOCIATIONS: frozenset[str] = frozenset(
+COMMENT_WAIVER_KEYS: frozenset[str] = frozenset(
     {
-        "NONE",
-        "FIRST_TIME_CONTRIBUTOR",
-        "FIRST_TIMER",
+        "targetIssue",
+        "milestone",
+        "triggers",
+        "reason",
+        "expiresAt",
+    }
+)
+TRUSTED_TERMINAL_ASSOCIATIONS: frozenset[str] = frozenset(
+    {
+        "OWNER",
+        "MEMBER",
+        "COLLABORATOR",
     }
 )
 
@@ -102,6 +111,9 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DIGITS_RE = re.compile(r"^[1-9]\d*$")
 MILESTONE_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 LH_V1_RE = re.compile(r"^<!--\s*lh:v1\s+(\{.*\})\s*-->$")
+LH_V_HEADER_OPEN_RE = re.compile(r"<!--\s*lh:v\d+\b", re.IGNORECASE)
+JSON_KEY_TOKEN_RE = re.compile(r'("(?:\\.|[^"\\])*")\s*:')
+LOOP_V1_BLOCK_RE = re.compile(r"<!--\s*loop:v1\b(.*?)-->", re.DOTALL)
 LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 GITHUB_REMOTE_RE = re.compile(
     r"(?:https?://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
@@ -152,7 +164,7 @@ def parse_strict_json(raw_text: str) -> Any:
         )
     except PolicyError:
         raise
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
         raise PolicyError(f"JSON 解析失败: {exc}") from exc
 
 
@@ -194,6 +206,23 @@ def _check_exact_keys(obj: dict[str, Any], expected: frozenset[str], *, context:
         raise PolicyError(f"{context} 包含禁止的额外键: {', '.join(extra)}")
     if missing:
         raise PolicyError(f"{context} 缺少必填键: {', '.join(missing)}")
+
+
+def _validate_waiver_triggers(triggers: Any, *, field_name: str = "waiver.triggers") -> list[str]:
+    if not isinstance(triggers, list) or not triggers:
+        raise PolicyError(f"{field_name} 必须为非空字符串数组")
+    seen_triggers: set[str] = set()
+    validated: list[str] = []
+    for item in triggers:
+        if not isinstance(item, str) or item not in VALID_WAIVER_TRIGGERS:
+            raise PolicyError(
+                f"{field_name} 包含非法触发项 {item!r}（仅允许 {', '.join(VALID_WAIVER_TRIGGERS)}）"
+            )
+        if item in seen_triggers:
+            raise PolicyError(f"{field_name} 包含重复项: {item!r}")
+        seen_triggers.add(item)
+        validated.append(item)
+    return validated
 
 
 def validate_policy_dict(data: Any) -> dict[str, Any]:
@@ -260,18 +289,7 @@ def validate_policy_dict(data: Any) -> dict[str, Any]:
             raise PolicyError(f"waiver.targetIssue 必须为正整数，收到: {waiver['targetIssue']!r}")
         parse_milestone(waiver["milestone"])
 
-        triggers = waiver["triggers"]
-        if not isinstance(triggers, list) or not triggers:
-            raise PolicyError("waiver.triggers 必须为非空字符串数组")
-        seen_triggers: set[str] = set()
-        for item in triggers:
-            if not isinstance(item, str) or item not in VALID_WAIVER_TRIGGERS:
-                raise PolicyError(
-                    f"waiver.triggers 包含非法触发项 {item!r}（仅允许 {', '.join(VALID_WAIVER_TRIGGERS)}）"
-                )
-            if item in seen_triggers:
-                raise PolicyError(f"waiver.triggers 包含重复项: {item!r}")
-            seen_triggers.add(item)
+        _validate_waiver_triggers(waiver["triggers"], field_name="waiver.triggers")
 
         reason = waiver["reason"]
         if not isinstance(reason, str) or not reason.strip():
@@ -578,22 +596,253 @@ def verify_issue_open(client: GitHubClient, repo: str, issue_number: int) -> dic
     return issue
 
 
-def find_terminal_receipt_comment(client: GitHubClient, repo: str, issue_number: int) -> str | None:
-    comments = client.get_paginated(f"/repos/{repo}/issues/{issue_number}/comments?per_page=100")
+@dataclass(frozen=True)
+class TerminalSignal:
+    kind: str
+    comment_id: str
+
+
+def _is_owner_comment(comment: Mapping[str, Any]) -> bool:
+    if comment.get("author_association") != "OWNER":
+        return False
+    user = comment.get("user")
+    return isinstance(user, dict) and user.get("login") == EXPECTED_OWNER_LOGIN
+
+
+def _extract_owner_loop_v1_record(
+    comment: Mapping[str, Any],
+    *,
+    repo: str,
+    issue_number: int,
+) -> tuple[int, dict[str, Any]] | None:
+    if not _is_owner_comment(comment):
+        return None
+    if "issue_url" in comment and not _issue_url_matches(comment.get("issue_url"), repo, issue_number):
+        return None
+    cid = comment.get("id")
+    if not _is_strict_pos_int(cid):
+        return None
+    body = comment.get("body")
+    if not isinstance(body, str):
+        return None
+    match = LOOP_V1_BLOCK_RE.search(body)
+    if not match:
+        return None
+    try:
+        data = parse_strict_json(match.group(1).strip())
+    except PolicyError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if type(data.get("v")) is not int or data.get("v") != 1:
+        return None
+    kind = data.get("kind")
+    key = data.get("key")
+    if not isinstance(kind, str) or not kind.strip():
+        return None
+    if not isinstance(key, str) or not key.strip():
+        return None
+    return cid, data
+
+
+def _resolve_voided_comment_ids(loop_records: list[tuple[int, dict[str, Any]]]) -> set[int]:
+    void_edges: list[tuple[int, int]] = []
+    for cid, data in loop_records:
+        if data["kind"] != "void":
+            continue
+        by = data.get("by")
+        if not isinstance(by, str) or by != "搭档":
+            continue
+        target_cid = data.get("comment")
+        if _is_strict_pos_int(target_cid):
+            void_edges.append((cid, target_cid))
+
+    voided_ids: set[int] = set()
+    for v_cid, target_cid in sorted(void_edges, key=lambda pair: pair[0], reverse=True):
+        if v_cid in voided_ids or target_cid == v_cid:
+            continue
+        voided_ids.add(target_cid)
+    return voided_ids
+
+
+def _find_terminal_signal(
+    comments: list[dict[str, Any]],
+    *,
+    repo: str,
+    issue_number: int,
+) -> TerminalSignal | None:
+    loop_records: list[tuple[int, dict[str, Any]]] = []
     for comment in comments:
+        if not isinstance(comment, dict):
+            continue
         assoc = str(comment.get("author_association") or "")
-        if assoc in UNTRUSTED_ASSOCIATIONS:
+        body = comment.get("body")
+        if assoc in TRUSTED_TERMINAL_ASSOCIATIONS and isinstance(body, str):
+            issue_ok = ("issue_url" not in comment) or _issue_url_matches(comment.get("issue_url"), repo, issue_number)
+            owner_login_ok = True
+            if assoc == "OWNER" and "user" in comment:
+                user = comment.get("user")
+                owner_login_ok = isinstance(user, dict) and user.get("login") == EXPECTED_OWNER_LOGIN
+            if issue_ok and owner_login_ok:
+                meta = parse_lh_v1_header(body)
+                if meta is not None and meta.get("kind") == "receipt":
+                    report = meta.get("acceptance_report")
+                    if isinstance(report, str) and report.strip():
+                        return TerminalSignal(kind="lh_receipt", comment_id=str(comment.get("id") or "unknown"))
+
+        extracted = _extract_owner_loop_v1_record(comment, repo=repo, issue_number=issue_number)
+        if extracted is not None:
+            loop_records.append(extracted)
+
+    voided_ids = _resolve_voided_comment_ids(loop_records)
+
+    for cid, data in loop_records:
+        if cid in voided_ids or data["kind"] != "close":
+            continue
+        by = data.get("by")
+        if not isinstance(by, str) or by not in {"搭档", "调度"}:
+            continue
+        result = data.get("result")
+        if not isinstance(result, str) or not result.strip():
+            continue
+        if "refs" in data:
+            refs = data["refs"]
+            if not isinstance(refs, list) or not all(isinstance(item, str) for item in refs):
+                continue
+        return TerminalSignal(kind="loop_close", comment_id=str(cid))
+
+    return None
+
+
+def _format_terminal_signal_error(issue_number: int, signal: TerminalSignal) -> str:
+    if signal.kind == "lh_receipt":
+        return (
+            f"waiver 目标需求 #{issue_number} 已发布含非空 acceptance_report 的终局 receipt"
+            f"（评论 {signal.comment_id}），豁免已自动失效"
+        )
+    return (
+        f"waiver 目标需求 #{issue_number} 已发布终局 loop:v1 close 记录"
+        f"（评论 {signal.comment_id}），豁免已自动失效"
+    )
+
+
+def _header_fragment_has_waiver_key(fragment: str) -> bool:
+    stripped = fragment.strip()
+    try:
+        parsed = parse_strict_json(stripped)
+    except PolicyError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return "waiver" in parsed
+    for match in JSON_KEY_TOKEN_RE.finditer(fragment):
+        try:
+            key = json.loads(match.group(1))
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            continue
+        if key == "waiver":
+            return True
+    return False
+
+
+def _has_waiver_intent(body: str) -> bool:
+    first_meta = parse_lh_v1_header(body)
+    if first_meta is not None:
+        return "waiver" in first_meta
+    for match in LH_V_HEADER_OPEN_RE.finditer(body):
+        close_idx = body.find("-->", match.end())
+        fragment = body[match.end() : close_idx] if close_idx != -1 else body[match.end() :]
+        if _header_fragment_has_waiver_key(fragment):
+            return True
+    return False
+
+
+def _find_latest_comment_waiver_candidate(
+    comments: list[dict[str, Any]],
+    *,
+    repo: str,
+    issue_number: int,
+) -> dict[str, Any] | None:
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        if not _is_owner_comment(comment):
+            continue
+        if not _issue_url_matches(comment.get("issue_url"), repo, issue_number):
+            continue
+        cid = comment.get("id")
+        if not _is_strict_pos_int(cid):
             continue
         body = comment.get("body")
-        if not isinstance(body, str):
+        if not isinstance(body, str) or not body.strip():
             continue
-        meta = parse_lh_v1_header(body)
-        if meta is None or meta.get("kind") != "receipt":
-            continue
-        report = meta.get("acceptance_report")
-        if isinstance(report, str) and report.strip():
-            return str(comment.get("id") or "unknown")
-    return None
+        if _has_waiver_intent(body):
+            candidates.append((cid, comment))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
+
+
+def _verify_comment_waiver_candidate(
+    comment: Mapping[str, Any],
+    *,
+    target_issue: int,
+    milestone: str,
+    required_triggers: list[str],
+    today_utc: dt.date,
+    terminal_signal: TerminalSignal | None,
+) -> tuple[str, list[str]]:
+    cid_str = str(comment["id"])
+    body = str(comment.get("body") or "")
+
+    meta = parse_lh_v1_header(body)
+    if meta is None:
+        raise PolicyError(f"评论豁免 {cid_str} 首非空行缺少合法 lh:v1 JSON 标头")
+    if meta.get("kind") != "ruling":
+        raise PolicyError(f"评论豁免 {cid_str} 标头 kind 必须为 'ruling'，实际 {meta.get('kind')!r}")
+    if "总镖头裁决" not in body:
+        raise PolicyError(f"评论豁免 {cid_str} 正文缺少 '总镖头裁决' 字样")
+    if not re.search(rf"(?<!\d)#{target_issue}(?!\d)", body):
+        raise PolicyError(f"评论豁免 {cid_str} 正文未显式提及目标需求 #{target_issue}")
+
+    waiver = meta.get("waiver")
+    if waiver is None:
+        raise PolicyError(f"评论豁免 {cid_str} 已通过 waiver=null 撤销，禁止回退旧豁免")
+    if not isinstance(waiver, dict):
+        raise PolicyError(f"评论豁免 {cid_str} 的 waiver 字段必须为 JSON object 或 null")
+    _check_exact_keys(waiver, COMMENT_WAIVER_KEYS, context=f"comment waiver {cid_str}")
+
+    w_target = waiver["targetIssue"]
+    if not _is_strict_pos_int(w_target):
+        raise PolicyError(f"评论豁免 {cid_str} 的 targetIssue 必须为严格正整数，收到: {w_target!r}")
+    if w_target != target_issue:
+        raise PolicyError(f"评论豁免 {cid_str} 目标单不匹配（waiver=#{w_target}, 请求=#{target_issue}）")
+
+    w_milestone = waiver["milestone"]
+    parse_milestone(w_milestone)
+    if w_milestone != milestone:
+        raise PolicyError(f"评论豁免 {cid_str} 里程碑不匹配（waiver={w_milestone}, 请求={milestone}）")
+
+    w_triggers = _validate_waiver_triggers(waiver["triggers"], field_name="waiver.triggers")
+    missing_triggers = sorted(set(required_triggers) - set(w_triggers))
+    if missing_triggers:
+        raise PolicyError(f"评论豁免 {cid_str} 未覆盖全部触发项，缺少: {', '.join(missing_triggers)}")
+
+    reason = waiver["reason"]
+    if not isinstance(reason, str) or not reason.strip():
+        raise PolicyError(f"评论豁免 {cid_str} 的 reason 必须为非空字符串")
+
+    expires_at = parse_iso_date(waiver["expiresAt"], field_name="waiver.expiresAt")
+    if today_utc > expires_at:
+        raise PolicyError(
+            f"评论豁免 {cid_str} 已过期（today={today_utc.isoformat()} > expiresAt={expires_at.isoformat()}）"
+        )
+
+    if terminal_signal is not None:
+        raise PolicyError(_format_terminal_signal_error(target_issue, terminal_signal))
+
+    return cid_str, [f"source=issue_comment,comment={cid_str},target=#{target_issue},expiresAt={expires_at.isoformat()}"]
 
 
 def verify_waiver_live(
@@ -606,6 +855,7 @@ def verify_waiver_live(
     milestone: str | None = None,
     required_triggers: list[str] | None = None,
     require_ruling_issue_open: bool = False,
+    target_comments: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Validate waiver against live GitHub state; raises PolicyError or GitHubApiError on failure."""
     evidence: list[str] = []
@@ -635,13 +885,16 @@ def verify_waiver_live(
         evidence.append(f"waiver.rulingIssue=#{w_ruling_issue}:OPEN")
 
     verify_issue_open(client, repo, w_target)
-    terminal_id = find_terminal_receipt_comment(client, repo, w_target)
-    if terminal_id is not None:
-        raise PolicyError(
-            f"waiver 目标需求 #{w_target} 已发布含非空 acceptance_report 的终局 receipt（评论 {terminal_id}），豁免已自动失效"
-        )
+    comments = (
+        target_comments
+        if target_comments is not None and (target_issue is None or w_target == target_issue)
+        else client.get_paginated(f"/repos/{repo}/issues/{w_target}/comments?per_page=100", max_pages=20)
+    )
+    terminal_signal = _find_terminal_signal(comments, repo=repo, issue_number=w_target)
+    if terminal_signal is not None:
+        raise PolicyError(_format_terminal_signal_error(w_target, terminal_signal))
 
-    evidence.append(f"waiver:comment={w_comment_id},target=#{w_target},expiresAt={expires_at.isoformat()}")
+    evidence.append(f"source=policy_file,comment={w_comment_id},target=#{w_target},expiresAt={expires_at.isoformat()}")
     return evidence
 
 
@@ -1416,6 +1669,74 @@ def run_check(
             evidence=evidence,
         )
 
+    try:
+        target_comments = api.get_paginated(
+            f"/repos/{resolved_repo}/issues/{target_issue}/comments?per_page=100",
+            max_pages=20,
+        )
+    except GitHubApiError as exc:
+        return 2, _make_result_payload(
+            mode="check",
+            status="unknown",
+            head_sha=head_sha,
+            target_issue=target_issue,
+            milestone=milestone,
+            baseline_sha=baseline_sha,
+            pr_count=pr_count,
+            fast_ms=fast_ms,
+            triggers=triggers,
+            errors=[f"evidence: 无法完整读取 #{target_issue} 评论（分页超限或 API 错误）: {exc}"],
+            evidence=evidence,
+        )
+
+    comment_candidate = _find_latest_comment_waiver_candidate(
+        target_comments,
+        repo=resolved_repo,
+        issue_number=target_issue,
+    )
+    if comment_candidate is not None:
+        terminal_signal = _find_terminal_signal(target_comments, repo=resolved_repo, issue_number=target_issue)
+        try:
+            waiver_cid, waiver_ev = _verify_comment_waiver_candidate(
+                comment_candidate,
+                target_issue=target_issue,
+                milestone=milestone,
+                required_triggers=triggers,
+                today_utc=resolved_today,
+                terminal_signal=terminal_signal,
+            )
+        except PolicyError as exc:
+            return 2, _make_result_payload(
+                mode="check",
+                status="due",
+                head_sha=head_sha,
+                target_issue=target_issue,
+                milestone=milestone,
+                baseline_sha=baseline_sha,
+                pr_count=pr_count,
+                fast_ms=fast_ms,
+                triggers=triggers,
+                errors=[f"评论 waiver 无效或已失效: {exc}"],
+                evidence=evidence,
+            )
+
+        for item in waiver_ev:
+            evidence.append({"id": "waiver", "summary": item})
+        return 0, _make_result_payload(
+            mode="check",
+            status="waived",
+            head_sha=head_sha,
+            target_issue=target_issue,
+            milestone=milestone,
+            baseline_sha=baseline_sha,
+            pr_count=pr_count,
+            fast_ms=fast_ms,
+            triggers=triggers,
+            errors=[],
+            waiver_comment_id=waiver_cid,
+            evidence=evidence,
+        )
+
     waiver = policy.get("waiver")
     if waiver is None:
         return 2, _make_result_payload(
@@ -1430,7 +1751,7 @@ def run_check(
             triggers=triggers,
             errors=[
                 f"health-check due: 命中硬信号 ({', '.join(triggers)}) 且无书面 waiver；"
-                "请先完成独立工程体检刷新基线或获取一次性书面 waiver"
+                "请先完成独立工程体检刷新基线，或由仓库所有者在目标 Issue 发布书面豁免评论"
             ],
             evidence=evidence,
         )
@@ -1444,6 +1765,7 @@ def run_check(
             target_issue=target_issue,
             milestone=milestone,
             required_triggers=triggers,
+            target_comments=target_comments,
         )
     except (PolicyError, GitHubApiError) as exc:
         return 2, _make_result_payload(
@@ -1504,7 +1826,11 @@ def _waiver_already_dead(
         verify_issue_open(client, repo, waiver["targetIssue"])
     except PolicyError:
         return True
-    return find_terminal_receipt_comment(client, repo, waiver["targetIssue"]) is not None
+    comments = client.get_paginated(
+        f"/repos/{repo}/issues/{waiver['targetIssue']}/comments?per_page=100",
+        max_pages=20,
+    )
+    return _find_terminal_signal(comments, repo=repo, issue_number=waiver["targetIssue"]) is not None
 
 
 def verify_policy(
