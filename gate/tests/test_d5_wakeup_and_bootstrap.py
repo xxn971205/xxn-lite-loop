@@ -23,6 +23,7 @@ from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.wakeup import (  # noqa: E402
     build_wakeup_signals,
     resolve_wakeup_model,
+    resolve_wakeup_model_spec,
     resolve_wakeup_run_dir,
 )
 
@@ -152,6 +153,122 @@ class TestWakeupHelpers(unittest.TestCase):
             check_no_host_or_model_binding(json.dumps(w, ensure_ascii=False), label="wakeup-payload"),
             [],
         )
+        sched_msg = w["scheduler"]["first_message"]
+        for clause in (
+            "model_candidates",
+            "用途说明（use）",
+            "列表顺位取首选",
+            "按池内剩余顺位降级",
+            "严禁越权调用池外模型",
+            "全池不可用则停止启动并告知搭档",
+        ):
+            self.assertIn(clause, sched_msg)
+
+    def test_te3_wakeup_candidate_pool_seven_fields_and_zero_fallback_from_substages(self) -> None:
+        stage_only_pools = {
+            "stage": [{"model": "s1", "use": "默认"}],
+            "intake": [{"model": "in1", "use": "承接"}],
+            "delivery": "deliv-1",
+        }
+        self.assertEqual(resolve_wakeup_model_spec("scheduler", models=stage_only_pools), (None, None))
+        self.assertEqual(resolve_wakeup_model_spec("patrol", models=stage_only_pools), (None, None))
+        w_none = build_wakeup_signals(
+            models=stage_only_pools,
+            cwd="/tmp/demo-main",
+            scheduler_needed=True,
+            patrol_needed=False,
+            issue_ref=f"{REPO}#1",
+        )
+        six_fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
+        for rk in ("scheduler", "patrol"):
+            self.assertEqual(set(w_none[rk].keys()), six_fields)
+            self.assertIsNone(w_none[rk]["model"])
+
+        sched_pool = [{"model": "sched-1", "use": "多仓复杂推进"}, {"model": "sched-2"}]
+        patrol_pool = [{"model": "pat-1"}, {"model": "pat-2", "use": "异常深查"}]
+        w_pool = build_wakeup_signals(
+            models={"scheduler": sched_pool, "patrol": patrol_pool},
+            cwd="/tmp/demo-main",
+            scheduler_needed=True,
+            patrol_needed=False,
+            issue_ref=f"{REPO}#1",
+        )
+        seven_fields = six_fields | {"model_candidates"}
+        self.assertEqual(set(w_pool["scheduler"].keys()), seven_fields)
+        self.assertEqual(w_pool["scheduler"]["model"], "sched-1")
+        self.assertEqual(w_pool["scheduler"]["model_candidates"], sched_pool)
+        self.assertEqual(set(w_pool["patrol"].keys()), seven_fields)
+        self.assertFalse(w_pool["patrol"]["needed"])
+        self.assertEqual(w_pool["patrol"]["model"], "pat-1")
+        self.assertEqual(w_pool["patrol"]["model_candidates"], patrol_pool)
+        self.assertEqual(
+            check_no_host_or_model_binding(json.dumps(w_pool, ensure_ascii=False), label="wakeup-pool"),
+            [],
+        )
+
+    def test_te3_cli_help_new_record_pass_wakeup_candidate_pools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_home = root / ".xxn-loop"
+            partner_dir = loop_home / "roles" / "搭档"
+            sched_dir = loop_home / "roles" / "调度"
+            partner_dir.mkdir(parents=True)
+            sched_dir.mkdir(parents=True)
+            (loop_home / "preferences.yaml").write_text(
+                "models:\n"
+                "  stage: [s-only-1, s-only-2]\n"
+                "  scheduler:\n"
+                "    - model: sched-pool-1\n"
+                "      use: 调度首选\n"
+                "    - sched-pool-2\n"
+                "  patrol: [pat-pool-1, pat-pool-2]\n",
+                encoding="utf-8",
+            )
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({"owner": OWNER, "repos": [REPO]}), encoding="utf-8")
+            store_path = root / "store.json"
+            FakeForge(store_path).save()
+
+            p_help = _run_cli(
+                ["help", "--skill", "how", "--json"],
+                cwd=partner_dir, loop_home=loop_home, config_path=cfg_path, store_path=store_path,
+            )
+            self.assertEqual(p_help.returncode, 0, p_help.stderr)
+            d_help = json.loads(p_help.stdout)
+            self.assertFalse(d_help["wakeup"]["scheduler"]["needed"])
+            self.assertEqual(d_help["wakeup"]["scheduler"]["model"], "sched-pool-1")
+            self.assertEqual(
+                d_help["wakeup"]["scheduler"]["model_candidates"],
+                [{"model": "sched-pool-1", "use": "调度首选"}, {"model": "sched-pool-2"}],
+            )
+            self.assertEqual(d_help["wakeup"]["patrol"]["model"], "pat-pool-1")
+            self.assertEqual(
+                d_help["wakeup"]["patrol"]["model_candidates"],
+                [{"model": "pat-pool-1"}, {"model": "pat-pool-2"}],
+            )
+
+            intake_f = root / "intake.md"
+            intake_f.write_text("---\nsource: 用户\n---\n候选池验证\n", encoding="utf-8")
+            p_new = _run_cli(
+                ["new", "--repo", REPO, "--title", "候选池唤醒", "--file", str(intake_f)],
+                cwd=partner_dir, loop_home=loop_home, config_path=cfg_path, store_path=store_path,
+            )
+            self.assertEqual(p_new.returncode, 0, p_new.stderr)
+            d_new = json.loads(p_new.stdout)
+            self.assertTrue(d_new["wakeup"]["scheduler"]["needed"])
+            self.assertEqual(d_new["wakeup"]["scheduler"]["model"], "sched-pool-1")
+            self.assertEqual(len(d_new["wakeup"]["scheduler"]["model_candidates"]), 2)
+
+            run_f = root / "run.md"
+            run_f.write_text("---\nstate: on\n---\n开工\n", encoding="utf-8")
+            p_run = _run_cli(
+                ["record", "run", "--issue", d_new["issue"], "--file", str(run_f), "--json"],
+                cwd=partner_dir, loop_home=loop_home, config_path=cfg_path, store_path=store_path,
+            )
+            self.assertEqual(p_run.returncode, 0, p_run.stderr)
+            d_run = json.loads(p_run.stdout)
+            self.assertEqual(d_run["wakeup"]["scheduler"]["model"], "sched-pool-1")
+            self.assertEqual(d_run["wakeup"]["scheduler"]["model_candidates"][0]["use"], "调度首选")
 
     def test_resolve_wakeup_run_dir_handles_legacy_partner_and_linked_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

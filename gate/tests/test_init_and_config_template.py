@@ -97,8 +97,12 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 if scope == "personal":
                     self.assertEqual(set(validated["concurrency"].keys()), CONCURRENCY_FIELDS)
                     self.assertEqual(validated["concurrency"], eff["concurrency"])
-                    self.assertEqual(set(validated["models"].keys()), set(MODEL_ROLE_KEYS))
+                    self.assertEqual(tuple(validated["models"].keys()), MODEL_ROLE_KEYS)
                     self.assertEqual(validated["models"], eff["models"])
+                    self.assertEqual(check_no_host_or_model_binding(yaml_text, label="template:personal"), [])
+                    self.assertIn("stage 为阶段会话兜底", yaml_text)
+                    self.assertIn("绝不回退 stage", yaml_text)
+                    self.assertIn("{model:", yaml_text)
 
     def test_json_template_and_cli_config_template(self) -> None:
         raw_json = render_config_template("json")

@@ -113,7 +113,10 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("")
 
     if "models" in expected_keys:
-        lines.append("# 按角色可选模型名（仅个人配置可声明；null 表示沿用宿主当前默认）")
+        lines.append("# 按角色与子阶段可选模型（仅个人配置可声明；null 表示沿用宿主当前默认）")
+        lines.append("# - stage 为阶段会话兜底；intake/planning/delivery/verification/release 按子阶段整槽覆盖 stage")
+        lines.append("# - fix/ruling/follow/retro/patrol/scheduler 为独立非阶段角色，绝不回退 stage 或子阶段槽位")
+        lines.append("# - 每槽支持 null、单字符串模型名，或非空有序候选池（元素可为字符串或 {model: <模型名>, use: <用途说明>}）")
         lines.append("models:")
         for role_key in MODEL_ROLE_KEYS:
             lines.append(f"  {role_key}: null")

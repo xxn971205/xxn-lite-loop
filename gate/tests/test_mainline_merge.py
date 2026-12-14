@@ -504,6 +504,48 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
             forge2.reload()
             self.assertEqual(forge2.data["repos"][REPO].get("extra_prs") or [], [])
 
+        with tempfile.TemporaryDirectory() as td3, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td3}, clear=False):
+            root3 = Path(td3)
+            (root3 / "preferences.yaml").write_text(
+                "models:\n"
+                "  stage: [stage-only-1, stage-only-2]\n"
+                "  scheduler:\n"
+                "    - model: sched-pool-m1\n"
+                "      use: 主干合并后推进\n"
+                "    - sched-pool-m2\n",
+                encoding="utf-8",
+            )
+            forge3, store3, cfg3, partner3, _, ref3, _, _ = _seed_stage5_ready_issue(
+                root3,
+                mainline_pr_required_ci={"build": "pass"},
+                with_ask=True,
+                with_confirm=True,
+                delegate_merge=True,
+            )
+            rc_pool, out_pool, err_pool = _run_cli(
+                partner3, store3, cfg3,
+                ["merge", "--mainline", "--issue", ref3, "--repo", REPO, "--json"],
+                env_home=td3,
+            )
+            self.assertEqual(rc_pool, 0, (out_pool, err_pool))
+            pool_res = json.loads(out_pool)
+            self.assertIs(pool_res["merged"], True)
+            wk = pool_res["wakeup"]
+            self.assertEqual(
+                set(wk["scheduler"].keys()),
+                {"needed", "reason", "model", "model_candidates", "title", "run_dir", "first_message"},
+            )
+            self.assertEqual(wk["scheduler"]["model"], "sched-pool-m1")
+            self.assertEqual(
+                wk["scheduler"]["model_candidates"],
+                [{"model": "sched-pool-m1", "use": "主干合并后推进"}, {"model": "sched-pool-m2"}],
+            )
+            self.assertEqual(
+                set(wk["patrol"].keys()),
+                {"needed", "reason", "model", "title", "run_dir", "first_message"},
+            )
+            self.assertIsNone(wk["patrol"]["model"])
+
 
 class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
     def test_github_allow_no_ci_false_create_and_merge_mainline_pr(self) -> None:

@@ -33,20 +33,27 @@ from xxn_lite_loop.config_layers import (  # noqa: E402
     format_config_check_text,
     format_config_plan_defaults_text,
     format_config_show_text,
+    hydrate_runtime_config,
     resolve_layered_config,
 )
 from xxn_lite_loop.config_schema import (  # noqa: E402
     DEFAULT_CONFIRM,
     DEFAULT_GATES,
+    MODEL_CANDIDATE_KEYS,
     MODEL_ROLE_KEYS,
+    STAGE_SUBSTAGE_MODEL_KEYS,
     UNCLOSABLE_BASELINES,
     ConcurrencyPreferences,
     EffectivePreferences,
     FollowPreferences,
+    ModelCandidate,
     PatrolPreferences,
     parse_preferences_yaml,
+    resolve_runtime_model_slot,
+    serialize_model_slot_value,
     validate_asset_rel_paths,
     validate_loop_home_layout,
+    validate_preferences_mapping,
     validate_work_hours,
 )
 from xxn_lite_loop.design_validate import ValidationError, check_no_host_call_table  # noqa: E402
@@ -92,10 +99,28 @@ class TestConfigSchemaValidation(unittest.TestCase):
         self.assertEqual(eff.patrol, PatrolPreferences(120, 70, 60, 60, 15, 24))
         self.assertEqual(eff.follow, FollowPreferences(15, "09:00-20:00", True, ()))
         self.assertEqual(
-            MODEL_ROLE_KEYS,
-            ("stage", "fix", "ruling", "follow", "retro", "patrol", "scheduler"),
+            STAGE_SUBSTAGE_MODEL_KEYS,
+            ("intake", "planning", "delivery", "verification", "release"),
         )
-        self.assertEqual(set(eff.models.keys()), set(MODEL_ROLE_KEYS))
+        self.assertEqual(
+            MODEL_ROLE_KEYS,
+            (
+                "stage",
+                "intake",
+                "planning",
+                "delivery",
+                "verification",
+                "release",
+                "fix",
+                "ruling",
+                "follow",
+                "retro",
+                "patrol",
+                "scheduler",
+            ),
+        )
+        self.assertEqual(MODEL_CANDIDATE_KEYS, frozenset({"model", "use"}))
+        self.assertEqual(tuple(eff.models.keys()), MODEL_ROLE_KEYS)
         self.assertNotIn("partner", eff.models)
         # Legacy personal YAML with `models.partner: null` or blank string is silently ignored;
         # explicit non-empty `models.partner` raises a clear deprecation error.
@@ -1319,12 +1344,16 @@ class TestR1BlockerRegressions(unittest.TestCase):
             self.assertIn("preferences.yaml", cfg_chk["error"])
 
     def test_blocker5_unhashable_yaml_values_raise_validation_error_and_produce_json(self) -> None:
+        parsed_pool = parse_preferences_yaml("models: {stage: [m1, m2]}\n", scope="personal")
+        self.assertEqual(parsed_pool["models"]["stage"], (ModelCandidate("m1"), ModelCandidate("m2")))
+
         bad_docs = (
             "confirm: {承接: [开, 关]}\n",
             "confirm: {承接: {a: 1}}\n",
             "gates: {进入阶段交付: [停, 自动]}\n",
             "gates: {进入阶段交付: {a: 1}}\n",
-            "models: {stage: [m1, m2]}\n",
+            "models: {stage: [m1, [m2]]}\n",
+            "models: {stage: {a: 1}}\n",
             "patrol: {grace_seconds: [10]}\n",
             "follow: {work_hours: [9, 18]}\n",
             "concurrency: {max_mainline_sessions: {a: 1}}\n",
@@ -1922,6 +1951,212 @@ class TestR1BlockerRegressions(unittest.TestCase):
                     args = parser.parse_args([*runtime_args, *(["--issue", issue] if issue else [])])
                     runtime = build_cli_runtime(args, env=env, cwd=cwd)
                     self.assertEqual(runtime.config.get("patrol_grace_seconds"), expected_grace)
+
+
+class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
+    def test_te1_valid_12_slots_candidate_pools_idempotency_and_cli_show_check(self) -> None:
+        yaml_text = (
+            "models:\n"
+            "  stage: [s-primary, s-fallback]\n"
+            "  intake:\n"
+            "    - model: in-deep\n"
+            "      use: 深度可行性与波及面评估\n"
+            "    - in-backup\n"
+            "  planning:\n"
+            "  - model: plan-a\n"
+            "    use: null\n"
+            "  - model: plan-b\n"
+            "    use: ~\n"
+            "  - model: plan-c\n"
+            "    use: NULL\n"
+            "  delivery: '  deliv-single  '\n"
+            "  verification: [only-verify]\n"
+            "  release: null\n"
+            "  fix: '   '\n"
+            "  ruling: [{model: rule-a, use: 终局裁决}, rule-b]\n"
+            "  follow: follow-m\n"
+            "  retro: null\n"
+            "  patrol: [pat-a, pat-b]\n"
+            "  scheduler:\n"
+            "    - model: sched-main\n"
+            "      use: 调度主控\n"
+            "    - sched-backup\n"
+            "  partner: null\n"
+        )
+        parsed = parse_preferences_yaml(yaml_text, scope="personal")
+        self.assertNotIn("partner", parsed["models"])
+        self.assertEqual(parsed["models"]["stage"], (ModelCandidate("s-primary"), ModelCandidate("s-fallback")))
+        self.assertEqual(
+            parsed["models"]["intake"],
+            (ModelCandidate("in-deep", "深度可行性与波及面评估"), ModelCandidate("in-backup")),
+        )
+        self.assertEqual(
+            parsed["models"]["planning"],
+            (ModelCandidate("plan-a", None), ModelCandidate("plan-b", None), ModelCandidate("plan-c", None)),
+        )
+        self.assertEqual(parsed["models"]["delivery"], "deliv-single")
+        self.assertEqual(parsed["models"]["verification"], (ModelCandidate("only-verify"),))
+        self.assertIsNone(parsed["models"]["release"])
+        self.assertIsNone(parsed["models"]["fix"])
+        self.assertEqual(
+            parsed["models"]["ruling"],
+            (ModelCandidate("rule-a", "终局裁决"), ModelCandidate("rule-b")),
+        )
+
+        revalidated = validate_preferences_mapping(parsed, scope="personal")
+        self.assertEqual(revalidated, parsed)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "loop-home"
+            home.mkdir(parents=True)
+            (home / "preferences.yaml").write_text(yaml_text, encoding="utf-8")
+            layered = resolve_layered_config(loop_home=home)
+            eff = layered.effective
+            self.assertEqual(tuple(eff.models.keys()), MODEL_ROLE_KEYS)
+            eff_dict = eff.to_dict()
+            self.assertEqual(tuple(eff_dict["models"].keys()), MODEL_ROLE_KEYS)
+            self.assertEqual(eff_dict["models"]["delivery"], "deliv-single")
+            self.assertEqual(eff_dict["models"]["verification"], [{"model": "only-verify"}])
+            self.assertEqual(
+                eff_dict["models"]["planning"],
+                [{"model": "plan-a"}, {"model": "plan-b"}, {"model": "plan-c"}],
+            )
+            self.assertEqual(
+                eff_dict["models"]["intake"],
+                [{"model": "in-deep", "use": "深度可行性与波及面评估"}, {"model": "in-backup"}],
+            )
+            self.assertIsNone(eff_dict["models"]["fix"])
+            self.assertEqual(
+                validate_preferences_mapping({"models": eff_dict["models"]}, scope="personal")["models"],
+                eff.models,
+            )
+
+            rt_cfg: dict[str, Any] = {"owner": "alice", "repos": ["team/api"]}
+            hydrate_runtime_config(rt_cfg, config_explicit=False, env={"XXN_LOOP_HOME": str(home)})
+            self.assertEqual(rt_cfg["models"]["delivery"], "deliv-single")
+            self.assertEqual(rt_cfg["models"]["verification"], [{"model": "only-verify"}])
+            self.assertEqual(
+                rt_cfg["models"]["intake"],
+                [{"model": "in-deep", "use": "深度可行性与波及面评估"}, {"model": "in-backup"}],
+            )
+            self.assertNotIn("fix", rt_cfg["models"])
+            self.assertNotIn("release", rt_cfg["models"])
+            json.dumps(rt_cfg, ensure_ascii=False)
+
+            env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
+            env["XXN_LOOP_HOME"] = str(home)
+            out_show = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_show):
+                rc_show = loop_mod.main(["config", "show", "--json"])
+            self.assertEqual(rc_show, 0)
+            shown = json.loads(out_show.getvalue())
+            self.assertEqual(tuple(shown["effective"]["models"].keys()), MODEL_ROLE_KEYS)
+            self.assertEqual(shown["effective"]["models"]["intake"][0]["use"], "深度可行性与波及面评估")
+
+            out_chk = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out_chk):
+                rc_chk = loop_mod.main(["config", "check", "--json"])
+            self.assertEqual(rc_chk, 0)
+            checked = json.loads(out_chk.getvalue())
+            self.assertTrue(checked["ok"])
+            self.assertEqual(tuple(checked["effective"]["models"].keys()), MODEL_ROLE_KEYS)
+
+    def test_te1_invalid_slots_candidate_pools_and_repo_scope_fail_closed(self) -> None:
+        bad_personal_docs = (
+            "models:\n  review: m1\n",
+            "models:\n  unknown_slot: m1\n",
+            "models:\n  partner: m1\n",
+            "models:\n  partner: [m1]\n",
+            "models:\n  stage: {intake: m1}\n",
+            "models:\n  delivery: {model: m1}\n",
+            "models:\n  stage: 123\n",
+            "models:\n  stage: true\n",
+            "models:\n  delivery: []\n",
+            "models:\n  delivery: ['']\n",
+            "models:\n  delivery: ['   ']\n",
+            "models:\n  delivery:\n    - model: ''\n",
+            "models:\n  delivery:\n    - model: '   '\n",
+            "models:\n  delivery:\n    - model: m1\n      extra: nope\n",
+            "models:\n  delivery:\n    - use: missing-model\n",
+            "models:\n  delivery:\n    - model: m1\n      use:\n",
+            "models:\n  delivery:\n    - use:\n      model: m1\n",
+            "models:\n  delivery:\n    - model: m1\n      use: ''\n",
+            "models:\n  delivery:\n    - model: m1\n      use: '   '\n",
+            "models:\n  delivery:\n    - model: m1\n      use: 123\n",
+            "models:\n  delivery:\n    - model: m1\n      use: true\n",
+            "models:\n  delivery:\n    - model: m1\n      use: [a]\n",
+            "models:\n  delivery: [m1, [m2]]\n",
+            "models:\n  delivery: [m1, ' m1 ']\n",
+            "models:\n  delivery:\n    - m1\n    - model: m1\n      use: duplicate\n",
+            "models:\n  delivery: [m1, m2\n",
+            "models:\n  delivery: [m1, {model: m2]\n",
+            "models:\n  delivery:\n    - model: m1\n      - stray\n",
+            "models:\n  delivery: [{model: m1, use: reviewer's check, extra: other team's notes}]\n",
+        )
+        for doc in bad_personal_docs:
+            with self.subTest(doc=doc):
+                with self.assertRaises(ValidationError):
+                    parse_preferences_yaml(doc, scope="personal")
+
+        parsed_win_path = parse_preferences_yaml(
+            "models:\n"
+            "  delivery: [{model: m1, use: 'C:\\tmp\\'}, m2]\n"
+            "  intake:\n"
+            "    - model: in1\n"
+            "      use: 'C:\\tmp\\' # 用途说明\n",
+            scope="personal",
+        )
+        self.assertEqual(
+            parsed_win_path["models"]["delivery"],
+            (ModelCandidate("m1", "C:\\tmp\\"), ModelCandidate("m2")),
+        )
+        self.assertEqual(
+            parsed_win_path["models"]["intake"],
+            (ModelCandidate("in1", "C:\\tmp\\"),),
+        )
+
+        for repo_doc in (
+            "models:\n  intake: m-in\n",
+            "models:\n  delivery: [m1, m2]\n",
+        ):
+            with self.subTest(repo_doc=repo_doc):
+                with self.assertRaises(ValidationError):
+                    parse_preferences_yaml(repo_doc, scope="repo")
+
+    def test_te1_resolve_runtime_model_slot_pure_and_fail_safe(self) -> None:
+        self.assertEqual(resolve_runtime_model_slot(None), (None, None))
+        self.assertEqual(resolve_runtime_model_slot("   "), (None, None))
+        self.assertEqual(resolve_runtime_model_slot("  solo-m  "), ("solo-m", None))
+        self.assertEqual(
+            resolve_runtime_model_slot((ModelCandidate("m1", "复杂"), ModelCandidate("m2"))),
+            ("m1", [{"model": "m1", "use": "复杂"}, {"model": "m2"}]),
+        )
+        self.assertEqual(
+            resolve_runtime_model_slot(["m1", {"model": "m2", "use": None}]),
+            ("m1", [{"model": "m1"}, {"model": "m2"}]),
+        )
+        from collections import ChainMap
+
+        for corrupt in (
+            [],
+            ["m1", ""],
+            ["m1", " m1 "],
+            ["m1", 123],
+            ["m1", ChainMap([], {"model": "m2"})],
+            [{"model": "m1", "extra": "x"}],
+            [{"model": "m1", "use": ""}],
+            [{"model": "m1", "use": 1}],
+            {"model": "m1"},
+            123,
+            True,
+            b"raw-bytes",
+        ):
+            with self.subTest(corrupt=corrupt):
+                self.assertEqual(resolve_runtime_model_slot(corrupt), (None, None))
+        self.assertEqual(
+            serialize_model_slot_value((ModelCandidate("m1", "u1"), ModelCandidate("m2"))),
+            [{"model": "m1", "use": "u1"}, {"model": "m2"}],
+        )
 
 
 if __name__ == "__main__":
