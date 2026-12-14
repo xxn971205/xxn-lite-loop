@@ -13,13 +13,17 @@ from typing import Any
 
 from xxn_lite_loop.engine import (
     _model_for_role,
+    _model_spec_for_role,
+    _open_unit_action,
+    _stage_substage_model_key,
     check_d1_completion_conditions,
     default_baseline_branch,
     evaluate_issue,
     fold_issue,
 )
 from xxn_lite_loop.forge import HostSessionSnapshot
-from xxn_lite_loop.schema import pr_token, render_record_comment
+from xxn_lite_loop.paths import is_delivery_substage, is_fix_batch_unit, is_merge_unit
+from xxn_lite_loop.schema import ValidationError, pr_token, render_record_comment, validate_record
 from xxn_lite_loop.store import FakeForge
 
 
@@ -138,6 +142,227 @@ class TestOpusNote7ModelForRole(unittest.TestCase):
 
         self.assertIsNone(_model_for_role({}, "阶段"))
         self.assertIsNone(_model_for_role({"models": None}, "阶段"))
+
+    def test_te2_regex_z_anchor_and_corrupted_record_on_trailing_newline(self) -> None:
+        self.assertTrue(is_delivery_substage("3.1"))
+        self.assertFalse(is_delivery_substage("3.1\n"))
+        self.assertTrue(is_fix_batch_unit("3.修-B1"))
+        self.assertFalse(is_fix_batch_unit("3.修-B1\n"))
+        self.assertTrue(is_merge_unit("3.修-b2", case_insensitive=True))
+        self.assertFalse(is_merge_unit("3.修-b2\n", case_insensitive=True))
+
+        bad_plan_rec = {
+            "v": 1,
+            "kind": "plan",
+            "key": "plan:v1",
+            "by": "搭档",
+            "stage": "",
+            "refs": [],
+            "version": 1,
+            "stages": [{"id": "3.1\n", "name": "坏交付", "task": "t", "done_when": ["C1"]}],
+            "gates": {"进入阶段交付": "自动"},
+            "confirm": {"确认开工": "关"},
+            "retro": False,
+            "at": "2026-12-06T00:00:00Z",
+        }
+        with self.assertRaises(ValidationError):
+            validate_record(bad_plan_rec)
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "forge.json", default_author="alice")
+            iss = forge.create_issue("team/api", "newline-stage", "body", "alice", ["loop"])
+            ref = iss["ref"]
+            forge.add_comment(
+                ref,
+                render_record_comment(
+                    "intake",
+                    {
+                        "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                        "owner": "alice", "source": "用户", "repos": ["team/api"],
+                        "brought": {"需求说明": "body", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+                        "at": "2026-12-05T23:59:59Z",
+                    },
+                    "intake",
+                ),
+                author="alice",
+            )
+            forge.add_comment(ref, render_record_comment("bad-plan", bad_plan_rec, "plan"), author="alice")
+            folded = fold_issue(forge.get_issue(ref), "alice")
+            self.assertTrue(folded.corrupted, "Historical plan with '3.1\\n' must be flagged as corrupted_record")
+
+    def test_te2_and_te3_substage_resolution_pools_and_non_stage_zero_fallback(self) -> None:
+        self.assertEqual(_stage_substage_model_key("1"), "intake")
+        self.assertEqual(_stage_substage_model_key("2"), "planning")
+        self.assertEqual(_stage_substage_model_key("3"), "delivery")
+        self.assertEqual(_stage_substage_model_key("3.1"), "delivery")
+        self.assertEqual(_stage_substage_model_key("3.2"), "delivery")
+        self.assertEqual(_stage_substage_model_key("4"), "verification")
+        self.assertEqual(_stage_substage_model_key("5"), "release")
+        for invalid in (None, 123, "", "3.0", "3.01", "3.1\n", "3.修-B1", "6", "跟进", "裁决:x"):
+            self.assertIsNone(_stage_substage_model_key(invalid), f"Expected None for {invalid!r}")
+
+        stage_pool = [{"model": "s-1", "use": "通用阶段"}, {"model": "s-2"}]
+        intake_pool = [{"model": "in-1", "use": "深度可行性"}, {"model": "in-2"}]
+        cfg_mixed = {
+            "models": {
+                "stage": stage_pool,
+                "intake": intake_pool,
+                "planning": "plan-solo",
+                "delivery": "   ",
+                "verification": ["dup-m", "dup-m"],
+                "release": 999,
+            }
+        }
+        self.assertEqual(_model_spec_for_role(cfg_mixed, "阶段", unit_id="1"), ("in-1", intake_pool))
+        self.assertEqual(_model_for_role(cfg_mixed, "阶段", unit_id="1"), "in-1")
+        self.assertEqual(_model_spec_for_role(cfg_mixed, "阶段", unit_id="2"), ("plan-solo", None))
+        for fallback_uid in ("3", "3.1", "3.2", "4", "5", None, "3.0", "3.01", "3.1\n"):
+            self.assertEqual(_model_spec_for_role(cfg_mixed, "阶段", unit_id=fallback_uid), ("s-1", stage_pool))
+
+        cfg_single_stage = {"models": {"stage": "s-single", "delivery": [{"model": "d-1", "use": "复杂"}, {"model": "d-2"}]}}
+        self.assertEqual(
+            _model_spec_for_role(cfg_single_stage, "阶段", unit_id="3.1"),
+            ("d-1", [{"model": "d-1", "use": "复杂"}, {"model": "d-2"}]),
+        )
+        self.assertEqual(_model_spec_for_role(cfg_single_stage, "阶段", unit_id="4"), ("s-single", None))
+
+        for non_stage_role in ("修复", "裁决", "跟进", "复盘"):
+            self.assertEqual(_model_spec_for_role(cfg_mixed, non_stage_role, unit_id="3.修-B1"), (None, None))
+            self.assertEqual(_model_spec_for_role(cfg_single_stage, non_stage_role), (None, None))
+
+        cfg_non_stage = {"models": {"stage": "s-only", "fix": [{"model": "fix-1", "use": "疑难修复"}, {"model": "fix-2"}]}}
+        self.assertEqual(
+            _model_spec_for_role(cfg_non_stage, "修复", unit_id="3.修-B1"),
+            ("fix-1", [{"model": "fix-1", "use": "疑难修复"}, {"model": "fix-2"}]),
+        )
+
+    def test_te2_cli_next_passes_substage_models_pools_placeholder_3_and_brief_zero_leak(self) -> None:
+        src_dir = Path(__file__).resolve().parents[2] / "src"
+        design_body = (
+            "# 端到端模型测试\n\n## 需求目标\n验证模型透传与简报隔离。\n\n## 范围\n### 做\n- 验证\n### 不做\n- 无\n\n"
+            "## 验收标准\n- AC-1 透传正确\n\n## 测试期望\n| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 |\n"
+            "| --- | --- | --- | --- | --- | --- |\n| TE-1 | s | step | ok | unit | AC-1 |\n\n"
+            "## 阶段拆分\n| 编号 | 任务 | 完成判定 | 仓库 |\n| --- | --- | --- | --- |\n| S-1 | 交付 | C1 | team/api |\n\n"
+            "## 涉及仓库\n- 主仓：team/api\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            loop_home = root / ".xxn-loop"
+            partner_dir = loop_home / "roles" / "搭档"
+            sched_dir = loop_home / "roles" / "调度"
+            partner_dir.mkdir(parents=True)
+            sched_dir.mkdir(parents=True)
+            (loop_home / "preferences.yaml").write_text(
+                "models:\n"
+                "  stage:\n"
+                "    - model: secret-stage-pool-1\n"
+                "      use: 通用阶段默认用途\n"
+                "    - secret-stage-pool-2\n"
+                "  intake:\n"
+                "    - model: secret-intake-1\n"
+                "      use: 深度可行性专用说明\n"
+                "    - secret-intake-2\n"
+                "  planning: secret-plan-solo\n"
+                "  delivery:\n"
+                "    - model: secret-delivery-1\n"
+                "      use: 交付首选说明\n"
+                "    - secret-delivery-2\n"
+                "  verification: secret-verify-solo\n"
+                "  release: null\n",
+                encoding="utf-8",
+            )
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
+            store_path = root / "forge.json"
+            forge = FakeForge(store_path, default_author="alice")
+            forge.save()
+            env = {**os.environ, "XXN_LOOP_HOME": str(loop_home), "PYTHONPATH": str(src_dir)}
+
+            def _cli(cwd: Path, argv: list[str]) -> dict[str, Any]:
+                proc = subprocess.run(
+                    [sys.executable, "-m", "xxn_lite_loop.loop", "--config", str(cfg_path), "--store", str(store_path), *argv],
+                    cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"argv={argv}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+                return json.loads(proc.stdout)
+
+            intake_f = root / "intake.md"
+            intake_f.write_text("---\nsource: 用户\n---\n需求正文\n", encoding="utf-8")
+            design_f = root / "design.md"
+            design_f.write_text(design_body, encoding="utf-8")
+            run_f = root / "run.md"
+            run_f.write_text("---\nstate: on\n---\n开工\n", encoding="utf-8")
+
+            def _seed_and_next(stages: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+                ref = _cli(partner_dir, ["new", "--repo", "team/api", "--title", f"m-{stages[0]['id']}", "--file", str(intake_f)])["issue"]
+                _cli(partner_dir, ["design", "--issue", ref, "--file", str(design_f)])
+                plan_f = root / f"plan-{stages[0]['id']}.json"
+                plan_f.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "tier": "定型",
+                            "stages": stages,
+                            "gates": {"进入需求规划": "自动", "进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                            "confirm": {"承接": "关", "需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+                            "retro": False,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                _cli(partner_dir, ["record", "plan", "--issue", ref, "--file", str(plan_f), "--json"])
+                _cli(partner_dir, ["record", "run", "--issue", ref, "--file", str(run_f), "--json"])
+                for _ in range(5):
+                    nx = _cli(sched_dir, ["next", "--issue", ref, "--json"])
+                    if nx["actions"] and nx["actions"][0]["type"] == "记确认（自动通过）":
+                        _cli(sched_dir, ["record", "confirm", "--action", nx["actions"][0]["key"], "--json"])
+                        continue
+                    return ref, nx
+                self.fail(f"Failed to drain auto-confirms for {stages}")
+
+            _, nx_3 = _seed_and_next([{"id": "3", "name": "占位交付", "task": "t", "done_when": ["C1"]}])
+            self.assertEqual(nx_3["actions"][0]["type"], "记门铃并敲门铃")
+            self.assertTrue(all(a["type"] != "开会话" for a in nx_3["actions"]))
+
+            expected_cases = (
+                ("1", "secret-intake-1", [{"model": "secret-intake-1", "use": "深度可行性专用说明"}, {"model": "secret-intake-2"}]),
+                ("2", "secret-plan-solo", None),
+                ("3.1", "secret-delivery-1", [{"model": "secret-delivery-1", "use": "交付首选说明"}, {"model": "secret-delivery-2"}]),
+                ("4", "secret-verify-solo", None),
+                ("5", "secret-stage-pool-1", [{"model": "secret-stage-pool-1", "use": "通用阶段默认用途"}, {"model": "secret-stage-pool-2"}]),
+            )
+            delivery_ref, delivery_action_key = "", ""
+            for st_id, exp_model, exp_cands in expected_cases:
+                ref, nx = _seed_and_next([{"id": st_id, "name": f"阶段{st_id}", "task": "t", "done_when": ["C1"]}])
+                act = nx["actions"][0]
+                self.assertEqual(act["type"], "开会话", (st_id, act))
+                self.assertEqual(act["model"], exp_model, (st_id, act))
+                if exp_cands is None:
+                    self.assertNotIn("model_candidates", act, (st_id, act))
+                else:
+                    self.assertEqual(act["model_candidates"], exp_cands, (st_id, act))
+                if st_id == "3.1":
+                    delivery_ref, delivery_action_key = ref, act["key"]
+
+            p_brief = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop.loop", "--config", str(cfg_path), "--store", str(store_path), "brief", "--action", delivery_action_key, "--json"],
+                cwd=str(sched_dir), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(p_brief.returncode, 0, p_brief.stderr)
+            self.assertNotIn("model_candidates", p_brief.stdout)
+            self.assertNotIn("secret-delivery-1", p_brief.stdout)
+            self.assertNotIn("交付首选说明", p_brief.stdout)
+            forge.reload()
+            brief_comments = [c["body"] for c in forge.get_issue(delivery_ref)["comments"] if "brief:3.1#1" in c["body"]]
+            self.assertTrue(brief_comments)
+            for token in ("model_candidates", "secret-delivery-1", "secret-delivery-2", "交付首选说明"):
+                self.assertNotIn(token, brief_comments[-1])
+
+            folded_d = fold_issue(forge.get_issue(delivery_ref), "alice")
+            fix_act = _open_unit_action(folded_d, {"models": {"stage": [{"model": "s1"}], "delivery": [{"model": "d1"}]}}, "3.修-B1", 1, ["plan:v1"])
+            self.assertIsNone(fix_act["model"])
+            self.assertNotIn("model_candidates", fix_act)
 
 
 class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):

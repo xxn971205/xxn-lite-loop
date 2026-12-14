@@ -12,21 +12,45 @@ from .design_validate import ValidationError
 def _strip_comment(line: str) -> str:
     in_quote: str | None = None
     escaped = False
-    for i, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_quote:
-            escaped = True
-            continue
-        if in_quote:
-            if ch == in_quote:
+    at_scalar_start = True
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
                 in_quote = None
+            i += 1
+            continue
+        if in_quote == "'":
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+        if ch.isspace():
+            i += 1
+            continue
+        if at_scalar_start and ch in ('"', "'"):
+            in_quote = ch
+            at_scalar_start = False
+        elif ch in "[{,":
+            at_scalar_start = True
+        elif ch == "-" and at_scalar_start and (i + 1 == n or line[i + 1].isspace()):
+            at_scalar_start = True
+        elif ch == ":" and (i + 1 == n or line[i + 1].isspace()):
+            at_scalar_start = True
         else:
-            if ch in ('"', "'"):
-                in_quote = ch
-            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
-                return line[:i].rstrip()
+            at_scalar_start = False
+        i += 1
     return line.rstrip()
 
 
@@ -36,34 +60,57 @@ def _split_top_level(text: str, sep: str = ",") -> list[str]:
     depth = 0
     in_quote: str | None = None
     escaped = False
-    for ch in text:
-        if escaped:
+    at_scalar_start = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote == '"':
             buf.append(ch)
-            escaped = False
-            continue
-        if ch == "\\" and in_quote:
-            buf.append(ch)
-            escaped = True
-            continue
-        if in_quote:
-            buf.append(ch)
-            if ch == in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
                 in_quote = None
+            i += 1
             continue
-        if ch in ('"', "'"):
-            in_quote = ch
+        if in_quote == "'":
             buf.append(ch)
-        elif ch in "[{":
-            depth += 1
-            buf.append(ch)
-        elif ch in "]}":
-            depth -= 1
-            buf.append(ch)
-        elif ch == sep and depth == 0:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch == sep and depth == 0:
             parts.append("".join(buf).strip())
             buf = []
+            at_scalar_start = True
+            i += 1
+            continue
+        buf.append(ch)
+        if ch.isspace():
+            i += 1
+            continue
+        if at_scalar_start and ch in ('"', "'"):
+            in_quote = ch
+            at_scalar_start = False
+        elif ch in "[{":
+            depth += 1
+            at_scalar_start = True
+        elif ch in "]}":
+            depth -= 1
+            at_scalar_start = False
+        elif ch == ",":
+            at_scalar_start = True
+        elif ch == ":" and (i + 1 == n or text[i + 1].isspace() or (i > 0 and text[i - 1] in ('"', "'"))):
+            at_scalar_start = True
         else:
-            buf.append(ch)
+            at_scalar_start = False
+        i += 1
     tail = "".join(buf).strip()
     if tail:
         parts.append(tail)
@@ -74,46 +121,150 @@ def _find_colon(text: str) -> int:
     in_quote: str | None = None
     depth = 0
     escaped = False
-    for i, ch in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_quote:
-            escaped = True
-            continue
-        if in_quote:
-            if ch == in_quote:
+    at_scalar_start = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
                 in_quote = None
+            i += 1
             continue
-        if ch in ('"', "'"):
+        if in_quote == "'":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch == ":" and depth == 0 and (i + 1 == n or text[i + 1].isspace()):
+            return i
+        if ch.isspace():
+            i += 1
+            continue
+        if at_scalar_start and ch in ('"', "'"):
             in_quote = ch
+            at_scalar_start = False
         elif ch in "[{":
             depth += 1
+            at_scalar_start = True
         elif ch in "]}":
             depth -= 1
-        elif ch == ":" and depth == 0:
-            if i + 1 == len(text) or text[i + 1].isspace():
-                return i
+            at_scalar_start = False
+        elif ch == ",":
+            at_scalar_start = True
+        elif ch == ":" and (i + 1 == n or text[i + 1].isspace() or (i > 0 and text[i - 1] in ('"', "'"))):
+            at_scalar_start = True
+        else:
+            at_scalar_start = False
+        i += 1
     return -1
+
+
+def _validate_flow_container(text: str) -> None:
+    stack: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    at_scalar_start = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = None
+            i += 1
+            continue
+        if in_quote == "'":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+        if at_scalar_start and ch in ('"', "'"):
+            in_quote = ch
+            at_scalar_start = False
+        elif ch == "[":
+            stack.append("]")
+            at_scalar_start = True
+        elif ch == "{":
+            stack.append("}")
+            at_scalar_start = True
+        elif ch in ("]", "}"):
+            if not stack or stack[-1] != ch:
+                raise ValidationError(f"mismatched YAML flow container delimiter: {text!r}")
+            stack.pop()
+            at_scalar_start = False
+            if not stack and i + 1 < n:
+                raise ValidationError(f"unexpected trailing content after YAML flow container: {text!r}")
+        elif ch == ",":
+            at_scalar_start = True
+        elif ch == ":" and (i + 1 == n or text[i + 1].isspace() or (i > 0 and text[i - 1] in ('"', "'"))):
+            at_scalar_start = True
+        else:
+            at_scalar_start = False
+        i += 1
+    if in_quote is not None or escaped:
+        raise ValidationError(f"unclosed quote in YAML flow container: {text!r}")
+    if stack:
+        raise ValidationError(f"unclosed YAML flow container: {text!r}")
+
+
+def _parse_single_quoted(text: str) -> str:
+    if len(text) < 2 or not text.endswith("'"):
+        raise ValidationError(f"unclosed single-quoted YAML scalar: {text!r}")
+    out: list[str] = []
+    i = 1
+    end = len(text) - 1
+    while i < end:
+        ch = text[i]
+        if ch == "'":
+            if i + 1 < end and text[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            raise ValidationError(f"invalid single-quoted YAML scalar: {text!r}")
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _parse_scalar_or_flow(val: str, *, reject_duplicate_keys: bool = False) -> Any:
     s = val.strip()
     if not s:
         return ""
-    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-        if s.startswith('"'):
-            try:
-                return json.loads(s)
-            except json.JSONDecodeError as exc:
-                raise ValidationError(f"invalid double-quoted YAML scalar: {s!r}") from exc
-        return s[1:-1].replace("''", "'")
-    if s.startswith("[") and s.endswith("]"):
+    if s.startswith('"'):
+        if len(s) < 2 or not s.endswith('"'):
+            raise ValidationError(f"unclosed double-quoted YAML scalar: {s!r}")
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"invalid double-quoted YAML scalar: {s!r}") from exc
+    if s.startswith("'"):
+        return _parse_single_quoted(s)
+    if s.startswith("["):
+        _validate_flow_container(s)
         inner = s[1:-1].strip()
         if not inner:
             return []
         return [_parse_scalar_or_flow(p, reject_duplicate_keys=reject_duplicate_keys) for p in _split_top_level(inner, ",")]
-    if s.startswith("{") and s.endswith("}"):
+    if s.startswith("{"):
+        _validate_flow_container(s)
         inner = s[1:-1].strip()
         if not inner:
             return {}
@@ -188,7 +339,7 @@ def _parse_yaml_block(
                             lines, idx, lines[idx][0], reject_duplicate_keys=reject_duplicate_keys
                         )
                     else:
-                        item_dict[k] = None
+                        item_dict[k] = ""
                     if idx < len(lines) and lines[idx][0] > cur_indent:
                         sub_indent = lines[idx][0]
                         if sub_indent != key_col:
@@ -196,12 +347,15 @@ def _parse_yaml_block(
                         sub_map, idx = _parse_yaml_block(
                             lines, idx, sub_indent, reject_duplicate_keys=reject_duplicate_keys
                         )
-                        if isinstance(sub_map, dict):
-                            if reject_duplicate_keys:
-                                for sk in sub_map:
-                                    if sk in item_dict:
-                                        raise ValidationError(f"duplicate YAML key: {sk!r}")
-                            item_dict.update(sub_map)
+                        if not isinstance(sub_map, dict):
+                            raise ValidationError(
+                                f"expected mapping continuation in YAML list item: {sub_map!r}"
+                            )
+                        if reject_duplicate_keys:
+                            for sk in sub_map:
+                                if sk in item_dict:
+                                    raise ValidationError(f"duplicate YAML key: {sk!r}")
+                        item_dict.update(sub_map)
                     arr.append(item_dict)
                 else:
                     arr.append(_parse_scalar_or_flow(rest, reject_duplicate_keys=reject_duplicate_keys))
@@ -214,7 +368,7 @@ def _parse_yaml_block(
             break
         if cur_indent > base_indent:
             raise ValidationError(f"unexpected indentation in YAML: {cur_text!r}")
-        if cur_text.startswith("- "):
+        if cur_text.startswith("- ") or cur_text == "-":
             break
         colon = _find_colon(cur_text)
         if colon < 0:
@@ -226,7 +380,13 @@ def _parse_yaml_block(
         idx += 1
         if val_str:
             mapping[key] = _parse_scalar_or_flow(val_str, reject_duplicate_keys=reject_duplicate_keys)
-        elif idx < len(lines) and lines[idx][0] > cur_indent:
+        elif idx < len(lines) and (
+            lines[idx][0] > cur_indent
+            or (
+                lines[idx][0] == cur_indent
+                and (lines[idx][1].startswith("- ") or lines[idx][1] == "-")
+            )
+        ):
             child, idx = _parse_yaml_block(
                 lines, idx, lines[idx][0], reject_duplicate_keys=reject_duplicate_keys
             )

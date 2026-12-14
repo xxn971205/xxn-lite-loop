@@ -17,7 +17,7 @@
 4. 运行 `loop guard --print-hook-paths`，按你所在工具的命令前拦截协议选择 `--protocol exit-code`（退出码 0 放行、2 拦截）或 `--protocol decision-json`（退出码 0 输出决策 JSON），把与当前系统匹配的守门脚本挂为“命令执行前拦截”（Windows PowerShell 请使用 `-File` 传参，不要用 `-Command` 拼接）；建议先确认非交互环境可直接运行 `loop --version`（找不到 `loop` 时，Loop 根目录内或显式会话根仍按协议 fail-closed 拒绝，Loop 根目录外仓按协议放行），或按需改挂工作区级配置。告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
 5. 问我二选一：
    A. 直接零配置启用（推荐）：什么都不用配，跳到第 6 步。
-   B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下各角色槽位（stage、fix、ruling、follow、retro、patrol、scheduler）想用什么，我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
+   B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下全部 12 个槽位（stage、intake、planning、delivery、verification、release、fix、ruling、follow、retro、patrol、scheduler）想用什么（stage 为 5 个子阶段兜底、后 6 个非阶段角色零回退；每槽支持单字符串或有序候选池，候选项可写字符串或带可选 use 用途说明的 `{model, use}`，动作与唤醒会透传候选池并按内置规则选优降级），我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
 6. 运行 `loop help`，用大白话告诉我现在的状态和下一步。
 ```
 <!-- xxn-lite-loop:bootstrap-prompt:end -->

@@ -121,6 +121,60 @@ class TestStandaloneYamlParser(unittest.TestCase):
         with self.assertRaises(ValidationError):
             parse_yaml_document(list_item_dup, reject_duplicate_keys=True)
 
+    def test_parse_yaml_document_same_indent_lists_bare_key_consistency_and_unclosed_flow(self) -> None:
+        same_indent = (
+            "models:\n"
+            "  delivery:\n"
+            "  - model: m1\n"
+            "    use: 复杂实现\n"
+            "  - m2\n"
+            "  fix: m-fix\n"
+        )
+        self.assertEqual(
+            parse_yaml_document(same_indent, reject_duplicate_keys=True),
+            {
+                "models": {
+                    "delivery": [{"model": "m1", "use": "复杂实现"}, "m2"],
+                    "fix": "m-fix",
+                }
+            },
+        )
+        self.assertEqual(
+            parse_yaml_document("items:\n  - use:\n    model: m1\n"),
+            {"items": [{"use": "", "model": "m1"}]},
+        )
+        self.assertEqual(
+            parse_yaml_document("items:\n  - model: m1\n    use:\n"),
+            {"items": [{"model": "m1", "use": ""}]},
+        )
+        self.assertEqual(
+            parse_yaml_document(
+                "checks: [{id: C1, ok: true, evidence: reviewer's notes}]\n"
+                "paths: [{model: m1, use: 'C:\\tmp\\'}, m2]\n"
+                "note: 'C:\\tmp\\' # inline comment\n"
+            ),
+            {
+                "checks": [{"id": "C1", "ok": True, "evidence": "reviewer's notes"}],
+                "paths": [{"model": "m1", "use": "C:\\tmp\\"}, "m2"],
+                "note": "C:\\tmp\\",
+            },
+        )
+        for bad in (
+            "a: [m1, m2\n",
+            "a: [m1, {model: m2]\n",
+            "a: {model: m1\n",
+            "a: [m1], [m2]\n",
+            'a: "unclosed\n',
+            "a: 'unclosed\n",
+            "a: ['m1, m2]\n",
+            "items:\n  - model: m1\n    - stray\n",
+            "a: 1\n- stray\n",
+            "a: 1\n-\n",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValidationError):
+                    parse_yaml_document(bad, reject_duplicate_keys=True)
+
 
 class TestReadonlyDoctor(unittest.TestCase):
     def setUp(self) -> None:

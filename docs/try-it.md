@@ -87,7 +87,7 @@ loop guard --print-hook-paths
 ### 3. 个人偏好：零配置启用或按模板选配
 
 - **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。
-- **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板（`models` 包含 `stage`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler` 共 7 个槽位，留 `null` 即沿用默认），备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`，写完运行 `loop config check --json` 校验通过即可。
+- **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板（`models` 包含 `stage`、`intake`、`planning`、`delivery`、`verification`、`release`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler` 共 12 个扁平槽位：`stage` 为 5 个子阶段兜底、非阶段 6 角色严格零回退；每槽留 `null` 沿用默认，也可填单字符串或非空有序候选池，候选项兼容纯字符串与 `{model, use}` 对象），备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`，写完运行 `loop config check --json` 校验通过即可。调度与唤醒会向消费端透传首选 `model` 及候选池 `model_candidates`，内置默认规则为：带 `use` 用途说明且与当前卡点/阶段/任务明显匹配时优先选用，否则按列表顺位首选，不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档/用户。
 
 ## Day-1：仓库首次接入、重入幂等与多仓绑定
 

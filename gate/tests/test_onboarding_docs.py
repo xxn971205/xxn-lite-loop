@@ -173,12 +173,26 @@ class TestOnboardingDocsContract(unittest.TestCase):
 
         self.assertEqual(
             MODEL_ROLE_KEYS,
-            ("stage", "fix", "ruling", "follow", "retro", "patrol", "scheduler"),
+            (
+                "stage",
+                "intake",
+                "planning",
+                "delivery",
+                "verification",
+                "release",
+                "fix",
+                "ruling",
+                "follow",
+                "retro",
+                "patrol",
+                "scheduler",
+            ),
         )
         self.assertIn("loop doctor --format text", block)
         self.assertNotIn("--write-host-yaml", block)
         self.assertNotIn("host.yaml", block)
         self.assertIn("大白话", block)
+        self.assertIn("候选池", block)
 
     def test_te_c2_docs_pass_strong_host_and_model_binding_check(self) -> None:
         targets = (
