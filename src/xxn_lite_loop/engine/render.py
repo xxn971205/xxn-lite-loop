@@ -255,10 +255,10 @@ def _render_methods_block(
         "个人 `common.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
         "个人 `<阶段>.md` 优先于默认 `common.md`。",
         "冲突声明：全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。",
-        f"方法论按需读取（个人覆盖优先、缺失回退随包默认；正文不内联进共享简报）："
-        f"`loop help --method common`（`common.md`）、`loop help --method {stage_name}`（`{stage_fname}`）。",
+        f"开工必读方法论与提示词（个人覆盖优先、缺失回退随包默认；正文不内联进共享简报）："
+        f"先运行 `loop help --method {stage_name} --bundle` 一次加载 `common.md`、`{stage_fname}` 及本机存在的 `hints.md`（单查某份可用 `loop help --method common` 或 `loop help --method {stage_name}`）。",
         "提示词边界（`hints.md`）：仅作提醒，冲突时让位于 Loop 规范与工程规范；"
-        "正文不内联进共享简报，按需在本机读取仓库 `.xxn-loop/hints.md` 或个人 `<loop_home>/hints.md`。",
+        "上述 `--bundle` 会自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`（缺文件静默跳过，正文不内联进共享简报）。",
     ]
     return "\n".join(lines)
 

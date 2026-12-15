@@ -726,6 +726,51 @@ class TestPartnerCommandsWakeupAndHelpReuse(unittest.TestCase):
         self.assertIn("日常 PR 推进节奏", agents_text)
         self.assertEqual(check_no_host_or_model_binding(agents_text, label="AGENTS.md"), [])
 
+    def test_te7_wakeup_first_message_requires_bundle_and_has_zero_path_leaks(self) -> None:
+        from xxn_lite_loop.remote_path_guard import assert_no_remote_local_path_leaks
+
+        six_fields = {"needed", "reason", "model", "title", "run_dir", "first_message"}
+        seven_fields = six_fields | {"model_candidates"}
+        local_cwd = "/Users/alice/workspace/secret-demo"
+
+        w_single = build_wakeup_signals(
+            models={"scheduler": "sched-m", "patrol": "pat-m"},
+            cwd=local_cwd,
+            scheduler_needed=True,
+            patrol_needed=True,
+            issue_ref=f"{REPO}#7",
+            record_key="plan:v1",
+        )
+        w_pool = build_wakeup_signals(
+            models={
+                "scheduler": [{"model": "sched-1", "use": "多仓"}, {"model": "sched-2"}],
+                "patrol": [{"model": "pat-1"}, {"model": "pat-2", "use": "深查"}],
+            },
+            cwd=local_cwd,
+            scheduler_needed=True,
+            patrol_needed=True,
+            issue_ref=f"{REPO}#7",
+            record_key="plan:v1",
+        )
+
+        for label, payload, expected_keys in (
+            ("single", w_single, six_fields),
+            ("pool", w_pool, seven_fields),
+        ):
+            with self.subTest(mode=label):
+                for role in ("scheduler", "patrol"):
+                    sig = payload[role]
+                    self.assertEqual(set(sig.keys()), expected_keys)
+                    self.assertEqual(sig["run_dir"], local_cwd)
+                    msg = sig["first_message"]
+                    self.assertIn(f"`loop help --method {role} --bundle`", msg)
+                    self.assertIn(f"`loop help --method {role}`", msg)
+                    self.assertNotIn("可选读", msg)
+                    self.assertNotIn("按需读取", msg)
+                    self.assertNotIn(local_cwd, msg)
+                    assert_no_remote_local_path_leaks(msg, context=f"wakeup-{label}-{role}")
+                    self.assertEqual(check_no_host_or_model_binding(msg, label=f"wakeup-{label}-{role}"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

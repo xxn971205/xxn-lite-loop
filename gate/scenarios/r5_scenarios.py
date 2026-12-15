@@ -947,7 +947,9 @@ def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
     assert "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。" in brief, brief
     assert "个人方法论 > 宿主全局规则" not in brief, brief
     assert "实证" in brief and "全局个人规则若与 Loop 规范" in brief and "只允许提交一次" in brief, brief
+    assert "`loop help --method delivery --bundle`" in brief, brief
     assert "`loop help --method common`" in brief and "`loop help --method delivery`" in brief, brief
+    assert "可选读" not in brief, brief
     assert "default-stage-model" not in brief
 
     user_methods = h.loop_home / "methods"
@@ -957,9 +959,11 @@ def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
     h.execute_action(h.next(iss)["actions"][0])  # stop 3.1#1
     b2 = h.drain_auto_open(iss)
     assert "CUSTOM_OVERRIDE_MARKER_R5P1" not in b2["brief"], b2["brief"]
-    assert "`loop help --method delivery`" in b2["brief"], b2["brief"]
+    assert "`loop help --method delivery --bundle`" in b2["brief"], b2["brief"]
     method_out = h.cli("help", "--method", "delivery").stdout
     assert "CUSTOM_OVERRIDE_MARKER_R5P1" in method_out, method_out
+    bundle_out = h.cli("help", "--method", "delivery", "--bundle").stdout
+    assert "common.md" in bundle_out and "CUSTOM_OVERRIDE_MARKER_R5P1" in bundle_out, bundle_out
 
 
 # ===========================================================================

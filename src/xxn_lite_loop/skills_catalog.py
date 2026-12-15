@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from collections.abc import Mapping
@@ -10,17 +11,18 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
-from .config_schema import validate_asset_rel_paths
+from .config_schema import _norm_path, validate_asset_rel_paths
 from .design_validate import ValidationError, check_no_host_call_table
 from .paths import _is_valid_fs_segment, active_loop_home, is_windows_style_path
 
 __all__ = [
     "ALL_BUNDLED_SKILLS", "BUNDLED_MIT_SKILLS", "CatalogValidationReport",
-    "EXPECTED_METHOD_FILES", "LICENSE_ATTRIBUTION_FILES", "METHODS_REPO_DIR",
+    "EXPECTED_METHOD_FILES", "LICENSE_ATTRIBUTION_FILES", "METHOD_BASE_TAG_RE", "METHODS_REPO_DIR",
+    "MethodDriftStatus", "MethodOverrideEntry",
     "NATIVE_SKILLS", "RETIRED_SKILL_NAMES", "ResolvedSkill", "SKILLS_REPO_DIR", "SKILL_REGISTRY",
     "SkillSpec", "check_no_host_or_model_binding", "extract_method_skill_refs",
-    "find_retired_skill_overrides", "list_available_skills", "resolve_skill_path",
-    "validate_bundled_skills_and_methods",
+    "find_retired_skill_overrides", "inspect_methods_overrides", "list_available_skills",
+    "resolve_skill_path", "summarize_hints_sources", "validate_bundled_skills_and_methods",
 ]
 
 SKILLS_REPO_DIR = Path(__file__).resolve().parent / "skills"
@@ -65,6 +67,34 @@ class CatalogValidationReport:
     checked_methods: tuple[str, ...]
     checked_skills: tuple[str, ...]
     errors: tuple[str, ...]
+
+
+MethodDriftStatus = Literal["default", "aligned", "drifted", "untracked_override"]
+METHOD_BASE_TAG_RE = re.compile(r"<!--\s*loop-method-base:\s*([^\s>]+)\s*-->")
+
+
+@dataclass(frozen=True)
+class MethodOverrideEntry:
+    name: str
+    filename: str
+    source: Literal["默认", "个人"]
+    path: str
+    default_sha256: str
+    base_token: str | None
+    drift_status: MethodDriftStatus
+    warning: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "filename": self.filename,
+            "source": self.source,
+            "path": self.path,
+            "default_sha256": self.default_sha256,
+            "base_token": self.base_token,
+            "drift_status": self.drift_status,
+            "warning": self.warning,
+        }
 
 
 _SPECS: tuple[SkillSpec, ...] = (
@@ -200,6 +230,186 @@ def find_retired_skill_overrides(
         if candidate.is_dir():
             found.append(candidate)
     return tuple(found)
+
+
+def _resolve_local_home_dir(
+    loop_home: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    home_str: str | None = str(loop_home) if loop_home is not None else None
+    if home_str is None:
+        try:
+            home_str = active_loop_home(env=env)
+        except ValueError:
+            return None
+    if not home_str or (os.name != "nt" and is_windows_style_path(home_str)):
+        return None
+    return Path(home_str)
+
+
+def _sha256_lf_digest(text: str) -> tuple[str, str]:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    full_hex = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return full_hex, full_hex[:12]
+
+
+def inspect_methods_overrides(
+    *,
+    loop_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    methods_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only scan of all 13 built-in methods for personal overrides and default-version drift."""
+    mdir = METHODS_REPO_DIR if methods_dir is None else Path(methods_dir)
+    home_path = _resolve_local_home_dir(loop_home=loop_home, env=env)
+    user_methods_dir = (home_path / "methods") if home_path is not None else None
+    resolved_user_dir = user_methods_dir.resolve() if (user_methods_dir is not None and user_methods_dir.exists()) else None
+
+    entries: list[MethodOverrideEntry] = []
+    for fname in EXPECTED_METHOD_FILES:
+        stem = fname.removesuffix(".md")
+        default_path = mdir / fname
+        default_full = ""
+        default_sha = ""
+        if default_path.is_file():
+            try:
+                default_full, default_sha = _sha256_lf_digest(default_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                default_full, default_sha = "", ""
+
+        user_file = (user_methods_dir / fname) if user_methods_dir is not None else None
+        if user_file is not None and (user_file.is_symlink() or user_file.exists()):
+            effective_path_str = str(user_file)
+            base_token: str | None = None
+            drift_status: MethodDriftStatus = "untracked_override"
+            warning: str | None = None
+            try:
+                resolved_file = user_file.resolve()
+                if resolved_user_dir is not None and not resolved_file.is_relative_to(resolved_user_dir):
+                    raise ValidationError(f"符号链接越界：{user_file}")
+                if not user_file.is_file():
+                    raise OSError("非普通文件或悬空链接")
+                effective_path_str = str(resolved_file)
+                personal_text = user_file.read_text(encoding="utf-8")
+            except (ValidationError, OSError, UnicodeDecodeError) as exc:
+                warning = f"个人覆盖 methods/{fname} 无法只读解析（{exc}）"
+            else:
+                m = METHOD_BASE_TAG_RE.search(personal_text)
+                if m:
+                    raw_token = m.group(1).strip()
+                    base_token = raw_token
+                    norm_token = raw_token.lower()
+                    if default_sha and norm_token in {default_sha, default_full}:
+                        drift_status = "aligned"
+                        warning = None
+                    else:
+                        drift_status = "drifted"
+                        warning = (
+                            f"个人覆盖 methods/{fname} 标注基线 {raw_token} 与当前随包默认摘要 {default_sha} 不一致，"
+                            f"建议核对随包更新（参考 `loop help --method {stem}`）"
+                        )
+                else:
+                    drift_status = "untracked_override"
+                    warning = (
+                        f"个人覆盖 methods/{fname} 未标注 loop-method-base（当前随包默认摘要 {default_sha}），"
+                        f"可添加 <!-- loop-method-base: {default_sha} --> 跟踪随包默认更新"
+                    )
+            entries.append(
+                MethodOverrideEntry(
+                    name=stem,
+                    filename=fname,
+                    source="个人",
+                    path=effective_path_str,
+                    default_sha256=default_sha,
+                    base_token=base_token,
+                    drift_status=drift_status,
+                    warning=warning,
+                )
+            )
+        else:
+            entries.append(
+                MethodOverrideEntry(
+                    name=stem,
+                    filename=fname,
+                    source="默认",
+                    path=str(default_path),
+                    default_sha256=default_sha,
+                    base_token=None,
+                    drift_status="default",
+                    warning=None,
+                )
+            )
+
+    return {
+        "total": len(entries),
+        "override_count": sum(1 for e in entries if e.source == "个人"),
+        "aligned_count": sum(1 for e in entries if e.drift_status == "aligned"),
+        "drifted_count": sum(1 for e in entries if e.drift_status == "drifted"),
+        "untracked_count": sum(1 for e in entries if e.drift_status == "untracked_override"),
+        "entries": [e.to_dict() for e in entries],
+        "drift_warnings": [e.warning for e in entries if e.warning],
+        "priority_rule": "个人 <loop_home>/methods/<名称>.md 整份替换随包默认版；四层优先级：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
+        "base_marker_hint": "可在个人覆盖文件内添加 <!-- loop-method-base: <default_sha256> --> 跟踪随包默认方法论版本漂移。",
+    }
+
+
+def _probe_hints_file(path: Path | None) -> tuple[bool, bool]:
+    if path is None:
+        return False, False
+    try:
+        if not path.is_file():
+            return False, False
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return True, False
+    return True, bool(text)
+
+
+def summarize_hints_sources(
+    *,
+    repo_dir: str | Path | None = None,
+    loop_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read-only summary of repo `.xxn-loop/hints.md` and personal `<loop_home>/hints.md` hits and priority boundary."""
+    home_path = _resolve_local_home_dir(loop_home=loop_home, env=env)
+    personal_hints_path = (home_path / "hints.md") if home_path is not None else None
+    repo_hints_path: Path | None = None
+    if repo_dir is not None and str(repo_dir).strip():
+        cand = Path(str(repo_dir).strip()) / ".xxn-loop" / "hints.md"
+        if personal_hints_path is None or _norm_path(cand) != _norm_path(personal_hints_path):
+            repo_hints_path = cand
+
+    repo_exists, repo_active = _probe_hints_file(repo_hints_path)
+    personal_exists, personal_active = _probe_hints_file(personal_hints_path)
+    active_sources: list[str] = []
+    if repo_active:
+        active_sources.append("仓库")
+    if personal_active:
+        active_sources.append("个人")
+
+    return {
+        "repo": {
+            "source": "仓库",
+            "logical_path": ".xxn-loop/hints.md",
+            "path": str(repo_hints_path) if repo_hints_path is not None else None,
+            "exists": repo_exists,
+            "active": repo_active,
+        },
+        "personal": {
+            "source": "个人",
+            "logical_path": "<loop_home>/hints.md",
+            "path": str(personal_hints_path) if personal_hints_path is not None else None,
+            "exists": personal_exists,
+            "active": personal_active,
+        },
+        "active_sources": active_sources,
+        "boundary": (
+            "提示词（hints.md）仅作提醒，可能会漏；与 Loop 规范或工程规范冲突时一律让位。"
+            "通过 `loop help --method <名称> --bundle` 在本机自动加载，正文不内联进共享简报。"
+        ),
+    }
 
 
 def list_available_skills(*, loop_home: str | Path | None = None, env: Mapping[str, str] | None = None) -> list[ResolvedSkill]:

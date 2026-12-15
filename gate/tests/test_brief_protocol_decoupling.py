@@ -290,9 +290,13 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
                     _assert_brief_commands_shell_and_checker_safe(self, body)
                     for tok in forbidden_tokens:
                         self.assertNotIn(tok, body, f"Leaked {tok!r} into brief for {label}:{unit_id}")
+                    self.assertIn(f"`loop help --method {method_stem} --bundle`", body)
                     self.assertIn("`loop help --method common`", body)
                     self.assertIn(f"`loop help --method {method_stem}`", body)
                     self.assertIn("hints.md", body)
+                    self.assertNotIn("可选读", body)
+                    self.assertNotIn("按需读取", body)
+                    self.assertNotIn("按需在本机读取", body)
                     if session == "跟进":
                         self.assertIn("五不红线", body)
                         self.assertIn(f"loop follow send --issue {ref} --group '<群名>' --file 回复稿.md --scenario '<场景>'", body)
