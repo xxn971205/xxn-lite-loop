@@ -1074,7 +1074,9 @@ class Counterexamples(unittest.TestCase):
         self.assertIn("单元目录不属于需求",second_error.detail)
 
     def test_R4_hyphenated_repo_and_issue_number(self):
-        f=Fixture(self,"o/c-1",5); f.plan(["3.1"]); f.brief("3.1",2); rec=f.receipt("3.1",2)
+        f=Fixture(self,"o/c-1",5); f.plan(["3.1"]); f.brief("3.1",2)
+        f.add("review","review:3.1#2-r1","3.1",2,round=1,blocking=0,**{"pass":True})
+        rec=f.receipt("3.1",2)
         workdir=f.directory("3.1",2)
         self.assertEqual(workdir.relative_to(f.home).as_posix(),"work/o+c-1-5/3.1#2/o+c-1")
         nested=workdir/"src"; nested.mkdir()
@@ -3379,6 +3381,8 @@ class R5PatchContract(unittest.TestCase):
                     with self.subTest(kind=kind,paused=paused,marker=marker):
                         f,unit=self.delivery_start(kind)
                         if paused: f.add("run","run:off",state="off")
+                        if kind=="receipt" and marker is not True:
+                            f.add("review",f"review:{unit}#1-r1",unit,1,round=1,blocking=0,**{"pass":True})
                         fields={} if marker=="absent" else {"late":marker}
                         rec=self.deliver(f,unit,kind,**fields)
                         call=lambda:self.write_delivery(f,unit,kind,rec)
@@ -3736,14 +3740,20 @@ class PR3CHardeningContract(unittest.TestCase):
         _,_,logs=self._late_receipt_duplicate(f,"3.1")
         f.stopped("3.1"); f.confirm("合并进基线","3.1",by="偏好",head="sha1"); f.merged("3.1")
         f.brief("3.2")
+        rev=f.add("review","review:3.2#1-r1","3.2",1,round=1,blocking=0,**{"pass":True})
+        rev_cid=f.i
         receipt=f.receipt("3.2")
+        rec_cid=f.i
         cmd=["loop","receipt","--brief",f"{f.ref}:brief:3.2#1"]
         cwd=f.directory("3.2")
-        self._log_issue_comments(f,extra_by_cid=logs,skip_cids={f.i})
+        self._log_issue_comments(f,extra_by_cid=logs,skip_cids={rev_cid,rec_cid})
         for rc in (3,4):
             with self.subTest(rc=rc):
                 check_after_write(f.data,f.home,OWNER,cmd,cwd,{
-                    "rc":rc,"written_records":[dict(receipt,issue=f.ref,comment_id=f.i)],
+                    "rc":rc,"written_records":[
+                        dict(rev,issue=f.ref,comment_id=rev_cid),
+                        dict(receipt,issue=f.ref,comment_id=rec_cid),
+                    ],
                 },"test")
         self._log_issue_comments(f,extra_by_cid=logs)
         with self.subTest(rc=0):
@@ -6514,6 +6524,8 @@ class V4CheckerContract(unittest.TestCase):
                     self.unit_write(f, command, old["key"])
                 with self.assertRaisesRegex(CheckerViolation, "I5.*认领"):
                     self.unit_write(f, command, cwd=f.directory("3.1"))
+                if command[0] == "receipt":
+                    f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=0, **{"pass": True})
                 self.unit_write(f, command, new["key"], rec=f.receipt("3.1") if command[0] == "receipt" else None)
 
     def test_latest_root_void_never_revives_old_root_or_children(self):
@@ -6640,6 +6652,7 @@ class V4CheckerContract(unittest.TestCase):
             self.unit_write(f, ("pr", "create"), child["key"])
         with self.assertRaisesRegex(CheckerViolation, "I5"):
             self.unit_write(f, ("receipt",), child["key"], pre_context={"repo": f.repo})
+        f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=0, **{"pass": True})
         self.unit_write(f, ("receipt",), child["key"], rec=f.receipt("3.1"))
 
     def test_claim_context_cannot_override_marker_or_own_another_brief(self):
@@ -7546,6 +7559,284 @@ class V401SubstageModelAndCandidatePoolContract(unittest.TestCase):
             result={"status": "等待CI", "completed_steps": ["create_mainline_pr"], "pr": "17"},
             pre_prs={mf.ref: {}}, post_prs={"__repo_prs__": {mf.repo: [target]}},
         )
+
+
+class TE6TerminalReceiptAndReviewLockContract(unittest.TestCase):
+    def _seed_unit(self, unit, *, limit=3):
+        f = Fixture(self)
+        if unit.startswith("3.修-"):
+            f.plan(["4"], limit=limit, confirm={"合并进基线": "关"})
+            f.brief("4")
+            f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修", baseline="sha")
+            f.receipt("4", result="有问题", stop=True)
+            f.brief(unit, problems=["P1"])
+        else:
+            f.plan([unit, "4"] if unit.startswith("3.") else [unit], limit=limit, confirm={"合并进基线": "关"})
+            f.brief(unit)
+        return f
+
+    def _add_review(self, f, unit, round_no, *, passed=True, blocking=0, **extra):
+        role = "修复" if unit.startswith("3.修-") else "阶段"
+        rec = f.add(
+            "review", f"review:{unit}#1-r{round_no}", unit, 1,
+            by=role, refs=[f"brief:{unit}#1"], round=round_no, blocking=blocking,
+            **{"pass": passed, **extra},
+        )
+        return rec, f.i
+
+    def _add_receipt(self, f, unit, **kw):
+        if unit.startswith("3.修-") and "fixes" not in kw:
+            kw["fixes"] = {"P1": "修好"}
+        rec = f.receipt(unit, **kw)
+        return rec, f.i
+
+    def _audit_write(self, f, unit, rc, written_pairs, *, write_log_entries=None, extra_result=None):
+        cmd = ["loop", "receipt", "--brief", f"{f.ref}:brief:{unit}#1"]
+        wd = f.directory(unit)
+        written = [dict(rec, issue=f.ref, comment_id=cid) for rec, cid in written_pairs]
+        result = {"rc": rc, "written_records": written}
+        if extra_result:
+            result.update(extra_result)
+        check_after_write(
+            f.data, f.home, OWNER, cmd, wd, result, "test",
+            write_log_entries=write_log_entries,
+        )
+
+    def _bad(self, code, call):
+        with self.assertRaises(CheckerViolation) as caught:
+            call()
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        return caught.exception
+
+    def test_te6_1_missing_reviews_rejected_on_rc0_rc3_rc4(self):
+        for unit in ("3.1", "3.修-B1"):
+            for status_kw in ({"status": "完成"}, {"status": "待确认", "after_confirm": "完成"}):
+                for rc in (0, 3, 4):
+                    with self.subTest(unit=unit, status=status_kw["status"], rc=rc):
+                        f = self._seed_unit(unit)
+                        prior = list(checker._write_log_entries(f.home))
+                        rec, cid = self._add_receipt(f, unit, **status_kw)
+                        entries = None if rc == 0 else prior
+                        err = self._bad("RECEIPT", lambda: self._audit_write(
+                            f, unit, rc, [(rec, cid)], write_log_entries=entries,
+                        ))
+                        self.assertIn("缺少有效评审", err.detail)
+
+        for unit in ("3.1", "3.修-B1"):
+            for rc in (0, 3, 4):
+                with self.subTest(kind="blocked_without_review", unit=unit, rc=rc):
+                    f = self._seed_unit(unit)
+                    prior = list(checker._write_log_entries(f.home))
+                    rec, cid = self._add_receipt(f, unit, status="卡住", reason="阻塞")
+                    self._audit_write(f, unit, rc, [(rec, cid)], write_log_entries=None if rc == 0 else prior)
+
+        for unit, extra in (("1", {}), ("4", {"result": "通过"})):
+            for rc in (0, 3, 4):
+                with self.subTest(kind="non_delivery_unit", unit=unit, rc=rc):
+                    f = self._seed_unit(unit)
+                    prior = list(checker._write_log_entries(f.home))
+                    rec, cid = self._add_receipt(f, unit, **extra)
+                    self._audit_write(f, unit, rc, [(rec, cid)], write_log_entries=None if rc == 0 else prior)
+
+    def test_te6_2_failed_or_blocking_latest_review_rejected_on_rc0_rc3_rc4(self):
+        cases = (
+            ("blocking_round2", [(1, True, 0, {}), (2, False, 1, {})]),
+            ("explicit_fail_zero_blocking", [(1, False, 0, {"summary": "明确未通过"})]),
+        )
+        for label, revs_spec in cases:
+            for unit in ("3.1", "3.修-B1"):
+                for status_kw in ({"status": "完成"}, {"status": "待确认", "after_confirm": "完成"}):
+                    for rc in (0, 3, 4):
+                        with self.subTest(label=label, unit=unit, status=status_kw["status"], rc=rc):
+                            f = self._seed_unit(unit, limit=3)
+                            prior = list(checker._write_log_entries(f.home))
+                            pairs = [
+                                self._add_review(f, unit, rnd, passed=ok, blocking=blk, **kw)
+                                for rnd, ok, blk, kw in revs_spec
+                            ]
+                            pairs.append(self._add_receipt(f, unit, **status_kw))
+                            self._bad("RECEIPT", lambda: self._audit_write(
+                                f, unit, rc, pairs, write_log_entries=None if rc == 0 else prior,
+                            ))
+
+    def test_te6_3_forged_late_true_without_stop_rejected_on_rc0_rc3_rc4(self):
+        for unit in ("3.1", "3.修-B1"):
+            for with_review in (False, True):
+                for rc in (0, 3, 4):
+                    with self.subTest(unit=unit, with_review=with_review, rc=rc):
+                        f = self._seed_unit(unit)
+                        prior = list(checker._write_log_entries(f.home))
+                        pairs = []
+                        if with_review:
+                            pairs.append(self._add_review(f, unit, 1, passed=True, blocking=0))
+                        pairs.append(self._add_receipt(f, unit, late=True))
+                        err = self._bad("I4", lambda: self._audit_write(
+                            f, unit, rc, pairs, write_log_entries=None if rc == 0 else prior,
+                        ))
+                        self.assertIn("没有停止条件，不能标记 late=true", err.detail)
+
+        for rc in (0, 3, 4):
+            with self.subTest(kind="ruling_forged_late", rc=rc):
+                f = self._seed_unit("1")
+                f.receipt("1", status="卡住", stop=True)
+                ru = "裁决:receipt:1#1"
+                f.brief(ru)
+                prior = list(checker._write_log_entries(f.home))
+                ruling = f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="放行", late=True)
+                err = self._bad("I4", lambda: check_after_write(
+                    f.data, f.home, OWNER,
+                    ["loop", "ruling", "--brief", f"{f.ref}:brief:{ru}#1"],
+                    f.directory(ru),
+                    {"rc": rc, "written_records": [dict(ruling, issue=f.ref, comment_id=f.i)]},
+                    "test",
+                    write_log_entries=None if rc == 0 else prior,
+                ))
+                self.assertIn("没有停止条件，不能标记 late=true", err.detail)
+
+        for unit in ("3.1", "3.修-B1"):
+            for rc in (0, 3, 4):
+                with self.subTest(kind="real_stop_missing_late", unit=unit, rc=rc):
+                    f = self._seed_unit(unit)
+                    f.patrol(unit, finding="失联")
+                    prior = list(checker._write_log_entries(f.home))
+                    rec, cid = self._add_receipt(f, unit)
+                    err = self._bad("I4", lambda: self._audit_write(
+                        f, unit, rc, [(rec, cid)], write_log_entries=None if rc == 0 else prior,
+                    ))
+                    self.assertIn("停止后交回必须标记 late=true", err.detail)
+
+    def test_te6_4_permanent_lock_at_review_write_time_survives_limit_increase(self):
+        for unit in ("3.1", "3.修-B1"):
+            for status_kw, expected_code in (
+                ({"status": "完成"}, "RECEIPT"),
+                ({"status": "待确认", "after_confirm": "完成"}, "I3"),
+            ):
+                for rc in (0, 3, 4):
+                    with self.subTest(unit=unit, status=status_kw["status"], rc=rc):
+                        f = self._seed_unit(unit, limit=1)
+                        r1, r1_cid = self._add_review(f, unit, 1, passed=False, blocking=1)
+                        f.plan(["4"] if unit.startswith("3.修-") else [unit, "4"], n=2, limit=2, confirm={"合并进基线": "关"})
+                        prior_before_r2 = list(checker._write_log_entries(f.home))
+                        r2, r2_cid = self._add_review(f, unit, 2, passed=True, blocking=0)
+                        rec, rec_cid = self._add_receipt(f, unit, **status_kw)
+                        state = _Issue(f.ref, f.issue, OWNER)
+                        locked = checker._review_locked(state, unit, 1, rec_cid)
+                        self.assertIsNotNone(locked)
+                        self.assertEqual(locked["key"], r1["key"])
+                        self.assertIsNone(checker._completion_evidence(state, state.session_for(unit, 1)))
+                        self._bad(expected_code, lambda: self._audit_write(
+                            f, unit, rc, [(r2, r2_cid), (rec, rec_cid)],
+                            write_log_entries=None if rc == 0 else prior_before_r2,
+                        ))
+
+        for unit in ("3.1", "3.修-B1"):
+            for rc in (0, 3, 4):
+                with self.subTest(kind="blocked_receipt_and_ruling_lock", unit=unit, rc=rc):
+                    f = self._seed_unit(unit, limit=1)
+                    self._add_review(f, unit, 1, passed=False, blocking=1)
+                    f.plan(["4"] if unit.startswith("3.修-") else [unit, "4"], n=2, limit=2, confirm={"合并进基线": "关"})
+                    prior = list(checker._write_log_entries(f.home))
+                    r2, r2_cid = self._add_review(f, unit, 2, passed=True, blocking=0)
+                    rec, rec_cid = self._add_receipt(f, unit, status="卡住", reason="评审超限")
+                    self._audit_write(
+                        f, unit, rc, [(r2, r2_cid), (rec, rec_cid)],
+                        write_log_entries=None if rc == 0 else prior,
+                    )
+                    if rc == 0:
+                        f.stopped(unit)
+                        ru = f"裁决:receipt:{unit}#1"
+                        self.assertEqual(checker._policy(_Issue(f.ref, f.issue, OWNER), ru)[0], {"超出授权"})
+
+        for unit in ("3.1", "3.修-B1"):
+            for rc in (0, 3, 4):
+                with self.subTest(kind="within_limit2_pass_allowed", unit=unit, rc=rc):
+                    f = self._seed_unit(unit, limit=2)
+                    prior = list(checker._write_log_entries(f.home))
+                    p1 = self._add_review(f, unit, 1, passed=False, blocking=1)
+                    p2 = self._add_review(f, unit, 2, passed=True, blocking=0)
+                    pr = self._add_receipt(f, unit)
+                    self._audit_write(f, unit, rc, [p1, p2, pr], write_log_entries=None if rc == 0 else prior)
+
+    def test_te6_5_all_passing_reviews_over_limit_rejected_on_rc0_rc3_rc4(self):
+        for tighten_before_receipt in (False, True):
+            for unit in ("3.1", "3.修-B1"):
+                for rc in (0, 3, 4):
+                    with self.subTest(tighten=tighten_before_receipt, unit=unit, rc=rc):
+                        f = self._seed_unit(unit, limit=3 if tighten_before_receipt else 1)
+                        prior = list(checker._write_log_entries(f.home))
+                        p1 = self._add_review(f, unit, 1, passed=True, blocking=0)
+                        p2 = self._add_review(f, unit, 2, passed=True, blocking=0)
+                        if tighten_before_receipt:
+                            f.plan(["4"] if unit.startswith("3.修-") else [unit, "4"], n=2, limit=1, confirm={"合并进基线": "关"})
+                            prior = list(checker._write_log_entries(f.home))
+                            pairs = [self._add_receipt(f, unit)]
+                        else:
+                            pairs = [p1, p2, self._add_receipt(f, unit)]
+                        state = _Issue(f.ref, f.issue, OWNER)
+                        locked = checker._review_locked(state, unit, 1)
+                        self.assertIsNotNone(locked)
+                        self.assertEqual(locked["key"], p2[0]["key"])
+                        self._bad("RECEIPT", lambda: self._audit_write(
+                            f, unit, rc, pairs, write_log_entries=None if rc == 0 else prior,
+                        ))
+
+        for unit in ("3.1", "3.修-B1"):
+            for rc in (0, 3, 4):
+                with self.subTest(kind="exact_limit_pass_allowed", unit=unit, rc=rc):
+                    f = self._seed_unit(unit, limit=1)
+                    prior = list(checker._write_log_entries(f.home))
+                    p1 = self._add_review(f, unit, 1, passed=True, blocking=0)
+                    pr = self._add_receipt(f, unit)
+                    self._audit_write(f, unit, rc, [p1, pr], write_log_entries=None if rc == 0 else prior)
+
+    def test_te6_positive_real_late_historical_fold_and_pure_backfill(self):
+        for unit in ("3.1", "3.修-B1"):
+            for rc in (0, 3, 4):
+                with self.subTest(kind="real_late", unit=unit, rc=rc):
+                    f = self._seed_unit(unit)
+                    f.patrol(unit, finding="失联")
+                    prior = list(checker._write_log_entries(f.home))
+                    rec, cid = self._add_receipt(f, unit, late=True)
+                    self._audit_write(f, unit, rc, [(rec, cid)], write_log_entries=None if rc == 0 else prior)
+
+        for unit in ("3.1", "3.修-B1"):
+            with self.subTest(kind="historical_fold", unit=unit):
+                f = self._seed_unit(unit)
+                self._add_receipt(f, unit, stop=True)
+                f.confirm("合并进基线", unit, by="偏好", head="sha1")
+                f.merged(unit)
+                state = _Issue(f.ref, f.issue, OWNER)
+                done, why = checker._unit_done(state, unit)
+                self.assertTrue(done, why)
+                next_stage = "4"
+                f.next(f.out([f.action(next_stage, extra={"key": f"open:{f.ref}:4#2", "attempt": 2} if unit.startswith("3.修-") else None)]))
+
+        for unit in ("3.1", "3.修-B1"):
+            for include_record_field in (False, True):
+                with self.subTest(kind="pure_backfill", unit=unit, include_record=include_record_field):
+                    f = self._seed_unit(unit)
+                    prior = list(checker._write_log_entries(f.home))
+                    rec, cid = self._add_receipt(f, unit)
+                    comment = f.issue["comments"][-1]
+                    entry = {
+                        "issue": f.ref, "comment_id": cid,
+                        "digest": hashlib.sha256(comment["body"].encode("utf-8")).hexdigest(),
+                        "key": rec["key"], "kind": "receipt", "author": OWNER,
+                        "brief_key": f"{f.ref}:brief:{unit}#1",
+                        "semantic_hash": checker._comment_semantic_hash(comment),
+                    }
+                    post_entries = [*prior, entry]
+                    result = {
+                        "rc": 0, "written_records": [], "log_delta": [entry],
+                        "stdout": json.dumps({"key": rec["key"], "status": "已恢复"}),
+                    }
+                    if include_record_field:
+                        result["record"] = dict(rec, issue=f.ref, comment_id=cid)
+                    check_after_write(
+                        f.data, f.home, OWNER,
+                        ["loop", "receipt", "--brief", f"{f.ref}:brief:{unit}#1"],
+                        f.directory(unit), result, "test", write_log_entries=post_entries,
+                    )
 
 
 if __name__ == "__main__":

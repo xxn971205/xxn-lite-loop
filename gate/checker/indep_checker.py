@@ -540,20 +540,39 @@ def _target_attempt(state,target):
     if target.get("kind")=="merge": return str(target.get("unit") or target.get("stage") or ""),int(target.get("attempt") or 0)
     return _unit_attempt(target)
 
+def _review_hits_limit(review, limit):
+    if isinstance(limit, bool) or limit is None:
+        return False
+    try:
+        round_no, limit_no = int(review.get("round", 0)), int(limit)
+    except (ValueError, TypeError):
+        return False
+    if limit_no <= 0:
+        return False
+    raw_blocking = review.get("blocking")
+    if isinstance(raw_blocking, bool):
+        blocking = 1
+    else:
+        try:
+            blocking = int(raw_blocking or 0)
+        except (ValueError, TypeError):
+            blocking = 1
+    passed = review.get("pass") is True and blocking == 0
+    return round_no > limit_no or (round_no == limit_no and not passed)
+
 def _review_locked(state,unit,attempt,until=None):
     session=state.session_for(unit,attempt)
     if session and session.late_delivery: return None
     delivery_id=session.delivery["_id"] if session and session.delivery else None
-    plan=state.effective_plan(delivery_id if delivery_id is not None and (until is None or delivery_id<=until) else until)
-    limit=plan.get("review_limit") if plan else None
+    anchor_until=delivery_id if delivery_id is not None and (until is None or delivery_id<=until) else until
+    anchor_plan=state.effective_plan(anchor_until)
+    anchor_limit=anchor_plan.get("review_limit") if anchor_plan else None
     for r in state.records_of("review",until):
         if _unit_attempt(r)!=(unit,attempt): continue
-        try: round_no,limit_no=int(r.get("round",0)),int(limit)
-        except (ValueError,TypeError): continue
-        else:
-            if limit_no>0 and (round_no>limit_no or (round_no==limit_no and
-                    (r.get("pass") is not True or int(r.get("blocking") or 0)>0))):
-                return r
+        write_plan=state.effective_plan(r.get("_id"))
+        write_limit=write_plan.get("review_limit") if write_plan else None
+        if _review_hits_limit(r,write_limit) or _review_hits_limit(r,anchor_limit):
+            return r
     return None
 
 def _policy(state,ruling_unit,until=None):
@@ -3430,6 +3449,131 @@ def _reported_body_changed(result):
     return bool(result.get("body_changed") or result.get("body_changed_issues")) or any(
         _reported_body_changed(result.get(key)) for key in ("result","stdout"))
 
+def _is_newly_landed_record(rec, result):
+    if not (isinstance(result, dict) and isinstance(result.get("written_records"), list)):
+        return True
+    rec_id = rec.get("_id")
+    rec_key = rec.get("key")
+    for raw in result["written_records"]:
+        unpacked = _unpack_observed_record(raw)
+        if not isinstance(unpacked, dict):
+            continue
+        item_cid = unpacked.get("comment_id") if unpacked.get("comment_id") is not None else unpacked.get("_id")
+        if rec_id is not None and item_cid is not None:
+            if item_cid == rec_id:
+                return True
+        elif rec_key is not None and unpacked.get("key") == rec_key:
+            return True
+    return False
+
+def _check_landed_terminal_delivery(state, rec, records, result, step):
+    kind = rec.get("kind")
+    if kind not in {"receipt", "ruling"}:
+        return
+    if "late" in rec and not isinstance(rec["late"], bool):
+        _fail("I5", step, "late 必须为布尔值")
+    unit, attempt = _unit_attempt(rec)
+    session = state.session_for(unit, attempt)
+    if not session:
+        return
+    rec_id = rec.get("_id")
+    pre_state = _delivery_pre_state(state, session, rec_id) if isinstance(rec_id, int) else state
+    pre_session = pre_state.session_for(unit, attempt)
+    external = state.issue.get("state") == "closed" and not pre_state.records_of("close")
+    stopped = bool(pre_state.corrupt or external or (pre_session and _exit_reason(pre_state, pre_session)))
+    if stopped and rec.get("late") is not True:
+        _fail("I4", step, f"{state.ref}:{session.key} 停止后交回必须标记 late=true")
+    if not stopped and rec.get("late") is True:
+        _fail("I4", step, f"{state.ref}:{session.key} 没有停止条件，不能标记 late=true")
+    if stopped:
+        children = [
+            r for r in state.raw_records
+            if session.brief["_id"] < r["_id"] < rec.get("_id", float("inf"))
+            and r.get("kind") in {"design", "review", "problem"}
+            and r.get("by") in {"阶段", "修复"}
+            and _unit_attempt(r) == (unit, attempt)
+        ]
+        children.extend(
+            r for r in records
+            if r.get("kind") in {"design", "review", "problem"}
+            and _unit_attempt(r) == (unit, attempt)
+        )
+        if children:
+            _fail("I4", step, "迟到交回不得写入附带的设计、评审或问题")
+        if _reported_body_changed(result):
+            _fail("I4", step, "迟到交回不得修改需求正文")
+    if kind != "receipt":
+        return
+    if session.late_delivery:
+        companions = [
+            r for r in state.records
+            if r.get("kind") in {"design", "review", "problem"}
+            and r.get("by") in {"阶段", "修复"}
+            and _unit_attempt(r) == (unit, attempt)
+            and r["_id"] < rec.get("_id", float("inf"))
+        ]
+        if companions:
+            _fail("I4", step, "迟到回执不得写入附带的设计、评审或问题")
+        return
+    checks = rec.get("checks")
+    wanted = session.brief.get("done_when", []) or []
+    expected = {str(x.get("id", f"C{i}")) if isinstance(x, dict) else f"C{i}" for i, x in enumerate(wanted, 1)}
+    seen = {str(x.get("id")) for x in checks if isinstance(x, dict)} if isinstance(checks, list) else set()
+    complete = rec.get("status") == "完成" or (rec.get("status") == "待确认" and rec.get("after_confirm") == "完成")
+    designs = [
+        r for r in state.records_of("design", rec.get("_id"))
+        if r.get("by") == "阶段" and _unit_attempt(r) == (unit, attempt)
+    ]
+    if len(designs) > 1 or any(not any(_same_ref(ref, d["key"], state.ref) for ref in _refs(rec)) for d in designs):
+        _fail("I5", step, "回执必须引用随本次交回拆出的唯一设计记录")
+    reviews = [r for r in state.records_of("review", rec.get("_id")) if _unit_attempt(r) == (unit, attempt)]
+    for index, review in enumerate(reviews, 1):
+        passed, blocking = review.get("pass"), review.get("blocking")
+        explicitly_failed = any(
+            term in str(review.get("summary") or review.get("result") or "")
+            for term in ("未过", "未通过")
+        )
+        if (
+            review.get("round") != index
+            or not isinstance(passed, bool)
+            or not isinstance(blocking, int)
+            or isinstance(blocking, bool)
+            or blocking < 0
+            or (passed and blocking != 0)
+            or (not passed and blocking < 1 and not explicitly_failed)
+        ):
+            _fail("I3", step, f"{unit}#{attempt} 的评审轮次或结论无效")
+    locked = _review_locked(state, unit, attempt, rec.get("_id"))
+    if locked and rec.get("status") == "待确认":
+        _fail("I3", step, f"{unit}#{attempt} 评审已到上限，只能交卡住回执")
+    if not isinstance(checks, list) or not expected.issubset(seen) or (
+        complete and any(x.get("ok") is not True for x in checks if isinstance(x, dict))
+    ):
+        _fail("RECEIPT", step, f"{unit}#{attempt} 回执未覆盖完成判定或包含失败项")
+    if unit.startswith("3.修-"):
+        fixes = rec.get("fixes")
+        problems = session.brief.get("problems", []) or []
+        pids = {str(p.get("pid")) if isinstance(p, dict) else str(p) for p in problems}
+        if not isinstance(fixes, dict) or not pids.issubset(fixes) or (complete and "修好" not in fixes.values()):
+            _fail("RECEIPT", step, "修复回执未覆盖本批问题或完成回执没有任何问题修好")
+    if complete:
+        if (re.fullmatch(r"3\.\d+", unit) or unit.startswith("3.修-")) and not reviews:
+            _fail("RECEIPT", step, f"{unit}#{attempt} 交付或修复完成回执缺少有效评审记录")
+        if (
+            (reviews and (reviews[-1].get("pass") is not True or int(reviews[-1].get("blocking") or 0) > 0))
+            or locked
+        ):
+            _fail("RECEIPT", step, f"{unit}#{attempt} 最新评审仍有阻塞却接受了完成回执")
+        if unit == "4" and rec.get("result") not in {"通过", "有问题"}:
+            _fail("RECEIPT", step, "环境验证的完成回执缺少 result")
+        if unit == "4":
+            problems, _ = _problem_snapshot(state, rec.get("_id"))
+            pending = _pending(problems)
+            if rec.get("result") == "有问题" and not pending:
+                _fail("RECEIPT", step, "环境验证报有问题，但有效台账没有待处理问题")
+            if rec.get("result") == "通过" and pending:
+                _fail("I7", step, f"环境验证通过时仍有待处理问题: {sorted(pending)}")
+
 def _check_write_transitions(store, owner, argv, records, result, step, *, write_log_entries=None,
                              require_mainline_evidence=False):
     for item in records:
@@ -3437,29 +3581,8 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
         if not state: continue
         kind=rec.get("kind")
         _check_mainline_record(state,rec,step)
-        if kind in {"receipt","ruling"}:
-            if "late" in rec and not isinstance(rec["late"],bool):
-                _fail("I5",step,"late 必须为布尔值")
-            unit,attempt=_unit_attempt(rec)
-            session=state.session_for(unit,attempt)
-            if session:
-                rec_id=rec.get("_id")
-                pre_state=_delivery_pre_state(state,session,rec_id) if isinstance(rec_id,int) else state
-                pre_session=pre_state.session_for(unit,attempt)
-                external=state.issue.get("state")=="closed" and not pre_state.records_of("close")
-                stopped=bool(pre_state.corrupt or external or (pre_session and _exit_reason(pre_state,pre_session)))
-                if stopped and rec.get("late") is not True:
-                    _fail("I4",step,f"{state.ref}:{session.key} 停止后交回必须标记 late=true")
-                if not stopped and rec.get("late") is True:
-                    _fail("I4",step,f"{state.ref}:{session.key} 没有停止条件，不能标记 late=true")
-                if stopped:
-                    children=[r for r in state.raw_records if session.brief["_id"]<r["_id"]<rec.get("_id",float("inf"))
-                              and r.get("kind") in {"design","review","problem"} and r.get("by") in {"阶段","修复"}
-                              and _unit_attempt(r)==(unit,attempt)]
-                    children.extend(r for r in records if r.get("kind") in {"design","review","problem"}
-                                    and _unit_attempt(r)==(unit,attempt))
-                    if children: _fail("I4",step,"迟到交回不得写入附带的设计、评审或问题")
-                    if _reported_body_changed(result): _fail("I4",step,"迟到交回不得修改需求正文")
+        if kind in {"receipt","ruling"} and _is_newly_landed_record(rec,result):
+            _check_landed_terminal_delivery(state,rec,records,result,step)
         if kind in {"ask","confirm","merge"}:
             unit,attempt=_unit_attempt(rec)
             session=state.session_for(unit,attempt)
@@ -3691,51 +3814,6 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
                 _fail("I2",step,f"{state.ref} 完成收尾缺少平台记录")
             _check_close_completion(state,rec,step,require_mainline_evidence=require_mainline_evidence)
             _check_realtime_h6_for_complete_close(state.ref,_host_sessions(store),step)
-        if rec.get("kind")=="receipt":
-            unit,attempt=_unit_attempt(rec); session=state.session_for(unit,attempt)
-            if not session:
-                continue
-            checks=rec.get("checks"); wanted=session.brief.get("done_when",[]) or []
-            expected={str(x.get("id",f"C{i}")) if isinstance(x,dict) else f"C{i}" for i,x in enumerate(wanted,1)}
-            seen={str(x.get("id")) for x in checks if isinstance(x,dict)} if isinstance(checks,list) else set()
-            complete=rec.get("status")=="完成" or (rec.get("status")=="待确认" and rec.get("after_confirm")=="完成")
-            if session.late_delivery:
-                companions=[r for r in state.records if r.get("kind") in {"design","review","problem"} and
-                            r.get("by") in {"阶段","修复"} and _unit_attempt(r)==(unit,attempt) and r["_id"]<rec.get("_id",float("inf"))]
-                if companions: _fail("I4",step,"迟到回执不得写入附带的设计、评审或问题")
-                continue
-            designs=[r for r in state.records_of("design",rec.get("_id")) if r.get("by")=="阶段" and _unit_attempt(r)==(unit,attempt)]
-            if len(designs)>1 or any(not any(_same_ref(ref,d["key"],state.ref) for ref in _refs(rec)) for d in designs):
-                _fail("I5",step,"回执必须引用随本次交回拆出的唯一设计记录")
-            reviews=[r for r in state.records_of("review",rec.get("_id")) if _unit_attempt(r)==(unit,attempt)]
-            for index,review in enumerate(reviews,1):
-                passed,blocking=review.get("pass"),review.get("blocking")
-                explicitly_failed=any(term in str(review.get("summary") or review.get("result") or "") for term in ("未过","未通过"))
-                if (review.get("round")!=index or not isinstance(passed,bool) or
-                    not isinstance(blocking,int) or isinstance(blocking,bool) or blocking<0 or
-                    (passed and blocking!=0) or (not passed and blocking<1 and not explicitly_failed)):
-                    _fail("I3",step,f"{unit}#{attempt} 的评审轮次或结论无效")
-            if _review_locked(state,unit,attempt,rec.get("_id")) and rec.get("status")=="待确认":
-                _fail("I3",step,f"{unit}#{attempt} 评审已到上限，只能交卡住回执")
-            if not isinstance(checks,list) or not expected.issubset(seen) or (complete and any(x.get("ok") is not True for x in checks if isinstance(x,dict))):
-                _fail("RECEIPT",step,f"{unit}#{attempt} 回执未覆盖完成判定或包含失败项")
-            if unit.startswith("3.修-"):
-                fixes=rec.get("fixes"); problems=session.brief.get("problems",[]) or []
-                pids={str(p.get("pid")) if isinstance(p,dict) else str(p) for p in problems}
-                if not isinstance(fixes,dict) or not pids.issubset(fixes) or (complete and "修好" not in fixes.values()):
-                    _fail("RECEIPT",step,"修复回执未覆盖本批问题或完成回执没有任何问题修好")
-            if complete:
-                if (reviews and (reviews[-1].get("pass") is not True or int(reviews[-1].get("blocking") or 0)>0)) or _review_locked(state,unit,attempt,rec.get("_id")):
-                    _fail("RECEIPT",step,f"{unit}#{attempt} 最新评审仍有阻塞却接受了完成回执")
-                if unit=="4" and rec.get("result") not in {"通过","有问题"}:
-                    _fail("RECEIPT",step,"环境验证的完成回执缺少 result")
-                if unit=="4":
-                    problems,_=_problem_snapshot(state,rec.get("_id"))
-                    pending=_pending(problems)
-                    if rec.get("result")=="有问题" and not pending:
-                        _fail("RECEIPT",step,"环境验证报有问题，但有效台账没有待处理问题")
-                    if rec.get("result")=="通过" and pending:
-                        _fail("I7",step,f"环境验证通过时仍有待处理问题: {sorted(pending)}")
 
 
 def _pr_is_merged(pr_obj):
@@ -5067,6 +5145,9 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                     seen_terminal=True
                     if not _valid_delivery_record(rec,own_session.brief):
                         _fail("RECEIPT",step,f"rc={rc} 写出的回执无效")
+                    terminal_state=state or full_state
+                    if terminal_state is not None:
+                        _check_landed_terminal_delivery(terminal_state,rec,records,result,step)
                 else:
                     _fail("I5",step,f"rc={rc} 回执不允许写出记录类型 {kind}")
             elif command=="ruling":
@@ -5074,6 +5155,9 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                     seen_terminal=True
                     if not _valid_delivery_record(rec,own_session.brief):
                         _fail("I3",step,f"rc={rc} 写出的裁决无效")
+                    terminal_state=state or full_state
+                    if terminal_state is not None:
+                        _check_landed_terminal_delivery(terminal_state,rec,records,result,step)
                 else:
                     _fail("I5",step,f"rc={rc} 裁决不允许写出记录类型 {kind}")
 
