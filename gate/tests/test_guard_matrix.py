@@ -429,8 +429,6 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
 
 
     def test_te5_pure_help_and_version_allowlist_and_anti_bypass_matrix(self) -> None:
-        """TE-5: Allow pure read-only `--version` / `-h` / `--help` across all roles & unrecognized role,
-        without mutating `_LOOP_READONLY_CMDS` and without letting write-arg / `--` / unknown / forbidden bypass."""
         self.assertNotIn("--version", guard_mod._LOOP_READONLY_CMDS)
 
         all_roles: tuple[str | None, ...] = ("阶段", "修复", "调度", "搭档", "巡检", "跟进", "裁决", None)
@@ -438,7 +436,6 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
         sub_act = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
         public_top = sorted(set(sub_act.choices.keys()) - {"problem", "ask"})
 
-        # 1. `loop --version` & every valid public top-level subcommand `-h`/`--help` allowed for every role & None
         for role in all_roles:
             ok_v, reason_v, _ = evaluate_guard_command("loop --version", role=role, shell="posix")
             self.assertTrue(ok_v, f"loop --version must be allowed for role={role!r}: {reason_v}")
@@ -449,7 +446,6 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
                     ok_h, reason_h, _ = evaluate_guard_command(f"loop {cmd} {flag}", role=role, shell="posix")
                     self.assertTrue(ok_h, f"loop {cmd} {flag} must be allowed for role={role!r}: {reason_h}")
 
-        # 2. Explicit second-level subactions allowlist (`-h` / `--help`)
         second_level_cmds = [
             "pr create",
             "config show", "config check", "config plan-defaults", "config template",
@@ -466,14 +462,11 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
                     ok_s, reason_s, _ = evaluate_guard_command(f"loop {sub} {flag}", role=role, shell="posix")
                     self.assertTrue(ok_s, f"loop {sub} {flag} must be allowed for role={role!r}: {reason_s}")
 
-        # 3. Anti-bypass negative cases: extra business/write flags, `--` passthrough, unknown, forbidden
         for role in all_roles:
-            # Forbidden subcommands must NEVER hit help exception
             for forb in ("loop problem --help", "loop problem -h", "loop ask --help", "loop ask -h"):
                 ok_f, _, _ = evaluate_guard_command(forb, role=role, shell="posix")
                 self.assertFalse(ok_f, f"{forb!r} must be blocked for role={role!r}")
 
-            # Unknown subcommand or `--` passthrough or extra arg after `--version` must not hit help exception
             for bad_universal in (
                 "loop unknown --help",
                 "loop record -- --help",
@@ -484,7 +477,6 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
                 ok_u, _, _ = evaluate_guard_command(bad_universal, role=role, shell="posix")
                 self.assertFalse(ok_u, f"{bad_universal!r} must be blocked for role={role!r}")
 
-            # Commands carrying business/write args plus `--help` must fall back to original role matrix
             ok_ra, _, _ = evaluate_guard_command("loop record ask --body --help", role=role, shell="posix")
             self.assertEqual(ok_ra, role == "调度", f"record ask --body --help unexpected for role={role!r}")
 
@@ -497,7 +489,6 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             ok_ret, _, _ = evaluate_guard_command("loop retro apply --file r.json --help", role=role, shell="posix")
             self.assertEqual(ok_ret, role == "搭档", f"retro apply ... --help unexpected for role={role!r}")
 
-            # End-to-end CLI check under stage dir (non-authorized role for record/merge)
         rc_ok, out_ok, _ = self._invoke(["guard", "--shell", "posix", "--", "loop record confirm --help"], cwd=self.stage_dir)
         self.assertEqual(rc_ok, 0, out_ok)
         self.assertTrue(json.loads(out_ok)["allowed"])

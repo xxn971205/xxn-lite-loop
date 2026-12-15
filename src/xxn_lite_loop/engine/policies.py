@@ -505,11 +505,6 @@ def validate_live_mainline_targets_match(
     target_repo: str | None = None,
     reask_hint: str | None = None,
 ) -> None:
-    """Fail-closed verification that every authorized repo's live baseline snapshot matches `ask_targets`.
-
-    Never short-circuits on `mainline_status.verified=True`: live evidence must be present,
-    non-deleted, and match both `base_branch` and 40-hex `head` for every repo in `ask_targets`.
-    """
     if not is_valid_mainline_targets(ask_targets):
         raise ValidationError("主干合并提问缺少有效的 targets 快照，拒绝放行")
 

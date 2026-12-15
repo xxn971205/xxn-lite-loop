@@ -618,6 +618,8 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             raise ValidationError("by=偏好 时固定为 decision=同意")
         return
     if target_ask is None:
+        if record.get("delegate_merge") is True:
+            raise ValidationError("confirm.delegate_merge=true 必须指向有效的主干合并提问（ask:合并主分支:...）")
         return
     opts = target_ask.get("options") or []
     if opts:
@@ -626,13 +628,13 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             raise ValidationError(f"ask({target_ask['key']}) 有 options={opts}，confirm 必须填写 choice")
         if choice not in opts:
             raise ValidationError(f"confirm.choice={choice!r} 不在 ask({target_ask['key']}) 的 options={opts} 中")
-        if record.get("decision"):
+        if record.get("decision") is not None:
             raise ValidationError(f"ask({target_ask['key']}) 有 options，confirm 应填 choice 而非 decision")
     else:
         decision = record.get("decision")
         if decision not in {"同意", "拒绝"}:
             raise ValidationError(f"ask({target_ask['key']}) 没有 options，confirm 必须填写 decision（同意/拒绝）")
-        if record.get("choice"):
+        if record.get("choice") is not None:
             raise ValidationError(f"ask({target_ask['key']}) 没有 options，confirm 应填 decision 而非 choice")
     if record.get("delegate_merge") is True:
         if target_ask is None or not MAINLINE_ASK_KEY_RE.fullmatch(str(target_ask.get("key") or "")):
@@ -654,8 +656,10 @@ def evaluate_reviews_against_limit(
     reviews: Sequence[Mapping[str, Any]],
     limit: int | None,
 ) -> tuple[bool, str | None]:
-    """R5-R3: Check a sequence of review dicts against review_limit `limit`.
-    Returns (limit_exceeded, trigger_key)."""
+    """Return `(exceeded, trigger_key)` when a review hits `round > limit` or fails at `round == limit`.
+
+    `trigger_key` is the `key` of the first triggering review in input order, or `None` if absent.
+    """
     if limit is None or not reviews:
         return False, None
     for rev in reviews:

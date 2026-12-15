@@ -352,6 +352,7 @@ def validate_receipt_markdown(
 
     core = dict(meta)
     core.pop("unit", None)
+    core.pop("late", None)
     design_obj = core.pop("design", None)
     design_file_fm = core.pop("design_file", None)
     reviews_raw = core.pop("reviews", None)

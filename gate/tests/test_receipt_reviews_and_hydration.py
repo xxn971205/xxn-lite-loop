@@ -1,6 +1,3 @@
-"""TE-4 unit & integration tests: unified offline/online `reviews` validation, priority & `review_limit` parity,
-in-flight resume vs tamper rejection, late receipt exemption, and cross-upgrade pure backfill compatibility."""
-
 from __future__ import annotations
 
 import contextlib
@@ -23,7 +20,7 @@ from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import messages  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, default_workdir, fold_issue  # noqa: E402
 from xxn_lite_loop.record_validate import validate_receipt_against_context  # noqa: E402
-from xxn_lite_loop.schema import ValidationError, parse_comment_record, render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
@@ -61,8 +58,11 @@ def _receipt_md(
     after_confirm: str | None = None,
     reviews: list[dict[str, Any]] | None = None,
     fixes: dict[str, str] | None = None,
+    late: bool | None = None,
 ) -> str:
     lines = ["---", f"status: {status}"]
+    if late is not None:
+        lines.append(f"late: {'true' if late else 'false'}")
     if after_confirm:
         lines.extend(["question: 请确认", 'options: ["是", "否"]', f"after_confirm: {after_confirm}"])
     if unit_id.startswith("3.修-"):
@@ -183,8 +183,6 @@ def _seed_unit_brief(
 
 
 class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
-    """TE-4: All 8 cases across delivery substage `3.1` and fix batch `3.修-B1`."""
-
     def test_te4_cases_1_2_4_5_6_offline_and_online_parity(self) -> None:
         pass_rev = {"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}
         fail_rev = {"round": 1, "pass": False, "blocking": 1, "summary": "存在阻塞项"}
@@ -195,7 +193,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
 
         for unit_id in ("3.1", "3.修-B1"):
             with self.subTest(unit_id=unit_id):
-                # --- Case 1: missing reviews rejected by both offline CLI (with note) & online loop receipt (rc=1, 0 writes) ---
                 with tempfile.TemporaryDirectory() as td:
                     root = Path(td)
                     forge, _, store_path, config_path, ref, fq_brief, wd = _seed_unit_brief(root, unit_id=unit_id)
@@ -216,6 +213,16 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     self.assertIn("在线", off_payload.get("note", ""))
                     self.assertTrue(any("reviews" in e for e in off_payload["errors"]), off_payload)
 
+                    rf_forged_late = wd / "forged_late.md"
+                    rf_forged_late.write_text(_receipt_md(unit_id=unit_id, reviews=None, late=True), encoding="utf-8")
+                    rc_fl, out_fl, err_fl = _run_cli(
+                        wd, store_path, config_path,
+                        ["template", "receipt", "--validate", "--brief", fq_brief, "--file", str(rf_forged_late)],
+                        env_home=home_str,
+                    )
+                    self.assertEqual(rc_fl, 1, (out_fl, err_fl))
+                    self.assertFalse(json.loads(out_fl)["ok"])
+
                     pre_comments = len(forge.get_issue(ref)["comments"])
                     rc_on, _, err_on = _run_cli(
                         wd, store_path, config_path,
@@ -227,7 +234,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     forge.reload()
                     self.assertEqual(len(forge.get_issue(ref)["comments"]), pre_comments)
 
-                # --- Case 2: low-level explicit latest_review=pass compatibility when reviews omitted ---
                 self.assertEqual(
                     messages.validate_receipt_markdown(missing_md, unit_id=unit_id, latest_review=pass_rev),
                     [],
@@ -243,7 +249,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     rec_obj["fixes"] = {"P1": "修好"}
                 validate_receipt_against_context(rec_obj, None, [], latest_review=pass_rev)
 
-                # --- Case 4: failing attached reviews override passed latest_review (offline) & online rejects rc=1 0 writes ---
                 fail_md = _receipt_md(unit_id=unit_id, reviews=[fail_rev])
                 errs_override = messages.validate_receipt_markdown(fail_md, unit_id=unit_id, latest_review=pass_rev)
                 self.assertNotEqual(errs_override, [], "newly attached failing review must override passed latest_review")
@@ -264,7 +269,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     forge.reload()
                     self.assertEqual(len(forge.get_issue(ref)["comments"]), pre_comments)
 
-                # --- Case 5: review_limit=1 with 2 passing reviews ---
                 two_md = _receipt_md(unit_id=unit_id, reviews=two_pass)
                 self.assertNotEqual(
                     messages.validate_receipt_markdown(two_md, unit_id=unit_id, review_limit=1),
@@ -280,7 +284,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     rf_two = wd / "two_rev.md"
                     rf_two.write_text(two_md, encoding="utf-8")
 
-                    # Public stateless offline CLI passes statically & explicitly notes online limit check
                     rc_cli_off, out_cli_off, err_cli_off = _run_cli(
                         wd, store_path, config_path,
                         ["template", "receipt", "--validate", "--brief", fq_brief, "--file", str(rf_two)],
@@ -291,7 +294,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     self.assertTrue(cli_off_obj["ok"])
                     self.assertIn("review_limit", cli_off_obj.get("note", ""))
 
-                    # Online loop receipt rejects rc=1 with 0 writes
                     pre_comments = len(forge.get_issue(ref)["comments"])
                     rc_cli_on, _, err_cli_on = _run_cli(
                         wd, store_path, config_path,
@@ -302,7 +304,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     forge.reload()
                     self.assertEqual(len(forge.get_issue(ref)["comments"]), pre_comments)
 
-                # --- Case 6: 1 passing review (non-author verification) passes both offline & online ---
                 one_md = _receipt_md(unit_id=unit_id, reviews=[pass_rev])
                 self.assertEqual(messages.validate_receipt_markdown(one_md, unit_id=unit_id, review_limit=1), [])
                 with tempfile.TemporaryDirectory() as td:
@@ -326,14 +327,13 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
         for unit_id in ("3.1", "3.修-B1"):
             with self.subTest(unit_id=unit_id), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                forge, _, store_path, config_path, ref, fq_brief, wd = _seed_unit_brief(root, unit_id=unit_id)
+                forge, wl, store_path, config_path, ref, fq_brief, wd = _seed_unit_brief(root, unit_id=unit_id)
                 home_str = str(root / "home")
                 rf_orig = wd / "orig.md"
                 rf_orig.write_text(_receipt_md(unit_id=unit_id, reviews=[pass_rev]), encoding="utf-8")
                 rf_stripped = wd / "stripped.md"
                 rf_stripped.write_text(_receipt_md(unit_id=unit_id, reviews=None), encoding="utf-8")
 
-                # Drop after review:r1 lands so review:r1 is logged partial and receipt is pending
                 forge.inject_fault(
                     "add_comment", error="network", sent=False,
                     match_issue=ref, match_key=f"receipt:{unit_id}#1", message="drop terminal receipt",
@@ -346,9 +346,16 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                 self.assertEqual(rc_drop, 3)
 
                 forge.reload()
+                review_key = f"review:{unit_id}#1-r1"
+                landed_rev_comments = [
+                    c for c in forge.get_issue(ref)["comments"]
+                    if (parse_comment_record(c) or {}).get("key") == review_key
+                ]
+                self.assertEqual(len(landed_rev_comments), 1)
+                logged_issue = wl.load_issue_entries(ref)
+                self.assertIn(int(landed_rev_comments[0]["id"]), logged_issue)
                 pre_c = len(forge.get_issue(ref)["comments"])
 
-                # Stripping reviews on resume MUST be rejected (rc=1, zero new comments)
                 rc_tamper, _, err_tamper = _run_cli(
                     wd, store_path, config_path,
                     ["receipt", "--brief", fq_brief, "--file", str(rf_stripped)],
@@ -358,7 +365,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                 forge.reload()
                 self.assertEqual(len(forge.get_issue(ref)["comments"]), pre_c)
 
-                # Verbatim retry keeping reviews succeeds cleanly
                 rc_resume, out_resume, err_resume = _run_cli(
                     wd, store_path, config_path,
                     ["receipt", "--brief", fq_brief, "--file", str(rf_orig)],
@@ -400,7 +406,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                 rf_legacy = wd / "legacy.md"
                 rf_legacy.write_text(legacy_md, encoding="utf-8")
 
-                # Seed a pre-upgrade terminal receipt comment directly on platform (no reviews, NOT in write-log)
                 role = "修复" if unit_id.startswith("3.修-") else "阶段"
                 checks = (
                     [
@@ -434,7 +439,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                     if (parse_comment_record(c) or {}).get("kind") != "ledger"
                 ]
 
-                # Verbatim retry under upgraded engine -> pure backfill returns 已恢复 with ZERO new process comments
                 rc_bf, out_bf, err_bf = _run_cli(
                     wd, store_path, config_path,
                     ["receipt", "--brief", fq_brief, "--file", str(rf_legacy)],
@@ -451,7 +455,6 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                 ]
                 self.assertEqual(post_non_ledger, pre_non_ledger, "pure backfill must add zero process record comments")
 
-                # Historical read-only fold must succeed without error
                 folded = fold_issue(forge.get_issue(ref), OWNER, write_log_entries=wl.load_all_entries())
                 self.assertEqual(folded.corrupted, [])
                 att = folded.unit_attempts[unit_id][1]

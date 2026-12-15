@@ -353,8 +353,7 @@ def _has_design_write_flag(cmd_tokens: Sequence[str]) -> bool:
     return any(_has_flag_token(cmd_tokens, flag) for flag in _DESIGN_WRITE_FLAGS)
 
 
-def _is_pure_loop_help_invocation(subcmd: str, rest: Sequence[str]) -> bool:
-    """Return True strictly for read-only `--version` or pure `-h`/`--help` on public commands/subactions."""
+def _is_pure_loop_help_or_version_invocation(subcmd: str, rest: Sequence[str]) -> bool:
     if subcmd == "--version":
         return len(rest) == 0
     if len(rest) == 1 and rest[0] in {"-h", "--help"}:
@@ -414,7 +413,7 @@ def _evaluate_loop_cli(
     rest = list(tokens[j + 1 :])
     subarg = rest[0] if rest else ""
 
-    if _is_pure_loop_help_invocation(subcmd, rest):
+    if _is_pure_loop_help_or_version_invocation(subcmd, rest):
         return True, "放行", ""
 
     if subcmd == "follow":

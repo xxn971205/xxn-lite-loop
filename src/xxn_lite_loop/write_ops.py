@@ -392,13 +392,12 @@ def _append_write_log(
 # Core Record Entrypoint (with PR 2A Sec R3-B1 Dedup-Before-Lock & 3-Stage Commit)
 # ---------------------------------------------------------------------------
 
-def _verify_confirm_replay_or_raise(
+def _validate_delegated_mainline_confirm_replay(
     existing_rec: Mapping[str, Any],
     candidate_rec: Mapping[str, Any],
     *,
     has_problems: bool = False,
 ) -> None:
-    """Enforce controlled idempotent replay whenever either side sets `delegate_merge=true`."""
     existing_dm = existing_rec.get("delegate_merge")
     cand_dm = candidate_rec.get("delegate_merge")
     if existing_dm is not True and cand_dm is not True:
@@ -426,6 +425,13 @@ def _verify_confirm_replay_or_raise(
         raise ValidationError(
             f"同 key 受控确认记录 {existing_rec.get('key')!r} 的 targets 快照冲突，拒绝幂等放行"
         )
+    existing_ask_refs = [r for r in (existing_rec.get("refs") or []) if isinstance(r, str) and r.startswith("ask:")]
+    cand_ask_refs = [r for r in (candidate_rec.get("refs") or []) if isinstance(r, str) and r.startswith("ask:")]
+    if existing_ask_refs and cand_ask_refs != existing_ask_refs:
+        raise ValidationError(
+            f"同 key 受控确认记录 {existing_rec.get('key')!r} 的关联提问 refs 冲突"
+            f"（已落账 {existing_ask_refs!r} != 本次 {cand_ask_refs!r}），拒绝幂等放行"
+        )
     if candidate_rec.get("decision") != "同意" or candidate_rec.get("choice") is not None:
         raise ValidationError("受控主干确认（delegate_merge=true）必须为 decision='同意' 且不得填写 choice")
     if not is_valid_mainline_targets(candidate_rec.get("targets")):
@@ -441,7 +447,6 @@ def _validate_new_delegated_mainline_confirm(
     *,
     forge: Any,
 ) -> None:
-    """Validate a brand-new `confirm.delegate_merge=true` against hydrated latest ask & live snapshots."""
     target_ask = None
     for rkey in rec.get("refs") or []:
         if rkey in folded.asks:
@@ -487,6 +492,7 @@ def record_entry(
     write_log: WriteLogStore | None = None,
     pre_folded: tuple[dict[str, Any], Any] | None = None,
     management_command: tuple[str, str | None] | None = None,
+    confirm_had_problems: bool = False,
 ) -> dict[str, Any]:
     """Validate (I3, I5, R5-S1/H1, schema + contextual), dedup by key, append comment, log digest, nonfatal sync."""
     if kind == "ledger":
@@ -813,7 +819,9 @@ def record_entry(
                     target_ask = owner_folded.asks[rkey]
                     break
             validate_confirm_against_ask(rec, target_ask)
-            _verify_confirm_replay_or_raise(existing_pre_confirm, rec)
+            _validate_delegated_mainline_confirm_replay(
+                existing_pre_confirm, rec, has_problems=confirm_had_problems
+            )
         elif rec.get("delegate_merge") is True:
             if pre_folded is None:
                 issue, owner_folded = hydrate_and_fold_issue(
@@ -970,7 +978,9 @@ def record_entry(
             require_issue_has_intake(issue_ref, fresh_folded, action_label=f"写入 {kind}")
         if rec["key"] in fresh_folded.by_key:
             if kind == "confirm":
-                _verify_confirm_replay_or_raise(fresh_folded.by_key[rec["key"]], rec)
+                _validate_delegated_mainline_confirm_replay(
+                    fresh_folded.by_key[rec["key"]], rec, has_problems=confirm_had_problems
+                )
             existing_url = fresh_folded.comment_url_by_key[rec["key"]]
             return {
                 "url": existing_url,

@@ -3061,7 +3061,12 @@ def scenario_a22(h: Harness) -> None:
     m = re.search(r"`(loop receipt [^`]+)`", opened["brief"])
     assert m is not None and f"{iss}:brief:3.1#1" in m.group(1), opened["brief"]
     tokens = shlex.split(m.group(1))[1:]
-    rf = h.write_md("receipt", _receipt_done_md())
+    rf = h.write_md(
+        "receipt",
+        _receipt_done_md(
+            reviews=[{"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}]
+        ),
+    )
     tokens[tokens.index("回执.md")] = str(rf)
     h.ensure_pr(iss, "3.1#1")
     h.cli(*tokens, cwd_role=opened["workdir"])
