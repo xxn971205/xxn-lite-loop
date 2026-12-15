@@ -816,6 +816,21 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
         self.assertTrue(res2["patrol_capability"]["snapshot_trusted"])
         self.assertEqual(res2["patrol_capability"]["mode"], "snapshot_only")
 
+        # Existing file with collector error text containing "不存在" must keep exists=True.
+        from xxn_lite_loop.forge import HostSessionSnapshot
+
+        probe_collector_err = probe_zero_token_patrol_capability(
+            host_sessions=str(snap_path),
+            config=self.config,
+            captured_snapshot=HostSessionSnapshot(
+                trusted=False,
+                sessions={},
+                error="H6 宿主会话快照未标记为可信：会话不存在",
+            ),
+        )
+        self.assertTrue(probe_collector_err["snapshot"]["exists"])
+        self.assertFalse(probe_collector_err["snapshot"]["trusted"])
+
     def test_guardrail3_overflow_fallback_timestamps_degrade_untrusted_while_plain_exited_reports_d1a(self) -> None:
         issue_plain = self._seed_running_issue()
         fq_grace = f"{self.issue_ref}:brief:3.1#1"
@@ -896,6 +911,68 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
             ),
             res_live,
         )
+
+    def test_running_session_overflow_last_activity_at_skips_silent_timeout_and_emits_strict_json(self) -> None:
+        issue_plain = self._seed_running_issue()
+        fq_running = f"{self.issue_ref}:brief:3.1#1"
+        fq_plain = f"{issue_plain}:brief:3.1#1"
+        snap_path = self.root / "running-overflow.json"
+        fresh = datetime.now(timezone.utc).isoformat()
+
+        def _reject_nonstandard_json_constant(token: str) -> Any:
+            raise ValueError(f"non-standard JSON constant: {token}")
+
+        for dry_run_flag in (True, False):
+            with self.subTest(dry_run=dry_run_flag):
+                _write_snapshot(
+                    snap_path,
+                    {
+                        "v": 1,
+                        "trusted": True,
+                        "updated_at": fresh,
+                        "max_age_seconds": 300,
+                        "sessions": {
+                            fq_running: {
+                                "state": "running",
+                                "turns": 3,
+                                "last_activity_at": "9999-12-31T23:59:59-01:00",
+                            },
+                            fq_plain: {
+                                "state": "exited",
+                                "exit_reason": "crashed",
+                            },
+                        },
+                    },
+                )
+                hstore = FileHostSessionStore(snap_path)
+                out_buf = io.StringIO()
+                prev_cwd = os.getcwd()
+                try:
+                    os.chdir(self.patrol_dir)
+                    with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_buf):
+                        rc = cmd_patrol(
+                            _patrol_args(dry_run=dry_run_flag, host_sessions=str(snap_path)),
+                            self.forge,
+                            self.config,
+                            write_log=self.wl,
+                            host_store=hstore,
+                        )
+                finally:
+                    os.chdir(prev_cwd)
+                self.assertEqual(rc, 0)
+                res = json.loads(out_buf.getvalue(), parse_constant=_reject_nonstandard_json_constant)
+                self.assertEqual(res["suspects"], [], f"overflow last_activity_at must not emit silent_too_long: {res}")
+                self.assertTrue(
+                    any(
+                        d.get("issue") == self.issue_ref
+                        and d.get("target") == "brief:3.1#1"
+                        and d.get("activity_unavailable") is True
+                        for d in (res.get("session_diagnostics") or [])
+                    ),
+                    res,
+                )
+                expected_key = "would_record" if dry_run_flag else "findings"
+                self.assertEqual([(item["issue"], item["finding"]) for item in res[expected_key]], [(issue_plain, "失联")])
 
 
 class TestTE4MainlineWaitDenoising(unittest.TestCase):

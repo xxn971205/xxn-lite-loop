@@ -981,43 +981,60 @@ def cmd_patrol(
                         )
                     last_act = sess.get("last_activity_at")
                     if isinstance(last_act, str) and last_act.strip():
-                        silent_elapsed = _elapsed_seconds_since(last_act, now_dt=now_dt)
-                        if silent_elapsed >= stale_sec:
-                            suspects.append(
+                        last_act_dt = _parse_iso_dt(last_act)
+                        if last_act_dt is None:
+                            session_diagnostics.append(
                                 {
-                                    "kind": "silent_too_long",
-                                    "suggested_finding": "失联",
                                     "issue": folded.ref,
-                                    "unit": unit_id,
-                                    "attempt": att.attempt,
                                     "target": bkey,
-                                    "last_activity_at": last_act,
-                                    "silent_minutes": round(silent_elapsed / 60.0, 1),
-                                    "threshold_minutes": thresholds["stale_minutes"],
-                                    "obs_id": f"silent:{bkey}:{last_act}",
-                                    "observed_at": now_dt.isoformat(),
-                                    "subagent_check_mode": "git_and_pr",
+                                    "activity_unavailable": True,
+                                    "turns": turns,
+                                    "reason": sanitize_local_machine_paths(
+                                        f"宿主会话快照项 {fq_brief} 的 last_activity_at 无法安全解析，"
+                                        "跳过静默超时判定以避免误报"
+                                    ),
                                 }
                             )
+                        else:
+                            silent_elapsed = (now_dt - last_act_dt).total_seconds()
+                            if silent_elapsed >= stale_sec:
+                                suspects.append(
+                                    {
+                                        "kind": "silent_too_long",
+                                        "suggested_finding": "失联",
+                                        "issue": folded.ref,
+                                        "unit": unit_id,
+                                        "attempt": att.attempt,
+                                        "target": bkey,
+                                        "last_activity_at": last_act,
+                                        "silent_minutes": round(silent_elapsed / 60.0, 1),
+                                        "threshold_minutes": thresholds["stale_minutes"],
+                                        "obs_id": f"silent:{bkey}:{last_act}",
+                                        "observed_at": now_dt.isoformat(),
+                                        "subagent_check_mode": "git_and_pr",
+                                    }
+                                )
                     elif turns == 0:
-                        silent_elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
-                        if silent_elapsed >= stale_sec:
-                            suspects.append(
-                                {
-                                    "kind": "silent_too_long",
-                                    "suggested_finding": "失联",
-                                    "issue": folded.ref,
-                                    "unit": unit_id,
-                                    "attempt": att.attempt,
-                                    "target": bkey,
-                                    "last_activity_at": att.brief.get("at"),
-                                    "silent_minutes": round(silent_elapsed / 60.0, 1),
-                                    "threshold_minutes": thresholds["stale_minutes"],
-                                    "obs_id": f"silent:{bkey}:{att.brief.get('at')}",
-                                    "observed_at": now_dt.isoformat(),
-                                    "subagent_check_mode": "git_and_pr",
-                                }
-                            )
+                        brief_dt = _parse_iso_dt(att.brief.get("at"))
+                        if brief_dt is not None:
+                            silent_elapsed = (now_dt - brief_dt).total_seconds()
+                            if silent_elapsed >= stale_sec:
+                                suspects.append(
+                                    {
+                                        "kind": "silent_too_long",
+                                        "suggested_finding": "失联",
+                                        "issue": folded.ref,
+                                        "unit": unit_id,
+                                        "attempt": att.attempt,
+                                        "target": bkey,
+                                        "last_activity_at": att.brief.get("at"),
+                                        "silent_minutes": round(silent_elapsed / 60.0, 1),
+                                        "threshold_minutes": thresholds["stale_minutes"],
+                                        "obs_id": f"silent:{bkey}:{att.brief.get('at')}",
+                                        "observed_at": now_dt.isoformat(),
+                                        "subagent_check_mode": "git_and_pr",
+                                    }
+                                )
                     else:
                         session_diagnostics.append(
                             {

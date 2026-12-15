@@ -212,7 +212,9 @@ def probe_zero_token_patrol_capability(
         updated_at = str(raw_updated).strip() if isinstance(raw_updated, str) and raw_updated.strip() else None
         trusted = bool(getattr(captured_snapshot, "trusted", False))
         snapshot_info["exists"] = trusted or (
-            err_text is not None and "不存在" not in err_text and "未配置本机宿主会话注册表" not in err_text
+            err_text is not None
+            and not err_text.startswith("H6 宿主会话快照不存在：")
+            and "未配置本机宿主会话注册表" not in err_text
         )
         snapshot_info["trusted"] = trusted
         snapshot_info["updated_at"] = updated_at
