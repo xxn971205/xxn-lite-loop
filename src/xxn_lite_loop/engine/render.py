@@ -566,9 +566,10 @@ def render_brief_body(
             "常规本地开发提交与推至 `loopwork/...` 干活分支除外；工作会话全周期只允许提交一次 `loop receipt`，"
             "禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。"
         )
+        receipt_cmd = f"loop receipt --brief {fq_brief_key} --file 回执.md"
         claim_note = (
-            "将 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`；"
-            "worktree 单元认领后亦自动绑定，可显式传 `--claim`"
+            "worktree 单元认领后自动绑定；亦可显式传 `--claim '<认领ID>'`，"
+            "其中 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`"
         )
     else:
         boundary_prefix = (
@@ -576,6 +577,7 @@ def render_brief_body(
             "工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；"
             "改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。"
         )
+        receipt_cmd = f"loop receipt --brief {fq_brief_key} --claim '<认领ID>' --file 回执.md"
         claim_note = "将 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`"
 
     head_branch_str = f" | 分支：{branch}" if (branch and is_merge_unit(unit_id)) else ""
@@ -589,7 +591,7 @@ def render_brief_body(
             f"{boundary_prefix}{unit_protocol}{multi_repo_extra}",
             (
                 f"7. 交回：写回执文件后先运行 `loop template receipt --validate --brief {fq_brief_key} --file 回执.md` 离线校验，"
-                f"再只运行一次 `loop receipt --brief {fq_brief_key} --claim '<认领ID>' --file 回执.md`"
+                f"再只运行一次 `{receipt_cmd}`"
                 f"（{claim_note}{bundle_hint_suffix}）；"
                 f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"
                 f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"

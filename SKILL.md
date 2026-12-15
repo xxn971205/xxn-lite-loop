@@ -72,7 +72,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 6. **单元认领（单元会话）**：交付/修复在基于远端 `loop/*` 基线创建的独立 Git linked worktree 内执行 `loop claim --brief <简报key> --json`（多仓附加仓加 `--join <根claim_id>`）；非代码单元轻量认领执行 `loop claim --brief <简报key> --mode light --json`；已停简报释放用 `loop claim --release --brief <简报key> --json`。
 7. **交付推送、受控开 PR、非作者独立实证与交回执（单元会话）**：
    - 先推送干活分支 `git push origin HEAD:refs/heads/loopwork/...`，再执行 `loop pr create --brief <简报key> --title <标题> --json`（可加 `--body <正文>` 或 `--body-file <工作目录内文件>`，严禁直调平台建 PR 命令）；完成本地快检与非作者独立实证验收后即可交回，勿在交付/修复会话内同步等待远端 PR CI（远端 required CI 门禁由调度合进基线时校验）；
-   - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮非作者独立实证验收（及高危按需深审）结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`），随 `loop receipt --brief <简报key> --claim '<认领ID>' --file <回执.md> --json` 一次原子落盘；
+   - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮非作者独立实证验收（及高危按需深审）结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`），随 `loop receipt --brief <简报key> --file <回执.md> --json` 一次原子落盘（worktree 单元认领后自动绑定，亦可显式传 `--claim '<认领ID>'`；非代码轻量认领单元须显式传 `--claim '<认领ID>'`）；
    - 回执其余核心字段：`status`（`完成`/`卡住`/`待确认`）、`checks`（交完成必填且全部 `ok: true` 覆盖简报 `done_when`）、修复批次必填 `fixes`、阶段 4 必填 `result`（有问题时附 `problems`）；**交付/修复回执记录的 `delivery_pr`（`{pr, head}`）由回执提交命令自动读取平台 PR 填充，严禁在回执文件中手写 `delivery_pr` 或 `by`**（交回前离线校验 `loop template receipt --validate --brief <简报key> --file <回执.md>`）；裁决单元用 `loop ruling --brief <简报key> --claim '<认领ID>' --file <裁决.md> --json`（必填 `outcome`、`instructions`）。
 8. **确认答复与合并（搭档 / 调度）**：
    - 确认答复：`loop record confirm --issue <仓#号> --key <confirm键> --refs <ask本地键> --file <confirm.md> --json`（模板 `loop template confirm`；受控代合主干须写 `decision: 同意`、`delegate_merge: true` 及与提问完全一致的 `targets`）；

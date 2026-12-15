@@ -303,6 +303,11 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
                         self.assertIn(f"loop record follow --issue {ref} --claim '<认领ID>'", body)
                     elif session == "裁决":
                         self.assertIn(f"loop ruling --brief {ref}:brief:{unit_id}#1 --claim '<认领ID>' --file 裁决.md", body)
+                    elif unit_id in {"3.1", "3.修-B1"}:
+                        self.assertIn(f"`loop receipt --brief {ref}:brief:{unit_id}#1 --file 回执.md`", body)
+                        self.assertNotIn(f"`loop receipt --brief {ref}:brief:{unit_id}#1 --claim '<认领ID>'", body)
+                        self.assertIn("worktree 单元认领后自动绑定", body)
+                        self.assertIn("`--claim '<认领ID>'`", body)
                     else:
                         self.assertIn(f"loop receipt --brief {ref}:brief:{unit_id}#1 --claim '<认领ID>' --file 回执.md", body)
 
@@ -378,6 +383,63 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         rc_rul, out_rul, err_rul = self._run_cli([*shlex.split(resolved_rul_cmd)[1:], "--json"], cwd=ruling_dir)
         self.assertEqual(rc_rul, 0, f"{out_rul}\n{err_rul}")
         self.assertEqual(json.loads(out_rul)["status"], "新记")
+
+        ref_wt = self._seed_issue(title="TE1-worktree直接照简报交回", stages=[("3.1", "核心交付")])
+        rc_b31, out_b31, err_b31 = self._run_cli(
+            ["brief", "--issue", ref_wt, "--stage", "3.1", "--attempt", "1", "--session", "阶段"], cwd=sched
+        )
+        self.assertEqual(rc_b31, 0, err_b31)
+        b31 = json.loads(out_b31)
+        _assert_brief_commands_shell_and_checker_safe(self, b31["brief"])
+        wt_cmd_match = re.search(r"`(loop receipt [^`]+)`", b31["brief"])
+        self.assertIsNotNone(wt_cmd_match, b31["brief"])
+        self.assertEqual(wt_cmd_match.group(1), f"loop receipt --brief {b31['fq_key']} --file 回执.md")
+
+        bare_wt = self.root / "te1_wt_bare.git"
+        _git(self.root, "init", "--bare", str(bare_wt))
+        clone_wt = self.root / "te1_wt_clone"
+        _git(self.root, "clone", str(bare_wt), str(clone_wt))
+        _git(clone_wt, "checkout", "-b", "main")
+        (clone_wt / "f.py").write_text("v = 1\n", encoding="utf-8")
+        _git(clone_wt, "add", "f.py")
+        _git(clone_wt, "commit", "-m", "init")
+        _git(clone_wt, "push", "origin", "main")
+        _git(clone_wt, "push", "origin", f"HEAD:refs/heads/{b31['baseline_branch']}")
+        wt31 = self.root / "te1_wt_31"
+        _git(clone_wt, "worktree", "add", str(wt31), "-b", b31["branch"])
+        (wt31 / "f.py").write_text("v = 2\n", encoding="utf-8")
+        _git(wt31, "add", "f.py")
+        _git(wt31, "commit", "-m", "impl")
+        wt31_head = _git(wt31, "rev-parse", "HEAD")
+
+        rc_c31, out_c31, err_c31 = self._run_cli(["claim", "--brief", b31["fq_key"], "--repo", "org/app", "--json"], cwd=wt31)
+        self.assertEqual(rc_c31, 0, err_c31)
+        forge = FakeForge(self.store_path)
+        forge.set_pr(
+            ref_wt,
+            "3.1#1",
+            pr_id="PR #101",
+            head=wt31_head,
+            repo="org/app",
+            branch=b31["branch"],
+            head_branch=b31["branch"],
+            base_branch=b31["baseline_branch"],
+            state="open",
+            ci="pass",
+        )
+        wt_rcpt_file = wt31 / "回执.md"
+        wt_rcpt_file.write_text(
+            "---\nstatus: 完成\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: worktree 自动绑定直接按简报命令交回通过\n"
+            "reviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: 非作者独立实证验收通过\n"
+            "---\n阶段 3.1 完成\n",
+            encoding="utf-8",
+        )
+        wt_tokens = shlex.split(wt_cmd_match.group(1))[1:]
+        wt_tokens[wt_tokens.index("回执.md")] = str(wt_rcpt_file)
+        rc_r31, out_r31, err_r31 = self._run_cli([*wt_tokens, "--json"], cwd=wt31)
+        self.assertEqual(rc_r31, 0, f"{out_r31}\n{err_r31}")
+        self.assertEqual(json.loads(out_r31)["status"], "新记")
 
     def test_te2_bundled_methods_static_gates_line_limits_and_22_skill_closure(self) -> None:
         report = validate_bundled_skills_and_methods(require_native=True)
