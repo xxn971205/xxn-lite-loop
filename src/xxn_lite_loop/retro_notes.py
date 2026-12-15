@@ -43,6 +43,9 @@ DispositionStatus = Literal["open", "resolved", "tracked", "wontfix"]
 _HRULE_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
 _BULLET_LINE_RE = re.compile(r"^([-*+])\s+(.*)$")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_INDENTED_FENCE_OPEN_RE = re.compile(r"^(?:  |\t)[ \t]*(`{3,}|~{3,})(.*)$")
+_MAX_INDENTED_FENCE_LOOKAHEAD = 200
+_TRACKED_REF_EDGE_RE = re.compile(r"^[\s:：`]+|[\s:：`]+$")
 
 _CHECKBOX_CLOSED_RE = re.compile(r"^\[[xX]\](?:\s+|$)")
 _CHECKBOX_OPEN_RE = re.compile(r"^\[ \](?:\s+|$)")
@@ -119,13 +122,33 @@ def _reject_symlink(path: Path, *, label: str) -> None:
         raise ValidationError(f"{label}不允许为符号链接：{path}")
 
 
-def _split_inline_code_segments(text: str) -> list[tuple[bool, str]]:
-    """Split text into `(is_code_span, segment)` preserving CommonMark backtick spans verbatim."""
-    segments: list[tuple[bool, str]] = []
-    plain_start = 0
+def _find_indented_fence_close(lines: Sequence[str], start_idx: int) -> int | None:
+    """Confirm an indented fenced code block inside a list item closes within a bounded lookahead."""
+    m_open = _INDENTED_FENCE_OPEN_RE.match(lines[start_idx])
+    if not m_open:
+        return None
+    marker, info = m_open.group(1), m_open.group(2)
+    if marker[0] == "`" and "`" in info:
+        return None
+    close_re = re.compile(rf"^(?:  |\t)[ \t]*{re.escape(marker[0])}{{{len(marker)},}}\s*$")
+    limit = min(len(lines), start_idx + 1 + _MAX_INDENTED_FENCE_LOOKAHEAD)
+    for j in range(start_idx + 1, limit):
+        if close_re.match(lines[j]):
+            return j
+        if lines[j].strip() and not lines[j].startswith(("  ", "\t")):
+            return None
+    return None
+
+
+def _find_inline_code_spans(text: str) -> list[tuple[int, int]]:
+    """Return `[start, end)` ranges of inline code spans, skipping `\\\\` and `\\`` outside spans."""
+    spans: list[tuple[int, int]] = []
     i = 0
     n = len(text)
     while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in ("\\", "`"):
+            i += 2
+            continue
         if text[i] != "`":
             i += 1
             continue
@@ -147,57 +170,80 @@ def _split_inline_code_segments(text: str) -> list[tuple[bool, str]]:
             else:
                 j += 1
         if close_idx != -1:
-            if i > plain_start:
-                segments.append((False, text[plain_start:i]))
-            segments.append((True, text[i:close_idx]))
+            spans.append((i, close_idx))
             i = close_idx
-            plain_start = close_idx
         else:
             i = tick_end
-    if plain_start < n:
-        segments.append((False, text[plain_start:]))
-    return segments
+    return spans
 
 
 def _clean_tracked_ref(raw_ref: str) -> str:
-    return raw_ref.strip().strip(":：").strip()
+    return _TRACKED_REF_EDGE_RE.sub("", raw_ref)
 
 
-def _extract_inline_markers(first_content: str) -> tuple[str | None, bool, bool, bool, str]:
-    """Scan non-code segments for inline closure tags and return stripped semantic text."""
+def _overlaps_any_code(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(cs < end and start < ce for cs, ce in spans)
+
+
+def _tracked_match_outside_code(match: re.Match[str], spans: Sequence[tuple[int, int]]) -> bool:
+    ms, me = match.start(), match.end()
+    rs, re_ = match.start(1), match.end(1)
+    for cs, ce in spans:
+        if cs < me and ms < ce and not (rs <= cs and ce <= re_):
+            return False
+    return True
+
+
+def _extract_inline_markers(
+    first_content: str, code_spans: Sequence[tuple[int, int]]
+) -> tuple[str | None, bool, bool, bool, str]:
+    """Scan first line for closure tags outside inline code spans and return stripped semantic text."""
     tracked_ref: str | None = None
     has_wontfix = False
     has_resolved_tag = False
     has_bare_tracked = False
-    rebuilt: list[str] = []
+    remove_spans: list[tuple[int, int]] = []
 
-    for is_code, seg in _split_inline_code_segments(first_content):
-        if is_code:
-            rebuilt.append(seg)
+    for m in _INLINE_TRACKED_RE.finditer(first_content):
+        if not _tracked_match_outside_code(m, code_spans):
             continue
-
-        def _handle_tracked(match: re.Match[str]) -> str:
-            nonlocal tracked_ref, has_bare_tracked
-            cleaned = _clean_tracked_ref(match.group(1))
-            if cleaned:
-                if tracked_ref is None:
-                    tracked_ref = cleaned
-                return ""
+        cleaned = _clean_tracked_ref(m.group(1))
+        if cleaned:
+            if tracked_ref is None:
+                tracked_ref = cleaned
+            remove_spans.append((m.start(), m.end()))
+        else:
             has_bare_tracked = True
-            return match.group(0)
 
-        out_seg = _INLINE_TRACKED_RE.sub(_handle_tracked, seg)
-        if _INLINE_TRACKED_BARE_RE.search(out_seg):
+    for m in _INLINE_TRACKED_BARE_RE.finditer(first_content):
+        if not _overlaps_any_code(m.start(), m.end(), code_spans):
             has_bare_tracked = True
-        if _INLINE_WONTFIX_RE.search(out_seg):
+
+    for m in _INLINE_WONTFIX_RE.finditer(first_content):
+        if not _overlaps_any_code(m.start(), m.end(), code_spans):
             has_wontfix = True
-            out_seg = _INLINE_WONTFIX_RE.sub("", out_seg)
-        if _INLINE_RESOLVED_RE.search(out_seg):
-            has_resolved_tag = True
-            out_seg = _INLINE_RESOLVED_RE.sub("", out_seg)
-        rebuilt.append(out_seg)
+            remove_spans.append((m.start(), m.end()))
 
-    return tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, "".join(rebuilt).strip()
+    for m in _INLINE_RESOLVED_RE.finditer(first_content):
+        if not _overlaps_any_code(m.start(), m.end(), code_spans):
+            has_resolved_tag = True
+            remove_spans.append((m.start(), m.end()))
+
+    if not remove_spans:
+        semantic_first = first_content.strip()
+    else:
+        remove_spans.sort()
+        chunks: list[str] = []
+        pos = 0
+        for s, e in remove_spans:
+            if s > pos:
+                chunks.append(first_content[pos:s])
+            pos = max(pos, e)
+        if pos < len(first_content):
+            chunks.append(first_content[pos:])
+        semantic_first = "".join(chunks).strip()
+
+    return tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, semantic_first
 
 
 def _extract_issue_refs(text: str) -> tuple[str, ...]:
@@ -248,9 +294,17 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         had_open_checkbox = True
         first_content = _CHECKBOX_OPEN_RE.sub("", first_content, count=1).strip()
 
+    non_fence_cont: list[str] = []
+    for ci, cline in enumerate(cont_lines):
+        if _find_indented_fence_close(cont_lines, ci) is not None:
+            break
+        non_fence_cont.append(cline)
+    scan_text = "\n".join((first_content, *non_fence_cont)) if non_fence_cont else first_content
+    code_spans = _find_inline_code_spans(scan_text)
+
     disposition: DispositionStatus = "open"
     tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, semantic_first = _extract_inline_markers(
-        first_content
+        first_content, code_spans
     )
     inline_warning: str | None = None
 
@@ -384,6 +438,11 @@ def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
             item_lines = [line]
             i += 1
             while i < n and lines[i].startswith(("  ", "\t")) and lines[i].strip():
+                fence_end = _find_indented_fence_close(lines, i)
+                if fence_end is not None:
+                    item_lines.extend(lines[i : fence_end + 1])
+                    i = fence_end + 1
+                    continue
                 item_lines.append(lines[i])
                 i += 1
             blocks.append(_parse_single_note(tuple(item_lines)))
@@ -440,12 +499,10 @@ def parse_cli_dispositions(
     return out
 
 
-def _collect_group_metadata(group: list[ParsedNote]) -> tuple[str | None, list[str], list[str]]:
+def _collect_group_metadata(group: list[ParsedNote]) -> tuple[str | None, list[str]]:
     merged_refs: list[str] = []
     seen_refs: set[str] = set()
     dates: list[str] = []
-    cont_lines: list[str] = []
-    seen_cont: set[str] = set()
 
     for note in group:
         if note.date:
@@ -455,19 +512,12 @@ def _collect_group_metadata(group: list[ParsedNote]) -> tuple[str | None, list[s
             if low not in seen_refs:
                 seen_refs.add(low)
                 merged_refs.append(ref)
-        for cline in note.continuation_lines:
-            key = cline.strip()
-            if key and key not in seen_cont:
-                seen_cont.add(key)
-                cont_lines.append(cline)
-    return (max(dates) if dates else None), merged_refs, cont_lines
+    return (max(dates) if dates else None), merged_refs
 
 
-def _render_merged_note(group: list[ParsedNote]) -> tuple[str, ...]:
-    if len(group) == 1:
-        return group[0].raw_lines
-
-    best_date, merged_refs, cont_lines = _collect_group_metadata(group)
+def _try_render_merged_note(
+    group: list[ParsedNote], *, best_date: str | None, merged_refs: list[str]
+) -> tuple[str, ...] | None:
     refs_prefix = ", ".join(f"`{r}`" for r in merged_refs)
     body = group[0].clean_body
     preserve_open_checkbox = any(n.had_open_checkbox for n in group)
@@ -490,10 +540,16 @@ def _render_merged_note(group: list[ParsedNote]) -> tuple[str, ...]:
         not head_prefix and bool(_CHECKBOX_CLOSED_RE.match(payload) or _CHECKBOX_OPEN_RE.match(payload))
     )
     first_line = f"- [ ] {payload}" if needs_open_checkbox else f"- {payload}"
-    candidate = (first_line, *cont_lines)
+    candidate = (first_line, *group[0].continuation_lines)
     reparsed = _parse_single_note(candidate)
-    if reparsed.disposition != "open" or reparsed.note_id != group[0].note_id:
-        return group[0].raw_lines
+    expected_refs = {r.lower() for r in merged_refs}
+    actual_refs = {r.lower() for r in reparsed.issue_refs}
+    if (
+        reparsed.disposition != "open"
+        or reparsed.note_id != group[0].note_id
+        or not expected_refs.issubset(actual_refs)
+    ):
+        return None
     return candidate
 
 
@@ -543,6 +599,7 @@ def _plan_transform(
 
     warning_entries: list[tuple[tuple[str, ...], str]] = []
     removed_entries: list[dict[str, Any]] = []
+    removed_indices: set[int] = set()
     open_groups: dict[str, list[ParsedNote]] = {}
     first_occurrence_idx: dict[str, int] = {}
 
@@ -551,6 +608,7 @@ def _plan_transform(
             continue
         cli_disp = cli_dispositions.get(block.note_id)
         if cli_disp is not None:
+            removed_indices.add(idx)
             removed_entries.append(
                 {
                     "id": block.note_id,
@@ -563,6 +621,7 @@ def _plan_transform(
             )
             continue
         if block.disposition != "open":
+            removed_indices.add(idx)
             removed_entries.append(
                 {
                     "id": block.note_id,
@@ -582,7 +641,15 @@ def _plan_transform(
         else:
             open_groups[block.dedup_key].append(block)
 
-    deduplicated_count = sum(len(g) - 1 for g in open_groups.values() if len(g) > 1)
+    merged_renders: dict[str, tuple[tuple[str, ...], str | None, list[str]]] = {}
+    for key, group in open_groups.items():
+        if len(group) > 1:
+            best_date, merged_refs = _collect_group_metadata(group)
+            candidate = _try_render_merged_note(group, best_date=best_date, merged_refs=merged_refs)
+            if candidate is not None:
+                merged_renders[key] = (candidate, best_date, merged_refs)
+
+    deduplicated_count = sum(len(open_groups[key]) - 1 for key in merged_renders)
     total_removed_count = len(removed_entries)
     structural_change = total_removed_count > 0 or deduplicated_count > 0
 
@@ -597,8 +664,13 @@ def _plan_transform(
                 preserved_free_blocks += 1
                 rendered_blocks.append((block.is_fenced, block.lines))
                 continue
-            if block.dedup_key in first_occurrence_idx and first_occurrence_idx[block.dedup_key] == idx:
-                rendered_blocks.append((False, _render_merged_note(open_groups[block.dedup_key])))
+            if idx in removed_indices:
+                continue
+            if block.dedup_key in merged_renders:
+                if first_occurrence_idx[block.dedup_key] == idx:
+                    rendered_blocks.append((True, merged_renders[block.dedup_key][0]))
+            else:
+                rendered_blocks.append((True, block.raw_lines))
         cleaned_lines = _collapse_non_fenced_blank_lines(rendered_blocks)
         rendered_text = ("\n".join(cleaned_lines) + "\n") if cleaned_lines else ""
 
@@ -608,19 +680,27 @@ def _plan_transform(
     filter_low = {ref.lower() for ref in canon_filter}
 
     all_open_views: list[dict[str, Any]] = []
-    for group in open_groups.values():
-        merged_lines = _render_merged_note(group)
-        best_date, merged_refs, _ = _collect_group_metadata(group)
-        rep = group[0]
+    for idx, block in enumerate(blocks):
+        if not isinstance(block, ParsedNote) or idx in removed_indices:
+            continue
+        merged = merged_renders.get(block.dedup_key)
+        if merged is not None:
+            if first_occurrence_idx[block.dedup_key] != idx:
+                continue
+            raw_lines, date_val, refs_val = merged
+            merged_count = len(open_groups[block.dedup_key])
+        else:
+            raw_lines, date_val, refs_val = block.raw_lines, block.date, list(block.issue_refs)
+            merged_count = 1
         all_open_views.append(
             {
-                "id": rep.note_id,
-                "date": best_date,
-                "issue_refs": merged_refs,
-                "stage": rep.stage_hint,
-                "text": rep.clean_body,
-                "raw": "\n".join(merged_lines),
-                "merged_count": len(group),
+                "id": block.note_id,
+                "date": date_val,
+                "issue_refs": refs_val,
+                "stage": block.stage_hint,
+                "text": block.clean_body,
+                "raw": "\n".join(raw_lines),
+                "merged_count": merged_count,
             }
         )
 

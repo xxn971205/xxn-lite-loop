@@ -385,6 +385,248 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertEqual(res["open_count"], 1)
             self.assertEqual(custom.read_text(encoding="utf-8"), "- 未完成项\n")
 
+    def test_r2_dedup_fidelity_fallback_and_dual_issue_reread(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            outside = root / "outside"
+            outside.mkdir()
+            env = _base_env(home)
+            notes_path = default_retro_notes_path(home)
+            notes_path.parent.mkdir(parents=True)
+
+            notes_path.write_text(
+                (
+                    "- [x] `team/api#9` | 触发写盘的已闭环项\n"
+                    "- [2026-12-09] `team/api#1` | 重复续行去重保真\n"
+                    "  重复子行\n"
+                    "  重复子行\n"
+                    "- [2026-12-10] `team/api#2` | 重复续行去重保真\n"
+                    "  重复子行\n"
+                    "  重复子行\n"
+                    "- | [2026-12-08] 无法安全合并保留原位\n"
+                    "- | [2026-12-08] 无法安全合并保留原位\n"
+                ),
+                encoding="utf-8",
+            )
+
+            rc_p, out_p, err_p = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_p, 0, err_p)
+            prev = json.loads(out_p)
+            self.assertEqual(prev["removed_count"], 1)
+            self.assertEqual(prev["deduplicated_count"], 1)
+            self.assertEqual(prev["open_count"], 3)
+
+            rc_a, out_a, err_a = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_a, 0, err_a)
+            res_a = json.loads(out_a)
+            self.assertTrue(res_a["written"])
+            self.assertEqual(res_a["deduplicated_count"], 1)
+            self.assertEqual(res_a["open_count"], 3)
+
+            disk = notes_path.read_text(encoding="utf-8")
+            self.assertIn(
+                "- [2026-12-10] `team/api#1`, `team/api#2` | 重复续行去重保真\n  重复子行\n  重复子行\n",
+                disk,
+            )
+            self.assertEqual(disk.count("- | [2026-12-08] 无法安全合并保留原位\n"), 2)
+
+            for ref in ("team/api#1", "team/api#2"):
+                rc_r, out_r, err_r = _run_loop_inproc(
+                    ["retro", "notes", "--issue", ref, "--json"],
+                    cwd=outside,
+                    env=env,
+                )
+                self.assertEqual(rc_r, 0, err_r)
+                dr = json.loads(out_r)
+                self.assertEqual(dr["open_count"], 1, f"lost merged note on --issue {ref}")
+                self.assertEqual(dr["open_notes"][0]["issue_refs"], ["team/api#1", "team/api#2"])
+
+            rc_a2, out_a2, err_a2 = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_a2, 0, err_a2)
+            res_a2 = json.loads(out_a2)
+            self.assertFalse(res_a2["changed"])
+            self.assertFalse(res_a2["written"])
+            self.assertEqual(res_a2["deduplicated_count"], 0)
+            self.assertEqual(res_a2["open_count"], 3)
+            self.assertEqual(notes_path.read_text(encoding="utf-8"), disk)
+
+            notes_path.write_text(
+                (
+                    "- [x] `team/api#9` | 清理触发项\n"
+                    "- [2026-12-09] `team/api#11` | 模拟重解析失配回退\n"
+                    "- [2026-12-10] `team/api#22` | 模拟重解析失配回退\n"
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch("xxn_lite_loop.retro_notes._try_render_merged_note", return_value=None):
+                rc_fp, out_fp, err_fp = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
+                self.assertEqual(rc_fp, 0, err_fp)
+                dfp = json.loads(out_fp)
+                self.assertEqual(dfp["deduplicated_count"], 0)
+                self.assertEqual(dfp["open_count"], 2)
+                self.assertEqual([n["issue_refs"] for n in dfp["open_notes"]], [["team/api#11"], ["team/api#22"]])
+
+                rc_fa, out_fa, err_fa = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+                self.assertEqual(rc_fa, 0, err_fa)
+                dfa = json.loads(out_fa)
+                self.assertTrue(dfa["written"])
+                self.assertEqual(dfa["deduplicated_count"], 0)
+                self.assertEqual(dfa["open_count"], 2)
+
+            disk_fb = notes_path.read_text(encoding="utf-8")
+            self.assertIn("`team/api#11` | 模拟重解析失配回退", disk_fb)
+            self.assertIn("`team/api#22` | 模拟重解析失配回退", disk_fb)
+            for ref in ("team/api#11", "team/api#22"):
+                rc_r, out_r, err_r = _run_loop_inproc(
+                    ["retro", "notes", "--issue", ref, "--json"],
+                    cwd=outside,
+                    env=env,
+                )
+                self.assertEqual(rc_r, 0, err_r)
+                self.assertEqual(json.loads(out_r)["open_count"], 1)
+
+    def test_r2_tracked_backtick_refs_placeholders_and_inline_code_escapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            outside = root / "outside"
+            outside.mkdir()
+            env = _base_env(home)
+            notes_path = default_retro_notes_path(home)
+            notes_path.parent.mkdir(parents=True)
+
+            notes_path.write_text(
+                (
+                    "- [2026-12-10] `team/api#1` | 单反引号包裹单号 [已转单: `team/api#88`]\n"
+                    "- [2026-12-10] `team/api#1` | 双反引号包裹单号 [已转单: ``team/api#89``]\n"
+                    "- [2026-12-10] `team/api#1` | 空格分隔反引号单号 [已转单 `team/api#90`]\n"
+                    "- [2026-12-10] `team/api#2` | 代码段内完整转单示例 `[已转单: team/api#91]`\n"
+                    "- [2026-12-10] `team/api#2` | 双反引号包转单示例 ``[已转单: `team/api#92`]``\n"
+                    "- [2026-12-10] `team/api#2` | 括号落在代码段内 [已转单: `foo] bar`\n"
+                    "- [2026-12-10] `team/api#3` | 空反引号占位 [已转单: ``]\n"
+                    "- [2026-12-10] `team/api#3` | 反引号空白占位 [已转单: ` `]\n"
+                    "- [2026-12-10] `team/api#3` | 反引号冒号占位 [已转单: `:`]\n"
+                    "- [2026-12-10] `team/api#3` | 单反引号占位 [已转单: `]\n"
+                    "- [2026-12-10] `team/api#4` | 代码外转义反引号 \\`[已处理]\\`\n"
+                    "- [2026-12-10] `team/api#4` | 代码外转义反斜杠加代码段 \\\\`[已处理]`\n"
+                    "- [2026-12-10] `team/api#4` | 三反斜杠转义反引号 \\\\\\`[已处理]\\`\n"
+                    "- [2026-12-10] `team/api#4` | 代码段内尾反斜杠不转义 `[已处理]\\`\n"
+                    "- [2026-12-10] `team/api#5` | 跨续行行内代码 `[已处理]\n"
+                    "  在非围栏续行闭合`\n"
+                    "- [2026-12-10] `team/api#5` | 未闭合反引号不与围栏配对 `示例 [已处理]\n"
+                    "  ```\n"
+                    "  fence_tick = '`'\n"
+                    "  ```\n"
+                    "- [2026-12-10] `team/api#5` | 首行无闭环标记\n"
+                    "  续行里出现 [已处理] 和 [已转单: team/api#99] 不得闭环\n"
+                ),
+                encoding="utf-8",
+            )
+
+            rc_a, out_a, err_a = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_a, 0, err_a)
+            res = json.loads(out_a)
+            self.assertTrue(res["written"])
+
+            removed_by_text = {r["text"]: r for r in res["removed_notes"]}
+            self.assertEqual(len(res["removed_notes"]), 6)
+            self.assertEqual(removed_by_text["单反引号包裹单号"]["tracked_ref"], "team/api#88")
+            self.assertEqual(removed_by_text["双反引号包裹单号"]["tracked_ref"], "team/api#89")
+            self.assertEqual(removed_by_text["空格分隔反引号单号"]["tracked_ref"], "team/api#90")
+            self.assertTrue(any("代码外转义反引号" in t for t in removed_by_text))
+            self.assertTrue(any("三反斜杠转义反引号" in t for t in removed_by_text))
+            self.assertTrue(any("未闭合反引号不与围栏配对" in t for t in removed_by_text))
+
+            self.assertEqual(len(res["warnings"]), 4)
+            self.assertEqual(res["open_count"], 11)
+
+            after = notes_path.read_text(encoding="utf-8")
+            for kept in (
+                "`[已转单: team/api#91]`",
+                "``[已转单: `team/api#92`]``",
+                "[已转单: `foo] bar`",
+                "[已转单: ``]",
+                "[已转单: ` `]",
+                "[已转单: `:`]",
+                "[已转单: `]",
+                "\\\\`[已处理]`",
+                "`[已处理]\\`",
+                "跨续行行内代码 `[已处理]\n  在非围栏续行闭合`",
+                "首行无闭环标记\n  续行里出现 [已处理] 和 [已转单: team/api#99] 不得闭环",
+            ):
+                self.assertIn(kept, after)
+            self.assertNotIn("fence_tick", after)
+
+    def test_r2_indented_fence_blank_lines_and_bounded_lookahead(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            outside = root / "outside"
+            outside.mkdir()
+            env = _base_env(home)
+            notes_path = default_retro_notes_path(home)
+            notes_path.parent.mkdir(parents=True)
+
+            notes_path.write_text(
+                (
+                    "- [x] `team/api#1` | 已闭环含缩进围栏\n"
+                    "  ```python\n"
+                    "  closed_a = 1\n"
+                    "\n"
+                    "\n"
+                    "  closed_b = 2\n"
+                    "  ```\n"
+                    "  已闭环围栏后继行\n"
+                    "- [2026-12-10] `team/api#2` | 未闭环含缩进围栏\n"
+                    "  ```python\n"
+                    "  open_a = 1\n"
+                    "\n"
+                    "\n"
+                    "  open_b = 2\n"
+                    "  ```\n"
+                    "- [x] `team/api#3` | 未闭合缩进围栏不得吞并下一条\n"
+                    "  ```\n"
+                    "  unclosed_body = 1\n"
+                    "- [2026-12-10] `team/api#4` | 紧随其后的合法条目\n"
+                    "  ```\n"
+                    "  safe_item = 1\n"
+                    "\n"
+                    "  safe_item = 2\n"
+                    "  ```\n"
+                ),
+                encoding="utf-8",
+            )
+
+            rc_a, out_a, err_a = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_a, 0, err_a)
+            res = json.loads(out_a)
+            self.assertTrue(res["written"])
+            self.assertEqual(res["removed_count"], 2)
+            self.assertEqual(res["open_count"], 2)
+
+            after = notes_path.read_text(encoding="utf-8")
+            for gone in ("closed_a", "closed_b", "已闭环围栏后继行", "unclosed_body"):
+                self.assertNotIn(gone, after)
+            self.assertIn("  ```python\n  open_a = 1\n\n\n  open_b = 2\n  ```\n", after)
+            self.assertIn("  ```\n  safe_item = 1\n\n  safe_item = 2\n  ```\n", after)
+
+            rc_a2, out_a2, err_a2 = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_a2, 0, err_a2)
+            res2 = json.loads(out_a2)
+            self.assertFalse(res2["changed"])
+            self.assertFalse(res2["written"])
+            self.assertEqual(notes_path.read_text(encoding="utf-8"), after)
+
+            over_limit_body = "".join(f"    line_{idx}\n" for idx in range(205))
+            notes_path.write_text(
+                f"- [x] `team/api#5` | 超界围栏\n    ```\n    top\n\n{over_limit_body}    ```\n- [2026-12-10] `team/api#6` | 保留\n",
+                encoding="utf-8",
+            )
+            parsed_over = parse_retro_notes_text(notes_path.read_text(encoding="utf-8"))
+            self.assertEqual(sum(1 for b in parsed_over if hasattr(b, "note_id")), 2)
+            self.assertEqual(len(parsed_over[0].raw_lines), 3)
+
 
 class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
     def test_double_layer_i5_permissions_across_roles_worktrees_and_main_checkout(self) -> None:
