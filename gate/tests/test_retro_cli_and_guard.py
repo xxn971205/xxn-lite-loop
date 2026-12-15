@@ -92,7 +92,6 @@ class TestRetroGuardHighRiskScope1(unittest.TestCase):
                 ok, _, _ = guard.evaluate_guard_command(cmd, role)
                 self.assertFalse(ok, f"expected blocked for role={role!r}: {cmd}")
 
-        # 搭档 IS allowed to run `retro apply`, `retro redact --out` & `retro notes --apply`
         ok_p1, _, _ = guard.evaluate_guard_command("loop --forge fake retro apply --plan p.json --approval a.json", "搭档")
         ok_p2, _, _ = guard.evaluate_guard_command("loop --forge fake retro redact --file d.md --out draft.md", "搭档")
         ok_p3, _, _ = guard.evaluate_guard_command("loop --forge fake retro notes --apply", "搭档")

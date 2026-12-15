@@ -549,13 +549,17 @@ def cmd_retro_notes(args: argparse.Namespace) -> int:
 
     if apply_mode:
         pre_config = _load_optional_explicit_config(args)
-        require_partner_or_outside_session(
-            action_label="loop retro notes --apply",
-            cwd=os.getcwd(),
-            env=os.environ,
-            config=pre_config,
-            error_cls=ValidationError,
-        )
+        try:
+            require_partner_or_outside_session(
+                action_label="loop retro notes --apply",
+                cwd=os.getcwd(),
+                env=os.environ,
+                config=pre_config,
+                error_cls=ValidationError,
+            )
+        except ValidationError as exc:
+            msg = str(exc).replace("搭档/调度角色目录", "搭档角色目录或 Loop 根目录外终端")
+            raise ValidationError(msg) from exc
 
     payload = process_retro_notes(
         file_path=getattr(args, "file", None),

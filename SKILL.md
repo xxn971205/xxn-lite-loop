@@ -56,7 +56,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 获取本机守门 Hook 脚本路径与协议说明 | `loop guard --print-hook-paths` / `loop guard --help` |
 | 交付/修复会话受控开 PR 或幂等复用 | `loop pr create --brief <简报key> --title <标题>` |
 | 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell\|plan\|confirm\|retro>` / `loop design-check --file <路径>` |
-| 需求复盘指标、笔记清理、校验与出仓脱敏 | `loop retro metrics` / `loop retro notes [--apply]` / `loop retro validate --file <路径>` / `loop retro redact --file <路径>` |
+| 需求复盘指标、笔记清理、校验与出仓脱敏 | `loop retro metrics` / `loop retro notes` / `loop retro notes --apply` / `loop retro validate --file <路径>` / `loop retro redact --file <路径>` |
 
 ## 主链路高频写命令与必填字段速查
 

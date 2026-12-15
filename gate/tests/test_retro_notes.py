@@ -14,7 +14,6 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -22,7 +21,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from xxn_lite_loop import guard, loop  # noqa: E402
+from xxn_lite_loop import loop  # noqa: E402
+from xxn_lite_loop.paths import classify_loop_workdir  # noqa: E402
 from xxn_lite_loop.patrol_probe import format_patrol_prescreen_contract_text  # noqa: E402
 from xxn_lite_loop.retro_notes import (  # noqa: E402
     default_retro_notes_path,
@@ -129,7 +129,6 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             env = _base_env(home)
             default_file = home / "state" / "retro-notes.md"
 
-            # 1) Read-only preview on missing state/ dir -> exists=False, no dir created
             rc_ro, out_ro, err_ro = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
             self.assertEqual(rc_ro, 0, err_ro)
             d_ro = json.loads(out_ro)
@@ -140,7 +139,6 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertFalse(home.exists())
             self.assertFalse(default_file.parent.exists())
 
-            # 2) No-op --apply on missing state/ dir -> exists=False, written=False, zero dir/lock created
             rc_app, out_app, err_app = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
             self.assertEqual(rc_app, 0, err_app)
             d_app = json.loads(out_app)
@@ -150,7 +148,6 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertFalse(home.exists())
             self.assertFalse(retro_notes_lock_path(default_file).exists())
 
-            # 3) Missing file with explicit unmatched --resolve-id -> Stage A rc=1, zero dir created
             rc_miss, _, err_miss = _run_loop_inproc(
                 ["retro", "notes", "--resolve-id", "n-deadbeef00", "--apply"],
                 cwd=outside,
@@ -160,7 +157,6 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertIn("未找到", err_miss)
             self.assertFalse(home.exists())
 
-            # 4) Empty file -> exists=True, changed=False, written=False, zero lock created
             default_file.parent.mkdir(parents=True)
             default_file.write_text("", encoding="utf-8")
             rc_emp, out_emp, err_emp = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
@@ -189,6 +185,9 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
                 "\n"
                 "```markdown\n"
                 "- [2026-12-01] `team/api#999` | 环节：示例 | 现象：代码块里的列表不能误判为笔记\n"
+                "\n"
+                "\n"
+                "代码块内连续两个空行必须原样保留\n"
                 "```\n"
                 "\n"
                 "- [x] [2026-12-08 09:00] `team/api#1` | 环节：交付 | 现象：勾选已处理项应整条移除\n"
@@ -206,7 +205,6 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             raw_bom_crlf = b"\xef\xbb\xbf" + sample_lf.replace("\n", "\r\n").encode("utf-8")
             notes_path.write_bytes(raw_bom_crlf)
 
-            # 1) Read-only preview: zero disk modification, bare [已转单] preserved with warning
             rc_p, out_p, err_p = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
             self.assertEqual(rc_p, 0, err_p)
             prev = json.loads(out_p)
@@ -219,10 +217,8 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertEqual(prev["total_open_count"], 5)
             self.assertEqual(len(prev["warnings"]), 1)
             self.assertIn("[已转单]", prev["warnings"][0])
-            # Code block fake note must NOT be parsed as a note
             self.assertFalse(any("team/api#999" in n["issue_refs"] for n in prev["open_notes"]))
 
-            # 2) Read-only `--issue` filter
             rc_f, out_f, err_f = _run_loop_inproc(
                 ["retro", "notes", "--issue", "team/api#3", "--json"],
                 cwd=outside,
@@ -233,15 +229,15 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertEqual(filt["issue_filter"], ["team/api#3"])
             self.assertEqual(filt["open_count"], 2)
             self.assertEqual(filt["total_open_count"], 5)
+            self.assertEqual(filt["removed_notes"], [])
+            self.assertEqual(filt["warnings"], [])
 
-            # Locate CLI target note_ids from preview
             by_text = {n["text"]: n["id"] for n in prev["open_notes"]}
             id_resolve = next(nid for txt, nid in by_text.items() if "CLI resolve" in txt)
             id_track = next(nid for txt, nid in by_text.items() if "CLI track" in txt)
             id_wontfix = next(nid for txt, nid in by_text.items() if "CLI wontfix" in txt)
             id_dedup = next(nid for txt, nid in by_text.items() if "快照失效提示模糊" in txt)
 
-            # 3) Stage A errors MUST fail rc=1 and leave file bytes untouched
             for bad_argv in (
                 ["retro", "notes", "--issue", "team/api#3", "--apply"],
                 ["retro", "notes", "--resolve-id", "n-missing123", "--apply"],
@@ -255,7 +251,6 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
                     self.assertEqual(rc_bad, 1)
                     self.assertEqual(notes_path.read_bytes(), raw_bom_crlf)
 
-            # 4) Apply inline + CLI dispositions + dedup reorganization
             rc_a, out_a, err_a = _run_loop_inproc(
                 [
                     "retro",
@@ -285,10 +280,12 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertNotIn(b"\r", after_bytes, "CRLF must be normalized to LF on write")
             after_text = after_bytes.decode("utf-8")
 
-            # Free Markdown blocks & bare [已转单] preserved; closed entries & indented continuations removed
             self.assertIn("# 复盘随手笔记", after_text)
             self.assertIn("保留说明段落，用于确认自由块不被误改。", after_text)
-            self.assertIn("代码块里的列表不能误判为笔记", after_text)
+            self.assertIn(
+                "- [2026-12-01] `team/api#999` | 环节：示例 | 现象：代码块里的列表不能误判为笔记\n\n\n代码块内连续两个空行必须原样保留\n```",
+                after_text,
+            )
             self.assertIn("缺单号裸标记必须保守保留 [已转单]", after_text)
             for gone in (
                 "勾选已处理项应整条移除",
@@ -302,13 +299,11 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             ):
                 self.assertNotIn(gone, after_text)
 
-            # Deduplicated note merges both issue_refs and preserves stable note_id
             open_after = {n["id"]: n for n in res_a["open_notes"]}
             self.assertIn(id_dedup, open_after)
             self.assertEqual(open_after[id_dedup]["issue_refs"], ["team/api#1", "team/api#2"])
             self.assertEqual(open_after[id_dedup]["merged_count"], 2)
 
-            # 5) Second `--apply` run without new dispositions is strictly idempotent (changed=False, written=False)
             lock_p = retro_notes_lock_path(notes_path)
             if lock_p.exists():
                 lock_p.unlink()
@@ -319,8 +314,65 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertFalse(res_a2["written"])
             self.assertEqual(notes_path.read_bytes(), after_bytes)
             self.assertFalse(lock_p.exists(), "No-op --apply must not acquire or recreate lock file")
-            # Stable note_id unchanged across reload
             self.assertIn(id_dedup, {n["id"] for n in res_a2["open_notes"]})
+
+    def test_r1_review_regressions_inline_code_checkbox_dedup_issue_scope_and_lock_timeout_rc3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            outside = root / "outside"
+            outside.mkdir()
+            env = _base_env(home)
+            notes_path = default_retro_notes_path(home)
+            notes_path.parent.mkdir(parents=True)
+
+            notes_path.write_text(
+                (
+                    "- [2026-12-10] `team/api#1` | 状态始终显示 `[已处理]`，需要修复\n"
+                    "- [2026-12-10] `team/api#1` | 冒号后缺单号 [已转单 :]\n"
+                    "- [2026-12-10] `team/other#2` | 中文冒号缺单号 [已转单 ：]\n"
+                    "- [x] [2026-12-10] `team/other#2` | 其他需求的已闭环正文\n"
+                    "- [ ] [x] 状态显示异常\n"
+                    "- [ ] [x] 状态显示异常\n"
+                ),
+                encoding="utf-8",
+            )
+
+            rc_f, out_f, err_f = _run_loop_inproc(
+                ["retro", "notes", "--issue", "team/api#1", "--json"],
+                cwd=outside,
+                env=env,
+            )
+            self.assertEqual(rc_f, 0, err_f)
+            filt = json.loads(out_f)
+            self.assertEqual(filt["open_count"], 2)
+            self.assertEqual(filt["removed_notes"], [])
+            self.assertEqual(len(filt["warnings"]), 1)
+            self.assertNotIn("team/other#2", json.dumps(filt, ensure_ascii=False))
+
+            with mock.patch("xxn_lite_loop.retro_notes.file_lock", side_effect=TimeoutError("lock busy")):
+                rc_to, out_to, err_to = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_to, 3, err_to)
+            self.assertEqual(json.loads(out_to)["exit_code"], 3)
+
+            rc_a1, out_a1, err_a1 = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_a1, 0, err_a1)
+            d1 = json.loads(out_a1)
+            self.assertTrue(d1["written"])
+            self.assertEqual(d1["open_count"], 4)
+            text1 = notes_path.read_text(encoding="utf-8")
+            self.assertIn("状态始终显示 `[已处理]`，需要修复", text1)
+            self.assertIn("[已转单 :]", text1)
+            self.assertIn("[已转单 ：]", text1)
+            self.assertIn("- [ ] [x] 状态显示异常\n", text1)
+
+            rc_a2, out_a2, err_a2 = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
+            self.assertEqual(rc_a2, 0, err_a2)
+            d2 = json.loads(out_a2)
+            self.assertFalse(d2["changed"])
+            self.assertFalse(d2["written"])
+            self.assertEqual(d2["open_count"], 4)
+            self.assertEqual(notes_path.read_text(encoding="utf-8"), text1)
 
     def test_custom_file_override_and_parse_helper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,7 +397,6 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             notes_path.parent.mkdir(parents=True)
             seed_content = "- [x] 已闭环项\n- 未闭环项\n"
 
-            # Create all 8 managed role directories
             role_dirs: dict[str, Path] = {
                 "搭档": home / "roles" / "搭档",
                 "调度": home / "roles" / "调度",
@@ -353,18 +404,21 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
                 "阶段": home / "work" / "team+api-1" / "3.1#1" / "team+api",
                 "修复": home / "work" / "team+api-1" / "3.修-B1#1" / "team+api",
                 "复盘": home / "work" / "team+api-1" / "6#1" / "team+api",
-                "裁决": home / "work" / "team+api-1" / "裁决-1#1" / "team+api",
-                "跟进": home / "work" / "team+api-1" / "跟进-1#1" / "team+api",
+                "裁决": home / "work" / "team+api-1" / "裁决+1#1#1" / "team+api",
+                "跟进": home / "work" / "team+api-1" / "跟进#1" / "team+api",
             }
             for d in role_dirs.values():
                 d.mkdir(parents=True, exist_ok=True)
 
-            # 1) All 8 managed roles: read-only preview allowed; --apply ONLY allowed for 搭档 (Guard rc=2 + Cmd rc=1)
             for role_name, rdir in role_dirs.items():
                 notes_path.write_text(seed_content, encoding="utf-8")
                 env = _base_env(home, session_root=rdir)
+                with mock.patch.dict(os.environ, env, clear=True):
+                    cls = classify_loop_workdir(str(rdir))
+                self.assertEqual(cls.state, "valid_role")
+                assert cls.context is not None
+                self.assertEqual(cls.context.role, role_name, f"role fixture mismatch for {rdir}")
 
-                # Guard layer
                 rc_g_ro, _, _ = _run_loop_inproc(["guard", "--", "loop", "retro", "notes", "--json"], cwd=rdir, env=env)
                 self.assertEqual(rc_g_ro, 0, f"Guard should allow read-only retro notes for {role_name}")
 
@@ -375,12 +429,10 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
                     f"Unexpected guard exit code for {role_name} on retro notes --apply",
                 )
 
-                # Command layer: read-only preview always rc=0
                 rc_ro, _, err_ro = _run_loop_inproc(["retro", "notes", "--json"], cwd=rdir, env=env)
                 self.assertEqual(rc_ro, 0, f"Read-only retro notes failed for {role_name}: {err_ro}")
                 self.assertEqual(notes_path.read_text(encoding="utf-8"), seed_content)
 
-                # Command layer: --apply allowed ONLY for 搭档
                 rc_app, _, _ = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=rdir, env=env)
                 if role_name == "搭档":
                     self.assertEqual(rc_app, 0)
@@ -389,7 +441,6 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
                     self.assertEqual(rc_app, 1, f"Command layer must reject retro notes --apply for {role_name}")
                     self.assertEqual(notes_path.read_text(encoding="utf-8"), seed_content)
 
-            # 2) Linked worktrees (unclaimed, claimed, corrupt marker) + registered main checkout + outside terminal
             main_repo, wt_dir, wt_gitdir = _init_git_repo_with_worktree(root, "team/api")
             cfg_path = home / ".loop-config.json"
             cfg_path.write_text(
@@ -398,16 +449,15 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             )
             marker_path = wt_gitdir / "xxn-loop.json"
 
-            # 2a) unclaimed_linked_worktree: command layer rc=1 (read-only still rc=0)
             notes_path.write_text(seed_content, encoding="utf-8")
             env_wt = _base_env(home)
             rc_u_ro, _, _ = _run_loop_inproc(["retro", "notes", "--json"], cwd=wt_dir, env=env_wt)
             self.assertEqual(rc_u_ro, 0)
-            rc_u_app, _, _ = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=wt_dir, env=env_wt)
+            rc_u_app, _, err_u_app = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=wt_dir, env=env_wt)
             self.assertEqual(rc_u_app, 1)
+            self.assertNotIn("调度角色目录", err_u_app)
             self.assertEqual(notes_path.read_text(encoding="utf-8"), seed_content)
 
-            # 2b) claimed_worktree: Guard rc=2 AND command layer rc=1 (read-only still rc=0)
             marker_path.write_text(
                 json.dumps(
                     {
@@ -431,11 +481,12 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             self.assertEqual(rc_cg_ro, 0)
             rc_c_ro, _, _ = _run_loop_inproc(["retro", "notes", "--json"], cwd=wt_dir, env=env_wt)
             self.assertEqual(rc_c_ro, 0)
-            rc_c_app, _, _ = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=wt_dir, env=env_wt)
+            rc_c_app, _, err_c_app = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=wt_dir, env=env_wt)
             self.assertEqual(rc_c_app, 1)
+            self.assertNotIn("调度角色目录", err_c_app)
+            self.assertIn("搭档角色目录", err_c_app)
             self.assertEqual(notes_path.read_text(encoding="utf-8"), seed_content)
 
-            # 2c) corrupt_claim_marker: Guard rc=2 AND command layer rc=1
             marker_path.write_text("{corrupt-json", encoding="utf-8")
             rc_bg_app, _, _ = _run_loop_inproc(["guard", "--", "loop", "retro", "notes", "--apply"], cwd=wt_dir, env=env_wt)
             self.assertEqual(rc_bg_app, 2)
@@ -443,7 +494,6 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             self.assertEqual(rc_b_app, 1)
             self.assertEqual(notes_path.read_text(encoding="utf-8"), seed_content)
 
-            # 2d) registered_main_checkout: allowed (rc=0)
             notes_path.write_text(seed_content, encoding="utf-8")
             rc_main, out_main, err_main = _run_loop_inproc(
                 ["retro", "notes", "--apply", "--json"],
@@ -454,7 +504,6 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             self.assertTrue(json.loads(out_main)["written"])
             self.assertEqual(notes_path.read_text(encoding="utf-8"), "- 未闭环项\n")
 
-            # 2e) unclaimed_outside: allowed (rc=0)
             outside_dir = root / "plain-outside"
             outside_dir.mkdir()
             notes_path.write_text(seed_content, encoding="utf-8")
@@ -483,7 +532,6 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             except (OSError, NotImplementedError):
                 self.skipTest("symlink creation not supported in this environment")
 
-            # 1) Target file symlink rejected in both preview and --apply
             rc_ro, _, err_ro = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
             self.assertEqual(rc_ro, 1)
             self.assertIn("符号链接", err_ro)
@@ -492,14 +540,12 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             self.assertIn("符号链接", err_app)
             self.assertEqual(secret.read_text(encoding="utf-8"), "- [x] 不能被软链改写\n")
 
-            # 2) Dangling target symlink also rejected
             notes_path.unlink()
             os.symlink(root / "does-not-exist.md", notes_path)
             rc_dang, _, err_dang = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
             self.assertEqual(rc_dang, 1)
             self.assertIn("符号链接", err_dang)
 
-            # 3) Lock file symlink rejected before writing real target file
             notes_path.unlink()
             notes_path.write_text("- [x] 已闭环\n- 保留\n", encoding="utf-8")
             lock_target = root / "lock-victim.txt"

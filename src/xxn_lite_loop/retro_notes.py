@@ -6,10 +6,11 @@ Pure stdlib module with zero forge/network dependencies:
   (never creates empty directories or lock files on read-only or no-op runs).
 - Rejects symlinks on both the notes target file and its sidecar lock file.
 - Recognizes inline closure markers (`[x]`/`[X]`/`[已处理]`/`[不处理]`/`[已转单: <ref>]`)
-  and explicit CLI disposition flags (`--resolve-id`, `--track-id <id>=<ref>`, `--wontfix-id`).
+  outside Markdown inline code spans and explicit CLI disposition flags
+  (`--resolve-id`, `--track-id <id>=<ref>`, `--wontfix-id`).
 - Removes closed entries in full, stably deduplicates open entries while merging `issue_refs`,
   and conservatively preserves ambiguous entries (such as bare `[已转单]` without ref) and
-  non-list Markdown blocks.
+  non-list Markdown blocks (preserving fenced code blocks verbatim).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from .commit_errors import CommitStageError
 from .file_locks import atomic_write_text, file_lock
 from .paths import active_loop_home
 from .schema import ValidationError
@@ -48,7 +50,7 @@ _CHECKBOX_OPEN_RE = re.compile(r"^\[ \](?:\s+|$)")
 _INLINE_RESOLVED_RE = re.compile(r"\[\s*已处理\s*\]")
 _INLINE_WONTFIX_RE = re.compile(r"\[\s*不处理\s*\]")
 _INLINE_TRACKED_RE = re.compile(r"\[\s*已转单(?:\s*[:：]\s*|\s+)([^\]]+?)\s*\]")
-_INLINE_TRACKED_BARE_RE = re.compile(r"\[\s*已转单(?:\s*[:：]\s*)?\]")
+_INLINE_TRACKED_BARE_RE = re.compile(r"\[\s*已转单[\s:：]*\]")
 
 _ISSUE_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-/])([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[0-9\uFF10-\uFF19]+)(?![A-Za-z0-9_])"
@@ -77,6 +79,7 @@ _EDGE_PUNCT_RE = re.compile(r"^[\s|:：\-—·•,，;；]+|[\s|:：\-—·•,�
 @dataclass(frozen=True)
 class _FreeBlock:
     lines: tuple[str, ...]
+    is_fenced: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,6 +95,7 @@ class ParsedNote:
     tracked_ref: str | None
     inline_warning: str | None
     dedup_key: str
+    had_open_checkbox: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,87 @@ def retro_notes_lock_path(target_path: Path) -> Path:
 def _reject_symlink(path: Path, *, label: str) -> None:
     if path.is_symlink():
         raise ValidationError(f"{label}不允许为符号链接：{path}")
+
+
+def _split_inline_code_segments(text: str) -> list[tuple[bool, str]]:
+    """Split text into `(is_code_span, segment)` preserving CommonMark backtick spans verbatim."""
+    segments: list[tuple[bool, str]] = []
+    plain_start = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        tick_end = i
+        while tick_end < n and text[tick_end] == "`":
+            tick_end += 1
+        tick_len = tick_end - i
+        close_idx = -1
+        j = tick_end
+        while j < n:
+            if text[j] == "`":
+                c_end = j
+                while c_end < n and text[c_end] == "`":
+                    c_end += 1
+                if c_end - j == tick_len:
+                    close_idx = c_end
+                    break
+                j = c_end
+            else:
+                j += 1
+        if close_idx != -1:
+            if i > plain_start:
+                segments.append((False, text[plain_start:i]))
+            segments.append((True, text[i:close_idx]))
+            i = close_idx
+            plain_start = close_idx
+        else:
+            i = tick_end
+    if plain_start < n:
+        segments.append((False, text[plain_start:]))
+    return segments
+
+
+def _clean_tracked_ref(raw_ref: str) -> str:
+    return raw_ref.strip().strip(":：").strip()
+
+
+def _extract_inline_markers(first_content: str) -> tuple[str | None, bool, bool, bool, str]:
+    """Scan non-code segments for inline closure tags and return stripped semantic text."""
+    tracked_ref: str | None = None
+    has_wontfix = False
+    has_resolved_tag = False
+    has_bare_tracked = False
+    rebuilt: list[str] = []
+
+    for is_code, seg in _split_inline_code_segments(first_content):
+        if is_code:
+            rebuilt.append(seg)
+            continue
+
+        def _handle_tracked(match: re.Match[str]) -> str:
+            nonlocal tracked_ref, has_bare_tracked
+            cleaned = _clean_tracked_ref(match.group(1))
+            if cleaned:
+                if tracked_ref is None:
+                    tracked_ref = cleaned
+                return ""
+            has_bare_tracked = True
+            return match.group(0)
+
+        out_seg = _INLINE_TRACKED_RE.sub(_handle_tracked, seg)
+        if _INLINE_TRACKED_BARE_RE.search(out_seg):
+            has_bare_tracked = True
+        if _INLINE_WONTFIX_RE.search(out_seg):
+            has_wontfix = True
+            out_seg = _INLINE_WONTFIX_RE.sub("", out_seg)
+        if _INLINE_RESOLVED_RE.search(out_seg):
+            has_resolved_tag = True
+            out_seg = _INLINE_RESOLVED_RE.sub("", out_seg)
+        rebuilt.append(out_seg)
+
+    return tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, "".join(rebuilt).strip()
 
 
 def _extract_issue_refs(text: str) -> tuple[str, ...]:
@@ -155,28 +240,22 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
     cont_lines = tuple(lines[1:])
 
     has_checkbox_closed = False
+    had_open_checkbox = False
     if _CHECKBOX_CLOSED_RE.match(first_content):
         has_checkbox_closed = True
         first_content = _CHECKBOX_CLOSED_RE.sub("", first_content, count=1).strip()
     elif _CHECKBOX_OPEN_RE.match(first_content):
+        had_open_checkbox = True
         first_content = _CHECKBOX_OPEN_RE.sub("", first_content, count=1).strip()
 
     disposition: DispositionStatus = "open"
-    tracked_ref: str | None = None
+    tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, semantic_first = _extract_inline_markers(
+        first_content
+    )
     inline_warning: str | None = None
 
-    m_tracked = _INLINE_TRACKED_RE.search(first_content)
-    has_wontfix = bool(_INLINE_WONTFIX_RE.search(first_content))
-    has_resolved_tag = bool(_INLINE_RESOLVED_RE.search(first_content))
-    has_bare_tracked = False if m_tracked else bool(_INLINE_TRACKED_BARE_RE.search(first_content))
-
-    if m_tracked:
-        cand_ref = m_tracked.group(1).strip()
-        if cand_ref:
-            disposition = "tracked"
-            tracked_ref = cand_ref
-        else:
-            has_bare_tracked = True
+    if tracked_ref is not None:
+        disposition = "tracked"
     elif has_wontfix:
         disposition = "wontfix"
     elif has_resolved_tag or has_checkbox_closed:
@@ -184,11 +263,6 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
 
     if has_bare_tracked and disposition == "open":
         inline_warning = f"检测到缺少追踪单号的 [已转单] 标记，已保守保留条目：{lines[0]}"
-
-    semantic_first = _INLINE_TRACKED_RE.sub("", first_content)
-    semantic_first = _INLINE_WONTFIX_RE.sub("", semantic_first)
-    semantic_first = _INLINE_RESOLVED_RE.sub("", semantic_first)
-    semantic_first = semantic_first.strip()
 
     full_for_refs = "\n".join((semantic_first, *cont_lines))
     issue_refs = _extract_issue_refs(full_for_refs)
@@ -209,11 +283,19 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
                 date_val = m_bd.group(1).strip()
                 bold_rest = bold_inner[m_bd.end() :].strip()
                 if bold_rest and bold_tail:
-                    remainder = f"{bold_rest}{bold_tail}" if bold_tail.startswith(("：", ":", "（", "(", "|")) else f"{bold_rest} {bold_tail}"
+                    remainder = (
+                        f"{bold_rest}{bold_tail}"
+                        if bold_tail.startswith(("：", ":", "（", "(", "|"))
+                        else f"{bold_rest} {bold_tail}"
+                    )
                 else:
                     remainder = bold_rest or bold_tail
             else:
-                remainder = f"{bold_inner}{bold_tail}" if bold_tail.startswith(("：", ":", "（", "(", "|")) else f"{bold_inner} {bold_tail}".strip()
+                remainder = (
+                    f"{bold_inner}{bold_tail}"
+                    if bold_tail.startswith(("：", ":", "（", "(", "|"))
+                    else f"{bold_inner} {bold_tail}".strip()
+                )
         else:
             m_pdate = _PLAIN_DATE_PREFIX_RE.match(remainder)
             if m_pdate:
@@ -246,6 +328,7 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         tracked_ref=tracked_ref,
         inline_warning=inline_warning,
         dedup_key=dedup_key,
+        had_open_checkbox=had_open_checkbox,
     )
 
 
@@ -259,21 +342,28 @@ def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
 
     blocks: list[_FreeBlock | ParsedNote] = []
     free_buf: list[str] = []
+    fence_buf: list[str] = []
     fence_char: str | None = None
     fence_len = 0
 
     def _flush_free() -> None:
         if free_buf:
-            blocks.append(_FreeBlock(lines=tuple(free_buf)))
+            blocks.append(_FreeBlock(lines=tuple(free_buf), is_fenced=False))
             free_buf.clear()
+
+    def _flush_fence() -> None:
+        if fence_buf:
+            blocks.append(_FreeBlock(lines=tuple(fence_buf), is_fenced=True))
+            fence_buf.clear()
 
     i = 0
     n = len(lines)
     while i < n:
         line = lines[i]
         if fence_char is not None:
-            free_buf.append(line)
+            fence_buf.append(line)
             if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+                _flush_fence()
                 fence_char = None
                 fence_len = 0
             i += 1
@@ -283,8 +373,9 @@ def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
         if m_fence:
             marker, info = m_fence.group(1), m_fence.group(2)
             if not (marker[0] == "`" and "`" in info):
+                _flush_free()
                 fence_char, fence_len = marker[0], len(marker)
-                free_buf.append(line)
+                fence_buf.append(line)
                 i += 1
                 continue
 
@@ -301,6 +392,7 @@ def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
         free_buf.append(line)
         i += 1
 
+    _flush_fence()
     _flush_free()
     return blocks
 
@@ -378,6 +470,7 @@ def _render_merged_note(group: list[ParsedNote]) -> tuple[str, ...]:
     best_date, merged_refs, cont_lines = _collect_group_metadata(group)
     refs_prefix = ", ".join(f"`{r}`" for r in merged_refs)
     body = group[0].clean_body
+    preserve_open_checkbox = any(n.had_open_checkbox for n in group)
 
     parts: list[str] = []
     if best_date:
@@ -385,29 +478,52 @@ def _render_merged_note(group: list[ParsedNote]) -> tuple[str, ...]:
     if refs_prefix:
         parts.append(refs_prefix)
     head_prefix = " ".join(parts)
+
     if head_prefix and refs_prefix:
-        first_line = f"- {head_prefix} | {body}"
+        payload = f"{head_prefix} | {body}"
     elif head_prefix:
-        first_line = f"- {head_prefix} {body}"
+        payload = f"{head_prefix} {body}"
     else:
-        first_line = f"- {body}"
-    return (first_line, *cont_lines)
+        payload = body
+
+    needs_open_checkbox = preserve_open_checkbox or (
+        not head_prefix and bool(_CHECKBOX_CLOSED_RE.match(payload) or _CHECKBOX_OPEN_RE.match(payload))
+    )
+    first_line = f"- [ ] {payload}" if needs_open_checkbox else f"- {payload}"
+    candidate = (first_line, *cont_lines)
+    reparsed = _parse_single_note(candidate)
+    if reparsed.disposition != "open" or reparsed.note_id != group[0].note_id:
+        return group[0].raw_lines
+    return candidate
 
 
-def _collapse_excess_blank_lines(lines: list[str]) -> list[str]:
+def _collapse_non_fenced_blank_lines(rendered_blocks: list[tuple[bool, tuple[str, ...]]]) -> list[str]:
     out: list[str] = []
     blank_run = 0
-    for line in lines:
-        if line == "":
-            blank_run += 1
-            if blank_run <= 1:
-                out.append(line)
-        else:
+    last_was_fenced = False
+    for is_fenced, lines in rendered_blocks:
+        if is_fenced:
+            out.extend(lines)
             blank_run = 0
-            out.append(line)
-    while out and out[-1] == "":
-        out.pop()
+            last_was_fenced = True
+            continue
+        last_was_fenced = False
+        for line in lines:
+            if line == "":
+                blank_run += 1
+                if blank_run <= 1:
+                    out.append(line)
+            else:
+                blank_run = 0
+                out.append(line)
+    if not last_was_fenced:
+        while out and out[-1] == "":
+            out.pop()
     return out
+
+
+def _matches_issue_filter(issue_refs: Sequence[str], filter_low: set[str]) -> bool:
+    return any(r.lower() in filter_low for r in issue_refs)
 
 
 def _plan_transform(
@@ -425,7 +541,7 @@ def _plan_transform(
     if missing_ids:
         raise ValidationError(f"未找到指定的复盘笔记 ID：{', '.join(missing_ids)}")
 
-    warnings: list[str] = []
+    warning_entries: list[tuple[tuple[str, ...], str]] = []
     removed_entries: list[dict[str, Any]] = []
     open_groups: dict[str, list[ParsedNote]] = {}
     first_occurrence_idx: dict[str, int] = {}
@@ -459,7 +575,7 @@ def _plan_transform(
             )
             continue
         if block.inline_warning:
-            warnings.append(block.inline_warning)
+            warning_entries.append((block.issue_refs, block.inline_warning))
         if block.dedup_key not in open_groups:
             open_groups[block.dedup_key] = [block]
             first_occurrence_idx[block.dedup_key] = idx
@@ -467,23 +583,23 @@ def _plan_transform(
             open_groups[block.dedup_key].append(block)
 
     deduplicated_count = sum(len(g) - 1 for g in open_groups.values() if len(g) > 1)
-    removed_count = len(removed_entries)
-    structural_change = removed_count > 0 or deduplicated_count > 0
+    total_removed_count = len(removed_entries)
+    structural_change = total_removed_count > 0 or deduplicated_count > 0
 
-    rendered_lines: list[str] = []
     preserved_free_blocks = 0
     if not structural_change:
         rendered_text = lf_text
         preserved_free_blocks = sum(1 for b in blocks if isinstance(b, _FreeBlock))
     else:
+        rendered_blocks: list[tuple[bool, tuple[str, ...]]] = []
         for idx, block in enumerate(blocks):
             if isinstance(block, _FreeBlock):
                 preserved_free_blocks += 1
-                rendered_lines.extend(block.lines)
+                rendered_blocks.append((block.is_fenced, block.lines))
                 continue
             if block.dedup_key in first_occurrence_idx and first_occurrence_idx[block.dedup_key] == idx:
-                rendered_lines.extend(_render_merged_note(open_groups[block.dedup_key]))
-        cleaned_lines = _collapse_excess_blank_lines(rendered_lines)
+                rendered_blocks.append((False, _render_merged_note(open_groups[block.dedup_key])))
+        cleaned_lines = _collapse_non_fenced_blank_lines(rendered_blocks)
         rendered_text = ("\n".join(cleaned_lines) + "\n") if cleaned_lines else ""
 
     changed = structural_change or needs_encoding_norm or (rendered_text != lf_text)
@@ -509,22 +625,25 @@ def _plan_transform(
         )
 
     if filter_low:
-        visible_open = [
-            item for item in all_open_views if any(r.lower() in filter_low for r in item["issue_refs"])
-        ]
+        visible_open = [item for item in all_open_views if _matches_issue_filter(item["issue_refs"], filter_low)]
+        visible_removed = [item for item in removed_entries if _matches_issue_filter(item["issue_refs"], filter_low)]
+        visible_warnings = [msg for refs, msg in warning_entries if _matches_issue_filter(refs, filter_low)]
     else:
         visible_open = all_open_views
+        visible_removed = removed_entries
+        visible_warnings = [msg for _, msg in warning_entries]
 
     summary = {
         "total_parsed": len(all_notes),
         "open_count": len(visible_open),
         "total_open_count": len(all_open_views),
-        "removed_count": removed_count,
+        "removed_count": len(visible_removed),
+        "total_removed_count": total_removed_count,
         "deduplicated_count": deduplicated_count,
         "preserved_free_blocks": preserved_free_blocks,
         "open_notes": visible_open,
-        "removed_notes": removed_entries,
-        "warnings": warnings,
+        "removed_notes": visible_removed,
+        "warnings": visible_warnings,
         "changed": changed,
         "issue_filter": canon_filter,
     }
@@ -594,6 +713,7 @@ def process_retro_notes(
             "open_count": 0,
             "total_open_count": 0,
             "removed_count": 0,
+            "total_removed_count": 0,
             "deduplicated_count": 0,
             "preserved_free_blocks": 0,
             "open_notes": [],
@@ -613,26 +733,36 @@ def process_retro_notes(
         lock_path = retro_notes_lock_path(target_path)
         _reject_symlink(target_path, label="复盘笔记文件")
         _reject_symlink(lock_path, label="复盘笔记锁文件")
-        with file_lock(lock_path):
-            _reject_symlink(target_path, label="复盘笔记文件")
-            _reject_symlink(lock_path, label="复盘笔记锁文件")
-            live_exists, live_lf_text, live_needs_norm = _read_notes_file_bytes(target_path)
-            if not live_exists:
-                if cli_dispositions:
-                    missing = ", ".join(cli_dispositions.keys())
-                    raise ValidationError(f"复盘笔记文件不存在，未找到指定的复盘笔记 ID：{missing}")
-                summary["changed"] = False
-                exists = False
-            else:
-                rendered_text, summary = _plan_transform(
-                    live_lf_text,
-                    needs_encoding_norm=live_needs_norm,
-                    cli_dispositions=cli_dispositions,
-                    issue_filter=cleaned_issues,
-                )
-                if summary["changed"]:
-                    atomic_write_text(target_path, rendered_text, newline="\n")
-                    written = True
+        try:
+            with file_lock(lock_path):
+                _reject_symlink(target_path, label="复盘笔记文件")
+                _reject_symlink(lock_path, label="复盘笔记锁文件")
+                live_exists, live_lf_text, live_needs_norm = _read_notes_file_bytes(target_path)
+                if not live_exists:
+                    if cli_dispositions:
+                        missing = ", ".join(cli_dispositions.keys())
+                        raise ValidationError(f"复盘笔记文件不存在，未找到指定的复盘笔记 ID：{missing}")
+                    summary["changed"] = False
+                    exists = False
+                else:
+                    rendered_text, summary = _plan_transform(
+                        live_lf_text,
+                        needs_encoding_norm=live_needs_norm,
+                        cli_dispositions=cli_dispositions,
+                        issue_filter=cleaned_issues,
+                    )
+                    if summary["changed"]:
+                        atomic_write_text(target_path, rendered_text, newline="\n")
+                        written = True
+        except TimeoutError as exc:
+            raise CommitStageError(
+                f"获取复盘笔记写锁超时（{lock_path}）：{exc}",
+                exit_code=3,
+                stage="B",
+                issue_ref=str(target_path),
+                recovery="请稍后重试 loop retro notes --apply",
+                cause=exc,
+            ) from exc
 
     return {
         "ok": True,
